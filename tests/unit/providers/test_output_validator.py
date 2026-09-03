@@ -7,6 +7,7 @@ import pytest
 from pydantic import ValidationError
 from tuntun_contracts.base import Commitment, parse_contract_json
 from tuntun_contracts.provider import ProviderResponse, ProviderResponseReceipt
+from tuntun_core.services.actions.parameter_binding import ActionParameterBindingVerifier
 from tuntun_core.services.providers.output_validator import (
     AssistantTurn,
     ProposalMapper,
@@ -236,12 +237,15 @@ def test_assistant_turn_provider_json_rejects_duplicates_nonfinite_and_oversize(
         b'{"answer_text":"Okay","answer_language":"en","memory_proposals":[],'
         b'"action_proposals":[],"uncertainty_micros":10000}'
     )
-    assert parse_contract_json(
-        AssistantTurn,
-        valid,
-        max_bytes=32_000,
-        require_canonical=False,
-    ).answer_text == "Okay"
+    assert (
+        parse_contract_json(
+            AssistantTurn,
+            valid,
+            max_bytes=32_000,
+            require_canonical=False,
+        ).answer_text
+        == "Okay"
+    )
     duplicate = valid.replace(b"{", b'{"answer_text":"substituted",', 1)
     for raw in (duplicate, valid.replace(b"10000", b"NaN"), b" " * 32_001):
         with pytest.raises((ValueError, ValidationError)):
@@ -538,10 +542,91 @@ def test_action_mapper_and_executor_share_exact_closed_parameter_payload(
         scope.subject_id,
     )
     assert binding.parameter_commitment == draft.parameters_commitment
-    assert action_execution_parameters(draft) == {
+    parameters = action_execution_parameters(draft)
+    assert parameters == {
         "duration_seconds": 60,
         "label": "tea",
     }
+    ActionParameterBindingVerifier(
+        b"k" * 32,
+        key_id="proposal-hmac-v1",
+    ).require(
+        binding,
+        action_name=draft.action_name,
+        resource_type=draft.resource_type,
+        resource_id=draft.resource_id,
+        actor_id=scope.subject_id,
+        parameters=parameters,
+    )
+
+
+def test_timer_cancel_mapper_and_executor_share_exact_closed_parameter_payload(
+    clock: FakeClock,
+    verified_response_receipt: VerifiedProviderResponseReceipt,
+) -> None:
+    scope = verified_response_receipt.receipt
+    timer_id = uuid4()
+
+    class Refs:
+        def timer(self, ref, **binding):
+            return timer_id
+
+    class Provenance:
+        def attach(self, *args):
+            return None
+
+    mapper = ProposalMapper(
+        Refs(),
+        Provenance(),
+        verified_response_receipt,
+        b"k" * 32,
+        "proposal-hmac-v1",
+        clock,
+    )
+    intent = AssistantTurn(
+        answer_text="Okay",
+        answer_language="en",
+        action_proposals=(
+            {
+                "kind": "timer_cancel",
+                "timer_ref": "timer:tea",
+                "confidence_micros": 731_000,
+                "reason": "asked",
+            },
+        ),
+        uncertainty_micros=10_000,
+    ).action_proposals[0]
+    draft = mapper.map_action(
+        intent,
+        scope.household_id,
+        scope.subject_id,
+        scope.session_id,
+        scope.turn_id,
+    )
+    binding = mapper.bind_action(
+        draft,
+        scope.household_id,
+        scope.turn_id,
+        "policy-v1",
+        scope.session_id,
+        scope.subject_id,
+    )
+    parameters = action_execution_parameters(draft)
+    assert parameters == {
+        "idempotency_key": str(draft.idempotency_key),
+        "timer_id": str(timer_id),
+    }
+    ActionParameterBindingVerifier(
+        b"k" * 32,
+        key_id="proposal-hmac-v1",
+    ).require(
+        binding,
+        action_name=draft.action_name,
+        resource_type=draft.resource_type,
+        resource_id=draft.resource_id,
+        actor_id=scope.subject_id,
+        parameters=parameters,
+    )
 
 
 @pytest.mark.parametrize("kind", ["timer_status", "privacy_on", "mute", "stop"])

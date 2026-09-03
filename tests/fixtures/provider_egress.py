@@ -1559,6 +1559,19 @@ class _ProductionReachySafety:
         )
 
 
+class _TimerActionProviderRegistry:
+    def __init__(self) -> None:
+        self.providers: list[object] = []
+
+    def register_local(self, provider: object) -> None:
+        self.providers.append(provider)
+
+
+class _UnusedActionReceipts:
+    def executed(self, proposal, *, provider_name: str):
+        raise AssertionError((proposal, provider_name))
+
+
 class _ProductionContainerCase:
     def __init__(self, container, context, reachy) -> None:
         self.container = container
@@ -1782,6 +1795,8 @@ async def production_container(
         configured_state_root=state_root,
         reachy=reachy,
         sqlcipher_uow_factory=async_uow_factory,
+        action_provider_registry=_TimerActionProviderRegistry(),
+        action_receipts=_UnusedActionReceipts(),
         task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
         clock=route_clock,
         route_authorizer=route_authorizer,

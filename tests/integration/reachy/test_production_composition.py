@@ -35,6 +35,19 @@ _PRODUCTION_START_DIAGNOSTIC_TIMEOUT_SECONDS = 10.0
 _PRODUCTION_START_CLEANUP_TIMEOUT_SECONDS = 1.0
 
 
+class _TimerActionProviderRegistry:
+    def __init__(self) -> None:
+        self.providers: list[object] = []
+
+    def register_local(self, provider: object) -> None:
+        self.providers.append(provider)
+
+
+class _UnusedActionReceipts:
+    def executed(self, proposal, *, provider_name: str):
+        raise AssertionError((proposal, provider_name))
+
+
 async def _await_successful_production_start(
     start_task: asyncio.Task[None],
     production: Any,
@@ -1307,6 +1320,8 @@ def _build_production_container(
         configured_state_root=state_root,
         reachy=object(),
         sqlcipher_uow_factory=async_uow_factory,  # type: ignore[arg-type]
+        action_provider_registry=_TimerActionProviderRegistry(),
+        action_receipts=_UnusedActionReceipts(),
         task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
         clock=clock,  # type: ignore[arg-type]
         route_authorizer=_RouteAuthorizer(),

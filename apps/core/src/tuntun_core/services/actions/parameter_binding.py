@@ -64,8 +64,11 @@ class _EnrollmentCancelCommand(Protocol):
 
 
 class _TimerCreateRequest(Protocol):
-    duration_seconds: int
-    label: str | None
+    @property
+    def duration_seconds(self) -> int: ...
+
+    @property
+    def label(self) -> str | None: ...
 
 
 def profile_create_parameters(command: _ProfileCreateCommand) -> dict[str, object]:

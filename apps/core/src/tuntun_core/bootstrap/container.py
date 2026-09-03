@@ -65,11 +65,19 @@ from tuntun_core.bootstrap.lifecycle import (
     StartupTurnRecovery,
     start_identity_runtime,
 )
+from tuntun_core.bootstrap.timers import (
+    TimerActionProviderRegistryPort,
+    TimerRuntime,
+    TimerRuntimeSupervisor,
+    build_sqlcipher_timer_runtime,
+    install_timer_action_provider,
+)
 from tuntun_core.domain.profile import ConsentPurpose
 from tuntun_core.services.actions.parameter_binding import (
     ActionBindingVerifier,
     ActionParameterBindingVerifier,
 )
+from tuntun_core.services.actions.providers.timer import ActionReceiptFactoryPort
 from tuntun_core.services.audit.ledger import AsyncAuditLedger, AuditLedger
 from tuntun_core.services.budget.catalog import PriceCatalog
 from tuntun_core.services.budget.evidence import BudgetEvidenceService
@@ -458,6 +466,8 @@ class ProductionContainer:
         "reachy_transport_lifecycle",
         "task1_identity",
         "identity_lifecycle",
+        "timer_runtime",
+        "timer_lifecycle",
         "readiness_dependencies",
         "simulated_guest_app",
     )
@@ -481,6 +491,8 @@ class ProductionContainer:
         reachy_transport_lifecycle: ProductionReachyLifecycle | None = None,
         task1_identity: Task1IdentityContainer | None = None,
         identity_lifecycle: Task1IdentityRuntimeSupervisor | None = None,
+        timer_runtime: TimerRuntime | None = None,
+        timer_lifecycle: TimerRuntimeSupervisor | None = None,
     ) -> None:
         if budget_lifecycle.reconciler is not budget_reconciler:
             raise TypeError("production reconciler identity mismatch")
@@ -504,10 +516,16 @@ class ProductionContainer:
         self.reachy_transport_lifecycle = reachy_transport_lifecycle
         self.task1_identity = task1_identity
         self.identity_lifecycle = identity_lifecycle
+        self.timer_runtime = timer_runtime
+        self.timer_lifecycle = timer_lifecycle
         if (task1_identity is None) != (identity_lifecycle is None):
             raise TypeError("production identity composition incomplete")
         if identity_lifecycle is not None and identity_lifecycle.identity is not task1_identity:
             raise TypeError("production identity lifecycle mismatch")
+        if (timer_runtime is None) != (timer_lifecycle is None):
+            raise TypeError("production timer composition incomplete")
+        if timer_lifecycle is not None and timer_lifecycle.runtime is not timer_runtime:
+            raise TypeError("production timer lifecycle mismatch")
         reachy_components = (
             reachy_transport_supervisor,
             disconnect_safety,
@@ -529,6 +547,8 @@ class ProductionContainer:
             )
         else:
             readiness_dependencies = (budget_lifecycle,)
+        if timer_lifecycle is not None:
+            readiness_dependencies = (timer_lifecycle, *readiness_dependencies)
         if identity_lifecycle is not None:
             readiness_dependencies = (identity_lifecycle, *readiness_dependencies)
         self.readiness_dependencies = readiness_dependencies
@@ -541,6 +561,8 @@ class ProductionContainer:
         configured_state_root: Path,
         reachy: Any,
         sqlcipher_uow_factory: AsyncUnitOfWorkFactory,
+        action_provider_registry: TimerActionProviderRegistryPort,
+        action_receipts: ActionReceiptFactoryPort,
         task1_identity_key_provider: Task1IdentityKeyProviderPort,
         clock: ClockPort,
         route_authorizer: RouteAuthorizerPort,
@@ -598,6 +620,12 @@ class ProductionContainer:
                 search_feature_state=task1_search_feature_state,
             )
             identity_lifecycle = Task1IdentityRuntimeSupervisor(task1_identity)
+            timer_runtime = build_sqlcipher_timer_runtime(
+                sqlcipher_uow_factory,
+                clock,
+                task1_keys,
+            )
+            timer_lifecycle = TimerRuntimeSupervisor(timer_runtime, clock)
             provider_reviews = SqlcipherCurrentProviderReviews(
                 runtime_provider_identities,
             )
@@ -701,6 +729,11 @@ class ProductionContainer:
                 reachy_wss_server = None
                 reachy_transport_lifecycle = None
             session_manager = SessionManager(turn_coordinator)
+            install_timer_action_provider(
+                action_provider_registry,
+                timer_runtime,
+                action_receipts,
+            )
             return cls(
                 core=core,
                 turn_coordinator=turn_coordinator,
@@ -718,22 +751,57 @@ class ProductionContainer:
                 reachy_transport_lifecycle=reachy_transport_lifecycle,
                 task1_identity=task1_identity,
                 identity_lifecycle=identity_lifecycle,
+                timer_runtime=timer_runtime,
+                timer_lifecycle=timer_lifecycle,
             )
         except BaseException:
             lease.release_after_shutdown()
             raise
 
     async def start(self) -> None:
+        identity_started = False
+        timer_started = False
+        reachy_started = False
         if self.identity_lifecycle is not None:
             await self.identity_lifecycle.start()
+            identity_started = True
         try:
             if self.reachy_transport_lifecycle is not None:
                 await self.reachy_transport_lifecycle.start()
+                reachy_started = True
+                if self.timer_lifecycle is not None:
+                    await self.timer_lifecycle.start()
+                    timer_started = True
                 return
+            if self.timer_lifecycle is not None:
+                await self.timer_lifecycle.start()
+                timer_started = True
             await self.budget_lifecycle.start()
-        except BaseException:
-            if self.identity_lifecycle is not None:
-                await self.identity_lifecycle.stop(close_factory=False)
+        except BaseException as error:
+            if timer_started and self.timer_lifecycle is not None:
+                try:
+                    await self.timer_lifecycle.stop()
+                except BaseException as cleanup_error:
+                    error.add_note(
+                        "timer runtime cleanup after production start failure raised "
+                        f"{type(cleanup_error).__name__}: {cleanup_error}"
+                    )
+            if reachy_started and self.reachy_transport_lifecycle is not None:
+                try:
+                    await self.reachy_transport_lifecycle.stop()
+                except BaseException as cleanup_error:
+                    error.add_note(
+                        "reachy cleanup after timer start failure raised "
+                        f"{type(cleanup_error).__name__}: {cleanup_error}"
+                    )
+            if identity_started and self.identity_lifecycle is not None:
+                try:
+                    await self.identity_lifecycle.stop(close_factory=False)
+                except BaseException as cleanup_error:
+                    error.add_note(
+                        "identity cleanup after production start failure raised "
+                        f"{type(cleanup_error).__name__}: {cleanup_error}"
+                    )
             raise
 
     async def stop(self) -> None:
@@ -748,6 +816,12 @@ class ProductionContainer:
                 await self.budget_lifecycle.stop()
             except BaseException as error:
                 primary = error
+        if self.timer_lifecycle is not None:
+            try:
+                await self.timer_lifecycle.stop()
+            except BaseException as error:
+                if primary is None:
+                    primary = error
         if self.identity_lifecycle is not None:
             try:
                 await self.identity_lifecycle.stop()
