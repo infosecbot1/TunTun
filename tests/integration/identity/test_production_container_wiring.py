@@ -257,6 +257,7 @@ async def test_production_container_installs_task1_facades_on_foundation_uow_fac
         assert identity_services.enrollment_mutations is not None
         assert identity_services.consent_evidence is not None
         assert identity_services.consent_hmac_verifier is not None
+        assert identity_services.policy is not None
         async with async_uow_factory() as uow:
             for facade_name in (
                 "profiles",

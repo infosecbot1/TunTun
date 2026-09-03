@@ -137,6 +137,8 @@ from tuntun_core.services.personalized_turn_context import (
     ProfileProjectionPort,
     SessionLanguageRegistry,
 )
+from tuntun_core.services.policy.action_registry import ActionRegistry
+from tuntun_core.services.policy.engine import PolicyEngine
 from tuntun_core.services.providers.call_repository import ProviderCallRepository
 from tuntun_core.services.providers.consent_guard import ConsentEvidenceService, ConsentHmacVerifier
 from tuntun_core.services.providers.defaults import (
@@ -1203,6 +1205,7 @@ def _build_task1_identity_services(
     )
     consent_evidence = ConsentEvidenceService(consents, guest_consents)
     consent_hmac_verifier = ConsentHmacVerifier(receipt_signer, consents, clock)
+    policy = PolicyEngine(ActionRegistry.default(), profiles, clock)
     return Task1IdentityMutationServices(
         profiles=profiles,
         consents=consents,
@@ -1213,6 +1216,7 @@ def _build_task1_identity_services(
         consent_evidence=consent_evidence,
         consent_hmac_verifier=consent_hmac_verifier,
         authentication=authentication,
+        policy=policy,
         audit_ledger=identity_audit_ledger,
     )
 

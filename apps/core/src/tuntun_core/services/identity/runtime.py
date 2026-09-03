@@ -17,6 +17,7 @@ from tuntun_contracts.audit import AuditDraft
 from tuntun_contracts.base import Commitment
 from tuntun_contracts.commitments import commit_private
 from tuntun_contracts.policy import AuthContext
+from tuntun_contracts.ports import PolicyEnginePort
 from tuntun_core.services.audit.ledger import AsyncAuditLedger
 from tuntun_core.services.identity.consent import (
     AuthenticationPort,
@@ -171,6 +172,7 @@ class Task1IdentityMutationServices:
     consent_evidence: ConsentEvidenceService
     consent_hmac_verifier: ConsentHmacVerifier
     authentication: AuthenticationPort
+    policy: PolicyEnginePort
     audit_ledger: IdentityAuditLedger
 
 
