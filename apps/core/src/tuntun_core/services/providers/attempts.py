@@ -3,7 +3,8 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from dataclasses import dataclass
-from typing import Any, Literal, TypeVar
+from inspect import isawaitable
+from typing import Any, Literal, TypeVar, cast
 from uuid import UUID, uuid4
 
 from tuntun_contracts.base import Commitment, Sensitivity
@@ -473,4 +474,17 @@ class AttemptRunner:
     async def _aclose(iterator: AsyncIterator[SpeechChunk]) -> None:
         close = getattr(iterator, "aclose", None)
         if close is not None:
-            await close()
+            result = close()
+            if not isawaitable(result):
+                raise TypeError("invalid async close")
+            task: asyncio.Future[None] = asyncio.ensure_future(cast(Awaitable[None], result))
+            cancellation: asyncio.CancelledError | None = None
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError as error:
+                    if cancellation is None:
+                        cancellation = error
+            task.result()
+            if cancellation is not None:
+                raise cancellation

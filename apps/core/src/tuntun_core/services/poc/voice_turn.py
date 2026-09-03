@@ -199,7 +199,7 @@ async def _close(
                 first_cancellation = await _claim_owner_cancellation()
     cleanup_incomplete = False
     cleanup_fatal: BaseException | None = None
-    if first_cancellation is not None and not close_task.done():
+    if not close_task.done():
         deadlines.retain_passive(close_task)
         cleanup_incomplete = True
     close_error = close_task.result() if close_task.done() else None

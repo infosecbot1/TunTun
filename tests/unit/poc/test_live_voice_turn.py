@@ -1,14 +1,17 @@
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+import asyncio
+from collections.abc import AsyncIterator, Iterable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from typing import Any, NoReturn, cast
 from uuid import UUID, uuid4
 
 import pytest
 from tuntun_contracts.base import Commitment, Sensitivity
 from tuntun_contracts.budget import TtsUsageUnits
-from tuntun_contracts.poc.framing import TRANSPORT_AUDIO_FORMAT
+from tuntun_contracts.poc.framing import MAX_TRANSPORT_PCM_FRAME_BYTES, TRANSPORT_AUDIO_FORMAT
 from tuntun_contracts.provider import (
     ProviderName,
     ProviderResponse,
@@ -18,19 +21,25 @@ from tuntun_contracts.provider import (
     SanitizedProviderRequest,
 )
 from tuntun_contracts.speech import (
+    AudioFormat,
     AuthorizedSynthesisRequest,
     AuthorizedTranscriptionRequest,
     SpeechChunk,
     TranscriptResult,
 )
-from tuntun_core.services.poc.live_voice_turn import LiveCloudVoiceTurnPipeline
+from tuntun_core.services.poc import deadlines as deadline_module
+from tuntun_core.services.poc.deadlines import DeadlineCleanupIncomplete
+from tuntun_core.services.poc.live_voice_turn import (
+    LiveCloudVoiceTurnError,
+    LiveCloudVoiceTurnPipeline,
+)
 from tuntun_core.services.poc.ports import CapturedTurn
 from tuntun_core.services.providers.attempts import AttemptRunner, AttemptTemplate
 from tuntun_core.services.providers.output_pipeline import OutputContext, OutputPipeline
 from tuntun_core.services.providers.output_validator import AssistantTurn
 from tuntun_core.services.providers.response_receipts import VerifiedProviderResponseReceipt
-from tuntun_testing.fake_clock import FakeClock
-from tuntun_testing.fake_providers import (
+from tuntun_testing.fake_clock import FakeClock  # type: ignore[import-untyped]
+from tuntun_testing.fake_providers import (  # type: ignore[import-untyped]
     RecordingBudget,
     RecordingRouteAuthorizer,
     RecordingTurnAttempts,
@@ -43,6 +52,14 @@ HOUSEHOLD_ID = UUID("93000000-0000-4000-8000-000000000001")
 SESSION_ID = UUID("94000000-0000-4000-8000-000000000001")
 PRIVACY_RECEIPT_ID = UUID("95000000-0000-4000-8000-000000000001")
 CONSENT_RECEIPT_ID = UUID("96000000-0000-4000-8000-000000000001")
+TTS_SOURCE_FORMAT = AudioFormat(
+    sample_format="s16le",
+    sample_rate_hz=24_000,
+    channels=1,
+    interleaved=False,
+    channel_layout="mono",
+)
+TTS_SOURCE_PCM = bytes(index % 251 for index in range(9_604))
 COMMITMENT = Commitment(
     algorithm="HMAC-SHA-256",
     key_id="route-hmac-v1",
@@ -51,14 +68,31 @@ COMMITMENT = Commitment(
 
 
 class _MonotonicClock:
+    def now(self) -> float:
+        return asyncio.get_running_loop().time()
+
+    async def sleep_until(self, deadline: float) -> None:
+        await asyncio.sleep(max(0.0, deadline - self.now()))
+
+
+class _DeadlineClock:
     def __init__(self) -> None:
         self.current = 0.0
+        self.sleepers: list[tuple[float, asyncio.Future[None]]] = []
 
     def now(self) -> float:
         return self.current
 
     async def sleep_until(self, deadline: float) -> None:
+        future = asyncio.get_running_loop().create_future()
+        self.sleepers.append((deadline, future))
+        await future
+
+    def expire(self, deadline: float) -> None:
         self.current = deadline
+        for scheduled, future in self.sleepers:
+            if scheduled == deadline and not future.done():
+                future.set_result(None)
 
 
 def _captured_turn() -> CapturedTurn:
@@ -112,7 +146,7 @@ class _VoiceAuthorizer:
         self,
         *,
         turn_id: UUID,
-        audio_format,
+        audio_format: AudioFormat,
         pcm: memoryview,
         duration_ms: int,
         language_hints: tuple[str, ...],
@@ -157,8 +191,9 @@ class _VoiceAuthorizer:
 
 
 class _Stt:
-    def __init__(self, *, language: str = "hinglish") -> None:
+    def __init__(self, *, language: str = "hinglish", text: str = "bolo status") -> None:
         self._language = language
+        self._text = text
 
     async def transcribe(
         self,
@@ -171,7 +206,7 @@ class _Stt:
         assert bytes(received) == b"\x01\x00\x02\x00"
         return TranscriptResult(
             request_id=request.request_id,
-            text="bolo status",
+            text=self._text,
             language=self._language,  # type: ignore[arg-type]
             duration_ms=request.duration_ms,
         )
@@ -229,9 +264,14 @@ class _Consent:
 
 
 class _Segmenter:
+    def __init__(self, segments: tuple[str, ...] | None = None) -> None:
+        self._segments = segments
+
     def sentences(self, text: str, *, max_chars: int, max_segments: int) -> tuple[str, ...]:
         assert max_chars == 4_096
         assert max_segments == 256
+        if self._segments is not None:
+            return self._segments
         return (text,)
 
 
@@ -291,9 +331,15 @@ class _TemplateFactory:
 
 
 class _Tts:
-    def __init__(self, captures: _Captures, budget: RecordingBudget) -> None:
+    def __init__(
+        self,
+        captures: _Captures,
+        budget: RecordingBudget,
+        items: Iterable[object] | None = None,
+    ) -> None:
         self._captures = captures
         self._budget = budget
+        self._items = tuple(items) if items is not None else None
 
     def synthesize(self, request: AuthorizedSynthesisRequest) -> AsyncIterator[SpeechChunk]:
         async def stream() -> AsyncIterator[SpeechChunk]:
@@ -303,16 +349,133 @@ class _Tts:
             await self._budget.mark_sent(
                 request.route.budget_reservation_id, request.route.attempt_id
             )
+            final_sequence = 1
+            if self._items is None:
+                yield SpeechChunk(
+                    request_id=request.request_id,
+                    sequence=0,
+                    pcm=TTS_SOURCE_PCM,
+                    final=False,
+                )
+            else:
+                final_sequence = len(self._items)
+                for sequence, item in enumerate(self._items):
+                    if type(item) is bytes:
+                        yield SpeechChunk(
+                            request_id=request.request_id,
+                            sequence=sequence,
+                            pcm=item,
+                            final=False,
+                        )
+                    else:
+                        yield cast(SpeechChunk, item)
+            self._budget.record_exact_usage(request.route.attempt_id)
             yield SpeechChunk(
                 request_id=request.request_id,
-                sequence=0,
-                pcm=b"\x03\x00",
-                final=False,
+                sequence=final_sequence,
+                pcm=b"",
+                final=True,
             )
-            self._budget.record_exact_usage(request.route.attempt_id)
-            yield SpeechChunk(request_id=request.request_id, sequence=1, pcm=b"", final=True)
 
         return stream()
+
+
+class _BlockingCloseTtsStream:
+    def __init__(self) -> None:
+        self.closed = 0
+        self.close_entered = asyncio.Event()
+        self.close_cancelled = asyncio.Event()
+        self.release_close = asyncio.Event()
+        self._sent = False
+        self._request_id: UUID | None = None
+
+    def bind(self, request_id: UUID) -> _BlockingCloseTtsStream:
+        self._request_id = request_id
+        return self
+
+    def __aiter__(self) -> _BlockingCloseTtsStream:
+        return self
+
+    async def __anext__(self) -> SpeechChunk:
+        request_id = self._request_id
+        if request_id is None or self._sent:
+            raise StopAsyncIteration
+        self._sent = True
+        return SpeechChunk(request_id=request_id, sequence=0, pcm=b"\x03", final=False)
+
+    async def aclose(self) -> None:
+        self.closed += 1
+        self.close_entered.set()
+        try:
+            await self.release_close.wait()
+        except asyncio.CancelledError:
+            self.close_cancelled.set()
+            raise
+
+
+class _BlockingCloseTts:
+    def __init__(self, stream: _BlockingCloseTtsStream, budget: RecordingBudget) -> None:
+        self._stream = stream
+        self._budget = budget
+
+    def synthesize(self, request: AuthorizedSynthesisRequest) -> AsyncIterator[SpeechChunk]:
+        budget = self._budget
+        inner = self._stream.bind(request.request_id)
+
+        class Stream:
+            def __init__(self) -> None:
+                self._marked = False
+
+            def __aiter__(self) -> Stream:
+                return self
+
+            async def __anext__(self) -> SpeechChunk:
+                if not self._marked:
+                    await budget.mark_sent(
+                        request.route.budget_reservation_id, request.route.attempt_id
+                    )
+                    self._marked = True
+                return await inner.__anext__()
+
+            async def aclose(self) -> None:
+                await inner.aclose()
+
+        return Stream()
+
+
+class _Converter:
+    def __init__(self, converted_items: Iterable[object] | None = None) -> None:
+        self.calls = 0
+        self.source: AudioFormat | None = None
+        self.target: AudioFormat | None = None
+        self.observed_source = b""
+        self.input_iterator: AsyncIterator[bytes] | None = None
+        self._converted_items = tuple(converted_items) if converted_items is not None else None
+
+    def convert(
+        self,
+        audio: AsyncIterator[bytes],
+        source: AudioFormat,
+        target: AudioFormat,
+    ) -> AsyncIterator[bytes]:
+        self.calls += 1
+        self.source = source
+        self.target = target
+        self.input_iterator = audio
+        return self._convert(audio)
+
+    async def _convert(self, audio: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
+        self.observed_source = b"".join([chunk async for chunk in audio])
+        items = self._converted_items
+        if items is None:
+            source_samples = len(self.observed_source) // 2
+            target_samples = (
+                source_samples * TRANSPORT_AUDIO_FORMAT.sample_rate_hz
+                + TTS_SOURCE_FORMAT.sample_rate_hz // 2
+            ) // TTS_SOURCE_FORMAT.sample_rate_hz
+            items = (b"\x05\x00" * target_samples,)
+        for item in items:
+            yield cast(bytes, item)
 
 
 class _ResponseReceipts:
@@ -364,7 +527,13 @@ class _ResponseReceipts:
         return self._verified
 
 
-def _output_pipeline(captures: _Captures) -> tuple[OutputPipeline, RecordingBudget]:
+def _output_pipeline(
+    captures: _Captures,
+    *,
+    segmenter: _Segmenter | None = None,
+    tts_items: Iterable[object] | None = None,
+    tts_override: object | None = None,
+) -> tuple[OutputPipeline, RecordingBudget]:
     provider_clock = FakeClock(datetime(2026, 9, 4, tzinfo=UTC))
     budget = RecordingBudget(provider_clock)
     attempts = RecordingTurnAttempts(budget)
@@ -376,9 +545,9 @@ def _output_pipeline(captures: _Captures) -> tuple[OutputPipeline, RecordingBudg
             _Dlp(captures),
             _Consent(captures),
             runner,
-            _Segmenter(),
+            segmenter or _Segmenter(),
             _TemplateFactory(captures),
-            _Tts(captures, budget),
+            tts_override or _Tts(captures, budget, tts_items),
             _ResponseReceipts(captures),
             provider_clock,
         ),
@@ -414,8 +583,19 @@ def _pipeline_case(
     stt: _Stt | None = None,
     sol: _Sol | None = None,
     output_context: OutputContext | None = None,
-) -> tuple[LiveCloudVoiceTurnPipeline, RecordingBudget]:
-    output_pipeline, budget = _output_pipeline(captures)
+    clock: object | None = None,
+    converter: _Converter | None = None,
+    segmenter: _Segmenter | None = None,
+    tts_items: Iterable[object] | None = None,
+    tts_override: object | None = None,
+) -> tuple[LiveCloudVoiceTurnPipeline, RecordingBudget, _Converter]:
+    output_pipeline, budget = _output_pipeline(
+        captures,
+        segmenter=segmenter,
+        tts_items=tts_items,
+        tts_override=tts_override,
+    )
+    selected_converter = converter or _Converter()
     return (
         LiveCloudVoiceTurnPipeline(
             stt=stt or _Stt(),
@@ -429,26 +609,38 @@ def _pipeline_case(
                 session_id=SESSION_ID,
                 turn_id=TURN_ID,
             ),
-            clock=_MonotonicClock(),
+            converter=selected_converter,
+            tts_source_format=TTS_SOURCE_FORMAT,
+            clock=cast(_MonotonicClock, clock or _MonotonicClock()),
         ),
         budget,
+        selected_converter,
     )
+
+
+async def _collect(stream: AsyncIterator[SpeechChunk]) -> tuple[SpeechChunk, ...]:
+    return tuple([chunk async for chunk in stream])
 
 
 @pytest.mark.asyncio
 async def test_live_cloud_pipeline_speaks_answer_text_from_assistant_turn_json() -> None:
     captures = _Captures()
-    pipeline, budget = _pipeline_case(captures=captures)
+    pipeline, budget, converter = _pipeline_case(captures=captures)
 
-    chunks = [chunk async for chunk in pipeline.run(_captured_turn())]
+    chunks = await _collect(pipeline.run(_captured_turn()))
 
-    assert [chunk.pcm for chunk in chunks] == [b"\x03\x00", b""]
-    assert [chunk.final for chunk in chunks] == [False, True]
+    assert [len(chunk.pcm) for chunk in chunks] == [MAX_TRANSPORT_PCM_FRAME_BYTES, 2, 0]
+    assert [chunk.final for chunk in chunks] == [False, False, True]
+    assert [chunk.request_id for chunk in chunks] == [LLM_REQUEST_ID] * 3
     assert captures.response_receipts == 1
     assert captures.dlp_inputs == ["Speak this only"]
     assert captures.consent_purposes == [("cloud_tts",)]
     assert captures.tts_texts == ["Speak this only"]
     assert len(budget.reservation_ids) == 1
+    assert converter.calls == 1
+    assert converter.source == TTS_SOURCE_FORMAT
+    assert converter.target == TRANSPORT_AUDIO_FORMAT
+    assert converter.observed_source == TTS_SOURCE_PCM
 
 
 @pytest.mark.asyncio
@@ -456,13 +648,13 @@ async def test_live_cloud_pipeline_rejects_response_request_mismatch_before_outp
     None
 ):
     captures = _Captures()
-    pipeline, budget = _pipeline_case(
+    pipeline, budget, _converter = _pipeline_case(
         captures=captures,
         sol=_Sol(_assistant_response(request_id=uuid4())),
     )
 
-    with pytest.raises(PermissionError, match="live_voice_response_binding"):
-        _ = [chunk async for chunk in pipeline.run(_captured_turn())]
+    with pytest.raises(LiveCloudVoiceTurnError, match="^live-cloud-voice-turn-rejected$"):
+        await _collect(pipeline.run(_captured_turn()))
 
     assert captures.response_receipts == 0
     assert captures.dlp_inputs == []
@@ -474,14 +666,14 @@ async def test_live_cloud_pipeline_rejects_response_request_mismatch_before_outp
 @pytest.mark.asyncio
 async def test_live_cloud_pipeline_rejects_language_mismatch_before_output_effects() -> None:
     captures = _Captures()
-    pipeline, budget = _pipeline_case(
+    pipeline, budget, _converter = _pipeline_case(
         captures=captures,
         stt=_Stt(language="hi"),
         sol=_Sol(_assistant_response(response_language="hinglish", answer_language="hinglish")),
     )
 
-    with pytest.raises(PermissionError, match="live_voice_language_binding"):
-        _ = [chunk async for chunk in pipeline.run(_captured_turn())]
+    with pytest.raises(LiveCloudVoiceTurnError, match="^live-cloud-voice-turn-rejected$"):
+        await _collect(pipeline.run(_captured_turn()))
 
     assert captures.response_receipts == 0
     assert captures.dlp_inputs == []
@@ -500,10 +692,13 @@ async def test_live_cloud_pipeline_requires_usage_receipt_before_output_effects(
         language=valid_response.language,
         provider_usage_receipt_id=None,
     )
-    pipeline, budget = _pipeline_case(captures=captures, sol=_Sol(response_without_usage))
+    pipeline, budget, _converter = _pipeline_case(
+        captures=captures,
+        sol=_Sol(response_without_usage),
+    )
 
-    with pytest.raises(PermissionError, match="provider_response_usage_unverified"):
-        _ = [chunk async for chunk in pipeline.run(_captured_turn())]
+    with pytest.raises(LiveCloudVoiceTurnError, match="^live-cloud-voice-turn-rejected$"):
+        await _collect(pipeline.run(_captured_turn()))
 
     assert captures.response_receipts == 0
     assert captures.dlp_inputs == []
@@ -513,9 +708,9 @@ async def test_live_cloud_pipeline_requires_usage_receipt_before_output_effects(
 
 
 @pytest.mark.asyncio
-async def test_live_cloud_pipeline_reuses_output_scope_binding_before_tts_effects() -> None:
+async def test_live_cloud_pipeline_prevalidates_output_scope_before_receipt_effects() -> None:
     captures = _Captures()
-    pipeline, budget = _pipeline_case(
+    pipeline, budget, _converter = _pipeline_case(
         captures=captures,
         output_context=OutputContext(
             household_id=HOUSEHOLD_ID,
@@ -525,11 +720,233 @@ async def test_live_cloud_pipeline_reuses_output_scope_binding_before_tts_effect
         ),
     )
 
-    with pytest.raises(PermissionError, match="provider_response_receipt_binding"):
-        _ = [chunk async for chunk in pipeline.run(_captured_turn())]
+    with pytest.raises(LiveCloudVoiceTurnError, match="^live-cloud-voice-turn-rejected$"):
+        await _collect(pipeline.run(_captured_turn()))
 
-    assert captures.response_receipts == 1
+    assert captures.response_receipts == 0
     assert captures.dlp_inputs == []
     assert captures.consent_purposes == []
     assert captures.tts_texts == []
     assert budget.reservation_ids == []
+
+
+@pytest.mark.asyncio
+async def test_live_cloud_pipeline_uses_deadline_guard_and_quarantine_for_stt_auth(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(deadline_module, "_CANCEL_OBSERVE_SECONDS", 0.01, raising=False)
+    captures = _Captures()
+    clock = _DeadlineClock()
+    pipeline, _budget, _converter = _pipeline_case(captures=captures, clock=clock)
+    release = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def cancellation_suppressing_authorization(**_: object) -> NoReturn:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            while not release.is_set():
+                with suppress(asyncio.CancelledError):
+                    await release.wait()
+            raise
+        raise AssertionError
+
+    pipeline._authorizer.authorize_transcription = (  # type: ignore[method-assign]  # noqa: SLF001
+        cancellation_suppressing_authorization
+    )
+    run = asyncio.create_task(_collect(pipeline.run(_captured_turn())))
+    try:
+        for _ in range(100):
+            if any(deadline == 30.0 for deadline, _future in clock.sleepers):
+                break
+            await asyncio.sleep(0)
+        assert any(deadline == 30.0 for deadline, _future in clock.sleepers)
+
+        clock.expire(30.0)
+
+        with pytest.raises(DeadlineCleanupIncomplete, match="^deadline-cleanup-incomplete$"):
+            await run
+        assert cancelled.is_set()
+        assert not await pipeline.observe_quarantine(
+            deadline=asyncio.get_running_loop().time() + 0.01
+        )
+    finally:
+        release.set()
+    assert await pipeline.observe_quarantine(deadline=asyncio.get_running_loop().time() + 0.1)
+    assert captures.response_receipts == 0
+
+
+@pytest.mark.asyncio
+async def test_live_cloud_pipeline_rejects_malformed_source_before_converter_or_yield() -> None:
+    captures = _Captures()
+    malformed_source = (b"\x03",)
+    pipeline, _budget, converter = _pipeline_case(captures=captures, tts_items=malformed_source)
+    stream = cast(Any, pipeline.run(_captured_turn()))
+
+    with pytest.raises(LiveCloudVoiceTurnError, match="^live-cloud-voice-turn-rejected$"):
+        await anext(stream)
+
+    assert converter.calls == 0
+    assert stream.ag_frame is None
+
+
+@pytest.mark.asyncio
+async def test_live_cloud_pipeline_buffers_complete_tts_before_first_playback_yield() -> None:
+    captures = _Captures()
+    first = b"\x03\x00"
+    malformed_later = SpeechChunk(request_id=uuid4(), sequence=1, pcm=b"\x04\x00", final=False)
+    pipeline, _budget, _converter = _pipeline_case(
+        captures=captures,
+        tts_items=(first, malformed_later),
+    )
+
+    with pytest.raises(LiveCloudVoiceTurnError, match="^live-cloud-voice-turn-rejected$"):
+        await anext(pipeline.run(_captured_turn()))
+
+
+@pytest.mark.asyncio
+async def test_live_cloud_pipeline_flattens_segmented_tts_to_one_stable_playback_request() -> None:
+    captures = _Captures()
+    pipeline, _budget, _converter = _pipeline_case(
+        captures=captures,
+        segmenter=_Segmenter(("Speak this only", "Speak this only")),
+    )
+
+    chunks = await _collect(pipeline.run(_captured_turn()))
+
+    assert [chunk.sequence for chunk in chunks] == list(range(len(chunks)))
+    assert {chunk.request_id for chunk in chunks} == {LLM_REQUEST_ID}
+    assert all(len(chunk.pcm) <= MAX_TRANSPORT_PCM_FRAME_BYTES for chunk in chunks)
+    assert chunks[-1].final is True
+    assert chunks[-1].pcm == b""
+    assert captures.consent_purposes == [("cloud_tts",), ("cloud_tts",)]
+    assert captures.tts_texts == ["Speak this only", "Speak this only"]
+
+
+@pytest.mark.asyncio
+async def test_live_cloud_pipeline_drops_sensitive_refs_before_first_playback_yield() -> None:
+    captures = _Captures()
+    pipeline, _budget, _converter = _pipeline_case(captures=captures)
+    captured = _captured_turn()
+    stream = cast(Any, pipeline.run(captured))
+
+    first = await anext(stream)
+
+    assert first.final is False
+    assert stream.ag_frame is not None
+    locals_at_yield = stream.ag_frame.f_locals
+    for name in {
+        "transcription_candidate",
+        "transcription_request",
+        "transcript_candidate",
+        "transcript",
+        "reasoning_candidate",
+        "reasoning_request",
+        "response_candidate",
+        "response",
+        "output_candidate",
+        "output",
+        "source_stream",
+        "source_iterator",
+        "converter_stream",
+        "converter_iterator",
+    }:
+        assert locals_at_yield.get(name) is None, name
+    assert locals_at_yield["transcript_text"] == []
+    assert locals_at_yield["response_text"] == []
+    assert locals_at_yield["input_pcm"] == bytearray()
+    assert locals_at_yield["source_pcm"] == bytearray()
+    assert locals_at_yield["converted_pcm"] == bytearray()
+
+    await stream.aclose()
+    assert stream.ag_frame is None
+
+
+@pytest.mark.asyncio
+async def test_live_cloud_pipeline_error_traceback_retains_no_private_turn_refs() -> None:
+    captures = _Captures()
+
+    class PrivateFailureSol(_Sol):
+        async def complete(self, request: SanitizedProviderRequest) -> ProviderResponse:
+            del request
+            raise RuntimeError("private-llm-body")
+
+    pipeline, _budget, _converter = _pipeline_case(captures=captures, sol=PrivateFailureSol())
+
+    with pytest.raises(LiveCloudVoiceTurnError) as error:
+        await _collect(pipeline.run(_captured_turn()))
+
+    assert "private-llm-body" not in repr(error.value)
+    traceback = error.value.__traceback__
+    pipeline_locals: dict[str, object] | None = None
+    while traceback is not None:
+        if traceback.tb_frame.f_code.co_name == "_run":
+            pipeline_locals = dict(traceback.tb_frame.f_locals)
+            break
+        traceback = traceback.tb_next
+    assert pipeline_locals is not None
+    for name in {
+        "transcription_candidate",
+        "transcription_request",
+        "transcript_candidate",
+        "transcript",
+        "reasoning_candidate",
+        "reasoning_request",
+        "response_candidate",
+        "response",
+        "output_candidate",
+        "output",
+        "source_stream",
+        "source_iterator",
+        "converter_stream",
+        "converter_iterator",
+    }:
+        assert pipeline_locals.get(name) is None, name
+    assert pipeline_locals["transcript_text"] == []
+    assert pipeline_locals["response_text"] == []
+    assert pipeline_locals["input_pcm"] == bytearray()
+    assert pipeline_locals["source_pcm"] == bytearray()
+    assert pipeline_locals["converted_pcm"] == bytearray()
+
+
+@pytest.mark.asyncio
+async def test_live_cloud_pipeline_retains_blocking_output_close_for_quarantine(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(deadline_module, "_CANCEL_OBSERVE_SECONDS", 0.01, raising=False)
+    captures = _Captures()
+    clock = _DeadlineClock()
+    output_pipeline, budget = _output_pipeline(captures)
+    blocked_stream = _BlockingCloseTtsStream()
+    output_pipeline._tts = _BlockingCloseTts(blocked_stream, budget)  # noqa: SLF001
+    pipeline = LiveCloudVoiceTurnPipeline(
+        stt=_Stt(),
+        llm=_Sol(),
+        authorizer=_VoiceAuthorizer(),
+        output_pipeline=output_pipeline,
+        output_context=OutputContext(
+            household_id=HOUSEHOLD_ID,
+            subject_id=None,
+            session_id=SESSION_ID,
+            turn_id=TURN_ID,
+        ),
+        converter=_Converter(),
+        tts_source_format=TTS_SOURCE_FORMAT,
+        clock=clock,
+    )
+    run = asyncio.create_task(_collect(pipeline.run(_captured_turn())))
+    try:
+        await blocked_stream.close_entered.wait()
+        clock.expire(30.0)
+
+        with pytest.raises(DeadlineCleanupIncomplete, match="^deadline-cleanup-incomplete$"):
+            await run
+        assert blocked_stream.closed == 1
+        assert not blocked_stream.close_cancelled.is_set()
+        assert not await pipeline.observe_quarantine(
+            deadline=asyncio.get_running_loop().time() + 0.01
+        )
+    finally:
+        blocked_stream.release_close.set()
+    assert await pipeline.observe_quarantine(deadline=asyncio.get_running_loop().time() + 0.1)
