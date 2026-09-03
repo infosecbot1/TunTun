@@ -57,11 +57,15 @@ TASK1_TABLES = {
     "subject_revocation_outbox",
     "subject_revocation_effects",
 }
-EXPECTED_HEAD_TABLES = EXPECTED_TABLES | TASK1_TABLES
+MEMORY_TABLES = {
+    "memory_records",
+    "memory_proposals",
+}
+EXPECTED_HEAD_TABLES = EXPECTED_TABLES | TASK1_TABLES | MEMORY_TABLES
 MAX_QUOTE_MICROS_SGD = 1_000_000_000_000
 
 assert len(EXPECTED_TABLES) == 17
-assert len(EXPECTED_HEAD_TABLES) == 26
+assert len(EXPECTED_HEAD_TABLES) == 28
 
 
 def _private_path(tmp_path: Path, name: str) -> Path:
@@ -544,9 +548,7 @@ def test_downgrade_ddl_is_atomic_when_revision_fails(
     db = open_sqlcipher(path, KEY)
     assert _non_sqlite_tables(db) == EXPECTED_HEAD_TABLES
     assert _triggers(db) == EXPECTED_TRIGGERS
-    assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
-        ("0003_biometric_template_enrollment_binding",)
-    ]
+    assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [("0004_memory",)]
     db.close()
 
 
@@ -621,9 +623,7 @@ def test_enrollment_template_binding_columns_are_migrated(
     }
     assert "enrollment_session_id" in reupgraded_template_columns
     assert "synthetic_template_id" in reupgraded_enrollment_columns
-    assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
-        ("0003_biometric_template_enrollment_binding",)
-    ]
+    assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [("0004_memory",)]
     db.close()
 
 

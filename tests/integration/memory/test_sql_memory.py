@@ -1,0 +1,567 @@
+from __future__ import annotations
+
+from collections.abc import Iterator
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from uuid import UUID, uuid4
+
+import pytest
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import Engine
+from sqlcipher3 import dbapi2 as sqlcipher3  # type: ignore[import-untyped]
+from tuntun_contracts.actions import ActionBinding
+from tuntun_contracts.base import Commitment, Sensitivity
+from tuntun_contracts.memory import (
+    ApprovedMemory,
+    DecideMemoryProposal,
+    EpisodicContent,
+    MemoryAudience,
+    MemoryContent,
+    MemoryKind,
+    MemoryProposalDraft,
+    MemoryQuery,
+    PolicyContent,
+    PreferenceContent,
+    ProceduralContent,
+    ProposalContext,
+    RelationalContent,
+    SemanticContent,
+    WorkingContent,
+)
+from tuntun_contracts.policy import AssuranceLevel, AuthContext
+from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+from tuntun_core.adapters.sqlcipher.connection import open_sqlcipher
+from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
+from tuntun_core.adapters.sqlcipher.memory_repository import SqlMemoryRepository
+from tuntun_core.services.memory.local import LocalMemoryProposalService
+from tuntun_core.services.storage_time import utc_storage
+
+KEY = bytes(range(32))
+WRONG_KEY = bytes(reversed(range(32)))
+NOW = datetime(2026, 9, 4, 12, 0, tzinfo=UTC)
+HOUSEHOLD_ID = UUID("10000000-0000-4000-8000-000000000001")
+SUBJECT_ID = UUID("20000000-0000-4000-8000-000000000001")
+OTHER_SUBJECT_ID = UUID("20000000-0000-4000-8000-000000000002")
+SESSION_ID = UUID("30000000-0000-4000-8000-000000000001")
+TURN_ID = UUID("40000000-0000-4000-8000-000000000001")
+SOURCE_RECEIPT_ID = UUID("50000000-0000-4000-8000-000000000001")
+PROPOSAL_ID = UUID("60000000-0000-4000-8000-000000000001")
+COMMITMENT = Commitment(
+    algorithm="HMAC-SHA-256",
+    key_id="memory-test",
+    value_b64="A" * 43 + "=",
+)
+OTHER_COMMITMENT = Commitment(
+    algorithm="HMAC-SHA-256",
+    key_id="memory-test-alt",
+    value_b64="AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+)
+
+
+class _Clock:
+    def __init__(self, now: datetime = NOW) -> None:
+        self.current = now
+
+    def now(self) -> datetime:
+        return self.current
+
+    def monotonic(self) -> float:
+        return self.current.timestamp()
+
+
+@dataclass(frozen=True, slots=True)
+class _MemoryDatabase:
+    path: Path
+    engine: Engine
+
+
+def _private_path(tmp_path: Path, name: str) -> Path:
+    root = Path(tmp_path) / "private"
+    root.mkdir(mode=0o700)
+    root.chmod(0o700)
+    return root / name
+
+
+def _config(path: Path, key: bytes = KEY) -> Config:
+    config = Config("apps/core/alembic.ini")
+    config.attributes["sqlcipher_path"] = path
+    config.attributes["sqlcipher_key"] = key
+    return config
+
+
+@pytest.fixture
+def memory_database(tmp_path: Path) -> Iterator[_MemoryDatabase]:
+    path = _private_path(tmp_path, "memory.db")
+    command.upgrade(_config(path), "head")
+    engine = create_sqlcipher_engine(path, KEY)
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "INSERT INTO households(id,display_label_ciphertext,timezone,created_at) "
+            "VALUES(?,?,?,?)",
+            (
+                str(HOUSEHOLD_ID),
+                b"memory-test-household-label",
+                "Asia/Singapore",
+                utc_storage(NOW),
+            ),
+        )
+        for subject_id in (SUBJECT_ID, OTHER_SUBJECT_ID):
+            connection.exec_driver_sql(
+                "INSERT INTO subjects "
+                "(id,household_id,guardian_id,guardian_generation,profile_class,"
+                "encrypted_display_label,encrypted_persona_traits,current_consent_receipt_ids,"
+                "active,authority_generation,version,next_reenrollment_reminder_at,"
+                "created_at,updated_at,revoked_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    str(subject_id),
+                    str(HOUSEHOLD_ID),
+                    None,
+                    0,
+                    "adult",
+                    b"memory-test-subject-label",
+                    None,
+                    b"[]",
+                    1,
+                    1,
+                    1,
+                    None,
+                    utc_storage(NOW),
+                    utc_storage(NOW),
+                    None,
+                ),
+            )
+    try:
+        yield _MemoryDatabase(path, engine)
+    finally:
+        engine.dispose()
+
+
+def _uow_factory(database: _MemoryDatabase) -> AsyncUnitOfWorkFactory:
+    return AsyncUnitOfWorkFactory(database.engine)
+
+
+def _repository(database: _MemoryDatabase, clock: _Clock | None = None) -> SqlMemoryRepository:
+    return SqlMemoryRepository(_uow_factory(database), clock or _Clock())
+
+
+def _content(kind: MemoryKind, index: int) -> MemoryContent:
+    if kind is MemoryKind.WORKING:
+        return WorkingContent(
+            kind="working",
+            state_summary=f"working-{index}",
+            unresolved_intents=(),
+        )
+    if kind is MemoryKind.EPISODIC:
+        return EpisodicContent(
+            kind="episodic",
+            event_summary=f"event-{index}",
+            occurred_at=NOW - timedelta(minutes=index),
+            participant_ids=(SUBJECT_ID,),
+        )
+    if kind is MemoryKind.SEMANTIC:
+        return SemanticContent(kind="semantic", subject="tea", predicate="likes", object="ginger")
+    if kind is MemoryKind.PREFERENCE:
+        return PreferenceContent(
+            category="voice",
+            key="detail",
+            value="brief",
+            strength_micros=900_000,
+        )
+    if kind is MemoryKind.PROCEDURAL:
+        return ProceduralContent(kind="procedural", name="school-morning", steps=("pack snack",))
+    if kind is MemoryKind.RELATIONAL:
+        return RelationalContent(
+            kind="relational",
+            subject_id=SUBJECT_ID,
+            relation="parent",
+            object_subject_id=OTHER_SUBJECT_ID,
+            note="synthetic",
+        )
+    if kind is MemoryKind.POLICY:
+        return PolicyContent(kind="policy", key="search", value=False)
+    raise AssertionError(f"unhandled memory kind: {kind}")
+
+
+def _approved_memory(
+    kind: MemoryKind = MemoryKind.PREFERENCE,
+    *,
+    memory_id: UUID | None = None,
+    household_id: UUID = HOUSEHOLD_ID,
+    subject_id: UUID = SUBJECT_ID,
+    valid_until: datetime | None = None,
+    sensitivity: Sensitivity = Sensitivity.PERSONAL,
+) -> ApprovedMemory:
+    return ApprovedMemory(
+        memory_id=memory_id or uuid4(),
+        household_id=household_id,
+        subject_id=subject_id,
+        content=_content(kind, int(kind == MemoryKind.PREFERENCE)),
+        audience=MemoryAudience.SUBJECT_PRIVATE,
+        sensitivity=sensitivity,
+        approved_proposal_id=uuid4(),
+        source_receipt_ids=(SOURCE_RECEIPT_ID,),
+        valid_until=valid_until,
+    )
+
+
+def _query(*, subject_id: UUID = SUBJECT_ID, limit: int = 6) -> MemoryQuery:
+    return MemoryQuery(
+        household_id=HOUSEHOLD_ID,
+        subject_id=subject_id,
+        kinds=tuple(MemoryKind),
+        maximum_sensitivity=Sensitivity.RESTRICTED,
+        limit=limit,
+    )
+
+
+def _binding(
+    action_name: str,
+    subject_id: UUID | None = SUBJECT_ID,
+    proposal_id: UUID = PROPOSAL_ID,
+    resource_id: UUID | None = None,
+    parameter_commitment: Commitment = COMMITMENT,
+) -> ActionBinding:
+    return ActionBinding(
+        household_id=HOUSEHOLD_ID,
+        proposal_id=proposal_id,
+        turn_id=TURN_ID,
+        idempotency_key=uuid4(),
+        action_name=action_name,
+        resource_type="memory",
+        resource_id=proposal_id if resource_id is None else resource_id,
+        parameter_commitment=parameter_commitment,
+        policy_version="phase1-v1",
+        session_id=SESSION_ID,
+        subject_id=subject_id,
+    )
+
+
+def _auth(
+    action_name: str = "memory.approve",
+    *,
+    subject_id: UUID | None = SUBJECT_ID,
+    assurance: AssuranceLevel = AssuranceLevel.CONFIRMED,
+    proposal_id: UUID = PROPOSAL_ID,
+    resource_id: UUID | None = None,
+    parameter_commitment: Commitment = COMMITMENT,
+) -> AuthContext:
+    source = "explicit_confirmation" if assurance is AssuranceLevel.CONFIRMED else "identity"
+    return AuthContext(
+        grant_id=uuid4() if subject_id is not None and source != "identity" else None,
+        subject_id=subject_id,
+        binding=_binding(
+            action_name,
+            subject_id,
+            proposal_id,
+            resource_id,
+            parameter_commitment,
+        ),
+        assurance=assurance,
+        assurance_source=source,  # type: ignore[arg-type]
+        consumed_at=NOW,
+    )
+
+
+def _draft(
+    *,
+    proposal_id: UUID = PROPOSAL_ID,
+    operation: str = "create",
+    subject_id: UUID = SUBJECT_ID,
+    expires_at: datetime = NOW + timedelta(minutes=5),
+    idempotency_key: UUID | None = None,
+) -> MemoryProposalDraft:
+    return MemoryProposalDraft(
+        proposal_id=proposal_id,
+        schema_version="1.0",
+        operation=operation,  # type: ignore[arg-type]
+        household_id=HOUSEHOLD_ID,
+        subject_id=subject_id,
+        session_id=SESSION_ID,
+        turn_id=TURN_ID,
+        idempotency_key=idempotency_key or uuid4(),
+        content=_content(MemoryKind.PREFERENCE, 1) if operation != "delete" else None,
+        audience=MemoryAudience.SUBJECT_PRIVATE if operation != "delete" else None,
+        target_memory_id=None if operation == "create" else uuid4(),
+        expected_version=None if operation == "create" else 1,
+        sensitivity=Sensitivity.PERSONAL,
+        confidence_micros=900_000,
+        reason="synthetic preference",
+        claim_commitment=COMMITMENT,
+        source_receipt_ids=(SOURCE_RECEIPT_ID,),
+        expires_at=expires_at,
+    )
+
+
+def _context(actor_subject_id: UUID | None = SUBJECT_ID) -> ProposalContext:
+    return ProposalContext(
+        household_id=HOUSEHOLD_ID,
+        subject_id=SUBJECT_ID,
+        session_id=SESSION_ID,
+        turn_id=TURN_ID,
+        actor_subject_id=actor_subject_id,
+    )
+
+
+@pytest.mark.asyncio
+async def test_memory_repository_persists_all_seven_kinds_and_filters_expiry(
+    memory_database: _MemoryDatabase,
+) -> None:
+    clock = _Clock()
+    repository = _repository(memory_database, clock)
+    expired_id = uuid4()
+    expected_kinds: set[MemoryKind] = set()
+    for kind in MemoryKind:
+        record = await repository.create(
+            _approved_memory(
+                kind,
+                valid_until=NOW - timedelta(seconds=1) if kind is MemoryKind.WORKING else None,
+            )
+        )
+        if kind is MemoryKind.WORKING:
+            expired_id = record.memory_id
+        else:
+            expected_kinds.add(kind)
+
+    reopened = SqlMemoryRepository(
+        AsyncUnitOfWorkFactory(create_sqlcipher_engine(memory_database.path, KEY)),
+        clock,
+    )
+    records = await reopened.query(_query(limit=6))
+
+    assert expired_id not in {record.memory_id for record in records}
+    assert {MemoryKind(record.content.kind) for record in records} == expected_kinds
+    assert all(
+        record.household_id == HOUSEHOLD_ID and record.subject_id == SUBJECT_ID
+        for record in records
+    )
+
+
+@pytest.mark.asyncio
+async def test_memory_repository_isolates_subjects_and_sensitivity(
+    memory_database: _MemoryDatabase,
+) -> None:
+    repository = _repository(memory_database)
+    own = await repository.create(
+        _approved_memory(MemoryKind.SEMANTIC, sensitivity=Sensitivity.PERSONAL)
+    )
+    await repository.create(
+        _approved_memory(
+            MemoryKind.POLICY,
+            subject_id=OTHER_SUBJECT_ID,
+            sensitivity=Sensitivity.PERSONAL,
+        )
+    )
+    await repository.create(
+        _approved_memory(MemoryKind.PROCEDURAL, sensitivity=Sensitivity.RESTRICTED)
+    )
+
+    visible = await repository.query(
+        MemoryQuery(
+            household_id=HOUSEHOLD_ID,
+            subject_id=SUBJECT_ID,
+            kinds=tuple(MemoryKind),
+            maximum_sensitivity=Sensitivity.PERSONAL,
+            limit=6,
+        )
+    )
+
+    assert [record.memory_id for record in visible] == [own.memory_id]
+
+
+@pytest.mark.asyncio
+async def test_memory_repository_replaces_and_soft_deletes_with_bound_auth(
+    memory_database: _MemoryDatabase,
+) -> None:
+    repository = _repository(memory_database)
+    created = await repository.create(_approved_memory(MemoryKind.PREFERENCE))
+    replacement = await repository.replace(
+        created.memory_id,
+        1,
+        _approved_memory(MemoryKind.SEMANTIC, memory_id=created.memory_id),
+    )
+    delete_proposal_id = uuid4()
+
+    with pytest.raises(PermissionError, match="memory decision authorization denied"):
+        await repository.delete(
+            created.memory_id,
+            2,
+            _auth(
+                "memory.delete",
+                subject_id=OTHER_SUBJECT_ID,
+                proposal_id=delete_proposal_id,
+                resource_id=created.memory_id,
+            ),
+            delete_proposal_id,
+        )
+    await repository.delete(
+        created.memory_id,
+        2,
+        _auth("memory.delete", proposal_id=delete_proposal_id, resource_id=created.memory_id),
+        delete_proposal_id,
+    )
+
+    assert replacement.version == 2
+    assert isinstance(replacement.content, SemanticContent)
+    assert await repository.query(_query()) == ()
+
+
+@pytest.mark.asyncio
+async def test_memory_repository_persists_metadata_and_rejects_tampered_content(
+    memory_database: _MemoryDatabase,
+) -> None:
+    repository = _repository(memory_database)
+    approved = _approved_memory(
+        MemoryKind.PROCEDURAL,
+        valid_until=NOW + timedelta(days=90),
+        sensitivity=Sensitivity.SENSITIVE,
+    )
+    record = await repository.create(approved)
+
+    with memory_database.engine.begin() as connection:
+        row = connection.exec_driver_sql(
+            "SELECT approved_proposal_id,source_receipt_ids_json,created_at,updated_at,"
+            "valid_until,sensitivity,content_json FROM memory_records WHERE memory_id=?",
+            (str(record.memory_id),),
+        ).one()
+        connection.exec_driver_sql(
+            "UPDATE memory_records SET kind=? WHERE memory_id=?",
+            (MemoryKind.SEMANTIC.value, str(record.memory_id)),
+        )
+
+    assert row.approved_proposal_id == str(approved.approved_proposal_id)
+    assert row.source_receipt_ids_json == f'["{SOURCE_RECEIPT_ID}"]'
+    assert row.created_at == utc_storage(NOW)
+    assert row.updated_at == utc_storage(NOW)
+    assert row.valid_until == utc_storage(NOW + timedelta(days=90))
+    assert row.sensitivity == Sensitivity.SENSITIVE.value
+    assert '"procedural"' in row.content_json
+    with pytest.raises(ValueError, match="memory kind corrupt"):
+        await repository.query(_query())
+    with memory_database.engine.begin() as connection:
+        connection.exec_driver_sql(
+            "UPDATE memory_records SET kind=?,content_json=? WHERE memory_id=?",
+            (
+                MemoryKind.PROCEDURAL.value,
+                '{"kind":"procedural","name":"broken","steps":[]}',
+                str(record.memory_id),
+            ),
+        )
+    with pytest.raises(ValueError):
+        await repository.query(_query())
+
+
+@pytest.mark.asyncio
+async def test_memory_repository_fails_closed_for_unknown_subject(
+    memory_database: _MemoryDatabase,
+) -> None:
+    repository = _repository(memory_database)
+    unknown_subject = UUID("20000000-0000-4000-8000-000000000099")
+
+    with pytest.raises(PermissionError, match="memory subject authorization denied"):
+        await repository.create(_approved_memory(subject_id=unknown_subject))
+    with pytest.raises(PermissionError, match="memory subject authorization denied"):
+        await repository.query(_query(subject_id=unknown_subject))
+
+
+def test_memory_database_rejects_wrong_sqlcipher_key(memory_database: _MemoryDatabase) -> None:
+    with pytest.raises(sqlcipher3.DatabaseError):
+        db = open_sqlcipher(memory_database.path, WRONG_KEY)
+        try:
+            db.execute("SELECT count(*) FROM memory_records").fetchall()
+        finally:
+            db.close()
+
+
+@pytest.mark.asyncio
+async def test_memory_proposal_service_approves_and_rejects_with_identity_gates(
+    memory_database: _MemoryDatabase,
+) -> None:
+    repository = _repository(memory_database)
+    service = LocalMemoryProposalService(_uow_factory(memory_database), repository, _Clock())
+
+    draft = _draft()
+    proposal = await service.stage(draft, _context())
+    repeated = await service.stage(draft, _context())
+    approved = await service.decide(
+        DecideMemoryProposal(
+            proposal_id=proposal.draft.proposal_id,
+            decision="approve",
+            edited_content=None,
+            expected_version=1,
+        ),
+        _auth("memory.approve"),
+    )
+    rejected = await service.stage(_draft(proposal_id=uuid4()), _context())
+    rejected = await service.decide(
+        DecideMemoryProposal(
+            proposal_id=rejected.draft.proposal_id,
+            decision="reject",
+            edited_content=None,
+            expected_version=1,
+        ),
+        _auth("memory.reject", proposal_id=rejected.draft.proposal_id),
+    )
+
+    assert repeated == proposal
+    assert approved.status == "approved"
+    assert rejected.status == "rejected"
+    assert len(await repository.query(_query())) == 1
+    with pytest.raises(PermissionError, match="memory proposal authorization denied"):
+        await service.stage(_draft(subject_id=OTHER_SUBJECT_ID), _context())
+    with pytest.raises(PermissionError, match="memory proposal authorization denied"):
+        await service.stage(_draft(proposal_id=uuid4()), _context(actor_subject_id=None))
+    wrong_commitment = await service.stage(_draft(proposal_id=uuid4()), _context())
+    with pytest.raises(PermissionError, match="memory decision authorization denied"):
+        await service.decide(
+            DecideMemoryProposal(
+                proposal_id=wrong_commitment.draft.proposal_id,
+                decision="approve",
+                edited_content=None,
+                expected_version=1,
+            ),
+            _auth(
+                "memory.approve",
+                proposal_id=wrong_commitment.draft.proposal_id,
+                parameter_commitment=OTHER_COMMITMENT,
+            ),
+        )
+    wrong_subject = await service.stage(_draft(proposal_id=uuid4()), _context())
+    with pytest.raises(PermissionError, match="memory decision authorization denied"):
+        await service.decide(
+            DecideMemoryProposal(
+                proposal_id=wrong_subject.draft.proposal_id,
+                decision="approve",
+                edited_content=None,
+                expected_version=1,
+            ),
+            _auth(
+                "memory.approve",
+                subject_id=OTHER_SUBJECT_ID,
+                proposal_id=wrong_subject.draft.proposal_id,
+            ),
+        )
+
+
+@pytest.mark.asyncio
+async def test_memory_failed_decision_rolls_back_without_record_side_effect(
+    memory_database: _MemoryDatabase,
+) -> None:
+    repository = _repository(memory_database)
+    service = LocalMemoryProposalService(_uow_factory(memory_database), repository, _Clock())
+    proposal = await service.stage(_draft(), _context())
+
+    with pytest.raises(PermissionError, match="memory proposal version mismatch"):
+        await service.decide(
+            DecideMemoryProposal(
+                proposal_id=proposal.draft.proposal_id,
+                decision="approve",
+                edited_content=None,
+                expected_version=2,
+            ),
+            _auth("memory.approve"),
+        )
+
+    assert await repository.query(_query()) == ()

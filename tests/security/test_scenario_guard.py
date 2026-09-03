@@ -1366,7 +1366,7 @@ with Path(os.environ["TUNTUN_UV_LOG"]).open("a", encoding="utf-8") as handle:
     assert "current dependency ranges" in makefile
     assert "dependency_intent=" not in makefile
     assert "migration_module.upgrade_encrypted" in makefile
-    assert "0003_biometric_template_enrollment_binding" in makefile
+    assert "0004_memory" in makefile
     assert '"synthetic_template_id" in enrollment_columns' in makefile
     assert '"enrollment_session_id" in template_columns' in makefile
     core = tomllib.loads((ROOT / "apps/core/pyproject.toml").read_text(encoding="utf-8"))
@@ -1374,6 +1374,9 @@ with Path(os.environ["TUNTUN_UV_LOG"]).open("a", encoding="utf-8") as handle:
     assert force_include["migrations/versions/0003_biometric_template_enrollment_binding.py"] == (
         "tuntun_core/_migration_assets/migrations/versions/"
         "0003_biometric_template_enrollment_binding.py"
+    )
+    assert force_include["migrations/versions/0004_memory.py"] == (
+        "tuntun_core/_migration_assets/migrations/versions/0004_memory.py"
     )
 
 
