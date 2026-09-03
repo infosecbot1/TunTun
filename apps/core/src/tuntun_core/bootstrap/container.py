@@ -71,6 +71,10 @@ from tuntun_core.services.actions.parameter_binding import (
     ActionParameterBindingVerifier,
 )
 from tuntun_core.services.audit.ledger import AsyncAuditLedger, AuditLedger
+from tuntun_core.services.auth.local import (
+    ActionAuthoritySubjectRevocationHandler,
+    LocalAuthenticationService,
+)
 from tuntun_core.services.budget.catalog import PriceCatalog
 from tuntun_core.services.budget.evidence import BudgetEvidenceService
 from tuntun_core.services.budget.guard import BudgetGuard
@@ -99,7 +103,6 @@ from tuntun_core.services.identity.runtime import (
     Task1IdentityKeyBundle,
     Task1IdentityKeyProviderPort,
     Task1IdentityMutationServices,
-    UnavailableTask1Authentication,
 )
 from tuntun_core.services.identity.subject_revocation import (
     BiometricTemplateSubjectAuthorityRevocationHandler,
@@ -115,6 +118,7 @@ from tuntun_core.services.identity.subject_revocation import (
     SubjectAuthorityRevocationHandler,
 )
 from tuntun_core.services.identity.subject_revocation_handlers import (
+    ActionAuthorityRevocationHandler,
     BudgetReservationsRevocationPort,
     LeaseHeartbeatRunner,
     NotInstalledAuthorityRevocationHandler,
@@ -197,8 +201,8 @@ TASK1_REQUIRED_IDENTITY_REPOSITORY_FACADES = frozenset(
 )
 _CAPABILITY_OWNER_REVISIONS = {
     "search_capabilities": SEARCH_FEATURE_HEAD,
-    "action_authorities": "0003_authentication",
-    "memory_authorities": "0004_memory",
+    "action_authorities": "0004_authentication",
+    "memory_authorities": "0005_memory",
 }
 _CAPABILITY_FACADE_NAMES = {
     "search_capabilities": ("search_capabilities", "experimental_search_attempts"),
@@ -211,7 +215,12 @@ _CAPABILITY_SCHEMA_NAMES = {
         "search_capabilities",
         "experimental_search_attempts",
     ),
-    "action_authorities": ("action_authorities", "action_proposals", "action_claims"),
+    "action_authorities": (
+        "auth_credentials",
+        "authentication_challenges",
+        "authentication_grants",
+        "admin_sessions",
+    ),
     "memory_authorities": ("memory_authorities", "memory_proposals"),
 }
 
@@ -1155,7 +1164,15 @@ def _build_task1_identity_services(
         binding_verifier,
         clock,
     )
-    authentication = UnavailableTask1Authentication()
+    authentication = LocalAuthenticationService(
+        identity_uow_factory,
+        clock,
+        binding_verifier,
+        secret_root=keys.receipt.root_key,
+        secret_key_id=keys.receipt.key_id,
+        binding_root=keys.action_parameters.root_key,
+        binding_key_id=keys.action_parameters.key_id,
+    )
     mutations = IdentityMutationCoordinator(
         mutation_scope,
         authentication,
@@ -1233,15 +1250,11 @@ def build_task1_identity_container(
             stage,
             feature_state=search_feature_state,
         ),
-        "action_authorities": NotInstalledSubjectAuthorityHandler(
-            stage,
-            family="action_authorities",
-            owning_revision="0003_authentication",
-        ),
+        "action_authorities": ActionAuthoritySubjectRevocationHandler(),
         "memory_authorities": NotInstalledSubjectAuthorityHandler(
             stage,
             family="memory_authorities",
-            owning_revision="0004_memory",
+            owning_revision="0005_memory",
         ),
     }
     subject_revocation_cascade = SubjectAuthorityRevocationCascade(
@@ -1280,19 +1293,16 @@ def build_task1_identity_container(
             capability_stage=stage,
             owning_revision=SEARCH_FEATURE_HEAD,
         ),
-        "action_authorities": NotInstalledAuthorityRevocationHandler(
+        "action_authorities": ActionAuthorityRevocationHandler(
             revocation_effects,
             revocation_heartbeats,
-            stage,
-            family="action_authorities",
-            owning_revision="0003_authentication",
         ),
         "memory_authorities": NotInstalledAuthorityRevocationHandler(
             revocation_effects,
             revocation_heartbeats,
             stage,
             family="memory_authorities",
-            owning_revision="0004_memory",
+            owning_revision="0005_memory",
         ),
     }
     revocation_processor = SubjectRevocationProcessor(post_commit_revocation_handlers)

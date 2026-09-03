@@ -417,8 +417,30 @@ class SearchAuthorityRevocationHandler(_OnceHandler):
             self._stage.require_schema_and_facade_absent(self.family, self.owning_revision)
 
 
+class ActionAuthorityRevocationHandler(_OnceHandler):
+    family = "action_authorities"
+    owning_revision = "0004_authentication"
+
+    async def _apply(
+        self,
+        event_id: UUID,
+        subject_id: UUID,
+        through_generation: int,
+        key: UUID,
+    ) -> DownstreamEffectReceipt:
+        return DownstreamEffectReceipt(
+            uuid5(key, "action-authorities-local-revoked"),
+            key,
+            event_id,
+            self.family,
+            subject_id,
+            through_generation,
+            "none_open",
+        )
+
+
 class NotInstalledAuthorityRevocationHandler(_OnceHandler):
-    _ALLOWED = {"action_authorities": "0003_authentication", "memory_authorities": "0004_memory"}
+    _ALLOWED = {"memory_authorities": "0005_memory"}
 
     def __init__(
         self,
@@ -426,8 +448,8 @@ class NotInstalledAuthorityRevocationHandler(_OnceHandler):
         heartbeats: LeaseHeartbeatRunner,
         capability_stage: CapabilityStagePort,
         *,
-        family: Literal["action_authorities", "memory_authorities"],
-        owning_revision: Literal["0003_authentication", "0004_memory"],
+        family: Literal["memory_authorities"],
+        owning_revision: Literal["0005_memory"],
     ) -> None:
         if self._ALLOWED.get(family) != owning_revision:
             raise ValueError("closed not-installed revocation family required")
