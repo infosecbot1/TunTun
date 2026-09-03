@@ -118,7 +118,6 @@ from tuntun_core.services.identity.subject_revocation import (
     SubjectAuthorityRevocationHandler,
 )
 from tuntun_core.services.identity.subject_revocation_handlers import (
-    ActionAuthorityRevocationHandler,
     BudgetReservationsRevocationPort,
     LeaseHeartbeatRunner,
     NotInstalledAuthorityRevocationHandler,
@@ -206,7 +205,11 @@ _CAPABILITY_OWNER_REVISIONS = {
 }
 _CAPABILITY_FACADE_NAMES = {
     "search_capabilities": ("search_capabilities", "experimental_search_attempts"),
-    "action_authorities": (),
+    "action_authorities": (
+        "action_proposals",
+        "action_execution_claims",
+        "action_receipts",
+    ),
     "memory_authorities": (),
 }
 _CAPABILITY_SCHEMA_NAMES = {
@@ -216,13 +219,13 @@ _CAPABILITY_SCHEMA_NAMES = {
         "experimental_search_attempts",
     ),
     "action_authorities": (
-        "auth_credentials",
-        "authentication_challenges",
-        "authentication_grants",
-        "admin_sessions",
+        "action_proposals",
+        "action_execution_claims",
+        "action_receipts",
     ),
     "memory_authorities": ("memory_authorities", "memory_proposals"),
 }
+_PRECREATED_CAPABILITY_SCHEMA_FAMILIES = frozenset({"action_authorities"})
 
 
 class CurrentProviderReviews(Protocol):
@@ -951,10 +954,17 @@ class Task1CapabilityStage:
     def require_schema_and_facade_absent(self, family: str, owning_revision: str) -> None:
         if _CAPABILITY_OWNER_REVISIONS.get(family) != owning_revision:
             raise RuntimeError("capability_owning_revision_mismatch")
+        revision_installed = owning_revision in self._installed_revisions
+        schema_installed = bool(
+            self._installed_schema_names.intersection(_CAPABILITY_SCHEMA_NAMES[family])
+        )
+        if family in _PRECREATED_CAPABILITY_SCHEMA_FAMILIES:
+            revision_installed = False
+            schema_installed = False
         if (
-            owning_revision in self._installed_revisions
+            revision_installed
             or self._installed_facades.intersection(_CAPABILITY_FACADE_NAMES[family])
-            or self._installed_schema_names.intersection(_CAPABILITY_SCHEMA_NAMES[family])
+            or schema_installed
         ):
             raise RuntimeError("not_installed_authority_handler_stale")
 
@@ -968,20 +978,21 @@ class Task1CapabilityStage:
         for facade_name in _CAPABILITY_FACADE_NAMES[family]:
             if hasattr(uow, facade_name):
                 raise RuntimeError("not_installed_authority_handler_stale")
-        schema_names = _CAPABILITY_SCHEMA_NAMES[family]
-        placeholders = ",".join("?" for _ in schema_names)
-        discovered = await uow.run_sync(
-            lambda tx: tuple(
-                row[0]
-                for row in tx.exec_driver_sql(
-                    "SELECT name FROM sqlite_master "
-                    f"WHERE type IN ('table','view') AND name IN ({placeholders})",
-                    schema_names,
-                ).fetchall()
+        if family not in _PRECREATED_CAPABILITY_SCHEMA_FAMILIES:
+            schema_names = _CAPABILITY_SCHEMA_NAMES[family]
+            placeholders = ",".join("?" for _ in schema_names)
+            discovered = await uow.run_sync(
+                lambda tx: tuple(
+                    row[0]
+                    for row in tx.exec_driver_sql(
+                        "SELECT name FROM sqlite_master "
+                        f"WHERE type IN ('table','view') AND name IN ({placeholders})",
+                        schema_names,
+                    ).fetchall()
+                )
             )
-        )
-        if discovered:
-            raise RuntimeError("not_installed_authority_handler_stale")
+            if discovered:
+                raise RuntimeError("not_installed_authority_handler_stale")
 
 
 def _repository_facade_names(async_uow_factory: AsyncUnitOfWorkFactory) -> frozenset[str]:
@@ -1168,6 +1179,7 @@ def _build_task1_identity_services(
         identity_uow_factory,
         clock,
         binding_verifier,
+        parameter_verifier,
         secret_root=keys.receipt.root_key,
         secret_key_id=keys.receipt.key_id,
         binding_root=keys.action_parameters.root_key,
@@ -1293,9 +1305,12 @@ def build_task1_identity_container(
             capability_stage=stage,
             owning_revision=SEARCH_FEATURE_HEAD,
         ),
-        "action_authorities": ActionAuthorityRevocationHandler(
+        "action_authorities": NotInstalledAuthorityRevocationHandler(
             revocation_effects,
             revocation_heartbeats,
+            stage,
+            family="action_authorities",
+            owning_revision="0004_authentication",
         ),
         "memory_authorities": NotInstalledAuthorityRevocationHandler(
             revocation_effects,

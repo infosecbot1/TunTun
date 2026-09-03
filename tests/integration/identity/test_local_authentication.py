@@ -6,7 +6,7 @@ from uuid import UUID, uuid4
 import pytest
 import sqlalchemy as sa
 from tuntun_contracts.actions import ActionBinding
-from tuntun_contracts.base import canonical_mapping_bytes
+from tuntun_contracts.base import canonical_bytes, canonical_mapping_bytes
 from tuntun_contracts.commitments import commit_private
 from tuntun_contracts.policy import (
     AssuranceLevel,
@@ -17,12 +17,19 @@ from tuntun_core.bootstrap.container import (
     build_task1_identity_container,
     build_task1_sqlcipher_uow_factory,
 )
+from tuntun_core.services.auth.local import (
+    LocalAuthenticationService,
+    LocalCredentialBootstrapService,
+)
 from tuntun_core.services.storage_time import utc_storage
 
 from tests.identity_support import task1_test_identity_keys
 
+_OWNER_PASSKEY_SECRET = "owner-passkey-fixture-0123456789abcdef0123456789abcdef"
+_GUARDIAN_PASSKEY_SECRET = "guardian-passkey-fixture-0123456789abcdef0123456789ab"
 
-def test_authentication_migration_installs_local_only_action_tables(
+
+def test_authentication_migration_installs_local_auth_tables(
     migrated_sqlcipher_engine,
 ) -> None:
     with migrated_sqlcipher_engine.engine.connect() as connection:
@@ -37,12 +44,24 @@ def test_authentication_migration_installs_local_only_action_tables(
             item["sqltext"]
             for item in sa.inspect(connection).get_check_constraints("auth_credentials")
         }
+        credential_columns = {
+            column["name"] for column in sa.inspect(connection).get_columns("auth_credentials")
+        }
         session_checks = {
             item["sqltext"]
             for item in sa.inspect(connection).get_check_constraints("admin_sessions")
         }
 
     assert "factor IN ('pin','passkey','recovery')" in credential_checks
+    assert {
+        "verifier_scheme",
+        "verifier_salt",
+        "failed_attempts",
+        "throttle_until",
+        "last_failed_at",
+    } <= credential_columns
+    assert "verifier_scheme IN ('hmac-sha256','scrypt-sha256-v1')" in credential_checks
+    assert "failed_attempts >= 0 AND failed_attempts <= 20" in credential_checks
     assert "access_mode IN ('loopback')" in session_checks
 
 
@@ -74,12 +93,12 @@ async def test_local_passkey_grant_is_exact_expiring_and_single_use(
             keys,
         ).identity_services.authentication
         assert auth.__class__.__name__ == "LocalAuthenticationService"
-        await auth.provision_credential(
+        await _bootstrap(auth).provision_credential(
             household_id=household_id,
             subject_id=owner_id,
             factor="passkey",
             capability="owner_admin",
-            secret="owner-local-passkey",
+            secret=_OWNER_PASSKEY_SECRET,
         )
         binding = _binding(
             keys,
@@ -101,7 +120,7 @@ async def test_local_passkey_grant_is_exact_expiring_and_single_use(
         grant = await auth.verify(
             AuthenticationResponse(
                 challenge_id=challenge.challenge_id,
-                response="owner-local-passkey",
+                response=_OWNER_PASSKEY_SECRET,
                 occurred_at=now,
             )
         )
@@ -149,12 +168,12 @@ async def test_local_owner_admin_session_consumes_passkey_grant_on_loopback_only
             clock,
             keys,
         ).identity_services.authentication
-        await auth.provision_credential(
+        await _bootstrap(auth).provision_credential(
             household_id=household_id,
             subject_id=owner_id,
             factor="passkey",
             capability="owner_admin",
-            secret="owner-local-passkey",
+            secret=_OWNER_PASSKEY_SECRET,
         )
         binding = _binding(
             keys,
@@ -163,7 +182,7 @@ async def test_local_owner_admin_session_consumes_passkey_grant_on_loopback_only
             action_name="access.change",
             resource_type="access",
             resource_id=None,
-            parameters={"access_mode": "loopback"},
+            parameters={"access_mode": "loopback", "expected_access_version": 1},
         )
         challenge = await auth.start(
             AuthenticationRequest(
@@ -175,7 +194,7 @@ async def test_local_owner_admin_session_consumes_passkey_grant_on_loopback_only
         grant = await auth.verify(
             AuthenticationResponse(
                 challenge_id=challenge.challenge_id,
-                response="owner-local-passkey",
+                response=_OWNER_PASSKEY_SECRET,
                 occurred_at=now,
             )
         )
@@ -201,6 +220,147 @@ async def test_local_owner_admin_session_consumes_passkey_grant_on_loopback_only
             with pytest.raises(PermissionError, match="auth_grant_already_consumed"):
                 await auth.consume_in_uow(uow, grant.grant_id, binding)
             await uow.rollback()
+    finally:
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_local_admin_session_rejects_non_access_change_grant_without_consuming(
+    migrated_sqlcipher_engine,
+    clock,
+) -> None:
+    keys = task1_test_identity_keys()
+    household_id = uuid4()
+    owner_id = uuid4()
+    now = clock.now()
+    _seed_subject(
+        migrated_sqlcipher_engine.engine,
+        household_id=household_id,
+        subject_id=owner_id,
+        profile_class="owner",
+        now=now,
+    )
+    uow_factory = build_task1_sqlcipher_uow_factory(
+        migrated_sqlcipher_engine.engine,
+        clock,
+        keys,
+    )
+    try:
+        auth = build_task1_identity_container(
+            uow_factory,
+            clock,
+            keys,
+        ).identity_services.authentication
+        await _bootstrap(auth).provision_credential(
+            household_id=household_id,
+            subject_id=owner_id,
+            factor="passkey",
+            capability="owner_admin",
+            secret=_OWNER_PASSKEY_SECRET,
+        )
+        binding = _binding(
+            keys,
+            household_id=household_id,
+            actor_id=owner_id,
+            action_name="backup.restore",
+            resource_type="backup",
+            resource_id=uuid4(),
+            parameters={"manifest_sha256": "a" * 64},
+        )
+        challenge = await auth.start(
+            AuthenticationRequest(
+                subject_id=owner_id,
+                binding=binding,
+                requested_assurance=AssuranceLevel.PASSKEY_VERIFIED,
+            )
+        )
+        grant = await auth.verify(
+            AuthenticationResponse(
+                challenge_id=challenge.challenge_id,
+                response=_OWNER_PASSKEY_SECRET,
+                occurred_at=now,
+            )
+        )
+
+        with pytest.raises(PermissionError, match="local_admin_binding_required"):
+            await auth.open_local_admin_session(
+                grant.grant_id,
+                binding,
+                access_mode="loopback",
+            )
+
+        async with uow_factory() as uow:
+            context = await auth.consume_in_uow(uow, grant.grant_id, binding)
+            await uow.commit()
+        assert context.binding == binding
+    finally:
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_local_admin_session_rejects_access_binding_without_version_commitment(
+    migrated_sqlcipher_engine,
+    clock,
+) -> None:
+    keys = task1_test_identity_keys()
+    household_id = uuid4()
+    owner_id = uuid4()
+    now = clock.now()
+    _seed_subject(
+        migrated_sqlcipher_engine.engine,
+        household_id=household_id,
+        subject_id=owner_id,
+        profile_class="owner",
+        now=now,
+    )
+    uow_factory = build_task1_sqlcipher_uow_factory(
+        migrated_sqlcipher_engine.engine,
+        clock,
+        keys,
+    )
+    try:
+        auth = build_task1_identity_container(
+            uow_factory,
+            clock,
+            keys,
+        ).identity_services.authentication
+        await _bootstrap(auth).provision_credential(
+            household_id=household_id,
+            subject_id=owner_id,
+            factor="passkey",
+            capability="owner_admin",
+            secret=_OWNER_PASSKEY_SECRET,
+        )
+        binding = _binding(
+            keys,
+            household_id=household_id,
+            actor_id=owner_id,
+            action_name="access.change",
+            resource_type="access",
+            resource_id=None,
+            parameters={"access_mode": "loopback"},
+        )
+        challenge = await auth.start(
+            AuthenticationRequest(
+                subject_id=owner_id,
+                binding=binding,
+                requested_assurance=AssuranceLevel.PASSKEY_VERIFIED,
+            )
+        )
+        grant = await auth.verify(
+            AuthenticationResponse(
+                challenge_id=challenge.challenge_id,
+                response=_OWNER_PASSKEY_SECRET,
+                occurred_at=now,
+            )
+        )
+
+        with pytest.raises(PermissionError, match="local_admin_parameter_mismatch"):
+            await auth.open_local_admin_session(
+                grant.grant_id,
+                binding,
+                access_mode="loopback",
+            )
     finally:
         await uow_factory.aclose()
 
@@ -241,12 +401,12 @@ async def test_current_owner_guardian_can_authenticate_child_prepared_action_loc
             clock,
             keys,
         ).identity_services.authentication
-        await auth.provision_credential(
+        await _bootstrap(auth).provision_credential(
             household_id=household_id,
             subject_id=owner_id,
             factor="passkey",
             capability="owner_admin",
-            secret="guardian-local-passkey",
+            secret=_GUARDIAN_PASSKEY_SECRET,
         )
         binding = _binding(
             keys,
@@ -272,7 +432,7 @@ async def test_current_owner_guardian_can_authenticate_child_prepared_action_loc
         grant = await auth.verify(
             AuthenticationResponse(
                 challenge_id=challenge.challenge_id,
-                response="guardian-local-passkey",
+                response=_GUARDIAN_PASSKEY_SECRET,
                 occurred_at=now,
             )
         )
@@ -376,12 +536,12 @@ async def test_local_auth_grant_rejects_wrong_binding_and_expiry(
             clock,
             keys,
         ).identity_services.authentication
-        await auth.provision_credential(
+        await _bootstrap(auth).provision_credential(
             household_id=household_id,
             subject_id=owner_id,
             factor="passkey",
             capability="owner_admin",
-            secret="owner-local-passkey",
+            secret=_OWNER_PASSKEY_SECRET,
         )
         binding = _binding(
             keys,
@@ -411,7 +571,7 @@ async def test_local_auth_grant_rejects_wrong_binding_and_expiry(
         grant = await auth.verify(
             AuthenticationResponse(
                 challenge_id=challenge.challenge_id,
-                response="owner-local-passkey",
+                response=_OWNER_PASSKEY_SECRET,
                 occurred_at=now,
             )
         )
@@ -430,6 +590,530 @@ async def test_local_auth_grant_rejects_wrong_binding_and_expiry(
 
 
 @pytest.mark.asyncio
+async def test_local_auth_challenge_rejects_binding_hmac_tampering(
+    migrated_sqlcipher_engine,
+    clock,
+) -> None:
+    keys = task1_test_identity_keys()
+    household_id = uuid4()
+    owner_id = uuid4()
+    now = clock.now()
+    _seed_subject(
+        migrated_sqlcipher_engine.engine,
+        household_id=household_id,
+        subject_id=owner_id,
+        profile_class="owner",
+        now=now,
+    )
+    uow_factory = build_task1_sqlcipher_uow_factory(
+        migrated_sqlcipher_engine.engine,
+        clock,
+        keys,
+    )
+    try:
+        auth = build_task1_identity_container(
+            uow_factory,
+            clock,
+            keys,
+        ).identity_services.authentication
+        await _bootstrap(auth).provision_credential(
+            household_id=household_id,
+            subject_id=owner_id,
+            factor="passkey",
+            capability="owner_admin",
+            secret=_OWNER_PASSKEY_SECRET,
+        )
+        binding = _binding(
+            keys,
+            household_id=household_id,
+            actor_id=owner_id,
+            action_name="backup.restore",
+            resource_type="backup",
+            resource_id=uuid4(),
+            parameters={"manifest_sha256": "a" * 64},
+        )
+        tampered_binding = _binding(
+            keys,
+            household_id=household_id,
+            actor_id=owner_id,
+            action_name="backup.restore",
+            resource_type="backup",
+            resource_id=uuid4(),
+            parameters={"manifest_sha256": "b" * 64},
+        )
+        challenge = await auth.start(
+            AuthenticationRequest(
+                subject_id=owner_id,
+                binding=binding,
+                requested_assurance=AssuranceLevel.PASSKEY_VERIFIED,
+            )
+        )
+        with migrated_sqlcipher_engine.engine.begin() as connection:
+            connection.exec_driver_sql(
+                "UPDATE authentication_challenges SET binding_json=? WHERE id=?",
+                (canonical_bytes(tampered_binding), str(challenge.challenge_id)),
+            )
+
+        with pytest.raises(PermissionError, match="auth_binding_hmac_invalid"):
+            await auth.verify(
+                AuthenticationResponse(
+                    challenge_id=challenge.challenge_id,
+                    response=_OWNER_PASSKEY_SECRET,
+                    occurred_at=now,
+                )
+            )
+    finally:
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_local_auth_challenge_rejects_binding_key_id_tampering(
+    migrated_sqlcipher_engine,
+    clock,
+) -> None:
+    keys = task1_test_identity_keys()
+    household_id = uuid4()
+    owner_id = uuid4()
+    now = clock.now()
+    _seed_subject(
+        migrated_sqlcipher_engine.engine,
+        household_id=household_id,
+        subject_id=owner_id,
+        profile_class="owner",
+        now=now,
+    )
+    uow_factory = build_task1_sqlcipher_uow_factory(
+        migrated_sqlcipher_engine.engine,
+        clock,
+        keys,
+    )
+    try:
+        auth = build_task1_identity_container(
+            uow_factory,
+            clock,
+            keys,
+        ).identity_services.authentication
+        await _bootstrap(auth).provision_credential(
+            household_id=household_id,
+            subject_id=owner_id,
+            factor="passkey",
+            capability="owner_admin",
+            secret=_OWNER_PASSKEY_SECRET,
+        )
+        binding = _binding(
+            keys,
+            household_id=household_id,
+            actor_id=owner_id,
+            action_name="backup.restore",
+            resource_type="backup",
+            resource_id=uuid4(),
+            parameters={"manifest_sha256": "a" * 64},
+        )
+        challenge = await auth.start(
+            AuthenticationRequest(
+                subject_id=owner_id,
+                binding=binding,
+                requested_assurance=AssuranceLevel.PASSKEY_VERIFIED,
+            )
+        )
+        with migrated_sqlcipher_engine.engine.begin() as connection:
+            connection.exec_driver_sql(
+                "UPDATE authentication_challenges SET binding_hmac_key_id=? WHERE id=?",
+                ("wrong-action-parameter-key", str(challenge.challenge_id)),
+            )
+
+        with pytest.raises(PermissionError, match="auth_binding_key_mismatch"):
+            await auth.verify(
+                AuthenticationResponse(
+                    challenge_id=challenge.challenge_id,
+                    response=_OWNER_PASSKEY_SECRET,
+                    occurred_at=now,
+                )
+            )
+    finally:
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_local_auth_grant_rejects_binding_hmac_tampering(
+    migrated_sqlcipher_engine,
+    clock,
+) -> None:
+    keys = task1_test_identity_keys()
+    household_id = uuid4()
+    owner_id = uuid4()
+    now = clock.now()
+    _seed_subject(
+        migrated_sqlcipher_engine.engine,
+        household_id=household_id,
+        subject_id=owner_id,
+        profile_class="owner",
+        now=now,
+    )
+    uow_factory = build_task1_sqlcipher_uow_factory(
+        migrated_sqlcipher_engine.engine,
+        clock,
+        keys,
+    )
+    try:
+        auth = build_task1_identity_container(
+            uow_factory,
+            clock,
+            keys,
+        ).identity_services.authentication
+        await _bootstrap(auth).provision_credential(
+            household_id=household_id,
+            subject_id=owner_id,
+            factor="passkey",
+            capability="owner_admin",
+            secret=_OWNER_PASSKEY_SECRET,
+        )
+        binding = _binding(
+            keys,
+            household_id=household_id,
+            actor_id=owner_id,
+            action_name="backup.restore",
+            resource_type="backup",
+            resource_id=uuid4(),
+            parameters={"manifest_sha256": "a" * 64},
+        )
+        tampered_binding = _binding(
+            keys,
+            household_id=household_id,
+            actor_id=owner_id,
+            action_name="backup.restore",
+            resource_type="backup",
+            resource_id=uuid4(),
+            parameters={"manifest_sha256": "b" * 64},
+        )
+        challenge = await auth.start(
+            AuthenticationRequest(
+                subject_id=owner_id,
+                binding=binding,
+                requested_assurance=AssuranceLevel.PASSKEY_VERIFIED,
+            )
+        )
+        grant = await auth.verify(
+            AuthenticationResponse(
+                challenge_id=challenge.challenge_id,
+                response=_OWNER_PASSKEY_SECRET,
+                occurred_at=now,
+            )
+        )
+        with migrated_sqlcipher_engine.engine.begin() as connection:
+            connection.exec_driver_sql(
+                "UPDATE authentication_grants SET binding_json=? WHERE id=?",
+                (canonical_bytes(tampered_binding), str(grant.grant_id)),
+            )
+
+        async with uow_factory() as uow:
+            with pytest.raises(PermissionError, match="auth_binding_hmac_invalid"):
+                await auth.consume_in_uow(uow, grant.grant_id, tampered_binding)
+            await uow.rollback()
+    finally:
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_local_auth_grant_rejects_binding_key_id_tampering(
+    migrated_sqlcipher_engine,
+    clock,
+) -> None:
+    keys = task1_test_identity_keys()
+    household_id = uuid4()
+    owner_id = uuid4()
+    now = clock.now()
+    _seed_subject(
+        migrated_sqlcipher_engine.engine,
+        household_id=household_id,
+        subject_id=owner_id,
+        profile_class="owner",
+        now=now,
+    )
+    uow_factory = build_task1_sqlcipher_uow_factory(
+        migrated_sqlcipher_engine.engine,
+        clock,
+        keys,
+    )
+    try:
+        auth = build_task1_identity_container(
+            uow_factory,
+            clock,
+            keys,
+        ).identity_services.authentication
+        await _bootstrap(auth).provision_credential(
+            household_id=household_id,
+            subject_id=owner_id,
+            factor="passkey",
+            capability="owner_admin",
+            secret=_OWNER_PASSKEY_SECRET,
+        )
+        binding = _binding(
+            keys,
+            household_id=household_id,
+            actor_id=owner_id,
+            action_name="backup.restore",
+            resource_type="backup",
+            resource_id=uuid4(),
+            parameters={"manifest_sha256": "a" * 64},
+        )
+        challenge = await auth.start(
+            AuthenticationRequest(
+                subject_id=owner_id,
+                binding=binding,
+                requested_assurance=AssuranceLevel.PASSKEY_VERIFIED,
+            )
+        )
+        grant = await auth.verify(
+            AuthenticationResponse(
+                challenge_id=challenge.challenge_id,
+                response=_OWNER_PASSKEY_SECRET,
+                occurred_at=now,
+            )
+        )
+        with migrated_sqlcipher_engine.engine.begin() as connection:
+            connection.exec_driver_sql(
+                "UPDATE authentication_grants SET binding_hmac_key_id=? WHERE id=?",
+                ("wrong-action-parameter-key", str(grant.grant_id)),
+            )
+
+        async with uow_factory() as uow:
+            with pytest.raises(PermissionError, match="auth_binding_key_mismatch"):
+                await auth.consume_in_uow(uow, grant.grant_id, binding)
+            await uow.rollback()
+    finally:
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_local_auth_passkey_requires_high_entropy_secret(
+    migrated_sqlcipher_engine,
+    clock,
+) -> None:
+    keys = task1_test_identity_keys()
+    household_id = uuid4()
+    owner_id = uuid4()
+    now = clock.now()
+    _seed_subject(
+        migrated_sqlcipher_engine.engine,
+        household_id=household_id,
+        subject_id=owner_id,
+        profile_class="owner",
+        now=now,
+    )
+    uow_factory = build_task1_sqlcipher_uow_factory(
+        migrated_sqlcipher_engine.engine,
+        clock,
+        keys,
+    )
+    try:
+        auth = build_task1_identity_container(
+            uow_factory,
+            clock,
+            keys,
+        ).identity_services.authentication
+
+        with pytest.raises(ValueError, match="passkey secret must be high entropy material"):
+            await _bootstrap(auth).provision_credential(
+                household_id=household_id,
+                subject_id=owner_id,
+                factor="passkey",
+                capability="owner_admin",
+                secret="short-passkey",
+            )
+        with pytest.raises(ValueError, match="passkey secret must be high entropy material"):
+            await _bootstrap(auth).provision_credential(
+                household_id=household_id,
+                subject_id=owner_id,
+                factor="passkey",
+                capability="owner_admin",
+                secret="a" * 64,
+            )
+    finally:
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_local_auth_human_credentials_use_memory_hard_verifiers(
+    migrated_sqlcipher_engine,
+    clock,
+) -> None:
+    keys = task1_test_identity_keys()
+    household_id = uuid4()
+    owner_id = uuid4()
+    now = clock.now()
+    _seed_subject(
+        migrated_sqlcipher_engine.engine,
+        household_id=household_id,
+        subject_id=owner_id,
+        profile_class="owner",
+        now=now,
+    )
+    uow_factory = build_task1_sqlcipher_uow_factory(
+        migrated_sqlcipher_engine.engine,
+        clock,
+        keys,
+    )
+    try:
+        auth = build_task1_identity_container(
+            uow_factory,
+            clock,
+            keys,
+        ).identity_services.authentication
+        await _bootstrap(auth).provision_credential(
+            household_id=household_id,
+            subject_id=owner_id,
+            factor="pin",
+            capability="owner_admin",
+            secret="75395142",
+        )
+        await _bootstrap(auth).provision_credential(
+            household_id=household_id,
+            subject_id=owner_id,
+            factor="recovery",
+            capability="owner_admin",
+            secret="recovery-code-with-more-than-eight-bytes",
+        )
+        await _bootstrap(auth).provision_credential(
+            household_id=household_id,
+            subject_id=owner_id,
+            factor="passkey",
+            capability="owner_admin",
+            secret=_OWNER_PASSKEY_SECRET,
+        )
+
+        columns = {
+            column["name"]
+            for column in sa.inspect(migrated_sqlcipher_engine.engine).get_columns(
+                "auth_credentials"
+            )
+        }
+        assert {"verifier_scheme", "verifier_salt"} <= columns
+        with migrated_sqlcipher_engine.engine.connect() as connection:
+            rows = (
+                connection.exec_driver_sql(
+                    "SELECT factor,verifier_scheme,verifier_salt,verifier_hmac "
+                    "FROM auth_credentials WHERE subject_id=? ORDER BY factor",
+                    (str(owner_id),),
+                )
+                .mappings()
+                .all()
+            )
+
+        by_factor = {str(row["factor"]): row for row in rows}
+        for factor in ("pin", "recovery"):
+            row = by_factor[factor]
+            salt = row["verifier_salt"]
+            digest = row["verifier_hmac"]
+            assert row["verifier_scheme"] == "scrypt-sha256-v1"
+            assert isinstance(salt, bytes)
+            assert len(salt) == 16
+            assert isinstance(digest, bytes)
+            assert len(digest) == 32
+        passkey = by_factor["passkey"]
+        assert passkey["verifier_scheme"] == "hmac-sha256"
+        assert passkey["verifier_salt"] == b""
+    finally:
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_local_auth_passkey_failures_apply_bounded_backoff_without_sleep(
+    migrated_sqlcipher_engine,
+    clock,
+) -> None:
+    keys = task1_test_identity_keys()
+    household_id = uuid4()
+    owner_id = uuid4()
+    now = clock.now()
+    _seed_subject(
+        migrated_sqlcipher_engine.engine,
+        household_id=household_id,
+        subject_id=owner_id,
+        profile_class="owner",
+        now=now,
+    )
+    uow_factory = build_task1_sqlcipher_uow_factory(
+        migrated_sqlcipher_engine.engine,
+        clock,
+        keys,
+    )
+    try:
+        auth = build_task1_identity_container(
+            uow_factory,
+            clock,
+            keys,
+        ).identity_services.authentication
+        await _bootstrap(auth).provision_credential(
+            household_id=household_id,
+            subject_id=owner_id,
+            factor="passkey",
+            capability="owner_admin",
+            secret=_OWNER_PASSKEY_SECRET,
+        )
+        binding = _binding(
+            keys,
+            household_id=household_id,
+            actor_id=owner_id,
+            action_name="backup.restore",
+            resource_type="backup",
+            resource_id=uuid4(),
+            parameters={"manifest_sha256": "a" * 64},
+        )
+        wrong_response = f"{_OWNER_PASSKEY_SECRET[:-1]}0"
+        for _ in range(3):
+            challenge = await auth.start(
+                AuthenticationRequest(
+                    subject_id=owner_id,
+                    binding=binding,
+                    requested_assurance=AssuranceLevel.PASSKEY_VERIFIED,
+                )
+            )
+            with pytest.raises(PermissionError, match="authentication_response_invalid"):
+                await auth.verify(
+                    AuthenticationResponse(
+                        challenge_id=challenge.challenge_id,
+                        response=wrong_response,
+                        occurred_at=clock.now(),
+                    )
+                )
+
+        with pytest.raises(PermissionError, match="local_credential_throttled"):
+            await auth.start(
+                AuthenticationRequest(
+                    subject_id=owner_id,
+                    binding=binding,
+                    requested_assurance=AssuranceLevel.PASSKEY_VERIFIED,
+                )
+            )
+
+        clock.advance(seconds=61)
+        challenge = await auth.start(
+            AuthenticationRequest(
+                subject_id=owner_id,
+                binding=binding,
+                requested_assurance=AssuranceLevel.PASSKEY_VERIFIED,
+            )
+        )
+        await auth.verify(
+            AuthenticationResponse(
+                challenge_id=challenge.challenge_id,
+                response=_OWNER_PASSKEY_SECRET,
+                occurred_at=clock.now(),
+            )
+        )
+        with migrated_sqlcipher_engine.engine.connect() as connection:
+            attempts, throttle_until = connection.exec_driver_sql(
+                "SELECT failed_attempts,throttle_until FROM auth_credentials WHERE subject_id=?",
+                (str(owner_id),),
+            ).one()
+        assert attempts == 0
+        assert throttle_until is None
+    finally:
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
 async def test_local_auth_tables_do_not_store_plaintext_secret_responses(
     migrated_sqlcipher_engine,
     clock,
@@ -438,7 +1122,7 @@ async def test_local_auth_tables_do_not_store_plaintext_secret_responses(
     household_id = uuid4()
     owner_id = uuid4()
     now = clock.now()
-    secret = "owner-local-passkey"
+    secret = _OWNER_PASSKEY_SECRET
     confirmation = "CONFIRM"
     _seed_subject(
         migrated_sqlcipher_engine.engine,
@@ -458,7 +1142,7 @@ async def test_local_auth_tables_do_not_store_plaintext_secret_responses(
             clock,
             keys,
         ).identity_services.authentication
-        await auth.provision_credential(
+        await _bootstrap(auth).provision_credential(
             household_id=household_id,
             subject_id=owner_id,
             factor="passkey",
@@ -550,12 +1234,12 @@ async def test_subject_revocation_closes_local_auth_authorities(
             keys,
         )
         auth = container.identity_services.authentication
-        await auth.provision_credential(
+        await _bootstrap(auth).provision_credential(
             household_id=household_id,
             subject_id=owner_id,
             factor="passkey",
             capability="owner_admin",
-            secret="owner-local-passkey",
+            secret=_OWNER_PASSKEY_SECRET,
         )
         open_binding = _binding(
             keys,
@@ -603,7 +1287,7 @@ async def test_subject_revocation_closes_local_auth_authorities(
             action_name="access.change",
             resource_type="access",
             resource_id=None,
-            parameters={"access_mode": "loopback"},
+            parameters={"access_mode": "loopback", "expected_access_version": 1},
         )
         session_challenge = await auth.start(
             AuthenticationRequest(
@@ -615,7 +1299,7 @@ async def test_subject_revocation_closes_local_auth_authorities(
         session_grant = await auth.verify(
             AuthenticationResponse(
                 challenge_id=session_challenge.challenge_id,
-                response="owner-local-passkey",
+                response=_OWNER_PASSKEY_SECRET,
                 occurred_at=now,
             )
         )
@@ -666,6 +1350,12 @@ async def test_subject_revocation_closes_local_auth_authorities(
             await uow.rollback()
     finally:
         await uow_factory.aclose()
+
+
+def _bootstrap(auth: object) -> LocalCredentialBootstrapService:
+    if not isinstance(auth, LocalAuthenticationService):
+        raise TypeError("local authentication service required for bootstrap")
+    return LocalCredentialBootstrapService(auth)
 
 
 def _seed_subject(

@@ -49,7 +49,7 @@ from tuntun_core.services.identity.runtime import (
 )
 from tuntun_core.services.identity.subject_revocation import NotInstalledSubjectAuthorityHandler
 from tuntun_core.services.identity.subject_revocation_handlers import (
-    ActionAuthorityRevocationHandler,
+    LeaseHeartbeatRunner,
     NotInstalledAuthorityRevocationHandler,
     ProviderRouteRevocationHandler,
     SearchAuthorityRevocationHandler,
@@ -63,12 +63,12 @@ from tuntun_core.services.transactions.identity_uow import (
 )
 from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
 
-from tests.identity_support import FacadeFactory
+from tests.identity_support import FacadeFactory, FakeClock
 
 EXPECTED_HANDLER_TYPES = {
     "provider_routes": ProviderRouteRevocationHandler,
     "search_capabilities": SearchAuthorityRevocationHandler,
-    "action_authorities": ActionAuthorityRevocationHandler,
+    "action_authorities": NotInstalledAuthorityRevocationHandler,
     "memory_authorities": NotInstalledAuthorityRevocationHandler,
 }
 
@@ -572,6 +572,44 @@ def test_task1_container_composes_exact_schema_stage_handlers(task1_identity_con
     assert task1_identity_container.revocation_processor.handlers is handlers
 
 
+def test_action_authority_placeholder_waits_for_task8_facades() -> None:
+    schema_names = frozenset(
+        {
+            "action_proposals",
+            "action_execution_claims",
+            "action_receipts",
+        }
+    )
+    stage = Task1CapabilityStage(
+        frozenset({"0004_authentication"}),
+        installed_schema_names=schema_names,
+    )
+    handler = NotInstalledAuthorityRevocationHandler(
+        object(),  # type: ignore[arg-type]
+        LeaseHeartbeatRunner(FakeClock()),
+        stage,
+        family="action_authorities",
+        owning_revision="0004_authentication",
+    )
+
+    handler.require_stage_match()
+
+    stale_stage = Task1CapabilityStage(
+        frozenset({"0004_authentication"}),
+        installed_facades=frozenset({"action_proposals"}),
+        installed_schema_names=schema_names,
+    )
+    stale_handler = NotInstalledAuthorityRevocationHandler(
+        object(),  # type: ignore[arg-type]
+        LeaseHeartbeatRunner(FakeClock()),
+        stale_stage,
+        family="action_authorities",
+        owning_revision="0004_authentication",
+    )
+    with pytest.raises(RuntimeError, match="not_installed_authority_handler_stale"):
+        stale_handler.require_stage_match()
+
+
 @pytest.mark.asyncio
 async def test_live_worker_runs_task1_handlers_once_without_later_schema_access(
     task1_identity_runtime,
@@ -595,7 +633,7 @@ async def test_live_worker_runs_task1_handlers_once_without_later_schema_access(
     assert runtime.revocation_effects.dispositions(event.id) == {
         "provider_routes": "conservatively_settled",
         "search_capabilities": "cancelled",
-        "action_authorities": "none_open",
+        "action_authorities": "not_installed_no_authority",
         "memory_authorities": "not_installed_no_authority",
     }
     await runtime.revocation_worker.recover_and_drain_before_ready()

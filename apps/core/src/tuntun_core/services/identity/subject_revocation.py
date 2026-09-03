@@ -101,7 +101,7 @@ class SearchCapabilityRevocationPort(Protocol):
 
 
 class NotInstalledSubjectAuthorityHandler:
-    _ALLOWED = {"memory_authorities": "0005_memory"}
+    _ALLOWED = {"action_authorities": "0004_authentication", "memory_authorities": "0005_memory"}
 
     def __init__(
         self,

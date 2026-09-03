@@ -139,6 +139,13 @@ def safety_parameters(reason_code: str) -> dict[str, object]:
     return {"reason_code": reason_code}
 
 
+def access_change_parameters(access_mode: str, expected_access_version: int) -> dict[str, object]:
+    return {
+        "access_mode": access_mode,
+        "expected_access_version": expected_access_version,
+    }
+
+
 class ActionParameterBindingVerifier:
     def __init__(self, commitment_root: bytes, *, key_id: str) -> None:
         self._root = commitment_root

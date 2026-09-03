@@ -296,6 +296,31 @@ async def test_production_container_installs_task1_facades_on_foundation_uow_fac
 
 
 @pytest.mark.asyncio
+async def test_production_authentication_port_does_not_expose_credential_provisioning(
+    migrated_sqlcipher_engine,
+    clock,
+    tmp_path: Path,
+) -> None:
+    async_uow_factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
+    production = _build_production_container(
+        tmp_path=tmp_path,
+        async_uow_factory=async_uow_factory,
+        clock=clock,
+    )
+    try:
+        assert production.task1_identity is not None
+        auth = production.task1_identity.identity_services.authentication
+        assert not hasattr(auth, "provision_credential")
+    finally:
+        production.core_process_lease.release_after_shutdown()
+        if production.task1_identity is not None and production.task1_identity.uow_factory is not (
+            async_uow_factory
+        ):
+            await production.task1_identity.uow_factory.aclose()
+        await async_uow_factory.aclose()
+
+
+@pytest.mark.asyncio
 async def test_production_container_rejects_stale_task1_memory_not_installed_handler(
     migrated_sqlcipher_engine,
     clock,

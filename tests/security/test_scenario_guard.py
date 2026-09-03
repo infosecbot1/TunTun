@@ -1344,6 +1344,7 @@ with Path(os.environ["TUNTUN_UV_LOG"]).open("a", encoding="utf-8") as handle:
         "uv",
         "uv",
         "python",
+        "python",
     ]
     caches = {record["cache"] for record in records}
     assert len(caches) == 1
@@ -1362,11 +1363,14 @@ with Path(os.environ["TUNTUN_UV_LOG"]).open("a", encoding="utf-8") as handle:
     assert pip_install[pip_install.index("--resolution") + 1] == "highest"
     assert pip_install[pip_install.index("--find-links") + 1].endswith("/dist")
     assert records[4]["pythonpath"] is None
+    assert records[5]["pythonpath"] is None
     makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
     assert "current dependency ranges" in makefile
     assert "dependency_intent=" not in makefile
     assert "migration_module.upgrade_encrypted" in makefile
     assert "0003_biometric_template_enrollment_binding" in makefile
+    assert "0004_authentication" in makefile
+    assert '{"action_proposals", "action_execution_claims", "action_receipts"}' in makefile
     assert '"synthetic_template_id" in enrollment_columns' in makefile
     assert '"enrollment_session_id" in template_columns' in makefile
     core = tomllib.loads((ROOT / "apps/core/pyproject.toml").read_text(encoding="utf-8"))
@@ -1374,6 +1378,9 @@ with Path(os.environ["TUNTUN_UV_LOG"]).open("a", encoding="utf-8") as handle:
     assert force_include["migrations/versions/0003_biometric_template_enrollment_binding.py"] == (
         "tuntun_core/_migration_assets/migrations/versions/"
         "0003_biometric_template_enrollment_binding.py"
+    )
+    assert force_include["migrations/versions/0004_authentication.py"] == (
+        "tuntun_core/_migration_assets/migrations/versions/0004_authentication.py"
     )
 
 

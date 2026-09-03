@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import hmac
+import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -20,7 +22,11 @@ from tuntun_contracts.policy import (
     AuthenticationResponse,
     AuthGrant,
 )
-from tuntun_core.services.actions.parameter_binding import ActionBindingVerifier
+from tuntun_core.services.actions.parameter_binding import (
+    ActionBindingVerifier,
+    ActionParameterBindingVerifier,
+    access_change_parameters,
+)
 from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
 from tuntun_core.services.transactions.identity_uow import (
     IdentityUnitOfWork,
@@ -37,6 +43,20 @@ _GRANT_SECONDS = 120
 _ADMIN_IDLE_SECONDS = 15 * 60
 _ADMIN_ABSOLUTE_SECONDS = 8 * 60 * 60
 _MAX_SECRET_BYTES = 1024
+_PASSKEY_MIN_SECRET_BYTES = 32
+_PASSKEY_MIN_DISTINCT_BYTES = 12
+_HMAC_VERIFIER_SCHEME = "hmac-sha256"
+_HUMAN_KDF_SCHEME = "scrypt-sha256-v1"
+_HUMAN_KDF_SALT_BYTES = 16
+_HUMAN_KDF_N = 2**14
+_HUMAN_KDF_R = 8
+_HUMAN_KDF_P = 1
+_HUMAN_KDF_DKLEN = 32
+_HUMAN_KDF_MAXMEM = 64 * 1024 * 1024
+_BACKOFF_AFTER_FAILURES = 3
+_MAX_FAILED_ATTEMPTS = 20
+_MAX_BACKOFF_SECONDS = 60
+_LOCAL_ADMIN_ACCESS_VERSION = 1
 
 
 class ClockPort(Protocol):
@@ -68,20 +88,34 @@ class _CredentialState:
     factor: LocalCredentialFactor
     capability: LocalCredentialCapability
     verifier_key_id: str
+    verifier_scheme: str
+    verifier_salt: bytes
     verifier_hmac: bytes
     active: bool
     authority_generation: int
+    failed_attempts: int
+    throttle_until: datetime | None
 
 
 @dataclass(frozen=True, slots=True)
 class _GrantState:
     grant_id: UUID
+    household_id: UUID
     subject_id: UUID
     binding: ActionBinding
+    binding_hmac_key_id: str
+    binding_hmac: bytes
     assurance: AssuranceLevel
     assurance_source: _AssuranceSource
     expires_at: datetime
     consumed_at: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
+class _CredentialVerifier:
+    scheme: str
+    salt: bytes
+    digest: bytes
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,9 +153,9 @@ class LocalAuthenticationService:
 
     This is intentionally not WebAuthn, LAN auth, or account auth. It provides
     a durable, local SQLCipher-backed substrate: bounded local secret material
-    is compared only through keyed HMAC, challenges bind exact canonical
-    `ActionBinding` bytes, and grants are consumed at most once inside the
-    caller's mutation transaction.
+    is compared only through verifier digests, challenges bind exact canonical
+    `ActionBinding` bytes with stored HMAC integrity, and grants are consumed
+    at most once inside the caller's mutation transaction.
     """
 
     def __init__(
@@ -129,6 +163,7 @@ class LocalAuthenticationService:
         uow_factory: IdentityUnitOfWorkFactory,
         clock: ClockPort,
         binding_verifier: ActionBindingVerifier,
+        parameter_verifier: ActionParameterBindingVerifier,
         *,
         secret_root: bytes,
         secret_key_id: str,
@@ -138,12 +173,13 @@ class LocalAuthenticationService:
         self._uow_factory = uow_factory
         self._clock = clock
         self._bindings = binding_verifier
+        self._parameters = parameter_verifier
         self._secret_root = _require_hmac_root(secret_root, "auth secret")
         self._secret_key_id = _require_key_id(secret_key_id, "auth secret")
         self._binding_root = _require_hmac_root(binding_root, "auth binding")
         self._binding_key_id = _require_key_id(binding_key_id, "auth binding")
 
-    async def provision_credential(
+    async def _provision_bootstrap_credential(
         self,
         *,
         household_id: UUID,
@@ -152,10 +188,9 @@ class LocalAuthenticationService:
         capability: LocalCredentialCapability,
         secret: str,
     ) -> UUID:
-        _require_local_secret(secret)
         credential_id = uuid4()
         now = self._clock.now()
-        verifier_hmac = self._credential_hmac(
+        verifier = self._credential_verifier(
             credential_id=credential_id,
             household_id=household_id,
             subject_id=subject_id,
@@ -173,7 +208,7 @@ class LocalAuthenticationService:
                     subject_id=subject_id,
                     factor=factor,
                     capability=capability,
-                    verifier_hmac=verifier_hmac,
+                    verifier=verifier,
                     now=now,
                 )
             )
@@ -216,6 +251,7 @@ class LocalAuthenticationService:
                         subject_id=request.subject_id,
                         factor=factor,
                         required_capability=_required_capability(binding.action_name),
+                        now=now,
                     )
                 )
                 credential_id = credential.credential_id
@@ -246,7 +282,11 @@ class LocalAuthenticationService:
     async def verify(self, response: AuthenticationResponse) -> AuthGrant:
         now = self._clock.now()
         async with self._uow_factory() as uow:
-            grant = await self._verify_in_uow(uow, response, now)
+            try:
+                grant = await self._verify_in_uow(uow, response, now)
+            except PermissionError:
+                await uow.commit()
+                raise
             await uow.commit()
         return grant
 
@@ -265,6 +305,25 @@ class LocalAuthenticationService:
     ) -> AdminSessionPrincipal:
         if access_mode != "loopback":
             raise PermissionError("local_admin_access_mode_required")
+        binding = _require_action_binding(binding)
+        if (
+            binding.action_name != "access.change"
+            or binding.resource_type != "access"
+            or binding.resource_id is not None
+            or binding.subject_id is None
+        ):
+            raise PermissionError("local_admin_binding_required")
+        try:
+            self._parameters.require(
+                binding,
+                action_name="access.change",
+                resource_type="access",
+                resource_id=None,
+                actor_id=binding.subject_id,
+                parameters=access_change_parameters(access_mode, _LOCAL_ADMIN_ACCESS_VERSION),
+            )
+        except PermissionError as exc:
+            raise PermissionError("local_admin_parameter_mismatch") from exc
         now = self._clock.now()
         async with self._uow_factory() as uow:
             context = await self.consume_in_uow(uow, grant_id, binding)
@@ -304,7 +363,7 @@ class LocalAuthenticationService:
     ) -> AuthContext:
         supplied = _require_action_binding(binding)
         now = self._clock.now()
-        grant = await uow.run_sync(lambda tx: _load_grant(tx, grant_id))
+        grant = await uow.run_sync(lambda tx: self._load_grant(tx, grant_id))
         if grant is None:
             raise PermissionError("auth_grant_required")
         if grant.consumed_at is not None:
@@ -354,29 +413,30 @@ class LocalAuthenticationService:
             credential = await uow.run_sync(
                 lambda tx: self._load_active_credential(tx, credential_id)
             )
-            expected = self._credential_hmac(
-                credential_id=credential.credential_id,
-                household_id=credential.household_id,
-                subject_id=credential.subject_id,
-                factor=credential.factor,
-                capability=credential.capability,
-                secret=response.response,
-            )
-            if hmac.compare_digest(expected, credential.verifier_hmac):
-                assurance_source = "passkey"
+            _raise_if_throttled(credential, now)
+            if self._verify_credential_response(credential, response.response):
+                await uow.run_sync(
+                    lambda tx: _record_credential_success(
+                        tx,
+                        credential_id=credential.credential_id,
+                    )
+                )
+                assurance_source = cast(_AssuranceSource, credential.factor)
             else:
                 await _deny_challenge(uow, challenge.challenge_id, now)
+                await uow.run_sync(
+                    lambda tx: _record_credential_failure(
+                        tx,
+                        credential=credential,
+                        now=now,
+                    )
+                )
                 raise PermissionError("authentication_response_invalid")
         if (
             challenge.requested_assurance is AssuranceLevel.PASSKEY_VERIFIED
             and assurance_source != "passkey"
         ):
-            await uow.run_sync(
-                lambda tx: tx.exec_driver_sql(
-                    "UPDATE authentication_challenges SET state='denied',verified_at=? WHERE id=?",
-                    (utc_storage(now), str(challenge.challenge_id)),
-                )
-            )
+            await _deny_challenge(uow, challenge.challenge_id, now)
             raise PermissionError("authentication_response_invalid")
         grant_id = uuid4()
         grant = AuthGrant(
@@ -402,7 +462,7 @@ class LocalAuthenticationService:
         subject_id: UUID,
         factor: LocalCredentialFactor,
         capability: LocalCredentialCapability,
-        verifier_hmac: bytes,
+        verifier: _CredentialVerifier,
         now: datetime,
     ) -> None:
         profile = (
@@ -420,9 +480,10 @@ class LocalAuthenticationService:
             raise PermissionError("adult_local_auth_subject_required")
         tx.exec_driver_sql(
             "INSERT INTO auth_credentials "
-            "(id,household_id,subject_id,factor,capability,verifier_key_id,verifier_hmac,"
-            "active,authority_generation,version,created_at,revoked_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,NULL)",
+            "(id,household_id,subject_id,factor,capability,verifier_key_id,verifier_scheme,"
+            "verifier_salt,verifier_hmac,active,authority_generation,version,created_at,"
+            "revoked_at,failed_attempts,throttle_until,last_failed_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,0,NULL,NULL)",
             (
                 str(credential_id),
                 str(household_id),
@@ -430,7 +491,9 @@ class LocalAuthenticationService:
                 factor,
                 capability,
                 self._secret_key_id,
-                verifier_hmac,
+                verifier.scheme,
+                verifier.salt,
+                verifier.digest,
                 1,
                 int(str(profile["authority_generation"])),
                 1,
@@ -446,11 +509,13 @@ class LocalAuthenticationService:
         subject_id: UUID,
         factor: str,
         required_capability: LocalCredentialCapability,
+        now: datetime,
     ) -> _CredentialState:
         row = (
             tx.exec_driver_sql(
                 "SELECT c.id,c.household_id,c.subject_id,c.factor,c.capability,c.verifier_key_id,"
-                "c.verifier_hmac,c.active,c.authority_generation "
+                "c.verifier_scheme,c.verifier_salt,c.verifier_hmac,c.active,"
+                "c.authority_generation,c.failed_attempts,c.throttle_until "
                 "FROM auth_credentials c "
                 "JOIN subjects s ON s.id=c.subject_id AND s.household_id=c.household_id "
                 "WHERE c.household_id=? AND c.subject_id=? AND c.factor=? AND c.active=1 "
@@ -466,6 +531,7 @@ class LocalAuthenticationService:
         credential = _credential_from_row(cast(Mapping[str, Any], row))
         if credential.capability not in {required_capability, "owner_admin"}:
             raise PermissionError("local_credential_capability_mismatch")
+        _raise_if_throttled(credential, now)
         return credential
 
     def _insert_challenge(
@@ -522,6 +588,11 @@ class LocalAuthenticationService:
         if row is None:
             raise PermissionError("authentication_challenge_required")
         challenge = _challenge_from_row(cast(Mapping[str, Any], row))
+        self._require_binding_integrity(
+            challenge.binding,
+            challenge.binding_hmac_key_id,
+            challenge.binding_hmac,
+        )
         if challenge.state == "verified":
             existing = (
                 tx.exec_driver_sql(
@@ -535,8 +606,13 @@ class LocalAuthenticationService:
                 .one_or_none()
             )
             if existing is not None and existing["consumed_at"] is None:
-                expires_at = parse_utc_storage(str(existing["expires_at"]))
-                if expires_at > now:
+                existing_grant = _grant_from_row(cast(Mapping[str, Any], existing))
+                self._require_binding_integrity(
+                    existing_grant.binding,
+                    existing_grant.binding_hmac_key_id,
+                    existing_grant.binding_hmac,
+                )
+                if existing_grant.expires_at > now:
                     raise PermissionError("authentication_challenge_already_verified")
         if challenge.state != "open":
             raise PermissionError("authentication_challenge_not_open")
@@ -556,7 +632,8 @@ class LocalAuthenticationService:
         row = (
             tx.exec_driver_sql(
                 "SELECT id,household_id,subject_id,factor,capability,verifier_key_id,"
-                "verifier_hmac,active,authority_generation "
+                "verifier_scheme,verifier_salt,verifier_hmac,active,authority_generation,"
+                "failed_attempts,throttle_until "
                 "FROM auth_credentials WHERE id=? AND active=1",
                 (str(credential_id),),
             )
@@ -575,11 +652,13 @@ class LocalAuthenticationService:
         grant: AuthGrant,
         now: datetime,
     ) -> None:
-        tx.exec_driver_sql(
+        changed = tx.exec_driver_sql(
             "UPDATE authentication_challenges SET state='verified',verified_at=? "
             "WHERE id=? AND state='open'",
             (utc_storage(now), str(challenge.challenge_id)),
-        )
+        ).rowcount
+        if changed != 1:
+            raise PermissionError("authentication_challenge_not_open")
         tx.exec_driver_sql(
             "INSERT INTO authentication_grants "
             "(id,challenge_id,household_id,subject_id,binding_json,binding_hmac_key_id,"
@@ -600,7 +679,80 @@ class LocalAuthenticationService:
             ),
         )
 
-    def _credential_hmac(
+    def _credential_verifier(
+        self,
+        *,
+        credential_id: UUID,
+        household_id: UUID,
+        subject_id: UUID,
+        factor: LocalCredentialFactor,
+        capability: LocalCredentialCapability,
+        secret: str,
+    ) -> _CredentialVerifier:
+        secret = _require_local_secret(secret, factor=factor)
+        if factor in {"pin", "recovery"}:
+            salt = secrets.token_bytes(_HUMAN_KDF_SALT_BYTES)
+            return _CredentialVerifier(
+                scheme=_HUMAN_KDF_SCHEME,
+                salt=salt,
+                digest=self._credential_scrypt(
+                    credential_id=credential_id,
+                    household_id=household_id,
+                    subject_id=subject_id,
+                    factor=factor,
+                    capability=capability,
+                    secret=secret,
+                    salt=salt,
+                ),
+            )
+        return _CredentialVerifier(
+            scheme=_HMAC_VERIFIER_SCHEME,
+            salt=b"",
+            digest=self._credential_hmac(
+                credential_id=credential_id,
+                household_id=household_id,
+                subject_id=subject_id,
+                factor=factor,
+                capability=capability,
+                secret=secret,
+            ),
+        )
+
+    def _verify_credential_response(self, credential: _CredentialState, secret: str) -> bool:
+        if credential.verifier_key_id != self._secret_key_id:
+            raise PermissionError("local_credential_key_mismatch")
+        try:
+            secret = _require_local_secret(secret, factor=credential.factor)
+        except ValueError:
+            return False
+        if credential.verifier_scheme == _HMAC_VERIFIER_SCHEME:
+            if credential.verifier_salt != b"":
+                raise ValueError("auth credential verifier corrupt")
+            expected = self._credential_hmac(
+                credential_id=credential.credential_id,
+                household_id=credential.household_id,
+                subject_id=credential.subject_id,
+                factor=credential.factor,
+                capability=credential.capability,
+                secret=secret,
+            )
+        elif credential.verifier_scheme == _HUMAN_KDF_SCHEME:
+            if len(credential.verifier_salt) != _HUMAN_KDF_SALT_BYTES:
+                raise ValueError("auth credential verifier corrupt")
+            expected = self._credential_scrypt(
+                credential_id=credential.credential_id,
+                household_id=credential.household_id,
+                subject_id=credential.subject_id,
+                factor=credential.factor,
+                capability=credential.capability,
+                secret=secret,
+                salt=credential.verifier_salt,
+            )
+        else:
+            raise ValueError("auth credential verifier corrupt")
+        return hmac.compare_digest(expected, credential.verifier_hmac)
+
+    def _credential_body(
         self,
         *,
         credential_id: UUID,
@@ -610,7 +762,7 @@ class LocalAuthenticationService:
         capability: LocalCredentialCapability,
         secret: str,
     ) -> bytes:
-        body = rfc8785.dumps(
+        return rfc8785.dumps(
             cast(
                 Rfc8785Value,
                 {
@@ -623,7 +775,60 @@ class LocalAuthenticationService:
                 },
             )
         )
+
+    def _credential_hmac(
+        self,
+        *,
+        credential_id: UUID,
+        household_id: UUID,
+        subject_id: UUID,
+        factor: LocalCredentialFactor,
+        capability: LocalCredentialCapability,
+        secret: str,
+    ) -> bytes:
+        body = self._credential_body(
+            credential_id=credential_id,
+            household_id=household_id,
+            subject_id=subject_id,
+            factor=factor,
+            capability=capability,
+            secret=secret,
+        )
         return hmac.new(self._secret_root, b"auth.credential\0" + body, "sha256").digest()
+
+    def _credential_scrypt(
+        self,
+        *,
+        credential_id: UUID,
+        household_id: UUID,
+        subject_id: UUID,
+        factor: LocalCredentialFactor,
+        capability: LocalCredentialCapability,
+        secret: str,
+        salt: bytes,
+    ) -> bytes:
+        body = self._credential_body(
+            credential_id=credential_id,
+            household_id=household_id,
+            subject_id=subject_id,
+            factor=factor,
+            capability=capability,
+            secret=secret,
+        )
+        peppered = hmac.new(
+            self._secret_root,
+            b"auth.credential.scrypt\0" + body,
+            "sha256",
+        ).digest()
+        return hashlib.scrypt(
+            peppered,
+            salt=salt,
+            n=_HUMAN_KDF_N,
+            r=_HUMAN_KDF_R,
+            p=_HUMAN_KDF_P,
+            maxmem=_HUMAN_KDF_MAXMEM,
+            dklen=_HUMAN_KDF_DKLEN,
+        )
 
     def _binding_hmac(self, binding: ActionBinding) -> bytes:
         return hmac.new(
@@ -631,6 +836,62 @@ class LocalAuthenticationService:
             b"auth.binding\0" + canonical_bytes(binding),
             "sha256",
         ).digest()
+
+    def _require_binding_integrity(
+        self,
+        binding: ActionBinding,
+        binding_hmac_key_id: str,
+        binding_hmac: bytes,
+    ) -> None:
+        if binding_hmac_key_id != self._binding_key_id:
+            raise PermissionError("auth_binding_key_mismatch")
+        if not hmac.compare_digest(self._binding_hmac(binding), binding_hmac):
+            raise PermissionError("auth_binding_hmac_invalid")
+
+    def _load_grant(self, tx: UnitOfWorkProtocol, grant_id: UUID) -> _GrantState | None:
+        row = (
+            tx.exec_driver_sql(
+                "SELECT id,household_id,subject_id,binding_json,binding_hmac_key_id,"
+                "binding_hmac,assurance,assurance_source,expires_at,consumed_at "
+                "FROM authentication_grants WHERE id=?",
+                (str(grant_id),),
+            )
+            .mappings()
+            .one_or_none()
+        )
+        if row is None:
+            return None
+        grant = _grant_from_row(cast(Mapping[str, Any], row))
+        self._require_binding_integrity(
+            grant.binding,
+            grant.binding_hmac_key_id,
+            grant.binding_hmac,
+        )
+        return grant
+
+
+class LocalCredentialBootstrapService:
+    """Offline/test bootstrap seeder; deliberately not wired into production services."""
+
+    def __init__(self, authentication: LocalAuthenticationService) -> None:
+        self._authentication = authentication
+
+    async def provision_credential(
+        self,
+        *,
+        household_id: UUID,
+        subject_id: UUID,
+        factor: LocalCredentialFactor,
+        capability: LocalCredentialCapability,
+        secret: str,
+    ) -> UUID:
+        return await self._authentication._provision_bootstrap_credential(
+            household_id=household_id,
+            subject_id=subject_id,
+            factor=factor,
+            capability=capability,
+            secret=secret,
+        )
 
 
 def _require_hmac_root(value: object, label: str) -> bytes:
@@ -645,12 +906,19 @@ def _require_key_id(value: object, label: str) -> str:
     return value
 
 
-def _require_local_secret(value: object) -> str:
+def _require_local_secret(value: object, *, factor: LocalCredentialFactor) -> str:
     if type(value) is not str:
         raise ValueError("local auth secret must be text")
     encoded = value.encode("utf-8")
-    if not 8 <= len(encoded) <= _MAX_SECRET_BYTES or value != value.strip():
+    if value != value.strip():
         raise ValueError("local auth secret must be bounded canonical text")
+    minimum = _PASSKEY_MIN_SECRET_BYTES if factor == "passkey" else 8
+    if not minimum <= len(encoded) <= _MAX_SECRET_BYTES:
+        if factor == "passkey":
+            raise ValueError("passkey secret must be high entropy material")
+        raise ValueError("local auth secret must be bounded canonical text")
+    if factor == "passkey" and len(set(encoded)) < _PASSKEY_MIN_DISTINCT_BYTES:
+        raise ValueError("passkey secret must be high entropy material")
     return value
 
 
@@ -664,12 +932,7 @@ def _uuid(value: object, reason: str) -> UUID:
 
 
 def _binding_from_blob(value: object) -> ActionBinding:
-    if isinstance(value, memoryview):
-        raw = value.tobytes()
-    elif isinstance(value, bytes):
-        raw = value
-    else:
-        raise ValueError("auth binding corrupt")
+    raw = _bytes_from_blob(value, "auth binding corrupt")
     return parse_contract_json(ActionBinding, raw, max_bytes=8192, require_canonical=True)
 
 
@@ -680,15 +943,22 @@ def _require_action_binding(value: object) -> ActionBinding:
 
 
 def _credential_from_row(row: Mapping[str, Any]) -> _CredentialState:
-    hmac_value = row["verifier_hmac"]
-    if isinstance(hmac_value, memoryview):
-        verifier_hmac = hmac_value.tobytes()
-    elif isinstance(hmac_value, bytes):
-        verifier_hmac = hmac_value
-    else:
-        raise ValueError("auth credential verifier corrupt")
+    verifier_hmac = _bytes_from_blob(row["verifier_hmac"], "auth credential verifier corrupt")
     if len(verifier_hmac) != 32:
         raise ValueError("auth credential verifier corrupt")
+    verifier_salt = _bytes_from_blob(row["verifier_salt"], "auth credential verifier corrupt")
+    verifier_scheme = str(row["verifier_scheme"])
+    if verifier_scheme == _HMAC_VERIFIER_SCHEME:
+        if verifier_salt != b"":
+            raise ValueError("auth credential verifier corrupt")
+    elif verifier_scheme == _HUMAN_KDF_SCHEME:
+        if len(verifier_salt) != _HUMAN_KDF_SALT_BYTES:
+            raise ValueError("auth credential verifier corrupt")
+    else:
+        raise ValueError("auth credential verifier corrupt")
+    throttle_until = (
+        None if row["throttle_until"] is None else parse_utc_storage(str(row["throttle_until"]))
+    )
     return _CredentialState(
         credential_id=_uuid(row["id"], "auth credential id corrupt"),
         household_id=_uuid(row["household_id"], "auth credential household corrupt"),
@@ -696,20 +966,18 @@ def _credential_from_row(row: Mapping[str, Any]) -> _CredentialState:
         factor=cast(LocalCredentialFactor, str(row["factor"])),
         capability=cast(LocalCredentialCapability, str(row["capability"])),
         verifier_key_id=str(row["verifier_key_id"]),
+        verifier_scheme=verifier_scheme,
+        verifier_salt=verifier_salt,
         verifier_hmac=verifier_hmac,
         active=int(str(row["active"])) == 1,
         authority_generation=int(str(row["authority_generation"])),
+        failed_attempts=int(str(row["failed_attempts"])),
+        throttle_until=throttle_until,
     )
 
 
 def _challenge_from_row(row: Mapping[str, Any]) -> _ChallengeState:
-    hmac_value = row["binding_hmac"]
-    if isinstance(hmac_value, memoryview):
-        binding_hmac = hmac_value.tobytes()
-    elif isinstance(hmac_value, bytes):
-        binding_hmac = hmac_value
-    else:
-        raise ValueError("auth challenge hmac corrupt")
+    binding_hmac = _bytes_from_blob(row["binding_hmac"], "auth challenge hmac corrupt")
     if len(binding_hmac) != 32:
         raise ValueError("auth challenge hmac corrupt")
     return _ChallengeState(
@@ -735,28 +1003,74 @@ def _challenge_from_row(row: Mapping[str, Any]) -> _ChallengeState:
     )
 
 
-def _load_grant(tx: UnitOfWorkProtocol, grant_id: UUID) -> _GrantState | None:
-    row = (
-        tx.exec_driver_sql(
-            "SELECT id,subject_id,binding_json,assurance,assurance_source,expires_at,consumed_at "
-            "FROM authentication_grants WHERE id=?",
-            (str(grant_id),),
-        )
-        .mappings()
-        .one_or_none()
-    )
-    if row is None:
-        return None
+def _grant_from_row(row: Mapping[str, Any]) -> _GrantState:
+    binding_hmac = _bytes_from_blob(row["binding_hmac"], "auth grant hmac corrupt")
+    if len(binding_hmac) != 32:
+        raise ValueError("auth grant hmac corrupt")
     return _GrantState(
         grant_id=_uuid(row["id"], "auth grant id corrupt"),
+        household_id=_uuid(row["household_id"], "auth grant household corrupt"),
         subject_id=_uuid(row["subject_id"], "auth grant subject corrupt"),
         binding=_binding_from_blob(row["binding_json"]),
+        binding_hmac_key_id=str(row["binding_hmac_key_id"]),
+        binding_hmac=binding_hmac,
         assurance=AssuranceLevel(str(row["assurance"])),
         assurance_source=cast(_AssuranceSource, str(row["assurance_source"])),
         expires_at=parse_utc_storage(str(row["expires_at"])),
         consumed_at=(
             None if row["consumed_at"] is None else parse_utc_storage(str(row["consumed_at"]))
         ),
+    )
+
+
+def _bytes_from_blob(value: object, reason: str) -> bytes:
+    if isinstance(value, memoryview):
+        return value.tobytes()
+    if isinstance(value, bytes):
+        return value
+    raise ValueError(reason)
+
+
+def _raise_if_throttled(credential: _CredentialState, now: datetime) -> None:
+    if credential.throttle_until is not None and credential.throttle_until > now:
+        raise PermissionError("local_credential_throttled")
+
+
+def _record_credential_failure(
+    tx: UnitOfWorkProtocol,
+    *,
+    credential: _CredentialState,
+    now: datetime,
+) -> None:
+    failed_attempts = min(credential.failed_attempts + 1, _MAX_FAILED_ATTEMPTS)
+    throttle_until: datetime | None = None
+    if failed_attempts >= _BACKOFF_AFTER_FAILURES:
+        backoff_seconds = min(
+            2 ** (failed_attempts - _BACKOFF_AFTER_FAILURES),
+            _MAX_BACKOFF_SECONDS,
+        )
+        throttle_until = now + timedelta(seconds=backoff_seconds)
+    tx.exec_driver_sql(
+        "UPDATE auth_credentials SET failed_attempts=?,throttle_until=?,last_failed_at=? "
+        "WHERE id=? AND active=1",
+        (
+            failed_attempts,
+            None if throttle_until is None else utc_storage(throttle_until),
+            utc_storage(now),
+            str(credential.credential_id),
+        ),
+    )
+
+
+def _record_credential_success(
+    tx: UnitOfWorkProtocol,
+    *,
+    credential_id: UUID,
+) -> None:
+    tx.exec_driver_sql(
+        "UPDATE auth_credentials SET failed_attempts=0,throttle_until=NULL,last_failed_at=NULL "
+        "WHERE id=? AND active=1",
+        (str(credential_id),),
     )
 
 
@@ -812,13 +1126,14 @@ async def _deny_challenge(
     challenge_id: UUID,
     now: datetime,
 ) -> None:
-    await uow.run_sync(
-        lambda tx: tx.exec_driver_sql(
+    def deny(tx: UnitOfWorkProtocol) -> None:
+        tx.exec_driver_sql(
             "UPDATE authentication_challenges SET state='denied',verified_at=? "
             "WHERE id=? AND state='open'",
             (utc_storage(now), str(challenge_id)),
         )
-    )
+
+    await uow.run_sync(deny)
 
 
 def _revoke_local_auth_authorities(

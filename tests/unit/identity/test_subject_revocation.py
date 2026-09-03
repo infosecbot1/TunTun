@@ -22,7 +22,6 @@ from tuntun_core.services.identity.subject_revocation import (
     SubjectRevocationEvent,
 )
 from tuntun_core.services.identity.subject_revocation_handlers import (
-    ActionAuthorityRevocationHandler,
     DeferredEffect,
     DownstreamEffectReceipt,
     EffectClaim,
@@ -245,22 +244,29 @@ async def test_not_installed_subject_authority_handler_requires_exact_absent_cap
             owning_revision="0005_memory",
         )
 
-    handler = NotInstalledSubjectAuthorityHandler(
-        stage,
-        family="memory_authorities",
-        owning_revision="0005_memory",
-    )
+    for family, owning_revision in (
+        ("action_authorities", "0004_authentication"),
+        ("memory_authorities", "0005_memory"),
+    ):
+        handler = NotInstalledSubjectAuthorityHandler(
+            stage,
+            family=family,
+            owning_revision=owning_revision,
+        )
 
-    await handler.revoke_in_uow(
-        uow,
-        household_id=uuid4(),
-        subject_id=uuid4(),
-        through_generation=3,
-        reason="profile_revoked",
-        now=NOW,
-    )
+        await handler.revoke_in_uow(
+            uow,
+            household_id=uuid4(),
+            subject_id=uuid4(),
+            through_generation=3,
+            reason="profile_revoked",
+            now=NOW,
+        )
 
-    assert stage.async_calls == [(uow, "memory_authorities", "0005_memory")]
+    assert stage.async_calls == [
+        (uow, "action_authorities", "0004_authentication"),
+        (uow, "memory_authorities", "0005_memory"),
+    ]
 
 
 @pytest.mark.asyncio
@@ -660,62 +666,45 @@ async def test_not_installed_post_commit_handler_checks_absent_schema_before_rec
     stage = RecordingStage()
     event_id = uuid4()
     subject_id = uuid4()
-    key = uuid5(event_id, "memory_authorities")
-    effects = FakeEffects(EffectClaim("acquired", uuid4(), key, 2, NOW + timedelta(seconds=30)))
     with pytest.raises(ValueError, match="closed not-installed revocation family required"):
         NotInstalledAuthorityRevocationHandler(
-            effects,
+            FakeEffects(),
             LeaseHeartbeatRunner(ImmediateClock()),
             stage,
             family="action_authorities",
             owning_revision="0005_memory",
         )
-    handler = NotInstalledAuthorityRevocationHandler(
-        effects,
-        LeaseHeartbeatRunner(ImmediateClock()),
-        stage,
-        family="memory_authorities",
-        owning_revision="0005_memory",
-    )
 
-    disposition = await handler.reconcile_started_once(
-        event_id=event_id,
-        subject_id=subject_id,
-        through_generation=1,
-        idempotency_key=key,
-        lease_owner=uuid4(),
-        now=NOW,
-    )
+    for family, owning_revision in (
+        ("action_authorities", "0004_authentication"),
+        ("memory_authorities", "0005_memory"),
+    ):
+        key = uuid5(event_id, family)
+        effects = FakeEffects(EffectClaim("acquired", uuid4(), key, 2, NOW + timedelta(seconds=30)))
+        handler = NotInstalledAuthorityRevocationHandler(
+            effects,
+            LeaseHeartbeatRunner(ImmediateClock()),
+            stage,
+            family=family,
+            owning_revision=owning_revision,
+        )
 
-    assert disposition == "not_installed_no_authority"
-    assert stage.sync_calls == [("memory_authorities", "0005_memory")]
-    assert effects.completed_calls[0].subject_id == subject_id
+        disposition = await handler.reconcile_started_once(
+            event_id=event_id,
+            subject_id=subject_id,
+            through_generation=1,
+            idempotency_key=key,
+            lease_owner=uuid4(),
+            now=NOW,
+        )
 
+        assert disposition == "not_installed_no_authority"
+        assert effects.completed_calls[0].subject_id == subject_id
 
-@pytest.mark.asyncio
-async def test_action_authority_post_commit_handler_records_local_noop_once() -> None:
-    event_id = uuid4()
-    subject_id = uuid4()
-    key = uuid5(event_id, "action_authorities")
-    effects = FakeEffects(EffectClaim("acquired", uuid4(), key, 2, NOW + timedelta(seconds=30)))
-    handler = ActionAuthorityRevocationHandler(
-        effects,
-        LeaseHeartbeatRunner(ImmediateClock()),
-    )
-
-    disposition = await handler.reconcile_started_once(
-        event_id=event_id,
-        subject_id=subject_id,
-        through_generation=1,
-        idempotency_key=key,
-        lease_owner=uuid4(),
-        now=NOW,
-    )
-
-    assert disposition == "none_open"
-    receipt = effects.completed_calls[0]
-    assert receipt.family == "action_authorities"
-    assert receipt.subject_id == subject_id
+    assert stage.sync_calls == [
+        ("action_authorities", "0004_authentication"),
+        ("memory_authorities", "0005_memory"),
+    ]
 
 
 def test_absent_search_post_commit_handler_reports_stage_match_and_noop_receipt() -> None:

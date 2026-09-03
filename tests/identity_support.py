@@ -108,7 +108,6 @@ from tuntun_core.services.identity.subject_revocation import (
     SubjectRevocationEvent,
 )
 from tuntun_core.services.identity.subject_revocation_handlers import (
-    ActionAuthorityRevocationHandler,
     EffectRepositoryPort,
     LeaseHeartbeatRunner,
     NotInstalledAuthorityRevocationHandler,
@@ -4410,9 +4409,12 @@ def _runtime_from_engine(
             identity_uow_factory,
             feature_state="present",
         ),
-        "action_authorities": ActionAuthorityRevocationHandler(
+        "action_authorities": NotInstalledAuthorityRevocationHandler(
             effects,
             heartbeats,
+            stage,
+            family="action_authorities",
+            owning_revision="0004_authentication",
         ),
         "memory_authorities": NotInstalledAuthorityRevocationHandler(
             effects,
