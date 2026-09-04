@@ -134,17 +134,50 @@ def component_receipt_matches_request(
     request: PrivacyComponentAckRequest,
     receipt: PrivacyComponentAckReceipt,
 ) -> bool:
-    if (
-        type(request) is not PrivacyComponentAckRequest
-        or type(receipt) is not PrivacyComponentAckReceipt
-    ):
+    try:
+        require_component_receipt_matches_request(request, receipt)
+    except (RuntimeError, TypeError):
         return False
-    return (
-        receipt.job_id == request.job_id
-        and receipt.component_code == request.component_code
-        and receipt.authority_generation == request.authority_generation
-        and hmac.compare_digest(receipt.idempotency_key, request.idempotency_key)
-    )
+    return True
+
+
+def require_component_receipt_matches_request(
+    request: PrivacyComponentAckRequest,
+    receipt: PrivacyComponentAckReceipt,
+) -> None:
+    if type(request) is not PrivacyComponentAckRequest:
+        raise TypeError("privacy_component_ack_request_contract_mismatch")
+    if type(receipt) is not PrivacyComponentAckReceipt:
+        raise RuntimeError("privacy_component_ack_receipt_contract_mismatch")
+    if (
+        receipt.job_id != request.job_id
+        or receipt.component_code != request.component_code
+        or receipt.authority_generation != request.authority_generation
+        or not hmac.compare_digest(receipt.idempotency_key, request.idempotency_key)
+    ):
+        raise RuntimeError("privacy_component_ack_receipt_scope_mismatch")
+    if type(receipt.downstream_receipt_id) is not UUID:
+        raise TypeError("privacy downstream receipt id must be exact UUID")
+    if request.component_code == "reachy":
+        require_reachy_safety_receipt(request, receipt.reachy_safety_receipt)
+
+
+def require_reachy_safety_receipt(
+    request: PrivacyComponentAckRequest,
+    receipt: SafetyReceipt | None,
+) -> None:
+    if type(request) is not PrivacyComponentAckRequest:
+        raise TypeError("privacy_component_ack_request_contract_mismatch")
+    if type(receipt) is not SafetyReceipt:
+        raise RuntimeError("privacy_reachy_safety_receipt_incomplete")
+    if receipt.turn_id != request.turn_id:
+        raise RuntimeError("privacy_reachy_safety_receipt_binding_mismatch")
+    if (
+        receipt.playback_stopped is not True
+        or receipt.motion_stopped is not True
+        or receipt.buffers_cleared is not True
+    ):
+        raise RuntimeError("privacy_reachy_safety_receipt_incomplete")
 
 
 class PrivacyComponentAckPort(Protocol):
@@ -223,10 +256,5 @@ class PrivacyComponentReconciler:
         except KeyError as error:
             raise RuntimeError("privacy_component_ack_port_missing") from error
         receipt = await port.acknowledge_privacy_component(request)
-        if type(receipt) is not PrivacyComponentAckReceipt:
-            raise RuntimeError("privacy_component_ack_receipt_contract_mismatch")
-        if not component_receipt_matches_request(request, receipt):
-            raise RuntimeError("privacy_component_ack_receipt_scope_mismatch")
-        if type(receipt.downstream_receipt_id) is not UUID:
-            raise TypeError("privacy downstream receipt id must be exact UUID")
+        require_component_receipt_matches_request(request, receipt)
         return receipt

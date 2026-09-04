@@ -16,6 +16,7 @@ from tuntun_core.services.budget.reconciler import ExpiredBudgetReconciler
 from tuntun_core.services.identity.subject_revocation_processor import POST_COMMIT_FAMILIES
 from tuntun_core.services.sessions.turn_coordinator import TurnCoordinator
 from tuntun_core.services.storage_time import utc_storage
+from tuntun_core.workers.privacy_post_response_worker import PrivacyRecoveryDeferred
 
 
 async def shutdown(coordinator: TurnCoordinator) -> None:
@@ -472,6 +473,133 @@ class BudgetReconciliationSupervisor:
             self._failure_code = "startup:stop_from_start_task"
             raise RuntimeError("budget_reconciliation_stop_from_start_task")
         primary = await self._stop_cleanup_uninterrupted(caller_task)
+        if primary is not None:
+            raise primary
+
+
+class PrivacyPostResponseLifecycle:
+    """Readiness boundary for the privacy post-response worker."""
+
+    def __init__(
+        self,
+        *,
+        worker: Any,
+        max_safe_backlog: int = 10_000,
+    ) -> None:
+        self.worker = worker
+        self._max_safe_backlog = max_safe_backlog
+        self._stop = asyncio.Event()
+        self._worker_task: asyncio.Task[None] | None = None
+        self._ready = False
+        self._failure_code: str | None = "not_started"
+
+    def _backlog_size(self) -> int:
+        size = self.worker.unsafe_backlog_size()
+        if type(size) is not int or size < 0:
+            raise RuntimeError("privacy_post_response_backlog_unsafe")
+        return size
+
+    def _require_worker_health_snapshot(self) -> None:
+        require_snapshot = getattr(self.worker, "require_healthy_snapshot", None)
+        if callable(require_snapshot):
+            require_snapshot()
+
+    def _on_worker_fatal(self, error: BaseException) -> None:
+        self._ready = False
+        self._failure_code = f"worker:{type(error).__name__}"
+
+    async def _sleep_recovery_deferral(self) -> None:
+        clock = getattr(self.worker, "clock", None)
+        sleep = getattr(clock, "sleep", None)
+        if callable(sleep):
+            await sleep(1.0)
+            return
+        await asyncio.sleep(0)
+
+    async def start(self) -> None:
+        if self._worker_task is not None:
+            raise RuntimeError("privacy_post_response_already_started")
+        self._ready = False
+        self._failure_code = "starting"
+        if not getattr(self.worker, "available", False):
+            self._failure_code = "worker_unavailable"
+            raise RuntimeError("privacy_post_response_unhealthy")
+        if self._backlog_size() > self._max_safe_backlog:
+            self._failure_code = "backlog_unsafe"
+            raise RuntimeError("privacy_post_response_backlog_unsafe")
+        while True:
+            try:
+                await self.worker.recover_before_ready()
+            except PrivacyRecoveryDeferred:
+                self._failure_code = "recovery_deferred"
+                await self._sleep_recovery_deferral()
+                continue
+            except BaseException as error:
+                self._failure_code = f"recovery:{type(error).__name__}"
+                raise RuntimeError("privacy_post_response_recovery_failed") from error
+            break
+        if self._backlog_size() != 0:
+            self._failure_code = "backlog_outstanding"
+            raise RuntimeError("privacy_post_response_backlog_unsafe")
+        self._require_worker_health_snapshot()
+        self._stop = asyncio.Event()
+        self._worker_task = asyncio.create_task(
+            self.worker.run_periodically(self._stop, self._on_worker_fatal),
+            name="privacy-post-response-worker",
+        )
+        self._worker_task.add_done_callback(self._observe_worker_done)
+        await asyncio.sleep(0)
+        if self._worker_task.done():
+            self._failure_code = "worker:unexpected_exit"
+            raise RuntimeError("privacy_post_response_unhealthy")
+        self._failure_code = None
+        self._ready = True
+
+    def _observe_worker_done(self, task: asyncio.Task[None]) -> None:
+        self._ready = False
+        try:
+            task.result()
+        except asyncio.CancelledError:
+            if not self._stop.is_set():
+                self._failure_code = "worker:unexpected_cancel"
+        except BaseException as error:
+            if self._failure_code is None:
+                self._failure_code = f"worker:{type(error).__name__}"
+        else:
+            if not self._stop.is_set():
+                self._failure_code = "worker:unexpected_exit"
+
+    def require_ready(self) -> None:
+        if (
+            not self._ready
+            or self._failure_code is not None
+            or self._worker_task is None
+            or self._worker_task.done()
+            or not getattr(self.worker, "available", False)
+            or self._backlog_size() != 0
+        ):
+            raise RuntimeError("privacy_post_response_unhealthy")
+        self._require_worker_health_snapshot()
+
+    async def stop(self) -> None:
+        self._ready = False
+        self._stop.set()
+        primary: BaseException | None = None
+        worker_task = self._worker_task
+        if worker_task is not None:
+            worker_task.cancel()
+            result = (await asyncio.gather(worker_task, return_exceptions=True))[0]
+            if isinstance(result, BaseException) and not isinstance(
+                result,
+                asyncio.CancelledError,
+            ):
+                primary = result
+        try:
+            await self.worker.shutdown_drain()
+        except BaseException as error:
+            primary = error
+        self._worker_task = None
+        self._failure_code = "not_started"
         if primary is not None:
             raise primary
 

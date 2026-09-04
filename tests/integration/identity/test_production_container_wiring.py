@@ -24,7 +24,10 @@ from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFac
 from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
 from tuntun_core.adapters.sqlcipher.timer_repository import SqlTimerRepository
 from tuntun_core.bootstrap.action_memory import ActionMemoryRuntime, ProductionActionReceiptFactory
-from tuntun_core.bootstrap.container import ProductionContainer
+from tuntun_core.bootstrap.container import (
+    PrivacyPostResponseProductionRuntime,
+    ProductionContainer,
+)
 from tuntun_core.bootstrap.timers import (
     TimerRuntime,
     TimerRuntimeSupervisor,
@@ -201,6 +204,7 @@ def _build_production_container(
     clock,
     reachy: _ReachyStartupSafety | None = None,
     timer_prompt_player: _UnusedTimerPromptPlayer | None = None,
+    privacy_post_response_enabled: bool = False,
 ) -> ProductionContainer:
     _ensure_timer_schema(async_uow_factory)
     return ProductionContainer.build(
@@ -217,6 +221,7 @@ def _build_production_container(
         runtime_provider_identities=_RuntimeProviderIdentities(),
         budget_evidence=_budget_evidence(clock),
         provider_defaults_path=_provider_defaults_path(tmp_path),
+        privacy_post_response_enabled=privacy_post_response_enabled,
     )
 
 
@@ -234,6 +239,26 @@ def test_production_container_build_requires_action_registry_boundary() -> None:
     assert "action_provider_registry" not in parameters
     assert "action_receipts" not in parameters
     assert parameters["timer_prompt_player"].default is inspect.Parameter.empty
+
+
+@pytest.mark.asyncio
+async def test_production_container_privacy_enabled_fails_closed_without_required_adapters(
+    migrated_sqlcipher_engine,
+    clock,
+    tmp_path: Path,
+) -> None:
+    async_uow_factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
+    with pytest.raises(
+        RuntimeError,
+        match="privacy_post_response_production_adapters_missing",
+    ):
+        _build_production_container(
+            tmp_path=tmp_path,
+            async_uow_factory=async_uow_factory,
+            clock=clock,
+            privacy_post_response_enabled=True,
+        )
+    await async_uow_factory.aclose()
 
 
 @pytest.mark.asyncio
@@ -940,6 +965,219 @@ async def test_production_container_starts_foundation_before_timer_and_stops_in_
         "timer.stop",
         "budget.stop",
         "identity.stop:True",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_production_container_orders_privacy_after_foundation_and_before_timer() -> None:
+    events: list[str] = []
+    lease = object()
+    reconciler = object()
+
+    class _StartupRecovery:
+        def __init__(self, process_lease) -> None:
+            self.process_lease = process_lease
+
+    startup_turn_recovery = _StartupRecovery(lease)
+
+    class _BudgetLifecycle:
+        def __init__(self, reconciler_, startup_turn_recovery_) -> None:
+            self.reconciler = reconciler_
+            self.startup_recovery = startup_turn_recovery_
+
+        async def start(self) -> None:
+            events.append("budget.start")
+
+        async def stop(self) -> None:
+            events.append("budget.stop")
+
+        def require_ready(self) -> None:
+            events.append("budget.ready")
+
+    class _IdentityLifecycle:
+        identity = object()
+
+        async def start(self) -> None:
+            events.append("identity.start")
+
+        async def stop(self, *, close_factory: bool = True) -> None:
+            events.append(f"identity.stop:{close_factory}")
+
+        def require_ready(self) -> None:
+            events.append("identity.ready")
+
+    class _PrivacyLifecycle:
+        async def start(self) -> None:
+            events.append("privacy.start")
+
+        async def stop(self) -> None:
+            events.append("privacy.stop")
+
+        def require_ready(self) -> None:
+            events.append("privacy.ready")
+
+    class _TimerLifecycle:
+        runtime = object()
+
+        async def start(self) -> None:
+            events.append("timer.start")
+
+        async def stop(self) -> None:
+            events.append("timer.stop")
+
+        def require_ready(self) -> None:
+            events.append("timer.ready")
+
+    budget_lifecycle = _BudgetLifecycle(reconciler, startup_turn_recovery)
+    identity_lifecycle = _IdentityLifecycle()
+    privacy_lifecycle = _PrivacyLifecycle()
+    timer_lifecycle = _TimerLifecycle()
+    privacy_runtime = PrivacyPostResponseProductionRuntime(
+        authority=object(),
+        finish_registry=object(),
+        job_repository=object(),
+        component_reconciler=object(),
+        worker=object(),
+        supervisor=object(),
+        lifecycle=privacy_lifecycle,
+    )
+    production = ProductionContainer(
+        core=object(),
+        turn_coordinator=None,
+        session_manager=None,
+        core_process_lease=lease,
+        budget_reconciler=reconciler,
+        startup_turn_recovery=startup_turn_recovery,
+        budget_lifecycle=budget_lifecycle,
+        task1_identity=identity_lifecycle.identity,
+        identity_lifecycle=identity_lifecycle,
+        privacy_post_response=privacy_runtime,
+        timer_runtime=timer_lifecycle.runtime,
+        timer_lifecycle=timer_lifecycle,
+    )
+
+    assert production.readiness_dependencies == (
+        identity_lifecycle,
+        budget_lifecycle,
+        privacy_lifecycle,
+        timer_lifecycle,
+    )
+
+    await production.start()
+    await production.stop()
+
+    assert events == [
+        "identity.start",
+        "budget.start",
+        "privacy.start",
+        "timer.start",
+        "timer.stop",
+        "privacy.stop",
+        "budget.stop",
+        "identity.stop:True",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_production_container_cleans_up_privacy_if_timer_start_fails() -> None:
+    events: list[str] = []
+    lease = object()
+    reconciler = object()
+
+    class _StartupRecovery:
+        def __init__(self, process_lease) -> None:
+            self.process_lease = process_lease
+
+    startup_turn_recovery = _StartupRecovery(lease)
+
+    class _BudgetLifecycle:
+        def __init__(self, reconciler_, startup_turn_recovery_) -> None:
+            self.reconciler = reconciler_
+            self.startup_recovery = startup_turn_recovery_
+
+        async def start(self) -> None:
+            events.append("budget.start")
+
+        async def stop(self) -> None:
+            events.append("budget.stop")
+
+        def require_ready(self) -> None:
+            events.append("budget.ready")
+
+    class _IdentityLifecycle:
+        identity = object()
+
+        async def start(self) -> None:
+            events.append("identity.start")
+
+        async def stop(self, *, close_factory: bool = True) -> None:
+            events.append(f"identity.stop:{close_factory}")
+
+        def require_ready(self) -> None:
+            events.append("identity.ready")
+
+    class _PrivacyLifecycle:
+        async def start(self) -> None:
+            events.append("privacy.start")
+
+        async def stop(self) -> None:
+            events.append("privacy.stop")
+
+        def require_ready(self) -> None:
+            events.append("privacy.ready")
+
+    class _TimerLifecycle:
+        runtime = object()
+
+        async def start(self) -> None:
+            events.append("timer.start")
+            raise RuntimeError("timer_start_failed")
+
+        async def stop(self) -> None:
+            events.append("timer.stop")
+
+        def require_ready(self) -> None:
+            events.append("timer.ready")
+
+    budget_lifecycle = _BudgetLifecycle(reconciler, startup_turn_recovery)
+    identity_lifecycle = _IdentityLifecycle()
+    privacy_lifecycle = _PrivacyLifecycle()
+    timer_lifecycle = _TimerLifecycle()
+    privacy_runtime = PrivacyPostResponseProductionRuntime(
+        authority=object(),
+        finish_registry=object(),
+        job_repository=object(),
+        component_reconciler=object(),
+        worker=object(),
+        supervisor=object(),
+        lifecycle=privacy_lifecycle,
+    )
+    production = ProductionContainer(
+        core=object(),
+        turn_coordinator=None,
+        session_manager=None,
+        core_process_lease=lease,
+        budget_reconciler=reconciler,
+        startup_turn_recovery=startup_turn_recovery,
+        budget_lifecycle=budget_lifecycle,
+        task1_identity=identity_lifecycle.identity,
+        identity_lifecycle=identity_lifecycle,
+        privacy_post_response=privacy_runtime,
+        timer_runtime=timer_lifecycle.runtime,
+        timer_lifecycle=timer_lifecycle,
+    )
+
+    with pytest.raises(RuntimeError, match="timer_start_failed"):
+        await production.start()
+
+    assert events == [
+        "identity.start",
+        "budget.start",
+        "privacy.start",
+        "timer.start",
+        "privacy.stop",
+        "budget.stop",
+        "identity.stop:False",
     ]
 
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hmac
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
@@ -40,6 +41,16 @@ def privacy_effect_idempotency_key(job_id: UUID, effect_name: str) -> str:
         raise TypeError("privacy job id must be exact UUID")
     effect = require_effect_name(effect_name)
     return f"privacy-job:{job_id}:effect:{_EFFECT_IDEMPOTENCY_ROLES[effect]}"
+
+
+def privacy_global_effect_idempotency_key(
+    base_idempotency_key: str,
+    effect_name: str,
+) -> str:
+    effect = require_effect_name(effect_name)
+    if type(base_idempotency_key) is not str or not base_idempotency_key:
+        raise ValueError("privacy global effect idempotency key required")
+    return f"{base_idempotency_key}:effect:{_EFFECT_IDEMPOTENCY_ROLES[effect]}"
 
 
 class PrivacyJobCorrupt(RuntimeError):
@@ -177,6 +188,50 @@ class PrivacyPostResponseEffectReceipt:
         require_effect_name(self.effect_name)
         if type(self.idempotency_key) is not str or not self.idempotency_key:
             raise ValueError("privacy effect idempotency key required")
+
+
+def require_effect_receipt_matches_job(
+    job: PrivacyPostResponseJobRow,
+    receipt: PrivacyPostResponseEffectReceipt,
+    effect_name: str,
+) -> None:
+    if type(job) is not PrivacyPostResponseJobRow:
+        raise TypeError("privacy_job_row_contract_mismatch")
+    if type(receipt) is not PrivacyPostResponseEffectReceipt:
+        raise RuntimeError("privacy_effect_receipt_contract_mismatch")
+    effect = require_effect_name(effect_name)
+    if (
+        receipt.job_id != job.job_id
+        or receipt.effect_name != effect
+        or receipt.authority_generation != job.authority_generation
+        or not hmac.compare_digest(
+            receipt.idempotency_key,
+            privacy_effect_idempotency_key(job.job_id, effect),
+        )
+    ):
+        raise RuntimeError("privacy_effect_receipt_scope_mismatch")
+    if type(receipt.downstream_receipt_id) is not UUID:
+        raise TypeError("privacy effect downstream receipt id must be exact UUID")
+
+
+def require_global_effect_receipt_matches(
+    receipt: PrivacyPostResponseEffectReceipt,
+    *,
+    effect_name: str,
+    authority_generation: int,
+    idempotency_key: str,
+) -> None:
+    if type(receipt) is not PrivacyPostResponseEffectReceipt:
+        raise RuntimeError("privacy_effect_receipt_contract_mismatch")
+    effect = require_effect_name(effect_name)
+    if (
+        receipt.effect_name != effect
+        or receipt.authority_generation != authority_generation
+        or not hmac.compare_digest(receipt.idempotency_key, idempotency_key)
+    ):
+        raise RuntimeError("privacy_effect_receipt_scope_mismatch")
+    if type(receipt.job_id) is not UUID or type(receipt.downstream_receipt_id) is not UUID:
+        raise TypeError("privacy effect downstream receipt id must be exact UUID")
 
 
 @dataclass(frozen=True, slots=True)

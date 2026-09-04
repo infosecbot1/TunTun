@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, Protocol, cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import FastAPI
 from fastapi.routing import APIRoute
@@ -66,6 +67,7 @@ from tuntun_core.bootstrap.action_memory import (
 from tuntun_core.bootstrap.lifecycle import (
     BudgetReconciliationSupervisor,
     CoreProcessLease,
+    PrivacyPostResponseLifecycle,
     ProductionReachyLifecycle,
     StartupTurnRecovery,
     start_identity_runtime,
@@ -172,6 +174,10 @@ from tuntun_core.services.personalized_turn_context import (
 )
 from tuntun_core.services.policy.action_registry import ActionRegistry
 from tuntun_core.services.policy.engine import PolicyEngine
+from tuntun_core.services.privacy.component_reconciliation import (
+    ACK_NAMES,
+    PrivacyComponentReconciler,
+)
 from tuntun_core.services.providers.call_repository import ProviderCallRepository
 from tuntun_core.services.providers.consent_guard import ConsentEvidenceService, ConsentHmacVerifier
 from tuntun_core.services.providers.defaults import (
@@ -197,6 +203,10 @@ from tuntun_core.services.transactions.identity_uow import (
     IdentityUnitOfWorkFactory,
 )
 from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
+from tuntun_core.workers.privacy_post_response_worker import (
+    PrivacyPostResponseWorker,
+    PrivacyRecoveryReceiptFactory,
+)
 from tuntun_core.workers.subject_revocation_worker import (
     ClockPort as RevocationWorkerClockPort,
 )
@@ -405,6 +415,17 @@ class InstalledSimulatedGuestApp:
     listener_bindings: frozenset[str]
 
 
+@dataclass(frozen=True, slots=True)
+class PrivacyPostResponseProductionRuntime:
+    authority: object
+    finish_registry: object
+    job_repository: object
+    component_reconciler: object
+    worker: object
+    supervisor: object
+    lifecycle: PrivacyPostResponseLifecycle
+
+
 class _IdentityRuntimeTaskRegistry:
     def __init__(self, observe_done: Callable[[asyncio.Task[None]], None]) -> None:
         self._observe_done = observe_done
@@ -550,6 +571,7 @@ class ProductionContainer:
         "reachy_transport_lifecycle",
         "task1_identity",
         "identity_lifecycle",
+        "privacy_post_response",
         "action_memory",
         "timer_runtime",
         "timer_lifecycle",
@@ -576,6 +598,7 @@ class ProductionContainer:
         reachy_transport_lifecycle: ProductionReachyLifecycle | None = None,
         task1_identity: Task1IdentityContainer | None = None,
         identity_lifecycle: Task1IdentityRuntimeSupervisor | None = None,
+        privacy_post_response: PrivacyPostResponseProductionRuntime | None = None,
         action_memory: ActionMemoryRuntime | None = None,
         timer_runtime: TimerRuntime | None = None,
         timer_lifecycle: TimerRuntimeSupervisor | None = None,
@@ -602,6 +625,7 @@ class ProductionContainer:
         self.reachy_transport_lifecycle = reachy_transport_lifecycle
         self.task1_identity = task1_identity
         self.identity_lifecycle = identity_lifecycle
+        self.privacy_post_response = privacy_post_response
         self.action_memory = action_memory
         self.timer_runtime = timer_runtime
         self.timer_lifecycle = timer_lifecycle
@@ -636,6 +660,11 @@ class ProductionContainer:
             readiness_dependencies = (budget_lifecycle,)
         if identity_lifecycle is not None:
             readiness_dependencies = (identity_lifecycle, *readiness_dependencies)
+        if privacy_post_response is not None:
+            readiness_dependencies = (
+                *readiness_dependencies,
+                privacy_post_response.lifecycle,
+            )
         if timer_lifecycle is not None:
             readiness_dependencies = (*readiness_dependencies, timer_lifecycle)
         self.readiness_dependencies = readiness_dependencies
@@ -669,6 +698,12 @@ class ProductionContainer:
         reachy_client_certificate_verifier: Any | None = None,
         reachy_session_ready_timeout: float = 2.0,
         timer_tick_seconds: float = 1.0,
+        privacy_post_response_enabled: bool = False,
+        privacy_process_epoch: UUID | None = None,
+        privacy_component_ports: Mapping[str, object] | None = None,
+        privacy_transport_reconciler: object | None = None,
+        privacy_budget_reconciler: object | None = None,
+        privacy_audit_appender: object | None = None,
     ) -> ProductionContainer:
         if not configured_state_root.is_absolute():
             raise ValueError("production_state_root_requires_absolute_path")
@@ -783,6 +818,16 @@ class ProductionContainer:
                 reconciler,
                 startup_recovery,
             )
+            privacy_post_response = cls._build_privacy_post_response_runtime(
+                enabled=privacy_post_response_enabled,
+                process_epoch=privacy_process_epoch,
+                sqlcipher_uow_factory=sqlcipher_uow_factory,
+                clock=clock,
+                component_ports=privacy_component_ports,
+                transport_reconciler=privacy_transport_reconciler,
+                budget_reconciler=privacy_budget_reconciler,
+                audit_appender=privacy_audit_appender,
+            )
             turn_coordinator = TurnCoordinator(
                 core.budget_guard,
                 reachy_runtime,
@@ -851,6 +896,7 @@ class ProductionContainer:
                 reachy_transport_lifecycle=reachy_transport_lifecycle,
                 task1_identity=task1_identity,
                 identity_lifecycle=identity_lifecycle,
+                privacy_post_response=privacy_post_response,
                 action_memory=action_memory,
                 timer_runtime=timer_runtime,
                 timer_lifecycle=timer_lifecycle,
@@ -859,8 +905,95 @@ class ProductionContainer:
             lease.release_after_shutdown()
             raise
 
+    @staticmethod
+    def _build_privacy_post_response_runtime(
+        *,
+        enabled: bool,
+        process_epoch: UUID | None,
+        sqlcipher_uow_factory: AsyncUnitOfWorkFactory,
+        clock: ClockPort,
+        component_ports: Mapping[str, object] | None,
+        transport_reconciler: object | None,
+        budget_reconciler: object | None,
+        audit_appender: object | None,
+    ) -> PrivacyPostResponseProductionRuntime | None:
+        if not enabled:
+            return None
+        missing: list[str] = []
+        if component_ports is None:
+            missing.append("privacy_component_ports")
+        if transport_reconciler is None:
+            missing.append("privacy_transport_reconciler")
+        if budget_reconciler is None:
+            missing.append("privacy_budget_reconciler")
+        if audit_appender is None:
+            missing.append("privacy_audit_appender")
+        if missing:
+            raise RuntimeError(
+                "privacy_post_response_production_adapters_missing:"
+                + ",".join(missing)
+            )
+        if component_ports is None:
+            raise AssertionError("unreachable")
+        provided = frozenset(component_ports)
+        required = frozenset(ACK_NAMES)
+        if provided != required:
+            raise RuntimeError("privacy_post_response_ack_adapters_incomplete")
+        for name in ACK_NAMES:
+            method = getattr(component_ports[name], "acknowledge_privacy_component", None)
+            if not callable(method) or not inspect.iscoroutinefunction(method):
+                raise TypeError("privacy_ack_port_must_be_async")
+        from tuntun_core.adapters.sqlcipher.privacy_post_response_job_repository import (
+            PrivacyPostResponseJobRepository,
+        )
+        from tuntun_core.services.privacy.authority_store import PrivacyAuthorityStore
+        from tuntun_core.services.privacy.finish_registry import PrivacyFinishRegistry
+        from tuntun_core.services.privacy.supervisor import (
+            CancellationSafePrivacyActivationLock,
+            PrivacySupervisor,
+        )
+
+        authority = PrivacyAuthorityStore(
+            process_epoch=uuid4() if process_epoch is None else process_epoch,
+            initial_generation=1,
+        )
+        finish_registry = PrivacyFinishRegistry()
+        job_repository = PrivacyPostResponseJobRepository(sqlcipher_uow_factory)
+        component_reconciler = PrivacyComponentReconciler(
+            cast(Mapping[Any, Any], component_ports),
+        )
+        worker = PrivacyPostResponseWorker(
+            repository=job_repository,
+            components=component_reconciler,
+            transport=transport_reconciler,
+            budget=budget_reconciler,
+            audit=audit_appender,
+            receipt_factory=PrivacyRecoveryReceiptFactory(),
+            clock=_PrivacyRuntimeClock(clock),
+            authority=authority,
+        )
+        supervisor = PrivacySupervisor(
+            authority=authority,
+            finish_registry=finish_registry,
+            post_response=worker,
+            components=component_reconciler,
+            activation_lock=CancellationSafePrivacyActivationLock(),
+            clock=clock,
+        )
+        lifecycle = PrivacyPostResponseLifecycle(worker=worker)
+        return PrivacyPostResponseProductionRuntime(
+            authority=authority,
+            finish_registry=finish_registry,
+            job_repository=job_repository,
+            component_reconciler=component_reconciler,
+            worker=worker,
+            supervisor=supervisor,
+            lifecycle=lifecycle,
+        )
+
     async def start(self) -> None:
         identity_started = False
+        privacy_started = False
         timer_started = False
         foundation_started = False
         if self.identity_lifecycle is not None:
@@ -873,6 +1006,9 @@ class ProductionContainer:
             else:
                 await self.budget_lifecycle.start()
                 foundation_started = True
+            if self.privacy_post_response is not None:
+                await self.privacy_post_response.lifecycle.start()
+                privacy_started = True
             if self.timer_lifecycle is not None:
                 await self.timer_lifecycle.start()
                 timer_started = True
@@ -883,6 +1019,14 @@ class ProductionContainer:
                 except BaseException as cleanup_error:
                     error.add_note(
                         "timer runtime cleanup after production start failure raised "
+                        f"{type(cleanup_error).__name__}: {cleanup_error}"
+                    )
+            if privacy_started and self.privacy_post_response is not None:
+                try:
+                    await self.privacy_post_response.lifecycle.stop()
+                except BaseException as cleanup_error:
+                    error.add_note(
+                        "privacy cleanup after production start failure raised "
                         f"{type(cleanup_error).__name__}: {cleanup_error}"
                     )
             if foundation_started:
@@ -919,6 +1063,12 @@ class ProductionContainer:
                 await self.timer_lifecycle.stop()
             except BaseException as error:
                 primary = error
+        if self.privacy_post_response is not None:
+            try:
+                await self.privacy_post_response.lifecycle.stop()
+            except BaseException as error:
+                if primary is None:
+                    primary = error
         if self.reachy_transport_lifecycle is not None:
             try:
                 await self.reachy_transport_lifecycle.stop()
@@ -1378,6 +1528,30 @@ class _Task1RuntimeClock:
         delay = (deadline - self.now()).total_seconds()
         if delay > 0:
             await asyncio.sleep(delay)
+
+
+class _PrivacyRuntimeClock:
+    def __init__(self, clock: ClockPort) -> None:
+        self._clock = _require_task1_clock(clock)
+        sleep = getattr(clock, "sleep", None)
+        self._sleep = (
+            cast(Callable[[float], Awaitable[None]], sleep)
+            if callable(sleep)
+            else None
+        )
+
+    def now(self) -> datetime:
+        return self._clock.now()
+
+    def monotonic(self) -> float:
+        return self._clock.monotonic()
+
+    async def sleep(self, seconds: float) -> None:
+        if self._sleep is not None:
+            await self._sleep(seconds)
+            return
+        if seconds > 0:
+            await asyncio.sleep(seconds)
 
 
 class _DiscardingCloudRouteRevocation:
