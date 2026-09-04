@@ -29,10 +29,7 @@ class ActionReceiptValidator:
             raise PermissionError("action_receipt_mismatch")
         try:
             exact = ActionReceipt.model_validate(
-                {
-                    field: getattr(receipt, field)
-                    for field in ActionReceipt.model_fields
-                }
+                {field: getattr(receipt, field) for field in ActionReceipt.model_fields}
             )
         except (AttributeError, TypeError, ValidationError) as exc:
             raise PermissionError("action_receipt_mismatch") from exc
