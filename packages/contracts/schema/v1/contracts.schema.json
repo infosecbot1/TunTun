@@ -15816,6 +15816,39 @@
       "title": "TurnOutput",
       "type": "object"
     },
+    "tuntun_contracts.privacy.PrivacyActivation": {
+      "additionalProperties": false,
+      "properties": {
+        "source": {
+          "enum": [
+            "edge_keyword",
+            "physical_input",
+            "owner_console",
+            "watchdog"
+          ],
+          "title": "Source",
+          "type": "string"
+        },
+        "turn_id": {
+          "anyOf": [
+            {
+              "format": "uuid",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Turn Id"
+        }
+      },
+      "required": [
+        "source",
+        "turn_id"
+      ],
+      "title": "PrivacyActivation",
+      "type": "object"
+    },
     "tuntun_contracts.provider.ProviderResponse": {
       "additionalProperties": false,
       "properties": {

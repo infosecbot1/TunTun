@@ -603,6 +603,33 @@ def test_generator_cli_is_closed_and_check_mode_never_mutates(
 
 
 @pytest.mark.parametrize("generator", (generate_schemas, generate_openapi))
+def test_generator_exact_output_inventory_includes_git_ignored_files(
+    generator: _GeneratorModule,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repository = tmp_path / "repository"
+    parent = repository / "generated"
+    parent.mkdir(parents=True)
+    output = parent / generator.OUTPUT_PATH.name
+    output.write_bytes(generator.render())
+    output.chmod(0o600)
+    ignored_extra = parent / "ignored.generated"
+    ignored_extra.write_bytes(b"unexpected\n")
+    (repository / ".gitignore").write_text("generated/ignored.generated\n", encoding="utf-8")
+    subprocess.run(("git", "init", "-q", str(repository)), check=True)
+    subprocess.run(
+        ("git", "-C", str(repository), "add", ".gitignore", output.relative_to(repository)),
+        check=True,
+    )
+    monkeypatch.setattr(generator, "OUTPUT_PATH", output)
+
+    before = _tree_snapshot(repository)
+    assert generator.main(["--check"]) == 1
+    assert _tree_snapshot(repository) == before
+
+
+@pytest.mark.parametrize("generator", (generate_schemas, generate_openapi))
 def test_generator_rejects_symlinked_output_parent_without_mutation(
     generator: _GeneratorModule,
     tmp_path: Path,

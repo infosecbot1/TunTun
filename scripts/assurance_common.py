@@ -546,7 +546,11 @@ def read_json_object(
 
 
 def walk_regular_files(
-    roots: Sequence[Path], *, max_files: int, max_total_bytes: int
+    roots: Sequence[Path],
+    *,
+    max_files: int,
+    max_total_bytes: int,
+    source_inventory: bool = True,
 ) -> Iterator[FrozenRegularFile]:
     if not roots:
         _raise(Path("."), "missing-input")
@@ -625,17 +629,18 @@ def walk_regular_files(
             continue
         if not stat.S_ISDIR(metadata.st_mode):
             _raise(root, "special-input")
-        source_files = _git_source_regular_files(
-            root,
-            max_files=max_files - files,
-            max_total_bytes=max_total_bytes - total_bytes,
-        )
-        if source_files is not None:
-            for frozen in source_files:
-                files += 1
-                total_bytes += frozen.size
-                yield frozen
-            continue
+        if source_inventory:
+            source_files = _git_source_regular_files(
+                root,
+                max_files=max_files - files,
+                max_total_bytes=max_total_bytes - total_bytes,
+            )
+            if source_files is not None:
+                for frozen in source_files:
+                    files += 1
+                    total_bytes += frozen.size
+                    yield frozen
+                continue
         descriptor, opened = _open_directory(root)
         try:
             yield from walk(root, descriptor, 0)

@@ -228,6 +228,7 @@ def _scan_parent(parent: Path) -> tuple[FrozenRegularFile, ...]:
                 (parent,),
                 max_files=MAX_PARENT_FILES,
                 max_total_bytes=MAX_GENERATED_BYTES * MAX_PARENT_FILES,
+                source_inventory=False,
             ),
             key=lambda item: item.path.as_posix(),
         )
