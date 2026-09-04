@@ -464,3 +464,44 @@ class SqlMemoryRepository:
             records = await uow.run_sync(query_in_tx)
             await uow.commit()
         return records
+
+    async def get_exact_scoped(
+        self,
+        *,
+        household_id: UUID,
+        subject_id: UUID,
+        memory_id: UUID,
+        expected_version: int,
+    ) -> MemoryRecord:
+        if (
+            type(household_id) is not UUID
+            or type(subject_id) is not UUID
+            or type(memory_id) is not UUID
+            or type(expected_version) is not int
+            or expected_version < 1
+        ):
+            raise TypeError("memory export requires exact scoped identity values")
+
+        def get_in_tx(tx: UnitOfWorkProtocol) -> MemoryRecord:
+            _ensure_active_subject(tx, household_id, subject_id)
+            row = _row_to_dict(
+                tx.exec_driver_sql(
+                    f"SELECT {_RECORD_COLUMNS} FROM memory_records "
+                    "WHERE household_id=? AND subject_id=? AND memory_id=? "
+                    "AND version=? AND deleted_at IS NULL",
+                    (
+                        str(household_id),
+                        str(subject_id),
+                        str(memory_id),
+                        expected_version,
+                    ),
+                ).fetchone()
+            )
+            if row is None:
+                raise PermissionError("memory_export_scope_mismatch")
+            return _memory_row_to_record(row)
+
+        async with self._uow_factory() as uow:
+            record = await uow.run_sync(get_in_tx)
+            await uow.commit()
+        return record

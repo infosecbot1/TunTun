@@ -10,6 +10,7 @@ from uuid import uuid4
 
 import pytest
 import sqlalchemy as sa
+import tuntun_core.bootstrap.container as container_module
 from alembic import command
 from alembic.config import Config
 from alembic.operations import Operations
@@ -44,6 +45,7 @@ from tuntun_core.services.actions.providers.timer import TimerLocalActionProvide
 from tuntun_core.services.auth.local import ActionAuthoritySubjectRevocationHandler
 from tuntun_core.services.budget.catalog import FxRecord, PriceCatalog, PriceRecord
 from tuntun_core.services.budget.evidence import BudgetEvidenceService
+from tuntun_core.services.data_lifecycle.export import LifecycleExternalActionProvider
 from tuntun_core.services.identity.subject_revocation import (
     MemorySubjectAuthorityRevocationHandler,
 )
@@ -65,6 +67,16 @@ from tuntun_core.workflows.conversation import ProviderEgressAuthorizer
 from tests.identity_support import StaticTask1IdentityKeyProvider, task1_test_identity_keys
 
 PROJECT_ROOT = Path(__file__).parents[3]
+PRODUCTION_ACTION_PROVIDER_NAMES = frozenset(
+    {
+        "memory.export",
+        "profile.delete",
+        "profile.export",
+        "timer.cancel",
+        "timer.create",
+    }
+)
+LIFECYCLE_ACTION_NAMES = frozenset({"memory.export", "profile.delete", "profile.export"})
 
 
 class _ReachyStartupSafety:
@@ -514,8 +526,9 @@ async def test_production_container_exposes_action_memory_runtime_and_facades(
         mapper_factory = production.action_memory.proposal_stager._mapper_factory
         assert mapper_factory._root == keys.action_parameters.root_key
         assert mapper_factory._key_id == keys.action_parameters.key_id
-        assert production.action_memory.action_provider_registry.action_names() == frozenset(
-            {"timer.create", "timer.cancel"}
+        assert (
+            production.action_memory.action_provider_registry.action_names()
+            == PRODUCTION_ACTION_PROVIDER_NAMES
         )
         assert (
             production.action_memory.memory_queries._child_memory_consents
@@ -582,7 +595,7 @@ async def test_production_container_build_registers_timer_provider_once_on_actio
         assert type(production.action_memory) is ActionMemoryRuntime
         registry = production.action_memory.action_provider_registry
         assert type(registry) is ActionProviderRegistry
-        assert registry.action_names() == frozenset({"timer.create", "timer.cancel"})
+        assert registry.action_names() == PRODUCTION_ACTION_PROVIDER_NAMES
         assert type(production.action_memory.action_receipts) is ProductionActionReceiptFactory
         provider = registry.get("timer.create").provider
         assert type(provider) is TimerLocalActionProvider
@@ -590,6 +603,12 @@ async def test_production_container_build_registers_timer_provider_once_on_actio
         assert provider.action_names == frozenset({"timer.create", "timer.cancel"})
         assert provider._timers is production.timer_runtime.service
         assert production.timer_runtime.service._uow_factory is async_uow_factory
+        for action_name in LIFECYCLE_ACTION_NAMES:
+            registration = registry.get(action_name)
+            assert registration.effect_kind == "external_post_commit"
+            assert registration.replay_policy == "idempotent_resume"
+            assert registration.provider_name == "lifecycle"
+            assert type(registration.provider) is LifecycleExternalActionProvider
     finally:
         production.core_process_lease.release_after_shutdown()
         await async_uow_factory.aclose()
@@ -639,6 +658,34 @@ async def test_default_simulated_guest_app_installs_concrete_offline_stack(
     finally:
         production.core_process_lease.release_after_shutdown()
         await async_uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_production_container_build_fails_closed_without_lifecycle_provider(
+    monkeypatch: pytest.MonkeyPatch,
+    migrated_sqlcipher_engine,
+    clock,
+    tmp_path: Path,
+) -> None:
+    async_uow_factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
+
+    def _skip_lifecycle_install(registry, provider):
+        del registry, provider
+
+    monkeypatch.setattr(
+        container_module,
+        "install_lifecycle_external_action_provider",
+        _skip_lifecycle_install,
+        raising=False,
+    )
+
+    with pytest.raises(RuntimeError, match="lifecycle_external_provider_required"):
+        _build_production_container(
+            tmp_path=tmp_path,
+            async_uow_factory=async_uow_factory,
+            clock=clock,
+        )
+    await async_uow_factory.aclose()
 
 
 @pytest.mark.asyncio

@@ -21,6 +21,16 @@ from tuntun_core.adapters.sqlcipher.action_repositories import (
     action_repository_facades,
 )
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+from tuntun_core.adapters.sqlcipher.data_lifecycle import (
+    SqlDatabaseMaintenance,
+    SqlManagedBackupCatalog,
+    SqlMemoryBodyDecryptor,
+    SqlMemoryExportProjectionPolicy,
+    SqlProfileDataDestroyer,
+    SqlProfileDeletionJobRepository,
+    SqlProfileExportSource,
+    SqlProfileSessionRevocations,
+)
 from tuntun_core.adapters.sqlcipher.local_memory import (
     LocalMemoryProposalService,
     LocalMemoryQueryService,
@@ -55,7 +65,14 @@ from tuntun_core.services.actions.source_receipts import AuditActionSourceReceip
 from tuntun_core.services.actions.validator import ActionValidator
 from tuntun_core.services.audit.ledger import AsyncAuditLedger, AuditLedger
 from tuntun_core.services.budget.evidence import BudgetEvidenceService
-from tuntun_core.services.data_lifecycle.export import LifecycleExternalActionProvider
+from tuntun_core.services.data_lifecycle.deletion import ProfileDeletionService
+from tuntun_core.services.data_lifecycle.export import (
+    LifecycleActionCommandMapper,
+    LifecycleExternalActionProvider,
+    MemoryExportService,
+    OneTimeActionResultStore,
+    ProfileExportService,
+)
 from tuntun_core.services.identity.runtime import (
     PrivateCommitmentService,
     Task1IdentityKeyBundle,
@@ -246,6 +263,61 @@ def require_lifecycle_external_action_provider_ready(
             raise RuntimeError("lifecycle_external_provider_required")
 
 
+def build_sqlcipher_lifecycle_external_action_provider(
+    async_uow_factory: AsyncUnitOfWorkFactory,
+    clock: ClockPort,
+    keys: Task1IdentityKeyBundle,
+    *,
+    receipts: ProductionActionReceiptFactory,
+) -> LifecycleExternalActionProvider:
+    if type(async_uow_factory) is not AsyncUnitOfWorkFactory:
+        raise TypeError("lifecycle provider requires exact SQLCipher unit-of-work factory")
+    if (
+        type(keys) is not Task1IdentityKeyBundle
+        or type(receipts) is not ProductionActionReceiptFactory
+    ):
+        raise TypeError("lifecycle provider production composition incomplete")
+    binding_verifier = ActionBindingVerifier()
+    parameter_verifier = ActionParameterBindingVerifier(
+        keys.action_parameters.root_key,
+        key_id=keys.action_parameters.key_id,
+    )
+    action_results = OneTimeActionResultStore(clock=clock)
+    memory_repository = SqlMemoryRepository(async_uow_factory, clock)
+    memory_exports = MemoryExportService(
+        memories=memory_repository,
+        projection_policy=SqlMemoryExportProjectionPolicy(),
+        decryptor=SqlMemoryBodyDecryptor(),
+        action_results=action_results,
+        binding_verifier=binding_verifier,
+        parameter_verifier=parameter_verifier,
+        clock=clock,
+    )
+    profile_exports = ProfileExportService(
+        profiles=SqlProfileExportSource(async_uow_factory),
+        action_results=action_results,
+        binding_verifier=binding_verifier,
+        parameter_verifier=parameter_verifier,
+        clock=clock,
+    )
+    profile_deletions = ProfileDeletionService(
+        sessions=SqlProfileSessionRevocations(async_uow_factory, clock),
+        profile_data=SqlProfileDataDestroyer(async_uow_factory, clock),
+        deletion_jobs=SqlProfileDeletionJobRepository(async_uow_factory, clock),
+        backups=SqlManagedBackupCatalog(),
+        database=SqlDatabaseMaintenance(async_uow_factory),
+        binding_verifier=binding_verifier,
+        parameter_verifier=parameter_verifier,
+    )
+    return LifecycleExternalActionProvider(
+        memory_exports=memory_exports,
+        profile_exports=profile_exports,
+        profile_deletions=profile_deletions,
+        command_mapper=LifecycleActionCommandMapper(parameter_verifier),
+        receipts=receipts,
+    )
+
+
 def build_sqlcipher_action_memory_runtime(
     async_uow_factory: AsyncUnitOfWorkFactory,
     clock: ClockPort,
@@ -405,6 +477,7 @@ __all__ = [
     "ProductionActionReceiptFactory",
     "UuidFactory",
     "build_sqlcipher_action_memory_runtime",
+    "build_sqlcipher_lifecycle_external_action_provider",
     "install_lifecycle_external_action_provider",
     "require_lifecycle_external_action_provider_ready",
 ]

@@ -77,6 +77,8 @@ class ActionResult:
     cache_control: Literal["no-store"]
     document: Mapping[str, object]
     expires_at: datetime
+    grant_id: UUID | None = None
+    receipt_id: UUID | None = None
     memory_id: UUID | None = None
     memory_version: int | None = None
     profile_id: UUID | None = None
@@ -92,6 +94,10 @@ class ActionResult:
             or type(self.subject_id) is not UUID
         ):
             raise TypeError("action result identity fields require exact UUID values")
+        if self.grant_id is not None and type(self.grant_id) is not UUID:
+            raise TypeError("action result grant id must be exact UUID when set")
+        if self.receipt_id is not None and type(self.receipt_id) is not UUID:
+            raise TypeError("action result receipt id must be exact UUID when set")
         if self.cache_control != "no-store":
             raise ValueError("action result cache control must be no-store")
         if not self.media_type:
@@ -107,16 +113,55 @@ class ActionResult:
 
 
 ActionResultState = Literal["available", "consumed", "cancelled", "expired"]
+TerminalActionResultState = Literal["consumed", "cancelled", "expired"]
+
+
+@dataclass(frozen=True, slots=True)
+class _ActionResultTombstone:
+    proposal_id: UUID
+    idempotency_key: UUID
+    result_id: UUID
+    subject_id: UUID
+    grant_id: UUID | None
+    receipt_id: UUID | None
+    state: TerminalActionResultState
+    expires_at: datetime
 
 
 @dataclass(frozen=True, slots=True)
 class _StoredActionResult:
-    result: ActionResult
+    result: ActionResult | None
     state: ActionResultState
+    tombstone: _ActionResultTombstone | None = None
 
 
 def _opaque_result_token() -> str:
     return secrets.token_urlsafe(32)
+
+
+def _receipt_matches_result(receipt: ActionReceipt | None, result: ActionResult) -> bool:
+    if type(receipt) is not ActionReceipt:
+        return False
+    if (
+        receipt.receipt_id != result.receipt_id
+        or receipt.proposal_id != result.proposal_id
+        or receipt.idempotency_key != result.idempotency_key
+        or receipt.outcome != "executed"
+    ):
+        return False
+    if result.memory_id is not None:
+        return (
+            receipt.action_name == "memory.export"
+            and receipt.resource_id == result.memory_id
+            and receipt.resource_scope == f"memory:{result.memory_id}"
+        )
+    if result.profile_id is not None:
+        return (
+            receipt.action_name == "profile.export"
+            and receipt.resource_id == result.profile_id
+            and receipt.resource_scope == f"profile:{result.profile_id}"
+        )
+    return True
 
 
 class OneTimeActionResultStore:
@@ -125,20 +170,36 @@ class OneTimeActionResultStore:
         *,
         clock: ClockPort,
         token_factory: Callable[[], str] = _opaque_result_token,
+        tombstone_limit: int = 1024,
     ) -> None:
+        if type(tombstone_limit) is not int or tombstone_limit < 1:
+            raise ValueError("action result tombstone limit must be positive")
         self._clock = clock
         self._token_factory = token_factory
+        self._tombstone_limit = tombstone_limit
         self._lock = asyncio.Lock()
         self._tokens_by_proposal: dict[UUID, str] = {}
         self._entries_by_token: dict[str, _StoredActionResult] = {}
+        self._proposal_tombstones: dict[UUID, _ActionResultTombstone] = {}
+        self._terminal_tokens: list[str] = []
 
     async def publish_once(self, result: ActionResult) -> ActionResult:
         if type(result) is not ActionResult:
             raise TypeError("action result store requires exact action result")
         async with self._lock:
+            tombstone = self._proposal_tombstones.get(result.proposal_id)
+            if tombstone is not None:
+                raise PermissionError(f"action_result_{tombstone.state}")
             existing_token = self._tokens_by_proposal.get(result.proposal_id)
             if existing_token is not None:
-                return self._entries_by_token[existing_token].result
+                existing_entry = self._entry_for_token(existing_token)
+                existing_entry = self._expire_if_due(existing_token, existing_entry)
+                if existing_entry.state != "available":
+                    raise PermissionError(f"action_result_{existing_entry.state}")
+                existing_result = existing_entry.result
+                if existing_result is None:
+                    raise PermissionError("action_result_token_unknown")
+                return existing_result
             token = self._new_token()
             published = replace(
                 result,
@@ -160,25 +221,32 @@ class OneTimeActionResultStore:
         self,
         token: str,
         auth: AuthContext,
+        *,
+        receipt: ActionReceipt | None = None,
     ) -> ActionResult:
         if type(token) is not str or type(auth) is not AuthContext:
             raise PermissionError("action_result_token_invalid")
         async with self._lock:
             entry = self._entry_for_token(token)
             entry = self._expire_if_due(token, entry)
-            if entry.state == "consumed":
-                raise PermissionError("action_result_consumed")
-            if entry.state == "cancelled":
-                raise PermissionError("action_result_cancelled")
-            if entry.state == "expired":
-                raise PermissionError("action_result_expired")
+            if entry.state != "available":
+                raise PermissionError(f"action_result_{entry.state}")
             result = entry.result
+            if result is None:
+                raise PermissionError("action_result_token_unknown")
             if (
                 auth.subject_id != result.subject_id
                 or auth.binding.proposal_id != result.proposal_id
             ):
                 raise PermissionError("action_result_auth_mismatch")
-            self._entries_by_token[token] = replace(entry, state="consumed")
+            if result.grant_id is not None and auth.grant_id != result.grant_id:
+                raise PermissionError("action_result_grant_mismatch")
+            if result.receipt_id is not None and not _receipt_matches_result(
+                receipt,
+                result,
+            ):
+                raise PermissionError("action_result_receipt_mismatch")
+            self._terminalize(token, entry, "consumed")
             return result
 
     async def cancel_for_logout(self, subject_id: UUID) -> tuple[str, ...]:
@@ -195,13 +263,14 @@ class OneTimeActionResultStore:
             raise ValueError("action result cleanup limit must be positive")
         expired: list[str] = []
         async with self._lock:
-            for token, entry in self._entries_by_token.items():
+            for token, entry in tuple(self._entries_by_token.items()):
                 if len(expired) >= limit:
                     break
                 if entry.state != "available":
                     continue
-                if self._clock.now() >= entry.result.expires_at:
-                    self._entries_by_token[token] = replace(entry, state="expired")
+                result = entry.result
+                if result is not None and self._clock.now() >= result.expires_at:
+                    self._terminalize(token, entry, "expired")
                     expired.append(token)
         return tuple(expired)
 
@@ -221,9 +290,13 @@ class OneTimeActionResultStore:
         return entry
 
     def _expire_if_due(self, token: str, entry: _StoredActionResult) -> _StoredActionResult:
-        if entry.state == "available" and self._clock.now() >= entry.result.expires_at:
-            entry = replace(entry, state="expired")
-            self._entries_by_token[token] = entry
+        result = entry.result
+        if (
+            entry.state == "available"
+            and result is not None
+            and self._clock.now() >= result.expires_at
+        ):
+            entry = self._terminalize(token, entry, "expired")
         return entry
 
     async def _cancel_subject(self, subject_id: UUID) -> tuple[str, ...]:
@@ -231,12 +304,54 @@ class OneTimeActionResultStore:
             raise TypeError("action result cancellation subject must be exact UUID")
         cancelled: list[str] = []
         async with self._lock:
-            for token, entry in self._entries_by_token.items():
-                if entry.state != "available" or entry.result.subject_id != subject_id:
+            for token, entry in tuple(self._entries_by_token.items()):
+                result = entry.result
+                if entry.state != "available" or result is None or result.subject_id != subject_id:
                     continue
-                self._entries_by_token[token] = replace(entry, state="cancelled")
+                self._terminalize(token, entry, "cancelled")
                 cancelled.append(token)
         return tuple(cancelled)
+
+    def _terminalize(
+        self,
+        token: str,
+        entry: _StoredActionResult,
+        state: TerminalActionResultState,
+    ) -> _StoredActionResult:
+        result = entry.result
+        if result is None:
+            return entry
+        tombstone = _ActionResultTombstone(
+            proposal_id=result.proposal_id,
+            idempotency_key=result.idempotency_key,
+            result_id=result.result_id,
+            subject_id=result.subject_id,
+            grant_id=result.grant_id,
+            receipt_id=result.receipt_id,
+            state=state,
+            expires_at=result.expires_at,
+        )
+        self._tokens_by_proposal.pop(result.proposal_id, None)
+        self._proposal_tombstones[result.proposal_id] = tombstone
+        terminal = _StoredActionResult(result=None, state=state, tombstone=tombstone)
+        self._entries_by_token[token] = terminal
+        self._terminal_tokens.append(token)
+        self._prune_terminal_tombstones()
+        return terminal
+
+    def _prune_terminal_tombstones(self) -> None:
+        while len(self._terminal_tokens) > self._tombstone_limit:
+            token = self._terminal_tokens.pop(0)
+            entry = self._entries_by_token.get(token)
+            if entry is None or entry.state == "available":
+                continue
+            tombstone = entry.tombstone
+            if (
+                tombstone is not None
+                and self._proposal_tombstones.get(tombstone.proposal_id) is tombstone
+            ):
+                self._proposal_tombstones.pop(tombstone.proposal_id, None)
+            self._entries_by_token.pop(token, None)
 
 
 class ClockPort(Protocol):
@@ -273,6 +388,13 @@ class MemoryBodyDecryptorPort(Protocol):
 
 class ActionResultStorePort(Protocol):
     async def publish_once(self, result: ActionResult) -> ActionResult: ...
+
+
+def _authorized_result_subject(auth: AuthContext) -> UUID:
+    subject_id = auth.subject_id
+    if type(subject_id) is not UUID:
+        raise PermissionError("action_result_actor_required")
+    return subject_id
 
 
 class ProfileExportSourcePort(Protocol):
@@ -505,8 +627,11 @@ class MemoryExportService:
         self,
         command: MemoryExportCommand,
         auth: AuthContext,
+        *,
+        receipt_id: UUID | None = None,
     ) -> ActionResult:
         self._require_authorized(command, auth)
+        actor_id = _authorized_result_subject(auth)
         encrypted = await self._memories.get_exact_scoped(
             household_id=command.household_id,
             subject_id=command.subject_id,
@@ -531,11 +656,13 @@ class MemoryExportService:
             ActionResult(
                 proposal_id=command.proposal_id,
                 idempotency_key=command.idempotency_key,
-                subject_id=command.subject_id,
+                subject_id=actor_id,
                 media_type="application/json",
                 cache_control="no-store",
                 document=_one_memory_document(encrypted, body),
                 expires_at=self._clock.now() + timedelta(minutes=10),
+                grant_id=auth.grant_id,
+                receipt_id=receipt_id,
                 memory_id=command.memory_id,
                 memory_version=command.expected_version,
                 filename="memory-export.json",
@@ -576,8 +703,11 @@ class ProfileExportService:
         self,
         command: ProfileExportCommand,
         auth: AuthContext,
+        *,
+        receipt_id: UUID | None = None,
     ) -> ActionResult:
         self._require_authorized(command, auth)
+        actor_id = _authorized_result_subject(auth)
         document = dict(
             await self._profiles.export_profile(
                 command.profile_id,
@@ -596,11 +726,13 @@ class ProfileExportService:
             ActionResult(
                 proposal_id=command.proposal_id,
                 idempotency_key=command.idempotency_key,
-                subject_id=command.profile_id,
+                subject_id=actor_id,
                 media_type="application/json",
                 cache_control="no-store",
                 document=document,
                 expires_at=self._clock.now() + timedelta(minutes=10),
+                grant_id=auth.grant_id,
+                receipt_id=receipt_id,
                 profile_id=command.profile_id,
                 filename="profile-export.json",
             )
@@ -647,9 +779,21 @@ class LifecycleExternalActionProvider:
         closed = self._require_closed_operation(proposal)
         command = self._command_mapper.lifecycle(closed.draft, closed.binding)
         if type(command) is MemoryExportCommand:
-            await self._memory_exports.create_one(command, auth)
+            receipt = self._receipts.executed(closed, provider_name=self.provider_name)
+            await self._memory_exports.create_one(
+                command,
+                auth,
+                receipt_id=receipt.receipt_id,
+            )
+            return receipt
         elif type(command) is ProfileExportCommand:
-            await self._profile_exports.create(command, auth)
+            receipt = self._receipts.executed(closed, provider_name=self.provider_name)
+            await self._profile_exports.create(
+                command,
+                auth,
+                receipt_id=receipt.receipt_id,
+            )
+            return receipt
         elif type(command) is ProfileDeletionCommand:
             await self._profile_deletions.delete_or_resume(command, auth)
         else:

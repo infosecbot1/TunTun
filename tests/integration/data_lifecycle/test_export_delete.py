@@ -19,6 +19,12 @@ from tuntun_contracts.base import Sensitivity, canonical_mapping_bytes
 from tuntun_contracts.commitments import commit_private
 from tuntun_contracts.memory import MemoryAudience, MemoryRecord, PreferenceContent
 from tuntun_contracts.policy import AssuranceLevel, AuthContext
+from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+from tuntun_core.adapters.sqlcipher.data_lifecycle import (
+    SqlDatabaseMaintenance,
+    SqlProfileDataDestroyer,
+    SqlProfileDeletionJobRepository,
+)
 from tuntun_core.bootstrap.action_memory import (
     install_lifecycle_external_action_provider,
     require_lifecycle_external_action_provider_ready,
@@ -49,6 +55,7 @@ from tuntun_core.services.data_lifecycle.export import (
     profile_delete_parameters,
     profile_export_parameters,
 )
+from tuntun_core.services.storage_time import utc_storage
 
 NOW = datetime(2026, 9, 5, 9, 15, tzinfo=UTC)
 PARAMETER_ROOT = b"P" * 32
@@ -357,7 +364,29 @@ def _auth(binding: ActionBinding) -> AuthContext:
     )
 
 
-def _result_auth(*, proposal_id: UUID, subject_id: UUID) -> AuthContext:
+def _auth_with(
+    binding: ActionBinding,
+    *,
+    subject_id: UUID | None = None,
+    grant_id: UUID | None = None,
+) -> AuthContext:
+    actor = subject_id if subject_id is not None else binding.subject_id
+    return AuthContext(
+        grant_id=grant_id or uuid4(),
+        subject_id=actor,
+        binding=binding.model_copy(update={"subject_id": actor}),
+        assurance=AssuranceLevel.PASSKEY_VERIFIED,
+        assurance_source="passkey",
+        consumed_at=NOW,
+    )
+
+
+def _result_auth(
+    *,
+    proposal_id: UUID,
+    subject_id: UUID,
+    grant_id: UUID | None = None,
+) -> AuthContext:
     binding = _binding(
         household_id=uuid4(),
         proposal_id=proposal_id,
@@ -368,7 +397,14 @@ def _result_auth(*, proposal_id: UUID, subject_id: UUID) -> AuthContext:
         actor_id=subject_id,
         parameters=profile_export_parameters(profile_id=subject_id, expected_version=3),
     )
-    return _auth(binding)
+    return AuthContext(
+        grant_id=grant_id or uuid4(),
+        subject_id=binding.subject_id,
+        binding=binding,
+        assurance=AssuranceLevel.PASSKEY_VERIFIED,
+        assurance_source="passkey",
+        consumed_at=NOW,
+    )
 
 
 def _action_result(
@@ -376,19 +412,41 @@ def _action_result(
     proposal_id: UUID | None = None,
     idempotency_key: UUID | None = None,
     subject_id: UUID | None = None,
+    grant_id: UUID | None = None,
+    receipt_id: UUID | None = None,
     expires_at: datetime | None = None,
     filename: str = "profile-export.json",
+    document: Mapping[str, object] | None = None,
 ) -> ActionResult:
+    identity_subject = subject_id or uuid4()
     return ActionResult(
         proposal_id=proposal_id or uuid4(),
         idempotency_key=idempotency_key or uuid4(),
-        subject_id=subject_id or uuid4(),
+        subject_id=identity_subject,
+        grant_id=grant_id,
+        receipt_id=receipt_id,
         media_type="application/json",
         cache_control="no-store",
-        document={"profile_id": "opaque-profile"},
+        document=document or {"profile_id": "opaque-profile"},
         expires_at=expires_at or NOW + timedelta(minutes=10),
-        profile_id=subject_id,
+        profile_id=identity_subject,
         filename=filename,
+    )
+
+
+def _receipt_for_result(result: ActionResult) -> ActionReceipt:
+    assert result.receipt_id is not None
+    return ActionReceipt(
+        receipt_id=result.receipt_id,
+        proposal_id=result.proposal_id,
+        household_id=uuid4(),
+        action_name="profile.export",
+        resource_scope=f"profile:{result.profile_id}",
+        resource_id=result.profile_id,
+        idempotency_key=result.idempotency_key,
+        outcome="executed",
+        reason_code="lifecycle_executed",
+        occurred_at=NOW,
     )
 
 
@@ -506,7 +564,7 @@ def _profile_proposal(
 def _provider(
     *,
     memory_repository: _MemoryRepository | None = None,
-    action_results: _ActionResults | None = None,
+    action_results: Any | None = None,
     deletion_service: _DeletionService | ProfileDeletionService | None = None,
     receipts: _ReceiptFactory | None = None,
     profile_source: _ProfileBundleSource | None = None,
@@ -684,6 +742,77 @@ async def test_action_result_store_cleans_expired_orphaned_results() -> None:
 
 
 @pytest.mark.asyncio
+async def test_action_result_store_drops_private_payload_and_proposal_link_after_consume() -> None:
+    grant_id = uuid4()
+    receipt_id = uuid4()
+    store = OneTimeActionResultStore(
+        clock=_MutableClock(NOW),
+        token_factory=lambda: "terminal-token",
+        tombstone_limit=8,
+    )
+    result = await store.publish_once(
+        _action_result(
+            grant_id=grant_id,
+            receipt_id=receipt_id,
+            document={"private_profile_payload": "super-private-profile-bytes"},
+        )
+    )
+    assert result.token is not None
+    auth = _result_auth(
+        proposal_id=result.proposal_id,
+        subject_id=result.subject_id,
+        grant_id=grant_id,
+    )
+
+    consumed = await store.consume_authenticated_once(
+        result.token,
+        auth,
+        receipt=_receipt_for_result(result),
+    )
+
+    assert consumed.document["private_profile_payload"] == "super-private-profile-bytes"
+    assert result.proposal_id not in store._tokens_by_proposal
+    assert store._entries_by_token[result.token].result is None
+    tombstone = store._proposal_tombstones[result.proposal_id]
+    assert tombstone.state == "consumed"
+    assert tombstone.result_id == result.result_id
+    assert "super-private-profile-bytes" not in repr(store._entries_by_token[result.token])
+    with pytest.raises(PermissionError, match="action_result_consumed"):
+        await store.publish_once(
+            _action_result(
+                proposal_id=result.proposal_id,
+                idempotency_key=result.idempotency_key,
+                subject_id=result.subject_id,
+                document={"private_profile_payload": "duplicate-private-bytes"},
+            )
+        )
+
+
+@pytest.mark.asyncio
+async def test_action_result_store_bounds_terminal_tombstones_without_private_payloads() -> None:
+    tokens = iter(("tombstone-1", "tombstone-2", "tombstone-3"))
+    store = OneTimeActionResultStore(
+        clock=_MutableClock(NOW),
+        token_factory=lambda: next(tokens),
+        tombstone_limit=2,
+    )
+
+    for index in range(3):
+        result = await store.publish_once(
+            _action_result(document={"private_profile_payload": f"private-payload-{index}"})
+        )
+        await store.cancel_for_logout(result.subject_id)
+
+    assert store._tokens_by_proposal == {}
+    assert len(store._entries_by_token) == 2
+    assert len(store._proposal_tombstones) == 2
+    retained_metadata = repr((store._entries_by_token, store._proposal_tombstones))
+    assert "private-payload-0" not in retained_metadata
+    assert "private-payload-1" not in retained_metadata
+    assert "private-payload-2" not in retained_metadata
+
+
+@pytest.mark.asyncio
 async def test_memory_export_is_one_exact_projected_record_and_no_store() -> None:
     record = _memory_record()
     action_results = _ActionResults()
@@ -796,6 +925,64 @@ async def test_profile_export_publishes_one_no_store_result_without_secret_keys(
     assert result.document["tls_private_keys"] is None
 
 
+@pytest.mark.asyncio
+async def test_profile_export_result_requires_authorized_actor_grant_and_receipt() -> None:
+    target_profile_id = uuid4()
+    household_id = uuid4()
+    actor_id = uuid4()
+    action_results = OneTimeActionResultStore(
+        clock=_MutableClock(NOW),
+        token_factory=lambda: "actor-bound-token",
+    )
+    proposal = _profile_proposal(
+        action_name="profile.export",
+        profile_id=target_profile_id,
+        household_id=household_id,
+        actor_id=actor_id,
+    )
+    auth = _auth(proposal.binding)
+
+    receipt = await _provider(action_results=action_results).execute(proposal, auth)
+    result = action_results._entries_by_token["actor-bound-token"].result
+
+    assert result is not None
+    assert result.subject_id == actor_id
+    assert result.grant_id == auth.grant_id
+    assert result.receipt_id == receipt.receipt_id
+    assert result.profile_id == target_profile_id
+    with pytest.raises(PermissionError, match="action_result_auth_mismatch"):
+        await action_results.consume_authenticated_once(
+            "actor-bound-token",
+            _auth_with(proposal.binding, subject_id=target_profile_id, grant_id=auth.grant_id),
+            receipt=receipt,
+        )
+    with pytest.raises(PermissionError, match="action_result_receipt_mismatch"):
+        await action_results.consume_authenticated_once("actor-bound-token", auth)
+    with pytest.raises(PermissionError, match="action_result_grant_mismatch"):
+        await action_results.consume_authenticated_once(
+            "actor-bound-token",
+            _auth_with(proposal.binding, grant_id=uuid4()),
+            receipt=receipt,
+        )
+    with pytest.raises(PermissionError, match="action_result_receipt_mismatch"):
+        await action_results.consume_authenticated_once(
+            "actor-bound-token",
+            auth,
+            receipt=receipt.model_copy(update={"action_name": "profile.delete"}),
+        )
+
+    consumed = await action_results.consume_authenticated_once(
+        "actor-bound-token",
+        auth,
+        receipt=receipt,
+    )
+
+    assert consumed.result_id == result.result_id
+    assert consumed.document["profile_id"] == str(target_profile_id)
+    with pytest.raises(PermissionError, match="action_result_consumed"):
+        await action_results.consume_authenticated_once("actor-bound-token", auth, receipt=receipt)
+
+
 def test_lifecycle_actions_are_external_not_database_local() -> None:
     registry = ActionProviderRegistry()
     provider = _provider()
@@ -864,6 +1051,103 @@ async def test_real_profile_delete_service_completes_backup_reconciled_job() -> 
     assert backups.contains_profile(profile_id) is False
     assert database.checkpoints == 1
     assert jobs.job.post_deletion_backup_id == outcome.post_deletion_backup_id
+
+
+@pytest.mark.asyncio
+async def test_sql_database_maintenance_checkpoints_wal_without_nested_write_transaction(
+    migrated_sqlcipher_engine,
+) -> None:
+    async_uow_factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
+    try:
+        with migrated_sqlcipher_engine.engine.begin() as connection:
+            connection.exec_driver_sql("PRAGMA journal_mode=WAL")
+            connection.exec_driver_sql(
+                "CREATE TABLE IF NOT EXISTS lifecycle_checkpoint_probe(id INTEGER PRIMARY KEY)"
+            )
+            connection.exec_driver_sql("INSERT INTO lifecycle_checkpoint_probe DEFAULT VALUES")
+
+        await SqlDatabaseMaintenance(async_uow_factory).checkpoint_truncate_wal()
+    finally:
+        await async_uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_sql_profile_data_destroyer_resumes_after_profile_tombstone_crash_window(
+    migrated_sqlcipher_engine,
+) -> None:
+    household_id = uuid4()
+    profile_id = uuid4()
+    now_text = utc_storage(NOW)
+    async_uow_factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
+    proposal = _profile_proposal(
+        action_name="profile.delete",
+        profile_id=profile_id,
+        household_id=household_id,
+        actor_id=profile_id,
+        expected_version=3,
+    )
+    command = LifecycleActionCommandMapper(
+        ActionParameterBindingVerifier(PARAMETER_ROOT, key_id=PARAMETER_KEY_ID)
+    ).profile_delete(proposal.draft, proposal.binding)
+    auth = _auth(proposal.binding)
+    try:
+        with migrated_sqlcipher_engine.engine.begin() as connection:
+            connection.exec_driver_sql(
+                "INSERT INTO households(id,display_label_ciphertext,timezone,created_at) "
+                "VALUES(?,?,?,?)",
+                (str(household_id), b"household", "Asia/Singapore", now_text),
+            )
+            connection.exec_driver_sql(
+                "INSERT INTO subjects "
+                "(id,household_id,guardian_id,guardian_generation,profile_class,"
+                "encrypted_display_label,encrypted_persona_traits,current_consent_receipt_ids,"
+                "active,authority_generation,version,next_reenrollment_reminder_at,"
+                "created_at,updated_at,revoked_at) "
+                "VALUES(?,?,NULL,0,'owner',?,NULL,?,1,1,3,NULL,?,?,NULL)",
+                (
+                    str(profile_id),
+                    str(household_id),
+                    b"profile-label-ciphertext",
+                    b"[]",
+                    now_text,
+                    now_text,
+                ),
+            )
+
+        clock = _MutableClock(NOW)
+        deletion_jobs = SqlProfileDeletionJobRepository(async_uow_factory, clock)
+        destroyer = SqlProfileDataDestroyer(async_uow_factory, clock)
+        await deletion_jobs.begin_or_resume(command, auth)
+        first = await destroyer.destroy_profile_data(
+            profile_id,
+            command.expected_version,
+            auth,
+        )
+        with migrated_sqlcipher_engine.engine.connect() as connection:
+            state = connection.exec_driver_sql(
+                "SELECT state FROM idempotency_receipts "
+                "WHERE operation='profile.delete' AND scope=? AND idempotency_key=?",
+                (f"profile:{profile_id}", str(command.idempotency_key)),
+            ).scalar_one()
+        assert state == "backup_reconciliation_pending"
+        resumed = await destroyer.destroy_profile_data(
+            profile_id,
+            command.expected_version,
+            auth,
+        )
+
+        assert resumed == first
+        with migrated_sqlcipher_engine.engine.connect() as connection:
+            row = connection.exec_driver_sql(
+                "SELECT active,version,revoked_at FROM subjects WHERE id=?",
+                (str(profile_id),),
+            ).fetchone()
+        assert row is not None
+        assert row.active == 0
+        assert row.version == 4
+        assert row.revoked_at == now_text
+    finally:
+        await async_uow_factory.aclose()
 
 
 def _profile_delete_command(profile_id: UUID) -> tuple[ProfileDeletionCommand, AuthContext]:

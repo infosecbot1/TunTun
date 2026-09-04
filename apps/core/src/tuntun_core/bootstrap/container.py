@@ -66,6 +66,9 @@ from tuntun_core.api.dependencies import ReadinessDependency, SimulatedGuestAppD
 from tuntun_core.bootstrap.action_memory import (
     ActionMemoryRuntime,
     build_sqlcipher_action_memory_runtime,
+    build_sqlcipher_lifecycle_external_action_provider,
+    install_lifecycle_external_action_provider,
+    require_lifecycle_external_action_provider_ready,
 )
 from tuntun_core.bootstrap.lifecycle import (
     BudgetReconciliationSupervisor,
@@ -952,6 +955,19 @@ class ProductionContainer:
                 action_memory.action_provider_registry,
                 timer_runtime,
                 action_memory.action_receipts,
+            )
+            lifecycle_provider = build_sqlcipher_lifecycle_external_action_provider(
+                sqlcipher_uow_factory,
+                clock,
+                task1_keys,
+                receipts=action_memory.action_receipts,
+            )
+            install_lifecycle_external_action_provider(
+                action_memory.action_provider_registry,
+                lifecycle_provider,
+            )
+            require_lifecycle_external_action_provider_ready(
+                action_memory.action_provider_registry,
             )
             return cls(
                 core=core,
