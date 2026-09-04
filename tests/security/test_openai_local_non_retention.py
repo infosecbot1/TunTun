@@ -72,7 +72,7 @@ async def test_stt_rejects_chunk_type_and_capacity_before_extending_buffer() -> 
             sample_format="s16le",
             sample_rate_hz=16_000,
             channels=1,
-            interleaved=True,
+            interleaved=False,
             channel_layout="mono",
         ),
         audio_commitment=commitment,

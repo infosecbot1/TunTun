@@ -1,17 +1,67 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from io import BytesIO
 from types import SimpleNamespace
 
 import pytest
 from tuntun_contracts.provider import RouteAuthorization
-from tuntun_contracts.speech import AuthorizedTranscriptionRequest
+from tuntun_contracts.speech import AudioFormat, AuthorizedTranscriptionRequest
 from tuntun_core.adapters.openai.transcribe import (
     _duration_millis,
     _normalize_transcription_languages,
     _parse_transcription_json,
 )
 from tuntun_core.services.providers.gateway import ProviderUsageUnknownError
+
+
+def _exact_phase1_stt_format() -> AudioFormat:
+    return AudioFormat(
+        sample_format="s16le",
+        sample_rate_hz=16_000,
+        channels=1,
+        interleaved=False,
+        channel_layout="mono",
+    )
+
+
+async def _single_chunk_audio(body: bytes):
+    yield body
+
+
+def _transcription_request_with_format(
+    request: AuthorizedTranscriptionRequest,
+    audio_format: AudioFormat,
+) -> AuthorizedTranscriptionRequest:
+    return AuthorizedTranscriptionRequest.model_validate(
+        request.model_dump(mode="python") | {"audio_format": audio_format}
+    )
+
+
+def _submitted_wav_bytes(sent_parameters: dict[str, object]) -> bytes:
+    file_value = sent_parameters["file"]
+    assert type(file_value) is tuple
+    assert len(file_value) == 3
+    stream = file_value[1]
+    assert type(stream) is BytesIO
+    return stream.getvalue()
+
+
+def _assert_pcm16_mono_wav(wav: bytes, pcm: bytes) -> None:
+    assert wav[:4] == b"RIFF"
+    assert wav[8:12] == b"WAVE"
+    assert wav[12:16] == b"fmt "
+    assert int.from_bytes(wav[16:20], "little") == 16
+    assert int.from_bytes(wav[20:22], "little") == 1
+    assert int.from_bytes(wav[22:24], "little") == 1
+    assert int.from_bytes(wav[24:28], "little") == 16_000
+    assert int.from_bytes(wav[28:32], "little") == 32_000
+    assert int.from_bytes(wav[32:34], "little") == 2
+    assert int.from_bytes(wav[34:36], "little") == 16
+    assert wav[36:40] == b"data"
+    assert int.from_bytes(wav[40:44], "little") == len(pcm)
+    assert int.from_bytes(wav[4:8], "little") == len(wav) - 8
+    assert wav[44:] == pcm
 
 
 @pytest.mark.parametrize(
@@ -100,6 +150,92 @@ async def test_transcriber_uses_raw_request_id_duration_usage_and_bilingual_cont
     assert case.receipt.billable_usage.audio_millis == 1_001
     assert result.language == "hinglish"
     assert case.used_with_streaming_response
+
+
+@pytest.mark.asyncio
+async def test_transcriber_serializes_committed_pcm_as_real_wav_before_network(
+    stt_accounting_case,
+) -> None:
+    case = await stt_accounting_case(audio=b"\x01\x00\x02\x00\x03\x00\x04\x00")
+
+    await case.invoke()
+
+    _assert_pcm16_mono_wav(_submitted_wav_bytes(case.sent_parameters), case.audio)
+    assert case.request.audio_format == _exact_phase1_stt_format()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "audio_format",
+    (
+        AudioFormat(
+            sample_format="float32_le",
+            sample_rate_hz=16_000,
+            channels=1,
+            interleaved=False,
+            channel_layout="mono",
+        ),
+        AudioFormat(
+            sample_format="s16le",
+            sample_rate_hz=8_000,
+            channels=1,
+            interleaved=False,
+            channel_layout="mono",
+        ),
+        AudioFormat(
+            sample_format="s16le",
+            sample_rate_hz=16_000,
+            channels=2,
+            interleaved=False,
+            channel_layout="stereo",
+        ),
+        AudioFormat(
+            sample_format="s16le",
+            sample_rate_hz=16_000,
+            channels=1,
+            interleaved=True,
+            channel_layout="mono",
+        ),
+    ),
+)
+async def test_transcriber_rejects_non_phase1_stt_format_before_gateway(
+    stt_accounting_case,
+    audio_format: AudioFormat,
+) -> None:
+    case = await stt_accounting_case()
+    request = _transcription_request_with_format(case.request, audio_format)
+
+    with pytest.raises(ValueError, match="stt audio format invalid"):
+        await case.adapter.transcribe(request, _single_chunk_audio(case.audio))
+
+    assert case.gateway.calls == 0
+    assert case.sent_parameters == {}
+
+
+@pytest.mark.asyncio
+async def test_transcriber_rejects_unaligned_pcm_before_gateway(
+    stt_accounting_case,
+) -> None:
+    case = await stt_accounting_case(audio=b"\x01\x00\x02")
+
+    with pytest.raises(ValueError, match="stt audio payload invalid"):
+        await case.invoke()
+
+    assert case.gateway.calls == 0
+    assert case.sent_parameters == {}
+
+
+@pytest.mark.asyncio
+async def test_transcriber_rejects_wav_payload_over_cap_before_gateway(
+    stt_accounting_case,
+) -> None:
+    case = await stt_accounting_case(audio=b"\x00" * 8_388_608)
+
+    with pytest.raises(ValueError, match="stt wav payload too large"):
+        await case.invoke()
+
+    assert case.gateway.calls == 0
+    assert case.sent_parameters == {}
 
 
 @pytest.mark.asyncio

@@ -12,7 +12,7 @@ from tuntun_contracts.base import ContractParseError, JSONValue, parse_bounded_j
 from tuntun_contracts.budget import MAX_AUDIO_MILLIS, SttUsageUnits
 from tuntun_contracts.commitments import commit_private
 from tuntun_contracts.provider import RouteConsumption
-from tuntun_contracts.speech import AuthorizedTranscriptionRequest, TranscriptResult
+from tuntun_contracts.speech import AudioFormat, AuthorizedTranscriptionRequest, TranscriptResult
 from tuntun_core.adapters.openai.errors import translate_openai_error
 from tuntun_core.services.providers.attempts import TransientProviderError
 from tuntun_core.services.providers.gateway import ProviderUsageObservation
@@ -21,8 +21,18 @@ from openai import OpenAIError
 
 _MAX_TRANSCRIPTION_RESPONSE_BYTES = 1_048_576
 _MAX_AUDIO_BYTES = 8_388_608
+_WAV_HEADER_BYTES = 44
+_PCM16_BYTES_PER_SAMPLE = 2
 _STT_TIMEOUT_SECONDS = 30.0
 _TranscriptLanguage = Literal["en", "hi", "hinglish", "unknown"]
+
+OPENAI_STT_SOURCE_FORMAT = AudioFormat(
+    sample_format="s16le",
+    sample_rate_hz=16_000,
+    channels=1,
+    interleaved=False,
+    channel_layout="mono",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,6 +47,44 @@ class _TranscriptionEnvelope:
 class _BoundedProviderBody:
     body: bytes
     error: str | None = None
+
+
+def require_openai_stt_source_format(value: AudioFormat) -> AudioFormat:
+    if type(value) is not AudioFormat or value != OPENAI_STT_SOURCE_FORMAT:
+        raise ValueError("stt audio format invalid")
+    return value
+
+
+def _build_pcm16_mono_wav(pcm: bytes) -> bytes:
+    if type(pcm) is not bytes or not pcm or len(pcm) % _PCM16_BYTES_PER_SAMPLE:
+        raise ValueError("stt audio payload invalid")
+    wav_size = _WAV_HEADER_BYTES + len(pcm)
+    if wav_size > _MAX_AUDIO_BYTES:
+        raise ValueError("stt wav payload too large")
+    riff_chunk_size = wav_size - 8
+    byte_rate = (
+        OPENAI_STT_SOURCE_FORMAT.sample_rate_hz
+        * OPENAI_STT_SOURCE_FORMAT.channels
+        * _PCM16_BYTES_PER_SAMPLE
+    )
+    header = b"".join(
+        (
+            b"RIFF",
+            riff_chunk_size.to_bytes(4, "little"),
+            b"WAVE",
+            b"fmt ",
+            (16).to_bytes(4, "little"),
+            (1).to_bytes(2, "little"),
+            OPENAI_STT_SOURCE_FORMAT.channels.to_bytes(2, "little"),
+            OPENAI_STT_SOURCE_FORMAT.sample_rate_hz.to_bytes(4, "little"),
+            byte_rate.to_bytes(4, "little"),
+            _PCM16_BYTES_PER_SAMPLE.to_bytes(2, "little"),
+            (16).to_bytes(2, "little"),
+            b"data",
+            len(pcm).to_bytes(4, "little"),
+        )
+    )
+    return header + pcm
 
 
 def _normalize_transcription_languages(value: object) -> _TranscriptLanguage:
@@ -174,6 +222,7 @@ class OpenAITranscriber:
             or request.route.model != "gpt-transcribe"
         ):
             raise PermissionError("openai_transcription_route_required")
+        require_openai_stt_source_format(request.audio_format)
         audio_bytes = await self._buffer_audio(request, audio)
         expected = commit_private(
             self._root,
@@ -187,6 +236,7 @@ class OpenAITranscriber:
             or not hmac.compare_digest(expected.value_b64, request.audio_commitment.value_b64)
         ):
             raise TransientProviderError(0, "never_sent", "stt_commitment_mismatch")
+        wav_bytes = _build_pcm16_mono_wav(audio_bytes)
 
         consumption = RouteConsumption(
             request_id=request.route.request_id,
@@ -205,7 +255,7 @@ class OpenAITranscriber:
         )
 
         async def invoke() -> _TranscriptionEnvelope:
-            file_body = BytesIO(audio_bytes)
+            file_body = BytesIO(wav_bytes)
             async with self._client.audio.transcriptions.with_streaming_response.create(
                 model=request.route.model,
                 file=("turn.wav", file_body, "audio/wav"),

@@ -359,7 +359,7 @@ class SttAccountingCase:
                 sample_format="s16le",
                 sample_rate_hz=16_000,
                 channels=1,
-                interleaved=True,
+                interleaved=False,
                 channel_layout="mono",
             ),
             audio_commitment=commitment,
@@ -400,6 +400,7 @@ class SttAccountingCase:
 def stt_accounting_case():
     async def create(
         *,
+        audio: bytes = b"\x01\x00\x02\x00",
         request_id: str | None = "req_stt_1",
         usage: dict[str, object] | None = None,
         languages: list[dict[str, str]] | None = None,
@@ -409,7 +410,6 @@ def stt_accounting_case():
         response_bytes: int | None = None,
         chunk_bytes: int = 65_536,
     ) -> SttAccountingCase:
-        audio = b"RIFF" + b"\x00" * 16
         payload: dict[str, object] = {
             "text": "ok",
             "usage": {"type": "duration", "seconds": "1"},
