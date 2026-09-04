@@ -62,6 +62,8 @@ OFFLINE_CONSENT_INTENTS = frozenset(
 )
 DEFAULT_OFFLINE_ACTION_PROPOSAL_TTL = timedelta(minutes=5)
 MAX_OFFLINE_ACTION_PROPOSAL_TTL = timedelta(minutes=10)
+DEFAULT_OFFLINE_ACTION_PROPOSAL_EXPIRY_CACHE = 256
+MAX_OFFLINE_ACTION_PROPOSAL_EXPIRY_CACHE = 4096
 _REGISTERED_INTENTS = (
     OFFLINE_READ_ONLY_INTENTS
     | OFFLINE_PREEMPTIVE_INTENTS
@@ -253,14 +255,24 @@ class OfflineTurnRequestContextFactory:
         clock: _ClockPort,
         consent_challenges: _ConsentChallengeProviderPort | None = None,
         proposal_ttl: timedelta = DEFAULT_OFFLINE_ACTION_PROPOSAL_TTL,
+        max_cached_proposal_expiries: int = DEFAULT_OFFLINE_ACTION_PROPOSAL_EXPIRY_CACHE,
     ) -> None:
         if proposal_ttl <= timedelta(0) or proposal_ttl > MAX_OFFLINE_ACTION_PROPOSAL_TTL:
             raise ValueError("offline_action_proposal_ttl_invalid")
+        if (
+            type(max_cached_proposal_expiries) is not int
+            or not 1 <= max_cached_proposal_expiries <= MAX_OFFLINE_ACTION_PROPOSAL_EXPIRY_CACHE
+        ):
+            raise ValueError("offline_action_proposal_expiry_cache_invalid")
         self._sessions = sessions
         self._identity = identity
         self._clock = clock
         self._consent_challenges = consent_challenges
         self._proposal_ttl = proposal_ttl
+        self._max_cached_proposal_expiries = max_cached_proposal_expiries
+        # The replay cache is intentionally process-local. After restart, any
+        # rebuilt same-turn draft drift is rejected by the durable idempotency check.
+        self._proposal_expiries: dict[tuple[UUID, UUID, UUID], datetime] = {}
 
     async def build_for_turn(self, turn: TurnInput) -> TurnRequestContext:
         if type(turn) is not TurnInput:
@@ -272,6 +284,7 @@ class OfflineTurnRequestContextFactory:
             ):
                 raise PermissionError("offline_action_context_scope_mismatch")
             now = self._clock.now()
+            proposal_expires_at = self._proposal_expiry_for_turn(turn, session, now)
             decision = await self._identity.require_current_for_turn(turn.turn_id)
             subject_id = _safe_current_subject_id(decision, now)
             challenge = await self._active_consent_challenge(turn, session)
@@ -285,11 +298,47 @@ class OfflineTurnRequestContextFactory:
                         turn_id=turn.turn_id,
                     ),
                     self._clock,
-                    _require_future_expiry(now + self._proposal_ttl, observed_at=now),
+                    proposal_expires_at,
                     challenge,
                 ),
                 consent_challenge=challenge,
             )
+
+    def _proposal_expiry_for_turn(
+        self,
+        turn: TurnInput,
+        session: ActiveSessionContext,
+        observed_at: datetime,
+    ) -> datetime:
+        key = (turn.household_id, session.id, turn.turn_id)
+        existing = self._proposal_expiries.get(key)
+        if existing is not None:
+            return _require_future_expiry(existing, observed_at=observed_at)
+        expires_at = _require_future_expiry(
+            observed_at + self._proposal_ttl,
+            observed_at=observed_at,
+        )
+        self._proposal_expiries[key] = expires_at
+        self._prune_expired_proposal_expiries(observed_at, retain=key)
+        self._trim_proposal_expiry_cache(retain=key)
+        return expires_at
+
+    def _prune_expired_proposal_expiries(
+        self,
+        observed_at: datetime,
+        *,
+        retain: tuple[UUID, UUID, UUID],
+    ) -> None:
+        for key, expires_at in tuple(self._proposal_expiries.items()):
+            if key != retain and expires_at <= observed_at:
+                self._proposal_expiries.pop(key, None)
+
+    def _trim_proposal_expiry_cache(self, *, retain: tuple[UUID, UUID, UUID]) -> None:
+        while len(self._proposal_expiries) > self._max_cached_proposal_expiries:
+            oldest = next(iter(self._proposal_expiries))
+            if oldest == retain:
+                break
+            self._proposal_expiries.pop(oldest, None)
 
     async def _active_consent_challenge(
         self,
@@ -855,7 +904,9 @@ __all__ = (
     "OFFLINE_MUTATING_INTENTS",
     "OFFLINE_PREEMPTIVE_INTENTS",
     "OFFLINE_READ_ONLY_INTENTS",
+    "DEFAULT_OFFLINE_ACTION_PROPOSAL_EXPIRY_CACHE",
     "DEFAULT_OFFLINE_ACTION_PROPOSAL_TTL",
+    "MAX_OFFLINE_ACTION_PROPOSAL_EXPIRY_CACHE",
     "MAX_OFFLINE_ACTION_PROPOSAL_TTL",
     "OfflineActionContext",
     "OfflineActionRouter",

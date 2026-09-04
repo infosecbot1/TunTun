@@ -218,6 +218,39 @@ async def test_offline_miss_falls_through_to_existing_cloud_turn_order() -> None
     ]
 
 
+async def test_linear_active_consent_challenge_no_match_fails_before_cloud_stt() -> None:
+    events: list[str] = []
+    challenge = ConsentChallenge(
+        purpose="cloud_stt",
+        challenge_id=uuid4(),
+        disclosure_version="phase1-v1",
+    )
+    engine = LinearConversationEngine(
+        _ProviderPorts(events),
+        context_provider=_ContextProvider(),
+        provider_egress=SYNTHETIC_NO_PROVIDER_TRANSPORT,
+        offline_recognizer=_Recognizer(
+            OfflineMatch(intent="no_match", confidence_micros=0), events
+        ),
+        offline_actions=_OfflineActions(events),
+    )
+
+    with pytest.raises(PermissionError, match="active_consent_challenge_response_required"):
+        await engine.run(
+            TurnRequest(
+                uuid4(),
+                b"\x00\x01synthetic-local-audio",
+                action_context=_ActionContext(),
+                consent_challenge=challenge,
+            )
+        )
+
+    assert events == ["ports.start", "offline.recognize", "finish"]
+    assert "cloud_stt" not in events
+    assert "cloud_reasoning" not in events
+    assert "cloud_tts" not in events
+
+
 async def test_offline_match_requires_action_context_before_cloud_stt() -> None:
     events: list[str] = []
     engine = LinearConversationEngine(
@@ -252,9 +285,9 @@ async def test_build_workflow_passes_offline_ports_and_action_context_before_clo
         consent_challenge=challenge,
     )
     match = OfflineMatch(
-        intent="timer_create",
+        intent="cloud_stt_consent_yes",
         confidence_micros=1_000_000,
-        timer=TimerArguments(duration_seconds=120),
+        challenge_id=challenge.challenge_id,
     )
     recognizer = _Recognizer(match, events)
     offline_actions = _OfflineActions(events)
@@ -280,7 +313,7 @@ async def test_build_workflow_passes_offline_ports_and_action_context_before_clo
         "request_context",
         "ports.start",
         "offline.recognize",
-        "offline.execute.timer_create",
+        "offline.execute.cloud_stt_consent_yes",
         "finish",
     ]
     assert "cloud_stt" not in events

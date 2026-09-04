@@ -124,6 +124,99 @@ async def test_route_post_wake_passes_active_consent_challenge_to_recognizer() -
     assert actions.calls == [(recognizer.match, context)]
 
 
+async def test_route_post_wake_active_consent_challenge_requires_offline_stack() -> None:
+    challenge = ConsentChallenge(
+        purpose="cloud_stt",
+        challenge_id=uuid4(),
+        disclosure_version="phase1-v1",
+    )
+
+    with pytest.raises(PermissionError, match="active_consent_challenge_response_required"):
+        await route_post_wake(
+            TurnRequest(
+                uuid4(),
+                b"\x00\x01",
+                action_context=_Context(),
+                consent_challenge=challenge,
+            ),
+            None,
+            None,
+        )
+
+
+@pytest.mark.parametrize(
+    "match",
+    (
+        OfflineMatch(intent="no_match", confidence_micros=0),
+        OfflineMatch(intent="privacy_on", confidence_micros=1_000_000),
+        OfflineMatch(
+            intent="cloud_stt_consent_yes",
+            confidence_micros=1_000_000,
+            challenge_id=uuid4(),
+        ),
+        OfflineMatch(
+            intent="cloud_tts_consent_yes",
+            confidence_micros=1_000_000,
+            challenge_id=uuid4(),
+        ),
+    ),
+)
+async def test_route_post_wake_active_consent_challenge_fails_closed_for_nonmatching_match(
+    match: OfflineMatch,
+) -> None:
+    events: list[str] = []
+    challenge = ConsentChallenge(
+        purpose="cloud_stt",
+        challenge_id=uuid4(),
+        disclosure_version="phase1-v1",
+    )
+    actions = _Actions(events)
+
+    with pytest.raises(PermissionError, match="active_consent_challenge_response_required"):
+        await route_post_wake(
+            TurnRequest(
+                uuid4(),
+                b"\x00\x01",
+                action_context=_Context(),
+                consent_challenge=challenge,
+            ),
+            _Recognizer(match, events),
+            actions,
+        )
+
+    assert actions.calls == []
+    assert events == ["offline.recognize"]
+
+
+async def test_route_post_wake_active_consent_match_requires_action_context() -> None:
+    events: list[str] = []
+    challenge = ConsentChallenge(
+        purpose="cloud_stt",
+        challenge_id=uuid4(),
+        disclosure_version="phase1-v1",
+    )
+
+    with pytest.raises(RuntimeError, match="offline_action_context_required"):
+        await route_post_wake(
+            TurnRequest(
+                uuid4(),
+                b"\x00\x01",
+                consent_challenge=challenge,
+            ),
+            _Recognizer(
+                OfflineMatch(
+                    intent="cloud_stt_consent_no",
+                    confidence_micros=1_000_000,
+                    challenge_id=challenge.challenge_id,
+                ),
+                events,
+            ),
+            _Actions(events),
+        )
+
+    assert events == ["offline.recognize"]
+
+
 class _Ports:
     def __init__(self, events: list[str]) -> None:
         self.events = events
@@ -180,6 +273,39 @@ async def test_langgraph_offline_match_never_enters_cloud_nodes() -> None:
     assert outcome.route == "offline"
     assert outcome.spoken is False
     assert events == ["start", "offline.recognize", "offline.execute.privacy_on", "finish"]
+    assert "cloud_stt" not in events
+    assert "cloud_reasoning" not in events
+    assert "cloud_tts" not in events
+
+
+async def test_langgraph_active_consent_challenge_no_match_fails_before_cloud_stt() -> None:
+    events: list[str] = []
+    challenge = ConsentChallenge(
+        purpose="cloud_stt",
+        challenge_id=uuid4(),
+        disclosure_version="phase1-v1",
+    )
+    engine = LangGraphConversationEngine(
+        _Ports(events),
+        _ContextProvider(),
+        provider_egress=SYNTHETIC_NO_PROVIDER_TRANSPORT,
+        offline_recognizer=_Recognizer(
+            OfflineMatch(intent="no_match", confidence_micros=0), events
+        ),
+        offline_actions=_Actions(events),
+    )
+
+    with pytest.raises(PermissionError, match="active_consent_challenge_response_required"):
+        await engine.run(
+            TurnRequest(
+                uuid4(),
+                b"\x00\x01",
+                action_context=_Context(),
+                consent_challenge=challenge,
+            )
+        )
+
+    assert events == ["start", "offline.recognize", "finish"]
     assert "cloud_stt" not in events
     assert "cloud_reasoning" not in events
     assert "cloud_tts" not in events

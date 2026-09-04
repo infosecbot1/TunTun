@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
@@ -14,6 +15,7 @@ from tuntun_core.offline.local_asr import (
     OFFLINE_ASR_PURPOSE,
     LocalAsrHypothesis,
     LocalAsrRecognizer,
+    _hypothesis_from_vosk_result,
 )
 from tuntun_core.services.models.registry import ModelRegistry
 
@@ -252,6 +254,44 @@ async def test_asr_closes_partial_activation_when_second_model_fails() -> None:
         ("vosk-small-hi-0.22", "offline_command"),
     ]
     assert registry.models["vosk-small-en-us-0.15"].closed is True
+
+
+@pytest.mark.parametrize(
+    "result",
+    (
+        {"text": "stop"},
+        {"text": "stop", "result": []},
+        {"text": "stop", "result": [{"word": "stop"}]},
+        {"text": "stop", "result": [{"conf": "1.0"}]},
+        {"text": "stop", "result": [{"conf": 1.1}]},
+        {"text": "stop", "result": ["stop"]},
+    ),
+)
+def test_vosk_result_without_word_confidence_is_not_trusted(
+    result: dict[str, object],
+) -> None:
+    hypothesis = _hypothesis_from_vosk_result(json.dumps(result))
+
+    assert hypothesis == LocalAsrHypothesis("stop", confidence_micros=0)
+
+
+def test_vosk_result_averages_valid_word_confidences_within_bounds() -> None:
+    hypothesis = _hypothesis_from_vosk_result(
+        json.dumps(
+            {
+                "text": "stop now",
+                "result": [
+                    {"word": "stop", "conf": 0.25},
+                    {"word": "now", "conf": 1.0},
+                    {"word": "ignored-low", "conf": -0.1},
+                    {"word": "ignored-high", "conf": 1.1},
+                    {"word": "ignored-text", "conf": "0.5"},
+                ],
+            }
+        )
+    )
+
+    assert hypothesis == LocalAsrHypothesis("stop now", confidence_micros=625_000)
 
 
 def _offline_model_entry(model_id: str) -> dict[str, object]:

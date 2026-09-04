@@ -18,6 +18,7 @@ from tuntun_core.domain.offline import ConsentChallenge, OfflineMatch
 
 _TaskResultT = TypeVar("_TaskResultT")
 _MAX_TRACKED_ATTEMPTS = 8
+_CONSENT_RESPONSE_REQUIRED = "active_consent_challenge_response_required"
 _CANCELLATION_REASONS = frozenset(
     {
         "cancel",
@@ -109,23 +110,43 @@ async def route_post_wake(
 
     if type(turn.turn_id) is not UUID or type(turn.wav_bytes) is not bytes:
         raise TypeError("post-wake turn must carry exact turn id and bytes")
+    challenge = turn.consent_challenge
+    if challenge is not None and type(challenge) is not ConsentChallenge:
+        raise TypeError("consent_challenge must be an exact ConsentChallenge")
     if offline_recognizer is None and offline_actions is None:
+        if challenge is not None:
+            raise PermissionError(_CONSENT_RESPONSE_REQUIRED)
         return CloudCandidate(turn_id=turn.turn_id, wav_bytes=turn.wav_bytes)
     if offline_recognizer is None or offline_actions is None:
         raise TypeError("offline router requires recognizer and actions")
     match = await offline_recognizer.recognize(
         turn.turn_id,
         _single_audio_chunk(turn.wav_bytes),
-        turn.consent_challenge,
+        challenge,
     )
     if type(match) is not OfflineMatch:
         raise TypeError("offline recognizer returned invalid match")
     if match.intent == "no_match":
+        if challenge is not None:
+            raise PermissionError(_CONSENT_RESPONSE_REQUIRED)
         return CloudCandidate(turn_id=turn.turn_id, wav_bytes=turn.wav_bytes)
+    if challenge is not None and not _matches_active_consent_challenge(match, challenge):
+        raise PermissionError(_CONSENT_RESPONSE_REQUIRED)
     if turn.action_context is None:
         raise RuntimeError("offline_action_context_required")
     outcome = await offline_actions.execute(match, turn.action_context)
     return OfflineCompleted(turn_id=turn.turn_id, local_outcome=outcome)
+
+
+def _matches_active_consent_challenge(match: OfflineMatch, challenge: ConsentChallenge) -> bool:
+    return (
+        match.challenge_id == challenge.challenge_id
+        and match.intent
+        in {
+            f"{challenge.purpose}_consent_yes",
+            f"{challenge.purpose}_consent_no",
+        }
+    )
 
 
 class OwnerRecoveryPort(Protocol):

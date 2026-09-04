@@ -332,10 +332,7 @@ def _hypothesis_from_vosk_result(raw_result: object) -> LocalAsrHypothesis:
     if type(text) is not str:
         raise RuntimeError("offline_asr_result_invalid")
     confidences = _word_confidences(result.get("result"))
-    if confidences:
-        confidence = int(sum(confidences) * 1_000_000 / len(confidences))
-    else:
-        confidence = 1_000_000 if text.strip() else 0
+    confidence = int(sum(confidences) * 1_000_000 / len(confidences)) if confidences else 0
     return LocalAsrHypothesis(text=text, confidence_micros=confidence)
 
 

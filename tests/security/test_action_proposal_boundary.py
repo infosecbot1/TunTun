@@ -15,10 +15,16 @@ from tuntun_contracts.actions import (
 )
 from tuntun_contracts.audit import AuditDraft
 from tuntun_contracts.base import Commitment
+from tuntun_contracts.identity import IdentityDecision, IdentityStatus
 from tuntun_contracts.memory import ProposalContext
+from tuntun_contracts.ports import TurnInput
 from tuntun_core.adapters.sqlcipher.action_proposal_crypto import ActionProposalCrypto
 from tuntun_core.domain.offline import OfflineMatch, TimerArguments
-from tuntun_core.offline.actions import OfflineLocalActionProvenance, OfflineTimerDraftMapper
+from tuntun_core.offline.actions import (
+    OfflineLocalActionProvenance,
+    OfflineTimerDraftMapper,
+    OfflineTurnRequestContextFactory,
+)
 from tuntun_core.services.actions.parameter_binding import (
     ActionBindingVerifier,
     ActionResourceScopeBuilder,
@@ -26,6 +32,7 @@ from tuntun_core.services.actions.parameter_binding import (
 from tuntun_core.services.actions.proposals import ActionProposalService
 from tuntun_core.services.actions.provenance import ActionProposalProvenance
 from tuntun_core.services.actions.validator import ActionValidator
+from tuntun_core.services.personalized_turn_context import ActiveSessionContext
 from tuntun_core.services.policy.action_registry import ActionRegistry
 
 _NOW = datetime(2026, 9, 4, 19, 0, tzinfo=UTC)
@@ -77,6 +84,33 @@ class _SourceReceipts:
         del uow, context, origin
         self.receipt_ids.append(receipt_id)
         return receipt_id
+
+
+class _Sessions:
+    def __init__(self, session: ActiveSessionContext) -> None:
+        self.session = session
+        self.turn_ids: list[object] = []
+
+    @asynccontextmanager
+    async def active_context_lease(self, turn_id):
+        self.turn_ids.append(turn_id)
+        yield self.session
+
+
+class _Identity:
+    def __init__(self, subject_id, clock: _MutableClock) -> None:
+        self.subject_id = subject_id
+        self.clock = clock
+        self.turn_ids: list[object] = []
+
+    async def require_current_for_turn(self, turn_id):
+        self.turn_ids.append(turn_id)
+        return IdentityDecision(
+            status=IdentityStatus.VERIFIED,
+            subject_id=self.subject_id,
+            reason_code="verified",
+            expires_at=self.clock.now() + timedelta(hours=1),
+        )
 
 
 class _Profiles:
@@ -383,10 +417,22 @@ async def test_exact_retry_returns_one_persisted_proposal_and_one_audit() -> Non
 
 
 @pytest.mark.asyncio
-async def test_offline_timer_retry_after_clock_advance_returns_same_proposal_and_receipt() -> None:
-    context = _context()
+async def test_rebuilt_context_timer_retry_reuses_proposal_and_receipt() -> None:
     clock = _MutableClock()
-    service, provenance, _, audit, uow = _service(context, clock)
+    subject_id = uuid4()
+    household_id = uuid4()
+    session_id = uuid4()
+    turn = TurnInput(turn_id=uuid4(), household_id=household_id, device_id=uuid4())
+    context_factory = OfflineTurnRequestContextFactory(
+        sessions=_Sessions(ActiveSessionContext(id=session_id, household_id=household_id)),
+        identity=_Identity(subject_id, clock),
+        clock=clock,
+    )
+    first_turn_context = await context_factory.build_for_turn(turn)
+    first_action_context = first_turn_context.action_context
+    assert first_action_context is not None
+    proposal_context = first_action_context.proposal_context
+    service, provenance, _, audit, uow = _service(proposal_context, clock)
     sources = _SourceReceipts()
     local_provenance = OfflineLocalActionProvenance(
         uow_factory=_UowFactory(uow),
@@ -398,28 +444,116 @@ async def test_offline_timer_retry_after_clock_advance_returns_same_proposal_and
         clock=clock,
         timer_targets=_TimerTargets(),
     )
-    action_context = SimpleNamespace(
-        proposal_context=context,
-        action_proposal_expires_at=clock.now() + timedelta(minutes=5),
-    )
     match = OfflineMatch(
         intent="timer_create",
         confidence_micros=1_000_000,
         timer=TimerArguments(duration_seconds=60, label="tea"),
     )
 
-    first_draft = await mapper.map(match, action_context)
-    await local_provenance.attach(first_draft, context)
-    first = await service.stage(first_draft, context)
+    first_draft = await mapper.map(match, first_action_context)
+    await local_provenance.attach(first_draft, proposal_context)
+    first = await service.stage(first_draft, proposal_context)
     clock.advance(timedelta(seconds=30))
-    retry_draft = await mapper.map(match, action_context)
-    await local_provenance.attach(retry_draft, context)
-    retry = await service.stage(retry_draft, context)
+    retry_turn_context = await context_factory.build_for_turn(turn)
+    retry_action_context = retry_turn_context.action_context
+    assert retry_action_context is not None
+    retry_draft = await mapper.map(match, retry_action_context)
+    await local_provenance.attach(retry_draft, proposal_context)
+    retry = await service.stage(retry_draft, proposal_context)
 
     assert retry == first
     assert retry.validated.draft == first.validated.draft
     assert retry.provenance_receipt_id == first.provenance_receipt_id
     assert sources.receipt_ids == [first.provenance_receipt_id, first.provenance_receipt_id]
+    assert uow.action_proposals.insert_count == 1
+    assert len(audit.rows) == 1
+
+
+@pytest.mark.asyncio
+async def test_offline_turn_request_context_factory_bounds_cached_proposal_expiries() -> None:
+    clock = _MutableClock()
+    household_id = uuid4()
+    context_factory = OfflineTurnRequestContextFactory(
+        sessions=_Sessions(ActiveSessionContext(id=uuid4(), household_id=household_id)),
+        identity=_Identity(uuid4(), clock),
+        clock=clock,
+        max_cached_proposal_expiries=2,
+    )
+
+    for _ in range(3):
+        await context_factory.build_for_turn(
+            TurnInput(turn_id=uuid4(), household_id=household_id, device_id=uuid4())
+        )
+
+    assert len(context_factory._proposal_expiries) == 2
+
+
+@pytest.mark.asyncio
+async def test_offline_turn_request_context_factory_rejects_retry_after_cached_expiry() -> None:
+    clock = _MutableClock()
+    household_id = uuid4()
+    turn = TurnInput(turn_id=uuid4(), household_id=household_id, device_id=uuid4())
+    context_factory = OfflineTurnRequestContextFactory(
+        sessions=_Sessions(ActiveSessionContext(id=uuid4(), household_id=household_id)),
+        identity=_Identity(uuid4(), clock),
+        clock=clock,
+    )
+    await context_factory.build_for_turn(turn)
+    clock.advance(timedelta(minutes=5))
+
+    with pytest.raises(PermissionError, match="offline_action_proposal_expired"):
+        await context_factory.build_for_turn(turn)
+
+
+@pytest.mark.asyncio
+async def test_factory_restart_timer_retry_fails_closed_on_existing_proposal() -> None:
+    clock = _MutableClock()
+    subject_id = uuid4()
+    household_id = uuid4()
+    session_id = uuid4()
+    turn = TurnInput(turn_id=uuid4(), household_id=household_id, device_id=uuid4())
+    session = ActiveSessionContext(id=session_id, household_id=household_id)
+    context_factory = OfflineTurnRequestContextFactory(
+        sessions=_Sessions(session),
+        identity=_Identity(subject_id, clock),
+        clock=clock,
+    )
+    first_action_context = (await context_factory.build_for_turn(turn)).action_context
+    assert first_action_context is not None
+    proposal_context = first_action_context.proposal_context
+    service, provenance, _, audit, uow = _service(proposal_context, clock)
+    sources = _SourceReceipts()
+    local_provenance = OfflineLocalActionProvenance(
+        uow_factory=_UowFactory(uow),
+        source_receipts=sources,
+        provenance=provenance,
+    )
+    mapper = OfflineTimerDraftMapper(
+        commitments=_Commitments(),
+        clock=clock,
+        timer_targets=_TimerTargets(),
+    )
+    match = OfflineMatch(
+        intent="timer_create",
+        confidence_micros=1_000_000,
+        timer=TimerArguments(duration_seconds=60, label="tea"),
+    )
+    first_draft = await mapper.map(match, first_action_context)
+    await local_provenance.attach(first_draft, proposal_context)
+    await service.stage(first_draft, proposal_context)
+    clock.advance(timedelta(seconds=30))
+    restarted_factory = OfflineTurnRequestContextFactory(
+        sessions=_Sessions(session),
+        identity=_Identity(subject_id, clock),
+        clock=clock,
+    )
+    retry_action_context = (await restarted_factory.build_for_turn(turn)).action_context
+    assert retry_action_context is not None
+    retry_draft = await mapper.map(match, retry_action_context)
+    await local_provenance.attach(retry_draft, proposal_context)
+
+    with pytest.raises(PermissionError, match="action_proposal_idempotency_conflict"):
+        await service.stage(retry_draft, proposal_context)
     assert uow.action_proposals.insert_count == 1
     assert len(audit.rows) == 1
 
