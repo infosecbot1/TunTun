@@ -359,6 +359,7 @@ async def test_action_executor_prepares_external_claim_without_provider_io() -> 
     assert type(result) is PreparedExternalExecution
     assert result.proposal_id == proposal.draft.proposal_id
     assert result.provider_name == provider.provider_name
+    assert result.claim_created is True
     assert claims.lookup_calls == [proposal.draft.proposal_id]
     assert claims.claim_calls == [
         {

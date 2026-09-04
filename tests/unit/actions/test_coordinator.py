@@ -148,7 +148,7 @@ class _Authentication:
 
 
 class _Executor:
-    def __init__(self, result: ActionReceipt) -> None:
+    def __init__(self, result: ActionReceipt | PreparedExternalExecution) -> None:
         self.result = result
         self.prepare_calls: list[tuple[object, ValidatedActionProposal, AuthContext]] = []
         self.validate_calls: list[tuple[ValidatedActionProposal, ActionReceipt]] = []
@@ -158,7 +158,7 @@ class _Executor:
         uow: object,
         proposal: ValidatedActionProposal,
         auth: AuthContext,
-    ) -> ActionReceipt:
+    ) -> ActionReceipt | PreparedExternalExecution:
         self.prepare_calls.append((uow, proposal, auth))
         return self.result
 
@@ -216,6 +216,18 @@ class _ExistingClaims:
         return self.claim
 
 
+class _CreatedClaims:
+    def __init__(self, claim: ActionExecutionClaim) -> None:
+        self.claim = claim
+        self.calls: list[UUID] = []
+
+    async def get_by_proposal(self, proposal_id: UUID) -> ActionExecutionClaim | None:
+        self.calls.append(proposal_id)
+        if len(self.calls) == 1:
+            return None
+        return self.claim
+
+
 class _OpenedUow:
     def __init__(self, uow: _Uow) -> None:
         self._uow = uow
@@ -254,6 +266,40 @@ class _ReceiptAudits:
         return object()
 
 
+class _ClaimAudits:
+    def __init__(self) -> None:
+        self.prepared_calls: list[
+            tuple[ActionExecutionClaim, StagedActionProposal, AuthContext]
+        ] = []
+
+    def prepared(
+        self,
+        claim: ActionExecutionClaim,
+        proposal: StagedActionProposal,
+        auth: AuthContext,
+    ) -> object:
+        self.prepared_calls.append((claim, proposal, auth))
+        return ("claim", "prepared", claim.claim_id)
+
+    def sent(
+        self,
+        claim: ActionExecutionClaim,
+        proposal: StagedActionProposal,
+        auth: AuthContext,
+    ) -> object:
+        del claim, proposal, auth
+        raise AssertionError("unexpected sent audit")
+
+    def ambiguous(
+        self,
+        claim: ActionExecutionClaim,
+        proposal: StagedActionProposal,
+        auth: AuthContext,
+    ) -> object:
+        del claim, proposal, auth
+        raise AssertionError("unexpected ambiguous audit")
+
+
 @pytest.mark.asyncio
 async def test_local_coordinator_finalizes_inside_exact_caller_uow_without_commit() -> None:
     proposal = _proposal()
@@ -270,6 +316,7 @@ async def test_local_coordinator_finalizes_inside_exact_caller_uow_without_commi
         authentication=authentication,
         executor=executor,
         receipt_audits=receipt_audits,
+        claim_audits=_ClaimAudits(),
         audit=audit,
     )
     grant_id = auth.grant_id
@@ -303,6 +350,7 @@ async def test_duplicate_receipt_requires_fresh_grant_then_skips_second_effect()
         authentication=authentication,
         executor=executor,
         receipt_audits=_ReceiptAudits(),
+        claim_audits=_ClaimAudits(),
         audit=_Audit(),
     )
     grant_id = auth.grant_id
@@ -348,6 +396,7 @@ async def test_coordinator_rejects_substituted_consumed_auth_context(
         authentication=authentication,
         executor=executor,
         receipt_audits=_ReceiptAudits(),
+        claim_audits=_ClaimAudits(),
         audit=_Audit(),
     )
 
@@ -371,6 +420,7 @@ async def test_public_execute_opens_scope_and_commits_local_result_once() -> Non
         authentication=_Authentication(auth),
         executor=_Executor(receipt),
         receipt_audits=_ReceiptAudits(),
+        claim_audits=_ClaimAudits(),
         audit=_Audit(),
         mutation_scope=scope,
     )
@@ -410,17 +460,107 @@ async def test_existing_pending_external_claim_resumes_without_consuming_new_gra
         authentication=authentication,
         executor=executor,
         receipt_audits=_ReceiptAudits(),
+        claim_audits=_ClaimAudits(),
         audit=_Audit(),
     )
 
-    result = await coordinator.execute_in_uow(uow, proposal.proposal_id, uuid4())
+    result = await coordinator.execute_in_uow(
+        uow,
+        proposal.proposal_id,
+        existing.grant_id,
+    )
 
     assert result == PreparedExternalExecution(
         claim_id=existing.claim_id,
         proposal_id=existing.proposal_id,
         provider_name=existing.provider_name,
+        claim_created=False,
     )
     assert claims.calls == [proposal.proposal_id]
     assert authentication.calls == []
     assert proposals.pending_calls == []
     assert executor.prepare_calls == []
+
+
+@pytest.mark.asyncio
+async def test_existing_pending_external_claim_rejects_unrelated_grant() -> None:
+    proposal = _proposal()
+    auth = _auth(proposal)
+    executor = _Executor(_receipt(proposal))
+    authentication = _Authentication(auth)
+    proposals = _ProposalService(proposal)
+    uow = _Uow(_Receipts())
+    existing = ActionExecutionClaim(
+        claim_id=uuid4(),
+        proposal_id=proposal.proposal_id,
+        grant_id=uuid4(),
+        provider_name="reachy_external",
+        state="pending",
+        receipt_id=None,
+        created_at=_NOW,
+        sent_at=None,
+        finished_at=None,
+    )
+    claims = _ExistingClaims(existing)
+    uow.action_execution_claims = claims
+    coordinator = ActionMutationCoordinator(
+        proposals=proposals,
+        authentication=authentication,
+        executor=executor,
+        receipt_audits=_ReceiptAudits(),
+        claim_audits=_ClaimAudits(),
+        audit=_Audit(),
+    )
+
+    with pytest.raises(PermissionError, match="action_execution_claim_conflict"):
+        await coordinator.execute_in_uow(uow, proposal.proposal_id, uuid4())
+
+    assert authentication.calls == []
+    assert proposals.pending_calls == []
+    assert executor.prepare_calls == []
+
+
+@pytest.mark.asyncio
+async def test_new_external_claim_appends_prepared_audit_in_caller_uow() -> None:
+    proposal = _proposal()
+    auth = _auth(proposal)
+    grant_id = auth.grant_id
+    assert grant_id is not None
+    claim = ActionExecutionClaim(
+        claim_id=uuid4(),
+        proposal_id=proposal.proposal_id,
+        grant_id=grant_id,
+        provider_name="reachy_external",
+        state="pending",
+        receipt_id=None,
+        created_at=_NOW,
+        sent_at=None,
+        finished_at=None,
+    )
+    prepared = PreparedExternalExecution(
+        claim_id=claim.claim_id,
+        proposal_id=claim.proposal_id,
+        provider_name=claim.provider_name,
+        claim_created=True,
+    )
+    claims = _CreatedClaims(claim)
+    uow = _Uow(_Receipts())
+    uow.action_execution_claims = claims
+    audits = _Audit()
+    claim_audits = _ClaimAudits()
+    coordinator = ActionMutationCoordinator(
+        proposals=_ProposalService(proposal),
+        authentication=_Authentication(auth),
+        executor=_Executor(prepared),
+        receipt_audits=_ReceiptAudits(),
+        claim_audits=claim_audits,
+        audit=audits,
+    )
+
+    result = await coordinator.execute_in_uow(uow, proposal.proposal_id, grant_id)
+
+    assert result == prepared
+    assert claims.calls == [proposal.proposal_id, proposal.proposal_id]
+    assert claim_audits.prepared_calls == [(claim, proposal, auth)]
+    assert audits.calls == [(uow, ("claim", "prepared", claim.claim_id))]
+    assert uow.commit_count == 0

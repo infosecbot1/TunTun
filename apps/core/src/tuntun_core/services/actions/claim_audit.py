@@ -9,13 +9,21 @@ from pydantic import ValidationError
 from tuntun_contracts.actions import ValidatedActionProposal
 from tuntun_contracts.audit import AuditDraft
 from tuntun_contracts.base import Commitment, canonical_bytes, canonical_mapping_bytes
-from tuntun_contracts.policy import AuthContext
+from tuntun_contracts.policy import AssuranceLevel, AuthContext
 
 from .claims import ActionExecutionClaim
 from .proposals import StagedActionProposal
 
 _CLAIM_AUDIT_PURPOSE = "action.execution-claim.audit.v1"
 _Transition = Literal["prepared", "sent", "ambiguous"]
+_ASSURANCE_RANK = {
+    AssuranceLevel.GUEST: 0,
+    AssuranceLevel.IDENTIFIED: 1,
+    AssuranceLevel.CONFIRMED: 2,
+    AssuranceLevel.PIN_VERIFIED: 3,
+    AssuranceLevel.PASSKEY_VERIFIED: 4,
+    AssuranceLevel.RECOVERY_VERIFIED: 5,
+}
 
 
 class _IdFactoryPort(Protocol):
@@ -106,11 +114,8 @@ class ActionClaimAuditMapper:
             transition=transition,
             state=state,
         )
-        event_id = self._ids.uuid4()
-        if type(event_id) is not UUID:
-            raise TypeError("action claim audit event id must be an exact UUID")
         binding = exact_proposal.validated.binding
-        payload_commitment = self._commitments.commit_private(
+        candidate_commitment = self._commitments.commit_private(
             _CLAIM_AUDIT_PURPOSE,
             _payload_bytes(
                 transition=transition,
@@ -119,6 +124,19 @@ class ActionClaimAuditMapper:
                 auth=exact_auth,
             ),
         )
+        try:
+            if type(candidate_commitment) is not Commitment:
+                raise TypeError("claim audit commitment must be exact")
+            payload_commitment = Commitment.model_validate(
+                {field: getattr(candidate_commitment, field) for field in Commitment.model_fields}
+            )
+        except (AttributeError, TypeError, ValidationError, ValueError) as exc:
+            raise PermissionError("action_claim_audit_commitment_invalid") from exc
+        if payload_commitment != candidate_commitment:
+            raise PermissionError("action_claim_audit_commitment_invalid")
+        event_id = self._ids.uuid4()
+        if type(event_id) is not UUID:
+            raise TypeError("action claim audit event id must be an exact UUID")
         return AuditDraft(
             event_id=event_id,
             occurred_at=occurred_at,
@@ -147,14 +165,25 @@ class ActionClaimAuditMapper:
             raise PermissionError("action_claim_audit_binding_mismatch")
         try:
             exact_proposal = ValidatedActionProposal.model_validate(
-                proposal.validated.model_dump(mode="python")
+                {
+                    field: getattr(proposal.validated, field)
+                    for field in ValidatedActionProposal.model_fields
+                }
             )
             exact_auth = AuthContext.model_validate(
                 {field: getattr(auth, field) for field in AuthContext.model_fields}
             )
+            required_assurance = AssuranceLevel(exact_proposal.required_assurance)
             binding_matches = hmac.compare_digest(
                 canonical_bytes(exact_proposal.binding),
                 canonical_bytes(exact_auth.binding),
+            )
+            timestamps_match = (
+                proposal.created_at <= claim.created_at < proposal.expires_at
+                and exact_auth.consumed_at <= claim.created_at
+            )
+            sufficient_assurance = (
+                _ASSURANCE_RANK[exact_auth.assurance] >= _ASSURANCE_RANK[required_assurance]
             )
         except (AttributeError, TypeError, ValidationError, ValueError) as exc:
             raise PermissionError("action_claim_audit_binding_mismatch") from exc
@@ -162,6 +191,8 @@ class ActionClaimAuditMapper:
             exact_proposal != proposal.validated
             or exact_auth != auth
             or not binding_matches
+            or not timestamps_match
+            or not sufficient_assurance
             or exact_proposal.draft.proposal_id != claim.proposal_id
             or exact_auth.grant_id != claim.grant_id
             or proposal.status != "pending"

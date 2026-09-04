@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 from uuid import UUID, uuid4
@@ -315,6 +316,81 @@ def test_claim_audit_rejects_auth_binding_substitution_before_side_effects() -> 
 
     with pytest.raises(PermissionError, match="action_claim_audit_binding_mismatch"):
         mapper.prepared(claim, proposal, other_auth)
+
+    assert ids.calls == 0
+    assert pseudonyms.calls == []
+    assert commitments.calls == []
+
+
+def test_claim_audit_rejects_auth_subject_substitution_before_side_effects() -> None:
+    proposal = _proposal()
+    auth = _auth(proposal).model_copy(update={"subject_id": uuid4()})
+    claim = _claim(proposal, auth)
+    mapper, ids, pseudonyms, commitments = _mapper()
+
+    with pytest.raises(PermissionError, match="action_claim_audit_binding_mismatch"):
+        mapper.prepared(claim, proposal, auth)
+
+    assert ids.calls == 0
+    assert pseudonyms.calls == []
+    assert commitments.calls == []
+
+
+def test_claim_audit_rejects_untrusted_commitment_result() -> None:
+    proposal = _proposal()
+    auth = _auth(proposal)
+    claim = _claim(proposal, auth)
+    mapper, ids, pseudonyms, commitments = _mapper()
+    commitments.result = commitments.result.model_copy(
+        update={"algorithm": "PLAINTEXT", "value_b64": "not-base64"}
+    )
+
+    with pytest.raises(PermissionError, match="action_claim_audit_commitment_invalid"):
+        mapper.prepared(claim, proposal, auth)
+
+    assert ids.calls == 0
+    assert pseudonyms.calls == []
+    assert len(commitments.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "case",
+    ("grant_consumed_after_claim", "claim_before_proposal", "claim_at_expiry"),
+)
+def test_claim_audit_rejects_cross_object_timestamp_mismatch(case: str) -> None:
+    proposal = _proposal()
+    auth = _auth(proposal)
+    claim = _claim(proposal, auth)
+    if case == "grant_consumed_after_claim":
+        auth = auth.model_copy(update={"consumed_at": claim.created_at + timedelta(seconds=1)})
+        claim = replace(claim, grant_id=auth.grant_id)
+    elif case == "claim_before_proposal":
+        auth = auth.model_copy(update={"consumed_at": proposal.created_at - timedelta(seconds=2)})
+        claim = replace(claim, created_at=proposal.created_at - timedelta(seconds=1))
+    else:
+        claim = replace(claim, created_at=proposal.expires_at)
+    mapper, ids, pseudonyms, commitments = _mapper()
+
+    with pytest.raises(PermissionError, match="action_claim_audit_binding_mismatch"):
+        mapper.prepared(claim, proposal, auth)
+
+    assert ids.calls == 0
+    assert pseudonyms.calls == []
+    assert commitments.calls == []
+
+
+def test_claim_audit_rejects_insufficient_assurance() -> None:
+    proposal = _proposal()
+    proposal = replace(
+        proposal,
+        validated=proposal.validated.model_copy(update={"required_assurance": "passkey_verified"}),
+    )
+    auth = _auth(proposal)
+    claim = _claim(proposal, auth)
+    mapper, ids, pseudonyms, commitments = _mapper()
+
+    with pytest.raises(PermissionError, match="action_claim_audit_binding_mismatch"):
+        mapper.prepared(claim, proposal, auth)
 
     assert ids.calls == 0
     assert pseudonyms.calls == []

@@ -119,6 +119,7 @@ class _State:
     provider_error: BaseException | None = None
     commit_error_at: int | None = None
     auth_error: BaseException | None = None
+    proposal_error: BaseException | None = None
     sent_committed: bool = False
 
 
@@ -282,6 +283,8 @@ class _Proposals:
         binding: ActionBinding,
     ) -> StagedActionProposal:
         del uow
+        if self._state.proposal_error is not None:
+            raise self._state.proposal_error
         proposal = self._state.proposal
         if (
             proposal_id != proposal.proposal_id
@@ -365,6 +368,7 @@ class _Executor:
             claim_id=claim.claim_id,
             proposal_id=claim.proposal_id,
             provider_name=claim.provider_name,
+            claim_created=False,
         )
 
     async def require_external_completion_in_uow(
@@ -405,11 +409,46 @@ class _ReceiptAudits:
         return (receipt.receipt_id, auth.grant_id)
 
 
+class _ClaimAudits:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, ActionExecutionClaim, StagedActionProposal, AuthContext]] = []
+
+    def prepared(
+        self,
+        claim: ActionExecutionClaim,
+        proposal: StagedActionProposal,
+        auth: AuthContext,
+    ) -> object:
+        self.calls.append(("prepared", claim, proposal, auth))
+        return ("claim", "prepared", claim.claim_id)
+
+    def sent(
+        self,
+        claim: ActionExecutionClaim,
+        proposal: StagedActionProposal,
+        auth: AuthContext,
+    ) -> object:
+        self.calls.append(("sent", claim, proposal, auth))
+        return ("claim", "sent", claim.claim_id)
+
+    def ambiguous(
+        self,
+        claim: ActionExecutionClaim,
+        proposal: StagedActionProposal,
+        auth: AuthContext,
+    ) -> object:
+        self.calls.append(("ambiguous", claim, proposal, auth))
+        return ("claim", "ambiguous", claim.claim_id)
+
+
 class _Audit:
     def __init__(self) -> None:
         self.calls: list[tuple[object, object]] = []
+        self.error: BaseException | None = None
 
     async def append(self, uow: object, draft: object) -> None:
+        if self.error is not None:
+            raise self.error
         self.calls.append((uow, draft))
 
 
@@ -430,6 +469,7 @@ def _environment(
     _Scope,
     _Provider,
     _Executor,
+    _ClaimAudits,
     _Audit,
     _Locks,
     ActionMutationCoordinator,
@@ -464,6 +504,7 @@ def _environment(
         provider=provider,
     )
     executor = _Executor(state, registration)
+    claim_audits = _ClaimAudits()
     audit = _Audit()
     locks = _Locks()
     coordinator = ActionMutationCoordinator(
@@ -471,16 +512,17 @@ def _environment(
         authentication=_Authentication(state),
         executor=executor,
         receipt_audits=_ReceiptAudits(),
+        claim_audits=claim_audits,
         audit=audit,
         mutation_scope=scope,
         execution_locks=locks,
     )
-    return state, scope, provider, executor, audit, locks, coordinator
+    return state, scope, provider, executor, claim_audits, audit, locks, coordinator
 
 
 @pytest.mark.asyncio
 async def test_external_execute_commits_sent_marker_before_provider_io() -> None:
-    state, scope, provider, executor, audit, locks, coordinator = _environment()
+    state, scope, provider, executor, claim_audits, audit, locks, coordinator = _environment()
     grant_id = state.auth.grant_id
     assert grant_id is not None
 
@@ -496,12 +538,13 @@ async def test_external_execute_commits_sent_marker_before_provider_io() -> None
     assert provider.calls == [(state.proposal.validated, state.auth)]
     assert executor.preflight_calls == 1
     assert locks.keys == [state.proposal.proposal_id, state.claim.claim_id]
-    assert len(audit.calls) == 1
+    assert [transition for transition, *_rest in claim_audits.calls] == ["sent"]
+    assert len(audit.calls) == 2
 
 
 @pytest.mark.asyncio
 async def test_non_idempotent_sent_claim_is_never_replayed() -> None:
-    state, _scope, provider, executor, _audit, locks, coordinator = _environment()
+    state, _scope, provider, executor, _claim_audits, _audit, locks, coordinator = _environment()
     state.claim = replace(state.claim, state="sent", sent_at=_NOW)
 
     with pytest.raises(
@@ -517,7 +560,7 @@ async def test_non_idempotent_sent_claim_is_never_replayed() -> None:
 
 @pytest.mark.asyncio
 async def test_provider_failure_is_persisted_as_ambiguous_before_returning() -> None:
-    state, _scope, provider, _executor, _audit, _locks, coordinator = _environment()
+    state, _scope, provider, _executor, claim_audits, audit, _locks, coordinator = _environment()
     state.provider_error = TimeoutError("provider_timeout")
 
     with pytest.raises(
@@ -529,11 +572,16 @@ async def test_provider_failure_is_persisted_as_ambiguous_before_returning() -> 
     assert len(provider.calls) == 1
     assert state.claim.state == "ambiguous"
     assert state.commits == 2
+    assert [transition for transition, *_rest in claim_audits.calls] == [
+        "sent",
+        "ambiguous",
+    ]
+    assert len(audit.calls) == 2
 
 
 @pytest.mark.asyncio
 async def test_sent_commit_failure_prevents_provider_io() -> None:
-    state, _scope, provider, _executor, _audit, _locks, coordinator = _environment()
+    state, _scope, provider, _executor, _claim_audits, _audit, _locks, coordinator = _environment()
     state.commit_error_at = 1
 
     with pytest.raises(RuntimeError, match="injected_commit_failure"):
@@ -544,10 +592,29 @@ async def test_sent_commit_failure_prevents_provider_io() -> None:
 
 
 @pytest.mark.asyncio
+async def test_sent_audit_failure_prevents_commit_and_provider_io() -> None:
+    state, _scope, provider, _executor, _claim_audits, audit, _locks, coordinator = _environment()
+    audit.error = RuntimeError("injected_audit_failure")
+
+    with pytest.raises(RuntimeError, match="injected_audit_failure"):
+        await coordinator.complete_post_commit(state.claim.claim_id)
+
+    assert provider.calls == []
+    assert state.commits == 0
+
+
+@pytest.mark.asyncio
 async def test_idempotent_ambiguous_claim_can_resume_with_same_scope() -> None:
-    state, _scope, provider, _executor, _audit, _locks, coordinator = _environment(
-        replay_policy="idempotent_resume"
-    )
+    (
+        state,
+        _scope,
+        provider,
+        _executor,
+        _claim_audits,
+        _audit,
+        _locks,
+        coordinator,
+    ) = _environment(replay_policy="idempotent_resume")
     state.claim = replace(
         state.claim,
         state="ambiguous",
@@ -566,7 +633,7 @@ async def test_idempotent_ambiguous_claim_can_resume_with_same_scope() -> None:
 
 @pytest.mark.asyncio
 async def test_succeeded_claim_returns_exact_receipt_without_provider_io() -> None:
-    state, _scope, provider, executor, _audit, _locks, coordinator = _environment()
+    state, _scope, provider, executor, _claim_audits, _audit, _locks, coordinator = _environment()
     state.stored_receipt = state.provider_receipt
     state.proposal = replace(
         state.proposal,
@@ -591,7 +658,7 @@ async def test_succeeded_claim_returns_exact_receipt_without_provider_io() -> No
 
 @pytest.mark.asyncio
 async def test_durable_receipt_is_finalized_without_replaying_provider() -> None:
-    state, _scope, provider, executor, _audit, _locks, coordinator = _environment()
+    state, _scope, provider, executor, _claim_audits, _audit, _locks, coordinator = _environment()
     state.claim = replace(state.claim, state="sent", sent_at=_NOW)
     state.sent_committed = True
     state.stored_receipt = state.provider_receipt
@@ -608,7 +675,7 @@ async def test_durable_receipt_is_finalized_without_replaying_provider() -> None
 
 @pytest.mark.asyncio
 async def test_authority_loss_before_send_denies_without_provider_io() -> None:
-    state, _scope, provider, executor, _audit, _locks, coordinator = _environment()
+    state, _scope, provider, executor, _claim_audits, _audit, _locks, coordinator = _environment()
     state.auth_error = PermissionError("current_subject_authority_required")
 
     with pytest.raises(PermissionError, match="current_subject_authority_required"):
@@ -621,8 +688,22 @@ async def test_authority_loss_before_send_denies_without_provider_io() -> None:
 
 
 @pytest.mark.asyncio
+async def test_proposal_authority_loss_before_send_disposes_claim_without_provider_io() -> None:
+    state, _scope, provider, executor, _claim_audits, _audit, _locks, coordinator = _environment()
+    state.proposal_error = PermissionError("current_subject_authority_required")
+
+    with pytest.raises(PermissionError, match="current_subject_authority_required"):
+        await coordinator.complete_post_commit(state.claim.claim_id)
+
+    assert provider.calls == []
+    assert executor.preflight_calls == 0
+    assert state.claim.state == "cancelled_subject_revoked"
+    assert state.commits == 1
+
+
+@pytest.mark.asyncio
 async def test_substituted_provider_receipt_is_not_persisted_and_marks_ambiguous() -> None:
-    state, _scope, provider, _executor, _audit, _locks, coordinator = _environment()
+    state, _scope, provider, _executor, _claim_audits, _audit, _locks, coordinator = _environment()
     state.provider_receipt = state.provider_receipt.model_copy(update={"proposal_id": uuid4()})
 
     with pytest.raises(
@@ -638,7 +719,7 @@ async def test_substituted_provider_receipt_is_not_persisted_and_marks_ambiguous
 
 @pytest.mark.asyncio
 async def test_cancellation_after_provider_call_begins_marks_ambiguous_then_propagates() -> None:
-    state, _scope, provider, _executor, _audit, _locks, coordinator = _environment()
+    state, _scope, provider, _executor, _claim_audits, _audit, _locks, coordinator = _environment()
     state.provider_error = asyncio.CancelledError()
 
     with pytest.raises(asyncio.CancelledError):
