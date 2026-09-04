@@ -131,6 +131,7 @@ from .ports import (
     TurnInput,
     TurnOutput,
 )
+from .privacy import PrivacyActivation
 from .provider import (
     ProviderName,
     ProviderResponse,
@@ -246,6 +247,7 @@ _REGISTERED_CONTRACT_MODELS: Final[tuple[type[ContractModel], ...]] = (
     TimerIntent,
     TurnInput,
     TurnOutput,
+    PrivacyActivation,
     ProviderResponse,
     ProviderResponseReceipt,
     RedactionReceipt,
@@ -373,6 +375,7 @@ __all__ = (
     "PolicyRequest",
     "RiskTier",
     "TimerIntent",
+    "PrivacyActivation",
     "ActionProviderPort",
     "AsyncTransactionBoundary",
     "AudioConverterPort",

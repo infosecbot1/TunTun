@@ -1,0 +1,3 @@
+build/
+src/*.egg-info/
+src/tuntun_privacy_atomic/*.so

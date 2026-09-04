@@ -15,6 +15,7 @@ dependencies = [
   "SQLAlchemy>=2.0.43,<3",
   "structlog>=25.4,<26",
   "tuntun-contracts==0.1.0.dev0",
+  "tuntun-privacy-atomic==0.1.0.dev0",
   "typer>=0.16,<1",
   "vosk==0.3.44",
   "openai==2.54.0",
@@ -31,6 +32,7 @@ simulation = ["tuntun-testing"]
 
 [tool.uv.sources]
 tuntun-contracts = { workspace = true }
+tuntun-privacy-atomic = { workspace = true }
 tuntun-testing = { workspace = true }
 
 [build-system]

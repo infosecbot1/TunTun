@@ -38,11 +38,17 @@ strict = true
 warn_unused_configs = true
 
 [tool.uv.workspace]
-members = ["apps/core", "apps/edge", "packages/contracts", "packages/testing"]
+members = [
+  "apps/core",
+  "apps/edge",
+  "packages/contracts",
+  "packages/privacy_atomic",
+  "packages/testing",
+]
 
 [tool.coverage.run]
 branch = true
-source = ["tuntun_core", "tuntun_edge", "tuntun_contracts", "tuntun_testing"]
+source = ["tuntun_core", "tuntun_edge", "tuntun_contracts", "tuntun_privacy_atomic", "tuntun_testing"]
 
 [tool.coverage.report]
 fail_under = 85

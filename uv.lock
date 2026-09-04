@@ -7,6 +7,7 @@ members = [
     "tuntun-contracts",
     "tuntun-core",
     "tuntun-edge",
+    "tuntun-privacy-atomic",
     "tuntun-testing",
     "tuntun-workspace",
 ]
@@ -1274,6 +1275,7 @@ dependencies = [
     { name = "sqlcipher3" },
     { name = "structlog" },
     { name = "tuntun-contracts" },
+    { name = "tuntun-privacy-atomic" },
     { name = "typer" },
     { name = "vosk" },
     { name = "websockets" },
@@ -1301,6 +1303,7 @@ requires-dist = [
     { name = "sqlcipher3", specifier = "==0.6.2" },
     { name = "structlog", specifier = ">=25.4,<26" },
     { name = "tuntun-contracts", editable = "packages/contracts" },
+    { name = "tuntun-privacy-atomic", editable = "packages/privacy_atomic" },
     { name = "tuntun-testing", marker = "extra == 'simulation'", editable = "packages/testing" },
     { name = "typer", specifier = ">=0.16,<1" },
     { name = "vosk", specifier = "==0.3.44" },
@@ -1328,6 +1331,11 @@ requires-dist = [
     { name = "typer", specifier = ">=0.16,<1" },
     { name = "websockets", specifier = "==15.0.1" },
 ]
+
+[[package]]
+name = "tuntun-privacy-atomic"
+version = "0.1.0.dev0"
+source = { editable = "packages/privacy_atomic" }
 
 [[package]]
 name = "tuntun-testing"
