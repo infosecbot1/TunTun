@@ -1,0 +1,687 @@
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from typing import Any, Literal
+from uuid import UUID, uuid4
+
+import pytest
+from tuntun_contracts.actions import (
+    ActionBinding,
+    ActionReceipt,
+    MemoryActionDraft,
+    ProfileActionDraft,
+    ValidatedActionProposal,
+)
+from tuntun_contracts.base import Sensitivity, canonical_mapping_bytes
+from tuntun_contracts.commitments import commit_private
+from tuntun_contracts.memory import MemoryAudience, MemoryRecord, PreferenceContent
+from tuntun_contracts.policy import AssuranceLevel, AuthContext
+from tuntun_core.services.actions.parameter_binding import (
+    ActionBindingVerifier,
+    ActionParameterBindingVerifier,
+)
+from tuntun_core.services.actions.provider_registry import ActionProviderRegistry
+from tuntun_core.services.data_lifecycle.deletion import (
+    ManagedBackupCatalog,
+    ManagedBackupReconciliationPending,
+    PostDeletionBackup,
+    ProfileDeletionCommand,
+    ProfileDeletionJob,
+    ProfileDeletionOutcome,
+    ProfileDeletionService,
+)
+from tuntun_core.services.data_lifecycle.export import (
+    ActionResult,
+    LifecycleActionCommandMapper,
+    LifecycleExternalActionProvider,
+    MemoryExportAuthorization,
+    MemoryExportService,
+    ProfileExportService,
+    memory_export_parameters,
+    profile_delete_parameters,
+    profile_export_parameters,
+)
+
+NOW = datetime(2026, 9, 5, 9, 15, tzinfo=UTC)
+PARAMETER_ROOT = b"P" * 32
+PARAMETER_KEY_ID = "params-v1"
+
+
+class _Clock:
+    def now(self) -> datetime:
+        return NOW
+
+
+class _ActionResults:
+    def __init__(self) -> None:
+        self._results: dict[UUID, ActionResult] = {}
+        self._consumed: set[UUID] = set()
+
+    async def publish_once(self, result: ActionResult) -> ActionResult:
+        existing = self._results.get(result.proposal_id)
+        if existing is not None:
+            return existing
+        self._results[result.proposal_id] = result
+        return result
+
+    async def consume_authenticated_once(
+        self,
+        receipt: ActionReceipt,
+        auth: AuthContext,
+    ) -> ActionResult:
+        assert auth.binding.proposal_id == receipt.proposal_id
+        if receipt.proposal_id in self._consumed:
+            raise PermissionError("action_result_consumed")
+        self._consumed.add(receipt.proposal_id)
+        return self._results[receipt.proposal_id]
+
+
+class _ReceiptFactory:
+    def __init__(self) -> None:
+        self.calls: list[tuple[UUID, str]] = []
+
+    def executed(
+        self,
+        proposal: ValidatedActionProposal,
+        *,
+        provider_name: str,
+    ) -> ActionReceipt:
+        self.calls.append((proposal.draft.proposal_id, provider_name))
+        return ActionReceipt(
+            receipt_id=uuid4(),
+            proposal_id=proposal.draft.proposal_id,
+            household_id=proposal.binding.household_id,
+            action_name=proposal.draft.action_name,
+            resource_scope=proposal.resource_scope,
+            resource_id=proposal.draft.resource_id,
+            idempotency_key=proposal.draft.idempotency_key,
+            outcome="executed",
+            reason_code=f"{provider_name}_executed",
+            occurred_at=NOW,
+        )
+
+
+class _MemoryRepository:
+    def __init__(self, record: MemoryRecord) -> None:
+        self.record = record
+        self.read_count = 0
+
+    async def get_exact_scoped(
+        self,
+        *,
+        household_id: UUID,
+        subject_id: UUID,
+        memory_id: UUID,
+        expected_version: int,
+    ) -> MemoryRecord:
+        self.read_count += 1
+        if (
+            household_id,
+            subject_id,
+            memory_id,
+            expected_version,
+        ) != (
+            self.record.household_id,
+            self.record.subject_id,
+            self.record.memory_id,
+            self.record.version,
+        ):
+            raise PermissionError("memory_export_scope_mismatch")
+        return self.record
+
+
+class _ProjectionPolicy:
+    def __init__(self, *, may_decrypt_body: bool = True) -> None:
+        self.calls = 0
+        self.may_decrypt_body = may_decrypt_body
+
+    async def authorize_encrypted_metadata(
+        self,
+        encrypted: MemoryRecord,
+        auth: AuthContext,
+    ) -> MemoryExportAuthorization:
+        assert encrypted.memory_id == auth.binding.resource_id
+        self.calls += 1
+        return MemoryExportAuthorization(may_decrypt_body=self.may_decrypt_body)
+
+
+class _MemoryDecryptor:
+    def __init__(self) -> None:
+        self.calls: list[tuple[UUID, int]] = []
+
+    async def decrypt_exact(
+        self,
+        encrypted: MemoryRecord,
+        memory_id: UUID,
+        expected_version: int,
+    ) -> PreferenceContent:
+        self.calls.append((memory_id, expected_version))
+        content = encrypted.content
+        assert type(content) is PreferenceContent
+        return content
+
+
+class _ProfileBundleSource:
+    def __init__(self) -> None:
+        self.calls: list[tuple[UUID, int]] = []
+
+    async def export_profile(
+        self,
+        profile_id: UUID,
+        expected_version: int,
+        auth: AuthContext,
+    ) -> Mapping[str, object]:
+        assert auth.subject_id is not None
+        self.calls.append((profile_id, expected_version))
+        return {
+            "profile_id": str(profile_id),
+            "profile_version": expected_version,
+            "provider_credentials": None,
+            "tls_private_keys": None,
+        }
+
+
+class _DeletionService:
+    def __init__(self, *, fails_once: bool = False) -> None:
+        self.calls = 0
+        self.fails_once = fails_once
+
+    async def delete_or_resume(
+        self,
+        command: ProfileDeletionCommand,
+        auth: AuthContext,
+    ) -> ProfileDeletionOutcome:
+        assert auth.binding.proposal_id == command.proposal_id
+        self.calls += 1
+        if self.fails_once and self.calls == 1:
+            raise ManagedBackupReconciliationPending("managed_backup_reconciliation_pending")
+        return ProfileDeletionOutcome(
+            job_id=uuid4(),
+            profile_id=command.profile_id,
+            state="complete",
+            post_deletion_backup_id=uuid4(),
+        )
+
+
+class _DeletionJobs:
+    def __init__(self) -> None:
+        self.job = ProfileDeletionJob(
+            job_id=uuid4(),
+            profile_id=uuid4(),
+            idempotency_key=uuid4(),
+            state="open",
+        )
+
+    async def begin_or_resume(
+        self,
+        command: ProfileDeletionCommand,
+        auth: AuthContext,
+    ) -> ProfileDeletionJob:
+        del auth
+        if self.job.profile_id != command.profile_id:
+            self.job = replace(
+                self.job,
+                profile_id=command.profile_id,
+                idempotency_key=command.idempotency_key,
+            )
+        return self.job
+
+    async def mark_backup_reconciliation_pending(
+        self,
+        job_id: UUID,
+        tombstone_receipt_id: UUID,
+    ) -> ProfileDeletionJob:
+        assert self.job.job_id == job_id
+        self.job = replace(
+            self.job,
+            state="backup_reconciliation_pending",
+            tombstone_receipt_id=tombstone_receipt_id,
+        )
+        return self.job
+
+    async def complete_once(
+        self,
+        job_id: UUID,
+        post_deletion_backup_id: UUID,
+    ) -> ProfileDeletionJob:
+        assert self.job.job_id == job_id
+        self.job = replace(
+            self.job,
+            state="complete",
+            post_deletion_backup_id=post_deletion_backup_id,
+        )
+        return self.job
+
+
+class _ProfileData:
+    def __init__(self, profile_id: UUID) -> None:
+        self.profile_rows = {profile_id}
+        self.memory_rows = {profile_id}
+        self.embeddings = {profile_id}
+        self.pseudonym_mappings = {profile_id}
+
+    async def destroy_profile_data(
+        self,
+        profile_id: UUID,
+        expected_version: int,
+        auth: AuthContext,
+    ) -> UUID:
+        assert auth.subject_id is not None
+        assert expected_version == 3
+        self.profile_rows.discard(profile_id)
+        self.memory_rows.discard(profile_id)
+        self.embeddings.discard(profile_id)
+        self.pseudonym_mappings.discard(profile_id)
+        return uuid4()
+
+
+class _Sessions:
+    def __init__(self, profile_id: UUID) -> None:
+        self.active_by_profile: dict[UUID, tuple[UUID, ...]] = {profile_id: (uuid4(),)}
+
+    async def revoke_subject(self, profile_id: UUID) -> None:
+        self.active_by_profile[profile_id] = ()
+
+
+class _DatabaseMaintenance:
+    def __init__(self) -> None:
+        self.checkpoints = 0
+
+    async def checkpoint_truncate_wal(self) -> None:
+        self.checkpoints += 1
+
+
+def _commit(parameters: Mapping[str, object]) -> Any:
+    return commit_private(
+        PARAMETER_ROOT,
+        PARAMETER_KEY_ID,
+        "action.parameters",
+        canonical_mapping_bytes(parameters),
+    )
+
+
+def _binding(
+    *,
+    household_id: UUID,
+    proposal_id: UUID,
+    idempotency_key: UUID,
+    action_name: str,
+    resource_type: str,
+    resource_id: UUID | None,
+    actor_id: UUID | None,
+    parameters: Mapping[str, object],
+) -> ActionBinding:
+    return ActionBinding(
+        household_id=household_id,
+        proposal_id=proposal_id,
+        turn_id=uuid4(),
+        idempotency_key=idempotency_key,
+        action_name=action_name,
+        resource_type=resource_type,
+        resource_id=resource_id,
+        parameter_commitment=_commit(parameters),
+        policy_version="phase1-v1",
+        session_id=uuid4(),
+        subject_id=actor_id,
+    )
+
+
+def _auth(binding: ActionBinding) -> AuthContext:
+    assert binding.subject_id is not None
+    return AuthContext(
+        grant_id=uuid4(),
+        subject_id=binding.subject_id,
+        binding=binding,
+        assurance=AssuranceLevel.PASSKEY_VERIFIED,
+        assurance_source="passkey",
+        consumed_at=NOW,
+    )
+
+
+def _memory_record() -> MemoryRecord:
+    return MemoryRecord(
+        memory_id=uuid4(),
+        household_id=uuid4(),
+        subject_id=uuid4(),
+        version=2,
+        content=PreferenceContent(
+            category="food",
+            key="breakfast",
+            value="idli",
+            strength_micros=875_000,
+        ),
+        audience=MemoryAudience.SUBJECT_PRIVATE,
+        sensitivity=Sensitivity.PERSONAL,
+        valid_until=None,
+    )
+
+
+def _memory_export_proposal(
+    record: MemoryRecord,
+    *,
+    actor_id: UUID | None = None,
+) -> ValidatedActionProposal:
+    proposal_id = uuid4()
+    idempotency_key = uuid4()
+    actor = actor_id or record.subject_id
+    parameters = memory_export_parameters(
+        subject_id=record.subject_id,
+        memory_id=record.memory_id,
+        expected_version=record.version,
+        export_format="json",
+    )
+    binding = _binding(
+        household_id=record.household_id,
+        proposal_id=proposal_id,
+        idempotency_key=idempotency_key,
+        action_name="memory.export",
+        resource_type="memory",
+        resource_id=record.memory_id,
+        actor_id=actor,
+        parameters=parameters,
+    )
+    draft = MemoryActionDraft(
+        proposal_id=proposal_id,
+        schema_version="1.0",
+        action_name="memory.export",
+        resource_type="memory",
+        resource_id=record.memory_id,
+        parameters_commitment=binding.parameter_commitment,
+        uncertainty_micros=0,
+        expires_at=NOW + timedelta(minutes=10),
+        idempotency_key=idempotency_key,
+        subject_id=record.subject_id,
+        memory_id=record.memory_id,
+        expected_version=record.version,
+        export_format="json",
+    )
+    return ValidatedActionProposal(
+        draft=draft,
+        binding=binding,
+        resource_scope=f"memory:{record.memory_id}",
+        required_assurance="passkey_verified",
+    )
+
+
+def _profile_proposal(
+    *,
+    action_name: Literal["profile.export", "profile.delete"],
+    profile_id: UUID,
+    household_id: UUID,
+    actor_id: UUID,
+    expected_version: int = 3,
+) -> ValidatedActionProposal:
+    proposal_id = uuid4()
+    idempotency_key = uuid4()
+    parameters = (
+        profile_delete_parameters(profile_id=profile_id, expected_version=expected_version)
+        if action_name == "profile.delete"
+        else profile_export_parameters(profile_id=profile_id, expected_version=expected_version)
+    )
+    binding = _binding(
+        household_id=household_id,
+        proposal_id=proposal_id,
+        idempotency_key=idempotency_key,
+        action_name=action_name,
+        resource_type="profile",
+        resource_id=profile_id,
+        actor_id=actor_id,
+        parameters=parameters,
+    )
+    draft = ProfileActionDraft(
+        proposal_id=proposal_id,
+        schema_version="1.0",
+        action_name=action_name,
+        resource_type="profile",
+        resource_id=profile_id,
+        parameters_commitment=binding.parameter_commitment,
+        uncertainty_micros=0,
+        expires_at=NOW + timedelta(minutes=10),
+        idempotency_key=idempotency_key,
+        subject_id=profile_id,
+        expected_version=expected_version,
+    )
+    return ValidatedActionProposal(
+        draft=draft,
+        binding=binding,
+        resource_scope=f"profile:{profile_id}",
+        required_assurance="passkey_verified",
+    )
+
+
+def _provider(
+    *,
+    memory_repository: _MemoryRepository | None = None,
+    action_results: _ActionResults | None = None,
+    deletion_service: _DeletionService | ProfileDeletionService | None = None,
+    receipts: _ReceiptFactory | None = None,
+    profile_source: _ProfileBundleSource | None = None,
+) -> LifecycleExternalActionProvider:
+    results = action_results or _ActionResults()
+    parameter_verifier = ActionParameterBindingVerifier(PARAMETER_ROOT, key_id=PARAMETER_KEY_ID)
+    record = memory_repository or _MemoryRepository(_memory_record())
+    memory_exports = MemoryExportService(
+        memories=record,
+        projection_policy=_ProjectionPolicy(),
+        decryptor=_MemoryDecryptor(),
+        action_results=results,
+        binding_verifier=ActionBindingVerifier(),
+        parameter_verifier=parameter_verifier,
+        clock=_Clock(),
+    )
+    profile_exports = ProfileExportService(
+        profiles=profile_source or _ProfileBundleSource(),
+        action_results=results,
+        binding_verifier=ActionBindingVerifier(),
+        parameter_verifier=parameter_verifier,
+        clock=_Clock(),
+    )
+    return LifecycleExternalActionProvider(
+        memory_exports=memory_exports,
+        profile_exports=profile_exports,
+        profile_deletions=deletion_service or _DeletionService(),
+        command_mapper=LifecycleActionCommandMapper(parameter_verifier),
+        receipts=receipts or _ReceiptFactory(),
+    )
+
+
+@pytest.mark.asyncio
+async def test_memory_export_is_one_exact_projected_record_and_no_store() -> None:
+    record = _memory_record()
+    action_results = _ActionResults()
+    memory_repository = _MemoryRepository(record)
+    decryptor = _MemoryDecryptor()
+    parameter_verifier = ActionParameterBindingVerifier(PARAMETER_ROOT, key_id=PARAMETER_KEY_ID)
+    memory_exports = MemoryExportService(
+        memories=memory_repository,
+        projection_policy=_ProjectionPolicy(),
+        decryptor=decryptor,
+        action_results=action_results,
+        binding_verifier=ActionBindingVerifier(),
+        parameter_verifier=parameter_verifier,
+        clock=_Clock(),
+    )
+    provider = LifecycleExternalActionProvider(
+        memory_exports=memory_exports,
+        profile_exports=ProfileExportService(
+            profiles=_ProfileBundleSource(),
+            action_results=action_results,
+            binding_verifier=ActionBindingVerifier(),
+            parameter_verifier=parameter_verifier,
+            clock=_Clock(),
+        ),
+        profile_deletions=_DeletionService(),
+        command_mapper=LifecycleActionCommandMapper(parameter_verifier),
+        receipts=_ReceiptFactory(),
+    )
+    proposal = _memory_export_proposal(record)
+    receipt = await provider.execute(proposal, _auth(proposal.binding))
+
+    view = await action_results.consume_authenticated_once(receipt, _auth(proposal.binding))
+
+    assert view.cache_control == "no-store"
+    assert view.media_type == "application/json"
+    assert view.memory_id == proposal.draft.memory_id
+    assert view.memory_version == proposal.draft.expected_version
+    assert view.document["memories"] == (
+        {
+            "memory_id": str(record.memory_id),
+            "version": record.version,
+            "kind": "preference",
+            "audience": "subject_private",
+            "sensitivity": "personal",
+            "content": record.content.model_dump(mode="json"),
+        },
+    )
+    assert decryptor.calls == [(record.memory_id, record.version)]
+    with pytest.raises(PermissionError, match="action_result_consumed"):
+        await action_results.consume_authenticated_once(receipt, _auth(proposal.binding))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["memory_id", "expected_version", "subject_id"])
+async def test_memory_export_substitution_denies_before_memory_read(field: str) -> None:
+    record = _memory_record()
+    proposal = _memory_export_proposal(record)
+    draft_updates: dict[str, object] = {}
+    if field == "memory_id":
+        replacement_id = uuid4()
+        draft_updates = {"memory_id": replacement_id, "resource_id": replacement_id}
+    elif field == "expected_version":
+        draft_updates = {"expected_version": record.version + 1}
+    elif field == "subject_id":
+        draft_updates = {"subject_id": uuid4()}
+    forged = proposal.model_copy(
+        update={
+            "draft": proposal.draft.model_copy(update=draft_updates),
+            "binding": proposal.binding.model_copy(
+                update={"resource_id": draft_updates.get("resource_id", record.memory_id)}
+            ),
+            "resource_scope": f"memory:{draft_updates.get('resource_id', record.memory_id)}",
+        }
+    )
+    memory_repository = _MemoryRepository(record)
+
+    with pytest.raises(PermissionError, match="action_parameter_commitment_mismatch"):
+        await _provider(memory_repository=memory_repository).execute(
+            forged,
+            _auth(forged.binding),
+        )
+
+    assert memory_repository.read_count == 0
+
+
+@pytest.mark.asyncio
+async def test_profile_export_publishes_one_no_store_result_without_secret_keys() -> None:
+    profile_id = uuid4()
+    household_id = uuid4()
+    actor_id = uuid4()
+    action_results = _ActionResults()
+    proposal = _profile_proposal(
+        action_name="profile.export",
+        profile_id=profile_id,
+        household_id=household_id,
+        actor_id=actor_id,
+    )
+
+    receipt = await _provider(action_results=action_results).execute(
+        proposal,
+        _auth(proposal.binding),
+    )
+    result = await action_results.consume_authenticated_once(receipt, _auth(proposal.binding))
+
+    assert result.cache_control == "no-store"
+    assert result.media_type == "application/json"
+    assert result.profile_id == profile_id
+    assert result.document["profile_id"] == str(profile_id)
+    assert result.document["provider_credentials"] is None
+    assert result.document["tls_private_keys"] is None
+
+
+def test_lifecycle_actions_are_external_not_database_local() -> None:
+    registry = ActionProviderRegistry()
+    provider = _provider()
+
+    registry.register_external(provider, replay_policy="idempotent_resume")
+
+    for name in ("memory.export", "profile.export", "profile.delete"):
+        registration = registry.get(name)
+        assert registration.effect_kind == "external_post_commit"
+        assert registration.replay_policy == "idempotent_resume"
+        assert registration.provider_name == "lifecycle"
+
+
+@pytest.mark.asyncio
+async def test_profile_delete_provider_receipts_only_after_reconciliation() -> None:
+    profile_id = uuid4()
+    proposal = _profile_proposal(
+        action_name="profile.delete",
+        profile_id=profile_id,
+        household_id=uuid4(),
+        actor_id=uuid4(),
+    )
+    receipts = _ReceiptFactory()
+    deletion = _DeletionService(fails_once=True)
+    provider = _provider(deletion_service=deletion, receipts=receipts)
+
+    with pytest.raises(ManagedBackupReconciliationPending):
+        await provider.execute(proposal, _auth(proposal.binding))
+
+    assert receipts.calls == []
+
+    receipt = await provider.execute(proposal, _auth(proposal.binding))
+
+    assert receipt.outcome == "executed"
+    assert receipts.calls == [(proposal.draft.proposal_id, "lifecycle")]
+    assert deletion.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_real_profile_delete_service_completes_backup_reconciled_job() -> None:
+    profile_id = uuid4()
+    command, auth = _profile_delete_command(profile_id)
+    sessions = _Sessions(profile_id)
+    data = _ProfileData(profile_id)
+    jobs = _DeletionJobs()
+    backups = ManagedBackupCatalog(containing_backup_ids=(uuid4(), uuid4()))
+    database = _DatabaseMaintenance()
+    service = ProfileDeletionService(
+        sessions=sessions,
+        profile_data=data,
+        deletion_jobs=jobs,
+        backups=backups,
+        database=database,
+        binding_verifier=ActionBindingVerifier(),
+        parameter_verifier=ActionParameterBindingVerifier(PARAMETER_ROOT, key_id=PARAMETER_KEY_ID),
+    )
+
+    outcome = await service.delete_or_resume(command, auth)
+
+    assert outcome.state == "complete"
+    assert sessions.active_by_profile[profile_id] == ()
+    assert data.profile_rows == set()
+    assert data.memory_rows == set()
+    assert data.embeddings == set()
+    assert data.pseudonym_mappings == set()
+    assert backups.contains_profile(profile_id) is False
+    assert database.checkpoints == 1
+    assert jobs.job.post_deletion_backup_id == outcome.post_deletion_backup_id
+
+
+def _profile_delete_command(profile_id: UUID) -> tuple[ProfileDeletionCommand, AuthContext]:
+    proposal = _profile_proposal(
+        action_name="profile.delete",
+        profile_id=profile_id,
+        household_id=uuid4(),
+        actor_id=uuid4(),
+    )
+    command = LifecycleActionCommandMapper(
+        ActionParameterBindingVerifier(PARAMETER_ROOT, key_id=PARAMETER_KEY_ID)
+    ).profile_delete(proposal.draft, proposal.binding)
+    return command, _auth(proposal.binding)
+
+
+async def _unused_post_deletion_backup(job_id: UUID, profile_id: UUID) -> PostDeletionBackup:
+    return PostDeletionBackup(job_id=job_id, profile_id=profile_id, backup_id=uuid4())
