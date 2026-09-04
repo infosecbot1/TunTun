@@ -4,7 +4,7 @@ from __future__ import annotations
 import importlib
 import inspect
 import shutil
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -14,6 +14,10 @@ from alembic import command
 from alembic.config import Config
 from alembic.operations import Operations
 from alembic.runtime.migration import MigrationContext
+from tuntun_contracts.base import Commitment, Sensitivity, canonical_bytes
+from tuntun_contracts.commitments import commit_private
+from tuntun_contracts.policy import AssuranceLevel, AuthContext
+from tuntun_contracts.provider import RouteAuthorization
 from tuntun_contracts.reachy import SafetyReceipt
 from tuntun_core.adapters.sqlcipher.action_proposal_crypto import ActionProposalCrypto
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
@@ -38,6 +42,12 @@ from tuntun_core.services.identity.subject_revocation_handlers import (
     ActionAuthorityRevocationHandler,
     MemoryAuthorityRevocationHandler,
 )
+from tuntun_core.services.providers.output_pipeline import (
+    OutputContext,
+    ValidatedAssistantOutput,
+)
+from tuntun_core.services.providers.output_validator import AssistantTurn
+from tuntun_core.services.providers.response_receipts import VerifiedProviderResponseReceipt
 from tuntun_core.services.providers.review import RuntimeProviderIdentity
 from tuntun_core.services.storage_time import utc_storage
 from tuntun_core.services.timers.service import TimerService
@@ -535,6 +545,186 @@ async def test_production_container_build_registers_timer_provider_once_on_actio
         assert provider.action_names == frozenset({"timer.create", "timer.cancel"})
         assert provider._timers is production.timer_runtime.service
         assert production.timer_runtime.service._uow_factory is async_uow_factory
+    finally:
+        production.core_process_lease.release_after_shutdown()
+        await async_uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_production_model_timer_proposal_executes_with_shared_parameter_key(
+    migrated_sqlcipher_engine,
+    clock,
+    tmp_path: Path,
+) -> None:
+    async_uow_factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
+    production = _build_production_container(
+        tmp_path=tmp_path,
+        async_uow_factory=async_uow_factory,
+        clock=clock,
+    )
+    household_id, device_id, subject_id, session_id, turn_id = (
+        uuid4(),
+        uuid4(),
+        uuid4(),
+        uuid4(),
+        uuid4(),
+    )
+    now = clock.now()
+    try:
+        with migrated_sqlcipher_engine.engine.begin() as connection:
+            connection.exec_driver_sql(
+                "INSERT INTO households(id,display_label_ciphertext,timezone,created_at) "
+                "VALUES(?,?,?,?)",
+                (str(household_id), b"household", "Asia/Singapore", utc_storage(now)),
+            )
+            connection.exec_driver_sql(
+                "INSERT INTO devices(id,household_id,kind,certificate_fingerprint,"
+                "signing_public_key,signing_key_id,last_sequence,paired_at,revoked_at) "
+                "VALUES(?,?,?,?,?,?,0,?,NULL)",
+                (
+                    str(device_id),
+                    str(household_id),
+                    "reachy-mini",
+                    f"test-{device_id}",
+                    b"signing-key",
+                    "test-device-key-v1",
+                    utc_storage(now),
+                ),
+            )
+            connection.exec_driver_sql(
+                "INSERT INTO subjects "
+                "(id,household_id,guardian_id,guardian_generation,profile_class,"
+                "encrypted_display_label,encrypted_persona_traits,current_consent_receipt_ids,"
+                "active,authority_generation,version,next_reenrollment_reminder_at,"
+                "created_at,updated_at,revoked_at) "
+                "VALUES(?,?,NULL,0,'owner',?,NULL,?,1,1,1,NULL,?,?,NULL)",
+                (
+                    str(subject_id),
+                    str(household_id),
+                    b"profile-label-ciphertext-has-enough-bytes",
+                    b"[]",
+                    utc_storage(now),
+                    utc_storage(now),
+                ),
+            )
+            connection.exec_driver_sql(
+                "INSERT INTO sessions(id,household_id,device_id,state,speaker_subject_id,"
+                "opened_at,last_activity_at,closed_at) VALUES(?,?,?,'active',?,?,?,NULL)",
+                (
+                    str(session_id),
+                    str(household_id),
+                    str(device_id),
+                    str(subject_id),
+                    utc_storage(now),
+                    utc_storage(now),
+                ),
+            )
+
+        request_commitment = Commitment(
+            algorithm="HMAC-SHA-256",
+            key_id="request-test-v1",
+            value_b64="A" * 43 + "=",
+        )
+        route = RouteAuthorization(
+            authorization_id=uuid4(),
+            request_id=uuid4(),
+            attempt_id=uuid4(),
+            purpose="cloud_reasoning",
+            household_id=household_id,
+            subject_id=subject_id,
+            session_id=session_id,
+            turn_id=turn_id,
+            provider="openai",
+            model="gpt-5.6-sol",
+            request_commitment=request_commitment,
+            max_input_bytes=32_000,
+            max_input_units=8_000,
+            privacy_receipt_id=uuid4(),
+            consent_receipt_ids=(uuid4(),),
+            budget_reservation_id=uuid4(),
+            maximum_sensitivity=Sensitivity.PUBLIC,
+            expires_at=now + timedelta(minutes=5),
+        )
+        turn = AssistantTurn.model_validate(
+            {
+                "answer_text": "Okay, I prepared a tea timer.",
+                "answer_language": "en",
+                "memory_proposals": (),
+                "action_proposals": (
+                    {
+                        "kind": "timer_create",
+                        "duration_seconds": 60,
+                        "label": "tea",
+                        "confidence_micros": 900_000,
+                        "reason": "speaker requested it",
+                    },
+                ),
+                "uncertainty_micros": 100_000,
+            }
+        )
+        keys = task1_test_identity_keys()
+        response_commitment = commit_private(
+            keys.receipt.root_key,
+            keys.receipt.key_id,
+            "provider.response.assistant-turn.v1",
+            canonical_bytes(turn),
+        )
+        receipt_service = production.action_memory.provider_response_receipts
+        receipt = receipt_service._build_receipt(route, response_commitment, now)
+        async with async_uow_factory() as uow:
+            inserted = await uow.run_sync(
+                lambda transaction: receipt_service._repository.insert_in_transaction(
+                    transaction,
+                    receipt,
+                )
+            )
+            await uow.commit()
+        assert inserted is True
+
+        output = ValidatedAssistantOutput(
+            turn=turn,
+            route=route,
+            response_receipt=VerifiedProviderResponseReceipt(receipt),
+        )
+        context = OutputContext(
+            household_id=household_id,
+            subject_id=subject_id,
+            session_id=session_id,
+            turn_id=turn_id,
+        )
+        staged_result = await production.action_memory.proposal_stager.stage(output, context)
+        assert len(staged_result.action_proposal_ids) == 1
+
+        proposal_id = staged_result.action_proposal_ids[0]
+        async with async_uow_factory() as uow:
+            staged = await production.action_memory.action_proposals.reload_validated_in_uow(
+                uow,
+                proposal_id,
+            )
+            auth = AuthContext(
+                grant_id=uuid4(),
+                subject_id=subject_id,
+                binding=staged.validated.binding,
+                assurance=AssuranceLevel.CONFIRMED,
+                assurance_source="explicit_confirmation",
+                consumed_at=now,
+            )
+            provider = production.action_memory.action_provider_registry.get(
+                "timer.create"
+            ).provider
+            execution_receipt = await provider.execute_in_uow(
+                uow,
+                staged.validated,
+                auth,
+            )
+            await uow.commit()
+
+        timers = await production.timer_runtime.service.status(household_id, subject_id)
+        assert len(timers) == 1
+        assert timers[0].timer_id == staged.validated.draft.resource_id
+        assert timers[0].duration_seconds == 60
+        assert execution_receipt.proposal_id == proposal_id
+        assert execution_receipt.action_name == "timer.create"
     finally:
         production.core_process_lease.release_after_shutdown()
         await async_uow_factory.aclose()
