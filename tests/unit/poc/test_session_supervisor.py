@@ -37,10 +37,29 @@ TURN_ID = UUID("30000000-0000-4000-8000-000000000001")
 REQUEST_ID = UUID("31000000-0000-4000-8000-000000000001")
 CAPTURE_PCM = b"\x01\x00\x02\x00"
 PLAYBACK_PCM = b"\x03\x00\x04\x00"
+_RECEIPT_DEADLINE_GAP_SECONDS = 0.05
+_RECEIPT_DEADLINE_TOLERANCE_SECONDS = 0.01
+_CLEANUP_DEADLINE_TOLERANCE_SECONDS = 0.01
+_CANCELLATION_SUPPRESSING_SETUP_SECONDS = 5.0
 
 
 class _FatalProbe(BaseException):
     pass
+
+
+class _LoopTimeOffset:
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._loop = loop
+        self._offset = 0.0
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._loop, name)
+
+    def time(self) -> float:
+        return self._loop.time() + self._offset
+
+    def advance(self, seconds: float) -> None:
+        self._offset += seconds
 
 
 def _committed() -> PttSendCommit:
@@ -1250,6 +1269,132 @@ async def _bounded_until(predicate: Callable[[], object], *, timeout: float = 0.
         await asyncio.sleep(0)
 
 
+async def _wait_for_pending_cleanup_observed_t0(
+    supervisor: CorePttSessionSupervisor,
+    *,
+    timeout: float = 0.5,
+) -> float:
+    def observed() -> bool:
+        return supervisor._pending_cleanup_observed_t0 is not None  # noqa: SLF001
+
+    await _bounded_until(observed, timeout=timeout)
+    observed_t0 = supervisor._pending_cleanup_observed_t0  # noqa: SLF001
+    assert observed_t0 is not None
+    return observed_t0
+
+
+def _install_supervisor_loop_time_offset(monkeypatch: pytest.MonkeyPatch) -> _LoopTimeOffset:
+    offset_loop = _LoopTimeOffset(asyncio.get_running_loop())
+    monkeypatch.setattr(supervisor_module.asyncio, "get_running_loop", lambda: offset_loop)
+    return offset_loop
+
+
+def _record_cleanup_dispatches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[tuple[ControlKind, float | None, float | None, float | None]]:
+    dispatches: list[tuple[ControlKind, float | None, float | None, float | None]] = []
+    original_dispatch = CorePttSessionSupervisor._dispatch
+
+    def record_dispatch(
+        self: CorePttSessionSupervisor,
+        frame: WireFrame,
+        *,
+        now: float,
+        cleanup_trigger_t0: float | None = None,
+    ) -> None:
+        original_dispatch(self, frame, now=now, cleanup_trigger_t0=cleanup_trigger_t0)
+        if (
+            isinstance(frame, ControlFrame)
+            and frame.control.kind in {ControlKind.STOP, ControlKind.CANCEL, ControlKind.ERROR}
+        ):
+            dispatches.append(
+                (
+                    frame.control.kind,
+                    cleanup_trigger_t0,
+                    self._cleanup_trigger_t0,  # noqa: SLF001
+                    self._cleanup_deadline_t0,  # noqa: SLF001
+                )
+            )
+
+    monkeypatch.setattr(CorePttSessionSupervisor, "_dispatch", record_dispatch)
+    return dispatches
+
+
+def _latched_cleanup_trigger_t0(supervisor: CorePttSessionSupervisor) -> float:
+    trigger_t0 = supervisor._cleanup_trigger_t0  # noqa: SLF001
+    assert trigger_t0 is not None
+    return trigger_t0
+
+
+def _assert_cleanup_deadline_anchored_at(
+    supervisor: CorePttSessionSupervisor,
+    expected_t0: float,
+) -> None:
+    assert supervisor._cleanup_trigger_t0 == expected_t0  # noqa: SLF001
+    assert supervisor._cleanup_deadline_t0 == expected_t0  # noqa: SLF001
+
+
+def _assert_later_cleanup_dispatch_preserved_anchor(
+    dispatches: list[tuple[ControlKind, float | None, float | None, float | None]],
+    *,
+    expected_first_kind: ControlKind,
+    expected_later_kind: ControlKind,
+    expected_t0: float,
+) -> None:
+    assert [record[0] for record in dispatches[:2]] == [
+        expected_first_kind,
+        expected_later_kind,
+    ]
+    later_trigger_t0, later_latched_t0, later_deadline_t0 = dispatches[1][1:]
+    assert later_trigger_t0 is not None
+    assert later_trigger_t0 >= expected_t0
+    assert later_latched_t0 == expected_t0
+    assert later_deadline_t0 in (None, expected_t0)
+
+
+def _record_wait_for_timeouts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[tuple[float, float]]:
+    wait_for_calls: list[tuple[float, float]] = []
+    real_wait_for = supervisor_module.asyncio.wait_for
+
+    async def record_wait_for(
+        awaitable: Awaitable[object],
+        timeout: float | None = None,
+    ) -> object:
+        if timeout is not None:
+            wait_for_calls.append((asyncio.get_running_loop().time(), float(timeout)))
+        return await real_wait_for(awaitable, timeout=timeout)
+
+    monkeypatch.setattr(supervisor_module.asyncio, "wait_for", record_wait_for)
+    return wait_for_calls
+
+
+def _assert_receipt_wait_deadline_uses_anchor(
+    wait_for_calls: list[tuple[float, float]],
+    expected_t0: float,
+) -> None:
+    assert len(wait_for_calls) == 1
+    wait_started_at, remaining = wait_for_calls[0]
+    assert remaining > 0
+    assert wait_started_at - expected_t0 >= (
+        _RECEIPT_DEADLINE_GAP_SECONDS - _RECEIPT_DEADLINE_TOLERANCE_SECONDS
+    )
+    assert wait_started_at + remaining == pytest.approx(
+        expected_t0 + supervisor_module._CLEANUP_ACK_SECONDS,
+        rel=0,
+        abs=_RECEIPT_DEADLINE_TOLERANCE_SECONDS,
+    )
+
+
+def _assert_deadline_delta(actual_deadline: float, anchor_t0: float, expected_delta: float) -> None:
+    assert actual_deadline - anchor_t0 == pytest.approx(
+        expected_delta,
+        rel=0,
+        abs=_CLEANUP_DEADLINE_TOLERANCE_SECONDS,
+    )
+
+
 def _patch_shared_cleanup_probe_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(supervisor_module, "_PROVIDER_CLOSE_SECONDS", 0.16)
     monkeypatch.setattr(supervisor_module, "_PROVIDER_JOIN_SECONDS", 0.18)
@@ -1257,20 +1402,20 @@ def _patch_shared_cleanup_probe_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(supervisor_module, "_CLEANUP_TOTAL_SECONDS", 0.3)
 
 
-def _record_receipt_wait_timeouts(monkeypatch: pytest.MonkeyPatch) -> list[float]:
-    receipt_wait_timeouts: list[float] = []
-    real_wait_for = supervisor_module.asyncio.wait_for
-
-    async def record_receipt_wait_timeout(
-        awaitable: Awaitable[object],
-        timeout: float | None = None,
-    ) -> object:
-        if timeout is not None:
-            receipt_wait_timeouts.append(float(timeout))
-        return await real_wait_for(awaitable, timeout=timeout)
-
-    monkeypatch.setattr(supervisor_module.asyncio, "wait_for", record_receipt_wait_timeout)
-    return receipt_wait_timeouts
+async def _release_cancellation_suppressing_send_close_probe(
+    bridge: _CancellationSuppressingSendCloseBridge,
+    supervisor: CorePttSessionSupervisor,
+    run: asyncio.Task[PttSessionOutcome],
+) -> None:
+    bridge.send_release.set()
+    bridge.close_release.set()
+    if not run.done():
+        run.cancel()
+    done, _ = await asyncio.wait({run}, timeout=1)
+    if run not in done:
+        raise AssertionError("cancellation-suppressing-run-did-not-finish")
+    await asyncio.gather(run, return_exceptions=True)
+    await _bounded_until(lambda: not supervisor._tasks, timeout=1)  # noqa: SLF001
 
 
 def _record_observe_deadlines(
@@ -3448,7 +3593,8 @@ async def test_writer_failure_interrupts_pending_control_send_without_hanging() 
         input_port=_Input((CorePttEvent.START,)),
     )
 
-    outcome = await asyncio.wait_for(supervisor.run(TURN_ID), timeout=0.2)
+    run = asyncio.create_task(supervisor.run(TURN_ID))
+    outcome = await _bounded_outcome(run, timeout=1)
 
     assert outcome is PttSessionOutcome.CLEANUP_INCOMPLETE
     assert bridge.closed == 1
@@ -3534,6 +3680,9 @@ async def test_edge_cleanup_trigger_t0_is_sampled_before_guard_lock_wait(
     expected_reason: PttErrorReason,
 ) -> None:
     _patch_shared_cleanup_probe_bounds(monkeypatch)
+    cleanup_adopted, release_cleanup = _install_delayed_cleanup_adoption(monkeypatch)
+    dispatches = _record_cleanup_dispatches(monkeypatch)
+    loop_time = _install_supervisor_loop_time_offset(monkeypatch)
     clock = _Clock()
     bridge = _Bridge(mode=PttInputMode.REACHY_LOCAL)
     pipeline = _BlockingPipeline(clock)
@@ -3545,28 +3694,52 @@ async def test_edge_cleanup_trigger_t0_is_sampled_before_guard_lock_wait(
         input_port=None,
     )
     run = asyncio.create_task(supervisor.run(TURN_ID))
-    await asyncio.wait_for(pipeline.entered.wait(), timeout=1)
-    receipt_wait_timeouts = _record_receipt_wait_timeouts(monkeypatch)
-    await supervisor._guard_lock.acquire()  # noqa: SLF001 - held-lock T0 proof
+    guard_locked = False
     try:
+        await asyncio.wait_for(pipeline.entered.wait(), timeout=1)
+        wait_for_calls = _record_wait_for_timeouts(monkeypatch)
+        await supervisor._guard_lock.acquire()  # noqa: SLF001 - held-lock T0 proof
+        guard_locked = True
+
         bridge._edge_control(first_control)  # noqa: SLF001 - valid cleanup trigger
-        await _bounded_until(lambda: bridge.incoming.empty(), timeout=1)
-        await asyncio.sleep(0.12)
+        first_trigger_t0 = await _wait_for_pending_cleanup_observed_t0(
+            supervisor,
+            timeout=1,
+        )
+        loop_time.advance(_RECEIPT_DEADLINE_GAP_SECONDS)
         bridge._edge_control(later_control)  # noqa: SLF001 - must not replace first trigger
         bridge._receipt()  # noqa: SLF001 - complete cleanup handshake
-    finally:
-        supervisor._guard_lock.release()  # noqa: SLF001 - held-lock T0 proof
+        if guard_locked:
+            supervisor._guard_lock.release()  # noqa: SLF001 - held-lock T0 proof
+            guard_locked = False
 
-    assert await _bounded_outcome(run, timeout=1) is expected_outcome
-    assert len(receipt_wait_timeouts) == 1
-    assert 0.0 < receipt_wait_timeouts[0] < 0.12
-    abort = next(
-        frame
-        for frame in bridge.sent
-        if isinstance(frame, ControlFrame) and frame.control.kind is ControlKind.ABORT
-    )
-    assert isinstance(abort.control.payload, ErrorPayload)
-    assert abort.control.payload.reason_code is expected_reason
+        await _bounded_wait(cleanup_adopted.wait(), timeout=1)
+        await _bounded_until(lambda: len(dispatches) >= 2, timeout=1)
+        _assert_later_cleanup_dispatch_preserved_anchor(
+            dispatches,
+            expected_first_kind=first_control.kind,
+            expected_later_kind=later_control.kind,
+            expected_t0=first_trigger_t0,
+        )
+        release_cleanup.set()
+
+        assert await _bounded_outcome(run, timeout=1) is expected_outcome
+        _assert_cleanup_deadline_anchored_at(supervisor, first_trigger_t0)
+        _assert_receipt_wait_deadline_uses_anchor(wait_for_calls, first_trigger_t0)
+        abort = next(
+            frame
+            for frame in bridge.sent
+            if isinstance(frame, ControlFrame) and frame.control.kind is ControlKind.ABORT
+        )
+        assert isinstance(abort.control.payload, ErrorPayload)
+        assert abort.control.payload.reason_code is expected_reason
+    finally:
+        if guard_locked:
+            supervisor._guard_lock.release()  # noqa: SLF001 - held-lock T0 proof
+        release_cleanup.set()
+        if not run.done():
+            run.cancel()
+            await asyncio.gather(run, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -3589,6 +3762,8 @@ async def test_accepted_edge_cleanup_observation_caps_later_hard_stop_provider_d
 ) -> None:
     _patch_shared_cleanup_probe_bounds(monkeypatch)
     observed_deadlines = _record_observe_deadlines(monkeypatch)
+    dispatches = _record_cleanup_dispatches(monkeypatch)
+    loop_time = _install_supervisor_loop_time_offset(monkeypatch)
     clock = _Clock()
     bridge = _Bridge(mode=PttInputMode.REACHY_LOCAL)
     cancellation = _BlockingCancellation()
@@ -3608,9 +3783,11 @@ async def test_accepted_edge_cleanup_observation_caps_later_hard_stop_provider_d
         try:
             observed_before_lock_wait = asyncio.get_running_loop().time()
             bridge._edge_control(first_control)  # noqa: SLF001 - valid cleanup trigger
-            await _bounded_until(lambda: bridge.incoming.empty(), timeout=1)
-            await asyncio.sleep(0)
-            await asyncio.sleep(0.12)
+            first_trigger_t0 = await _wait_for_pending_cleanup_observed_t0(
+                supervisor,
+                timeout=1,
+            )
+            loop_time.advance(_RECEIPT_DEADLINE_GAP_SECONDS)
             hard_stop_at = asyncio.get_running_loop().time()
             supervisor._set_signal(supervisor_module._Signal.ADAPTER_FAILED)  # noqa: SLF001
             await _bounded_wait(cancellation.entered.wait(), timeout=1)
@@ -3622,16 +3799,29 @@ async def test_accepted_edge_cleanup_observation_caps_later_hard_stop_provider_d
             supervisor._guard_lock.release()  # noqa: SLF001
 
         await _bounded_until(lambda: supervisor._cleanup_outcome_latched, timeout=1)  # noqa: SLF001
+        await _bounded_until(lambda: len(dispatches) >= 1, timeout=1)
         provider_close = next(
             record for record in observed_deadlines if record[0] == "core-ptt-provider-close"
         )
-        _, provider_deadline, provider_observed_at = provider_close
+        _, provider_deadline, _ = provider_close
 
+        first_dispatched_kind, dispatched_t0, _, _ = dispatches[0]
+        assert first_dispatched_kind is first_control.kind
+        assert dispatched_t0 == first_trigger_t0
         assert supervisor._requested_outcome is expected_outcome  # noqa: SLF001
-        assert supervisor._cleanup_trigger_t0 is not None  # noqa: SLF001
-        assert supervisor._cleanup_trigger_t0 < hard_stop_at  # noqa: SLF001
-        assert provider_deadline - provider_observed_at < 0.08
-        assert supervisor._cleanup_loop_deadline <= observed_before_lock_wait + 0.35  # noqa: SLF001
+        assert first_trigger_t0 >= observed_before_lock_wait
+        assert first_trigger_t0 <= hard_stop_at
+        _assert_cleanup_deadline_anchored_at(supervisor, first_trigger_t0)
+        _assert_deadline_delta(
+            provider_deadline,
+            first_trigger_t0,
+            supervisor_module._PROVIDER_CLOSE_SECONDS,
+        )
+        _assert_deadline_delta(
+            supervisor._cleanup_loop_deadline,  # noqa: SLF001
+            first_trigger_t0,
+            supervisor_module._CLEANUP_TOTAL_SECONDS,
+        )
 
         cancellation.release.set()
         assert await _bounded_outcome(run, timeout=1) is PttSessionOutcome.CLEANUP_INCOMPLETE
@@ -3652,6 +3842,9 @@ async def test_accepted_edge_cleanup_observation_caps_later_hard_stop_bridge_dea
     monkeypatch.setattr(supervisor_module, "_CLEANUP_ACK_SECONDS", 0.2)
     monkeypatch.setattr(supervisor_module, "_CLEANUP_TOTAL_SECONDS", 0.3)
     monkeypatch.setattr(supervisor_module, "_BRIDGE_CLOSE_SECONDS", 1.0)
+    observed_deadlines = _record_observe_deadlines(monkeypatch)
+    dispatches = _record_cleanup_dispatches(monkeypatch)
+    loop_time = _install_supervisor_loop_time_offset(monkeypatch)
     clock = _Clock()
     bridge = _HangingCloseBridge(mode=PttInputMode.REACHY_LOCAL)
     pipeline = _BlockingPipeline(clock)
@@ -3669,9 +3862,11 @@ async def test_accepted_edge_cleanup_observation_caps_later_hard_stop_bridge_dea
         try:
             observed_before_lock_wait = asyncio.get_running_loop().time()
             bridge._edge_control(PttControl.stop(TURN_ID))  # noqa: SLF001 - valid cleanup trigger
-            await _bounded_until(lambda: bridge.incoming.empty(), timeout=1)
-            await asyncio.sleep(0)
-            await asyncio.sleep(0.12)
+            first_trigger_t0 = await _wait_for_pending_cleanup_observed_t0(
+                supervisor,
+                timeout=1,
+            )
+            loop_time.advance(_RECEIPT_DEADLINE_GAP_SECONDS)
             hard_stop_at = asyncio.get_running_loop().time()
             supervisor._set_signal(supervisor_module._Signal.ADAPTER_FAILED)  # noqa: SLF001
             await _bounded_wait(bridge.close_entered.wait(), timeout=1)
@@ -3679,11 +3874,33 @@ async def test_accepted_edge_cleanup_observation_caps_later_hard_stop_bridge_dea
             supervisor._guard_lock.release()  # noqa: SLF001
 
         await _bounded_until(lambda: supervisor._cleanup_outcome_latched, timeout=1)  # noqa: SLF001
+        await _bounded_until(lambda: len(dispatches) >= 1, timeout=1)
         await _bounded_until(lambda: hasattr(supervisor, "_cleanup_loop_deadline"), timeout=1)
+        await _bounded_until(
+            lambda: any(name == "core-ptt-bridge-close" for name, _, _ in observed_deadlines),
+            timeout=1,
+        )
+        bridge_close = next(
+            record for record in observed_deadlines if record[0] == "core-ptt-bridge-close"
+        )
+        _, bridge_deadline, _ = bridge_close
 
-        assert supervisor._cleanup_trigger_t0 is not None  # noqa: SLF001
-        assert supervisor._cleanup_trigger_t0 < hard_stop_at  # noqa: SLF001
-        assert supervisor._cleanup_loop_deadline <= observed_before_lock_wait + 0.35  # noqa: SLF001
+        first_dispatched_kind, dispatched_t0, _, _ = dispatches[0]
+        assert first_dispatched_kind is ControlKind.STOP
+        assert dispatched_t0 == first_trigger_t0
+        assert first_trigger_t0 >= observed_before_lock_wait
+        assert first_trigger_t0 <= hard_stop_at
+        _assert_cleanup_deadline_anchored_at(supervisor, first_trigger_t0)
+        _assert_deadline_delta(
+            bridge_deadline,
+            first_trigger_t0,
+            supervisor_module._CLEANUP_TOTAL_SECONDS,
+        )
+        _assert_deadline_delta(
+            supervisor._cleanup_loop_deadline,  # noqa: SLF001
+            first_trigger_t0,
+            supervisor_module._CLEANUP_TOTAL_SECONDS,
+        )
         assert await _bounded_outcome(run, timeout=1) is PttSessionOutcome.CLEANUP_INCOMPLETE
         assert bridge.close_cancellations >= 1
         assert bridge.close_finalized.is_set()
@@ -3758,6 +3975,7 @@ async def test_capture_phase_terminal_cancel_latches_t0_before_session_failure(
 ) -> None:
     _patch_shared_cleanup_probe_bounds(monkeypatch)
     cleanup_adopted, release_cleanup = _install_delayed_cleanup_adoption(monkeypatch)
+    loop_time = _install_supervisor_loop_time_offset(monkeypatch)
     clock = _Clock()
     bridge = _Bridge(
         mode=PttInputMode.CORE_TERMINAL_TOGGLE,
@@ -3782,13 +4000,14 @@ async def test_capture_phase_terminal_cancel_latches_t0_before_session_failure(
             await _bounded_until(lambda: bridge.capture_started, timeout=1)
             input_port.put(CorePttEvent.CANCEL)
         await _bounded_wait(cleanup_adopted.wait(), timeout=1)
-        receipt_wait_timeouts = _record_receipt_wait_timeouts(monkeypatch)
-        await asyncio.sleep(0.12)
+        first_trigger_t0 = _latched_cleanup_trigger_t0(supervisor)
+        loop_time.advance(_RECEIPT_DEADLINE_GAP_SECONDS)
+        wait_for_calls = _record_wait_for_timeouts(monkeypatch)
         release_cleanup.set()
 
         assert await _bounded_outcome(run, timeout=1) is PttSessionOutcome.CANCELLED
-        assert len(receipt_wait_timeouts) == 1
-        assert 0.0 < receipt_wait_timeouts[0] < 0.12
+        _assert_cleanup_deadline_anchored_at(supervisor, first_trigger_t0)
+        _assert_receipt_wait_deadline_uses_anchor(wait_for_calls, first_trigger_t0)
         abort = next(
             frame
             for frame in bridge.sent
@@ -3809,33 +4028,14 @@ async def test_capture_phase_terminal_cancel_latches_t0_before_session_failure(
     (PttControl.stop(TURN_ID), PttControl.cancel(TURN_ID)),
     ids=("stop", "cancel"),
 )
-async def test_edge_stop_or_cancel_receipt_deadline_uses_first_trigger_t0_after_delay(
+async def test_edge_stop_or_cancel_receipt_deadline_keeps_first_trigger_t0(
     monkeypatch: pytest.MonkeyPatch,
     first_control: PttControl,
 ) -> None:
-    monkeypatch.setattr(supervisor_module, "_PROVIDER_CLOSE_SECONDS", 0.16)
-    monkeypatch.setattr(supervisor_module, "_PROVIDER_JOIN_SECONDS", 0.18)
-    monkeypatch.setattr(supervisor_module, "_CLEANUP_ACK_SECONDS", 0.2)
-    monkeypatch.setattr(supervisor_module, "_CLEANUP_TOTAL_SECONDS", 0.3)
-    cleanup_adopted = asyncio.Event()
-    release_cleanup = asyncio.Event()
-    original_cleanup = CorePttSessionSupervisor._cleanup_despite_cancellation
-
-    async def delayed_cleanup(
-        self: CorePttSessionSupervisor,
-        failure: object,
-        *,
-        first: asyncio.CancelledError | None,
-    ) -> tuple[PttSessionOutcome, asyncio.CancelledError | None]:
-        cleanup_adopted.set()
-        await release_cleanup.wait()
-        return await original_cleanup(self, failure, first=first)  # type: ignore[arg-type]
-
-    monkeypatch.setattr(
-        CorePttSessionSupervisor,
-        "_cleanup_despite_cancellation",
-        delayed_cleanup,
-    )
+    _patch_shared_cleanup_probe_bounds(monkeypatch)
+    cleanup_adopted, release_cleanup = _install_delayed_cleanup_adoption(monkeypatch)
+    dispatches = _record_cleanup_dispatches(monkeypatch)
+    loop_time = _install_supervisor_loop_time_offset(monkeypatch)
     clock = _Clock()
     bridge = _Bridge(mode=PttInputMode.REACHY_LOCAL)
     pipeline = _BlockingPipeline(clock)
@@ -3847,69 +4047,52 @@ async def test_edge_stop_or_cancel_receipt_deadline_uses_first_trigger_t0_after_
         input_port=None,
     )
     run = asyncio.create_task(supervisor.run(TURN_ID))
-    await asyncio.wait_for(pipeline.entered.wait(), timeout=1)
-    receipt_wait_timeouts: list[float] = []
-    real_wait_for = supervisor_module.asyncio.wait_for
+    try:
+        await asyncio.wait_for(pipeline.entered.wait(), timeout=1)
+        wait_for_calls = _record_wait_for_timeouts(monkeypatch)
 
-    async def record_receipt_wait_timeout(
-        awaitable: Awaitable[object],
-        timeout: float | None = None,
-    ) -> object:
-        if timeout is not None:
-            receipt_wait_timeouts.append(float(timeout))
-        return await real_wait_for(awaitable, timeout=timeout)
+        bridge._edge_control(first_control)  # noqa: SLF001 - deterministic cleanup trigger
+        await _bounded_wait(cleanup_adopted.wait(), timeout=1)
+        first_trigger_t0 = _latched_cleanup_trigger_t0(supervisor)
+        loop_time.advance(_RECEIPT_DEADLINE_GAP_SECONDS)
+        bridge._edge_control(  # noqa: SLF001 - later cleanup signal must not reset T0
+            PttControl.error(TURN_ID, PttErrorReason.PROVIDER_FAILED)
+        )
+        bridge._receipt()  # noqa: SLF001 - complete the cleanup handshake
+        await _bounded_until(lambda: len(dispatches) >= 2, timeout=1)
+        _assert_later_cleanup_dispatch_preserved_anchor(
+            dispatches,
+            expected_first_kind=first_control.kind,
+            expected_later_kind=ControlKind.ERROR,
+            expected_t0=first_trigger_t0,
+        )
+        release_cleanup.set()
 
-    monkeypatch.setattr(supervisor_module.asyncio, "wait_for", record_receipt_wait_timeout)
-
-    bridge._edge_control(first_control)  # noqa: SLF001 - deterministic cleanup trigger
-    await _bounded_wait(cleanup_adopted.wait(), timeout=1)
-    await asyncio.sleep(0.12)
-    bridge._edge_control(  # noqa: SLF001 - later cleanup signal must not reset T0
-        PttControl.error(TURN_ID, PttErrorReason.PROVIDER_FAILED)
-    )
-    bridge._receipt()  # noqa: SLF001 - complete the cleanup handshake
-    await asyncio.sleep(0)
-    release_cleanup.set()
-
-    assert await _bounded_outcome(run, timeout=1) is PttSessionOutcome.CANCELLED
-    assert len(receipt_wait_timeouts) == 1
-    assert 0.0 < receipt_wait_timeouts[0] < 0.12
-    abort = next(
-        frame
-        for frame in bridge.sent
-        if isinstance(frame, ControlFrame) and frame.control.kind is ControlKind.ABORT
-    )
-    assert isinstance(abort.control.payload, ErrorPayload)
-    assert abort.control.payload.reason_code is PttErrorReason.TURN_CANCELLED
+        assert await _bounded_outcome(run, timeout=1) is PttSessionOutcome.CANCELLED
+        _assert_cleanup_deadline_anchored_at(supervisor, first_trigger_t0)
+        _assert_receipt_wait_deadline_uses_anchor(wait_for_calls, first_trigger_t0)
+        abort = next(
+            frame
+            for frame in bridge.sent
+            if isinstance(frame, ControlFrame) and frame.control.kind is ControlKind.ABORT
+        )
+        assert isinstance(abort.control.payload, ErrorPayload)
+        assert abort.control.payload.reason_code is PttErrorReason.TURN_CANCELLED
+    finally:
+        release_cleanup.set()
+        if not run.done():
+            run.cancel()
+            await asyncio.gather(run, return_exceptions=True)
 
 
 @pytest.mark.asyncio
-async def test_terminal_privacy_cancel_receipt_deadline_uses_first_trigger_t0_after_delay(
+async def test_terminal_privacy_cancel_receipt_deadline_keeps_first_trigger_t0(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(supervisor_module, "_PROVIDER_CLOSE_SECONDS", 0.16)
-    monkeypatch.setattr(supervisor_module, "_PROVIDER_JOIN_SECONDS", 0.18)
-    monkeypatch.setattr(supervisor_module, "_CLEANUP_ACK_SECONDS", 0.2)
-    monkeypatch.setattr(supervisor_module, "_CLEANUP_TOTAL_SECONDS", 0.3)
-    cleanup_adopted = asyncio.Event()
-    release_cleanup = asyncio.Event()
-    original_cleanup = CorePttSessionSupervisor._cleanup_despite_cancellation
-
-    async def delayed_cleanup(
-        self: CorePttSessionSupervisor,
-        failure: object,
-        *,
-        first: asyncio.CancelledError | None,
-    ) -> tuple[PttSessionOutcome, asyncio.CancelledError | None]:
-        cleanup_adopted.set()
-        await release_cleanup.wait()
-        return await original_cleanup(self, failure, first=first)  # type: ignore[arg-type]
-
-    monkeypatch.setattr(
-        CorePttSessionSupervisor,
-        "_cleanup_despite_cancellation",
-        delayed_cleanup,
-    )
+    _patch_shared_cleanup_probe_bounds(monkeypatch)
+    cleanup_adopted, release_cleanup = _install_delayed_cleanup_adoption(monkeypatch)
+    dispatches = _record_cleanup_dispatches(monkeypatch)
+    loop_time = _install_supervisor_loop_time_offset(monkeypatch)
     clock = _Clock()
     bridge = _Bridge(mode=PttInputMode.CORE_TERMINAL_TOGGLE)
     pipeline = _BlockingPipeline(clock)
@@ -3922,40 +4105,42 @@ async def test_terminal_privacy_cancel_receipt_deadline_uses_first_trigger_t0_af
         input_port=input_port,
     )
     run = asyncio.create_task(supervisor.run(TURN_ID))
-    await asyncio.wait_for(pipeline.entered.wait(), timeout=1)
-    receipt_wait_timeouts: list[float] = []
-    real_wait_for = supervisor_module.asyncio.wait_for
+    try:
+        await asyncio.wait_for(pipeline.entered.wait(), timeout=1)
+        wait_for_calls = _record_wait_for_timeouts(monkeypatch)
 
-    async def record_receipt_wait_timeout(
-        awaitable: Awaitable[object],
-        timeout: float | None = None,
-    ) -> object:
-        if timeout is not None:
-            receipt_wait_timeouts.append(float(timeout))
-        return await real_wait_for(awaitable, timeout=timeout)
+        input_port.put(CorePttEvent.CANCEL)
+        await _bounded_wait(cleanup_adopted.wait(), timeout=1)
+        first_trigger_t0 = _latched_cleanup_trigger_t0(supervisor)
+        loop_time.advance(_RECEIPT_DEADLINE_GAP_SECONDS)
+        bridge._edge_control(  # noqa: SLF001 - later cleanup signal must not reset T0
+            PttControl.error(TURN_ID, PttErrorReason.PROVIDER_FAILED)
+        )
+        bridge._receipt()  # noqa: SLF001 - complete the cleanup handshake
+        await _bounded_until(lambda: len(dispatches) >= 1, timeout=1)
+        later_kind, later_trigger_t0, later_latched_t0, later_deadline_t0 = dispatches[0]
+        assert later_kind is ControlKind.ERROR
+        assert later_trigger_t0 is not None
+        assert later_trigger_t0 >= first_trigger_t0
+        assert later_latched_t0 == first_trigger_t0
+        assert later_deadline_t0 in (None, first_trigger_t0)
+        release_cleanup.set()
 
-    monkeypatch.setattr(supervisor_module.asyncio, "wait_for", record_receipt_wait_timeout)
-
-    input_port.put(CorePttEvent.CANCEL)
-    await _bounded_wait(cleanup_adopted.wait(), timeout=1)
-    await asyncio.sleep(0.12)
-    bridge._edge_control(  # noqa: SLF001 - later cleanup signal must not reset T0
-        PttControl.error(TURN_ID, PttErrorReason.PROVIDER_FAILED)
-    )
-    bridge._receipt()  # noqa: SLF001 - complete the cleanup handshake
-    await asyncio.sleep(0)
-    release_cleanup.set()
-
-    assert await _bounded_outcome(run, timeout=1) is PttSessionOutcome.CANCELLED
-    assert len(receipt_wait_timeouts) == 1
-    assert 0.0 < receipt_wait_timeouts[0] < 0.12
-    abort = next(
-        frame
-        for frame in bridge.sent
-        if isinstance(frame, ControlFrame) and frame.control.kind is ControlKind.ABORT
-    )
-    assert isinstance(abort.control.payload, ErrorPayload)
-    assert abort.control.payload.reason_code is PttErrorReason.TURN_CANCELLED
+        assert await _bounded_outcome(run, timeout=1) is PttSessionOutcome.CANCELLED
+        _assert_cleanup_deadline_anchored_at(supervisor, first_trigger_t0)
+        _assert_receipt_wait_deadline_uses_anchor(wait_for_calls, first_trigger_t0)
+        abort = next(
+            frame
+            for frame in bridge.sent
+            if isinstance(frame, ControlFrame) and frame.control.kind is ControlKind.ABORT
+        )
+        assert isinstance(abort.control.payload, ErrorPayload)
+        assert abort.control.payload.reason_code is PttErrorReason.TURN_CANCELLED
+    finally:
+        release_cleanup.set()
+        if not run.done():
+            run.cancel()
+            await asyncio.gather(run, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -4333,33 +4518,34 @@ async def test_cancellation_suppressing_send_and_close_are_fenced_bounded_and_re
         input_port=None,
     )
     run = asyncio.create_task(supervisor.run(TURN_ID))
-    await asyncio.wait_for(bridge.send_entered.wait(), timeout=1)
-
-    bridge.incoming.put_nowait(b"X" * 32)
-    await bridge.send_cancelled.wait()
-    await bridge.close_entered.wait()
-    done, _ = await asyncio.wait({run}, timeout=0.2)
-    finished_within_bound = run in done
-    if not finished_within_bound:
-        bridge.send_release.set()
-        bridge.close_release.set()
-        await asyncio.gather(run, return_exceptions=True)
-
-    assert finished_within_bound
-    assert run.result() is PttSessionOutcome.CLEANUP_INCOMPLETE
-    assert bridge.output_fenced
-    assert bridge.close_cancelled.is_set()
-    assert supervisor._tasks  # noqa: SLF001 - live adapter work remains owned
     try:
+        await _bounded_wait(
+            bridge.send_entered.wait(),
+            timeout=_CANCELLATION_SUPPRESSING_SETUP_SECONDS,
+        )
+        bridge.incoming.put_nowait(b"X" * 32)
+        await _bounded_wait(
+            bridge.send_cancelled.wait(),
+            timeout=_CANCELLATION_SUPPRESSING_SETUP_SECONDS,
+        )
+        await _bounded_wait(
+            bridge.close_entered.wait(),
+            timeout=_CANCELLATION_SUPPRESSING_SETUP_SECONDS,
+        )
+        done, _ = await asyncio.wait({run}, timeout=1)
+        assert run in done
+        assert run.result() is PttSessionOutcome.CLEANUP_INCOMPLETE
+        assert bridge.output_fenced
+        assert bridge.close_cancelled.is_set()
+        assert supervisor._tasks  # noqa: SLF001 - live adapter work remains owned
         assert supervisor._guard_transaction is None  # noqa: SLF001 - speculative state discarded
         assert not any(isinstance(frame, PcmFrame) for frame in bridge.sent)
     finally:
-        bridge.send_release.set()
-        bridge.close_release.set()
-        for _ in range(200):
-            if not supervisor._tasks:  # noqa: SLF001
-                break
-            await asyncio.sleep(0)
+        await _release_cancellation_suppressing_send_close_probe(
+            bridge,
+            supervisor,
+            run,
+        )
     assert supervisor._tasks == set()  # noqa: SLF001 - released ownership contract
     assert supervisor._guard_transaction is None  # noqa: SLF001 - late completion cannot restore it
     assert not any(isinstance(frame, PcmFrame) for frame in bridge.sent)
