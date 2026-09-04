@@ -19,6 +19,11 @@ from tuntun_core.domain.profile import (
     Profile,
     RequestEnrollment,
 )
+from tuntun_core.services.auth.persistence import (
+    AdminSessionRepositoryPort,
+    LanAdminSessionRepositoryPort,
+    PreparedMutationRepositoryPort,
+)
 from tuntun_core.services.transactions.protocols import AsyncUnitOfWorkProtocol, UnitOfWorkProtocol
 
 ResultT = TypeVar("ResultT")
@@ -382,6 +387,9 @@ class IdentityUnitOfWork(AsyncUnitOfWorkProtocol, Protocol):
     consent_receipts: ConsentReceiptRepositoryPort
     enrollments: EnrollmentRepositoryPort
     biometric_templates: BiometricTemplateRepositoryPort
+    admin_sessions: AdminSessionRepositoryPort
+    prepared_mutations: PreparedMutationRepositoryPort
+    lan_admin_sessions: LanAdminSessionRepositoryPort
     guest_session_consents: GuestSessionConsentRepositoryPort
     guest_disclosure_challenges: GuestDisclosureChallengeRepositoryPort
     sessions: SessionIdentityRepositoryPort

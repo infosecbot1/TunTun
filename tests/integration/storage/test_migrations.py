@@ -73,11 +73,19 @@ PRIVACY_TABLES = {
     "privacy_post_response_jobs",
     "privacy_post_response_component_jobs",
 }
-EXPECTED_HEAD_TABLES = EXPECTED_TABLES | TASK1_TABLES | MEMORY_TABLES | PRIVACY_TABLES
+OWNER_AUTH_TABLES = {
+    "prepared_mutations",
+    "lan_origin_commissioning",
+    "lan_admin_sessions",
+    "lan_origin_cleanup_jobs",
+}
+EXPECTED_HEAD_TABLES = (
+    EXPECTED_TABLES | TASK1_TABLES | MEMORY_TABLES | PRIVACY_TABLES | OWNER_AUTH_TABLES
+)
 MAX_QUOTE_MICROS_SGD = 1_000_000_000_000
 
 assert len(EXPECTED_TABLES) == 17
-assert len(EXPECTED_HEAD_TABLES) == 38
+assert len(EXPECTED_HEAD_TABLES) == 42
 
 PRIVACY_ACK_NAMES = {
     "reachy",
@@ -232,6 +240,56 @@ def _foreign_key_edges(db: sqlcipher3.Connection, table: str) -> set[tuple[str, 
 
 def _privacy_uuid(value: int) -> str:
     return f"00000000-0000-0000-0000-{value:012d}"
+
+
+def _owner_auth_uuid(value: int) -> str:
+    return f"00000000-0000-0000-0000-{value:012d}"
+
+
+def _seed_0007_admin_session(
+    db: sqlcipher3.Connection,
+    *,
+    access_mode: str,
+) -> str:
+    household_id = _owner_auth_uuid(9101)
+    subject_id = _owner_auth_uuid(9102)
+    admin_session_id = _owner_auth_uuid(9103)
+    timestamp = "2026-09-04T12:00:00.000000Z"
+    db.execute(
+        "INSERT INTO households(id,display_label_ciphertext,timezone,created_at) VALUES (?,?,?,?)",
+        (household_id, b"owner-auth-compat", "Asia/Singapore", timestamp),
+    )
+    db.execute(
+        "INSERT INTO subjects "
+        "(id,household_id,guardian_id,guardian_generation,profile_class,"
+        "encrypted_display_label,encrypted_persona_traits,current_consent_receipt_ids,"
+        "active,authority_generation,version,next_reenrollment_reminder_at,"
+        "created_at,updated_at,revoked_at) "
+        "VALUES (?,?,NULL,0,'owner',?,NULL,?,1,1,1,NULL,?,?,NULL)",
+        (subject_id, household_id, b"owner-auth-subject", b"[]", timestamp, timestamp),
+    )
+    db.execute(
+        "INSERT INTO current_owner_authority "
+        "(household_id,subject_id,owner_generation,changed_at) VALUES (?,?,1,?)",
+        (household_id, subject_id, timestamp),
+    )
+    db.execute(
+        "INSERT INTO admin_sessions "
+        "(id,household_id,subject_id,auth_grant_id,owner_generation,profile_version,"
+        "session_version,access_mode,authenticated_at,idle_expires_at,"
+        "absolute_expires_at,revoked_at) VALUES (?,?,?,NULL,1,1,1,?,?,?,?,NULL)",
+        (
+            admin_session_id,
+            household_id,
+            subject_id,
+            access_mode,
+            timestamp,
+            "2026-09-04T12:15:00.000000Z",
+            "2026-09-04T20:00:00.000000Z",
+        ),
+    )
+    db.commit()
+    return admin_session_id
 
 
 def _valid_privacy_job(sequence: int, **overrides: object) -> dict[str, object]:
@@ -748,7 +806,7 @@ def test_downgrade_ddl_is_atomic_when_revision_fails(
     assert _non_sqlite_tables(db) == EXPECTED_HEAD_TABLES
     assert _triggers(db) == EXPECTED_TRIGGERS
     assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
-        ("0007_privacy_post_response_jobs",)
+        ("0008_prepared_mutations",)
     ]
     db.close()
 
@@ -825,7 +883,7 @@ def test_enrollment_template_binding_columns_are_migrated(
     assert "enrollment_session_id" in reupgraded_template_columns
     assert "synthetic_template_id" in reupgraded_enrollment_columns
     assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
-        ("0007_privacy_post_response_jobs",)
+        ("0008_prepared_mutations",)
     ]
     db.close()
 
@@ -922,6 +980,73 @@ def test_0007_adds_content_minimized_privacy_post_response_jobs(
         assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
             ("0006_timers",)
         ]
+    finally:
+        db.close()
+
+
+def test_0008_upgrade_downgrade_preserves_loopback_admin_sessions(
+    tmp_path: Path,
+) -> None:
+    path = _private_path(tmp_path, "owner-auth-loopback-compat.db")
+    config = _config(path)
+    command.upgrade(config, "0007_privacy_post_response_jobs")
+    db = open_sqlcipher(path, KEY)
+    try:
+        admin_session_id = _seed_0007_admin_session(db, access_mode="loopback")
+    finally:
+        db.close()
+
+    command.upgrade(config, "0008_prepared_mutations")
+    db = open_sqlcipher(path, KEY)
+    try:
+        assert db.execute(
+            "SELECT access_mode,revoked_at FROM admin_sessions WHERE id=?",
+            (admin_session_id,),
+        ).fetchone() == ("loopback", None)
+        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+            ("0008_prepared_mutations",)
+        ]
+    finally:
+        db.close()
+
+    command.downgrade(config, "0007_privacy_post_response_jobs")
+    db = open_sqlcipher(path, KEY)
+    try:
+        assert db.execute(
+            "SELECT access_mode,revoked_at FROM admin_sessions WHERE id=?",
+            (admin_session_id,),
+        ).fetchone() == ("loopback", None)
+        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+            ("0007_privacy_post_response_jobs",)
+        ]
+    finally:
+        db.close()
+
+
+def test_0008_downgrade_refuses_lan_https_admin_sessions_fail_closed(
+    tmp_path: Path,
+) -> None:
+    path = _private_path(tmp_path, "owner-auth-lan-downgrade.db")
+    config = _config(path)
+    command.upgrade(config, "0008_prepared_mutations")
+    db = open_sqlcipher(path, KEY)
+    try:
+        admin_session_id = _seed_0007_admin_session(db, access_mode="lan_https")
+    finally:
+        db.close()
+
+    with pytest.raises(RuntimeError, match="admin_sessions_lan_https_requires_0008"):
+        command.downgrade(config, "0007_privacy_post_response_jobs")
+
+    db = open_sqlcipher(path, KEY)
+    try:
+        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+            ("0008_prepared_mutations",)
+        ]
+        assert db.execute(
+            "SELECT access_mode FROM admin_sessions WHERE id=?",
+            (admin_session_id,),
+        ).fetchone() == ("lan_https",)
     finally:
         db.close()
 

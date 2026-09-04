@@ -51,6 +51,9 @@ from tuntun_core.adapters.sqlcipher.identity_repositories import (
     SqlProviderCallsRevocationPort,
     task1_identity_repository_facades,
 )
+from tuntun_core.adapters.sqlcipher.owner_auth_repositories import (
+    owner_auth_repository_facades,
+)
 from tuntun_core.adapters.sqlcipher.profile_crypto import ProfileCrypto
 from tuntun_core.adapters.sqlcipher.subject_revocation_effect_repository import (
     SubjectRevocationEffectRepository,
@@ -243,6 +246,9 @@ TASK1_REQUIRED_IDENTITY_REPOSITORY_FACADES = frozenset(
         "guest_session_consents",
         "enrollments",
         "biometric_templates",
+        "admin_sessions",
+        "prepared_mutations",
+        "lan_admin_sessions",
         "sessions",
         "event_receipts",
         "subject_revocation_outbox",
@@ -1588,6 +1594,7 @@ def install_task1_sqlcipher_repository_facades(
     async_uow_factory.register_repository_facades(
         task1_identity_repository_facades(clock.now, audit_commitments)
     )
+    async_uow_factory.register_repository_facades(owner_auth_repository_facades())
 
 
 def _build_task1_identity_services(

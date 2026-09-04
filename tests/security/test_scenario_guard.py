@@ -1383,11 +1383,17 @@ with Path(os.environ["TUNTUN_UV_LOG"]).open("a", encoding="utf-8") as handle:
     assert (
         '"privacy_post_response_jobs", "privacy_post_response_component_jobs"'
     ) in makefile
+    assert "0008_prepared_mutations" in makefile
     assert '"synthetic_template_id" in enrollment_columns' in makefile
     assert '"enrollment_session_id" in template_columns' in makefile
     assert '"content_json" in memory_columns' in makefile
     assert '"confidence_micros" in proposal_columns' in makefile
     assert '{"state", "claim_id", "announcement_receipt_id"} <= timer_columns' in makefile
+    assert (
+        '{"admin_session_id", "owner_generation", "intent_commitment_hmac"} <= prepared_columns'
+        in makefile
+    )
+    assert '("admin_sessions", "admin_session_id", "id") in lan_session_fk' in makefile
     assert 'resource_files("tuntun_core").joinpath("_policy_assets/default.yaml")' in makefile
     assert 'ActionRegistry.default().version == "phase1-v1"' in makefile
     core = tomllib.loads((ROOT / "apps/core/pyproject.toml").read_text(encoding="utf-8"))
@@ -1407,6 +1413,9 @@ with Path(os.environ["TUNTUN_UV_LOG"]).open("a", encoding="utf-8") as handle:
     )
     assert force_include["migrations/versions/0007_privacy_post_response_jobs.py"] == (
         "tuntun_core/_migration_assets/migrations/versions/0007_privacy_post_response_jobs.py"
+    )
+    assert force_include["migrations/versions/0008_prepared_mutations.py"] == (
+        "tuntun_core/_migration_assets/migrations/versions/0008_prepared_mutations.py"
     )
     assert all("policies/default.yaml" not in source for source in force_include)
 

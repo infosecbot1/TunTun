@@ -486,6 +486,13 @@ async def test_local_owner_admin_session_consumes_passkey_grant_on_loopback_only
             )
         )
 
+        with pytest.raises(PermissionError, match="local_admin_access_mode_required"):
+            await auth.open_local_admin_session(
+                grant.grant_id,
+                binding,
+                access_mode="lan_https",
+            )
+
         principal = await auth.open_local_admin_session(
             grant.grant_id,
             binding,

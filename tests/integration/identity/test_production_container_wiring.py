@@ -424,6 +424,9 @@ async def test_production_container_installs_task1_facades_on_foundation_uow_fac
                 "budget_reservations",
                 "enrollments",
                 "biometric_templates",
+                "admin_sessions",
+                "prepared_mutations",
+                "lan_admin_sessions",
             ):
                 assert hasattr(uow, facade_name), facade_name
             await uow.rollback()
