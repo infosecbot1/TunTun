@@ -35,6 +35,47 @@ _PRODUCTION_START_DIAGNOSTIC_TIMEOUT_SECONDS = 10.0
 _PRODUCTION_START_CLEANUP_TIMEOUT_SECONDS = 1.0
 
 
+async def _await_production_start_event(
+    event: asyncio.Event,
+    *,
+    label: str,
+    start_task: asyncio.Task[None],
+    production: Any,
+    events: list[str],
+    diagnostic_timeout: float = _PRODUCTION_START_DIAGNOSTIC_TIMEOUT_SECONDS,
+) -> None:
+    loop = asyncio.get_running_loop()
+    started_at = loop.time()
+    event_wait = asyncio.create_task(event.wait(), name=f"production-start-event:{label}")
+    try:
+        done, _ = await asyncio.wait(
+            (event_wait, start_task),
+            timeout=diagnostic_timeout,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if event_wait in done:
+            await event_wait
+            return
+        if start_task in done:
+            await start_task
+            pytest.fail(
+                f"production.start() completed before {label}; "
+                f"diagnostics={_production_start_timeout_diagnostics(production, events)}"
+            )
+        pytest.fail(
+            f"{label} did not occur within {diagnostic_timeout:.3f}s; "
+            f"elapsed={loop.time() - started_at:.3f}s; "
+            f"diagnostics={_production_start_timeout_diagnostics(production, events)}"
+        )
+    except BaseException as primary:
+        await _cleanup_production_after_start_failure(start_task, production, primary)
+        raise
+    finally:
+        if not event_wait.done():
+            event_wait.cancel()
+            await asyncio.gather(event_wait, return_exceptions=True)
+
+
 class _TimerActionProviderRegistry:
     def __init__(self) -> None:
         self.providers: list[object] = []
@@ -767,7 +808,13 @@ async def test_production_start_waits_for_authenticated_session_before_startup_r
 
     start_task = asyncio.create_task(production.start())
     try:
-        await asyncio.wait_for(serve_factory.started.wait(), timeout=0.5)
+        await _await_production_start_event(
+            serve_factory.started,
+            label="Reachy WSS listener start",
+            start_task=start_task,
+            production=production,
+            events=events,
+        )
 
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
             ready = await client.get("/health/ready")
@@ -851,7 +898,13 @@ async def test_production_start_cancellation_closes_wss_and_releases_lease(
     lock_path = production.core_process_lease.path
 
     start_task = asyncio.create_task(production.start())
-    await asyncio.wait_for(serve_factory.started.wait(), timeout=0.5)
+    await _await_production_start_event(
+        serve_factory.started,
+        label="Reachy WSS listener start",
+        start_task=start_task,
+        production=production,
+        events=events,
+    )
     start_task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await start_task
@@ -893,10 +946,22 @@ async def test_production_start_helper_timeout_cancels_start_and_stops_productio
     lock_path = production.core_process_lease.path
 
     start_task = asyncio.create_task(production.start())
-    await asyncio.wait_for(serve_factory.started.wait(), timeout=0.5)
+    await _await_production_start_event(
+        serve_factory.started,
+        label="Reachy WSS listener start",
+        start_task=start_task,
+        production=production,
+        events=events,
+    )
     session = _BlockingExchangeSession(events)
     await production.current_reachy_session.publish(DEVICE_ID, session)
-    await asyncio.wait_for(session.started.wait(), timeout=0.5)
+    await _await_production_start_event(
+        session.started,
+        label="Reachy startup stop-all exchange",
+        start_task=start_task,
+        production=production,
+        events=events,
+    )
 
     with pytest.raises(pytest.fail.Exception, match="production.start\\(\\) did not finish"):
         await _await_production_start_or_cleanup(
@@ -1191,7 +1256,13 @@ async def test_production_shutdown_withdraws_readiness_runs_safety_closes_wss_th
     )
     start_task = asyncio.create_task(production.start())
     try:
-        await asyncio.wait_for(serve_factory.started.wait(), timeout=0.5)
+        await _await_production_start_event(
+            serve_factory.started,
+            label="Reachy WSS listener start",
+            start_task=start_task,
+            production=production,
+            events=events,
+        )
         session = _StopAllSession(events)
         await production.current_reachy_session.publish(DEVICE_ID, session)
         await _await_production_start_or_cleanup(start_task, production, events)
@@ -1240,7 +1311,13 @@ async def test_production_shutdown_close_failure_retains_listener_and_lease_unti
     )
     start_task = asyncio.create_task(production.start())
     try:
-        await asyncio.wait_for(serve_factory.started.wait(), timeout=0.5)
+        await _await_production_start_event(
+            serve_factory.started,
+            label="Reachy WSS listener start",
+            start_task=start_task,
+            production=production,
+            events=events,
+        )
         await production.current_reachy_session.publish(DEVICE_ID, _StopAllSession(events))
         await _await_production_start_or_cleanup(start_task, production, events)
         lock_path = production.core_process_lease.path
