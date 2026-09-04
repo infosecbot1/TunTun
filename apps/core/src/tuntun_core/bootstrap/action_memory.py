@@ -78,6 +78,7 @@ from tuntun_core.services.identity.runtime import (
     Task1IdentityKeyBundle,
     Task1IdentityMutationServices,
 )
+from tuntun_core.services.identity.subject_revocation import SubjectAuthorityRevocationCascade
 from tuntun_core.services.policy.action_registry import ActionRegistry
 from tuntun_core.services.providers.output_validator import AssistantTurn
 from tuntun_core.services.providers.proposal_staging import (
@@ -220,6 +221,7 @@ class ProductionActionReceiptFactory(ActionReceiptFactoryPort):
 class ActionMemoryRuntime:
     action_provider_registry: ActionProviderRegistry
     action_receipts: ProductionActionReceiptFactory
+    action_results: OneTimeActionResultStore
     action_provenance: ActionProposalProvenance
     local_action_sources: AuditActionSourceReceiptService
     action_proposals: ActionProposalService
@@ -269,12 +271,18 @@ def build_sqlcipher_lifecycle_external_action_provider(
     keys: Task1IdentityKeyBundle,
     *,
     receipts: ProductionActionReceiptFactory,
+    action_results: OneTimeActionResultStore,
+    memory_queries: LocalMemoryQueryService,
+    subject_revocations: SubjectAuthorityRevocationCascade,
 ) -> LifecycleExternalActionProvider:
     if type(async_uow_factory) is not AsyncUnitOfWorkFactory:
         raise TypeError("lifecycle provider requires exact SQLCipher unit-of-work factory")
     if (
         type(keys) is not Task1IdentityKeyBundle
         or type(receipts) is not ProductionActionReceiptFactory
+        or type(action_results) is not OneTimeActionResultStore
+        or type(memory_queries) is not LocalMemoryQueryService
+        or type(subject_revocations) is not SubjectAuthorityRevocationCascade
     ):
         raise TypeError("lifecycle provider production composition incomplete")
     binding_verifier = ActionBindingVerifier()
@@ -282,11 +290,10 @@ def build_sqlcipher_lifecycle_external_action_provider(
         keys.action_parameters.root_key,
         key_id=keys.action_parameters.key_id,
     )
-    action_results = OneTimeActionResultStore(clock=clock)
     memory_repository = SqlMemoryRepository(async_uow_factory, clock)
     memory_exports = MemoryExportService(
         memories=memory_repository,
-        projection_policy=SqlMemoryExportProjectionPolicy(),
+        projection_policy=SqlMemoryExportProjectionPolicy(memory_queries),
         decryptor=SqlMemoryBodyDecryptor(),
         action_results=action_results,
         binding_verifier=binding_verifier,
@@ -302,7 +309,11 @@ def build_sqlcipher_lifecycle_external_action_provider(
     )
     profile_deletions = ProfileDeletionService(
         sessions=SqlProfileSessionRevocations(async_uow_factory, clock),
-        profile_data=SqlProfileDataDestroyer(async_uow_factory, clock),
+        profile_data=SqlProfileDataDestroyer(
+            async_uow_factory,
+            clock,
+            subject_revocations=subject_revocations,
+        ),
         deletion_jobs=SqlProfileDeletionJobRepository(async_uow_factory, clock),
         backups=SqlManagedBackupCatalog(),
         database=SqlDatabaseMaintenance(async_uow_factory),
@@ -399,6 +410,7 @@ def build_sqlcipher_action_memory_runtime(
     )
     action_provider_registry = ActionProviderRegistry()
     action_policy_requests = ActionPolicyRequestFactory(policy_registry, binding_verifier)
+    action_results = OneTimeActionResultStore(clock=clock)
     action_executor = ActionExecutor(
         policy=cast(Any, identity_services.policy),
         policy_requests=action_policy_requests,
@@ -448,6 +460,7 @@ def build_sqlcipher_action_memory_runtime(
     return ActionMemoryRuntime(
         action_provider_registry=action_provider_registry,
         action_receipts=action_receipts,
+        action_results=action_results,
         action_provenance=action_provenance,
         local_action_sources=local_sources,
         action_proposals=action_proposals,

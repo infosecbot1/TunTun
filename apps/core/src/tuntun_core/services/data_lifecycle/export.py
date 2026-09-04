@@ -79,6 +79,7 @@ class ActionResult:
     expires_at: datetime
     grant_id: UUID | None = None
     receipt_id: UUID | None = None
+    receipt: ActionReceipt | None = None
     memory_id: UUID | None = None
     memory_version: int | None = None
     profile_id: UUID | None = None
@@ -98,6 +99,14 @@ class ActionResult:
             raise TypeError("action result grant id must be exact UUID when set")
         if self.receipt_id is not None and type(self.receipt_id) is not UUID:
             raise TypeError("action result receipt id must be exact UUID when set")
+        if self.receipt is not None:
+            if type(self.receipt) is not ActionReceipt:
+                raise TypeError("action result receipt must be exact receipt when set")
+            if self.receipt_id != self.receipt.receipt_id or not _receipt_matches_result(
+                self.receipt,
+                self,
+            ):
+                raise ValueError("action result receipt binding mismatch")
         if self.cache_control != "no-store":
             raise ValueError("action result cache control must be no-store")
         if not self.media_type:
@@ -629,8 +638,15 @@ class MemoryExportService:
         auth: AuthContext,
         *,
         receipt_id: UUID | None = None,
+        receipt: ActionReceipt | None = None,
     ) -> ActionResult:
         self._require_authorized(command, auth)
+        if receipt is not None:
+            if type(receipt) is not ActionReceipt:
+                raise PermissionError("memory_export_receipt_mismatch")
+            if receipt_id is not None and receipt_id != receipt.receipt_id:
+                raise PermissionError("memory_export_receipt_mismatch")
+            receipt_id = receipt.receipt_id
         actor_id = _authorized_result_subject(auth)
         encrypted = await self._memories.get_exact_scoped(
             household_id=command.household_id,
@@ -663,6 +679,7 @@ class MemoryExportService:
                 expires_at=self._clock.now() + timedelta(minutes=10),
                 grant_id=auth.grant_id,
                 receipt_id=receipt_id,
+                receipt=receipt,
                 memory_id=command.memory_id,
                 memory_version=command.expected_version,
                 filename="memory-export.json",
@@ -705,8 +722,15 @@ class ProfileExportService:
         auth: AuthContext,
         *,
         receipt_id: UUID | None = None,
+        receipt: ActionReceipt | None = None,
     ) -> ActionResult:
         self._require_authorized(command, auth)
+        if receipt is not None:
+            if type(receipt) is not ActionReceipt:
+                raise PermissionError("profile_export_receipt_mismatch")
+            if receipt_id is not None and receipt_id != receipt.receipt_id:
+                raise PermissionError("profile_export_receipt_mismatch")
+            receipt_id = receipt.receipt_id
         actor_id = _authorized_result_subject(auth)
         document = dict(
             await self._profiles.export_profile(
@@ -733,6 +757,7 @@ class ProfileExportService:
                 expires_at=self._clock.now() + timedelta(minutes=10),
                 grant_id=auth.grant_id,
                 receipt_id=receipt_id,
+                receipt=receipt,
                 profile_id=command.profile_id,
                 filename="profile-export.json",
             )
@@ -780,20 +805,24 @@ class LifecycleExternalActionProvider:
         command = self._command_mapper.lifecycle(closed.draft, closed.binding)
         if type(command) is MemoryExportCommand:
             receipt = self._receipts.executed(closed, provider_name=self.provider_name)
-            await self._memory_exports.create_one(
+            result = await self._memory_exports.create_one(
                 command,
                 auth,
-                receipt_id=receipt.receipt_id,
+                receipt=receipt,
             )
-            return receipt
+            if result.receipt is None:
+                raise PermissionError("memory_export_receipt_mismatch")
+            return result.receipt
         elif type(command) is ProfileExportCommand:
             receipt = self._receipts.executed(closed, provider_name=self.provider_name)
-            await self._profile_exports.create(
+            result = await self._profile_exports.create(
                 command,
                 auth,
-                receipt_id=receipt.receipt_id,
+                receipt=receipt,
             )
-            return receipt
+            if result.receipt is None:
+                raise PermissionError("profile_export_receipt_mismatch")
+            return result.receipt
         elif type(command) is ProfileDeletionCommand:
             await self._profile_deletions.delete_or_resume(command, auth)
         else:

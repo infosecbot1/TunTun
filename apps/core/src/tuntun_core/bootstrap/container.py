@@ -961,6 +961,9 @@ class ProductionContainer:
                 clock,
                 task1_keys,
                 receipts=action_memory.action_receipts,
+                action_results=action_memory.action_results,
+                memory_queries=action_memory.memory_queries,
+                subject_revocations=task1_identity.subject_revocation_cascade,
             )
             install_lifecycle_external_action_provider(
                 action_memory.action_provider_registry,

@@ -45,7 +45,10 @@ from tuntun_core.services.actions.providers.timer import TimerLocalActionProvide
 from tuntun_core.services.auth.local import ActionAuthoritySubjectRevocationHandler
 from tuntun_core.services.budget.catalog import FxRecord, PriceCatalog, PriceRecord
 from tuntun_core.services.budget.evidence import BudgetEvidenceService
-from tuntun_core.services.data_lifecycle.export import LifecycleExternalActionProvider
+from tuntun_core.services.data_lifecycle.export import (
+    LifecycleExternalActionProvider,
+    OneTimeActionResultStore,
+)
 from tuntun_core.services.identity.subject_revocation import (
     MemorySubjectAuthorityRevocationHandler,
 )
@@ -511,6 +514,7 @@ async def test_production_container_exposes_action_memory_runtime_and_facades(
     try:
         keys = task1_test_identity_keys()
         assert type(production.action_memory) is ActionMemoryRuntime
+        assert type(production.action_memory.action_results) is OneTimeActionResultStore
         assert (
             type(production.action_memory.action_proposals._source_evidence)
             is ActionSourceEvidenceService
@@ -534,6 +538,15 @@ async def test_production_container_exposes_action_memory_runtime_and_facades(
             production.action_memory.memory_queries._child_memory_consents
             is production.task1_identity.identity_services.consents
         )
+        for action_name in LIFECYCLE_ACTION_NAMES:
+            provider = production.action_memory.action_provider_registry.get(action_name).provider
+            assert type(provider) is LifecycleExternalActionProvider
+            assert (
+                provider._memory_exports._action_results is production.action_memory.action_results
+            )
+            assert (
+                provider._profile_exports._action_results is production.action_memory.action_results
+            )
         async with async_uow_factory() as uow:
             for facade_name in (
                 "action_proposals",

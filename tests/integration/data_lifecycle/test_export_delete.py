@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
-from dataclasses import replace
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
 import pytest
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import Engine
 from tuntun_contracts.actions import (
     ActionBinding,
     ActionReceipt,
@@ -17,24 +21,45 @@ from tuntun_contracts.actions import (
 )
 from tuntun_contracts.base import Sensitivity, canonical_mapping_bytes
 from tuntun_contracts.commitments import commit_private
-from tuntun_contracts.memory import MemoryAudience, MemoryRecord, PreferenceContent
+from tuntun_contracts.memory import (
+    ApprovedMemory,
+    MemoryAudience,
+    MemoryKind,
+    MemoryRecord,
+    PolicyContent,
+    PreferenceContent,
+)
 from tuntun_contracts.policy import AssuranceLevel, AuthContext
+from tuntun_contracts.provider import RouteAuthorization
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
 from tuntun_core.adapters.sqlcipher.data_lifecycle import (
     SqlDatabaseMaintenance,
+    SqlManagedBackupCatalog,
+    SqlMemoryBodyDecryptor,
+    SqlMemoryExportProjectionPolicy,
     SqlProfileDataDestroyer,
     SqlProfileDeletionJobRepository,
+    SqlProfileSessionRevocations,
+    _post_deletion_backup_id,
 )
+from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
+from tuntun_core.adapters.sqlcipher.memory_repository import SqlMemoryRepository
 from tuntun_core.bootstrap.action_memory import (
     install_lifecycle_external_action_provider,
     require_lifecycle_external_action_provider_ready,
 )
+from tuntun_core.bootstrap.container import (
+    build_task1_identity_container,
+    build_task1_sqlcipher_uow_factory,
+)
+from tuntun_core.domain.profile import ConsentPurpose
 from tuntun_core.services.actions.parameter_binding import (
     ActionBindingVerifier,
     ActionParameterBindingVerifier,
 )
 from tuntun_core.services.actions.provider_registry import ActionProviderRegistry
 from tuntun_core.services.data_lifecycle.deletion import (
+    BackupReconciliationResult,
     ManagedBackupCatalog,
     ManagedBackupReconciliationPending,
     PostDeletionBackup,
@@ -55,16 +80,33 @@ from tuntun_core.services.data_lifecycle.export import (
     profile_delete_parameters,
     profile_export_parameters,
 )
+from tuntun_core.services.identity.runtime import (
+    Task1IdentityKeyBundle,
+    Task1IdentityKeyMaterial,
+)
+from tuntun_core.services.memory.local import LocalMemoryQueryService
+from tuntun_core.services.providers.route_authorization import RouteAuthorizationEnvelopeV1
 from tuntun_core.services.storage_time import utc_storage
+from tuntun_core.services.transactions.identity_uow import IdentityUnitOfWork
 
 NOW = datetime(2026, 9, 5, 9, 15, tzinfo=UTC)
 PARAMETER_ROOT = b"P" * 32
 PARAMETER_KEY_ID = "params-v1"
+SQLCIPHER_KEY = bytes(range(32))
+
+
+@dataclass(frozen=True, slots=True)
+class _LifecycleDatabase:
+    path: Path
+    engine: Engine
 
 
 class _Clock:
     def now(self) -> datetime:
         return NOW
+
+    def monotonic(self) -> float:
+        return NOW.timestamp()
 
 
 class _MutableClock:
@@ -76,6 +118,74 @@ class _MutableClock:
 
     def advance(self, delta: timedelta) -> None:
         self.current += delta
+
+    def monotonic(self) -> float:
+        return self.current.timestamp()
+
+
+class _SqlChildMemoryConsentVerifier:
+    def __init__(self, household_id: UUID) -> None:
+        self.household_id = household_id
+        self.calls = 0
+
+    async def require_current_in_uow(
+        self,
+        uow: IdentityUnitOfWork,
+        subject_id: UUID,
+        purpose: ConsentPurpose,
+        now: datetime,
+    ) -> object:
+        self.calls += 1
+        if purpose is not ConsentPurpose.CHILD_DURABLE_MEMORY:
+            raise PermissionError("child durable memory consent required")
+
+        def read_current(tx: object) -> dict[str, object] | None:
+            row = tx.exec_driver_sql(  # type: ignore[attr-defined]
+                "SELECT granted,expires_at FROM consent_receipts "
+                "WHERE household_id=? AND subject_id=? AND purpose=? "
+                "ORDER BY created_at DESC,id DESC LIMIT 1",
+                (
+                    str(self.household_id),
+                    str(subject_id),
+                    ConsentPurpose.CHILD_DURABLE_MEMORY.value,
+                ),
+            ).fetchone()
+            return None if row is None else dict(row._mapping)
+
+        current = await uow.run_sync(read_current)
+        if (
+            current is None
+            or int(str(current["granted"])) != 1
+            or current["expires_at"] is None
+            or str(current["expires_at"]) <= utc_storage(now)
+        ):
+            raise PermissionError("child durable memory consent required")
+        return current
+
+
+def _lifecycle_config(path: Path) -> Config:
+    config = Config("apps/core/alembic.ini")
+    config.attributes["sqlcipher_path"] = path
+    config.attributes["sqlcipher_key"] = SQLCIPHER_KEY
+    return config
+
+
+def _private_path(tmp_path: Path, name: str) -> Path:
+    root = tmp_path / "private"
+    root.mkdir(mode=0o700)
+    root.chmod(0o700)
+    return root / name
+
+
+@pytest.fixture
+def lifecycle_database(tmp_path: Path) -> Iterator[_LifecycleDatabase]:
+    path = _private_path(tmp_path, "lifecycle.db")
+    command.upgrade(_lifecycle_config(path), "head")
+    engine = create_sqlcipher_engine(path, SQLCIPHER_KEY)
+    try:
+        yield _LifecycleDatabase(path, engine)
+    finally:
+        engine.dispose()
 
 
 class _ActionResults:
@@ -317,6 +427,22 @@ class _DatabaseMaintenance:
         self.checkpoints += 1
 
 
+class _CompletingManagedBackupCatalog:
+    async def delete_all_containing(self, profile_id: UUID) -> BackupReconciliationResult:
+        return BackupReconciliationResult(deleted_backup_ids=())
+
+    async def create_verified_post_deletion_once(
+        self,
+        job_id: UUID,
+        profile_id: UUID,
+    ) -> PostDeletionBackup:
+        return PostDeletionBackup(
+            job_id=job_id,
+            profile_id=profile_id,
+            backup_id=_post_deletion_backup_id(job_id, profile_id),
+        )
+
+
 def _commit(parameters: Mapping[str, object]) -> Any:
     return commit_private(
         PARAMETER_ROOT,
@@ -513,6 +639,699 @@ def _memory_export_proposal(
         resource_scope=f"memory:{record.memory_id}",
         required_assurance="passkey_verified",
     )
+
+
+def _task1_test_root(seed: int) -> bytes:
+    return bytes(((seed + index) % 251) + 1 for index in range(32))
+
+
+def _task1_test_keys() -> Task1IdentityKeyBundle:
+    return Task1IdentityKeyBundle(
+        profile=Task1IdentityKeyMaterial(_task1_test_root(1), "task1-profile-test-v1"),
+        receipt=Task1IdentityKeyMaterial(_task1_test_root(33), "task1-receipt-test-v1"),
+        action_parameters=Task1IdentityKeyMaterial(
+            _task1_test_root(65),
+            "task1-action-parameters-test-v1",
+        ),
+        audit_chain=Task1IdentityKeyMaterial(
+            _task1_test_root(97),
+            "task1-audit-chain-test-v1",
+        ),
+        audit_payload=Task1IdentityKeyMaterial(
+            _task1_test_root(129),
+            "task1-audit-payload-test-v1",
+        ),
+    )
+
+
+def _insert_lifecycle_household(
+    connection: object,
+    *,
+    household_id: UUID,
+    device_id: UUID | None = None,
+    session_id: UUID | None = None,
+    speaker_subject_id: UUID | None = None,
+) -> tuple[UUID, UUID]:
+    now_text = utc_storage(NOW)
+    actual_device_id = device_id or uuid4()
+    actual_session_id = session_id or uuid4()
+    connection.exec_driver_sql(  # type: ignore[attr-defined]
+        "INSERT INTO households(id,display_label_ciphertext,timezone,created_at) VALUES(?,?,?,?)",
+        (str(household_id), b"lifecycle-household", "Asia/Singapore", now_text),
+    )
+    connection.exec_driver_sql(  # type: ignore[attr-defined]
+        "INSERT INTO devices "
+        "(id,household_id,kind,certificate_fingerprint,signing_public_key,signing_key_id,"
+        "last_sequence,paired_at,revoked_at) VALUES (?,?,?,?,?,?,0,?,NULL)",
+        (
+            str(actual_device_id),
+            str(household_id),
+            "test-device",
+            f"fingerprint-{actual_device_id}",
+            b"public-key",
+            "signing-key",
+            now_text,
+        ),
+    )
+    connection.exec_driver_sql(  # type: ignore[attr-defined]
+        "INSERT INTO sessions "
+        "(id,household_id,device_id,state,speaker_subject_id,opened_at,last_activity_at,closed_at) "
+        "VALUES (?,?,?,?,?,?,?,NULL)",
+        (
+            str(actual_session_id),
+            str(household_id),
+            str(actual_device_id),
+            "active",
+            None if speaker_subject_id is None else str(speaker_subject_id),
+            now_text,
+            now_text,
+        ),
+    )
+    return actual_device_id, actual_session_id
+
+
+def _insert_lifecycle_subject(
+    connection: object,
+    *,
+    household_id: UUID,
+    subject_id: UUID,
+    profile_class: str = "adult",
+    guardian_id: UUID | None = None,
+    guardian_generation: int = 0,
+    authority_generation: int = 1,
+    version: int = 3,
+) -> None:
+    connection.exec_driver_sql(  # type: ignore[attr-defined]
+        "INSERT INTO subjects "
+        "(id,household_id,guardian_id,guardian_generation,profile_class,"
+        "encrypted_display_label,encrypted_persona_traits,current_consent_receipt_ids,"
+        "active,authority_generation,version,next_reenrollment_reminder_at,"
+        "created_at,updated_at,revoked_at) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
+        (
+            str(subject_id),
+            str(household_id),
+            None if guardian_id is None else str(guardian_id),
+            guardian_generation,
+            profile_class,
+            b"profile-label-ciphertext-has-enough-bytes",
+            None,
+            b"[]",
+            1,
+            authority_generation,
+            version,
+            None,
+            utc_storage(NOW),
+            utc_storage(NOW),
+        ),
+    )
+
+
+def _insert_child_memory_consent(
+    connection: object,
+    *,
+    household_id: UUID,
+    child_id: UUID,
+    guardian_id: UUID,
+    guardian_generation: int,
+) -> UUID:
+    receipt_id = uuid4()
+    connection.exec_driver_sql(  # type: ignore[attr-defined]
+        "INSERT INTO consent_receipts "
+        "(id,household_id,subject_id,actor_id,guardian_id,guardian_generation,purpose,"
+        "granted,policy_version,disclosure_version,commitment_key_id,receipt_hmac,"
+        "created_at,expires_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            str(receipt_id),
+            str(household_id),
+            str(child_id),
+            str(guardian_id),
+            str(guardian_id),
+            guardian_generation,
+            ConsentPurpose.CHILD_DURABLE_MEMORY.value,
+            1,
+            "phase1-v1",
+            "phase1-disclosure-v1",
+            "test-key",
+            b"h" * 32,
+            utc_storage(NOW),
+            utc_storage(NOW + timedelta(days=30)),
+        ),
+    )
+    return receipt_id
+
+
+async def _create_lifecycle_memory(
+    database: _LifecycleDatabase,
+    *,
+    household_id: UUID,
+    subject_id: UUID,
+    audience: MemoryAudience,
+    content: PolicyContent | PreferenceContent | None = None,
+) -> MemoryRecord:
+    factory = AsyncUnitOfWorkFactory(database.engine)
+    try:
+        repository = SqlMemoryRepository(factory, _Clock())
+        return await repository.create(
+            ApprovedMemory(
+                memory_id=uuid4(),
+                household_id=household_id,
+                subject_id=subject_id,
+                content=content
+                or PreferenceContent(
+                    category="voice",
+                    key="detail",
+                    value="brief",
+                    strength_micros=900_000,
+                ),
+                audience=audience,
+                sensitivity=Sensitivity.PERSONAL,
+                approved_proposal_id=uuid4(),
+                source_receipt_ids=(uuid4(),),
+                valid_until=None,
+            )
+        )
+    finally:
+        await factory.aclose()
+
+
+def _sql_memory_export_service(
+    database: _LifecycleDatabase,
+    *,
+    clock: _Clock | _MutableClock,
+    child_memory_consents: _SqlChildMemoryConsentVerifier | None = None,
+) -> tuple[AsyncUnitOfWorkFactory, MemoryExportService, OneTimeActionResultStore]:
+    factory = AsyncUnitOfWorkFactory(database.engine)
+    action_results = OneTimeActionResultStore(clock=clock, token_factory=lambda: uuid4().hex)
+    service = MemoryExportService(
+        memories=SqlMemoryRepository(factory, clock),
+        projection_policy=SqlMemoryExportProjectionPolicy(
+            LocalMemoryQueryService(
+                factory,
+                clock,
+                child_memory_consents=child_memory_consents,
+            )
+        ),
+        decryptor=SqlMemoryBodyDecryptor(),
+        action_results=action_results,
+        binding_verifier=ActionBindingVerifier(),
+        parameter_verifier=ActionParameterBindingVerifier(PARAMETER_ROOT, key_id=PARAMETER_KEY_ID),
+        clock=clock,
+    )
+    return factory, service, action_results
+
+
+async def _execute_memory_export(
+    service: MemoryExportService,
+    record: MemoryRecord,
+    *,
+    actor_id: UUID,
+) -> ActionResult:
+    proposal = _memory_export_proposal(record, actor_id=actor_id)
+    command = LifecycleActionCommandMapper(
+        ActionParameterBindingVerifier(PARAMETER_ROOT, key_id=PARAMETER_KEY_ID)
+    ).memory_export(proposal.draft, proposal.binding)
+    return await service.create_one(command, _auth(proposal.binding), receipt_id=uuid4())
+
+
+def _route_envelope(
+    *,
+    authorization_id: UUID,
+    household_id: UUID,
+    subject_id: UUID,
+    session_id: UUID,
+    consent_id: UUID,
+) -> RouteAuthorizationEnvelopeV1:
+    route = RouteAuthorization(
+        authorization_id=authorization_id,
+        request_id=uuid4(),
+        attempt_id=uuid4(),
+        purpose=ConsentPurpose.CLOUD_REASONING.value,
+        household_id=household_id,
+        subject_id=subject_id,
+        session_id=session_id,
+        turn_id=uuid4(),
+        provider="openai",
+        model="gpt-5.6-sol",
+        request_commitment=_commit({"route": "test"}),
+        max_input_bytes=8192,
+        max_input_units=2048,
+        privacy_receipt_id=uuid4(),
+        consent_receipt_ids=(consent_id,),
+        budget_reservation_id=uuid4(),
+        maximum_sensitivity=Sensitivity.HOUSEHOLD,
+        expires_at=NOW + timedelta(minutes=5),
+    )
+    return RouteAuthorizationEnvelopeV1(route=route, subject_authority_generation=1)
+
+
+def _seed_deletion_inventory(
+    database: _LifecycleDatabase,
+    *,
+    household_id: UUID,
+    profile_id: UUID,
+    actor_id: UUID,
+) -> None:
+    now_text = utc_storage(NOW)
+    device_id = uuid4()
+    session_id = uuid4()
+    consent_id = uuid4()
+    enrollment_id = uuid4()
+    action_proposal_id = uuid4()
+    with database.engine.begin() as connection:
+        _insert_lifecycle_household(
+            connection,
+            household_id=household_id,
+            device_id=device_id,
+            session_id=session_id,
+            speaker_subject_id=profile_id,
+        )
+        if actor_id != profile_id:
+            _insert_lifecycle_subject(
+                connection,
+                household_id=household_id,
+                subject_id=actor_id,
+                profile_class="owner",
+                version=1,
+            )
+            connection.exec_driver_sql(
+                "INSERT INTO current_owner_authority "
+                "(household_id,subject_id,owner_generation,changed_at) VALUES (?,?,1,?)",
+                (str(household_id), str(actor_id), now_text),
+            )
+        _insert_lifecycle_subject(
+            connection,
+            household_id=household_id,
+            subject_id=profile_id,
+            profile_class="adult",
+            version=3,
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO consent_receipts "
+            "(id,household_id,subject_id,actor_id,guardian_id,guardian_generation,purpose,"
+            "granted,policy_version,disclosure_version,commitment_key_id,receipt_hmac,"
+            "created_at,expires_at) VALUES (?,?,?,?,NULL,NULL,?,?,?,?,?,?,?,NULL)",
+            (
+                str(consent_id),
+                str(household_id),
+                str(profile_id),
+                str(profile_id),
+                ConsentPurpose.FACE.value,
+                1,
+                "phase1-v1",
+                "phase1-disclosure-v1",
+                "test-key",
+                b"h" * 32,
+                now_text,
+            ),
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO enrollment_sessions "
+            "(id,subject_id,modality,state,auth_receipt_id,consent_receipt_id,"
+            "reenrollment_days,created_at,expires_at,closed_at,synthetic_template_id) "
+            "VALUES (?,?,?,?,?,?,?,?,?,NULL,NULL)",
+            (
+                str(enrollment_id),
+                str(profile_id),
+                "face",
+                "capturing",
+                str(uuid4()),
+                str(consent_id),
+                180,
+                now_text,
+                utc_storage(NOW + timedelta(days=30)),
+            ),
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO biometric_templates "
+            "(id,subject_id,modality,model_version,ciphertext,nonce,wrapped_dek,root_key_id,"
+            "consent_receipt_id,created_at,expires_at,revoked_at,enrollment_session_id) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,NULL,NULL,?)",
+            (
+                str(uuid4()),
+                str(profile_id),
+                "face",
+                "face-v1",
+                b"ciphertext",
+                b"nonce",
+                b"wrapped",
+                "root-v1",
+                str(consent_id),
+                now_text,
+                str(enrollment_id),
+            ),
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO auth_credentials "
+            "(id,household_id,subject_id,factor,capability,verifier_key_id,verifier_scheme,"
+            "verifier_salt,verifier_hmac,active,authority_generation,version,created_at,"
+            "revoked_at,failed_attempts,throttle_until,last_failed_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,1,1,1,?,NULL,0,NULL,NULL)",
+            (
+                str(uuid4()),
+                str(household_id),
+                str(profile_id),
+                "passkey",
+                "adult_self_consent",
+                "verifier-v1",
+                "hmac-sha256",
+                b"",
+                b"v" * 32,
+                now_text,
+            ),
+        )
+        challenge_id = uuid4()
+        connection.exec_driver_sql(
+            "INSERT INTO authentication_challenges "
+            "(id,household_id,subject_id,credential_id,binding_json,binding_hmac_key_id,"
+            "binding_hmac,requested_assurance,factor,state,issued_at,expires_at,verified_at) "
+            "VALUES (?,?,?,NULL,?,?,?,?,?,'open',?,?,NULL)",
+            (
+                str(challenge_id),
+                str(household_id),
+                str(profile_id),
+                b"{}",
+                "binding-v1",
+                b"b" * 32,
+                AssuranceLevel.PASSKEY_VERIFIED.value,
+                "passkey",
+                now_text,
+                utc_storage(NOW + timedelta(minutes=5)),
+            ),
+        )
+        grant_id = uuid4()
+        connection.exec_driver_sql(
+            "INSERT INTO authentication_grants "
+            "(id,challenge_id,household_id,subject_id,binding_json,binding_hmac_key_id,"
+            "binding_hmac,assurance,assurance_source,subject_authority_generation,"
+            "issued_at,expires_at,consumed_at) VALUES (?,?,?,?,?,?,?,?,?,1,?,?,NULL)",
+            (
+                str(grant_id),
+                str(challenge_id),
+                str(household_id),
+                str(profile_id),
+                b"{}",
+                "binding-v1",
+                b"g" * 32,
+                AssuranceLevel.PASSKEY_VERIFIED.value,
+                "passkey",
+                now_text,
+                utc_storage(NOW + timedelta(minutes=5)),
+            ),
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO admin_sessions "
+            "(id,household_id,subject_id,auth_grant_id,owner_generation,profile_version,"
+            "session_version,access_mode,authenticated_at,idle_expires_at,absolute_expires_at,"
+            "revoked_at) VALUES (?,?,?,?,1,3,1,'loopback',?,?,?,NULL)",
+            (
+                str(uuid4()),
+                str(household_id),
+                str(profile_id),
+                str(grant_id),
+                now_text,
+                utc_storage(NOW + timedelta(minutes=10)),
+                utc_storage(NOW + timedelta(hours=1)),
+            ),
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO action_proposals "
+            "(id,household_id,subject_id,subject_authority_generation,session_id,turn_id,"
+            "origin,schema_version,action_name,resource_type,resource_id,resource_scope,"
+            "draft_ciphertext,draft_nonce,wrapped_dek,root_key_id,"
+            "parameter_commitment_key_id,parameter_commitment_hmac,"
+            "draft_commitment_key_id,draft_commitment_hmac,provenance_receipt_id,"
+            "provenance_commitment_key_id,provenance_commitment_hmac,uncertainty_micros,"
+            "idempotency_key,policy_version,required_assurance,status,execution_receipt_id,"
+            "created_at,expires_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,"
+            "?,?,?,?,?,?,?)",
+            (
+                str(action_proposal_id),
+                str(household_id),
+                str(profile_id),
+                1,
+                str(session_id),
+                str(uuid4()),
+                "local",
+                "1.0",
+                "profile.export",
+                "profile",
+                str(profile_id),
+                f"profile:{profile_id}",
+                b"draft",
+                b"nonce",
+                b"wrapped",
+                "root-v1",
+                PARAMETER_KEY_ID,
+                b"p" * 32,
+                "draft-v1",
+                b"d" * 32,
+                str(uuid4()),
+                "provenance-v1",
+                b"r" * 32,
+                0,
+                str(uuid4()),
+                "phase1-v1",
+                AssuranceLevel.PASSKEY_VERIFIED.value,
+                "pending",
+                None,
+                now_text,
+                utc_storage(NOW + timedelta(minutes=5)),
+            ),
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO memory_proposals "
+            "(proposal_id,proposal_version,status,operation,household_id,subject_id,"
+            "session_id,turn_id,actor_subject_id,idempotency_key,target_memory_id,"
+            "expected_memory_version,kind,audience,sensitivity,content_json,"
+            "confidence_micros,reason,claim_commitment_json,source_receipt_ids_json,"
+            "expires_at,created_at,decided_at,decided_by_subject_id,decision_grant_id) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                str(uuid4()),
+                1,
+                "pending",
+                "create",
+                str(household_id),
+                str(profile_id),
+                str(session_id),
+                str(uuid4()),
+                str(profile_id),
+                str(uuid4()),
+                None,
+                None,
+                MemoryKind.POLICY.value,
+                MemoryAudience.SUBJECT_PRIVATE.value,
+                Sensitivity.PERSONAL.value,
+                PolicyContent(kind="policy", key="cloud", value=False).model_dump_json(),
+                900_000,
+                "pending test policy",
+                _commit({"memory": "proposal"}).model_dump_json(),
+                "[]",
+                utc_storage(NOW + timedelta(minutes=5)),
+                now_text,
+                None,
+                None,
+                None,
+            ),
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO timers "
+            "(timer_id,household_id,session_id,subject_id,create_idempotency_key,"
+            "duration_seconds,label_hmac_key_id,label_hmac_b64,created_at,due_at,state,"
+            "version,claim_id,claimed_at,announcement_receipt_id,terminal_at,"
+            "cancel_idempotency_key) "
+            "VALUES (?,?,?,?,?,?,?, ?,?,?, 'scheduled',1,NULL,NULL,NULL,NULL,NULL)",
+            (
+                str(uuid4()),
+                str(household_id),
+                str(session_id),
+                str(profile_id),
+                str(uuid4()),
+                60,
+                "label-v1",
+                "A" * 44,
+                now_text,
+                utc_storage(NOW + timedelta(minutes=1)),
+            ),
+        )
+        route_id = uuid4()
+        route_json = RouteAuthorizationEnvelopeV1.model_validate(
+            _route_envelope(
+                authorization_id=route_id,
+                household_id=household_id,
+                subject_id=profile_id,
+                session_id=session_id,
+                consent_id=consent_id,
+            ).model_dump(mode="python"),
+            strict=True,
+        ).model_dump_json()
+        connection.exec_driver_sql(
+            "INSERT INTO runtime_settings(key,value_json,version,updated_at) VALUES(?,?,1,?)",
+            (f"route.authorization.{route_id}", route_json, now_text),
+        )
+
+
+async def _seed_deleted_profile_memory(
+    database: _LifecycleDatabase,
+    *,
+    household_id: UUID,
+    profile_id: UUID,
+) -> UUID:
+    record = await _create_lifecycle_memory(
+        database,
+        household_id=household_id,
+        subject_id=profile_id,
+        audience=MemoryAudience.SUBJECT_PRIVATE,
+    )
+    return record.memory_id
+
+
+def _usable_inventory_counts(
+    database: _LifecycleDatabase,
+    *,
+    profile_id: UUID,
+) -> dict[str, int]:
+    now_text = utc_storage(NOW)
+    with database.engine.connect() as connection:
+        return {
+            "sessions": int(
+                connection.exec_driver_sql(
+                    "SELECT count(*) FROM sessions "
+                    "WHERE speaker_subject_id=? AND closed_at IS NULL",
+                    (str(profile_id),),
+                ).scalar_one()
+            ),
+            "consents": int(
+                connection.exec_driver_sql(
+                    "SELECT count(*) FROM consent_receipts "
+                    "WHERE subject_id=? AND granted=1 AND (expires_at IS NULL OR expires_at>?)",
+                    (str(profile_id), now_text),
+                ).scalar_one()
+            ),
+            "enrollments": int(
+                connection.exec_driver_sql(
+                    "SELECT count(*) FROM enrollment_sessions "
+                    "WHERE subject_id=? AND closed_at IS NULL "
+                    "AND state IN ('requested','capturing','calibrating')",
+                    (str(profile_id),),
+                ).scalar_one()
+            ),
+            "biometrics": int(
+                connection.exec_driver_sql(
+                    "SELECT count(*) FROM biometric_templates "
+                    "WHERE subject_id=? AND revoked_at IS NULL",
+                    (str(profile_id),),
+                ).scalar_one()
+            ),
+            "auth_credentials": int(
+                connection.exec_driver_sql(
+                    "SELECT count(*) FROM auth_credentials "
+                    "WHERE subject_id=? AND active=1 AND revoked_at IS NULL",
+                    (str(profile_id),),
+                ).scalar_one()
+            ),
+            "auth_challenges": int(
+                connection.exec_driver_sql(
+                    "SELECT count(*) FROM authentication_challenges "
+                    "WHERE subject_id=? AND state='open'",
+                    (str(profile_id),),
+                ).scalar_one()
+            ),
+            "auth_grants": int(
+                connection.exec_driver_sql(
+                    "SELECT count(*) FROM authentication_grants "
+                    "WHERE subject_id=? AND consumed_at IS NULL AND expires_at>?",
+                    (str(profile_id), now_text),
+                ).scalar_one()
+            ),
+            "admin_sessions": int(
+                connection.exec_driver_sql(
+                    "SELECT count(*) FROM admin_sessions "
+                    "WHERE subject_id=? AND revoked_at IS NULL "
+                    "AND idle_expires_at>? AND absolute_expires_at>?",
+                    (str(profile_id), now_text, now_text),
+                ).scalar_one()
+            ),
+            "action_proposals": int(
+                connection.exec_driver_sql(
+                    "SELECT count(*) FROM action_proposals WHERE subject_id=? AND status='pending'",
+                    (str(profile_id),),
+                ).scalar_one()
+            ),
+            "memory_records": int(
+                connection.exec_driver_sql(
+                    "SELECT count(*) FROM memory_records WHERE subject_id=? AND deleted_at IS NULL",
+                    (str(profile_id),),
+                ).scalar_one()
+            ),
+            "memory_proposals": int(
+                connection.exec_driver_sql(
+                    "SELECT count(*) FROM memory_proposals WHERE subject_id=? AND status='pending'",
+                    (str(profile_id),),
+                ).scalar_one()
+            ),
+            "timers": int(
+                connection.exec_driver_sql(
+                    "SELECT count(*) FROM timers "
+                    "WHERE subject_id=? AND state IN ('scheduled','announcing')",
+                    (str(profile_id),),
+                ).scalar_one()
+            ),
+            "provider_routes": int(
+                connection.exec_driver_sql(
+                    "SELECT count(*) FROM runtime_settings "
+                    "WHERE key GLOB 'route.authorization.*' "
+                    "AND json_extract(value_json,'$.route.subject_id')=?",
+                    (str(profile_id),),
+                ).scalar_one()
+            ),
+        }
+
+
+def _sql_profile_deletion_service(
+    database: _LifecycleDatabase,
+    *,
+    clock: _Clock | _MutableClock,
+    backups: object,
+) -> tuple[AsyncUnitOfWorkFactory, ProfileDeletionService]:
+    keys = _task1_test_keys()
+    factory = build_task1_sqlcipher_uow_factory(database.engine, clock, keys)
+    identity = build_task1_identity_container(factory, clock, keys)
+    service = ProfileDeletionService(
+        sessions=SqlProfileSessionRevocations(factory, clock),
+        profile_data=SqlProfileDataDestroyer(
+            factory,
+            clock,
+            subject_revocations=identity.subject_revocation_cascade,
+        ),
+        deletion_jobs=SqlProfileDeletionJobRepository(factory, clock),
+        backups=backups,
+        database=SqlDatabaseMaintenance(factory),
+        binding_verifier=ActionBindingVerifier(),
+        parameter_verifier=ActionParameterBindingVerifier(PARAMETER_ROOT, key_id=PARAMETER_KEY_ID),
+    )
+    return factory, service
+
+
+def _profile_delete_command_for(
+    *,
+    profile_id: UUID,
+    household_id: UUID,
+    actor_id: UUID,
+    expected_version: int = 3,
+) -> tuple[ProfileDeletionCommand, AuthContext]:
+    proposal = _profile_proposal(
+        action_name="profile.delete",
+        profile_id=profile_id,
+        household_id=household_id,
+        actor_id=actor_id,
+        expected_version=expected_version,
+    )
+    command = LifecycleActionCommandMapper(
+        ActionParameterBindingVerifier(PARAMETER_ROOT, key_id=PARAMETER_KEY_ID)
+    ).profile_delete(proposal.draft, proposal.binding)
+    return command, _auth(proposal.binding)
 
 
 def _profile_proposal(
@@ -899,6 +1718,156 @@ async def test_memory_export_substitution_denies_before_memory_read(field: str) 
 
 
 @pytest.mark.asyncio
+async def test_sql_memory_export_enforces_canonical_adult_projection_policy(
+    lifecycle_database: _LifecycleDatabase,
+) -> None:
+    household_id = uuid4()
+    subject_id = uuid4()
+    other_adult_id = uuid4()
+    with lifecycle_database.engine.begin() as connection:
+        _insert_lifecycle_household(connection, household_id=household_id)
+        _insert_lifecycle_subject(
+            connection,
+            household_id=household_id,
+            subject_id=subject_id,
+        )
+        _insert_lifecycle_subject(
+            connection,
+            household_id=household_id,
+            subject_id=other_adult_id,
+        )
+    private_memory = await _create_lifecycle_memory(
+        lifecycle_database,
+        household_id=household_id,
+        subject_id=subject_id,
+        audience=MemoryAudience.SUBJECT_PRIVATE,
+    )
+    adult_memory = await _create_lifecycle_memory(
+        lifecycle_database,
+        household_id=household_id,
+        subject_id=subject_id,
+        audience=MemoryAudience.HOUSEHOLD_ADULTS,
+    )
+    factory, service, _store = _sql_memory_export_service(
+        lifecycle_database,
+        clock=_Clock(),
+    )
+    try:
+        with pytest.raises(PermissionError, match="memory_export_not_authorized"):
+            await _execute_memory_export(
+                service,
+                private_memory,
+                actor_id=other_adult_id,
+            )
+
+        self_result = await _execute_memory_export(
+            service,
+            private_memory,
+            actor_id=subject_id,
+        )
+        adult_result = await _execute_memory_export(
+            service,
+            adult_memory,
+            actor_id=other_adult_id,
+        )
+    finally:
+        await factory.aclose()
+
+    assert self_result.memory_id == private_memory.memory_id
+    assert adult_result.memory_id == adult_memory.memory_id
+
+
+@pytest.mark.asyncio
+async def test_sql_memory_export_requires_guardian_and_child_durable_consent(
+    lifecycle_database: _LifecycleDatabase,
+) -> None:
+    household_id = uuid4()
+    guardian_id = uuid4()
+    unrelated_adult_id = uuid4()
+    child_id = uuid4()
+    with lifecycle_database.engine.begin() as connection:
+        _insert_lifecycle_household(connection, household_id=household_id)
+        _insert_lifecycle_subject(
+            connection,
+            household_id=household_id,
+            subject_id=guardian_id,
+            profile_class="adult",
+        )
+        _insert_lifecycle_subject(
+            connection,
+            household_id=household_id,
+            subject_id=unrelated_adult_id,
+            profile_class="adult",
+        )
+        _insert_lifecycle_subject(
+            connection,
+            household_id=household_id,
+            subject_id=child_id,
+            profile_class="k2",
+            guardian_id=guardian_id,
+            guardian_generation=7,
+        )
+    child_memory = await _create_lifecycle_memory(
+        lifecycle_database,
+        household_id=household_id,
+        subject_id=child_id,
+        audience=MemoryAudience.GUARDIAN_CHILD,
+    )
+    consent_verifier = _SqlChildMemoryConsentVerifier(household_id)
+    factory, service, _store = _sql_memory_export_service(
+        lifecycle_database,
+        clock=_Clock(),
+        child_memory_consents=consent_verifier,
+    )
+    try:
+        with pytest.raises(PermissionError, match="memory_export_not_authorized"):
+            await _execute_memory_export(
+                service,
+                child_memory,
+                actor_id=unrelated_adult_id,
+            )
+        with pytest.raises(PermissionError, match="child durable memory consent required"):
+            await _execute_memory_export(service, child_memory, actor_id=guardian_id)
+
+        with lifecycle_database.engine.begin() as connection:
+            _insert_child_memory_consent(
+                connection,
+                household_id=household_id,
+                child_id=child_id,
+                guardian_id=guardian_id,
+                guardian_generation=7,
+            )
+        allowed = await _execute_memory_export(service, child_memory, actor_id=guardian_id)
+    finally:
+        await factory.aclose()
+
+    assert allowed.memory_id == child_memory.memory_id
+    assert consent_verifier.calls >= 1
+
+
+@pytest.mark.asyncio
+async def test_lifecycle_export_replay_returns_original_receipt_bound_to_existing_token() -> None:
+    record = _memory_record()
+    store = OneTimeActionResultStore(
+        clock=_MutableClock(NOW),
+        token_factory=lambda: "replay-token",
+    )
+    proposal = _memory_export_proposal(record)
+    provider = _provider(memory_repository=_MemoryRepository(record), action_results=store)
+    auth = _auth(proposal.binding)
+
+    first = await provider.execute(proposal, auth)
+    second = await provider.execute(proposal, auth)
+
+    assert second == first
+    result = store._entries_by_token["replay-token"].result
+    assert result is not None
+    assert result.receipt_id == first.receipt_id
+    consumed = await store.consume_authenticated_once("replay-token", auth, receipt=second)
+    assert consumed.token == "replay-token"
+
+
+@pytest.mark.asyncio
 async def test_profile_export_publishes_one_no_store_result_without_secret_keys() -> None:
     profile_id = uuid4()
     household_id = uuid4()
@@ -1051,6 +2020,122 @@ async def test_real_profile_delete_service_completes_backup_reconciled_job() -> 
     assert backups.contains_profile(profile_id) is False
     assert database.checkpoints == 1
     assert jobs.job.post_deletion_backup_id == outcome.post_deletion_backup_id
+
+
+@pytest.mark.asyncio
+async def test_sql_profile_deletion_cascade_closes_seeded_inventory_without_resurrection(
+    lifecycle_database: _LifecycleDatabase,
+) -> None:
+    household_id = uuid4()
+    profile_id = uuid4()
+    _seed_deletion_inventory(
+        lifecycle_database,
+        household_id=household_id,
+        profile_id=profile_id,
+        actor_id=profile_id,
+    )
+    await _seed_deleted_profile_memory(
+        lifecycle_database,
+        household_id=household_id,
+        profile_id=profile_id,
+    )
+    before = _usable_inventory_counts(lifecycle_database, profile_id=profile_id)
+    assert all(count == 1 for count in before.values()), before
+
+    command, auth = _profile_delete_command_for(
+        profile_id=profile_id,
+        household_id=household_id,
+        actor_id=profile_id,
+    )
+    factory, service = _sql_profile_deletion_service(
+        lifecycle_database,
+        clock=_MutableClock(NOW),
+        backups=_CompletingManagedBackupCatalog(),
+    )
+    try:
+        outcome = await service.delete_or_resume(command, auth)
+        after = _usable_inventory_counts(lifecycle_database, profile_id=profile_id)
+        replay = await service.delete_or_resume(command, auth)
+        replay_after = _usable_inventory_counts(lifecycle_database, profile_id=profile_id)
+    finally:
+        await factory.aclose()
+
+    assert outcome.state == "complete"
+    assert all(count == 0 for count in after.values()), after
+    assert replay == outcome
+    assert replay_after == after
+
+
+@pytest.mark.asyncio
+async def test_sql_managed_backup_catalog_keeps_deletion_pending_without_real_catalog(
+    lifecycle_database: _LifecycleDatabase,
+) -> None:
+    household_id = uuid4()
+    profile_id = uuid4()
+    with lifecycle_database.engine.begin() as connection:
+        _insert_lifecycle_household(
+            connection,
+            household_id=household_id,
+            speaker_subject_id=profile_id,
+        )
+        _insert_lifecycle_subject(
+            connection,
+            household_id=household_id,
+            subject_id=profile_id,
+        )
+    command, auth = _profile_delete_command_for(
+        profile_id=profile_id,
+        household_id=household_id,
+        actor_id=profile_id,
+    )
+    factory, service = _sql_profile_deletion_service(
+        lifecycle_database,
+        clock=_MutableClock(NOW),
+        backups=SqlManagedBackupCatalog(),
+    )
+    try:
+        with pytest.raises(ManagedBackupReconciliationPending, match="managed_backup_catalog"):
+            await service.delete_or_resume(command, auth)
+    finally:
+        await factory.aclose()
+
+    with lifecycle_database.engine.connect() as connection:
+        state = connection.exec_driver_sql(
+            "SELECT state FROM idempotency_receipts "
+            "WHERE operation='profile.delete' AND scope=? AND idempotency_key=?",
+            (f"profile:{profile_id}", str(command.idempotency_key)),
+        ).scalar_one()
+    assert state == "backup_reconciliation_pending"
+
+
+def test_sql_database_maintenance_rejects_busy_or_incomplete_wal_checkpoint() -> None:
+    class _WalCheckpointResult:
+        def fetchall(self) -> list[tuple[int, int, int]]:
+            return [(1, 3, 2)]
+
+    class _WalCheckpointConnection:
+        def __enter__(self) -> _WalCheckpointConnection:
+            return self
+
+        def __exit__(self, *args: object) -> bool:
+            return False
+
+        def execution_options(self, **kwargs: object) -> _WalCheckpointConnection:
+            return self
+
+        def exec_driver_sql(self, sql: str) -> _WalCheckpointResult:
+            assert sql == "PRAGMA wal_checkpoint(TRUNCATE)"
+            return _WalCheckpointResult()
+
+    class _WalCheckpointEngine:
+        def connect(self) -> _WalCheckpointConnection:
+            return _WalCheckpointConnection()
+
+    maintenance = SqlDatabaseMaintenance.__new__(SqlDatabaseMaintenance)
+    maintenance._engine = _WalCheckpointEngine()
+
+    with pytest.raises(ManagedBackupReconciliationPending, match="wal_checkpoint_incomplete"):
+        maintenance._checkpoint_truncate_wal_sync()
 
 
 @pytest.mark.asyncio

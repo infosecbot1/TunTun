@@ -319,6 +319,81 @@ class LocalMemoryQueryService:
             await uow.rollback()
         return records
 
+    async def authorize_record_body(
+        self,
+        record: MemoryRecord,
+        context: MemoryReadContext,
+    ) -> bool:
+        """Authorize body decryption for one already-selected memory record.
+
+        Export reads a single encrypted row before decrypting its body.  This
+        method reuses the same actor/target/audience/child-consent policy as
+        ``query`` and then rechecks that the exact record version is still live
+        before the caller is allowed to decrypt the previously fetched body.
+        """
+        if type(record) is not MemoryRecord or type(context) is not MemoryReadContext:
+            raise TypeError("memory record authorization requires exact contract values")
+        if record.household_id != context.household_id:
+            raise PermissionError("memory query authorization denied")
+        now = self._clock.now()
+        now_text = utc_storage(now)
+
+        def authorize_in_tx(tx: UnitOfWorkProtocol) -> tuple[bool, UUID | None]:
+            actor = _subject_profile_row(tx, context.household_id, context.actor_subject_id)
+            target = _subject_profile_row(tx, record.household_id, record.subject_id)
+            if actor is None or target is None:
+                raise PermissionError("memory query authorization denied")
+            _require_active_profile(actor)
+            _require_active_profile(target)
+            audiences, child_consent_subject_id = _memory_query_authorization(actor, target)
+            return record.audience in audiences, child_consent_subject_id
+
+        def recheck_in_tx(tx: UnitOfWorkProtocol) -> bool:
+            actor = _subject_profile_row(tx, context.household_id, context.actor_subject_id)
+            target = _subject_profile_row(tx, record.household_id, record.subject_id)
+            if actor is None or target is None:
+                raise PermissionError("memory query authorization denied")
+            _require_active_profile(actor)
+            _require_active_profile(target)
+            current_audiences, _current_child_consent_subject_id = _memory_query_authorization(
+                actor,
+                target,
+            )
+            if record.audience not in current_audiences:
+                return False
+            row = tx.exec_driver_sql(
+                f"SELECT {_RECORD_COLUMNS} FROM memory_records "
+                "WHERE household_id=? AND subject_id=? AND memory_id=? AND version=? "
+                "AND deleted_at IS NULL AND (valid_until IS NULL OR valid_until>?)",
+                (
+                    str(record.household_id),
+                    str(record.subject_id),
+                    str(record.memory_id),
+                    record.version,
+                    now_text,
+                ),
+            ).fetchone()
+            if row is None:
+                return False
+            current = _memory_row_to_record(cast(_RowMappingSource, row)._mapping)
+            return current.audience == record.audience
+
+        async with self._uow_factory() as uow:
+            may_read, child_consent_subject_id = await uow.run_sync(authorize_in_tx)
+            if not may_read:
+                await uow.rollback()
+                return False
+            if child_consent_subject_id is not None:
+                await _require_child_memory_consent(
+                    self._child_memory_consents,
+                    uow=cast(IdentityUnitOfWork, uow),
+                    child_subject_id=child_consent_subject_id,
+                    now=now,
+                )
+            may_read_after_recheck = await uow.run_sync(recheck_in_tx)
+            await uow.rollback()
+        return may_read_after_recheck
+
 
 def _proposal_row(
     tx: UnitOfWorkProtocol,
