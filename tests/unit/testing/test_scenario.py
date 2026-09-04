@@ -20,6 +20,7 @@ from tuntun_contracts.ports import (
     IdentityFusionPort,
     LanguageModelPort,
     MemoryProposalServicePort,
+    MemoryQueryServicePort,
     MemoryRepositoryPort,
     PolicyEnginePort,
     ReachyPort,
@@ -39,6 +40,7 @@ from tuntun_testing.fake_providers import (
     FakeIdentityFusion,
     FakeLanguageModel,
     FakeMemoryProposalService,
+    FakeMemoryQueryService,
     FakeMemoryRepository,
     FakePolicyEngine,
     FakeRouteAuthorizer,
@@ -76,6 +78,7 @@ def _accept_exact_ports(
     llm: LanguageModelPort,
     identity: IdentityFusionPort,
     memory: MemoryRepositoryPort,
+    memory_query: MemoryQueryServicePort,
     proposal: MemoryProposalServicePort,
     policy: PolicyEnginePort,
     authentication: AuthenticationPort,
@@ -94,6 +97,7 @@ def _accept_exact_ports(
             llm,
             identity,
             memory,
+            memory_query,
             proposal,
             policy,
             authentication,
@@ -114,6 +118,7 @@ def test_all_fakes_satisfy_the_frozen_task_5_ports() -> None:
         FakeLanguageModel(()),
         FakeIdentityFusion(()),
         FakeMemoryRepository(()),
+        FakeMemoryQueryService(()),
         FakeMemoryProposalService(()),
         FakePolicyEngine(()),
         FakeAuthentication(()),
@@ -214,9 +219,7 @@ async def test_fake_budget_scripts_accounting_context() -> None:
 
     assert await fake.require_accounting_context(route, consumption) is context
     fake.assert_exhausted()
-    assert fake.calls == (
-        ObservedCall("budget.require_accounting_context", (route, consumption)),
-    )
+    assert fake.calls == (ObservedCall("budget.require_accounting_context", (route, consumption)),)
 
 
 @pytest.mark.asyncio

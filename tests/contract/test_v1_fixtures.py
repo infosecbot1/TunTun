@@ -75,7 +75,7 @@ EXPECTED_GROUP_COUNTS = {
     "budget": 12,
     "events": 7,
     "identity": 5,
-    "memory": 14,
+    "memory": 15,
     "policy": 10,
     "provider": 9,
     "reachy": 14,
@@ -98,6 +98,7 @@ EXPECTED_SEMANTIC_MODELS = cast(
             memory.MemoryProposal,
             memory.MemoryRecord,
             memory.MemoryQuery,
+            memory.MemoryReadContext,
             memory.ApprovedMemory,
             memory.DecideMemoryProposal,
             actions.TimerCreateActionDraft,
@@ -269,14 +270,14 @@ def _independent_fixture_registry() -> dict[str, dict[str, type[ContractModel]]]
     return dict(sorted(result.items()))
 
 
-def test_fixture_registry_matches_the_independent_102_model_oracle() -> None:
+def test_fixture_registry_matches_the_independent_103_model_oracle() -> None:
     preview = FixtureFactory.preview()
     assert preview.uuid_json() == "00000000-0000-0000-0000-000000000001"
     assert preview.time_json() == "2026-08-27T00:00:00+00:00"
     expected = _independent_fixture_registry()
     expected_models = {model_type for models in expected.values() for model_type in models.values()}
     assert {name: len(models) for name, models in expected.items()} == EXPECTED_GROUP_COUNTS
-    assert len(expected_models) == 102
+    assert len(expected_models) == 103
     assert expected_models == set(registered_contract_models())
     assert fixture_registry() == expected
     assert set(BUILDERS) == expected_models
@@ -284,7 +285,7 @@ def test_fixture_registry_matches_the_independent_102_model_oracle() -> None:
 
 def test_semantic_partition_matches_an_independent_exact_oracle() -> None:
     expected_semantic_models = _expected_semantic_models()
-    assert len(expected_semantic_models) == 54
+    assert len(expected_semantic_models) == 55
     assert len(SCHEMA_ONLY_MODELS) == 48
     assert set(semantic_specs()) == set(expected_semantic_models)
     assert set(REQUIRED_SEMANTIC_MODELS) == set(expected_semantic_models)
@@ -366,6 +367,7 @@ def test_repaired_task5_correlations_are_explicit_and_valid() -> None:
             }
         ),
         memory.MemoryRecord: frozenset({"version", "content", "audience"}),
+        memory.MemoryReadContext: frozenset({"household_id", "actor_subject_id"}),
         memory.ApprovedMemory: frozenset({"content", "audience", "source_receipt_ids"}),
         memory.DecideMemoryProposal: frozenset({"decision", "edited_content"}),
     }
@@ -508,7 +510,7 @@ def test_semantic_misclassification_fails_before_output_creation(
     assert not output.exists()
 
 
-def test_all_102_schemas_use_the_exact_supported_keyword_and_format_matrix() -> None:
+def test_all_103_schemas_use_the_exact_supported_keyword_and_format_matrix() -> None:
     keywords: set[str] = set()
     schema_types: set[str] = set()
     formats: set[str] = set()

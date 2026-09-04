@@ -8,11 +8,22 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from alembic import command
+from alembic.config import Config
 from tuntun_contracts.reachy import SafetyReceipt
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
 from tuntun_core.bootstrap.container import ProductionContainer
+from tuntun_core.services.auth.local import ActionAuthoritySubjectRevocationHandler
 from tuntun_core.services.budget.catalog import FxRecord, PriceCatalog, PriceRecord
 from tuntun_core.services.budget.evidence import BudgetEvidenceService
+from tuntun_core.services.identity.subject_revocation import (
+    MemorySubjectAuthorityRevocationHandler,
+)
+from tuntun_core.services.identity.subject_revocation_handlers import (
+    MemoryAuthorityRevocationHandler,
+    NotInstalledAuthorityRevocationHandler,
+)
 from tuntun_core.services.providers.review import RuntimeProviderIdentity
 from tuntun_core.services.storage_time import utc_storage
 
@@ -52,11 +63,6 @@ class _RuntimeProviderIdentities:
             credential_kind="project_service_account",
             admin_key_present=False,
         )
-
-
-_FUTURE_TABLE_SQL = {
-    "memory_authorities": "CREATE TABLE memory_authorities(id TEXT PRIMARY KEY)",
-}
 
 
 def _price_catalog() -> PriceCatalog:
@@ -138,6 +144,37 @@ def test_production_container_build_requires_explicit_task1_key_provider() -> No
     ]
 
     assert parameter.default is inspect.Parameter.empty
+
+
+@pytest.mark.asyncio
+async def test_production_container_builds_against_head_migrated_sqlcipher_database(
+    clock,
+    tmp_path: Path,
+) -> None:
+    db_root = tmp_path / "private"
+    db_root.mkdir(mode=0o700)
+    db_root.chmod(0o700)
+    db_path = db_root / "head.db"
+    key = bytes(range(32))
+    config = Config("apps/core/alembic.ini")
+    config.attributes["sqlcipher_path"] = db_path
+    config.attributes["sqlcipher_key"] = key
+    command.upgrade(config, "head")
+    engine = create_sqlcipher_engine(db_path, key)
+    async_uow_factory = AsyncUnitOfWorkFactory(engine)
+    production: ProductionContainer | None = None
+    try:
+        production = _build_production_container(
+            tmp_path=tmp_path,
+            async_uow_factory=async_uow_factory,
+            clock=clock,
+        )
+        assert production.task1_identity is not None
+    finally:
+        if production is not None:
+            production.core_process_lease.release_after_shutdown()
+        await async_uow_factory.aclose()
+        engine.dispose()
 
 
 @pytest.mark.asyncio
@@ -322,21 +359,37 @@ async def test_production_authentication_port_does_not_expose_credential_provisi
 
 
 @pytest.mark.asyncio
-async def test_production_container_rejects_stale_task1_memory_not_installed_handler(
+async def test_production_container_installs_action_and_memory_authority_handlers(
     migrated_sqlcipher_engine,
     clock,
     tmp_path: Path,
 ) -> None:
     async_uow_factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
-    with migrated_sqlcipher_engine.engine.begin() as connection:
-        connection.exec_driver_sql(_FUTURE_TABLE_SQL["memory_authorities"])
-
+    production = _build_production_container(
+        tmp_path=tmp_path,
+        async_uow_factory=async_uow_factory,
+        clock=clock,
+    )
     try:
-        with pytest.raises(RuntimeError, match="not_installed_authority_handler_stale"):
-            _build_production_container(
-                tmp_path=tmp_path,
-                async_uow_factory=async_uow_factory,
-                clock=clock,
-            )
+        assert production.task1_identity is not None
+        transactional_handlers = production.task1_identity.transactional_subject_revocation_handlers
+        assert (
+            type(transactional_handlers["action_authorities"])
+            is ActionAuthoritySubjectRevocationHandler
+        )
+        assert (
+            type(transactional_handlers["memory_authorities"])
+            is MemorySubjectAuthorityRevocationHandler
+        )
+        post_commit_handlers = production.task1_identity.post_commit_revocation_handlers
+        action_handler = post_commit_handlers["action_authorities"]
+        assert type(action_handler) is NotInstalledAuthorityRevocationHandler
+        assert action_handler.owning_revision == "0004_authentication"
+        assert type(post_commit_handlers["memory_authorities"]) is MemoryAuthorityRevocationHandler
     finally:
+        production.core_process_lease.release_after_shutdown()
+        if production.task1_identity is not None and production.task1_identity.uow_factory is not (
+            async_uow_factory
+        ):
+            await production.task1_identity.uow_factory.aclose()
         await async_uow_factory.aclose()

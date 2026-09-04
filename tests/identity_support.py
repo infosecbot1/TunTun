@@ -110,6 +110,7 @@ from tuntun_core.services.identity.subject_revocation import (
 from tuntun_core.services.identity.subject_revocation_handlers import (
     EffectRepositoryPort,
     LeaseHeartbeatRunner,
+    MemoryAuthorityRevocationHandler,
     NotInstalledAuthorityRevocationHandler,
     ProviderRouteRevocationHandler,
     SearchAuthorityRevocationHandler,
@@ -4416,12 +4417,9 @@ def _runtime_from_engine(
             family="action_authorities",
             owning_revision="0004_authentication",
         ),
-        "memory_authorities": NotInstalledAuthorityRevocationHandler(
+        "memory_authorities": MemoryAuthorityRevocationHandler(
             effects,
             heartbeats,
-            stage,
-            family="memory_authorities",
-            owning_revision="0005_memory",
         ),
     }
     processor = TestProcessor(handlers)

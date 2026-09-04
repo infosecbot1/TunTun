@@ -73,6 +73,7 @@ from tuntun_contracts.memory import (
     MemoryKind,
     MemoryProposalDraft,
     MemoryQuery,
+    MemoryReadContext,
     PreferenceContent,
     ProceduralContent,
     WorkingContent,
@@ -96,6 +97,7 @@ from tuntun_contracts.ports import (
     AuthenticationPort,
     BudgetPort,
     LanguageModelPort,
+    MemoryQueryServicePort,
     MemoryRepositoryPort,
     ReachyPort,
     RouteAuthorizerPort,
@@ -336,8 +338,8 @@ def test_every_registered_contract_model_is_strict_closed_and_frozen() -> None:
 def test_root_exports_registry_and_public_type_families_are_exact() -> None:
     exports = tuntun_contracts.__all__
     assert type(exports) is tuple
-    assert len(exports) == len(set(exports)) == 145
-    assert len(registered_contract_models()) == 102
+    assert len(exports) == len(set(exports)) == 147
+    assert len(registered_contract_models()) == 103
 
     enum_names = {
         name
@@ -372,6 +374,7 @@ def test_root_exports_registry_and_public_type_families_are_exact() -> None:
         "IdentityFusionPort",
         "LanguageModelPort",
         "MemoryProposalServicePort",
+        "MemoryQueryServicePort",
         "MemoryRepositoryPort",
         "PolicyEnginePort",
         "ReachyPort",
@@ -716,6 +719,10 @@ def test_memory_audiences_are_closed() -> None:
         "household_adults",
         "household_all",
     }
+
+
+def test_memory_read_context_binds_actor_to_household_scope() -> None:
+    assert tuple(MemoryReadContext.model_fields) == ("household_id", "actor_subject_id")
 
 
 def test_memory_proposal_operation_target_shape_is_total_and_unambiguous() -> None:
@@ -2470,6 +2477,7 @@ def test_external_ports_are_async() -> None:
     assert inspect.iscoroutinefunction(ActionProviderPort.execute)
     assert inspect.iscoroutinefunction(AuthenticationPort.consume)
     assert inspect.iscoroutinefunction(MemoryRepositoryPort.create)
+    assert inspect.iscoroutinefunction(MemoryQueryServicePort.query)
     assert inspect.iscoroutinefunction(RouteAuthorizerPort.consume)
     assert inspect.iscoroutinefunction(AuditPort.append)
     assert inspect.iscoroutinefunction(AsyncTransactionBoundary.commit)
