@@ -19,6 +19,10 @@ from tuntun_contracts.memory import (
     MemoryProposalDraft,
     PreferenceContent,
 )
+from tuntun_core.services.actions.parameter_binding import (
+    timer_create_parameters,
+    timer_target_parameters,
+)
 
 _SUBJECT_REF_PATTERN = r"^subject:[a-z0-9_-]{1,64}$"
 _MEMORY_REF_PATTERN = r"^memory:[a-z0-9_-]{1,64}$"
@@ -214,7 +218,7 @@ class ProposalMapper:
         self._verified.require_scope(household_id, subject_id, session_id, turn_id)
         if isinstance(intent, TimerCreateIntent):
             timer_id = uuid4()
-            parameters = {"duration_seconds": intent.duration_seconds, "label": intent.label}
+            parameters = timer_create_parameters(intent)
             create_draft = TimerCreateActionDraft(
                 proposal_id=uuid4(),
                 schema_version="1.0",
@@ -238,10 +242,7 @@ class ProposalMapper:
                 turn_id=turn_id,
             )
             idempotency_key = uuid4()
-            parameters = {
-                "idempotency_key": str(idempotency_key),
-                "timer_id": str(timer_id),
-            }
+            parameters = timer_target_parameters(timer_id, idempotency_key)
             target_draft = TimerTargetActionDraft(
                 proposal_id=uuid4(),
                 schema_version="1.0",
@@ -294,12 +295,9 @@ def action_execution_parameters(
     draft: TimerCreateActionDraft | TimerTargetActionDraft | SafetyActionDraft,
 ) -> dict[str, object]:
     if type(draft) is TimerCreateActionDraft:
-        return {"duration_seconds": draft.duration_seconds, "label": draft.label}
+        return timer_create_parameters(draft)
     if type(draft) is TimerTargetActionDraft:
-        return {
-            "timer_id": str(draft.timer_id),
-            "idempotency_key": str(draft.idempotency_key),
-        }
+        return timer_target_parameters(draft.timer_id, draft.idempotency_key)
     if type(draft) is SafetyActionDraft:
         return {"reason_code": draft.reason_code}
     raise TypeError("unsupported action draft")

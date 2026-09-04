@@ -46,6 +46,10 @@ ALLOWED_DETERMINISTIC_OFFLINE_WAVS: Mapping[PurePosixPath, tuple[int, str]] = Ma
             12_044,
             "768cb24891237a6a70d2dd9c3642998db27bfa6739b7924587b827cc2e57ed35",
         ),
+        PurePosixPath("assets/offline-prompts/timer_due.wav"): (
+            36_044,
+            "0c5ed1f65953c39eafc4916f13f93e962ce6aa3d527675f9fd512b2ad01ec199",
+        ),
     }
 )
 PATTERNS = (

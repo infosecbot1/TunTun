@@ -1345,6 +1345,7 @@ with Path(os.environ["TUNTUN_UV_LOG"]).open("a", encoding="utf-8") as handle:
         "uv",
         "python",
         "python",
+        "python",
     ]
     caches = {record["cache"] for record in records}
     assert len(caches) == 1
@@ -1364,6 +1365,7 @@ with Path(os.environ["TUNTUN_UV_LOG"]).open("a", encoding="utf-8") as handle:
     assert pip_install[pip_install.index("--find-links") + 1].endswith("/dist")
     assert records[4]["pythonpath"] is None
     assert records[5]["pythonpath"] is None
+    assert records[6]["pythonpath"] is None
     makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
     assert "current dependency ranges" in makefile
     assert "dependency_intent=" not in makefile
@@ -1372,8 +1374,14 @@ with Path(os.environ["TUNTUN_UV_LOG"]).open("a", encoding="utf-8") as handle:
     assert "0004_authentication" in makefile
     assert '{"action_proposals", "action_execution_claims", "action_receipts"}' in makefile
     assert "0005_memory" in makefile
+    assert "0006_timers" in makefile
     assert '"synthetic_template_id" in enrollment_columns' in makefile
     assert '"enrollment_session_id" in template_columns' in makefile
+    assert '"content_json" in memory_columns' in makefile
+    assert '"confidence_micros" in proposal_columns' in makefile
+    assert '{"state", "claim_id", "announcement_receipt_id"} <= timer_columns' in makefile
+    assert 'resource_files("tuntun_core").joinpath("_policy_assets/default.yaml")' in makefile
+    assert 'ActionRegistry.default().version == "phase1-v1"' in makefile
     core = tomllib.loads((ROOT / "apps/core/pyproject.toml").read_text(encoding="utf-8"))
     force_include = core["tool"]["hatch"]["build"]["targets"]["wheel"]["force-include"]
     assert force_include["migrations/versions/0003_biometric_template_enrollment_binding.py"] == (
@@ -1386,6 +1394,10 @@ with Path(os.environ["TUNTUN_UV_LOG"]).open("a", encoding="utf-8") as handle:
     assert force_include["migrations/versions/0005_memory.py"] == (
         "tuntun_core/_migration_assets/migrations/versions/0005_memory.py"
     )
+    assert force_include["migrations/versions/0006_timers.py"] == (
+        "tuntun_core/_migration_assets/migrations/versions/0006_timers.py"
+    )
+    assert all("policies/default.yaml" not in source for source in force_include)
 
 
 def test_guard_is_active_before_a_failing_yaml_import_and_error_is_content_free(

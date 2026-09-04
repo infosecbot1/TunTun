@@ -85,6 +85,7 @@ def test_scanner_allows_only_deterministic_offline_prompt_tones(tmp_path: Path) 
         "assets/offline-prompts/manifest.json",
         "assets/offline-prompts/confirm.wav",
         "assets/offline-prompts/unavailable.wav",
+        "assets/offline-prompts/timer_due.wav",
     )
 
     assert scan(root) == ()
@@ -105,7 +106,7 @@ def test_scanner_allows_only_deterministic_offline_prompt_tones(tmp_path: Path) 
     )
 
 
-@pytest.mark.parametrize("prompt_id", ("confirm", "unavailable"))
+@pytest.mark.parametrize("prompt_id", ("confirm", "unavailable", "timer_due"))
 def test_offline_prompt_allowname_rejects_arbitrary_worktree_wav_bytes(
     tmp_path: Path,
     prompt_id: str,
@@ -123,7 +124,7 @@ def test_offline_prompt_allowname_rejects_arbitrary_worktree_wav_bytes(
     )
 
 
-@pytest.mark.parametrize("prompt_id", ("confirm", "unavailable"))
+@pytest.mark.parametrize("prompt_id", ("confirm", "unavailable", "timer_due"))
 def test_offline_prompt_allowname_rejects_arbitrary_staged_wav_bytes(
     tmp_path: Path,
     prompt_id: str,
@@ -144,7 +145,7 @@ def test_offline_prompt_allowname_rejects_arbitrary_staged_wav_bytes(
     )
 
 
-@pytest.mark.parametrize("prompt_id", ("confirm", "unavailable"))
+@pytest.mark.parametrize("prompt_id", ("confirm", "unavailable", "timer_due"))
 def test_offline_prompt_allowname_rejects_arbitrary_explicit_wav_file(
     tmp_path: Path,
     prompt_id: str,
@@ -175,11 +176,13 @@ def test_canonical_offline_prompt_tones_pass_root_file_and_directory_scans(
         "assets/offline-prompts/manifest.json",
         "assets/offline-prompts/confirm.wav",
         "assets/offline-prompts/unavailable.wav",
+        "assets/offline-prompts/timer_due.wav",
     )
 
     assert scan(root) == ()
     assert scan(root / _prompt_wav("confirm")) == ()
     assert scan(root / _prompt_wav("unavailable")) == ()
+    assert scan(root / _prompt_wav("timer_due")) == ()
     assert scan(root / "assets" / "offline-prompts") == ()
 
 
@@ -850,6 +853,7 @@ def test_history_mode_disallowed_path_cannot_be_laundered_by_allowed_duplicate(
         "assets/offline-prompts/manifest.json",
         "assets/offline-prompts/confirm.wav",
         "assets/offline-prompts/unavailable.wav",
+        "assets/offline-prompts/timer_due.wav",
         "private.wav",
     )
     _commit(root, "add duplicate wav paths")

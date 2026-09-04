@@ -25,6 +25,28 @@ class _UnusedRouteAuthorizer:
         raise AssertionError((authorization_id, consumption))
 
 
+class _TimerActionProviderRegistry:
+    def __init__(self) -> None:
+        self.providers: list[object] = []
+
+    def register_local(self, provider: object) -> None:
+        self.providers.append(provider)
+
+
+class _UnusedActionReceipts:
+    def executed(self, proposal, *, provider_name: str):
+        raise AssertionError((proposal, provider_name))
+
+
+class _UnusedTimerPromptPlayer:
+    def require_prompt(self, prompt_id: str) -> None:
+        if prompt_id != "timer_due":
+            raise ValueError("offline prompt asset unknown")
+
+    async def play(self, prompt_id: str, turn_id: object) -> object:
+        raise AssertionError((prompt_id, turn_id))
+
+
 def _provider_defaults_document(*, soft_limit: int, hard_limit: int, expiry_seconds: int):
     from tuntun_core.services.providers.defaults import ProviderDefaultsDocumentV1
 
@@ -185,6 +207,9 @@ def test_production_container_build_loads_explicit_provider_defaults_path(
         configured_state_root=state_root,
         reachy=object(),
         sqlcipher_uow_factory=async_uow_factory,
+        action_provider_registry=_TimerActionProviderRegistry(),
+        action_receipts=_UnusedActionReceipts(),
+        timer_prompt_player=_UnusedTimerPromptPlayer(),
         task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
         clock=route_clock,
         route_authorizer=_UnusedRouteAuthorizer(),
@@ -223,6 +248,9 @@ async def test_static_provider_defaults_do_not_satisfy_missing_provider_review(
         configured_state_root=state_root,
         reachy=object(),
         sqlcipher_uow_factory=async_uow_factory,
+        action_provider_registry=_TimerActionProviderRegistry(),
+        action_receipts=_UnusedActionReceipts(),
+        timer_prompt_player=_UnusedTimerPromptPlayer(),
         task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
         clock=route_clock,
         route_authorizer=_UnusedRouteAuthorizer(),

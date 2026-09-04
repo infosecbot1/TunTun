@@ -7,7 +7,11 @@ import pytest
 from pydantic import ValidationError
 from tuntun_contracts.base import Commitment, parse_contract_json
 from tuntun_contracts.provider import ProviderResponse, ProviderResponseReceipt
-from tuntun_core.services.actions.parameter_binding import ActionParameterBindingVerifier
+from tuntun_core.services.actions.parameter_binding import (
+    ActionParameterBindingVerifier,
+    timer_create_parameters,
+    timer_target_parameters,
+)
 from tuntun_core.services.providers.output_validator import (
     AssistantTurn,
     ProposalMapper,
@@ -542,21 +546,26 @@ def test_action_mapper_and_executor_share_exact_closed_parameter_payload(
         scope.subject_id,
     )
     assert binding.parameter_commitment == draft.parameters_commitment
-    assert action_execution_parameters(draft) == {
+    parameters = action_execution_parameters(draft)
+    assert parameters == {
         "duration_seconds": 60,
         "label": "tea",
     }
-    ActionParameterBindingVerifier(b"k" * 32, key_id="proposal-hmac-v1").require(
+    assert parameters == timer_create_parameters(draft)
+    ActionParameterBindingVerifier(
+        b"k" * 32,
+        key_id="proposal-hmac-v1",
+    ).require(
         binding,
         action_name=draft.action_name,
         resource_type=draft.resource_type,
         resource_id=draft.resource_id,
         actor_id=scope.subject_id,
-        parameters=action_execution_parameters(draft),
+        parameters=parameters,
     )
 
 
-def test_timer_cancel_mapper_commits_exact_execution_payload(
+def test_timer_cancel_mapper_and_executor_share_exact_closed_parameter_payload(
     clock: FakeClock,
     verified_response_receipt: VerifiedProviderResponseReceipt,
 ) -> None:
@@ -586,7 +595,7 @@ def test_timer_cancel_mapper_commits_exact_execution_payload(
             {
                 "kind": "timer_cancel",
                 "timer_ref": "timer:tea",
-                "confidence_micros": 900_000,
+                "confidence_micros": 731_000,
                 "reason": "asked",
             },
         ),
@@ -607,15 +616,35 @@ def test_timer_cancel_mapper_commits_exact_execution_payload(
         scope.session_id,
         scope.subject_id,
     )
-
-    ActionParameterBindingVerifier(b"k" * 32, key_id="proposal-hmac-v1").require(
+    parameters = action_execution_parameters(draft)
+    assert parameters == {
+        "idempotency_key": str(draft.idempotency_key),
+        "timer_id": str(timer_id),
+    }
+    assert parameters == timer_target_parameters(timer_id, draft.idempotency_key)
+    ActionParameterBindingVerifier(
+        b"k" * 32,
+        key_id="proposal-hmac-v1",
+    ).require(
         binding,
         action_name=draft.action_name,
         resource_type=draft.resource_type,
         resource_id=draft.resource_id,
         actor_id=scope.subject_id,
-        parameters=action_execution_parameters(draft),
+        parameters=parameters,
     )
+    with pytest.raises(PermissionError, match="action_parameter_commitment_mismatch"):
+        ActionParameterBindingVerifier(
+            b"k" * 32,
+            key_id="proposal-hmac-v1",
+        ).require(
+            binding,
+            action_name=draft.action_name,
+            resource_type=draft.resource_type,
+            resource_id=draft.resource_id,
+            actor_id=scope.subject_id,
+            parameters=timer_target_parameters(timer_id, uuid4()),
+        )
 
 
 @pytest.mark.parametrize("kind", ["timer_status", "privacy_on", "mute", "stop"])

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from importlib.resources import files
+from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -23,6 +25,7 @@ from tuntun_core.services.policy.action_registry import ActionRegistry
 from tuntun_core.services.policy.engine import PolicyEngine
 
 _NOW = datetime(2026, 9, 4, 12, 0, tzinfo=UTC)
+_PROJECT_ROOT = Path(__file__).resolve().parents[3]
 
 
 class _Clock:
@@ -108,6 +111,13 @@ def test_default_registry_has_exact_contract_action_coverage() -> None:
     assert registry.names() == frozenset(ACTION_RESOURCE_TYPE_BY_NAME)
     assert all(registry.draft_adapter(name) is not None for name in registry.names())
     assert all(registry.get(name).allowed_profile_classes for name in registry.names())
+
+
+def test_packaged_default_policy_matches_repository_source() -> None:
+    packaged = files("tuntun_core").joinpath("_policy_assets/default.yaml")
+    repository = _PROJECT_ROOT / "config" / "policies" / "default.yaml"
+
+    assert packaged.read_bytes() == repository.read_bytes()
 
 
 @pytest.mark.asyncio

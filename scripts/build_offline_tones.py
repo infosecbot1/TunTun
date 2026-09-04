@@ -24,11 +24,13 @@ FORMAT = "wav-pcm16-mono"
 class ToneSpec:
     prompt_id: str
     frequency_hz: int
+    duration_ms: int = DURATION_MS
 
 
 TONE_SPECS: Mapping[str, ToneSpec] = {
     "confirm": ToneSpec("confirm", 660),
     "unavailable": ToneSpec("unavailable", 220),
+    "timer_due": ToneSpec("timer_due", 880, 750),
 }
 
 
@@ -37,7 +39,7 @@ def tone_bytes(prompt_id: str) -> bytes:
         spec = TONE_SPECS[prompt_id]
     except KeyError as error:
         raise ValueError("unknown offline tone") from error
-    frame_count = SAMPLE_RATE_HZ * DURATION_MS // 1000
+    frame_count = SAMPLE_RATE_HZ * spec.duration_ms // 1000
     frames = bytearray()
     for index in range(frame_count):
         phase = index * spec.frequency_hz * 2 // SAMPLE_RATE_HZ
@@ -54,7 +56,7 @@ def tone_bytes(prompt_id: str) -> bytes:
 
 def build_manifest_document() -> dict[str, object]:
     assets = []
-    for prompt_id in TONE_SPECS:
+    for prompt_id, spec in TONE_SPECS.items():
         payload = tone_bytes(prompt_id)
         assets.append(
             {
@@ -65,7 +67,7 @@ def build_manifest_document() -> dict[str, object]:
                 "format": FORMAT,
                 "sample_rate_hz": SAMPLE_RATE_HZ,
                 "channels": CHANNELS,
-                "duration_ms": DURATION_MS,
+                "duration_ms": spec.duration_ms,
                 "size_bytes": len(payload),
             }
         )

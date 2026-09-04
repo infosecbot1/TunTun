@@ -141,6 +141,9 @@ class FixedPromptPlayer:
         self._sink = sink
         self._manifest = manifest
 
+    def require_prompt(self, prompt_id: str) -> None:
+        self._manifest.require(prompt_id)
+
     async def play(self, prompt_id: str, turn_id: UUID) -> PlaybackReceipt:
         if type(turn_id) is not UUID:
             raise TypeError("turn_id must be an exact UUID")

@@ -35,6 +35,28 @@ _PRODUCTION_START_DIAGNOSTIC_TIMEOUT_SECONDS = 10.0
 _PRODUCTION_START_CLEANUP_TIMEOUT_SECONDS = 1.0
 
 
+class _TimerActionProviderRegistry:
+    def __init__(self) -> None:
+        self.providers: list[object] = []
+
+    def register_local(self, provider: object) -> None:
+        self.providers.append(provider)
+
+
+class _UnusedActionReceipts:
+    def executed(self, proposal, *, provider_name: str):
+        raise AssertionError((proposal, provider_name))
+
+
+class _UnusedTimerPromptPlayer:
+    def require_prompt(self, prompt_id: str) -> None:
+        if prompt_id != "timer_due":
+            raise ValueError("offline prompt asset unknown")
+
+    async def play(self, prompt_id: str, turn_id: object) -> object:
+        raise AssertionError((prompt_id, turn_id))
+
+
 async def _await_successful_production_start(
     start_task: asyncio.Task[None],
     production: Any,
@@ -1307,6 +1329,9 @@ def _build_production_container(
         configured_state_root=state_root,
         reachy=object(),
         sqlcipher_uow_factory=async_uow_factory,  # type: ignore[arg-type]
+        action_provider_registry=_TimerActionProviderRegistry(),
+        action_receipts=_UnusedActionReceipts(),
+        timer_prompt_player=_UnusedTimerPromptPlayer(),
         task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
         clock=clock,  # type: ignore[arg-type]
         route_authorizer=_RouteAuthorizer(),

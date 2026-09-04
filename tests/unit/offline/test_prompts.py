@@ -29,6 +29,7 @@ def _write_prompt_tree(root: Path) -> Path:
     root.mkdir()
     (root / "confirm.wav").write_bytes(tone_bytes("confirm"))
     (root / "unavailable.wav").write_bytes(tone_bytes("unavailable"))
+    (root / "timer_due.wav").write_bytes(tone_bytes("timer_due"))
     manifest_path = root / "manifest.json"
     manifest_path.write_text(json.dumps(build_manifest_document()), encoding="utf-8")
     return manifest_path
@@ -146,7 +147,7 @@ def test_committed_tone_manifest_verifies_hash_format_license_and_audio_bounds()
 
     manifest = FixedPromptManifest.load(ASSET_ROOT / "manifest.json")
 
-    assert manifest.ids == ("confirm", "unavailable")
+    assert manifest.ids == ("confirm", "unavailable", "timer_due")
     assert json.loads((ASSET_ROOT / "manifest.json").read_text(encoding="utf-8")) == (
         build_manifest_document()
     )
@@ -173,6 +174,7 @@ def test_prompt_manifest_rejects_path_traversal_hash_drift_and_unknown_assets(
     root.mkdir()
     (root / "confirm.wav").write_bytes(tone_bytes("confirm"))
     (root / "unavailable.wav").write_bytes(tone_bytes("unavailable"))
+    (root / "timer_due.wav").write_bytes(tone_bytes("timer_due"))
     manifest_path = root / "manifest.json"
 
     escaped = json.loads(json.dumps(manifest_doc))
@@ -204,6 +206,7 @@ def test_prompt_manifest_rejects_symlink_assets_and_oversized_manifest(
     actual_confirm.write_bytes(tone_bytes("confirm"))
     (root / "confirm.wav").symlink_to(actual_confirm)
     (root / "unavailable.wav").write_bytes(tone_bytes("unavailable"))
+    (root / "timer_due.wav").write_bytes(tone_bytes("timer_due"))
     manifest_path = root / "manifest.json"
     manifest_path.write_text(json.dumps(build_manifest_document()), encoding="utf-8")
 
