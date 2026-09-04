@@ -397,6 +397,54 @@ def test_claim_audit_rejects_insufficient_assurance() -> None:
     assert commitments.calls == []
 
 
+def test_claim_audit_rejects_hostile_nested_commitment_before_side_effects() -> None:
+    proposal = _proposal()
+    hostile = proposal.validated.binding.parameter_commitment.model_copy(
+        update={"algorithm": "PLAINTEXT", "value_b64": "not-base64"}
+    )
+    hostile_draft = proposal.validated.draft.model_copy(
+        update={"parameters_commitment": hostile}
+    )
+    hostile_binding = proposal.validated.binding.model_copy(
+        update={"parameter_commitment": hostile}
+    )
+    proposal = replace(
+        proposal,
+        validated=proposal.validated.model_copy(
+            update={"draft": hostile_draft, "binding": hostile_binding}
+        ),
+    )
+    auth = _auth(proposal)
+    claim = _claim(proposal, auth)
+    mapper, ids, pseudonyms, commitments = _mapper()
+
+    with pytest.raises(PermissionError, match="action_claim_audit_binding_mismatch"):
+        mapper.prepared(claim, proposal, auth)
+
+    assert ids.calls == 0
+    assert pseudonyms.calls == []
+    assert commitments.calls == []
+
+
+def test_claim_audit_rejects_tampered_outer_expiry_projection() -> None:
+    proposal = _proposal()
+    original_expiry = proposal.validated.draft.expires_at
+    proposal = replace(proposal, expires_at=original_expiry + timedelta(minutes=5))
+    auth = _auth(proposal)
+    claim = replace(
+        _claim(proposal, auth),
+        created_at=original_expiry + timedelta(seconds=1),
+    )
+    mapper, ids, pseudonyms, commitments = _mapper()
+
+    with pytest.raises(PermissionError, match="action_claim_audit_binding_mismatch"):
+        mapper.prepared(claim, proposal, auth)
+
+    assert ids.calls == 0
+    assert pseudonyms.calls == []
+    assert commitments.calls == []
+
+
 @pytest.mark.parametrize("substitution", ("proposal_id", "grant_id"))
 def test_claim_audit_rejects_claim_substitution_before_side_effects(
     substitution: str,

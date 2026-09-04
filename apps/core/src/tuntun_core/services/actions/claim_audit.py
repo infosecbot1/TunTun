@@ -165,13 +165,18 @@ class ActionClaimAuditMapper:
             raise PermissionError("action_claim_audit_binding_mismatch")
         try:
             exact_proposal = ValidatedActionProposal.model_validate(
-                {
-                    field: getattr(proposal.validated, field)
-                    for field in ValidatedActionProposal.model_fields
-                }
+                proposal.validated.model_dump(
+                    mode="python",
+                    round_trip=True,
+                    warnings="error",
+                )
             )
             exact_auth = AuthContext.model_validate(
-                {field: getattr(auth, field) for field in AuthContext.model_fields}
+                auth.model_dump(
+                    mode="python",
+                    round_trip=True,
+                    warnings="error",
+                )
             )
             required_assurance = AssuranceLevel(exact_proposal.required_assurance)
             binding_matches = hmac.compare_digest(
@@ -179,7 +184,8 @@ class ActionClaimAuditMapper:
                 canonical_bytes(exact_auth.binding),
             )
             timestamps_match = (
-                proposal.created_at <= claim.created_at < proposal.expires_at
+                proposal.expires_at == exact_proposal.draft.expires_at
+                and proposal.created_at <= claim.created_at < exact_proposal.draft.expires_at
                 and exact_auth.consumed_at <= claim.created_at
             )
             sufficient_assurance = (
