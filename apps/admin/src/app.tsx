@@ -37,6 +37,24 @@ const routes: Array<{id: RouteId; label: string}> = [
   {id: "system", label: "System"},
 ];
 
+const ownerConsoleSnapshotKeys = [
+  "observedAt",
+  "validUntil",
+  "microphone",
+  "reachy",
+  "cloud",
+  "privacy",
+  "timer",
+  "system",
+] as const satisfies ReadonlyArray<keyof OwnerConsoleSnapshot>;
+
+const ownerConsoleSnapshotKeySet: ReadonlySet<PropertyKey> = new Set(
+  ownerConsoleSnapshotKeys,
+);
+const rfc3339TimestampPattern =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(Z|([+-])(\d{2}):(\d{2}))$/;
+const maxObservedClockSkewMs = 5 * 60 * 1000;
+
 const disconnectedFacts: PlaneFact[] = [
   ["Microphone", "No microphone evidence loaded"],
   ["Reachy", "No robot evidence loaded"],
@@ -153,9 +171,6 @@ export function App({initialSnapshot, activatePrivacyShield}: AppProps = {}) {
         {route === "privacy" && (
           <PrivacyView
             active={privacyShieldActive}
-            connected={snapshot !== null}
-            pending={activationPending}
-            onActivate={handlePrivacyActivation}
           />
         )}
         {route === "system" && <SystemView connected={snapshot !== null} />}
@@ -352,14 +367,8 @@ function FamilyMemoryView() {
 
 function PrivacyView({
   active,
-  connected,
-  pending,
-  onActivate,
 }: {
   active: boolean;
-  connected: boolean;
-  pending: boolean;
-  onActivate: () => void;
 }) {
   return (
     <section className="owner-page">
@@ -372,13 +381,6 @@ function PrivacyView({
             ? "Core confirms microphone mute and cloud route block."
             : "Activation requires an authenticated Core response."}
         </p>
-        <button
-          type="button"
-          onClick={onActivate}
-          disabled={!connected || active || pending}
-        >
-          {privacyButtonLabel({active, connected, pending})}
-        </button>
       </div>
     </section>
   );
@@ -414,8 +416,8 @@ function isOwnerConsoleSnapshot(value: unknown): value is OwnerConsoleSnapshot {
   if (typeof value !== "object" || value === null) return false;
   const candidate = value as Record<string, unknown>;
   return (
-    safeEvidenceText(candidate.observedAt) &&
-    safeEvidenceText(candidate.validUntil) &&
+    hasExactOwnerConsoleSnapshotKeys(candidate) &&
+    hasValidEvidenceWindow(candidate.observedAt, candidate.validUntil) &&
     (candidate.microphone === "wake_phrase_only" || candidate.microphone === "muted") &&
     (candidate.reachy === "stop_all_ready" || candidate.reachy === "unavailable") &&
     (candidate.cloud === "outbound_only" || candidate.cloud === "blocked") &&
@@ -423,6 +425,53 @@ function isOwnerConsoleSnapshot(value: unknown): value is OwnerConsoleSnapshot {
     (candidate.timer === "ready" || candidate.timer === "unavailable") &&
     (candidate.system === "lan_only" || candidate.system === "unavailable")
   );
+}
+
+function hasExactOwnerConsoleSnapshotKeys(candidate: Record<string, unknown>): boolean {
+  const keys = Reflect.ownKeys(candidate);
+  return (
+    keys.length === ownerConsoleSnapshotKeys.length &&
+    keys.every((key) => ownerConsoleSnapshotKeySet.has(key))
+  );
+}
+
+function hasValidEvidenceWindow(
+  observedAt: unknown,
+  validUntil: unknown,
+): boolean {
+  const observedAtMs = parseRfc3339Timestamp(observedAt);
+  const validUntilMs = parseRfc3339Timestamp(validUntil);
+  if (observedAtMs === null || validUntilMs === null) return false;
+
+  const now = Date.now();
+  return (
+    validUntilMs > observedAtMs &&
+    observedAtMs <= now + maxObservedClockSkewMs &&
+    validUntilMs > now
+  );
+}
+
+function parseRfc3339Timestamp(value: unknown): number | null {
+  if (!safeEvidenceText(value)) return null;
+  const match = rfc3339TimestampPattern.exec(value);
+  if (match === null) return null;
+
+  const [, yearText, monthText, dayText, hourText, minuteText, secondText] =
+    match;
+  const year = Number(yearText);
+  const month = Number(monthText);
+  const day = Number(dayText);
+  const hour = Number(hourText);
+  const minute = Number(minuteText);
+  const second = Number(secondText);
+
+  if (month < 1 || month > 12) return null;
+  const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  if (day < 1 || day > daysInMonth) return null;
+  if (hour > 23 || minute > 59 || second > 59) return null;
+
+  const timestamp = Date.parse(value);
+  return Number.isFinite(timestamp) ? timestamp : null;
 }
 
 function safeEvidenceText(value: unknown): value is string {

@@ -14,16 +14,31 @@ afterEach(() => {
   window.history.replaceState(null, "", "/");
 });
 
-const connectedSnapshot: OwnerConsoleSnapshot = {
-  observedAt: "2026-09-04T08:00:00Z",
-  validUntil: "2026-09-04T08:01:00Z",
-  microphone: "wake_phrase_only",
-  reachy: "stop_all_ready",
-  cloud: "outbound_only",
-  privacy: "basic_guard",
-  timer: "ready",
-  system: "lan_only",
-};
+function freshSnapshot(
+  overrides: Partial<OwnerConsoleSnapshot> = {},
+): OwnerConsoleSnapshot {
+  return {
+    observedAt: new Date(Date.now() - 1_000).toISOString(),
+    validUntil: new Date(Date.now() + 300_000).toISOString(),
+    microphone: "wake_phrase_only",
+    reachy: "stop_all_ready",
+    cloud: "outbound_only",
+    privacy: "basic_guard",
+    timer: "ready",
+    system: "lan_only",
+    ...overrides,
+  };
+}
+
+function expectDisconnectedLedger() {
+  const ledger = screen.getByLabelText("Phase 1 status ledger");
+
+  expect(within(ledger).getAllByText("Not verified")).toHaveLength(6);
+  expect(screen.getByText("Core not connected")).toBeVisible();
+  expect(
+    screen.getByRole("button", {name: "Connect Core to activate"}),
+  ).toBeDisabled();
+}
 
 describe("App", () => {
   it("renders a fail-closed preview when Core has not supplied evidence", () => {
@@ -48,6 +63,93 @@ describe("App", () => {
       screen.getByRole("button", {name: "Connect Core to activate"}),
     ).toBeDisabled();
     expect(screen.queryByText("Privacy Shield active")).not.toBeInTheDocument();
+  });
+
+  it("rejects Core evidence with extra fields", () => {
+    render(
+      <App
+        initialSnapshot={
+          {
+            ...freshSnapshot(),
+            privateProfileMemory: "daughter likes chess",
+          } as OwnerConsoleSnapshot
+        }
+      />,
+    );
+
+    expectDisconnectedLedger();
+    expect(screen.queryByText("Wake phrase only")).not.toBeInTheDocument();
+  });
+
+  it("rejects Core evidence with malformed RFC3339 timestamps", () => {
+    render(
+      <App
+        initialSnapshot={freshSnapshot({
+          observedAt: "2026-09-04 08:00:00Z",
+        })}
+      />,
+    );
+
+    expectDisconnectedLedger();
+  });
+
+  it("rejects Core evidence whose validity interval is reversed", () => {
+    render(
+      <App
+        initialSnapshot={freshSnapshot({
+          observedAt: new Date(Date.now() + 60_000).toISOString(),
+          validUntil: new Date(Date.now() + 30_000).toISOString(),
+        })}
+      />,
+    );
+
+    expectDisconnectedLedger();
+  });
+
+  it("rejects expired Core evidence", () => {
+    render(
+      <App
+        initialSnapshot={freshSnapshot({
+          observedAt: new Date(Date.now() - 120_000).toISOString(),
+          validUntil: new Date(Date.now() - 60_000).toISOString(),
+        })}
+      />,
+    );
+
+    expectDisconnectedLedger();
+  });
+
+  it("rejects Core evidence observed materially in the future", () => {
+    render(
+      <App
+        initialSnapshot={freshSnapshot({
+          observedAt: new Date(Date.now() + 600_000).toISOString(),
+          validUntil: new Date(Date.now() + 900_000).toISOString(),
+        })}
+      />,
+    );
+
+    expectDisconnectedLedger();
+  });
+
+  it("keeps only one accessible activation button on the Privacy route", () => {
+    render(
+      <App
+        initialSnapshot={freshSnapshot()}
+        activatePrivacyShield={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("link", {name: "Privacy"}));
+
+    expect(
+      screen.getAllByRole("button", {name: "Activate Privacy Shield"}),
+    ).toHaveLength(1);
+    expect(
+      within(screen.getByLabelText("Privacy Shield control")).getByRole("button", {
+        name: "Activate Privacy Shield",
+      }),
+    ).toBeVisible();
   });
 
   it("uses URL-addressable owner navigation without creating a child console", async () => {
@@ -82,11 +184,12 @@ describe("App", () => {
 
   it("shows only backend-confirmed Privacy Shield state", async () => {
     const activatePrivacyShield = vi.fn().mockResolvedValue({
-      ...connectedSnapshot,
+      ...freshSnapshot(),
       microphone: "muted",
       cloud: "blocked",
       privacy: "shield_active",
     } satisfies OwnerConsoleSnapshot);
+    const connectedSnapshot = freshSnapshot();
     render(
       <App
         initialSnapshot={connectedSnapshot}
@@ -108,9 +211,10 @@ describe("App", () => {
 
   it("rejects an incomplete activation response without claiming protection", async () => {
     const activatePrivacyShield = vi.fn().mockResolvedValue({
-      ...connectedSnapshot,
+      ...freshSnapshot(),
       privacy: "shield_active",
     } satisfies OwnerConsoleSnapshot);
+    const connectedSnapshot = freshSnapshot();
     render(
       <App
         initialSnapshot={connectedSnapshot}
