@@ -660,6 +660,10 @@ def test_authentication_migration_precreates_action_restart_tables(
             item["name"]: item["type"]
             for item in inspect(connection).get_columns("action_receipts")
         }
+        claim_columns = {
+            item["name"]: item["type"]
+            for item in inspect(connection).get_columns("action_execution_claims")
+        }
         proposal_checks = {
             item["sqltext"]
             for item in inspect(connection).get_check_constraints("action_proposals")
@@ -686,6 +690,7 @@ def test_authentication_migration_precreates_action_restart_tables(
     assert claim_uniques == {("proposal_id",)}
     assert proposal_columns["resource_scope"].length == 256
     assert receipt_columns["resource_scope"].length == 256
+    assert {"claim_hmac_key_id", "claim_hmac"} <= claim_columns.keys()
     assert "length(resource_scope) BETWEEN 1 AND 256" in proposal_checks
     assert "length(resource_scope) BETWEEN 1 AND 256" in receipt_checks
     assert (
@@ -701,9 +706,10 @@ def test_authentication_migration_precreates_action_restart_tables(
     assert "outcome IN ('executed','denied','duplicate','failed')" in receipt_checks
     assert (
         "state IN ('pending','sent','succeeded','ambiguous','cancelled_subject_revoked',"
-        "'settled_subject_revoked')"
-        in claim_checks
+        "'settled_subject_revoked')" in claim_checks
     )
+    assert "typeof(claim_hmac)='blob' AND length(claim_hmac)=32" in claim_checks
+    assert "sent_at IS NULL OR sent_at >= created_at" in claim_checks
     assert "action_proposals" in receipt_foreign_keys
     assert "action_proposals" in claim_foreign_keys
     assert "authentication_grants" in claim_foreign_keys

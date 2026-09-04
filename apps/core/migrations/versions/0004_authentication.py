@@ -298,6 +298,8 @@ def upgrade() -> None:
         sa.Column("provider_name", sa.String(128), nullable=False),
         sa.Column("state", sa.String(32), nullable=False),
         sa.Column("receipt_id", sa.String(36), sa.ForeignKey("action_receipts.id")),
+        sa.Column("claim_hmac_key_id", sa.String(128), nullable=False),
+        sa.Column("claim_hmac", sa.LargeBinary, nullable=False),
         sa.Column("created_at", sa.String(27), nullable=False),
         sa.Column("sent_at", sa.String(27)),
         sa.Column("finished_at", sa.String(27)),
@@ -306,6 +308,8 @@ def upgrade() -> None:
             "AND (receipt_id IS NULL OR length(receipt_id)=36)"
         ),
         sa.CheckConstraint("length(provider_name) BETWEEN 1 AND 128"),
+        sa.CheckConstraint("length(claim_hmac_key_id) BETWEEN 1 AND 128"),
+        sa.CheckConstraint("typeof(claim_hmac)='blob' AND length(claim_hmac)=32"),
         sa.CheckConstraint(
             "state IN ('pending','sent','succeeded','ambiguous','cancelled_subject_revoked',"
             "'settled_subject_revoked')"
@@ -314,9 +318,21 @@ def upgrade() -> None:
         sa.CheckConstraint(f"sent_at IS NULL OR sent_at {utc}"),
         sa.CheckConstraint(f"finished_at IS NULL OR finished_at {utc}"),
         sa.CheckConstraint(
-            "(state='succeeded' AND receipt_id IS NOT NULL AND finished_at IS NOT NULL) OR "
-            "(state!='succeeded' AND receipt_id IS NULL)"
+            "(state='pending' AND sent_at IS NULL AND finished_at IS NULL "
+            "AND receipt_id IS NULL) OR "
+            "(state='sent' AND sent_at IS NOT NULL AND finished_at IS NULL "
+            "AND receipt_id IS NULL) OR "
+            "(state='succeeded' AND sent_at IS NOT NULL AND finished_at IS NOT NULL "
+            "AND receipt_id IS NOT NULL) OR "
+            "(state='ambiguous' AND sent_at IS NOT NULL AND finished_at IS NOT NULL "
+            "AND receipt_id IS NULL) OR "
+            "(state='cancelled_subject_revoked' AND sent_at IS NULL "
+            "AND finished_at IS NOT NULL AND receipt_id IS NULL) OR "
+            "(state='settled_subject_revoked' AND sent_at IS NOT NULL "
+            "AND finished_at IS NOT NULL AND receipt_id IS NULL)"
         ),
+        sa.CheckConstraint("sent_at IS NULL OR sent_at >= created_at"),
+        sa.CheckConstraint("finished_at IS NULL OR finished_at >= COALESCE(sent_at,created_at)"),
         sa.UniqueConstraint("proposal_id", name="uq_action_execution_claims_proposal"),
     )
 
