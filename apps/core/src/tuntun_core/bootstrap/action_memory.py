@@ -26,6 +26,7 @@ from tuntun_core.adapters.sqlcipher.data_lifecycle import (
     SqlManagedBackupCatalog,
     SqlMemoryBodyDecryptor,
     SqlMemoryExportProjectionPolicy,
+    SqlOneTimeActionResultStore,
     SqlProfileDataDestroyer,
     SqlProfileDeletionJobRepository,
     SqlProfileExportSource,
@@ -65,12 +66,14 @@ from tuntun_core.services.actions.source_receipts import AuditActionSourceReceip
 from tuntun_core.services.actions.validator import ActionValidator
 from tuntun_core.services.audit.ledger import AsyncAuditLedger, AuditLedger
 from tuntun_core.services.budget.evidence import BudgetEvidenceService
-from tuntun_core.services.data_lifecycle.deletion import ProfileDeletionService
+from tuntun_core.services.data_lifecycle.deletion import (
+    ManagedBackupCatalog,
+    ProfileDeletionService,
+)
 from tuntun_core.services.data_lifecycle.export import (
     LifecycleActionCommandMapper,
     LifecycleExternalActionProvider,
     MemoryExportService,
-    OneTimeActionResultStore,
     ProfileExportService,
 )
 from tuntun_core.services.identity.runtime import (
@@ -221,7 +224,7 @@ class ProductionActionReceiptFactory(ActionReceiptFactoryPort):
 class ActionMemoryRuntime:
     action_provider_registry: ActionProviderRegistry
     action_receipts: ProductionActionReceiptFactory
-    action_results: OneTimeActionResultStore
+    action_results: SqlOneTimeActionResultStore
     action_provenance: ActionProposalProvenance
     local_action_sources: AuditActionSourceReceiptService
     action_proposals: ActionProposalService
@@ -271,16 +274,17 @@ def build_sqlcipher_lifecycle_external_action_provider(
     keys: Task1IdentityKeyBundle,
     *,
     receipts: ProductionActionReceiptFactory,
-    action_results: OneTimeActionResultStore,
+    action_results: SqlOneTimeActionResultStore,
     memory_queries: LocalMemoryQueryService,
     subject_revocations: SubjectAuthorityRevocationCascade,
+    backups: ManagedBackupCatalog | None = None,
 ) -> LifecycleExternalActionProvider:
     if type(async_uow_factory) is not AsyncUnitOfWorkFactory:
         raise TypeError("lifecycle provider requires exact SQLCipher unit-of-work factory")
     if (
         type(keys) is not Task1IdentityKeyBundle
         or type(receipts) is not ProductionActionReceiptFactory
-        or type(action_results) is not OneTimeActionResultStore
+        or type(action_results) is not SqlOneTimeActionResultStore
         or type(memory_queries) is not LocalMemoryQueryService
         or type(subject_revocations) is not SubjectAuthorityRevocationCascade
     ):
@@ -315,7 +319,7 @@ def build_sqlcipher_lifecycle_external_action_provider(
             subject_revocations=subject_revocations,
         ),
         deletion_jobs=SqlProfileDeletionJobRepository(async_uow_factory, clock),
-        backups=SqlManagedBackupCatalog(),
+        backups=SqlManagedBackupCatalog() if backups is None else backups,
         database=SqlDatabaseMaintenance(async_uow_factory),
         binding_verifier=binding_verifier,
         parameter_verifier=parameter_verifier,
@@ -410,7 +414,7 @@ def build_sqlcipher_action_memory_runtime(
     )
     action_provider_registry = ActionProviderRegistry()
     action_policy_requests = ActionPolicyRequestFactory(policy_registry, binding_verifier)
-    action_results = OneTimeActionResultStore(clock=clock)
+    action_results = SqlOneTimeActionResultStore(async_uow_factory, clock=clock)
     action_executor = ActionExecutor(
         policy=cast(Any, identity_services.policy),
         policy_requests=action_policy_requests,

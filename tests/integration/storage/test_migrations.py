@@ -79,13 +79,21 @@ OWNER_AUTH_TABLES = {
     "lan_admin_sessions",
     "lan_origin_cleanup_jobs",
 }
+LIFECYCLE_TABLES = {
+    "lifecycle_action_results",
+}
 EXPECTED_HEAD_TABLES = (
-    EXPECTED_TABLES | TASK1_TABLES | MEMORY_TABLES | PRIVACY_TABLES | OWNER_AUTH_TABLES
+    EXPECTED_TABLES
+    | TASK1_TABLES
+    | MEMORY_TABLES
+    | PRIVACY_TABLES
+    | OWNER_AUTH_TABLES
+    | LIFECYCLE_TABLES
 )
 MAX_QUOTE_MICROS_SGD = 1_000_000_000_000
 
 assert len(EXPECTED_TABLES) == 17
-assert len(EXPECTED_HEAD_TABLES) == 42
+assert len(EXPECTED_HEAD_TABLES) == 43
 
 PRIVACY_ACK_NAMES = {
     "reachy",
@@ -133,6 +141,37 @@ PRIVACY_COMPONENT_JOB_COLUMNS = {
     "downstream_receipt_id",
     "completed_at",
     "last_error",
+}
+
+LIFECYCLE_ACTION_RESULT_COLUMNS = {
+    "proposal_id",
+    "household_id",
+    "action_name",
+    "resource_scope",
+    "resource_id",
+    "idempotency_key",
+    "subject_id",
+    "grant_id",
+    "receipt_id",
+    "result_id",
+    "memory_id",
+    "memory_version",
+    "profile_id",
+    "media_type",
+    "cache_control",
+    "filename",
+    "content_disposition",
+    "document_json",
+    "receipt_json",
+    "token",
+    "token_sha256",
+    "state",
+    "created_at",
+    "last_seen_at",
+    "expires_at",
+    "consumed_at",
+    "cancelled_at",
+    "expired_at",
 }
 
 PRIVACY_JOB_SQL = """INSERT INTO privacy_post_response_jobs
@@ -1095,7 +1134,7 @@ def test_downgrade_ddl_is_atomic_when_revision_fails(
     assert _non_sqlite_tables(db) == EXPECTED_HEAD_TABLES
     assert _triggers(db) == EXPECTED_TRIGGERS
     assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
-        ("0008_prepared_mutations",)
+        ("0009_lifecycle_action_results",)
     ]
     db.close()
 
@@ -1172,7 +1211,7 @@ def test_enrollment_template_binding_columns_are_migrated(
     assert "enrollment_session_id" in reupgraded_template_columns
     assert "synthetic_template_id" in reupgraded_enrollment_columns
     assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
-        ("0008_prepared_mutations",)
+        ("0009_lifecycle_action_results",)
     ]
     db.close()
 
@@ -1182,7 +1221,7 @@ def test_0007_adds_content_minimized_privacy_post_response_jobs(
 ) -> None:
     path = _private_path(tmp_path, "privacy-post-response.db")
     config = _config(path)
-    command.upgrade(config, "head")
+    command.upgrade(config, "0007_privacy_post_response_jobs")
     db = open_sqlcipher(path, KEY)
     try:
         assert _non_sqlite_tables(db) >= PRIVACY_TABLES
@@ -1310,7 +1349,6 @@ def test_0008_upgrade_downgrade_preserves_loopback_admin_sessions(
         ]
     finally:
         db.close()
-
 
 def test_0008_downgrade_refuses_lan_https_admin_sessions_fail_closed(
     tmp_path: Path,
@@ -1468,6 +1506,68 @@ def test_0008_downgrade_refuses_incomplete_cleanup_jobs_fail_closed(
             "SELECT state FROM lan_origin_cleanup_jobs WHERE origin_generation=?",
             (origin_generation,),
         ).fetchone() == (state,)
+    finally:
+        db.close()
+
+
+def test_0009_adds_proposal_keyed_lifecycle_action_result_rows(
+    tmp_path: Path,
+) -> None:
+    path = _private_path(tmp_path, "lifecycle-action-results.db")
+    config = _config(path)
+    command.upgrade(config, "0009_lifecycle_action_results")
+    db = open_sqlcipher(path, KEY)
+    try:
+        assert _non_sqlite_tables(db) >= LIFECYCLE_TABLES
+        assert set(_table_columns(db, "lifecycle_action_results")) == (
+            LIFECYCLE_ACTION_RESULT_COLUMNS
+        )
+        assert _primary_key_columns(db, "lifecycle_action_results") == ("proposal_id",)
+        assert _unique_column_sets(db, "lifecycle_action_results") == {
+            ("proposal_id",),
+            ("receipt_id",),
+            ("token_sha256",),
+        }
+        assert "ix_lifecycle_action_results_expiry" in _index_names(
+            db,
+            "lifecycle_action_results",
+        )
+        assert _index_columns(db, "ix_lifecycle_action_results_expiry") == (
+            "state",
+            "expires_at",
+        )
+        assert "ix_lifecycle_action_results_subject" in _index_names(
+            db,
+            "lifecycle_action_results",
+        )
+        assert _index_columns(db, "ix_lifecycle_action_results_subject") == (
+            "state",
+            "subject_id",
+        )
+        schema = _table_schema(db, "lifecycle_action_results")
+        for expected in (
+            "cache_control='no-store'",
+            "state IN ('available','consumed','cancelled','expired')",
+            "state='available' AND document_json IS NOT NULL AND token IS NOT NULL",
+            "state='consumed' AND document_json IS NULL",
+            "state='cancelled' AND document_json IS NULL",
+            "state='expired' AND document_json IS NULL",
+            "token IS NULL AND token_sha256 IS NULL",
+        ):
+            assert expected in schema
+        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+            ("0009_lifecycle_action_results",)
+        ]
+    finally:
+        db.close()
+
+    command.downgrade(config, "0008_prepared_mutations")
+    db = open_sqlcipher(path, KEY)
+    try:
+        assert "lifecycle_action_results" not in _non_sqlite_tables(db)
+        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+            ("0008_prepared_mutations",)
+        ]
     finally:
         db.close()
 

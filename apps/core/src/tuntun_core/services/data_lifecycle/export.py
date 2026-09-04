@@ -217,7 +217,7 @@ class OneTimeActionResultStore:
             )
             published = replace(
                 published,
-                content_disposition=f"attachment; filename={published.filename}",
+                content_disposition=f'attachment; filename="{published.filename}"',
             )
             self._tokens_by_proposal[published.proposal_id] = token
             self._entries_by_token[token] = _StoredActionResult(
@@ -246,6 +246,7 @@ class OneTimeActionResultStore:
             if (
                 auth.subject_id != result.subject_id
                 or auth.binding.proposal_id != result.proposal_id
+                or auth.binding.idempotency_key != result.idempotency_key
             ):
                 raise PermissionError("action_result_auth_mismatch")
             if result.grant_id is not None and auth.grant_id != result.grant_id:
@@ -255,6 +256,12 @@ class OneTimeActionResultStore:
                 result,
             ):
                 raise PermissionError("action_result_receipt_mismatch")
+            if result.receipt is not None and (
+                auth.binding.household_id != result.receipt.household_id
+                or auth.binding.action_name != result.receipt.action_name
+                or auth.binding.resource_id != result.receipt.resource_id
+            ):
+                raise PermissionError("action_result_auth_mismatch")
             self._terminalize(token, entry, "consumed")
             return result
 

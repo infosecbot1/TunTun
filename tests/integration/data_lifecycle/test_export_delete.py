@@ -28,8 +28,14 @@ from tuntun_contracts.memory import (
     MemoryRecord,
     PolicyContent,
     PreferenceContent,
+    ProposalContext,
 )
-from tuntun_contracts.policy import AssuranceLevel, AuthContext
+from tuntun_contracts.policy import (
+    AssuranceLevel,
+    AuthContext,
+    AuthenticationRequest,
+    AuthenticationResponse,
+)
 from tuntun_contracts.provider import RouteAuthorization
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
 from tuntun_core.adapters.sqlcipher.data_lifecycle import (
@@ -37,14 +43,18 @@ from tuntun_core.adapters.sqlcipher.data_lifecycle import (
     SqlManagedBackupCatalog,
     SqlMemoryBodyDecryptor,
     SqlMemoryExportProjectionPolicy,
+    SqlOneTimeActionResultStore,
     SqlProfileDataDestroyer,
     SqlProfileDeletionJobRepository,
     SqlProfileSessionRevocations,
     _post_deletion_backup_id,
 )
 from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
+from tuntun_core.adapters.sqlcipher.local_memory import LocalMemoryQueryService
 from tuntun_core.adapters.sqlcipher.memory_repository import SqlMemoryRepository
 from tuntun_core.bootstrap.action_memory import (
+    build_sqlcipher_action_memory_runtime,
+    build_sqlcipher_lifecycle_external_action_provider,
     install_lifecycle_external_action_provider,
     require_lifecycle_external_action_provider_ready,
 )
@@ -57,7 +67,11 @@ from tuntun_core.services.actions.parameter_binding import (
     ActionBindingVerifier,
     ActionParameterBindingVerifier,
 )
+from tuntun_core.services.actions.proposals import StagedActionProposal
 from tuntun_core.services.actions.provider_registry import ActionProviderRegistry
+from tuntun_core.services.actions.source_receipts import AuditActionSourceReceiptService
+from tuntun_core.services.auth.local import LocalCredentialBootstrapService
+from tuntun_core.services.budget.evidence import BudgetEvidenceService
 from tuntun_core.services.data_lifecycle.deletion import (
     BackupReconciliationResult,
     ManagedBackupCatalog,
@@ -84,7 +98,6 @@ from tuntun_core.services.identity.runtime import (
     Task1IdentityKeyBundle,
     Task1IdentityKeyMaterial,
 )
-from tuntun_core.services.memory.local import LocalMemoryQueryService
 from tuntun_core.services.providers.route_authorization import RouteAuthorizationEnvelopeV1
 from tuntun_core.services.storage_time import utc_storage
 from tuntun_core.services.transactions.identity_uow import IdentityUnitOfWork
@@ -93,6 +106,7 @@ NOW = datetime(2026, 9, 5, 9, 15, tzinfo=UTC)
 PARAMETER_ROOT = b"P" * 32
 PARAMETER_KEY_ID = "params-v1"
 SQLCIPHER_KEY = bytes(range(32))
+OWNER_PASSKEY_SECRET = "owner-passkey-fixture-0123456789abcdef0123456789abcdef"
 
 
 @dataclass(frozen=True, slots=True)
@@ -339,6 +353,19 @@ class _DeletionService:
         )
 
 
+class _ReplayForbiddenLifecycleProvider:
+    provider_name = "lifecycle"
+    action_names = LifecycleExternalActionProvider.action_names
+
+    async def execute(
+        self,
+        proposal: ValidatedActionProposal,
+        auth: AuthContext,
+    ) -> ActionReceipt:
+        del proposal, auth
+        raise AssertionError("durable lifecycle replay must not call provider")
+
+
 class _DeletionJobs:
     def __init__(self) -> None:
         self.job = ProfileDeletionJob(
@@ -443,13 +470,22 @@ class _CompletingManagedBackupCatalog:
         )
 
 
-def _commit(parameters: Mapping[str, object]) -> Any:
+def _commit_with(
+    parameters: Mapping[str, object],
+    *,
+    root: bytes,
+    key_id: str,
+) -> Any:
     return commit_private(
-        PARAMETER_ROOT,
-        PARAMETER_KEY_ID,
+        root,
+        key_id,
         "action.parameters",
         canonical_mapping_bytes(parameters),
     )
+
+
+def _commit(parameters: Mapping[str, object]) -> Any:
+    return _commit_with(parameters, root=PARAMETER_ROOT, key_id=PARAMETER_KEY_ID)
 
 
 def _binding(
@@ -511,12 +547,14 @@ def _result_auth(
     *,
     proposal_id: UUID,
     subject_id: UUID,
+    idempotency_key: UUID | None = None,
     grant_id: UUID | None = None,
+    household_id: UUID | None = None,
 ) -> AuthContext:
     binding = _binding(
-        household_id=uuid4(),
+        household_id=household_id or uuid4(),
         proposal_id=proposal_id,
-        idempotency_key=uuid4(),
+        idempotency_key=idempotency_key or uuid4(),
         action_name="profile.export",
         resource_type="profile",
         resource_id=subject_id,
@@ -560,12 +598,16 @@ def _action_result(
     )
 
 
-def _receipt_for_result(result: ActionResult) -> ActionReceipt:
+def _receipt_for_result(
+    result: ActionResult,
+    *,
+    household_id: UUID | None = None,
+) -> ActionReceipt:
     assert result.receipt_id is not None
     return ActionReceipt(
         receipt_id=result.receipt_id,
         proposal_id=result.proposal_id,
-        household_id=uuid4(),
+        household_id=household_id or uuid4(),
         action_name="profile.export",
         resource_scope=f"profile:{result.profile_id}",
         resource_id=result.profile_id,
@@ -891,10 +933,13 @@ def _seed_deletion_inventory(
     household_id: UUID,
     profile_id: UUID,
     actor_id: UUID,
+    session_id: UUID | None = None,
+    profile_class: str = "adult",
+    include_announcing_timer: bool = False,
 ) -> None:
     now_text = utc_storage(NOW)
     device_id = uuid4()
-    session_id = uuid4()
+    actual_session_id = session_id or uuid4()
     consent_id = uuid4()
     enrollment_id = uuid4()
     action_proposal_id = uuid4()
@@ -903,7 +948,7 @@ def _seed_deletion_inventory(
             connection,
             household_id=household_id,
             device_id=device_id,
-            session_id=session_id,
+            session_id=actual_session_id,
             speaker_subject_id=profile_id,
         )
         if actor_id != profile_id:
@@ -923,9 +968,15 @@ def _seed_deletion_inventory(
             connection,
             household_id=household_id,
             subject_id=profile_id,
-            profile_class="adult",
+            profile_class=profile_class,
             version=3,
         )
+        if profile_class == "owner":
+            connection.exec_driver_sql(
+                "INSERT INTO current_owner_authority "
+                "(household_id,subject_id,owner_generation,changed_at) VALUES (?,?,1,?)",
+                (str(household_id), str(profile_id), now_text),
+            )
         connection.exec_driver_sql(
             "INSERT INTO consent_receipts "
             "(id,household_id,subject_id,actor_id,guardian_id,guardian_generation,purpose,"
@@ -991,7 +1042,7 @@ def _seed_deletion_inventory(
                 str(uuid4()),
                 str(household_id),
                 str(profile_id),
-                "passkey",
+                "recovery",
                 "adult_self_consent",
                 "verifier-v1",
                 "hmac-sha256",
@@ -1070,7 +1121,7 @@ def _seed_deletion_inventory(
                 str(household_id),
                 str(profile_id),
                 1,
-                str(session_id),
+                str(actual_session_id),
                 str(uuid4()),
                 "local",
                 "1.0",
@@ -1114,7 +1165,7 @@ def _seed_deletion_inventory(
                 "create",
                 str(household_id),
                 str(profile_id),
-                str(session_id),
+                str(actual_session_id),
                 str(uuid4()),
                 str(profile_id),
                 str(uuid4()),
@@ -1145,7 +1196,7 @@ def _seed_deletion_inventory(
             (
                 str(uuid4()),
                 str(household_id),
-                str(session_id),
+                str(actual_session_id),
                 str(profile_id),
                 str(uuid4()),
                 60,
@@ -1155,13 +1206,36 @@ def _seed_deletion_inventory(
                 utc_storage(NOW + timedelta(minutes=1)),
             ),
         )
+        if include_announcing_timer:
+            connection.exec_driver_sql(
+                "INSERT INTO timers "
+                "(timer_id,household_id,session_id,subject_id,create_idempotency_key,"
+                "duration_seconds,label_hmac_key_id,label_hmac_b64,created_at,due_at,state,"
+                "version,claim_id,claimed_at,announcement_receipt_id,terminal_at,"
+                "cancel_idempotency_key) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,'announcing',2,?,?,NULL,NULL,NULL)",
+                (
+                    str(uuid4()),
+                    str(household_id),
+                    str(actual_session_id),
+                    str(profile_id),
+                    str(uuid4()),
+                    90,
+                    "label-v1",
+                    "B" * 44,
+                    now_text,
+                    utc_storage(NOW - timedelta(seconds=10)),
+                    str(uuid4()),
+                    now_text,
+                ),
+            )
         route_id = uuid4()
         route_json = RouteAuthorizationEnvelopeV1.model_validate(
             _route_envelope(
                 authorization_id=route_id,
                 household_id=household_id,
                 subject_id=profile_id,
-                session_id=session_id,
+                session_id=actual_session_id,
                 consent_id=consent_id,
             ).model_dump(mode="python"),
             strict=True,
@@ -1334,6 +1408,167 @@ def _profile_delete_command_for(
     return command, _auth(proposal.binding)
 
 
+async def _stage_runtime_profile_delete(
+    *,
+    runtime: object,
+    factory: AsyncUnitOfWorkFactory,
+    keys: Task1IdentityKeyBundle,
+    household_id: UUID,
+    profile_id: UUID,
+    session_id: UUID,
+) -> StagedActionProposal:
+    turn_id = uuid4()
+    proposal_id = uuid4()
+    idempotency_key = uuid4()
+    parameters = profile_delete_parameters(profile_id=profile_id, expected_version=3)
+    draft = ProfileActionDraft(
+        proposal_id=proposal_id,
+        schema_version="1.0",
+        action_name="profile.delete",
+        resource_type="profile",
+        resource_id=profile_id,
+        parameters_commitment=_commit_with(
+            parameters,
+            root=keys.action_parameters.root_key,
+            key_id=keys.action_parameters.key_id,
+        ),
+        uncertainty_micros=0,
+        expires_at=NOW + timedelta(minutes=10),
+        idempotency_key=idempotency_key,
+        subject_id=profile_id,
+        expected_version=3,
+    )
+    context = ProposalContext(
+        household_id=household_id,
+        subject_id=profile_id,
+        actor_subject_id=profile_id,
+        session_id=session_id,
+        turn_id=turn_id,
+    )
+    source_receipts = AuditActionSourceReceiptService(
+        chain_key_id=keys.audit_chain.key_id,
+        chain_root=keys.audit_chain.root_key,
+        payload_key_id=keys.audit_payload.key_id,
+        payload_root=keys.audit_payload.root_key,
+        clock=_Clock(),
+    )
+    async with factory() as uow:
+        source_receipt_id = await source_receipts.issue_in_uow(
+            uow,
+            context,
+            origin="local",
+        )
+        await uow.commit()
+    runtime.action_provenance.attach_local(  # type: ignore[attr-defined]
+        draft,
+        context,
+        source_receipt_id=source_receipt_id,
+        origin="local",
+    )
+    return await runtime.action_proposals.stage(draft, context)  # type: ignore[attr-defined]
+
+
+async def _stage_runtime_profile_export(
+    *,
+    runtime: object,
+    factory: AsyncUnitOfWorkFactory,
+    keys: Task1IdentityKeyBundle,
+    household_id: UUID,
+    profile_id: UUID,
+    session_id: UUID,
+) -> StagedActionProposal:
+    turn_id = uuid4()
+    proposal_id = uuid4()
+    idempotency_key = uuid4()
+    parameters = profile_export_parameters(profile_id=profile_id, expected_version=3)
+    draft = ProfileActionDraft(
+        proposal_id=proposal_id,
+        schema_version="1.0",
+        action_name="profile.export",
+        resource_type="profile",
+        resource_id=profile_id,
+        parameters_commitment=_commit_with(
+            parameters,
+            root=keys.action_parameters.root_key,
+            key_id=keys.action_parameters.key_id,
+        ),
+        uncertainty_micros=0,
+        expires_at=NOW + timedelta(minutes=10),
+        idempotency_key=idempotency_key,
+        subject_id=profile_id,
+        expected_version=3,
+    )
+    context = ProposalContext(
+        household_id=household_id,
+        subject_id=profile_id,
+        actor_subject_id=profile_id,
+        session_id=session_id,
+        turn_id=turn_id,
+    )
+    source_receipts = AuditActionSourceReceiptService(
+        chain_key_id=keys.audit_chain.key_id,
+        chain_root=keys.audit_chain.root_key,
+        payload_key_id=keys.audit_payload.key_id,
+        payload_root=keys.audit_payload.root_key,
+        clock=_Clock(),
+    )
+    async with factory() as uow:
+        source_receipt_id = await source_receipts.issue_in_uow(
+            uow,
+            context,
+            origin="local",
+        )
+        await uow.commit()
+    runtime.action_provenance.attach_local(  # type: ignore[attr-defined]
+        draft,
+        context,
+        source_receipt_id=source_receipt_id,
+        origin="local",
+    )
+    return await runtime.action_proposals.stage(draft, context)  # type: ignore[attr-defined]
+
+
+async def _passkey_grant_for_action(
+    *,
+    authentication: object,
+    staged: StagedActionProposal,
+    subject_id: UUID,
+) -> UUID:
+    challenge = await authentication.start(
+        AuthenticationRequest(
+            subject_id=subject_id,
+            binding=staged.validated.binding,
+            requested_assurance=AssuranceLevel.PASSKEY_VERIFIED,
+        )
+    )
+    grant = await authentication.verify(
+        AuthenticationResponse(
+            challenge_id=challenge.challenge_id,
+            response=OWNER_PASSKEY_SECRET,
+            occurred_at=NOW,
+        )
+    )
+    return grant.grant_id
+
+
+async def _consumed_auth_for_action(
+    *,
+    factory: AsyncUnitOfWorkFactory,
+    authentication: object,
+    staged: StagedActionProposal,
+    grant_id: UUID,
+) -> AuthContext:
+    async with factory() as uow:
+        auth = await authentication.require_consumed_context_in_uow(  # type: ignore[attr-defined]
+            uow,
+            grant_id,
+            staged.validated.binding,
+        )
+        await uow.rollback()
+    assert type(auth) is AuthContext
+    return auth
+
+
 def _profile_proposal(
     *,
     action_name: Literal["profile.export", "profile.delete"],
@@ -1447,7 +1682,11 @@ async def test_one_time_action_result_store_uses_opaque_exactly_once_tokens() ->
     clock = _MutableClock(NOW)
     store = OneTimeActionResultStore(clock=clock, token_factory=lambda: "opaque-token")
     result = _action_result()
-    auth = _result_auth(proposal_id=result.proposal_id, subject_id=result.subject_id)
+    auth = _result_auth(
+        proposal_id=result.proposal_id,
+        subject_id=result.subject_id,
+        idempotency_key=result.idempotency_key,
+    )
 
     published = await store.publish_once(result)
 
@@ -1466,7 +1705,11 @@ async def test_one_time_action_result_store_allows_only_one_concurrent_consumer(
     clock = _MutableClock(NOW)
     store = OneTimeActionResultStore(clock=clock, token_factory=lambda: "concurrent-token")
     result = await store.publish_once(_action_result())
-    auth = _result_auth(proposal_id=result.proposal_id, subject_id=result.subject_id)
+    auth = _result_auth(
+        proposal_id=result.proposal_id,
+        subject_id=result.subject_id,
+        idempotency_key=result.idempotency_key,
+    )
 
     outcomes = await asyncio.gather(
         store.consume_authenticated_once(result.token, auth),
@@ -1536,7 +1779,11 @@ async def test_action_result_store_cancels_for_logout_privacy_and_disconnect(
 ) -> None:
     store = OneTimeActionResultStore(clock=_MutableClock(NOW), token_factory=lambda: method_name)
     result = await store.publish_once(_action_result())
-    auth = _result_auth(proposal_id=result.proposal_id, subject_id=result.subject_id)
+    auth = _result_auth(
+        proposal_id=result.proposal_id,
+        subject_id=result.subject_id,
+        idempotency_key=result.idempotency_key,
+    )
 
     cancelled = await getattr(store, method_name)(result.subject_id)
 
@@ -1550,7 +1797,11 @@ async def test_action_result_store_cleans_expired_orphaned_results() -> None:
     clock = _MutableClock(NOW)
     store = OneTimeActionResultStore(clock=clock, token_factory=lambda: "expired-token")
     result = await store.publish_once(_action_result(expires_at=NOW + timedelta(seconds=1)))
-    auth = _result_auth(proposal_id=result.proposal_id, subject_id=result.subject_id)
+    auth = _result_auth(
+        proposal_id=result.proposal_id,
+        subject_id=result.subject_id,
+        idempotency_key=result.idempotency_key,
+    )
     clock.advance(timedelta(seconds=2))
 
     expired = await store.cleanup_orphaned_results(limit=10)
@@ -1580,6 +1831,7 @@ async def test_action_result_store_drops_private_payload_and_proposal_link_after
     auth = _result_auth(
         proposal_id=result.proposal_id,
         subject_id=result.subject_id,
+        idempotency_key=result.idempotency_key,
         grant_id=grant_id,
     )
 
@@ -1629,6 +1881,364 @@ async def test_action_result_store_bounds_terminal_tombstones_without_private_pa
     assert "private-payload-0" not in retained_metadata
     assert "private-payload-1" not in retained_metadata
     assert "private-payload-2" not in retained_metadata
+
+
+@pytest.mark.asyncio
+async def test_sql_action_result_store_replays_publish_before_finalize_after_restart(
+    lifecycle_database: _LifecycleDatabase,
+) -> None:
+    proposal_id = uuid4()
+    idempotency_key = uuid4()
+    actor_id = uuid4()
+    grant_id = uuid4()
+    household_id = uuid4()
+    receipt_id = uuid4()
+    first_clock = _MutableClock(NOW)
+    first_factory = AsyncUnitOfWorkFactory(lifecycle_database.engine)
+    first_store = SqlOneTimeActionResultStore(
+        first_factory,
+        clock=first_clock,
+        token_factory=lambda: "first-token-00000000000000000000",
+    )
+    result_without_receipt = _action_result(
+        proposal_id=proposal_id,
+        idempotency_key=idempotency_key,
+        subject_id=actor_id,
+        grant_id=grant_id,
+        receipt_id=receipt_id,
+        document={"private_profile_payload": "recoverable-until-consume"},
+    )
+    receipt = _receipt_for_result(result_without_receipt, household_id=household_id)
+    result = replace(result_without_receipt, receipt=receipt)
+    auth = _result_auth(
+        proposal_id=proposal_id,
+        subject_id=actor_id,
+        idempotency_key=idempotency_key,
+        grant_id=grant_id,
+        household_id=household_id,
+    )
+    try:
+        published = await first_store.publish_once(result)
+    finally:
+        await first_factory.aclose()
+
+    restarted_factory = AsyncUnitOfWorkFactory(lifecycle_database.engine)
+    restarted_store = SqlOneTimeActionResultStore(
+        restarted_factory,
+        clock=_MutableClock(NOW),
+        token_factory=lambda: "recovered-token-0000000000000000",
+    )
+    try:
+        duplicate_candidate = _action_result(
+            proposal_id=proposal_id,
+            idempotency_key=idempotency_key,
+            subject_id=actor_id,
+            grant_id=grant_id,
+            receipt_id=uuid4(),
+            document={"private_profile_payload": "new-duplicate-body-must-not-win"},
+        )
+        duplicate = await restarted_store.publish_once(
+            replace(
+                duplicate_candidate,
+                receipt=_receipt_for_result(duplicate_candidate, household_id=household_id),
+            )
+        )
+        recovered = await restarted_store.recover_token_for_receipt(receipt, auth)
+        consumed = await restarted_store.consume_authenticated_once(
+            recovered.token,
+            auth,
+            receipt=receipt,
+        )
+    finally:
+        await restarted_factory.aclose()
+
+    assert published.token == "first-token-00000000000000000000"
+    assert duplicate.receipt == receipt
+    assert duplicate.receipt_id == receipt.receipt_id
+    assert duplicate.result_id == published.result_id
+    assert duplicate.token == "first-token-00000000000000000000"
+    assert recovered.receipt == receipt
+    assert recovered.token == "first-token-00000000000000000000"
+    assert recovered.content_disposition == 'attachment; filename="profile-export.json"'
+    assert consumed.document["private_profile_payload"] == "recoverable-until-consume"
+
+
+@pytest.mark.asyncio
+async def test_sql_action_result_store_enforces_auth_expiry_single_use_and_payload_cleanup(
+    lifecycle_database: _LifecycleDatabase,
+) -> None:
+    clock = _MutableClock(NOW)
+    factory = AsyncUnitOfWorkFactory(lifecycle_database.engine)
+    store = SqlOneTimeActionResultStore(
+        factory,
+        clock=clock,
+        token_factory=lambda: "auth-token-000000000000000000000",
+    )
+    proposal_id = uuid4()
+    idempotency_key = uuid4()
+    actor_id = uuid4()
+    grant_id = uuid4()
+    household_id = uuid4()
+    result_without_receipt = _action_result(
+        proposal_id=proposal_id,
+        idempotency_key=idempotency_key,
+        subject_id=actor_id,
+        grant_id=grant_id,
+        receipt_id=uuid4(),
+        document={"private_profile_payload": "delete-me-after-consume"},
+        expires_at=NOW + timedelta(seconds=5),
+    )
+    receipt = _receipt_for_result(result_without_receipt, household_id=household_id)
+    result = replace(result_without_receipt, receipt=receipt)
+    auth = _result_auth(
+        proposal_id=proposal_id,
+        subject_id=actor_id,
+        idempotency_key=idempotency_key,
+        grant_id=grant_id,
+        household_id=household_id,
+    )
+    wrong_actor_auth = _result_auth(
+        proposal_id=proposal_id,
+        subject_id=uuid4(),
+        idempotency_key=idempotency_key,
+        grant_id=grant_id,
+        household_id=household_id,
+    )
+    try:
+        published = await store.publish_once(result)
+        with pytest.raises(PermissionError, match="action_result_auth_mismatch"):
+            await store.consume_authenticated_once(
+                published.token, wrong_actor_auth, receipt=receipt
+            )
+        with pytest.raises(PermissionError, match="action_result_receipt_mismatch"):
+            await store.consume_authenticated_once(
+                published.token,
+                auth,
+                receipt=receipt.model_copy(update={"action_name": "profile.delete"}),
+            )
+
+        consumed = await store.consume_authenticated_once(published.token, auth, receipt=receipt)
+        with pytest.raises(PermissionError, match="action_result_consumed"):
+            await store.consume_authenticated_once(published.token, auth, receipt=receipt)
+        with lifecycle_database.engine.connect() as connection:
+            terminal_row = (
+                connection.exec_driver_sql(
+                    "SELECT state,document_json,token,token_sha256 FROM lifecycle_action_results "
+                    "WHERE proposal_id=?",
+                    (str(proposal_id),),
+                )
+                .mappings()
+                .one()
+            )
+
+        expiring = replace(
+            result,
+            proposal_id=uuid4(),
+            idempotency_key=uuid4(),
+            result_id=uuid4(),
+            token=None,
+            receipt_id=uuid4(),
+            receipt=None,
+            expires_at=NOW + timedelta(seconds=1),
+        )
+        expiring_receipt = _receipt_for_result(expiring, household_id=household_id)
+        expiring = replace(expiring, receipt=expiring_receipt)
+        expired = await store.publish_once(expiring)
+        clock.advance(timedelta(seconds=2))
+        cleaned = await store.cleanup_orphaned_results(limit=10)
+        with pytest.raises(PermissionError, match="action_result_expired"):
+            await store.consume_authenticated_once(expired.token, auth, receipt=expiring_receipt)
+        with lifecycle_database.engine.connect() as connection:
+            retained = (
+                connection.exec_driver_sql(
+                    "SELECT state,document_json,token,token_sha256 FROM lifecycle_action_results "
+                    "ORDER BY created_at,proposal_id",
+                )
+                .mappings()
+                .all()
+            )
+    finally:
+        await factory.aclose()
+
+    assert consumed.document["private_profile_payload"] == "delete-me-after-consume"
+    assert terminal_row["state"] == "consumed"
+    assert terminal_row["document_json"] is None
+    assert terminal_row["token"] is None
+    assert terminal_row["token_sha256"] is None
+    assert cleaned == (expired.token,)
+    assert "delete-me-after-consume" not in repr(retained)
+    assert all(row["document_json"] is None for row in retained)
+    assert all(row["token"] is None for row in retained)
+    assert all(row["token_sha256"] is None for row in retained)
+
+
+@pytest.mark.asyncio
+async def test_profile_export_coordinator_replay_recovers_sql_result_after_restart(
+    lifecycle_database: _LifecycleDatabase,
+) -> None:
+    household_id = uuid4()
+    profile_id = uuid4()
+    session_id = uuid4()
+    keys = _task1_test_keys()
+    clock = _MutableClock(NOW)
+    with lifecycle_database.engine.begin() as connection:
+        _insert_lifecycle_household(
+            connection,
+            household_id=household_id,
+            session_id=session_id,
+            speaker_subject_id=profile_id,
+        )
+        _insert_lifecycle_subject(
+            connection,
+            household_id=household_id,
+            subject_id=profile_id,
+            profile_class="owner",
+            version=3,
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO current_owner_authority "
+            "(household_id,subject_id,owner_generation,changed_at) VALUES (?,?,1,?)",
+            (str(household_id), str(profile_id), utc_storage(NOW)),
+        )
+
+    factory = build_task1_sqlcipher_uow_factory(lifecycle_database.engine, clock, keys)
+    try:
+        identity = build_task1_identity_container(
+            factory,
+            clock,
+            keys,
+            action_authorities_installed=True,
+        )
+        runtime = build_sqlcipher_action_memory_runtime(
+            factory,
+            clock,
+            keys,
+            identity_services=identity.identity_services,
+            budget_evidence=BudgetEvidenceService(
+                bytes(range(32)),
+                "budget-evidence-v1",
+                clock,
+            ),
+        )
+        provider = build_sqlcipher_lifecycle_external_action_provider(
+            factory,
+            clock,
+            keys,
+            receipts=runtime.action_receipts,
+            action_results=runtime.action_results,
+            memory_queries=runtime.memory_queries,
+            subject_revocations=identity.subject_revocation_cascade,
+            backups=_CompletingManagedBackupCatalog(),
+        )
+        install_lifecycle_external_action_provider(
+            runtime.action_provider_registry,
+            provider,
+        )
+        await LocalCredentialBootstrapService(
+            identity.identity_services.authentication
+        ).provision_credential(
+            household_id=household_id,
+            subject_id=profile_id,
+            factor="passkey",
+            capability="owner_admin",
+            secret=OWNER_PASSKEY_SECRET,
+        )
+        staged = await _stage_runtime_profile_export(
+            runtime=runtime,
+            factory=factory,
+            keys=keys,
+            household_id=household_id,
+            profile_id=profile_id,
+            session_id=session_id,
+        )
+        grant_id = await _passkey_grant_for_action(
+            authentication=identity.identity_services.authentication,
+            staged=staged,
+            subject_id=profile_id,
+        )
+
+        receipt = await runtime.action_mutations.execute(staged.proposal_id, grant_id)
+        auth = await _consumed_auth_for_action(
+            factory=factory,
+            authentication=identity.identity_services.authentication,
+            staged=staged,
+            grant_id=grant_id,
+        )
+        first_result = await runtime.action_results.recover_token_for_receipt(receipt, auth)
+    finally:
+        await factory.aclose()
+
+    assert first_result.token is not None
+    assert first_result.receipt == receipt
+    assert first_result.profile_id == profile_id
+
+    restarted_factory = build_task1_sqlcipher_uow_factory(
+        lifecycle_database.engine,
+        clock,
+        keys,
+    )
+    try:
+        restarted_identity = build_task1_identity_container(
+            restarted_factory,
+            clock,
+            keys,
+            action_authorities_installed=True,
+        )
+        restarted_runtime = build_sqlcipher_action_memory_runtime(
+            restarted_factory,
+            clock,
+            keys,
+            identity_services=restarted_identity.identity_services,
+            budget_evidence=BudgetEvidenceService(
+                bytes(range(32)),
+                "budget-evidence-v1",
+                clock,
+            ),
+        )
+        restarted_runtime.action_provider_registry.register_external(
+            _ReplayForbiddenLifecycleProvider(),
+            replay_policy="idempotent_resume",
+        )
+
+        replay = await restarted_runtime.action_mutations.execute(staged.proposal_id, grant_id)
+        replay_auth = await _consumed_auth_for_action(
+            factory=restarted_factory,
+            authentication=restarted_identity.identity_services.authentication,
+            staged=staged,
+            grant_id=grant_id,
+        )
+        recovered = await restarted_runtime.action_results.recover_token_for_receipt(
+            replay,
+            replay_auth,
+        )
+        consumed = await restarted_runtime.action_results.consume_authenticated_once(
+            recovered.token,
+            replay_auth,
+            receipt=replay,
+        )
+    finally:
+        await restarted_factory.aclose()
+
+    assert replay == receipt
+    assert recovered.token == first_result.token
+    assert consumed.result_id == first_result.result_id
+    assert consumed.document["profile_id"] == str(profile_id)
+    with lifecycle_database.engine.connect() as connection:
+        terminal = (
+            connection.exec_driver_sql(
+                "SELECT state,document_json,token,token_sha256 FROM lifecycle_action_results "
+                "WHERE proposal_id=?",
+                (str(staged.proposal_id),),
+            )
+            .mappings()
+            .one()
+        )
+    assert terminal == {
+        "state": "consumed",
+        "document_json": None,
+        "token": None,
+        "token_sha256": None,
+    }
 
 
 @pytest.mark.asyncio
@@ -2064,6 +2674,132 @@ async def test_sql_profile_deletion_cascade_closes_seeded_inventory_without_resu
     assert all(count == 0 for count in after.values()), after
     assert replay == outcome
     assert replay_after == after
+
+
+@pytest.mark.asyncio
+async def test_self_profile_delete_finalizes_and_cancels_announcing_timer(
+    lifecycle_database: _LifecycleDatabase,
+) -> None:
+    household_id = uuid4()
+    profile_id = uuid4()
+    session_id = uuid4()
+    _seed_deletion_inventory(
+        lifecycle_database,
+        household_id=household_id,
+        profile_id=profile_id,
+        actor_id=profile_id,
+        session_id=session_id,
+        profile_class="owner",
+        include_announcing_timer=True,
+    )
+    before = _usable_inventory_counts(lifecycle_database, profile_id=profile_id)
+    assert before["timers"] == 2
+    assert before["action_proposals"] == 1
+
+    keys = _task1_test_keys()
+    clock = _MutableClock(NOW)
+    factory = build_task1_sqlcipher_uow_factory(
+        lifecycle_database.engine,
+        clock,
+        keys,
+    )
+    try:
+        identity = build_task1_identity_container(
+            factory,
+            clock,
+            keys,
+            action_authorities_installed=True,
+        )
+        runtime = build_sqlcipher_action_memory_runtime(
+            factory,
+            clock,
+            keys,
+            identity_services=identity.identity_services,
+            budget_evidence=BudgetEvidenceService(
+                bytes(range(32)),
+                "budget-evidence-v1",
+                clock,
+            ),
+        )
+        provider = build_sqlcipher_lifecycle_external_action_provider(
+            factory,
+            clock,
+            keys,
+            receipts=runtime.action_receipts,
+            action_results=runtime.action_results,
+            memory_queries=runtime.memory_queries,
+            subject_revocations=identity.subject_revocation_cascade,
+            backups=_CompletingManagedBackupCatalog(),
+        )
+        install_lifecycle_external_action_provider(
+            runtime.action_provider_registry,
+            provider,
+        )
+        await LocalCredentialBootstrapService(
+            identity.identity_services.authentication
+        ).provision_credential(
+            household_id=household_id,
+            subject_id=profile_id,
+            factor="passkey",
+            capability="owner_admin",
+            secret=OWNER_PASSKEY_SECRET,
+        )
+        staged = await _stage_runtime_profile_delete(
+            runtime=runtime,
+            factory=factory,
+            keys=keys,
+            household_id=household_id,
+            profile_id=profile_id,
+            session_id=session_id,
+        )
+        grant_id = await _passkey_grant_for_action(
+            authentication=identity.identity_services.authentication,
+            staged=staged,
+            subject_id=profile_id,
+        )
+
+        receipt = await runtime.action_mutations.execute(staged.proposal_id, grant_id)
+
+        async with factory() as uow:
+            reloaded = await runtime.action_proposals.reload_validated_in_uow(
+                uow,
+                staged.proposal_id,
+            )
+            claim = await uow.action_execution_claims.get_by_proposal(staged.proposal_id)
+            await uow.rollback()
+    finally:
+        await factory.aclose()
+
+    assert receipt.action_name == "profile.delete"
+    assert receipt.proposal_id == staged.proposal_id
+    assert reloaded.status == "executed"
+    assert reloaded.execution_receipt_id == receipt.receipt_id
+    assert claim is not None
+    assert claim.state == "succeeded"
+    assert claim.receipt_id == receipt.receipt_id
+    after = _usable_inventory_counts(lifecycle_database, profile_id=profile_id)
+    assert all(count == 0 for count in after.values()), after
+    with lifecycle_database.engine.connect() as connection:
+        timers = (
+            connection.exec_driver_sql(
+                "SELECT state,claim_id,claimed_at,terminal_at,cancel_idempotency_key "
+                "FROM timers WHERE subject_id=? ORDER BY due_at,timer_id",
+                (str(profile_id),),
+            )
+            .mappings()
+            .all()
+        )
+        unrelated_proposals = connection.exec_driver_sql(
+            "SELECT count(*) FROM action_proposals "
+            "WHERE subject_id=? AND id<>? AND status='pending'",
+            (str(profile_id), str(staged.proposal_id)),
+        ).scalar_one()
+    assert len(timers) == 2
+    assert unrelated_proposals == 0
+    assert all(row["state"] == "cancelled" for row in timers)
+    assert all(row["claim_id"] is None and row["claimed_at"] is None for row in timers)
+    assert all(row["terminal_at"] is not None for row in timers)
+    assert all(row["cancel_idempotency_key"] is not None for row in timers)
 
 
 @pytest.mark.asyncio

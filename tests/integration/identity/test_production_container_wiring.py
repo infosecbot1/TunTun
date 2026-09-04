@@ -22,6 +22,7 @@ from tuntun_contracts.provider import RouteAuthorization
 from tuntun_contracts.reachy import SafetyReceipt
 from tuntun_core.adapters.sqlcipher.action_proposal_crypto import ActionProposalCrypto
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+from tuntun_core.adapters.sqlcipher.data_lifecycle import SqlOneTimeActionResultStore
 from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
 from tuntun_core.adapters.sqlcipher.timer_repository import SqlTimerRepository
 from tuntun_core.bootstrap.action_memory import ActionMemoryRuntime, ProductionActionReceiptFactory
@@ -47,7 +48,6 @@ from tuntun_core.services.budget.catalog import FxRecord, PriceCatalog, PriceRec
 from tuntun_core.services.budget.evidence import BudgetEvidenceService
 from tuntun_core.services.data_lifecycle.export import (
     LifecycleExternalActionProvider,
-    OneTimeActionResultStore,
 )
 from tuntun_core.services.identity.subject_revocation import (
     MemorySubjectAuthorityRevocationHandler,
@@ -204,6 +204,28 @@ def _ensure_timer_schema(async_uow_factory: AsyncUnitOfWorkFactory) -> None:
         migration.upgrade()
 
 
+def _ensure_lifecycle_action_result_schema(
+    async_uow_factory: AsyncUnitOfWorkFactory,
+) -> None:
+    engine = async_uow_factory._engine
+    with engine.begin() as connection:
+        if sa.inspect(connection).has_table("lifecycle_action_results"):
+            return
+        if not sa.inspect(connection).has_table("privacy_post_response_jobs"):
+            migration_0007 = importlib.import_module(
+                "apps.core.migrations.versions.0007_privacy_post_response_jobs"
+            )
+            context = MigrationContext.configure(connection)
+            migration_0007.op = Operations(context)  # type: ignore[attr-defined]
+            migration_0007.upgrade()
+        migration_0008 = importlib.import_module(
+            "apps.core.migrations.versions.0008_lifecycle_action_results"
+        )
+        context = MigrationContext.configure(connection)
+        migration_0008.op = Operations(context)  # type: ignore[attr-defined]
+        migration_0008.upgrade()
+
+
 def _build_production_container(
     *,
     tmp_path: Path,
@@ -214,6 +236,7 @@ def _build_production_container(
     privacy_post_response_enabled: bool = False,
 ) -> ProductionContainer:
     _ensure_timer_schema(async_uow_factory)
+    _ensure_lifecycle_action_result_schema(async_uow_factory)
     return ProductionContainer.build(
         configured_state_root=_state_root(tmp_path),
         reachy=_ReachyStartupSafety() if reachy is None else reachy,
@@ -514,7 +537,7 @@ async def test_production_container_exposes_action_memory_runtime_and_facades(
     try:
         keys = task1_test_identity_keys()
         assert type(production.action_memory) is ActionMemoryRuntime
-        assert type(production.action_memory.action_results) is OneTimeActionResultStore
+        assert type(production.action_memory.action_results) is SqlOneTimeActionResultStore
         assert (
             type(production.action_memory.action_proposals._source_evidence)
             is ActionSourceEvidenceService

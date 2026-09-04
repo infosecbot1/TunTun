@@ -1,16 +1,27 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+import hashlib
+import json
+import secrets
+from collections.abc import Callable, Mapping
+from dataclasses import replace
 from datetime import timedelta
+from enum import Enum
+from functools import partial
+from json import JSONDecodeError
 from typing import Protocol, cast
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
+from pydantic import ValidationError
 from sqlalchemy import Engine
+from sqlalchemy.exc import IntegrityError as SqlAlchemyIntegrityError
+from tuntun_contracts.actions import ActionReceipt
 from tuntun_contracts.memory import MemoryReadContext, MemoryRecord
 from tuntun_contracts.policy import AuthContext
 from tuntun_contracts.ports import ClockPort
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+from tuntun_core.adapters.sqlcipher.local_memory import LocalMemoryQueryService
 from tuntun_core.domain.profile import Profile
 from tuntun_core.services.data_lifecycle.deletion import (
     BackupReconciliationResult,
@@ -20,10 +31,14 @@ from tuntun_core.services.data_lifecycle.deletion import (
     ProfileDeletionCommand,
     ProfileDeletionJob,
 )
-from tuntun_core.services.data_lifecycle.export import MemoryExportAuthorization
+from tuntun_core.services.data_lifecycle.export import (
+    ActionResult,
+    MemoryExportAuthorization,
+    _receipt_matches_result,
+    _sanitize_result_filename,
+)
 from tuntun_core.services.identity.subject_revocation import SubjectAuthorityRevocationCascade
-from tuntun_core.services.memory.local import LocalMemoryQueryService
-from tuntun_core.services.storage_time import utc_storage
+from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
 from tuntun_core.services.transactions.identity_uow import IdentityUnitOfWork
 from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
 
@@ -118,6 +133,626 @@ def _table_exists(tx: UnitOfWorkProtocol, table_name: str) -> bool:
         (table_name,),
     ).fetchone()
     return row is not None
+
+
+def _opaque_sql_result_token() -> str:
+    return secrets.token_urlsafe(32)
+
+
+def _token_sha256(token: str) -> str:
+    if type(token) is not str or not 32 <= len(token) <= 128:
+        raise PermissionError("action_result_token_invalid")
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _json_ready(value: object) -> object:
+    if type(value) in {str, int, float, bool} or value is None:
+        return value
+    if type(value) is UUID:
+        return str(value)
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, Mapping):
+        ready: dict[str, object] = {}
+        for key, item in value.items():
+            if type(key) is not str:
+                raise TypeError("action result JSON object keys must be text")
+            ready[key] = _json_ready(item)
+        return ready
+    if type(value) is tuple:
+        return [_json_ready(item) for item in cast(tuple[object, ...], value)]
+    if type(value) is list:
+        return [_json_ready(item) for item in cast(list[object], value)]
+    model_dump = getattr(value, "model_dump", None)
+    if callable(model_dump):
+        return _json_ready(model_dump(mode="json"))
+    raise TypeError("action result document must be JSON compatible")
+
+
+def _json_dumps(value: object) -> str:
+    return json.dumps(
+        _json_ready(value),
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
+def _json_object(value: object, reason: str) -> Mapping[str, object]:
+    if type(value) is not str:
+        raise ValueError(reason)
+    try:
+        decoded = json.loads(value)
+    except JSONDecodeError as exc:
+        raise ValueError(reason) from exc
+    if not isinstance(decoded, Mapping):
+        raise ValueError(reason)
+    return dict(cast(Mapping[str, object], decoded))
+
+
+def _optional_uuid_value(value: object, reason: str) -> UUID | None:
+    return None if value is None else _uuid_field(value, reason)
+
+
+def _optional_int_value(value: object, reason: str) -> int | None:
+    if value is None:
+        return None
+    return _int_field(value, reason)
+
+
+def _receipt_from_action_result_row(row: Mapping[str, object]) -> ActionReceipt:
+    try:
+        return ActionReceipt.model_validate_json(
+            _text_field(row["receipt_json"], "action result receipt row corrupt", maximum=8192),
+            strict=True,
+        )
+    except (TypeError, ValidationError, ValueError) as exc:
+        raise ValueError("action result receipt row corrupt") from exc
+
+
+def _action_result_from_row(row: Mapping[str, object]) -> ActionResult:
+    document = _json_object(row["document_json"], "action result document row corrupt")
+    result = ActionResult(
+        proposal_id=_uuid_field(row["proposal_id"], "action result row corrupt"),
+        idempotency_key=_uuid_field(row["idempotency_key"], "action result row corrupt"),
+        subject_id=_uuid_field(row["subject_id"], "action result row corrupt"),
+        grant_id=_optional_uuid_value(row["grant_id"], "action result row corrupt"),
+        receipt_id=_uuid_field(row["receipt_id"], "action result row corrupt"),
+        receipt=_receipt_from_action_result_row(row),
+        result_id=_uuid_field(row["result_id"], "action result row corrupt"),
+        media_type=_text_field(row["media_type"], "action result row corrupt", maximum=128),
+        cache_control="no-store",
+        document=document,
+        expires_at=parse_utc_storage(
+            _text_field(row["expires_at"], "action result row corrupt", maximum=27)
+        ),
+        memory_id=_optional_uuid_value(row["memory_id"], "action result row corrupt"),
+        memory_version=_optional_int_value(row["memory_version"], "action result row corrupt"),
+        profile_id=_optional_uuid_value(row["profile_id"], "action result row corrupt"),
+        filename=_text_field(row["filename"], "action result row corrupt", maximum=128),
+        token=_text_field(row["token"], "action result row corrupt", maximum=128),
+        content_disposition=_text_field(
+            row["content_disposition"],
+            "action result row corrupt",
+            maximum=180,
+        ),
+    )
+    return result
+
+
+def _text_field(value: object, reason: str, *, maximum: int) -> str:
+    if type(value) is not str or not 1 <= len(value) <= maximum:
+        raise ValueError(reason)
+    return value
+
+
+def _terminal_field(state: str) -> str:
+    if state == "consumed":
+        return "consumed_at"
+    if state == "cancelled":
+        return "cancelled_at"
+    if state == "expired":
+        return "expired_at"
+    raise ValueError("action result terminal state invalid")
+
+
+def _expire_action_result_row_if_due(
+    tx: UnitOfWorkProtocol,
+    row: Mapping[str, object],
+    *,
+    now_text: str,
+) -> Mapping[str, object]:
+    if (
+        row["state"] == "available"
+        and _text_field(
+            row["expires_at"],
+            "action result row corrupt",
+            maximum=27,
+        )
+        <= now_text
+    ):
+        _terminalize_action_result_row(
+            tx,
+            proposal_id=_uuid_field(row["proposal_id"], "action result row corrupt"),
+            state="expired",
+            now_text=now_text,
+        )
+        expired = _row_to_dict(
+            tx.exec_driver_sql(
+                "SELECT * FROM lifecycle_action_results WHERE proposal_id=?",
+                (row["proposal_id"],),
+            ).fetchone()
+        )
+        if expired is None:
+            raise PermissionError("action_result_expired")
+        return expired
+    return row
+
+
+def _terminalize_action_result_row(
+    tx: UnitOfWorkProtocol,
+    *,
+    proposal_id: UUID,
+    state: str,
+    now_text: str,
+) -> str | None:
+    field = _terminal_field(state)
+    token_row = tx.exec_driver_sql(
+        "SELECT token FROM lifecycle_action_results WHERE proposal_id=? AND state='available'",
+        (str(proposal_id),),
+    ).fetchone()
+    if token_row is None:
+        return None
+    token = token_row[0]
+    if token is not None and type(token) is not str:
+        raise ValueError("action result row corrupt")
+    updated = tx.exec_driver_sql(
+        f"UPDATE lifecycle_action_results SET state=?,document_json=NULL,token=NULL,"
+        f"token_sha256=NULL,last_seen_at=?,{field}=? "
+        "WHERE proposal_id=? AND state='available'",
+        (state, now_text, now_text, str(proposal_id)),
+    )
+    if updated.rowcount != 1:
+        return None
+    return token
+
+
+def _prune_terminal_action_result_rows(
+    tx: UnitOfWorkProtocol,
+    *,
+    terminal_retention_limit: int,
+) -> None:
+    count = int(
+        tx.exec_driver_sql(
+            "SELECT COUNT(*) FROM lifecycle_action_results WHERE state<>'available'"
+        ).scalar_one()
+    )
+    excess = count - terminal_retention_limit
+    if excess <= 0:
+        return
+    tx.exec_driver_sql(
+        "DELETE FROM lifecycle_action_results WHERE proposal_id IN ("
+        "SELECT proposal_id FROM lifecycle_action_results WHERE state<>'available' "
+        "ORDER BY COALESCE(consumed_at,cancelled_at,expired_at),proposal_id LIMIT ?"
+        ")",
+        (excess,),
+    )
+
+
+class SqlOneTimeActionResultStore:
+    """SQLCipher-backed C08 one-time result/download boundary."""
+
+    def __init__(
+        self,
+        uow_factory: AsyncUnitOfWorkFactory,
+        *,
+        clock: ClockPort,
+        token_factory: Callable[[], str] = _opaque_sql_result_token,
+        terminal_retention_limit: int = 1024,
+    ) -> None:
+        if type(uow_factory) is not AsyncUnitOfWorkFactory:
+            raise TypeError("SQL action result store requires exact unit-of-work factory")
+        if not callable(getattr(clock, "now", None)):
+            raise TypeError("SQL action result store clock is invalid")
+        if not callable(token_factory):
+            raise TypeError("SQL action result token factory is invalid")
+        if type(terminal_retention_limit) is not int or terminal_retention_limit < 1:
+            raise ValueError("SQL action result tombstone limit must be positive")
+        self._uow_factory = uow_factory
+        self._clock = clock
+        self._token_factory: Callable[[], str] = token_factory
+        self._terminal_retention_limit = terminal_retention_limit
+
+    async def publish_once(self, result: ActionResult) -> ActionResult:
+        published = self._prepare_result_for_storage(result)
+        for _attempt in range(8):
+            token = self._new_token()
+            now_text = utc_storage(self._clock.now())
+            try:
+                async with self._uow_factory() as uow:
+                    row = await uow.run_sync(
+                        partial(
+                            self._publish_once_in_tx,
+                            result=published,
+                            token=token,
+                            now_text=now_text,
+                        )
+                    )
+                    await uow.commit()
+                return _action_result_from_row(row)
+            except SqlAlchemyIntegrityError as exc:
+                if not self._is_token_collision(exc):
+                    raise
+        raise RuntimeError("action_result_token_collision")
+
+    async def recover_token_for_receipt(
+        self,
+        receipt: ActionReceipt,
+        auth: AuthContext,
+    ) -> ActionResult:
+        if type(receipt) is not ActionReceipt:
+            raise PermissionError("action_result_receipt_mismatch")
+        if type(auth) is not AuthContext:
+            raise PermissionError("action_result_token_invalid")
+        now_text = utc_storage(self._clock.now())
+        async with self._uow_factory() as uow:
+            row = await uow.run_sync(
+                lambda tx: self._recover_for_receipt_in_tx(
+                    tx,
+                    receipt,
+                    auth,
+                    now_text=now_text,
+                )
+            )
+            await uow.commit()
+        return _action_result_from_row(row)
+
+    async def consume_authenticated_once(
+        self,
+        token: str,
+        auth: AuthContext,
+        *,
+        receipt: ActionReceipt | None = None,
+    ) -> ActionResult:
+        if type(auth) is not AuthContext:
+            raise PermissionError("action_result_token_invalid")
+        token_hash = _token_sha256(token)
+        now_text = utc_storage(self._clock.now())
+        async with self._uow_factory() as uow:
+            row = await uow.run_sync(
+                lambda tx: self._consume_in_tx(
+                    tx,
+                    token_hash=token_hash,
+                    auth=auth,
+                    receipt=receipt,
+                    now_text=now_text,
+                )
+            )
+            await uow.commit()
+        return _action_result_from_row(row)
+
+    async def cancel_for_logout(self, subject_id: UUID) -> tuple[str, ...]:
+        return await self._cancel_subject(subject_id)
+
+    async def cancel_for_privacy_activation(self, subject_id: UUID) -> tuple[str, ...]:
+        return await self._cancel_subject(subject_id)
+
+    async def cancel_for_disconnect(self, subject_id: UUID) -> tuple[str, ...]:
+        return await self._cancel_subject(subject_id)
+
+    async def cleanup_orphaned_results(self, *, limit: int) -> tuple[str, ...]:
+        if type(limit) is not int or limit < 1:
+            raise ValueError("action result cleanup limit must be positive")
+        now_text = utc_storage(self._clock.now())
+        async with self._uow_factory() as uow:
+            tokens = await uow.run_sync(
+                lambda tx: self._cleanup_expired_in_tx(tx, now_text=now_text, limit=limit)
+            )
+            await uow.commit()
+        return tokens
+
+    def _prepare_result_for_storage(self, result: ActionResult) -> ActionResult:
+        if type(result) is not ActionResult:
+            raise TypeError("action result store requires exact action result")
+        if result.receipt is None or result.receipt_id is None:
+            raise PermissionError("action_result_receipt_required")
+        if not _receipt_matches_result(result.receipt, result):
+            raise PermissionError("action_result_receipt_mismatch")
+        filename = _sanitize_result_filename(result.filename)
+        return replace(
+            result,
+            filename=filename,
+            content_disposition=f'attachment; filename="{filename}"',
+        )
+
+    def _new_token(self) -> str:
+        token = self._token_factory()
+        if type(token) is not str:
+            raise RuntimeError("action_result_token_factory_invalid")
+        try:
+            _token_sha256(token)
+        except PermissionError as exc:
+            raise RuntimeError("action_result_token_factory_invalid") from exc
+        return token
+
+    def _publish_once_in_tx(
+        self,
+        tx: UnitOfWorkProtocol,
+        result: ActionResult,
+        *,
+        token: str,
+        now_text: str,
+    ) -> Mapping[str, object]:
+        receipt = result.receipt
+        receipt_id = result.receipt_id
+        if receipt is None or receipt_id is None:
+            raise PermissionError("action_result_receipt_required")
+        existing = _row_to_dict(
+            tx.exec_driver_sql(
+                "SELECT * FROM lifecycle_action_results WHERE proposal_id=?",
+                (str(result.proposal_id),),
+            ).fetchone()
+        )
+        if existing is not None:
+            row = _expire_action_result_row_if_due(tx, existing, now_text=now_text)
+            if row["state"] != "available":
+                raise PermissionError(f"action_result_{row['state']}")
+            self._require_same_result_key(row, result)
+            tx.exec_driver_sql(
+                "UPDATE lifecycle_action_results SET last_seen_at=? WHERE proposal_id=?",
+                (now_text, str(result.proposal_id)),
+            )
+            refreshed = _row_to_dict(
+                tx.exec_driver_sql(
+                    "SELECT * FROM lifecycle_action_results WHERE proposal_id=?",
+                    (str(result.proposal_id),),
+                ).fetchone()
+            )
+            if refreshed is None:
+                raise PermissionError("action_result_token_unknown")
+            return refreshed
+        tx.exec_driver_sql(
+            "INSERT INTO lifecycle_action_results "
+            "(proposal_id,household_id,action_name,resource_scope,resource_id,"
+            "idempotency_key,subject_id,grant_id,receipt_id,result_id,memory_id,"
+            "memory_version,profile_id,media_type,cache_control,filename,"
+            "content_disposition,document_json,receipt_json,token,token_sha256,state,"
+            "created_at,last_seen_at,expires_at,consumed_at,cancelled_at,expired_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'available',?,?,?,NULL,NULL,NULL)",
+            (
+                str(result.proposal_id),
+                str(receipt.household_id),
+                receipt.action_name,
+                receipt.resource_scope,
+                None if receipt.resource_id is None else str(receipt.resource_id),
+                str(result.idempotency_key),
+                str(result.subject_id),
+                None if result.grant_id is None else str(result.grant_id),
+                str(receipt_id),
+                str(result.result_id),
+                None if result.memory_id is None else str(result.memory_id),
+                result.memory_version,
+                None if result.profile_id is None else str(result.profile_id),
+                result.media_type,
+                result.cache_control,
+                result.filename,
+                result.content_disposition,
+                _json_dumps(result.document),
+                _json_dumps(receipt.model_dump(mode="json")),
+                token,
+                _token_sha256(token),
+                now_text,
+                now_text,
+                utc_storage(result.expires_at),
+            ),
+        )
+        inserted = _row_to_dict(
+            tx.exec_driver_sql(
+                "SELECT * FROM lifecycle_action_results WHERE proposal_id=?",
+                (str(result.proposal_id),),
+            ).fetchone()
+        )
+        if inserted is None:
+            raise PermissionError("action_result_token_unknown")
+        return inserted
+
+    def _recover_for_receipt_in_tx(
+        self,
+        tx: UnitOfWorkProtocol,
+        receipt: ActionReceipt,
+        auth: AuthContext,
+        *,
+        now_text: str,
+    ) -> Mapping[str, object]:
+        row = _row_to_dict(
+            tx.exec_driver_sql(
+                "SELECT * FROM lifecycle_action_results WHERE proposal_id=? AND receipt_id=?",
+                (str(receipt.proposal_id), str(receipt.receipt_id)),
+            ).fetchone()
+        )
+        if row is None:
+            raise PermissionError("action_result_token_unknown")
+        active_row = _expire_action_result_row_if_due(tx, row, now_text=now_text)
+        if active_row["state"] != "available":
+            raise PermissionError(f"action_result_{active_row['state']}")
+        self._require_receipt_and_auth(active_row, receipt, auth)
+        tx.exec_driver_sql(
+            "UPDATE lifecycle_action_results SET last_seen_at=? WHERE proposal_id=?",
+            (now_text, str(receipt.proposal_id)),
+        )
+        refreshed = _row_to_dict(
+            tx.exec_driver_sql(
+                "SELECT * FROM lifecycle_action_results WHERE proposal_id=?",
+                (str(receipt.proposal_id),),
+            ).fetchone()
+        )
+        if refreshed is None:
+            raise PermissionError("action_result_token_unknown")
+        return refreshed
+
+    def _consume_in_tx(
+        self,
+        tx: UnitOfWorkProtocol,
+        *,
+        token_hash: str,
+        auth: AuthContext,
+        receipt: ActionReceipt | None,
+        now_text: str,
+    ) -> Mapping[str, object]:
+        row = _row_to_dict(
+            tx.exec_driver_sql(
+                "SELECT * FROM lifecycle_action_results WHERE token_sha256=?",
+                (token_hash,),
+            ).fetchone()
+        )
+        if row is None:
+            if type(receipt) is ActionReceipt:
+                terminal = _row_to_dict(
+                    tx.exec_driver_sql(
+                        "SELECT * FROM lifecycle_action_results "
+                        "WHERE proposal_id=? AND receipt_id=?",
+                        (str(receipt.proposal_id), str(receipt.receipt_id)),
+                    ).fetchone()
+                )
+                if terminal is not None and terminal["state"] != "available":
+                    raise PermissionError(f"action_result_{terminal['state']}")
+            raise PermissionError("action_result_token_unknown")
+        active_row = _expire_action_result_row_if_due(tx, row, now_text=now_text)
+        if active_row["state"] != "available":
+            raise PermissionError(f"action_result_{active_row['state']}")
+        if type(receipt) is not ActionReceipt:
+            raise PermissionError("action_result_receipt_mismatch")
+        self._require_receipt_and_auth(active_row, receipt, auth)
+        result = _action_result_from_row(active_row)
+        token = _terminalize_action_result_row(
+            tx,
+            proposal_id=result.proposal_id,
+            state="consumed",
+            now_text=now_text,
+        )
+        if token is None:
+            raise PermissionError("action_result_consumed")
+        _prune_terminal_action_result_rows(
+            tx,
+            terminal_retention_limit=self._terminal_retention_limit,
+        )
+        return active_row
+
+    async def _cancel_subject(self, subject_id: UUID) -> tuple[str, ...]:
+        if type(subject_id) is not UUID:
+            raise TypeError("action result cancellation subject must be exact UUID")
+        now_text = utc_storage(self._clock.now())
+        async with self._uow_factory() as uow:
+            tokens = await uow.run_sync(
+                lambda tx: self._cancel_subject_in_tx(
+                    tx,
+                    subject_id=subject_id,
+                    now_text=now_text,
+                )
+            )
+            await uow.commit()
+        return tokens
+
+    def _cancel_subject_in_tx(
+        self,
+        tx: UnitOfWorkProtocol,
+        *,
+        subject_id: UUID,
+        now_text: str,
+    ) -> tuple[str, ...]:
+        rows = tx.exec_driver_sql(
+            "SELECT proposal_id,token FROM lifecycle_action_results "
+            "WHERE state='available' AND subject_id=? ORDER BY created_at,proposal_id",
+            (str(subject_id),),
+        ).fetchall()
+        tokens: list[str] = []
+        for row in rows:
+            proposal_id = _uuid_field(row[0], "action result row corrupt")
+            token = _terminalize_action_result_row(
+                tx,
+                proposal_id=proposal_id,
+                state="cancelled",
+                now_text=now_text,
+            )
+            if token is not None:
+                tokens.append(token)
+        _prune_terminal_action_result_rows(
+            tx,
+            terminal_retention_limit=self._terminal_retention_limit,
+        )
+        return tuple(tokens)
+
+    def _cleanup_expired_in_tx(
+        self,
+        tx: UnitOfWorkProtocol,
+        *,
+        now_text: str,
+        limit: int,
+    ) -> tuple[str, ...]:
+        rows = tx.exec_driver_sql(
+            "SELECT proposal_id,token FROM lifecycle_action_results "
+            "WHERE state='available' AND expires_at<=? ORDER BY expires_at,proposal_id LIMIT ?",
+            (now_text, limit),
+        ).fetchall()
+        tokens: list[str] = []
+        for row in rows:
+            proposal_id = _uuid_field(row[0], "action result row corrupt")
+            token = _terminalize_action_result_row(
+                tx,
+                proposal_id=proposal_id,
+                state="expired",
+                now_text=now_text,
+            )
+            if token is not None:
+                tokens.append(token)
+        _prune_terminal_action_result_rows(
+            tx,
+            terminal_retention_limit=self._terminal_retention_limit,
+        )
+        return tuple(tokens)
+
+    @staticmethod
+    def _require_same_result_key(row: Mapping[str, object], result: ActionResult) -> None:
+        if (
+            _uuid_field(row["proposal_id"], "action result row corrupt") != result.proposal_id
+            or _uuid_field(row["idempotency_key"], "action result row corrupt")
+            != result.idempotency_key
+            or _uuid_field(row["subject_id"], "action result row corrupt") != result.subject_id
+        ):
+            raise PermissionError("action_result_binding_mismatch")
+        stored_grant = _optional_uuid_value(row["grant_id"], "action result row corrupt")
+        if stored_grant != result.grant_id:
+            raise PermissionError("action_result_grant_mismatch")
+
+    @staticmethod
+    def _require_receipt_and_auth(
+        row: Mapping[str, object],
+        receipt: ActionReceipt,
+        auth: AuthContext,
+    ) -> None:
+        stored_receipt = _receipt_from_action_result_row(row)
+        if stored_receipt != receipt:
+            raise PermissionError("action_result_receipt_mismatch")
+        subject_id = _uuid_field(row["subject_id"], "action result row corrupt")
+        if auth.subject_id != subject_id:
+            raise PermissionError("action_result_auth_mismatch")
+        grant_id = _optional_uuid_value(row["grant_id"], "action result row corrupt")
+        if grant_id is not None and auth.grant_id != grant_id:
+            raise PermissionError("action_result_grant_mismatch")
+        binding = auth.binding
+        if (
+            binding.proposal_id != stored_receipt.proposal_id
+            or binding.idempotency_key != stored_receipt.idempotency_key
+            or binding.household_id != stored_receipt.household_id
+            or binding.action_name != stored_receipt.action_name
+            or binding.resource_id != stored_receipt.resource_id
+        ):
+            raise PermissionError("action_result_auth_mismatch")
+
+    @staticmethod
+    def _is_token_collision(error: SqlAlchemyIntegrityError) -> bool:
+        original = getattr(error, "orig", error)
+        return "lifecycle_action_results.token_sha256" in str(original)
 
 
 def _mark_deletion_job_tombstone_pending(
@@ -218,8 +853,8 @@ def _close_profile_deletion_inventories(
     if _table_exists(tx, "action_proposals"):
         tx.exec_driver_sql(
             "UPDATE action_proposals SET status='expired' "
-            "WHERE household_id=? AND subject_id=? AND status='pending'",
-            (str(household_id), str(profile_id)),
+            "WHERE household_id=? AND subject_id=? AND status='pending' AND id<>?",
+            (str(household_id), str(profile_id), str(proposal_id)),
         )
     if _table_exists(tx, "memory_records"):
         tx.exec_driver_sql(
@@ -244,9 +879,10 @@ def _close_profile_deletion_inventories(
         )
     if _table_exists(tx, "timers"):
         tx.exec_driver_sql(
-            "UPDATE timers SET state='cancelled',version=version+1,terminal_at=?,"
+            "UPDATE timers SET state='cancelled',version=version+1,claim_id=NULL,"
+            "claimed_at=NULL,announcement_receipt_id=NULL,terminal_at=?,"
             "cancel_idempotency_key=? "
-            "WHERE household_id=? AND subject_id=? AND state='scheduled'",
+            "WHERE household_id=? AND subject_id=? AND state IN ('scheduled','announcing')",
             (
                 now_text,
                 str(_timer_cancel_idempotency_key(profile_id, idempotency_key)),
@@ -261,6 +897,8 @@ def _open_action_claim_ids_for_profile(
     *,
     household_id: UUID,
     profile_id: UUID,
+    preserved_proposal_id: UUID,
+    preserved_grant_id: UUID | None,
 ) -> tuple[UUID, ...]:
     if not _table_exists(tx, "action_execution_claims") or not _table_exists(
         tx,
@@ -272,8 +910,14 @@ def _open_action_claim_ids_for_profile(
         "JOIN action_proposals AS proposals ON proposals.id=claims.proposal_id "
         "WHERE proposals.household_id=? AND proposals.subject_id=? "
         "AND claims.state IN ('pending','sent','ambiguous') "
+        "AND NOT (claims.proposal_id=? AND claims.grant_id=?) "
         "ORDER BY claims.created_at,claims.id",
-        (str(household_id), str(profile_id)),
+        (
+            str(household_id),
+            str(profile_id),
+            str(preserved_proposal_id),
+            "" if preserved_grant_id is None else str(preserved_grant_id),
+        ),
     ).fetchall()
     return tuple(
         _uuid_field(
@@ -564,6 +1208,7 @@ class SqlProfileDataDestroyer:
                     identity_uow,
                     current,
                     now,
+                    auth,
                 )
 
                 def fence_and_close(tx: UnitOfWorkProtocol) -> None:
@@ -610,6 +1255,7 @@ class SqlProfileDataDestroyer:
                 identity_uow,
                 current,
                 now,
+                auth,
             )
             await uow.run_sync(
                 lambda tx: _close_profile_deletion_inventories(
@@ -630,12 +1276,15 @@ class SqlProfileDataDestroyer:
         uow: IdentityUnitOfWork,
         current: Profile,
         now: object,
+        auth: AuthContext,
     ) -> None:
         claim_ids = await uow.run_sync(
             lambda tx: _open_action_claim_ids_for_profile(
                 tx,
                 household_id=current.household_id,
                 profile_id=current.id,
+                preserved_proposal_id=auth.binding.proposal_id,
+                preserved_grant_id=auth.grant_id,
             )
         )
         if not claim_ids:
@@ -914,6 +1563,7 @@ __all__ = [
     "SqlManagedBackupCatalog",
     "SqlMemoryBodyDecryptor",
     "SqlMemoryExportProjectionPolicy",
+    "SqlOneTimeActionResultStore",
     "SqlProfileDataDestroyer",
     "SqlProfileDeletionJobRepository",
     "SqlProfileExportSource",

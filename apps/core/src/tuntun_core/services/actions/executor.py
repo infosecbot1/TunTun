@@ -648,7 +648,47 @@ class ActionMutationCoordinator:
             raise PermissionError("action_proposal_row_invalid")
         existing = await uow.action_receipts.get_optional_by_proposal(proposal_id)
         if existing is not None:
-            auth = _require_exact_auth_context(
+            exact = self._executor.require_exact_receipt(proposal.validated, existing)
+            if proposal.status != "executed" or proposal.execution_receipt_id != exact.receipt_id:
+                raise PermissionError("action_proposal_receipt_mismatch")
+            claims = getattr(uow, "action_execution_claims", None)
+            if claims is not None:
+                claim = await cast(
+                    _ActionExecutionClaimRepositoryPort,
+                    claims,
+                ).get_by_proposal(proposal_id)
+                if claim is not None:
+                    exact_claim = self._require_exact_claim(
+                        claim,
+                        proposal_id=proposal_id,
+                    )
+                    if (
+                        exact_claim.state != "succeeded"
+                        or exact_claim.receipt_id != exact.receipt_id
+                    ):
+                        raise PermissionError("action_execution_claim_receipt_mismatch")
+                    if exact_claim.grant_id == grant_id:
+                        _require_exact_auth_context(
+                            await self._authentication.require_consumed_context_in_uow(
+                                uow,
+                                grant_id,
+                                proposal.validated.binding,
+                            ),
+                            grant_id=grant_id,
+                            binding=proposal.validated.binding,
+                        )
+                    else:
+                        _require_exact_auth_context(
+                            await self._authentication.consume_in_uow(
+                                uow,
+                                grant_id,
+                                proposal.validated.binding,
+                            ),
+                            grant_id=grant_id,
+                            binding=proposal.validated.binding,
+                        )
+                    return exact
+            _require_exact_auth_context(
                 await self._authentication.consume_in_uow(
                     uow,
                     grant_id,
@@ -657,9 +697,6 @@ class ActionMutationCoordinator:
                 grant_id=grant_id,
                 binding=proposal.validated.binding,
             )
-            exact = self._executor.require_exact_receipt(proposal.validated, existing)
-            if proposal.status != "executed" or proposal.execution_receipt_id != exact.receipt_id:
-                raise PermissionError("action_proposal_receipt_mismatch")
             return exact
         claims = getattr(uow, "action_execution_claims", None)
         if claims is not None:
