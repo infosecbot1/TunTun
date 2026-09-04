@@ -9,6 +9,7 @@ from uuid import UUID
 
 from pydantic import AwareDatetime, Field, field_validator, model_validator
 from tuntun_contracts.base import (
+    Commitment,
     ContractModel,
     ContractParseError,
     canonical_bytes,
@@ -17,7 +18,7 @@ from tuntun_contracts.base import (
     validate_canonical_base64,
 )
 from tuntun_contracts.commitments import commit_private
-from tuntun_core.services.providers.route_authorization import PrivacyReceiptBindingV1
+from tuntun_contracts.provider import RouteAuthorization, RouteAuthorizationRequest
 from tuntun_core.services.storage_time import utc_storage
 from tuntun_core.services.transactions.protocols import (
     AsyncUnitOfWorkProtocol,
@@ -49,13 +50,43 @@ class Clock(Protocol):
     def now(self) -> datetime: ...
 
 
+class PrivacyRouteReceiptVerifier(Protocol):
+    async def require_route_in_uow(
+        self,
+        uow: AsyncUnitOfWorkProtocol,
+        request: RouteAuthorizationRequest,
+    ) -> PrivacyRouteReceiptV1: ...
+
+    def require_route_in_transaction(
+        self,
+        transaction: UnitOfWorkProtocol,
+        route: RouteAuthorization,
+        now: datetime,
+    ) -> PrivacyRouteReceiptV1: ...
+
+
 class PrivacyRouteReceiptConflict(RuntimeError):
     """A route receipt id already belongs to different immutable evidence."""
+
+
+class PrivacyReceiptBindingV1(ContractModel):
+    schema_version: Literal["tuntun.privacy-receipt-binding.v1"]
+    receipt_id: UUID
+    turn_id: UUID
+    active: Literal[True]
+    expires_at: AwareDatetime
 
 
 @dataclass(frozen=True, slots=True)
 class PrivacyRouteReceiptDraft:
     receipt_id: UUID
+    request_id: UUID
+    attempt_id: UUID
+    purpose: Literal["cloud_stt", "cloud_reasoning", "cloud_tts"]
+    budget_category: Literal["stt", "llm", "tts"]
+    household_id: UUID
+    subject_id: UUID | None
+    session_id: UUID
     turn_id: UUID
     correlation_id: UUID
     identity_mode: str
@@ -65,6 +96,9 @@ class PrivacyRouteReceiptDraft:
     maximum_outbound_sensitivity: str
     provider: str
     model: str
+    request_commitment: Commitment
+    max_input_bytes: int
+    max_input_units: int
     prompt_bundle_sha256: str
     policy_version: str
     model_manifest_sha256: str
@@ -80,8 +114,22 @@ class PrivacyRouteReceiptDraft:
 
     def __post_init__(self) -> None:
         _require_uuid(self.receipt_id, "privacy route receipt id must be exact UUID")
+        _require_uuid(self.request_id, "privacy route request id must be exact UUID")
+        _require_uuid(self.attempt_id, "privacy route attempt id must be exact UUID")
+        _require_uuid(self.household_id, "privacy route household id must be exact UUID")
+        if self.subject_id is not None and type(self.subject_id) is not UUID:
+            raise TypeError("privacy route subject id must be exact UUID or None")
+        _require_uuid(self.session_id, "privacy route session id must be exact UUID")
         _require_uuid(self.turn_id, "privacy route turn id must be exact UUID")
         _require_uuid(self.correlation_id, "privacy route correlation id must be exact UUID")
+        if self.correlation_id != self.request_id:
+            raise ValueError("privacy route correlation id must match request id")
+        if type(self.request_commitment) is not Commitment:
+            raise TypeError("privacy route request commitment must be exact Commitment")
+        if type(self.max_input_bytes) is not int or not 1 <= self.max_input_bytes <= 8_388_608:
+            raise ValueError("privacy route max input bytes is invalid")
+        if type(self.max_input_units) is not int or self.max_input_units < 1:
+            raise ValueError("privacy route max input units is invalid")
         if type(self.store) is not bool or self.store:
             raise ValueError("privacy route receipt requires provider store false")
         if type(self.memory_item_count) is not int or self.memory_item_count < 0:
@@ -103,6 +151,13 @@ class PrivacyRouteReceiptDraft:
 class PrivacyRouteReceiptV1(ContractModel):
     schema_version: Literal["tuntun.privacy-route-receipt.v1"]
     receipt_id: UUID
+    request_id: UUID
+    attempt_id: UUID
+    purpose: Literal["cloud_stt", "cloud_reasoning", "cloud_tts"]
+    budget_category: Literal["stt", "llm", "tts"]
+    household_id: UUID
+    subject_id: UUID | None
+    session_id: UUID
     turn_id: UUID
     correlation_id: UUID
     identity_mode: Annotated[str, Field(min_length=1, max_length=64)]
@@ -119,8 +174,11 @@ class PrivacyRouteReceiptV1(ContractModel):
         "sensitive",
         "restricted",
     ]
-    provider: Annotated[str, Field(min_length=1, max_length=64)]
+    provider: Literal["openai", "qwen"]
     model: Annotated[str, Field(min_length=1, max_length=128)]
+    request_commitment: Commitment
+    max_input_bytes: Annotated[int, Field(ge=1, le=8_388_608)]
+    max_input_units: Annotated[int, Field(ge=1)]
     prompt_bundle_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     policy_version: Annotated[str, Field(min_length=1, max_length=128)]
     model_manifest_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
@@ -167,6 +225,8 @@ class PrivacyRouteReceiptV1(ContractModel):
 
     @model_validator(mode="after")
     def exact_privacy_shape(self) -> Self:
+        if self.correlation_id != self.request_id:
+            raise ValueError("privacy route receipt correlation mismatch")
         if self.memory_item_count == 0 and self.memory_item_types:
             raise ValueError("privacy route receipt memory shape invalid")
         if self.memory_item_count > 0 and not self.memory_item_types:
@@ -272,21 +332,77 @@ class PrivacyRouteReceiptRepository:
         _require_uuid(receipt_id, "privacy route receipt id must be exact UUID")
         _require_uuid(turn_id, "privacy route turn id must be exact UUID")
         now = _trusted_now(self._clock)
+        raw, legacy_raw = await uow.run_sync(
+            lambda transaction: self._select_active_raw_in_transaction(transaction, receipt_id)
+        )
+        return self._parse_active_receipt(raw, legacy_raw, receipt_id, turn_id, now)
 
-        def load_pair(transaction: UnitOfWorkProtocol) -> tuple[str | None, str | None]:
-            return (
-                _select_text_setting(transaction, _full_key(receipt_id)),
-                _select_text_setting(transaction, _legacy_key(receipt_id)),
-            )
+    async def require_route_in_uow(
+        self,
+        uow: AsyncUnitOfWorkProtocol,
+        request: RouteAuthorizationRequest,
+    ) -> PrivacyRouteReceiptV1:
+        if type(request) is not RouteAuthorizationRequest:
+            raise TypeError("route authorization request must be exact")
+        receipt = await self.require_active_in_uow(
+            uow,
+            request.privacy_receipt_id,
+            request.turn_id,
+        )
+        _require_route_binding(receipt, request)
+        return receipt
 
-        raw, legacy_raw = await uow.run_sync(load_pair)
+    def require_route_in_transaction(
+        self,
+        transaction: UnitOfWorkProtocol,
+        route: RouteAuthorization,
+        now: datetime,
+    ) -> PrivacyRouteReceiptV1:
+        if type(route) is not RouteAuthorization:
+            raise TypeError("route authorization must be exact")
+        receipt = self._require_active_in_transaction(
+            transaction,
+            route.privacy_receipt_id,
+            route.turn_id,
+            _trusted_datetime(now, "privacy route receipt validation time must be aware UTC"),
+        )
+        _require_route_binding(receipt, route)
+        return receipt
+
+    def _require_active_in_transaction(
+        self,
+        transaction: UnitOfWorkProtocol,
+        receipt_id: UUID,
+        turn_id: UUID,
+        now: datetime,
+    ) -> PrivacyRouteReceiptV1:
+        raw, legacy_raw = self._select_active_raw_in_transaction(transaction, receipt_id)
+        return self._parse_active_receipt(raw, legacy_raw, receipt_id, turn_id, now)
+
+    def _select_active_raw_in_transaction(
+        self,
+        transaction: UnitOfWorkProtocol,
+        receipt_id: UUID,
+    ) -> tuple[str, str]:
+        raw = _select_text_setting(transaction, _full_key(receipt_id))
         if raw is None:
             raise PermissionError("privacy_route_receipt_binding")
+        legacy_raw = _select_text_setting(transaction, _legacy_key(receipt_id))
+        if legacy_raw is None:
+            raise PermissionError("privacy_route_receipt_inactive")
+        return raw, legacy_raw
+
+    def _parse_active_receipt(
+        self,
+        raw: str,
+        legacy_raw: str,
+        receipt_id: UUID,
+        turn_id: UUID,
+        now: datetime,
+    ) -> PrivacyRouteReceiptV1:
         receipt = self._parse_full_receipt(raw)
         if receipt.receipt_id != receipt_id or receipt.turn_id != turn_id:
             raise PermissionError("privacy_route_receipt_binding")
-        if legacy_raw is None:
-            raise PermissionError("privacy_route_receipt_inactive")
         legacy = _parse_legacy_receipt(legacy_raw)
         if (
             legacy.receipt_id != receipt_id
@@ -406,6 +522,42 @@ class PrivacyRouteReceiptRepository:
             raise PrivacyRouteReceiptConflict("privacy_route_receipt_collision")
 
 
+def _require_route_binding(
+    receipt: PrivacyRouteReceiptV1,
+    route: RouteAuthorization | RouteAuthorizationRequest,
+) -> None:
+    if (
+        receipt.receipt_id != route.privacy_receipt_id
+        or receipt.request_id != route.request_id
+        or receipt.attempt_id != route.attempt_id
+        or receipt.purpose != route.purpose
+        or receipt.budget_category != _budget_category(route.purpose)
+        or receipt.household_id != route.household_id
+        or receipt.subject_id != route.subject_id
+        or receipt.session_id != route.session_id
+        or receipt.turn_id != route.turn_id
+        or receipt.provider != route.provider
+        or receipt.model != route.model
+        or receipt.request_commitment != route.request_commitment
+        or receipt.max_input_bytes != route.max_input_bytes
+        or receipt.max_input_units != route.max_input_units
+        or receipt.consent_receipt_ids != route.consent_receipt_ids
+        or receipt.budget_reservation_id != route.budget_reservation_id
+        or receipt.maximum_outbound_sensitivity != route.maximum_sensitivity.value
+    ):
+        raise PermissionError("privacy_route_receipt_binding")
+
+
+def _budget_category(purpose: str) -> Literal["stt", "llm", "tts"]:
+    if purpose == "cloud_stt":
+        return "stt"
+    if purpose == "cloud_reasoning":
+        return "llm"
+    if purpose == "cloud_tts":
+        return "tts"
+    raise ValueError("privacy route receipt purpose is invalid")
+
+
 def _receipt_mapping(
     draft: PrivacyRouteReceiptDraft,
     *,
@@ -414,6 +566,13 @@ def _receipt_mapping(
     return {
         "schema_version": _ROUTE_RECEIPT_SCHEMA,
         "receipt_id": draft.receipt_id,
+        "request_id": draft.request_id,
+        "attempt_id": draft.attempt_id,
+        "purpose": draft.purpose,
+        "budget_category": draft.budget_category,
+        "household_id": draft.household_id,
+        "subject_id": draft.subject_id,
+        "session_id": draft.session_id,
         "turn_id": draft.turn_id,
         "correlation_id": draft.correlation_id,
         "identity_mode": draft.identity_mode,
@@ -423,6 +582,9 @@ def _receipt_mapping(
         "maximum_outbound_sensitivity": draft.maximum_outbound_sensitivity,
         "provider": draft.provider,
         "model": draft.model,
+        "request_commitment": draft.request_commitment.model_dump(mode="python"),
+        "max_input_bytes": draft.max_input_bytes,
+        "max_input_units": draft.max_input_units,
         "prompt_bundle_sha256": draft.prompt_bundle_sha256,
         "policy_version": draft.policy_version,
         "model_manifest_sha256": draft.model_manifest_sha256,

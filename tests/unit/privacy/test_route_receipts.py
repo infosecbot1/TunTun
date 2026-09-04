@@ -8,13 +8,13 @@ from uuid import UUID
 
 import pytest
 import pytest_asyncio
-from tuntun_contracts.base import parse_contract_json
+from tuntun_contracts.base import Commitment, parse_contract_json
 from tuntun_core.services.privacy.route_receipts import (
+    PrivacyReceiptBindingV1,
     PrivacyRouteReceiptConflict,
     PrivacyRouteReceiptDraft,
     PrivacyRouteReceiptRepository,
 )
-from tuntun_core.services.providers.route_authorization import PrivacyReceiptBindingV1
 
 from tests.unit.privacy.sqlcipher_support import (
     SqlcipherDatabase,
@@ -39,10 +39,18 @@ async def route_database(tmp_path: Path) -> AsyncIterator[SqlcipherDatabase]:
 
 
 def _draft(index: int, *, turn_id: UUID | None = None) -> PrivacyRouteReceiptDraft:
+    request_id = UUID(int=33_000 + index)
     return PrivacyRouteReceiptDraft(
         receipt_id=UUID(int=31_000 + index),
+        request_id=request_id,
+        attempt_id=UUID(int=37_000 + index),
+        purpose="cloud_reasoning",
+        budget_category="llm",
+        household_id=UUID(int=38_000 + index),
+        subject_id=UUID(int=39_000 + index),
+        session_id=UUID(int=40_000 + index),
         turn_id=turn_id or UUID(int=32_000 + index),
-        correlation_id=UUID(int=33_000 + index),
+        correlation_id=request_id,
         identity_mode="verified_subject",
         identity_confidence_band="high",
         language_mode="en",
@@ -50,6 +58,13 @@ def _draft(index: int, *, turn_id: UUID | None = None) -> PrivacyRouteReceiptDra
         maximum_outbound_sensitivity="household",
         provider="openai",
         model="gpt-5.4-mini",
+        request_commitment=Commitment(
+            algorithm="HMAC-SHA-256",
+            key_id="route-hmac-v1",
+            value_b64="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        ),
+        max_input_bytes=32_000,
+        max_input_units=8_000,
         prompt_bundle_sha256="a" * 64,
         policy_version="c11-production-privacy-v1",
         model_manifest_sha256="b" * 64,

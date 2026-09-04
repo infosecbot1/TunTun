@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -17,7 +17,8 @@ from tuntun_contracts.base import Commitment, Sensitivity
 from tuntun_contracts.provider import RouteAuthorizationRequest, RouteConsumption
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
 from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
-from tuntun_testing.fake_clock import FakeClock
+from tuntun_core.services.providers.route_authorization import QwenRouteActivationBindingV1
+from tuntun_testing.fake_clock import FakeClock  # type: ignore[import-untyped]
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,7 +52,9 @@ def route_database(tmp_path: Path) -> Iterator[RouteDatabase]:
 
 
 @pytest_asyncio.fixture
-async def route_uow_factory(route_database: RouteDatabase) -> Iterator[AsyncUnitOfWorkFactory]:
+async def route_uow_factory(
+    route_database: RouteDatabase,
+) -> AsyncIterator[AsyncUnitOfWorkFactory]:
     factory = AsyncUnitOfWorkFactory(route_database.engine)
     try:
         yield factory
@@ -120,7 +123,7 @@ class PrerequisitesFake:
         self.call_log: list[str] = []
         self.authorization_checks = 0
         self.transaction_checks = 0
-        self.qwen_activation: object | None = None
+        self.qwen_activation: QwenRouteActivationBindingV1 | None = None
         self.on_consent: Callable[[], None] | None = None
         self.on_authorization_barrier: Callable[[], None] | None = None
         self.on_consumption_barrier: Callable[[], None] | None = None
@@ -181,13 +184,12 @@ class PrerequisitesFake:
     async def require_privacy_receipt(
         self,
         uow: object,
-        receipt_id: UUID,
-        turn_id: UUID,
+        request: RouteAuthorizationRequest,
     ) -> None:
         del uow
         self.call_log.append("privacy")
         self._deny_if("privacy")
-        if (receipt_id, turn_id) != self.privacy_scope:
+        if (request.privacy_receipt_id, request.turn_id) != self.privacy_scope:
             raise PermissionError("route_invalidated:privacy")
 
     async def require_provider_review(
@@ -209,8 +211,8 @@ class PrerequisitesFake:
         provider: str,
         model: str,
         purpose: str,
-        expected: object | None = None,
-    ) -> object | None:
+        expected: QwenRouteActivationBindingV1 | None = None,
+    ) -> QwenRouteActivationBindingV1 | None:
         del uow, model, purpose
         self.call_log.append("provider_activation")
         self._deny_if("qwen_activation")

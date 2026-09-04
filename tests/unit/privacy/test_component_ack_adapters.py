@@ -8,6 +8,8 @@ from tuntun_core.services.privacy.component_reconciliation import (
     PrivacyComponentAckReceipt,
     PrivacyComponentAckRequest,
 )
+from tuntun_core.workflows.ephemeral_turn_context import EphemeralTurnContext
+from tuntun_core.workflows.turn_lifecycle import TurnLifecycleRegistry
 
 
 class _DiscardTarget:
@@ -47,6 +49,41 @@ async def test_discarding_ack_adapter_discards_turn_and_returns_exact_receipt() 
     assert receipt.authority_generation == request.authority_generation
     assert receipt.idempotency_key == request.idempotency_key
     assert await adapter.acknowledge_privacy_component(request) == receipt
+
+
+@pytest.mark.asyncio
+async def test_discarding_ack_adapter_repeated_ephemeral_discard_is_idempotent() -> None:
+    target: EphemeralTurnContext[dict[str, object]] = EphemeralTurnContext()
+    request = _request("ephemeral")
+    turn_id = request.turn_id
+    assert turn_id is not None
+    target.put(turn_id, {"private": "removed"})
+    adapter = DiscardingPrivacyAckAdapter("ephemeral", target)
+
+    first = await adapter.acknowledge_privacy_component(request)
+    second = await adapter.acknowledge_privacy_component(request)
+
+    assert second == first
+    assert not target.contains(turn_id)
+    assert target.count() == 0
+
+
+@pytest.mark.asyncio
+async def test_discarding_ack_adapter_repeated_lifecycle_discard_is_idempotent() -> None:
+    target = TurnLifecycleRegistry()
+    request = _request("graph")
+    turn_id = request.turn_id
+    assert turn_id is not None
+    target.begin(turn_id)
+    target.mark_start_attempted(turn_id)
+    adapter = DiscardingPrivacyAckAdapter("graph", target)
+
+    first = await adapter.acknowledge_privacy_component(request)
+    second = await adapter.acknowledge_privacy_component(request)
+
+    assert second == first
+    assert not target.contains(turn_id)
+    assert target.count() == 0
 
 
 @pytest.mark.asyncio

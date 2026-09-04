@@ -3,21 +3,32 @@ from __future__ import annotations
 import asyncio
 import hashlib
 from datetime import datetime, timedelta
+from typing import Literal, cast
 from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import event
-from tuntun_contracts.base import canonical_bytes, canonical_mapping_bytes, parse_contract_json
+from tuntun_contracts.base import (
+    Commitment,
+    Sensitivity,
+    canonical_bytes,
+    canonical_mapping_bytes,
+    parse_contract_json,
+)
 from tuntun_contracts.budget import LlmUsageUnits, SttUsageUnits, TtsUsageUnits
 from tuntun_contracts.provider import RouteAuthorizationRequest, RouteConsumption
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+from tuntun_core.services.privacy.route_receipts import (
+    PrivacyReceiptBindingV1,
+    PrivacyRouteReceiptDraft,
+    PrivacyRouteReceiptRepository,
+)
 from tuntun_core.services.providers.review import (
     OpenAIProviderHardLimitV1,
     ProviderReviewV1,
     RuntimeProviderIdentity,
 )
 from tuntun_core.services.providers.route_authorization import (
-    PrivacyReceiptBindingV1,
     QwenRouteActivationBindingV1,
     RouteAuthorizationEnvelopeV1,
     RouteAuthorizationService,
@@ -28,11 +39,14 @@ from tuntun_core.services.transactions.protocols import (
     AsyncUnitOfWorkProtocol,
     UnitOfWorkProtocol,
 )
-from tuntun_testing.fake_clock import FakeClock
+from tuntun_testing.fake_clock import FakeClock  # type: ignore[import-untyped]
 
 from tests.fixtures.provider_routes import PrerequisitesFake, RouteDatabase
 
 pytest_plugins = ("tests.fixtures.provider_routes",)
+
+_PRIVACY_ROUTE_HMAC_ROOT = bytes(range(32))
+_PRIVACY_ROUTE_HMAC_KEY_ID = "privacy-route-hmac-v1"
 
 
 async def _stored_envelope(
@@ -250,6 +264,9 @@ async def _seed_sql_route_prerequisites(
     factory: AsyncUnitOfWorkFactory,
     request: RouteAuthorizationRequest,
     route_clock: FakeClock,
+    *,
+    seed_privacy_legacy: bool = False,
+    seed_privacy_full: bool = True,
 ) -> None:
     now = route_clock.now()
     timestamp = now.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
@@ -262,6 +279,7 @@ async def _seed_sql_route_prerequisites(
         expires_at=now + timedelta(minutes=5),
     )
     review = _openai_review(now)
+    usage: LlmUsageUnits | SttUsageUnits | TtsUsageUnits
     if request.purpose == "cloud_stt":
         category = "stt"
         usage = SttUsageUnits(category="stt", audio_millis=request.max_input_units)
@@ -312,14 +330,15 @@ async def _seed_sql_route_prerequisites(
                 timestamp,
             ),
         )
-        transaction.exec_driver_sql(
-            "INSERT INTO runtime_settings(key,value_json,version,updated_at) VALUES(?,?,1,?)",
-            (
-                f"privacy.receipt.{request.privacy_receipt_id}",
-                canonical_bytes(privacy).decode("utf-8"),
-                timestamp,
-            ),
-        )
+        if seed_privacy_legacy:
+            transaction.exec_driver_sql(
+                "INSERT INTO runtime_settings(key,value_json,version,updated_at) VALUES(?,?,1,?)",
+                (
+                    f"privacy.receipt.{request.privacy_receipt_id}",
+                    canonical_bytes(privacy).decode("utf-8"),
+                    timestamp,
+                ),
+            )
         transaction.exec_driver_sql(
             "INSERT INTO runtime_settings(key,value_json,version,updated_at) "
             "VALUES('provider.review.openai',?,1,?)",
@@ -360,6 +379,83 @@ async def _seed_sql_route_prerequisites(
     async with factory() as uow:
         await uow.run_sync(seed)
         await uow.commit()
+    if seed_privacy_full:
+        await _record_sql_privacy_route_receipt(factory, request, route_clock)
+
+
+def _sql_privacy_route_receipts(
+    factory: AsyncUnitOfWorkFactory,
+    route_clock: FakeClock,
+) -> PrivacyRouteReceiptRepository:
+    return PrivacyRouteReceiptRepository(
+        factory,
+        clock=route_clock,
+        receipt_hmac_root=_PRIVACY_ROUTE_HMAC_ROOT,
+        receipt_hmac_key_id=_PRIVACY_ROUTE_HMAC_KEY_ID,
+    )
+
+
+async def _record_sql_privacy_route_receipt(
+    factory: AsyncUnitOfWorkFactory,
+    request: RouteAuthorizationRequest,
+    route_clock: FakeClock,
+    *,
+    bound_request: RouteAuthorizationRequest | None = None,
+    budget_category: Literal["stt", "llm", "tts"] | None = None,
+) -> None:
+    repository = _sql_privacy_route_receipts(factory, route_clock)
+    bound = bound_request or request
+    await repository.record_once(
+        PrivacyRouteReceiptDraft(
+            receipt_id=request.privacy_receipt_id,
+            request_id=bound.request_id,
+            attempt_id=bound.attempt_id,
+            purpose=bound.purpose,
+            budget_category=budget_category or _privacy_budget_category(bound.purpose),
+            household_id=bound.household_id,
+            subject_id=bound.subject_id,
+            session_id=bound.session_id,
+            turn_id=bound.turn_id,
+            correlation_id=bound.request_id,
+            identity_mode="verified_subject",
+            identity_confidence_band="high",
+            language_mode="en",
+            removed_categories=("session_label",),
+            maximum_outbound_sensitivity=bound.maximum_sensitivity.value,
+            provider=bound.provider,
+            model=bound.model,
+            request_commitment=bound.request_commitment,
+            max_input_bytes=bound.max_input_bytes,
+            max_input_units=bound.max_input_units,
+            prompt_bundle_sha256="f" * 64,
+            policy_version="c11-production-privacy-v1",
+            model_manifest_sha256="a" * 64,
+            store=False,
+            memory_item_count=0,
+            memory_item_types=(),
+            consent_receipt_ids=bound.consent_receipt_ids,
+            redaction_receipt_id=uuid4(),
+            budget_reservation_id=bound.budget_reservation_id,
+            outcome="authorized",
+            retention_actions=("provider_store_false", "local_commitments_only"),
+            expires_at=route_clock.now() + timedelta(minutes=5),
+        )
+    )
+
+
+def _privacy_budget_category(purpose: str) -> Literal["stt", "llm", "tts"]:
+    if purpose == "cloud_stt":
+        return "stt"
+    if purpose == "cloud_reasoning":
+        return "llm"
+    if purpose == "cloud_tts":
+        return "tts"
+    raise AssertionError(f"unexpected route purpose: {purpose}")
+
+
+def _verified_subject_id(request: RouteAuthorizationRequest) -> UUID:
+    assert request.subject_id is not None
+    return request.subject_id
 
 
 def _sql_route_service(
@@ -374,9 +470,200 @@ def _sql_route_service(
         _SqlSubjectAuthority(request),
         _SqlConsentEvidence(request),
         _SqlRuntimeIdentities(),
+        privacy_receipts=_sql_privacy_route_receipts(factory, route_clock),
         qwen_activation_store=qwen_store,
     )
     return RouteAuthorizationService(factory, prerequisites, route_clock)
+
+
+@pytest.mark.asyncio
+async def test_sql_route_authorization_accepts_valid_full_privacy_route_receipt(
+    route_uow_factory: AsyncUnitOfWorkFactory,
+    route_clock: FakeClock,
+    provider_route_request: RouteAuthorizationRequest,
+) -> None:
+    await _seed_sql_route_prerequisites(
+        route_uow_factory,
+        provider_route_request,
+        route_clock,
+    )
+    service = _sql_route_service(route_uow_factory, provider_route_request, route_clock)
+
+    route = await service.authorize(provider_route_request)
+
+    assert route.privacy_receipt_id == provider_route_request.privacy_receipt_id
+
+
+@pytest.mark.asyncio
+async def test_sql_route_authorization_rejects_legacy_only_privacy_receipt(
+    route_uow_factory: AsyncUnitOfWorkFactory,
+    route_clock: FakeClock,
+    provider_route_request: RouteAuthorizationRequest,
+) -> None:
+    await _seed_sql_route_prerequisites(
+        route_uow_factory,
+        provider_route_request,
+        route_clock,
+        seed_privacy_legacy=True,
+        seed_privacy_full=False,
+    )
+    service = _sql_route_service(route_uow_factory, provider_route_request, route_clock)
+
+    with pytest.raises(PermissionError, match="route_invalidated:privacy"):
+        await service.authorize(provider_route_request)
+
+
+@pytest.mark.asyncio
+async def test_sql_route_authorization_rejects_missing_full_privacy_route_receipt(
+    route_uow_factory: AsyncUnitOfWorkFactory,
+    route_clock: FakeClock,
+    provider_route_request: RouteAuthorizationRequest,
+) -> None:
+    await _seed_sql_route_prerequisites(
+        route_uow_factory,
+        provider_route_request,
+        route_clock,
+    )
+    async with route_uow_factory() as uow:
+
+        def delete_full_receipt(transaction: UnitOfWorkProtocol) -> None:
+            transaction.exec_driver_sql(
+                "DELETE FROM runtime_settings WHERE key=?",
+                (f"privacy.route_receipt.{provider_route_request.privacy_receipt_id}",),
+            )
+
+        await uow.run_sync(delete_full_receipt)
+        await uow.commit()
+    service = _sql_route_service(route_uow_factory, provider_route_request, route_clock)
+
+    with pytest.raises(PermissionError, match="route_invalidated:privacy"):
+        await service.authorize(provider_route_request)
+
+
+@pytest.mark.asyncio
+async def test_sql_route_authorization_rejects_tampered_full_privacy_route_receipt(
+    route_uow_factory: AsyncUnitOfWorkFactory,
+    route_clock: FakeClock,
+    provider_route_request: RouteAuthorizationRequest,
+) -> None:
+    await _seed_sql_route_prerequisites(
+        route_uow_factory,
+        provider_route_request,
+        route_clock,
+    )
+    async with route_uow_factory() as uow:
+
+        def tamper_full_receipt(transaction: UnitOfWorkProtocol) -> None:
+            transaction.exec_driver_sql(
+                "UPDATE runtime_settings SET value_json=replace(value_json,?,?) WHERE key=?",
+                (
+                    f'"model":"{provider_route_request.model}"',
+                    '"model":"gpt-5.4-mini"',
+                    f"privacy.route_receipt.{provider_route_request.privacy_receipt_id}",
+                ),
+            )
+
+        await uow.run_sync(tamper_full_receipt)
+        await uow.commit()
+    service = _sql_route_service(route_uow_factory, provider_route_request, route_clock)
+
+    with pytest.raises(PermissionError, match="route_invalidated:privacy"):
+        await service.authorize(provider_route_request)
+
+
+def _privacy_binding_mismatch(
+    request: RouteAuthorizationRequest,
+    dimension: str,
+) -> tuple[RouteAuthorizationRequest, Literal["stt", "llm", "tts"] | None]:
+    if dimension == "request_id":
+        return request.model_copy(update={"request_id": uuid4()}), None
+    if dimension == "attempt_id":
+        return request.model_copy(update={"attempt_id": uuid4()}), None
+    if dimension == "purpose":
+        return request.model_copy(update={"purpose": "cloud_tts", "max_input_units": 128}), None
+    if dimension == "budget_category":
+        return request, "tts"
+    if dimension == "household_id":
+        return request.model_copy(update={"household_id": uuid4()}), None
+    if dimension == "subject_id":
+        return request.model_copy(update={"subject_id": uuid4()}), None
+    if dimension == "session_id":
+        return request.model_copy(update={"session_id": uuid4()}), None
+    if dimension == "turn_id":
+        return request.model_copy(update={"turn_id": uuid4()}), None
+    if dimension == "provider":
+        return request.model_copy(update={"provider": "qwen", "model": "qwen3.7-plus"}), None
+    if dimension == "model":
+        return request.model_copy(update={"model": "gpt-5.4-mini"}), None
+    if dimension == "request_commitment":
+        return request.model_copy(
+            update={
+                "request_commitment": Commitment(
+                    algorithm="HMAC-SHA-256",
+                    key_id="route-hmac-v1",
+                    value_b64="AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+                )
+            }
+        ), None
+    if dimension == "max_input_bytes":
+        return request.model_copy(update={"max_input_bytes": request.max_input_bytes + 1}), None
+    if dimension == "max_input_units":
+        return request.model_copy(update={"max_input_units": request.max_input_units + 1}), None
+    if dimension == "consent_receipt_ids":
+        return request.model_copy(update={"consent_receipt_ids": (uuid4(),)}), None
+    if dimension == "budget_reservation_id":
+        return request.model_copy(update={"budget_reservation_id": uuid4()}), None
+    if dimension == "maximum_sensitivity":
+        return request.model_copy(update={"maximum_sensitivity": Sensitivity.SENSITIVE}), None
+    raise AssertionError(f"unhandled privacy binding dimension: {dimension}")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "dimension",
+    [
+        "request_id",
+        "attempt_id",
+        "purpose",
+        "budget_category",
+        "household_id",
+        "subject_id",
+        "session_id",
+        "turn_id",
+        "provider",
+        "model",
+        "request_commitment",
+        "max_input_bytes",
+        "max_input_units",
+        "consent_receipt_ids",
+        "budget_reservation_id",
+        "maximum_sensitivity",
+    ],
+)
+async def test_sql_route_authorization_rejects_privacy_route_receipt_scope_mismatch(
+    route_uow_factory: AsyncUnitOfWorkFactory,
+    route_clock: FakeClock,
+    provider_route_request: RouteAuthorizationRequest,
+    dimension: str,
+) -> None:
+    await _seed_sql_route_prerequisites(
+        route_uow_factory,
+        provider_route_request,
+        route_clock,
+        seed_privacy_full=False,
+    )
+    bound_request, budget_category = _privacy_binding_mismatch(provider_route_request, dimension)
+    await _record_sql_privacy_route_receipt(
+        route_uow_factory,
+        provider_route_request,
+        route_clock,
+        bound_request=bound_request,
+        budget_category=budget_category,
+    )
+    service = _sql_route_service(route_uow_factory, provider_route_request, route_clock)
+
+    with pytest.raises(PermissionError, match="route_invalidated:privacy"):
+        await service.authorize(provider_route_request)
 
 
 @pytest.mark.asyncio
@@ -435,23 +722,23 @@ async def test_route_service_rejects_untrusted_public_argument_types(
 
     async with route_uow_factory() as uow:
         with pytest.raises(TypeError, match="subject_id must be an exact UUID"):
-            await service.invalidate_subject_purpose_in_uow(  # type: ignore[arg-type]
+            await service.invalidate_subject_purpose_in_uow(
                 uow,
-                object(),
+                cast(UUID, object()),
                 provider_route_request.purpose,
                 route_clock.now(),
             )
         with pytest.raises(TypeError, match="purpose must be an exact cloud route purpose"):
             await service.invalidate_subject_purpose_in_uow(
                 uow,
-                provider_route_request.subject_id,
+                _verified_subject_id(provider_route_request),
                 "invalid-purpose",
                 route_clock.now(),
             )
         with pytest.raises(TypeError, match="stored timestamp must be timezone-aware"):
             await service.invalidate_subject_purpose_in_uow(
                 uow,
-                provider_route_request.subject_id,
+                _verified_subject_id(provider_route_request),
                 provider_route_request.purpose,
                 route_clock.now().replace(tzinfo=None),
             )
@@ -833,6 +1120,7 @@ async def test_sql_phase1_adapter_keeps_qwen_disabled_even_with_activation_store
         _SqlSubjectAuthority(qwen_request),
         _SqlConsentEvidence(qwen_request),
         _SqlRuntimeIdentities(),
+        privacy_receipts=_sql_privacy_route_receipts(route_uow_factory, route_clock),
         qwen_activation_store=qwen_store,
     )
     service = RouteAuthorizationService(route_uow_factory, prerequisites, route_clock)
@@ -934,6 +1222,7 @@ async def test_sql_identity_ports_fail_closed_without_leaking_raw_errors(
             subjects,
             consent,
             _SqlRuntimeIdentities(),
+            privacy_receipts=_sql_privacy_route_receipts(route_uow_factory, route_clock),
         ),
         route_clock,
     )
@@ -986,6 +1275,7 @@ async def test_sql_identity_port_failures_during_consume_are_sanitized(
             subjects,
             consent,
             _SqlRuntimeIdentities(),
+            privacy_receipts=_sql_privacy_route_receipts(route_uow_factory, route_clock),
         ),
         route_clock,
     )
@@ -1425,7 +1715,7 @@ async def test_revocation_committed_first_deletes_only_the_matching_unused_route
     async with route_uow_factory() as uow:
         revoked = await service.invalidate_subject_purpose_in_uow(
             uow,
-            provider_route_request.subject_id,
+            _verified_subject_id(provider_route_request),
             provider_route_request.purpose,
             route_clock.now(),
         )
@@ -1456,7 +1746,7 @@ async def test_consumption_committed_first_is_not_rewritten_as_revoked(
     async with route_uow_factory() as uow:
         revoked = await service.invalidate_subject_purpose_in_uow(
             uow,
-            provider_route_request.subject_id,
+            _verified_subject_id(provider_route_request),
             provider_route_request.purpose,
             route_clock.now(),
         )
@@ -1513,7 +1803,7 @@ async def test_revocation_ignores_more_than_1024_unrelated_route_envelopes(
     async with route_uow_factory() as uow:
         revoked = await service.invalidate_subject_purpose_in_uow(
             uow,
-            provider_route_request.subject_id,
+            _verified_subject_id(provider_route_request),
             provider_route_request.purpose,
             route_clock.now(),
         )
@@ -1579,13 +1869,13 @@ async def test_revocation_pages_past_more_than_1024_matching_consumed_routes(
     def seed_matching_consumed(transaction: UnitOfWorkProtocol) -> tuple[int, int]:
         routes = transaction.exec_driver_sql(
             "INSERT INTO runtime_settings(key,value_json,version,updated_at) VALUES(?,?,1,?)",
-            route_rows,
+            route_rows,  # type: ignore[arg-type]
         ).rowcount
         receipts = transaction.exec_driver_sql(
             "INSERT INTO idempotency_receipts("
             "id,operation,scope,idempotency_key,state,first_seen_at,last_seen_at,expires_at"
             ") VALUES(?,'provider.route.consume',?,?,'completed',?,?,?)",
-            [(*row[:4], row[3], row[4]) for row in receipt_rows],
+            [(*row[:4], row[3], row[4]) for row in receipt_rows],  # type: ignore[arg-type]
         ).rowcount
         return routes, receipts
 
@@ -1611,7 +1901,7 @@ async def test_revocation_pages_past_more_than_1024_matching_consumed_routes(
         async with route_uow_factory() as uow:
             revoked = await service.invalidate_subject_purpose_in_uow(
                 uow,
-                provider_route_request.subject_id,
+                _verified_subject_id(provider_route_request),
                 provider_route_request.purpose,
                 route_clock.now(),
             )
@@ -1685,7 +1975,7 @@ async def test_revocation_deletes_matching_corrupt_route_without_scanning_unrela
     async with route_uow_factory() as uow:
         revoked = await service.invalidate_subject_purpose_in_uow(
             uow,
-            provider_route_request.subject_id,
+            _verified_subject_id(provider_route_request),
             provider_route_request.purpose,
             route_clock.now(),
         )

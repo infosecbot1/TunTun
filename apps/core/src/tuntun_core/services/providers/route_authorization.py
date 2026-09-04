@@ -21,6 +21,7 @@ from tuntun_contracts.provider import (
     RouteAuthorizationRequest,
     RouteConsumption,
 )
+from tuntun_core.services.privacy.route_receipts import PrivacyRouteReceiptVerifier
 from tuntun_core.services.transactions.protocols import (
     AsyncUnitOfWorkProtocol,
     UnitOfWorkProtocol,
@@ -83,14 +84,6 @@ class QwenRouteActivationBindingV1(ContractModel):
         return self
 
 
-class PrivacyReceiptBindingV1(ContractModel):
-    schema_version: Literal["tuntun.privacy-receipt-binding.v1"]
-    receipt_id: UUID
-    turn_id: UUID
-    active: Literal[True]
-    expires_at: AwareDatetime
-
-
 class RouteAuthorizationEnvelopeV1(ContractModel):
     schema_version: Literal["1.0"] = "1.0"
     route: RouteAuthorization
@@ -149,8 +142,7 @@ class RoutePrerequisites(Protocol):
     async def require_privacy_receipt(
         self,
         uow: AsyncUnitOfWorkProtocol,
-        receipt_id: UUID,
-        turn_id: UUID,
+        request: RouteAuthorizationRequest,
     ) -> None: ...
 
     async def require_provider_review(
@@ -370,38 +362,6 @@ def _authorization_id_from_runtime_key(key: object) -> UUID | None:
     return authorization_id
 
 
-def _parse_privacy_receipt(raw: object) -> PrivacyReceiptBindingV1:
-    if type(raw) is not str:
-        raise PermissionError("route_invalidated:privacy")
-    try:
-        return parse_contract_json(
-            PrivacyReceiptBindingV1,
-            raw.encode("utf-8"),
-            max_bytes=8_192,
-            require_canonical=True,
-        )
-    except (ContractParseError, UnicodeError, ValueError):
-        raise PermissionError("route_invalidated:privacy") from None
-
-
-def _require_privacy_receipt_in_transaction(
-    transaction: UnitOfWorkProtocol,
-    receipt_id: UUID,
-    turn_id: UUID,
-    now: datetime,
-) -> None:
-    raw = _select_text_setting(transaction, f"privacy.receipt.{receipt_id}")
-    if raw is None:
-        raise PermissionError("route_invalidated:privacy")
-    receipt = _parse_privacy_receipt(raw)
-    if (
-        receipt.receipt_id != receipt_id
-        or receipt.turn_id != turn_id
-        or now >= receipt.expires_at.astimezone(UTC)
-    ):
-        raise PermissionError("route_invalidated:privacy")
-
-
 def _budget_category(purpose: str) -> Literal["stt", "llm", "tts"]:
     categories: dict[str, Literal["stt", "llm", "tts"]] = {
         "cloud_stt": "stt",
@@ -518,12 +478,14 @@ class SqlRoutePrerequisites:
         consent: ConsentEvidenceVerifier,
         runtime_identities: RuntimeProviderIdentityReader,
         *,
+        privacy_receipts: PrivacyRouteReceiptVerifier | None = None,
         qwen_activation_store: QwenActivationStore | None = None,
     ) -> None:
         self._clock = clock
         self._subjects = subjects
         self._consent = consent
         self._runtime_identities = runtime_identities
+        self._privacy_receipts = privacy_receipts
         self._qwen_activation_store = qwen_activation_store
 
     async def require_current_subject_authority(
@@ -583,18 +545,14 @@ class SqlRoutePrerequisites:
     async def require_privacy_receipt(
         self,
         uow: AsyncUnitOfWorkProtocol,
-        receipt_id: UUID,
-        turn_id: UUID,
+        request: RouteAuthorizationRequest,
     ) -> None:
-        now = _trusted_now(self._clock)
-        await uow.run_sync(
-            lambda transaction: _require_privacy_receipt_in_transaction(
-                transaction,
-                receipt_id,
-                turn_id,
-                now,
-            )
-        )
+        if self._privacy_receipts is None:
+            raise PermissionError("route_invalidated:privacy")
+        try:
+            await self._privacy_receipts.require_route_in_uow(uow, request)
+        except Exception:
+            raise PermissionError("route_invalidated:privacy") from None
 
     async def require_provider_review(
         self,
@@ -676,12 +634,12 @@ class SqlRoutePrerequisites:
     ) -> None:
         route = envelope.route
         _require_active_session_in_transaction(transaction, route)
-        _require_privacy_receipt_in_transaction(
-            transaction,
-            route.privacy_receipt_id,
-            route.turn_id,
-            now,
-        )
+        if self._privacy_receipts is None:
+            raise PermissionError("route_invalidated:privacy")
+        try:
+            self._privacy_receipts.require_route_in_transaction(transaction, route, now)
+        except Exception:
+            raise PermissionError("route_invalidated:privacy") from None
         if route.provider == "qwen" or envelope.qwen_activation is not None:
             raise PermissionError("route_invalidated:qwen_activation")
         try:
@@ -737,8 +695,7 @@ class RouteAuthorizationService:
             )
             await self._prerequisites.require_privacy_receipt(
                 uow,
-                request.privacy_receipt_id,
-                request.turn_id,
+                request,
             )
             await self._prerequisites.require_provider_review(
                 uow,

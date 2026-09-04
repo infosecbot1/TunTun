@@ -12,6 +12,8 @@ from .component_reconciliation import (
 
 
 class DiscardTarget(Protocol):
+    """Terminal cleanup targets must tolerate repeated discard for the same turn."""
+
     def discard(self, turn_id: UUID) -> None: ...
 
 
