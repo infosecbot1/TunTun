@@ -744,6 +744,35 @@ async def test_worker_lease_loss_stops_new_markers_and_rejects_late_completion()
 
 
 @pytest.mark.asyncio
+async def test_repeated_job_retry_does_not_retain_adopted_reachy_waiters() -> None:
+    repository = MemoryPrivacyJobRepository()
+    clock = ManualClock()
+    first = draft(40, missing=("reachy",))
+    await repository.insert_once(first)
+    components = ScriptedComponents(hang={"reachy"})
+    worker = worker_with(repository, clock, components=components, job_timeout=0.01)
+
+    for _ in range(4):
+        claim = await repository.claim_next(clock.now())
+        assert claim is not None
+        with pytest.raises(PrivacyEffectBatchError, match="privacy_effect_batch_failed"):
+            await worker.process(claim)
+        await asyncio.sleep(0)
+        assert components.started.count("component:reachy") == 1
+        assert worker.owns_live_ack(first.activation_receipt_id, "reachy") is True
+        assert len(worker._owned_tasks) == 1
+
+    components.release_hangs.set()
+    final_claim = await repository.claim_next(clock.now())
+    assert final_claim is not None
+    await worker.process(final_claim)
+
+    assert worker.owns_live_ack(first.activation_receipt_id, "reachy") is False
+    assert worker.unsafe_backlog_size() == 0
+    assert repository.component_mark_count[(first.job_id, "reachy")] == 1
+
+
+@pytest.mark.asyncio
 async def test_worker_repeated_cancellation_waits_for_retry_cleanup_then_restores_cancel() -> None:
     repository = MemoryPrivacyJobRepository()
     clock = ManualClock()
@@ -890,6 +919,43 @@ async def test_global_retry_reuses_unfinished_non_cancelable_reachy_ack() -> Non
 
     assert components.started.count("component:reachy") == 1
     assert worker.owns_live_ack(receipt.receipt_id, "reachy") is False
+
+
+@pytest.mark.asyncio
+async def test_repeated_global_retry_does_not_retain_adopted_reachy_waiters() -> None:
+    repository = MemoryPrivacyJobRepository()
+    clock = ManualClock()
+    authority = StaticAuthority(clock)
+    components = ScriptedComponents(hang={"reachy"})
+    worker = worker_with(
+        repository,
+        clock,
+        authority=authority,
+        components=components,
+    )
+
+    with pytest.raises(PrivacyEffectBatchError, match="privacy_global_sweep_partial"):
+        await worker.global_reconcile_once(authority, "periodic_recovery")
+
+    receipt = next(iter(worker._global_attempts.values()))
+    initial_backlog = worker.unsafe_backlog_size()
+    assert components.started.count("component:reachy") == 1
+    assert len(worker._owned_tasks) == 1
+
+    for _ in range(3):
+        with pytest.raises(PrivacyEffectBatchError, match="privacy_global_sweep_partial"):
+            await worker.global_reconcile_once(authority, "periodic_recovery")
+        await asyncio.sleep(0)
+        assert components.started.count("component:reachy") == 1
+        assert worker.owns_live_ack(receipt.receipt_id, "reachy") is True
+        assert len(worker._owned_tasks) == 1
+        assert worker.unsafe_backlog_size() == initial_backlog
+
+    components.release_hangs.set()
+    await worker.global_reconcile_once(authority, "periodic_recovery")
+
+    assert worker.owns_live_ack(receipt.receipt_id, "reachy") is False
+    assert worker.unsafe_backlog_size() == 0
 
 
 @pytest.mark.asyncio

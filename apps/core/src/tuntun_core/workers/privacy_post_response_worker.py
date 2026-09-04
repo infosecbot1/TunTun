@@ -406,6 +406,7 @@ class PrivacyPostResponseWorker:
         timeout_seconds: float,
         *,
         noncancelable: frozenset[str] = frozenset(),
+        drain_cancelled: frozenset[str] = frozenset(),
         preserve_noncancelable: Callable[[dict[str, asyncio.Task[object]]], None] | None = None,
     ) -> tuple[
         dict[str, object],
@@ -436,11 +437,16 @@ class PrivacyPostResponseWorker:
             raise
         results: dict[str, object] = {}
         pending_by_name: dict[str, asyncio.Task[object]] = {}
+        cancelled_pending: list[asyncio.Task[object]] = []
         for task in pending:
             name = next(item_name for item_name, item_task in tasks.items() if item_task is task)
             pending_by_name[name] = task
             if name not in noncancelable:
                 task.cancel()
+                if name in drain_cancelled:
+                    cancelled_pending.append(task)
+        if cancelled_pending:
+            await asyncio.gather(*cancelled_pending, return_exceptions=True)
         for name, task in tasks.items():
             if task in pending:
                 errors[name] = TimeoutError(f"privacy_effect_timeout:{name}")
@@ -503,11 +509,11 @@ class PrivacyPostResponseWorker:
             )
             if adopted is None:
                 operations[operation_name] = self._component_operation_factory(request)
+                if component.component_code == "reachy":
+                    noncancelable.add(operation_name)
             else:
                 adopted_components.add(operation_name)
                 operations[operation_name] = self._adopted_ack_operation_factory(adopted)
-            if component.component_code == "reachy":
-                noncancelable.add(operation_name)
         if not job.transport_reconciled:
             operations["transport"] = lambda: self._transport.reconcile_open_once(
                 job,
@@ -538,6 +544,7 @@ class PrivacyPostResponseWorker:
             operations,
             self._job_timeout,
             noncancelable=frozenset(noncancelable),
+            drain_cancelled=frozenset(adopted_components),
             preserve_noncancelable=preserve_pending_noncancelable,
         )
         for name, task in pending_tasks.items():
@@ -863,7 +870,12 @@ class PrivacyPostResponseWorker:
         results, errors, pending_tasks = await self._start_and_collect(
             operations,
             self._global_timeout,
-            noncancelable=frozenset({"component:reachy"}),
+            noncancelable=(
+                frozenset()
+                if "component:reachy" in adopted_components
+                else frozenset({"component:reachy"})
+            ),
+            drain_cancelled=frozenset(adopted_components),
             preserve_noncancelable=preserve_global_reachy,
         )
         preserve_global_reachy(pending_tasks)
