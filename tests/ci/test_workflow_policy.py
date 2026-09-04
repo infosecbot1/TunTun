@@ -249,6 +249,10 @@ CHECK_STEPS = [
     },
     {
         "shell": ARCHITECTURE_CHECK_SHELL,
+        "run": "/usr/bin/make privacy-atomic-build-deps",
+    },
+    {
+        "shell": ARCHITECTURE_CHECK_SHELL,
         "run": "pnpm install --frozen-lockfile",
     },
     {"shell": ARCHITECTURE_CHECK_SHELL, "run": MAKE_CHECK_COMMAND},
@@ -348,6 +352,7 @@ def _assert_matrix_job_checks_expected_architecture(job: Mapping[str, object]) -
     assert run == ARCHITECTURE_CHECK_SCRIPT
     for command in (
         MANAGED_SYNC_COMMAND,
+        "/usr/bin/make privacy-atomic-build-deps",
         "pnpm install --frozen-lockfile",
         MAKE_CHECK_COMMAND,
     ):
