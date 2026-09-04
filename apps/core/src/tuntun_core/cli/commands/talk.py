@@ -218,25 +218,58 @@ def _close_fd(fd: int, primary: BaseException | None) -> None:
     primary.add_note(f"additional synthetic WAV cleanup failure: {close_error_type}")
 
 
-def exact_mode_matrix() -> dict[tuple[str, str], dict[str, Any]]:
-    return {key: dict(value) for key, value in _MODE_MATRIX.items()}
+def exact_mode_matrix(
+    *,
+    reachy_deployment_active: bool = False,
+    reachy_input_mode: PttInputMode | None = None,
+    live_cloud_gate_available: bool = False,
+) -> dict[tuple[str, str], dict[str, Any]]:
+    matrix = {key: dict(value) for key, value in _MODE_MATRIX.items()}
+    if reachy_deployment_active:
+        if type(reachy_input_mode) is not PttInputMode:
+            raise TalkModeError
+        matrix[("fake", "ssh")] = {
+            "available": True,
+            "input_mode": reachy_input_mode.value,
+            "status": "reachy_a05_deployment_active",
+        }
+        if live_cloud_gate_available:
+            matrix[("live-cloud", "ssh")] = {
+                "available": True,
+                "input_mode": reachy_input_mode.value,
+                "status": "reachy_a05_deployment_and_live_cloud_gate_active",
+            }
+    return matrix
 
 
 def validate_talk_mode(
     mode: str,
     transport: str,
     *,
+    reachy_deployment_active: bool = False,
+    reachy_input_mode: PttInputMode | None = None,
+    live_cloud_gate_available: bool = False,
     before_keychain: Callable[[], None] | None = None,
     before_budget: Callable[[], None] | None = None,
     before_audio: Callable[[], None] | None = None,
     before_network: Callable[[], None] | None = None,
     before_ssh: Callable[[], None] | None = None,
 ) -> TalkModeSelection:
-    del before_keychain, before_budget, before_network, before_ssh
-    cell = _MODE_MATRIX.get((mode, transport))
+    cell = exact_mode_matrix(
+        reachy_deployment_active=reachy_deployment_active,
+        reachy_input_mode=reachy_input_mode,
+        live_cloud_gate_available=live_cloud_gate_available,
+    ).get((mode, transport))
     if cell is None or cell["available"] is not True:
         raise TalkModeError
-    if before_audio is not None:
+    if mode == "live-cloud":
+        for effect in (before_keychain, before_budget, before_network):
+            if effect is not None:
+                effect()
+    if transport == "ssh":
+        if before_ssh is not None:
+            before_ssh()
+    elif before_audio is not None:
         before_audio()
     input_mode = PttInputMode(cell["input_mode"])
     return TalkModeSelection(

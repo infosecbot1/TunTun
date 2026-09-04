@@ -5,12 +5,10 @@ from typing import Annotated
 
 import typer
 
-from tuntun_edge.cli.managed import managed
 from tuntun_edge.cli.ptt import ptt
-from tuntun_edge.cli.reachy_commission import reachy_app
-from tuntun_edge.poc.simulator import main as simulator_main
 
 app = typer.Typer(no_args_is_help=True, add_completion=False)
+reachy_app = typer.Typer(no_args_is_help=True, add_completion=False)
 
 
 @app.callback()
@@ -19,8 +17,28 @@ def _callback() -> None:
 
 
 app.command("ptt")(ptt)
-app.command("managed")(managed)
-app.add_typer(reachy_app, name="reachy")
+
+
+@app.command("managed")
+def managed() -> None:
+    """Run the Reachy managed-app Edge process."""
+    from tuntun_edge.cli.managed import managed as run_managed
+
+    run_managed()
+
+
+@reachy_app.command("commission")
+def commission() -> None:
+    from tuntun_edge.cli.reachy_commission import commission as run_commission
+
+    run_commission()
+
+
+@reachy_app.command("recommission")
+def recommission() -> None:
+    from tuntun_edge.cli.reachy_commission import recommission as run_recommission
+
+    run_recommission()
 
 
 @app.command("simulate-ptt")
@@ -42,12 +60,17 @@ def simulate_ptt(
 
     from tuntun_contracts.poc.framing import PttInputMode
 
+    from tuntun_edge.poc.simulator import main as simulator_main
+
     try:
         mode = PttInputMode(input_mode)
     except ValueError:
         sys.stderr.write("simulate-ptt-rejected\n")
         raise typer.Exit(code=70) from None
     raise typer.Exit(code=simulator_main(turn_id=turn_id, input_mode=mode, capture_hex=capture_hex))
+
+
+app.add_typer(reachy_app, name="reachy")
 
 
 def main(argv: list[str] | None = None) -> int:

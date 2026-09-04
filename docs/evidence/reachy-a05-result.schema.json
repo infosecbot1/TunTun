@@ -1,0 +1,332 @@
+{
+  "$defs": {
+    "PttInputMode": {
+      "enum": [
+        "reachy_local",
+        "core_terminal_toggle"
+      ],
+      "title": "PttInputMode",
+      "type": "string"
+    },
+    "ReachyA05LanguageOutcomesV1": {
+      "additionalProperties": false,
+      "properties": {
+        "english": {
+          "enum": [
+            "not_run",
+            "failed",
+            "passed"
+          ],
+          "title": "English",
+          "type": "string"
+        },
+        "hindi": {
+          "enum": [
+            "not_run",
+            "failed",
+            "passed"
+          ],
+          "title": "Hindi",
+          "type": "string"
+        },
+        "hinglish": {
+          "enum": [
+            "not_run",
+            "failed",
+            "passed"
+          ],
+          "title": "Hinglish",
+          "type": "string"
+        }
+      },
+      "required": [
+        "english",
+        "hindi",
+        "hinglish"
+      ],
+      "title": "ReachyA05LanguageOutcomesV1",
+      "type": "object"
+    },
+    "ReachyA05StopRecordV1": {
+      "additionalProperties": false,
+      "properties": {
+        "acknowledged": {
+          "title": "Acknowledged",
+          "type": "boolean"
+        },
+        "audio_reactive_disabled": {
+          "title": "Audio Reactive Disabled",
+          "type": "boolean"
+        },
+        "latency_ms": {
+          "maximum": 3500,
+          "minimum": 0,
+          "title": "Latency Ms",
+          "type": "integer"
+        },
+        "motion_stopped": {
+          "title": "Motion Stopped",
+          "type": "boolean"
+        },
+        "new_capture_rejected": {
+          "title": "New Capture Rejected",
+          "type": "boolean"
+        },
+        "owned_buffers_cleared": {
+          "title": "Owned Buffers Cleared",
+          "type": "boolean"
+        },
+        "playback_stopped": {
+          "title": "Playback Stopped",
+          "type": "boolean"
+        },
+        "receipt_sent": {
+          "title": "Receipt Sent",
+          "type": "boolean"
+        },
+        "recording_stopped": {
+          "title": "Recording Stopped",
+          "type": "boolean"
+        },
+        "trial_index": {
+          "maximum": 20,
+          "minimum": 1,
+          "title": "Trial Index",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "trial_index",
+        "latency_ms",
+        "new_capture_rejected",
+        "recording_stopped",
+        "playback_stopped",
+        "motion_stopped",
+        "audio_reactive_disabled",
+        "owned_buffers_cleared",
+        "receipt_sent",
+        "acknowledged"
+      ],
+      "title": "ReachyA05StopRecordV1",
+      "type": "object"
+    },
+    "ReachyA05StopStatisticsV1": {
+      "additionalProperties": false,
+      "properties": {
+        "max_ms": {
+          "maximum": 3500,
+          "minimum": 0,
+          "title": "Max Ms",
+          "type": "integer"
+        },
+        "median_ms": {
+          "maximum": 3500,
+          "minimum": 0,
+          "title": "Median Ms",
+          "type": "integer"
+        },
+        "min_ms": {
+          "maximum": 3500,
+          "minimum": 0,
+          "title": "Min Ms",
+          "type": "integer"
+        },
+        "p95_ms": {
+          "maximum": 3500,
+          "minimum": 0,
+          "title": "P95 Ms",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "min_ms",
+        "median_ms",
+        "p95_ms",
+        "max_ms"
+      ],
+      "title": "ReachyA05StopStatisticsV1",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "bundle_sha256": {
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Bundle Sha256",
+      "type": "string"
+    },
+    "capability_report_sha256": {
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Capability Report Sha256",
+      "type": "string"
+    },
+    "commissioning_state_sha256": {
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Commissioning State Sha256",
+      "type": "string"
+    },
+    "core_abort": {
+      "enum": [
+        "not_run",
+        "failed",
+        "passed"
+      ],
+      "title": "Core Abort",
+      "type": "string"
+    },
+    "daemon_health": {
+      "enum": [
+        "not_run",
+        "failed",
+        "passed"
+      ],
+      "title": "Daemon Health",
+      "type": "string"
+    },
+    "decommission": {
+      "enum": [
+        "not_run",
+        "failed",
+        "passed"
+      ],
+      "title": "Decommission",
+      "type": "string"
+    },
+    "input_mode": {
+      "$ref": "#/$defs/PttInputMode"
+    },
+    "language_outcomes": {
+      "$ref": "#/$defs/ReachyA05LanguageOutcomesV1"
+    },
+    "limitations": {
+      "items": {
+        "enum": [
+          "aec_unavailable",
+          "doa_unavailable",
+          "local_input_unavailable",
+          "rtc_unqualified",
+          "physical_gate_not_run",
+          "live_cloud_gate_not_run",
+          "removal_pending",
+          "decommission_pending"
+        ],
+        "type": "string"
+      },
+      "maxItems": 8,
+      "title": "Limitations",
+      "type": "array"
+    },
+    "live_cloud": {
+      "enum": [
+        "not_run",
+        "failed",
+        "passed"
+      ],
+      "title": "Live Cloud",
+      "type": "string"
+    },
+    "local_cancel": {
+      "enum": [
+        "not_run",
+        "failed",
+        "passed"
+      ],
+      "title": "Local Cancel",
+      "type": "string"
+    },
+    "media_eof": {
+      "enum": [
+        "not_run",
+        "failed",
+        "passed"
+      ],
+      "title": "Media Eof",
+      "type": "string"
+    },
+    "removal": {
+      "enum": [
+        "not_run",
+        "failed",
+        "passed"
+      ],
+      "title": "Removal",
+      "type": "string"
+    },
+    "runtime_inventory_sha256": {
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Runtime Inventory Sha256",
+      "type": "string"
+    },
+    "schema_version": {
+      "const": "tuntun.reachy-a05-result.v1",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "source_commit": {
+      "maxLength": 40,
+      "minLength": 40,
+      "pattern": "^[0-9a-f]{40}$",
+      "title": "Source Commit",
+      "type": "string"
+    },
+    "stop_records": {
+      "items": {
+        "$ref": "#/$defs/ReachyA05StopRecordV1"
+      },
+      "maxItems": 20,
+      "minItems": 0,
+      "title": "Stop Records",
+      "type": "array"
+    },
+    "stop_statistics": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ReachyA05StopStatisticsV1"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "terminal_cancel": {
+      "enum": [
+        "not_run",
+        "failed",
+        "passed"
+      ],
+      "title": "Terminal Cancel",
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema_version",
+    "source_commit",
+    "capability_report_sha256",
+    "commissioning_state_sha256",
+    "bundle_sha256",
+    "runtime_inventory_sha256",
+    "input_mode",
+    "media_eof",
+    "core_abort",
+    "terminal_cancel",
+    "local_cancel",
+    "stop_records",
+    "stop_statistics",
+    "language_outcomes",
+    "live_cloud",
+    "removal",
+    "decommission",
+    "daemon_health",
+    "limitations"
+  ],
+  "title": "ReachyA05EvidenceV1",
+  "type": "object"
+}

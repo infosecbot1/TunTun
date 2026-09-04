@@ -8,7 +8,7 @@ import os
 import sys
 import time
 from collections import deque
-from collections.abc import Coroutine
+from collections.abc import Coroutine, Sequence
 from contextlib import suppress
 from typing import Any
 from uuid import UUID, uuid4
@@ -204,6 +204,7 @@ async def run_simulator(
     input_mode: PttInputMode = PttInputMode.CORE_TERMINAL_TOGGLE,
     capture_pcm: bytes = b"\x01\x00\x02\x00\x03\x00\x04\x00",
     transport: StdioPttTransport | None = None,
+    ready_fd: int | None = None,
 ) -> PttSessionOutcome:
     if type(input_mode) is not PttInputMode:
         raise ValueError("invalid simulated PTT input mode")
@@ -226,6 +227,7 @@ async def run_simulator(
         clock=RealMonotonicClock(),
         task_spawner=AsyncioTaskSpawner(),
     )
+    _signal_ready(ready_fd)
     return await session.run()
 
 
@@ -273,6 +275,7 @@ def main(
     turn_id: str | None = None,
     input_mode: PttInputMode = PttInputMode.CORE_TERMINAL_TOGGLE,
     capture_hex: str = "0100020003000400",
+    ready_fd: int | None = None,
 ) -> int:
     try:
         parsed_turn_id = None if turn_id is None else UUID(turn_id)
@@ -281,9 +284,64 @@ def main(
                 turn_id=parsed_turn_id,
                 input_mode=input_mode,
                 capture_pcm=parse_capture_hex(capture_hex),
+                ready_fd=ready_fd,
             )
         )
     except (Exception, ValueError):
         sys.stderr.write("simulate-ptt-rejected\n")
         return 70
     return 0 if outcome is PttSessionOutcome.COMPLETED else 1
+
+
+def _signal_ready(fd: int | None) -> None:
+    if fd is None:
+        return
+    if type(fd) is not int or fd < 3:
+        raise ValueError("invalid simulated PTT readiness channel")
+    try:
+        os.write(fd, b"1")
+    except OSError:
+        raise ValueError("invalid simulated PTT readiness channel") from None
+    finally:
+        with suppress(OSError):
+            os.close(fd)
+
+
+def _main(argv: Sequence[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    turn_id: str | None = None
+    input_mode = PttInputMode.CORE_TERMINAL_TOGGLE
+    capture_hex = "0100020003000400"
+    ready_fd: int | None = None
+    index = 0
+    try:
+        while index < len(args):
+            option = args[index]
+            if option == "--turn-id":
+                index += 1
+                turn_id = args[index]
+            elif option == "--input-mode":
+                index += 1
+                input_mode = PttInputMode(args[index])
+            elif option == "--capture-hex":
+                index += 1
+                capture_hex = args[index]
+            elif option == "--ready-fd":
+                index += 1
+                ready_fd = int(args[index])
+            else:
+                raise ValueError
+            index += 1
+    except (IndexError, ValueError):
+        sys.stderr.write("simulate-ptt-rejected\n")
+        return 70
+    return main(
+        turn_id=turn_id,
+        input_mode=input_mode,
+        capture_hex=capture_hex,
+        ready_fd=ready_fd,
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())

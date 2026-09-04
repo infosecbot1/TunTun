@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import os
 import sys
 from collections import deque
 from collections.abc import AsyncIterator, Sequence
@@ -49,6 +50,7 @@ TTS_SOURCE_FORMAT = AudioFormat(
 _NAMESPACE = UUID("8fa49e1e-e874-4447-b949-7a0b5a9f61a5")
 _NOW = datetime(2026, 9, 1, tzinfo=UTC)
 _STDERR_CLASSIFIER_BYTES = 4096
+_EDGE_READY_SECONDS = 20.0
 
 
 class FakeVoiceError(RuntimeError):
@@ -279,7 +281,16 @@ class SimulatedEdgeBridge:
         capture_pcm: bytes,
         edge_command: Sequence[str] | None = None,
     ) -> SimulatedEdgeBridge:
-        command = list(edge_command) if edge_command is not None else _default_edge_command()
+        ready_reader: int | None = None
+        ready_writer: int | None = None
+        pass_fds: tuple[int, ...] = ()
+        if edge_command is None:
+            ready_reader, ready_writer = os.pipe()
+            os.set_blocking(ready_reader, False)
+            command = _default_edge_command(ready_fd=ready_writer)
+            pass_fds = (ready_writer,)
+        else:
+            command = list(edge_command)
         command.extend(
             [
                 "--turn-id",
@@ -290,13 +301,36 @@ class SimulatedEdgeBridge:
                 capture_pcm.hex(),
             ]
         )
-        process = await asyncio.create_subprocess_exec(
-            *command,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        return cls(process)
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *command,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                pass_fds=pass_fds,
+            )
+        except BaseException:
+            if ready_reader is not None:
+                with suppress(OSError):
+                    os.close(ready_reader)
+            raise
+        finally:
+            if ready_writer is not None:
+                with suppress(OSError):
+                    os.close(ready_writer)
+        bridge = cls(process)
+        if ready_reader is None:
+            return bridge
+        try:
+            await _wait_for_edge_ready(ready_reader)
+        except BaseException:
+            with suppress(BaseException):
+                await bridge.close()
+            raise FakeVoiceError from None
+        finally:
+            with suppress(OSError):
+                os.close(ready_reader)
+        return bridge
 
     @property
     def stderr_summary(self) -> SimulatedStderrSummary:
@@ -447,8 +481,49 @@ def scan_tree_for_raw_sentinels(root: Path, sentinels: Sequence[bytes]) -> tuple
     return tuple(findings)
 
 
-def _default_edge_command() -> list[str]:
-    return [sys.executable, "-u", "-m", "tuntun_edge.cli.main", "simulate-ptt"]
+async def _wait_for_edge_ready(fd: int) -> None:
+    loop = asyncio.get_running_loop()
+    ready = loop.create_future()
+
+    def wake() -> None:
+        if ready.done():
+            return
+        try:
+            data = os.read(fd, 1)
+        except BlockingIOError:
+            return
+        except OSError:
+            data = b""
+        if data == b"1":
+            ready.set_result(None)
+        else:
+            ready.set_exception(FakeVoiceError())
+
+    try:
+        loop.add_reader(fd, wake)
+    except (NotImplementedError, OSError, RuntimeError):
+        raise FakeVoiceError from None
+    try:
+        wake()
+        await asyncio.wait_for(ready, timeout=_EDGE_READY_SECONDS)
+    except TimeoutError:
+        raise FakeVoiceError from None
+    finally:
+        with suppress(OSError, RuntimeError):
+            loop.remove_reader(fd)
+
+
+def _default_edge_command(*, ready_fd: int) -> list[str]:
+    if type(ready_fd) is not int or ready_fd < 3:
+        raise FakeVoiceError
+    return [
+        sys.executable,
+        "-u",
+        "-m",
+        "tuntun_edge.poc.simulator",
+        "--ready-fd",
+        str(ready_fd),
+    ]
 
 
 def _request_id(turn_id: UUID, purpose: str) -> UUID:

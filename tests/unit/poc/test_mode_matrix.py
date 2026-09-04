@@ -75,6 +75,22 @@ def test_fake_simulated_defaults_to_core_terminal_toggle() -> None:
     assert effects == ["audio"]
 
 
+def test_task7_fake_ssh_requires_active_deployment_before_ssh_effect() -> None:
+    effects: list[str] = []
+
+    selection = validate_talk_mode(
+        "fake",
+        "ssh",
+        reachy_deployment_active=True,
+        reachy_input_mode=PttInputMode.REACHY_LOCAL,
+        before_ssh=lambda: effects.append("ssh"),
+    )
+
+    assert selection.input_mode is PttInputMode.REACHY_LOCAL
+    assert selection.status == "reachy_a05_deployment_active"
+    assert effects == ["ssh"]
+
+
 def test_task5_core_fake_path_does_not_import_edge_testing_storage_or_hardware_sdks() -> None:
     forbidden_roots = {
         "tuntun_edge",

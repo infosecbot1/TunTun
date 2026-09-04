@@ -64,3 +64,37 @@ Each turn is one disposable session. Normal completion performs one session hand
 The fixed PTT outcome vocabulary is `completed`, `cancelled`, `peer_closed`, `protocol_rejected`, `capture_failed`, `provider_failed`, `playback_failed`, `session_timeout`, and `cleanup_incomplete`. A missing or incomplete safety receipt reports `cleanup_incomplete` even when the original semantic failure was known.
 
 After fake runs, scan only the application-managed test tree for raw sentinel transcript, answer, and PCM bytes. Do not assert brittle global descriptor equality across unrelated runtime activity; use a small bounded-growth check for repeated warm runs.
+
+## Task 7 Offline Scaffold
+
+The Task 7 scaffold adds only reviewable, non-hardware preparation:
+
+- deterministic bundle inspection for the `tuntun-contracts` and `tuntun-edge` `py3-none-any` project wheels;
+- a dispatcher-backed stage/activate/remove orchestration service that can be tested with an injected bridge;
+- dry-run `tuntunctl reachy deploy-a05|remove-a05|decommission-a05` surfaces that do not open SSH;
+- a strict sanitized `reachy-a05-result` evidence schema and verifier.
+
+Build commands must use previously built project wheels and must not download, transfer, or compile native/support dependencies for Reachy:
+
+```bash
+.venv/bin/python scripts/build_reachy_a05_bundle.py \
+  --wheel dist/tuntun_contracts-0.1.0.dev0-py3-none-any.whl \
+  --wheel dist/tuntun_edge-0.1.0.dev0-py3-none-any.whl \
+  --out var/hardware/reachy-a05-bundle.zip \
+  --source-commit <40-hex-commit> \
+  --capability-report-sha256 <64-hex-digest> \
+  --commissioning-state-sha256 <64-hex-digest> \
+  --runtime-inventory-sha256 <64-hex-digest> \
+  --dispatcher-sha256 <64-hex-digest>
+```
+
+The canonical sanitized result remains owner-local and ignored:
+
+```bash
+.venv/bin/python scripts/verify_reachy_a05_evidence.py \
+  var/hardware/reachy-a05-result.json \
+  --expected-source-commit <40-hex-commit> \
+  --expected-bundle-sha256 <64-hex-digest>
+```
+
+`--require-physical` and `--require-complete` intentionally fail until the supervised hardware run, live-cloud language outcomes, removal, decommission, and daemon-health checks are all present. A passing offline verifier run reports only partial scaffold evidence.
