@@ -51,6 +51,7 @@ _AES_GCM_NONCE_BYTES = 12
 _AES_GCM_TAG_BYTES = 16
 _ARCHIVE_ID_BYTES = 16
 _CHUNK_NONCE_PREFIX_BYTES = 8
+_HEADER_AUTHENTICATION_ALGORITHM = "AES-256-GCM-empty"
 _HEX_SHA256 = re.compile(r"^[0-9a-f]{64}$", flags=re.ASCII)
 _HEX_ARCHIVE_ID = re.compile(r"^[0-9a-f]{32}$", flags=re.ASCII)
 _TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$", flags=re.ASCII)
@@ -59,7 +60,7 @@ _FINAL_NAME = re.compile(r"^verified-[0-9a-f]{32}[.]snapshot$", flags=re.ASCII)
 _PRIVATE_FILE_MODE = 0o600
 _PRIVATE_DIRECTORY_MODE = 0o700
 _READ_FLAGS = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
-_CREATE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW
+_CREATE_FLAGS = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW
 _DARWIN_RENAME_EXCL = 0x4
 _LINUX_RENAME_NOREPLACE = 1
 
@@ -186,6 +187,9 @@ class _ChunkPlan:
 @dataclass(frozen=True, slots=True)
 class _Header:
     raw: bytes
+    authentication_aad: bytes
+    authentication_nonce: bytes
+    authentication_tag: bytes
     manifest: Mapping[str, JSONValue]
     manifest_sha256: str
     slots: tuple[Mapping[str, JSONValue], ...]
@@ -299,7 +303,7 @@ def _b64_text(value: bytes) -> str:
 def _canonical(value: Mapping[str, object]) -> bytes:
     try:
         return canonical_mapping_bytes(cast(Mapping[str, Any], value))
-    except ContractParseError as error:
+    except (ContractParseError, TypeError, ValueError) as error:
         raise BackupFormatError("header") from error
 
 
@@ -347,6 +351,28 @@ def _write_all(descriptor: int, raw: bytes) -> None:
         offset += written
 
 
+def _hash_descriptor(descriptor: int, *, size: int) -> str:
+    if type(size) is not int or not 0 <= size <= MAX_PLAINTEXT_BYTES:
+        raise BackupFormatError("total_plaintext_bytes")
+    digest = hashlib.sha256()
+    offset = 0
+    while offset < size:
+        try:
+            chunk = os.pread(descriptor, min(size - offset, 1024 * 1024), offset)
+        except OSError as error:
+            raise BackupFormatError("archive_or_quarantine_identity") from error
+        if not chunk:
+            raise BackupFormatError("archive_or_quarantine_identity")
+        digest.update(chunk)
+        offset += len(chunk)
+    try:
+        if os.fstat(descriptor).st_size != size:
+            raise BackupFormatError("archive_or_quarantine_identity")
+    except OSError as error:
+        raise BackupFormatError("archive_or_quarantine_identity") from error
+    return digest.hexdigest()
+
+
 def _chunk_nonce(prefix: bytes, index: int) -> bytes:
     return prefix + index.to_bytes(4, "big")
 
@@ -388,6 +414,22 @@ def _slot_aad(manifest: Mapping[str, JSONValue], slot_public: Mapping[str, objec
     )
 
 
+def _header_authentication_aad(header: Mapping[str, JSONValue]) -> bytes:
+    authentication = _as_mapping(header["header_authentication"], label="header")
+    return _canonical(
+        {
+            "format": header["format"],
+            "header_authentication": {
+                "algorithm": authentication["algorithm"],
+                "nonce_b64": authentication["nonce_b64"],
+            },
+            "manifest": header["manifest"],
+            "manifest_sha256": header["manifest_sha256"],
+            "slots": header["slots"],
+        }
+    )
+
+
 def _x25519_public_bytes(public_key: x25519.X25519PublicKey) -> bytes:
     return public_key.public_bytes(
         encoding=serialization.Encoding.Raw,
@@ -401,8 +443,12 @@ def _x25519_wrapping_key(
     public_key: x25519.X25519PublicKey,
     salt: bytes,
     info: bytes,
+    error_label: str,
 ) -> bytes:
-    shared = private_key.exchange(public_key)
+    try:
+        shared = private_key.exchange(public_key)
+    except ValueError as error:
+        raise BackupFormatError(error_label) from error
     return HKDF(
         algorithm=hashes.SHA256(),
         length=_AES_KEY_BYTES,
@@ -653,7 +699,10 @@ def _validate_manifest(
         ciphertext_length = _exact_int(chunk["ciphertext_length"], label="chunk_length")
         if index != expected_index:
             raise BackupFormatError("chunk_count")
-        if not 1 <= plaintext_length <= CHUNK_BYTES:
+        if expected_index < chunk_count - 1:
+            if plaintext_length != CHUNK_BYTES:
+                raise BackupFormatError("chunk_length")
+        elif not 1 <= plaintext_length <= CHUNK_BYTES:
             raise BackupFormatError("chunk_length")
         if ciphertext_length != plaintext_length + _AES_GCM_TAG_BYTES:
             raise BackupFormatError("chunk_length")
@@ -677,13 +726,40 @@ def _parse_header(raw: bytes) -> _Header:
     header = _as_mapping(parsed, label="header")
     _require_keys(
         cast(Mapping[str, object], header),
-        frozenset({"format", "manifest", "manifest_sha256", "slots"}),
+        frozenset(
+            {
+                "format",
+                "header_authentication",
+                "manifest",
+                "manifest_sha256",
+                "slots",
+            }
+        ),
         label="header",
     )
     if header["format"] != FORMAT:
         raise BackupFormatError("version")
     if _canonical(cast(Mapping[str, object], header)) != raw:
         raise BackupFormatError("header")
+    authentication = _as_mapping(header["header_authentication"], label="header")
+    _require_keys(
+        cast(Mapping[str, object], authentication),
+        frozenset({"algorithm", "nonce_b64", "tag_b64"}),
+        label="header",
+    )
+    if authentication["algorithm"] != _HEADER_AUTHENTICATION_ALGORITHM:
+        raise BackupFormatError("header")
+    authentication_nonce = _b64(
+        authentication["nonce_b64"],
+        expected_bytes=_AES_GCM_NONCE_BYTES,
+        label="header",
+    )
+    authentication_tag = _b64(
+        authentication["tag_b64"],
+        expected_bytes=_AES_GCM_TAG_BYTES,
+        label="header",
+    )
+    authentication_aad = _header_authentication_aad(header)
     manifest = _as_mapping(header["manifest"], label="manifest")
     manifest_sha256 = _hex_sha256(header["manifest_sha256"], label="manifest_digest")
     computed_manifest_sha256 = hashlib.sha256(
@@ -696,9 +772,17 @@ def _parse_header(raw: bytes) -> _Header:
         raise BackupFormatError("header")
     parsed_slots = tuple(_validate_slot(raw_slot) for raw_slot in slots)
     nonce_prefix, plans, public_manifest = _validate_manifest(manifest, manifest_sha256)
-    _validate_unique_header_nonces(nonce_prefix, plans, parsed_slots)
+    _validate_unique_header_nonces(
+        nonce_prefix,
+        plans,
+        parsed_slots,
+        authentication_nonce,
+    )
     return _Header(
         raw=raw,
+        authentication_aad=authentication_aad,
+        authentication_nonce=authentication_nonce,
+        authentication_tag=authentication_tag,
         manifest=manifest,
         manifest_sha256=manifest_sha256,
         slots=parsed_slots,
@@ -758,10 +842,12 @@ def _validate_unique_header_nonces(
     nonce_prefix: bytes,
     plans: Sequence[_ChunkPlan],
     slots: Sequence[Mapping[str, JSONValue]],
+    authentication_nonce: bytes,
 ) -> None:
     registry = _NonceRegistry()
     for plan in plans:
         registry.add(_chunk_nonce(nonce_prefix, plan.index))
+    registry.add(authentication_nonce)
     seen_slots: set[tuple[str, str, str]] = set()
     for slot in slots:
         slot_id = (
@@ -801,14 +887,18 @@ def _unwrap_archive_key(header: _Header, identity: BackupIdentity) -> bytes:
                 raise BackupFormatError("header_authentication") from error
         if identity.x25519_private_key is None or slot["kind"] != "x25519":
             continue
-        ephemeral_public = x25519.X25519PublicKey.from_public_bytes(
-            _b64(slot["ephemeral_public_key_b64"], expected_bytes=32, label="header")
-        )
+        try:
+            ephemeral_public = x25519.X25519PublicKey.from_public_bytes(
+                _b64(slot["ephemeral_public_key_b64"], expected_bytes=32, label="header")
+            )
+        except ValueError as error:
+            raise BackupFormatError("header_authentication") from error
         wrapping_key = _x25519_wrapping_key(
             private_key=identity.x25519_private_key,
             public_key=ephemeral_public,
             salt=nonce,
             info=aad,
+            error_label="header_authentication",
         )
         try:
             return AESGCM(wrapping_key).decrypt(nonce, ciphertext, aad)
@@ -817,10 +907,24 @@ def _unwrap_archive_key(header: _Header, identity: BackupIdentity) -> bytes:
     raise BackupFormatError("recipient")
 
 
+def _verify_header_authentication(header: _Header, archive_key: bytes) -> None:
+    try:
+        authenticated_plaintext = AESGCM(archive_key).decrypt(
+            header.authentication_nonce,
+            header.authentication_tag,
+            header.authentication_aad,
+        )
+    except InvalidTag as error:
+        raise BackupFormatError("header_authentication") from error
+    if authenticated_plaintext != b"":
+        raise BackupFormatError("header_authentication")
+
+
 def _archive_key_from_identity(header: _Header, identity: BackupIdentity) -> bytes:
     key = _unwrap_archive_key(header, identity)
     if type(key) is not bytes or len(key) != _AES_KEY_BYTES:
         raise BackupFormatError("header_authentication")
+    _verify_header_authentication(header, key)
     return key
 
 
@@ -833,14 +937,14 @@ class BackupWriter:
         entropy: Callable[[int], bytes] | None = None,
         x25519_ephemeral_key_source: Callable[[], x25519.X25519PrivateKey] | None = None,
     ) -> None:
-        if type(chunk_bytes) is not int or not 1 <= chunk_bytes <= CHUNK_BYTES:
-            raise ValueError("backup chunk size is invalid")
+        if type(chunk_bytes) is not int or chunk_bytes != CHUNK_BYTES:
+            raise ValueError("backup chunk size is fixed at 4 MiB")
         if entropy is not None and not callable(entropy):
             raise TypeError("backup entropy source must be callable")
         if x25519_ephemeral_key_source is not None and not callable(x25519_ephemeral_key_source):
             raise TypeError("x25519 ephemeral key source must be callable")
         self._destination = Path(destination)
-        self._chunk_bytes = chunk_bytes
+        self._chunk_bytes = CHUNK_BYTES
         self._entropy = os.urandom if entropy is None else entropy
         self._x25519_ephemeral_key_source = (
             x25519.X25519PrivateKey.generate
@@ -888,8 +992,16 @@ class BackupWriter:
             archive_parent, archive_descriptor, archive_name = _create_private_path(
                 self._destination
             )
-            self._write_archive(source_file, archive_descriptor, header, archive_key)
+            encrypted_plaintext_sha256 = self._write_archive(
+                source_file,
+                archive_descriptor,
+                header,
+                archive_key,
+            )
+            if not hmac.compare_digest(encrypted_plaintext_sha256, plaintext_sha256):
+                raise BackupFormatError("manifest_digest")
             os.fsync(archive_descriptor)
+            os.fsync(archive_parent.fd)
             source_file.revalidate()
             return header.public_manifest
         except BaseException:
@@ -900,6 +1012,8 @@ class BackupWriter:
             ):
                 with suppress(OSError):
                     os.unlink(archive_name, dir_fd=archive_parent.fd)
+                with suppress(OSError):
+                    os.fsync(archive_parent.fd)
             raise
         finally:
             if archive_descriptor is not None:
@@ -918,6 +1032,8 @@ class BackupWriter:
         lengths: list[int] = []
         offset = 0
         while offset < source_file.size:
+            if len(lengths) >= MAX_CHUNKS:
+                raise BackupFormatError("chunk_count")
             size = min(self._chunk_bytes, source_file.size - offset)
             chunk = os.pread(source_file.descriptor, size, offset)
             if len(chunk) != size:
@@ -973,9 +1089,31 @@ class BackupWriter:
             )
             for recipient in recipients
         ]
+        header_authentication_nonce = self._random_bytes(_AES_GCM_NONCE_BYTES)
+        registry.add(header_authentication_nonce)
+        unsigned_header = {
+            "format": FORMAT,
+            "header_authentication": {
+                "algorithm": _HEADER_AUTHENTICATION_ALGORITHM,
+                "nonce_b64": _b64_text(header_authentication_nonce),
+            },
+            "manifest": manifest,
+            "manifest_sha256": manifest_sha256,
+            "slots": slots,
+        }
+        header_authentication_tag = AESGCM(archive_key).encrypt(
+            header_authentication_nonce,
+            b"",
+            _canonical(unsigned_header),
+        )
         raw = _canonical(
             {
                 "format": FORMAT,
+                "header_authentication": {
+                    "algorithm": _HEADER_AUTHENTICATION_ALGORITHM,
+                    "nonce_b64": _b64_text(header_authentication_nonce),
+                    "tag_b64": _b64_text(header_authentication_tag),
+                },
                 "manifest": manifest,
                 "manifest_sha256": manifest_sha256,
                 "slots": slots,
@@ -1010,7 +1148,10 @@ class BackupWriter:
                 length=32,
                 label="x25519 public key",
             )
-            recipient_public = x25519.X25519PublicKey.from_public_bytes(public_key_raw)
+            try:
+                recipient_public = x25519.X25519PublicKey.from_public_bytes(public_key_raw)
+            except ValueError as error:
+                raise BackupFormatError("recipient") from error
             ephemeral_private = self._x25519_ephemeral_key_source()
             if not isinstance(ephemeral_private, x25519.X25519PrivateKey):
                 raise TypeError("x25519 ephemeral key source must return X25519 private keys")
@@ -1021,6 +1162,7 @@ class BackupWriter:
                 public_key=recipient_public,
                 salt=nonce,
                 info=_slot_aad(manifest, slot_public),
+                error_label="recipient",
             )
         encrypted = AESGCM(wrapping_key).encrypt(
             nonce,
@@ -1035,15 +1177,17 @@ class BackupWriter:
         archive_descriptor: int,
         header: _Header,
         archive_key: bytes,
-    ) -> None:
+    ) -> str:
         _write_all(archive_descriptor, MAGIC + len(header.raw).to_bytes(4, "big") + header.raw)
         aes = AESGCM(archive_key)
         header_sha256 = hashlib.sha256(header.raw).hexdigest()
+        plaintext_digest = hashlib.sha256()
         offset = 0
         for plan in header.chunk_plans:
             plaintext = os.pread(source_file.descriptor, plan.plaintext_length, offset)
             if len(plaintext) != plan.plaintext_length:
                 raise BackupFormatError("archive_or_quarantine_identity")
+            plaintext_digest.update(plaintext)
             ciphertext = aes.encrypt(
                 _chunk_nonce(header.chunk_nonce_prefix, plan.index),
                 plaintext,
@@ -1053,6 +1197,7 @@ class BackupWriter:
                 raise BackupFormatError("chunk_length")
             _write_all(archive_descriptor, len(ciphertext).to_bytes(4, "big") + ciphertext)
             offset += len(plaintext)
+        return plaintext_digest.hexdigest()
 
 
 class BackupReader:
@@ -1151,12 +1296,40 @@ class BackupReader:
                 self._before_publish(context)
             archive.revalidate()
             quarantine.revalidate()
-            _require_private_regular_file(
+            after_hook = _require_private_regular_file(
                 temporary_descriptor,
                 name=temporary_name,
                 parent_descriptor=quarantine.fd,
                 expected_uid=os.geteuid(),
             )
+            if (after_hook.st_dev, after_hook.st_ino, after_hook.st_size) != (
+                expected.st_dev,
+                expected.st_ino,
+                plaintext_total,
+            ):
+                raise BackupFormatError("archive_or_quarantine_identity")
+            final_plaintext_sha256 = _hash_descriptor(
+                temporary_descriptor,
+                size=plaintext_total,
+            )
+            if not hmac.compare_digest(
+                final_plaintext_sha256,
+                header.public_manifest.plaintext_sha256,
+            ):
+                raise BackupFormatError("manifest_digest")
+            after_hash = _require_private_regular_file(
+                temporary_descriptor,
+                name=temporary_name,
+                parent_descriptor=quarantine.fd,
+                expected_uid=os.geteuid(),
+            )
+            if (after_hash.st_dev, after_hash.st_ino, after_hash.st_size) != (
+                expected.st_dev,
+                expected.st_ino,
+                plaintext_total,
+            ):
+                raise BackupFormatError("archive_or_quarantine_identity")
+            os.fsync(temporary_descriptor)
             os.fsync(quarantine.fd)
             _rename_noreplace(quarantine.fd, temporary_name, final_name)
             published_name = final_name
@@ -1182,11 +1355,12 @@ class BackupReader:
                 device=named.st_dev,
                 inode=named.st_ino,
                 plaintext_bytes=plaintext_total,
-                plaintext_sha256=plaintext_sha256,
+                plaintext_sha256=final_plaintext_sha256,
             )
         except OSError as error:
             raise BackupFormatError("archive_or_quarantine_identity") from error
         finally:
+            cleanup_changed_directory = False
             if published_name is not None and quarantine is not None and not publication_committed:
                 with suppress(OSError, BackupFormatError):
                     published = os.stat(
@@ -1205,9 +1379,14 @@ class BackupReader:
                         == (opened.st_dev, opened.st_ino)
                     ):
                         os.unlink(published_name, dir_fd=quarantine.fd)
+                        cleanup_changed_directory = True
             if temporary_name is not None and quarantine is not None:
                 with suppress(OSError):
                     os.unlink(temporary_name, dir_fd=quarantine.fd)
+                    cleanup_changed_directory = True
+            if cleanup_changed_directory and quarantine is not None:
+                with suppress(OSError):
+                    os.fsync(quarantine.fd)
             if temporary_descriptor is not None:
                 os.close(temporary_descriptor)
             if quarantine is not None:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import os
 import stat
 from collections.abc import Callable, Mapping, Sequence
@@ -14,6 +15,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import x25519
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from tuntun_contracts.base import canonical_mapping_bytes
+from tuntun_core.services.data_lifecycle import backup_format as backup_format_module
 from tuntun_core.services.data_lifecycle.backup_format import (
     CHUNK_BYTES,
     MAX_CHUNKS,
@@ -30,7 +32,9 @@ from tuntun_core.services.data_lifecycle.backup_format import (
 
 LOCAL_SLOT_KEY = b"L" * 32
 ARCHIVE_KEY = b"A" * 32
-PLAINTEXT = b"alpha-bravo-charlie-delta-echo"
+SMALL_PLAINTEXT = b"alpha-bravo-charlie-delta-echo"
+PLAINTEXT = b"A" * CHUNK_BYTES + b"tail"
+HEADER_AUTH_ALGORITHM = "AES-256-GCM-empty"
 
 
 class ScriptedEntropy:
@@ -101,8 +105,7 @@ def archive(tmp_path: Path) -> ArchiveCase:
     archive_path = tmp_path / "backup.ttbk"
     manifest = BackupWriter(
         archive_path,
-        chunk_bytes=9,
-        entropy=ScriptedEntropy(b"I" * 16, b"N" * 8, b"S" * 12),
+        entropy=ScriptedEntropy(b"I" * 16, b"N" * 8, b"S" * 12, b"H" * 12),
     ).write(
         source,
         (BackupRecipient.local_slot("owner-local", "slot-v1"),),
@@ -149,6 +152,27 @@ def slot_aad(manifest: Mapping[str, Any], slot_public: Mapping[str, Any]) -> byt
     )
 
 
+def header_authentication_aad(
+    *,
+    manifest: Mapping[str, Any],
+    slots: Sequence[Mapping[str, Any]],
+    nonce_b64: str,
+) -> bytes:
+    manifest_sha256 = hashlib.sha256(canonical_mapping_bytes(manifest)).hexdigest()
+    return canonical_mapping_bytes(
+        {
+            "format": "TTBK1",
+            "header_authentication": {
+                "algorithm": HEADER_AUTH_ALGORITHM,
+                "nonce_b64": nonce_b64,
+            },
+            "manifest": dict(manifest),
+            "manifest_sha256": manifest_sha256,
+            "slots": [dict(slot) for slot in slots],
+        }
+    )
+
+
 def authenticated_archive_with_manifest(
     path: Path,
     *,
@@ -167,15 +191,31 @@ def authenticated_archive_with_manifest(
         archive_key,
         slot_aad(manifest, slot_public),
     )
+    slots = [
+        slot_public
+        | {"encrypted_archive_key_b64": base64.b64encode(encrypted_key).decode("ascii")}
+    ]
+    header_authentication_nonce_b64 = base64.b64encode(b"H" * 12).decode("ascii")
+    header_authentication_tag = AESGCM(archive_key).encrypt(
+        b"H" * 12,
+        b"",
+        header_authentication_aad(
+            manifest=manifest,
+            slots=slots,
+            nonce_b64=header_authentication_nonce_b64,
+        ),
+    )
     header = canonical_mapping_bytes(
         {
             "format": "TTBK1",
+            "header_authentication": {
+                "algorithm": HEADER_AUTH_ALGORITHM,
+                "nonce_b64": header_authentication_nonce_b64,
+                "tag_b64": base64.b64encode(header_authentication_tag).decode("ascii"),
+            },
             "manifest": dict(manifest),
             "manifest_sha256": hashlib.sha256(canonical_mapping_bytes(manifest)).hexdigest(),
-            "slots": [
-                slot_public
-                | {"encrypted_archive_key_b64": base64.b64encode(encrypted_key).decode("ascii")}
-            ],
+            "slots": slots,
         }
     )
     path.write_bytes(b"TTBK1" + len(header).to_bytes(4, "big") + header)
@@ -192,6 +232,30 @@ def oversized_manifest(total_plaintext_bytes: int = MAX_PLAINTEXT_BYTES + 1) -> 
         "plaintext_sha256": "0" * 64,
         "total_plaintext_bytes": total_plaintext_bytes,
     }
+
+
+def tiny_non_final_manifest() -> dict[str, object]:
+    return {
+        "archive_id": "2" * 32,
+        "chunk_count": 2,
+        "chunk_nonce_prefix_b64": base64.b64encode(b"N" * 8).decode("ascii"),
+        "chunks": [
+            {"ciphertext_length": 17, "index": 0, "plaintext_length": 1},
+            {"ciphertext_length": 17, "index": 1, "plaintext_length": 1},
+        ],
+        "manifest_schema": "tuntun.backup.manifest.v1",
+        "plaintext_sha256": hashlib.sha256(b"ab").hexdigest(),
+        "total_plaintext_bytes": 2,
+    }
+
+
+def rewrite_header(raw: bytes, mutator: Callable[[dict[str, Any]], None]) -> bytes:
+    header, chunks = split_archive(raw)
+    parsed = json.loads(header)
+    assert type(parsed) is dict
+    mutator(parsed)
+    changed_header = canonical_mapping_bytes(parsed)
+    return join_archive(changed_header, chunks)
 
 
 def assert_no_quarantine_plaintext(quarantine: Path) -> None:
@@ -223,7 +287,7 @@ def test_writer_round_trip_authenticates_manifest_and_publishes_verified_inode(
     assert verified.manifest.manifest_sha256 == archive.manifest_sha256
     assert verified.manifest.plaintext_sha256 == hashlib.sha256(PLAINTEXT).hexdigest()
     assert verified.manifest.total_plaintext_bytes == len(PLAINTEXT)
-    assert verified.manifest.chunk_count == 4
+    assert verified.manifest.chunk_count == 2
     assert verified.plaintext_bytes == len(PLAINTEXT)
     assert (verified.device, verified.inode) == (published.st_dev, published.st_ino)
     assert stat.S_IMODE(published.st_mode) == 0o600
@@ -232,7 +296,7 @@ def test_writer_round_trip_authenticates_manifest_and_publishes_verified_inode(
 
 def test_x25519_recipient_round_trip_and_wrong_private_key_fails_closed(tmp_path: Path) -> None:
     source = tmp_path / "snapshot.db"
-    source.write_bytes(PLAINTEXT)
+    source.write_bytes(SMALL_PLAINTEXT)
     os.chmod(source, 0o600)
     quarantine = tmp_path / "quarantine"
     quarantine.mkdir(mode=0o700)
@@ -247,8 +311,7 @@ def test_x25519_recipient_round_trip_and_wrong_private_key_fails_closed(tmp_path
 
     BackupWriter(
         archive_path,
-        chunk_bytes=9,
-        entropy=ScriptedEntropy(b"I" * 16, b"N" * 8, b"S" * 12),
+        entropy=ScriptedEntropy(b"I" * 16, b"N" * 8, b"S" * 12, b"H" * 12),
         x25519_ephemeral_key_source=lambda: ephemeral_private,
     ).write(
         source,
@@ -260,7 +323,7 @@ def test_x25519_recipient_round_trip_and_wrong_private_key_fails_closed(tmp_path
         archive_path,
         BackupIdentity.x25519("owner-recovery", "recovery-v1", recipient_private),
     )
-    assert verified.path.read_bytes() == PLAINTEXT
+    assert verified.path.read_bytes() == SMALL_PLAINTEXT
 
     second_quarantine = tmp_path / "wrong-quarantine"
     second_quarantine.mkdir(mode=0o700)
@@ -277,6 +340,80 @@ def test_x25519_recipient_round_trip_and_wrong_private_key_fails_closed(tmp_path
     assert list(second_quarantine.iterdir()) == []
 
 
+def test_x25519_all_zero_public_material_maps_to_backup_error_without_residue(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "snapshot.db"
+    source.write_bytes(SMALL_PLAINTEXT)
+    os.chmod(source, 0o600)
+    archive_path = tmp_path / "all-zero-x25519.ttbk"
+
+    with pytest.raises(BackupFormatError, match="recipient"):
+        BackupWriter(
+            archive_path,
+            entropy=ScriptedEntropy(b"I" * 16, b"N" * 8, b"S" * 12, b"H" * 12),
+            x25519_ephemeral_key_source=x25519.X25519PrivateKey.generate,
+        ).write(
+            source,
+            (
+                BackupRecipient.x25519(
+                    "owner-recovery",
+                    "recovery-v1",
+                    b"\x00" * 32,
+                ),
+            ),
+            BackupKeyBundle(archive_key=ARCHIVE_KEY),
+        )
+
+    assert not archive_path.exists()
+
+
+def test_x25519_malformed_ephemeral_public_material_fails_closed_without_residue(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "snapshot.db"
+    source.write_bytes(SMALL_PLAINTEXT)
+    os.chmod(source, 0o600)
+    quarantine = tmp_path / "quarantine"
+    quarantine.mkdir(mode=0o700)
+    os.chmod(quarantine, 0o700)
+    recipient_private = x25519.X25519PrivateKey.from_private_bytes(b"R" * 32)
+    ephemeral_private = x25519.X25519PrivateKey.from_private_bytes(b"E" * 32)
+    recipient_public = recipient_private.public_key().public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
+    )
+    archive_path = tmp_path / "malformed-ephemeral.ttbk"
+    BackupWriter(
+        archive_path,
+        entropy=ScriptedEntropy(b"I" * 16, b"N" * 8, b"S" * 12, b"H" * 12),
+        x25519_ephemeral_key_source=lambda: ephemeral_private,
+    ).write(
+        source,
+        (BackupRecipient.x25519("owner-recovery", "recovery-v1", recipient_public),),
+        BackupKeyBundle(archive_key=ARCHIVE_KEY),
+    )
+    tampered_path = tmp_path / "malformed-ephemeral-tampered.ttbk"
+    tampered_path.write_bytes(
+        rewrite_header(
+            archive_path.read_bytes(),
+            lambda header: header["slots"][0].__setitem__(
+                "ephemeral_public_key_b64",
+                base64.b64encode(b"\x00" * 32).decode("ascii"),
+            ),
+        )
+    )
+    os.chmod(tampered_path, 0o600)
+
+    with pytest.raises(BackupFormatError, match="header_authentication"):
+        BackupReader(quarantine).verify(
+            tampered_path,
+            BackupIdentity.x25519("owner-recovery", "recovery-v1", recipient_private),
+        )
+
+    assert_no_quarantine_plaintext(quarantine)
+
+
 def test_changed_chunk_and_oversized_header_fail_before_plaintext(archive: ArchiveCase) -> None:
     assert_backup_error(archive.flip_chunk_byte(0), "chunk_authentication")
 
@@ -287,13 +424,47 @@ def test_changed_chunk_and_oversized_header_fail_before_plaintext(archive: Archi
 
 def test_authenticated_oversized_manifest_fails_before_quarantine_allocation(
     archive: ArchiveCase,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     oversized = archive.path.with_name("oversized-manifest.ttbk")
     authenticated_archive_with_manifest(oversized, manifest=oversized_manifest())
+    temp_creations = 0
+    original_create_temp = BackupReader._create_quarantine_temp
+
+    def counting_create_temp(self: BackupReader) -> tuple[Any, int, str]:
+        nonlocal temp_creations
+        temp_creations += 1
+        return original_create_temp(self)
+
+    monkeypatch.setattr(BackupReader, "_create_quarantine_temp", counting_create_temp)
 
     with pytest.raises(BackupFormatError, match="total_plaintext_bytes"):
         BackupReader(archive.quarantine_dir).verify(oversized, archive.identity)
 
+    assert temp_creations == 0
+    assert_no_quarantine_plaintext(archive.quarantine_dir)
+
+
+def test_tiny_non_final_chunk_fails_before_quarantine_allocation(
+    archive: ArchiveCase,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    malformed = archive.path.with_name("tiny-non-final.ttbk")
+    authenticated_archive_with_manifest(malformed, manifest=tiny_non_final_manifest())
+    temp_creations = 0
+    original_create_temp = BackupReader._create_quarantine_temp
+
+    def counting_create_temp(self: BackupReader) -> tuple[Any, int, str]:
+        nonlocal temp_creations
+        temp_creations += 1
+        return original_create_temp(self)
+
+    monkeypatch.setattr(BackupReader, "_create_quarantine_temp", counting_create_temp)
+
+    with pytest.raises(BackupFormatError, match="chunk_length"):
+        BackupReader(archive.quarantine_dir).verify(malformed, archive.identity)
+
+    assert temp_creations == 0
     assert_no_quarantine_plaintext(archive.quarantine_dir)
 
 
@@ -301,13 +472,42 @@ def test_corruption_never_publishes_partial_plaintext(archive: ArchiveCase) -> N
     assert_backup_error(archive.flip_chunk_byte(1), "chunk_authentication")
 
 
+def test_restore_fsyncs_quarantine_after_temp_cleanup_and_preserves_primary_error(
+    archive: ArchiveCase,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    changed = archive.flip_chunk_byte(0)
+    quarantine = archive.quarantine_dir.stat()
+    cleanup_fsync_attempts = 0
+    original_fsync = os.fsync
+
+    def fsync_fails_for_quarantine(descriptor: int) -> None:
+        nonlocal cleanup_fsync_attempts
+        opened = os.fstat(descriptor)
+        if stat.S_ISDIR(opened.st_mode) and (opened.st_dev, opened.st_ino) == (
+            quarantine.st_dev,
+            quarantine.st_ino,
+        ):
+            cleanup_fsync_attempts += 1
+            raise OSError(5, "synthetic cleanup fsync failure")
+        original_fsync(descriptor)
+
+    monkeypatch.setattr(os, "fsync", fsync_fails_for_quarantine)
+
+    with pytest.raises(BackupFormatError, match="chunk_authentication"):
+        BackupReader(archive.quarantine_dir).verify(changed.path, archive.identity)
+
+    assert cleanup_fsync_attempts >= 1
+    assert_no_quarantine_plaintext(archive.quarantine_dir)
+
+
 @pytest.mark.parametrize(
     ("attack", "expected"),
     (
         ("wrong_key", "header_authentication"),
         ("wrong_recipient", "recipient"),
-        ("reordered", "chunk_authentication"),
-        ("duplicate", "chunk_authentication"),
+        ("reordered", "chunk_length"),
+        ("duplicate", "chunk_length"),
         ("missing", "truncated"),
         ("replayed", "trailing_data"),
         ("trailing", "trailing_data"),
@@ -338,6 +538,65 @@ def test_wrong_key_recipient_reordered_duplicate_missing_and_replayed_chunks_fai
         raise AssertionError(f"unknown attack: {attack}")
 
     assert_backup_error(case, expected, identity=identity)
+
+
+def test_tampered_unselected_slot_fails_before_quarantine_temp_creation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "snapshot.db"
+    source.write_bytes(SMALL_PLAINTEXT)
+    os.chmod(source, 0o600)
+    quarantine = tmp_path / "quarantine"
+    quarantine.mkdir(mode=0o700)
+    os.chmod(quarantine, 0o700)
+    archive_path = tmp_path / "two-slots.ttbk"
+    BackupWriter(
+        archive_path,
+        entropy=ScriptedEntropy(
+            b"I" * 16,
+            b"N" * 8,
+            b"S" * 12,
+            b"T" * 12,
+            b"H" * 12,
+        ),
+    ).write(
+        source,
+        (
+            BackupRecipient.local_slot("owner-local", "slot-v1"),
+            BackupRecipient.local_slot("observer-local", "slot-v2"),
+        ),
+        BackupKeyBundle(local_slot_key=LOCAL_SLOT_KEY, archive_key=ARCHIVE_KEY),
+    )
+    tampered_path = tmp_path / "tampered-unselected-slot.ttbk"
+    tampered_path.write_bytes(
+        rewrite_header(
+            archive_path.read_bytes(),
+            lambda header: header["slots"][1].__setitem__(
+                "nonce_b64",
+                base64.b64encode(b"U" * 12).decode("ascii"),
+            ),
+        )
+    )
+    os.chmod(tampered_path, 0o600)
+    temp_creations = 0
+    original_create_temp = BackupReader._create_quarantine_temp
+
+    def counting_create_temp(self: BackupReader) -> tuple[Any, int, str]:
+        nonlocal temp_creations
+        temp_creations += 1
+        return original_create_temp(self)
+
+    monkeypatch.setattr(BackupReader, "_create_quarantine_temp", counting_create_temp)
+
+    with pytest.raises(BackupFormatError, match="header_authentication"):
+        BackupReader(quarantine).verify(
+            tampered_path,
+            BackupIdentity.local_slot("owner-local", "slot-v1", LOCAL_SLOT_KEY),
+        )
+
+    assert temp_creations == 0
+    assert_no_quarantine_plaintext(quarantine)
 
 
 @pytest.mark.parametrize(
@@ -398,6 +657,116 @@ def test_declared_chunk_length_is_bounded_before_ciphertext_allocation(
     assert_backup_error(case, "chunk_length")
 
 
+def test_writer_rejects_non_c07_chunk_size(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="4 MiB"):
+        BackupWriter(tmp_path / "backup.ttbk", chunk_bytes=9)
+
+
+def test_writer_rejects_oversized_source_before_archive_file_creation(tmp_path: Path) -> None:
+    source = tmp_path / "oversized-snapshot.db"
+    with source.open("wb") as handle:
+        handle.truncate(MAX_PLAINTEXT_BYTES + 1)
+    os.chmod(source, 0o600)
+    archive_path = tmp_path / "oversized-source.ttbk"
+
+    with pytest.raises(BackupFormatError, match="total_plaintext_bytes"):
+        BackupWriter(
+            archive_path,
+            entropy=ScriptedEntropy(b"I" * 16, b"N" * 8, b"S" * 12, b"H" * 12),
+        ).write(
+            source,
+            (BackupRecipient.local_slot("owner-local", "slot-v1"),),
+            BackupKeyBundle(local_slot_key=LOCAL_SLOT_KEY, archive_key=ARCHIVE_KEY),
+        )
+
+    assert not archive_path.exists()
+
+
+def test_writer_detects_source_mutation_during_encryption_and_cleans_archive_parent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "snapshot.db"
+    source.write_bytes(SMALL_PLAINTEXT)
+    os.chmod(source, 0o600)
+    archive_path = tmp_path / "mutated-source.ttbk"
+    parent = tmp_path.stat()
+    parent_fsyncs = 0
+    original_fsync = os.fsync
+
+    def fsync_spy(descriptor: int) -> None:
+        nonlocal parent_fsyncs
+        opened = os.fstat(descriptor)
+        if stat.S_ISDIR(opened.st_mode) and (opened.st_dev, opened.st_ino) == (
+            parent.st_dev,
+            parent.st_ino,
+        ):
+            parent_fsyncs += 1
+        original_fsync(descriptor)
+
+    class MutatingSourceWriter(BackupWriter):
+        def _scan_source(self, source_file: Any) -> tuple[tuple[int, ...], str]:
+            result = super()._scan_source(source_file)
+            descriptor = os.open(source, os.O_WRONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+            try:
+                os.pwrite(descriptor, b"Z", 0)
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+            return result
+
+    monkeypatch.setattr(os, "fsync", fsync_spy)
+
+    with pytest.raises(BackupFormatError, match="manifest_digest"):
+        MutatingSourceWriter(
+            archive_path,
+            entropy=ScriptedEntropy(b"I" * 16, b"N" * 8, b"S" * 12, b"H" * 12),
+        ).write(
+            source,
+            (BackupRecipient.local_slot("owner-local", "slot-v1"),),
+            BackupKeyBundle(local_slot_key=LOCAL_SLOT_KEY, archive_key=ARCHIVE_KEY),
+        )
+
+    assert not archive_path.exists()
+    assert parent_fsyncs >= 1
+
+
+def test_writer_fsyncs_archive_parent_after_success(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "snapshot.db"
+    source.write_bytes(SMALL_PLAINTEXT)
+    os.chmod(source, 0o600)
+    archive_path = tmp_path / "backup.ttbk"
+    parent = tmp_path.stat()
+    parent_fsyncs = 0
+    original_fsync = os.fsync
+
+    def fsync_spy(descriptor: int) -> None:
+        nonlocal parent_fsyncs
+        opened = os.fstat(descriptor)
+        if stat.S_ISDIR(opened.st_mode) and (opened.st_dev, opened.st_ino) == (
+            parent.st_dev,
+            parent.st_ino,
+        ):
+            parent_fsyncs += 1
+        original_fsync(descriptor)
+
+    monkeypatch.setattr(os, "fsync", fsync_spy)
+
+    BackupWriter(
+        archive_path,
+        entropy=ScriptedEntropy(b"I" * 16, b"N" * 8, b"S" * 12, b"H" * 12),
+    ).write(
+        source,
+        (BackupRecipient.local_slot("owner-local", "slot-v1"),),
+        BackupKeyBundle(local_slot_key=LOCAL_SLOT_KEY, archive_key=ARCHIVE_KEY),
+    )
+
+    assert parent_fsyncs >= 1
+
+
 def test_writer_rejects_nonce_reuse_before_archive_file_creation(tmp_path: Path) -> None:
     source = tmp_path / "snapshot.db"
     source.write_bytes(b"plain")
@@ -415,6 +784,39 @@ def test_writer_rejects_nonce_reuse_before_archive_file_creation(tmp_path: Path)
         )
 
     assert not archive_path.exists()
+
+
+def test_canonical_key_collision_maps_to_backup_error_without_quarantine_residue(
+    archive: ArchiveCase,
+) -> None:
+    colliding = archive.path.with_name("canonical-key-collision.ttbk")
+    header = (
+        b'{"format":"TTBK1","header_authentication":{"algorithm":"'
+        + HEADER_AUTH_ALGORITHM.encode("ascii")
+        + b'","nonce_b64":"SEhISEhISEhISEhI","tag_b64":"SEhISEhISEhISEhISEhISA=="},'
+        b'"manifest":{"archive_id":"11111111111111111111111111111111",'
+        b'"chunk_count":1,"chunk_nonce_prefix_b64":"Tk5OTk5OTk4=",'
+        b'"chunks":[{"ciphertext_length":17,"index":0,"plaintext_length":1}],'
+        b'"e\\u0301":1,"manifest_schema":"tuntun.backup.manifest.v1",'
+        b'"plaintext_sha256":"'
+        + b"0" * 64
+        + b'","total_plaintext_bytes":1,"\\u00e9":2},'
+        b'"manifest_sha256":"'
+        + b"0" * 64
+        + b'","slots":[]}'
+    )
+    colliding.write_bytes(b"TTBK1" + len(header).to_bytes(4, "big") + header)
+    os.chmod(colliding, 0o600)
+
+    with pytest.raises(BackupFormatError, match="header"):
+        BackupReader(archive.quarantine_dir).verify(colliding, archive.identity)
+
+    assert_no_quarantine_plaintext(archive.quarantine_dir)
+
+
+def test_canonical_key_collision_is_normalized_to_backup_format_error() -> None:
+    with pytest.raises(BackupFormatError, match="header"):
+        backup_format_module._canonical({"é": 1, "e\u0301": 2})
 
 
 @pytest.mark.parametrize(
@@ -523,3 +925,27 @@ def test_restore_never_follows_or_reopens_mutable_paths(
             item.is_file() and item.read_bytes() == PLAINTEXT
             for item in archive.quarantine_dir.iterdir()
         )
+
+
+def test_same_inode_temp_mutation_after_plaintext_digest_check_fails_without_publication(
+    archive: ArchiveCase,
+) -> None:
+    def corrupt_temp_same_inode(context: BackupPublishContext) -> None:
+        descriptor = os.open(
+            context.temporary_name,
+            os.O_WRONLY | os.O_CLOEXEC | os.O_NOFOLLOW,
+            dir_fd=context.quarantine_dir_fd,
+        )
+        try:
+            os.pwrite(descriptor, b"Z", 0)
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+
+    with pytest.raises(BackupFormatError, match="manifest_digest"):
+        BackupReader(archive.quarantine_dir, before_publish=corrupt_temp_same_inode).verify(
+            archive.path,
+            archive.identity,
+        )
+
+    assert_no_quarantine_plaintext(archive.quarantine_dir)
