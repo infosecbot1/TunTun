@@ -311,6 +311,8 @@ class PrivacySupervisor:
             except BaseException:
                 queued = False
             if not queued:
+                with suppress(BaseException):
+                    self._post_response.mark_adoption_orphaned_nowait(seed.receipt_id)
                 receipt = self._with_global_sweep(receipt)
             if publish:
                 self._finish_registry.publish(receipt)

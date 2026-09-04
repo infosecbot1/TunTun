@@ -721,12 +721,26 @@ async def test_worker_lease_loss_stops_new_markers_and_rejects_late_completion()
         await worker.process(claim)
 
     assert worker.unsafe_backlog_size() > 0
-    components.release_hangs.set()
-    await asyncio.sleep(0)
-    await asyncio.sleep(0)
-    assert worker.unsafe_backlog_size() == 0
+    assert worker.owns_live_ack(first.activation_receipt_id, "reachy") is True
+    assert components.started.count("component:reachy") == 1
     assert repository.components[(first.job_id, "reachy")].state == "pending"
     assert repository.jobs[first.job_id].state == "processing"
+
+    repository.fail_renew = False
+    clock.advance(31)
+    await repository.recover_stale(clock.now())
+    retry_claim = await repository.claim_next(clock.now())
+    assert retry_claim is not None
+    retry = asyncio.create_task(worker.process(retry_claim))
+    await asyncio.sleep(0.05)
+
+    assert components.started.count("component:reachy") == 1
+    components.release_hangs.set()
+    await retry
+
+    assert worker.unsafe_backlog_size() == 0
+    assert repository.component_mark_count[(first.job_id, "reachy")] == 1
+    assert repository.jobs[first.job_id].state == "completed"
 
 
 @pytest.mark.asyncio
@@ -848,6 +862,37 @@ async def test_failed_global_attempt_cache_discards_unreachable_prior_generation
 
 
 @pytest.mark.asyncio
+async def test_global_retry_reuses_unfinished_non_cancelable_reachy_ack() -> None:
+    repository = MemoryPrivacyJobRepository()
+    clock = ManualClock()
+    authority = StaticAuthority(clock)
+    components = ScriptedComponents(hang={"reachy"})
+    worker = worker_with(
+        repository,
+        clock,
+        authority=authority,
+        components=components,
+    )
+
+    with pytest.raises(PrivacyEffectBatchError, match="privacy_global_sweep_partial"):
+        await worker.global_reconcile_once(authority, "periodic_recovery")
+
+    receipt = next(iter(worker._global_attempts.values()))
+    assert components.started.count("component:reachy") == 1
+    assert components.cancelled == []
+    assert worker.owns_live_ack(receipt.receipt_id, "reachy") is True
+
+    retry = asyncio.create_task(worker.global_reconcile_once(authority, "periodic_recovery"))
+    await asyncio.sleep(0.01)
+    assert components.started.count("component:reachy") == 1
+    components.release_hangs.set()
+    await retry
+
+    assert components.started.count("component:reachy") == 1
+    assert worker.owns_live_ack(receipt.receipt_id, "reachy") is False
+
+
+@pytest.mark.asyncio
 async def test_worker_harvests_late_adopted_reachy_ack_once_without_duplicate_stop() -> None:
     repository = MemoryPrivacyJobRepository()
     clock = ManualClock()
@@ -949,6 +994,7 @@ class SupervisorAckPort(PrivacyComponentAckPort):
         self.mode = mode
         self.cancel_count = 0
         self.started = asyncio.Event()
+        self.release = asyncio.Event()
 
     async def acknowledge_privacy_component(
         self,
@@ -957,7 +1003,7 @@ class SupervisorAckPort(PrivacyComponentAckPort):
         self.started.set()
         if self.mode == "hang":
             try:
-                await asyncio.Event().wait()
+                await self.release.wait()
             except asyncio.CancelledError:
                 self.cancel_count += 1
                 raise
@@ -1320,6 +1366,37 @@ async def test_supervisor_ack_task_start_failure_adopts_already_started_ack(
     assert ports["identity_buffers"].cancel_count == 0
     assert worker.global_sweep_requested is True
     assert worker.queued_draft_ids == (authority.seed.job_id,)
+
+
+@pytest.mark.asyncio
+async def test_supervisor_failed_offer_prunes_terminal_orphaned_ack() -> None:
+    clock = ManualClock()
+    authority = StaticAuthority(clock)
+    repository = MemoryPrivacyJobRepository()
+    worker = worker_with(repository, clock)
+    queued = draft(29)
+    assert worker.offer_draft_nowait(queued) is True
+    components, ports = component_reconciler_with(identity_buffers="hang")
+    supervisor = PrivacySupervisor(
+        authority=authority,
+        finish_registry=PrivacyFinishRegistry(),
+        post_response=worker,
+        components=components,
+        activation_lock=CancellationSafePrivacyActivationLock(clock.monotonic),
+        clock=clock,
+    )
+
+    receipt = await supervisor.activate(activation(29))
+
+    assert receipt.recovery_state == "global_sweep_required"
+    assert worker.queued_draft_ids == (queued.job_id,)
+    assert worker.owns_live_ack(receipt.receipt_id, "identity_buffers") is True
+    ports["identity_buffers"].release.set()
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+
+    assert worker.owns_live_ack(receipt.receipt_id, "identity_buffers") is False
+    assert worker.unsafe_backlog_size() == 1
 
 
 @pytest.mark.asyncio

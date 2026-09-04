@@ -16,6 +16,7 @@ from tuntun_core.adapters.sqlcipher.privacy_post_response_job_repository import 
 )
 from tuntun_core.services.privacy.component_reconciliation import (
     ACK_NAMES,
+    PrivacyAckName,
     PrivacyComponentAckReceipt,
     PrivacyComponentAckRequest,
     require_component_receipt_matches_request,
@@ -169,6 +170,7 @@ class PrivacyPostResponseWorker:
         )
         self._retry_draft: PrivacyPostResponseJobDraft | None = None
         self._live_ack_tasks: dict[tuple[UUID, str], asyncio.Task[Any]] = {}
+        self._orphaned_ack_keys: set[tuple[UUID, str]] = set()
         self._owned_tasks: set[asyncio.Task[Any]] = set()
         self._inflight_processing: set[asyncio.Task[Any]] = set()
         self._active_claims: set[UUID] = set()
@@ -225,6 +227,10 @@ class PrivacyPostResponseWorker:
     def _forget_terminal_owned_tasks(self) -> None:
         self._owned_tasks = {task for task in self._owned_tasks if not task.done()}
         self._inflight_processing = {task for task in self._inflight_processing if not task.done()}
+        for key in tuple(self._orphaned_ack_keys):
+            task = self._live_ack_tasks.get(key)
+            if task is None or task.done():
+                self._forget_ack(key)
 
     def _retain_owned_task(self, task: asyncio.Task[Any]) -> None:
         self._owned_tasks.add(task)
@@ -304,6 +310,7 @@ class PrivacyPostResponseWorker:
     ) -> None:
         for component, task in tasks.items():
             key = (receipt_id, component)
+            self._orphaned_ack_keys.discard(key)
             existing = self._live_ack_tasks.get(key)
             if existing is task:
                 continue
@@ -320,11 +327,34 @@ class PrivacyPostResponseWorker:
             self._live_ack_tasks[key] = task
             _dispose_unobserved(task)
 
+    def mark_adoption_orphaned_nowait(self, receipt_id: UUID) -> None:
+        for key, task in tuple(self._live_ack_tasks.items()):
+            if key[0] != receipt_id:
+                continue
+            self._orphaned_ack_keys.add(key)
+            if task.done():
+                self._forget_ack(key)
+                continue
+
+            def forget_terminal(
+                completed: asyncio.Task[Any],
+                *,
+                ack_key: tuple[UUID, str] = key,
+            ) -> None:
+                if (
+                    ack_key in self._orphaned_ack_keys
+                    and self._live_ack_tasks.get(ack_key) is completed
+                ):
+                    self._forget_ack(ack_key)
+
+            task.add_done_callback(forget_terminal)
+
     def owns_live_ack(self, receipt_id: UUID, component: str) -> bool:
         return (receipt_id, component) in self._live_ack_tasks
 
     def _forget_ack(self, key: tuple[UUID, str]) -> None:
         self._live_ack_tasks.pop(key, None)
+        self._orphaned_ack_keys.discard(key)
 
     def request_global_sweep_nowait(
         self,
@@ -376,6 +406,7 @@ class PrivacyPostResponseWorker:
         timeout_seconds: float,
         *,
         noncancelable: frozenset[str] = frozenset(),
+        preserve_noncancelable: Callable[[dict[str, asyncio.Task[object]]], None] | None = None,
     ) -> tuple[
         dict[str, object],
         dict[str, BaseException],
@@ -396,6 +427,9 @@ class PrivacyPostResponseWorker:
         try:
             done, pending = await asyncio.wait(set(tasks.values()), timeout=timeout_seconds)
         except BaseException:
+            retained = {name: task for name, task in tasks.items() if name in noncancelable}
+            if retained and preserve_noncancelable is not None:
+                preserve_noncancelable(retained)
             for name, task in tasks.items():
                 if not task.done() and name not in noncancelable:
                     task.cancel()
@@ -489,10 +523,22 @@ class PrivacyPostResponseWorker:
                 job,
                 idempotency_key=privacy_effect_idempotency_key(job.job_id, "audit"),
             )
+
+        def preserve_pending_noncancelable(
+            pending: dict[str, asyncio.Task[object]],
+        ) -> None:
+            for name, task in pending.items():
+                if name == "component:reachy" and name not in adopted_components:
+                    self.adopt_inflight_nowait(
+                        job.activation_receipt_id,
+                        {"reachy": task},
+                    )
+
         results, errors, pending_tasks = await self._start_and_collect(
             operations,
             self._job_timeout,
             noncancelable=frozenset(noncancelable),
+            preserve_noncancelable=preserve_pending_noncancelable,
         )
         for name, task in pending_tasks.items():
             if name == "component:reachy" and name not in adopted_components:
@@ -767,7 +813,9 @@ class PrivacyPostResponseWorker:
         current_scope = (observation.process_epoch, observation.generation)
         for prior_key in tuple(self._global_attempts):
             if prior_key[1:] != current_scope:
-                self._global_attempts.pop(prior_key, None)
+                prior = self._global_attempts.pop(prior_key, None)
+                if prior is not None:
+                    self.mark_adoption_orphaned_nowait(prior.receipt_id)
         attempt_key = (source, observation.process_epoch, observation.generation)
         receipt = self._global_attempts.get(attempt_key)
         if receipt is None:
@@ -779,6 +827,7 @@ class PrivacyPostResponseWorker:
             self._global_attempts[attempt_key] = receipt
         base_key = receipt.idempotency_key
         operations: dict[str, Callable[[], Coroutine[Any, Any, object]]] = {}
+        adopted_components: set[str] = set()
         for component in ACK_NAMES:
             request = PrivacyComponentAckRequest.for_job(
                 receipt.receipt_id,
@@ -786,7 +835,13 @@ class PrivacyPostResponseWorker:
                 authority_generation=receipt.authority_generation,
                 turn_id=None,
             )
-            operations[f"component:{component}"] = self._component_operation_factory(request)
+            operation_name = f"component:{component}"
+            adopted = self._live_ack_tasks.get((receipt.receipt_id, component))
+            if adopted is None:
+                operations[operation_name] = self._component_operation_factory(request)
+            else:
+                adopted_components.add(operation_name)
+                operations[operation_name] = self._adopted_ack_operation_factory(adopted)
         operations["transport"] = lambda: self._transport.reconcile_all_open_once(
             authority_generation=receipt.authority_generation,
             idempotency_key=privacy_global_effect_idempotency_key(base_key, "transport"),
@@ -799,22 +854,36 @@ class PrivacyPostResponseWorker:
             receipt,
             idempotency_key=privacy_global_effect_idempotency_key(base_key, "audit"),
         )
-        results, errors, _pending_tasks = await self._start_and_collect(
+
+        def preserve_global_reachy(pending: dict[str, asyncio.Task[object]]) -> None:
+            task = pending.get("component:reachy")
+            if task is not None and "component:reachy" not in adopted_components:
+                self.adopt_inflight_nowait(receipt.receipt_id, {"reachy": task})
+
+        results, errors, pending_tasks = await self._start_and_collect(
             operations,
             self._global_timeout,
+            noncancelable=frozenset({"component:reachy"}),
+            preserve_noncancelable=preserve_global_reachy,
         )
+        preserve_global_reachy(pending_tasks)
         for name, completed in results.items():
             try:
                 if name.startswith("component:"):
+                    component_code = cast(
+                        PrivacyAckName,
+                        name.removeprefix("component:"),
+                    )
                     require_component_receipt_matches_request(
                         PrivacyComponentAckRequest.for_job(
                             receipt.receipt_id,
-                            name.removeprefix("component:"),
+                            component_code,
                             authority_generation=receipt.authority_generation,
                             turn_id=None,
                         ),
                         cast(PrivacyComponentAckReceipt, completed),
                     )
+                    self._forget_ack((receipt.receipt_id, component_code))
                 else:
                     require_global_effect_receipt_matches(
                         cast(PrivacyPostResponseEffectReceipt, completed),
@@ -824,6 +893,8 @@ class PrivacyPostResponseWorker:
                     )
             except BaseException as error:
                 errors[name] = error
+                if name in adopted_components:
+                    self._forget_ack((receipt.receipt_id, name.removeprefix("component:")))
         if errors:
             codes = ",".join(sorted(errors))
             raise PrivacyEffectBatchError(f"privacy_global_sweep_partial:{codes}")
