@@ -26,7 +26,8 @@ from tuntun_contracts.policy import (
     PolicyDecision,
     PolicyEffect,
 )
-from tuntun_core.domain.offline import OfflineMatch, TimerArguments
+from tuntun_contracts.ports import TurnInput
+from tuntun_core.domain.offline import ConsentChallenge, OfflineMatch, TimerArguments
 from tuntun_core.offline.actions import (
     OFFLINE_MUTATING_INTENTS,
     OFFLINE_PREEMPTIVE_INTENTS,
@@ -34,10 +35,13 @@ from tuntun_core.offline.actions import (
     OfflineActionRouter,
     OfflineLocalActionProvenance,
     OfflineTimerDraftMapper,
+    SqlLiveConsentChallengeSource,
 )
 from tuntun_core.offline.confirmation import OfflineConfirmationAdapter
 from tuntun_core.offline.grammar import parse_offline
 from tuntun_core.services.actions.proposals import StagedActionProposal
+from tuntun_core.services.personalized_turn_context import ActiveSessionContext
+from tuntun_core.services.storage_time import utc_storage
 
 pytestmark = pytest.mark.asyncio
 
@@ -76,6 +80,8 @@ class _TimerTargets:
 class _ActionContext:
     proposal_context: ProposalContext
     auth_calls: list[ActionBinding]
+    action_proposal_expires_at: datetime = NOW + timedelta(minutes=5)
+    consent_challenge: object | None = None
 
     def auth_for_binding(self, binding: ActionBinding) -> AuthContext:
         self.auth_calls.append(binding)
@@ -200,6 +206,61 @@ class _ProposalProvenance:
     ) -> object:
         self.calls.append((draft, context, source_receipt_id, origin))
         return object()
+
+
+class _SqlRows:
+    def __init__(self, rows: tuple[object, ...]) -> None:
+        self._rows = rows
+
+    def fetchall(self) -> tuple[object, ...]:
+        return self._rows
+
+
+class _SqlTransaction:
+    def __init__(self, rows: tuple[object, ...]) -> None:
+        self._rows = rows
+        self.calls: list[tuple[str, tuple[object, ...]]] = []
+
+    def exec_driver_sql(self, statement: str, parameters: tuple[object, ...]) -> _SqlRows:
+        self.calls.append((statement, parameters))
+        return _SqlRows(self._rows)
+
+
+class _ReadOnlySqlUow:
+    def __init__(self, rows: tuple[object, ...]) -> None:
+        self.transaction = _SqlTransaction(rows)
+        self.rollbacks = 0
+
+    async def run_sync(self, callback):
+        return callback(self.transaction)
+
+    async def rollback(self) -> None:
+        self.rollbacks += 1
+
+
+class _ReadOnlySqlUowContext:
+    def __init__(self, uow: _ReadOnlySqlUow) -> None:
+        self.uow = uow
+
+    async def __aenter__(self) -> _ReadOnlySqlUow:
+        return self.uow
+
+    async def __aexit__(
+        self,
+        exc_type: object,
+        exc: object,
+        traceback: object,
+    ) -> bool:
+        del exc_type, exc, traceback
+        return False
+
+
+class _ReadOnlySqlUowFactory:
+    def __init__(self, rows: tuple[object, ...]) -> None:
+        self.uow = _ReadOnlySqlUow(rows)
+
+    def __call__(self) -> _ReadOnlySqlUowContext:
+        return _ReadOnlySqlUowContext(self.uow)
 
 
 class _ProvenanceRequiredProposals(_Proposals):
@@ -560,6 +621,67 @@ async def test_local_action_provenance_issues_stable_exact_local_source() -> Non
         (draft, context.proposal_context, first_receipt_id, "local"),
     ]
     assert [uow.committed for uow in uow_factory.uows] == [1, 1]
+
+
+def _challenge_row(
+    challenge_id: UUID,
+    *,
+    purpose: str = "cloud_stt",
+) -> object:
+    return SimpleNamespace(
+        _mapping={
+            "id": str(challenge_id),
+            "purpose": purpose,
+            "disclosure_version": "phase1-disclosure-v1",
+            "issued_at": utc_storage(NOW - timedelta(seconds=1)),
+            "expires_at": utc_storage(NOW + timedelta(minutes=1)),
+        }
+    )
+
+
+async def test_live_consent_challenge_source_reads_one_bounded_active_challenge() -> None:
+    household_id = uuid4()
+    session_id = uuid4()
+    challenge_id = uuid4()
+    factory = _ReadOnlySqlUowFactory((_challenge_row(challenge_id),))
+    source = SqlLiveConsentChallengeSource(factory, _Clock())
+
+    challenge = await source.active_for_turn(
+        TurnInput(turn_id=uuid4(), household_id=household_id, device_id=uuid4()),
+        ActiveSessionContext(id=session_id, household_id=household_id),
+    )
+
+    assert challenge == ConsentChallenge(
+        purpose="cloud_stt",
+        challenge_id=challenge_id,
+        disclosure_version="phase1-disclosure-v1",
+    )
+    statement, parameters = factory.uow.transaction.calls[0]
+    assert "LIMIT 2" in statement
+    assert parameters == (
+        str(household_id),
+        str(session_id),
+        utc_storage(NOW),
+        utc_storage(NOW),
+    )
+    assert factory.uow.rollbacks == 1
+
+
+async def test_live_consent_challenge_source_fails_closed_on_ambiguous_open_challenges() -> None:
+    household_id = uuid4()
+    factory = _ReadOnlySqlUowFactory(
+        (
+            _challenge_row(uuid4(), purpose="cloud_stt"),
+            _challenge_row(uuid4(), purpose="cloud_reasoning"),
+        )
+    )
+    source = SqlLiveConsentChallengeSource(factory, _Clock())
+
+    with pytest.raises(PermissionError, match="offline_consent_challenge_ambiguous"):
+        await source.active_for_turn(
+            TurnInput(turn_id=uuid4(), household_id=household_id, device_id=uuid4()),
+            ActiveSessionContext(id=uuid4(), household_id=household_id),
+        )
 
 
 async def test_status_intents_are_read_only_and_never_staged_or_confirmed() -> None:

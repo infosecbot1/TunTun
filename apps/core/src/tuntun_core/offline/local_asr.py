@@ -1,9 +1,15 @@
 from __future__ import annotations
 
 import contextlib
-from collections.abc import AsyncIterator
+import importlib
+import json
+import os
+import tempfile
+import zipfile
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
-from typing import Protocol
+from pathlib import Path, PurePosixPath
+from typing import Protocol, cast
 from uuid import UUID
 
 from tuntun_core.domain.offline import ConsentChallenge, OfflineMatch
@@ -14,6 +20,9 @@ OFFLINE_ASR_PURPOSE = "offline_command"
 MAX_OFFLINE_ASR_AUDIO_BYTES = 8_388_608
 MAX_OFFLINE_ASR_CHUNK_BYTES = 65_536
 MIN_OFFLINE_ASR_CONFIDENCE_MICROS = 500_000
+VOSK_SAMPLE_RATE_HZ = 16_000
+MAX_VOSK_ARCHIVE_MEMBERS = 20_000
+MAX_VOSK_EXTRACTED_BYTES = 1_500_000_000
 
 
 class ActivatedModelPort(Protocol):
@@ -28,6 +37,32 @@ class ModelRegistryPort(Protocol):
 
 class LocalAsrDecoder(Protocol):
     def __call__(self, model: ActivatedModelPort, audio: memoryview) -> LocalAsrHypothesis: ...
+
+
+class _ArchiveFile(Protocol):
+    path: str
+    fd: int
+
+
+class _VoskRecognizer(Protocol):
+    def AcceptWaveform(self, audio: bytes) -> bool: ...
+
+    def FinalResult(self) -> str: ...
+
+    def SetWords(self, enabled: bool) -> None: ...
+
+
+class _VoskRuntime(Protocol):
+    Model: Callable[[str], object]
+    KaldiRecognizer: Callable[[object, float], _VoskRecognizer]
+
+
+class _BinaryReader(Protocol):
+    def read(self, length: int) -> bytes: ...
+
+
+class _BinaryWriter(Protocol):
+    def write(self, payload: bytes) -> object: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,6 +161,52 @@ class LocalAsrRecognizer:
         return parse_offline(hypothesis.text, consent_challenge)
 
 
+class VoskZipLocalAsrDecoder:
+    def __init__(
+        self,
+        *,
+        sample_rate_hz: int = VOSK_SAMPLE_RATE_HZ,
+        max_archive_members: int = MAX_VOSK_ARCHIVE_MEMBERS,
+        max_extracted_bytes: int = MAX_VOSK_EXTRACTED_BYTES,
+    ) -> None:
+        if (
+            type(sample_rate_hz) is not int
+            or not 8_000 <= sample_rate_hz <= 48_000
+            or type(max_archive_members) is not int
+            or not 1 <= max_archive_members <= MAX_VOSK_ARCHIVE_MEMBERS
+            or type(max_extracted_bytes) is not int
+            or not 1 <= max_extracted_bytes <= MAX_VOSK_EXTRACTED_BYTES
+        ):
+            raise ValueError("offline_asr_decoder_bounds_invalid")
+        self._sample_rate_hz = sample_rate_hz
+        self._max_archive_members = max_archive_members
+        self._max_extracted_bytes = max_extracted_bytes
+
+    def __call__(self, model: ActivatedModelPort, audio: memoryview) -> LocalAsrHypothesis:
+        if type(audio) is not memoryview or audio.readonly is not True:
+            raise TypeError("offline_asr_decoder_audio_invalid")
+        archive = _single_archive_file(model)
+        vosk = _load_vosk_runtime()
+        with tempfile.TemporaryDirectory(
+            prefix="tuntun-vosk-",
+            ignore_cleanup_errors=False,
+        ) as root:
+            model_path = _extract_vosk_archive(
+                archive,
+                Path(root),
+                max_members=self._max_archive_members,
+                max_extracted_bytes=self._max_extracted_bytes,
+            )
+            vosk_model = vosk.Model(str(model_path))
+            recognizer = vosk.KaldiRecognizer(vosk_model, float(self._sample_rate_hz))
+            set_words = getattr(recognizer, "SetWords", None)
+            if callable(set_words):
+                set_words(True)
+            recognizer.AcceptWaveform(audio.tobytes())
+            raw_result = recognizer.FinalResult()
+        return _hypothesis_from_vosk_result(raw_result)
+
+
 def _select_match(matches: tuple[OfflineMatch, ...]) -> OfflineMatch:
     accepted = tuple(match for match in matches if match.intent != "no_match")
     if not accepted:
@@ -138,6 +219,140 @@ def _select_match(matches: tuple[OfflineMatch, ...]) -> OfflineMatch:
 
 def _no_match() -> OfflineMatch:
     return OfflineMatch(intent="no_match", confidence_micros=0)
+
+
+def _load_vosk_runtime() -> _VoskRuntime:
+    try:
+        vosk = importlib.import_module("vosk")
+    except Exception as error:
+        raise RuntimeError("offline_asr_runtime_unavailable") from error
+    if not callable(getattr(vosk, "Model", None)) or not callable(
+        getattr(vosk, "KaldiRecognizer", None)
+    ):
+        raise RuntimeError("offline_asr_runtime_unavailable")
+    set_log_level = getattr(vosk, "SetLogLevel", None)
+    if callable(set_log_level):
+        set_log_level(-1)
+    return cast(_VoskRuntime, vosk)
+
+
+def _single_archive_file(model: ActivatedModelPort) -> _ArchiveFile:
+    files = getattr(model, "files", None)
+    if type(files) is not tuple or len(files) != 1:
+        raise RuntimeError("offline_asr_model_archive_required")
+    archive = files[0]
+    path = getattr(archive, "path", None)
+    if type(path) is not str or Path(path).suffix != ".zip":
+        raise RuntimeError("offline_asr_model_archive_required")
+    descriptor = getattr(archive, "fd", None)
+    if type(descriptor) is not int or descriptor < 0:
+        raise RuntimeError("offline_asr_model_archive_required")
+    return cast(_ArchiveFile, archive)
+
+
+def _extract_vosk_archive(
+    archive: _ArchiveFile,
+    destination: Path,
+    *,
+    max_members: int,
+    max_extracted_bytes: int,
+) -> Path:
+    descriptor = archive.fd
+    with os.fdopen(os.dup(descriptor), "rb") as handle:
+        try:
+            with zipfile.ZipFile(handle) as model_zip:
+                infos = tuple(model_zip.infolist())
+                if not infos or len(infos) > max_members:
+                    raise RuntimeError("offline_asr_model_archive_invalid")
+                top_levels: set[str] = set()
+                remaining_bytes = max_extracted_bytes
+                for info in infos:
+                    parts = _safe_zip_parts(info)
+                    if parts is None:
+                        continue
+                    top_levels.add(parts[0])
+                    remaining_bytes -= info.file_size
+                    if remaining_bytes < 0:
+                        raise RuntimeError("offline_asr_model_archive_too_large")
+                    target = destination.joinpath(*parts)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with model_zip.open(info) as source, target.open("wb") as sink:
+                        copied = _copy_bounded(source, sink, info.file_size)
+                    if copied != info.file_size:
+                        raise RuntimeError("offline_asr_model_archive_invalid")
+        except zipfile.BadZipFile as error:
+            raise RuntimeError("offline_asr_model_archive_invalid") from error
+    if len(top_levels) == 1:
+        root = destination / next(iter(top_levels))
+        if root.is_dir():
+            return root
+    return destination
+
+
+def _safe_zip_parts(info: zipfile.ZipInfo) -> tuple[str, ...] | None:
+    path = PurePosixPath(info.filename)
+    parts = path.parts
+    if (
+        path.is_absolute()
+        or not parts
+        or any(part in {"", ".", ".."} for part in parts)
+        or any("\x00" in part for part in parts)
+        or info.file_size < 0
+    ):
+        raise RuntimeError("offline_asr_model_archive_invalid")
+    if info.is_dir():
+        return None
+    return tuple(parts)
+
+
+def _copy_bounded(source: _BinaryReader, sink: _BinaryWriter, expected_size: int) -> int:
+    copied = 0
+    while True:
+        chunk = source.read(1_048_576)
+        if not chunk:
+            return copied
+        if type(chunk) is not bytes:
+            raise RuntimeError("offline_asr_model_archive_invalid")
+        copied += len(chunk)
+        if copied > expected_size:
+            raise RuntimeError("offline_asr_model_archive_invalid")
+        sink.write(chunk)
+
+
+def _hypothesis_from_vosk_result(raw_result: object) -> LocalAsrHypothesis:
+    if type(raw_result) is not str or len(raw_result) > 1_048_576:
+        raise RuntimeError("offline_asr_result_invalid")
+    try:
+        result = json.loads(raw_result)
+    except json.JSONDecodeError as error:
+        raise RuntimeError("offline_asr_result_invalid") from error
+    if not isinstance(result, dict):
+        raise RuntimeError("offline_asr_result_invalid")
+    text = result.get("text", "")
+    if type(text) is not str:
+        raise RuntimeError("offline_asr_result_invalid")
+    confidences = _word_confidences(result.get("result"))
+    if confidences:
+        confidence = int(sum(confidences) * 1_000_000 / len(confidences))
+    else:
+        confidence = 1_000_000 if text.strip() else 0
+    return LocalAsrHypothesis(text=text, confidence_micros=confidence)
+
+
+def _word_confidences(value: object) -> tuple[float, ...]:
+    if not isinstance(value, list):
+        return ()
+    confidences: list[float] = []
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        raw = item.get("conf")
+        if not isinstance(raw, int | float):
+            continue
+        confidence = float(raw)
+        if 0.0 <= confidence <= 1.0:
+            confidences.append(confidence)
+    return tuple(confidences)
 
 
 async def _cleanup(
@@ -184,12 +399,16 @@ async def _cleanup(
 __all__ = (
     "MAX_OFFLINE_ASR_AUDIO_BYTES",
     "MAX_OFFLINE_ASR_CHUNK_BYTES",
+    "MAX_VOSK_ARCHIVE_MEMBERS",
+    "MAX_VOSK_EXTRACTED_BYTES",
     "MIN_OFFLINE_ASR_CONFIDENCE_MICROS",
     "OFFLINE_ASR_MODEL_IDS",
     "OFFLINE_ASR_PURPOSE",
+    "VOSK_SAMPLE_RATE_HZ",
     "ActivatedModelPort",
     "LocalAsrDecoder",
     "LocalAsrHypothesis",
     "LocalAsrRecognizer",
     "ModelRegistryPort",
+    "VoskZipLocalAsrDecoder",
 )

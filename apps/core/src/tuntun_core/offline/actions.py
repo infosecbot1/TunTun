@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import inspect
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -42,6 +42,7 @@ from tuntun_core.services.personalized_turn_context import (
     IdentityContextPort,
     SessionContextLeasePort,
 )
+from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
 from tuntun_core.workflows.conversation import TurnRequestContext
 
 OFFLINE_READ_ONLY_INTENTS = frozenset(
@@ -59,6 +60,8 @@ OFFLINE_CONSENT_INTENTS = frozenset(
         "cloud_tts_consent_no",
     }
 )
+DEFAULT_OFFLINE_ACTION_PROPOSAL_TTL = timedelta(minutes=5)
+MAX_OFFLINE_ACTION_PROPOSAL_TTL = timedelta(minutes=10)
 _REGISTERED_INTENTS = (
     OFFLINE_READ_ONLY_INTENTS
     | OFFLINE_PREEMPTIVE_INTENTS
@@ -72,6 +75,8 @@ _LOCAL_SOURCE_ORIGIN: Literal["local"] = "local"
 
 class OfflineActionContext(Protocol):
     proposal_context: ProposalContext
+    action_proposal_expires_at: datetime
+    consent_challenge: ConsentChallenge | None
 
     def auth_for_binding(self, binding: ActionBinding) -> AuthContext: ...
 
@@ -126,6 +131,14 @@ class _ClockPort(Protocol):
     def now(self) -> datetime: ...
 
 
+class _TimerStatusPort(Protocol):
+    async def status(
+        self,
+        household_id: UUID,
+        subject_id: UUID | None,
+    ) -> tuple[object, ...]: ...
+
+
 class _TimerTargetPort(Protocol):
     async def require_active_timer_id(self, context: object) -> UUID: ...
 
@@ -157,7 +170,42 @@ class _ActionProposalProvenancePort(Protocol):
 
 
 class _ConsentChallengeProviderPort(Protocol):
-    async def active_for_turn(self, turn: TurnInput) -> ConsentChallenge | None: ...
+    async def active_for_turn(
+        self,
+        turn: TurnInput,
+        session: ActiveSessionContext,
+    ) -> ConsentChallenge | None: ...
+
+
+class _GuestConsentServicePort(Protocol):
+    async def accept_challenge(
+        self,
+        challenge_id: UUID,
+        response: str,
+        now: datetime,
+    ) -> object: ...
+
+
+class _SqlRowsPort(Protocol):
+    def fetchall(self) -> tuple[object, ...]: ...
+
+
+class _SqlTransactionPort(Protocol):
+    def exec_driver_sql(
+        self,
+        statement: str,
+        parameters: tuple[object, ...],
+    ) -> _SqlRowsPort: ...
+
+
+class _ReadOnlySqlUowPort(Protocol):
+    async def run_sync(self, fn: Callable[[_SqlTransactionPort], object]) -> object: ...
+
+    async def rollback(self) -> None: ...
+
+
+class _ReadOnlySqlUowFactoryPort(Protocol):
+    def __call__(self) -> AbstractAsyncContextManager[_ReadOnlySqlUowPort]: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,6 +218,8 @@ class _TimerCreateParameterSource:
 class OfflineTurnActionContext:
     proposal_context: ProposalContext
     clock: _ClockPort
+    action_proposal_expires_at: datetime
+    consent_challenge: ConsentChallenge | None = None
 
     def auth_for_binding(self, binding: ActionBinding) -> AuthContext:
         if type(binding) is not ActionBinding:
@@ -202,11 +252,15 @@ class OfflineTurnRequestContextFactory:
         identity: IdentityContextPort,
         clock: _ClockPort,
         consent_challenges: _ConsentChallengeProviderPort | None = None,
+        proposal_ttl: timedelta = DEFAULT_OFFLINE_ACTION_PROPOSAL_TTL,
     ) -> None:
+        if proposal_ttl <= timedelta(0) or proposal_ttl > MAX_OFFLINE_ACTION_PROPOSAL_TTL:
+            raise ValueError("offline_action_proposal_ttl_invalid")
         self._sessions = sessions
         self._identity = identity
         self._clock = clock
         self._consent_challenges = consent_challenges
+        self._proposal_ttl = proposal_ttl
 
     async def build_for_turn(self, turn: TurnInput) -> TurnRequestContext:
         if type(turn) is not TurnInput:
@@ -220,7 +274,7 @@ class OfflineTurnRequestContextFactory:
             now = self._clock.now()
             decision = await self._identity.require_current_for_turn(turn.turn_id)
             subject_id = _safe_current_subject_id(decision, now)
-            challenge = await self._active_consent_challenge(turn)
+            challenge = await self._active_consent_challenge(turn, session)
             return TurnRequestContext(
                 action_context=OfflineTurnActionContext(
                     ProposalContext(
@@ -231,17 +285,194 @@ class OfflineTurnRequestContextFactory:
                         turn_id=turn.turn_id,
                     ),
                     self._clock,
+                    _require_future_expiry(now + self._proposal_ttl, observed_at=now),
+                    challenge,
                 ),
                 consent_challenge=challenge,
             )
 
-    async def _active_consent_challenge(self, turn: TurnInput) -> ConsentChallenge | None:
+    async def _active_consent_challenge(
+        self,
+        turn: TurnInput,
+        session: ActiveSessionContext,
+    ) -> ConsentChallenge | None:
         if self._consent_challenges is None:
             return None
-        challenge = await self._consent_challenges.active_for_turn(turn)
+        challenge = await self._consent_challenges.active_for_turn(turn, session)
         if challenge is not None and type(challenge) is not ConsentChallenge:
             raise TypeError("offline_consent_challenge_invalid")
         return challenge
+
+
+@dataclass(frozen=True, slots=True)
+class OfflineLocalResult:
+    intent: str
+    outcome: Literal["handled", "accepted", "declined"] = "handled"
+    receipt_id: UUID | None = None
+    resource_id: UUID | None = None
+
+
+class OfflineQueryService:
+    def __init__(self, *, timers: _TimerStatusPort | None = None) -> None:
+        self._timers = timers
+
+    async def answer(self, match: OfflineMatch, context: object) -> OfflineLocalResult:
+        checked = _require_match(match)
+        if checked.intent not in OFFLINE_READ_ONLY_INTENTS:
+            raise PermissionError("unregistered_offline_intent")
+        if checked.intent == "timer_status" and self._timers is not None:
+            proposal_context = _require_proposal_context(context)
+            timers = await self._timers.status(
+                proposal_context.household_id,
+                proposal_context.actor_subject_id,
+            )
+            if type(timers) is not tuple:
+                raise TypeError("offline_timer_status_invalid")
+            timer_id = getattr(timers[0], "timer_id", None) if len(timers) == 1 else None
+            if timer_id is not None and type(timer_id) is not UUID:
+                raise TypeError("offline_timer_status_invalid")
+            return OfflineLocalResult(
+                intent=checked.intent,
+                resource_id=timer_id,
+            )
+        return OfflineLocalResult(intent=checked.intent)
+
+
+class OfflinePreemptivePrivacyService:
+    async def execute(self, match: OfflineMatch, context: object) -> OfflineLocalResult:
+        del context
+        checked = _require_match(match)
+        if checked.intent not in OFFLINE_PREEMPTIVE_INTENTS:
+            raise PermissionError("unregistered_offline_intent")
+        return OfflineLocalResult(intent=checked.intent)
+
+
+class OfflineGuestConsentChallengeService:
+    def __init__(
+        self,
+        *,
+        guest_consents: _GuestConsentServicePort,
+        clock: _ClockPort,
+    ) -> None:
+        self._guest_consents = guest_consents
+        self._clock = clock
+
+    async def resolve_exact_live_challenge(
+        self,
+        match: OfflineMatch,
+        context: object,
+    ) -> OfflineLocalResult:
+        checked = _require_match(match)
+        if checked.intent not in OFFLINE_CONSENT_INTENTS or checked.challenge_id is None:
+            raise PermissionError("unregistered_offline_intent")
+        challenge = getattr(context, "consent_challenge", None)
+        if (
+            type(challenge) is not ConsentChallenge
+            or challenge.challenge_id != checked.challenge_id
+            or not checked.intent.startswith(f"{challenge.purpose}_")
+        ):
+            raise PermissionError("active_guest_disclosure_challenge_required")
+        response = "yes" if checked.intent.endswith("_yes") else "no"
+        try:
+            receipt = await self._guest_consents.accept_challenge(
+                checked.challenge_id,
+                response,
+                self._clock.now(),
+            )
+        except RuntimeError as error:
+            if response == "no" and str(error) == "guest_disclosure_declined":
+                return OfflineLocalResult(intent=checked.intent, outcome="declined")
+            raise
+        receipt_id = getattr(receipt, "id", None)
+        if type(receipt_id) is not UUID:
+            raise TypeError("offline_consent_receipt_invalid")
+        return OfflineLocalResult(intent=checked.intent, outcome="accepted", receipt_id=receipt_id)
+
+
+class OfflineTimerTargetService:
+    def __init__(self, timers: _TimerStatusPort) -> None:
+        status = getattr(timers, "status", None)
+        if not callable(status):
+            raise TypeError("offline_timer_service_required")
+        self._timers = timers
+
+    async def require_active_timer_id(self, context: object) -> UUID:
+        proposal_context = _require_proposal_context(context)
+        timers = await self._timers.status(
+            proposal_context.household_id,
+            proposal_context.actor_subject_id,
+        )
+        if type(timers) is not tuple:
+            raise TypeError("offline_timer_target_invalid")
+        if len(timers) != 1:
+            raise PermissionError("offline_timer_target_ambiguous")
+        timer_id = getattr(timers[0], "timer_id", None)
+        if type(timer_id) is not UUID:
+            raise TypeError("offline_timer_target_invalid")
+        return timer_id
+
+
+class SqlLiveConsentChallengeSource:
+    def __init__(
+        self,
+        uow_factory: _ReadOnlySqlUowFactoryPort,
+        clock: _ClockPort,
+    ) -> None:
+        self._uow_factory = uow_factory
+        self._clock = clock
+
+    async def active_for_turn(
+        self,
+        turn: TurnInput,
+        session: ActiveSessionContext,
+    ) -> ConsentChallenge | None:
+        if type(turn) is not TurnInput or type(session) is not ActiveSessionContext:
+            raise TypeError("offline_consent_challenge_scope_invalid")
+        if session.household_id != turn.household_id:
+            raise PermissionError("offline_consent_challenge_scope_mismatch")
+        now = self._clock.now()
+        timestamp = utc_storage(now)
+        async with self._uow_factory() as uow:
+            rows = cast(
+                tuple[Mapping[str, object], ...],
+                await uow.run_sync(
+                    lambda tx: tuple(
+                        _mapping(row)
+                        for row in tx.exec_driver_sql(
+                            "SELECT id,purpose,disclosure_version,issued_at,expires_at "
+                            "FROM guest_disclosure_challenges "
+                            "WHERE household_id=? AND session_id=? AND state='open' "
+                            "AND purpose IN ('cloud_stt','cloud_reasoning','cloud_tts') "
+                            "AND issued_at<=? AND expires_at>? "
+                            "ORDER BY issued_at DESC,id DESC LIMIT 2",
+                            (
+                                str(turn.household_id),
+                                str(session.id),
+                                timestamp,
+                                timestamp,
+                            ),
+                        ).fetchall()
+                    )
+                ),
+            )
+            await uow.rollback()
+        if not rows:
+            return None
+        if len(rows) != 1:
+            raise PermissionError("offline_consent_challenge_ambiguous")
+        row = rows[0]
+        purpose = row_text(row, "purpose", maximum=32)
+        if purpose not in {"cloud_stt", "cloud_reasoning", "cloud_tts"}:
+            raise PermissionError("offline_consent_challenge_invalid")
+        issued_at = parse_utc_storage(row_text(row, "issued_at", maximum=27))
+        expires_at = parse_utc_storage(row_text(row, "expires_at", maximum=27))
+        if issued_at > now or expires_at <= now:
+            raise PermissionError("offline_consent_challenge_invalid")
+        return ConsentChallenge(
+            purpose=cast(Literal["cloud_stt", "cloud_reasoning", "cloud_tts"], purpose),
+            challenge_id=row_uuid(row, "id"),
+            disclosure_version=row_text(row, "disclosure_version", maximum=64),
+        )
 
 
 class OfflineLocalActionProvenance:
@@ -288,9 +519,9 @@ class OfflineTimerDraftMapper:
         commitments: _PrivateCommitmentPort,
         clock: _ClockPort,
         timer_targets: _TimerTargetPort | None = None,
-        proposal_ttl: timedelta = timedelta(minutes=5),
+        proposal_ttl: timedelta = DEFAULT_OFFLINE_ACTION_PROPOSAL_TTL,
     ) -> None:
-        if proposal_ttl <= timedelta(0) or proposal_ttl > timedelta(minutes=10):
+        if proposal_ttl <= timedelta(0) or proposal_ttl > MAX_OFFLINE_ACTION_PROPOSAL_TTL:
             raise ValueError("offline_action_proposal_ttl_invalid")
         self._commitments = commitments
         self._clock = clock
@@ -304,6 +535,7 @@ class OfflineTimerDraftMapper:
     ) -> TimerCreateActionDraft | TimerTargetActionDraft:
         _require_match(match)
         proposal_context = _require_proposal_context(context)
+        expires_at = _require_context_proposal_expiry(context, self._clock)
         if match.intent == "timer_create":
             if match.timer is None:
                 raise PermissionError("offline_timer_payload_required")
@@ -346,7 +578,7 @@ class OfflineTimerDraftMapper:
                     canonical_mapping_bytes(timer_create_parameters(request)),
                 ),
                 uncertainty_micros=0,
-                expires_at=self._clock.now() + self._proposal_ttl,
+                expires_at=expires_at,
                 idempotency_key=idempotency_key,
                 duration_seconds=match.timer.duration_seconds,
                 label=label,
@@ -380,7 +612,7 @@ class OfflineTimerDraftMapper:
                     canonical_mapping_bytes(timer_target_parameters(timer_id, idempotency_key)),
                 ),
                 uncertainty_micros=0,
-                expires_at=self._clock.now() + self._proposal_ttl,
+                expires_at=expires_at,
                 idempotency_key=idempotency_key,
                 timer_id=timer_id,
             )
@@ -486,6 +718,31 @@ def _require_proposal_context(context: object) -> ProposalContext:
     return proposal_context
 
 
+def _is_utc_datetime(value: object) -> bool:
+    if type(value) is not datetime:
+        return False
+    offset = value.utcoffset()
+    return value.tzinfo is not None and offset is not None and offset.total_seconds() == 0
+
+
+def _require_future_expiry(value: object, *, observed_at: datetime) -> datetime:
+    if not _is_utc_datetime(value) or not _is_utc_datetime(observed_at):
+        raise TypeError("offline_action_proposal_expiry_invalid")
+    expires_at = cast(datetime, value)
+    if expires_at <= observed_at:
+        raise PermissionError("offline_action_proposal_expired")
+    if expires_at - observed_at > MAX_OFFLINE_ACTION_PROPOSAL_TTL:
+        raise PermissionError("offline_action_proposal_ttl_invalid")
+    return expires_at
+
+
+def _require_context_proposal_expiry(context: object, clock: _ClockPort) -> datetime:
+    return _require_future_expiry(
+        getattr(context, "action_proposal_expires_at", None),
+        observed_at=clock.now(),
+    )
+
+
 def _safe_current_subject_id(decision: object, observed_at: datetime) -> UUID | None:
     if type(decision) is not IdentityDecision:
         return None
@@ -538,6 +795,31 @@ def _stable_source_receipt_id(draft: object, context: ProposalContext) -> UUID:
     )
 
 
+def _mapping(row: object) -> Mapping[str, object]:
+    mapping = getattr(row, "_mapping", None)
+    if mapping is None:
+        raise ValueError("offline_consent_challenge_row_invalid")
+    return cast(Mapping[str, object], mapping)
+
+
+def row_text(row: Mapping[str, object], key: str, *, maximum: int) -> str:
+    value = row.get(key)
+    if type(value) is not str or not 1 <= len(value) <= maximum:
+        raise ValueError("offline_consent_challenge_row_invalid")
+    return value
+
+
+def row_uuid(row: Mapping[str, object], key: str) -> UUID:
+    value = row_text(row, key, maximum=36)
+    try:
+        parsed = UUID(value)
+    except ValueError:
+        raise ValueError("offline_consent_challenge_row_invalid") from None
+    if str(parsed) != value:
+        raise ValueError("offline_consent_challenge_row_invalid")
+    return parsed
+
+
 def _require_validated(staged: object) -> ValidatedActionProposal:
     validated = getattr(staged, "validated", None)
     if type(validated) is not ValidatedActionProposal:
@@ -573,10 +855,18 @@ __all__ = (
     "OFFLINE_MUTATING_INTENTS",
     "OFFLINE_PREEMPTIVE_INTENTS",
     "OFFLINE_READ_ONLY_INTENTS",
+    "DEFAULT_OFFLINE_ACTION_PROPOSAL_TTL",
+    "MAX_OFFLINE_ACTION_PROPOSAL_TTL",
     "OfflineActionContext",
     "OfflineActionRouter",
+    "OfflineGuestConsentChallengeService",
+    "OfflineLocalResult",
     "OfflineLocalActionProvenance",
+    "OfflinePreemptivePrivacyService",
+    "OfflineQueryService",
+    "OfflineTimerTargetService",
     "OfflineTimerDraftMapper",
     "OfflineTurnActionContext",
     "OfflineTurnRequestContextFactory",
+    "SqlLiveConsentChallengeSource",
 )

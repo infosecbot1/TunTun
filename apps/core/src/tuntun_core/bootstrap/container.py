@@ -10,6 +10,7 @@ from uuid import UUID
 
 from fastapi import FastAPI
 from fastapi.routing import APIRoute
+from platformdirs import user_data_path
 from sqlalchemy import Engine
 from tuntun_contracts.ports import ClockPort, RouteAuthorizerPort
 from tuntun_core.adapters.reachy.authenticated_control import AuthenticatedControlClient
@@ -77,7 +78,24 @@ from tuntun_core.bootstrap.timers import (
     install_timer_action_provider,
 )
 from tuntun_core.domain.profile import ConsentPurpose
-from tuntun_core.offline.actions import OfflineTurnRequestContextFactory
+from tuntun_core.offline.actions import (
+    OfflineActionRouter,
+    OfflineGuestConsentChallengeService,
+    OfflineLocalActionProvenance,
+    OfflinePreemptivePrivacyService,
+    OfflineQueryService,
+    OfflineTimerDraftMapper,
+    OfflineTimerTargetService,
+    OfflineTurnRequestContextFactory,
+    SqlLiveConsentChallengeSource,
+)
+from tuntun_core.offline.confirmation import OfflineConfirmationAdapter
+from tuntun_core.offline.local_asr import (
+    LocalAsrDecoder,
+    LocalAsrRecognizer,
+    ModelRegistryPort,
+    VoskZipLocalAsrDecoder,
+)
 from tuntun_core.services.actions.parameter_binding import (
     ActionBindingVerifier,
     ActionParameterBindingVerifier,
@@ -144,6 +162,7 @@ from tuntun_core.services.identity.subject_revocation_handlers import (
     ClockPort as RevocationHandlerClockPort,
 )
 from tuntun_core.services.identity.subject_revocation_processor import SubjectRevocationProcessor
+from tuntun_core.services.models.registry import ModelRegistry
 from tuntun_core.services.persona_builder import PersonaBuilder
 from tuntun_core.services.personalized_turn_context import (
     IdentityContextPort,
@@ -201,6 +220,9 @@ _SIMULATED_GUEST_ROUTE_NAMES = frozenset(
     {"health.ready", "session.simulated_end", "session.simulated_turn"}
 )
 _LOOPBACK_LISTENER_BINDINGS = frozenset({"loopback"})
+_REPOSITORY_MODEL_MANIFEST = Path(__file__).parents[5] / "models" / "manifest.yaml"
+_PACKAGED_MODEL_MANIFEST = Path(__file__).parents[1] / "resources" / "model-manifest.yaml"
+_DEFAULT_MODEL_ROOT = Path(user_data_path("Tuntun", appauthor=False)) / "models"
 SEARCH_FEATURE_HEAD = "search_0001_experimental_search"
 SEARCH_VERSION_TABLE = "alembic_version_experimental_search"
 TASK1_REQUIRED_IDENTITY_REPOSITORY_FACADES = frozenset(
@@ -246,6 +268,43 @@ _CAPABILITY_SCHEMA_NAMES = {
     ),
     "memory_authorities": ("memory_authorities", "memory_proposals"),
 }
+
+
+class OfflineConfirmationPromptPlayerPort(Protocol):
+    async def play_exact(self, display_text: str) -> None: ...
+
+
+class OfflineConfirmationResponseListenerPort(Protocol):
+    async def explicit_confirmation_for(
+        self,
+        challenge_id: UUID,
+        expires_at: datetime,
+    ) -> str: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _DefaultOfflineStack:
+    recognizer: OfflineRecognizerPort
+    actions: OfflineActionRouterPort
+    turn_context_factory: TurnRequestContextFactory
+
+
+class _FailClosedOfflineConfirmation:
+    async def confirm_exact(self, binding: object, display_text: str) -> object:
+        del binding, display_text
+        raise RuntimeError("offline_confirmation_runtime_unavailable")
+
+
+def _offline_model_manifest_path() -> Path:
+    if _REPOSITORY_MODEL_MANIFEST.is_file():
+        return _REPOSITORY_MODEL_MANIFEST
+    if _PACKAGED_MODEL_MANIFEST.is_file():
+        return _PACKAGED_MODEL_MANIFEST
+    raise FileNotFoundError("governed model manifest is unavailable")
+
+
+def _default_offline_model_registry() -> ModelRegistry:
+    return ModelRegistry.load(_offline_model_manifest_path(), model_root=_DEFAULT_MODEL_ROOT)
 _PRECREATED_CAPABILITY_SCHEMA_FAMILIES = frozenset({"action_authorities"})
 
 
@@ -881,6 +940,89 @@ class ProductionContainer:
         if primary is not None:
             raise primary
 
+    def _can_build_default_offline_stack(self) -> bool:
+        parts = (self.action_memory, self.timer_runtime, self.task1_identity)
+        if all(part is not None for part in parts):
+            return True
+        if any(part is not None for part in parts):
+            raise RuntimeError("offline_stack_runtime_unavailable")
+        return False
+
+    def _default_consent_challenge_source(self) -> SqlLiveConsentChallengeSource | None:
+        if self.task1_identity is None:
+            return None
+        uow_factory = getattr(self.task1_identity, "uow_factory", None)
+        if not callable(uow_factory):
+            raise RuntimeError("offline_consent_challenge_source_unavailable")
+        return SqlLiveConsentChallengeSource(cast(Any, uow_factory), self.core.clock)
+
+    def _build_default_offline_stack(
+        self,
+        *,
+        identity: IdentityContextPort,
+        model_registry: ModelRegistryPort | None,
+        asr_decoder: LocalAsrDecoder | None,
+        confirmation_prompt_player: OfflineConfirmationPromptPlayerPort | None,
+        confirmation_responses: OfflineConfirmationResponseListenerPort | None,
+    ) -> _DefaultOfflineStack:
+        if self.action_memory is None or self.timer_runtime is None or self.task1_identity is None:
+            raise RuntimeError("offline_stack_runtime_unavailable")
+        if (confirmation_prompt_player is None) != (confirmation_responses is None):
+            raise TypeError("offline_confirmation_runtime_incomplete")
+        identity_services = self.task1_identity.identity_services
+        confirmation: object
+        if confirmation_prompt_player is None or confirmation_responses is None:
+            confirmation = _FailClosedOfflineConfirmation()
+        else:
+            confirmation = OfflineConfirmationAdapter(
+                cast(Any, identity_services.authentication),
+                confirmation_prompt_player,
+                confirmation_responses,
+                self.core.clock,
+            )
+        timer_targets = OfflineTimerTargetService(self.timer_runtime.service)
+        draft_mapper = OfflineTimerDraftMapper(
+            commitments=self.action_memory.action_parameter_commitments,
+            clock=self.core.clock,
+            timer_targets=timer_targets,
+        )
+        local_provenance = OfflineLocalActionProvenance(
+            uow_factory=self.task1_identity.uow_factory,
+            source_receipts=cast(Any, self.action_memory.local_action_sources),
+            provenance=self.action_memory.action_provenance,
+        )
+        recognizer = LocalAsrRecognizer(
+            cast(ModelRegistryPort, model_registry or _default_offline_model_registry()),
+            asr_decoder or VoskZipLocalAsrDecoder(),
+        )
+        actions = OfflineActionRouter(
+            proposals=self.action_memory.action_proposals,
+            draft_mapper=draft_mapper,
+            executor=self.action_memory.action_mutations,
+            policy=cast(Any, identity_services.policy),
+            policy_requests=self.action_memory.action_policy_requests,
+            confirmation=cast(Any, confirmation),
+            queries=OfflineQueryService(timers=self.timer_runtime.service),
+            preemptive=OfflinePreemptivePrivacyService(),
+            consents=OfflineGuestConsentChallengeService(
+                guest_consents=identity_services.guest_consents,
+                clock=self.core.clock,
+            ),
+            local_provenance=local_provenance,
+        )
+        if self.session_manager is None:
+            raise RuntimeError("simulated_guest_roots_unavailable")
+        return _DefaultOfflineStack(
+            recognizer=recognizer,
+            actions=actions,
+            turn_context_factory=OfflineTurnRequestContextFactory(
+                sessions=self.session_manager,
+                identity=identity,
+                clock=self.core.clock,
+                consent_challenges=self._default_consent_challenge_source(),
+            ),
+        )
+
     def install_simulated_guest_app(
         self,
         *,
@@ -897,6 +1039,10 @@ class ProductionContainer:
         offline_recognizer: OfflineRecognizerPort | None = None,
         offline_actions: OfflineActionRouterPort | None = None,
         turn_context_factory: TurnRequestContextFactory | None = None,
+        offline_model_registry: ModelRegistryPort | None = None,
+        offline_asr_decoder: LocalAsrDecoder | None = None,
+        offline_confirmation_prompt_player: OfflineConfirmationPromptPlayerPort | None = None,
+        offline_confirmation_responses: OfflineConfirmationResponseListenerPort | None = None,
         workflow_name: Literal["linear", "langgraph"] = "linear",
     ) -> InstalledSimulatedGuestApp:
         if type(workflow_name) is not str or workflow_name not in {"linear", "langgraph"}:
@@ -919,15 +1065,35 @@ class ProductionContainer:
                 context_builder,
                 self.core.clock,
             )
+        if (
+            offline_recognizer is None
+            and offline_actions is None
+            and turn_context_factory is None
+            and self._can_build_default_offline_stack()
+        ):
+            if identity is None:
+                raise TypeError("offline identity context port required")
+            stack = self._build_default_offline_stack(
+                identity=identity,
+                model_registry=offline_model_registry,
+                asr_decoder=offline_asr_decoder,
+                confirmation_prompt_player=offline_confirmation_prompt_player,
+                confirmation_responses=offline_confirmation_responses,
+            )
+            offline_recognizer = stack.recognizer
+            offline_actions = stack.actions
+            turn_context_factory = stack.turn_context_factory
         if turn_context_factory is None and (
             offline_recognizer is not None or offline_actions is not None
         ):
             if identity is None:
                 raise TypeError("offline identity context port required")
+            consent_challenges = self._default_consent_challenge_source()
             turn_context_factory = OfflineTurnRequestContextFactory(
                 sessions=self.session_manager,
                 identity=identity,
                 clock=self.core.clock,
+                consent_challenges=consent_challenges,
             )
         self.session_manager.register_session_ended_handler(context_provider.on_session_ended)
         linear_engine: LinearConversationEngine | None = None

@@ -29,6 +29,12 @@ from tuntun_core.bootstrap.timers import (
     TimerRuntime,
     TimerRuntimeSupervisor,
 )
+from tuntun_core.offline.actions import (
+    OfflineActionRouter,
+    OfflineTurnRequestContextFactory,
+    SqlLiveConsentChallengeSource,
+)
+from tuntun_core.offline.local_asr import LocalAsrRecognizer
 from tuntun_core.services.actions.evidence import ActionSourceEvidenceService
 from tuntun_core.services.actions.provider_registry import ActionProviderRegistry
 from tuntun_core.services.actions.providers.timer import TimerLocalActionProvider
@@ -51,6 +57,7 @@ from tuntun_core.services.providers.response_receipts import VerifiedProviderRes
 from tuntun_core.services.providers.review import RuntimeProviderIdentity
 from tuntun_core.services.storage_time import utc_storage
 from tuntun_core.services.timers.service import TimerService
+from tuntun_core.workflows.conversation import ProviderEgressAuthorizer
 
 from tests.identity_support import StaticTask1IdentityKeyProvider, task1_test_identity_keys
 
@@ -97,6 +104,26 @@ class _UnusedTimerPromptPlayer:
 
     async def play(self, prompt_id: str, turn_id):
         raise AssertionError((prompt_id, turn_id))
+
+
+class _OfflinePromptPlayer:
+    async def play_exact(self, display_text: str) -> None:
+        raise AssertionError(f"unexpected offline confirmation prompt: {display_text}")
+
+
+class _OfflineResponseListener:
+    async def explicit_confirmation_for(self, challenge_id, expires_at) -> str:
+        raise AssertionError((challenge_id, expires_at))
+
+
+class _OfflineIdentityContext:
+    async def require_current_for_turn(self, turn_id):
+        raise AssertionError(turn_id)
+
+
+class _OfflineProfileProjection:
+    async def get_persona_projection(self, household_id, subject_id, observed_at):
+        raise AssertionError((household_id, subject_id, observed_at))
 
 
 class _MissingTimerPromptPlayer(_UnusedTimerPromptPlayer):
@@ -545,6 +572,52 @@ async def test_production_container_build_registers_timer_provider_once_on_actio
         assert provider.action_names == frozenset({"timer.create", "timer.cancel"})
         assert provider._timers is production.timer_runtime.service
         assert production.timer_runtime.service._uow_factory is async_uow_factory
+    finally:
+        production.core_process_lease.release_after_shutdown()
+        await async_uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_default_simulated_guest_app_installs_concrete_offline_stack(
+    migrated_sqlcipher_engine,
+    clock,
+    tmp_path: Path,
+) -> None:
+    async_uow_factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
+    production = _build_production_container(
+        tmp_path=tmp_path,
+        async_uow_factory=async_uow_factory,
+        clock=clock,
+    )
+    try:
+        assert production.action_memory is not None
+        assert production.timer_runtime is not None
+        installed = production.install_simulated_guest_app(
+            ports=object(),  # type: ignore[arg-type]
+            completed_audio=object(),  # type: ignore[arg-type]
+            household_id=uuid4(),
+            device_id=uuid4(),
+            loopback_host="127.0.0.1",
+            identity=_OfflineIdentityContext(),
+            profiles=_OfflineProfileProjection(),
+            provider_egress=ProviderEgressAuthorizer(
+                route_drafts=object(),  # type: ignore[arg-type]
+                consent_evidence=object(),  # type: ignore[arg-type]
+                route_authorizer=object(),  # type: ignore[arg-type]
+                binder=object(),  # type: ignore[arg-type]
+                clock=clock,
+            ),
+            offline_confirmation_prompt_player=_OfflinePromptPlayer(),
+            offline_confirmation_responses=_OfflineResponseListener(),
+        )
+
+        engine = installed.composition.linear_engine
+        assert engine is not None
+        assert type(engine._offline_recognizer) is LocalAsrRecognizer
+        assert type(engine._offline_actions) is OfflineActionRouter
+        context_factory = installed.composition.workflow._turn_context_factory
+        assert type(context_factory) is OfflineTurnRequestContextFactory
+        assert type(context_factory._consent_challenges) is SqlLiveConsentChallengeSource
     finally:
         production.core_process_lease.release_after_shutdown()
         await async_uow_factory.aclose()

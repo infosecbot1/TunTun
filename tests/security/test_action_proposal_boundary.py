@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from typing import Literal
 from uuid import uuid4
 
 import pytest
@@ -16,6 +17,8 @@ from tuntun_contracts.audit import AuditDraft
 from tuntun_contracts.base import Commitment
 from tuntun_contracts.memory import ProposalContext
 from tuntun_core.adapters.sqlcipher.action_proposal_crypto import ActionProposalCrypto
+from tuntun_core.domain.offline import OfflineMatch, TimerArguments
+from tuntun_core.offline.actions import OfflineLocalActionProvenance, OfflineTimerDraftMapper
 from tuntun_core.services.actions.parameter_binding import (
     ActionBindingVerifier,
     ActionResourceScopeBuilder,
@@ -31,6 +34,49 @@ _NOW = datetime(2026, 9, 4, 19, 0, tzinfo=UTC)
 class _Clock:
     def now(self) -> datetime:
         return _NOW
+
+
+class _MutableClock:
+    def __init__(self) -> None:
+        self.current = _NOW
+
+    def now(self) -> datetime:
+        return self.current
+
+    def advance(self, amount: timedelta) -> None:
+        self.current += amount
+
+
+class _Commitments:
+    def commit_private(self, purpose: str, payload: bytes) -> Commitment:
+        del purpose, payload
+        return _commitment()
+
+
+class _TimerTargets:
+    def __init__(self) -> None:
+        self.timer_id = uuid4()
+
+    async def require_active_timer_id(self, context: object):
+        del context
+        return self.timer_id
+
+
+class _SourceReceipts:
+    def __init__(self) -> None:
+        self.receipt_ids: list[object] = []
+
+    async def ensure_in_uow(
+        self,
+        uow: object,
+        context: ProposalContext,
+        *,
+        origin: Literal["local"],
+        receipt_id,
+    ):
+        del uow, context, origin
+        self.receipt_ids.append(receipt_id)
+        return receipt_id
 
 
 class _Profiles:
@@ -210,7 +256,8 @@ def _non_proposal_draft(action_name: str):
     )
 
 
-def _service(context: ProposalContext):
+def _service(context: ProposalContext, clock: object | None = None):
+    active_clock = _Clock() if clock is None else clock
     proposals = _ActionProposals()
     profiles = _Profiles(context)
     evidence = _Evidence()
@@ -221,7 +268,7 @@ def _service(context: ProposalContext):
         validator=ActionValidator(
             ActionRegistry.default(),
             ActionResourceScopeBuilder(),
-            _Clock(),
+            active_clock,
         ),
         provenance=provenance,
         source_evidence=evidence,
@@ -233,7 +280,7 @@ def _service(context: ProposalContext):
         uow_factory=_UowFactory(uow),
         audit=audit,
         audit_mapper=_AuditMapper(),
-        clock=_Clock(),
+        clock=active_clock,
     )
     return service, provenance, evidence, audit, uow
 
@@ -333,6 +380,48 @@ async def test_exact_retry_returns_one_persisted_proposal_and_one_audit() -> Non
     assert uow.action_proposals.insert_count == 1
     assert len(audit.rows) == 1
     assert uow.commits == 2
+
+
+@pytest.mark.asyncio
+async def test_offline_timer_retry_after_clock_advance_returns_same_proposal_and_receipt() -> None:
+    context = _context()
+    clock = _MutableClock()
+    service, provenance, _, audit, uow = _service(context, clock)
+    sources = _SourceReceipts()
+    local_provenance = OfflineLocalActionProvenance(
+        uow_factory=_UowFactory(uow),
+        source_receipts=sources,
+        provenance=provenance,
+    )
+    mapper = OfflineTimerDraftMapper(
+        commitments=_Commitments(),
+        clock=clock,
+        timer_targets=_TimerTargets(),
+    )
+    action_context = SimpleNamespace(
+        proposal_context=context,
+        action_proposal_expires_at=clock.now() + timedelta(minutes=5),
+    )
+    match = OfflineMatch(
+        intent="timer_create",
+        confidence_micros=1_000_000,
+        timer=TimerArguments(duration_seconds=60, label="tea"),
+    )
+
+    first_draft = await mapper.map(match, action_context)
+    await local_provenance.attach(first_draft, context)
+    first = await service.stage(first_draft, context)
+    clock.advance(timedelta(seconds=30))
+    retry_draft = await mapper.map(match, action_context)
+    await local_provenance.attach(retry_draft, context)
+    retry = await service.stage(retry_draft, context)
+
+    assert retry == first
+    assert retry.validated.draft == first.validated.draft
+    assert retry.provenance_receipt_id == first.provenance_receipt_id
+    assert sources.receipt_ids == [first.provenance_receipt_id, first.provenance_receipt_id]
+    assert uow.action_proposals.insert_count == 1
+    assert len(audit.rows) == 1
 
 
 @pytest.mark.asyncio

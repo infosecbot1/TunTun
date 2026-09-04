@@ -202,6 +202,8 @@ class ActionMemoryRuntime:
     action_provenance: ActionProposalProvenance
     local_action_sources: AuditActionSourceReceiptService
     action_proposals: ActionProposalService
+    action_parameter_commitments: PrivateCommitmentService
+    action_policy_requests: ActionPolicyRequestFactory
     action_mutations: ActionMutationCoordinator
     memory_proposals: LocalMemoryProposalService
     memory_queries: LocalMemoryQueryService
@@ -220,6 +222,7 @@ def build_sqlcipher_action_memory_runtime(
     policy_registry = ActionRegistry.default()
     ids = UuidFactory()
     audit_commitments = PrivateCommitmentService(keys.audit_payload)
+    action_parameter_commitments = PrivateCommitmentService(keys.action_parameters)
     pseudonyms = ActionActorPseudonymService(audit_commitments)
     action_commitments = ActionReceiptCommitmentService(audit_commitments)
     action_audit = AsyncAuditLedger(
@@ -288,9 +291,10 @@ def build_sqlcipher_action_memory_runtime(
         )
     )
     action_provider_registry = ActionProviderRegistry()
+    action_policy_requests = ActionPolicyRequestFactory(policy_registry, binding_verifier)
     action_executor = ActionExecutor(
         policy=cast(Any, identity_services.policy),
-        policy_requests=ActionPolicyRequestFactory(policy_registry, binding_verifier),
+        policy_requests=action_policy_requests,
         providers=action_provider_registry,
         receipt_validator=receipt_validator,
         clock=clock,
@@ -340,6 +344,8 @@ def build_sqlcipher_action_memory_runtime(
         action_provenance=action_provenance,
         local_action_sources=local_sources,
         action_proposals=action_proposals,
+        action_parameter_commitments=action_parameter_commitments,
+        action_policy_requests=action_policy_requests,
         action_mutations=action_mutations,
         memory_proposals=memory_proposals,
         memory_queries=memory_queries,
