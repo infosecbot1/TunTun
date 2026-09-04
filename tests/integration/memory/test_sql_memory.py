@@ -39,17 +39,17 @@ from tuntun_contracts.memory import (
 )
 from tuntun_contracts.policy import AssuranceLevel, AuthContext
 from tuntun_contracts.provider import ProviderResponseReceipt, RouteAuthorization
+from tuntun_core.adapters.sqlcipher import local_memory as memory_local
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
 from tuntun_core.adapters.sqlcipher.connection import open_sqlcipher
 from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
+from tuntun_core.adapters.sqlcipher.local_memory import LocalMemoryProposalService
 from tuntun_core.adapters.sqlcipher.memory_repository import SqlMemoryRepository
 from tuntun_core.domain.profile import ConsentPurpose
 from tuntun_core.services.actions.parameter_binding import ActionParameterBindingVerifier
 from tuntun_core.services.identity.consent import _subject_consent_receipt_fields
 from tuntun_core.services.identity.runtime import HmacReceiptSigner
 from tuntun_core.services.identity.subject_revocation import MemorySubjectAuthorityRevocationHandler
-from tuntun_core.services.memory import local as memory_local
-from tuntun_core.services.memory.local import LocalMemoryProposalService
 from tuntun_core.services.providers.output_pipeline import OutputContext, ValidatedAssistantOutput
 from tuntun_core.services.providers.output_validator import AssistantTurn
 from tuntun_core.services.providers.proposal_staging import AssistantProposalStager

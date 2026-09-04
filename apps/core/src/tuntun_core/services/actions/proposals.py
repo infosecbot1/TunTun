@@ -12,10 +12,6 @@ from tuntun_contracts.actions import ActionBinding, ValidatedActionProposal
 from tuntun_contracts.audit import AuditDraft
 from tuntun_contracts.base import Commitment
 from tuntun_contracts.memory import ProposalContext
-from tuntun_core.adapters.sqlcipher.action_proposal_crypto import (
-    ActionProposalCrypto,
-    EncryptedActionProposal,
-)
 from tuntun_core.services.transactions.protocols import AsyncUnitOfWorkProtocol
 
 from .parameter_binding import ActionBindingVerifier
@@ -51,6 +47,39 @@ class _ProfileProjection(Protocol):
 
 class _ProfileRepository(Protocol):
     async def get_scoped(self, household_id: UUID, subject_id: UUID) -> _ProfileProjection: ...
+
+
+@dataclass(frozen=True, slots=True)
+class EncryptedActionProposal:
+    ciphertext: bytes
+    nonce: bytes
+    wrapped_dek: bytes
+    root_key_id: str
+    draft_commitment: Commitment
+
+    def __post_init__(self) -> None:
+        if type(self.ciphertext) is not bytes or len(self.ciphertext) < 16:
+            raise ValueError("action proposal ciphertext is invalid")
+        if type(self.nonce) is not bytes or len(self.nonce) != 24:
+            raise ValueError("action proposal nonce envelope is invalid")
+        if type(self.wrapped_dek) is not bytes or len(self.wrapped_dek) != 48:
+            raise ValueError("action proposal wrapped DEK is invalid")
+        if type(self.root_key_id) is not str or not self.root_key_id:
+            raise ValueError("action proposal root key id is invalid")
+        if type(self.draft_commitment) is not Commitment:
+            raise TypeError("action proposal draft commitment must be exact")
+
+
+class ActionProposalCryptoPort(Protocol):
+    def seal(self, proposal: ValidatedActionProposal) -> EncryptedActionProposal: ...
+
+    def open(
+        self,
+        envelope: EncryptedActionProposal,
+        *,
+        household_id: UUID,
+        proposal_id: UUID,
+    ) -> ValidatedActionProposal: ...
 
 
 class _ActionProposalRepository(Protocol):
@@ -251,7 +280,7 @@ class ActionProposalService:
         validator: ActionValidator,
         provenance: ActionProposalProvenance,
         source_evidence: ActionSourceEvidencePort,
-        crypto: ActionProposalCrypto,
+        crypto: ActionProposalCryptoPort,
         binding_verifier: ActionBindingVerifier,
         uow_factory: ActionProposalUnitOfWorkFactory,
         audit: ActionAuditPort,

@@ -11,6 +11,7 @@ from tuntun_contracts.actions import ActionReceipt
 from tuntun_contracts.base import Commitment, canonical_bytes
 from tuntun_core.services.actions.proposals import (
     ActionIdempotencyScope,
+    EncryptedActionProposal,
     PersistedActionProposal,
 )
 from tuntun_core.services.actions.provenance import (
@@ -25,8 +26,6 @@ from tuntun_core.services.transactions.protocols import (
     AsyncUnitOfWorkProtocol,
     UnitOfWorkProtocol,
 )
-
-from .action_proposal_crypto import EncryptedActionProposal
 
 _HMAC_BYTES = 32
 _NONCE_ENVELOPE_BYTES = 24
@@ -338,11 +337,13 @@ class SqlActionProposalRepository:
         if not receipt_matches:
             raise PermissionError("action_proposal_receipt_mismatch")
         changed = await self._uow.run_sync(
-            lambda tx: tx.exec_driver_sql(
-                "UPDATE action_proposals SET status='executed',execution_receipt_id=? "
-                "WHERE id=? AND status='pending' AND execution_receipt_id IS NULL",
-                (str(receipt_id), str(proposal_id)),
-            ).rowcount
+            lambda tx: (
+                tx.exec_driver_sql(
+                    "UPDATE action_proposals SET status='executed',execution_receipt_id=? "
+                    "WHERE id=? AND status='pending' AND execution_receipt_id IS NULL",
+                    (str(receipt_id), str(proposal_id)),
+                ).rowcount
+            )
         )
         if changed != 1:
             raise RuntimeError("action_proposal_concurrent_transition")

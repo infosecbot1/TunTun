@@ -3,7 +3,6 @@ from __future__ import annotations
 import hashlib
 import hmac
 import re
-from dataclasses import dataclass
 from uuid import UUID
 
 from cryptography.exceptions import InvalidTag
@@ -18,14 +17,12 @@ from tuntun_contracts.base import (
     parse_contract_json,
 )
 from tuntun_contracts.commitments import commit_private
+from tuntun_core.services.actions.proposals import EncryptedActionProposal
 
 from .crypto import EncryptedRecord, RecordCipher, RecordContext
 
 _MAX_ACTION_PROPOSAL_BYTES = 131_072
 _NONCE_BYTES = 12
-_COMBINED_NONCE_BYTES = 2 * _NONCE_BYTES
-_WRAPPED_DEK_BYTES = 48
-_GCM_TAG_BYTES = 16
 _SOURCE_KEY_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}$", re.ASCII)
 _HKDF_SALT = b"TunTun/action-proposal/key-split/v1"
 _DRAFT_COMMITMENT_PURPOSE = "action.proposal.frozen-draft.v1"
@@ -43,27 +40,6 @@ def _derive(source_root: bytes, label: bytes) -> bytes:
 def _derived_key_id(kind: str, source_key_id: str) -> str:
     fingerprint = hashlib.sha256(source_key_id.encode("ascii")).hexdigest()
     return f"action-proposal-{kind}-v1:{fingerprint}"
-
-
-@dataclass(frozen=True, slots=True)
-class EncryptedActionProposal:
-    ciphertext: bytes
-    nonce: bytes
-    wrapped_dek: bytes
-    root_key_id: str
-    draft_commitment: Commitment
-
-    def __post_init__(self) -> None:
-        if type(self.ciphertext) is not bytes or len(self.ciphertext) < _GCM_TAG_BYTES:
-            raise ValueError("action proposal ciphertext is invalid")
-        if type(self.nonce) is not bytes or len(self.nonce) != _COMBINED_NONCE_BYTES:
-            raise ValueError("action proposal nonce envelope is invalid")
-        if type(self.wrapped_dek) is not bytes or len(self.wrapped_dek) != _WRAPPED_DEK_BYTES:
-            raise ValueError("action proposal wrapped DEK is invalid")
-        if type(self.root_key_id) is not str or not self.root_key_id:
-            raise ValueError("action proposal root key id is invalid")
-        if type(self.draft_commitment) is not Commitment:
-            raise TypeError("action proposal draft commitment must be exact")
 
 
 class ActionProposalCrypto:

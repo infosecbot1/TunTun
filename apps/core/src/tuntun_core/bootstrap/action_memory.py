@@ -21,6 +21,10 @@ from tuntun_core.adapters.sqlcipher.action_repositories import (
     action_repository_facades,
 )
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+from tuntun_core.adapters.sqlcipher.local_memory import (
+    LocalMemoryProposalService,
+    LocalMemoryQueryService,
+)
 from tuntun_core.adapters.sqlcipher.memory_repository import SqlMemoryRepository
 from tuntun_core.services.actions.claim_audit import ActionClaimAuditMapper
 from tuntun_core.services.actions.claims import (
@@ -56,7 +60,6 @@ from tuntun_core.services.identity.runtime import (
     Task1IdentityKeyBundle,
     Task1IdentityMutationServices,
 )
-from tuntun_core.services.memory.local import LocalMemoryProposalService, LocalMemoryQueryService
 from tuntun_core.services.policy.action_registry import ActionRegistry
 from tuntun_core.services.providers.output_validator import AssistantTurn
 from tuntun_core.services.providers.proposal_staging import (
