@@ -8,7 +8,11 @@ from dataclasses import dataclass
 from typing import Any, Literal, Protocol, cast
 
 from tuntun_edge.reachy.client import DaemonMotion, MediaBuffers, ReachyClient
-from tuntun_edge.reachy.daemon_rest import ReachyDaemonRestHttpTransport, ReachyDaemonRestMotion
+from tuntun_edge.reachy.daemon_rest import (
+    ReachyDaemonRestHttpTransport,
+    ReachyDaemonRestMotion,
+    ReachyDaemonRestPolicy,
+)
 from tuntun_edge.reachy.probe import probe_local_runtime_compatibility
 from tuntun_edge.runtime import ManagedEdgeRuntime, UnavailableGate
 from tuntun_edge.transport.websocket import EdgeTransportSupervisorState, ReachyWssClient
@@ -126,6 +130,7 @@ def build_production_managed_edge(
     commissioning_gate: Any | None = None,
     secure_time_gate: Any | None = None,
     controller_guard: Any | None = None,
+    managed_app_name: str = "tuntun-edge",
     runtime_probe: RuntimeCompatibilityProbe = probe_local_runtime_compatibility,
     reachy_wss_client_factory: WssClientFactory | None = None,
 ) -> ManagedEdgeComposition:
@@ -156,7 +161,10 @@ def build_production_managed_edge(
         tls_context=tls_context,
         pairing_keys=pairing_keys,
         duplex_state=duplex_state,
-        daemon=ReachyDaemonRestMotion(ReachyDaemonRestHttpTransport()),
+        daemon=ReachyDaemonRestMotion(
+            ReachyDaemonRestHttpTransport(),
+            policy=ReachyDaemonRestPolicy(expected_app_holder=managed_app_name),
+        ),
         buffers=cast(MediaBuffers, buffers),
         clock=clock,
         reachy_wss_client_factory=reachy_wss_client_factory,

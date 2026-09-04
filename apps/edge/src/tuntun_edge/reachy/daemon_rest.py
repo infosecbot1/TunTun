@@ -19,9 +19,10 @@ _LOCK_STATUS_PATH = "/api/daemon/robot-app-lock-status"
 _DAEMON_STATUS_PATH = "/api/daemon/status"
 _RUNNING_MOVES_PATH = "/api/move/running"
 _STOP_MOVE_PATH = "/api/move/stop"
-_MEDIA_STATUS_PATH = "/api/media/status"
 _STOP_SOUND_PATH = "/api/media/stop_sound"
 _CLEAR_INCOMING_AUDIO_PATH = "/api/media/clear_incoming_audio"
+_DISABLE_MOTORS_PATH = "/api/motors/set_mode/disabled"
+_MOTOR_STATUS_PATH = "/api/motors/status"
 _MAX_DAEMON_JSON_BYTES = 8192
 _MAX_DAEMON_JSON_DEPTH = 8
 _MAX_DAEMON_JSON_CONTAINERS = 128
@@ -58,11 +59,21 @@ class ReachyDaemonRestDenied(PermissionError):
 class ReachyDaemonRestPolicy:
     require_loopback: bool = True
     require_app_lock_free: bool = True
+    expected_app_holder: str | None = None
     operation_timeout_seconds: float = 0.050
 
     def __post_init__(self) -> None:
         if type(self.require_loopback) is not bool or type(self.require_app_lock_free) is not bool:
             raise TypeError("reachy REST policy flags must be exact bools")
+        if self.expected_app_holder is not None and (
+            type(self.expected_app_holder) is not str
+            or not 1 <= len(self.expected_app_holder) <= 128
+            or any(
+                ord(character) < 0x20 or ord(character) == 0x7F
+                for character in self.expected_app_holder
+            )
+        ):
+            raise ValueError("reachy REST expected app holder invalid")
         if (
             type(self.operation_timeout_seconds) not in {int, float}
             or self.operation_timeout_seconds <= 0
@@ -183,6 +194,14 @@ class ReachyDaemonRestMotion:
             raise ReachyDaemonRestDenied("reachy_rest_robot_app_lock_unsafe")
         state = lock_status.get("state")
         holder = lock_status.get("holder_name")
+        if self._policy.expected_app_holder is not None:
+            if state == "local_app" and holder == self._policy.expected_app_holder:
+                return
+            if state in {"free", "local_app", "remote_session"} and (
+                holder is None or type(holder) is str
+            ):
+                raise ReachyDaemonRestDenied("reachy_rest_robot_app_lock_busy")
+            raise ReachyDaemonRestDenied("reachy_rest_robot_app_lock_unsafe")
         if state != "free":
             raise ReachyDaemonRestDenied("reachy_rest_robot_app_lock_busy")
         if holder is not None:
@@ -249,7 +268,17 @@ class ReachyDaemonRestMotion:
         if state is not ReachyState.ERROR_SAFE:
             raise ReachyDaemonRestDenied("reachy_rest_state_not_enabled")
         await self.preflight()
-        await self._get(_MEDIA_STATUS_PATH, denial="reachy_rest_media_status_invalid")
+        await self._post(
+            _DISABLE_MOTORS_PATH,
+            None,
+            denial="reachy_rest_motor_disable_failed",
+        )
+        status = await self._get(
+            _MOTOR_STATUS_PATH,
+            denial="reachy_rest_motor_disable_unverified",
+        )
+        if not isinstance(status, dict) or status.get("mode") != "disabled":
+            raise ReachyDaemonRestDenied("reachy_rest_motor_disable_unverified")
 
     async def gesture(self, gesture_id: str) -> None:
         if type(gesture_id) is not str or not gesture_id:

@@ -9,6 +9,7 @@ from tuntun_edge.reachy.daemon_rest import (
     ReachyDaemonRestDenied,
     ReachyDaemonRestHttpTransport,
     ReachyDaemonRestMotion,
+    ReachyDaemonRestPolicy,
 )
 
 
@@ -85,6 +86,31 @@ async def test_preflight_sanitizes_malformed_lock_status_without_response_body()
 
     assert str(captured.value) == "reachy_rest_robot_app_lock_unsafe"
     assert "bedroom-private-app" not in str(captured.value)
+
+
+@pytest.mark.asyncio
+async def test_preflight_allows_only_the_expected_managed_local_app_holder() -> None:
+    transport = _RecordingTransport(
+        get_responses={
+            "/api/daemon/robot-app-lock-status": {
+                "state": "local_app",
+                "holder_name": "tuntun-edge",
+            }
+        }
+    )
+    motion = ReachyDaemonRestMotion(
+        transport,
+        policy=ReachyDaemonRestPolicy(expected_app_holder="tuntun-edge"),
+    )
+
+    await motion.preflight()
+
+    transport.get_responses["/api/daemon/robot-app-lock-status"] = {
+        "state": "local_app",
+        "holder_name": "another-app",
+    }
+    with pytest.raises(ReachyDaemonRestDenied, match="reachy_rest_robot_app_lock_busy"):
+        await motion.preflight()
 
 
 @pytest.mark.asyncio
@@ -208,11 +234,11 @@ def test_http_transport_rejects_non_loopback_origin() -> None:
 
 
 @pytest.mark.asyncio
-async def test_error_safe_state_preflights_and_uses_media_status_as_liveness_only() -> None:
+async def test_error_safe_state_disables_motors_and_verifies_disabled_status() -> None:
     transport = _RecordingTransport(
         get_responses={
             "/api/daemon/robot-app-lock-status": {"state": "free", "holder_name": None},
-            "/api/media/status": {"media_backend": "NO_MEDIA"},
+            "/api/motors/status": {"mode": "disabled"},
         }
     )
 
@@ -220,8 +246,22 @@ async def test_error_safe_state_preflights_and_uses_media_status_as_liveness_onl
 
     assert transport.calls == [
         ("GET", "/api/daemon/robot-app-lock-status", 0.05),
-        ("GET", "/api/media/status", 0.05),
+        ("POST", "/api/motors/set_mode/disabled", None),
+        ("GET", "/api/motors/status", 0.05),
     ]
+
+
+@pytest.mark.asyncio
+async def test_error_safe_state_fails_closed_when_motor_disable_is_not_confirmed() -> None:
+    transport = _RecordingTransport(
+        get_responses={
+            "/api/daemon/robot-app-lock-status": {"state": "free", "holder_name": None},
+            "/api/motors/status": {"mode": "gravity_compensation"},
+        }
+    )
+
+    with pytest.raises(ReachyDaemonRestDenied, match="reachy_rest_motor_disable_unverified"):
+        await _motion(transport).set_state(ReachyState.ERROR_SAFE)
 
 
 @pytest.mark.asyncio
