@@ -8,6 +8,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field, field_validator, model_validator
 from tuntun_contracts.base import (
+    JCS_MAX_SAFE_INTEGER,
     ContractModel,
     ContractParseError,
     canonical_bytes,
@@ -101,6 +102,7 @@ class ReachyA05EvidenceV1(ContractModel):
     commissioning_state_sha256: Sha256
     bundle_sha256: Sha256
     runtime_inventory_sha256: Sha256
+    active_state_generation: Annotated[int, Field(ge=1, le=JCS_MAX_SAFE_INTEGER)] | None
     input_mode: PttInputMode
     media_eof: EvidenceStatus
     core_abort: EvidenceStatus
@@ -153,6 +155,10 @@ def verify_reachy_a05_evidence(
     *,
     expected_source_commit: str,
     expected_bundle_sha256: str,
+    expected_capability_report_sha256: str,
+    expected_commissioning_state_sha256: str,
+    expected_runtime_inventory_sha256: str,
+    expected_active_state_generation: int | None = None,
     require_physical: bool = False,
     require_complete: bool = False,
 ) -> ReachyA05VerificationResult:
@@ -166,8 +172,31 @@ def verify_reachy_a05_evidence(
     except (ContractParseError, RecursionError, ValueError):
         raise ReachyA05EvidenceError from None
     if (
+        not _is_sha256(expected_bundle_sha256)
+        or not _is_sha256(expected_capability_report_sha256)
+        or not _is_sha256(expected_commissioning_state_sha256)
+        or not _is_sha256(expected_runtime_inventory_sha256)
+        or not _is_commit_sha(expected_source_commit)
+        or (
+            expected_active_state_generation is not None
+            and (
+                type(expected_active_state_generation) is not int
+                or not 1 <= expected_active_state_generation <= JCS_MAX_SAFE_INTEGER
+            )
+        )
+    ):
+        raise ReachyA05EvidenceError
+    if (
         evidence.source_commit != expected_source_commit
         or evidence.bundle_sha256 != expected_bundle_sha256
+        or evidence.capability_report_sha256 != expected_capability_report_sha256
+        or evidence.commissioning_state_sha256 != expected_commissioning_state_sha256
+        or evidence.runtime_inventory_sha256 != expected_runtime_inventory_sha256
+    ):
+        raise ReachyA05EvidenceError
+    if (
+        evidence.active_state_generation is not None
+        and evidence.active_state_generation != expected_active_state_generation
     ):
         raise ReachyA05EvidenceError
     missing = _missing_gates(evidence)
@@ -184,6 +213,8 @@ def verify_reachy_a05_evidence(
     )
     complete = physical_ready and not missing
     if require_physical and not physical_ready:
+        raise ReachyA05EvidenceError
+    if require_complete and expected_active_state_generation is None:
         raise ReachyA05EvidenceError
     if require_complete and not complete:
         raise ReachyA05EvidenceError
@@ -207,6 +238,8 @@ def canonical_evidence_bytes(evidence: ReachyA05EvidenceV1) -> bytes:
 
 def _missing_gates(evidence: ReachyA05EvidenceV1) -> tuple[str, ...]:
     missing: list[str] = []
+    if evidence.active_state_generation is None:
+        missing.append("active_state_generation")
     if evidence.media_eof != "passed":
         missing.append("media_eof")
     if evidence.core_abort != "passed":
@@ -234,6 +267,22 @@ def _missing_gates(evidence: ReachyA05EvidenceV1) -> tuple[str, ...]:
     if evidence.daemon_health != "passed":
         missing.append("daemon_health")
     return tuple(missing)
+
+
+def _is_sha256(value: object) -> bool:
+    return (
+        type(value) is str
+        and len(value) == 64
+        and all(character in "0123456789abcdef" for character in value)
+    )
+
+
+def _is_commit_sha(value: object) -> bool:
+    return (
+        type(value) is str
+        and len(value) == 40
+        and all(character in "0123456789abcdef" for character in value)
+    )
 
 
 __all__ = [

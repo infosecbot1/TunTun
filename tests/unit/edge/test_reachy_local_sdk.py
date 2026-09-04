@@ -27,12 +27,16 @@ class _SdkDouble:
         controller_state: str = "owned",
         local_capture: bool = True,
         independent_stop: bool = True,
+        new_capture_rejected: bool = True,
+        owned_buffers_cleared: bool = True,
     ) -> None:
         self.connection_mode = "localhost_only"
         self.runtime = valid_runtime()
         self.controller_state = controller_state
         self.local_capture = local_capture
         self.independent_stop = independent_stop
+        self.new_capture_rejected = new_capture_rejected
+        self.owned_buffers_cleared = owned_buffers_cleared
         self.calls: list[str] = []
         self.movements = (
             ReachyMovement(uuid="arm-left", status="running"),
@@ -50,6 +54,10 @@ class _SdkDouble:
     async def has_independent_stop_input(self) -> bool:
         self.calls.append("has_independent_stop_input")
         return self.independent_stop
+
+    async def reject_new_capture(self) -> bool:
+        self.calls.append("reject_new_capture")
+        return self.new_capture_rejected
 
     async def disable_audio_reactive(self) -> bool:
         self.calls.append("disable_audio_reactive")
@@ -74,6 +82,10 @@ class _SdkDouble:
     async def reinventory_movements(self) -> Sequence[ReachyMovement]:
         self.calls.append("reinventory_movements")
         return ()
+
+    async def clear_owned_buffers(self) -> bool:
+        self.calls.append("clear_owned_buffers")
+        return self.owned_buffers_cleared
 
     async def motion_command(self) -> None:
         self.calls.append("motion_command")
@@ -134,6 +146,7 @@ async def test_adapter_qualifies_localhost_only_and_cleans_up_exactly_once() -> 
         "observe_controller",
         "has_local_capture_input",
         "has_independent_stop_input",
+        "reject_new_capture",
         "disable_audio_reactive",
         "stop_recording",
         "stop_playback",
@@ -141,8 +154,22 @@ async def test_adapter_qualifies_localhost_only_and_cleans_up_exactly_once() -> 
         "stop_movement:arm-left",
         "stop_movement:head",
         "reinventory_movements",
+        "clear_owned_buffers",
     ]
     assert "motion_command" not in sdk.calls
+
+
+@pytest.mark.asyncio
+async def test_cleanup_receipt_derives_capture_rejection_and_buffer_clear_facts() -> None:
+    sdk = _SdkDouble(new_capture_rejected=False, owned_buffers_cleared=False)
+
+    receipt = await ReachyLocalSdkAdapter(sdk, expected_runtime=valid_runtime()).cleanup_once()
+
+    assert receipt.complete is False
+    assert receipt.new_capture_rejected is False
+    assert receipt.owned_buffers_cleared is False
+    assert "reject_new_capture" in sdk.calls
+    assert "clear_owned_buffers" in sdk.calls
 
 
 @pytest.mark.asyncio

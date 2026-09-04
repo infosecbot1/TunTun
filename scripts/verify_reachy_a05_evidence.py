@@ -23,6 +23,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("evidence")
     parser.add_argument("--expected-source-commit", required=True)
     parser.add_argument("--expected-bundle-sha256", required=True)
+    parser.add_argument("--expected-capability-report-sha256", required=True)
+    parser.add_argument("--expected-commissioning-state-sha256", required=True)
+    parser.add_argument("--expected-runtime-inventory-sha256", required=True)
+    parser.add_argument("--expected-active-state-generation", type=int)
     parser.add_argument("--require-physical", action="store_true")
     parser.add_argument("--require-complete", action="store_true")
     args = parser.parse_args(argv)
@@ -31,6 +35,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             _read_owner_evidence_file(Path(args.evidence)),
             expected_source_commit=args.expected_source_commit,
             expected_bundle_sha256=args.expected_bundle_sha256,
+            expected_capability_report_sha256=args.expected_capability_report_sha256,
+            expected_commissioning_state_sha256=args.expected_commissioning_state_sha256,
+            expected_runtime_inventory_sha256=args.expected_runtime_inventory_sha256,
+            expected_active_state_generation=args.expected_active_state_generation,
             require_physical=args.require_physical,
             require_complete=args.require_complete,
         )

@@ -18,16 +18,20 @@ from tuntun_core.services.poc.reachy_evidence import (
 SOURCE_COMMIT = "a" * 40
 BUNDLE_SHA256 = "b" * 64
 RUNTIME_SHA256 = "c" * 64
+CAPABILITY_SHA256 = "d" * 64
+COMMISSIONING_SHA256 = "e" * 64
+ACTIVE_STATE_GENERATION = 12
 
 
 def _partial_evidence(**updates: object) -> ReachyA05EvidenceV1:
     values: dict[str, object] = {
         "schema_version": "tuntun.reachy-a05-result.v1",
         "source_commit": SOURCE_COMMIT,
-        "capability_report_sha256": "d" * 64,
-        "commissioning_state_sha256": "e" * 64,
+        "capability_report_sha256": CAPABILITY_SHA256,
+        "commissioning_state_sha256": COMMISSIONING_SHA256,
         "bundle_sha256": BUNDLE_SHA256,
         "runtime_inventory_sha256": RUNTIME_SHA256,
+        "active_state_generation": None,
         "input_mode": PttInputMode.CORE_TERMINAL_TOGGLE,
         "media_eof": "not_run",
         "core_abort": "not_run",
@@ -75,12 +79,16 @@ def test_partial_evidence_verifies_without_accepting_physical_gate() -> None:
         canonical_bytes(_partial_evidence()),
         expected_source_commit=SOURCE_COMMIT,
         expected_bundle_sha256=BUNDLE_SHA256,
+        expected_capability_report_sha256=CAPABILITY_SHA256,
+        expected_commissioning_state_sha256=COMMISSIONING_SHA256,
+        expected_runtime_inventory_sha256=RUNTIME_SHA256,
     )
 
     assert result.source_matches is True
     assert result.physical_ready is False
     assert result.complete is False
     assert result.missing_gates == (
+        "active_state_generation",
         "media_eof",
         "core_abort",
         "terminal_cancel",
@@ -102,6 +110,9 @@ def test_require_physical_rejects_skipped_or_missing_hardware_facts() -> None:
             canonical_bytes(_partial_evidence()),
             expected_source_commit=SOURCE_COMMIT,
             expected_bundle_sha256=BUNDLE_SHA256,
+            expected_capability_report_sha256=CAPABILITY_SHA256,
+            expected_commissioning_state_sha256=COMMISSIONING_SHA256,
+            expected_runtime_inventory_sha256=RUNTIME_SHA256,
             require_physical=True,
         )
 
@@ -120,6 +131,7 @@ def test_complete_evidence_requires_recomputed_statistics_and_closed_statuses() 
         removal="passed",
         decommission="passed",
         daemon_health="passed",
+        active_state_generation=ACTIVE_STATE_GENERATION,
         limitations=[],
     )
 
@@ -127,6 +139,10 @@ def test_complete_evidence_requires_recomputed_statistics_and_closed_statuses() 
         canonical_bytes(complete),
         expected_source_commit=SOURCE_COMMIT,
         expected_bundle_sha256=BUNDLE_SHA256,
+        expected_capability_report_sha256=CAPABILITY_SHA256,
+        expected_commissioning_state_sha256=COMMISSIONING_SHA256,
+        expected_runtime_inventory_sha256=RUNTIME_SHA256,
+        expected_active_state_generation=ACTIVE_STATE_GENERATION,
         require_complete=True,
     )
 
@@ -146,8 +162,71 @@ def test_complete_evidence_requires_recomputed_statistics_and_closed_statuses() 
             canonical_bytes(tampered),
             expected_source_commit=SOURCE_COMMIT,
             expected_bundle_sha256=BUNDLE_SHA256,
+            expected_capability_report_sha256=CAPABILITY_SHA256,
+            expected_commissioning_state_sha256=COMMISSIONING_SHA256,
+            expected_runtime_inventory_sha256=RUNTIME_SHA256,
+            expected_active_state_generation=ACTIVE_STATE_GENERATION,
             require_complete=True,
         )
+
+
+@pytest.mark.parametrize(
+    ("expected_field", "expected_value"),
+    (
+        ("expected_capability_report_sha256", "0" * 64),
+        ("expected_commissioning_state_sha256", "1" * 64),
+        ("expected_runtime_inventory_sha256", "2" * 64),
+    ),
+)
+def test_evidence_rejects_bound_digest_mismatches(
+    expected_field: str,
+    expected_value: str,
+) -> None:
+    kwargs = {
+        "expected_source_commit": SOURCE_COMMIT,
+        "expected_bundle_sha256": BUNDLE_SHA256,
+        "expected_capability_report_sha256": CAPABILITY_SHA256,
+        "expected_commissioning_state_sha256": COMMISSIONING_SHA256,
+        "expected_runtime_inventory_sha256": RUNTIME_SHA256,
+        expected_field: expected_value,
+    }
+
+    with pytest.raises(ReachyA05EvidenceError, match="^reachy-a05-evidence-rejected$"):
+        verify_reachy_a05_evidence(canonical_bytes(_partial_evidence()), **kwargs)
+
+
+def test_complete_evidence_requires_active_state_generation_binding() -> None:
+    records = _passed_stop_records()
+    complete_without_generation = _partial_evidence(
+        media_eof="passed",
+        core_abort="passed",
+        terminal_cancel="passed",
+        local_cancel="passed",
+        stop_records=records,
+        stop_statistics=ReachyA05StopStatisticsV1.from_records(records),
+        language_outcomes={"english": "passed", "hindi": "passed", "hinglish": "passed"},
+        live_cloud="passed",
+        removal="passed",
+        decommission="passed",
+        daemon_health="passed",
+        limitations=[],
+    )
+    complete_wrong_generation = complete_without_generation.model_copy(
+        update={"active_state_generation": ACTIVE_STATE_GENERATION + 1}
+    )
+    kwargs = {
+        "expected_source_commit": SOURCE_COMMIT,
+        "expected_bundle_sha256": BUNDLE_SHA256,
+        "expected_capability_report_sha256": CAPABILITY_SHA256,
+        "expected_commissioning_state_sha256": COMMISSIONING_SHA256,
+        "expected_runtime_inventory_sha256": RUNTIME_SHA256,
+        "expected_active_state_generation": ACTIVE_STATE_GENERATION,
+        "require_complete": True,
+    }
+
+    for evidence in (complete_without_generation, complete_wrong_generation):
+        with pytest.raises(ReachyA05EvidenceError, match="^reachy-a05-evidence-rejected$"):
+            verify_reachy_a05_evidence(canonical_bytes(evidence), **kwargs)
 
 
 def test_evidence_rejects_private_identifiers_and_free_form_fields() -> None:
@@ -159,6 +238,9 @@ def test_evidence_rejects_private_identifiers_and_free_form_fields() -> None:
             json.dumps(raw, sort_keys=True, separators=(",", ":")).encode("utf-8"),
             expected_source_commit=SOURCE_COMMIT,
             expected_bundle_sha256=BUNDLE_SHA256,
+            expected_capability_report_sha256=CAPABILITY_SHA256,
+            expected_commissioning_state_sha256=COMMISSIONING_SHA256,
+            expected_runtime_inventory_sha256=RUNTIME_SHA256,
         )
 
 
@@ -171,6 +253,9 @@ def test_evidence_rejects_unbounded_limitations() -> None:
             json.dumps(raw, sort_keys=True, separators=(",", ":")).encode("utf-8"),
             expected_source_commit=SOURCE_COMMIT,
             expected_bundle_sha256=BUNDLE_SHA256,
+            expected_capability_report_sha256=CAPABILITY_SHA256,
+            expected_commissioning_state_sha256=COMMISSIONING_SHA256,
+            expected_runtime_inventory_sha256=RUNTIME_SHA256,
         )
 
 

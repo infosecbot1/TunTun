@@ -150,6 +150,19 @@
   },
   "additionalProperties": false,
   "properties": {
+    "active_state_generation": {
+      "anyOf": [
+        {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Active State Generation"
+    },
     "bundle_sha256": {
       "maxLength": 64,
       "minLength": 64,
@@ -313,6 +326,7 @@
     "commissioning_state_sha256",
     "bundle_sha256",
     "runtime_inventory_sha256",
+    "active_state_generation",
     "input_mode",
     "media_eof",
     "core_abort",

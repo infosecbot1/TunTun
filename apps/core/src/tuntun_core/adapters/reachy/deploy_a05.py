@@ -18,11 +18,19 @@ from tuntun_contracts.base import (
 from tuntun_contracts.poc.framing import PttInputMode
 
 from .commissioning import ReachyA05CommissioningStateV1, ReachyA05StateStatus
-from .ssh_forced import DispatchVerb, SshDispatcherResponse
+from .ssh_forced import (
+    DispatchVerb,
+    SshBridgeError,
+    SshBridgeErrorCode,
+    SshDispatcherResponse,
+    SshDispatchReconciliation,
+    SshDispatchReconciliationResult,
+)
 
 Sha256 = Annotated[str, Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")]
 CommitSha = Annotated[str, Field(min_length=40, max_length=40, pattern=r"^[0-9a-f]{40}$")]
 _OPERATION_NAMESPACE = UUID("2c3347ab-ed30-5602-b672-8958fe6ba057")
+_MAX_MUTATING_DISPATCH_ATTEMPTS = 2
 
 
 class ReachyA05DeploymentError(PermissionError):
@@ -123,6 +131,12 @@ class ReachyA05DeploymentResult:
     bundle_sha256: str
 
 
+@dataclass(frozen=True, slots=True)
+class _MutationDispatchOutcome:
+    result: ReachyA05DeploymentResult
+    committed_reconciliation: bool
+
+
 class ReachyA05DispatcherBridge(Protocol):
     async def dispatch(
         self,
@@ -159,11 +173,6 @@ class ReachyA05DeploymentService:
             or input_mode is not state.deployment.ptt_input_mode
         ):
             raise ReachyA05DeploymentError
-        if state.deployment.status not in {
-            ReachyA05StateStatus.COMMISSIONED,
-            ReachyA05StateStatus.STAGED,
-        }:
-            raise ReachyA05DeploymentError
         if (
             type(artifact_bytes) is not bytes
             or not artifact_bytes
@@ -171,34 +180,53 @@ class ReachyA05DeploymentService:
         ):
             raise ReachyA05DeploymentError
 
-        stage_response = await bridge.dispatch(
-            DispatchVerb.STAGE,
-            operation_id=operation_id,
-            expected_generation=state.deployment.state_generation,
-            payload=bundle.stage_payload,
-            artifact_bytes=artifact_bytes,
-        )
-        self._require_response(
-            stage_response,
-            expected_operation_id=operation_id,
-            expected_status=ReachyA05StateStatus.STAGED,
-            bundle_sha256=bundle.bundle_sha256,
-        )
+        if state.deployment.status is ReachyA05StateStatus.ACTIVE:
+            if state.deployment.active_bundle_sha256 != bundle.bundle_sha256:
+                raise ReachyA05DeploymentError
+            return ReachyA05DeploymentResult(
+                status=ReachyA05StateStatus.ACTIVE,
+                state_generation=state.deployment.state_generation,
+                bundle_sha256=bundle.bundle_sha256,
+            )
+        if state.deployment.status is ReachyA05StateStatus.STAGED:
+            if state.deployment.staged_bundle_sha256 != bundle.bundle_sha256:
+                raise ReachyA05DeploymentError
+            staged = ReachyA05DeploymentResult(
+                status=ReachyA05StateStatus.STAGED,
+                state_generation=state.deployment.state_generation,
+                bundle_sha256=bundle.bundle_sha256,
+            )
+        elif state.deployment.status is ReachyA05StateStatus.COMMISSIONED:
+            staged = (
+                await self._dispatch_mutation(
+                    bridge=bridge,
+                    verb=DispatchVerb.STAGE,
+                    operation_id=operation_id,
+                    expected_generation=state.deployment.state_generation,
+                    payload=bundle.stage_payload,
+                    artifact_bytes=artifact_bytes,
+                    expected_status=ReachyA05StateStatus.STAGED,
+                    original_status=ReachyA05StateStatus.COMMISSIONED,
+                    bundle_sha256=bundle.bundle_sha256,
+                )
+            ).result
+        else:
+            raise ReachyA05DeploymentError
         activate_operation_id = _child_operation_id(
             operation_id, DispatchVerb.ACTIVATE, bundle.bundle_sha256
         )
-        activate_response = await bridge.dispatch(
-            DispatchVerb.ACTIVATE,
-            operation_id=activate_operation_id,
-            expected_generation=stage_response.state_generation,
-            payload={"bundle_sha256": bundle.bundle_sha256},
-        )
-        return self._require_response(
-            activate_response,
-            expected_operation_id=activate_operation_id,
-            expected_status=ReachyA05StateStatus.ACTIVE,
-            bundle_sha256=bundle.bundle_sha256,
-        )
+        return (
+            await self._dispatch_mutation(
+                bridge=bridge,
+                verb=DispatchVerb.ACTIVATE,
+                operation_id=activate_operation_id,
+                expected_generation=staged.state_generation,
+                payload={"bundle_sha256": bundle.bundle_sha256},
+                expected_status=ReachyA05StateStatus.ACTIVE,
+                original_status=ReachyA05StateStatus.STAGED,
+                bundle_sha256=bundle.bundle_sha256,
+            )
+        ).result
 
     async def remove(
         self,
@@ -217,28 +245,31 @@ class ReachyA05DeploymentService:
             or state.deployment.active_bundle_sha256 != bundle_sha256
         ):
             raise ReachyA05DeploymentError
-        remove_response = await bridge.dispatch(
-            DispatchVerb.REMOVE,
+        removed = await self._dispatch_mutation(
+            bridge=bridge,
+            verb=DispatchVerb.REMOVE,
             operation_id=operation_id,
             expected_generation=state.deployment.state_generation,
             payload={"bundle_sha256": bundle_sha256},
-        )
-        removed = self._require_response(
-            remove_response,
-            expected_operation_id=operation_id,
             expected_status=ReachyA05StateStatus.REMOVED,
+            original_status=ReachyA05StateStatus.ACTIVE,
             bundle_sha256=bundle_sha256,
             require_verified_absent=True,
         )
+        if removed.committed_reconciliation:
+            return removed.result
         verify_operation_id = _child_operation_id(
             operation_id, DispatchVerb.VERIFY_ABSENT, bundle_sha256
         )
-        verify_response = await bridge.dispatch(
-            DispatchVerb.VERIFY_ABSENT,
-            operation_id=verify_operation_id,
-            expected_generation=removed.state_generation,
-            payload={"bundle_sha256": bundle_sha256},
-        )
+        try:
+            verify_response = await bridge.dispatch(
+                DispatchVerb.VERIFY_ABSENT,
+                operation_id=verify_operation_id,
+                expected_generation=removed.result.state_generation,
+                payload={"bundle_sha256": bundle_sha256},
+            )
+        except BaseException:
+            raise ReachyA05DeploymentError from None
         return self._require_response(
             verify_response,
             expected_operation_id=verify_operation_id,
@@ -263,15 +294,105 @@ class ReachyA05DeploymentService:
         ):
             raise ReachyA05DeploymentError
         deployment = state.deployment
+        state_sha256 = hashlib.sha256(canonical_bytes(state)).hexdigest()
+        commissioning_state_matches = (
+            deployment.status is not ReachyA05StateStatus.COMMISSIONED
+            or bundle.commissioning_state_sha256 == state_sha256
+        )
         if (
             bundle.capability_report_sha256 != deployment.capability_report_sha256
-            or bundle.commissioning_state_sha256
-            != hashlib.sha256(canonical_bytes(state)).hexdigest()
+            or not commissioning_state_matches
             or bundle.runtime_inventory_sha256 != deployment.runtime.runtime_inventory_sha256
             or bundle.dispatcher_sha256 != deployment.dispatcher_sha256
         ):
             raise ReachyA05DeploymentError
         ReachyA05StagePayload.model_validate(bundle.stage_payload)
+
+    async def _dispatch_mutation(
+        self,
+        *,
+        bridge: ReachyA05DispatcherBridge,
+        verb: DispatchVerb,
+        operation_id: UUID,
+        expected_generation: int,
+        payload: Mapping[str, object],
+        expected_status: ReachyA05StateStatus,
+        original_status: ReachyA05StateStatus,
+        bundle_sha256: str,
+        artifact_bytes: bytes = b"",
+        require_verified_absent: bool = False,
+    ) -> _MutationDispatchOutcome:
+        for _attempt in range(_MAX_MUTATING_DISPATCH_ATTEMPTS):
+            try:
+                response = await bridge.dispatch(
+                    verb,
+                    operation_id=operation_id,
+                    expected_generation=expected_generation,
+                    payload=payload,
+                    artifact_bytes=artifact_bytes,
+                )
+            except SshBridgeError as error:
+                reconciled = self._reconcile_uncertain_dispatch(
+                    error,
+                    expected_generation=expected_generation,
+                    expected_status=expected_status,
+                    original_status=original_status,
+                    bundle_sha256=bundle_sha256,
+                )
+                if reconciled is None:
+                    continue
+                return _MutationDispatchOutcome(
+                    result=reconciled,
+                    committed_reconciliation=True,
+                )
+            except BaseException:
+                raise ReachyA05DeploymentError from None
+            return _MutationDispatchOutcome(
+                result=self._require_response(
+                    response,
+                    expected_operation_id=operation_id,
+                    expected_status=expected_status,
+                    bundle_sha256=bundle_sha256,
+                    require_verified_absent=require_verified_absent,
+                ),
+                committed_reconciliation=False,
+            )
+        raise ReachyA05DeploymentError
+
+    def _reconcile_uncertain_dispatch(
+        self,
+        error: SshBridgeError,
+        *,
+        expected_generation: int,
+        expected_status: ReachyA05StateStatus,
+        original_status: ReachyA05StateStatus,
+        bundle_sha256: str,
+    ) -> ReachyA05DeploymentResult | None:
+        if error.code is not SshBridgeErrorCode.UNCERTAIN_DISPATCH:
+            raise ReachyA05DeploymentError
+        reconciliation = error.reconciliation
+        if type(reconciliation) is not SshDispatchReconciliation:
+            raise ReachyA05DeploymentError
+        if reconciliation.result is SshDispatchReconciliationResult.COMMITTED:
+            if (
+                reconciliation.status is not expected_status
+                or type(reconciliation.state_generation) is not int
+                or not 1 <= reconciliation.state_generation <= JCS_MAX_SAFE_INTEGER
+            ):
+                raise ReachyA05DeploymentError
+            return ReachyA05DeploymentResult(
+                status=expected_status,
+                state_generation=reconciliation.state_generation,
+                bundle_sha256=bundle_sha256,
+            )
+        if reconciliation.result is SshDispatchReconciliationResult.NOT_COMMITTED:
+            if (
+                reconciliation.status is not original_status
+                or reconciliation.state_generation != expected_generation
+            ):
+                raise ReachyA05DeploymentError
+            return None
+        raise ReachyA05DeploymentError
 
     def _require_response(
         self,

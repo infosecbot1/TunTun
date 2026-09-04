@@ -77,6 +77,8 @@ class ReachyLocalSdkBackend(Protocol):
 
     async def has_independent_stop_input(self) -> bool: ...
 
+    async def reject_new_capture(self) -> bool: ...
+
     async def disable_audio_reactive(self) -> bool: ...
 
     async def stop_recording(self) -> bool: ...
@@ -88,6 +90,8 @@ class ReachyLocalSdkBackend(Protocol):
     async def stop_movement(self, movement_uuid: str) -> bool: ...
 
     async def reinventory_movements(self) -> Sequence[ReachyMovement]: ...
+
+    async def clear_owned_buffers(self) -> bool: ...
 
 
 class ReachyLocalSdkAdapter:
@@ -136,6 +140,7 @@ class ReachyLocalSdkAdapter:
         if self._cleanup_receipt is not None:
             return self._cleanup_receipt
         try:
+            new_capture_rejected = await self._sdk.reject_new_capture()
             audio_reactive_disabled = await self._sdk.disable_audio_reactive()
             recording_stopped = await self._sdk.stop_recording()
             playback_stopped = await self._sdk.stop_playback()
@@ -145,16 +150,17 @@ class ReachyLocalSdkAdapter:
                 if movement.status == "running":
                     movement_stops.append(await self._sdk.stop_movement(movement.uuid))
             remaining = tuple(await self._sdk.reinventory_movements())
+            owned_buffers_cleared = await self._sdk.clear_owned_buffers()
         except BaseException:
             raise ReachyLocalSdkError from None
         self._cleanup_receipt = ReachyLocalCleanupReceipt(
-            new_capture_rejected=True,
+            new_capture_rejected=new_capture_rejected is True,
             recording_stopped=recording_stopped is True,
             playback_stopped=playback_stopped is True,
             motion_stopped=all(movement_stops)
             and not any(movement.status == "running" for movement in remaining),
             audio_reactive_disabled=audio_reactive_disabled is True,
-            owned_buffers_cleared=True,
+            owned_buffers_cleared=owned_buffers_cleared is True,
         )
         return self._cleanup_receipt
 

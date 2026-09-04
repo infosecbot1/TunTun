@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from uuid import UUID
 
 import pytest
@@ -12,7 +14,14 @@ from tuntun_core.adapters.reachy.deploy_a05 import (
     ReachyA05DeploymentError,
     ReachyA05DeploymentService,
 )
-from tuntun_core.adapters.reachy.ssh_forced import DispatchVerb, SshDispatcherResponse
+from tuntun_core.adapters.reachy.ssh_forced import (
+    DispatchVerb,
+    SshBridgeError,
+    SshBridgeErrorCode,
+    SshDispatcherResponse,
+    SshDispatchReconciliation,
+    SshDispatchReconciliationResult,
+)
 
 from tests.fixtures.reachy_a05_commissioning import deployment_for_status, valid_commissioning_state
 
@@ -101,6 +110,45 @@ class _WrongOperationIdBridge(_RecordingBridge):
         )
 
 
+@dataclass(frozen=True, slots=True)
+class _ScriptedStep:
+    verb: DispatchVerb
+    action: (
+        Callable[
+            [UUID, int, Mapping[str, object], bytes],
+            Awaitable[SshDispatcherResponse] | SshDispatcherResponse,
+        ]
+        | SshBridgeError
+    )
+
+
+class _ScriptedBridge:
+    def __init__(self, steps: list[_ScriptedStep]) -> None:
+        self.steps = steps
+        self.calls: list[tuple[DispatchVerb, UUID, int, dict[str, object], bytes]] = []
+
+    async def dispatch(
+        self,
+        verb: DispatchVerb,
+        *,
+        operation_id: UUID,
+        expected_generation: int,
+        payload: Mapping[str, object],
+        artifact_bytes: bytes = b"",
+    ) -> SshDispatcherResponse:
+        self.calls.append((verb, operation_id, expected_generation, dict(payload), artifact_bytes))
+        if not self.steps:
+            raise AssertionError(f"unexpected extra dispatch {verb}")
+        step = self.steps.pop(0)
+        assert step.verb is verb
+        if isinstance(step.action, SshBridgeError):
+            raise step.action
+        response = step.action(operation_id, expected_generation, payload, artifact_bytes)
+        if isinstance(response, SshDispatcherResponse):
+            return response
+        return await response
+
+
 def _response(
     operation_id: UUID,
     *,
@@ -115,6 +163,34 @@ def _response(
         state_generation=generation,
         status=status.value,
         payload=payload,
+    )
+
+
+def _uncertain(
+    *,
+    result: SshDispatchReconciliationResult,
+    generation: int,
+    status: ReachyA05StateStatus,
+) -> SshBridgeError:
+    return SshBridgeError(
+        SshBridgeErrorCode.UNCERTAIN_DISPATCH,
+        reconciliation=SshDispatchReconciliation(
+            status_operation_id=UUID("71000000-0000-4000-8000-00000000f00d"),
+            result=result,
+            state_generation=generation,
+            status=status,
+        ),
+    )
+
+
+def _valid_bundle_for(state: object) -> ReachyA05BundleDescriptor:
+    assert hasattr(state, "deployment")
+    deployment = state.deployment
+    return _descriptor(
+        capability_report_sha256=deployment.capability_report_sha256,
+        commissioning_state_sha256=hashlib.sha256(canonical_bytes(state)).hexdigest(),
+        runtime_inventory_sha256=deployment.runtime.runtime_inventory_sha256,
+        dispatcher_sha256=deployment.dispatcher_sha256,
     )
 
 
@@ -298,4 +374,360 @@ async def test_remove_requires_verified_absence_after_remove() -> None:
     assert [(call[0], call[1], call[2]) for call in bridge.calls] == [
         (DispatchVerb.REMOVE, 9, {"bundle_sha256": BUNDLE_SHA256}),
         (DispatchVerb.VERIFY_ABSENT, 10, {"bundle_sha256": BUNDLE_SHA256}),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_deploy_resumes_existing_same_bundle_staged_without_repeating_stage() -> None:
+    state = valid_commissioning_state(
+        deployment=deployment_for_status(
+            generation=4,
+            status=ReachyA05StateStatus.STAGED,
+            ptt_input_mode=PttInputMode.CORE_TERMINAL_TOGGLE,
+        )
+    )
+    bundle = _valid_bundle_for(state)
+    bridge = _RecordingBridge()
+
+    result = await ReachyA05DeploymentService().deploy(
+        state=state,
+        bundle=bundle,
+        bridge=bridge,
+        operation_id=OPERATION_ID,
+        input_mode=PttInputMode.CORE_TERMINAL_TOGGLE,
+        artifact_bytes=b"{}",
+    )
+
+    assert result.status is ReachyA05StateStatus.ACTIVE
+    assert [(call[0], call[1]) for call in bridge.calls] == [(DispatchVerb.ACTIVATE, 4)]
+
+
+@pytest.mark.asyncio
+async def test_deploy_returns_existing_same_bundle_active_without_dispatch() -> None:
+    state = valid_commissioning_state(
+        deployment=deployment_for_status(
+            generation=5,
+            status=ReachyA05StateStatus.ACTIVE,
+            ptt_input_mode=PttInputMode.CORE_TERMINAL_TOGGLE,
+        )
+    )
+    bundle = _valid_bundle_for(state)
+    bridge = _RecordingBridge()
+
+    result = await ReachyA05DeploymentService().deploy(
+        state=state,
+        bundle=bundle,
+        bridge=bridge,
+        operation_id=OPERATION_ID,
+        input_mode=PttInputMode.CORE_TERMINAL_TOGGLE,
+        artifact_bytes=b"{}",
+    )
+
+    assert result.status is ReachyA05StateStatus.ACTIVE
+    assert result.state_generation == 5
+    assert result.bundle_sha256 == BUNDLE_SHA256
+    assert bridge.calls == []
+
+
+@pytest.mark.asyncio
+async def test_uncertain_committed_stage_reconciliation_resumes_activation() -> None:
+    state = valid_commissioning_state(
+        deployment=deployment_for_status(
+            generation=3,
+            status=ReachyA05StateStatus.COMMISSIONED,
+            ptt_input_mode=PttInputMode.CORE_TERMINAL_TOGGLE,
+        )
+    )
+    bridge = _ScriptedBridge(
+        [
+            _ScriptedStep(
+                DispatchVerb.STAGE,
+                _uncertain(
+                    result=SshDispatchReconciliationResult.COMMITTED,
+                    generation=4,
+                    status=ReachyA05StateStatus.STAGED,
+                ),
+            ),
+            _ScriptedStep(
+                DispatchVerb.ACTIVATE,
+                lambda op, gen, payload, _artifact: _response(
+                    op,
+                    generation=gen + 1,
+                    status=ReachyA05StateStatus.ACTIVE,
+                    payload={
+                        "active_bundle_sha256": payload["bundle_sha256"],
+                        "staged_bundle_sha256": None,
+                    },
+                ),
+            ),
+        ]
+    )
+
+    result = await ReachyA05DeploymentService().deploy(
+        state=state,
+        bundle=_valid_bundle_for(state),
+        bridge=bridge,
+        operation_id=OPERATION_ID,
+        input_mode=PttInputMode.CORE_TERMINAL_TOGGLE,
+        artifact_bytes=b"{}",
+    )
+
+    assert result.status is ReachyA05StateStatus.ACTIVE
+    assert [(call[0], call[2]) for call in bridge.calls] == [
+        (DispatchVerb.STAGE, 3),
+        (DispatchVerb.ACTIVATE, 4),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_uncertain_not_committed_stage_retries_before_activation() -> None:
+    state = valid_commissioning_state(
+        deployment=deployment_for_status(
+            generation=3,
+            status=ReachyA05StateStatus.COMMISSIONED,
+            ptt_input_mode=PttInputMode.CORE_TERMINAL_TOGGLE,
+        )
+    )
+    bridge = _ScriptedBridge(
+        [
+            _ScriptedStep(
+                DispatchVerb.STAGE,
+                _uncertain(
+                    result=SshDispatchReconciliationResult.NOT_COMMITTED,
+                    generation=3,
+                    status=ReachyA05StateStatus.COMMISSIONED,
+                ),
+            ),
+            _ScriptedStep(
+                DispatchVerb.STAGE,
+                lambda op, gen, payload, artifact: _response(
+                    op,
+                    generation=gen + 1,
+                    status=ReachyA05StateStatus.STAGED,
+                    payload={
+                        "active_bundle_sha256": None,
+                        "staged_bundle_sha256": payload["bundle_sha256"],
+                    },
+                ),
+            ),
+            _ScriptedStep(
+                DispatchVerb.ACTIVATE,
+                lambda op, gen, payload, _artifact: _response(
+                    op,
+                    generation=gen + 1,
+                    status=ReachyA05StateStatus.ACTIVE,
+                    payload={
+                        "active_bundle_sha256": payload["bundle_sha256"],
+                        "staged_bundle_sha256": None,
+                    },
+                ),
+            ),
+        ]
+    )
+
+    result = await ReachyA05DeploymentService().deploy(
+        state=state,
+        bundle=_valid_bundle_for(state),
+        bridge=bridge,
+        operation_id=OPERATION_ID,
+        input_mode=PttInputMode.CORE_TERMINAL_TOGGLE,
+        artifact_bytes=b"{}",
+    )
+
+    assert result.status is ReachyA05StateStatus.ACTIVE
+    assert [call[0] for call in bridge.calls] == [
+        DispatchVerb.STAGE,
+        DispatchVerb.STAGE,
+        DispatchVerb.ACTIVATE,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_uncertain_committed_activate_reconciliation_returns_active() -> None:
+    state = valid_commissioning_state(
+        deployment=deployment_for_status(
+            generation=3,
+            status=ReachyA05StateStatus.COMMISSIONED,
+            ptt_input_mode=PttInputMode.CORE_TERMINAL_TOGGLE,
+        )
+    )
+    bridge = _ScriptedBridge(
+        [
+            _ScriptedStep(
+                DispatchVerb.STAGE,
+                lambda op, gen, payload, artifact: _response(
+                    op,
+                    generation=gen + 1,
+                    status=ReachyA05StateStatus.STAGED,
+                    payload={
+                        "active_bundle_sha256": None,
+                        "staged_bundle_sha256": payload["bundle_sha256"],
+                    },
+                ),
+            ),
+            _ScriptedStep(
+                DispatchVerb.ACTIVATE,
+                _uncertain(
+                    result=SshDispatchReconciliationResult.COMMITTED,
+                    generation=5,
+                    status=ReachyA05StateStatus.ACTIVE,
+                ),
+            ),
+        ]
+    )
+
+    result = await ReachyA05DeploymentService().deploy(
+        state=state,
+        bundle=_valid_bundle_for(state),
+        bridge=bridge,
+        operation_id=OPERATION_ID,
+        input_mode=PttInputMode.CORE_TERMINAL_TOGGLE,
+        artifact_bytes=b"{}",
+    )
+
+    assert result.status is ReachyA05StateStatus.ACTIVE
+    assert result.state_generation == 5
+
+
+@pytest.mark.asyncio
+async def test_uncertain_not_committed_activate_retries_activate() -> None:
+    state = valid_commissioning_state(
+        deployment=deployment_for_status(
+            generation=4,
+            status=ReachyA05StateStatus.STAGED,
+            ptt_input_mode=PttInputMode.CORE_TERMINAL_TOGGLE,
+        )
+    )
+    bridge = _ScriptedBridge(
+        [
+            _ScriptedStep(
+                DispatchVerb.ACTIVATE,
+                _uncertain(
+                    result=SshDispatchReconciliationResult.NOT_COMMITTED,
+                    generation=4,
+                    status=ReachyA05StateStatus.STAGED,
+                ),
+            ),
+            _ScriptedStep(
+                DispatchVerb.ACTIVATE,
+                lambda op, gen, payload, _artifact: _response(
+                    op,
+                    generation=gen + 1,
+                    status=ReachyA05StateStatus.ACTIVE,
+                    payload={
+                        "active_bundle_sha256": payload["bundle_sha256"],
+                        "staged_bundle_sha256": None,
+                    },
+                ),
+            ),
+        ]
+    )
+
+    result = await ReachyA05DeploymentService().deploy(
+        state=state,
+        bundle=_valid_bundle_for(state),
+        bridge=bridge,
+        operation_id=OPERATION_ID,
+        input_mode=PttInputMode.CORE_TERMINAL_TOGGLE,
+        artifact_bytes=b"{}",
+    )
+
+    assert result.status is ReachyA05StateStatus.ACTIVE
+    assert [call[0] for call in bridge.calls] == [DispatchVerb.ACTIVATE, DispatchVerb.ACTIVATE]
+
+
+@pytest.mark.asyncio
+async def test_uncertain_committed_remove_reconciliation_returns_removed() -> None:
+    state = valid_commissioning_state(
+        deployment=deployment_for_status(
+            generation=9,
+            status=ReachyA05StateStatus.ACTIVE,
+            ptt_input_mode=PttInputMode.REACHY_LOCAL,
+        )
+    )
+    bridge = _ScriptedBridge(
+        [
+            _ScriptedStep(
+                DispatchVerb.REMOVE,
+                _uncertain(
+                    result=SshDispatchReconciliationResult.COMMITTED,
+                    generation=10,
+                    status=ReachyA05StateStatus.REMOVED,
+                ),
+            )
+        ]
+    )
+
+    result = await ReachyA05DeploymentService().remove(
+        state=state,
+        bundle_sha256=BUNDLE_SHA256,
+        bridge=bridge,
+        operation_id=OPERATION_ID,
+    )
+
+    assert result.status is ReachyA05StateStatus.REMOVED
+    assert result.state_generation == 10
+    assert [call[0] for call in bridge.calls] == [DispatchVerb.REMOVE]
+
+
+@pytest.mark.asyncio
+async def test_uncertain_not_committed_remove_retries_then_verifies_absent() -> None:
+    state = valid_commissioning_state(
+        deployment=deployment_for_status(
+            generation=9,
+            status=ReachyA05StateStatus.ACTIVE,
+            ptt_input_mode=PttInputMode.REACHY_LOCAL,
+        )
+    )
+    bridge = _ScriptedBridge(
+        [
+            _ScriptedStep(
+                DispatchVerb.REMOVE,
+                _uncertain(
+                    result=SshDispatchReconciliationResult.NOT_COMMITTED,
+                    generation=9,
+                    status=ReachyA05StateStatus.ACTIVE,
+                ),
+            ),
+            _ScriptedStep(
+                DispatchVerb.REMOVE,
+                lambda op, gen, payload, _artifact: _response(
+                    op,
+                    generation=gen + 1,
+                    status=ReachyA05StateStatus.REMOVED,
+                    payload={
+                        "active_bundle_sha256": None,
+                        "staged_bundle_sha256": None,
+                        "verified_absent": payload["bundle_sha256"],
+                    },
+                ),
+            ),
+            _ScriptedStep(
+                DispatchVerb.VERIFY_ABSENT,
+                lambda op, gen, payload, _artifact: _response(
+                    op,
+                    generation=gen,
+                    status=ReachyA05StateStatus.REMOVED,
+                    payload={
+                        "active_bundle_sha256": None,
+                        "staged_bundle_sha256": None,
+                        "verified_absent": payload["bundle_sha256"],
+                    },
+                ),
+            ),
+        ]
+    )
+
+    result = await ReachyA05DeploymentService().remove(
+        state=state,
+        bundle_sha256=BUNDLE_SHA256,
+        bridge=bridge,
+        operation_id=OPERATION_ID,
+    )
+
+    assert result.status is ReachyA05StateStatus.REMOVED
+    assert [call[0] for call in bridge.calls] == [
+        DispatchVerb.REMOVE,
+        DispatchVerb.REMOVE,
+        DispatchVerb.VERIFY_ABSENT,
     ]

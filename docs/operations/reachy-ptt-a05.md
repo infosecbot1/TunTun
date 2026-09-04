@@ -94,7 +94,15 @@ The canonical sanitized result remains owner-local and ignored:
 .venv/bin/python scripts/verify_reachy_a05_evidence.py \
   var/hardware/reachy-a05-result.json \
   --expected-source-commit <40-hex-commit> \
-  --expected-bundle-sha256 <64-hex-digest>
+  --expected-bundle-sha256 <64-hex-digest> \
+  --expected-capability-report-sha256 <64-hex-digest> \
+  --expected-commissioning-state-sha256 <64-hex-digest> \
+  --expected-runtime-inventory-sha256 <64-hex-digest>
 ```
 
-`--require-physical` and `--require-complete` intentionally fail until the supervised hardware run, live-cloud language outcomes, removal, decommission, and daemon-health checks are all present. A passing offline verifier run reports only partial scaffold evidence.
+`--require-complete` also requires
+`--expected-active-state-generation <bounded-generation>` and must match the result file's
+active deployment generation. `--require-physical` and `--require-complete` intentionally fail
+until the supervised hardware run, live-cloud language outcomes, removal, decommission, and
+daemon-health checks are all present. A passing offline verifier run reports only partial scaffold
+evidence.
