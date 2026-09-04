@@ -8,6 +8,7 @@ import tempfile
 import zipfile
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
+from math import isfinite
 from pathlib import Path, PurePosixPath
 from typing import Protocol, cast
 from uuid import UUID
@@ -331,24 +332,31 @@ def _hypothesis_from_vosk_result(raw_result: object) -> LocalAsrHypothesis:
     text = result.get("text", "")
     if type(text) is not str:
         raise RuntimeError("offline_asr_result_invalid")
-    confidences = _word_confidences(result.get("result"))
+    confidences = _word_confidences(result.get("result"), text)
     confidence = int(sum(confidences) * 1_000_000 / len(confidences)) if confidences else 0
     return LocalAsrHypothesis(text=text, confidence_micros=confidence)
 
 
-def _word_confidences(value: object) -> tuple[float, ...]:
-    if not isinstance(value, list):
+def _word_confidences(value: object, text: str) -> tuple[float, ...]:
+    expected_words = tuple(text.split())
+    if not expected_words or type(value) is not list or len(value) != len(expected_words):
         return ()
+    words: list[str] = []
     confidences: list[float] = []
     for item in value:
-        if not isinstance(item, dict):
-            continue
+        if type(item) is not dict:
+            return ()
+        word = item.get("word")
         raw = item.get("conf")
-        if not isinstance(raw, int | float):
-            continue
-        confidence = float(raw)
-        if 0.0 <= confidence <= 1.0:
-            confidences.append(confidence)
+        if type(word) is not str or not word or type(raw) not in {int, float}:
+            return ()
+        confidence = float(cast(int | float, raw))
+        if not isfinite(confidence) or not 0.0 <= confidence <= 1.0:
+            return ()
+        words.append(word)
+        confidences.append(confidence)
+    if tuple(words) != expected_words:
+        return ()
     return tuple(confidences)
 
 

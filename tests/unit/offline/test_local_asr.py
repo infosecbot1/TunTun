@@ -275,7 +275,48 @@ def test_vosk_result_without_word_confidence_is_not_trusted(
     assert hypothesis == LocalAsrHypothesis("stop", confidence_micros=0)
 
 
-def test_vosk_result_averages_valid_word_confidences_within_bounds() -> None:
+@pytest.mark.parametrize(
+    "result",
+    (
+        {
+            "text": "stop now",
+            "result": [
+                {"word": "stop", "conf": 1.0},
+                {"word": "now"},
+            ],
+        },
+        {
+            "text": "stop now",
+            "result": [
+                {"word": "stop", "conf": 1.0},
+                {"word": "now", "conf": "1.0"},
+            ],
+        },
+        {
+            "text": "stop now",
+            "result": [
+                {"word": "stop", "conf": 1.0},
+                {"word": "later", "conf": 1.0},
+            ],
+        },
+        {
+            "text": "stop now",
+            "result": [
+                {"word": "stop", "conf": 1.0},
+                {"word": "now", "conf": 1.1},
+            ],
+        },
+    ),
+)
+def test_vosk_result_requires_complete_matching_word_confidence_metadata(
+    result: dict[str, object],
+) -> None:
+    hypothesis = _hypothesis_from_vosk_result(json.dumps(result))
+
+    assert hypothesis == LocalAsrHypothesis("stop now", confidence_micros=0)
+
+
+def test_vosk_result_averages_complete_matching_word_confidences() -> None:
     hypothesis = _hypothesis_from_vosk_result(
         json.dumps(
             {
@@ -283,9 +324,6 @@ def test_vosk_result_averages_valid_word_confidences_within_bounds() -> None:
                 "result": [
                     {"word": "stop", "conf": 0.25},
                     {"word": "now", "conf": 1.0},
-                    {"word": "ignored-low", "conf": -0.1},
-                    {"word": "ignored-high", "conf": 1.1},
-                    {"word": "ignored-text", "conf": "0.5"},
                 ],
             }
         )
