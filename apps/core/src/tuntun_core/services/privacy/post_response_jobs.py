@@ -22,6 +22,24 @@ RECOVERY_STATES = frozenset(("queued_job", "global_sweep_required", "startup_glo
 JOB_STATES = frozenset(("pending", "processing", "completed", "failed_corrupt"))
 COMPONENT_STATES = frozenset(("pending", "completed"))
 EFFECT_NAMES: tuple[PrivacyEffectName, ...] = ("transport", "budget", "audit")
+_EFFECT_IDEMPOTENCY_ROLES: dict[PrivacyEffectName, str] = {
+    "transport": "transport_reconcile",
+    "budget": "budget_reconcile",
+    "audit": "audit_append",
+}
+
+
+def require_effect_name(value: str) -> PrivacyEffectName:
+    if type(value) is not str or value not in EFFECT_NAMES:
+        raise ValueError("privacy_job_effect_unknown")
+    return value
+
+
+def privacy_effect_idempotency_key(job_id: UUID, effect_name: str) -> str:
+    if type(job_id) is not UUID:
+        raise TypeError("privacy job id must be exact UUID")
+    effect = require_effect_name(effect_name)
+    return f"privacy-job:{job_id}:effect:{_EFFECT_IDEMPOTENCY_ROLES[effect]}"
 
 
 class PrivacyJobCorrupt(RuntimeError):
@@ -77,7 +95,11 @@ class PrivacyPostResponseJobDraft:
             raise ValueError("privacy local authority must be closed")
         if type(self.edge_acknowledged) is not bool:
             raise TypeError("privacy edge acknowledgement must be bool")
-        PrivacyComponentAckSet.from_missing(self.missing_ack_codes)
+        object.__setattr__(
+            self,
+            "missing_ack_codes",
+            PrivacyComponentAckSet.from_missing(self.missing_ack_codes).codes,
+        )
         if self.recovery_state not in RECOVERY_STATES:
             raise ValueError("privacy recovery state is invalid")
         _require_datetime(self.created_at, "privacy created timestamp must be aware UTC")
@@ -116,6 +138,45 @@ class PrivacyPostResponseJobEffectMarker:
     job_id: UUID
     effect_name: PrivacyEffectName
     receipt_id: UUID
+
+
+@dataclass(frozen=True, slots=True)
+class PrivacyPostResponseEffectReceipt:
+    job_id: UUID
+    effect_name: PrivacyEffectName
+    authority_generation: int
+    idempotency_key: str
+    downstream_receipt_id: UUID
+
+    @classmethod
+    def for_job(
+        cls,
+        job_id: UUID,
+        effect_name: str,
+        *,
+        authority_generation: int,
+        downstream_receipt_id: UUID,
+    ) -> PrivacyPostResponseEffectReceipt:
+        effect = require_effect_name(effect_name)
+        return cls(
+            job_id=job_id,
+            effect_name=effect,
+            authority_generation=authority_generation,
+            idempotency_key=privacy_effect_idempotency_key(job_id, effect),
+            downstream_receipt_id=downstream_receipt_id,
+        )
+
+    def __post_init__(self) -> None:
+        _require_uuid(self.job_id, "privacy job id must be exact UUID")
+        _require_uuid(
+            self.downstream_receipt_id,
+            "privacy effect downstream receipt id must be exact UUID",
+        )
+        if type(self.authority_generation) is not int or self.authority_generation < 1:
+            raise ValueError("privacy authority generation must be positive")
+        require_effect_name(self.effect_name)
+        if type(self.idempotency_key) is not str or not self.idempotency_key:
+            raise ValueError("privacy effect idempotency key required")
 
 
 @dataclass(frozen=True, slots=True)

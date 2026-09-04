@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -23,12 +23,15 @@ from tuntun_core.adapters.sqlcipher.privacy_post_response_job_repository import 
     PrivacyJobLeaseLost,
     PrivacyPostResponseJobRepository,
 )
+from tuntun_core.services.privacy import post_response_jobs as post_response_job_records
 from tuntun_core.services.privacy.component_reconciliation import (
     ACK_NAMES,
     PrivacyAckName,
+    PrivacyComponentAckPort,
     PrivacyComponentAckReceipt,
     PrivacyComponentAckRequest,
     PrivacyComponentAckSet,
+    PrivacyComponentReconciler,
     ReachyPrivacyAckAdapter,
     privacy_component_idempotency_key,
 )
@@ -56,6 +59,34 @@ class _ReachyStopAll:
     async def stop_all(self, turn_id: UUID | None) -> object:
         self.turn_ids.append(turn_id)
         return self.receipt
+
+
+class _AckPort:
+    async def acknowledge_privacy_component(
+        self,
+        request: PrivacyComponentAckRequest,
+    ) -> PrivacyComponentAckReceipt:
+        return PrivacyComponentAckReceipt(
+            job_id=request.job_id,
+            component_code=request.component_code,
+            authority_generation=request.authority_generation,
+            idempotency_key=request.idempotency_key,
+            downstream_receipt_id=UUID(int=70_000 + ACK_NAMES.index(request.component_code)),
+        )
+
+
+class _DuplicateAckPorts:
+    def __init__(self, port: PrivacyComponentAckPort) -> None:
+        self._port = port
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(("reachy", "reachy", *ACK_NAMES[1:]))
+
+    def __len__(self) -> int:
+        return len(ACK_NAMES) + 1
+
+    def __getitem__(self, key: str) -> PrivacyComponentAckPort:
+        return self._port
 
 
 def _private_path(tmp_path: Path, name: str) -> Path:
@@ -151,6 +182,26 @@ def _effect_receipt(effect_name: str) -> UUID:
     }[effect_name]
 
 
+def _effect_completion(
+    draft: PrivacyPostResponseJobDraft,
+    effect_name: str,
+    *,
+    idempotency_key: str | None = None,
+    downstream_receipt_id: UUID | None = None,
+) -> object:
+    receipt_type = getattr(post_response_job_records, "PrivacyPostResponseEffectReceipt", None)
+    key_factory = getattr(post_response_job_records, "privacy_effect_idempotency_key", None)
+    assert receipt_type is not None
+    assert key_factory is not None
+    return receipt_type(
+        job_id=draft.job_id,
+        effect_name=effect_name,
+        authority_generation=draft.authority_generation,
+        idempotency_key=idempotency_key or key_factory(draft.job_id, effect_name),
+        downstream_receipt_id=downstream_receipt_id or _effect_receipt(effect_name),
+    )
+
+
 def _raw_job_values(index: int, **overrides: object) -> dict[str, object]:
     draft = _draft(index)
     values: dict[str, object] = {
@@ -219,6 +270,20 @@ def _insert_raw_component(
         )
 
 
+def _tamper_component_key(
+    engine: Engine,
+    job_id: UUID,
+    component_code: PrivacyAckName,
+    idempotency_key: str,
+) -> None:
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "UPDATE privacy_post_response_component_jobs "
+            "SET idempotency_key=? WHERE privacy_job_id=? AND component_code=?",
+            (idempotency_key, str(job_id), component_code),
+        )
+
+
 def _job_row(engine: Engine, job_id: UUID | str) -> dict[str, object]:
     with engine.connect() as connection:
         row = connection.exec_driver_sql(
@@ -257,11 +322,25 @@ async def test_component_ack_authority_uses_exact_names_keys_and_reachy_receipts
     )
 
     assert request.idempotency_key == f"privacy-job:{job_id}:component:reachy"
-    assert PrivacyComponentAckSet.from_missing(("tts", "reachy")).codes == ("tts", "reachy")
+    assert PrivacyComponentAckSet.from_missing(("tts", "reachy")).codes == ("reachy", "tts")
     with pytest.raises(ValueError, match="privacy_ack_component_unknown"):
         PrivacyComponentAckSet.from_missing(cast(tuple[PrivacyAckName, ...], ("reachy", "network")))
     with pytest.raises(ValueError, match="privacy_ack_component_duplicate"):
         PrivacyComponentAckSet.from_missing(("reachy", "reachy"))
+
+    ports = {code: _AckPort() for code in ACK_NAMES}
+    reconciler = PrivacyComponentReconciler(ports)
+    assert set(reconciler.registered_ack_names) == set(ACK_NAMES)
+    with pytest.raises(ValueError, match="privacy_component_ack_ports_missing"):
+        PrivacyComponentReconciler({code: _AckPort() for code in ACK_NAMES[:-1]})
+    with pytest.raises(ValueError, match="privacy_component_ack_ports_unknown"):
+        PrivacyComponentReconciler(
+            cast(dict[PrivacyAckName, PrivacyComponentAckPort], ports | {"network": _AckPort()})
+        )
+    with pytest.raises(ValueError, match="privacy_component_ack_ports_duplicate"):
+        PrivacyComponentReconciler(
+            cast(dict[PrivacyAckName, PrivacyComponentAckPort], _DuplicateAckPorts(_AckPort()))
+        )
 
     safety = SafetyReceipt(
         turn_id=turn_id,
@@ -325,6 +404,38 @@ async def test_insert_once_loads_content_minimized_parent_and_components_idempot
 
 
 @pytest.mark.asyncio
+async def test_insert_once_canonicalizes_valid_missing_ack_order(
+    privacy_database: PrivacyDatabase,
+) -> None:
+    draft = _draft(12, missing_ack_codes=("tts", "reachy"))
+    assert draft.missing_ack_codes == ("reachy", "tts")
+
+    inserted = await privacy_database.repository.insert_once(draft)
+    pending_components = await privacy_database.repository.pending_components(draft.job_id)
+    duplicate = await privacy_database.repository.insert_once(
+        _draft(
+            12,
+            job_id=draft.job_id,
+            activation_receipt_id=draft.activation_receipt_id,
+            activation=draft.activation,
+            missing_ack_codes=("reachy", "tts"),
+            created_at=draft.created_at,
+            authority_generation=draft.authority_generation,
+        )
+    )
+
+    assert inserted == duplicate
+    assert inserted.missing_ack_codes == ("reachy", "tts")
+    assert tuple(component.component_code for component in pending_components) == (
+        "reachy",
+        "tts",
+    )
+    assert _job_row(privacy_database.engine, draft.job_id)["missing_ack_codes"] == (
+        '["reachy","tts"]'
+    )
+
+
+@pytest.mark.asyncio
 async def test_insert_once_rejects_parent_and_component_identity_collisions(
     privacy_database: PrivacyDatabase,
 ) -> None:
@@ -358,6 +469,95 @@ async def test_insert_once_rejects_parent_and_component_identity_collisions(
     with pytest.raises(PrivacyJobCollision, match="privacy_job_component_key_collision"):
         await privacy_database.repository.insert_once(colliding_draft)
     assert await privacy_database.repository.load(colliding_draft.job_id) is None
+
+
+@pytest.mark.asyncio
+async def test_load_and_pending_components_quarantine_malformed_component_keys(
+    privacy_database: PrivacyDatabase,
+) -> None:
+    pending_draft = _draft(13, missing_ack_codes=("reachy",))
+    load_draft = _draft(14, missing_ack_codes=("tts",))
+    receipt_draft = _draft(17, missing_ack_codes=("graph",))
+    await privacy_database.repository.insert_once(pending_draft)
+    await privacy_database.repository.insert_once(load_draft)
+    await privacy_database.repository.insert_once(receipt_draft)
+    _tamper_component_key(privacy_database.engine, pending_draft.job_id, "reachy", "tampered-key")
+    _tamper_component_key(privacy_database.engine, load_draft.job_id, "tts", "tampered-key-2")
+    _tamper_component_key(
+        privacy_database.engine,
+        receipt_draft.job_id,
+        "graph",
+        "tampered-key-3",
+    )
+
+    with pytest.raises(PrivacyJobCorrupt, match="privacy_component_idempotency_key_corrupt"):
+        await privacy_database.repository.pending_components(pending_draft.job_id)
+    first_quarantine = _job_row(privacy_database.engine, pending_draft.job_id)
+    assert first_quarantine["state"] == "failed_corrupt"
+    assert first_quarantine["last_error"] == "privacy_component_idempotency_key_corrupt"
+    with pytest.raises(PrivacyJobCorrupt, match="privacy_component_idempotency_key_corrupt"):
+        await privacy_database.repository.pending_components(pending_draft.job_id)
+    assert _job_row(privacy_database.engine, pending_draft.job_id) == first_quarantine
+
+    with pytest.raises(PrivacyJobCorrupt, match="privacy_component_idempotency_key_corrupt"):
+        await privacy_database.repository.load(load_draft.job_id)
+    with pytest.raises(PrivacyJobCorrupt, match="privacy_component_idempotency_key_corrupt"):
+        await privacy_database.repository.load_by_receipt(receipt_draft.activation_receipt_id)
+    outstanding = await privacy_database.repository.outstanding(NOW)
+    corrupt = {item.raw_job_id: item for item in outstanding if item.state == "failed_corrupt"}
+    assert set(corrupt) >= {
+        str(pending_draft.job_id),
+        str(load_draft.job_id),
+        str(receipt_draft.job_id),
+    }
+    assert await privacy_database.repository.has_outstanding_jobs(NOW) is True
+
+
+@pytest.mark.asyncio
+async def test_mutations_quarantine_malformed_component_keys(
+    privacy_database: PrivacyDatabase,
+) -> None:
+    mark_draft = _draft(15, missing_ack_codes=("reachy",))
+    complete_draft = _draft(16, missing_ack_codes=("tts",))
+    await privacy_database.repository.insert_once(mark_draft)
+    await privacy_database.repository.insert_once(complete_draft)
+    mark_claim = await privacy_database.repository.claim_next(NOW)
+    complete_claim = await privacy_database.repository.claim_next(NOW)
+    assert mark_claim is not None
+    assert complete_claim is not None
+
+    _tamper_component_key(privacy_database.engine, mark_draft.job_id, "reachy", "tampered-key")
+    with pytest.raises(PrivacyJobCorrupt, match="privacy_component_idempotency_key_corrupt"):
+        await privacy_database.repository.mark_component_once(
+            mark_claim,
+            _component_receipt(mark_draft, "reachy"),
+            NOW,
+        )
+    assert _job_row(privacy_database.engine, mark_draft.job_id)["state"] == "failed_corrupt"
+
+    for effect_name in ("transport", "budget", "audit"):
+        await privacy_database.repository.mark_effect_once(
+            complete_claim,
+            _effect_completion(complete_draft, effect_name),
+            NOW,
+        )
+    with privacy_database.engine.begin() as connection:
+        connection.exec_driver_sql(
+            "UPDATE privacy_post_response_component_jobs "
+            "SET state='completed',downstream_receipt_id=?,completed_at=?,idempotency_key=? "
+            "WHERE privacy_job_id=? AND component_code='tts'",
+            (
+                str(UUID(int=88_001)),
+                "2026-08-27T01:02:03.000004Z",
+                "tampered-key-2",
+                str(complete_draft.job_id),
+            ),
+        )
+    with pytest.raises(PrivacyJobCorrupt, match="privacy_component_idempotency_key_corrupt"):
+        await privacy_database.repository.complete(complete_claim, NOW)
+    complete_row = _job_row(privacy_database.engine, complete_draft.job_id)
+    assert complete_row["state"] == "failed_corrupt"
+    assert complete_row["last_error"] == "privacy_component_idempotency_key_corrupt"
 
 
 @pytest.mark.asyncio
@@ -442,25 +642,41 @@ async def test_markers_are_idempotent_fenced_and_completion_requires_every_effec
     with pytest.raises(PrivacyJobCollision, match="privacy_component_receipt_collision"):
         await privacy_database.repository.mark_component_once(claim, conflicting_reachy, LATER)
 
+    assert post_response_job_records.privacy_effect_idempotency_key(
+        draft.job_id,
+        "transport",
+    ) == f"privacy-job:{draft.job_id}:effect:transport_reconcile"
+    assert post_response_job_records.privacy_effect_idempotency_key(
+        draft.job_id,
+        "budget",
+    ) == f"privacy-job:{draft.job_id}:effect:budget_reconcile"
+    assert post_response_job_records.privacy_effect_idempotency_key(
+        draft.job_id,
+        "audit",
+    ) == f"privacy-job:{draft.job_id}:effect:audit_append"
+
     for effect_name in ("transport", "budget", "audit"):
         first_job = await privacy_database.repository.mark_effect_once(
             claim,
-            effect_name,
-            _effect_receipt(effect_name),
+            _effect_completion(draft, effect_name),
             NOW,
         )
         second_job = await privacy_database.repository.mark_effect_once(
             claim,
-            effect_name,
-            _effect_receipt(effect_name),
+            _effect_completion(draft, effect_name),
             LATER,
         )
         assert first_job == second_job
+    wrong_key_effect = _effect_completion(draft, "audit", idempotency_key="wrong-key")
+    with pytest.raises(PermissionError, match="privacy_job_effect_receipt_scope_mismatch"):
+        await privacy_database.repository.mark_effect_once(claim, wrong_key_effect, LATER)
+    loaded_after_wrong_key = await privacy_database.repository.load(draft.job_id)
+    assert loaded_after_wrong_key is not None
+    assert loaded_after_wrong_key.audit_receipt_id == _effect_receipt("audit")
     with pytest.raises(PrivacyJobCollision, match="privacy_job_effect_receipt_collision"):
         await privacy_database.repository.mark_effect_once(
             claim,
-            "audit",
-            UUID(int=98_765),
+            _effect_completion(draft, "audit", downstream_receipt_id=UUID(int=98_765)),
             LATER,
         )
     with pytest.raises(RuntimeError, match="privacy_job_completion_incomplete"):
@@ -498,8 +714,7 @@ async def test_stale_claim_cannot_mutate_components_effects_completion_or_retry(
     )
     await privacy_database.repository.mark_effect_once(
         claim,
-        "transport",
-        UUID(int=44_001),
+        _effect_completion(draft, "transport", downstream_receipt_id=UUID(int=44_001)),
         NOW,
     )
     assert await privacy_database.repository.recover_stale(NOW + timedelta(seconds=31)) == 1
@@ -507,7 +722,7 @@ async def test_stale_claim_cannot_mutate_components_effects_completion_or_retry(
     with pytest.raises(PrivacyJobLeaseLost, match="privacy_job_claim_lost"):
         await privacy_database.repository.mark_component_once(
             claim,
-            _component_receipt(draft, "reachy"),
+            _component_receipt(draft, "reachy", downstream_receipt_id=UUID(int=99_999)),
             NOW + timedelta(seconds=31),
         )
     with pytest.raises(PrivacyJobLeaseLost, match="privacy_job_claim_lost"):
@@ -519,15 +734,13 @@ async def test_stale_claim_cannot_mutate_components_effects_completion_or_retry(
     with pytest.raises(PrivacyJobLeaseLost, match="privacy_job_claim_lost"):
         await privacy_database.repository.mark_effect_once(
             claim,
-            "transport",
-            UUID(int=44_001),
+            _effect_completion(draft, "transport", downstream_receipt_id=UUID(int=99_998)),
             NOW + timedelta(seconds=31),
         )
     with pytest.raises(PrivacyJobLeaseLost, match="privacy_job_claim_lost"):
         await privacy_database.repository.mark_effect_once(
             claim,
-            "budget",
-            UUID(int=44_002),
+            _effect_completion(draft, "budget", downstream_receipt_id=UUID(int=44_002)),
             NOW + timedelta(seconds=31),
         )
     with pytest.raises(PrivacyJobLeaseLost, match="privacy_job_claim_lost"):
@@ -551,8 +764,7 @@ async def test_completion_requires_exact_component_rows(
     for effect_name in ("transport", "budget", "audit"):
         await privacy_database.repository.mark_effect_once(
             claim,
-            effect_name,
-            _effect_receipt(effect_name),
+            _effect_completion(draft, effect_name),
             NOW,
         )
     with privacy_database.engine.begin() as connection:

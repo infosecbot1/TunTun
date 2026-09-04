@@ -111,3 +111,103 @@ Base: `31e902605c736338965a78f98dfe56893c206400`
 - FINAL PACKAGE smoke refresh 0007 asset assertion after exact-component/stale-idempotent tightening: `/private/tmp/tuntun-core-wheel-smoke.tTYzn2/venv/bin/python -c 'from importlib.metadata import distribution, version; dist = distribution("tuntun-core"); target = "tuntun_core/_migration_assets/migrations/versions/0007_privacy_post_response_jobs.py"; matches = [path for path in (dist.files or []) if str(path) == target]; assert matches, target; installed = dist.locate_file(matches[0]); assert installed.is_file(), installed; print(version("tuntun-core"), installed)'`
   - Exit: 0
   - Result: `0.1.0.dev0 /private/tmp/tuntun-core-wheel-smoke.tTYzn2/venv/lib/python3.12/site-packages/tuntun_core/_migration_assets/migrations/versions/0007_privacy_post_response_jobs.py`
+- RED review regressions: `/usr/bin/env PYTHONPATH=apps/core/src:packages/contracts/src:packages/privacy_atomic/src:packages/testing/src:apps/edge/src /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/phase1-integration/.venv/bin/pytest tests/unit/privacy/test_post_response_job_repository.py -q`
+  - Exit: 1
+  - Result: expected failures on preserved missing-ACK order, non-quarantined malformed child idempotency keys, UUID-only effect marker API/absent typed effect receipt, and stale completed replay paths.
+- RED Makefile smoke guard regression: `/usr/bin/env PYTHONPATH=apps/core/src:packages/contracts/src:packages/privacy_atomic/src:packages/testing/src:apps/edge/src /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/phase1-integration/.venv/bin/pytest tests/security/test_scenario_guard.py::test_core_wheel_smoke_uses_private_cache_and_highest_current_ranges -q`
+  - Exit: 1
+  - Result: expected failure because `core-wheel-smoke` still emitted four `uv` calls and checked the stale `0006_timers` head instead of building privacy-atomic and asserting `0007`.
+
+## Review Fix Addendum
+
+- GREEN review repository regressions after production fixes: `/usr/bin/env PYTHONPATH=apps/core/src:packages/contracts/src:packages/privacy_atomic/src:packages/testing/src:apps/edge/src /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/phase1-integration/.venv/bin/pytest tests/unit/privacy/test_post_response_job_repository.py -q`
+  - Exit: 0
+  - Result: `16 passed, 1 warning in 7.73s`; warning is the pre-existing LangGraph `allowed_objects` deprecation from the shared venv.
+- GREEN Makefile smoke guard after production fix: `/usr/bin/env PYTHONPATH=apps/core/src:packages/contracts/src:packages/privacy_atomic/src:packages/testing/src:apps/edge/src /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/phase1-integration/.venv/bin/pytest tests/security/test_scenario_guard.py::test_core_wheel_smoke_uses_private_cache_and_highest_current_ranges -q`
+  - Exit: 0
+  - Result: `1 passed, 1 warning in 5.10s`; warning is the pre-existing LangGraph `allowed_objects` deprecation from the shared venv.
+- GREEN migration slice before final rerun: `/usr/bin/env PYTHONPATH=apps/core/src:packages/contracts/src:packages/privacy_atomic/src:packages/testing/src:apps/edge/src /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/phase1-integration/.venv/bin/pytest tests/integration/storage/test_migrations.py::test_0007_adds_content_minimized_privacy_post_response_jobs tests/integration/storage/test_migrations.py::test_0007_privacy_post_response_jobs_fail_closed_on_false_shapes -q`
+  - Exit: 0
+  - Result: `2 passed, 1 warning in 1.68s`; warning is the pre-existing LangGraph `allowed_objects` deprecation from the shared venv.
+- GREEN Ruff before final rerun: `/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/phase1-integration/.venv/bin/ruff check apps/core/src/tuntun_core/services/privacy/post_response_jobs.py apps/core/src/tuntun_core/services/privacy/component_reconciliation.py apps/core/src/tuntun_core/adapters/sqlcipher/privacy_post_response_job_repository.py tests/unit/privacy/test_post_response_job_repository.py tests/security/test_scenario_guard.py`
+  - Exit: 0
+  - Result: `All checks passed!`
+- GREEN mypy before final rerun: `/usr/bin/env PYTHONPATH=apps/core/src:packages/contracts/src:packages/privacy_atomic/src:packages/testing/src:apps/edge/src /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/phase1-integration/.venv/bin/mypy apps/core/src/tuntun_core/services/privacy/post_response_jobs.py apps/core/src/tuntun_core/services/privacy/component_reconciliation.py apps/core/src/tuntun_core/adapters/sqlcipher/privacy_post_response_job_repository.py`
+  - Exit: 0
+  - Result: `Success: no issues found in 3 source files`.
+- PACKAGE smoke environment check: `command -v uv`
+  - Exit: 1
+  - Result: `uv` is not on PATH in this execution environment, so the actual `make core-wheel-smoke` recipe was covered by the scenario guard and direct wheel smoke instead.
+- PACKAGE smoke local wheel build: `/private/tmp/tuntun-core-wheel-smoke.tTYzn2/venv/bin/python -m build --wheel --no-isolation --outdir /private/tmp/tuntun-core-wheel-smoke-fix.KwgCVk/dist packages/contracts`
+  - Exit: 0
+  - Result: built `tuntun_contracts-0.1.0.dev0-py3-none-any.whl`.
+- PACKAGE smoke local wheel build: `/private/tmp/tuntun-core-wheel-smoke.tTYzn2/venv/bin/python -m build --wheel --no-isolation --outdir /private/tmp/tuntun-core-wheel-smoke-fix.KwgCVk/dist packages/privacy_atomic`
+  - Exit: 0
+  - Result: built `tuntun_privacy_atomic-0.1.0.dev0-cp312-cp312-macosx_11_0_arm64.whl`; generated setuptools build artifacts were removed afterward.
+- PACKAGE smoke local wheel build: `/private/tmp/tuntun-core-wheel-smoke.tTYzn2/venv/bin/python -m build --wheel --no-isolation --outdir /private/tmp/tuntun-core-wheel-smoke-fix.KwgCVk/dist apps/core`
+  - Exit: 0
+  - Result: built `tuntun_core-0.1.0.dev0-py3-none-any.whl`.
+- PACKAGE smoke local wheel install: `/private/tmp/tuntun-core-wheel-smoke.tTYzn2/venv/bin/python -m pip install --force-reinstall --no-deps /private/tmp/tuntun-core-wheel-smoke-fix.KwgCVk/dist/tuntun_contracts-0.1.0.dev0-py3-none-any.whl /private/tmp/tuntun-core-wheel-smoke-fix.KwgCVk/dist/tuntun_privacy_atomic-0.1.0.dev0-cp312-cp312-macosx_11_0_arm64.whl /private/tmp/tuntun-core-wheel-smoke-fix.KwgCVk/dist/tuntun_core-0.1.0.dev0-py3-none-any.whl`
+  - Exit: 0
+  - Result: installed the freshly built local wheels into the smoke venv.
+- PACKAGE smoke first installed migration assertion: `env -u PYTHONPATH TUNTUN_CORE_WHEEL_DB=/private/tmp/tuntun-core-wheel-smoke-fix.KwgCVk/private-db/identity.db /private/tmp/tuntun-core-wheel-smoke.tTYzn2/venv/bin/python -c '...'`
+  - Exit: 1
+  - Result: failed because the reused smoke venv lacked third-party runtime dependency `alembic`; split installed-wheel asset assertions from migration execution through the phase1 dependency venv.
+- PACKAGE smoke installed asset assertion: `env -u PYTHONPATH /private/tmp/tuntun-core-wheel-smoke.tTYzn2/venv/bin/python -c 'from importlib.metadata import requires, version; from importlib.resources import files as resource_files; import tuntun_core, tuntun_privacy_atomic; ...'`
+  - Exit: 0
+  - Result: `installed-wheel-assets-ok`; confirms `tuntun-core` metadata depends on `tuntun-privacy-atomic==0.1.0.dev0` and packages `0007_privacy_post_response_jobs.py`.
+- PACKAGE smoke installed migration assertion first attempt: `/usr/bin/env PYTHONPATH=/private/tmp/tuntun-core-wheel-smoke.tTYzn2/venv/lib/python3.12/site-packages TUNTUN_CORE_WHEEL_DB=/private/tmp/tuntun-core-wheel-smoke-fix.KwgCVk/private-db/identity-phase1.db /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/phase1-integration/.venv/bin/python -c '...'`
+  - Exit: 1
+  - Result: failed on the repository private-path guard because `private-db` was `0755`; this matched the guard behavior and was corrected to `0700`, as the Makefile recipe does.
+- PACKAGE smoke installed migration assertion after private-dir fix: same command after `chmod 700 /private/tmp/tuntun-core-wheel-smoke-fix.KwgCVk/private-db`
+  - Exit: 0
+  - Result: `installed-wheel-migration-ok`; confirmed installed wheel import path, packaged `0007`, Alembic head `0007_privacy_post_response_jobs`, and both `privacy_post_response_*` tables.
+- RED exact effect role-separated key regression: `/usr/bin/env PYTHONPATH=apps/core/src:packages/contracts/src:packages/privacy_atomic/src:packages/testing/src:apps/edge/src /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/phase1-integration/.venv/bin/pytest tests/unit/privacy/test_post_response_job_repository.py::test_markers_are_idempotent_fenced_and_completion_requires_every_effect_and_component -q`
+  - Exit: 1
+  - Result: expected failure because `privacy_effect_idempotency_key(..., "transport")` emitted `privacy-job:{job}:effect:transport` instead of the C11 role string `privacy-job:{job}:effect:transport_reconcile`.
+- GREEN exact effect role-separated key regression: same command.
+  - Exit: 0
+  - Result: `1 passed, 1 warning in 4.49s`; warning is the pre-existing LangGraph `allowed_objects` deprecation from the shared venv.
+
+## Final Review Fix Verification
+
+- FINAL repository tests: `/usr/bin/env PYTHONPATH=apps/core/src:packages/contracts/src:packages/privacy_atomic/src:packages/testing/src:apps/edge/src /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/phase1-integration/.venv/bin/pytest tests/unit/privacy/test_post_response_job_repository.py -q`
+  - Exit: 0
+  - Result: `16 passed, 1 warning in 63.31s`; warning is the pre-existing LangGraph `allowed_objects` deprecation from the shared venv.
+- FINAL Makefile smoke guard: `/usr/bin/env PYTHONPATH=apps/core/src:packages/contracts/src:packages/privacy_atomic/src:packages/testing/src:apps/edge/src /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/phase1-integration/.venv/bin/pytest tests/security/test_scenario_guard.py::test_core_wheel_smoke_uses_private_cache_and_highest_current_ranges -q`
+  - Exit: 0
+  - Result: `1 passed, 1 warning in 4.31s`; warning is the pre-existing LangGraph `allowed_objects` deprecation from the shared venv.
+- FINAL migration slice: `/usr/bin/env PYTHONPATH=apps/core/src:packages/contracts/src:packages/privacy_atomic/src:packages/testing/src:apps/edge/src /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/phase1-integration/.venv/bin/pytest tests/integration/storage/test_migrations.py::test_0007_adds_content_minimized_privacy_post_response_jobs tests/integration/storage/test_migrations.py::test_0007_privacy_post_response_jobs_fail_closed_on_false_shapes -q`
+  - Exit: 0
+  - Result: `2 passed, 1 warning in 1.04s`; warning is the pre-existing LangGraph `allowed_objects` deprecation from the shared venv.
+- FINAL Ruff: `/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/phase1-integration/.venv/bin/ruff check apps/core/src/tuntun_core/services/privacy/post_response_jobs.py apps/core/src/tuntun_core/services/privacy/component_reconciliation.py apps/core/src/tuntun_core/adapters/sqlcipher/privacy_post_response_job_repository.py tests/unit/privacy/test_post_response_job_repository.py tests/security/test_scenario_guard.py`
+  - Exit: 0
+  - Result: `All checks passed!`
+- FINAL mypy: `/usr/bin/env PYTHONPATH=apps/core/src:packages/contracts/src:packages/privacy_atomic/src:packages/testing/src:apps/edge/src /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/phase1-integration/.venv/bin/mypy apps/core/src/tuntun_core/services/privacy/post_response_jobs.py apps/core/src/tuntun_core/services/privacy/component_reconciliation.py apps/core/src/tuntun_core/adapters/sqlcipher/privacy_post_response_job_repository.py`
+  - Exit: 0
+  - Result: `Success: no issues found in 3 source files`.
+- FINAL whitespace: `git diff --check`
+  - Exit: 0
+  - Result: no whitespace errors.
+- FINAL package smoke core wheel refresh: `/private/tmp/tuntun-core-wheel-smoke.tTYzn2/venv/bin/python -m build --wheel --no-isolation --outdir /private/tmp/tuntun-core-wheel-smoke-fix.KwgCVk/dist apps/core`
+  - Exit: 0
+  - Result: rebuilt `tuntun_core-0.1.0.dev0-py3-none-any.whl` from the final source state.
+- FINAL package smoke core wheel install: `/private/tmp/tuntun-core-wheel-smoke.tTYzn2/venv/bin/python -m pip install --force-reinstall --no-deps /private/tmp/tuntun-core-wheel-smoke-fix.KwgCVk/dist/tuntun_core-0.1.0.dev0-py3-none-any.whl`
+  - Exit: 0
+  - Result: force-reinstalled the refreshed core wheel into the smoke venv.
+- FINAL package smoke installed asset assertion: `env -u PYTHONPATH /private/tmp/tuntun-core-wheel-smoke.tTYzn2/venv/bin/python -c 'from importlib.metadata import requires, version; from importlib.resources import files as resource_files; import tuntun_core, tuntun_privacy_atomic; ...'`
+  - Exit: 0
+  - Result: `installed-wheel-assets-ok`; confirms final wheel metadata and packaged `0007`.
+- FINAL package smoke installed migration assertion: `/usr/bin/env PYTHONPATH=/private/tmp/tuntun-core-wheel-smoke.tTYzn2/venv/lib/python3.12/site-packages TUNTUN_CORE_WHEEL_DB=/private/tmp/tuntun-core-wheel-smoke-fix.KwgCVk/private-db/identity-final.db /Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/phase1-integration/.venv/bin/python -c '...'`
+  - Exit: 0
+  - Result: `installed-wheel-migration-ok`; confirms installed wheel import path, packaged `0007`, Alembic head `0007_privacy_post_response_jobs`, and both `privacy_post_response_*` tables.
+
+## Self-Review Of Independent Findings
+
+- ACK canonicalization: `PrivacyComponentAckSet.from_missing()`, draft construction, JSON serialization and draft/row comparison now converge to `ACK_NAMES` order while still rejecting duplicates and unknowns.
+- Reconciler registration authority: `PrivacyComponentReconciler` now requires exactly all nine ACK registrations and rejects missing, unknown/extra and duplicate registration names.
+- Component child-key integrity: component projection recomputes `privacy-job:{job_id}:component:{name}` from persisted job/component identity; malformed stored child keys in load, load-by-receipt, pending-components, mark-component and complete paths quarantine the parent as `failed_corrupt` and remain outstanding.
+- Effect receipt integrity: `mark_effect_once()` now requires `PrivacyPostResponseEffectReceipt`, exact UUID receipt ids, matching generation/job scope and a constant-time comparison against deterministic C11 role keys: `transport_reconcile`, `budget_reconcile`, `audit_append`.
+- Stale replay fencing: already-completed component/effect replays now verify live claim owner/fence/unexpired lease before idempotent replay comparison or collision checks, so stale callers receive `PrivacyJobLeaseLost`.
+- Wheel smoke metadata: `core-wheel-smoke` builds `tuntun-privacy-atomic`, asserts packaged `0007_privacy_post_response_jobs.py`, Alembic head `0007_privacy_post_response_jobs`, and presence of both privacy post-response tables. The scenario guard now enforces those checks and pyproject force-includes `0007`.
+- Scope guard: no worker, supervisor, API or README changes were made in this fix slice.

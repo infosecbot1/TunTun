@@ -22,7 +22,6 @@ from tuntun_core.services.privacy.component_reconciliation import (
     require_ack_name,
 )
 from tuntun_core.services.privacy.post_response_jobs import (
-    EFFECT_NAMES,
     JOB_STATES,
     RECEIPT_STATES,
     RECOVERY_STATES,
@@ -34,12 +33,15 @@ from tuntun_core.services.privacy.post_response_jobs import (
     PrivacyJobLeaseLost,
     PrivacyJobState,
     PrivacyPostResponseComponentRow,
+    PrivacyPostResponseEffectReceipt,
     PrivacyPostResponseJobClaim,
     PrivacyPostResponseJobDraft,
     PrivacyPostResponseJobRow,
     PrivacyPostResponseOutstandingJob,
     PrivacyReceiptState,
     PrivacyRecoveryState,
+    privacy_effect_idempotency_key,
+    require_effect_name,
 )
 from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
 from tuntun_core.services.transactions.protocols import (
@@ -274,10 +276,18 @@ def _component_from_row(row: Mapping[str, object]) -> PrivacyPostResponseCompone
         frozenset(("pending", "completed")),
         "privacy_component_state_corrupt",
     )
+    job_id = _uuid(row, "privacy_job_id")
+    component_code = require_ack_name(
+        _text(row, "component_code", "privacy_component_corrupt")
+    )
+    idempotency_key = _text(row, "idempotency_key", "privacy_component_corrupt", maximum=160)
+    expected_key = privacy_component_idempotency_key(job_id, component_code)
+    if not hmac.compare_digest(idempotency_key, expected_key):
+        raise PrivacyJobCorrupt("privacy_component_idempotency_key_corrupt")
     return PrivacyPostResponseComponentRow(
-        job_id=_uuid(row, "privacy_job_id"),
-        component_code=require_ack_name(_text(row, "component_code", "privacy_component_corrupt")),
-        idempotency_key=_text(row, "idempotency_key", "privacy_component_corrupt", maximum=160),
+        job_id=job_id,
+        component_code=component_code,
+        idempotency_key=idempotency_key,
         state=cast(PrivacyComponentState, state),
         downstream_receipt_id=_nullable_uuid(row, "downstream_receipt_id"),
         completed_at=_nullable_timestamp(row, "completed_at"),
@@ -304,8 +314,20 @@ def _components_exactly_completed(
     )
 
 
+def _components_for_job(
+    rows: tuple[dict[str, object], ...],
+) -> tuple[PrivacyPostResponseComponentRow, ...]:
+    return tuple(
+        sorted(
+            (_component_from_row(row) for row in rows),
+            key=_component_sort_key,
+        )
+    )
+
+
 def _missing_ack_json(codes: tuple[PrivacyAckName, ...]) -> str:
-    return json.dumps(list(codes), ensure_ascii=True, separators=(",", ":"))
+    canonical = PrivacyComponentAckSet.from_missing(codes).codes
+    return json.dumps(list(canonical), ensure_ascii=True, separators=(",", ":"))
 
 
 def _draft_matches_row(
@@ -478,12 +500,6 @@ def _require_uuid_value(value: object, reason: str) -> UUID:
     return value
 
 
-def _require_effect_name(value: str) -> PrivacyEffectName:
-    if type(value) is not str or value not in EFFECT_NAMES:
-        raise ValueError("privacy_job_effect_unknown")
-    return value
-
-
 def _effect_receipt(
     job: PrivacyPostResponseJobRow,
     effect_name: PrivacyEffectName,
@@ -497,6 +513,18 @@ def _effect_receipt(
 
 async def _rollback(uow: AsyncUnitOfWorkProtocol) -> None:
     await uow.rollback()
+
+
+async def _quarantine_corrupt_job(
+    uow: AsyncUnitOfWorkProtocol,
+    raw_job_id: object,
+    error: PrivacyJobCorrupt,
+) -> None:
+    reason = str(error)
+    storage_job_id = str(raw_job_id) if type(raw_job_id) is UUID else raw_job_id
+    await uow.run_sync(
+        lambda transaction: _mark_corrupt(transaction, storage_job_id, reason)
+    )
 
 
 class PrivacyPostResponseJobRepository:
@@ -529,10 +557,7 @@ class PrivacyPostResponseJobRepository:
                 try:
                     job = _job_from_row(row)
                 except PrivacyJobCorrupt as error:
-                    reason = str(error)
-                    await uow.run_sync(
-                        lambda transaction: _mark_corrupt(transaction, row.get("id"), reason)
-                    )
+                    await _quarantine_corrupt_job(uow, row.get("id"), error)
                     await uow.commit()
                     committed = True
                     raise
@@ -563,6 +588,11 @@ class PrivacyPostResponseJobRepository:
                     )
                     if component_row is None:
                         raise PrivacyJobCollision("privacy_job_component_key_collision")
+                    if (
+                        component_row.get("privacy_job_id") != str(draft.job_id)
+                        or component_row.get("component_code") != component_code
+                    ):
+                        raise PrivacyJobCollision("privacy_job_component_key_collision")
                     component = _component_from_row(component_row)
                     if (
                         component.job_id != draft.job_id
@@ -570,24 +600,24 @@ class PrivacyPostResponseJobRepository:
                         or not hmac.compare_digest(component.idempotency_key, key)
                     ):
                         raise PrivacyJobCollision("privacy_job_component_key_collision")
-                components = tuple(
-                    sorted(
-                        (
-                            _component_from_row(component)
-                            for component in await uow.run_sync(
-                                lambda transaction: _select_components_by_job(
-                                    transaction,
-                                    draft.job_id,
-                                )
+                try:
+                    components = _components_for_job(
+                        await uow.run_sync(
+                            lambda transaction: _select_components_by_job(
+                                transaction,
+                                draft.job_id,
                             )
-                        ),
-                        key=_component_sort_key,
+                        )
                     )
+                except PrivacyJobCorrupt as error:
+                    await _quarantine_corrupt_job(uow, draft.job_id, error)
+                    await uow.commit()
+                    committed = True
+                    raise
+                component_codes = tuple(
+                    component.component_code for component in components
                 )
-                if (
-                    tuple(component.component_code for component in components)
-                    != draft.missing_ack_codes
-                ):
+                if component_codes != draft.missing_ack_codes:
                     raise PrivacyJobCollision("privacy_job_component_set_collision")
                 await uow.commit()
                 committed = True
@@ -601,17 +631,21 @@ class PrivacyPostResponseJobRepository:
     async def load(self, job_id: UUID) -> PrivacyPostResponseJobRow | None:
         _require_uuid_value(job_id, "privacy job id must be exact UUID")
         async with self._uow_factory() as uow:
-            row = await uow.run_sync(lambda transaction: _select_job_by_id(transaction, job_id))
+            row = await uow.run_sync(
+                lambda transaction: _select_job_by_id(transaction, job_id)
+            )
             if row is None:
                 await uow.rollback()
                 return None
             try:
                 job = _job_from_row(row)
-            except PrivacyJobCorrupt as error:
-                reason = str(error)
-                await uow.run_sync(
-                    lambda transaction: _mark_corrupt(transaction, row.get("id"), reason)
+                _components_for_job(
+                    await uow.run_sync(
+                        lambda transaction: _select_components_by_job(transaction, job.job_id)
+                    )
                 )
+            except PrivacyJobCorrupt as error:
+                await _quarantine_corrupt_job(uow, row.get("id"), error)
                 await uow.commit()
                 raise
             await uow.rollback()
@@ -628,18 +662,23 @@ class PrivacyPostResponseJobRepository:
         )
         async with self._uow_factory() as uow:
             row = await uow.run_sync(
-                lambda transaction: _select_job_by_receipt(transaction, activation_receipt_id)
+                lambda transaction: _select_job_by_receipt(
+                    transaction,
+                    activation_receipt_id,
+                )
             )
             if row is None:
                 await uow.rollback()
                 return None
             try:
                 job = _job_from_row(row)
-            except PrivacyJobCorrupt as error:
-                reason = str(error)
-                await uow.run_sync(
-                    lambda transaction: _mark_corrupt(transaction, row.get("id"), reason)
+                _components_for_job(
+                    await uow.run_sync(
+                        lambda transaction: _select_components_by_job(transaction, job.job_id)
+                    )
                 )
+            except PrivacyJobCorrupt as error:
+                await _quarantine_corrupt_job(uow, row.get("id"), error)
                 await uow.commit()
                 raise
             await uow.rollback()
@@ -753,25 +792,38 @@ class PrivacyPostResponseJobRepository:
         job_id: UUID,
     ) -> tuple[PrivacyPostResponseComponentRow, ...]:
         _require_uuid_value(job_id, "privacy job id must be exact UUID")
+        committed = False
         async with self._uow_factory() as uow:
-            rows = await uow.run_sync(
-                lambda transaction: tuple(
-                    _row_dict(row) or {}
-                    for row in transaction.exec_driver_sql(
-                        "SELECT * FROM privacy_post_response_component_jobs "
-                        "WHERE privacy_job_id=? AND state='pending'",
-                        (str(job_id),),
-                    ).fetchall()
+            try:
+                rows = await uow.run_sync(
+                    lambda transaction: tuple(
+                        _row_dict(row) or {}
+                        for row in transaction.exec_driver_sql(
+                            "SELECT * FROM privacy_post_response_component_jobs "
+                            "WHERE privacy_job_id=? AND state='pending'",
+                            (str(job_id),),
+                        ).fetchall()
+                    )
                 )
-            )
-            components = tuple(
-                sorted(
-                    (_component_from_row(row) for row in rows),
-                    key=_component_sort_key,
-                )
-            )
-            await uow.rollback()
-            return components
+                try:
+                    components = tuple(
+                        sorted(
+                            (_component_from_row(row) for row in rows),
+                            key=_component_sort_key,
+                        )
+                    )
+                except PrivacyJobCorrupt as error:
+                    await _quarantine_corrupt_job(uow, str(job_id), error)
+                    await uow.commit()
+                    committed = True
+                    raise
+                await uow.rollback()
+                committed = True
+                return components
+            except BaseException:
+                if not committed:
+                    await _rollback(uow)
+                raise
         raise AssertionError("unreachable")
 
     async def mark_component_once(
@@ -806,17 +858,23 @@ class PrivacyPostResponseJobRepository:
                 )
                 if component_row is None:
                     raise PermissionError("privacy_component_receipt_scope_mismatch")
-                component = _component_from_row(component_row)
+                try:
+                    component = _component_from_row(component_row)
+                except PrivacyJobCorrupt as error:
+                    await _quarantine_corrupt_job(uow, claim.job.job_id, error)
+                    await uow.commit()
+                    committed = True
+                    raise
                 if not hmac.compare_digest(component.idempotency_key, receipt.idempotency_key):
                     raise PermissionError("privacy_component_receipt_scope_mismatch")
                 if component.state == "completed":
-                    if component.downstream_receipt_id != downstream_receipt_id:
-                        raise PrivacyJobCollision("privacy_component_receipt_collision")
                     live = await uow.run_sync(
                         lambda transaction: _claim_is_live(transaction, claim, now_utc)
                     )
                     if not live:
                         raise PrivacyJobLeaseLost("privacy_job_claim_lost")
+                    if component.downstream_receipt_id != downstream_receipt_id:
+                        raise PrivacyJobCollision("privacy_component_receipt_collision")
                     await uow.rollback()
                     committed = True
                     return component
@@ -870,14 +928,29 @@ class PrivacyPostResponseJobRepository:
     async def mark_effect_once(
         self,
         claim: PrivacyPostResponseJobClaim,
-        effect_name: str,
-        receipt_id: UUID,
+        receipt: PrivacyPostResponseEffectReceipt,
         now: datetime,
     ) -> PrivacyPostResponseJobRow:
         _require_claim(claim)
-        receipt_id = _require_uuid_value(receipt_id, "privacy effect receipt id must be exact UUID")
+        if type(receipt) is not PrivacyPostResponseEffectReceipt:
+            raise TypeError("privacy effect receipt must be exact")
+        receipt_id = _require_uuid_value(
+            receipt.downstream_receipt_id,
+            "privacy effect receipt id must be exact UUID",
+        )
+        if (
+            receipt.job_id != claim.job.job_id
+            or receipt.authority_generation != claim.job.authority_generation
+        ):
+            raise PermissionError("privacy_job_effect_receipt_scope_mismatch")
         now_utc = _canonical_utc(now)
-        effect = _require_effect_name(effect_name)
+        effect = require_effect_name(receipt.effect_name)
+        expected_key = privacy_effect_idempotency_key(claim.job.job_id, effect)
+        if type(receipt.idempotency_key) is not str or not hmac.compare_digest(
+            receipt.idempotency_key,
+            expected_key,
+        ):
+            raise PermissionError("privacy_job_effect_receipt_scope_mismatch")
         reconciled_column, receipt_column = _EFFECT_COLUMNS[effect]
         committed = False
         async with self._uow_factory() as uow:
@@ -890,13 +963,13 @@ class PrivacyPostResponseJobRepository:
                 current = _job_from_row(current_row)
                 current_receipt = _effect_receipt(current, effect)
                 if current_receipt is not None:
-                    if current_receipt != receipt_id:
-                        raise PrivacyJobCollision("privacy_job_effect_receipt_collision")
                     live = await uow.run_sync(
                         lambda transaction: _claim_is_live(transaction, claim, now_utc)
                     )
                     if not live:
                         raise PrivacyJobLeaseLost("privacy_job_claim_lost")
+                    if current_receipt != receipt_id:
+                        raise PrivacyJobCollision("privacy_job_effect_receipt_collision")
                     await uow.rollback()
                     committed = True
                     return current
@@ -952,16 +1025,21 @@ class PrivacyPostResponseJobRepository:
                 )
                 if row is None:
                     raise PrivacyJobLeaseLost("privacy_job_claim_lost")
-                job = _job_from_row(row)
-                component_rows = await uow.run_sync(
-                    lambda transaction: _select_components_by_job(transaction, claim.job.job_id)
-                )
-                components = tuple(
-                    sorted(
-                        (_component_from_row(component) for component in component_rows),
-                        key=_component_sort_key,
+                try:
+                    job = _job_from_row(row)
+                    components = _components_for_job(
+                        await uow.run_sync(
+                            lambda transaction: _select_components_by_job(
+                                transaction,
+                                claim.job.job_id,
+                            )
+                        )
                     )
-                )
+                except PrivacyJobCorrupt as error:
+                    await _quarantine_corrupt_job(uow, claim.job.job_id, error)
+                    await uow.commit()
+                    committed = True
+                    raise
                 pending_count = await uow.run_sync(
                     lambda transaction: transaction.exec_driver_sql(
                         "SELECT count(*) FROM privacy_post_response_component_jobs "

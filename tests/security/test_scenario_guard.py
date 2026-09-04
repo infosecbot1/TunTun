@@ -1343,6 +1343,7 @@ with Path(os.environ["TUNTUN_UV_LOG"]).open("a", encoding="utf-8") as handle:
         "uv",
         "uv",
         "uv",
+        "uv",
         "python",
         "python",
         "python",
@@ -1356,16 +1357,19 @@ with Path(os.environ["TUNTUN_UV_LOG"]).open("a", encoding="utf-8") as handle:
     contracts_build = records[0]["argv"]
     assert contracts_build[:3] == ["build", "--package", "tuntun-contracts"]
     assert "--wheel" in contracts_build
-    core_build = records[1]["argv"]
+    privacy_atomic_build = records[1]["argv"]
+    assert privacy_atomic_build[:3] == ["build", "--package", "tuntun-privacy-atomic"]
+    assert "--wheel" in privacy_atomic_build
+    core_build = records[2]["argv"]
     assert core_build[:3] == ["build", "--package", "tuntun-core"]
     assert "--wheel" not in core_build
-    pip_install = records[3]["argv"]
+    pip_install = records[4]["argv"]
     assert pip_install[:2] == ["pip", "install"]
     assert pip_install[pip_install.index("--resolution") + 1] == "highest"
     assert pip_install[pip_install.index("--find-links") + 1].endswith("/dist")
-    assert records[4]["pythonpath"] is None
     assert records[5]["pythonpath"] is None
     assert records[6]["pythonpath"] is None
+    assert records[7]["pythonpath"] is None
     makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
     assert "current dependency ranges" in makefile
     assert "dependency_intent=" not in makefile
@@ -1375,6 +1379,10 @@ with Path(os.environ["TUNTUN_UV_LOG"]).open("a", encoding="utf-8") as handle:
     assert '{"action_proposals", "action_execution_claims", "action_receipts"}' in makefile
     assert "0005_memory" in makefile
     assert "0006_timers" in makefile
+    assert "0007_privacy_post_response_jobs" in makefile
+    assert (
+        '"privacy_post_response_jobs", "privacy_post_response_component_jobs"'
+    ) in makefile
     assert '"synthetic_template_id" in enrollment_columns' in makefile
     assert '"enrollment_session_id" in template_columns' in makefile
     assert '"content_json" in memory_columns' in makefile
@@ -1396,6 +1404,9 @@ with Path(os.environ["TUNTUN_UV_LOG"]).open("a", encoding="utf-8") as handle:
     )
     assert force_include["migrations/versions/0006_timers.py"] == (
         "tuntun_core/_migration_assets/migrations/versions/0006_timers.py"
+    )
+    assert force_include["migrations/versions/0007_privacy_post_response_jobs.py"] == (
+        "tuntun_core/_migration_assets/migrations/versions/0007_privacy_post_response_jobs.py"
     )
     assert all("policies/default.yaml" not in source for source in force_include)
 

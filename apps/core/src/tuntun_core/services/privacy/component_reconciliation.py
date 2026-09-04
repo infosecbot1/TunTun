@@ -56,14 +56,12 @@ class PrivacyComponentAckSet:
         if type(codes) is not tuple:
             raise TypeError("privacy ack component set must be a tuple")
         seen: set[PrivacyAckName] = set()
-        validated: list[PrivacyAckName] = []
         for code in codes:
             component = require_ack_name(code)
             if component in seen:
                 raise ValueError("privacy_ack_component_duplicate")
             seen.add(component)
-            validated.append(component)
-        return cls(tuple(validated))
+        return cls(tuple(code for code in ACK_NAMES if code in seen))
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,9 +193,24 @@ class ReachyPrivacyAckAdapter:
 
 class PrivacyComponentReconciler:
     def __init__(self, ports: Mapping[PrivacyAckName, PrivacyComponentAckPort]) -> None:
-        self._ports = dict(ports)
-        for code in self._ports:
-            require_ack_name(code)
+        seen: set[PrivacyAckName] = set()
+        normalized: dict[PrivacyAckName, PrivacyComponentAckPort] = {}
+        for raw_code in ports:
+            try:
+                code = require_ack_name(raw_code)
+            except ValueError as error:
+                raise ValueError("privacy_component_ack_ports_unknown") from error
+            if code in seen:
+                raise ValueError("privacy_component_ack_ports_duplicate")
+            seen.add(code)
+            normalized[code] = ports[raw_code]
+        if seen != ACK_NAME_SET:
+            raise ValueError("privacy_component_ack_ports_missing")
+        self._ports = normalized
+
+    @property
+    def registered_ack_names(self) -> tuple[PrivacyAckName, ...]:
+        return tuple(code for code in ACK_NAMES if code in self._ports)
 
     async def reconcile(
         self,
