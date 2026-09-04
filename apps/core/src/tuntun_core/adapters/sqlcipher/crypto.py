@@ -43,6 +43,7 @@ class RecordContext(ContractModel):
         "biometric_templates",
         "memory_embeddings",
         "recovery_sensitive_values",
+        "action_proposals",
     ]
     row_id: UUID
     purpose: Literal[
@@ -52,6 +53,7 @@ class RecordContext(ContractModel):
         "voice-template",
         "memory-embedding",
         "recovery-sensitive",
+        "action-proposal",
     ]
     schema_version: Literal["1.0"]
     profile_version: Annotated[int | None, Field(default=None, ge=1)] = None
@@ -84,6 +86,11 @@ class RecordContext(ContractModel):
             or (
                 self.table == "recovery_sensitive_values"
                 and self.purpose == "recovery-sensitive"
+                and self.profile_version is None
+            )
+            or (
+                self.table == "action_proposals"
+                and self.purpose == "action-proposal"
                 and self.profile_version is None
             )
         )
