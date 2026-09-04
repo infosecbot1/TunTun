@@ -106,6 +106,7 @@ from tuntun_core.services.identity.subject_revocation import (
     CapabilityStagePort,
     ConsentSubjectAuthorityRevocationHandler,
     EnrollmentSubjectAuthorityRevocationHandler,
+    MemorySubjectAuthorityRevocationHandler,
     NotInstalledSubjectAuthorityHandler,
     ProviderRouteSubjectAuthorityRevocationHandler,
     SearchCapabilitySubjectAuthorityRevocationHandler,
@@ -117,6 +118,7 @@ from tuntun_core.services.identity.subject_revocation import (
 from tuntun_core.services.identity.subject_revocation_handlers import (
     BudgetReservationsRevocationPort,
     LeaseHeartbeatRunner,
+    MemoryAuthorityRevocationHandler,
     NotInstalledAuthorityRevocationHandler,
     ProviderCallsRevocationPort,
     ProviderRouteRevocationHandler,
@@ -1238,11 +1240,7 @@ def build_task1_identity_container(
             family="action_authorities",
             owning_revision="0003_authentication",
         ),
-        "memory_authorities": NotInstalledSubjectAuthorityHandler(
-            stage,
-            family="memory_authorities",
-            owning_revision="0004_memory",
-        ),
+        "memory_authorities": MemorySubjectAuthorityRevocationHandler(),
     }
     subject_revocation_cascade = SubjectAuthorityRevocationCascade(
         transactional_subject_revocation_handlers,
@@ -1287,12 +1285,9 @@ def build_task1_identity_container(
             family="action_authorities",
             owning_revision="0003_authentication",
         ),
-        "memory_authorities": NotInstalledAuthorityRevocationHandler(
+        "memory_authorities": MemoryAuthorityRevocationHandler(
             revocation_effects,
             revocation_heartbeats,
-            stage,
-            family="memory_authorities",
-            owning_revision="0004_memory",
         ),
     }
     revocation_processor = SubjectRevocationProcessor(post_commit_revocation_handlers)

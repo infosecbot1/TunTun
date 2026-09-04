@@ -8,8 +8,11 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from alembic import command
+from alembic.config import Config
 from tuntun_contracts.reachy import SafetyReceipt
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
 from tuntun_core.bootstrap.container import ProductionContainer
 from tuntun_core.services.budget.catalog import FxRecord, PriceCatalog, PriceRecord
 from tuntun_core.services.budget.evidence import BudgetEvidenceService
@@ -139,6 +142,37 @@ def test_production_container_build_requires_explicit_task1_key_provider() -> No
     ]
 
     assert parameter.default is inspect.Parameter.empty
+
+
+@pytest.mark.asyncio
+async def test_production_container_builds_against_head_migrated_sqlcipher_database(
+    clock,
+    tmp_path: Path,
+) -> None:
+    db_root = tmp_path / "private"
+    db_root.mkdir(mode=0o700)
+    db_root.chmod(0o700)
+    db_path = db_root / "head.db"
+    key = bytes(range(32))
+    config = Config("apps/core/alembic.ini")
+    config.attributes["sqlcipher_path"] = db_path
+    config.attributes["sqlcipher_key"] = key
+    command.upgrade(config, "head")
+    engine = create_sqlcipher_engine(db_path, key)
+    async_uow_factory = AsyncUnitOfWorkFactory(engine)
+    production: ProductionContainer | None = None
+    try:
+        production = _build_production_container(
+            tmp_path=tmp_path,
+            async_uow_factory=async_uow_factory,
+            clock=clock,
+        )
+        assert production.task1_identity is not None
+    finally:
+        if production is not None:
+            production.core_process_lease.release_after_shutdown()
+        await async_uow_factory.aclose()
+        engine.dispose()
 
 
 @pytest.mark.asyncio
@@ -298,7 +332,7 @@ async def test_production_container_installs_task1_facades_on_foundation_uow_fac
 
 @pytest.mark.parametrize(
     "future_table",
-    ("action_authorities", "memory_authorities"),
+    ("action_authorities",),
 )
 @pytest.mark.asyncio
 async def test_production_container_rejects_stale_task1_not_installed_handlers(

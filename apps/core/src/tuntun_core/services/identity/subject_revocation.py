@@ -412,6 +412,36 @@ class SearchCapabilitySubjectAuthorityRevocationHandler(_SqlFamilyRevocationHand
         )
 
 
+class MemorySubjectAuthorityRevocationHandler(_SqlFamilyRevocationHandler):
+    def __init__(self) -> None:
+        super().__init__("memory_authorities")
+
+    async def revoke_in_uow(
+        self,
+        uow: IdentityUnitOfWork,
+        *,
+        household_id: UUID,
+        subject_id: UUID,
+        through_generation: int,
+        reason: str,
+        now: datetime,
+    ) -> None:
+        del through_generation, reason
+        now_text = utc_storage(now)
+
+        def expire_pending(tx: UnitOfWorkProtocol) -> None:
+            if not _table_exists(tx, "memory_proposals"):
+                return
+            tx.exec_driver_sql(
+                "UPDATE memory_proposals SET status='expired',decided_at=?,"
+                "decided_by_subject_id=?,decision_grant_id=NULL "
+                "WHERE household_id=? AND subject_id=? AND status='pending'",
+                (now_text, str(subject_id), str(household_id), str(subject_id)),
+            )
+
+        await uow.run_sync(expire_pending)
+
+
 class SubjectAuthorityRevocationCascade:
     def __init__(
         self,
@@ -455,3 +485,13 @@ class SubjectAuthorityRevocationCascade:
             occurred_at=now,
         )
         uow.signal_after_commit("subject_revocation")
+
+
+def _table_exists(tx: UnitOfWorkProtocol, table_name: str) -> bool:
+    return (
+        tx.exec_driver_sql(
+            "SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name=?",
+            (table_name,),
+        ).fetchone()
+        is not None
+    )

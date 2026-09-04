@@ -187,6 +187,11 @@ class MemoryQuery(ContractModel):
         return value
 
 
+class MemoryReadContext(ContractModel):
+    household_id: UUID
+    actor_subject_id: UUID
+
+
 class ApprovedMemory(ContractModel):
     memory_id: UUID
     household_id: UUID
@@ -221,6 +226,7 @@ class DecideMemoryProposal(ContractModel):
     proposal_id: UUID
     decision: Literal["approve", "reject"]
     edited_content: MemoryContent | None
+    decision_parameter_commitment: Commitment | None = None
     expected_version: Annotated[int, Field(ge=1)]
 
     @model_validator(mode="after")

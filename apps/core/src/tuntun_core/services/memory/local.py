@@ -12,23 +12,29 @@ from tuntun_contracts.memory import (
     MemoryContent,
     MemoryProposal,
     MemoryProposalDraft,
+    MemoryQuery,
+    MemoryReadContext,
+    MemoryRecord,
     ProposalContext,
 )
 from tuntun_contracts.policy import AuthContext
 from tuntun_contracts.ports import ClockPort, MemoryRepositoryPort
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
 from tuntun_core.adapters.sqlcipher.memory_repository import (
+    _RECORD_COLUMNS,
     _ensure_active_subject,
     _insert_memory_record,
     _memory_content_from_json,
     _memory_content_json,
     _memory_kind,
+    _memory_row_to_record,
     _optional_uuid_field,
     _receipt_ids_from_json,
     _receipt_ids_json,
     _replace_memory_record,
     _require_elevated_memory_auth,
 )
+from tuntun_core.domain.profile import ConsentPurpose, ProfileClass
 from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
 from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
 
@@ -40,6 +46,11 @@ _PROPOSAL_COLUMNS = (
     "expected_memory_version,kind,audience,sensitivity,content_json,"
     "confidence_micros,reason,claim_commitment_json,source_receipt_ids_json,"
     "expires_at,created_at,decided_at,decided_by_subject_id,decision_grant_id"
+)
+_ADULT_PROFILE_CLASSES = frozenset({ProfileClass.OWNER.value, ProfileClass.ADULT.value})
+_CHILD_PROFILE_CLASSES = frozenset({ProfileClass.K2.value, ProfileClass.N1.value})
+_SUBJECT_PROFILE_COLUMNS = (
+    "id,household_id,profile_class,guardian_id,guardian_generation,active,revoked_at"
 )
 
 
@@ -148,6 +159,7 @@ class LocalMemoryProposalService:
             if row["status"] != "pending":
                 raise PermissionError("memory decision authorization denied")
             action_name = _decision_action_name(command)
+            parameter_commitment = _decision_parameter_commitment(draft, command)
             _require_elevated_memory_auth(
                 auth=auth,
                 household_id=draft.household_id,
@@ -155,7 +167,7 @@ class LocalMemoryProposalService:
                 action_name=action_name,
                 proposal_id=draft.proposal_id,
                 resource_id=draft.proposal_id,
-                parameter_commitment=draft.claim_commitment,
+                parameter_commitment=parameter_commitment,
                 session_id=draft.session_id,
                 turn_id=draft.turn_id,
             )
@@ -177,6 +189,78 @@ class LocalMemoryProposalService:
             proposal = await uow.run_sync(decide_in_tx)
             await uow.commit()
         return proposal
+
+
+class LocalMemoryQueryService:
+    """Authorized memory projection service.
+
+    ``SqlMemoryRepository.query`` is storage-internal: this service is the public
+    read boundary that evaluates actor profile, target profile, audience, and
+    child durable-memory consent before any memory body is returned.
+    """
+
+    def __init__(
+        self,
+        uow_factory: AsyncUnitOfWorkFactory,
+        clock: ClockPort,
+    ) -> None:
+        self._uow_factory = uow_factory
+        self._clock = clock
+
+    async def query(
+        self,
+        query: MemoryQuery,
+        context: MemoryReadContext,
+    ) -> tuple[MemoryRecord, ...]:
+        if type(query) is not MemoryQuery or type(context) is not MemoryReadContext:
+            raise TypeError("memory query service requires exact contract values")
+        if query.household_id != context.household_id:
+            raise PermissionError("memory query authorization denied")
+        now_text = utc_storage(self._clock.now())
+
+        def query_in_tx(tx: UnitOfWorkProtocol) -> tuple[MemoryRecord, ...]:
+            actor = _subject_profile_row(tx, context.household_id, context.actor_subject_id)
+            target = _subject_profile_row(tx, query.household_id, query.subject_id)
+            if actor is None or target is None:
+                raise PermissionError("memory query authorization denied")
+            _require_active_profile(actor)
+            _require_active_profile(target)
+            allowed_audiences = _authorized_memory_audiences(
+                tx,
+                actor,
+                target,
+                now_text=now_text,
+            )
+            if not allowed_audiences:
+                return ()
+            kind_placeholders = ",".join("?" for _ in query.kinds)
+            audience_placeholders = ",".join("?" for _ in allowed_audiences)
+            rows = tx.exec_driver_sql(
+                f"SELECT {_RECORD_COLUMNS} FROM memory_records "
+                "WHERE household_id=? AND subject_id=? AND deleted_at IS NULL "
+                f"AND kind IN ({kind_placeholders}) "
+                f"AND audience IN ({audience_placeholders}) "
+                "AND sensitivity <= ? "
+                "AND (valid_until IS NULL OR valid_until > ?) "
+                "ORDER BY updated_at DESC, memory_id DESC LIMIT ?",
+                (
+                    str(query.household_id),
+                    str(query.subject_id),
+                    *(kind.value for kind in query.kinds),
+                    *(audience.value for audience in allowed_audiences),
+                    query.maximum_sensitivity.value,
+                    now_text,
+                    query.limit,
+                ),
+            ).fetchall()
+            return tuple(
+                _memory_row_to_record(cast(_RowMappingSource, row)._mapping) for row in rows
+            )
+
+        async with self._uow_factory() as uow:
+            records = await uow.run_sync(query_in_tx)
+            await uow.rollback()
+        return records
 
 
 def _proposal_row(
@@ -275,6 +359,20 @@ def _decision_action_name(command: DecideMemoryProposal) -> str:
     if command.edited_content is not None:
         return "memory.edit_approve"
     return "memory.approve"
+
+
+def _decision_parameter_commitment(
+    draft: MemoryProposalDraft,
+    command: DecideMemoryProposal,
+) -> Commitment:
+    if command.edited_content is None:
+        return draft.claim_commitment
+    if (
+        command.decision_parameter_commitment is None
+        or command.decision_parameter_commitment == draft.claim_commitment
+    ):
+        raise PermissionError("memory decision authorization denied")
+    return command.decision_parameter_commitment
 
 
 def _update_proposal_status(
@@ -387,3 +485,101 @@ def _delete_memory_from_approved_proposal(
     )
     if updated.rowcount != 1:
         raise PermissionError("memory record authorization denied")
+
+
+def _subject_profile_row(
+    tx: UnitOfWorkProtocol,
+    household_id: UUID,
+    subject_id: UUID,
+) -> dict[str, object] | None:
+    row = tx.exec_driver_sql(
+        f"SELECT {_SUBJECT_PROFILE_COLUMNS} FROM subjects WHERE household_id=? AND id=?",
+        (str(household_id), str(subject_id)),
+    ).fetchone()
+    if row is None:
+        return None
+    return dict(cast(_RowMappingSource, row)._mapping)
+
+
+def _require_active_profile(row: Mapping[str, object]) -> None:
+    if int(str(row["active"])) != 1 or row["revoked_at"] is not None:
+        raise PermissionError("memory query authorization denied")
+
+
+def _authorized_memory_audiences(
+    tx: UnitOfWorkProtocol,
+    actor: Mapping[str, object],
+    target: Mapping[str, object],
+    *,
+    now_text: str,
+) -> tuple[MemoryAudience, ...]:
+    actor_id = _uuid_field(actor["id"], "memory query actor id corrupt")
+    target_id = _uuid_field(target["id"], "memory query target id corrupt")
+    actor_class = str(actor["profile_class"])
+    target_class = str(target["profile_class"])
+    target_is_child = target_class in _CHILD_PROFILE_CLASSES
+    actor_is_adult = actor_class in _ADULT_PROFILE_CLASSES
+    same_subject = actor_id == target_id
+    audiences: list[MemoryAudience] = []
+
+    if target_is_child:
+        _require_current_child_durable_memory_consent(tx, target, now_text)
+
+    if same_subject:
+        audiences.append(MemoryAudience.SUBJECT_PRIVATE)
+    if not target_is_child:
+        if same_subject or actor_is_adult:
+            audiences.append(MemoryAudience.HOUSEHOLD_ADULTS)
+        audiences.append(MemoryAudience.HOUSEHOLD_ALL)
+    elif same_subject:
+        audiences.append(MemoryAudience.HOUSEHOLD_ALL)
+    elif _is_exact_current_guardian(actor_id, target):
+        audiences.extend((MemoryAudience.GUARDIAN_CHILD, MemoryAudience.HOUSEHOLD_ALL))
+
+    return tuple(dict.fromkeys(audiences))
+
+
+def _is_exact_current_guardian(actor_id: UUID, target: Mapping[str, object]) -> bool:
+    guardian_id = _optional_uuid_field(target["guardian_id"], "memory query guardian id corrupt")
+    return (
+        guardian_id == actor_id
+        and int(str(target["guardian_generation"])) >= 1
+    )
+
+
+def _require_current_child_durable_memory_consent(
+    tx: UnitOfWorkProtocol,
+    target: Mapping[str, object],
+    now_text: str,
+) -> None:
+    target_id = _uuid_field(target["id"], "memory query target id corrupt")
+    household_id = _uuid_field(target["household_id"], "memory query household id corrupt")
+    guardian_id = _optional_uuid_field(target["guardian_id"], "memory query guardian id corrupt")
+    guardian_generation = int(str(target["guardian_generation"]))
+    if guardian_id is None or guardian_generation < 1:
+        raise PermissionError("child durable memory consent required")
+    row = tx.exec_driver_sql(
+        "SELECT granted,actor_id,guardian_id,guardian_generation,created_at,expires_at "
+        "FROM consent_receipts "
+        "WHERE household_id=? AND subject_id=? AND purpose=? "
+        "ORDER BY created_at DESC, id DESC LIMIT 1",
+        (
+            str(household_id),
+            str(target_id),
+            ConsentPurpose.CHILD_DURABLE_MEMORY.value,
+        ),
+    ).fetchone()
+    if row is None:
+        raise PermissionError("child durable memory consent required")
+    current = dict(cast(_RowMappingSource, row)._mapping)
+    if (
+        int(str(current["granted"])) != 1
+        or _uuid_field(current["actor_id"], "memory consent actor id corrupt") != guardian_id
+        or _optional_uuid_field(current["guardian_id"], "memory consent guardian id corrupt")
+        != guardian_id
+        or int(str(current["guardian_generation"])) != guardian_generation
+        or str(current["created_at"]) > now_text
+        or current["expires_at"] is None
+        or str(current["expires_at"]) <= now_text
+    ):
+        raise PermissionError("child durable memory consent required")

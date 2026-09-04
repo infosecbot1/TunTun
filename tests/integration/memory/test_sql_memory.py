@@ -35,6 +35,9 @@ from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFac
 from tuntun_core.adapters.sqlcipher.connection import open_sqlcipher
 from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
 from tuntun_core.adapters.sqlcipher.memory_repository import SqlMemoryRepository
+from tuntun_core.domain.profile import ConsentPurpose
+from tuntun_core.services.identity.subject_revocation import MemorySubjectAuthorityRevocationHandler
+from tuntun_core.services.memory import local as memory_local
 from tuntun_core.services.memory.local import LocalMemoryProposalService
 from tuntun_core.services.storage_time import utc_storage
 
@@ -44,6 +47,8 @@ NOW = datetime(2026, 9, 4, 12, 0, tzinfo=UTC)
 HOUSEHOLD_ID = UUID("10000000-0000-4000-8000-000000000001")
 SUBJECT_ID = UUID("20000000-0000-4000-8000-000000000001")
 OTHER_SUBJECT_ID = UUID("20000000-0000-4000-8000-000000000002")
+OWNER_SUBJECT_ID = UUID("20000000-0000-4000-8000-000000000010")
+CHILD_SUBJECT_ID = UUID("20000000-0000-4000-8000-000000000011")
 SESSION_ID = UUID("30000000-0000-4000-8000-000000000001")
 TURN_ID = UUID("40000000-0000-4000-8000-000000000001")
 SOURCE_RECEIPT_ID = UUID("50000000-0000-4000-8000-000000000001")
@@ -191,6 +196,7 @@ def _approved_memory(
     memory_id: UUID | None = None,
     household_id: UUID = HOUSEHOLD_ID,
     subject_id: UUID = SUBJECT_ID,
+    audience: MemoryAudience = MemoryAudience.SUBJECT_PRIVATE,
     valid_until: datetime | None = None,
     sensitivity: Sensitivity = Sensitivity.PERSONAL,
 ) -> ApprovedMemory:
@@ -199,7 +205,7 @@ def _approved_memory(
         household_id=household_id,
         subject_id=subject_id,
         content=_content(kind, int(kind == MemoryKind.PREFERENCE)),
-        audience=MemoryAudience.SUBJECT_PRIVATE,
+        audience=audience,
         sensitivity=sensitivity,
         approved_proposal_id=uuid4(),
         source_receipt_ids=(SOURCE_RECEIPT_ID,),
@@ -303,6 +309,74 @@ def _context(actor_subject_id: UUID | None = SUBJECT_ID) -> ProposalContext:
         turn_id=TURN_ID,
         actor_subject_id=actor_subject_id,
     )
+
+
+def _insert_subject(
+    database: _MemoryDatabase,
+    subject_id: UUID,
+    *,
+    profile_class: str,
+    guardian_id: UUID | None = None,
+    guardian_generation: int = 0,
+) -> None:
+    with database.engine.begin() as connection:
+        connection.exec_driver_sql(
+            "INSERT INTO subjects "
+            "(id,household_id,guardian_id,guardian_generation,profile_class,"
+            "encrypted_display_label,encrypted_persona_traits,current_consent_receipt_ids,"
+            "active,authority_generation,version,next_reenrollment_reminder_at,"
+            "created_at,updated_at,revoked_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                str(subject_id),
+                str(HOUSEHOLD_ID),
+                None if guardian_id is None else str(guardian_id),
+                guardian_generation,
+                profile_class,
+                b"memory-test-subject-label",
+                None,
+                b"[]",
+                1,
+                1,
+                1,
+                None,
+                utc_storage(NOW),
+                utc_storage(NOW),
+                None,
+            ),
+        )
+
+
+def _insert_child_durable_memory_consent(
+    database: _MemoryDatabase,
+    *,
+    child_id: UUID = CHILD_SUBJECT_ID,
+    guardian_id: UUID = OTHER_SUBJECT_ID,
+    guardian_generation: int = 1,
+) -> None:
+    with database.engine.begin() as connection:
+        connection.exec_driver_sql(
+            "INSERT INTO consent_receipts "
+            "(id,household_id,subject_id,actor_id,guardian_id,guardian_generation,purpose,"
+            "granted,policy_version,disclosure_version,commitment_key_id,receipt_hmac,"
+            "created_at,expires_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                str(uuid4()),
+                str(HOUSEHOLD_ID),
+                str(child_id),
+                str(guardian_id),
+                str(guardian_id),
+                guardian_generation,
+                ConsentPurpose.CHILD_DURABLE_MEMORY.value,
+                1,
+                "phase1-v1",
+                "phase1-disclosure-v1",
+                "memory-test-consent",
+                b"h" * 32,
+                utc_storage(NOW),
+                utc_storage(NOW + timedelta(days=90)),
+            ),
+        )
 
 
 @pytest.mark.asyncio
@@ -543,6 +617,195 @@ async def test_memory_proposal_service_approves_and_rejects_with_identity_gates(
                 proposal_id=wrong_subject.draft.proposal_id,
             ),
         )
+
+
+@pytest.mark.asyncio
+async def test_memory_edit_approve_rejects_original_claim_commitment_for_edited_content(
+    memory_database: _MemoryDatabase,
+) -> None:
+    repository = _repository(memory_database)
+    service = LocalMemoryProposalService(_uow_factory(memory_database), repository, _Clock())
+    proposal = await service.stage(_draft(), _context())
+
+    with pytest.raises(PermissionError, match="memory decision authorization denied"):
+        await service.decide(
+            DecideMemoryProposal(
+                proposal_id=proposal.draft.proposal_id,
+                decision="approve",
+                edited_content=SemanticContent(
+                    kind="semantic",
+                    subject="tea",
+                    predicate="likes",
+                    object="mint",
+                ),
+                expected_version=1,
+            ),
+            _auth("memory.edit_approve"),
+        )
+
+    assert await repository.query(_query()) == ()
+
+
+@pytest.mark.asyncio
+async def test_memory_edit_approve_requires_matching_decision_commitment(
+    memory_database: _MemoryDatabase,
+) -> None:
+    repository = _repository(memory_database)
+    service = LocalMemoryProposalService(_uow_factory(memory_database), repository, _Clock())
+    mismatch = await service.stage(_draft(), _context())
+    edited = SemanticContent(
+        kind="semantic",
+        subject="tea",
+        predicate="likes",
+        object="mint",
+    )
+
+    with pytest.raises(PermissionError, match="memory decision authorization denied"):
+        await service.decide(
+            DecideMemoryProposal(
+                proposal_id=mismatch.draft.proposal_id,
+                decision="approve",
+                edited_content=edited,
+                decision_parameter_commitment=OTHER_COMMITMENT,
+                expected_version=1,
+            ),
+            _auth("memory.edit_approve", proposal_id=mismatch.draft.proposal_id),
+        )
+
+    matched = await service.stage(_draft(proposal_id=uuid4()), _context())
+    approved = await service.decide(
+        DecideMemoryProposal(
+            proposal_id=matched.draft.proposal_id,
+            decision="approve",
+            edited_content=edited,
+            decision_parameter_commitment=OTHER_COMMITMENT,
+            expected_version=1,
+        ),
+        _auth(
+            "memory.edit_approve",
+            proposal_id=matched.draft.proposal_id,
+            parameter_commitment=OTHER_COMMITMENT,
+        ),
+    )
+
+    records = await repository.query(_query())
+    assert approved.status == "approved"
+    assert len(records) == 1
+    assert records[0].content == edited
+
+
+@pytest.mark.asyncio
+async def test_memory_subject_revocation_expires_pending_proposals_transactionally(
+    memory_database: _MemoryDatabase,
+) -> None:
+    repository = _repository(memory_database)
+    service = LocalMemoryProposalService(_uow_factory(memory_database), repository, _Clock())
+    proposal = await service.stage(_draft(), _context())
+
+    async with _uow_factory(memory_database)() as uow:
+        await MemorySubjectAuthorityRevocationHandler().revoke_in_uow(
+            uow,
+            household_id=HOUSEHOLD_ID,
+            subject_id=SUBJECT_ID,
+            through_generation=1,
+            reason="test",
+            now=NOW,
+        )
+
+    with memory_database.engine.connect() as connection:
+        assert (
+            connection.exec_driver_sql(
+                "SELECT status,decided_at,decided_by_subject_id "
+                "FROM memory_proposals WHERE proposal_id=?",
+                (str(proposal.draft.proposal_id),),
+            ).one()
+            == ("pending", None, None)
+        )
+
+    async with _uow_factory(memory_database)() as uow:
+        await MemorySubjectAuthorityRevocationHandler().revoke_in_uow(
+            uow,
+            household_id=HOUSEHOLD_ID,
+            subject_id=SUBJECT_ID,
+            through_generation=1,
+            reason="test",
+            now=NOW,
+        )
+        await uow.commit()
+
+    with memory_database.engine.connect() as connection:
+        assert (
+            connection.exec_driver_sql(
+                "SELECT status,decided_at,decided_by_subject_id "
+                "FROM memory_proposals WHERE proposal_id=?",
+                (str(proposal.draft.proposal_id),),
+            ).one()
+            == ("expired", utc_storage(NOW), str(SUBJECT_ID))
+        )
+
+
+@pytest.mark.asyncio
+async def test_memory_query_service_enforces_audience_and_child_consent(
+    memory_database: _MemoryDatabase,
+) -> None:
+    _insert_subject(memory_database, OWNER_SUBJECT_ID, profile_class="owner")
+    _insert_subject(
+        memory_database,
+        CHILD_SUBJECT_ID,
+        profile_class="k2",
+        guardian_id=OTHER_SUBJECT_ID,
+        guardian_generation=1,
+    )
+    repository = _repository(memory_database)
+    private = await repository.create(
+        _approved_memory(MemoryKind.SEMANTIC, audience=MemoryAudience.SUBJECT_PRIVATE)
+    )
+    adult_shared = await repository.create(
+        _approved_memory(MemoryKind.POLICY, audience=MemoryAudience.HOUSEHOLD_ADULTS)
+    )
+    child_guardian = await repository.create(
+        _approved_memory(
+            MemoryKind.PROCEDURAL,
+            subject_id=CHILD_SUBJECT_ID,
+            audience=MemoryAudience.GUARDIAN_CHILD,
+        )
+    )
+    service = memory_local.LocalMemoryQueryService(_uow_factory(memory_database), _Clock())
+    read_context = memory_local.MemoryReadContext
+
+    self_records = await service.query(
+        _query(subject_id=SUBJECT_ID),
+        read_context(household_id=HOUSEHOLD_ID, actor_subject_id=SUBJECT_ID),
+    )
+    other_adult_records = await service.query(
+        _query(subject_id=SUBJECT_ID),
+        read_context(household_id=HOUSEHOLD_ID, actor_subject_id=OTHER_SUBJECT_ID),
+    )
+    owner_records = await service.query(
+        _query(subject_id=SUBJECT_ID),
+        read_context(household_id=HOUSEHOLD_ID, actor_subject_id=OWNER_SUBJECT_ID),
+    )
+
+    assert {record.memory_id for record in self_records} == {
+        private.memory_id,
+        adult_shared.memory_id,
+    }
+    assert [record.memory_id for record in other_adult_records] == [adult_shared.memory_id]
+    assert [record.memory_id for record in owner_records] == [adult_shared.memory_id]
+    with pytest.raises(PermissionError, match="child durable memory consent required"):
+        await service.query(
+            _query(subject_id=CHILD_SUBJECT_ID),
+            read_context(household_id=HOUSEHOLD_ID, actor_subject_id=OTHER_SUBJECT_ID),
+        )
+
+    _insert_child_durable_memory_consent(memory_database)
+
+    guardian_records = await service.query(
+        _query(subject_id=CHILD_SUBJECT_ID),
+        read_context(household_id=HOUSEHOLD_ID, actor_subject_id=OTHER_SUBJECT_ID),
+    )
+
+    assert [record.memory_id for record in guardian_records] == [child_guardian.memory_id]
 
 
 @pytest.mark.asyncio

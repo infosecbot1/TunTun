@@ -29,6 +29,7 @@ from tuntun_contracts.memory import (
     MemoryProposal,
     MemoryProposalDraft,
     MemoryQuery,
+    MemoryReadContext,
     MemoryRecord,
     ProposalContext,
 )
@@ -244,6 +245,15 @@ class FakeMemoryRepository(_ScriptedFake):
 
     async def query(self, query: MemoryQuery) -> tuple[MemoryRecord, ...]:
         return cast(tuple[MemoryRecord, ...], self._take("memory.query", (query,)))
+
+
+class FakeMemoryQueryService(_ScriptedFake):
+    async def query(
+        self,
+        query: MemoryQuery,
+        context: MemoryReadContext,
+    ) -> tuple[MemoryRecord, ...]:
+        return cast(tuple[MemoryRecord, ...], self._take("memory.query", (query, context)))
 
 
 class FakeMemoryProposalService(_ScriptedFake):

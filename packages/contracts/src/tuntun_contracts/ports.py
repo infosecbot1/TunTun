@@ -26,6 +26,7 @@ from .memory import (
     MemoryProposal,
     MemoryProposalDraft,
     MemoryQuery,
+    MemoryReadContext,
     MemoryRecord,
     ProposalContext,
 )
@@ -153,7 +154,14 @@ class MemoryRepositoryPort(Protocol):
         approved_proposal_id: UUID,
     ) -> None: ...
 
-    async def query(self, query: MemoryQuery) -> tuple[MemoryRecord, ...]: ...
+
+@runtime_checkable
+class MemoryQueryServicePort(Protocol):
+    async def query(
+        self,
+        query: MemoryQuery,
+        context: MemoryReadContext,
+    ) -> tuple[MemoryRecord, ...]: ...
 
 
 @runtime_checkable

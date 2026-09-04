@@ -417,6 +417,27 @@ class SearchAuthorityRevocationHandler(_OnceHandler):
             self._stage.require_schema_and_facade_absent(self.family, self.owning_revision)
 
 
+class MemoryAuthorityRevocationHandler(_OnceHandler):
+    family = "memory_authorities"
+
+    async def _apply(
+        self,
+        event_id: UUID,
+        subject_id: UUID,
+        through_generation: int,
+        key: UUID,
+    ) -> DownstreamEffectReceipt:
+        return DownstreamEffectReceipt(
+            uuid5(key, "local-memory-authority-revoked"),
+            key,
+            event_id,
+            self.family,
+            subject_id,
+            through_generation,
+            "none_open",
+        )
+
+
 class NotInstalledAuthorityRevocationHandler(_OnceHandler):
     _ALLOWED = {"action_authorities": "0003_authentication", "memory_authorities": "0004_memory"}
 

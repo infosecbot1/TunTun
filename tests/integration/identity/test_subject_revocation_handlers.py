@@ -49,6 +49,7 @@ from tuntun_core.services.identity.runtime import (
 )
 from tuntun_core.services.identity.subject_revocation import NotInstalledSubjectAuthorityHandler
 from tuntun_core.services.identity.subject_revocation_handlers import (
+    MemoryAuthorityRevocationHandler,
     NotInstalledAuthorityRevocationHandler,
     ProviderRouteRevocationHandler,
     SearchAuthorityRevocationHandler,
@@ -68,7 +69,7 @@ EXPECTED_HANDLER_TYPES = {
     "provider_routes": ProviderRouteRevocationHandler,
     "search_capabilities": SearchAuthorityRevocationHandler,
     "action_authorities": NotInstalledAuthorityRevocationHandler,
-    "memory_authorities": NotInstalledAuthorityRevocationHandler,
+    "memory_authorities": MemoryAuthorityRevocationHandler,
 }
 
 
@@ -250,7 +251,6 @@ def test_task1_scope_does_not_export_future_action_or_memory_facades() -> None:
     assert "experimental_search_attempts:" not in base_uow.read_text(encoding="utf-8")
     assert "memory_proposals:" not in base_uow.read_text(encoding="utf-8")
     assert "class ActionAuthorityRevocationHandler" not in handlers.read_text(encoding="utf-8")
-    assert "class MemoryAuthorityRevocationHandler" not in handlers.read_text(encoding="utf-8")
 
 
 def test_task1_identity_keys_resolve_from_secret_provider_and_reject_known_roots() -> None:
@@ -568,7 +568,6 @@ def test_task1_container_composes_exact_schema_stage_handlers(task1_identity_con
     assert set(handlers) == set(EXPECTED_HANDLER_TYPES)
     assert all(type(handlers[name]) is kind for name, kind in EXPECTED_HANDLER_TYPES.items())
     assert handlers["action_authorities"].owning_revision == "0003_authentication"
-    assert handlers["memory_authorities"].owning_revision == "0004_memory"
     assert task1_identity_container.revocation_processor.handlers is handlers
 
 
@@ -596,7 +595,7 @@ async def test_live_worker_runs_task1_handlers_once_without_later_schema_access(
         "provider_routes": "conservatively_settled",
         "search_capabilities": "cancelled",
         "action_authorities": "not_installed_no_authority",
-        "memory_authorities": "not_installed_no_authority",
+        "memory_authorities": "none_open",
     }
     await runtime.revocation_worker.recover_and_drain_before_ready()
     assert all(value == 1 for value in runtime.revocation_effects.counts(event.id).values())
@@ -1053,11 +1052,9 @@ def test_task1_container_requires_sqlcipher_identity_facades(
         )
 
 
-@pytest.mark.parametrize("future_revision", ["0003_authentication", "0004_memory"])
-def test_task1_container_fails_stale_action_or_memory_placeholder_readiness(
+def test_task1_container_fails_stale_action_placeholder_readiness(
     migrated_sqlcipher_engine,
     clock,
-    future_revision,
 ) -> None:
     with migrated_sqlcipher_engine.engine.begin() as connection:
         connection.exec_driver_sql(
@@ -1068,7 +1065,7 @@ def test_task1_container_fails_stale_action_or_memory_placeholder_readiness(
         )
         connection.exec_driver_sql(
             "INSERT INTO alembic_version(version_num) VALUES (?)",
-            (future_revision,),
+            ("0003_authentication",),
         )
     keys = _task1_test_keys()
     uow_factory = build_task1_sqlcipher_uow_factory(
