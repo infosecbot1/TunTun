@@ -1804,8 +1804,6 @@ async def production_container(
         configured_state_root=state_root,
         reachy=reachy,
         sqlcipher_uow_factory=async_uow_factory,
-        action_provider_registry=_TimerActionProviderRegistry(),
-        action_receipts=_UnusedActionReceipts(),
         timer_prompt_player=_UnusedTimerPromptPlayer(),
         task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
         clock=route_clock,

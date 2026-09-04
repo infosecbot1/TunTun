@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from uuid import uuid4
+from typing import cast
+from uuid import UUID, uuid4, uuid5
 
 import pytest
 from sqlalchemy.exc import IntegrityError
@@ -25,6 +26,12 @@ from tuntun_core.adapters.sqlcipher.action_repositories import (
     action_repository_facades,
 )
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+from tuntun_core.adapters.sqlcipher.subject_revocation_effect_repository import (
+    SubjectRevocationEffectRepository,
+)
+from tuntun_core.adapters.sqlcipher.subject_revocation_outbox_repository import (
+    SubjectRevocationOutboxRepository,
+)
 from tuntun_core.bootstrap.container import (
     build_task1_identity_container,
     build_task1_sqlcipher_uow_factory,
@@ -41,8 +48,13 @@ from tuntun_core.services.actions.proposals import ActionProposalService, Persis
 from tuntun_core.services.actions.provenance import ActionProposalProvenance
 from tuntun_core.services.actions.receipts import ActionReceiptAuthenticator, ActionReceiptValidator
 from tuntun_core.services.actions.validator import ActionValidator
+from tuntun_core.services.identity.subject_revocation_handlers import (
+    ActionAuthorityRevocationHandler,
+    LeaseHeartbeatRunner,
+)
 from tuntun_core.services.policy.action_registry import ActionRegistry
 from tuntun_core.services.storage_time import utc_storage
+from tuntun_core.services.transactions.identity_uow import IdentityUnitOfWorkFactory
 
 from tests.identity_support import task1_test_identity_keys
 
@@ -1225,5 +1237,153 @@ async def test_action_execution_claim_subject_revocation_preserves_send_boundary
             assert (disposed.sent_at is not None) is sent_first
             assert disposed.finished_at == _NOW + timedelta(seconds=2)
             await uow.commit()
+    finally:
+        await factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_action_authority_handler_disposes_only_revoked_subject_generation_claims(
+    migrated_sqlcipher_engine,
+    clock,
+) -> None:
+    engine = migrated_sqlcipher_engine.engine
+    clock.advance(days=8, seconds=12 * 60 * 60)
+    assert clock.now() == _NOW
+    household_id, subject_id, session_id = _seed_authority(engine)
+    other_household_id, other_subject_id, other_session_id = _seed_authority(engine)
+    selected_pending = _persisted(household_id, subject_id, session_id)
+    selected_sent = _persisted(household_id, subject_id, session_id)
+    future_generation = _persisted(household_id, subject_id, session_id)
+    unrelated_subject = _persisted(other_household_id, other_subject_id, other_session_id)
+    candidates = (
+        selected_pending,
+        selected_sent,
+        future_generation,
+        unrelated_subject,
+    )
+    factory, authentication = _claim_factory(engine)
+    try:
+        grant_ids = {
+            candidate.proposal_id: await _confirmed_consumed_grant(
+                factory,
+                authentication,
+                candidate,
+            )
+            for candidate in candidates
+        }
+        async with factory() as uow:
+            for candidate in candidates:
+                await uow.action_proposals.insert(candidate)
+            pending_claim, _ = await uow.action_execution_claims.claim(
+                proposal_id=selected_pending.proposal_id,
+                grant_id=grant_ids[selected_pending.proposal_id],
+                provider_name="cloud_provider",
+                now=_NOW,
+            )
+            sent_claim, _ = await uow.action_execution_claims.claim(
+                proposal_id=selected_sent.proposal_id,
+                grant_id=grant_ids[selected_sent.proposal_id],
+                provider_name="cloud_provider",
+                now=_NOW,
+            )
+            future_claim, _ = await uow.action_execution_claims.claim(
+                proposal_id=future_generation.proposal_id,
+                grant_id=grant_ids[future_generation.proposal_id],
+                provider_name="cloud_provider",
+                now=_NOW,
+            )
+            unrelated_claim, _ = await uow.action_execution_claims.claim(
+                proposal_id=unrelated_subject.proposal_id,
+                grant_id=grant_ids[unrelated_subject.proposal_id],
+                provider_name="cloud_provider",
+                now=_NOW,
+            )
+            await uow.action_execution_claims.mark_sent(
+                sent_claim.claim_id,
+                _NOW + timedelta(seconds=1),
+            )
+            changed = await uow.run_sync(
+                lambda tx: (
+                    tx.exec_driver_sql(
+                        "UPDATE action_proposals SET subject_authority_generation=? WHERE id=?",
+                        (8, str(future_generation.proposal_id)),
+                    ).rowcount
+                )
+            )
+            assert changed == 1
+            await uow.commit()
+        clock.advance(seconds=2)
+        identity_factory = cast(IdentityUnitOfWorkFactory, factory)
+        revocation_outbox = SubjectRevocationOutboxRepository(identity_factory)
+        revocation_effects = SubjectRevocationEffectRepository(identity_factory)
+        handler = ActionAuthorityRevocationHandler(
+            revocation_effects,
+            LeaseHeartbeatRunner(clock),
+            identity_factory,
+        )
+        async with factory() as uow:
+            event = await revocation_outbox.enqueue_in_uow(
+                uow,
+                event_key=f"subject-revoked-{subject_id}",
+                subject_id=subject_id,
+                new_authority_generation=8,
+                occurred_at=clock.now(),
+            )
+            await uow.commit()
+        assert event is not None
+        idempotency_key = uuid5(event.id, "action_authorities")
+
+        disposition = await handler.reconcile_started_once(
+            event_id=event.id,
+            subject_id=subject_id,
+            through_generation=7,
+            idempotency_key=idempotency_key,
+            lease_owner=uuid5(event.id, "lease-owner"),
+            now=clock.now(),
+        )
+
+        assert disposition == "conservatively_settled"
+        with engine.connect() as connection:
+            rows = connection.exec_driver_sql(
+                "SELECT id,proposal_id,state,finished_at FROM action_execution_claims "
+                "WHERE id IN (?,?,?,?)",
+                (
+                    str(pending_claim.claim_id),
+                    str(sent_claim.claim_id),
+                    str(future_claim.claim_id),
+                    str(unrelated_claim.claim_id),
+                ),
+            ).all()
+        states = {UUID(str(row[0])): (UUID(str(row[1])), str(row[2]), row[3]) for row in rows}
+        assert states[pending_claim.claim_id] == (
+            selected_pending.proposal_id,
+            "cancelled_subject_revoked",
+            utc_storage(clock.now()),
+        )
+        assert states[sent_claim.claim_id] == (
+            selected_sent.proposal_id,
+            "settled_subject_revoked",
+            utc_storage(clock.now()),
+        )
+        assert states[future_claim.claim_id] == (
+            future_generation.proposal_id,
+            "pending",
+            None,
+        )
+        assert states[unrelated_claim.claim_id] == (
+            unrelated_subject.proposal_id,
+            "pending",
+            None,
+        )
+        replayed = await handler._apply(
+            event.id,
+            subject_id,
+            7,
+            idempotency_key,
+        )
+        assert replayed.disposition == "conservatively_settled"
+        completed = await revocation_effects.completed(idempotency_key)
+        assert completed is not None
+        assert completed.disposition == "conservatively_settled"
     finally:
         await factory.aclose()

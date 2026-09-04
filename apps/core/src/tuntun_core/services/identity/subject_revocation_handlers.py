@@ -12,6 +12,7 @@ from tuntun_core.services.transactions.identity_uow import (
     IdentityUnitOfWork,
     IdentityUnitOfWorkFactory,
 )
+from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
 
 ALLOWED_DOWNSTREAM_DISPOSITIONS = frozenset(
     {
@@ -145,6 +146,14 @@ class SearchAttemptsRevocationPort(Protocol):
 
 class SearchRevocationUnitOfWork(IdentityUnitOfWork, Protocol):
     experimental_search_attempts: SearchAttemptsRevocationPort
+
+
+class ActionExecutionClaimsRevocationPort(Protocol):
+    async def dispose_subject_revoked(self, claim_id: UUID, now: datetime) -> object: ...
+
+
+class ActionRevocationUnitOfWork(IdentityUnitOfWork, Protocol):
+    action_execution_claims: ActionExecutionClaimsRevocationPort
 
 
 class LeaseHeartbeatRunner:
@@ -438,6 +447,58 @@ class MemoryAuthorityRevocationHandler(_OnceHandler):
         )
 
 
+class ActionAuthorityRevocationHandler(_OnceHandler):
+    family = "action_authorities"
+
+    def __init__(
+        self,
+        effects: EffectRepositoryPort,
+        heartbeats: LeaseHeartbeatRunner,
+        uow_factory: IdentityUnitOfWorkFactory,
+    ) -> None:
+        super().__init__(effects, heartbeats)
+        self._uow = uow_factory
+
+    async def _apply(
+        self,
+        event_id: UUID,
+        subject_id: UUID,
+        through_generation: int,
+        key: UUID,
+    ) -> DownstreamEffectReceipt:
+        now = self._heartbeats.now()
+        async with self._uow() as uow:
+            action_uow = cast(ActionRevocationUnitOfWork, uow)
+            claim_ids = await uow.run_sync(
+                lambda tx: _open_action_claim_ids_for_revoked_subject(
+                    tx,
+                    subject_id,
+                    through_generation,
+                )
+            )
+            disposed_states: list[str] = []
+            for claim_id in claim_ids:
+                disposed = await action_uow.action_execution_claims.dispose_subject_revoked(
+                    claim_id,
+                    now,
+                )
+                state = getattr(disposed, "state", None)
+                if type(state) is not str:
+                    raise RuntimeError("action_revocation_claim_state_invalid")
+                disposed_states.append(state)
+            await uow.commit()
+        disposition = _action_revocation_disposition(disposed_states)
+        return DownstreamEffectReceipt(
+            uuid5(key, "local-action-authority-revoked"),
+            key,
+            event_id,
+            self.family,
+            subject_id,
+            through_generation,
+            disposition,
+        )
+
+
 class NotInstalledAuthorityRevocationHandler(_OnceHandler):
     _ALLOWED = {"action_authorities": "0004_authentication", "memory_authorities": "0005_memory"}
 
@@ -477,3 +538,36 @@ class NotInstalledAuthorityRevocationHandler(_OnceHandler):
 
     def require_stage_match(self) -> None:
         self._stage.require_schema_and_facade_absent(self.family, self.owning_revision)
+
+
+def _open_action_claim_ids_for_revoked_subject(
+    tx: UnitOfWorkProtocol,
+    subject_id: UUID,
+    through_generation: int,
+) -> tuple[UUID, ...]:
+    if type(subject_id) is not UUID or type(through_generation) is not int:
+        raise TypeError("action revocation scope requires exact subject generation")
+    if through_generation < 1:
+        return ()
+    rows = tx.exec_driver_sql(
+        "SELECT claim.id FROM action_execution_claims AS claim "
+        "JOIN action_proposals AS proposal ON proposal.id=claim.proposal_id "
+        "WHERE proposal.subject_id=? "
+        "AND proposal.subject_authority_generation IS NOT NULL "
+        "AND proposal.subject_authority_generation<=? "
+        "AND claim.state IN "
+        "('pending','sent','ambiguous','cancelled_subject_revoked','settled_subject_revoked') "
+        "ORDER BY claim.created_at,claim.id",
+        (str(subject_id), through_generation),
+    ).fetchall()
+    return tuple(UUID(str(row[0])) for row in rows)
+
+
+def _action_revocation_disposition(disposed_states: list[str]) -> str:
+    if "settled_subject_revoked" in disposed_states:
+        return "conservatively_settled"
+    if "cancelled_subject_revoked" in disposed_states:
+        return "cancelled"
+    if disposed_states:
+        raise RuntimeError("action_revocation_claim_state_invalid")
+    return "none_open"

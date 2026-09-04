@@ -244,14 +244,19 @@ async def test_task1_identity_audit_rows_do_not_persist_raw_subject_identifiers(
         assert body["actor_pseudonym"].startswith("actor:pseudonym:v1:")
 
 
-def test_task1_scope_does_not_export_future_action_or_memory_facades() -> None:
+def test_task1_identity_uow_scope_does_not_export_later_action_or_memory_facades() -> None:
     repo = Path(__file__).resolve().parents[3]
     base_uow = repo / "apps/core/src/tuntun_core/services/transactions/identity_uow.py"
-    handlers = repo / "apps/core/src/tuntun_core/services/identity/subject_revocation_handlers.py"
+    base_source = base_uow.read_text(encoding="utf-8")
 
-    assert "experimental_search_attempts:" not in base_uow.read_text(encoding="utf-8")
-    assert "memory_proposals:" not in base_uow.read_text(encoding="utf-8")
-    assert "class ActionAuthorityRevocationHandler" not in handlers.read_text(encoding="utf-8")
+    for facade_name in (
+        "experimental_search_attempts:",
+        "action_proposals:",
+        "action_execution_claims:",
+        "action_receipts:",
+        "memory_proposals:",
+    ):
+        assert facade_name not in base_source
 
 
 def test_task1_identity_keys_resolve_from_secret_provider_and_reject_known_roots() -> None:
@@ -1088,6 +1093,26 @@ def test_task1_container_requires_sqlcipher_identity_facades(
             AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine),
             clock,
             _task1_test_keys(),
+        )
+
+
+def test_task1_container_rejects_ambiguous_action_authority_install_state(
+    migrated_sqlcipher_engine,
+    clock,
+) -> None:
+    keys = _task1_test_keys()
+    uow_factory = build_task1_sqlcipher_uow_factory(
+        migrated_sqlcipher_engine.engine,
+        clock,
+        keys,
+    )
+
+    with pytest.raises(TypeError, match="action authority install state must be boolean"):
+        build_task1_identity_container(
+            uow_factory,
+            clock,
+            keys,
+            action_authorities_installed=1,  # type: ignore[arg-type]
         )
 
 

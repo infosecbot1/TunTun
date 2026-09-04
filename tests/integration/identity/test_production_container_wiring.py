@@ -15,15 +15,18 @@ from alembic.config import Config
 from alembic.operations import Operations
 from alembic.runtime.migration import MigrationContext
 from tuntun_contracts.reachy import SafetyReceipt
+from tuntun_core.adapters.sqlcipher.action_proposal_crypto import ActionProposalCrypto
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
 from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
 from tuntun_core.adapters.sqlcipher.timer_repository import SqlTimerRepository
+from tuntun_core.bootstrap.action_memory import ActionMemoryRuntime, ProductionActionReceiptFactory
 from tuntun_core.bootstrap.container import ProductionContainer
 from tuntun_core.bootstrap.timers import (
-    TimerActionProviderRegistrationUnavailable,
     TimerRuntime,
     TimerRuntimeSupervisor,
 )
+from tuntun_core.services.actions.evidence import ActionSourceEvidenceService
+from tuntun_core.services.actions.provider_registry import ActionProviderRegistry
 from tuntun_core.services.actions.providers.timer import TimerLocalActionProvider
 from tuntun_core.services.auth.local import ActionAuthoritySubjectRevocationHandler
 from tuntun_core.services.budget.catalog import FxRecord, PriceCatalog, PriceRecord
@@ -32,14 +35,14 @@ from tuntun_core.services.identity.subject_revocation import (
     MemorySubjectAuthorityRevocationHandler,
 )
 from tuntun_core.services.identity.subject_revocation_handlers import (
+    ActionAuthorityRevocationHandler,
     MemoryAuthorityRevocationHandler,
-    NotInstalledAuthorityRevocationHandler,
 )
 from tuntun_core.services.providers.review import RuntimeProviderIdentity
 from tuntun_core.services.storage_time import utc_storage
 from tuntun_core.services.timers.service import TimerService
 
-from tests.identity_support import StaticTask1IdentityKeyProvider
+from tests.identity_support import StaticTask1IdentityKeyProvider, task1_test_identity_keys
 
 PROJECT_ROOT = Path(__file__).parents[3]
 
@@ -77,11 +80,6 @@ class _RuntimeProviderIdentities:
         )
 
 
-class _UnusedTimerReceipts:
-    def executed(self, proposal, *, provider_name: str):
-        raise AssertionError((proposal, provider_name))
-
-
 class _UnusedTimerPromptPlayer:
     def require_prompt(self, prompt_id: str) -> None:
         if prompt_id != "timer_due":
@@ -94,22 +92,6 @@ class _UnusedTimerPromptPlayer:
 class _MissingTimerPromptPlayer(_UnusedTimerPromptPlayer):
     def require_prompt(self, prompt_id: str) -> None:
         raise ValueError("offline prompt asset unknown")
-
-
-class _TimerProviderRegistry:
-    def __init__(self, *, registered_actions: frozenset[str] = frozenset()) -> None:
-        self.providers: list[TimerLocalActionProvider] = []
-        self.registered_actions = set(registered_actions)
-
-    def register_local(self, provider: TimerLocalActionProvider) -> None:
-        if type(provider) is not TimerLocalActionProvider:
-            raise TypeError("wrong_timer_provider_type")
-        duplicate_actions = self.registered_actions.intersection(provider.action_names)
-        if duplicate_actions:
-            names = ",".join(sorted(duplicate_actions))
-            raise RuntimeError(f"duplicate_action_provider_registration:{names}")
-        self.registered_actions.update(provider.action_names)
-        self.providers.append(provider)
 
 
 def _price_catalog() -> PriceCatalog:
@@ -181,8 +163,6 @@ def _build_production_container(
     async_uow_factory: AsyncUnitOfWorkFactory,
     clock,
     reachy: _ReachyStartupSafety | None = None,
-    action_provider_registry: _TimerProviderRegistry | None = None,
-    action_receipts: _UnusedTimerReceipts | None = None,
     timer_prompt_player: _UnusedTimerPromptPlayer | None = None,
 ) -> ProductionContainer:
     _ensure_timer_schema(async_uow_factory)
@@ -190,12 +170,6 @@ def _build_production_container(
         configured_state_root=_state_root(tmp_path),
         reachy=_ReachyStartupSafety() if reachy is None else reachy,
         sqlcipher_uow_factory=async_uow_factory,
-        action_provider_registry=(
-            _TimerProviderRegistry()
-            if action_provider_registry is None
-            else action_provider_registry
-        ),
-        action_receipts=_UnusedTimerReceipts() if action_receipts is None else action_receipts,
         timer_prompt_player=(
             _UnusedTimerPromptPlayer() if timer_prompt_player is None else timer_prompt_player
         ),
@@ -220,8 +194,8 @@ def test_production_container_build_requires_explicit_task1_key_provider() -> No
 def test_production_container_build_requires_action_registry_boundary() -> None:
     parameters = inspect.signature(ProductionContainer.build).parameters
 
-    assert parameters["action_provider_registry"].default is inspect.Parameter.empty
-    assert parameters["action_receipts"].default is inspect.Parameter.empty
+    assert "action_provider_registry" not in parameters
+    assert "action_receipts" not in parameters
     assert parameters["timer_prompt_player"].default is inspect.Parameter.empty
 
 
@@ -455,6 +429,80 @@ async def test_production_container_exposes_timer_runtime_and_startup_readiness(
 
 
 @pytest.mark.asyncio
+async def test_production_container_exposes_action_memory_runtime_and_facades(
+    migrated_sqlcipher_engine,
+    clock,
+    tmp_path: Path,
+) -> None:
+    async_uow_factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
+    production = _build_production_container(
+        tmp_path=tmp_path,
+        async_uow_factory=async_uow_factory,
+        clock=clock,
+    )
+    try:
+        keys = task1_test_identity_keys()
+        assert type(production.action_memory) is ActionMemoryRuntime
+        assert (
+            type(production.action_memory.action_proposals._source_evidence)
+            is ActionSourceEvidenceService
+        )
+        expected_crypto = ActionProposalCrypto(
+            keys.action_parameters.root_key,
+            source_key_id=keys.action_parameters.key_id,
+        )
+        assert (
+            production.action_memory.action_proposals._crypto._aead_key_id
+            == expected_crypto._aead_key_id
+        )
+        mapper_factory = production.action_memory.proposal_stager._mapper_factory
+        assert mapper_factory._root == keys.action_parameters.root_key
+        assert mapper_factory._key_id == keys.action_parameters.key_id
+        assert production.action_memory.action_provider_registry.action_names() == frozenset(
+            {"timer.create", "timer.cancel"}
+        )
+        assert (
+            production.action_memory.memory_queries._child_memory_consents
+            is production.task1_identity.identity_services.consents
+        )
+        async with async_uow_factory() as uow:
+            for facade_name in (
+                "action_proposals",
+                "action_execution_claims",
+                "action_receipts",
+            ):
+                assert hasattr(uow, facade_name), facade_name
+            await uow.rollback()
+    finally:
+        production.core_process_lease.release_after_shutdown()
+        await async_uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_production_container_installs_real_action_authority_revocation_handler(
+    migrated_sqlcipher_engine,
+    clock,
+    tmp_path: Path,
+) -> None:
+    async_uow_factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
+    production = _build_production_container(
+        tmp_path=tmp_path,
+        async_uow_factory=async_uow_factory,
+        clock=clock,
+    )
+    try:
+        assert production.task1_identity is not None
+        handler = production.task1_identity.post_commit_revocation_handlers["action_authorities"]
+        assert type(handler) is ActionAuthorityRevocationHandler
+        assert (
+            production.task1_identity.revocation_processor.handlers["action_authorities"] is handler
+        )
+    finally:
+        production.core_process_lease.release_after_shutdown()
+        await async_uow_factory.aclose()
+
+
+@pytest.mark.asyncio
 async def test_production_container_build_registers_timer_provider_once_on_action_registry(
     migrated_sqlcipher_engine,
     clock,
@@ -462,14 +510,10 @@ async def test_production_container_build_registers_timer_provider_once_on_actio
 ) -> None:
     async_uow_factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
     _ensure_timer_schema(async_uow_factory)
-    registry = _TimerProviderRegistry()
-    receipts = _UnusedTimerReceipts()
     production = ProductionContainer.build(
         configured_state_root=_state_root(tmp_path),
         reachy=_ReachyStartupSafety(),
         sqlcipher_uow_factory=async_uow_factory,
-        action_provider_registry=registry,
-        action_receipts=receipts,
         timer_prompt_player=_UnusedTimerPromptPlayer(),
         task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
         clock=clock,
@@ -480,8 +524,12 @@ async def test_production_container_build_registers_timer_provider_once_on_actio
         provider_defaults_path=_provider_defaults_path(tmp_path),
     )
     try:
-        assert len(registry.providers) == 1
-        provider = registry.providers[0]
+        assert type(production.action_memory) is ActionMemoryRuntime
+        registry = production.action_memory.action_provider_registry
+        assert type(registry) is ActionProviderRegistry
+        assert registry.action_names() == frozenset({"timer.create", "timer.cancel"})
+        assert type(production.action_memory.action_receipts) is ProductionActionReceiptFactory
+        provider = registry.get("timer.create").provider
         assert type(provider) is TimerLocalActionProvider
         assert provider.provider_name == "timer"
         assert provider.action_names == frozenset({"timer.create", "timer.cancel"})
@@ -500,15 +548,12 @@ async def test_production_build_fails_closed_before_timer_provider_without_promp
 ) -> None:
     async_uow_factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
     _ensure_timer_schema(async_uow_factory)
-    registry = _TimerProviderRegistry()
     try:
         with pytest.raises(TypeError, match="timer_prompt_player_required"):
             ProductionContainer.build(
                 configured_state_root=_state_root(tmp_path),
                 reachy=_ReachyStartupSafety(),
                 sqlcipher_uow_factory=async_uow_factory,
-                action_provider_registry=registry,
-                action_receipts=_UnusedTimerReceipts(),
                 timer_prompt_player=object(),
                 task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
                 clock=clock,
@@ -518,8 +563,6 @@ async def test_production_build_fails_closed_before_timer_provider_without_promp
                 budget_evidence=_budget_evidence(clock),
                 provider_defaults_path=_provider_defaults_path(tmp_path),
             )
-
-        assert registry.providers == []
     finally:
         await async_uow_factory.aclose()
 
@@ -532,84 +575,13 @@ async def test_production_build_fails_closed_before_registration_when_timer_prom
 ) -> None:
     async_uow_factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
     _ensure_timer_schema(async_uow_factory)
-    registry = _TimerProviderRegistry()
     try:
         with pytest.raises(ValueError, match="offline prompt asset unknown"):
             ProductionContainer.build(
                 configured_state_root=_state_root(tmp_path),
                 reachy=_ReachyStartupSafety(),
                 sqlcipher_uow_factory=async_uow_factory,
-                action_provider_registry=registry,
-                action_receipts=_UnusedTimerReceipts(),
                 timer_prompt_player=_MissingTimerPromptPlayer(),
-                task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
-                clock=clock,
-                route_authorizer=_UnusedRouteAuthorizer(),
-                price_catalog=_price_catalog(),
-                runtime_provider_identities=_RuntimeProviderIdentities(),
-                budget_evidence=_budget_evidence(clock),
-                provider_defaults_path=_provider_defaults_path(tmp_path),
-            )
-
-        assert registry.providers == []
-    finally:
-        await async_uow_factory.aclose()
-
-
-@pytest.mark.asyncio
-async def test_production_container_build_fails_closed_on_wrong_action_registry(
-    migrated_sqlcipher_engine,
-    clock,
-    tmp_path: Path,
-) -> None:
-    async_uow_factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
-    _ensure_timer_schema(async_uow_factory)
-    try:
-        with pytest.raises(
-            TimerActionProviderRegistrationUnavailable,
-            match="timer_action_provider_registry_unavailable",
-        ):
-            ProductionContainer.build(
-                configured_state_root=_state_root(tmp_path),
-                reachy=_ReachyStartupSafety(),
-                sqlcipher_uow_factory=async_uow_factory,
-                action_provider_registry=object(),
-                action_receipts=_UnusedTimerReceipts(),
-                timer_prompt_player=_UnusedTimerPromptPlayer(),
-                task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
-                clock=clock,
-                route_authorizer=_UnusedRouteAuthorizer(),
-                price_catalog=_price_catalog(),
-                runtime_provider_identities=_RuntimeProviderIdentities(),
-                budget_evidence=_budget_evidence(clock),
-                provider_defaults_path=_provider_defaults_path(tmp_path),
-            )
-    finally:
-        await async_uow_factory.aclose()
-
-
-@pytest.mark.asyncio
-async def test_production_container_build_fails_closed_on_duplicate_timer_actions(
-    migrated_sqlcipher_engine,
-    clock,
-    tmp_path: Path,
-) -> None:
-    async_uow_factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
-    _ensure_timer_schema(async_uow_factory)
-    try:
-        with pytest.raises(
-            RuntimeError,
-            match="duplicate_action_provider_registration:timer\\.create",
-        ):
-            ProductionContainer.build(
-                configured_state_root=_state_root(tmp_path),
-                reachy=_ReachyStartupSafety(),
-                sqlcipher_uow_factory=async_uow_factory,
-                action_provider_registry=_TimerProviderRegistry(
-                    registered_actions=frozenset({"timer.create"})
-                ),
-                action_receipts=_UnusedTimerReceipts(),
-                timer_prompt_player=_UnusedTimerPromptPlayer(),
                 task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
                 clock=clock,
                 route_authorizer=_UnusedRouteAuthorizer(),
@@ -838,8 +810,7 @@ async def test_production_container_installs_action_and_memory_authority_handler
         )
         post_commit_handlers = production.task1_identity.post_commit_revocation_handlers
         action_handler = post_commit_handlers["action_authorities"]
-        assert type(action_handler) is NotInstalledAuthorityRevocationHandler
-        assert action_handler.owning_revision == "0004_authentication"
+        assert type(action_handler) is ActionAuthorityRevocationHandler
         assert type(post_commit_handlers["memory_authorities"]) is MemoryAuthorityRevocationHandler
     finally:
         production.core_process_lease.release_after_shutdown()

@@ -58,6 +58,10 @@ from tuntun_core.adapters.sqlcipher.subject_revocation_outbox_repository import 
 )
 from tuntun_core.api.app import create_app
 from tuntun_core.api.dependencies import ReadinessDependency, SimulatedGuestAppDependencies
+from tuntun_core.bootstrap.action_memory import (
+    ActionMemoryRuntime,
+    build_sqlcipher_action_memory_runtime,
+)
 from tuntun_core.bootstrap.lifecycle import (
     BudgetReconciliationSupervisor,
     CoreProcessLease,
@@ -67,7 +71,6 @@ from tuntun_core.bootstrap.lifecycle import (
 )
 from tuntun_core.bootstrap.timers import (
     FixedPromptPlayerPort,
-    TimerActionProviderRegistryPort,
     TimerRuntime,
     TimerRuntimeSupervisor,
     build_sqlcipher_timer_runtime,
@@ -78,7 +81,6 @@ from tuntun_core.services.actions.parameter_binding import (
     ActionBindingVerifier,
     ActionParameterBindingVerifier,
 )
-from tuntun_core.services.actions.providers.timer import ActionReceiptFactoryPort
 from tuntun_core.services.audit.ledger import AsyncAuditLedger, AuditLedger
 from tuntun_core.services.auth.local import (
     ActionAuthoritySubjectRevocationHandler,
@@ -127,6 +129,7 @@ from tuntun_core.services.identity.subject_revocation import (
     SubjectAuthorityRevocationHandler,
 )
 from tuntun_core.services.identity.subject_revocation_handlers import (
+    ActionAuthorityRevocationHandler,
     BudgetReservationsRevocationPort,
     LeaseHeartbeatRunner,
     MemoryAuthorityRevocationHandler,
@@ -482,6 +485,7 @@ class ProductionContainer:
         "reachy_transport_lifecycle",
         "task1_identity",
         "identity_lifecycle",
+        "action_memory",
         "timer_runtime",
         "timer_lifecycle",
         "readiness_dependencies",
@@ -507,6 +511,7 @@ class ProductionContainer:
         reachy_transport_lifecycle: ProductionReachyLifecycle | None = None,
         task1_identity: Task1IdentityContainer | None = None,
         identity_lifecycle: Task1IdentityRuntimeSupervisor | None = None,
+        action_memory: ActionMemoryRuntime | None = None,
         timer_runtime: TimerRuntime | None = None,
         timer_lifecycle: TimerRuntimeSupervisor | None = None,
     ) -> None:
@@ -532,6 +537,7 @@ class ProductionContainer:
         self.reachy_transport_lifecycle = reachy_transport_lifecycle
         self.task1_identity = task1_identity
         self.identity_lifecycle = identity_lifecycle
+        self.action_memory = action_memory
         self.timer_runtime = timer_runtime
         self.timer_lifecycle = timer_lifecycle
         if (task1_identity is None) != (identity_lifecycle is None):
@@ -577,8 +583,6 @@ class ProductionContainer:
         configured_state_root: Path,
         reachy: Any,
         sqlcipher_uow_factory: AsyncUnitOfWorkFactory,
-        action_provider_registry: TimerActionProviderRegistryPort,
-        action_receipts: ActionReceiptFactoryPort,
         timer_prompt_player: FixedPromptPlayerPort,
         task1_identity_key_provider: Task1IdentityKeyProviderPort,
         clock: ClockPort,
@@ -636,6 +640,14 @@ class ProductionContainer:
                 task1_keys,
                 capability_stage=task1_capability_stage,
                 search_feature_state=task1_search_feature_state,
+                action_authorities_installed=True,
+            )
+            action_memory = build_sqlcipher_action_memory_runtime(
+                sqlcipher_uow_factory,
+                clock,
+                task1_keys,
+                identity_services=task1_identity.identity_services,
+                budget_evidence=budget_evidence,
             )
             identity_lifecycle = Task1IdentityRuntimeSupervisor(task1_identity)
             timer_runtime = build_sqlcipher_timer_runtime(
@@ -753,9 +765,9 @@ class ProductionContainer:
                 reachy_transport_lifecycle = None
             session_manager = SessionManager(turn_coordinator)
             install_timer_action_provider(
-                action_provider_registry,
+                action_memory.action_provider_registry,
                 timer_runtime,
-                action_receipts,
+                action_memory.action_receipts,
             )
             return cls(
                 core=core,
@@ -774,6 +786,7 @@ class ProductionContainer:
                 reachy_transport_lifecycle=reachy_transport_lifecycle,
                 task1_identity=task1_identity,
                 identity_lifecycle=identity_lifecycle,
+                action_memory=action_memory,
                 timer_runtime=timer_runtime,
                 timer_lifecycle=timer_lifecycle,
             )
@@ -1333,7 +1346,10 @@ def build_task1_identity_container(
     *,
     capability_stage: CapabilityStagePort | None = None,
     search_feature_state: Literal["absent", "present"] = "absent",
+    action_authorities_installed: bool = False,
 ) -> Task1IdentityContainer:
+    if type(action_authorities_installed) is not bool:
+        raise TypeError("action authority install state must be boolean")
     _require_task1_identity_facades(async_uow_factory)
     stage = (
         Task1CapabilityStage.from_uow_factory(async_uow_factory)
@@ -1371,6 +1387,21 @@ def build_task1_identity_container(
         runtime_clock,
         keys,
     )
+    action_authority_handler: _OnceHandler
+    if action_authorities_installed:
+        action_authority_handler = ActionAuthorityRevocationHandler(
+            revocation_effects,
+            revocation_heartbeats,
+            identity_uow_factory,
+        )
+    else:
+        action_authority_handler = NotInstalledAuthorityRevocationHandler(
+            revocation_effects,
+            revocation_heartbeats,
+            stage,
+            family="action_authorities",
+            owning_revision="0004_authentication",
+        )
     post_commit_revocation_handlers: dict[str, _OnceHandler] = {
         "provider_routes": ProviderRouteRevocationHandler(
             revocation_effects,
@@ -1396,13 +1427,7 @@ def build_task1_identity_container(
             capability_stage=stage,
             owning_revision=SEARCH_FEATURE_HEAD,
         ),
-        "action_authorities": NotInstalledAuthorityRevocationHandler(
-            revocation_effects,
-            revocation_heartbeats,
-            stage,
-            family="action_authorities",
-            owning_revision="0004_authentication",
-        ),
+        "action_authorities": action_authority_handler,
         "memory_authorities": MemoryAuthorityRevocationHandler(
             revocation_effects,
             revocation_heartbeats,
