@@ -443,6 +443,35 @@ def test_claim_audit_rejects_tampered_outer_expiry_projection() -> None:
     assert commitments.calls == []
 
 
+def test_claim_audit_rejects_mutated_exact_claim_before_side_effects() -> None:
+    proposal = _proposal()
+    auth = _auth(proposal)
+    claim = _claim(proposal, auth)
+    object.__setattr__(claim, "provider_name", "../hostile-provider")
+    mapper, ids, pseudonyms, commitments = _mapper()
+
+    with pytest.raises(PermissionError, match="action_claim_audit_binding_mismatch"):
+        mapper.prepared(claim, proposal, auth)
+
+    assert ids.calls == 0
+    assert pseudonyms.calls == []
+    assert commitments.calls == []
+
+
+def test_claim_audit_rejects_missing_subject_generation_projection() -> None:
+    proposal = replace(_proposal(), subject_authority_generation=None)
+    auth = _auth(proposal)
+    claim = _claim(proposal, auth)
+    mapper, ids, pseudonyms, commitments = _mapper()
+
+    with pytest.raises(PermissionError, match="action_claim_audit_binding_mismatch"):
+        mapper.prepared(claim, proposal, auth)
+
+    assert ids.calls == 0
+    assert pseudonyms.calls == []
+    assert commitments.calls == []
+
+
 @pytest.mark.parametrize("substitution", ("proposal_id", "grant_id"))
 def test_claim_audit_rejects_claim_substitution_before_side_effects(
     substitution: str,

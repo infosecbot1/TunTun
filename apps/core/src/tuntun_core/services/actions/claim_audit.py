@@ -164,6 +164,17 @@ class ActionClaimAuditMapper:
         ):
             raise PermissionError("action_claim_audit_binding_mismatch")
         try:
+            exact_claim = ActionExecutionClaim(
+                claim_id=claim.claim_id,
+                proposal_id=claim.proposal_id,
+                grant_id=claim.grant_id,
+                provider_name=claim.provider_name,
+                state=claim.state,
+                receipt_id=claim.receipt_id,
+                created_at=claim.created_at,
+                sent_at=claim.sent_at,
+                finished_at=claim.finished_at,
+            )
             exact_proposal = ValidatedActionProposal.model_validate(
                 proposal.validated.model_dump(
                     mode="python",
@@ -185,27 +196,37 @@ class ActionClaimAuditMapper:
             )
             timestamps_match = (
                 proposal.expires_at == exact_proposal.draft.expires_at
-                and proposal.created_at <= claim.created_at < exact_proposal.draft.expires_at
-                and exact_auth.consumed_at <= claim.created_at
+                and proposal.created_at <= exact_claim.created_at < exact_proposal.draft.expires_at
+                and exact_auth.consumed_at <= exact_claim.created_at
             )
             sufficient_assurance = (
                 _ASSURANCE_RANK[exact_auth.assurance] >= _ASSURANCE_RANK[required_assurance]
             )
+            generation = proposal.subject_authority_generation
+            generation_matches = (
+                exact_proposal.binding.subject_id is None and generation is None
+            ) or (
+                exact_proposal.binding.subject_id is not None
+                and type(generation) is int
+                and generation >= 1
+            )
         except (AttributeError, TypeError, ValidationError, ValueError) as exc:
             raise PermissionError("action_claim_audit_binding_mismatch") from exc
         if (
-            exact_proposal != proposal.validated
+            exact_claim != claim
+            or exact_proposal != proposal.validated
             or exact_auth != auth
             or not binding_matches
             or not timestamps_match
             or not sufficient_assurance
-            or exact_proposal.draft.proposal_id != claim.proposal_id
-            or exact_auth.grant_id != claim.grant_id
+            or not generation_matches
+            or exact_proposal.draft.proposal_id != exact_claim.proposal_id
+            or exact_auth.grant_id != exact_claim.grant_id
             or proposal.status != "pending"
             or proposal.execution_receipt_id is not None
         ):
             raise PermissionError("action_claim_audit_binding_mismatch")
-        return claim, proposal, exact_auth
+        return exact_claim, proposal, exact_auth
 
     @staticmethod
     def _require_transition(
