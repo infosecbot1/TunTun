@@ -1,0 +1,147 @@
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from uuid import uuid4
+
+import pytest
+from tuntun_contracts.actions import TimerCreateActionDraft
+from tuntun_contracts.base import Commitment
+from tuntun_contracts.memory import ProposalContext
+from tuntun_contracts.provider import ProviderResponseReceipt
+from tuntun_core.services.actions.provenance import ActionProposalProvenance
+from tuntun_core.services.providers.response_receipts import VerifiedProviderResponseReceipt
+
+_NOW = datetime(2026, 9, 4, 16, 0, tzinfo=UTC)
+
+
+def _commitment(key_id: str = "test-key") -> Commitment:
+    return Commitment(
+        algorithm="HMAC-SHA-256",
+        key_id=key_id,
+        value_b64="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    )
+
+
+def _draft() -> TimerCreateActionDraft:
+    return TimerCreateActionDraft(
+        proposal_id=uuid4(),
+        schema_version="1.0",
+        action_name="timer.create",
+        resource_type="timer",
+        resource_id=uuid4(),
+        parameters_commitment=_commitment(),
+        uncertainty_micros=0,
+        expires_at=_NOW + timedelta(minutes=5),
+        idempotency_key=uuid4(),
+        duration_seconds=60,
+        label="tea",
+    )
+
+
+def _verified() -> VerifiedProviderResponseReceipt:
+    return VerifiedProviderResponseReceipt(
+        ProviderResponseReceipt(
+            receipt_id=uuid4(),
+            request_id=uuid4(),
+            attempt_id=uuid4(),
+            authorization_id=uuid4(),
+            household_id=uuid4(),
+            subject_id=uuid4(),
+            session_id=uuid4(),
+            turn_id=uuid4(),
+            provider="openai",
+            model="gpt-5.6-sol",
+            output_schema_version="assistant-turn-v1",
+            response_commitment=_commitment("response-key"),
+            receipt_hmac_key_id="response-key",
+            receipt_hmac_b64="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            produced_at=_NOW,
+        )
+    )
+
+
+def _context(verified: VerifiedProviderResponseReceipt) -> ProposalContext:
+    receipt = verified.receipt
+    return ProposalContext(
+        household_id=receipt.household_id,
+        subject_id=receipt.subject_id,
+        actor_subject_id=receipt.subject_id,
+        session_id=receipt.session_id,
+        turn_id=receipt.turn_id,
+    )
+
+
+def test_provider_attestation_is_exact_object_scope_and_content_bound() -> None:
+    provenance = ActionProposalProvenance(b"p" * 32, key_id="provenance-key")
+    draft = _draft()
+    verified = _verified()
+    provenance.attach(draft, verified)
+
+    attestation = provenance.require_exact_draft(draft, _context(verified))
+
+    assert attestation.origin == "provider"
+    assert attestation.source_receipt_id == verified.receipt_id
+    provenance.require_persisted_attestation(attestation, draft, _context(verified))
+
+
+def test_equal_clone_without_mapper_identity_is_rejected() -> None:
+    provenance = ActionProposalProvenance(b"p" * 32, key_id="provenance-key")
+    draft = _draft()
+    verified = _verified()
+    provenance.attach(draft, verified)
+    clone = TimerCreateActionDraft.model_validate(draft.model_dump(mode="python"))
+
+    with pytest.raises(PermissionError, match="action_proposal_provenance_mismatch"):
+        provenance.require_exact_draft(clone, _context(verified))
+
+
+def test_attestation_rejects_context_or_draft_mutation() -> None:
+    provenance = ActionProposalProvenance(b"p" * 32, key_id="provenance-key")
+    draft = _draft()
+    verified = _verified()
+    context = _context(verified)
+    provenance.attach(draft, verified)
+
+    with pytest.raises(PermissionError, match="action_proposal_provenance_mismatch"):
+        provenance.require_exact_draft(
+            draft,
+            context.model_copy(update={"turn_id": uuid4()}),
+        )
+
+    object.__setattr__(draft, "label", "coffee")
+    with pytest.raises(PermissionError, match="action_proposal_provenance_mismatch"):
+        provenance.require_exact_draft(draft, context)
+
+
+def test_local_attestation_requires_explicit_server_receipt_and_origin() -> None:
+    provenance = ActionProposalProvenance(b"p" * 32, key_id="provenance-key")
+    draft = _draft()
+    verified = _verified()
+    context = _context(verified)
+    source_receipt_id = uuid4()
+
+    attestation = provenance.attach_local(
+        draft,
+        context,
+        source_receipt_id=source_receipt_id,
+        origin="local",
+    )
+
+    assert attestation.origin == "local"
+    assert attestation.source_receipt_id == source_receipt_id
+    assert provenance.require_exact_draft(draft, context) == attestation
+
+
+def test_provenance_registry_has_a_hard_capacity() -> None:
+    provenance = ActionProposalProvenance(
+        b"p" * 32,
+        key_id="provenance-key",
+        capacity=2,
+    )
+    entries = [(_draft(), _verified()) for _ in range(3)]
+    for draft, verified in entries:
+        provenance.attach(draft, verified)
+
+    with pytest.raises(PermissionError, match="action_proposal_provenance_mismatch"):
+        provenance.require_exact_draft(entries[0][0], _context(entries[0][1]))
+    assert provenance.require_exact_draft(entries[-1][0], _context(entries[-1][1]))

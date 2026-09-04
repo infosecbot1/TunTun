@@ -220,7 +220,7 @@ class ProposalMapper:
                 schema_version="1.0",
                 resource_type="timer",
                 resource_id=timer_id,
-                parameters_commitment=self._commit("action.parameters.v1", parameters),
+                parameters_commitment=self._commit("action.parameters", parameters),
                 uncertainty_micros=1_000_000 - intent.confidence_micros,
                 expires_at=self._clock.now() + timedelta(minutes=5),
                 idempotency_key=uuid4(),
@@ -237,16 +237,20 @@ class ProposalMapper:
                 session_id=session_id,
                 turn_id=turn_id,
             )
-            parameters = {"timer_id": str(timer_id)}
+            idempotency_key = uuid4()
+            parameters = {
+                "idempotency_key": str(idempotency_key),
+                "timer_id": str(timer_id),
+            }
             target_draft = TimerTargetActionDraft(
                 proposal_id=uuid4(),
                 schema_version="1.0",
                 resource_type="timer",
                 resource_id=timer_id,
-                parameters_commitment=self._commit("action.parameters.v1", parameters),
+                parameters_commitment=self._commit("action.parameters", parameters),
                 uncertainty_micros=1_000_000 - intent.confidence_micros,
                 expires_at=self._clock.now() + timedelta(minutes=5),
-                idempotency_key=uuid4(),
+                idempotency_key=idempotency_key,
                 action_name="timer.cancel",
                 timer_id=timer_id,
             )

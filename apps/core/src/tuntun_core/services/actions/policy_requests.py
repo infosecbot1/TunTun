@@ -1,0 +1,45 @@
+from __future__ import annotations
+
+from pydantic import ValidationError
+from tuntun_contracts.actions import ValidatedActionProposal
+from tuntun_contracts.policy import AuthContext, PolicyRequest
+from tuntun_core.services.policy.action_registry import ActionRegistry
+
+from .parameter_binding import ActionBindingVerifier
+
+
+class ActionPolicyRequestFactory:
+    def __init__(
+        self,
+        registry: ActionRegistry,
+        binding_verifier: ActionBindingVerifier,
+    ) -> None:
+        self._registry = registry
+        self._bindings = binding_verifier
+
+    def build(
+        self,
+        proposal: ValidatedActionProposal,
+        auth: AuthContext,
+    ) -> PolicyRequest:
+        if type(proposal) is not ValidatedActionProposal or type(auth) is not AuthContext:
+            raise PermissionError("validated_action_and_auth_required")
+        try:
+            revalidated = ValidatedActionProposal.model_validate(proposal.model_dump(mode="python"))
+        except ValidationError as exc:
+            raise PermissionError("invalid_validated_action_proposal") from exc
+        if revalidated != proposal:
+            raise PermissionError("invalid_validated_action_proposal")
+        self._bindings.require_exact(proposal.binding, auth.binding)
+        rule = self._registry.get(proposal.draft.action_name)
+        if rule is None:
+            raise PermissionError("unknown_action")
+        if proposal.binding.policy_version != rule.version:
+            raise PermissionError("policy_version_changed")
+        return PolicyRequest(
+            household_id=proposal.binding.household_id,
+            subject_id=auth.subject_id,
+            action=proposal.draft,
+            requested_risk=rule.risk,
+            assurance=auth.assurance,
+        )
