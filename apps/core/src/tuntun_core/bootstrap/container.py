@@ -13,7 +13,7 @@ from fastapi import FastAPI
 from fastapi.routing import APIRoute
 from platformdirs import user_data_path
 from sqlalchemy import Engine
-from tuntun_contracts.ports import ClockPort, RouteAuthorizerPort
+from tuntun_contracts.ports import ClockPort
 from tuntun_core.adapters.reachy.authenticated_control import AuthenticatedControlClient
 from tuntun_core.adapters.reachy.current_session import (
     CoreDisconnectSafetyFacade,
@@ -181,6 +181,7 @@ from tuntun_core.services.privacy.component_reconciliation import (
     ACK_NAMES,
     PrivacyComponentReconciler,
 )
+from tuntun_core.services.privacy.route_receipts import PrivacyRouteReceiptRepository
 from tuntun_core.services.providers.call_repository import ProviderCallRepository
 from tuntun_core.services.providers.consent_guard import ConsentEvidenceService, ConsentHmacVerifier
 from tuntun_core.services.providers.defaults import (
@@ -195,6 +196,10 @@ from tuntun_core.services.providers.review import (
     RuntimeProviderIdentityReader,
     SqlcipherCurrentProviderReviews,
 )
+from tuntun_core.services.providers.route_authorization import (
+    RouteAuthorizationService,
+    SqlRoutePrerequisites,
+)
 from tuntun_core.services.sessions.manager import SessionManager
 from tuntun_core.services.sessions.turn_coordinator import (
     OfflineActionRouterPort,
@@ -205,7 +210,10 @@ from tuntun_core.services.transactions.identity_uow import (
     IdentityUnitOfWork,
     IdentityUnitOfWorkFactory,
 )
-from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
+from tuntun_core.services.transactions.protocols import (
+    AsyncUnitOfWorkProtocol,
+    UnitOfWorkProtocol,
+)
 from tuntun_core.workers.privacy_post_response_worker import (
     PrivacyPostResponseWorker,
     PrivacyRecoveryReceiptFactory,
@@ -354,12 +362,14 @@ class CoreContainer:
         *,
         sqlcipher_uow_factory: AsyncUnitOfWorkFactory,
         clock: ClockPort,
-        route_authorizer: RouteAuthorizerPort,
+        route_authorizer: RouteAuthorizationService,
         price_catalog: PriceCatalog,
         provider_reviews: CurrentProviderReviews,
         budget_evidence: BudgetEvidenceService,
         provider_defaults: ProviderDefaultsDocumentV1,
     ) -> None:
+        if type(route_authorizer) is not RouteAuthorizationService:
+            raise TypeError("production route authorization service required")
         if type(budget_evidence) is not BudgetEvidenceService:
             raise TypeError("production budget evidence service required")
         if type(provider_defaults) is not ProviderDefaultsDocumentV1:
@@ -557,6 +567,58 @@ class Task1IdentityRuntimeSupervisor:
             raise primary
 
 
+class _SqlCurrentOwnerGuardianRouteSubjectAuthority:
+    def __init__(self, clock: ClockPort) -> None:
+        self._clock = clock
+
+    async def require_current_in_uow(
+        self,
+        uow: AsyncUnitOfWorkProtocol,
+        household_id: UUID,
+        subject_id: UUID,
+        expected_generation: int | None,
+    ) -> int:
+        generation = await cast(
+            IdentityUnitOfWork,
+            uow,
+        ).profiles.require_current_owner_guardian_generation(
+            household_id,
+            subject_id,
+            self._clock.now(),
+        )
+        if expected_generation is not None and generation != expected_generation:
+            raise PermissionError("subject_authority_generation_mismatch")
+        return generation
+
+
+def _build_production_route_authorizer(
+    *,
+    sqlcipher_uow_factory: AsyncUnitOfWorkFactory,
+    clock: ClockPort,
+    task1_identity: Task1IdentityContainer,
+    task1_keys: Task1IdentityKeyBundle,
+    runtime_provider_identities: RuntimeProviderIdentityReader,
+) -> RouteAuthorizationService:
+    privacy_receipts = PrivacyRouteReceiptRepository(
+        sqlcipher_uow_factory,
+        clock=clock,
+        receipt_hmac_root=task1_keys.receipt.root_key,
+        receipt_hmac_key_id=task1_keys.receipt.key_id,
+    )
+    prerequisites = SqlRoutePrerequisites(
+        clock,
+        _SqlCurrentOwnerGuardianRouteSubjectAuthority(clock),
+        task1_identity.identity_services.consent_hmac_verifier,
+        runtime_provider_identities,
+        privacy_receipts=privacy_receipts,
+    )
+    return RouteAuthorizationService(
+        sqlcipher_uow_factory,
+        prerequisites,
+        clock,
+    )
+
+
 class ProductionContainer:
     """Process-lifetime composition root; exactly one supervised reconciler."""
 
@@ -686,7 +748,6 @@ class ProductionContainer:
         timer_prompt_player: FixedPromptPlayerPort,
         task1_identity_key_provider: Task1IdentityKeyProviderPort,
         clock: ClockPort,
-        route_authorizer: RouteAuthorizerPort,
         price_catalog: PriceCatalog,
         runtime_provider_identities: RuntimeProviderIdentityReader,
         budget_evidence: BudgetEvidenceService,
@@ -769,6 +830,13 @@ class ProductionContainer:
             )
             provider_reviews = SqlcipherCurrentProviderReviews(
                 runtime_provider_identities,
+            )
+            route_authorizer = _build_production_route_authorizer(
+                sqlcipher_uow_factory=sqlcipher_uow_factory,
+                clock=clock,
+                task1_identity=task1_identity,
+                task1_keys=task1_keys,
+                runtime_provider_identities=runtime_provider_identities,
             )
             core = CoreContainer(
                 sqlcipher_uow_factory=sqlcipher_uow_factory,

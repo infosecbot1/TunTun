@@ -67,14 +67,6 @@ from tests.identity_support import StaticTask1IdentityKeyProvider, task1_test_id
 PROJECT_ROOT = Path(__file__).parents[3]
 
 
-class _UnusedRouteAuthorizer:
-    async def authorize(self, request):
-        raise AssertionError(f"unexpected authorization: {request!r}")
-
-    async def consume(self, authorization_id, consumption) -> None:
-        raise AssertionError((authorization_id, consumption))
-
-
 class _ReachyStartupSafety:
     def __init__(self) -> None:
         self.stopped: list[object] = []
@@ -216,7 +208,6 @@ def _build_production_container(
         ),
         task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
         clock=clock,
-        route_authorizer=_UnusedRouteAuthorizer(),
         price_catalog=_price_catalog(),
         runtime_provider_identities=_RuntimeProviderIdentities(),
         budget_evidence=_budget_evidence(clock),
@@ -582,7 +573,6 @@ async def test_production_container_build_registers_timer_provider_once_on_actio
         timer_prompt_player=_UnusedTimerPromptPlayer(),
         task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
         clock=clock,
-        route_authorizer=_UnusedRouteAuthorizer(),
         price_catalog=_price_catalog(),
         runtime_provider_identities=_RuntimeProviderIdentities(),
         budget_evidence=_budget_evidence(clock),
@@ -848,7 +838,6 @@ async def test_production_build_fails_closed_before_timer_provider_without_promp
                 timer_prompt_player=object(),
                 task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
                 clock=clock,
-                route_authorizer=_UnusedRouteAuthorizer(),
                 price_catalog=_price_catalog(),
                 runtime_provider_identities=_RuntimeProviderIdentities(),
                 budget_evidence=_budget_evidence(clock),
@@ -875,7 +864,6 @@ async def test_production_build_fails_closed_before_registration_when_timer_prom
                 timer_prompt_player=_MissingTimerPromptPlayer(),
                 task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
                 clock=clock,
-                route_authorizer=_UnusedRouteAuthorizer(),
                 price_catalog=_price_catalog(),
                 runtime_provider_identities=_RuntimeProviderIdentities(),
                 budget_evidence=_budget_evidence(clock),

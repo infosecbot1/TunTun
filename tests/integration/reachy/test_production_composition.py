@@ -321,14 +321,6 @@ class _Clock:
         return NOW
 
 
-class _RouteAuthorizer:
-    async def authorize(self, request: object) -> Any:
-        raise AssertionError(f"unexpected provider authorization: {request!r}")
-
-    async def consume(self, authorization_id: object, consumption: object) -> None:
-        raise AssertionError((authorization_id, consumption))
-
-
 class _DuplexState:
     def __init__(self, events: list[str]) -> None:
         self.events = events
@@ -1502,7 +1494,6 @@ def _build_production_container(
         timer_prompt_player=_UnusedTimerPromptPlayer(),
         task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
         clock=clock,  # type: ignore[arg-type]
-        route_authorizer=_RouteAuthorizer(),
         price_catalog=catalog,  # type: ignore[arg-type]
         runtime_provider_identities=runtime_provider_identities,  # type: ignore[arg-type]
         budget_evidence=budget_evidence,  # type: ignore[arg-type]

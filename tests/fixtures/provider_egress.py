@@ -48,12 +48,15 @@ from tuntun_core.services.providers.redaction_repository import (
     RedactionReceiptRepository,
 )
 from tuntun_core.services.providers.redactor import Redactor
-from tuntun_core.services.providers.route_authorization import RouteAuthorizationEnvelopeV1
+from tuntun_core.services.providers.route_authorization import (
+    RouteAuthorizationEnvelopeV1,
+    RouteAuthorizationService,
+)
 from tuntun_core.services.providers.route_verifier import authorization_from_request
 from tuntun_core.services.storage_time import utc_storage
 from tuntun_testing.fake_clock import FakeClock
 
-from tests.fixtures.provider_routes import RouteDatabase
+from tests.fixtures.provider_routes import PrerequisitesFake, RouteDatabase
 from tests.identity_support import StaticTask1IdentityKeyProvider
 
 pytest_plugins = ("tests.fixtures.provider_routes", "tests.fixtures.budget")
@@ -107,6 +110,39 @@ def _other_commitment(label: str) -> Commitment:
         _KEY_ID,
         "provider.request.test-mutation",
         canonical_mapping_bytes({"label": label}),
+    )
+
+
+def _request_from_route(route: RouteAuthorization) -> RouteAuthorizationRequest:
+    return RouteAuthorizationRequest(
+        request_id=route.request_id,
+        attempt_id=route.attempt_id,
+        purpose=route.purpose,
+        household_id=route.household_id,
+        subject_id=route.subject_id,
+        session_id=route.session_id,
+        turn_id=route.turn_id,
+        provider=route.provider,
+        model=route.model,
+        request_commitment=route.request_commitment,
+        max_input_bytes=route.max_input_bytes,
+        max_input_units=route.max_input_units,
+        privacy_receipt_id=route.privacy_receipt_id,
+        consent_receipt_ids=route.consent_receipt_ids,
+        budget_reservation_id=route.budget_reservation_id,
+        maximum_sensitivity=route.maximum_sensitivity,
+    )
+
+
+def _route_authorization_service_for_fixture(
+    factory: AsyncUnitOfWorkFactory,
+    clock: FakeClock,
+    route: RouteAuthorization,
+) -> RouteAuthorizationService:
+    return RouteAuthorizationService(
+        factory,
+        PrerequisitesFake(_request_from_route(route)),
+        clock,
     )
 
 
@@ -1769,12 +1805,16 @@ async def production_core_container(
         catalog,
         provider_reviews,
         budget_evidence,
-        seed_response_scope=False,
+        seed_response_scope=True,
     )
     return CoreContainer(
         sqlcipher_uow_factory=async_uow_factory,
         clock=route_clock,
-        route_authorizer=BoundAuthorizerFake(context),
+        route_authorizer=_route_authorization_service_for_fixture(
+            async_uow_factory,
+            route_clock,
+            context.route,
+        ),
         price_catalog=catalog,
         provider_reviews=provider_reviews,
         budget_evidence=budget_evidence,
@@ -1799,7 +1839,6 @@ async def production_container(
     state_root.chmod(0o700)
     provider_defaults_path = _copy_provider_defaults_to_private_path(tmp_path)
     reachy = _ProductionReachySafety()
-    route_authorizer = DeferredBoundAuthorizerFake()
     container = ProductionContainer.build(
         configured_state_root=state_root,
         reachy=reachy,
@@ -1807,7 +1846,6 @@ async def production_container(
         timer_prompt_player=_UnusedTimerPromptPlayer(),
         task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
         clock=route_clock,
-        route_authorizer=route_authorizer,
         price_catalog=catalog,
         runtime_provider_identities=runtime_provider_identities,
         budget_evidence=budget_evidence,
@@ -1822,7 +1860,6 @@ async def production_container(
             budget_evidence,
             seed_response_scope=True,
         )
-        route_authorizer.bind(context)
         yield _ProductionContainerCase(container, context, reachy)
     finally:
         container.core_process_lease.release_after_shutdown()
