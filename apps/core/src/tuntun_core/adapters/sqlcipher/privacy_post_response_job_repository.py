@@ -789,19 +789,26 @@ class PrivacyPostResponseJobRepository:
 
     async def pending_components(
         self,
-        job_id: UUID,
+        claim: PrivacyPostResponseJobClaim,
+        now: datetime,
     ) -> tuple[PrivacyPostResponseComponentRow, ...]:
-        _require_uuid_value(job_id, "privacy job id must be exact UUID")
+        _require_claim(claim)
+        now_utc = _canonical_utc(now)
         committed = False
         async with self._uow_factory() as uow:
             try:
+                live = await uow.run_sync(
+                    lambda transaction: _claim_is_live(transaction, claim, now_utc)
+                )
+                if not live:
+                    raise PrivacyJobLeaseLost("privacy_job_claim_lost")
                 rows = await uow.run_sync(
                     lambda transaction: tuple(
                         _row_dict(row) or {}
                         for row in transaction.exec_driver_sql(
                             "SELECT * FROM privacy_post_response_component_jobs "
                             "WHERE privacy_job_id=? AND state='pending'",
-                            (str(job_id),),
+                            (str(claim.job.job_id),),
                         ).fetchall()
                     )
                 )
@@ -813,7 +820,7 @@ class PrivacyPostResponseJobRepository:
                         )
                     )
                 except PrivacyJobCorrupt as error:
-                    await _quarantine_corrupt_job(uow, str(job_id), error)
+                    await _quarantine_corrupt_job(uow, claim.job.job_id, error)
                     await uow.commit()
                     committed = True
                     raise

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import AsyncIterator, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal, cast
@@ -381,7 +381,9 @@ async def test_insert_once_loads_content_minimized_parent_and_components_idempot
         draft.activation_receipt_id
     )
     duplicate = await privacy_database.repository.insert_once(draft)
-    pending_components = await privacy_database.repository.pending_components(draft.job_id)
+    claim = await privacy_database.repository.claim_next(NOW)
+    assert claim is not None
+    pending_components = await privacy_database.repository.pending_components(claim, NOW)
 
     assert inserted == loaded == loaded_by_receipt == duplicate
     assert inserted.activation is draft.activation
@@ -411,7 +413,6 @@ async def test_insert_once_canonicalizes_valid_missing_ack_order(
     assert draft.missing_ack_codes == ("reachy", "tts")
 
     inserted = await privacy_database.repository.insert_once(draft)
-    pending_components = await privacy_database.repository.pending_components(draft.job_id)
     duplicate = await privacy_database.repository.insert_once(
         _draft(
             12,
@@ -423,6 +424,9 @@ async def test_insert_once_canonicalizes_valid_missing_ack_order(
             authority_generation=draft.authority_generation,
         )
     )
+    claim = await privacy_database.repository.claim_next(NOW)
+    assert claim is not None
+    pending_components = await privacy_database.repository.pending_components(claim, NOW)
 
     assert inserted == duplicate
     assert inserted.missing_ack_codes == ("reachy", "tts")
@@ -481,6 +485,9 @@ async def test_load_and_pending_components_quarantine_malformed_component_keys(
     await privacy_database.repository.insert_once(pending_draft)
     await privacy_database.repository.insert_once(load_draft)
     await privacy_database.repository.insert_once(receipt_draft)
+    pending_claim = await privacy_database.repository.claim_next(NOW)
+    assert pending_claim is not None
+    assert pending_claim.job.job_id == pending_draft.job_id
     _tamper_component_key(privacy_database.engine, pending_draft.job_id, "reachy", "tampered-key")
     _tamper_component_key(privacy_database.engine, load_draft.job_id, "tts", "tampered-key-2")
     _tamper_component_key(
@@ -491,12 +498,12 @@ async def test_load_and_pending_components_quarantine_malformed_component_keys(
     )
 
     with pytest.raises(PrivacyJobCorrupt, match="privacy_component_idempotency_key_corrupt"):
-        await privacy_database.repository.pending_components(pending_draft.job_id)
+        await privacy_database.repository.pending_components(pending_claim, NOW)
     first_quarantine = _job_row(privacy_database.engine, pending_draft.job_id)
     assert first_quarantine["state"] == "failed_corrupt"
     assert first_quarantine["last_error"] == "privacy_component_idempotency_key_corrupt"
-    with pytest.raises(PrivacyJobCorrupt, match="privacy_component_idempotency_key_corrupt"):
-        await privacy_database.repository.pending_components(pending_draft.job_id)
+    with pytest.raises(PrivacyJobLeaseLost, match="privacy_job_claim_lost"):
+        await privacy_database.repository.pending_components(pending_claim, NOW)
     assert _job_row(privacy_database.engine, pending_draft.job_id) == first_quarantine
 
     with pytest.raises(PrivacyJobCorrupt, match="privacy_component_idempotency_key_corrupt"):
@@ -751,6 +758,68 @@ async def test_stale_claim_cannot_mutate_components_effects_completion_or_retry(
             "worker_error:late",
             NOW + timedelta(seconds=31),
         )
+
+
+@pytest.mark.asyncio
+async def test_pending_components_requires_live_claim_owner_fence_and_unexpired_lease(
+    privacy_database: PrivacyDatabase,
+) -> None:
+    draft = _draft(19, missing_ack_codes=("reachy", "tts"))
+    await privacy_database.repository.insert_once(draft)
+    claim = await privacy_database.repository.claim_next(NOW)
+    assert claim is not None
+
+    pending = await privacy_database.repository.pending_components(
+        claim,
+        claim.leased_until - timedelta(microseconds=1),
+    )
+
+    assert tuple(component.component_code for component in pending) == ("reachy", "tts")
+    assert tuple(component.idempotency_key for component in pending) == (
+        privacy_component_idempotency_key(draft.job_id, "reachy"),
+        privacy_component_idempotency_key(draft.job_id, "tts"),
+    )
+    with pytest.raises(PrivacyJobLeaseLost, match="privacy_job_claim_lost"):
+        await privacy_database.repository.pending_components(
+            replace(claim, owner=UUID(int=91_001)),
+            NOW,
+        )
+    with pytest.raises(PrivacyJobLeaseLost, match="privacy_job_claim_lost"):
+        await privacy_database.repository.pending_components(
+            replace(claim, fence=claim.fence + 1),
+            NOW,
+        )
+    with pytest.raises(PrivacyJobLeaseLost, match="privacy_job_claim_lost"):
+        await privacy_database.repository.pending_components(claim, claim.leased_until)
+    with pytest.raises(PrivacyJobLeaseLost, match="privacy_job_claim_lost"):
+        await privacy_database.repository.pending_components(
+            claim,
+            claim.leased_until + timedelta(microseconds=1),
+        )
+
+
+@pytest.mark.asyncio
+async def test_pending_components_rejects_recovered_claim_but_allows_new_claim(
+    privacy_database: PrivacyDatabase,
+) -> None:
+    draft = _draft(20, missing_ack_codes=("graph",))
+    await privacy_database.repository.insert_once(draft)
+    stale_claim = await privacy_database.repository.claim_next(NOW)
+    assert stale_claim is not None
+    recovery_time = stale_claim.leased_until
+
+    assert await privacy_database.repository.recover_stale(recovery_time) == 1
+    new_claim = await privacy_database.repository.claim_next(recovery_time)
+    assert new_claim is not None
+    assert new_claim.job.job_id == draft.job_id
+    assert new_claim.owner != stale_claim.owner
+    assert new_claim.fence == stale_claim.fence + 1
+
+    with pytest.raises(PrivacyJobLeaseLost, match="privacy_job_claim_lost"):
+        await privacy_database.repository.pending_components(stale_claim, recovery_time)
+
+    pending = await privacy_database.repository.pending_components(new_claim, recovery_time)
+    assert tuple(component.component_code for component in pending) == ("graph",)
 
 
 @pytest.mark.asyncio
