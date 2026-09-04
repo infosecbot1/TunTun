@@ -27,6 +27,20 @@ Run the Edge simulator directly. This command reserves stdout for binary PTT fra
 
 Unsupported cells fail with `unsupported-talk-mode` before Keychain, budget, audio, network, SSH, or simulator process effects.
 
+## Task 6 OpenAI Gate Snapshot
+
+The Step 1 OpenAI API/SDK refresh was recorded on 2026-09-04 in `docs/provider-sources/openai-2026-08-27.md`. It is a runbook decision only: no live API calls, no secrets, no dependency changes, and no cloud mode enablement were performed.
+
+Keep `live-cloud/simulated` unavailable until the later Task 6 tests prove the exact source-reviewed provider shapes:
+
+- STT: `/v1/audio/transcriptions`, `gpt-transcribe`, bounded WAV input, JSON transcript response, fail-closed provider-reported exact duration usage pending official-doc or owner-capture proof of the exact `gpt-transcribe` usage shape, and no diarization/timestamps/logprobs/chunking/translation/Realtime path.
+- Reasoning: `/v1/responses`, `gpt-5.6-sol`, `store=false`, structured output, explicit no-tool payload, bounded timeout, standard-cost service tier rather than an implicit `auto` tier, and a prompt-cache gate because `store=false` alone does not close prompt-cache retention/cost.
+- TTS: `/v1/audio/speech`, `tts-1`, `voice="alloy"`, NFC input at or below 4,096 characters, `response_format="pcm"`, default audio stream, request-bound exact character accounting, and no `instructions`.
+
+Fail closed before any live smoke if the current official OpenAI docs or owner-retained capture do not prove request-based TTS raw PCM as exactly `s16le`, 24,000 Hz, mono, `interleaved=False`, raw container. Startup must reject any drift from the Task 3 source format before Keychain access, budget reservation, network, or playback.
+
+Step 2 must also prove `max_retries=0`, bounded per-request timeouts for STT/Responses/TTS, no redirects, no ambient OpenAI base URL or proxy override, no SDK debug logging via `OPENAI_LOG`, empty transport hooks unless reviewed, and the locked `openai==2.54.0`/`httpx==0.28.1` client path actually honoring those settings. Live reasoning additionally requires fail-closed evidence of ZDR/MAM, a documented cache-disable request shape, or explicit owner acceptance and accounting of possible encrypted prompt-cache KV retention for up to 24 hours and cache-write pricing.
+
 ## Terminal Toggle
 
 The Core terminal adapter reads one byte at a time while temporarily placing the terminal in cbreak mode. Space toggles `START` then `SUBMIT`; Escape emits `CANCEL`; every other byte is ignored. Repeated Space bytes inside the local debounce interval are ignored. The adapter does not use key-up events, Accessibility APIs, platform keyboard hooks, or key logging, and restores the previous terminal mode in `finally` after success, timeout, error, or Ctrl-C.
