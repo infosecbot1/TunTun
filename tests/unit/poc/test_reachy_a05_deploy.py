@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from uuid import UUID
 
 import pytest
-from tuntun_contracts.base import canonical_bytes
+from tuntun_contracts.base import canonical_bytes, canonical_mapping_bytes
 from tuntun_contracts.poc.framing import PttInputMode
 from tuntun_core.adapters.reachy.commissioning import ReachyA05StateStatus
 from tuntun_core.adapters.reachy.deploy_a05 import (
@@ -23,10 +23,38 @@ from tuntun_core.adapters.reachy.ssh_forced import (
     SshDispatchReconciliationResult,
 )
 
-from tests.fixtures.reachy_a05_commissioning import deployment_for_status, valid_commissioning_state
+from tests.fixtures.reachy_a05_commissioning import (
+    deployment_for_status as _fixture_deployment_for_status,
+)
+from tests.fixtures.reachy_a05_commissioning import valid_commissioning_state
 
 OPERATION_ID = UUID("71000000-0000-4000-8000-000000000001")
-BUNDLE_SHA256 = "b" * 64
+TEST_MANIFEST_BYTES = b"{}"
+TEST_MANIFEST_RECORD: dict[str, object] = {
+    "path": "manifest.json",
+    "size": len(TEST_MANIFEST_BYTES),
+    "sha256": hashlib.sha256(TEST_MANIFEST_BYTES).hexdigest(),
+    "executable": False,
+}
+BUNDLE_SHA256 = hashlib.sha256(
+    canonical_mapping_bytes(
+        {
+            "schema_version": "tuntun.reachy-a05-bundle.v1",
+            "manifest_sha256": TEST_MANIFEST_RECORD["sha256"],
+            "artifacts": [TEST_MANIFEST_RECORD],
+        }
+    )
+).hexdigest()
+
+
+def deployment_for_status(**kwargs: object):
+    deployment = _fixture_deployment_for_status(**kwargs)
+    status = kwargs["status"]
+    if status is ReachyA05StateStatus.STAGED:
+        return deployment.model_copy(update={"staged_bundle_sha256": BUNDLE_SHA256})
+    if status is ReachyA05StateStatus.ACTIVE:
+        return deployment.model_copy(update={"active_bundle_sha256": BUNDLE_SHA256})
+    return deployment
 
 
 class _RecordingBridge:
@@ -210,17 +238,11 @@ def _descriptor(
             "commissioning_state_sha256": commissioning_state_sha256,
             "runtime_inventory_sha256": runtime_inventory_sha256,
             "dispatcher_sha256": dispatcher_sha256,
-            "artifact_bytes_sha256": hashlib.sha256(b"{}").hexdigest(),
+            "archive_sha256": hashlib.sha256(TEST_MANIFEST_BYTES).hexdigest(),
+            "artifact_bytes_sha256": hashlib.sha256(TEST_MANIFEST_BYTES).hexdigest(),
             "stage_payload": {
                 "bundle_sha256": BUNDLE_SHA256,
-                "artifacts": [
-                    {
-                        "path": "manifest.json",
-                        "size": 2,
-                        "sha256": "2" * 64,
-                        "executable": False,
-                    }
-                ],
+                "artifacts": [dict(TEST_MANIFEST_RECORD)],
             },
         }
     )

@@ -76,12 +76,18 @@ def test_build_bundle_is_deterministic_and_contains_only_two_project_wheels(
     )
 
     assert first.archive_bytes == second.archive_bytes
-    assert first.bundle_sha256 == hashlib.sha256(first.archive_bytes).hexdigest()
+    assert first.bundle_sha256 == _dispatch_bundle_sha256(first.stage_payload["artifacts"])
     assert first.stage_payload["bundle_sha256"] == first.bundle_sha256
+    assert first.descriptor.bundle_sha256 == first.bundle_sha256
+    assert first.descriptor.archive_sha256 == hashlib.sha256(first.archive_bytes).hexdigest()
+    assert (
+        first.descriptor.artifact_bytes_sha256 == hashlib.sha256(first.artifact_bytes).hexdigest()
+    )
 
     with zipfile.ZipFile(BytesIO(first.archive_bytes)) as archive:
         assert archive.namelist() == [
             "manifest.json",
+            "bin/python",
             "wheels/tuntun_contracts-0.1.0.dev0-py3-none-any.whl",
             "wheels/tuntun_edge-0.1.0.dev0-py3-none-any.whl",
         ]
@@ -90,15 +96,12 @@ def test_build_bundle_is_deterministic_and_contains_only_two_project_wheels(
     assert manifest["artifacts"] == first.stage_payload["artifacts"][1:]
     assert manifest == {
         "artifacts": manifest["artifacts"],
-        "capability_report_sha256": CAPABILITY_SHA256,
-        "commissioning_state_sha256": COMMISSIONING_SHA256,
-        "dispatcher_sha256": DISPATCHER_SHA256,
-        "runtime_inventory_sha256": RUNTIME_SHA256,
+        "entrypoint": ["bin/python", "-m", "tuntun_edge.cli.ptt"],
         "schema_version": "tuntun.reachy-a05-bundle-manifest.v1",
-        "source_commit": SOURCE_COMMIT,
     }
     assert [artifact["path"] for artifact in first.stage_payload["artifacts"]] == [
         "manifest.json",
+        "bin/python",
         "wheels/tuntun_contracts-0.1.0.dev0-py3-none-any.whl",
         "wheels/tuntun_edge-0.1.0.dev0-py3-none-any.whl",
     ]
@@ -107,6 +110,18 @@ def test_build_bundle_is_deterministic_and_contains_only_two_project_wheels(
 
 def archive_canonical_manifest_bytes(manifest: dict[str, object]) -> bytes:
     return json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _dispatch_bundle_sha256(artifacts: object) -> str:
+    assert isinstance(artifacts, list)
+    manifest_record = artifacts[0]
+    assert isinstance(manifest_record, dict)
+    descriptor = {
+        "schema_version": "tuntun.reachy-a05-bundle.v1",
+        "manifest_sha256": manifest_record["sha256"],
+        "artifacts": artifacts,
+    }
+    return hashlib.sha256(archive_canonical_manifest_bytes(descriptor)).hexdigest()
 
 
 def test_bundle_rejects_native_or_support_wheel_members_before_archive(

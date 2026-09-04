@@ -11,6 +11,7 @@ import stat
 import sys
 import threading
 import time
+import zipfile
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -30,6 +31,7 @@ from tuntun_core.adapters.reachy.commissioning import (  # type: ignore[import-u
 )
 
 import scripts.reachy_a05_forced_dispatcher as dispatcher
+from scripts.build_reachy_a05_bundle import build_reachy_a05_bundle
 
 PREFIX = Struct(">I")
 COMMISSIONING_ID = UUID("60000000-0000-4000-8000-000000000001")
@@ -189,6 +191,28 @@ def _artifact(
     )
 
 
+def _builder_wheel_bytes(distribution: str) -> bytes:
+    output = io.BytesIO()
+    wheel_metadata = (
+        b"Wheel-Version: 1.0\nGenerator: tuntun-test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+    )
+    with zipfile.ZipFile(output, "w") as archive:
+        archive.writestr(f"{distribution}-0.1.0.dev0.dist-info/WHEEL", wheel_metadata)
+        archive.writestr(f"{distribution}/__init__.py", b"")
+        if distribution == "tuntun_edge":
+            archive.writestr("tuntun_edge/cli/__init__.py", b"")
+            archive.writestr("tuntun_edge/cli/ptt.py", b"def main():\n    return None\n")
+    return output.getvalue()
+
+
+def _write_builder_wheels(tmp_path: Path) -> tuple[Path, Path]:
+    contracts = tmp_path / "tuntun_contracts-0.1.0.dev0-py3-none-any.whl"
+    edge = tmp_path / "tuntun_edge-0.1.0.dev0-py3-none-any.whl"
+    contracts.write_bytes(_builder_wheel_bytes("tuntun_contracts"))
+    edge.write_bytes(_builder_wheel_bytes("tuntun_edge"))
+    return contracts, edge
+
+
 def _bundle_payload(
     *,
     entrypoint: tuple[str, ...] = ("bin/python", "-m", "tuntun_edge.cli.ptt"),
@@ -248,6 +272,82 @@ def _read_state(root: Path) -> dict[str, Any]:
     assert isinstance(decoded, dict)
     assert canonical_bytes(ReachyA05RemoteStateV1.model_validate_json(raw)) == raw
     return decoded
+
+
+def test_builder_stage_payload_is_directly_dispatchable_by_real_dispatcher(
+    tmp_path: Path,
+) -> None:
+    root = _fresh_root(tmp_path)
+    contracts, edge = _write_builder_wheels(tmp_path)
+    bundle = build_reachy_a05_bundle(
+        wheel_paths=(contracts, edge),
+        source_commit="a" * 40,
+        capability_report_sha256="6" * 64,
+        commissioning_state_sha256="7" * 64,
+        runtime_inventory_sha256="4" * 64,
+        dispatcher_sha256=dispatcher.current_dispatcher_sha256(),
+    )
+
+    staged = _send(
+        root,
+        _request("stage", expected_generation=1, payload=bundle.stage_payload),
+        artifact_bytes=bundle.artifact_bytes,
+    )
+    assert staged["state_generation"] == 2
+    assert staged["status"] == "staged"
+    assert staged["payload"] == {
+        "active_bundle_sha256": None,
+        "staged_bundle_sha256": bundle.bundle_sha256,
+    }
+
+    activated = _send(
+        root,
+        _request(
+            "activate",
+            expected_generation=2,
+            payload={"bundle_sha256": bundle.bundle_sha256},
+        ),
+    )
+    assert activated["state_generation"] == 3
+    assert activated["status"] == "active"
+    assert activated["payload"] == {
+        "active_bundle_sha256": bundle.bundle_sha256,
+        "staged_bundle_sha256": None,
+    }
+
+    handoffs: list[tuple[str, ...]] = []
+    ready = _send(
+        root,
+        _request(
+            "run_ptt",
+            expected_generation=3,
+            payload={"turn_id": str(TURN_ID), "input_mode": "reachy_local"},
+        ),
+        exec_handoff=lambda argv, _fd: handoffs.append(argv),
+    )
+    assert ready["state_generation"] == 3
+    assert ready["status"] == "active"
+    assert ready["payload"] == {"input_mode": "reachy_local", "ready": True}
+    assert handoffs == [
+        (
+            str(root / "generations" / bundle.bundle_sha256 / "bin" / "python"),
+            "-m",
+            "tuntun_edge.cli.ptt",
+            "--turn-id",
+            str(TURN_ID),
+            "--input-mode",
+            "reachy_local",
+        )
+    ]
+
+    resumed_stage = _send(
+        root,
+        _request("stage", expected_generation=1, payload=bundle.stage_payload),
+        artifact_bytes=bundle.artifact_bytes,
+    )
+    assert resumed_stage["state_generation"] == 3
+    assert resumed_stage["status"] == "active"
+    assert _read_state(root)["deployment"]["active_bundle_sha256"] == bundle.bundle_sha256
 
 
 def test_status_ignores_stale_generation_but_authenticates_and_returns_commitments(

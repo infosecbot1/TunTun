@@ -158,7 +158,7 @@ class ReachyLocalSdkAdapter:
             recording_stopped=recording_stopped is True,
             playback_stopped=playback_stopped is True,
             motion_stopped=all(movement_stops)
-            and not any(movement.status == "running" for movement in remaining),
+            and all(movement.status == "idle" for movement in remaining),
             audio_reactive_disabled=audio_reactive_disabled is True,
             owned_buffers_cleared=owned_buffers_cleared is True,
         )

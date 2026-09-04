@@ -21,6 +21,25 @@ DESCRIPTOR_SCHEMA_VERSION: Final = "tuntun.reachy-a05-bundle.v1"
 PROJECT_DISTRIBUTIONS: Final = ("tuntun_contracts", "tuntun_edge")
 NATIVE_SUFFIXES: Final = (".so", ".dylib", ".pyd", ".dll")
 FIXED_ZIP_DATE: Final = (1980, 1, 1, 0, 0, 0)
+ENTRYPOINT: Final = ("bin/python", "-m", "tuntun_edge.cli.ptt")
+LAUNCHER_BYTES: Final = b"""#!/usr/bin/env python3
+from __future__ import annotations
+
+import runpy
+import sys
+
+
+def main() -> None:
+    if len(sys.argv) < 3 or sys.argv[1] != "-m":
+        raise SystemExit(64)
+    module = sys.argv[2]
+    sys.argv = [module, *sys.argv[3:]]
+    runpy.run_module(module, run_name="__main__", alter_sys=True)
+
+
+if __name__ == "__main__":
+    main()
+"""
 
 
 class ReachyA05BundleBuildError(ValueError):
@@ -76,14 +95,11 @@ def build_reachy_a05_bundle(
 ) -> ReachyA05BundleArchive:
     wheels = _load_project_wheels(wheel_paths)
     wheel_records = [wheel.record for wheel in wheels]
+    launcher_record = _artifact_record(ENTRYPOINT[0], LAUNCHER_BYTES, executable=True)
     manifest: dict[str, object] = {
         "schema_version": SCHEMA_VERSION,
-        "source_commit": source_commit,
-        "capability_report_sha256": capability_report_sha256,
-        "commissioning_state_sha256": commissioning_state_sha256,
-        "runtime_inventory_sha256": runtime_inventory_sha256,
-        "dispatcher_sha256": dispatcher_sha256,
-        "artifacts": wheel_records,
+        "entrypoint": list(ENTRYPOINT),
+        "artifacts": [launcher_record, *wheel_records],
     }
     try:
         manifest_bytes = canonical_mapping_bytes(manifest)
@@ -91,16 +107,18 @@ def build_reachy_a05_bundle(
         raise ReachyA05BundleBuildError from None
     dispatch_artifacts = [
         _artifact_record("manifest.json", manifest_bytes),
+        launcher_record,
         *wheel_records,
     ]
-    artifact_bytes = b"".join((manifest_bytes, *(wheel.body for wheel in wheels)))
+    artifact_bytes = b"".join((manifest_bytes, LAUNCHER_BYTES, *(wheel.body for wheel in wheels)))
     archive_bytes = _zip_archive(
         (
-            ("manifest.json", manifest_bytes),
-            *((wheel.archive_path, wheel.body) for wheel in wheels),
+            ("manifest.json", manifest_bytes, False),
+            (ENTRYPOINT[0], LAUNCHER_BYTES, True),
+            *((wheel.archive_path, wheel.body, False) for wheel in wheels),
         )
     )
-    bundle_sha256 = hashlib.sha256(archive_bytes).hexdigest()
+    bundle_sha256 = _dispatch_bundle_sha256(dispatch_artifacts)
     descriptor = ReachyA05BundleDescriptor.model_validate(
         {
             "schema_version": DESCRIPTOR_SCHEMA_VERSION,
@@ -110,6 +128,7 @@ def build_reachy_a05_bundle(
             "commissioning_state_sha256": commissioning_state_sha256,
             "runtime_inventory_sha256": runtime_inventory_sha256,
             "dispatcher_sha256": dispatcher_sha256,
+            "archive_sha256": hashlib.sha256(archive_bytes).hexdigest(),
             "artifact_bytes_sha256": hashlib.sha256(artifact_bytes).hexdigest(),
             "stage_payload": {
                 "bundle_sha256": bundle_sha256,
@@ -198,22 +217,37 @@ def _unsafe_archive_name(name: str) -> bool:
     )
 
 
-def _artifact_record(path: str, body: bytes) -> dict[str, object]:
+def _artifact_record(path: str, body: bytes, *, executable: bool = False) -> dict[str, object]:
     return {
         "path": path,
         "size": len(body),
         "sha256": hashlib.sha256(body).hexdigest(),
-        "executable": False,
+        "executable": executable,
     }
 
 
-def _zip_archive(members: Iterable[tuple[str, bytes]]) -> bytes:
+def _dispatch_bundle_sha256(artifacts: list[dict[str, object]]) -> str:
+    if not artifacts or artifacts[0].get("path") != "manifest.json":
+        raise ReachyA05BundleBuildError
+    descriptor = {
+        "schema_version": DESCRIPTOR_SCHEMA_VERSION,
+        "manifest_sha256": artifacts[0]["sha256"],
+        "artifacts": artifacts,
+    }
+    try:
+        raw = canonical_mapping_bytes(descriptor)
+    except Exception:
+        raise ReachyA05BundleBuildError from None
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _zip_archive(members: Iterable[tuple[str, bytes, bool]]) -> bytes:
     output = BytesIO()
     with zipfile.ZipFile(output, mode="w", compression=zipfile.ZIP_STORED) as archive:
-        for name, body in members:
+        for name, body, executable in members:
             info = zipfile.ZipInfo(name, date_time=FIXED_ZIP_DATE)
             info.compress_type = zipfile.ZIP_STORED
-            info.external_attr = 0o100644 << 16
+            info.external_attr = (0o100700 if executable else 0o100644) << 16
             archive.writestr(info, body)
     return output.getvalue()
 

@@ -199,6 +199,8 @@ def verify_reachy_a05_evidence(
         and evidence.active_state_generation != expected_active_state_generation
     ):
         raise ReachyA05EvidenceError
+    if _has_contradictory_limitations(evidence):
+        raise ReachyA05EvidenceError
     missing = _missing_gates(evidence)
     physical_ready = not any(
         gate
@@ -211,7 +213,7 @@ def verify_reachy_a05_evidence(
         }
         for gate in missing
     )
-    complete = physical_ready and not missing
+    complete = physical_ready and not missing and not evidence.limitations
     if require_physical and not physical_ready:
         raise ReachyA05EvidenceError
     if require_complete and expected_active_state_generation is None:
@@ -267,6 +269,27 @@ def _missing_gates(evidence: ReachyA05EvidenceV1) -> tuple[str, ...]:
     if evidence.daemon_health != "passed":
         missing.append("daemon_health")
     return tuple(missing)
+
+
+def _has_contradictory_limitations(evidence: ReachyA05EvidenceV1) -> bool:
+    limitations = set(evidence.limitations)
+    if "physical_gate_not_run" in limitations and not _has_not_run_physical_gate(evidence):
+        return True
+    if "live_cloud_gate_not_run" in limitations and evidence.live_cloud != "not_run":
+        return True
+    if "removal_pending" in limitations and evidence.removal != "not_run":
+        return True
+    return "decommission_pending" in limitations and evidence.decommission != "not_run"
+
+
+def _has_not_run_physical_gate(evidence: ReachyA05EvidenceV1) -> bool:
+    return (
+        evidence.media_eof == "not_run"
+        or evidence.core_abort == "not_run"
+        or evidence.terminal_cancel == "not_run"
+        or evidence.local_cancel == "not_run"
+        or len(evidence.stop_records) == 0
+    )
 
 
 def _is_sha256(value: object) -> bool:

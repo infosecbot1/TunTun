@@ -254,8 +254,6 @@ class ReachyClient:
                 continue
         receipt = barrier.result()
         self.last_caller_cancellations = caller_cancellations
-        if caller_cancellations:
-            raise asyncio.CancelledError
         return receipt
 
     async def _stop_all_once(self, turn_id: UUID | None) -> SafetyReceipt:

@@ -229,6 +229,46 @@ def test_complete_evidence_requires_active_state_generation_binding() -> None:
             verify_reachy_a05_evidence(canonical_bytes(evidence), **kwargs)
 
 
+@pytest.mark.parametrize(
+    "limitation",
+    (
+        "physical_gate_not_run",
+        "live_cloud_gate_not_run",
+        "removal_pending",
+        "decommission_pending",
+    ),
+)
+def test_complete_evidence_rejects_pending_or_not_run_limitations(limitation: str) -> None:
+    records = _passed_stop_records()
+    contradictory = _partial_evidence(
+        media_eof="passed",
+        core_abort="passed",
+        terminal_cancel="passed",
+        local_cancel="passed",
+        stop_records=records,
+        stop_statistics=ReachyA05StopStatisticsV1.from_records(records),
+        language_outcomes={"english": "passed", "hindi": "passed", "hinglish": "passed"},
+        live_cloud="passed",
+        removal="passed",
+        decommission="passed",
+        daemon_health="passed",
+        active_state_generation=ACTIVE_STATE_GENERATION,
+        limitations=[limitation],
+    )
+
+    with pytest.raises(ReachyA05EvidenceError, match="^reachy-a05-evidence-rejected$"):
+        verify_reachy_a05_evidence(
+            canonical_bytes(contradictory),
+            expected_source_commit=SOURCE_COMMIT,
+            expected_bundle_sha256=BUNDLE_SHA256,
+            expected_capability_report_sha256=CAPABILITY_SHA256,
+            expected_commissioning_state_sha256=COMMISSIONING_SHA256,
+            expected_runtime_inventory_sha256=RUNTIME_SHA256,
+            expected_active_state_generation=ACTIVE_STATE_GENERATION,
+            require_complete=True,
+        )
+
+
 def test_evidence_rejects_private_identifiers_and_free_form_fields() -> None:
     raw = json.loads(canonical_bytes(_partial_evidence()))
     raw["hostname"] = "reachy-private-host"

@@ -29,6 +29,7 @@ class _SdkDouble:
         independent_stop: bool = True,
         new_capture_rejected: bool = True,
         owned_buffers_cleared: bool = True,
+        remaining_movements: Sequence[ReachyMovement] | None = None,
     ) -> None:
         self.connection_mode = "localhost_only"
         self.runtime = valid_runtime()
@@ -37,6 +38,7 @@ class _SdkDouble:
         self.independent_stop = independent_stop
         self.new_capture_rejected = new_capture_rejected
         self.owned_buffers_cleared = owned_buffers_cleared
+        self.remaining_movements = () if remaining_movements is None else tuple(remaining_movements)
         self.calls: list[str] = []
         self.movements = (
             ReachyMovement(uuid="arm-left", status="running"),
@@ -81,7 +83,7 @@ class _SdkDouble:
 
     async def reinventory_movements(self) -> Sequence[ReachyMovement]:
         self.calls.append("reinventory_movements")
-        return ()
+        return self.remaining_movements
 
     async def clear_owned_buffers(self) -> bool:
         self.calls.append("clear_owned_buffers")
@@ -170,6 +172,16 @@ async def test_cleanup_receipt_derives_capture_rejection_and_buffer_clear_facts(
     assert receipt.owned_buffers_cleared is False
     assert "reject_new_capture" in sdk.calls
     assert "clear_owned_buffers" in sdk.calls
+
+
+@pytest.mark.asyncio
+async def test_cleanup_receipt_treats_unknown_remaining_movement_as_not_terminal_safe() -> None:
+    sdk = _SdkDouble(remaining_movements=(ReachyMovement(uuid="mystery-servo", status="unknown"),))
+
+    receipt = await ReachyLocalSdkAdapter(sdk, expected_runtime=valid_runtime()).cleanup_once()
+
+    assert receipt.motion_stopped is False
+    assert receipt.complete is False
 
 
 @pytest.mark.asyncio

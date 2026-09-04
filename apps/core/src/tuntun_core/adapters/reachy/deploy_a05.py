@@ -31,6 +31,7 @@ Sha256 = Annotated[str, Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{
 CommitSha = Annotated[str, Field(min_length=40, max_length=40, pattern=r"^[0-9a-f]{40}$")]
 _OPERATION_NAMESPACE = UUID("2c3347ab-ed30-5602-b672-8958fe6ba057")
 _MAX_MUTATING_DISPATCH_ATTEMPTS = 2
+_BUNDLE_DESCRIPTOR_SCHEMA_VERSION = "tuntun.reachy-a05-bundle.v1"
 
 
 class ReachyA05DeploymentError(PermissionError):
@@ -90,6 +91,10 @@ class ReachyA05StagePayload(ContractModel):
             ],
         }
 
+    @property
+    def dispatch_bundle_sha256(self) -> str:
+        return _stage_payload_bundle_sha256(self)
+
 
 class ReachyA05BundleDescriptor(ContractModel):
     schema_version: Literal["tuntun.reachy-a05-bundle.v1"]
@@ -99,6 +104,7 @@ class ReachyA05BundleDescriptor(ContractModel):
     commissioning_state_sha256: Sha256
     runtime_inventory_sha256: Sha256
     dispatcher_sha256: Sha256
+    archive_sha256: Sha256
     artifact_bytes_sha256: Sha256
     stage_payload: dict[str, object]
 
@@ -115,7 +121,10 @@ class ReachyA05BundleDescriptor(ContractModel):
     @model_validator(mode="after")
     def bundle_matches_stage_payload(self) -> ReachyA05BundleDescriptor:
         payload = ReachyA05StagePayload.model_validate(self.stage_payload)
-        if payload.bundle_sha256 != self.bundle_sha256:
+        if (
+            payload.bundle_sha256 != self.bundle_sha256
+            or payload.dispatch_bundle_sha256 != self.bundle_sha256
+        ):
             raise ValueError("bundle digest mismatch")
         return self
 
@@ -453,6 +462,24 @@ def _child_operation_id(parent: UUID, verb: DispatchVerb, bundle_sha256: str) ->
         _OPERATION_NAMESPACE,
         f"tuntun.reachy-a05.deploy.v1:{parent}:{verb.value}:{bundle_sha256}",
     )
+
+
+def _stage_payload_bundle_sha256(payload: ReachyA05StagePayload) -> str:
+    artifacts = [
+        artifact.model_dump(mode="python", warnings="error") for artifact in payload.artifacts
+    ]
+    if not artifacts or artifacts[0].get("path") != "manifest.json":
+        raise ValueError("bundle manifest artifact missing")
+    descriptor = {
+        "schema_version": _BUNDLE_DESCRIPTOR_SCHEMA_VERSION,
+        "manifest_sha256": artifacts[0]["sha256"],
+        "artifacts": artifacts,
+    }
+    try:
+        raw = canonical_mapping_bytes(descriptor)
+    except Exception:
+        raise ValueError("invalid bundle descriptor") from None
+    return hashlib.sha256(raw).hexdigest()
 
 
 def _is_sha256(value: object) -> bool:

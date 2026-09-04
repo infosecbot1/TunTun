@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import hashlib
+import stat
+import zipfile
 from collections.abc import Callable
 from enum import StrEnum
+from io import BytesIO
 from pathlib import Path
 from typing import Annotated
 
@@ -133,12 +136,36 @@ def _load_bundle_descriptor(bundle: Path) -> ReachyA05BundleDescriptor:
         bundle_bytes = bundle.read_bytes()
         raw = Path(str(bundle) + ".json").read_bytes()
         descriptor = ReachyA05BundleDescriptor.model_validate_json(raw, strict=True)
-        if hashlib.sha256(bundle_bytes).hexdigest() != descriptor.bundle_sha256:
-            raise ValueError("bundle digest mismatch")
+        _require_bundle_archive_matches_descriptor(bundle_bytes, descriptor)
         return descriptor
     except Exception:
         typer.echo("reachy-a05-bundle-rejected", err=True)
         raise typer.Exit(code=70) from None
+
+
+def _require_bundle_archive_matches_descriptor(
+    bundle_bytes: bytes,
+    descriptor: ReachyA05BundleDescriptor,
+) -> None:
+    if hashlib.sha256(bundle_bytes).hexdigest() != descriptor.archive_sha256:
+        raise ValueError("bundle archive digest mismatch")
+    stage_payload = descriptor.parsed_stage_payload
+    artifact_bytes: list[bytes] = []
+    with zipfile.ZipFile(BytesIO(bundle_bytes)) as archive:
+        paths = [artifact.path for artifact in stage_payload.artifacts]
+        if archive.namelist() != paths:
+            raise ValueError("bundle archive members mismatch")
+        for artifact in stage_payload.artifacts:
+            info = archive.getinfo(artifact.path)
+            expected_mode = 0o100700 if artifact.executable else 0o100644
+            if stat.S_IMODE(info.external_attr >> 16) != stat.S_IMODE(expected_mode):
+                raise ValueError("bundle archive mode mismatch")
+            raw = archive.read(artifact.path)
+            if len(raw) != artifact.size or hashlib.sha256(raw).hexdigest() != artifact.sha256:
+                raise ValueError("bundle archive artifact mismatch")
+            artifact_bytes.append(raw)
+    if hashlib.sha256(b"".join(artifact_bytes)).hexdigest() != descriptor.artifact_bytes_sha256:
+        raise ValueError("bundle artifact stream mismatch")
 
 
 def _physical_supervision_required() -> None:

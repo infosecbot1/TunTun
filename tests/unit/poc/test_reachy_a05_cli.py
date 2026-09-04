@@ -1,47 +1,58 @@
 from __future__ import annotations
 
-import hashlib
 import json
+import zipfile
+from io import BytesIO
 from pathlib import Path
 
-from tuntun_core.adapters.reachy.deploy_a05 import ReachyA05BundleDescriptor
 from tuntun_core.cli.main import app
 from typer.testing import CliRunner
+
+from scripts.build_reachy_a05_bundle import build_reachy_a05_bundle
+
+
+def _wheel_bytes(distribution: str) -> bytes:
+    output = BytesIO()
+    wheel_metadata = (
+        b"Wheel-Version: 1.0\nGenerator: tuntun-test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+    )
+    with zipfile.ZipFile(output, "w") as archive:
+        archive.writestr(f"{distribution}-0.1.0.dev0.dist-info/WHEEL", wheel_metadata)
+        archive.writestr(f"{distribution}/__init__.py", b"")
+    return output.getvalue()
+
+
+def _write_project_wheels(tmp_path: Path) -> tuple[Path, Path]:
+    contracts = tmp_path / "tuntun_contracts-0.1.0.dev0-py3-none-any.whl"
+    edge = tmp_path / "tuntun_edge-0.1.0.dev0-py3-none-any.whl"
+    contracts.write_bytes(_wheel_bytes("tuntun_contracts"))
+    edge.write_bytes(_wheel_bytes("tuntun_edge"))
+    return contracts, edge
+
+
+def _write_bundle(tmp_path: Path) -> tuple[Path, str]:
+    contracts, edge = _write_project_wheels(tmp_path)
+    built = build_reachy_a05_bundle(
+        wheel_paths=(contracts, edge),
+        source_commit="a" * 40,
+        capability_report_sha256="c" * 64,
+        commissioning_state_sha256="d" * 64,
+        runtime_inventory_sha256="e" * 64,
+        dispatcher_sha256="f" * 64,
+    )
+    bundle = tmp_path / "reachy-a05-bundle.zip"
+    bundle.write_bytes(built.archive_bytes)
+    Path(str(bundle) + ".json").write_text(
+        json.dumps(built.descriptor.model_dump(mode="python"), sort_keys=True),
+        encoding="utf-8",
+    )
+    return bundle, built.bundle_sha256
 
 
 def test_reachy_deploy_a05_dry_run_inspects_bundle_without_physical_claim(
     tmp_path: Path,
 ) -> None:
-    bundle = tmp_path / "reachy-a05-bundle.zip"
-    bundle.write_bytes(b"synthetic bundle")
-    bundle_sha256 = hashlib.sha256(bundle.read_bytes()).hexdigest()
-    descriptor = ReachyA05BundleDescriptor.model_validate(
-        {
-            "schema_version": "tuntun.reachy-a05-bundle.v1",
-            "bundle_sha256": bundle_sha256,
-            "source_commit": "a" * 40,
-            "capability_report_sha256": "c" * 64,
-            "commissioning_state_sha256": "d" * 64,
-            "runtime_inventory_sha256": "e" * 64,
-            "dispatcher_sha256": "f" * 64,
-            "artifact_bytes_sha256": "1" * 64,
-            "stage_payload": {
-                "bundle_sha256": bundle_sha256,
-                "artifacts": [
-                    {
-                        "path": "manifest.json",
-                        "size": 2,
-                        "sha256": "2" * 64,
-                        "executable": False,
-                    }
-                ],
-            },
-        }
-    )
-    Path(str(bundle) + ".json").write_text(
-        json.dumps(descriptor.model_dump(mode="python"), sort_keys=True),
-        encoding="utf-8",
-    )
+    bundle, bundle_sha256 = _write_bundle(tmp_path)
 
     result = CliRunner().invoke(app, ["reachy", "deploy-a05", "--bundle", str(bundle), "--dry-run"])
 
@@ -53,35 +64,11 @@ def test_reachy_deploy_a05_dry_run_inspects_bundle_without_physical_claim(
 def test_reachy_deploy_a05_dry_run_rejects_descriptor_archive_digest_mismatch(
     tmp_path: Path,
 ) -> None:
-    bundle = tmp_path / "reachy-a05-bundle.zip"
-    bundle.write_bytes(b"synthetic bundle")
-    descriptor = ReachyA05BundleDescriptor.model_validate(
-        {
-            "schema_version": "tuntun.reachy-a05-bundle.v1",
-            "bundle_sha256": "b" * 64,
-            "source_commit": "a" * 40,
-            "capability_report_sha256": "c" * 64,
-            "commissioning_state_sha256": "d" * 64,
-            "runtime_inventory_sha256": "e" * 64,
-            "dispatcher_sha256": "f" * 64,
-            "artifact_bytes_sha256": "1" * 64,
-            "stage_payload": {
-                "bundle_sha256": "b" * 64,
-                "artifacts": [
-                    {
-                        "path": "manifest.json",
-                        "size": 2,
-                        "sha256": "2" * 64,
-                        "executable": False,
-                    }
-                ],
-            },
-        }
-    )
-    Path(str(bundle) + ".json").write_text(
-        json.dumps(descriptor.model_dump(mode="python"), sort_keys=True),
-        encoding="utf-8",
-    )
+    bundle, _bundle_sha256 = _write_bundle(tmp_path)
+    descriptor_path = Path(str(bundle) + ".json")
+    descriptor = json.loads(descriptor_path.read_text(encoding="utf-8"))
+    descriptor["archive_sha256"] = "0" * 64
+    descriptor_path.write_text(json.dumps(descriptor, sort_keys=True), encoding="utf-8")
 
     result = CliRunner().invoke(app, ["reachy", "deploy-a05", "--bundle", str(bundle), "--dry-run"])
 
