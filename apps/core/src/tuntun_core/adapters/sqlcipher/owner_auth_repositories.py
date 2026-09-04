@@ -296,6 +296,7 @@ def _claim_matches_prepared(
     grant_id: UUID,
     provider_name: str,
     receipt_id: UUID | None,
+    allow_in_flight: bool,
 ) -> bool:
     row = _row_dict(
         tx.exec_driver_sql(
@@ -322,6 +323,11 @@ def _claim_matches_prepared(
             ),
             "action execution claim row state is invalid",
         )
+        unreceipted_states = (
+            frozenset({"pending", "sent", "ambiguous"})
+            if allow_in_flight
+            else frozenset({"pending"})
+        )
         return (
             _row_uuid(row, "proposal_id") == proposal_id
             and _row_uuid(row, "grant_id") == grant_id
@@ -329,7 +335,7 @@ def _claim_matches_prepared(
             and (
                 (
                     receipt_id is None
-                    and stored_state in {"pending", "sent", "ambiguous"}
+                    and stored_state in unreceipted_states
                     and stored_receipt_id is None
                 )
                 or (
@@ -413,7 +419,13 @@ def _require_datetime(value: object, label: str) -> datetime:
     return value
 
 
-def _require_prepared_unexpired(record: PreparedMutationRecord, now: datetime) -> None:
+def _require_prepared_started(record: PreparedMutationRecord, now: datetime) -> None:
+    if now < record.created_at:
+        raise PermissionError("prepared_mutation_not_yet_active")
+
+
+def _require_prepared_active(record: PreparedMutationRecord, now: datetime) -> None:
+    _require_prepared_started(record, now)
     if record.expires_at <= now:
         raise PermissionError("prepared_mutation_expired")
 
@@ -490,7 +502,7 @@ class SqlPreparedMutationRepository:
         if type(record) is not PreparedMutationRecord:
             raise TypeError("prepared mutation record must be exact")
         now = _require_datetime(now, "prepared mutation observation time")
-        _require_prepared_unexpired(record, now)
+        _require_prepared_active(record, now)
         changed = await self._uow.run_sync(lambda tx: _insert_prepared(tx, record))
         if changed == 1:
             return record
@@ -509,7 +521,7 @@ class SqlPreparedMutationRepository:
             raise PermissionError("prepared_mutation_proposal_conflict") from None
         if existing != record:
             raise PermissionError("prepared_mutation_scope_conflict")
-        _require_prepared_unexpired(existing, now)
+        _require_prepared_active(existing, now)
         return existing
 
     async def lock_by_scope(
@@ -521,7 +533,7 @@ class SqlPreparedMutationRepository:
     ) -> PreparedMutationRecord:
         now = _require_datetime(now, "prepared mutation observation time")
         record = await self._lock_by_scope_raw(admin_session_id, idempotency_key)
-        _require_prepared_unexpired(record, now)
+        _require_prepared_active(record, now)
         return record
 
     async def _lock_by_scope_raw(
@@ -552,7 +564,7 @@ class SqlPreparedMutationRepository:
     ) -> PreparedMutationRecord:
         now = _require_datetime(now, "prepared mutation observation time")
         record = await self._lock_by_proposal_raw(proposal_id)
-        _require_prepared_unexpired(record, now)
+        _require_prepared_active(record, now)
         return record
 
     async def _lock_by_proposal_raw(self, proposal_id: UUID) -> PreparedMutationRecord:
@@ -582,7 +594,7 @@ class SqlPreparedMutationRepository:
         record = await self._lock_by_scope_raw(admin_session_id, idempotency_key)
         if record.id != prepared_mutation_id:
             raise PermissionError("prepared_mutation_scope_conflict")
-        _require_prepared_unexpired(record, now)
+        _require_prepared_active(record, now)
         return record
 
     async def mark_external_pending_in_uow(
@@ -601,7 +613,7 @@ class SqlPreparedMutationRepository:
         if type(provider_name) is not str or not 1 <= len(provider_name) <= 128:
             raise TypeError("provider name must be bounded text")
         current = await self._lock(prepared_mutation_id)
-        _require_prepared_unexpired(current, now)
+        _require_prepared_active(current, now)
         if current.state == "external_pending":
             expected = replace(
                 current,
@@ -611,7 +623,11 @@ class SqlPreparedMutationRepository:
             )
             if current != expected:
                 raise PermissionError("prepared_mutation_external_mismatch")
-            if not await self._claim_matches_current(current, receipt_id=None):
+            if not await self._claim_matches_current(
+                current,
+                receipt_id=None,
+                allow_in_flight=True,
+            ):
                 raise PermissionError("prepared_mutation_claim_mismatch")
             return current
         if current.state != "open":
@@ -624,6 +640,7 @@ class SqlPreparedMutationRepository:
                 provider_name=provider_name,
             ),
             receipt_id=None,
+            allow_in_flight=False,
         ):
             raise PermissionError("prepared_mutation_claim_mismatch")
         changed = await self._uow.run_sync(
@@ -661,17 +678,19 @@ class SqlPreparedMutationRepository:
         executed_at = _require_datetime(executed_at, "executed timestamp")
         now = _require_datetime(now, "prepared mutation observation time")
         current = await self._lock(prepared_mutation_id)
-        _require_prepared_unexpired(current, now)
-        _require_execution_order(current, executed_at=executed_at, now=now)
         if current.state == "executed":
+            _require_prepared_started(current, now)
             if current.grant_id != grant_id:
                 raise PermissionError("prepared_mutation_grant_mismatch")
             if current.receipt_id != receipt_id:
                 raise PermissionError("prepared_mutation_receipt_mismatch")
             if current.executed_at != executed_at:
                 raise PermissionError("prepared_mutation_execution_mismatch")
+            _require_execution_order(current, executed_at=executed_at, now=now)
             await self._require_receipt_bound(current, grant_id, receipt_id)
             return current
+        _require_prepared_active(current, now)
+        _require_execution_order(current, executed_at=executed_at, now=now)
         if current.state not in {"open", "external_pending"}:
             raise PermissionError("prepared_mutation_not_open")
         if current.grant_id not in {None, grant_id}:
@@ -716,6 +735,7 @@ class SqlPreparedMutationRepository:
         record: PreparedMutationRecord,
         *,
         receipt_id: UUID | None,
+        allow_in_flight: bool = False,
     ) -> bool:
         grant_id = record.grant_id
         claim_id = record.claim_id
@@ -730,6 +750,7 @@ class SqlPreparedMutationRepository:
                 grant_id=grant_id,
                 provider_name=provider_name,
                 receipt_id=receipt_id,
+                allow_in_flight=allow_in_flight,
             )
         )
 
