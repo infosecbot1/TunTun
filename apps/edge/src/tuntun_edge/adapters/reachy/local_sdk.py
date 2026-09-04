@@ -147,7 +147,7 @@ class ReachyLocalSdkAdapter:
             movements = tuple(await self._sdk.enumerate_movements())
             movement_stops: list[bool] = []
             for movement in movements:
-                if movement.status == "running":
+                if movement.status != "idle":
                     movement_stops.append(await self._sdk.stop_movement(movement.uuid))
             remaining = tuple(await self._sdk.reinventory_movements())
             owned_buffers_cleared = await self._sdk.clear_owned_buffers()

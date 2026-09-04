@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 import pytest
@@ -29,7 +29,9 @@ class _SdkDouble:
         independent_stop: bool = True,
         new_capture_rejected: bool = True,
         owned_buffers_cleared: bool = True,
+        initial_movements: Sequence[ReachyMovement] | None = None,
         remaining_movements: Sequence[ReachyMovement] | None = None,
+        stop_results: Mapping[str, bool] | None = None,
     ) -> None:
         self.connection_mode = "localhost_only"
         self.runtime = valid_runtime()
@@ -38,11 +40,16 @@ class _SdkDouble:
         self.independent_stop = independent_stop
         self.new_capture_rejected = new_capture_rejected
         self.owned_buffers_cleared = owned_buffers_cleared
+        self.stop_results = {} if stop_results is None else dict(stop_results)
         self.remaining_movements = () if remaining_movements is None else tuple(remaining_movements)
         self.calls: list[str] = []
-        self.movements = (
-            ReachyMovement(uuid="arm-left", status="running"),
-            ReachyMovement(uuid="head", status="running"),
+        self.movements = tuple(
+            initial_movements
+            if initial_movements is not None
+            else (
+                ReachyMovement(uuid="arm-left", status="running"),
+                ReachyMovement(uuid="head", status="running"),
+            )
         )
 
     async def observe_controller(self) -> _ControllerObservation:
@@ -79,7 +86,7 @@ class _SdkDouble:
 
     async def stop_movement(self, movement_uuid: str) -> bool:
         self.calls.append(f"stop_movement:{movement_uuid}")
-        return True
+        return self.stop_results.get(movement_uuid, True)
 
     async def reinventory_movements(self) -> Sequence[ReachyMovement]:
         self.calls.append("reinventory_movements")
@@ -182,6 +189,55 @@ async def test_cleanup_receipt_treats_unknown_remaining_movement_as_not_terminal
 
     assert receipt.motion_stopped is False
     assert receipt.complete is False
+
+
+@pytest.mark.asyncio
+async def test_cleanup_stops_initial_unknown_before_accepting_empty_reinventory() -> None:
+    sdk = _SdkDouble(
+        initial_movements=(ReachyMovement(uuid="mystery-servo", status="unknown"),),
+        remaining_movements=(),
+    )
+
+    receipt = await ReachyLocalSdkAdapter(sdk, expected_runtime=valid_runtime()).cleanup_once()
+
+    assert receipt.motion_stopped is True
+    assert receipt.complete is True
+    assert "stop_movement:mystery-servo" in sdk.calls
+
+
+@pytest.mark.asyncio
+async def test_cleanup_stops_running_and_unknown_but_not_idle_movements() -> None:
+    sdk = _SdkDouble(
+        initial_movements=(
+            ReachyMovement(uuid="arm-left", status="running"),
+            ReachyMovement(uuid="torso", status="idle"),
+            ReachyMovement(uuid="head", status="unknown"),
+        ),
+        remaining_movements=(),
+    )
+
+    receipt = await ReachyLocalSdkAdapter(sdk, expected_runtime=valid_runtime()).cleanup_once()
+
+    assert receipt.motion_stopped is True
+    assert receipt.complete is True
+    assert "stop_movement:arm-left" in sdk.calls
+    assert "stop_movement:head" in sdk.calls
+    assert "stop_movement:torso" not in sdk.calls
+
+
+@pytest.mark.asyncio
+async def test_cleanup_keeps_receipt_incomplete_when_unknown_stop_fails() -> None:
+    sdk = _SdkDouble(
+        initial_movements=(ReachyMovement(uuid="mystery-servo", status="unknown"),),
+        remaining_movements=(),
+        stop_results={"mystery-servo": False},
+    )
+
+    receipt = await ReachyLocalSdkAdapter(sdk, expected_runtime=valid_runtime()).cleanup_once()
+
+    assert receipt.motion_stopped is False
+    assert receipt.complete is False
+    assert "stop_movement:mystery-servo" in sdk.calls
 
 
 @pytest.mark.asyncio
