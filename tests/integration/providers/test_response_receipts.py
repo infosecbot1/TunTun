@@ -154,6 +154,49 @@ async def test_persisted_response_receipt_can_be_reverified_in_caller_transactio
 
 
 @pytest.mark.asyncio
+async def test_persisted_response_receipt_rebinds_exact_turn_in_caller_transaction(
+    response_receipt_case,
+) -> None:
+    case = response_receipt_case
+    receipt = await case.receipt_service.record(
+        case.route,
+        case.assistant_turn,
+        provider_usage_receipt_id=case.provider_response.provider_usage_receipt_id,
+    )
+
+    async with case.factory() as uow:
+        verified = await case.receipt_service.require_exact_turn_in_uow(
+            uow,
+            receipt.receipt_id,
+            case.route,
+            case.assistant_turn,
+        )
+        assert verified.receipt == receipt
+        with pytest.raises(PermissionError, match="provider_response_receipt_commitment"):
+            await case.receipt_service.require_exact_turn_in_uow(
+                uow,
+                receipt.receipt_id,
+                case.route,
+                case.assistant_turn.model_copy(update={"answer_text": "changed"}),
+            )
+        with pytest.raises(PermissionError, match="provider_response_receipt_binding"):
+            await case.receipt_service.require_exact_turn_in_uow(
+                uow,
+                receipt.receipt_id,
+                case.route.model_copy(update={"request_id": uuid4()}),
+                case.assistant_turn,
+            )
+        with pytest.raises(PermissionError, match="provider_response_receipt_binding"):
+            await case.receipt_service.require_exact_turn_in_uow(
+                uow,
+                receipt.receipt_id,
+                case.route.model_copy(update={"purpose": "cloud_tts"}),
+                case.assistant_turn,
+            )
+        await uow.rollback()
+
+
+@pytest.mark.asyncio
 async def test_task15_normalization_accepts_real_production_response_receipt_service(
     response_receipt_case,
 ) -> None:

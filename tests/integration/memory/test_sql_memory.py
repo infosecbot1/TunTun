@@ -4,6 +4,7 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Protocol, cast
 from uuid import UUID, uuid4
 
@@ -37,6 +38,7 @@ from tuntun_contracts.memory import (
     WorkingContent,
 )
 from tuntun_contracts.policy import AssuranceLevel, AuthContext
+from tuntun_contracts.provider import ProviderResponseReceipt, RouteAuthorization
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
 from tuntun_core.adapters.sqlcipher.connection import open_sqlcipher
 from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
@@ -48,6 +50,10 @@ from tuntun_core.services.identity.runtime import HmacReceiptSigner
 from tuntun_core.services.identity.subject_revocation import MemorySubjectAuthorityRevocationHandler
 from tuntun_core.services.memory import local as memory_local
 from tuntun_core.services.memory.local import LocalMemoryProposalService
+from tuntun_core.services.providers.output_pipeline import OutputContext, ValidatedAssistantOutput
+from tuntun_core.services.providers.output_validator import AssistantTurn
+from tuntun_core.services.providers.proposal_staging import AssistantProposalStager
+from tuntun_core.services.providers.response_receipts import VerifiedProviderResponseReceipt
 from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
 from tuntun_core.services.transactions.identity_uow import IdentityUnitOfWork
 from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
@@ -856,6 +862,201 @@ async def test_memory_proposal_service_approves_and_rejects_with_identity_gates(
                 proposal_id=wrong_subject.draft.proposal_id,
             ),
         )
+
+
+@pytest.mark.asyncio
+async def test_memory_proposal_stage_in_uow_obeys_caller_commit_boundary(
+    memory_database: _MemoryDatabase,
+) -> None:
+    factory = _uow_factory(memory_database)
+    service = LocalMemoryProposalService(factory, _repository(memory_database), _Clock())
+    draft = _draft()
+
+    async with factory() as uow:
+        staged = await service.stage_in_uow(uow, draft, _context())
+        in_transaction = await uow.run_sync(
+            lambda tx: tx.exec_driver_sql(
+                "SELECT count(*) FROM memory_proposals WHERE proposal_id=?",
+                (str(draft.proposal_id),),
+            ).scalar_one()
+        )
+        await uow.rollback()
+
+    with memory_database.engine.connect() as connection:
+        after_rollback = connection.exec_driver_sql(
+            "SELECT count(*) FROM memory_proposals WHERE proposal_id=?",
+            (str(draft.proposal_id),),
+        ).scalar_one()
+
+    async with factory() as uow:
+        repeated = await service.stage_in_uow(uow, draft, _context())
+        await uow.commit()
+
+    with memory_database.engine.connect() as connection:
+        after_commit = connection.exec_driver_sql(
+            "SELECT count(*) FROM memory_proposals WHERE proposal_id=?",
+            (str(draft.proposal_id),),
+        ).scalar_one()
+
+    assert staged == repeated
+    assert in_transaction == 1
+    assert after_rollback == 0
+    assert after_commit == 1
+
+
+@pytest.mark.asyncio
+async def test_memory_proposal_stage_rejects_changed_idempotent_replay(
+    memory_database: _MemoryDatabase,
+) -> None:
+    factory = _uow_factory(memory_database)
+    service = LocalMemoryProposalService(factory, _repository(memory_database), _Clock())
+    draft = _draft()
+
+    await service.stage(draft, _context())
+
+    with pytest.raises(PermissionError, match="memory proposal idempotency conflict"):
+        await service.stage(
+            draft.model_copy(update={"reason": "different provider output"}),
+            _context(),
+        )
+
+
+@pytest.mark.asyncio
+async def test_assistant_proposal_stager_rolls_back_real_memory_stage_on_action_failure(
+    memory_database: _MemoryDatabase,
+) -> None:
+    factory = _uow_factory(memory_database)
+    memory_service = LocalMemoryProposalService(
+        factory,
+        _repository(memory_database),
+        _Clock(),
+    )
+    draft = _draft()
+    action_id = uuid4()
+    route = RouteAuthorization(
+        authorization_id=uuid4(),
+        request_id=uuid4(),
+        attempt_id=uuid4(),
+        purpose="cloud_reasoning",
+        household_id=HOUSEHOLD_ID,
+        subject_id=SUBJECT_ID,
+        session_id=SESSION_ID,
+        turn_id=TURN_ID,
+        provider="openai",
+        model="gpt-5.6-sol",
+        request_commitment=COMMITMENT,
+        max_input_bytes=32_000,
+        max_input_units=8_000,
+        privacy_receipt_id=uuid4(),
+        consent_receipt_ids=(uuid4(),),
+        budget_reservation_id=uuid4(),
+        maximum_sensitivity=Sensitivity.PERSONAL,
+        expires_at=NOW + timedelta(minutes=5),
+    )
+    turn = AssistantTurn.model_validate(
+        {
+            "answer_text": "Okay",
+            "answer_language": "en",
+            "memory_proposals": (
+                {
+                    "kind": "remember_preference",
+                    "subject_ref": "subject:current",
+                    "category": "voice",
+                    "key": "detail",
+                    "value": "brief",
+                    "confidence_micros": 900_000,
+                    "reason": "asked",
+                },
+            ),
+            "action_proposals": (
+                {
+                    "kind": "timer_create",
+                    "duration_seconds": 60,
+                    "label": "tea",
+                    "confidence_micros": 900_000,
+                    "reason": "asked",
+                },
+            ),
+            "uncertainty_micros": 100_000,
+        }
+    )
+    receipt = VerifiedProviderResponseReceipt(
+        ProviderResponseReceipt(
+            receipt_id=SOURCE_RECEIPT_ID,
+            request_id=route.request_id,
+            attempt_id=route.attempt_id,
+            authorization_id=route.authorization_id,
+            household_id=HOUSEHOLD_ID,
+            subject_id=SUBJECT_ID,
+            session_id=SESSION_ID,
+            turn_id=TURN_ID,
+            provider="openai",
+            model="gpt-5.6-sol",
+            output_schema_version="assistant-turn-v1",
+            response_commitment=COMMITMENT,
+            receipt_hmac_key_id="memory-test",
+            receipt_hmac_b64="A" * 43 + "=",
+            produced_at=NOW,
+        )
+    )
+    output = ValidatedAssistantOutput(turn=turn, route=route, response_receipt=receipt)
+    context = OutputContext(
+        household_id=HOUSEHOLD_ID,
+        subject_id=SUBJECT_ID,
+        session_id=SESSION_ID,
+        turn_id=TURN_ID,
+    )
+
+    class ReceiptVerifier:
+        async def require_exact_turn_in_uow(self, uow, receipt_id, actual_route, actual_turn):
+            del uow
+            assert receipt_id == receipt.receipt_id
+            assert actual_route == route
+            assert actual_turn == turn
+            return receipt
+
+    class Mapper:
+        def map_memory(self, intent, *scope, index):
+            del intent, scope
+            assert index == 0
+            return draft
+
+        def map_action(self, intent, *scope, index):
+            del intent, scope
+            assert index == 0
+            return SimpleNamespace(proposal_id=action_id)
+
+    class MapperFactory:
+        async def create(self, uow, verified, actual_output, actual_context):
+            del uow
+            assert verified == receipt
+            assert actual_output == output
+            assert actual_context == context
+            return Mapper()
+
+    class FailingActions:
+        async def stage_in_uow(self, uow, action_draft, proposal_context):
+            del uow, action_draft, proposal_context
+            raise PermissionError("synthetic action stage failure")
+
+    try:
+        with pytest.raises(PermissionError, match="synthetic action stage failure"):
+            await AssistantProposalStager(
+                uow_factory=factory,
+                provider_receipts=ReceiptVerifier(),
+                mapper_factory=MapperFactory(),
+                memory_proposals=memory_service,
+                action_proposals=FailingActions(),
+            ).stage(output, context)
+
+        with memory_database.engine.connect() as connection:
+            persisted = connection.exec_driver_sql(
+                "SELECT count(*) FROM memory_proposals WHERE proposal_id=?",
+                (str(draft.proposal_id),),
+            ).scalar_one()
+        assert persisted == 0
+    finally:
+        await factory.aclose()
 
 
 @pytest.mark.asyncio

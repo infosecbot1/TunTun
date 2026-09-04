@@ -423,6 +423,41 @@ class ProviderResponseReceiptService:
             raise PermissionError("provider_response_receipt_binding")
         return VerifiedProviderResponseReceipt(receipt)
 
+    async def require_exact_turn_in_uow(
+        self,
+        uow: AsyncUnitOfWorkProtocol,
+        receipt_id: UUID,
+        route: RouteAuthorization,
+        turn: AssistantTurn,
+    ) -> VerifiedProviderResponseReceipt:
+        if type(receipt_id) is not UUID:
+            raise TypeError("provider response receipt id requires an exact UUID")
+        if type(route) is not RouteAuthorization:
+            raise TypeError("route must be an exact RouteAuthorization")
+        if type(turn) is not self._adapter:
+            raise TypeError("turn must be an exact AssistantTurn")
+        if route.purpose != "cloud_reasoning":
+            raise PermissionError("provider_response_receipt_binding")
+        turn_body = canonical_bytes(turn)
+        if not 1 <= len(turn_body) <= _MAX_ASSISTANT_OUTPUT_BYTES:
+            raise ValueError("assistant output byte cap")
+        response_commitment = commit_private(
+            self._root,
+            self._key_id,
+            "provider.response.assistant-turn.v1",
+            turn_body,
+        )
+        verified = await self.require_persisted_scope_in_uow(
+            uow,
+            receipt_id,
+            household_id=route.household_id,
+            subject_id=route.subject_id,
+            session_id=route.session_id,
+            turn_id=route.turn_id,
+        )
+        self._require_receipt_exact(verified.receipt, route, response_commitment)
+        return verified
+
     def _build_receipt(
         self,
         route: RouteAuthorization,

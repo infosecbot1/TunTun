@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from datetime import timedelta
 from typing import Annotated, Any, Literal
-from uuid import UUID, uuid4
+from uuid import UUID, uuid5
 
 from pydantic import Field, model_validator
 from tuntun_contracts.actions import (
@@ -27,6 +27,7 @@ from tuntun_core.services.actions.parameter_binding import (
 _SUBJECT_REF_PATTERN = r"^subject:[a-z0-9_-]{1,64}$"
 _MEMORY_REF_PATTERN = r"^memory:[a-z0-9_-]{1,64}$"
 _TIMER_REF_PATTERN = r"^timer:[a-z0-9_-]{1,64}$"
+_PROVIDER_PROPOSAL_ID_NAMESPACE = UUID("857dcf62-dfe4-5f11-a529-1a760b8b63da")
 
 
 class _IntentBase(ContractModel):
@@ -110,6 +111,7 @@ class ProposalMapper:
         self._root = commitment_root
         self._key_id = key_id
         self._clock = clock
+        self._issued_at = verified_response_receipt.receipt.produced_at
 
     def map_memory(
         self,
@@ -118,8 +120,12 @@ class ProposalMapper:
         subject_id: UUID | None,
         session_id: UUID,
         turn_id: UUID,
+        *,
+        index: int = 0,
     ) -> MemoryProposalDraft:
         self._verified.require_scope(household_id, subject_id, session_id, turn_id)
+        proposal_id = self._identifier("memory", index, "proposal")
+        idempotency_key = self._identifier("memory", index, "idempotency")
         if isinstance(intent, RememberPreferenceIntent):
             subject_id = self._refs.subject(
                 intent.subject_ref,
@@ -142,14 +148,14 @@ class ProposalMapper:
                 strength_micros=intent.confidence_micros,
             )
             draft = MemoryProposalDraft(
-                proposal_id=uuid4(),
+                proposal_id=proposal_id,
                 schema_version="1.0",
                 operation="create",
                 household_id=household_id,
                 subject_id=subject_id,
                 session_id=session_id,
                 turn_id=turn_id,
-                idempotency_key=uuid4(),
+                idempotency_key=idempotency_key,
                 content=content,
                 audience=audience,
                 target_memory_id=None,
@@ -159,7 +165,7 @@ class ProposalMapper:
                 reason=intent.reason,
                 claim_commitment=self._commit("memory.proposal.claim.v1", _intent_payload(intent)),
                 source_receipt_ids=(self._verified.receipt_id,),
-                expires_at=self._clock.now() + timedelta(minutes=15),
+                expires_at=self._issued_at + timedelta(minutes=15),
             )
         elif isinstance(intent, ForgetMemoryIntent):
             subject_id = self._refs.subject(
@@ -183,14 +189,14 @@ class ProposalMapper:
                 turn_id=turn_id,
             )
             draft = MemoryProposalDraft(
-                proposal_id=uuid4(),
+                proposal_id=proposal_id,
                 schema_version="1.0",
                 operation="delete",
                 household_id=household_id,
                 subject_id=subject_id,
                 session_id=session_id,
                 turn_id=turn_id,
-                idempotency_key=uuid4(),
+                idempotency_key=idempotency_key,
                 content=None,
                 audience=None,
                 target_memory_id=memory_id,
@@ -200,11 +206,10 @@ class ProposalMapper:
                 reason=intent.reason,
                 claim_commitment=self._commit("memory.proposal.claim.v1", _intent_payload(intent)),
                 source_receipt_ids=(self._verified.receipt_id,),
-                expires_at=self._clock.now() + timedelta(minutes=15),
+                expires_at=self._issued_at + timedelta(minutes=15),
             )
         else:
             raise TypeError("unsupported memory intent")
-        _attach_provenance(self._provenance, draft, self._verified)
         return draft
 
     def map_action(
@@ -214,20 +219,24 @@ class ProposalMapper:
         subject_id: UUID | None,
         session_id: UUID,
         turn_id: UUID,
+        *,
+        index: int = 0,
     ) -> TimerCreateActionDraft | TimerTargetActionDraft:
         self._verified.require_scope(household_id, subject_id, session_id, turn_id)
+        proposal_id = self._identifier("action", index, "proposal")
+        idempotency_key = self._identifier("action", index, "idempotency")
         if isinstance(intent, TimerCreateIntent):
-            timer_id = uuid4()
+            timer_id = self._identifier("action", index, "resource")
             parameters = timer_create_parameters(intent)
             create_draft = TimerCreateActionDraft(
-                proposal_id=uuid4(),
+                proposal_id=proposal_id,
                 schema_version="1.0",
                 resource_type="timer",
                 resource_id=timer_id,
                 parameters_commitment=self._commit("action.parameters", parameters),
                 uncertainty_micros=1_000_000 - intent.confidence_micros,
-                expires_at=self._clock.now() + timedelta(minutes=5),
-                idempotency_key=uuid4(),
+                expires_at=self._issued_at + timedelta(minutes=5),
+                idempotency_key=idempotency_key,
                 action_name="timer.create",
                 duration_seconds=intent.duration_seconds,
                 label=intent.label,
@@ -241,16 +250,15 @@ class ProposalMapper:
                 session_id=session_id,
                 turn_id=turn_id,
             )
-            idempotency_key = uuid4()
             parameters = timer_target_parameters(timer_id, idempotency_key)
             target_draft = TimerTargetActionDraft(
-                proposal_id=uuid4(),
+                proposal_id=proposal_id,
                 schema_version="1.0",
                 resource_type="timer",
                 resource_id=timer_id,
                 parameters_commitment=self._commit("action.parameters", parameters),
                 uncertainty_micros=1_000_000 - intent.confidence_micros,
-                expires_at=self._clock.now() + timedelta(minutes=5),
+                expires_at=self._issued_at + timedelta(minutes=5),
                 idempotency_key=idempotency_key,
                 action_name="timer.cancel",
                 timer_id=timer_id,
@@ -258,6 +266,20 @@ class ProposalMapper:
             _attach_provenance(self._provenance, target_draft, self._verified)
             return target_draft
         raise TypeError("unsupported action intent")
+
+    def _identifier(self, array_name: str, index: int, id_kind: str) -> UUID:
+        if array_name not in {"memory", "action"} or id_kind not in {
+            "proposal",
+            "idempotency",
+            "resource",
+        }:
+            raise ValueError("provider proposal identifier kind invalid")
+        if type(index) is not int or not 0 <= index < 8:
+            raise ValueError("provider proposal index invalid")
+        return uuid5(
+            _PROVIDER_PROPOSAL_ID_NAMESPACE,
+            f"v1:{self._verified.receipt_id}:{array_name}:{index}:{id_kind}",
+        )
 
     def bind_action(
         self,

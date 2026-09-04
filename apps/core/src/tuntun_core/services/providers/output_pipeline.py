@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any, Protocol, cast
 from uuid import UUID
 
 from tuntun_contracts.base import parse_contract_json
@@ -28,6 +28,14 @@ class ValidatedAssistantOutput:
     response_receipt: VerifiedProviderResponseReceipt
 
 
+class AssistantProposalHandlerPort(Protocol):
+    async def stage(
+        self,
+        output: ValidatedAssistantOutput,
+        context: OutputContext,
+    ) -> object: ...
+
+
 class OutputPipeline:
     def __init__(
         self,
@@ -39,6 +47,8 @@ class OutputPipeline:
         tts: Any,
         response_receipts: Any,
         clock: Any,
+        *,
+        proposal_handler: AssistantProposalHandlerPort | None = None,
     ) -> None:
         self._dlp = dlp
         self._consent = consent
@@ -48,6 +58,7 @@ class OutputPipeline:
         self._tts = tts
         self._response_receipts = response_receipts
         self._clock = clock
+        self._proposal_handler = proposal_handler
 
     async def validate(
         self,
@@ -98,6 +109,16 @@ class OutputPipeline:
             context.session_id,
             context.turn_id,
         )
+        if output.turn.memory_proposals or output.turn.action_proposals:
+            if self._proposal_handler is None:
+                raise RuntimeError("assistant_proposal_handler_required")
+            staging_failed = False
+            try:
+                await self._proposal_handler.stage(output, context)
+            except Exception:
+                staging_failed = True
+            if staging_failed:
+                raise RuntimeError("assistant_proposal_staging_failed")
         sanitized_text, dlp_receipt_id = await self._dlp.sanitize_output(
             output.turn.answer_text,
             context.turn_id,

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
@@ -492,6 +492,194 @@ def test_memory_mapper_derives_audience_from_server_profile_not_provider(
         scope.turn_id,
     )
     assert draft.audience == expected_audience
+
+
+def test_mapper_derives_stable_ids_from_receipt_kind_and_index(
+    clock: FakeClock,
+    verified_response_receipt: VerifiedProviderResponseReceipt,
+) -> None:
+    scope = verified_response_receipt.receipt
+
+    class Refs:
+        def subject(self, ref, **binding):
+            return scope.subject_id
+
+        def profile_class(self, subject_id, **binding):
+            return "adult"
+
+    class Provenance:
+        def attach(self, *args):
+            return None
+
+    mapper = ProposalMapper(
+        Refs(),
+        Provenance(),
+        verified_response_receipt,
+        b"k" * 32,
+        "proposal-hmac-v1",
+        clock,
+    )
+    memory_intent = AssistantTurn(
+        answer_text="Okay",
+        answer_language="en",
+        memory_proposals=(
+            {
+                "kind": "remember_preference",
+                "subject_ref": "subject:current",
+                "category": "synthetic",
+                "key": "format",
+                "value": "brief",
+                "confidence_micros": 900_000,
+                "reason": "asked",
+            },
+        ),
+        uncertainty_micros=10_000,
+    ).memory_proposals[0]
+    action_intent = AssistantTurn(
+        answer_text="Okay",
+        answer_language="en",
+        action_proposals=(
+            {
+                "kind": "timer_create",
+                "duration_seconds": 60,
+                "label": "tea",
+                "confidence_micros": 900_000,
+                "reason": "asked",
+            },
+        ),
+        uncertainty_micros=10_000,
+    ).action_proposals[0]
+
+    first_memory = mapper.map_memory(
+        memory_intent,
+        scope.household_id,
+        scope.subject_id,
+        scope.session_id,
+        scope.turn_id,
+        index=0,
+    )
+    next_memory = mapper.map_memory(
+        memory_intent,
+        scope.household_id,
+        scope.subject_id,
+        scope.session_id,
+        scope.turn_id,
+        index=1,
+    )
+    first_action = mapper.map_action(
+        action_intent,
+        scope.household_id,
+        scope.subject_id,
+        scope.session_id,
+        scope.turn_id,
+        index=0,
+    )
+    clock.advance(timedelta(minutes=1))
+    repeated_memory = mapper.map_memory(
+        memory_intent,
+        scope.household_id,
+        scope.subject_id,
+        scope.session_id,
+        scope.turn_id,
+        index=0,
+    )
+    repeated_action = mapper.map_action(
+        action_intent,
+        scope.household_id,
+        scope.subject_id,
+        scope.session_id,
+        scope.turn_id,
+        index=0,
+    )
+    next_action = mapper.map_action(
+        action_intent,
+        scope.household_id,
+        scope.subject_id,
+        scope.session_id,
+        scope.turn_id,
+        index=1,
+    )
+
+    assert (
+        first_memory.proposal_id,
+        first_memory.idempotency_key,
+        first_memory.expires_at,
+    ) == (
+        repeated_memory.proposal_id,
+        repeated_memory.idempotency_key,
+        repeated_memory.expires_at,
+    )
+    assert (first_memory.proposal_id, first_memory.idempotency_key) != (
+        next_memory.proposal_id,
+        next_memory.idempotency_key,
+    )
+    assert (
+        first_action.proposal_id,
+        first_action.idempotency_key,
+        first_action.resource_id,
+        first_action.expires_at,
+    ) == (
+        repeated_action.proposal_id,
+        repeated_action.idempotency_key,
+        repeated_action.resource_id,
+        repeated_action.expires_at,
+    )
+    assert (
+        first_action.proposal_id,
+        first_action.idempotency_key,
+        first_action.resource_id,
+    ) != (
+        next_action.proposal_id,
+        next_action.idempotency_key,
+        next_action.resource_id,
+    )
+
+
+def test_memory_mapping_does_not_attach_action_provenance(
+    clock: FakeClock,
+    verified_response_receipt: VerifiedProviderResponseReceipt,
+) -> None:
+    scope = verified_response_receipt.receipt
+
+    class Refs:
+        def subject(self, ref, **binding):
+            return scope.subject_id
+
+        def profile_class(self, subject_id, **binding):
+            return "adult"
+
+    class ActionOnlyProvenance:
+        def attach(self, *args):
+            raise AssertionError("memory drafts must not enter action provenance")
+
+    intent = RememberPreferenceIntent.model_validate(
+        {
+            "kind": "remember_preference",
+            "subject_ref": "subject:current",
+            "category": "synthetic",
+            "key": "format",
+            "value": "brief",
+            "confidence_micros": 900_000,
+            "reason": "asked",
+        }
+    )
+
+    draft = ProposalMapper(
+        Refs(),
+        ActionOnlyProvenance(),
+        verified_response_receipt,
+        b"k" * 32,
+        "proposal-hmac-v1",
+        clock,
+    ).map_memory(
+        intent,
+        scope.household_id,
+        scope.subject_id,
+        scope.session_id,
+        scope.turn_id,
+    )
+
+    assert draft.source_receipt_ids == (scope.receipt_id,)
 
 
 def test_action_mapper_and_executor_share_exact_closed_parameter_payload(

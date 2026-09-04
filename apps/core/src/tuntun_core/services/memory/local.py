@@ -40,7 +40,7 @@ from tuntun_core.domain.profile import ConsentPurpose, ProfileClass
 from tuntun_core.services.actions.parameter_binding import ActionParameterBindingVerifier
 from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
 from tuntun_core.services.transactions.identity_uow import IdentityUnitOfWork
-from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
+from tuntun_core.services.transactions.protocols import AsyncUnitOfWorkProtocol, UnitOfWorkProtocol
 
 _ProposalStatus = Literal["pending", "approved", "rejected", "expired"]
 _ProposalOperation = Literal["create", "replace", "delete"]
@@ -87,6 +87,17 @@ class LocalMemoryProposalService:
         draft: MemoryProposalDraft,
         context: ProposalContext,
     ) -> MemoryProposal:
+        async with self._uow_factory() as uow:
+            proposal = await self.stage_in_uow(uow, draft, context)
+            await uow.commit()
+        return proposal
+
+    async def stage_in_uow(
+        self,
+        uow: AsyncUnitOfWorkProtocol,
+        draft: MemoryProposalDraft,
+        context: ProposalContext,
+    ) -> MemoryProposal:
         if type(draft) is not MemoryProposalDraft or type(context) is not ProposalContext:
             raise TypeError("memory proposal stage requires exact contract values")
         if (
@@ -103,13 +114,11 @@ class LocalMemoryProposalService:
             _ensure_active_subject(tx, draft.household_id, draft.subject_id)
             existing = _proposal_row_by_idempotency(tx, draft)
             if existing is not None:
-                if (
-                    _uuid_field(existing["proposal_id"], "memory proposal id corrupt")
-                    != draft.proposal_id
-                ):
+                existing_draft = _proposal_draft_from_row(existing)
+                if existing_draft != draft:
                     raise PermissionError("memory proposal idempotency conflict")
                 return MemoryProposal(
-                    draft=_proposal_draft_from_row(existing),
+                    draft=existing_draft,
                     status=cast(_ProposalStatus, str(existing["status"])),
                 )
             if draft.expires_at <= now:
@@ -154,10 +163,7 @@ class LocalMemoryProposalService:
             )
             return MemoryProposal(draft=draft, status="pending")
 
-        async with self._uow_factory() as uow:
-            proposal = await uow.run_sync(stage_in_tx)
-            await uow.commit()
-        return proposal
+        return await uow.run_sync(stage_in_tx)
 
     async def decide(
         self,

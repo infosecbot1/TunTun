@@ -218,6 +218,81 @@ class StreamingTts:
         return source()
 
 
+class ProposalHandler:
+    def __init__(self, captures: Captures, *, fail: bool = False) -> None:
+        self.captures = captures
+        self.fail = fail
+        self.calls: list[tuple[object, OutputContext]] = []
+
+    async def stage(self, output: object, context: OutputContext) -> None:
+        assert self.captures.output_dlp_calls == 0
+        assert self.captures.tts_consent_checks == 0
+        assert self.captures.pcm_chunk_sizes == []
+        self.calls.append((output, context))
+        if self.fail:
+            raise RuntimeError("private-proposal-staging-detail")
+
+
+def _proposal_response(route: RouteAuthorization) -> ProviderResponse:
+    turn = AssistantTurn(
+        answer_text="I can remember that and prepare a timer.",
+        answer_language="hinglish",
+        memory_proposals=(
+            {
+                "kind": "remember_preference",
+                "subject_ref": "subject:current",
+                "category": "answer_style",
+                "key": "detail",
+                "value": "brief",
+                "confidence_micros": 900_000,
+                "reason": "speaker requested it",
+            },
+        ),
+        action_proposals=(
+            {
+                "kind": "timer_create",
+                "duration_seconds": 60,
+                "label": "tea",
+                "confidence_micros": 900_000,
+                "reason": "speaker requested it",
+            },
+        ),
+        uncertainty_micros=100_000,
+    )
+    return ProviderResponse(
+        request_id=route.request_id,
+        text=turn.model_dump_json(),
+        language="hinglish",
+        provider_usage_receipt_id=uuid4(),
+    )
+
+
+def _pipeline_with_proposal_handler(
+    handler: ProposalHandler,
+) -> tuple[OutputPipeline, Captures, RecordingBudget, RecordingTurnAttempts]:
+    captures = handler.captures
+    clock = FakeClock(datetime(2026, 8, 27, tzinfo=UTC))
+    budget = RecordingBudget(clock)
+    attempts = RecordingTurnAttempts(budget)
+    runner = AttemptRunner(RecordingRouteAuthorizer(clock), budget, attempts, clock)
+    return (
+        OutputPipeline(
+            Dlp(captures),
+            Consent(captures),
+            runner,
+            Segmenter(),
+            TemplateFactory(captures),
+            StreamingTts(captures, budget),
+            ResponseReceipts(captures),
+            clock,
+            proposal_handler=handler,
+        ),
+        captures,
+        budget,
+        attempts,
+    )
+
+
 @pytest.fixture
 def output_pipeline_case():
     captures = Captures()
@@ -317,5 +392,75 @@ async def test_cross_subject_context_fails_before_dlp_consent_or_tts_reservation
 
     assert captures.output_dlp_calls == 0
     assert captures.tts_consent_checks == 0
+    assert budget.reservation_ids == []
+    assert attempts.tracked == []
+
+
+@pytest.mark.asyncio
+async def test_proposal_bearing_output_without_handler_fails_before_output_effects(
+    output_pipeline_case,
+) -> None:
+    pipeline, captures, _response, route, context, budget, attempts = output_pipeline_case
+    validated = await pipeline.validate(_proposal_response(route), route)
+
+    with pytest.raises(RuntimeError, match="^assistant_proposal_handler_required$"):
+        _ = [chunk async for chunk in pipeline.synthesize(validated, context)]
+
+    assert captures.output_dlp_calls == 0
+    assert captures.tts_consent_checks == 0
+    assert captures.pcm_chunk_sizes == []
+    assert budget.reservation_ids == []
+    assert attempts.tracked == []
+
+
+@pytest.mark.asyncio
+async def test_proposal_handler_stages_before_dlp_consent_and_tts() -> None:
+    captures = Captures()
+    handler = ProposalHandler(captures)
+    pipeline, captures, budget, attempts = _pipeline_with_proposal_handler(handler)
+    turn_id = uuid4()
+    route = _route(uuid4(), turn_id)
+    context = OutputContext(
+        household_id=route.household_id,
+        subject_id=route.subject_id,
+        session_id=route.session_id,
+        turn_id=turn_id,
+    )
+    validated = await pipeline.validate(_proposal_response(route), route)
+
+    chunks = [chunk async for chunk in pipeline.synthesize(validated, context)]
+
+    assert chunks
+    assert handler.calls == [(validated, context)]
+    assert captures.output_dlp_calls == 1
+    assert captures.tts_consent_checks == 1
+    assert budget.reservation_ids
+    assert attempts.tracked
+
+
+@pytest.mark.asyncio
+async def test_proposal_handler_failure_is_content_free_and_prevents_audio() -> None:
+    captures = Captures()
+    handler = ProposalHandler(captures, fail=True)
+    pipeline, captures, budget, attempts = _pipeline_with_proposal_handler(handler)
+    turn_id = uuid4()
+    route = _route(uuid4(), turn_id)
+    context = OutputContext(
+        household_id=route.household_id,
+        subject_id=route.subject_id,
+        session_id=route.session_id,
+        turn_id=turn_id,
+    )
+    validated = await pipeline.validate(_proposal_response(route), route)
+
+    with pytest.raises(RuntimeError, match="^assistant_proposal_staging_failed$") as error:
+        _ = [chunk async for chunk in pipeline.synthesize(validated, context)]
+
+    assert error.value.__cause__ is None
+    assert error.value.__context__ is None
+    assert "private-proposal-staging-detail" not in repr(error.value)
+    assert captures.output_dlp_calls == 0
+    assert captures.tts_consent_checks == 0
+    assert captures.pcm_chunk_sizes == []
     assert budget.reservation_ids == []
     assert attempts.tracked == []
