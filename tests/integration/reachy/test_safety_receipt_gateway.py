@@ -812,6 +812,103 @@ def test_production_managed_edge_builder_is_release_packaging_gated() -> None:
         build_production_managed_edge()
 
 
+def test_production_managed_edge_builder_checks_runtime_before_daemon_transport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tuntun_edge.bootstrap import managed as managed_module
+    from tuntun_edge.bootstrap.managed import build_production_managed_edge
+
+    constructed_transports: list[str] = []
+
+    class _UnexpectedTransport:
+        def __init__(self) -> None:
+            constructed_transports.append("transport")
+
+    def reject_runtime(*, timeout_seconds: int, network: bool) -> object:
+        assert timeout_seconds == 5
+        assert network is False
+        raise RuntimeError("unsafe runtime at /private/reachy/app")
+
+    monkeypatch.setattr(
+        managed_module,
+        "ReachyDaemonRestHttpTransport",
+        _UnexpectedTransport,
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match="production_reachy_runtime_compatibility_unavailable",
+    ) as captured:
+        build_production_managed_edge(
+            endpoint=object(),
+            tls_context=object(),
+            pairing_keys=object(),
+            duplex_state=object(),
+            buffers=StaticBuffers(),
+            clock=Clock(),
+            active_release_gate=RecordingGate([], "active_release"),
+            firewall_baseline=RecordingGate([], "firewall"),
+            boot_gate=RecordingGate([], "boot"),
+            commissioning_gate=RecordingGate([], "commissioning"),
+            secure_time_gate=RecordingGate([], "secure_time"),
+            controller_guard=RecordingControllerGuard([], ready=True),
+            runtime_probe=reject_runtime,
+        )
+
+    assert constructed_transports == []
+    assert "/private/reachy/app" not in str(captured.value)
+
+
+def test_production_managed_edge_builder_uses_loopback_rest_motion_after_runtime_compatibility(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tuntun_edge.bootstrap import managed as managed_module
+    from tuntun_edge.bootstrap.managed import build_production_managed_edge
+    from tuntun_edge.reachy.daemon_rest import ReachyDaemonRestMotion
+
+    probe_calls: list[tuple[int, bool]] = []
+    constructed_transports: list[object] = []
+
+    class _Transport:
+        def __init__(self) -> None:
+            constructed_transports.append(self)
+
+    def runtime_probe(*, timeout_seconds: int, network: bool) -> object:
+        probe_calls.append((timeout_seconds, network))
+        return object()
+
+    monkeypatch.setattr(
+        managed_module,
+        "ReachyDaemonRestHttpTransport",
+        _Transport,
+    )
+
+    def wss_factory(**kwargs: Any) -> RecordingWssClient:
+        del kwargs
+        return RecordingWssClient([])
+
+    composition = build_production_managed_edge(
+        endpoint=object(),
+        tls_context=object(),
+        pairing_keys=object(),
+        duplex_state=object(),
+        buffers=StaticBuffers(),
+        clock=Clock(),
+        active_release_gate=RecordingGate([], "active_release"),
+        firewall_baseline=RecordingGate([], "firewall"),
+        boot_gate=RecordingGate([], "boot"),
+        commissioning_gate=RecordingGate([], "commissioning"),
+        secure_time_gate=RecordingGate([], "secure_time"),
+        controller_guard=RecordingControllerGuard([], ready=True),
+        runtime_probe=runtime_probe,
+        reachy_wss_client_factory=wss_factory,
+    )
+
+    assert probe_calls == [(5, False)]
+    assert len(constructed_transports) == 1
+    assert type(composition.reachy_client._daemon) is ReachyDaemonRestMotion
+
+
 @pytest.mark.asyncio
 async def test_disconnect_safety_leaves_local_error_safe_latched_after_successful_cleanup() -> None:
     from tuntun_edge.bootstrap.managed import EdgeDisconnectSafety

@@ -5,15 +5,21 @@ import contextlib
 import signal
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol, cast
 
 from tuntun_edge.reachy.client import DaemonMotion, MediaBuffers, ReachyClient
+from tuntun_edge.reachy.daemon_rest import ReachyDaemonRestHttpTransport, ReachyDaemonRestMotion
+from tuntun_edge.reachy.probe import probe_local_runtime_compatibility
 from tuntun_edge.runtime import ManagedEdgeRuntime, UnavailableGate
 from tuntun_edge.transport.websocket import EdgeTransportSupervisorState, ReachyWssClient
 
 
 class WssClientFactory(Protocol):
     def __call__(self, **kwargs: Any) -> Any: ...
+
+
+class RuntimeCompatibilityProbe(Protocol):
+    def __call__(self, *, timeout_seconds: int, network: Literal[False]) -> object: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,8 +112,61 @@ class _UnavailableControllerGuard:
         raise RuntimeError("controller_guard_not_configured")
 
 
-def build_production_managed_edge() -> ManagedEdgeComposition:
-    raise RuntimeError("production managed Edge dependencies are installed by release packaging")
+def build_production_managed_edge(
+    *,
+    endpoint: Any | None = None,
+    tls_context: object | None = None,
+    pairing_keys: Any | None = None,
+    duplex_state: Any | None = None,
+    buffers: MediaBuffers | None = None,
+    clock: Any | None = None,
+    active_release_gate: Any | None = None,
+    firewall_baseline: Any | None = None,
+    boot_gate: Any | None = None,
+    commissioning_gate: Any | None = None,
+    secure_time_gate: Any | None = None,
+    controller_guard: Any | None = None,
+    runtime_probe: RuntimeCompatibilityProbe = probe_local_runtime_compatibility,
+    reachy_wss_client_factory: WssClientFactory | None = None,
+) -> ManagedEdgeComposition:
+    required_dependencies = (
+        endpoint,
+        tls_context,
+        pairing_keys,
+        duplex_state,
+        buffers,
+        clock,
+        active_release_gate,
+        firewall_baseline,
+        boot_gate,
+        commissioning_gate,
+        secure_time_gate,
+        controller_guard,
+    )
+    if any(dependency is None for dependency in required_dependencies):
+        raise RuntimeError(
+            "production managed Edge dependencies are installed by release packaging"
+        )
+    try:
+        runtime_probe(timeout_seconds=5, network=False)
+    except Exception:
+        raise RuntimeError("production_reachy_runtime_compatibility_unavailable") from None
+    return ManagedEdgeComposition.build(
+        endpoint=endpoint,
+        tls_context=tls_context,
+        pairing_keys=pairing_keys,
+        duplex_state=duplex_state,
+        daemon=ReachyDaemonRestMotion(ReachyDaemonRestHttpTransport()),
+        buffers=cast(MediaBuffers, buffers),
+        clock=clock,
+        reachy_wss_client_factory=reachy_wss_client_factory,
+        active_release_gate=active_release_gate,
+        firewall_baseline=firewall_baseline,
+        boot_gate=boot_gate,
+        commissioning_gate=commissioning_gate,
+        secure_time_gate=secure_time_gate,
+        controller_guard=controller_guard,
+    )
 
 
 async def run_managed_edge(
