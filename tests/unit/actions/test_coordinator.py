@@ -285,3 +285,42 @@ async def test_duplicate_receipt_requires_fresh_grant_then_skips_second_effect()
     assert uow.action_receipts.add_calls == []
     assert uow.action_proposals.executed == []
     assert uow.commit_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("substitution", ("grant_id", "binding"))
+async def test_coordinator_rejects_substituted_consumed_auth_context(
+    substitution: str,
+) -> None:
+    proposal = _proposal()
+    expected_auth = _auth(proposal)
+    supplied_grant_id = expected_auth.grant_id
+    assert supplied_grant_id is not None
+    if substitution == "grant_id":
+        returned_auth = expected_auth.model_copy(update={"grant_id": uuid4()})
+    else:
+        other = _proposal()
+        returned_auth = expected_auth.model_copy(
+            update={
+                "subject_id": other.validated.binding.subject_id,
+                "binding": other.validated.binding,
+            }
+        )
+    authentication = _Authentication(returned_auth)
+    executor = _Executor(_receipt(proposal))
+    proposals = _ProposalService(proposal)
+    uow = _Uow(_Receipts())
+    coordinator = ActionMutationCoordinator(
+        proposals=proposals,
+        authentication=authentication,
+        executor=executor,
+        receipt_audits=_ReceiptAudits(),
+        audit=_Audit(),
+    )
+
+    with pytest.raises(PermissionError, match="auth_context_mismatch"):
+        await coordinator.execute_in_uow(uow, proposal.proposal_id, supplied_grant_id)
+
+    assert executor.prepare_calls == []
+    assert proposals.pending_calls == []
+    assert uow.action_receipts.add_calls == []

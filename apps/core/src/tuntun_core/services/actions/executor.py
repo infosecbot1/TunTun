@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import hmac
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
 from uuid import UUID
 
+from pydantic import ValidationError
 from tuntun_contracts.actions import ActionBinding, ActionReceipt, ValidatedActionProposal
+from tuntun_contracts.base import canonical_bytes
 from tuntun_contracts.policy import AuthContext, PolicyDecision, PolicyEffect
 from tuntun_core.services.transactions.protocols import AsyncUnitOfWorkProtocol
 
@@ -97,6 +100,29 @@ class _ReceiptAuditMapperPort(Protocol):
 
 class _AuditPort(Protocol):
     async def append(self, uow: object, draft: object) -> None: ...
+
+
+def _require_exact_auth_context(
+    auth: object,
+    *,
+    grant_id: UUID,
+    binding: ActionBinding,
+) -> AuthContext:
+    if type(auth) is not AuthContext:
+        raise PermissionError("auth_context_mismatch")
+    try:
+        exact = AuthContext.model_validate(
+            {field: getattr(auth, field) for field in AuthContext.model_fields}
+        )
+        binding_matches = hmac.compare_digest(
+            canonical_bytes(exact.binding),
+            canonical_bytes(binding),
+        )
+    except (AttributeError, TypeError, ValidationError, ValueError) as exc:
+        raise PermissionError("auth_context_mismatch") from exc
+    if exact != auth or exact.grant_id != grant_id or not binding_matches:
+        raise PermissionError("auth_context_mismatch")
+    return exact
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,10 +263,14 @@ class ActionMutationCoordinator:
         proposal = await self._proposals.reload_validated_in_uow(uow, proposal_id)
         if type(proposal) is not StagedActionProposal or proposal.proposal_id != proposal_id:
             raise PermissionError("action_proposal_row_invalid")
-        auth = await self._authentication.consume_in_uow(
-            uow,
-            grant_id,
-            proposal.validated.binding,
+        auth = _require_exact_auth_context(
+            await self._authentication.consume_in_uow(
+                uow,
+                grant_id,
+                proposal.validated.binding,
+            ),
+            grant_id=grant_id,
+            binding=proposal.validated.binding,
         )
         existing = await uow.action_receipts.get_optional_by_proposal(proposal_id)
         if existing is not None:
