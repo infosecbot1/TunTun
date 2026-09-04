@@ -274,7 +274,7 @@ async def test_backup_failure_leaves_reconcilable_tombstone_and_no_restore() -> 
     command = LifecycleActionCommandMapper(
         ActionParameterBindingVerifier(PARAMETER_ROOT, key_id=PARAMETER_KEY_ID)
     ).profile_delete(proposal.draft, proposal.binding)
-    backups = ManagedBackupCatalog(containing_backup_ids=(uuid4(), uuid4()))
+    backups = ManagedBackupCatalog(profile_backup_ids={profile_id: (uuid4(), uuid4())})
     backups.fail_after_deleting_containing_backups()
     service, sessions, data, jobs, database = _service(
         profile_id,
@@ -308,7 +308,7 @@ async def test_profile_operation_substitution_denies_before_profile_read() -> No
         expected_version=3,
         binding=proposal.binding,
     )
-    backups = ManagedBackupCatalog(containing_backup_ids=())
+    backups = ManagedBackupCatalog(profile_backup_ids={profile_id: ()})
     service, sessions, data, _jobs, database = _service(
         profile_id,
         proposal.binding.idempotency_key,
@@ -324,13 +324,47 @@ async def test_profile_operation_substitution_denies_before_profile_read() -> No
 
 
 @pytest.mark.asyncio
-async def test_completed_profile_deletion_clears_all_managed_private_stores() -> None:
+async def test_backup_reconciliation_requires_persisted_tombstone_before_backup_delete() -> None:
     profile_id = uuid4()
     proposal = _profile_delete_proposal(profile_id)
     command = LifecycleActionCommandMapper(
         ActionParameterBindingVerifier(PARAMETER_ROOT, key_id=PARAMETER_KEY_ID)
     ).profile_delete(proposal.draft, proposal.binding)
-    backups = ManagedBackupCatalog(containing_backup_ids=(uuid4(),))
+    backups = ManagedBackupCatalog(profile_backup_ids={profile_id: (uuid4(),)})
+    service, _sessions, _data, jobs, database = _service(
+        profile_id,
+        proposal.binding.idempotency_key,
+        backups,
+    )
+    jobs.job = ProfileDeletionJob(
+        job_id=jobs.job.job_id,
+        profile_id=jobs.job.profile_id,
+        idempotency_key=jobs.job.idempotency_key,
+        state="backup_reconciliation_pending",
+        tombstone_receipt_id=None,
+    )
+
+    with pytest.raises(PermissionError, match="profile_deletion_tombstone_missing"):
+        await service.delete(command, _auth(proposal.binding))
+
+    assert backups.contains_profile(profile_id) is True
+    assert database.checkpoints == 0
+
+
+@pytest.mark.asyncio
+async def test_completed_profile_deletion_clears_all_managed_private_stores() -> None:
+    profile_id = uuid4()
+    other_profile_id = uuid4()
+    proposal = _profile_delete_proposal(profile_id)
+    command = LifecycleActionCommandMapper(
+        ActionParameterBindingVerifier(PARAMETER_ROOT, key_id=PARAMETER_KEY_ID)
+    ).profile_delete(proposal.draft, proposal.binding)
+    backups = ManagedBackupCatalog(
+        profile_backup_ids={
+            profile_id: (uuid4(),),
+            other_profile_id: (uuid4(),),
+        }
+    )
     service, sessions, data, jobs, database = _service(
         profile_id,
         proposal.binding.idempotency_key,
@@ -344,6 +378,7 @@ async def test_completed_profile_deletion_clears_all_managed_private_stores() ->
     assert await sessions.active(profile_id) == ()
     assert data.contains(profile_id) is False
     assert backups.contains_profile(profile_id) is False
+    assert backups.contains_profile(other_profile_id) is True
     assert database.checkpoints == 1
     assert jobs.job.state == "complete"
     assert jobs.job.post_deletion_backup_id == outcome.post_deletion_backup_id

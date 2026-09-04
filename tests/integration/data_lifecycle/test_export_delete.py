@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -18,6 +19,10 @@ from tuntun_contracts.base import Sensitivity, canonical_mapping_bytes
 from tuntun_contracts.commitments import commit_private
 from tuntun_contracts.memory import MemoryAudience, MemoryRecord, PreferenceContent
 from tuntun_contracts.policy import AssuranceLevel, AuthContext
+from tuntun_core.bootstrap.action_memory import (
+    install_lifecycle_external_action_provider,
+    require_lifecycle_external_action_provider_ready,
+)
 from tuntun_core.services.actions.parameter_binding import (
     ActionBindingVerifier,
     ActionParameterBindingVerifier,
@@ -38,6 +43,7 @@ from tuntun_core.services.data_lifecycle.export import (
     LifecycleExternalActionProvider,
     MemoryExportAuthorization,
     MemoryExportService,
+    OneTimeActionResultStore,
     ProfileExportService,
     memory_export_parameters,
     profile_delete_parameters,
@@ -52,6 +58,17 @@ PARAMETER_KEY_ID = "params-v1"
 class _Clock:
     def now(self) -> datetime:
         return NOW
+
+
+class _MutableClock:
+    def __init__(self, now: datetime) -> None:
+        self.current = now
+
+    def now(self) -> datetime:
+        return self.current
+
+    def advance(self, delta: timedelta) -> None:
+        self.current += delta
 
 
 class _ActionResults:
@@ -340,6 +357,41 @@ def _auth(binding: ActionBinding) -> AuthContext:
     )
 
 
+def _result_auth(*, proposal_id: UUID, subject_id: UUID) -> AuthContext:
+    binding = _binding(
+        household_id=uuid4(),
+        proposal_id=proposal_id,
+        idempotency_key=uuid4(),
+        action_name="profile.export",
+        resource_type="profile",
+        resource_id=subject_id,
+        actor_id=subject_id,
+        parameters=profile_export_parameters(profile_id=subject_id, expected_version=3),
+    )
+    return _auth(binding)
+
+
+def _action_result(
+    *,
+    proposal_id: UUID | None = None,
+    idempotency_key: UUID | None = None,
+    subject_id: UUID | None = None,
+    expires_at: datetime | None = None,
+    filename: str = "profile-export.json",
+) -> ActionResult:
+    return ActionResult(
+        proposal_id=proposal_id or uuid4(),
+        idempotency_key=idempotency_key or uuid4(),
+        subject_id=subject_id or uuid4(),
+        media_type="application/json",
+        cache_control="no-store",
+        document={"profile_id": "opaque-profile"},
+        expires_at=expires_at or NOW + timedelta(minutes=10),
+        profile_id=subject_id,
+        filename=filename,
+    )
+
+
 def _memory_record() -> MemoryRecord:
     return MemoryRecord(
         memory_id=uuid4(),
@@ -485,6 +537,150 @@ def _provider(
         command_mapper=LifecycleActionCommandMapper(parameter_verifier),
         receipts=receipts or _ReceiptFactory(),
     )
+
+
+def test_action_memory_lifecycle_readiness_fails_closed_without_injected_provider() -> None:
+    registry = ActionProviderRegistry()
+
+    with pytest.raises(RuntimeError, match="lifecycle_external_provider_required"):
+        require_lifecycle_external_action_provider_ready(registry)
+
+    for name in ("memory.export", "profile.export", "profile.delete"):
+        with pytest.raises(PermissionError, match="action_provider_not_registered"):
+            registry.get(name)
+
+
+def test_action_memory_installs_injected_lifecycle_provider_with_resume_policy() -> None:
+    registry = ActionProviderRegistry()
+    provider = _provider()
+
+    installed = install_lifecycle_external_action_provider(registry, provider)
+    require_lifecycle_external_action_provider_ready(registry)
+
+    assert installed is provider
+    for name in ("memory.export", "profile.export", "profile.delete"):
+        registration = registry.get(name)
+        assert registration.effect_kind == "external_post_commit"
+        assert registration.replay_policy == "idempotent_resume"
+        assert registration.provider_name == "lifecycle"
+
+
+@pytest.mark.asyncio
+async def test_one_time_action_result_store_uses_opaque_exactly_once_tokens() -> None:
+    clock = _MutableClock(NOW)
+    store = OneTimeActionResultStore(clock=clock, token_factory=lambda: "opaque-token")
+    result = _action_result()
+    auth = _result_auth(proposal_id=result.proposal_id, subject_id=result.subject_id)
+
+    published = await store.publish_once(result)
+
+    assert published.token == "opaque-token"
+    assert str(published.proposal_id) not in published.token
+    assert str(published.result_id) not in published.token
+    assert published.cache_control == "no-store"
+    first = await store.consume_authenticated_once(published.token, auth)
+    assert first.result_id == published.result_id
+    with pytest.raises(PermissionError, match="action_result_consumed"):
+        await store.consume_authenticated_once(published.token, auth)
+
+
+@pytest.mark.asyncio
+async def test_one_time_action_result_store_allows_only_one_concurrent_consumer() -> None:
+    clock = _MutableClock(NOW)
+    store = OneTimeActionResultStore(clock=clock, token_factory=lambda: "concurrent-token")
+    result = await store.publish_once(_action_result())
+    auth = _result_auth(proposal_id=result.proposal_id, subject_id=result.subject_id)
+
+    outcomes = await asyncio.gather(
+        store.consume_authenticated_once(result.token, auth),
+        store.consume_authenticated_once(result.token, auth),
+        return_exceptions=True,
+    )
+
+    assert sum(type(outcome) is ActionResult for outcome in outcomes) == 1
+    assert sum(isinstance(outcome, PermissionError) for outcome in outcomes) == 1
+
+
+@pytest.mark.asyncio
+async def test_action_result_duplicate_idempotency_returns_original_handle() -> None:
+    store = OneTimeActionResultStore(clock=_MutableClock(NOW), token_factory=lambda: "idem-token")
+    proposal_id = uuid4()
+    idempotency_key = uuid4()
+    subject_id = uuid4()
+    first = await store.publish_once(
+        _action_result(
+            proposal_id=proposal_id,
+            idempotency_key=idempotency_key,
+            subject_id=subject_id,
+        )
+    )
+
+    duplicate = await store.publish_once(
+        _action_result(
+            proposal_id=proposal_id,
+            idempotency_key=idempotency_key,
+            subject_id=subject_id,
+            filename="changed.json",
+        )
+    )
+
+    assert duplicate.token == first.token
+    assert duplicate.result_id == first.result_id
+    assert duplicate.filename == first.filename
+    assert duplicate.document == first.document
+
+
+@pytest.mark.asyncio
+async def test_action_result_store_sanitizes_filename_and_content_disposition() -> None:
+    store = OneTimeActionResultStore(clock=_MutableClock(NOW), token_factory=lambda: "name-token")
+    published = await store.publish_once(
+        _action_result(filename='../../evil\r\nSet-Cookie: session=leak";x.json')
+    )
+
+    assert "\r" not in published.filename
+    assert "\n" not in published.filename
+    assert "/" not in published.filename
+    assert "\\" not in published.filename
+    assert '"' not in published.filename
+    assert published.filename.endswith(".json")
+    assert published.content_disposition.startswith("attachment; filename=")
+    assert "\r" not in published.content_disposition
+    assert "\n" not in published.content_disposition
+    assert "Set-Cookie" not in published.content_disposition
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "method_name",
+    ("cancel_for_logout", "cancel_for_privacy_activation", "cancel_for_disconnect"),
+)
+async def test_action_result_store_cancels_for_logout_privacy_and_disconnect(
+    method_name: str,
+) -> None:
+    store = OneTimeActionResultStore(clock=_MutableClock(NOW), token_factory=lambda: method_name)
+    result = await store.publish_once(_action_result())
+    auth = _result_auth(proposal_id=result.proposal_id, subject_id=result.subject_id)
+
+    cancelled = await getattr(store, method_name)(result.subject_id)
+
+    assert cancelled == (result.token,)
+    with pytest.raises(PermissionError, match="action_result_cancelled"):
+        await store.consume_authenticated_once(result.token, auth)
+
+
+@pytest.mark.asyncio
+async def test_action_result_store_cleans_expired_orphaned_results() -> None:
+    clock = _MutableClock(NOW)
+    store = OneTimeActionResultStore(clock=clock, token_factory=lambda: "expired-token")
+    result = await store.publish_once(_action_result(expires_at=NOW + timedelta(seconds=1)))
+    auth = _result_auth(proposal_id=result.proposal_id, subject_id=result.subject_id)
+    clock.advance(timedelta(seconds=2))
+
+    expired = await store.cleanup_orphaned_results(limit=10)
+
+    assert expired == (result.token,)
+    with pytest.raises(PermissionError, match="action_result_expired"):
+        await store.consume_authenticated_once(result.token, auth)
 
 
 @pytest.mark.asyncio
@@ -645,7 +841,7 @@ async def test_real_profile_delete_service_completes_backup_reconciled_job() -> 
     sessions = _Sessions(profile_id)
     data = _ProfileData(profile_id)
     jobs = _DeletionJobs()
-    backups = ManagedBackupCatalog(containing_backup_ids=(uuid4(), uuid4()))
+    backups = ManagedBackupCatalog(profile_backup_ids={profile_id: (uuid4(), uuid4())})
     database = _DatabaseMaintenance()
     service = ProfileDeletionService(
         sessions=sessions,

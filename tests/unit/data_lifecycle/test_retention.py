@@ -128,6 +128,52 @@ def test_backup_rotation_keeps_seven_daily_and_four_weekly_generations() -> None
     )
 
 
+def test_backup_rotation_counts_against_total_plan_limit() -> None:
+    due = RetentionCandidate(
+        record_id=uuid4(),
+        data_class="memory_proposal",
+        expires_at=NOW - timedelta(days=1),
+        reason_code="memory_proposal_expired",
+    )
+    stale_daily = tuple(
+        BackupGeneration(
+            backup_id=uuid4(),
+            created_at=NOW - timedelta(days=index),
+            cadence="daily",
+        )
+        for index in range(BACKUP_DAILY_GENERATIONS + 3)
+    )
+
+    plan = RetentionPlanner(
+        _RetentionInventory((due,)),
+        backup_catalog=_BackupCatalog(stale_daily),
+    ).plan(NOW, limit=2)
+
+    assert tuple(action.record_id for action in plan.record_deletions) == (due.record_id,)
+    assert len(plan.backup_deletions) == 1
+
+
+def test_backup_rotation_tie_breaks_deterministically_by_backup_id() -> None:
+    daily = tuple(
+        BackupGeneration(
+            backup_id=UUID(int=index),
+            created_at=NOW,
+            cadence="daily",
+        )
+        for index in range(BACKUP_DAILY_GENERATIONS + 2, 0, -1)
+    )
+
+    plan = RetentionPlanner(_RetentionInventory(()), backup_catalog=_BackupCatalog(daily)).plan(
+        NOW,
+        limit=20,
+    )
+
+    assert tuple(deletion.backup_id for deletion in plan.backup_deletions) == (
+        UUID(int=1),
+        UUID(int=2),
+    )
+
+
 def test_retention_plan_rejects_unknown_biometric_candidate_data_class() -> None:
     candidate = RetentionCandidate(
         record_id=uuid4(),

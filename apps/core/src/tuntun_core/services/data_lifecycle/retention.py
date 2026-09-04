@@ -115,9 +115,10 @@ class RetentionPlanner:
         )
         if len(deletions) > limit:
             deletions = deletions[:limit]
+        remaining = limit - len(deletions)
         return RetentionPlan(
             record_deletions=deletions,
-            backup_deletions=self._backup_rotation_deletions(),
+            backup_deletions=self._backup_rotation_deletions(limit=remaining),
         )
 
     @staticmethod
@@ -133,8 +134,8 @@ class RetentionPlanner:
             reason_code=candidate.reason_code,
         )
 
-    def _backup_rotation_deletions(self) -> tuple[DeleteManagedBackup, ...]:
-        if self._backup_catalog is None:
+    def _backup_rotation_deletions(self, *, limit: int) -> tuple[DeleteManagedBackup, ...]:
+        if self._backup_catalog is None or limit <= 0:
             return ()
         generations = tuple(self._backup_catalog.generations())
         deletions: list[DeleteManagedBackup] = []
@@ -144,14 +145,18 @@ class RetentionPlanner:
         ):
             cadence_generations = sorted(
                 (backup for backup in generations if backup.cadence == cadence),
-                key=lambda backup: backup.created_at,
+                key=lambda backup: (backup.created_at, backup.backup_id.int),
                 reverse=True,
+            )
+            stale_generations = sorted(
+                cadence_generations[keep:],
+                key=lambda backup: (-backup.created_at.timestamp(), backup.backup_id.int),
             )
             deletions.extend(
                 DeleteManagedBackup(backup.backup_id, backup.cadence)
-                for backup in cadence_generations[keep:]
+                for backup in stale_generations
             )
-        return tuple(deletions)
+        return tuple(deletions[:limit])
 
 
 def default_memory_lifecycle(

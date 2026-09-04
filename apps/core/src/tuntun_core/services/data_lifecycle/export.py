@@ -1,7 +1,9 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass, field
+import asyncio
+import secrets
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import Enum
 from typing import Literal, Protocol
@@ -69,6 +71,8 @@ class MemoryExportAuthorization:
 @dataclass(frozen=True, slots=True)
 class ActionResult:
     proposal_id: UUID
+    idempotency_key: UUID
+    subject_id: UUID
     media_type: str
     cache_control: Literal["no-store"]
     document: Mapping[str, object]
@@ -76,13 +80,163 @@ class ActionResult:
     memory_id: UUID | None = None
     memory_version: int | None = None
     profile_id: UUID | None = None
+    filename: str = "action-result.json"
+    token: str | None = None
+    content_disposition: str | None = None
     result_id: UUID = field(default_factory=uuid4)
 
     def __post_init__(self) -> None:
+        if (
+            type(self.proposal_id) is not UUID
+            or type(self.idempotency_key) is not UUID
+            or type(self.subject_id) is not UUID
+        ):
+            raise TypeError("action result identity fields require exact UUID values")
         if self.cache_control != "no-store":
             raise ValueError("action result cache control must be no-store")
         if not self.media_type:
             raise ValueError("action result media type is required")
+        if (
+            type(self.expires_at) is not datetime
+            or self.expires_at.tzinfo is None
+            or self.expires_at.utcoffset() is None
+        ):
+            raise ValueError("action result expiry must be timezone-aware")
+        if type(self.filename) is not str or not self.filename:
+            raise ValueError("action result filename is required")
+
+
+ActionResultState = Literal["available", "consumed", "cancelled", "expired"]
+
+
+@dataclass(frozen=True, slots=True)
+class _StoredActionResult:
+    result: ActionResult
+    state: ActionResultState
+
+
+def _opaque_result_token() -> str:
+    return secrets.token_urlsafe(32)
+
+
+class OneTimeActionResultStore:
+    def __init__(
+        self,
+        *,
+        clock: ClockPort,
+        token_factory: Callable[[], str] = _opaque_result_token,
+    ) -> None:
+        self._clock = clock
+        self._token_factory = token_factory
+        self._lock = asyncio.Lock()
+        self._tokens_by_proposal: dict[UUID, str] = {}
+        self._entries_by_token: dict[str, _StoredActionResult] = {}
+
+    async def publish_once(self, result: ActionResult) -> ActionResult:
+        if type(result) is not ActionResult:
+            raise TypeError("action result store requires exact action result")
+        async with self._lock:
+            existing_token = self._tokens_by_proposal.get(result.proposal_id)
+            if existing_token is not None:
+                return self._entries_by_token[existing_token].result
+            token = self._new_token()
+            published = replace(
+                result,
+                token=token,
+                filename=_sanitize_result_filename(result.filename),
+            )
+            published = replace(
+                published,
+                content_disposition=f"attachment; filename={published.filename}",
+            )
+            self._tokens_by_proposal[published.proposal_id] = token
+            self._entries_by_token[token] = _StoredActionResult(
+                result=published,
+                state="available",
+            )
+            return published
+
+    async def consume_authenticated_once(
+        self,
+        token: str,
+        auth: AuthContext,
+    ) -> ActionResult:
+        if type(token) is not str or type(auth) is not AuthContext:
+            raise PermissionError("action_result_token_invalid")
+        async with self._lock:
+            entry = self._entry_for_token(token)
+            entry = self._expire_if_due(token, entry)
+            if entry.state == "consumed":
+                raise PermissionError("action_result_consumed")
+            if entry.state == "cancelled":
+                raise PermissionError("action_result_cancelled")
+            if entry.state == "expired":
+                raise PermissionError("action_result_expired")
+            result = entry.result
+            if (
+                auth.subject_id != result.subject_id
+                or auth.binding.proposal_id != result.proposal_id
+            ):
+                raise PermissionError("action_result_auth_mismatch")
+            self._entries_by_token[token] = replace(entry, state="consumed")
+            return result
+
+    async def cancel_for_logout(self, subject_id: UUID) -> tuple[str, ...]:
+        return await self._cancel_subject(subject_id)
+
+    async def cancel_for_privacy_activation(self, subject_id: UUID) -> tuple[str, ...]:
+        return await self._cancel_subject(subject_id)
+
+    async def cancel_for_disconnect(self, subject_id: UUID) -> tuple[str, ...]:
+        return await self._cancel_subject(subject_id)
+
+    async def cleanup_orphaned_results(self, *, limit: int) -> tuple[str, ...]:
+        if type(limit) is not int or limit < 1:
+            raise ValueError("action result cleanup limit must be positive")
+        expired: list[str] = []
+        async with self._lock:
+            for token, entry in self._entries_by_token.items():
+                if len(expired) >= limit:
+                    break
+                if entry.state != "available":
+                    continue
+                if self._clock.now() >= entry.result.expires_at:
+                    self._entries_by_token[token] = replace(entry, state="expired")
+                    expired.append(token)
+        return tuple(expired)
+
+    def _new_token(self) -> str:
+        for _attempt in range(8):
+            token = self._token_factory()
+            if type(token) is not str or not token:
+                raise RuntimeError("action_result_token_factory_invalid")
+            if token not in self._entries_by_token:
+                return token
+        raise RuntimeError("action_result_token_collision")
+
+    def _entry_for_token(self, token: str) -> _StoredActionResult:
+        entry = self._entries_by_token.get(token)
+        if entry is None:
+            raise PermissionError("action_result_token_unknown")
+        return entry
+
+    def _expire_if_due(self, token: str, entry: _StoredActionResult) -> _StoredActionResult:
+        if entry.state == "available" and self._clock.now() >= entry.result.expires_at:
+            entry = replace(entry, state="expired")
+            self._entries_by_token[token] = entry
+        return entry
+
+    async def _cancel_subject(self, subject_id: UUID) -> tuple[str, ...]:
+        if type(subject_id) is not UUID:
+            raise TypeError("action result cancellation subject must be exact UUID")
+        cancelled: list[str] = []
+        async with self._lock:
+            for token, entry in self._entries_by_token.items():
+                if entry.state != "available" or entry.result.subject_id != subject_id:
+                    continue
+                self._entries_by_token[token] = replace(entry, state="cancelled")
+                cancelled.append(token)
+        return tuple(cancelled)
 
 
 class ClockPort(Protocol):
@@ -376,12 +530,15 @@ class MemoryExportService:
         return await self._action_results.publish_once(
             ActionResult(
                 proposal_id=command.proposal_id,
+                idempotency_key=command.idempotency_key,
+                subject_id=command.subject_id,
                 media_type="application/json",
                 cache_control="no-store",
                 document=_one_memory_document(encrypted, body),
                 expires_at=self._clock.now() + timedelta(minutes=10),
                 memory_id=command.memory_id,
                 memory_version=command.expected_version,
+                filename="memory-export.json",
             )
         )
 
@@ -438,11 +595,14 @@ class ProfileExportService:
         return await self._action_results.publish_once(
             ActionResult(
                 proposal_id=command.proposal_id,
+                idempotency_key=command.idempotency_key,
+                subject_id=command.profile_id,
                 media_type="application/json",
                 cache_control="no-store",
                 document=document,
                 expires_at=self._clock.now() + timedelta(minutes=10),
                 profile_id=command.profile_id,
+                filename="profile-export.json",
             )
         )
 
@@ -583,6 +743,31 @@ def _enum_value(value: object) -> object:
     return value
 
 
+def _sanitize_result_filename(filename: str) -> str:
+    extension = _safe_result_extension(filename)
+    first_line = filename.splitlines()[0] if filename.splitlines() else ""
+    leaf = first_line.replace("\\", "/").rsplit("/", maxsplit=1)[-1]
+    stem = leaf.rsplit(".", maxsplit=1)[0] if "." in leaf else leaf
+    safe_stem = "".join(
+        character if character.isascii() and (character.isalnum() or character in "._-") else "_"
+        for character in stem
+    ).strip("._-")
+    if not safe_stem:
+        safe_stem = "action-result"
+    safe_stem = safe_stem[:96].rstrip("._-") or "action-result"
+    return f"{safe_stem}{extension}"
+
+
+def _safe_result_extension(filename: str) -> str:
+    leaf = filename.replace("\\", "/").rsplit("/", maxsplit=1)[-1]
+    if "." not in leaf:
+        return ".json"
+    extension = leaf.rsplit(".", maxsplit=1)[1].lower()
+    if extension.isascii() and extension.isalnum() and 1 <= len(extension) <= 12:
+        return f".{extension}"
+    return ".json"
+
+
 __all__ = [
     "ActionResult",
     "LifecycleActionCommandMapper",
@@ -590,6 +775,7 @@ __all__ = [
     "MemoryExportAuthorization",
     "MemoryExportCommand",
     "MemoryExportService",
+    "OneTimeActionResultStore",
     "ProfileExportCommand",
     "ProfileExportService",
     "memory_export_parameters",

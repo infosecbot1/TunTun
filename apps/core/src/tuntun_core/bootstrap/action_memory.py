@@ -55,6 +55,7 @@ from tuntun_core.services.actions.source_receipts import AuditActionSourceReceip
 from tuntun_core.services.actions.validator import ActionValidator
 from tuntun_core.services.audit.ledger import AsyncAuditLedger, AuditLedger
 from tuntun_core.services.budget.evidence import BudgetEvidenceService
+from tuntun_core.services.data_lifecycle.export import LifecycleExternalActionProvider
 from tuntun_core.services.identity.runtime import (
     PrivateCommitmentService,
     Task1IdentityKeyBundle,
@@ -212,6 +213,37 @@ class ActionMemoryRuntime:
     memory_queries: LocalMemoryQueryService
     provider_response_receipts: ProviderResponseReceiptService
     proposal_stager: AssistantProposalStager
+
+
+def install_lifecycle_external_action_provider(
+    registry: ActionProviderRegistry,
+    provider: LifecycleExternalActionProvider,
+) -> LifecycleExternalActionProvider:
+    if type(registry) is not ActionProviderRegistry:
+        raise TypeError("lifecycle action provider registry must be exact")
+    if type(provider) is not LifecycleExternalActionProvider:
+        raise TypeError("lifecycle external action provider must be exact")
+    registry.register_external(provider, replay_policy="idempotent_resume")
+    return provider
+
+
+def require_lifecycle_external_action_provider_ready(
+    registry: ActionProviderRegistry,
+) -> None:
+    if type(registry) is not ActionProviderRegistry:
+        raise TypeError("lifecycle action provider registry must be exact")
+    for action_name in LifecycleExternalActionProvider.action_names:
+        try:
+            registration = registry.get(action_name)
+        except PermissionError as error:
+            raise RuntimeError("lifecycle_external_provider_required") from error
+        if (
+            registration.effect_kind != "external_post_commit"
+            or registration.replay_policy != "idempotent_resume"
+            or registration.provider_name != LifecycleExternalActionProvider.provider_name
+            or registration.provider is None
+        ):
+            raise RuntimeError("lifecycle_external_provider_required")
 
 
 def build_sqlcipher_action_memory_runtime(
@@ -373,4 +405,6 @@ __all__ = [
     "ProductionActionReceiptFactory",
     "UuidFactory",
     "build_sqlcipher_action_memory_runtime",
+    "install_lifecycle_external_action_provider",
+    "require_lifecycle_external_action_provider_ready",
 ]

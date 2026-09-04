@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
 from uuid import UUID, uuid4
@@ -112,20 +112,22 @@ class DatabaseMaintenancePort(Protocol):
 
 @dataclass(slots=True)
 class ManagedBackupCatalog:
-    containing_backup_ids: Sequence[UUID] = ()
+    profile_backup_ids: Mapping[UUID, Sequence[UUID]] = field(default_factory=dict)
     _fail_after_delete: bool = False
-    _containing: set[UUID] = field(init=False)
+    _containing_by_profile: dict[UUID, set[UUID]] = field(init=False)
 
     def __post_init__(self) -> None:
-        self._containing = set(self.containing_backup_ids)
+        self._containing_by_profile = {
+            profile_id: set(backup_ids)
+            for profile_id, backup_ids in self.profile_backup_ids.items()
+        }
 
     def fail_after_deleting_containing_backups(self) -> None:
         self._fail_after_delete = True
 
     async def delete_all_containing(self, profile_id: UUID) -> BackupReconciliationResult:
-        del profile_id
-        deleted = tuple(self._containing)
-        self._containing.clear()
+        deleted = tuple(self._containing_by_profile.get(profile_id, ()))
+        self._containing_by_profile[profile_id] = set()
         if self._fail_after_delete:
             self._fail_after_delete = False
             raise ManagedBackupReconciliationPending("managed_backup_reconciliation_pending")
@@ -139,8 +141,7 @@ class ManagedBackupCatalog:
         return PostDeletionBackup(job_id=job_id, profile_id=profile_id, backup_id=uuid4())
 
     def contains_profile(self, profile_id: UUID) -> bool:
-        del profile_id
-        return bool(self._containing)
+        return bool(self._containing_by_profile.get(profile_id, ()))
 
 
 class ProfileDeletionService:
@@ -192,6 +193,8 @@ class ProfileDeletionService:
             )
         if job.state != "backup_reconciliation_pending":
             raise PermissionError("profile_deletion_job_state_invalid")
+        if job.tombstone_receipt_id is None:
+            raise PermissionError("profile_deletion_tombstone_missing")
         try:
             await self._backups.delete_all_containing(command.profile_id)
         except ManagedBackupReconciliationPending:
