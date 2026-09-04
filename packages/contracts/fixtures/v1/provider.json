@@ -1,42 +1,42 @@
 {
   "canonical_examples": {
-    "ProviderResponse": "{\"language\":\"en\",\"provider_usage_receipt_id\":\"00000000-0000-0000-0000-0000000001bf\",\"request_id\":\"00000000-0000-0000-0000-0000000001be\",\"text\":\"x\"}",
-    "ProviderResponseReceipt": "{\"attempt_id\":\"00000000-0000-0000-0000-0000000001c2\",\"authorization_id\":\"00000000-0000-0000-0000-0000000001c3\",\"household_id\":\"00000000-0000-0000-0000-0000000001c4\",\"model\":\"x\",\"output_schema_version\":\"assistant-turn-v1\",\"produced_at\":\"2026-08-27T00:00:00.000000Z\",\"provider\":\"openai\",\"receipt_hmac_b64\":\"x\",\"receipt_hmac_key_id\":\"x\",\"receipt_id\":\"00000000-0000-0000-0000-0000000001c0\",\"request_id\":\"00000000-0000-0000-0000-0000000001c1\",\"response_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"session_id\":\"00000000-0000-0000-0000-0000000001c6\",\"subject_id\":\"00000000-0000-0000-0000-0000000001c5\",\"turn_id\":\"00000000-0000-0000-0000-0000000001c7\"}",
-    "RedactionReceipt": "{\"input_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"maximum_sensitivity\":\"public\",\"output_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"policy_version\":\"x\",\"purpose\":\"cloud_reasoning\",\"receipt_id\":\"00000000-0000-0000-0000-0000000001c8\",\"removed_categories\":[],\"removed_count\":0}",
-    "RouteAuthorization": "{\"attempt_id\":\"00000000-0000-0000-0000-0000000001cb\",\"authorization_id\":\"00000000-0000-0000-0000-0000000001c9\",\"budget_reservation_id\":\"00000000-0000-0000-0000-0000000001d2\",\"consent_receipt_ids\":[\"00000000-0000-0000-0000-0000000001d1\"],\"expires_at\":\"2026-08-27T00:00:00.000000Z\",\"household_id\":\"00000000-0000-0000-0000-0000000001cc\",\"max_input_bytes\":1,\"max_input_units\":1,\"maximum_sensitivity\":\"public\",\"model\":\"x\",\"privacy_receipt_id\":\"00000000-0000-0000-0000-0000000001d0\",\"provider\":\"openai\",\"purpose\":\"cloud_stt\",\"request_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"request_id\":\"00000000-0000-0000-0000-0000000001ca\",\"session_id\":\"00000000-0000-0000-0000-0000000001ce\",\"subject_id\":\"00000000-0000-0000-0000-0000000001cd\",\"turn_id\":\"00000000-0000-0000-0000-0000000001cf\"}",
-    "RouteAuthorizationRequest": "{\"attempt_id\":\"00000000-0000-0000-0000-0000000001d4\",\"budget_reservation_id\":\"00000000-0000-0000-0000-0000000001db\",\"consent_receipt_ids\":[\"00000000-0000-0000-0000-0000000001da\"],\"household_id\":\"00000000-0000-0000-0000-0000000001d5\",\"max_input_bytes\":1,\"max_input_units\":1,\"maximum_sensitivity\":\"public\",\"model\":\"x\",\"privacy_receipt_id\":\"00000000-0000-0000-0000-0000000001d9\",\"provider\":\"openai\",\"purpose\":\"cloud_stt\",\"request_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"request_id\":\"00000000-0000-0000-0000-0000000001d3\",\"session_id\":\"00000000-0000-0000-0000-0000000001d7\",\"subject_id\":\"00000000-0000-0000-0000-0000000001d6\",\"turn_id\":\"00000000-0000-0000-0000-0000000001d8\"}",
-    "RouteConsumption": "{\"attempt_id\":\"00000000-0000-0000-0000-0000000001dd\",\"consumed_at\":\"2026-08-27T00:00:00.000000Z\",\"household_id\":\"00000000-0000-0000-0000-0000000001de\",\"input_bytes\":0,\"input_units\":0,\"model\":\"x\",\"provider\":\"openai\",\"purpose\":\"cloud_stt\",\"request_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"request_id\":\"00000000-0000-0000-0000-0000000001dc\",\"session_id\":\"00000000-0000-0000-0000-0000000001e0\",\"subject_id\":\"00000000-0000-0000-0000-0000000001df\",\"turn_id\":\"00000000-0000-0000-0000-0000000001e1\"}",
+    "ProviderResponse": "{\"language\":\"en\",\"provider_usage_receipt_id\":\"00000000-0000-0000-0000-0000000001c0\",\"request_id\":\"00000000-0000-0000-0000-0000000001bf\",\"text\":\"x\"}",
+    "ProviderResponseReceipt": "{\"attempt_id\":\"00000000-0000-0000-0000-0000000001c3\",\"authorization_id\":\"00000000-0000-0000-0000-0000000001c4\",\"household_id\":\"00000000-0000-0000-0000-0000000001c5\",\"model\":\"x\",\"output_schema_version\":\"assistant-turn-v1\",\"produced_at\":\"2026-08-27T00:00:00.000000Z\",\"provider\":\"openai\",\"receipt_hmac_b64\":\"x\",\"receipt_hmac_key_id\":\"x\",\"receipt_id\":\"00000000-0000-0000-0000-0000000001c1\",\"request_id\":\"00000000-0000-0000-0000-0000000001c2\",\"response_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"session_id\":\"00000000-0000-0000-0000-0000000001c7\",\"subject_id\":\"00000000-0000-0000-0000-0000000001c6\",\"turn_id\":\"00000000-0000-0000-0000-0000000001c8\"}",
+    "RedactionReceipt": "{\"input_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"maximum_sensitivity\":\"public\",\"output_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"policy_version\":\"x\",\"purpose\":\"cloud_reasoning\",\"receipt_id\":\"00000000-0000-0000-0000-0000000001c9\",\"removed_categories\":[],\"removed_count\":0}",
+    "RouteAuthorization": "{\"attempt_id\":\"00000000-0000-0000-0000-0000000001cc\",\"authorization_id\":\"00000000-0000-0000-0000-0000000001ca\",\"budget_reservation_id\":\"00000000-0000-0000-0000-0000000001d3\",\"consent_receipt_ids\":[\"00000000-0000-0000-0000-0000000001d2\"],\"expires_at\":\"2026-08-27T00:00:00.000000Z\",\"household_id\":\"00000000-0000-0000-0000-0000000001cd\",\"max_input_bytes\":1,\"max_input_units\":1,\"maximum_sensitivity\":\"public\",\"model\":\"x\",\"privacy_receipt_id\":\"00000000-0000-0000-0000-0000000001d1\",\"provider\":\"openai\",\"purpose\":\"cloud_stt\",\"request_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"request_id\":\"00000000-0000-0000-0000-0000000001cb\",\"session_id\":\"00000000-0000-0000-0000-0000000001cf\",\"subject_id\":\"00000000-0000-0000-0000-0000000001ce\",\"turn_id\":\"00000000-0000-0000-0000-0000000001d0\"}",
+    "RouteAuthorizationRequest": "{\"attempt_id\":\"00000000-0000-0000-0000-0000000001d5\",\"budget_reservation_id\":\"00000000-0000-0000-0000-0000000001dc\",\"consent_receipt_ids\":[\"00000000-0000-0000-0000-0000000001db\"],\"household_id\":\"00000000-0000-0000-0000-0000000001d6\",\"max_input_bytes\":1,\"max_input_units\":1,\"maximum_sensitivity\":\"public\",\"model\":\"x\",\"privacy_receipt_id\":\"00000000-0000-0000-0000-0000000001da\",\"provider\":\"openai\",\"purpose\":\"cloud_stt\",\"request_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"request_id\":\"00000000-0000-0000-0000-0000000001d4\",\"session_id\":\"00000000-0000-0000-0000-0000000001d8\",\"subject_id\":\"00000000-0000-0000-0000-0000000001d7\",\"turn_id\":\"00000000-0000-0000-0000-0000000001d9\"}",
+    "RouteConsumption": "{\"attempt_id\":\"00000000-0000-0000-0000-0000000001de\",\"consumed_at\":\"2026-08-27T00:00:00.000000Z\",\"household_id\":\"00000000-0000-0000-0000-0000000001df\",\"input_bytes\":0,\"input_units\":0,\"model\":\"x\",\"provider\":\"openai\",\"purpose\":\"cloud_stt\",\"request_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"request_id\":\"00000000-0000-0000-0000-0000000001dd\",\"session_id\":\"00000000-0000-0000-0000-0000000001e1\",\"subject_id\":\"00000000-0000-0000-0000-0000000001e0\",\"turn_id\":\"00000000-0000-0000-0000-0000000001e2\"}",
     "SanitizedProviderMessage": "{\"content\":\"x\",\"role\":\"system\"}",
-    "SanitizedProviderRequest": "{\"allowed_tools\":[],\"max_output_tokens\":1,\"messages\":[{\"content\":\"x\",\"role\":\"system\"}],\"model\":\"fixture-model\",\"provider\":\"openai\",\"redaction_receipt_id\":\"00000000-0000-0000-0000-0000000001ed\",\"request_id\":\"00000000-0000-0000-0000-0000000001e3\",\"route\":{\"attempt_id\":\"00000000-0000-0000-0000-0000000001e4\",\"authorization_id\":\"00000000-0000-0000-0000-0000000001e2\",\"budget_reservation_id\":\"00000000-0000-0000-0000-0000000001eb\",\"consent_receipt_ids\":[\"00000000-0000-0000-0000-0000000001ea\"],\"expires_at\":\"2026-08-27T00:00:00.000000Z\",\"household_id\":\"00000000-0000-0000-0000-0000000001e5\",\"max_input_bytes\":1,\"max_input_units\":1,\"maximum_sensitivity\":\"public\",\"model\":\"fixture-model\",\"privacy_receipt_id\":\"00000000-0000-0000-0000-0000000001e9\",\"provider\":\"openai\",\"purpose\":\"cloud_reasoning\",\"request_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"request_id\":\"00000000-0000-0000-0000-0000000001e3\",\"session_id\":\"00000000-0000-0000-0000-0000000001e7\",\"subject_id\":\"00000000-0000-0000-0000-0000000001e6\",\"turn_id\":\"00000000-0000-0000-0000-0000000001e8\"},\"store\":false,\"timeout_ms\":1000}",
+    "SanitizedProviderRequest": "{\"allowed_tools\":[],\"max_output_tokens\":1,\"messages\":[{\"content\":\"x\",\"role\":\"system\"}],\"model\":\"fixture-model\",\"provider\":\"openai\",\"redaction_receipt_id\":\"00000000-0000-0000-0000-0000000001ee\",\"request_id\":\"00000000-0000-0000-0000-0000000001e4\",\"route\":{\"attempt_id\":\"00000000-0000-0000-0000-0000000001e5\",\"authorization_id\":\"00000000-0000-0000-0000-0000000001e3\",\"budget_reservation_id\":\"00000000-0000-0000-0000-0000000001ec\",\"consent_receipt_ids\":[\"00000000-0000-0000-0000-0000000001eb\"],\"expires_at\":\"2026-08-27T00:00:00.000000Z\",\"household_id\":\"00000000-0000-0000-0000-0000000001e6\",\"max_input_bytes\":1,\"max_input_units\":1,\"maximum_sensitivity\":\"public\",\"model\":\"fixture-model\",\"privacy_receipt_id\":\"00000000-0000-0000-0000-0000000001ea\",\"provider\":\"openai\",\"purpose\":\"cloud_reasoning\",\"request_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"request_id\":\"00000000-0000-0000-0000-0000000001e4\",\"session_id\":\"00000000-0000-0000-0000-0000000001e8\",\"subject_id\":\"00000000-0000-0000-0000-0000000001e7\",\"turn_id\":\"00000000-0000-0000-0000-0000000001e9\"},\"store\":false,\"timeout_ms\":1000}",
     "SanitizedToolReference": "{\"registered_name\":\"fixture.item\",\"schema_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"schema_version\":\"1.0\"}"
   },
   "examples": {
     "ProviderResponse": {
       "language": "en",
-      "provider_usage_receipt_id": "00000000-0000-0000-0000-0000000001bf",
-      "request_id": "00000000-0000-0000-0000-0000000001be",
+      "provider_usage_receipt_id": "00000000-0000-0000-0000-0000000001c0",
+      "request_id": "00000000-0000-0000-0000-0000000001bf",
       "text": "x"
     },
     "ProviderResponseReceipt": {
-      "attempt_id": "00000000-0000-0000-0000-0000000001c2",
-      "authorization_id": "00000000-0000-0000-0000-0000000001c3",
-      "household_id": "00000000-0000-0000-0000-0000000001c4",
+      "attempt_id": "00000000-0000-0000-0000-0000000001c3",
+      "authorization_id": "00000000-0000-0000-0000-0000000001c4",
+      "household_id": "00000000-0000-0000-0000-0000000001c5",
       "model": "x",
       "output_schema_version": "assistant-turn-v1",
       "produced_at": "2026-08-27T00:00:00Z",
       "provider": "openai",
       "receipt_hmac_b64": "x",
       "receipt_hmac_key_id": "x",
-      "receipt_id": "00000000-0000-0000-0000-0000000001c0",
-      "request_id": "00000000-0000-0000-0000-0000000001c1",
+      "receipt_id": "00000000-0000-0000-0000-0000000001c1",
+      "request_id": "00000000-0000-0000-0000-0000000001c2",
       "response_commitment": {
         "algorithm": "HMAC-SHA-256",
         "key_id": "fixture-v1",
         "value_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
       },
-      "session_id": "00000000-0000-0000-0000-0000000001c6",
-      "subject_id": "00000000-0000-0000-0000-0000000001c5",
-      "turn_id": "00000000-0000-0000-0000-0000000001c7"
+      "session_id": "00000000-0000-0000-0000-0000000001c7",
+      "subject_id": "00000000-0000-0000-0000-0000000001c6",
+      "turn_id": "00000000-0000-0000-0000-0000000001c8"
     },
     "RedactionReceipt": {
       "input_commitment": {
@@ -52,24 +52,24 @@
       },
       "policy_version": "x",
       "purpose": "cloud_reasoning",
-      "receipt_id": "00000000-0000-0000-0000-0000000001c8",
+      "receipt_id": "00000000-0000-0000-0000-0000000001c9",
       "removed_categories": [],
       "removed_count": 0
     },
     "RouteAuthorization": {
-      "attempt_id": "00000000-0000-0000-0000-0000000001cb",
-      "authorization_id": "00000000-0000-0000-0000-0000000001c9",
-      "budget_reservation_id": "00000000-0000-0000-0000-0000000001d2",
+      "attempt_id": "00000000-0000-0000-0000-0000000001cc",
+      "authorization_id": "00000000-0000-0000-0000-0000000001ca",
+      "budget_reservation_id": "00000000-0000-0000-0000-0000000001d3",
       "consent_receipt_ids": [
-        "00000000-0000-0000-0000-0000000001d1"
+        "00000000-0000-0000-0000-0000000001d2"
       ],
       "expires_at": "2026-08-27T00:00:00Z",
-      "household_id": "00000000-0000-0000-0000-0000000001cc",
+      "household_id": "00000000-0000-0000-0000-0000000001cd",
       "max_input_bytes": 1,
       "max_input_units": 1,
       "maximum_sensitivity": "public",
       "model": "x",
-      "privacy_receipt_id": "00000000-0000-0000-0000-0000000001d0",
+      "privacy_receipt_id": "00000000-0000-0000-0000-0000000001d1",
       "provider": "openai",
       "purpose": "cloud_stt",
       "request_commitment": {
@@ -77,23 +77,23 @@
         "key_id": "fixture-v1",
         "value_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
       },
-      "request_id": "00000000-0000-0000-0000-0000000001ca",
-      "session_id": "00000000-0000-0000-0000-0000000001ce",
-      "subject_id": "00000000-0000-0000-0000-0000000001cd",
-      "turn_id": "00000000-0000-0000-0000-0000000001cf"
+      "request_id": "00000000-0000-0000-0000-0000000001cb",
+      "session_id": "00000000-0000-0000-0000-0000000001cf",
+      "subject_id": "00000000-0000-0000-0000-0000000001ce",
+      "turn_id": "00000000-0000-0000-0000-0000000001d0"
     },
     "RouteAuthorizationRequest": {
-      "attempt_id": "00000000-0000-0000-0000-0000000001d4",
-      "budget_reservation_id": "00000000-0000-0000-0000-0000000001db",
+      "attempt_id": "00000000-0000-0000-0000-0000000001d5",
+      "budget_reservation_id": "00000000-0000-0000-0000-0000000001dc",
       "consent_receipt_ids": [
-        "00000000-0000-0000-0000-0000000001da"
+        "00000000-0000-0000-0000-0000000001db"
       ],
-      "household_id": "00000000-0000-0000-0000-0000000001d5",
+      "household_id": "00000000-0000-0000-0000-0000000001d6",
       "max_input_bytes": 1,
       "max_input_units": 1,
       "maximum_sensitivity": "public",
       "model": "x",
-      "privacy_receipt_id": "00000000-0000-0000-0000-0000000001d9",
+      "privacy_receipt_id": "00000000-0000-0000-0000-0000000001da",
       "provider": "openai",
       "purpose": "cloud_stt",
       "request_commitment": {
@@ -101,15 +101,15 @@
         "key_id": "fixture-v1",
         "value_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
       },
-      "request_id": "00000000-0000-0000-0000-0000000001d3",
-      "session_id": "00000000-0000-0000-0000-0000000001d7",
-      "subject_id": "00000000-0000-0000-0000-0000000001d6",
-      "turn_id": "00000000-0000-0000-0000-0000000001d8"
+      "request_id": "00000000-0000-0000-0000-0000000001d4",
+      "session_id": "00000000-0000-0000-0000-0000000001d8",
+      "subject_id": "00000000-0000-0000-0000-0000000001d7",
+      "turn_id": "00000000-0000-0000-0000-0000000001d9"
     },
     "RouteConsumption": {
-      "attempt_id": "00000000-0000-0000-0000-0000000001dd",
+      "attempt_id": "00000000-0000-0000-0000-0000000001de",
       "consumed_at": "2026-08-27T00:00:00Z",
-      "household_id": "00000000-0000-0000-0000-0000000001de",
+      "household_id": "00000000-0000-0000-0000-0000000001df",
       "input_bytes": 0,
       "input_units": 0,
       "model": "x",
@@ -120,10 +120,10 @@
         "key_id": "fixture-v1",
         "value_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
       },
-      "request_id": "00000000-0000-0000-0000-0000000001dc",
-      "session_id": "00000000-0000-0000-0000-0000000001e0",
-      "subject_id": "00000000-0000-0000-0000-0000000001df",
-      "turn_id": "00000000-0000-0000-0000-0000000001e1"
+      "request_id": "00000000-0000-0000-0000-0000000001dd",
+      "session_id": "00000000-0000-0000-0000-0000000001e1",
+      "subject_id": "00000000-0000-0000-0000-0000000001e0",
+      "turn_id": "00000000-0000-0000-0000-0000000001e2"
     },
     "SanitizedProviderMessage": {
       "content": "x",
@@ -140,22 +140,22 @@
       ],
       "model": "fixture-model",
       "provider": "openai",
-      "redaction_receipt_id": "00000000-0000-0000-0000-0000000001ed",
-      "request_id": "00000000-0000-0000-0000-0000000001e3",
+      "redaction_receipt_id": "00000000-0000-0000-0000-0000000001ee",
+      "request_id": "00000000-0000-0000-0000-0000000001e4",
       "route": {
-        "attempt_id": "00000000-0000-0000-0000-0000000001e4",
-        "authorization_id": "00000000-0000-0000-0000-0000000001e2",
-        "budget_reservation_id": "00000000-0000-0000-0000-0000000001eb",
+        "attempt_id": "00000000-0000-0000-0000-0000000001e5",
+        "authorization_id": "00000000-0000-0000-0000-0000000001e3",
+        "budget_reservation_id": "00000000-0000-0000-0000-0000000001ec",
         "consent_receipt_ids": [
-          "00000000-0000-0000-0000-0000000001ea"
+          "00000000-0000-0000-0000-0000000001eb"
         ],
         "expires_at": "2026-08-27T00:00:00Z",
-        "household_id": "00000000-0000-0000-0000-0000000001e5",
+        "household_id": "00000000-0000-0000-0000-0000000001e6",
         "max_input_bytes": 1,
         "max_input_units": 1,
         "maximum_sensitivity": "public",
         "model": "fixture-model",
-        "privacy_receipt_id": "00000000-0000-0000-0000-0000000001e9",
+        "privacy_receipt_id": "00000000-0000-0000-0000-0000000001ea",
         "provider": "openai",
         "purpose": "cloud_reasoning",
         "request_commitment": {
@@ -163,10 +163,10 @@
           "key_id": "fixture-v1",
           "value_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
         },
-        "request_id": "00000000-0000-0000-0000-0000000001e3",
-        "session_id": "00000000-0000-0000-0000-0000000001e7",
-        "subject_id": "00000000-0000-0000-0000-0000000001e6",
-        "turn_id": "00000000-0000-0000-0000-0000000001e8"
+        "request_id": "00000000-0000-0000-0000-0000000001e4",
+        "session_id": "00000000-0000-0000-0000-0000000001e8",
+        "subject_id": "00000000-0000-0000-0000-0000000001e7",
+        "turn_id": "00000000-0000-0000-0000-0000000001e9"
       },
       "store": false,
       "timeout_ms": 1000
