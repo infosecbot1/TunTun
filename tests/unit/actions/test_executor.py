@@ -3,12 +3,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Literal
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from tuntun_contracts.actions import (
     ActionBinding,
     ActionReceipt,
+    DiagnosticActionDraft,
     TimerCreateActionDraft,
     ValidatedActionProposal,
 )
@@ -19,7 +20,8 @@ from tuntun_contracts.policy import (
     PolicyDecision,
     PolicyEffect,
 )
-from tuntun_core.services.actions.executor import ActionExecutor
+from tuntun_core.services.actions.claims import ActionExecutionClaim
+from tuntun_core.services.actions.executor import ActionExecutor, PreparedExternalExecution
 from tuntun_core.services.actions.provider_registry import ActionProviderRegistration
 from tuntun_core.services.actions.receipts import ActionReceiptValidator
 
@@ -66,6 +68,49 @@ def _proposal() -> ValidatedActionProposal:
             subject_id=subject_id,
         ),
         resource_scope=f"timer:{timer_id}",
+        required_assurance="confirmed",
+    )
+
+
+def _external_proposal() -> ValidatedActionProposal:
+    household_id = uuid4()
+    subject_id = uuid4()
+    proposal_id = uuid4()
+    resource_id = uuid4()
+    idempotency_key = uuid4()
+    commitment = Commitment(
+        algorithm="HMAC-SHA-256",
+        key_id="parameters-test-v1",
+        value_b64="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    )
+    draft = DiagnosticActionDraft(
+        proposal_id=proposal_id,
+        schema_version="1.0",
+        action_name="reachy.gesture_test",
+        resource_type="reachy",
+        resource_id=resource_id,
+        parameters_commitment=commitment,
+        uncertainty_micros=0,
+        expires_at=_NOW + timedelta(minutes=5),
+        idempotency_key=idempotency_key,
+        registered_asset_id="gesture-wave-v1",
+    )
+    return ValidatedActionProposal(
+        draft=draft,
+        binding=ActionBinding(
+            household_id=household_id,
+            proposal_id=proposal_id,
+            turn_id=uuid4(),
+            idempotency_key=idempotency_key,
+            action_name="reachy.gesture_test",
+            resource_type="reachy",
+            resource_id=resource_id,
+            parameter_commitment=commitment,
+            policy_version="phase1-v1",
+            session_id=uuid4(),
+            subject_id=subject_id,
+        ),
+        resource_scope=f"reachy:{resource_id}",
         required_assurance="confirmed",
     )
 
@@ -132,6 +177,55 @@ class _Providers:
 
 
 @dataclass
+class _ExternalProvider:
+    provider_name: str = "reachy_external"
+    action_names: frozenset[str] = frozenset({"reachy.gesture_test"})
+
+    def __post_init__(self) -> None:
+        self.calls: list[tuple[ValidatedActionProposal, AuthContext]] = []
+
+    async def execute(
+        self,
+        proposal: ValidatedActionProposal,
+        auth: AuthContext,
+    ) -> ActionReceipt:
+        self.calls.append((proposal, auth))
+        return _receipt(proposal)
+
+
+class _Claims:
+    def __init__(self, claim: ActionExecutionClaim | None = None) -> None:
+        self.current = claim
+        self.lookup_calls: list[UUID] = []
+        self.claim_calls: list[dict[str, object]] = []
+
+    async def get_by_proposal(self, proposal_id: UUID) -> ActionExecutionClaim | None:
+        self.lookup_calls.append(proposal_id)
+        return self.current
+
+    async def claim(self, **values: object) -> tuple[ActionExecutionClaim, bool]:
+        self.claim_calls.append(values)
+        if self.current is None:
+            self.current = ActionExecutionClaim(
+                claim_id=uuid4(),
+                proposal_id=values["proposal_id"],
+                grant_id=values["grant_id"],
+                provider_name=values["provider_name"],
+                state="pending",
+                receipt_id=None,
+                created_at=values["now"],
+                sent_at=None,
+                finished_at=None,
+            )
+        return self.current, True
+
+
+@dataclass
+class _ExternalUow:
+    action_execution_claims: _Claims
+
+
+@dataclass
 class _LocalProvider:
     receipt: ActionReceipt
     provider_name: str = "timer_local"
@@ -173,9 +267,7 @@ def _receipt(
 async def test_action_executor_denies_step_up_before_provider_lookup() -> None:
     proposal = _proposal()
     auth = _auth(proposal)
-    policy = _Policy(
-        _decision(PolicyEffect.STEP_UP, required=AssuranceLevel.PIN_VERIFIED)
-    )
+    policy = _Policy(_decision(PolicyEffect.STEP_UP, required=AssuranceLevel.PIN_VERIFIED))
     providers = _Providers()
     executor = ActionExecutor(
         policy=policy,
@@ -239,3 +331,87 @@ async def test_action_executor_rejects_non_success_local_receipt() -> None:
 
     with pytest.raises(PermissionError, match="action_receipt_mismatch"):
         await executor.prepare_in_uow(object(), proposal, auth)
+
+
+@pytest.mark.asyncio
+async def test_action_executor_prepares_external_claim_without_provider_io() -> None:
+    proposal = _external_proposal()
+    auth = _auth(proposal)
+    provider = _ExternalProvider()
+    claims = _Claims()
+    registration = ActionProviderRegistration(
+        action_name="reachy.gesture_test",
+        effect_kind="external_post_commit",
+        replay_policy="deny",
+        provider_name=provider.provider_name,
+        provider=provider,
+    )
+    executor = ActionExecutor(
+        policy=_Policy(_decision(PolicyEffect.ALLOW)),
+        policy_requests=_PolicyRequests(),
+        providers=_Providers(registration),
+        receipt_validator=ActionReceiptValidator(),
+        clock=_Clock(),
+    )
+
+    result = await executor.prepare_in_uow(_ExternalUow(claims), proposal, auth)
+
+    assert type(result) is PreparedExternalExecution
+    assert result.proposal_id == proposal.draft.proposal_id
+    assert result.provider_name == provider.provider_name
+    assert claims.lookup_calls == [proposal.draft.proposal_id]
+    assert claims.claim_calls == [
+        {
+            "proposal_id": proposal.draft.proposal_id,
+            "grant_id": auth.grant_id,
+            "provider_name": provider.provider_name,
+            "now": _NOW,
+        }
+    ]
+    assert provider.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ("sent", "ambiguous"))
+async def test_action_executor_never_reuses_uncertain_external_claim_in_prepare(
+    state: Literal["sent", "ambiguous"],
+) -> None:
+    proposal = _external_proposal()
+    auth = _auth(proposal)
+    provider = _ExternalProvider()
+    claim = ActionExecutionClaim(
+        claim_id=uuid4(),
+        proposal_id=proposal.draft.proposal_id,
+        grant_id=uuid4(),
+        provider_name=provider.provider_name,
+        state=state,
+        receipt_id=None,
+        created_at=_NOW - timedelta(seconds=2),
+        sent_at=_NOW - timedelta(seconds=1),
+        finished_at=_NOW if state == "ambiguous" else None,
+    )
+    claims = _Claims(claim)
+    executor = ActionExecutor(
+        policy=_Policy(_decision(PolicyEffect.ALLOW)),
+        policy_requests=_PolicyRequests(),
+        providers=_Providers(
+            ActionProviderRegistration(
+                action_name="reachy.gesture_test",
+                effect_kind="external_post_commit",
+                replay_policy="idempotent_resume",
+                provider_name=provider.provider_name,
+                provider=provider,
+            )
+        ),
+        receipt_validator=ActionReceiptValidator(),
+        clock=_Clock(),
+    )
+
+    with pytest.raises(
+        PermissionError,
+        match="execution_ambiguous_requires_reconciliation",
+    ):
+        await executor.prepare_in_uow(_ExternalUow(claims), proposal, auth)
+
+    assert claims.claim_calls == []
+    assert provider.calls == []

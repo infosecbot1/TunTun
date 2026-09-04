@@ -202,6 +202,27 @@ class _Uow:
         self.commit_count += 1
 
 
+class _OpenedUow:
+    def __init__(self, uow: _Uow) -> None:
+        self._uow = uow
+
+    async def __aenter__(self) -> _Uow:
+        return self._uow
+
+    async def __aexit__(self, *args: object) -> bool:
+        return False
+
+
+class _MutationScope:
+    def __init__(self, uow: _Uow) -> None:
+        self.uow = uow
+        self.open_count = 0
+
+    def open(self) -> _OpenedUow:
+        self.open_count += 1
+        return _OpenedUow(self.uow)
+
+
 class _Audit:
     def __init__(self) -> None:
         self.calls: list[tuple[object, object]] = []
@@ -244,9 +265,7 @@ async def test_local_coordinator_finalizes_inside_exact_caller_uow_without_commi
 
     assert result == receipt
     assert authentication.calls == [(uow, grant_id, proposal.validated.binding)]
-    assert proposals.pending_calls == [
-        (uow, proposal.proposal_id, proposal.validated.binding)
-    ]
+    assert proposals.pending_calls == [(uow, proposal.proposal_id, proposal.validated.binding)]
     assert executor.prepare_calls == [(uow, proposal.validated, auth)]
     assert uow.action_receipts.add_calls == [receipt]
     assert uow.action_proposals.executed == [(proposal.proposal_id, receipt.receipt_id)]
@@ -324,3 +343,28 @@ async def test_coordinator_rejects_substituted_consumed_auth_context(
     assert executor.prepare_calls == []
     assert proposals.pending_calls == []
     assert uow.action_receipts.add_calls == []
+
+
+@pytest.mark.asyncio
+async def test_public_execute_opens_scope_and_commits_local_result_once() -> None:
+    proposal = _proposal()
+    auth = _auth(proposal)
+    receipt = _receipt(proposal)
+    uow = _Uow(_Receipts())
+    scope = _MutationScope(uow)
+    coordinator = ActionMutationCoordinator(
+        proposals=_ProposalService(proposal),
+        authentication=_Authentication(auth),
+        executor=_Executor(receipt),
+        receipt_audits=_ReceiptAudits(),
+        audit=_Audit(),
+        mutation_scope=scope,
+    )
+    grant_id = auth.grant_id
+    assert grant_id is not None
+
+    result = await coordinator.execute(proposal.proposal_id, grant_id)
+
+    assert result == receipt
+    assert scope.open_count == 1
+    assert uow.commit_count == 1
