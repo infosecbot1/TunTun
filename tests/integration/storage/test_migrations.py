@@ -939,7 +939,33 @@ def test_0007_privacy_post_response_jobs_fail_closed_on_false_shapes(
             PRIVACY_COMPONENT_JOB_SQL,
             _valid_privacy_component_job(1, valid_job["id"]),
         )
+        malformed_text_job = _valid_privacy_job(
+            2,
+            turn_id="not-a-uuid",
+            created_at="not-a-timestamp",
+        )
+        db.execute(PRIVACY_JOB_SQL, malformed_text_job)
+        malformed_timestamp_job = _valid_privacy_job(
+            3,
+            state="processing",
+            lease_owner=_privacy_uuid(9003),
+            lease_fence=1,
+            lease_heartbeat_at="not-a-timestamp",
+            leased_until="not-a-timestamp",
+        )
+        db.execute(PRIVACY_JOB_SQL, malformed_timestamp_job)
         db.commit()
+        assert db.execute(
+            "SELECT turn_id,created_at FROM privacy_post_response_jobs WHERE id=?",
+            (malformed_text_job["id"],),
+        ).fetchone() == (malformed_text_job["turn_id"], malformed_text_job["created_at"])
+        assert db.execute(
+            "SELECT lease_heartbeat_at,leased_until FROM privacy_post_response_jobs WHERE id=?",
+            (malformed_timestamp_job["id"],),
+        ).fetchone() == (
+            malformed_timestamp_job["lease_heartbeat_at"],
+            malformed_timestamp_job["leased_until"],
+        )
 
         parent_failures = (
             _valid_privacy_job(10, authority_generation=0),
@@ -970,9 +996,28 @@ def test_0007_privacy_post_response_jobs_fail_closed_on_false_shapes(
                 completed_at="2026-08-27T01:02:04.000Z",
             ),
             _valid_privacy_job(27, state="failed_corrupt"),
+            _valid_privacy_job(28, authority_generation=1.5),
+            _valid_privacy_job(29, authority_generation="not-an-integer"),
+            _valid_privacy_job(30, lease_fence=0.5),
+            _valid_privacy_job(31, lease_fence="not-an-integer"),
+            _valid_privacy_job(32, attempt_count=0.5),
+            _valid_privacy_job(33, attempt_count="not-an-integer"),
         )
         for parent_failure in parent_failures:
             _assert_integrity_error(db, PRIVACY_JOB_SQL, parent_failure)
+
+        jobs_schema = _table_schema(db, "privacy_post_response_jobs")
+        for integer_column in (
+            "authority_generation",
+            "local_authority_closed",
+            "edge_acknowledged",
+            "lease_fence",
+            "attempt_count",
+            "transport_reconciled",
+            "budget_reconciled",
+            "audit_appended",
+        ):
+            assert f"typeof({integer_column})='integer'" in jobs_schema
 
         child_failures = (
             _valid_privacy_component_job(30, valid_job["id"], "network"),

@@ -37,10 +37,16 @@ def upgrade() -> None:
         sa.Column("created_at", sa.String(27), nullable=False),
         sa.Column("completed_at", sa.String(27)),
         sa.Column("last_error", sa.String(128)),
+        sa.CheckConstraint("typeof(authority_generation)='integer'"),
+        sa.CheckConstraint("typeof(local_authority_closed)='integer'"),
+        sa.CheckConstraint("typeof(edge_acknowledged)='integer'"),
+        sa.CheckConstraint("typeof(lease_fence)='integer'"),
+        sa.CheckConstraint("typeof(attempt_count)='integer'"),
+        sa.CheckConstraint("typeof(transport_reconciled)='integer'"),
+        sa.CheckConstraint("typeof(budget_reconciled)='integer'"),
+        sa.CheckConstraint("typeof(audit_appended)='integer'"),
         sa.CheckConstraint("authority_generation >= 1"),
-        sa.CheckConstraint(
-            "state IN ('pending','processing','completed','failed_corrupt')"
-        ),
+        sa.CheckConstraint("state IN ('pending','processing','completed','failed_corrupt')"),
         sa.CheckConstraint("attempt_count >= 0"),
         sa.CheckConstraint("lease_fence >= 0"),
         sa.CheckConstraint("receipt_state IN ('active','degraded_local_blocked')"),
@@ -62,8 +68,7 @@ def upgrade() -> None:
             "(audit_appended=1 AND audit_receipt_id IS NOT NULL)"
         ),
         sa.CheckConstraint(
-            "recovery_state IN "
-            "('queued_job','global_sweep_required','startup_global_sweep')"
+            "recovery_state IN ('queued_job','global_sweep_required','startup_global_sweep')"
         ),
         sa.CheckConstraint(
             "(state='pending' AND lease_owner IS NULL AND lease_heartbeat_at IS NULL "
