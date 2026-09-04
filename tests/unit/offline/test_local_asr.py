@@ -7,7 +7,7 @@ from uuid import UUID
 
 import pytest
 import yaml
-from tuntun_core.domain.offline import OfflineMatch, TimerArguments
+from tuntun_core.domain.offline import ConsentChallenge, OfflineMatch, TimerArguments
 from tuntun_core.offline.local_asr import (
     MAX_OFFLINE_ASR_AUDIO_BYTES,
     OFFLINE_ASR_MODEL_IDS,
@@ -157,6 +157,28 @@ async def test_asr_accepts_identical_timer_payloads_from_both_models() -> None:
         intent="timer_create",
         confidence_micros=1_000_000,
         timer=TimerArguments(duration_seconds=120),
+    )
+
+
+@pytest.mark.asyncio
+async def test_asr_binds_consent_answers_to_active_challenge() -> None:
+    challenge = ConsentChallenge(
+        purpose="cloud_stt",
+        challenge_id=UUID("00000000-0000-4000-8000-000000000401"),
+        disclosure_version="phase1-v1",
+    )
+    registry = _registry("yes", "yes")
+
+    match = await LocalAsrRecognizer(registry, _Decoder()).recognize(
+        TURN_ID,
+        _chunks(b"\x00\x01" * 800),
+        consent_challenge=challenge,
+    )
+
+    assert match == OfflineMatch(
+        intent="cloud_stt_consent_yes",
+        confidence_micros=1_000_000,
+        challenge_id=challenge.challenge_id,
     )
 
 

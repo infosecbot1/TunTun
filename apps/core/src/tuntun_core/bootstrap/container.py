@@ -77,6 +77,7 @@ from tuntun_core.bootstrap.timers import (
     install_timer_action_provider,
 )
 from tuntun_core.domain.profile import ConsentPurpose
+from tuntun_core.offline.actions import OfflineTurnRequestContextFactory
 from tuntun_core.services.actions.parameter_binding import (
     ActionBindingVerifier,
     ActionParameterBindingVerifier,
@@ -167,7 +168,11 @@ from tuntun_core.services.providers.review import (
     SqlcipherCurrentProviderReviews,
 )
 from tuntun_core.services.sessions.manager import SessionManager
-from tuntun_core.services.sessions.turn_coordinator import TurnCoordinator
+from tuntun_core.services.sessions.turn_coordinator import (
+    OfflineActionRouterPort,
+    OfflineRecognizerPort,
+    TurnCoordinator,
+)
 from tuntun_core.services.transactions.identity_uow import (
     IdentityUnitOfWork,
     IdentityUnitOfWorkFactory,
@@ -181,6 +186,7 @@ from tuntun_core.workflows.contract_workflow import (
     CompletedTurnAudioPort,
     ContractConversationWorkflow,
     ConversationEngine,
+    TurnRequestContextFactory,
 )
 from tuntun_core.workflows.conversation import (
     ContextWorkflowPorts,
@@ -888,6 +894,9 @@ class ProductionContainer:
         prompt_root: Path = Path("prompts"),
         context_provider: PersonalizedTurnContextProvider | None = None,
         provider_egress: ProviderEgressBoundary | None = None,
+        offline_recognizer: OfflineRecognizerPort | None = None,
+        offline_actions: OfflineActionRouterPort | None = None,
+        turn_context_factory: TurnRequestContextFactory | None = None,
         workflow_name: Literal["linear", "langgraph"] = "linear",
     ) -> InstalledSimulatedGuestApp:
         if type(workflow_name) is not str or workflow_name not in {"linear", "langgraph"}:
@@ -910,6 +919,16 @@ class ProductionContainer:
                 context_builder,
                 self.core.clock,
             )
+        if turn_context_factory is None and (
+            offline_recognizer is not None or offline_actions is not None
+        ):
+            if identity is None:
+                raise TypeError("offline identity context port required")
+            turn_context_factory = OfflineTurnRequestContextFactory(
+                sessions=self.session_manager,
+                identity=identity,
+                clock=self.core.clock,
+            )
         self.session_manager.register_session_ended_handler(context_provider.on_session_ended)
         linear_engine: LinearConversationEngine | None = None
         langgraph_engine: LangGraphConversationEngine | None = None
@@ -918,6 +937,8 @@ class ProductionContainer:
                 ports,
                 context_provider=context_provider,
                 provider_egress=provider_egress,
+                offline_recognizer=offline_recognizer,
+                offline_actions=offline_actions,
                 accepts_results=self.session_manager.accepts_results,
             )
             engine: ConversationEngine = linear_engine
@@ -926,6 +947,8 @@ class ProductionContainer:
                 cast(WorkflowPorts, ports),
                 context_provider=context_provider,
                 provider_egress=provider_egress,
+                offline_recognizer=offline_recognizer,
+                offline_actions=offline_actions,
                 accepts_results=self.session_manager.accepts_results,
             )
             engine = langgraph_engine
@@ -937,6 +960,9 @@ class ProductionContainer:
             self.turn_coordinator,
             context_provider=context_provider,
             provider_egress=provider_egress,
+            offline_recognizer=offline_recognizer,
+            offline_actions=offline_actions,
+            turn_context_factory=turn_context_factory,
             engine=engine,
             session_manager=self.session_manager,
             workflow_name=workflow_name,
@@ -987,6 +1013,9 @@ def build_workflow(
     *,
     context_provider: PersonalizedTurnContextProvider | None = None,
     provider_egress: ProviderEgressBoundary | None = None,
+    offline_recognizer: OfflineRecognizerPort | None = None,
+    offline_actions: OfflineActionRouterPort | None = None,
+    turn_context_factory: TurnRequestContextFactory | None = None,
     engine: ConversationEngine | None = None,
     session_manager: SessionManager | None = None,
     workflow_name: Literal["linear", "langgraph"] = "linear",
@@ -1000,6 +1029,8 @@ def build_workflow(
                 ports,
                 context_provider=context_provider,
                 provider_egress=provider_egress,
+                offline_recognizer=offline_recognizer,
+                offline_actions=offline_actions,
                 accepts_results=cleanup.accepts_results,
             )
         elif workflow_name == "langgraph":
@@ -1007,6 +1038,8 @@ def build_workflow(
                 cast(WorkflowPorts, ports),
                 context_provider=context_provider,
                 provider_egress=provider_egress,
+                offline_recognizer=offline_recognizer,
+                offline_actions=offline_actions,
                 accepts_results=cleanup.accepts_results,
             )
         else:
@@ -1017,7 +1050,12 @@ def build_workflow(
         raise TypeError("workflow engine kind mismatch")
     if getattr(engine, "context_provider", None) is not context_provider:
         raise TypeError("workflow engine context provider mismatch")
-    return ContractConversationWorkflow(completed_audio, engine, cleanup)
+    return ContractConversationWorkflow(
+        completed_audio,
+        engine,
+        cleanup,
+        turn_context_factory=turn_context_factory,
+    )
 
 
 def _duplicate_route_ids(route_ids: tuple[str, ...]) -> tuple[str, ...]:

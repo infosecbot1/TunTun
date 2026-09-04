@@ -6,7 +6,7 @@ import hashlib
 import hmac
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from sqlalchemy import text
 from tuntun_contracts.audit import AuditDraft, AuditReceipt
@@ -132,7 +132,15 @@ class AuditLedger:
         self.key = key
         self.clock = clock
 
-    def append(self, uow: UnitOfWorkProtocol, draft: AuditDraft) -> AuditReceipt:
+    def append(
+        self,
+        uow: UnitOfWorkProtocol,
+        draft: AuditDraft,
+        *,
+        receipt_id: UUID | None = None,
+    ) -> AuditReceipt:
+        if receipt_id is not None and type(receipt_id) is not UUID:
+            raise TypeError("audit receipt id must be an exact UUID")
         row = (
             uow.execute(
                 text(
@@ -155,7 +163,7 @@ class AuditLedger:
             ordinal = previous_ordinal + 1
             previous = _validate_public_hash_hex(_storage_text(row["public_hash_hex"]))
         values = compute_chain_values(previous, draft, self.key_id, self.key)
-        receipt_id = uuid4()
+        resolved_receipt_id = uuid4() if receipt_id is None else receipt_id
         uow.execute(
             text(
                 "INSERT INTO audit_receipts"
@@ -164,7 +172,7 @@ class AuditLedger:
                 "VALUES(:id, :ordinal, :previous, :public, :key_id, :mac, :body, :occurred)"
             ),
             {
-                "id": str(receipt_id),
+                "id": str(resolved_receipt_id),
                 "ordinal": ordinal,
                 "previous": previous,
                 "public": values.public_hash_hex,
@@ -175,7 +183,7 @@ class AuditLedger:
             },
         )
         return AuditReceipt(
-            receipt_id=receipt_id,
+            receipt_id=resolved_receipt_id,
             ordinal=ordinal,
             public_hash_hex=values.public_hash_hex,
             hmac_key_id=self.key_id,
@@ -269,8 +277,16 @@ class AsyncAuditLedger:
         self,
         uow: AsyncUnitOfWorkProtocol,
         draft: AuditDraft,
+        *,
+        receipt_id: UUID | None = None,
     ) -> AuditReceipt:
-        return await uow.run_sync(lambda transaction: self._ledger.append(transaction, draft))
+        return await uow.run_sync(
+            lambda transaction: self._ledger.append(
+                transaction,
+                draft,
+                receipt_id=receipt_id,
+            )
+        )
 
     async def seal(
         self,

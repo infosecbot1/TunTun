@@ -5,7 +5,7 @@ from typing import Literal, Protocol
 from uuid import UUID
 
 from tuntun_contracts.ports import TurnInput, TurnOutput
-from tuntun_core.workflows.conversation import TurnOutcome, TurnRequest
+from tuntun_core.workflows.conversation import TurnOutcome, TurnRequest, TurnRequestContext
 
 _PublicOutcome = Literal["completed", "cancelled", "denied", "failed"]
 
@@ -34,6 +34,10 @@ class TurnCoordinatorPort(Protocol):
     async def cancel(self, turn_id: UUID, reason: str) -> None: ...
 
 
+class TurnRequestContextFactory(Protocol):
+    async def build_for_turn(self, turn: TurnInput) -> object: ...
+
+
 class ContractConversationWorkflow:
     """Adapter preserving the frozen public ConversationWorkflow contract."""
 
@@ -42,10 +46,13 @@ class ContractConversationWorkflow:
         audio: CompletedTurnAudioPort,
         engine: ConversationEngine,
         coordinator: TurnCoordinatorPort,
+        *,
+        turn_context_factory: TurnRequestContextFactory | None = None,
     ) -> None:
         self._audio = audio
         self._engine = engine
         self._coordinator = coordinator
+        self._turn_context_factory = turn_context_factory
         self._cleanup_reason_codes: list[str] = []
 
     async def _complete_cancel_barrier(self, turn_id: UUID, reason: str) -> None:
@@ -82,7 +89,15 @@ class ContractConversationWorkflow:
             wav_bytes = await self._audio.consume_once(turn)
             if not self._coordinator.accepts_results(turn.turn_id):
                 raise _ObservedExternalCancellation
-            return await self._engine.run(TurnRequest(turn_id=turn.turn_id, wav_bytes=wav_bytes))
+            request_context = await self._build_turn_request_context(turn)
+            return await self._engine.run(
+                TurnRequest(
+                    turn_id=turn.turn_id,
+                    wav_bytes=wav_bytes,
+                    action_context=request_context.action_context,
+                    consent_challenge=request_context.consent_challenge,
+                )
+            )
 
         try:
             task = asyncio.create_task(execute(), name=f"conversation:{turn.turn_id}")
@@ -137,3 +152,14 @@ class ContractConversationWorkflow:
                     result = "failed"
                 self._untrack_if_terminal(tracked=tracked, turn_id=turn.turn_id, task=task)
         return TurnOutput(turn_id=turn.turn_id, outcome=result)
+
+    async def _build_turn_request_context(self, turn: TurnInput) -> TurnRequestContext:
+        if self._turn_context_factory is None:
+            return TurnRequestContext()
+        built = await self._turn_context_factory.build_for_turn(turn)
+        if type(built) is TurnRequestContext:
+            return built
+        return TurnRequestContext(
+            action_context=getattr(built, "action_context", None),
+            consent_challenge=getattr(built, "consent_challenge", None),
+        )

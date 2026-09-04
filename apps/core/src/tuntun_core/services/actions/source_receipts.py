@@ -118,12 +118,16 @@ class AuditActionSourceReceiptService:
         context: ProposalContext,
         *,
         origin: ActionSourceOrigin,
+        receipt_id: UUID | None = None,
     ) -> UUID:
         exact_context = _require_exact_context(context)
         exact_origin = _require_origin(origin)
+        if receipt_id is not None and type(receipt_id) is not UUID:
+            raise PermissionError("local_action_source_receipt_invalid")
         now = _require_utc_now(self._clock.now())
+        event_id = uuid4() if receipt_id is None else receipt_id
         draft = AuditDraft(
-            event_id=uuid4(),
+            event_id=event_id,
             occurred_at=now,
             actor_pseudonym=self._actor_pseudonym(exact_context.actor_subject_id),
             action_code=f"action.source.{exact_origin}",
@@ -132,8 +136,42 @@ class AuditActionSourceReceiptService:
             correlation_id=exact_context.turn_id,
             payload_commitment=self._payload_commitment(exact_context, exact_origin),
         )
-        receipt = await self._ledger.append(uow, draft)
+        receipt = await self._ledger.append(uow, draft, receipt_id=receipt_id)
         return receipt.receipt_id
+
+    async def ensure_in_uow(
+        self,
+        uow: AsyncUnitOfWorkProtocol,
+        context: ProposalContext,
+        *,
+        origin: ActionSourceOrigin,
+        receipt_id: UUID,
+    ) -> UUID:
+        exact_context = _require_exact_context(context)
+        exact_origin = _require_origin(origin)
+        if type(receipt_id) is not UUID:
+            raise PermissionError("local_action_source_receipt_invalid")
+        now = _require_utc_now(self._clock.now())
+        valid = await uow.run_sync(
+            lambda tx: self._receipt_matches(
+                tx,
+                receipt_id,
+                exact_context,
+                exact_origin,
+                now,
+            )
+        )
+        if valid:
+            return receipt_id
+        exists = await uow.run_sync(lambda tx: self._receipt_id_exists(tx, receipt_id))
+        if exists:
+            raise PermissionError("local_action_source_receipt_invalid")
+        return await self.issue_in_uow(
+            uow,
+            exact_context,
+            origin=exact_origin,
+            receipt_id=receipt_id,
+        )
 
     async def require_persisted_source_in_uow(
         self,
@@ -206,6 +244,13 @@ class AuditActionSourceReceiptService:
             )
         except (KeyError, TypeError, UnicodeError, ValueError):
             return False
+
+    def _receipt_id_exists(self, tx: UnitOfWorkProtocol, receipt_id: UUID) -> bool:
+        row = tx.exec_driver_sql(
+            "SELECT id FROM audit_receipts WHERE id=?",
+            (str(receipt_id),),
+        ).fetchone()
+        return row is not None
 
     def _mapping_matches(
         self,

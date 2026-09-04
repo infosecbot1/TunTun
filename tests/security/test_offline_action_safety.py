@@ -32,6 +32,7 @@ from tuntun_core.offline.actions import (
     OFFLINE_PREEMPTIVE_INTENTS,
     OFFLINE_READ_ONLY_INTENTS,
     OfflineActionRouter,
+    OfflineLocalActionProvenance,
     OfflineTimerDraftMapper,
 )
 from tuntun_core.offline.confirmation import OfflineConfirmationAdapter
@@ -124,6 +125,92 @@ class _Proposals:
             created_at=NOW,
             expires_at=draft.expires_at,
         )
+
+
+class _LocalProvenance:
+    def __init__(self) -> None:
+        self.calls: list[tuple[object, ProposalContext]] = []
+
+    async def attach(self, draft: object, context: ProposalContext) -> None:
+        self.calls.append((draft, context))
+
+
+class _Uow:
+    def __init__(self) -> None:
+        self.committed = 0
+
+    async def commit(self) -> None:
+        self.committed += 1
+
+
+class _UowContext:
+    def __init__(self, uow: _Uow) -> None:
+        self.uow = uow
+
+    async def __aenter__(self) -> _Uow:
+        return self.uow
+
+    async def __aexit__(
+        self,
+        exc_type: object,
+        exc: object,
+        traceback: object,
+    ) -> bool:
+        del exc_type, exc, traceback
+        return False
+
+
+class _UowFactory:
+    def __init__(self) -> None:
+        self.uows: list[_Uow] = []
+
+    def __call__(self) -> _UowContext:
+        uow = _Uow()
+        self.uows.append(uow)
+        return _UowContext(uow)
+
+
+class _LocalSources:
+    def __init__(self) -> None:
+        self.calls: list[tuple[_Uow, ProposalContext, str, UUID]] = []
+
+    async def ensure_in_uow(
+        self,
+        uow: _Uow,
+        context: ProposalContext,
+        *,
+        origin: str,
+        receipt_id: UUID,
+    ) -> UUID:
+        self.calls.append((uow, context, origin, receipt_id))
+        return receipt_id
+
+
+class _ProposalProvenance:
+    def __init__(self) -> None:
+        self.calls: list[tuple[object, ProposalContext, UUID, str]] = []
+
+    def attach_local(
+        self,
+        draft: object,
+        context: ProposalContext,
+        *,
+        source_receipt_id: UUID,
+        origin: str,
+    ) -> object:
+        self.calls.append((draft, context, source_receipt_id, origin))
+        return object()
+
+
+class _ProvenanceRequiredProposals(_Proposals):
+    def __init__(self, local_provenance: _LocalProvenance) -> None:
+        super().__init__()
+        self.local_provenance = local_provenance
+
+    async def stage(self, draft: object, context: ProposalContext) -> StagedActionProposal:
+        if self.local_provenance.calls != [(draft, context)]:
+            raise PermissionError("action_proposal_provenance_mismatch")
+        return await super().stage(draft, context)
 
 
 class _PolicyRequests:
@@ -232,6 +319,7 @@ class _RouterCase:
     queries: _Queries
     preemptive: _Preemptive
     consents: _Consents
+    local_provenance: _LocalProvenance
 
 
 def _proposal_context() -> ProposalContext:
@@ -254,6 +342,7 @@ def _router_case(policy: _Policy | None = None) -> _RouterCase:
     queries = _Queries()
     preemptive = _Preemptive()
     consents = _Consents()
+    local_provenance = _LocalProvenance()
     mapper = OfflineTimerDraftMapper(
         commitments=_Commitments(),
         clock=_Clock(),
@@ -271,6 +360,7 @@ def _router_case(policy: _Policy | None = None) -> _RouterCase:
             queries=queries,
             preemptive=preemptive,
             consents=consents,
+            local_provenance=local_provenance,
         ),
         context=context,
         proposals=proposals,
@@ -281,6 +371,7 @@ def _router_case(policy: _Policy | None = None) -> _RouterCase:
         queries=queries,
         preemptive=preemptive,
         consents=consents,
+        local_provenance=local_provenance,
     )
 
 
@@ -325,6 +416,150 @@ async def test_timer_cancel_is_the_only_other_confirmed_mutation() -> None:
         (case.context.auth_calls[0], "Cancel the active timer."),
     ]
     assert case.executor.calls == [(draft.proposal_id, case.confirmation.grant_id)]
+
+
+async def test_timer_draft_ids_converge_for_same_turn_and_diverge_for_distinct_turns() -> None:
+    timer_id = uuid4()
+    mapper = OfflineTimerDraftMapper(
+        commitments=_Commitments(),
+        clock=_Clock(),
+        timer_targets=_TimerTargets(timer_id),
+    )
+    context = _ActionContext(_proposal_context(), [])
+    other_context = _ActionContext(
+        context.proposal_context.model_copy(update={"turn_id": uuid4()}),
+        [],
+    )
+    create_match = OfflineMatch(
+        intent="timer_create",
+        confidence_micros=1_000_000,
+        timer=TimerArguments(duration_seconds=120, label="tea"),
+    )
+    cancel_match = OfflineMatch(intent="timer_cancel", confidence_micros=1_000_000)
+
+    first_create = await mapper.map(create_match, context)
+    second_create = await mapper.map(create_match, context)
+    other_create = await mapper.map(create_match, other_context)
+    first_cancel = await mapper.map(cancel_match, context)
+    second_cancel = await mapper.map(cancel_match, context)
+    other_cancel = await mapper.map(cancel_match, other_context)
+
+    assert isinstance(first_create, TimerCreateActionDraft)
+    assert isinstance(second_create, TimerCreateActionDraft)
+    assert isinstance(other_create, TimerCreateActionDraft)
+    assert (
+        first_create.proposal_id,
+        first_create.resource_id,
+        first_create.idempotency_key,
+    ) == (
+        second_create.proposal_id,
+        second_create.resource_id,
+        second_create.idempotency_key,
+    )
+    assert (
+        first_create.proposal_id,
+        first_create.resource_id,
+        first_create.idempotency_key,
+    ) != (
+        other_create.proposal_id,
+        other_create.resource_id,
+        other_create.idempotency_key,
+    )
+    assert isinstance(first_cancel, TimerTargetActionDraft)
+    assert isinstance(second_cancel, TimerTargetActionDraft)
+    assert isinstance(other_cancel, TimerTargetActionDraft)
+    assert (
+        first_cancel.proposal_id,
+        first_cancel.resource_id,
+        first_cancel.idempotency_key,
+    ) == (
+        second_cancel.proposal_id,
+        second_cancel.resource_id,
+        second_cancel.idempotency_key,
+    )
+    assert first_cancel.resource_id == second_cancel.resource_id == other_cancel.resource_id
+    assert first_cancel.resource_id == timer_id
+    assert first_cancel.proposal_id != other_cancel.proposal_id
+    assert first_cancel.idempotency_key != other_cancel.idempotency_key
+
+
+async def test_timer_mutation_attaches_local_provenance_before_staging() -> None:
+    local_provenance = _LocalProvenance()
+    proposals = _ProvenanceRequiredProposals(local_provenance)
+    policy_requests = _PolicyRequests()
+    policy = _Policy()
+    confirmation = _Confirmation()
+    executor = _Executor()
+    context = _ActionContext(_proposal_context(), [])
+    mapper = OfflineTimerDraftMapper(
+        commitments=_Commitments(),
+        clock=_Clock(),
+        timer_targets=_TimerTargets(uuid4()),
+    )
+    router = OfflineActionRouter(
+        proposals=proposals,
+        draft_mapper=mapper,
+        executor=executor,
+        policy=policy,
+        policy_requests=policy_requests,
+        confirmation=confirmation,
+        queries=_Queries(),
+        preemptive=_Preemptive(),
+        consents=_Consents(),
+        local_provenance=local_provenance,
+    )
+
+    await router.execute(
+        OfflineMatch(
+            intent="timer_create",
+            confidence_micros=1_000_000,
+            timer=TimerArguments(duration_seconds=60),
+        ),
+        context,
+    )
+
+    assert len(local_provenance.calls) == 1
+    assert local_provenance.calls == proposals.calls
+    assert confirmation.calls
+    assert executor.calls
+
+
+async def test_local_action_provenance_issues_stable_exact_local_source() -> None:
+    mapper = OfflineTimerDraftMapper(
+        commitments=_Commitments(),
+        clock=_Clock(),
+        timer_targets=_TimerTargets(uuid4()),
+    )
+    context = _ActionContext(_proposal_context(), [])
+    draft = await mapper.map(
+        OfflineMatch(
+            intent="timer_create",
+            confidence_micros=1_000_000,
+            timer=TimerArguments(duration_seconds=60, label="tea"),
+        ),
+        context,
+    )
+    uow_factory = _UowFactory()
+    sources = _LocalSources()
+    provenance = _ProposalProvenance()
+    local_provenance = OfflineLocalActionProvenance(
+        uow_factory=uow_factory,
+        source_receipts=sources,
+        provenance=provenance,
+    )
+
+    await local_provenance.attach(draft, context.proposal_context)
+    await local_provenance.attach(draft, context.proposal_context)
+
+    assert len(sources.calls) == 2
+    first_receipt_id = sources.calls[0][3]
+    assert first_receipt_id == sources.calls[1][3]
+    assert sources.calls[0][2] == sources.calls[1][2] == "local"
+    assert provenance.calls == [
+        (draft, context.proposal_context, first_receipt_id, "local"),
+        (draft, context.proposal_context, first_receipt_id, "local"),
+    ]
+    assert [uow.committed for uow in uow_factory.uows] == [1, 1]
 
 
 async def test_status_intents_are_read_only_and_never_staged_or_confirmed() -> None:

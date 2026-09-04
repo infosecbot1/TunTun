@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Any, cast
 from uuid import UUID
 
+from tuntun_core.domain.offline import ConsentChallenge
 from tuntun_core.services.personalized_turn_context import ProviderTurnContext
 from tuntun_core.services.sessions.turn_coordinator import (
     OfflineActionRouterPort,
@@ -31,6 +32,7 @@ class _GraphPostWakeTurn:
     turn_id: UUID
     wav_bytes: bytes
     action_context: object | None
+    consent_challenge: ConsentChallenge | None
 
 
 class GraphNodeFailure(RuntimeError):
@@ -104,6 +106,10 @@ def build_nodes(
                         turn_id=state.turn_id,
                         wav_bytes=cast(bytes, context["wav"]),
                         action_context=context.get("action_context"),
+                        consent_challenge=cast(
+                            ConsentChallenge | None,
+                            context.get("consent_challenge"),
+                        ),
                     ),
                     offline_recognizer,
                     offline_actions,

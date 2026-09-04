@@ -14,7 +14,7 @@ from uuid import UUID
 from tuntun_contracts.budget import BudgetReconciliationRequest, TransportProof
 from tuntun_contracts.ports import BudgetPort, ClockPort, ReachyPort
 from tuntun_contracts.reachy import SafetyReceipt
-from tuntun_core.domain.offline import OfflineMatch
+from tuntun_core.domain.offline import ConsentChallenge, OfflineMatch
 
 _TaskResultT = TypeVar("_TaskResultT")
 _MAX_TRACKED_ATTEMPTS = 8
@@ -79,9 +79,17 @@ class PostWakeTurn(Protocol):
     @property
     def action_context(self) -> object | None: ...
 
+    @property
+    def consent_challenge(self) -> ConsentChallenge | None: ...
+
 
 class OfflineRecognizerPort(Protocol):
-    async def recognize(self, turn_id: UUID, audio: AsyncIterator[bytes]) -> OfflineMatch: ...
+    async def recognize(
+        self,
+        turn_id: UUID,
+        audio: AsyncIterator[bytes],
+        consent_challenge: ConsentChallenge | None = None,
+    ) -> OfflineMatch: ...
 
 
 class OfflineActionRouterPort(Protocol):
@@ -108,6 +116,7 @@ async def route_post_wake(
     match = await offline_recognizer.recognize(
         turn.turn_id,
         _single_audio_chunk(turn.wav_bytes),
+        turn.consent_challenge,
     )
     if type(match) is not OfflineMatch:
         raise TypeError("offline recognizer returned invalid match")

@@ -200,6 +200,7 @@ class ActionMemoryRuntime:
     action_provider_registry: ActionProviderRegistry
     action_receipts: ProductionActionReceiptFactory
     action_provenance: ActionProposalProvenance
+    local_action_sources: AuditActionSourceReceiptService
     action_proposals: ActionProposalService
     action_mutations: ActionMutationCoordinator
     memory_proposals: LocalMemoryProposalService
@@ -337,6 +338,7 @@ def build_sqlcipher_action_memory_runtime(
         action_provider_registry=action_provider_registry,
         action_receipts=action_receipts,
         action_provenance=action_provenance,
+        local_action_sources=local_sources,
         action_proposals=action_proposals,
         action_mutations=action_mutations,
         memory_proposals=memory_proposals,

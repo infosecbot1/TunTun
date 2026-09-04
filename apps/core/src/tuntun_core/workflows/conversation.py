@@ -6,6 +6,7 @@ from datetime import datetime
 from typing import Any, Final, Literal, Protocol, cast
 from uuid import UUID
 
+from tuntun_core.domain.offline import ConsentChallenge
 from tuntun_core.services.personalized_turn_context import ProviderTurnContext, TranscribedTurn
 from tuntun_core.services.providers.route_authorization import (
     ConsentEvidenceReader,
@@ -26,12 +27,31 @@ class TurnRequest:
     turn_id: UUID
     wav_bytes: bytes
     action_context: object | None = None
+    consent_challenge: ConsentChallenge | None = None
 
     def __post_init__(self) -> None:
         if type(self.turn_id) is not UUID:
             raise TypeError("turn_id must be an exact UUID")
         if type(self.wav_bytes) is not bytes:
             raise TypeError("wav_bytes must be exact bytes")
+        if (
+            self.consent_challenge is not None
+            and type(self.consent_challenge) is not ConsentChallenge
+        ):
+            raise TypeError("consent_challenge must be an exact ConsentChallenge")
+
+
+@dataclass(frozen=True, slots=True)
+class TurnRequestContext:
+    action_context: object | None = None
+    consent_challenge: ConsentChallenge | None = None
+
+    def __post_init__(self) -> None:
+        if (
+            self.consent_challenge is not None
+            and type(self.consent_challenge) is not ConsentChallenge
+        ):
+            raise TypeError("consent_challenge must be an exact ConsentChallenge")
 
 
 @dataclass(frozen=True, slots=True)

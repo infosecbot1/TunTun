@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from typing import Protocol
 from uuid import UUID
 
-from tuntun_core.domain.offline import OfflineMatch
+from tuntun_core.domain.offline import ConsentChallenge, OfflineMatch
 from tuntun_core.offline.grammar import parse_offline
 
 OFFLINE_ASR_MODEL_IDS = ("vosk-small-en-us-0.15", "vosk-small-hi-0.22")
@@ -68,9 +68,16 @@ class LocalAsrRecognizer:
         self._minimum_confidence_micros = minimum_confidence_micros
         self._max_audio_bytes = max_audio_bytes
 
-    async def recognize(self, turn_id: UUID, audio: AsyncIterator[bytes]) -> OfflineMatch:
+    async def recognize(
+        self,
+        turn_id: UUID,
+        audio: AsyncIterator[bytes],
+        consent_challenge: ConsentChallenge | None = None,
+    ) -> OfflineMatch:
         if type(turn_id) is not UUID:
             raise TypeError("turn_id must be an exact UUID")
+        if consent_challenge is not None and type(consent_challenge) is not ConsentChallenge:
+            raise TypeError("consent_challenge must be an exact ConsentChallenge")
         if not hasattr(audio, "__aiter__"):
             raise TypeError("offline_asr_audio_iterator_invalid")
         activated: list[ActivatedModelPort] = []
@@ -82,7 +89,7 @@ class LocalAsrRecognizer:
             for model_id in OFFLINE_ASR_MODEL_IDS:
                 activated.append(self._registry.require_activated(model_id, OFFLINE_ASR_PURPOSE))
             view = memoryview(payload).toreadonly()
-            matches = tuple(self._match(model, view) for model in activated)
+            matches = tuple(self._match(model, view, consent_challenge) for model in activated)
             return _select_match(matches)
         except BaseException as error:
             primary_error = error
@@ -105,13 +112,18 @@ class LocalAsrRecognizer:
         if not payload or len(payload) % 2 != 0:
             raise ValueError("offline_asr_audio_pcm16_invalid")
 
-    def _match(self, model: ActivatedModelPort, audio: memoryview) -> OfflineMatch:
+    def _match(
+        self,
+        model: ActivatedModelPort,
+        audio: memoryview,
+        consent_challenge: ConsentChallenge | None,
+    ) -> OfflineMatch:
         hypothesis = self._decode(model, audio)
         if type(hypothesis) is not LocalAsrHypothesis:
             raise TypeError("offline_asr_decoder_invalid")
         if hypothesis.confidence_micros < self._minimum_confidence_micros:
             return _no_match()
-        return parse_offline(hypothesis.text, None)
+        return parse_offline(hypothesis.text, consent_challenge)
 
 
 def _select_match(matches: tuple[OfflineMatch, ...]) -> OfflineMatch:

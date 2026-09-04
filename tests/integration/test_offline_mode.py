@@ -7,7 +7,7 @@ from typing import Any, cast
 from uuid import UUID, uuid4
 
 import pytest
-from tuntun_core.domain.offline import OfflineMatch
+from tuntun_core.domain.offline import ConsentChallenge, OfflineMatch
 from tuntun_core.services.personalized_turn_context import TranscribedTurn
 from tuntun_core.services.sessions.turn_coordinator import (
     CloudCandidate,
@@ -24,11 +24,18 @@ class _Recognizer:
     def __init__(self, match: OfflineMatch, events: list[str]) -> None:
         self.match = match
         self.events = events
+        self.consent_challenges: list[object | None] = []
 
-    async def recognize(self, turn_id: UUID, audio: AsyncIterator[bytes]) -> OfflineMatch:
+    async def recognize(
+        self,
+        turn_id: UUID,
+        audio: AsyncIterator[bytes],
+        consent_challenge: object | None = None,
+    ) -> OfflineMatch:
         assert type(turn_id) is UUID
         async for _chunk in audio:
             pass
+        self.consent_challenges.append(consent_challenge)
         self.events.append("offline.recognize")
         return self.match
 
@@ -81,6 +88,40 @@ async def test_route_post_wake_preserves_audio_for_cloud_candidate_on_no_match()
 
     assert result == CloudCandidate(turn_id=turn_id, wav_bytes=b"\x00\x01")
     assert events == ["offline.recognize"]
+
+
+async def test_route_post_wake_passes_active_consent_challenge_to_recognizer() -> None:
+    events: list[str] = []
+    challenge = ConsentChallenge(
+        purpose="cloud_stt",
+        challenge_id=uuid4(),
+        disclosure_version="phase1-v1",
+    )
+    recognizer = _Recognizer(
+        OfflineMatch(
+            intent="cloud_stt_consent_yes",
+            confidence_micros=1_000_000,
+            challenge_id=challenge.challenge_id,
+        ),
+        events,
+    )
+    actions = _Actions(events)
+    context = _Context()
+
+    result = await route_post_wake(
+        TurnRequest(
+            uuid4(),
+            b"\x00\x01",
+            action_context=context,
+            consent_challenge=challenge,
+        ),
+        recognizer,
+        actions,
+    )
+
+    assert isinstance(result, OfflineCompleted)
+    assert recognizer.consent_challenges == [challenge]
+    assert actions.calls == [(recognizer.match, context)]
 
 
 class _Ports:

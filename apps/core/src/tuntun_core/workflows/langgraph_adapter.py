@@ -205,7 +205,11 @@ class LangGraphConversationEngine:
             lifecycle_begun = True
             self.ephemeral.put(
                 turn_id,
-                {"wav": turn.wav_bytes, "action_context": turn.action_context},
+                {
+                    "wav": turn.wav_bytes,
+                    "action_context": turn.action_context,
+                    "consent_challenge": turn.consent_challenge,
+                },
             )
             ephemeral_written = True
             config = {
