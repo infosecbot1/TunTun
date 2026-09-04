@@ -505,6 +505,44 @@ async def test_action_receipt_repository_rejects_tampered_authenticated_row(
 
 
 @pytest.mark.asyncio
+async def test_action_proposal_mark_executed_requires_its_authenticated_receipt(
+    migrated_sqlcipher_engine,
+) -> None:
+    engine = migrated_sqlcipher_engine.engine
+    household_id, subject_id, session_id = _seed_authority(engine)
+    candidate = _persisted(household_id, subject_id, session_id)
+    receipt = _receipt(candidate)
+    facades = dict(action_repository_facades())
+    facades.update(action_receipt_repository_facades(_receipt_authenticator()))
+    factory = AsyncUnitOfWorkFactory(engine, facades)
+    try:
+        async with factory() as uow:
+            await uow.action_proposals.insert(candidate)
+            with pytest.raises(PermissionError, match="action_proposal_receipt_mismatch"):
+                await uow.action_proposals.mark_executed(
+                    candidate.proposal_id,
+                    receipt.receipt_id,
+                )
+            await uow.action_receipts.add_or_get_exact(receipt)
+            executed = await uow.action_proposals.mark_executed(
+                candidate.proposal_id,
+                receipt.receipt_id,
+            )
+            assert executed.status == "executed"
+            assert executed.execution_receipt_id == receipt.receipt_id
+            assert (
+                await uow.action_proposals.mark_executed(
+                    candidate.proposal_id,
+                    receipt.receipt_id,
+                )
+                == executed
+            )
+            await uow.commit()
+    finally:
+        await factory.aclose()
+
+
+@pytest.mark.asyncio
 async def test_action_execution_claim_repository_authenticates_idempotent_claim(
     migrated_sqlcipher_engine,
 ) -> None:

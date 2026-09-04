@@ -318,6 +318,36 @@ class SqlActionProposalRepository:
         if changed != 1:
             raise RuntimeError("action_proposal_insert_lost_ownership")
 
+    async def mark_executed(
+        self,
+        proposal_id: UUID,
+        receipt_id: UUID,
+    ) -> PersistedActionProposal:
+        if type(proposal_id) is not UUID or type(receipt_id) is not UUID:
+            raise TypeError("action proposal execution identifiers must be exact UUID values")
+        current = await self.lock(proposal_id)
+        if current.status == "executed":
+            if current.execution_receipt_id != receipt_id:
+                raise PermissionError("action_proposal_receipt_mismatch")
+            return current
+        if current.status != "pending":
+            raise PermissionError("action_proposal_not_pending")
+        receipt_matches = await self._uow.run_sync(
+            lambda tx: _receipt_id_matches_proposal(tx, receipt_id, proposal_id)
+        )
+        if not receipt_matches:
+            raise PermissionError("action_proposal_receipt_mismatch")
+        changed = await self._uow.run_sync(
+            lambda tx: tx.exec_driver_sql(
+                "UPDATE action_proposals SET status='executed',execution_receipt_id=? "
+                "WHERE id=? AND status='pending' AND execution_receipt_id IS NULL",
+                (str(receipt_id), str(proposal_id)),
+            ).rowcount
+        )
+        if changed != 1:
+            raise RuntimeError("action_proposal_concurrent_transition")
+        return await self.lock(proposal_id)
+
 
 def _insert_proposal(
     tx: UnitOfWorkProtocol,
@@ -515,6 +545,27 @@ def _receipt_matches_proposal_projection(
         receipt.idempotency_key,
     )
     return stored == expected
+
+
+def _receipt_id_matches_proposal(
+    tx: UnitOfWorkProtocol,
+    receipt_id: UUID,
+    proposal_id: UUID,
+) -> bool:
+    row = tx.exec_driver_sql(
+        "SELECT proposal_id FROM action_receipts WHERE id=?",
+        (str(receipt_id),),
+    ).fetchone()
+    if row is None:
+        return False
+    mapping = getattr(row, "_mapping", None)
+    if mapping is None:
+        return False
+    try:
+        stored = _row_uuid(cast(Mapping[str, object], mapping), "proposal_id")
+    except (TypeError, ValueError):
+        return False
+    return stored == proposal_id
 
 
 def _insert_receipt_once(
