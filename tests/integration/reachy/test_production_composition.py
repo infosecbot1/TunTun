@@ -53,15 +53,15 @@ async def _await_production_start_event(
             timeout=diagnostic_timeout,
             return_when=asyncio.FIRST_COMPLETED,
         )
-        if event_wait in done:
-            await event_wait
-            return
         if start_task in done:
             await start_task
             pytest.fail(
                 f"production.start() completed before {label}; "
                 f"diagnostics={_production_start_timeout_diagnostics(production, events)}"
             )
+        if event_wait in done:
+            await event_wait
+            return
         pytest.fail(
             f"{label} did not occur within {diagnostic_timeout:.3f}s; "
             f"elapsed={loop.time() - started_at:.3f}s; "
@@ -157,26 +157,119 @@ async def _cancel_unfinished_start_then_stop(
     *,
     cleanup_timeout: float = _PRODUCTION_START_CLEANUP_TIMEOUT_SECONDS,
 ) -> BaseException | None:
-    cleanup_errors: list[BaseException] = []
-    if not start_task.done():
-        start_task.cancel()
+    async def finish_cleanup() -> list[BaseException]:
+        cleanup_errors: list[BaseException] = []
+        if not start_task.done():
+            start_task.cancel()
+            try:
+                await asyncio.wait_for(start_task, timeout=cleanup_timeout)
+            except asyncio.CancelledError:
+                pass
+            except BaseException as error:
+                cleanup_errors.append(error)
+
         try:
-            await asyncio.wait_for(start_task, timeout=cleanup_timeout)
-        except asyncio.CancelledError:
-            pass
+            await asyncio.wait_for(production.stop(), timeout=cleanup_timeout)
         except BaseException as error:
             cleanup_errors.append(error)
+        return cleanup_errors
 
-    try:
-        await asyncio.wait_for(production.stop(), timeout=cleanup_timeout)
-    except BaseException as error:
-        cleanup_errors.append(error)
+    cleanup_task = asyncio.create_task(finish_cleanup(), name="production-start-cleanup")
+    owner = asyncio.current_task()
+    cancellation_baseline = owner.cancelling() if owner is not None else 0
+    drained_cancellations = 0
+
+    def drain_new_cancellations() -> int:
+        drained = 0
+        while owner is not None and owner.cancelling() > cancellation_baseline:
+            owner.uncancel()
+            drained += 1
+        return drained
+
+    while not cleanup_task.done():
+        try:
+            await asyncio.shield(cleanup_task)
+        except asyncio.CancelledError:
+            newly_drained = drain_new_cancellations()
+            if newly_drained == 0:
+                raise
+            drained_cancellations += newly_drained
+    drained_cancellations += drain_new_cancellations()
+    cleanup_errors = cleanup_task.result()
+
+    if drained_cancellations:
+        if owner is not None:
+            for _ in range(drained_cancellations):
+                owner.cancel()
+        raise asyncio.CancelledError
 
     if not cleanup_errors:
         return None
     if len(cleanup_errors) == 1:
         return cleanup_errors[0]
     return ExceptionGroup("production_start_cleanup_failed", cleanup_errors)
+
+
+class _CleanupProbeProduction:
+    def __init__(self, *, released: bool = False) -> None:
+        self.stop_started = asyncio.Event()
+        self.stop_release = asyncio.Event()
+        self.stop_finished = False
+        if released:
+            self.stop_release.set()
+
+    async def stop(self) -> None:
+        self.stop_started.set()
+        await self.stop_release.wait()
+        self.stop_finished = True
+
+
+@pytest.mark.asyncio
+async def test_start_event_wait_surfaces_simultaneous_start_failure() -> None:
+    async def fail_start() -> None:
+        raise RuntimeError("startup failed")
+
+    event = asyncio.Event()
+    event.set()
+    start_task = asyncio.create_task(fail_start())
+    await asyncio.sleep(0)
+    production = _CleanupProbeProduction(released=True)
+
+    with pytest.raises(RuntimeError, match="startup failed"):
+        await _await_production_start_event(
+            event,
+            label="simultaneous milestone",
+            start_task=start_task,
+            production=production,
+            events=[],
+            diagnostic_timeout=0.1,
+        )
+
+    assert production.stop_finished is True
+
+
+@pytest.mark.asyncio
+async def test_start_failure_cleanup_preserves_caller_cancellation() -> None:
+    start_task = asyncio.create_task(asyncio.sleep(0))
+    await start_task
+    production = _CleanupProbeProduction()
+    cleanup_task = asyncio.create_task(
+        _cancel_unfinished_start_then_stop(
+            start_task,
+            production,
+            cleanup_timeout=0.5,
+        )
+    )
+    await production.stop_started.wait()
+
+    cleanup_task.cancel()
+    await asyncio.sleep(0)
+    assert cleanup_task.done() is False
+    production.stop_release.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await cleanup_task
+    assert production.stop_finished is True
 
 
 def _production_start_timeout_diagnostics(production: Any, events: list[str]) -> dict[str, object]:
