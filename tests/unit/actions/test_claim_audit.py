@@ -402,9 +402,7 @@ def test_claim_audit_rejects_hostile_nested_commitment_before_side_effects() -> 
     hostile = proposal.validated.binding.parameter_commitment.model_copy(
         update={"algorithm": "PLAINTEXT", "value_b64": "not-base64"}
     )
-    hostile_draft = proposal.validated.draft.model_copy(
-        update={"parameters_commitment": hostile}
-    )
+    hostile_draft = proposal.validated.draft.model_copy(update={"parameters_commitment": hostile})
     hostile_binding = proposal.validated.binding.model_copy(
         update={"parameter_commitment": hostile}
     )
