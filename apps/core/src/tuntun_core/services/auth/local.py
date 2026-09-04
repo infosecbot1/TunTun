@@ -394,6 +394,33 @@ class LocalAuthenticationService:
             consumed_at=now,
         )
 
+    async def require_consumed_context_in_uow(
+        self,
+        uow: IdentityUnitOfWork,
+        grant_id: UUID,
+        binding: object,
+    ) -> AuthContext:
+        if type(grant_id) is not UUID:
+            raise TypeError("auth grant id must be an exact UUID")
+        supplied = _require_action_binding(binding)
+        grant = await uow.run_sync(lambda tx: self._load_grant(tx, grant_id))
+        if grant is None:
+            raise PermissionError("auth_grant_required")
+        if grant.consumed_at is None:
+            raise PermissionError("auth_grant_not_consumed")
+        try:
+            self._bindings.require_exact(grant.binding, supplied)
+        except PermissionError as exc:
+            raise PermissionError("auth_grant_binding_mismatch") from exc
+        return AuthContext(
+            grant_id=grant.grant_id,
+            subject_id=grant.subject_id,
+            binding=grant.binding,
+            assurance=grant.assurance,
+            assurance_source=grant.assurance_source,
+            consumed_at=grant.consumed_at,
+        )
+
     async def _verify_in_uow(
         self,
         uow: IdentityUnitOfWork,

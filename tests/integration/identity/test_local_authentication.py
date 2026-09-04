@@ -142,6 +142,77 @@ async def test_local_passkey_grant_is_exact_expiring_and_single_use(
 
 
 @pytest.mark.asyncio
+async def test_consumed_grant_context_can_be_recovered_after_grant_expiry(
+    migrated_sqlcipher_engine,
+    clock,
+) -> None:
+    keys = task1_test_identity_keys()
+    household_id = uuid4()
+    owner_id = uuid4()
+    now = clock.now()
+    _seed_subject(
+        migrated_sqlcipher_engine.engine,
+        household_id=household_id,
+        subject_id=owner_id,
+        profile_class="owner",
+        now=now,
+    )
+    uow_factory = build_task1_sqlcipher_uow_factory(
+        migrated_sqlcipher_engine.engine,
+        clock,
+        keys,
+    )
+    try:
+        auth = build_task1_identity_container(
+            uow_factory,
+            clock,
+            keys,
+        ).identity_services.authentication
+        binding = _binding(
+            keys,
+            household_id=household_id,
+            actor_id=owner_id,
+            action_name="timer.create",
+            resource_type="timer",
+            resource_id=uuid4(),
+            parameters={"duration_seconds": 60, "label": "tea"},
+        )
+        challenge = await auth.start(
+            AuthenticationRequest(
+                subject_id=owner_id,
+                binding=binding,
+                requested_assurance=AssuranceLevel.CONFIRMED,
+            )
+        )
+        grant = await auth.verify(
+            AuthenticationResponse(
+                challenge_id=challenge.challenge_id,
+                response="CONFIRM",
+                occurred_at=now,
+            )
+        )
+
+        async with uow_factory() as uow:
+            with pytest.raises(PermissionError, match="auth_grant_not_consumed"):
+                await auth.require_consumed_context_in_uow(uow, grant.grant_id, binding)
+            context = await auth.consume_in_uow(uow, grant.grant_id, binding)
+            await uow.commit()
+
+        clock.advance(seconds=121)
+        async with uow_factory() as uow:
+            recovered = await auth.require_consumed_context_in_uow(
+                uow,
+                grant.grant_id,
+                binding,
+            )
+            await uow.rollback()
+
+        assert recovered == context
+    finally:
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
 async def test_local_owner_admin_session_consumes_passkey_grant_on_loopback_only(
     migrated_sqlcipher_engine,
     clock,
