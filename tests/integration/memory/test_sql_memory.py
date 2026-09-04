@@ -26,6 +26,8 @@ from tuntun_contracts.memory import (
     MemoryKind,
     MemoryProposalDraft,
     MemoryQuery,
+    MemoryReadContext,
+    MemoryRecord,
     PolicyContent,
     PreferenceContent,
     ProceduralContent,
@@ -47,6 +49,7 @@ from tuntun_core.services.identity.subject_revocation import MemorySubjectAuthor
 from tuntun_core.services.memory import local as memory_local
 from tuntun_core.services.memory.local import LocalMemoryProposalService
 from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
+from tuntun_core.services.transactions.identity_uow import IdentityUnitOfWork
 
 KEY = bytes(range(32))
 WRONG_KEY = bytes(reversed(range(32)))
@@ -934,8 +937,9 @@ async def test_memory_subject_revocation_expires_pending_proposals_transactional
     proposal = await service.stage(_draft(), _context())
 
     async with _uow_factory(memory_database)() as uow:
+        identity_uow = cast(IdentityUnitOfWork, uow)
         await MemorySubjectAuthorityRevocationHandler().revoke_in_uow(
-            uow,
+            identity_uow,
             household_id=HOUSEHOLD_ID,
             subject_id=SUBJECT_ID,
             through_generation=1,
@@ -951,8 +955,9 @@ async def test_memory_subject_revocation_expires_pending_proposals_transactional
         ).one() == ("pending", None, None)
 
     async with _uow_factory(memory_database)() as uow:
+        identity_uow = cast(IdentityUnitOfWork, uow)
         await MemorySubjectAuthorityRevocationHandler().revoke_in_uow(
-            uow,
+            identity_uow,
             household_id=HOUSEHOLD_ID,
             subject_id=SUBJECT_ID,
             through_generation=1,
@@ -1001,7 +1006,7 @@ async def test_memory_query_service_enforces_audience_and_child_consent(
         _Clock(),
         child_memory_consents=child_consents,
     )
-    read_context = memory_local.MemoryReadContext
+    read_context = MemoryReadContext
 
     self_records = await service.query(
         _query(subject_id=SUBJECT_ID),
@@ -1045,13 +1050,13 @@ async def test_memory_query_service_uses_canonical_sensitivity_rank(
     memory_database: _MemoryDatabase,
 ) -> None:
     repository = _repository(memory_database)
-    stored: dict[Sensitivity, ApprovedMemory] = {}
+    stored: dict[Sensitivity, MemoryRecord] = {}
     for sensitivity in Sensitivity:
         stored[sensitivity] = await repository.create(
             _approved_memory(MemoryKind.PREFERENCE, sensitivity=sensitivity)
         )
     service = memory_local.LocalMemoryQueryService(_uow_factory(memory_database), _Clock())
-    context = memory_local.MemoryReadContext(
+    context = MemoryReadContext(
         household_id=HOUSEHOLD_ID,
         actor_subject_id=SUBJECT_ID,
     )
@@ -1102,7 +1107,7 @@ async def test_memory_query_service_filters_disallowed_sensitivity_before_body_r
 
     records = await service.query(
         _query().model_copy(update={"maximum_sensitivity": maximum}),
-        memory_local.MemoryReadContext(
+        MemoryReadContext(
             household_id=HOUSEHOLD_ID,
             actor_subject_id=SUBJECT_ID,
         ),
@@ -1149,7 +1154,7 @@ async def test_memory_query_service_denies_tampered_child_consent_before_body_re
     with pytest.raises(PermissionError, match="child durable memory consent required"):
         await service.query(
             _query(subject_id=CHILD_SUBJECT_ID),
-            memory_local.MemoryReadContext(
+            MemoryReadContext(
                 household_id=HOUSEHOLD_ID,
                 actor_subject_id=OTHER_SUBJECT_ID,
             ),
