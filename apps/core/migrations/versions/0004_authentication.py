@@ -191,6 +191,7 @@ def upgrade() -> None:
         sa.CheckConstraint(
             "(subject_id IS NULL AND subject_authority_generation IS NULL) OR "
             "(subject_id IS NOT NULL AND length(subject_id)=36 "
+            "AND typeof(subject_authority_generation)='integer' "
             "AND subject_authority_generation >= 1)"
         ),
         sa.CheckConstraint("resource_id IS NULL OR length(resource_id)=36"),
@@ -205,8 +206,7 @@ def upgrade() -> None:
         sa.CheckConstraint("length(root_key_id) BETWEEN 1 AND 128"),
         sa.CheckConstraint("length(parameter_commitment_key_id) BETWEEN 1 AND 128"),
         sa.CheckConstraint(
-            "typeof(parameter_commitment_hmac)='blob' "
-            "AND length(parameter_commitment_hmac)=32"
+            "typeof(parameter_commitment_hmac)='blob' AND length(parameter_commitment_hmac)=32"
         ),
         sa.CheckConstraint("length(draft_commitment_key_id) BETWEEN 1 AND 128"),
         sa.CheckConstraint(
@@ -215,10 +215,11 @@ def upgrade() -> None:
         sa.CheckConstraint("length(provenance_receipt_id)=36"),
         sa.CheckConstraint("length(provenance_commitment_key_id) BETWEEN 1 AND 128"),
         sa.CheckConstraint(
-            "typeof(provenance_commitment_hmac)='blob' "
-            "AND length(provenance_commitment_hmac)=32"
+            "typeof(provenance_commitment_hmac)='blob' AND length(provenance_commitment_hmac)=32"
         ),
-        sa.CheckConstraint("uncertainty_micros BETWEEN 0 AND 1000000"),
+        sa.CheckConstraint(
+            "typeof(uncertainty_micros)='integer' AND uncertainty_micros BETWEEN 0 AND 1000000"
+        ),
         sa.CheckConstraint(
             "required_assurance IN "
             "('guest','identified','confirmed','pin_verified','passkey_verified',"

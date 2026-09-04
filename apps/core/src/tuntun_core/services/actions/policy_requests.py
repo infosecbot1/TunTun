@@ -30,7 +30,13 @@ class ActionPolicyRequestFactory:
             raise PermissionError("invalid_validated_action_proposal") from exc
         if revalidated != proposal:
             raise PermissionError("invalid_validated_action_proposal")
-        self._bindings.require_exact(proposal.binding, auth.binding)
+        try:
+            revalidated_auth = AuthContext.model_validate(auth.model_dump(mode="python"))
+        except ValidationError as exc:
+            raise PermissionError("invalid_auth_context") from exc
+        if revalidated_auth != auth:
+            raise PermissionError("invalid_auth_context")
+        self._bindings.require_exact(proposal.binding, revalidated_auth.binding)
         rule = self._registry.get(proposal.draft.action_name)
         if rule is None:
             raise PermissionError("unknown_action")
@@ -38,8 +44,8 @@ class ActionPolicyRequestFactory:
             raise PermissionError("policy_version_changed")
         return PolicyRequest(
             household_id=proposal.binding.household_id,
-            subject_id=auth.subject_id,
+            subject_id=revalidated_auth.subject_id,
             action=proposal.draft,
             requested_risk=rule.risk,
-            assurance=auth.assurance,
+            assurance=revalidated_auth.assurance,
         )

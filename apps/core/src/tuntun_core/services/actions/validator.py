@@ -8,6 +8,8 @@ from tuntun_contracts.actions import ActionBinding, ActionProposalDraft, Validat
 from tuntun_contracts.memory import ProposalContext
 from tuntun_core.services.policy.action_registry import ActionRegistry
 
+from .provider_registry import PHASE1_ACTION_PROVIDER_ACTIONS
+
 
 class ClockPort(Protocol):
     def now(self) -> datetime: ...
@@ -35,6 +37,8 @@ class ActionValidator:
         rule = self._registry.get(action_name)
         if rule is None or getattr(draft, "schema_version", None) != rule.schema_version:
             raise PermissionError("unknown_action")
+        if action_name not in PHASE1_ACTION_PROVIDER_ACTIONS:
+            raise PermissionError("action_not_proposal")
         if type(context) is not ProposalContext:
             raise PermissionError("invalid_action_context")
         adapter = self._registry.draft_adapter(action_name)

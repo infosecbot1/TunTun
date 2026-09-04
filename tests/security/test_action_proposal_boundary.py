@@ -6,7 +6,12 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from tuntun_contracts.actions import TimerCreateActionDraft
+from tuntun_contracts.actions import (
+    ComponentStatusActionDraft,
+    SafetyActionDraft,
+    TimerCreateActionDraft,
+    TimerTargetActionDraft,
+)
 from tuntun_contracts.audit import AuditDraft
 from tuntun_contracts.base import Commitment
 from tuntun_contracts.memory import ProposalContext
@@ -166,6 +171,45 @@ def _draft(*, idempotency_key=None, label: str = "chai") -> TimerCreateActionDra
     )
 
 
+def _non_proposal_draft(action_name: str):
+    base = {
+        "proposal_id": uuid4(),
+        "schema_version": "1.0",
+        "parameters_commitment": _commitment(),
+        "uncertainty_micros": 0,
+        "expires_at": _NOW + timedelta(minutes=5),
+        "idempotency_key": uuid4(),
+    }
+    if action_name in {"privacy.on", "mute", "stop"}:
+        return SafetyActionDraft(
+            **base,
+            action_name=action_name,
+            resource_type={
+                "privacy.on": "privacy",
+                "mute": "mute",
+                "stop": "stop",
+            }[action_name],
+            resource_id=None,
+            reason_code="spoken_request",
+        )
+    if action_name == "timer.status":
+        timer_id = uuid4()
+        return TimerTargetActionDraft(
+            **base,
+            action_name="timer.status",
+            resource_type="timer",
+            resource_id=timer_id,
+            timer_id=timer_id,
+        )
+    return ComponentStatusActionDraft(
+        **base,
+        action_name=action_name,
+        resource_type={"system.status": "system", "reachy.status": "reachy"}[action_name],
+        resource_id=None,
+        component=action_name.removesuffix(".status"),
+    )
+
+
 def _service(context: ProposalContext):
     proposals = _ActionProposals()
     profiles = _Profiles(context)
@@ -205,6 +249,31 @@ async def test_forged_internal_draft_without_exact_mapper_attestation_is_rejecte
     assert evidence.calls == []
     assert uow.profiles.reads == 0
     assert uow.action_proposals.lookups == 0
+    assert uow.commits == 0
+    assert uow.rollbacks == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "action_name",
+    ("privacy.on", "mute", "stop", "timer.status", "system.status", "reachy.status"),
+)
+async def test_non_proposal_actions_reject_before_staging_provider_or_domain_reads(
+    action_name: str,
+) -> None:
+    context = _context()
+    service, provenance, evidence, audit, uow = _service(context)
+    draft = _non_proposal_draft(action_name)
+    provenance.attach_local(draft, context, source_receipt_id=uuid4(), origin="local")
+
+    with pytest.raises(PermissionError, match="action_not_proposal"):
+        await service.stage(draft, context)
+
+    assert evidence.calls == []
+    assert uow.profiles.reads == 0
+    assert uow.action_proposals.lookups == 0
+    assert uow.action_proposals.insert_count == 0
+    assert audit.rows == []
     assert uow.commits == 0
     assert uow.rollbacks == 1
 

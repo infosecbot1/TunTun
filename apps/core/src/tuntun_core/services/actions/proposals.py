@@ -16,6 +16,7 @@ from tuntun_core.adapters.sqlcipher.action_proposal_crypto import (
     ActionProposalCrypto,
     EncryptedActionProposal,
 )
+from tuntun_core.services.transactions.protocols import AsyncUnitOfWorkProtocol
 
 from .parameter_binding import ActionBindingVerifier
 from .provenance import ActionProposalProvenance, ActionProvenanceAttestation
@@ -63,7 +64,7 @@ class _ActionProposalRepository(Protocol):
     async def lock(self, proposal_id: UUID) -> PersistedActionProposal: ...
 
 
-class ActionProposalUnitOfWork(Protocol):
+class ActionProposalUnitOfWork(AsyncUnitOfWorkProtocol, Protocol):
     profiles: _ProfileRepository
     action_proposals: _ActionProposalRepository
 

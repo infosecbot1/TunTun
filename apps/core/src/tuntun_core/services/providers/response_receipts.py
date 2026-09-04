@@ -318,11 +318,9 @@ class ProviderResponseReceiptService:
                 )
                 if not inserted:
                     existing = await uow.run_sync(
-                        lambda transaction: (
-                            self._repository.load_for_authorization_in_transaction(
-                                transaction,
-                                route.authorization_id,
-                            )
+                        lambda transaction: self._repository.load_for_authorization_in_transaction(
+                            transaction,
+                            route.authorization_id,
                         )
                     )
                     if existing is None:
@@ -387,6 +385,43 @@ class ProviderResponseReceiptService:
             )
             await uow.rollback()
         return count
+
+    async def require_persisted_scope_in_uow(
+        self,
+        uow: AsyncUnitOfWorkProtocol,
+        receipt_id: UUID,
+        *,
+        household_id: UUID,
+        subject_id: UUID | None,
+        session_id: UUID,
+        turn_id: UUID,
+    ) -> VerifiedProviderResponseReceipt:
+        identifiers = (receipt_id, household_id, session_id, turn_id)
+        if any(type(value) is not UUID for value in identifiers) or (
+            subject_id is not None and type(subject_id) is not UUID
+        ):
+            raise TypeError("provider response receipt scope requires exact UUID values")
+        receipt = await uow.run_sync(
+            lambda transaction: self._repository.load_in_transaction(
+                transaction,
+                receipt_id,
+            )
+        )
+        expected_scope = (household_id, subject_id, session_id, turn_id)
+        if (
+            receipt is None
+            or not self._valid_receipt_hmac(receipt)
+            or (
+                receipt.household_id,
+                receipt.subject_id,
+                receipt.session_id,
+                receipt.turn_id,
+            )
+            != expected_scope
+            or receipt.produced_at > self._clock.now()
+        ):
+            raise PermissionError("provider_response_receipt_binding")
+        return VerifiedProviderResponseReceipt(receipt)
 
     def _build_receipt(
         self,
@@ -590,9 +625,7 @@ def _receipt_from_row(row: Mapping[str, Any]) -> ProviderResponseReceipt:
         attempt_id=UUID(_row_str(row, "attempt_id")),
         authorization_id=UUID(_row_str(row, "authorization_id")),
         household_id=UUID(_row_str(row, "household_id")),
-        subject_id=None
-        if row["subject_id"] is None
-        else UUID(_row_str(row, "subject_id")),
+        subject_id=None if row["subject_id"] is None else UUID(_row_str(row, "subject_id")),
         session_id=UUID(_row_str(row, "session_id")),
         turn_id=UUID(_row_str(row, "turn_id")),
         provider=provider,

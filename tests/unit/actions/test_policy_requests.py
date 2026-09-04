@@ -98,6 +98,31 @@ def test_policy_request_rejects_any_auth_binding_substitution() -> None:
         factory.build(proposal, auth)
 
 
+@pytest.mark.parametrize(
+    "updates",
+    (
+        {"subject_id": uuid4()},
+        {
+            "assurance": AssuranceLevel.PASSKEY_VERIFIED,
+            "assurance_source": "explicit_confirmation",
+        },
+        {
+            "assurance": AssuranceLevel.CONFIRMED,
+            "assurance_source": "passkey",
+        },
+    ),
+)
+def test_policy_request_rejects_auth_context_model_copy_inconsistencies(
+    updates: dict[str, object],
+) -> None:
+    proposal = _proposal()
+    auth = _auth(proposal).model_copy(update=updates)
+    factory = ActionPolicyRequestFactory(ActionRegistry.default(), ActionBindingVerifier())
+
+    with pytest.raises(PermissionError, match="invalid_auth_context"):
+        factory.build(proposal, auth)
+
+
 def test_policy_request_rejects_policy_version_drift() -> None:
     original = _proposal()
     proposal = original.model_copy(
