@@ -22,6 +22,7 @@ from tuntun_core.services.providers.reasoning_wire import build_openai_reasoning
 from openai import OpenAIError
 
 _MAX_ASSISTANT_OUTPUT_BYTES = 32_000
+_REASONING_TIMEOUT_SECONDS = 30.0
 
 
 class OpenAISol:
@@ -84,7 +85,7 @@ class OpenAISol:
         def open_response() -> Any:
             return self._client.responses.stream(
                 **payload,
-                timeout=request.timeout_ms / 1_000.0,
+                timeout=min(request.timeout_ms / 1_000.0, _REASONING_TIMEOUT_SECONDS),
             )
 
         async def observe(response: Any) -> ProviderUsageObservation:

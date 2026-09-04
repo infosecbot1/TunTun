@@ -66,6 +66,9 @@ def build_openai_reasoning_wire_request(
             for message in messages
         ],
         "store": False,
+        "tools": [],
+        "tool_choice": "none",
+        "service_tier": "default",
         "max_output_tokens": max_output_tokens,
         "reasoning": {"effort": "low"},
         "text": {

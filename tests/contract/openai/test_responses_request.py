@@ -51,14 +51,15 @@ async def test_sol_response_language_comes_from_validated_assistant_turn(
 
 
 @pytest.mark.asyncio
-async def test_reasoning_timeout_is_transmitted_but_not_committed(
+async def test_reasoning_timeout_is_capped_to_openai_call_bound_and_not_committed(
     sol_adapter,
     authorized_reasoning_request,
     fake_responses_stream,
 ) -> None:
     await sol_adapter.complete(authorized_reasoning_request)
 
-    assert fake_responses_stream.sent_parameters["timeout"] == 45.0
+    assert authorized_reasoning_request.timeout_ms == 45_000
+    assert fake_responses_stream.sent_parameters["timeout"] == 30.0
     payload, body = sol_module.build_openai_reasoning_wire_request(
         model=authorized_reasoning_request.model,
         messages=authorized_reasoning_request.messages,

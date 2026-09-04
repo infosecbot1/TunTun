@@ -37,8 +37,21 @@ def test_reasoning_wire_body_is_the_exact_detached_openai_payload() -> None:
     )
 
     assert payload == json.loads(body)
-    assert set(payload) == {"model", "input", "store", "max_output_tokens", "reasoning", "text"}
+    assert set(payload) == {
+        "model",
+        "input",
+        "store",
+        "tools",
+        "tool_choice",
+        "service_tier",
+        "max_output_tokens",
+        "reasoning",
+        "text",
+    }
     assert payload["input"][1]["role"] == "developer"
+    assert payload["tools"] == []
+    assert payload["tool_choice"] == "none"
+    assert payload["service_tier"] == "default"
     assert payload["reasoning"] == {"effort": "low"}
     assert payload["text"]["format"]["schema"] == schema
     assert not ({"request_id", "route", "timeout_ms", "redaction_receipt_id"} & set(payload))

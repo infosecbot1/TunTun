@@ -21,6 +21,7 @@ from openai import OpenAIError
 
 _MAX_TRANSCRIPTION_RESPONSE_BYTES = 1_048_576
 _MAX_AUDIO_BYTES = 8_388_608
+_STT_TIMEOUT_SECONDS = 30.0
 _TranscriptLanguage = Literal["en", "hi", "hinglish", "unknown"]
 
 
@@ -205,12 +206,12 @@ class OpenAITranscriber:
 
         async def invoke() -> _TranscriptionEnvelope:
             file_body = BytesIO(audio_bytes)
-            file_body.name = "turn.wav"
             async with self._client.audio.transcriptions.with_streaming_response.create(
                 model=request.route.model,
-                file=file_body,
+                file=("turn.wav", file_body, "audio/wav"),
                 languages=list(request.language_hints),
                 response_format="json",
+                timeout=_STT_TIMEOUT_SECONDS,
             ) as response:
                 provider_body = await _read_bounded_provider_body(response)
                 headers = dict(getattr(response, "headers", {}) or {})

@@ -9,7 +9,7 @@ import httpx
 from tuntun_contracts.base import canonical_mapping_bytes
 from tuntun_contracts.commitments import commit_private
 from tuntun_contracts.provider import RouteConsumption
-from tuntun_contracts.speech import AuthorizedSynthesisRequest, SpeechChunk
+from tuntun_contracts.speech import AudioFormat, AuthorizedSynthesisRequest, SpeechChunk
 from tuntun_core.adapters.openai.errors import translate_openai_error
 from tuntun_core.services.providers.attempts import TransientProviderError
 from tuntun_core.services.providers.gateway import ProviderUsageObservation
@@ -19,12 +19,36 @@ from openai import OpenAIError
 _MAX_PCM_BYTES = 8_388_608
 _CHUNK_SIZE = 65_536
 _VOICE = "alloy"
+_TTS_TIMEOUT_SECONDS = 30.0
+
+OPENAI_TTS_SOURCE_FORMAT = AudioFormat(
+    sample_format="s16le",
+    sample_rate_hz=24_000,
+    channels=1,
+    interleaved=False,
+    channel_layout="mono",
+)
+
+
+def require_openai_tts_source_format(value: AudioFormat) -> AudioFormat:
+    if type(value) is not AudioFormat or value != OPENAI_TTS_SOURCE_FORMAT:
+        raise RuntimeError("openai_tts_source_format_unproved")
+    return value
 
 
 class OpenAITTS:
-    def __init__(self, client: Any, gateway: Any, commitment_root: bytes, clock: Any) -> None:
+    def __init__(
+        self,
+        client: Any,
+        gateway: Any,
+        commitment_root: bytes,
+        clock: Any,
+        *,
+        source_format: AudioFormat,
+    ) -> None:
         if type(commitment_root) is not bytes or len(commitment_root) != 32:
             raise ValueError("OpenAI route commitment root must be 32 bytes")
+        self._source_format = require_openai_tts_source_format(source_format)
         self._client = client
         self._gateway = gateway
         self._root = commitment_root
@@ -72,6 +96,7 @@ class OpenAITTS:
             or not hmac.compare_digest(expected.value_b64, request.text_commitment.value_b64)
         ):
             raise TransientProviderError(0, "never_sent", "tts_commitment_mismatch")
+        require_openai_tts_source_format(self._source_format)
 
         consumption = RouteConsumption(
             request_id=request.route.request_id,
@@ -95,6 +120,7 @@ class OpenAITTS:
                 voice=_VOICE,
                 input=request.text,
                 response_format="pcm",
+                timeout=_TTS_TIMEOUT_SECONDS,
             )
 
         async def observe(response: Any) -> ProviderUsageObservation:

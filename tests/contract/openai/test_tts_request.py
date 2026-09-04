@@ -26,6 +26,7 @@ async def test_official_binary_stream_has_no_usage_and_settles_request_bound_exa
         "voice": "alloy",
         "input": "Hello नमस्ते",
         "response_format": "pcm",
+        "timeout": 30.0,
     }
     assert case.receipt.accounting_basis == "request_bound_exact"
     assert case.receipt.billable_usage.characters == len("Hello नमस्ते")

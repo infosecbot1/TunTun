@@ -26,7 +26,7 @@ from tuntun_contracts.speech import (
 )
 from tuntun_core.adapters.openai.sol import OpenAISol
 from tuntun_core.adapters.openai.transcribe import OpenAITranscriber
-from tuntun_core.adapters.openai.tts import OpenAITTS
+from tuntun_core.adapters.openai.tts import OPENAI_TTS_SOURCE_FORMAT, OpenAITTS
 from tuntun_core.services.providers.gateway import (
     GatewayResult,
     GatewayStreamLease,
@@ -495,6 +495,7 @@ class TtsAccountingCase:
         reserved_characters: int,
         binary_chunks: tuple[bytes, ...],
         response_headers: dict[str, str] | None = None,
+        source_format: AudioFormat = OPENAI_TTS_SOURCE_FORMAT,
     ) -> None:
         body = canonical_mapping_bytes(
             {
@@ -526,7 +527,13 @@ class TtsAccountingCase:
         )
         self.gateway = RecordingStreamGateway()
         self.client = FakeSpeechClient(FakeSpeechRaw(binary_chunks, response_headers))
-        self.adapter = OpenAITTS(self.client, self.gateway, ROOT, FixedClock())
+        self.adapter = OpenAITTS(
+            self.client,
+            self.gateway,
+            ROOT,
+            FixedClock(),
+            source_format=source_format,
+        )
         self.events: list[str] = []
 
     @property
@@ -556,6 +563,7 @@ def tts_accounting_case():
         reserved_characters: int | None = None,
         binary_chunks: tuple[bytes, ...] = (b"pcm-1", b"pcm-2"),
         response_headers: dict[str, str] | None = None,
+        source_format: AudioFormat = OPENAI_TTS_SOURCE_FORMAT,
         **_ignored,
     ) -> TtsAccountingCase:
         return TtsAccountingCase(
@@ -563,6 +571,7 @@ def tts_accounting_case():
             reserved_characters=len(text) if reserved_characters is None else reserved_characters,
             binary_chunks=binary_chunks,
             response_headers=response_headers,
+            source_format=source_format,
         )
 
     return create
