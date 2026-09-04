@@ -69,11 +69,83 @@ MEMORY_TABLES = {
     "memory_records",
     "memory_proposals",
 }
-EXPECTED_HEAD_TABLES = EXPECTED_TABLES | TASK1_TABLES | MEMORY_TABLES
+PRIVACY_TABLES = {
+    "privacy_post_response_jobs",
+    "privacy_post_response_component_jobs",
+}
+EXPECTED_HEAD_TABLES = EXPECTED_TABLES | TASK1_TABLES | MEMORY_TABLES | PRIVACY_TABLES
 MAX_QUOTE_MICROS_SGD = 1_000_000_000_000
 
 assert len(EXPECTED_TABLES) == 17
-assert len(EXPECTED_HEAD_TABLES) == 36
+assert len(EXPECTED_HEAD_TABLES) == 38
+
+PRIVACY_ACK_NAMES = {
+    "reachy",
+    "stt",
+    "llm",
+    "tts",
+    "outputs",
+    "graph",
+    "ephemeral",
+    "identity_buffers",
+    "admin_cache",
+}
+PRIVACY_JOB_COLUMNS = {
+    "id",
+    "activation_receipt_id",
+    "authority_generation",
+    "source_code",
+    "turn_id",
+    "receipt_state",
+    "local_authority_closed",
+    "edge_acknowledged",
+    "missing_ack_codes",
+    "state",
+    "lease_owner",
+    "lease_fence",
+    "lease_heartbeat_at",
+    "leased_until",
+    "attempt_count",
+    "transport_reconciled",
+    "transport_receipt_id",
+    "budget_reconciled",
+    "budget_receipt_id",
+    "audit_appended",
+    "audit_receipt_id",
+    "recovery_state",
+    "created_at",
+    "completed_at",
+    "last_error",
+}
+PRIVACY_COMPONENT_JOB_COLUMNS = {
+    "privacy_job_id",
+    "component_code",
+    "idempotency_key",
+    "state",
+    "downstream_receipt_id",
+    "completed_at",
+    "last_error",
+}
+
+PRIVACY_JOB_SQL = """INSERT INTO privacy_post_response_jobs
+    (id,activation_receipt_id,authority_generation,source_code,turn_id,
+     receipt_state,local_authority_closed,edge_acknowledged,missing_ack_codes,state,
+     lease_owner,lease_fence,lease_heartbeat_at,leased_until,attempt_count,
+     transport_reconciled,transport_receipt_id,budget_reconciled,budget_receipt_id,
+     audit_appended,audit_receipt_id,recovery_state,created_at,completed_at,last_error)
+    VALUES
+    (:id,:activation_receipt_id,:authority_generation,:source_code,:turn_id,
+     :receipt_state,:local_authority_closed,:edge_acknowledged,:missing_ack_codes,:state,
+     :lease_owner,:lease_fence,:lease_heartbeat_at,:leased_until,:attempt_count,
+     :transport_reconciled,:transport_receipt_id,:budget_reconciled,:budget_receipt_id,
+     :audit_appended,:audit_receipt_id,:recovery_state,:created_at,:completed_at,:last_error)"""
+
+PRIVACY_COMPONENT_JOB_SQL = """INSERT INTO privacy_post_response_component_jobs
+    (privacy_job_id,component_code,idempotency_key,state,downstream_receipt_id,
+     completed_at,last_error)
+    VALUES
+    (:privacy_job_id,:component_code,:idempotency_key,:state,:downstream_receipt_id,
+     :completed_at,:last_error)"""
 
 
 def _private_path(tmp_path: Path, name: str) -> Path:
@@ -102,6 +174,125 @@ def _triggers(db: sqlcipher3.Connection) -> set[str]:
     return {
         str(row[0]) for row in db.execute("SELECT name FROM sqlite_master WHERE type='trigger'")
     }
+
+
+def _table_columns(
+    db: sqlcipher3.Connection,
+    table: str,
+) -> dict[str, tuple[object, ...]]:
+    return {str(row[1]): tuple(row) for row in db.execute(f"PRAGMA table_info('{table}')")}
+
+
+def _table_schema(db: sqlcipher3.Connection, table: str) -> str:
+    row = db.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
+        (table,),
+    ).fetchone()
+    assert row is not None
+    return str(row[0])
+
+
+def _primary_key_columns(db: sqlcipher3.Connection, table: str) -> tuple[str, ...]:
+    columns = _table_columns(db, table)
+    return tuple(
+        name
+        for name, row in sorted(
+            columns.items(),
+            key=lambda item: int(item[1][5]),
+        )
+        if int(row[5]) > 0
+    )
+
+
+def _index_names(db: sqlcipher3.Connection, table: str) -> set[str]:
+    return {str(row[1]) for row in db.execute(f"PRAGMA index_list('{table}')")}
+
+
+def _index_columns(
+    db: sqlcipher3.Connection,
+    index: str,
+) -> tuple[str, ...]:
+    return tuple(str(row[2]) for row in db.execute(f"PRAGMA index_info('{index}')"))
+
+
+def _unique_column_sets(db: sqlcipher3.Connection, table: str) -> set[tuple[str, ...]]:
+    return {
+        _index_columns(db, str(row[1]))
+        for row in db.execute(f"PRAGMA index_list('{table}')")
+        if int(row[2]) == 1
+    }
+
+
+def _foreign_key_edges(db: sqlcipher3.Connection, table: str) -> set[tuple[str, str, str, str]]:
+    return {
+        (str(row[3]), str(row[2]), str(row[4]), str(row[6]))
+        for row in db.execute(f"PRAGMA foreign_key_list('{table}')")
+    }
+
+
+def _privacy_uuid(value: int) -> str:
+    return f"00000000-0000-0000-0000-{value:012d}"
+
+
+def _valid_privacy_job(sequence: int, **overrides: object) -> dict[str, object]:
+    value: dict[str, object] = {
+        "id": _privacy_uuid(7000 + sequence),
+        "activation_receipt_id": _privacy_uuid(8000 + sequence),
+        "authority_generation": 1,
+        "source_code": "owner_console",
+        "turn_id": _privacy_uuid(9000 + sequence),
+        "receipt_state": "degraded_local_blocked",
+        "local_authority_closed": 1,
+        "edge_acknowledged": 0,
+        "missing_ack_codes": json.dumps(sorted(PRIVACY_ACK_NAMES)),
+        "state": "pending",
+        "lease_owner": None,
+        "lease_fence": 0,
+        "lease_heartbeat_at": None,
+        "leased_until": None,
+        "attempt_count": 0,
+        "transport_reconciled": 0,
+        "transport_receipt_id": None,
+        "budget_reconciled": 0,
+        "budget_receipt_id": None,
+        "audit_appended": 0,
+        "audit_receipt_id": None,
+        "recovery_state": "queued_job",
+        "created_at": "2026-08-27T01:02:03.000Z",
+        "completed_at": None,
+        "last_error": None,
+    }
+    value.update(overrides)
+    return value
+
+
+def _valid_privacy_component_job(
+    sequence: int,
+    privacy_job_id: object,
+    component_code: str = "reachy",
+    **overrides: object,
+) -> dict[str, object]:
+    value: dict[str, object] = {
+        "privacy_job_id": privacy_job_id,
+        "component_code": component_code,
+        "idempotency_key": f"privacy:ack:{component_code}:{sequence}",
+        "state": "pending",
+        "downstream_receipt_id": None,
+        "completed_at": None,
+        "last_error": None,
+    }
+    value.update(overrides)
+    return value
+
+
+def _assert_integrity_error(
+    db: sqlcipher3.Connection,
+    statement: str,
+    values: dict[str, object],
+) -> None:
+    with pytest.raises(sqlcipher3.IntegrityError):
+        db.execute(statement, values)
+    db.rollback()
 
 
 def _inject_unreleased_initialization_failure(
@@ -556,7 +747,9 @@ def test_downgrade_ddl_is_atomic_when_revision_fails(
     db = open_sqlcipher(path, KEY)
     assert _non_sqlite_tables(db) == EXPECTED_HEAD_TABLES
     assert _triggers(db) == EXPECTED_TRIGGERS
-    assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [("0006_timers",)]
+    assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+        ("0007_privacy_post_response_jobs",)
+    ]
     db.close()
 
 
@@ -631,8 +824,183 @@ def test_enrollment_template_binding_columns_are_migrated(
     }
     assert "enrollment_session_id" in reupgraded_template_columns
     assert "synthetic_template_id" in reupgraded_enrollment_columns
-    assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [("0006_timers",)]
+    assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+        ("0007_privacy_post_response_jobs",)
+    ]
     db.close()
+
+
+def test_0007_adds_content_minimized_privacy_post_response_jobs(
+    tmp_path: Path,
+) -> None:
+    path = _private_path(tmp_path, "privacy-post-response.db")
+    config = _config(path)
+    command.upgrade(config, "head")
+    db = open_sqlcipher(path, KEY)
+    try:
+        assert _non_sqlite_tables(db) >= PRIVACY_TABLES
+        assert set(_table_columns(db, "privacy_post_response_jobs")) == PRIVACY_JOB_COLUMNS
+        assert set(_table_columns(db, "privacy_post_response_component_jobs")) == (
+            PRIVACY_COMPONENT_JOB_COLUMNS
+        )
+        assert _primary_key_columns(db, "privacy_post_response_jobs") == ("id",)
+        assert _primary_key_columns(db, "privacy_post_response_component_jobs") == (
+            "privacy_job_id",
+            "component_code",
+        )
+        assert _unique_column_sets(db, "privacy_post_response_jobs") == {
+            ("id",),
+            ("activation_receipt_id",),
+        }
+        assert _unique_column_sets(db, "privacy_post_response_component_jobs") == {
+            ("privacy_job_id", "component_code"),
+            ("idempotency_key",),
+        }
+        assert (
+            "privacy_job_id",
+            "privacy_post_response_jobs",
+            "id",
+            "CASCADE",
+        ) in _foreign_key_edges(db, "privacy_post_response_component_jobs")
+        assert "ix_privacy_post_response_drain" in _index_names(
+            db,
+            "privacy_post_response_jobs",
+        )
+        assert _index_columns(db, "ix_privacy_post_response_drain") == (
+            "state",
+            "leased_until",
+            "created_at",
+        )
+
+        jobs_schema = _table_schema(db, "privacy_post_response_jobs")
+        component_schema = _table_schema(db, "privacy_post_response_component_jobs")
+        for expected in (
+            "authority_generation >= 1",
+            "state IN ('pending','processing','completed','failed_corrupt')",
+            "attempt_count >= 0",
+            "lease_fence >= 0",
+            "receipt_state IN ('active','degraded_local_blocked')",
+            "local_authority_closed=1",
+            "edge_acknowledged IN (0,1)",
+            "transport_reconciled IN (0,1)",
+            "budget_reconciled IN (0,1)",
+            "audit_appended IN (0,1)",
+            "recovery_state IN ('queued_job','global_sweep_required','startup_global_sweep')",
+            "transport_reconciled=1 AND transport_receipt_id IS NOT NULL",
+            "budget_reconciled=1 AND budget_receipt_id IS NOT NULL",
+            "audit_appended=1 AND audit_receipt_id IS NOT NULL",
+            "state='processing' AND lease_owner IS NOT NULL AND lease_fence>0",
+            "state='completed'",
+            "state='failed_corrupt'",
+        ):
+            assert expected in jobs_schema
+        for ack_name in PRIVACY_ACK_NAMES:
+            assert f"'{ack_name}'" in component_schema
+        for forbidden in (
+            "audio",
+            "body",
+            "content",
+            "credential",
+            "embedding",
+            "message",
+            "payload",
+            "prompt",
+            "secret",
+            "transcript",
+            "utterance",
+        ):
+            assert forbidden not in jobs_schema.lower()
+            assert forbidden not in component_schema.lower()
+    finally:
+        db.close()
+
+    command.downgrade(config, "0006_timers")
+    db = open_sqlcipher(path, KEY)
+    try:
+        assert "privacy_post_response_jobs" not in _non_sqlite_tables(db)
+        assert "privacy_post_response_component_jobs" not in _non_sqlite_tables(db)
+        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+            ("0006_timers",)
+        ]
+    finally:
+        db.close()
+
+
+def test_0007_privacy_post_response_jobs_fail_closed_on_false_shapes(
+    tmp_path: Path,
+) -> None:
+    path = _private_path(tmp_path, "privacy-post-response-fail-closed.db")
+    command.upgrade(_config(path), "head")
+    db = open_sqlcipher(path, KEY)
+    try:
+        valid_job = _valid_privacy_job(1)
+        db.execute(PRIVACY_JOB_SQL, valid_job)
+        db.execute(
+            PRIVACY_COMPONENT_JOB_SQL,
+            _valid_privacy_component_job(1, valid_job["id"]),
+        )
+        db.commit()
+
+        parent_failures = (
+            _valid_privacy_job(10, authority_generation=0),
+            _valid_privacy_job(11, receipt_state="active-but-open"),
+            _valid_privacy_job(12, local_authority_closed=0),
+            _valid_privacy_job(13, edge_acknowledged=2),
+            _valid_privacy_job(14, transport_reconciled=2),
+            _valid_privacy_job(15, budget_reconciled=2),
+            _valid_privacy_job(16, audit_appended=2),
+            _valid_privacy_job(17, state="ready"),
+            _valid_privacy_job(18, attempt_count=-1),
+            _valid_privacy_job(19, lease_fence=-1),
+            _valid_privacy_job(20, recovery_state="finished"),
+            _valid_privacy_job(21, transport_reconciled=1),
+            _valid_privacy_job(22, budget_receipt_id=_privacy_uuid(9022)),
+            _valid_privacy_job(23, audit_receipt_id=_privacy_uuid(9023)),
+            _valid_privacy_job(24, lease_owner=_privacy_uuid(9024)),
+            _valid_privacy_job(
+                25,
+                state="processing",
+                lease_fence=1,
+                lease_heartbeat_at="2026-08-27T01:02:04.000Z",
+                leased_until="2026-08-27T01:02:05.000Z",
+            ),
+            _valid_privacy_job(
+                26,
+                state="completed",
+                completed_at="2026-08-27T01:02:04.000Z",
+            ),
+            _valid_privacy_job(27, state="failed_corrupt"),
+        )
+        for parent_failure in parent_failures:
+            _assert_integrity_error(db, PRIVACY_JOB_SQL, parent_failure)
+
+        child_failures = (
+            _valid_privacy_component_job(30, valid_job["id"], "network"),
+            _valid_privacy_component_job(31, valid_job["id"], "stt", state="failed"),
+            _valid_privacy_component_job(
+                32,
+                valid_job["id"],
+                "llm",
+                state="completed",
+                completed_at="2026-08-27T01:02:04.000Z",
+            ),
+            _valid_privacy_component_job(
+                33,
+                valid_job["id"],
+                "tts",
+                downstream_receipt_id=_privacy_uuid(9033),
+            ),
+            _valid_privacy_component_job(
+                34,
+                valid_job["id"],
+                "outputs",
+                idempotency_key="privacy:ack:reachy:1",
+            ),
+        )
+        for child_failure in child_failures:
+            _assert_integrity_error(db, PRIVACY_COMPONENT_JOB_SQL, child_failure)
+    finally:
+        db.close()
 
 
 def test_authentication_migration_precreates_action_restart_tables(

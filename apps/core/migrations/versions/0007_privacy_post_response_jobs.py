@@ -1,0 +1,122 @@
+from __future__ import annotations
+
+import sqlalchemy as sa
+from alembic import op
+
+revision = "0007_privacy_post_response_jobs"
+down_revision = "0006_timers"
+branch_labels = None
+depends_on = None
+
+
+def upgrade() -> None:
+    op.create_table(
+        "privacy_post_response_jobs",
+        sa.Column("id", sa.String(36), primary_key=True),
+        sa.Column("activation_receipt_id", sa.String(36), nullable=False, unique=True),
+        sa.Column("authority_generation", sa.Integer(), nullable=False),
+        sa.Column("source_code", sa.String(32), nullable=False),
+        sa.Column("turn_id", sa.String(36)),
+        sa.Column("receipt_state", sa.String(32), nullable=False),
+        sa.Column("local_authority_closed", sa.Integer(), nullable=False),
+        sa.Column("edge_acknowledged", sa.Integer(), nullable=False),
+        sa.Column("missing_ack_codes", sa.Text(), nullable=False),
+        sa.Column("state", sa.String(16), nullable=False),
+        sa.Column("lease_owner", sa.String(36)),
+        sa.Column("lease_fence", sa.Integer(), nullable=False),
+        sa.Column("lease_heartbeat_at", sa.String(27)),
+        sa.Column("leased_until", sa.String(27)),
+        sa.Column("attempt_count", sa.Integer(), nullable=False),
+        sa.Column("transport_reconciled", sa.Integer(), nullable=False),
+        sa.Column("transport_receipt_id", sa.String(36)),
+        sa.Column("budget_reconciled", sa.Integer(), nullable=False),
+        sa.Column("budget_receipt_id", sa.String(36)),
+        sa.Column("audit_appended", sa.Integer(), nullable=False),
+        sa.Column("audit_receipt_id", sa.String(36)),
+        sa.Column("recovery_state", sa.String(32), nullable=False),
+        sa.Column("created_at", sa.String(27), nullable=False),
+        sa.Column("completed_at", sa.String(27)),
+        sa.Column("last_error", sa.String(128)),
+        sa.CheckConstraint("authority_generation >= 1"),
+        sa.CheckConstraint(
+            "state IN ('pending','processing','completed','failed_corrupt')"
+        ),
+        sa.CheckConstraint("attempt_count >= 0"),
+        sa.CheckConstraint("lease_fence >= 0"),
+        sa.CheckConstraint("receipt_state IN ('active','degraded_local_blocked')"),
+        sa.CheckConstraint("local_authority_closed=1"),
+        sa.CheckConstraint("edge_acknowledged IN (0,1)"),
+        sa.CheckConstraint("transport_reconciled IN (0,1)"),
+        sa.CheckConstraint("budget_reconciled IN (0,1)"),
+        sa.CheckConstraint("audit_appended IN (0,1)"),
+        sa.CheckConstraint(
+            "(transport_reconciled=0 AND transport_receipt_id IS NULL) OR "
+            "(transport_reconciled=1 AND transport_receipt_id IS NOT NULL)"
+        ),
+        sa.CheckConstraint(
+            "(budget_reconciled=0 AND budget_receipt_id IS NULL) OR "
+            "(budget_reconciled=1 AND budget_receipt_id IS NOT NULL)"
+        ),
+        sa.CheckConstraint(
+            "(audit_appended=0 AND audit_receipt_id IS NULL) OR "
+            "(audit_appended=1 AND audit_receipt_id IS NOT NULL)"
+        ),
+        sa.CheckConstraint(
+            "recovery_state IN "
+            "('queued_job','global_sweep_required','startup_global_sweep')"
+        ),
+        sa.CheckConstraint(
+            "(state='pending' AND lease_owner IS NULL AND lease_heartbeat_at IS NULL "
+            "AND leased_until IS NULL "
+            "AND completed_at IS NULL) OR "
+            "(state='processing' AND lease_owner IS NOT NULL AND lease_fence>0 "
+            "AND lease_heartbeat_at IS NOT NULL AND leased_until IS NOT NULL "
+            "AND completed_at IS NULL) OR "
+            "(state='completed' AND lease_owner IS NULL AND lease_heartbeat_at IS NULL "
+            "AND leased_until IS NULL "
+            "AND completed_at IS NOT NULL AND transport_reconciled=1 "
+            "AND budget_reconciled=1 AND audit_appended=1) OR "
+            "(state='failed_corrupt' AND lease_owner IS NULL "
+            "AND lease_heartbeat_at IS NULL AND leased_until IS NULL "
+            "AND completed_at IS NULL AND last_error IS NOT NULL)"
+        ),
+    )
+    op.create_table(
+        "privacy_post_response_component_jobs",
+        sa.Column(
+            "privacy_job_id",
+            sa.String(36),
+            sa.ForeignKey("privacy_post_response_jobs.id", ondelete="CASCADE"),
+            primary_key=True,
+        ),
+        sa.Column("component_code", sa.String(32), primary_key=True),
+        sa.Column("idempotency_key", sa.String(160), nullable=False, unique=True),
+        sa.Column("state", sa.String(16), nullable=False),
+        sa.Column("downstream_receipt_id", sa.String(36)),
+        sa.Column("completed_at", sa.String(27)),
+        sa.Column("last_error", sa.String(128)),
+        sa.CheckConstraint(
+            "component_code IN ('reachy','stt','llm','tts','outputs','graph',"
+            "'ephemeral','identity_buffers','admin_cache')"
+        ),
+        sa.CheckConstraint(
+            "(state='pending' AND downstream_receipt_id IS NULL "
+            "AND completed_at IS NULL) OR "
+            "(state='completed' AND downstream_receipt_id IS NOT NULL "
+            "AND completed_at IS NOT NULL)"
+        ),
+    )
+    op.create_index(
+        "ix_privacy_post_response_drain",
+        "privacy_post_response_jobs",
+        ["state", "leased_until", "created_at"],
+    )
+
+
+def downgrade() -> None:
+    op.drop_index(
+        "ix_privacy_post_response_drain",
+        table_name="privacy_post_response_jobs",
+    )
+    op.drop_table("privacy_post_response_component_jobs")
+    op.drop_table("privacy_post_response_jobs")
