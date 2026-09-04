@@ -12,6 +12,12 @@ from tuntun_core.services.providers.route_authorization import (
     ConsentReceiptAttachable,
     attach_current_consent_receipts,
 )
+from tuntun_core.services.sessions.turn_coordinator import (
+    OfflineActionRouterPort,
+    OfflineCompleted,
+    OfflineRecognizerPort,
+    route_post_wake,
+)
 from tuntun_core.workflows.ephemeral_turn_context import EphemeralTurnContext
 
 
@@ -19,6 +25,7 @@ from tuntun_core.workflows.ephemeral_turn_context import EphemeralTurnContext
 class TurnRequest:
     turn_id: UUID
     wav_bytes: bytes
+    action_context: object | None = None
 
     def __post_init__(self) -> None:
         if type(self.turn_id) is not UUID:
@@ -30,10 +37,16 @@ class TurnRequest:
 @dataclass(frozen=True, slots=True)
 class TurnOutcome:
     spoken: bool
+    route: Literal["cloud", "offline"] = "cloud"
+    local_outcome: object | None = None
 
     def __post_init__(self) -> None:
         if type(self.spoken) is not bool:
             raise TypeError("spoken must be an exact bool")
+        if self.route not in {"cloud", "offline"}:
+            raise ValueError("turn outcome route is invalid")
+        if self.route == "cloud" and self.local_outcome is not None:
+            raise ValueError("cloud turn outcome cannot carry a local result")
 
 
 class WorkflowPorts(Protocol):
@@ -172,14 +185,20 @@ class LinearConversationEngine:
         *,
         context_provider: Any | None = None,
         provider_egress: ProviderEgressBoundary | None = None,
+        offline_recognizer: OfflineRecognizerPort | None = None,
+        offline_actions: OfflineActionRouterPort | None = None,
         allow_legacy_guest_identity: bool = False,
         accepts_results: Callable[[UUID], bool] = _always_accepts_results,
     ) -> None:
         if context_provider is None and allow_legacy_guest_identity is not True:
             raise TypeError("personalized context_provider required")
+        if (offline_recognizer is None) != (offline_actions is None):
+            raise TypeError("offline router requires recognizer and actions")
         self._ports = ports
         self._context_provider = context_provider
         self._provider_egress = _require_provider_egress(provider_egress)
+        self._offline_recognizer = offline_recognizer
+        self._offline_actions = offline_actions
         self._allow_legacy_guest_identity = allow_legacy_guest_identity
         self._accepts_results = accepts_results
         self.ephemeral: EphemeralTurnContext[dict[str, object]] = EphemeralTurnContext()
@@ -203,6 +222,18 @@ class LinearConversationEngine:
             await self._ports.start(turn.turn_id)
             if not self._accepts_turn_results(turn.turn_id):
                 return TurnOutcome(spoken=False)
+            offline_route = await route_post_wake(
+                turn,
+                self._offline_recognizer,
+                self._offline_actions,
+            )
+            if type(offline_route) is OfflineCompleted:
+                self.ephemeral.get(turn.turn_id).pop("wav", None)
+                return TurnOutcome(
+                    spoken=False,
+                    route="offline",
+                    local_outcome=offline_route.local_outcome,
+                )
             transcript = await self._ports.transcribe(turn.wav_bytes)
             if not self._accepts_turn_results(turn.turn_id):
                 return TurnOutcome(spoken=False)

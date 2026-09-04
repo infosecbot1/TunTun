@@ -1,10 +1,17 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import Any, cast
 from uuid import UUID
 
 from tuntun_core.services.personalized_turn_context import ProviderTurnContext
+from tuntun_core.services.sessions.turn_coordinator import (
+    OfflineActionRouterPort,
+    OfflineCompleted,
+    OfflineRecognizerPort,
+    route_post_wake,
+)
 from tuntun_core.workflows.conversation import (
     ProviderEgressBoundary,
     WorkflowPorts,
@@ -16,6 +23,14 @@ from tuntun_core.workflows.turn_lifecycle import TurnLifecycleRegistry
 
 Node = Callable[[GraphState], Awaitable[GraphState]]
 _NODE_ERROR_KEY = "_graph_node_error"
+_OFFLINE_OUTCOME_KEY = "_offline_outcome"
+
+
+@dataclass(frozen=True, slots=True)
+class _GraphPostWakeTurn:
+    turn_id: UUID
+    wav_bytes: bytes
+    action_context: object | None
 
 
 class GraphNodeFailure(RuntimeError):
@@ -58,7 +73,12 @@ def build_nodes(
     is_cancelled: Callable[[UUID], bool],
     *,
     provider_egress: ProviderEgressBoundary,
+    offline_recognizer: OfflineRecognizerPort | None = None,
+    offline_actions: OfflineActionRouterPort | None = None,
 ) -> dict[str, Node]:
+    if (offline_recognizer is None) != (offline_actions is None):
+        raise TypeError("offline router requires recognizer and actions")
+
     def enter(state: GraphState, phase: GraphPhase) -> GraphState:
         if state.cancelled or is_cancelled(state.turn_id):
             return _advance(state, phase, cancelled=True)
@@ -77,6 +97,22 @@ def build_nodes(
         state = enter(state, "transcribe")
         if not state.cancelled:
             context = ephemeral.get(state.turn_id)
+            offline_route = await _content_free_await(
+                context,
+                lambda: route_post_wake(
+                    _GraphPostWakeTurn(
+                        turn_id=state.turn_id,
+                        wav_bytes=cast(bytes, context["wav"]),
+                        action_context=context.get("action_context"),
+                    ),
+                    offline_recognizer,
+                    offline_actions,
+                ),
+            )
+            if type(offline_route) is OfflineCompleted:
+                context.pop("wav", None)
+                context[_OFFLINE_OUTCOME_KEY] = offline_route.local_outcome
+                return _advance(state, "transcribe", cancelled=True)
             transcript = await _content_free_await(
                 context,
                 lambda: ports.transcribe(cast(bytes, context["wav"])),

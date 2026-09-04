@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import math
 from collections import defaultdict, deque
-from collections.abc import Callable, Coroutine
+from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
@@ -14,6 +14,7 @@ from uuid import UUID
 from tuntun_contracts.budget import BudgetReconciliationRequest, TransportProof
 from tuntun_contracts.ports import BudgetPort, ClockPort, ReachyPort
 from tuntun_contracts.reachy import SafetyReceipt
+from tuntun_core.domain.offline import OfflineMatch
 
 _TaskResultT = TypeVar("_TaskResultT")
 _MAX_TRACKED_ATTEMPTS = 8
@@ -54,6 +55,68 @@ class SafetyBlockedRecord:
 
 class SafetyBlockedError(RuntimeError):
     """The active turn cannot be released without a verified safety recovery."""
+
+
+@dataclass(frozen=True, slots=True)
+class OfflineCompleted:
+    turn_id: UUID
+    local_outcome: object
+
+
+@dataclass(frozen=True, slots=True)
+class CloudCandidate:
+    turn_id: UUID
+    wav_bytes: bytes
+
+
+class PostWakeTurn(Protocol):
+    @property
+    def turn_id(self) -> UUID: ...
+
+    @property
+    def wav_bytes(self) -> bytes: ...
+
+    @property
+    def action_context(self) -> object | None: ...
+
+
+class OfflineRecognizerPort(Protocol):
+    async def recognize(self, turn_id: UUID, audio: AsyncIterator[bytes]) -> OfflineMatch: ...
+
+
+class OfflineActionRouterPort(Protocol):
+    async def execute(self, match: OfflineMatch, context: object) -> object: ...
+
+
+async def _single_audio_chunk(payload: bytes) -> AsyncIterator[bytes]:
+    yield payload
+
+
+async def route_post_wake(
+    turn: PostWakeTurn,
+    offline_recognizer: OfflineRecognizerPort | None,
+    offline_actions: OfflineActionRouterPort | None,
+) -> OfflineCompleted | CloudCandidate:
+    """Run exact offline commands before any cloud speech or provider authorization."""
+
+    if type(turn.turn_id) is not UUID or type(turn.wav_bytes) is not bytes:
+        raise TypeError("post-wake turn must carry exact turn id and bytes")
+    if offline_recognizer is None and offline_actions is None:
+        return CloudCandidate(turn_id=turn.turn_id, wav_bytes=turn.wav_bytes)
+    if offline_recognizer is None or offline_actions is None:
+        raise TypeError("offline router requires recognizer and actions")
+    match = await offline_recognizer.recognize(
+        turn.turn_id,
+        _single_audio_chunk(turn.wav_bytes),
+    )
+    if type(match) is not OfflineMatch:
+        raise TypeError("offline recognizer returned invalid match")
+    if match.intent == "no_match":
+        return CloudCandidate(turn_id=turn.turn_id, wav_bytes=turn.wav_bytes)
+    if turn.action_context is None:
+        raise RuntimeError("offline_action_context_required")
+    outcome = await offline_actions.execute(match, turn.action_context)
+    return OfflineCompleted(turn_id=turn.turn_id, local_outcome=outcome)
 
 
 class OwnerRecoveryPort(Protocol):

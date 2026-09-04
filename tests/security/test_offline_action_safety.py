@@ -1,0 +1,516 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from typing import Any, cast
+from uuid import UUID, uuid4
+
+import pytest
+from tuntun_contracts.actions import (
+    ActionBinding,
+    ActionReceipt,
+    TimerCreateActionDraft,
+    TimerTargetActionDraft,
+    ValidatedActionProposal,
+)
+from tuntun_contracts.base import Commitment
+from tuntun_contracts.memory import ProposalContext
+from tuntun_contracts.policy import (
+    AssuranceLevel,
+    AuthContext,
+    AuthenticationChallenge,
+    AuthenticationRequest,
+    AuthenticationResponse,
+    AuthGrant,
+    PolicyDecision,
+    PolicyEffect,
+)
+from tuntun_core.domain.offline import OfflineMatch, TimerArguments
+from tuntun_core.offline.actions import (
+    OFFLINE_MUTATING_INTENTS,
+    OFFLINE_PREEMPTIVE_INTENTS,
+    OFFLINE_READ_ONLY_INTENTS,
+    OfflineActionRouter,
+    OfflineTimerDraftMapper,
+)
+from tuntun_core.offline.confirmation import OfflineConfirmationAdapter
+from tuntun_core.offline.grammar import parse_offline
+from tuntun_core.services.actions.proposals import StagedActionProposal
+
+pytestmark = pytest.mark.asyncio
+
+NOW = datetime(2026, 9, 4, 12, 0, tzinfo=UTC)
+
+
+class _Clock:
+    def now(self) -> datetime:
+        return NOW
+
+
+class _Commitments:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, bytes]] = []
+
+    def commit_private(self, purpose: str, payload: bytes) -> Commitment:
+        self.calls.append((purpose, payload))
+        return Commitment(
+            algorithm="HMAC-SHA-256",
+            key_id="offline-action-test-v1",
+            value_b64="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        )
+
+
+class _TimerTargets:
+    def __init__(self, timer_id: UUID) -> None:
+        self.timer_id = timer_id
+        self.contexts: list[object] = []
+
+    async def require_active_timer_id(self, context: object) -> UUID:
+        self.contexts.append(context)
+        return self.timer_id
+
+
+@dataclass(slots=True)
+class _ActionContext:
+    proposal_context: ProposalContext
+    auth_calls: list[ActionBinding]
+
+    def auth_for_binding(self, binding: ActionBinding) -> AuthContext:
+        self.auth_calls.append(binding)
+        return AuthContext(
+            grant_id=None,
+            subject_id=binding.subject_id,
+            binding=binding,
+            assurance=AssuranceLevel.IDENTIFIED,
+            assurance_source="identity",
+            consumed_at=NOW,
+        )
+
+
+class _Proposals:
+    def __init__(self) -> None:
+        self.calls: list[tuple[object, ProposalContext]] = []
+
+    async def stage(self, draft: object, context: ProposalContext) -> StagedActionProposal:
+        self.calls.append((draft, context))
+        assert isinstance(draft, TimerCreateActionDraft | TimerTargetActionDraft)
+        binding = ActionBinding(
+            household_id=context.household_id,
+            proposal_id=draft.proposal_id,
+            turn_id=context.turn_id,
+            idempotency_key=draft.idempotency_key,
+            action_name=draft.action_name,
+            resource_type=draft.resource_type,
+            resource_id=draft.resource_id,
+            parameter_commitment=draft.parameters_commitment,
+            policy_version="phase1-v1",
+            session_id=context.session_id,
+            subject_id=context.actor_subject_id,
+        )
+        validated = ValidatedActionProposal(
+            draft=draft,
+            binding=binding,
+            resource_scope=f"timer:{draft.resource_id}",
+            required_assurance="confirmed",
+        )
+        return StagedActionProposal(
+            validated=validated,
+            origin="local",
+            provenance_receipt_id=uuid4(),
+            subject_authority_generation=1,
+            status="pending",
+            execution_receipt_id=None,
+            created_at=NOW,
+            expires_at=draft.expires_at,
+        )
+
+
+class _PolicyRequests:
+    def __init__(self) -> None:
+        self.calls: list[tuple[ValidatedActionProposal, AuthContext]] = []
+
+    def build(self, proposal: ValidatedActionProposal, auth: AuthContext) -> object:
+        self.calls.append((proposal, auth))
+        return SimpleNamespace(action=proposal.draft)
+
+
+class _Policy:
+    def __init__(self, decision: PolicyDecision | None = None) -> None:
+        self.decision = decision or PolicyDecision(
+            effect=PolicyEffect.STEP_UP,
+            reason_code="insufficient_assurance",
+            policy_version="phase1-v1",
+            required_assurance=AssuranceLevel.CONFIRMED,
+            expires_at=NOW + timedelta(seconds=60),
+        )
+        self.calls: list[object] = []
+
+    async def decide(self, request: object) -> PolicyDecision:
+        self.calls.append(request)
+        return self.decision
+
+
+class _Confirmation:
+    def __init__(self) -> None:
+        self.calls: list[tuple[ActionBinding, str]] = []
+        self.grant_id = uuid4()
+
+    async def confirm_exact(self, binding: ActionBinding, display_text: str) -> AuthGrant:
+        self.calls.append((binding, display_text))
+        assert binding.subject_id is not None
+        return AuthGrant(
+            grant_id=self.grant_id,
+            subject_id=binding.subject_id,
+            binding=binding,
+            assurance=AssuranceLevel.CONFIRMED,
+            assurance_source="explicit_confirmation",
+            issued_at=NOW,
+            expires_at=NOW + timedelta(seconds=60),
+        )
+
+
+class _Executor:
+    def __init__(self) -> None:
+        self.calls: list[tuple[UUID, UUID]] = []
+
+    async def execute(self, proposal_id: UUID, grant_id: UUID) -> ActionReceipt:
+        self.calls.append((proposal_id, grant_id))
+        return ActionReceipt(
+            receipt_id=uuid4(),
+            proposal_id=proposal_id,
+            household_id=uuid4(),
+            action_name="timer.create",
+            resource_scope="timer:test",
+            resource_id=uuid4(),
+            idempotency_key=uuid4(),
+            outcome="executed",
+            reason_code="ok",
+            occurred_at=NOW,
+        )
+
+
+class _Queries:
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    async def answer(self, match: OfflineMatch, context: object) -> object:
+        del context
+        self.calls.append(match.intent)
+        return SimpleNamespace(kind="query", intent=match.intent)
+
+
+class _Preemptive:
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    async def execute(self, match: OfflineMatch, context: object) -> object:
+        del context
+        self.calls.append(match.intent)
+        return SimpleNamespace(kind="preemptive", intent=match.intent)
+
+
+class _Consents:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, UUID | None]] = []
+
+    async def resolve_exact_live_challenge(self, match: OfflineMatch, context: object) -> object:
+        del context
+        self.calls.append((match.intent, match.challenge_id))
+        return SimpleNamespace(kind="consent", intent=match.intent)
+
+
+@dataclass(slots=True)
+class _RouterCase:
+    router: OfflineActionRouter
+    context: _ActionContext
+    proposals: _Proposals
+    policy_requests: _PolicyRequests
+    policy: _Policy
+    confirmation: _Confirmation
+    executor: _Executor
+    queries: _Queries
+    preemptive: _Preemptive
+    consents: _Consents
+
+
+def _proposal_context() -> ProposalContext:
+    subject_id = uuid4()
+    return ProposalContext(
+        household_id=uuid4(),
+        subject_id=subject_id,
+        actor_subject_id=subject_id,
+        session_id=uuid4(),
+        turn_id=uuid4(),
+    )
+
+
+def _router_case(policy: _Policy | None = None) -> _RouterCase:
+    proposals = _Proposals()
+    policy_requests = _PolicyRequests()
+    policy = policy or _Policy()
+    confirmation = _Confirmation()
+    executor = _Executor()
+    queries = _Queries()
+    preemptive = _Preemptive()
+    consents = _Consents()
+    mapper = OfflineTimerDraftMapper(
+        commitments=_Commitments(),
+        clock=_Clock(),
+        timer_targets=_TimerTargets(uuid4()),
+    )
+    context = _ActionContext(_proposal_context(), [])
+    return _RouterCase(
+        router=OfflineActionRouter(
+            proposals=proposals,
+            draft_mapper=mapper,
+            executor=executor,
+            policy=policy,
+            policy_requests=policy_requests,
+            confirmation=confirmation,
+            queries=queries,
+            preemptive=preemptive,
+            consents=consents,
+        ),
+        context=context,
+        proposals=proposals,
+        policy_requests=policy_requests,
+        policy=policy,
+        confirmation=confirmation,
+        executor=executor,
+        queries=queries,
+        preemptive=preemptive,
+        consents=consents,
+    )
+
+
+async def test_timer_create_is_validated_confirmed_and_executed_once() -> None:
+    case = _router_case()
+    match = OfflineMatch(
+        intent="timer_create",
+        confidence_micros=1_000_000,
+        timer=TimerArguments(duration_seconds=120, label="tea"),
+    )
+
+    receipt = await case.router.execute(match, case.context)
+
+    assert isinstance(receipt, ActionReceipt)
+    assert [type(call[0]).__name__ for call in case.proposals.calls] == ["TimerCreateActionDraft"]
+    proposal = case.proposals.calls[0][0]
+    assert isinstance(proposal, TimerCreateActionDraft)
+    assert proposal.duration_seconds == 120
+    assert proposal.label == "tea"
+    assert case.context.auth_calls == [case.confirmation.calls[0][0]]
+    assert case.policy_requests.calls[0][1].assurance is AssuranceLevel.IDENTIFIED
+    assert case.confirmation.calls[0][1] == "Create a timer for 2 minutes labeled tea."
+    assert case.executor.calls == [
+        (proposal.proposal_id, case.confirmation.grant_id),
+    ]
+    assert case.queries.calls == []
+    assert case.preemptive.calls == []
+
+
+async def test_timer_cancel_is_the_only_other_confirmed_mutation() -> None:
+    case = _router_case()
+
+    await case.router.execute(
+        OfflineMatch(intent="timer_cancel", confidence_micros=1_000_000),
+        case.context,
+    )
+
+    draft = case.proposals.calls[0][0]
+    assert isinstance(draft, TimerTargetActionDraft)
+    assert draft.action_name == "timer.cancel"
+    assert case.confirmation.calls == [
+        (case.context.auth_calls[0], "Cancel the active timer."),
+    ]
+    assert case.executor.calls == [(draft.proposal_id, case.confirmation.grant_id)]
+
+
+async def test_status_intents_are_read_only_and_never_staged_or_confirmed() -> None:
+    case = _router_case()
+
+    result = await case.router.execute(
+        OfflineMatch(intent="system_status", confidence_micros=1_000_000),
+        case.context,
+    )
+
+    assert cast(Any, result).kind == "query"
+    assert case.queries.calls == ["system_status"]
+    assert case.proposals.calls == []
+    assert case.policy_requests.calls == []
+    assert case.confirmation.calls == []
+    assert case.executor.calls == []
+
+
+async def test_privacy_and_mute_enhancements_are_preemptive_not_confirmed_mutations() -> None:
+    case = _router_case()
+
+    await case.router.execute(
+        OfflineMatch(intent="privacy_on", confidence_micros=1_000_000),
+        case.context,
+    )
+    await case.router.execute(
+        OfflineMatch(intent="mute_on", confidence_micros=1_000_000),
+        case.context,
+    )
+
+    assert case.preemptive.calls == ["privacy_on", "mute_on"]
+    assert case.proposals.calls == []
+    assert case.confirmation.calls == []
+    assert case.executor.calls == []
+
+
+async def test_voice_cannot_disable_privacy_or_mute() -> None:
+    assert parse_offline("privacy off", None).intent == "no_match"
+    assert parse_offline("unmute", None).intent == "no_match"
+    case = _router_case()
+
+    with pytest.raises(PermissionError, match="unregistered_offline_intent"):
+        await case.router.execute(cast(Any, SimpleNamespace(intent="privacy_off")), case.context)
+    with pytest.raises(PermissionError, match="unregistered_offline_intent"):
+        await case.router.execute(cast(Any, SimpleNamespace(intent="mute_off")), case.context)
+
+    assert case.proposals.calls == []
+    assert case.confirmation.calls == []
+    assert case.executor.calls == []
+
+
+async def test_mutating_offline_action_requires_confirmed_step_up_policy() -> None:
+    policy = _Policy(
+        PolicyDecision(
+            effect=PolicyEffect.ALLOW,
+            reason_code="policy_allow",
+            policy_version="phase1-v1",
+            required_assurance=None,
+            expires_at=NOW + timedelta(seconds=60),
+        )
+    )
+    case = _router_case(policy)
+
+    with pytest.raises(PermissionError, match="offline_confirmation_policy_mismatch"):
+        await case.router.execute(
+            OfflineMatch(
+                intent="timer_create",
+                confidence_micros=1_000_000,
+                timer=TimerArguments(duration_seconds=60),
+            ),
+            case.context,
+        )
+
+    assert case.confirmation.calls == []
+    assert case.executor.calls == []
+
+
+async def test_offline_confirmation_uses_current_authentication_contract() -> None:
+    binding = ActionBinding(
+        household_id=uuid4(),
+        proposal_id=uuid4(),
+        turn_id=uuid4(),
+        idempotency_key=uuid4(),
+        action_name="timer.create",
+        resource_type="timer",
+        resource_id=uuid4(),
+        parameter_commitment=Commitment(
+            algorithm="HMAC-SHA-256",
+            key_id="offline-action-test-v1",
+            value_b64="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        ),
+        policy_version="phase1-v1",
+        session_id=uuid4(),
+        subject_id=uuid4(),
+    )
+    auth = _AuthenticationServiceSpy(binding)
+    prompts = _PromptPlayerSpy()
+    responses = _ResponseListenerSpy()
+
+    grant = await OfflineConfirmationAdapter(auth, prompts, responses, _Clock()).confirm_exact(
+        binding,
+        "Create a timer for 1 minute.",
+    )
+
+    assert grant == auth.grant
+    assert auth.started == [
+        AuthenticationRequest(
+            subject_id=cast(UUID, binding.subject_id),
+            binding=binding,
+            requested_assurance=AssuranceLevel.CONFIRMED,
+        )
+    ]
+    assert prompts.prompts == ["Create a timer for 1 minute."]
+    assert responses.calls == [(auth.challenge.challenge_id, auth.challenge.expires_at)]
+    assert auth.verified == [
+        AuthenticationResponse(
+            challenge_id=auth.challenge.challenge_id,
+            response="CONFIRM",
+            occurred_at=NOW,
+        )
+    ]
+
+
+async def test_offline_action_partition_has_no_privacy_reductions_or_unknown_candidates() -> None:
+    all_intents = OFFLINE_READ_ONLY_INTENTS | OFFLINE_PREEMPTIVE_INTENTS | OFFLINE_MUTATING_INTENTS
+    assert all_intents == {
+        "stop",
+        "privacy_on",
+        "mute_on",
+        "timer_create",
+        "timer_cancel",
+        "timer_status",
+        "time_now",
+        "system_status",
+        "reachy_status",
+        "repeat_status",
+    }
+    assert "privacy_off" not in all_intents
+    assert "mute_off" not in all_intents
+    assert "passive_discovery" not in all_intents
+    assert "candidate" not in all_intents
+
+
+class _AuthenticationServiceSpy:
+    def __init__(self, binding: ActionBinding) -> None:
+        assert binding.subject_id is not None
+        self.challenge = AuthenticationChallenge(
+            challenge_id=uuid4(),
+            subject_id=binding.subject_id,
+            binding=binding,
+            factor="confirmation",
+            expires_at=NOW + timedelta(seconds=30),
+        )
+        self.grant = AuthGrant(
+            grant_id=uuid4(),
+            subject_id=binding.subject_id,
+            binding=binding,
+            assurance=AssuranceLevel.CONFIRMED,
+            assurance_source="explicit_confirmation",
+            issued_at=NOW,
+            expires_at=NOW + timedelta(seconds=60),
+        )
+        self.started: list[AuthenticationRequest] = []
+        self.verified: list[AuthenticationResponse] = []
+
+    async def start(self, request: AuthenticationRequest) -> AuthenticationChallenge:
+        self.started.append(request)
+        return self.challenge
+
+    async def verify(self, response: AuthenticationResponse) -> AuthGrant:
+        self.verified.append(response)
+        return self.grant
+
+
+class _PromptPlayerSpy:
+    def __init__(self) -> None:
+        self.prompts: list[str] = []
+
+    async def play_exact(self, display_text: str) -> None:
+        self.prompts.append(display_text)
+
+
+class _ResponseListenerSpy:
+    def __init__(self) -> None:
+        self.calls: list[tuple[UUID, datetime]] = []
+
+    async def explicit_confirmation_for(self, challenge_id: UUID, expires_at: datetime) -> str:
+        self.calls.append((challenge_id, expires_at))
+        return "CONFIRM"

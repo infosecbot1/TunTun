@@ -9,6 +9,10 @@ from uuid import UUID
 from langchain_core.tracers.context import _tracing_v2_is_enabled
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
+from tuntun_core.services.sessions.turn_coordinator import (
+    OfflineActionRouterPort,
+    OfflineRecognizerPort,
+)
 from tuntun_core.workflows.conversation import (
     ProviderEgressBoundary,
     TurnOutcome,
@@ -17,7 +21,12 @@ from tuntun_core.workflows.conversation import (
     _require_provider_egress,
 )
 from tuntun_core.workflows.ephemeral_turn_context import EphemeralTurnContext
-from tuntun_core.workflows.nodes import GraphNodeFailure, build_nodes, recover_node_error
+from tuntun_core.workflows.nodes import (
+    _OFFLINE_OUTCOME_KEY,
+    GraphNodeFailure,
+    build_nodes,
+    recover_node_error,
+)
 from tuntun_core.workflows.state import GraphState
 from tuntun_core.workflows.turn_lifecycle import TurnLifecycleRegistry
 
@@ -69,6 +78,8 @@ def build_graph(
     is_cancelled: Callable[[UUID], bool],
     *,
     provider_egress: ProviderEgressBoundary | None,
+    offline_recognizer: OfflineRecognizerPort | None = None,
+    offline_actions: OfflineActionRouterPort | None = None,
     checkpointer: InMemorySaver | None = None,
 ) -> Any:
     checked_provider_egress = _require_provider_egress(provider_egress)
@@ -81,6 +92,8 @@ def build_graph(
         lifecycle,
         is_cancelled,
         provider_egress=checked_provider_egress,
+        offline_recognizer=offline_recognizer,
+        offline_actions=offline_actions,
     )
     for name in NODE_ORDER:
         builder.add_node(name, cast(Any, nodes[name]))
@@ -124,14 +137,20 @@ class LangGraphConversationEngine:
         context_provider: Any,
         *,
         provider_egress: ProviderEgressBoundary | None = None,
+        offline_recognizer: OfflineRecognizerPort | None = None,
+        offline_actions: OfflineActionRouterPort | None = None,
         accepts_results: Callable[[UUID], bool] | None = None,
     ) -> None:
         if context_provider is None:
             raise TypeError("personalized context_provider required")
+        if (offline_recognizer is None) != (offline_actions is None):
+            raise TypeError("offline router requires recognizer and actions")
         checked_provider_egress = _require_provider_egress(provider_egress)
         self._ports = ports
         self._context_provider = context_provider
         self._provider_egress = checked_provider_egress
+        self._offline_recognizer = offline_recognizer
+        self._offline_actions = offline_actions
         self._accepts_results = accepts_results or (lambda _: True)
         self.ephemeral: EphemeralTurnContext[dict[str, object]] = EphemeralTurnContext()
         self.lifecycle = TurnLifecycleRegistry()
@@ -146,6 +165,8 @@ class LangGraphConversationEngine:
             self.lifecycle,
             self._is_cancelled,
             provider_egress=checked_provider_egress,
+            offline_recognizer=offline_recognizer,
+            offline_actions=offline_actions,
             checkpointer=self._checkpointer,
         )
 
@@ -182,7 +203,10 @@ class LangGraphConversationEngine:
         try:
             self.lifecycle.begin(turn_id)
             lifecycle_begun = True
-            self.ephemeral.put(turn_id, {"wav": turn.wav_bytes})
+            self.ephemeral.put(
+                turn_id,
+                {"wav": turn.wav_bytes, "action_context": turn.action_context},
+            )
             ephemeral_written = True
             config = {
                 "configurable": {"thread_id": str(turn_id)},
@@ -199,6 +223,13 @@ class LangGraphConversationEngine:
             )
             state = GraphState.model_validate(result, strict=True)
             _started, played = self.lifecycle.snapshot(turn_id)
+            context = self.ephemeral.get(turn_id)
+            if _OFFLINE_OUTCOME_KEY in context:
+                return TurnOutcome(
+                    spoken=False,
+                    route="offline",
+                    local_outcome=context[_OFFLINE_OUTCOME_KEY],
+                )
             return TurnOutcome(spoken=not state.cancelled and played)
         except BaseException as error:
             primary_error = error
