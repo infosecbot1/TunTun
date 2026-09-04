@@ -12,7 +12,10 @@ from tuntun_contracts.base import Commitment
 from tuntun_core.services.actions.claims import (
     ActionExecutionClaim,
     ActionExecutionClaimAuthenticator,
+    ActionExecutionClaimAuthority,
+    ActionExecutionClaimAuthorityPort,
     ActionExecutionClaimState,
+    ActionExecutionReceiptAuthority,
     PersistedActionExecutionClaim,
 )
 from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
@@ -44,14 +47,26 @@ class _FacadeFactory:
 
 def action_claim_repository_facades(
     authenticator: ActionExecutionClaimAuthenticator,
+    authority: ActionExecutionClaimAuthorityPort,
 ) -> Mapping[str, _FacadeFactory]:
     if type(authenticator) is not ActionExecutionClaimAuthenticator:
         raise TypeError("action execution claim authenticator must be exact")
+    _require_authority_port(authority)
     return {
         "action_execution_claims": _FacadeFactory(
-            lambda uow: SqlActionExecutionClaimRepository(uow, authenticator)
+            lambda uow: SqlActionExecutionClaimRepository(uow, authenticator, authority)
         )
     }
+
+
+def _require_authority_port(
+    authority: ActionExecutionClaimAuthorityPort,
+) -> ActionExecutionClaimAuthorityPort:
+    claim = getattr(authority, "require_claim_authority_in_uow", None)
+    receipt = getattr(authority, "require_receipt_authority_in_uow", None)
+    if not callable(claim) or not callable(receipt):
+        raise TypeError("action execution claim authority port is invalid")
+    return authority
 
 
 def _row_dict(row: object | None) -> dict[str, object] | None:
@@ -146,9 +161,11 @@ class SqlActionExecutionClaimRepository:
         self,
         uow: AsyncUnitOfWorkProtocol,
         authenticator: ActionExecutionClaimAuthenticator,
+        authority: ActionExecutionClaimAuthorityPort,
     ) -> None:
         self._uow = uow
         self._authenticator = authenticator
+        self._authority = _require_authority_port(authority)
 
     async def lock(self, claim_id: UUID) -> ActionExecutionClaim:
         if type(claim_id) is not UUID:
@@ -188,10 +205,21 @@ class SqlActionExecutionClaimRepository:
         provider_name: str,
         now: datetime,
     ) -> tuple[ActionExecutionClaim, bool]:
+        try:
+            authority = await self._authority.require_claim_authority_in_uow(
+                self._uow,
+                proposal_id=proposal_id,
+                grant_id=grant_id,
+                now=now,
+            )
+        except PermissionError as exc:
+            raise PermissionError("action_execution_claim_authority_mismatch") from exc
+        if type(authority) is not ActionExecutionClaimAuthority:
+            raise PermissionError("action_execution_claim_authority_mismatch")
         candidate = ActionExecutionClaim(
             claim_id=uuid4(),
-            proposal_id=proposal_id,
-            grant_id=grant_id,
+            proposal_id=authority.proposal_id,
+            grant_id=authority.grant_id,
             provider_name=provider_name,
             state="pending",
             receipt_id=None,
@@ -199,16 +227,6 @@ class SqlActionExecutionClaimRepository:
             sent_at=None,
             finished_at=None,
         )
-        authority_matches = await self._uow.run_sync(
-            lambda tx: _claim_authority_matches(
-                tx,
-                proposal_id,
-                grant_id,
-                now,
-            )
-        )
-        if not authority_matches:
-            raise PermissionError("action_execution_claim_authority_mismatch")
         persisted = self._authenticator.seal(candidate)
         changed = await self._uow.run_sync(lambda tx: _insert_claim_once(tx, persisted))
         if changed == 1:
@@ -218,7 +236,7 @@ class SqlActionExecutionClaimRepository:
         existing = await self.get_by_proposal(proposal_id)
         if (
             existing is None
-            or existing.grant_id != grant_id
+            or existing.grant_id != authority.grant_id
             or existing.provider_name != provider_name
         ):
             raise PermissionError("action_execution_claim_conflict")
@@ -263,15 +281,23 @@ class SqlActionExecutionClaimRepository:
             return current
         if current.state not in {"sent", "ambiguous"}:
             raise PermissionError("action_execution_claim_state_invalid")
-        receipt_matches = await self._uow.run_sync(
-            lambda tx: _receipt_matches_claim(tx, receipt_id, current.proposal_id)
+        receipt_authority = await self._authority.require_receipt_authority_in_uow(
+            self._uow,
+            claim=current,
+            receipt_id=receipt_id,
+            now=now,
         )
-        if not receipt_matches:
+        if type(receipt_authority) is not ActionExecutionReceiptAuthority:
+            raise PermissionError("action_execution_claim_receipt_mismatch")
+        if (
+            receipt_authority.claim_id != claim_id
+            or receipt_authority.proposal_id != current.proposal_id
+        ):
             raise PermissionError("action_execution_claim_receipt_mismatch")
         updated = replace(
             current,
             state="succeeded",
-            receipt_id=receipt_id,
+            receipt_id=receipt_authority.receipt_id,
             finished_at=now,
         )
         await self._replace_exact(current, updated)
@@ -366,65 +392,4 @@ def _update_claim_exact(
                 _digest(old.commitment),
             ),
         ).rowcount
-    )
-
-
-def _receipt_matches_claim(
-    tx: UnitOfWorkProtocol,
-    receipt_id: UUID,
-    proposal_id: UUID,
-) -> bool:
-    row = tx.exec_driver_sql(
-        "SELECT proposal_id FROM action_receipts WHERE id=?",
-        (str(receipt_id),),
-    ).fetchone()
-    if row is None:
-        return False
-    mapping = getattr(row, "_mapping", None)
-    if mapping is None:
-        return False
-    try:
-        stored_proposal_id = _row_uuid(
-            cast(Mapping[str, object], mapping),
-            "proposal_id",
-        )
-    except (TypeError, ValueError):
-        return False
-    return stored_proposal_id == proposal_id
-
-
-def _claim_authority_matches(
-    tx: UnitOfWorkProtocol,
-    proposal_id: UUID,
-    grant_id: UUID,
-    now: datetime,
-) -> bool:
-    row = tx.exec_driver_sql(
-        "SELECT proposal.household_id AS proposal_household_id,"
-        "proposal.subject_id AS proposal_subject_id,proposal.status AS proposal_status,"
-        "grant_row.household_id AS grant_household_id,"
-        "grant_row.subject_id AS grant_subject_id,grant_row.consumed_at AS consumed_at "
-        "FROM action_proposals AS proposal JOIN authentication_grants AS grant_row "
-        "ON grant_row.id=? WHERE proposal.id=?",
-        (str(grant_id), str(proposal_id)),
-    ).fetchone()
-    if row is None:
-        return False
-    mapping = getattr(row, "_mapping", None)
-    if mapping is None:
-        return False
-    values = cast(Mapping[str, object], mapping)
-    try:
-        proposal_household = _row_uuid(values, "proposal_household_id")
-        proposal_subject = _row_uuid(values, "proposal_subject_id")
-        grant_household = _row_uuid(values, "grant_household_id")
-        grant_subject = _row_uuid(values, "grant_subject_id")
-        consumed_at = parse_utc_storage(_row_text(values, "consumed_at", maximum=27))
-    except (TypeError, ValueError):
-        return False
-    return bool(
-        values.get("proposal_status") == "pending"
-        and proposal_household == grant_household
-        and proposal_subject == grant_subject
-        and consumed_at <= now
     )
