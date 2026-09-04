@@ -308,6 +308,32 @@ def _query(*, subject_id: UUID = SUBJECT_ID, limit: int = 6) -> MemoryQuery:
     )
 
 
+_EXPECTED_SENSITIVITY_LEVELS = {
+    Sensitivity.PUBLIC: frozenset({Sensitivity.PUBLIC}),
+    Sensitivity.HOUSEHOLD: frozenset({Sensitivity.PUBLIC, Sensitivity.HOUSEHOLD}),
+    Sensitivity.PERSONAL: frozenset(
+        {Sensitivity.PUBLIC, Sensitivity.HOUSEHOLD, Sensitivity.PERSONAL}
+    ),
+    Sensitivity.SENSITIVE: frozenset(
+        {
+            Sensitivity.PUBLIC,
+            Sensitivity.HOUSEHOLD,
+            Sensitivity.PERSONAL,
+            Sensitivity.SENSITIVE,
+        }
+    ),
+    Sensitivity.RESTRICTED: frozenset(
+        {
+            Sensitivity.PUBLIC,
+            Sensitivity.HOUSEHOLD,
+            Sensitivity.PERSONAL,
+            Sensitivity.SENSITIVE,
+            Sensitivity.RESTRICTED,
+        }
+    ),
+}
+
+
 def _binding(
     action_name: str,
     subject_id: UUID | None = SUBJECT_ID,
@@ -1012,6 +1038,77 @@ async def test_memory_query_service_enforces_audience_and_child_consent(
 
     assert [record.memory_id for record in guardian_records] == [child_guardian.memory_id]
     assert child_consents.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_memory_query_service_uses_canonical_sensitivity_rank(
+    memory_database: _MemoryDatabase,
+) -> None:
+    repository = _repository(memory_database)
+    stored: dict[Sensitivity, ApprovedMemory] = {}
+    for sensitivity in Sensitivity:
+        stored[sensitivity] = await repository.create(
+            _approved_memory(MemoryKind.PREFERENCE, sensitivity=sensitivity)
+        )
+    service = memory_local.LocalMemoryQueryService(_uow_factory(memory_database), _Clock())
+    context = memory_local.MemoryReadContext(
+        household_id=HOUSEHOLD_ID,
+        actor_subject_id=SUBJECT_ID,
+    )
+
+    for maximum, expected_sensitivities in _EXPECTED_SENSITIVITY_LEVELS.items():
+        records = await service.query(
+            _query().model_copy(update={"maximum_sensitivity": maximum}),
+            context,
+        )
+
+        assert {record.sensitivity for record in records} == expected_sensitivities
+        assert {record.memory_id for record in records} == {
+            stored[sensitivity].memory_id for sensitivity in expected_sensitivities
+        }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("maximum", "poisoned"),
+    (
+        (Sensitivity.PUBLIC, Sensitivity.HOUSEHOLD),
+        (Sensitivity.HOUSEHOLD, Sensitivity.PERSONAL),
+        (Sensitivity.PERSONAL, Sensitivity.SENSITIVE),
+        (Sensitivity.SENSITIVE, Sensitivity.RESTRICTED),
+    ),
+)
+async def test_memory_query_service_filters_disallowed_sensitivity_before_body_read(
+    memory_database: _MemoryDatabase,
+    maximum: Sensitivity,
+    poisoned: Sensitivity,
+) -> None:
+    repository = _repository(memory_database)
+    public_record = await repository.create(
+        _approved_memory(MemoryKind.PREFERENCE, sensitivity=Sensitivity.PUBLIC)
+    )
+    poisoned_record = await repository.create(
+        _approved_memory(MemoryKind.PROCEDURAL, sensitivity=poisoned)
+    )
+    with memory_database.engine.begin() as connection:
+        connection.exec_driver_sql(
+            "UPDATE memory_records SET content_json=? WHERE memory_id=?",
+            (
+                '{"kind":"procedural","name":"poison","steps":[]}',
+                str(poisoned_record.memory_id),
+            ),
+        )
+    service = memory_local.LocalMemoryQueryService(_uow_factory(memory_database), _Clock())
+
+    records = await service.query(
+        _query().model_copy(update={"maximum_sensitivity": maximum}),
+        memory_local.MemoryReadContext(
+            household_id=HOUSEHOLD_ID,
+            actor_subject_id=SUBJECT_ID,
+        ),
+    )
+
+    assert [record.memory_id for record in records] == [public_record.memory_id]
 
 
 @pytest.mark.asyncio

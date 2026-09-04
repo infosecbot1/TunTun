@@ -34,6 +34,7 @@ from tuntun_core.adapters.sqlcipher.memory_repository import (
     _receipt_ids_json,
     _replace_memory_record,
     _require_elevated_memory_auth,
+    _sensitivity_values_up_to,
 )
 from tuntun_core.domain.profile import ConsentPurpose, ProfileClass
 from tuntun_core.services.actions.parameter_binding import ActionParameterBindingVerifier
@@ -287,12 +288,14 @@ class LocalMemoryQueryService:
                 return ()
             kind_placeholders = ",".join("?" for _ in query.kinds)
             audience_placeholders = ",".join("?" for _ in current_audiences)
+            sensitivity_values = _sensitivity_values_up_to(query.maximum_sensitivity)
+            sensitivity_placeholders = ",".join("?" for _ in sensitivity_values)
             rows = tx.exec_driver_sql(
                 f"SELECT {_RECORD_COLUMNS} FROM memory_records "
                 "WHERE household_id=? AND subject_id=? AND deleted_at IS NULL "
                 f"AND kind IN ({kind_placeholders}) "
                 f"AND audience IN ({audience_placeholders}) "
-                "AND sensitivity <= ? "
+                f"AND sensitivity IN ({sensitivity_placeholders}) "
                 "AND (valid_until IS NULL OR valid_until > ?) "
                 "ORDER BY updated_at DESC, memory_id DESC LIMIT ?",
                 (
@@ -300,7 +303,7 @@ class LocalMemoryQueryService:
                     str(query.subject_id),
                     *(kind.value for kind in query.kinds),
                     *(audience.value for audience in current_audiences),
-                    query.maximum_sensitivity.value,
+                    *sensitivity_values,
                     now_text,
                     query.limit,
                 ),
