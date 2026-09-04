@@ -897,6 +897,13 @@ def semantic_specs() -> dict[type[ContractModel], SemanticSpec]:
             frozenset({"kinds"}),
             lambda _factory: {"kinds": ["working"]},
         ),
+        memory.MemoryReadContext: SemanticSpec(
+            frozenset({"household_id", "actor_subject_id"}),
+            lambda factory: {
+                "household_id": factory.uuid_json(),
+                "actor_subject_id": factory.uuid_json(),
+            },
+        ),
         memory.ApprovedMemory: SemanticSpec(
             frozenset({"content", "audience", "source_receipt_ids"}),
             lambda factory: {

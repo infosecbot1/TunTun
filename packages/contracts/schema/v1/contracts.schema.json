@@ -9451,6 +9451,37 @@
     },
     "tuntun_contracts.memory.DecideMemoryProposal": {
       "$defs": {
+        "Commitment": {
+          "additionalProperties": false,
+          "properties": {
+            "algorithm": {
+              "const": "HMAC-SHA-256",
+              "title": "Algorithm",
+              "type": "string"
+            },
+            "key_id": {
+              "maxLength": 128,
+              "minLength": 8,
+              "pattern": "^[A-Za-z0-9_.:-]+$",
+              "title": "Key Id",
+              "type": "string"
+            },
+            "value_b64": {
+              "maxLength": 44,
+              "minLength": 44,
+              "pattern": "^[A-Za-z0-9+/]{43}=$",
+              "title": "Value B64",
+              "type": "string"
+            }
+          },
+          "required": [
+            "algorithm",
+            "key_id",
+            "value_b64"
+          ],
+          "title": "Commitment",
+          "type": "object"
+        },
         "EpisodicContent": {
           "additionalProperties": false,
           "properties": {
@@ -9783,6 +9814,17 @@
             }
           ],
           "title": "Edited Content"
+        },
+        "decision_parameter_commitment": {
+          "anyOf": [
+            {
+              "$ref": "#/models/tuntun_contracts.memory.DecideMemoryProposal/$defs/Commitment"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "expected_version": {
           "minimum": 1,
@@ -10945,6 +10987,27 @@
         "maximum_sensitivity"
       ],
       "title": "MemoryQuery",
+      "type": "object"
+    },
+    "tuntun_contracts.memory.MemoryReadContext": {
+      "additionalProperties": false,
+      "properties": {
+        "household_id": {
+          "format": "uuid",
+          "title": "Household Id",
+          "type": "string"
+        },
+        "actor_subject_id": {
+          "format": "uuid",
+          "title": "Actor Subject Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "household_id",
+        "actor_subject_id"
+      ],
+      "title": "MemoryReadContext",
       "type": "object"
     },
     "tuntun_contracts.memory.MemoryRecord": {

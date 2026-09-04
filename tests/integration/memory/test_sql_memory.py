@@ -1,18 +1,22 @@
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Protocol, cast
 from uuid import UUID, uuid4
 
 import pytest
+import rfc8785
 from alembic import command
 from alembic.config import Config
+from rfc8785._impl import _Value as Rfc8785Value
 from sqlalchemy import Engine
 from sqlcipher3 import dbapi2 as sqlcipher3  # type: ignore[import-untyped]
 from tuntun_contracts.actions import ActionBinding
 from tuntun_contracts.base import Commitment, Sensitivity
+from tuntun_contracts.commitments import commit_private
 from tuntun_contracts.memory import (
     ApprovedMemory,
     DecideMemoryProposal,
@@ -36,10 +40,13 @@ from tuntun_core.adapters.sqlcipher.connection import open_sqlcipher
 from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
 from tuntun_core.adapters.sqlcipher.memory_repository import SqlMemoryRepository
 from tuntun_core.domain.profile import ConsentPurpose
+from tuntun_core.services.actions.parameter_binding import ActionParameterBindingVerifier
+from tuntun_core.services.identity.consent import _subject_consent_receipt_fields
+from tuntun_core.services.identity.runtime import HmacReceiptSigner
 from tuntun_core.services.identity.subject_revocation import MemorySubjectAuthorityRevocationHandler
 from tuntun_core.services.memory import local as memory_local
 from tuntun_core.services.memory.local import LocalMemoryProposalService
-from tuntun_core.services.storage_time import utc_storage
+from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
 
 KEY = bytes(range(32))
 WRONG_KEY = bytes(reversed(range(32)))
@@ -65,6 +72,16 @@ OTHER_COMMITMENT = Commitment(
 )
 
 
+def _test_root(seed: int) -> bytes:
+    return bytes(((seed + index) % 251) + 1 for index in range(32))
+
+
+ACTION_PARAMETER_ROOT = _test_root(65)
+ACTION_PARAMETER_KEY_ID = "task1-action-parameters-test-v1"
+RECEIPT_ROOT = _test_root(33)
+RECEIPT_KEY_ID = "task1-receipt-test-v1"
+
+
 class _Clock:
     def __init__(self, now: datetime = NOW) -> None:
         self.current = now
@@ -80,6 +97,74 @@ class _Clock:
 class _MemoryDatabase:
     path: Path
     engine: Engine
+
+
+class _RowMappingSource(Protocol):
+    @property
+    def _mapping(self) -> Mapping[str, object]: ...
+
+
+class _ChildMemoryConsentVerifier:
+    def __init__(self, database: _MemoryDatabase) -> None:
+        self._database = database
+        self.calls = 0
+
+    async def require_current_hmac_valid(
+        self,
+        household_id: UUID,
+        subject_id: UUID,
+        purpose: ConsentPurpose,
+        now: datetime,
+    ) -> object:
+        self.calls += 1
+        with self._database.engine.connect() as connection:
+            row = connection.exec_driver_sql(
+                "SELECT * FROM consent_receipts "
+                "WHERE household_id=? AND subject_id=? AND purpose=? "
+                "ORDER BY created_at DESC, id DESC LIMIT 1",
+                (str(household_id), str(subject_id), purpose.value),
+            ).fetchone()
+        if row is None:
+            raise PermissionError("child durable memory consent required")
+        current = dict(cast(_RowMappingSource, row)._mapping)
+        created_at = parse_utc_storage(str(current["created_at"]))
+        expires_at = (
+            None if current["expires_at"] is None else parse_utc_storage(str(current["expires_at"]))
+        )
+        if (
+            int(str(current["granted"])) != 1
+            or created_at > now
+            or expires_at is None
+            or expires_at <= now
+        ):
+            raise PermissionError("child durable memory consent required")
+        fields = _subject_consent_receipt_fields(
+            household_id=UUID(str(current["household_id"])),
+            subject_id=UUID(str(current["subject_id"])),
+            purpose=ConsentPurpose(str(current["purpose"])),
+            actor_id=UUID(str(current["actor_id"])),
+            guardian_id=(
+                None if current["guardian_id"] is None else UUID(str(current["guardian_id"]))
+            ),
+            guardian_generation=(
+                None
+                if current["guardian_generation"] is None
+                else int(str(current["guardian_generation"]))
+            ),
+            granted=bool(int(str(current["granted"]))),
+            policy_version=str(current["policy_version"]),
+            disclosure_version=str(current["disclosure_version"]),
+            created_at=created_at,
+            expires_at=expires_at,
+        )
+        if not HmacReceiptSigner(RECEIPT_ROOT, key_id=RECEIPT_KEY_ID).verify_fields(
+            "subject_consent_receipt",
+            str(current["commitment_key_id"]),
+            fields,
+            cast(bytes, current["receipt_hmac"]),
+        ):
+            raise PermissionError("child durable memory consent required")
+        return current
 
 
 def _private_path(tmp_path: Path, name: str) -> Path:
@@ -271,6 +356,33 @@ def _auth(
     )
 
 
+def _decision_parameters(command: DecideMemoryProposal) -> dict[str, object]:
+    return {
+        "decision": command.decision,
+        "edited_content": None
+        if command.edited_content is None
+        else command.edited_content.model_dump(mode="json"),
+        "expected_version": command.expected_version,
+        "proposal_id": str(command.proposal_id),
+    }
+
+
+def _decision_commitment(command: DecideMemoryProposal) -> Commitment:
+    return commit_private(
+        ACTION_PARAMETER_ROOT,
+        ACTION_PARAMETER_KEY_ID,
+        "action.parameters",
+        rfc8785.dumps(cast(Rfc8785Value, _decision_parameters(command))),
+    )
+
+
+def _decision_verifier() -> ActionParameterBindingVerifier:
+    return ActionParameterBindingVerifier(
+        ACTION_PARAMETER_ROOT,
+        key_id=ACTION_PARAMETER_KEY_ID,
+    )
+
+
 def _draft(
     *,
     proposal_id: UUID = PROPOSAL_ID,
@@ -353,7 +465,30 @@ def _insert_child_durable_memory_consent(
     child_id: UUID = CHILD_SUBJECT_ID,
     guardian_id: UUID = OTHER_SUBJECT_ID,
     guardian_generation: int = 1,
+    tamper_hmac: bool = False,
 ) -> None:
+    expires_at = NOW + timedelta(days=90)
+    receipt_key_id, receipt_hmac = HmacReceiptSigner(
+        RECEIPT_ROOT,
+        key_id=RECEIPT_KEY_ID,
+    ).sign_fields(
+        "subject_consent_receipt",
+        _subject_consent_receipt_fields(
+            household_id=HOUSEHOLD_ID,
+            subject_id=child_id,
+            purpose=ConsentPurpose.CHILD_DURABLE_MEMORY,
+            actor_id=guardian_id,
+            guardian_id=guardian_id,
+            guardian_generation=guardian_generation,
+            granted=True,
+            policy_version="phase1-v1",
+            disclosure_version="phase1-disclosure-v1",
+            created_at=NOW,
+            expires_at=expires_at,
+        ),
+    )
+    if tamper_hmac:
+        receipt_hmac = bytes([receipt_hmac[0] ^ 1]) + receipt_hmac[1:]
     with database.engine.begin() as connection:
         connection.exec_driver_sql(
             "INSERT INTO consent_receipts "
@@ -371,10 +506,10 @@ def _insert_child_durable_memory_consent(
                 1,
                 "phase1-v1",
                 "phase1-disclosure-v1",
-                "memory-test-consent",
-                b"h" * 32,
+                receipt_key_id,
+                receipt_hmac,
                 utc_storage(NOW),
-                utc_storage(NOW + timedelta(days=90)),
+                utc_storage(expires_at),
             ),
         )
 
@@ -651,7 +786,12 @@ async def test_memory_edit_approve_requires_matching_decision_commitment(
     memory_database: _MemoryDatabase,
 ) -> None:
     repository = _repository(memory_database)
-    service = LocalMemoryProposalService(_uow_factory(memory_database), repository, _Clock())
+    service = LocalMemoryProposalService(
+        _uow_factory(memory_database),
+        repository,
+        _Clock(),
+        decision_parameter_verifier=_decision_verifier(),
+    )
     mismatch = await service.stage(_draft(), _context())
     edited = SemanticContent(
         kind="semantic",
@@ -659,6 +799,13 @@ async def test_memory_edit_approve_requires_matching_decision_commitment(
         predicate="likes",
         object="mint",
     )
+    mismatch_command = DecideMemoryProposal(
+        proposal_id=mismatch.draft.proposal_id,
+        decision="approve",
+        edited_content=edited,
+        expected_version=1,
+    )
+    mismatch_commitment = _decision_commitment(mismatch_command)
 
     with pytest.raises(PermissionError, match="memory decision authorization denied"):
         await service.decide(
@@ -666,25 +813,32 @@ async def test_memory_edit_approve_requires_matching_decision_commitment(
                 proposal_id=mismatch.draft.proposal_id,
                 decision="approve",
                 edited_content=edited,
-                decision_parameter_commitment=OTHER_COMMITMENT,
+                decision_parameter_commitment=mismatch_commitment,
                 expected_version=1,
             ),
             _auth("memory.edit_approve", proposal_id=mismatch.draft.proposal_id),
         )
 
     matched = await service.stage(_draft(proposal_id=uuid4()), _context())
+    matched_command = DecideMemoryProposal(
+        proposal_id=matched.draft.proposal_id,
+        decision="approve",
+        edited_content=edited,
+        expected_version=1,
+    )
+    matched_commitment = _decision_commitment(matched_command)
     approved = await service.decide(
         DecideMemoryProposal(
             proposal_id=matched.draft.proposal_id,
             decision="approve",
             edited_content=edited,
-            decision_parameter_commitment=OTHER_COMMITMENT,
+            decision_parameter_commitment=matched_commitment,
             expected_version=1,
         ),
         _auth(
             "memory.edit_approve",
             proposal_id=matched.draft.proposal_id,
-            parameter_commitment=OTHER_COMMITMENT,
+            parameter_commitment=matched_commitment,
         ),
     )
 
@@ -692,6 +846,57 @@ async def test_memory_edit_approve_requires_matching_decision_commitment(
     assert approved.status == "approved"
     assert len(records) == 1
     assert records[0].content == edited
+
+
+@pytest.mark.asyncio
+async def test_memory_edit_approve_recomputes_hmac_and_rejects_content_substitution(
+    memory_database: _MemoryDatabase,
+) -> None:
+    repository = _repository(memory_database)
+    service = LocalMemoryProposalService(
+        _uow_factory(memory_database),
+        repository,
+        _Clock(),
+        decision_parameter_verifier=_decision_verifier(),
+    )
+    proposal = await service.stage(_draft(), _context())
+    authorized_content = SemanticContent(
+        kind="semantic",
+        subject="tea",
+        predicate="likes",
+        object="mint",
+    )
+    substituted_content = SemanticContent(
+        kind="semantic",
+        subject="tea",
+        predicate="likes",
+        object="jasmine",
+    )
+    authorized_command = DecideMemoryProposal(
+        proposal_id=proposal.draft.proposal_id,
+        decision="approve",
+        edited_content=authorized_content,
+        expected_version=1,
+    )
+    authorized_commitment = _decision_commitment(authorized_command)
+
+    with pytest.raises(PermissionError, match="action_parameter_commitment_mismatch"):
+        await service.decide(
+            DecideMemoryProposal(
+                proposal_id=proposal.draft.proposal_id,
+                decision="approve",
+                edited_content=substituted_content,
+                decision_parameter_commitment=authorized_commitment,
+                expected_version=1,
+            ),
+            _auth(
+                "memory.edit_approve",
+                proposal_id=proposal.draft.proposal_id,
+                parameter_commitment=authorized_commitment,
+            ),
+        )
+
+    assert await repository.query(_query()) == ()
 
 
 @pytest.mark.asyncio
@@ -713,14 +918,11 @@ async def test_memory_subject_revocation_expires_pending_proposals_transactional
         )
 
     with memory_database.engine.connect() as connection:
-        assert (
-            connection.exec_driver_sql(
-                "SELECT status,decided_at,decided_by_subject_id "
-                "FROM memory_proposals WHERE proposal_id=?",
-                (str(proposal.draft.proposal_id),),
-            ).one()
-            == ("pending", None, None)
-        )
+        assert connection.exec_driver_sql(
+            "SELECT status,decided_at,decided_by_subject_id "
+            "FROM memory_proposals WHERE proposal_id=?",
+            (str(proposal.draft.proposal_id),),
+        ).one() == ("pending", None, None)
 
     async with _uow_factory(memory_database)() as uow:
         await MemorySubjectAuthorityRevocationHandler().revoke_in_uow(
@@ -734,14 +936,11 @@ async def test_memory_subject_revocation_expires_pending_proposals_transactional
         await uow.commit()
 
     with memory_database.engine.connect() as connection:
-        assert (
-            connection.exec_driver_sql(
-                "SELECT status,decided_at,decided_by_subject_id "
-                "FROM memory_proposals WHERE proposal_id=?",
-                (str(proposal.draft.proposal_id),),
-            ).one()
-            == ("expired", utc_storage(NOW), str(SUBJECT_ID))
-        )
+        assert connection.exec_driver_sql(
+            "SELECT status,decided_at,decided_by_subject_id "
+            "FROM memory_proposals WHERE proposal_id=?",
+            (str(proposal.draft.proposal_id),),
+        ).one() == ("expired", utc_storage(NOW), str(SUBJECT_ID))
 
 
 @pytest.mark.asyncio
@@ -770,7 +969,12 @@ async def test_memory_query_service_enforces_audience_and_child_consent(
             audience=MemoryAudience.GUARDIAN_CHILD,
         )
     )
-    service = memory_local.LocalMemoryQueryService(_uow_factory(memory_database), _Clock())
+    child_consents = _ChildMemoryConsentVerifier(memory_database)
+    service = memory_local.LocalMemoryQueryService(
+        _uow_factory(memory_database),
+        _Clock(),
+        child_memory_consents=child_consents,
+    )
     read_context = memory_local.MemoryReadContext
 
     self_records = await service.query(
@@ -792,6 +996,7 @@ async def test_memory_query_service_enforces_audience_and_child_consent(
     }
     assert [record.memory_id for record in other_adult_records] == [adult_shared.memory_id]
     assert [record.memory_id for record in owner_records] == [adult_shared.memory_id]
+    assert child_consents.calls == 0
     with pytest.raises(PermissionError, match="child durable memory consent required"):
         await service.query(
             _query(subject_id=CHILD_SUBJECT_ID),
@@ -806,6 +1011,54 @@ async def test_memory_query_service_enforces_audience_and_child_consent(
     )
 
     assert [record.memory_id for record in guardian_records] == [child_guardian.memory_id]
+    assert child_consents.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_memory_query_service_denies_tampered_child_consent_before_body_read(
+    memory_database: _MemoryDatabase,
+) -> None:
+    _insert_subject(
+        memory_database,
+        CHILD_SUBJECT_ID,
+        profile_class="k2",
+        guardian_id=OTHER_SUBJECT_ID,
+        guardian_generation=1,
+    )
+    repository = _repository(memory_database)
+    stored = await repository.create(
+        _approved_memory(
+            MemoryKind.PROCEDURAL,
+            subject_id=CHILD_SUBJECT_ID,
+            audience=MemoryAudience.GUARDIAN_CHILD,
+        )
+    )
+    _insert_child_durable_memory_consent(memory_database, tamper_hmac=True)
+    with memory_database.engine.begin() as connection:
+        connection.exec_driver_sql(
+            "UPDATE memory_records SET content_json=? WHERE memory_id=?",
+            (
+                '{"kind":"procedural","name":"broken","steps":[]}',
+                str(stored.memory_id),
+            ),
+        )
+    child_consents = _ChildMemoryConsentVerifier(memory_database)
+    service = memory_local.LocalMemoryQueryService(
+        _uow_factory(memory_database),
+        _Clock(),
+        child_memory_consents=child_consents,
+    )
+
+    with pytest.raises(PermissionError, match="child durable memory consent required"):
+        await service.query(
+            _query(subject_id=CHILD_SUBJECT_ID),
+            memory_local.MemoryReadContext(
+                household_id=HOUSEHOLD_ID,
+                actor_subject_id=OTHER_SUBJECT_ID,
+            ),
+        )
+
+    assert child_consents.calls == 1
 
 
 @pytest.mark.asyncio
