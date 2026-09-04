@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import zipfile
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -19,6 +20,8 @@ PACKAGE_DISTRIBUTION = "tuntun-privacy-atomic"
 PACKAGE_NORMALIZED = "tuntun_privacy_atomic"
 NATIVE_SOURCE = "src/tuntun_privacy_atomic/_native.c"
 BUILD_ENTRYPOINTS = ("pyproject.toml", "setup.py")
+BUILD_REQUIREMENTS = ("setuptools==80.9.0", "wheel==0.45.1")
+PROVISION_TARGET = "make privacy-atomic-build-deps"
 
 
 class ArtifactInspectionError(RuntimeError):
@@ -94,6 +97,29 @@ def inspect_wheel_artifact(path: Path, *, system: str, machine: str) -> WheelIns
     )
 
 
+def provision_build_dependencies(
+    *,
+    workspace_root: Path,
+    uv_bin: str,
+    python: str,
+) -> dict[str, object]:
+    requirements = _locked_build_requirements(workspace_root)
+    _run(
+        (
+            uv_bin,
+            "pip",
+            "install",
+            "--python",
+            python,
+            "--only-binary",
+            ":all:",
+            *requirements,
+        ),
+        cwd=workspace_root,
+    )
+    return {"requirements": list(requirements)}
+
+
 def run_package_smoke(*, workspace_root: Path, uv_bin: str, python: str) -> dict[str, object]:
     system = platform.system()
     machine = _normalize_machine(platform.machine())
@@ -101,23 +127,18 @@ def run_package_smoke(*, workspace_root: Path, uv_bin: str, python: str) -> dict
         raise ArtifactInspectionError(
             f"unsupported native privacy atomic smoke target: {system} {machine}"
         )
+    _locked_build_requirements(workspace_root)
 
     with tempfile.TemporaryDirectory(prefix="tuntun-privacy-atomic.") as raw_smoke_dir:
         smoke_dir = Path(raw_smoke_dir)
+        neutral_cwd = smoke_dir / "neutral-cwd"
+        neutral_cwd.mkdir()
         dist_dir = smoke_dir / "dist"
         venv_dir = smoke_dir / "venv"
-        _run(
-            [
-                uv_bin,
-                "build",
-                "--package",
-                PACKAGE_DISTRIBUTION,
-                "--sdist",
-                "--wheel",
-                "--out-dir",
-                str(dist_dir),
-            ],
+        _run_offline_proof(
+            _build_distribution_command(uv_bin=uv_bin, python=python, dist_dir=dist_dir),
             cwd=workspace_root,
+            phase="build",
         )
 
         sdist = _single_artifact(dist_dir, "*.tar.gz")
@@ -125,20 +146,32 @@ def run_package_smoke(*, workspace_root: Path, uv_bin: str, python: str) -> dict
         sdist_inspection = inspect_sdist_artifact(sdist)
         wheel_inspection = inspect_wheel_artifact(wheel, system=system, machine=machine)
 
-        _run([uv_bin, "venv", "--python", python, str(venv_dir)], cwd=workspace_root)
-        venv_python = venv_dir / "bin/python"
-        _run(
-            [
-                uv_bin,
-                "pip",
-                "install",
-                "--python",
-                str(venv_python),
-                str(sdist),
-            ],
+        _run_offline_proof(
+            _venv_command(uv_bin=uv_bin, python=python, venv_dir=venv_dir, offline=True),
             cwd=workspace_root,
+            phase="venv",
         )
-        installed = _run_installed_import_smoke(venv_python)
+        venv_python = _venv_python(venv_dir)
+        _run_offline_proof(
+            _install_cached_build_requirements_command(
+                uv_bin=uv_bin,
+                python=venv_python,
+                requirements=BUILD_REQUIREMENTS,
+            ),
+            cwd=workspace_root,
+            phase="build-dependency install",
+        )
+        _run_offline_proof(
+            _install_sdist_command(uv_bin=uv_bin, python=venv_python, sdist=sdist),
+            cwd=workspace_root,
+            phase="install",
+        )
+        site_package_roots = _venv_site_package_roots(venv_python, cwd=neutral_cwd)
+        installed = _run_installed_import_smoke(
+            venv_python,
+            site_package_roots=site_package_roots,
+            cwd=neutral_cwd,
+        )
 
     return {
         "artifact": {
@@ -157,25 +190,49 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Build and source-install smoke test for the privacy atomic C extension."
     )
+    parser.add_argument("command", nargs="?", choices=("provision", "smoke"), default="smoke")
     parser.add_argument(
         "--workspace-root",
         type=Path,
         default=Path(__file__).resolve().parents[1],
     )
     parser.add_argument("--uv-bin", default=os.environ.get("UV_BIN") or shutil.which("uv"))
-    parser.add_argument("--python", default="3.12")
+    parser.add_argument("--python", default=sys.executable)
     args = parser.parse_args(argv)
 
     if args.uv_bin is None:
         raise SystemExit("uv executable not found; set UV_BIN or add uv to PATH")
 
-    result = run_package_smoke(
-        workspace_root=args.workspace_root.resolve(),
-        uv_bin=args.uv_bin,
-        python=args.python,
-    )
+    try:
+        if args.command == "provision":
+            result = provision_build_dependencies(
+                workspace_root=args.workspace_root.resolve(),
+                uv_bin=args.uv_bin,
+                python=args.python,
+            )
+        else:
+            result = run_package_smoke(
+                workspace_root=args.workspace_root.resolve(),
+                uv_bin=args.uv_bin,
+                python=args.python,
+            )
+    except ArtifactInspectionError as error:
+        print(str(error), file=sys.stderr)
+        return 2
     print(json.dumps(result, sort_keys=True))
     return 0
+
+
+def _locked_build_requirements(workspace_root: Path) -> tuple[str, ...]:
+    pyproject = workspace_root / "packages/privacy_atomic/pyproject.toml"
+    with pyproject.open("rb") as handle:
+        metadata = tomllib.load(handle)
+    raw_requires = metadata.get("build-system", {}).get("requires")
+    if not isinstance(raw_requires, list) or tuple(raw_requires) != BUILD_REQUIREMENTS:
+        raise ArtifactInspectionError(
+            f"privacy atomic build requirements must stay locked to {BUILD_REQUIREMENTS!r}"
+        )
+    return BUILD_REQUIREMENTS
 
 
 def _members_with_suffix(names: Sequence[str], suffix: str) -> list[str]:
@@ -244,22 +301,150 @@ def _single_artifact(directory: Path, pattern: str) -> Path:
     return matches[0]
 
 
+def _build_distribution_command(*, uv_bin: str, python: str, dist_dir: Path) -> tuple[str, ...]:
+    return (
+        uv_bin,
+        "build",
+        "--offline",
+        "--no-index",
+        "--no-build-isolation",
+        "--python",
+        python,
+        "--package",
+        PACKAGE_DISTRIBUTION,
+        "--sdist",
+        "--wheel",
+        "--out-dir",
+        str(dist_dir),
+    )
+
+
+def _venv_command(*, uv_bin: str, python: str, venv_dir: Path, offline: bool) -> tuple[str, ...]:
+    command = [uv_bin, "venv"]
+    if offline:
+        command.extend(("--offline", "--no-python-downloads"))
+    command.extend(("--python", python, str(venv_dir)))
+    return tuple(command)
+
+
+def _install_sdist_command(*, uv_bin: str, python: Path, sdist: Path) -> tuple[str, ...]:
+    return (
+        uv_bin,
+        "pip",
+        "install",
+        "--offline",
+        "--no-index",
+        "--no-build-isolation",
+        "--python",
+        str(python),
+        str(sdist),
+    )
+
+
+def _install_cached_build_requirements_command(
+    *,
+    uv_bin: str,
+    python: Path,
+    requirements: Sequence[str],
+) -> tuple[str, ...]:
+    return (
+        uv_bin,
+        "pip",
+        "install",
+        "--offline",
+        "--python",
+        str(python),
+        "--only-binary",
+        ":all:",
+        *requirements,
+    )
+
+
+def _venv_python(venv_dir: Path) -> Path:
+    if sys.platform == "win32":
+        return venv_dir / "Scripts/python.exe"
+    return venv_dir / "bin/python"
+
+
+def _run_offline_proof(command: Sequence[str], *, cwd: Path, phase: str) -> None:
+    try:
+        _run(command, cwd=cwd)
+    except subprocess.CalledProcessError as error:
+        raise ArtifactInspectionError(
+            f"privacy atomic offline {phase} proof failed; run `{PROVISION_TARGET}` "
+            "with network access before `make privacy-atomic-wheel-smoke`"
+        ) from error
+
+
 def _run(command: Sequence[str], *, cwd: Path) -> None:
     subprocess.run(command, cwd=cwd, check=True)
 
 
-def _run_installed_import_smoke(python: Path) -> dict[str, object]:
+def _venv_site_package_roots(python: Path, *, cwd: Path) -> tuple[Path, ...]:
+    code = """
+from __future__ import annotations
+
+import json
+import sysconfig
+
+paths = sysconfig.get_paths()
+print(json.dumps([paths["purelib"], paths["platlib"]], sort_keys=True))
+"""
+    completed = subprocess.run(
+        [str(python), "-I", "-c", code],
+        check=True,
+        capture_output=True,
+        cwd=cwd,
+        text=True,
+    )
+    parsed: Any = json.loads(completed.stdout)
+    if not isinstance(parsed, list) or not all(isinstance(value, str) for value in parsed):
+        raise ArtifactInspectionError("venv site-package discovery returned invalid JSON")
+    roots: list[Path] = []
+    for value in parsed:
+        root = Path(value).resolve()
+        if root not in roots:
+            roots.append(root)
+    return tuple(roots)
+
+
+def _run_installed_import_smoke(
+    python: Path,
+    *,
+    site_package_roots: Sequence[Path],
+    cwd: Path,
+) -> dict[str, object]:
     code = """
 from __future__ import annotations
 
 import importlib
 import json
 import platform
+import sys
 import sysconfig
+from pathlib import Path
 
 from tuntun_privacy_atomic import NativeAuthorityWord, decode_word
 
+site_package_roots = [Path(value).resolve() for value in json.loads(sys.argv[1])]
+if not site_package_roots:
+    raise SystemExit("privacy_atomic_missing_site_package_roots")
+
+def _is_relative_to(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+    except ValueError:
+        return False
+    return True
+
+package = importlib.import_module("tuntun_privacy_atomic")
 native = importlib.import_module("tuntun_privacy_atomic._native")
+package_file = Path(package.__file__).resolve()
+native_file = Path(native.__file__).resolve()
+if not any(_is_relative_to(package_file, root) for root in site_package_roots):
+    raise SystemExit(f"privacy_atomic_package_escaped_clean_venv:{package_file}")
+if not any(_is_relative_to(native_file, root) for root in site_package_roots):
+    raise SystemExit(f"privacy_atomic_native_escaped_clean_venv:{native_file}")
 word = NativeAuthorityWord(initial_generation=41)
 if word.atomic_is_lock_free() is not True:
     raise SystemExit("privacy_atomic_word_not_lock_free")
@@ -270,19 +455,22 @@ closed, closed_monotonic_ns = word.close_with_monotonic_ns()
 if decode_word(closed) != (True, False, 42) or not isinstance(closed_monotonic_ns, int):
     raise SystemExit("privacy_atomic_close_word_unexpected")
 print(json.dumps({
-    "extension_file": native.__file__,
+    "extension_file": str(native_file),
     "lock_free": True,
     "machine": platform.machine(),
+    "package_file": str(package_file),
     "platform": platform.platform(),
     "python_platform": sysconfig.get_platform(),
 }, sort_keys=True))
 """
     env = os.environ.copy()
     env.pop("PYTHONPATH", None)
+    env["PYTHONNOUSERSITE"] = "1"
     completed = subprocess.run(
-        [str(python), "-c", code],
+        [str(python), "-I", "-c", code, json.dumps([str(root) for root in site_package_roots])],
         check=True,
         capture_output=True,
+        cwd=cwd,
         env=env,
         text=True,
     )

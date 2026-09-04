@@ -1,4 +1,4 @@
-.PHONY: bootstrap format lint typecheck test test-security test-contract web-test web-build web-e2e scenario-typecheck scenario-check privacy-atomic-wheel-smoke core-wheel-smoke check verify-private-data
+.PHONY: bootstrap format lint typecheck test test-security test-contract web-test web-build web-e2e scenario-typecheck scenario-check privacy-atomic-build-deps privacy-atomic-wheel-smoke core-wheel-smoke check verify-private-data
 bootstrap:
 	uv sync --all-packages
 	pnpm install --frozen-lockfile
@@ -29,8 +29,10 @@ scenario-typecheck:
 	uv run --offline --no-sync python -I -S scripts/run_isolated_module.py mypy
 scenario-check:
 	uv run --offline --no-sync python -I -S scripts/run_scenarios.py --turns 2 --assert-resource-bounds --json
+privacy-atomic-build-deps:
+	uv run --no-sync python scripts/verify_privacy_atomic_package.py provision
 privacy-atomic-wheel-smoke:
-	uv run --no-sync python scripts/verify_privacy_atomic_package.py
+	uv run --no-sync python scripts/verify_privacy_atomic_package.py smoke
 # Resolve the highest versions allowed by the wheel's current dependency ranges; do not use uv.lock.
 core-wheel-smoke:
 	@set -eu; \
