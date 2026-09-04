@@ -415,3 +415,72 @@ async def test_action_executor_never_reuses_uncertain_external_claim_in_prepare(
 
     assert claims.claim_calls == []
     assert provider.calls == []
+
+
+@pytest.mark.asyncio
+async def test_external_completion_rechecks_current_policy_and_exact_provider() -> None:
+    proposal = _external_proposal()
+    auth = _auth(proposal)
+    provider = _ExternalProvider()
+    registration = ActionProviderRegistration(
+        action_name="reachy.gesture_test",
+        effect_kind="external_post_commit",
+        replay_policy="deny",
+        provider_name=provider.provider_name,
+        provider=provider,
+    )
+    policy = _Policy(_decision(PolicyEffect.ALLOW))
+    requests = _PolicyRequests()
+    uow = object()
+    executor = ActionExecutor(
+        policy=policy,
+        policy_requests=requests,
+        providers=_Providers(registration),
+        receipt_validator=ActionReceiptValidator(),
+        clock=_Clock(),
+    )
+
+    result = await executor.require_external_completion_in_uow(
+        uow,
+        proposal,
+        auth,
+        provider.provider_name,
+    )
+
+    assert result is registration
+    assert requests.calls == [(proposal, auth)]
+    assert len(policy.calls) == 1
+    assert policy.calls[0][0] is uow
+    assert provider.calls == []
+
+
+@pytest.mark.asyncio
+async def test_external_completion_rejects_provider_substitution_before_io() -> None:
+    proposal = _external_proposal()
+    auth = _auth(proposal)
+    provider = _ExternalProvider()
+    executor = ActionExecutor(
+        policy=_Policy(_decision(PolicyEffect.ALLOW)),
+        policy_requests=_PolicyRequests(),
+        providers=_Providers(
+            ActionProviderRegistration(
+                action_name="reachy.gesture_test",
+                effect_kind="external_post_commit",
+                replay_policy="deny",
+                provider_name=provider.provider_name,
+                provider=provider,
+            )
+        ),
+        receipt_validator=ActionReceiptValidator(),
+        clock=_Clock(),
+    )
+
+    with pytest.raises(PermissionError, match="action_provider_registration_changed"):
+        await executor.require_external_completion_in_uow(
+            object(),
+            proposal,
+            auth,
+            "substituted_provider",
+        )
+
+    assert provider.calls == []

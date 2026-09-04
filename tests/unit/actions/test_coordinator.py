@@ -13,7 +13,11 @@ from tuntun_contracts.actions import (
 )
 from tuntun_contracts.base import Commitment
 from tuntun_contracts.policy import AssuranceLevel, AuthContext
-from tuntun_core.services.actions.executor import ActionMutationCoordinator
+from tuntun_core.services.actions.claims import ActionExecutionClaim
+from tuntun_core.services.actions.executor import (
+    ActionMutationCoordinator,
+    PreparedExternalExecution,
+)
 from tuntun_core.services.actions.proposals import StagedActionProposal
 
 _NOW = datetime(2026, 9, 4, 20, 0, tzinfo=UTC)
@@ -202,6 +206,16 @@ class _Uow:
         self.commit_count += 1
 
 
+class _ExistingClaims:
+    def __init__(self, claim: ActionExecutionClaim) -> None:
+        self.claim = claim
+        self.calls: list[UUID] = []
+
+    async def get_by_proposal(self, proposal_id: UUID) -> ActionExecutionClaim | None:
+        self.calls.append(proposal_id)
+        return self.claim
+
+
 class _OpenedUow:
     def __init__(self, uow: _Uow) -> None:
         self._uow = uow
@@ -368,3 +382,45 @@ async def test_public_execute_opens_scope_and_commits_local_result_once() -> Non
     assert result == receipt
     assert scope.open_count == 1
     assert uow.commit_count == 1
+
+
+@pytest.mark.asyncio
+async def test_existing_pending_external_claim_resumes_without_consuming_new_grant() -> None:
+    proposal = _proposal()
+    auth = _auth(proposal)
+    executor = _Executor(_receipt(proposal))
+    authentication = _Authentication(auth)
+    proposals = _ProposalService(proposal)
+    uow = _Uow(_Receipts())
+    existing = ActionExecutionClaim(
+        claim_id=uuid4(),
+        proposal_id=proposal.proposal_id,
+        grant_id=uuid4(),
+        provider_name="reachy_external",
+        state="pending",
+        receipt_id=None,
+        created_at=_NOW,
+        sent_at=None,
+        finished_at=None,
+    )
+    claims = _ExistingClaims(existing)
+    uow.action_execution_claims = claims
+    coordinator = ActionMutationCoordinator(
+        proposals=proposals,
+        authentication=authentication,
+        executor=executor,
+        receipt_audits=_ReceiptAudits(),
+        audit=_Audit(),
+    )
+
+    result = await coordinator.execute_in_uow(uow, proposal.proposal_id, uuid4())
+
+    assert result == PreparedExternalExecution(
+        claim_id=existing.claim_id,
+        proposal_id=existing.proposal_id,
+        provider_name=existing.provider_name,
+    )
+    assert claims.calls == [proposal.proposal_id]
+    assert authentication.calls == []
+    assert proposals.pending_calls == []
+    assert executor.prepare_calls == []

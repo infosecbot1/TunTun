@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import hmac
-from contextlib import AbstractAsyncContextManager
+from collections.abc import AsyncIterator
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol, cast
@@ -62,6 +64,13 @@ class _AuthenticationPort(Protocol):
         binding: ActionBinding,
     ) -> AuthContext: ...
 
+    async def require_consumed_context_in_uow(
+        self,
+        uow: object,
+        grant_id: UUID,
+        binding: ActionBinding,
+    ) -> AuthContext: ...
+
 
 class _ExecutorPort(Protocol):
     async def prepare_in_uow(
@@ -71,15 +80,27 @@ class _ExecutorPort(Protocol):
         auth: AuthContext,
     ) -> ActionReceipt | PreparedExternalExecution: ...
 
+    async def require_external_completion_in_uow(
+        self,
+        uow: object,
+        proposal: ValidatedActionProposal,
+        auth: AuthContext,
+        provider_name: str,
+    ) -> ActionProviderRegistration: ...
+
     def require_exact_receipt(
         self,
         proposal: ValidatedActionProposal,
         receipt: ActionReceipt,
     ) -> ActionReceipt: ...
 
+    def now(self) -> datetime: ...
+
 
 class _ActionReceiptRepositoryPort(Protocol):
     async def get_optional_by_proposal(self, proposal_id: UUID) -> ActionReceipt | None: ...
+
+    async def get_by_proposal(self, proposal_id: UUID) -> ActionReceipt: ...
 
     async def add_or_get_exact(self, receipt: ActionReceipt) -> tuple[ActionReceipt, bool]: ...
 
@@ -99,6 +120,29 @@ class _ActionExecutionClaimRepositoryPort(Protocol):
         provider_name: str,
         now: datetime,
     ) -> tuple[ActionExecutionClaim, bool]: ...
+
+    async def lock(self, claim_id: UUID) -> ActionExecutionClaim: ...
+
+    async def mark_sent(self, claim_id: UUID, now: datetime) -> ActionExecutionClaim: ...
+
+    async def mark_ambiguous_once(
+        self,
+        claim_id: UUID,
+        now: datetime,
+    ) -> tuple[ActionExecutionClaim, bool]: ...
+
+    async def mark_succeeded(
+        self,
+        claim_id: UUID,
+        receipt_id: UUID,
+        now: datetime,
+    ) -> ActionExecutionClaim: ...
+
+    async def dispose_subject_revoked(
+        self,
+        claim_id: UUID,
+        now: datetime,
+    ) -> ActionExecutionClaim: ...
 
 
 class _ActionUnitOfWorkPort(Protocol):
@@ -124,6 +168,47 @@ class _AuditPort(Protocol):
 
 class _MutationScopePort(Protocol):
     def open(self) -> AbstractAsyncContextManager[_ActionUnitOfWorkPort]: ...
+
+
+class _ExecutionLockPort(Protocol):
+    def for_key(self, key: UUID) -> AbstractAsyncContextManager[None]: ...
+
+
+@dataclass(slots=True)
+class _LockEntry:
+    lock: asyncio.Lock
+    references: int
+
+
+class ActionExecutionLocks:
+    """Bounded-lifetime, same-process serialization for proposal and claim IDs."""
+
+    def __init__(self) -> None:
+        self._guard = asyncio.Lock()
+        self._entries: dict[UUID, _LockEntry] = {}
+
+    @asynccontextmanager
+    async def for_key(self, key: UUID) -> AsyncIterator[None]:
+        if type(key) is not UUID:
+            raise TypeError("action execution lock key must be an exact UUID")
+        async with self._guard:
+            entry = self._entries.get(key)
+            if entry is None:
+                entry = _LockEntry(asyncio.Lock(), 0)
+                self._entries[key] = entry
+            entry.references += 1
+        acquired = False
+        try:
+            await entry.lock.acquire()
+            acquired = True
+            yield
+        finally:
+            if acquired:
+                entry.lock.release()
+            async with self._guard:
+                entry.references -= 1
+                if entry.references == 0:
+                    self._entries.pop(key, None)
 
 
 def _require_exact_auth_context(
@@ -233,6 +318,37 @@ class ActionExecutor:
             idempotency_key=proposal.draft.idempotency_key,
         )
 
+    async def require_external_completion_in_uow(
+        self,
+        uow: object,
+        proposal: ValidatedActionProposal,
+        auth: AuthContext,
+        provider_name: str,
+    ) -> ActionProviderRegistration:
+        if (
+            type(proposal) is not ValidatedActionProposal
+            or type(auth) is not AuthContext
+            or type(provider_name) is not str
+        ):
+            raise PermissionError("validated_action_and_auth_required")
+        request = self._policy_requests.build(proposal, auth)
+        decision = await self._policy.decide_in_uow(uow, request)
+        self._require_current_allow(decision, proposal)
+        registration = self._providers.get(proposal.draft.action_name)
+        self._require_exact_registration(registration, proposal)
+        execute = getattr(registration.provider, "execute", None)
+        if (
+            registration.effect_kind != "external_post_commit"
+            or registration.replay_policy not in {"deny", "idempotent_resume"}
+            or registration.provider_name != provider_name
+            or not callable(execute)
+        ):
+            raise PermissionError("action_provider_registration_changed")
+        return registration
+
+    def now(self) -> datetime:
+        return self._clock.now()
+
     def _require_current_allow(
         self,
         decision: object,
@@ -316,6 +432,7 @@ class ActionMutationCoordinator:
         receipt_audits: _ReceiptAuditMapperPort,
         audit: _AuditPort,
         mutation_scope: _MutationScopePort | None = None,
+        execution_locks: _ExecutionLockPort | None = None,
     ) -> None:
         self._proposals = proposals
         self._authentication = authentication
@@ -323,13 +440,14 @@ class ActionMutationCoordinator:
         self._receipt_audits = receipt_audits
         self._audit = audit
         self._scope = mutation_scope
+        self._locks = execution_locks if execution_locks is not None else ActionExecutionLocks()
 
     async def execute(self, proposal_id: UUID, grant_id: UUID) -> ActionReceipt:
         if type(proposal_id) is not UUID or type(grant_id) is not UUID:
             raise TypeError("action execution identifiers must be exact UUID values")
         if self._scope is None:
             raise RuntimeError("action mutation scope is not configured")
-        async with self._scope.open() as uow:
+        async with self._locks.for_key(proposal_id), self._scope.open() as uow:
             result = await self.execute_in_uow(uow, proposal_id, grant_id)
             await uow.commit()
         if type(result) is ActionReceipt:
@@ -341,7 +459,133 @@ class ActionMutationCoordinator:
     async def complete_post_commit(self, claim_id: UUID) -> ActionReceipt:
         if type(claim_id) is not UUID:
             raise TypeError("action execution claim id must be an exact UUID")
-        raise PermissionError("external_action_execution_not_implemented")
+        if self._scope is None:
+            raise RuntimeError("action mutation scope is not configured")
+        async with self._locks.for_key(claim_id):
+            async with self._scope.open() as uow:
+                claim = self._require_exact_claim(
+                    await uow.action_execution_claims.lock(claim_id),
+                    claim_id=claim_id,
+                )
+                proposal = await self._require_exact_proposal_in_uow(
+                    uow,
+                    claim.proposal_id,
+                )
+                if claim.state == "succeeded":
+                    return await self._require_succeeded_receipt_in_uow(
+                        uow,
+                        claim,
+                        proposal,
+                    )
+                if claim.state in {
+                    "cancelled_subject_revoked",
+                    "settled_subject_revoked",
+                }:
+                    raise PermissionError("current_subject_authority_required")
+                if claim.state not in {"pending", "sent", "ambiguous"}:
+                    raise PermissionError("external_execution_claim_state_invalid")
+                try:
+                    auth = _require_exact_auth_context(
+                        await self._authentication.require_consumed_context_in_uow(
+                            uow,
+                            claim.grant_id,
+                            proposal.validated.binding,
+                        ),
+                        grant_id=claim.grant_id,
+                        binding=proposal.validated.binding,
+                    )
+                except PermissionError as error:
+                    if str(error) != "current_subject_authority_required":
+                        raise
+                    disposed = self._require_exact_claim(
+                        await uow.action_execution_claims.dispose_subject_revoked(
+                            claim.claim_id,
+                            self._executor.now(),
+                        ),
+                        claim_id=claim.claim_id,
+                        proposal_id=claim.proposal_id,
+                        provider_name=claim.provider_name,
+                        grant_id=claim.grant_id,
+                    )
+                    expected_state = (
+                        "cancelled_subject_revoked"
+                        if claim.state == "pending"
+                        else "settled_subject_revoked"
+                    )
+                    if disposed.state != expected_state:
+                        raise PermissionError("external_execution_claim_state_invalid") from error
+                    await uow.commit()
+                    raise
+                current = await self._proposals.require_pending_current_in_uow(
+                    uow,
+                    claim.proposal_id,
+                    proposal.validated.binding,
+                )
+                if type(current) is not StagedActionProposal or current != proposal:
+                    raise PermissionError("action_proposal_row_invalid")
+                registration = await self._executor.require_external_completion_in_uow(
+                    uow,
+                    proposal.validated,
+                    auth,
+                    claim.provider_name,
+                )
+                if type(registration) is not ActionProviderRegistration:
+                    raise PermissionError("action_provider_registration_changed")
+                prepared = PreparedExternalExecution(
+                    claim_id=claim.claim_id,
+                    proposal_id=claim.proposal_id,
+                    provider_name=claim.provider_name,
+                )
+                durable_receipt = await uow.action_receipts.get_optional_by_proposal(
+                    claim.proposal_id
+                )
+                if durable_receipt is not None:
+                    finalized = await self._finalize_external_in_uow(
+                        uow,
+                        prepared,
+                        proposal,
+                        auth,
+                        durable_receipt,
+                    )
+                    await uow.commit()
+                    return finalized
+                if (
+                    claim.state in {"sent", "ambiguous"}
+                    and registration.replay_policy != "idempotent_resume"
+                ):
+                    raise PermissionError("execution_ambiguous_requires_reconciliation")
+                if claim.state == "pending":
+                    sent = self._require_exact_claim(
+                        await uow.action_execution_claims.mark_sent(
+                            claim.claim_id,
+                            self._executor.now(),
+                        ),
+                        claim_id=claim.claim_id,
+                        proposal_id=claim.proposal_id,
+                        provider_name=claim.provider_name,
+                        grant_id=claim.grant_id,
+                    )
+                    if sent.state != "sent":
+                        raise PermissionError("external_execution_claim_state_invalid")
+                    await uow.commit()
+            execute = getattr(registration.provider, "execute", None)
+            if not callable(execute):
+                raise PermissionError("action_provider_registration_changed")
+            try:
+                candidate = await execute(proposal.validated, auth)
+                receipt = self._executor.require_exact_receipt(
+                    proposal.validated,
+                    candidate,
+                )
+            except BaseException as error:
+                await self._record_ambiguous_after_send(prepared, error)
+                self._raise_ambiguous(error)
+            try:
+                return await self._finalize_external(prepared, proposal, auth, receipt)
+            except BaseException as error:
+                await self._record_ambiguous_after_send(prepared, error)
+                self._raise_ambiguous(error)
+        raise AssertionError("unreachable external execution state")
 
     async def execute_in_uow(
         self,
@@ -354,6 +598,44 @@ class ActionMutationCoordinator:
         proposal = await self._proposals.reload_validated_in_uow(uow, proposal_id)
         if type(proposal) is not StagedActionProposal or proposal.proposal_id != proposal_id:
             raise PermissionError("action_proposal_row_invalid")
+        existing = await uow.action_receipts.get_optional_by_proposal(proposal_id)
+        if existing is not None:
+            auth = _require_exact_auth_context(
+                await self._authentication.consume_in_uow(
+                    uow,
+                    grant_id,
+                    proposal.validated.binding,
+                ),
+                grant_id=grant_id,
+                binding=proposal.validated.binding,
+            )
+            exact = self._executor.require_exact_receipt(proposal.validated, existing)
+            if proposal.status != "executed" or proposal.execution_receipt_id != exact.receipt_id:
+                raise PermissionError("action_proposal_receipt_mismatch")
+            return exact
+        claims = getattr(uow, "action_execution_claims", None)
+        if claims is not None:
+            claim = await cast(
+                _ActionExecutionClaimRepositoryPort,
+                claims,
+            ).get_by_proposal(proposal_id)
+            if claim is not None:
+                exact_claim = self._require_exact_claim(
+                    claim,
+                    proposal_id=proposal_id,
+                )
+                if exact_claim.state == "succeeded":
+                    raise PermissionError("action_execution_claim_receipt_mismatch")
+                if exact_claim.state in {
+                    "cancelled_subject_revoked",
+                    "settled_subject_revoked",
+                }:
+                    raise PermissionError("current_subject_authority_required")
+                return PreparedExternalExecution(
+                    claim_id=exact_claim.claim_id,
+                    proposal_id=exact_claim.proposal_id,
+                    provider_name=exact_claim.provider_name,
+                )
         auth = _require_exact_auth_context(
             await self._authentication.consume_in_uow(
                 uow,
@@ -363,12 +645,6 @@ class ActionMutationCoordinator:
             grant_id=grant_id,
             binding=proposal.validated.binding,
         )
-        existing = await uow.action_receipts.get_optional_by_proposal(proposal_id)
-        if existing is not None:
-            exact = self._executor.require_exact_receipt(proposal.validated, existing)
-            if proposal.status != "executed" or proposal.execution_receipt_id != exact.receipt_id:
-                raise PermissionError("action_proposal_receipt_mismatch")
-            return exact
         current = await self._proposals.require_pending_current_in_uow(
             uow,
             proposal_id,
@@ -377,8 +653,10 @@ class ActionMutationCoordinator:
         if type(current) is not StagedActionProposal or current != proposal:
             raise PermissionError("action_proposal_row_invalid")
         result = await self._executor.prepare_in_uow(uow, proposal.validated, auth)
-        if isinstance(result, PreparedExternalExecution):
+        if type(result) is PreparedExternalExecution:
             return result
+        if type(result) is not ActionReceipt:
+            raise PermissionError("action_execution_result_invalid")
         stored, created = await uow.action_receipts.add_or_get_exact(result)
         exact = self._executor.require_exact_receipt(proposal.validated, stored)
         if not created:
@@ -386,3 +664,167 @@ class ActionMutationCoordinator:
         await uow.action_proposals.mark_executed(proposal_id, exact.receipt_id)
         await self._audit.append(uow, self._receipt_audits.to_audit_draft(exact, auth))
         return exact
+
+    async def _require_exact_proposal_in_uow(
+        self,
+        uow: _ActionUnitOfWorkPort,
+        proposal_id: UUID,
+    ) -> StagedActionProposal:
+        proposal = await self._proposals.reload_validated_in_uow(uow, proposal_id)
+        if type(proposal) is not StagedActionProposal or proposal.proposal_id != proposal_id:
+            raise PermissionError("action_proposal_row_invalid")
+        return proposal
+
+    async def _require_succeeded_receipt_in_uow(
+        self,
+        uow: _ActionUnitOfWorkPort,
+        claim: ActionExecutionClaim,
+        proposal: StagedActionProposal,
+    ) -> ActionReceipt:
+        receipt = self._executor.require_exact_receipt(
+            proposal.validated,
+            await uow.action_receipts.get_by_proposal(claim.proposal_id),
+        )
+        if (
+            claim.receipt_id != receipt.receipt_id
+            or proposal.status != "executed"
+            or proposal.execution_receipt_id != receipt.receipt_id
+        ):
+            raise PermissionError("action_execution_claim_receipt_mismatch")
+        return receipt
+
+    async def _finalize_external(
+        self,
+        prepared: PreparedExternalExecution,
+        proposal: StagedActionProposal,
+        auth: AuthContext,
+        receipt: ActionReceipt,
+    ) -> ActionReceipt:
+        if self._scope is None:
+            raise RuntimeError("action mutation scope is not configured")
+        async with self._scope.open() as uow:
+            exact_stored = await self._finalize_external_in_uow(
+                uow,
+                prepared,
+                proposal,
+                auth,
+                receipt,
+            )
+            await uow.commit()
+            return exact_stored
+
+    async def _finalize_external_in_uow(
+        self,
+        uow: _ActionUnitOfWorkPort,
+        prepared: PreparedExternalExecution,
+        proposal: StagedActionProposal,
+        auth: AuthContext,
+        receipt: ActionReceipt,
+    ) -> ActionReceipt:
+        claim = self._require_exact_claim(
+            await uow.action_execution_claims.lock(prepared.claim_id),
+            claim_id=prepared.claim_id,
+            proposal_id=prepared.proposal_id,
+            provider_name=prepared.provider_name,
+            grant_id=auth.grant_id,
+        )
+        if claim.state not in {"sent", "ambiguous"}:
+            raise PermissionError("external_execution_claim_state_invalid")
+        exact_receipt = self._executor.require_exact_receipt(
+            proposal.validated,
+            receipt,
+        )
+        stored, _created = await uow.action_receipts.add_or_get_exact(exact_receipt)
+        exact_stored = self._executor.require_exact_receipt(
+            proposal.validated,
+            stored,
+        )
+        succeeded = self._require_exact_claim(
+            await uow.action_execution_claims.mark_succeeded(
+                claim.claim_id,
+                exact_stored.receipt_id,
+                self._executor.now(),
+            ),
+            claim_id=claim.claim_id,
+            proposal_id=claim.proposal_id,
+            provider_name=claim.provider_name,
+            grant_id=claim.grant_id,
+        )
+        if succeeded.state != "succeeded" or succeeded.receipt_id != exact_stored.receipt_id:
+            raise PermissionError("external_execution_claim_state_invalid")
+        await uow.action_proposals.mark_executed(
+            proposal.proposal_id,
+            exact_stored.receipt_id,
+        )
+        await self._audit.append(
+            uow,
+            self._receipt_audits.to_audit_draft(exact_stored, auth),
+        )
+        return exact_stored
+
+    async def _record_ambiguous_after_send(
+        self,
+        prepared: PreparedExternalExecution,
+        primary: BaseException,
+    ) -> None:
+        if self._scope is None:
+            return
+        try:
+            async with self._scope.open() as uow:
+                claim = self._require_exact_claim(
+                    await uow.action_execution_claims.lock(prepared.claim_id),
+                    claim_id=prepared.claim_id,
+                    proposal_id=prepared.proposal_id,
+                    provider_name=prepared.provider_name,
+                )
+                if claim.state == "succeeded":
+                    return
+                if claim.state == "sent":
+                    ambiguous, _changed = await uow.action_execution_claims.mark_ambiguous_once(
+                        claim.claim_id,
+                        self._executor.now(),
+                    )
+                    exact = self._require_exact_claim(
+                        ambiguous,
+                        claim_id=claim.claim_id,
+                        proposal_id=claim.proposal_id,
+                        provider_name=claim.provider_name,
+                        grant_id=claim.grant_id,
+                    )
+                    if exact.state != "ambiguous":
+                        raise PermissionError("external_execution_claim_state_invalid")
+                    await uow.commit()
+                elif claim.state != "ambiguous":
+                    raise PermissionError("external_execution_claim_state_invalid")
+        except BaseException as cleanup_error:
+            if cleanup_error is not primary:
+                primary.add_note(
+                    "failed to persist ambiguous external execution state: "
+                    f"{type(cleanup_error).__name__}: {cleanup_error}"
+                )
+
+    @staticmethod
+    def _raise_ambiguous(error: BaseException) -> None:
+        if isinstance(error, (asyncio.CancelledError, KeyboardInterrupt, SystemExit)):
+            raise error
+        raise PermissionError("execution_ambiguous_requires_reconciliation") from error
+
+    @staticmethod
+    def _require_exact_claim(
+        claim: object,
+        *,
+        claim_id: UUID | None = None,
+        proposal_id: UUID | None = None,
+        provider_name: str | None = None,
+        grant_id: UUID | None = None,
+    ) -> ActionExecutionClaim:
+        if type(claim) is not ActionExecutionClaim:
+            raise PermissionError("action_execution_claim_state_invalid")
+        if (
+            (claim_id is not None and claim.claim_id != claim_id)
+            or (proposal_id is not None and claim.proposal_id != proposal_id)
+            or (provider_name is not None and claim.provider_name != provider_name)
+            or (grant_id is not None and claim.grant_id != grant_id)
+        ):
+            raise PermissionError("action_execution_claim_state_invalid")
+        return claim
