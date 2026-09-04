@@ -407,6 +407,17 @@ def _fresh_after(now: datetime) -> str:
     return utc_storage(now - timedelta(seconds=_LAN_ADMISSION_FRESHNESS_SECONDS))
 
 
+def _require_datetime(value: object, label: str) -> datetime:
+    if type(value) is not datetime:
+        raise TypeError(f"{label} must be an exact datetime")
+    return value
+
+
+def _require_prepared_unexpired(record: PreparedMutationRecord, now: datetime) -> None:
+    if record.expires_at <= now:
+        raise PermissionError("prepared_mutation_expired")
+
+
 def _insert_lan_session_if_current(
     tx: UnitOfWorkProtocol,
     *,
@@ -467,7 +478,14 @@ class SqlPreparedMutationRepository:
             return record
         if changed != 0:
             raise RuntimeError("prepared_mutation_insert_lost_ownership")
-        existing = await self.lock_by_scope(record.admin_session_id, record.idempotency_key)
+        try:
+            existing = await self.lock_by_scope(record.admin_session_id, record.idempotency_key)
+        except KeyError:
+            try:
+                await self.lock_by_proposal(record.proposal_id)
+            except KeyError:
+                raise PermissionError("prepared_mutation_scope_conflict") from None
+            raise PermissionError("prepared_mutation_proposal_conflict") from None
         if existing != record:
             raise PermissionError("prepared_mutation_scope_conflict")
         return existing
@@ -511,11 +529,15 @@ class SqlPreparedMutationRepository:
         prepared_mutation_id: UUID,
         admin_session_id: UUID,
         idempotency_key: UUID,
+        *,
+        now: datetime,
     ) -> PreparedMutationRecord:
         _require_uuid(prepared_mutation_id, "prepared mutation id")
+        now = _require_datetime(now, "prepared mutation observation time")
         record = await self.lock_by_scope(admin_session_id, idempotency_key)
         if record.id != prepared_mutation_id:
             raise PermissionError("prepared_mutation_scope_conflict")
+        _require_prepared_unexpired(record, now)
         return record
 
     async def mark_external_pending_in_uow(
@@ -524,13 +546,17 @@ class SqlPreparedMutationRepository:
         grant_id: UUID,
         claim_id: UUID,
         provider_name: str,
+        *,
+        now: datetime,
     ) -> PreparedMutationRecord:
         _require_uuid(prepared_mutation_id, "prepared mutation id")
         _require_uuid(grant_id, "grant id")
         _require_uuid(claim_id, "claim id")
+        now = _require_datetime(now, "prepared mutation observation time")
         if type(provider_name) is not str or not 1 <= len(provider_name) <= 128:
             raise TypeError("provider name must be bounded text")
         current = await self._lock(prepared_mutation_id)
+        _require_prepared_unexpired(current, now)
         if current.state == "external_pending":
             expected = replace(
                 current,
@@ -581,13 +607,16 @@ class SqlPreparedMutationRepository:
         grant_id: UUID,
         receipt_id: UUID,
         executed_at: datetime,
+        *,
+        now: datetime,
     ) -> PreparedMutationRecord:
         _require_uuid(prepared_mutation_id, "prepared mutation id")
         _require_uuid(grant_id, "grant id")
         _require_uuid(receipt_id, "receipt id")
-        if type(executed_at) is not datetime:
-            raise TypeError("executed timestamp must be an exact datetime")
+        executed_at = _require_datetime(executed_at, "executed timestamp")
+        now = _require_datetime(now, "prepared mutation observation time")
         current = await self._lock(prepared_mutation_id)
+        _require_prepared_unexpired(current, now)
         if current.state == "executed":
             if current.grant_id != grant_id:
                 raise PermissionError("prepared_mutation_grant_mismatch")
@@ -689,8 +718,10 @@ class SqlAdminSessionRepository:
     ) -> AdminSessionPrincipal:
         if type(principal) is not AdminSessionPrincipal:
             raise TypeError("admin session principal must be exact")
-        if type(now) is not datetime:
-            raise TypeError("admin session observation must be an exact datetime")
+        now = _require_datetime(now, "admin session observation")
+        if principal.access_mode == "lan_https":
+            raise PermissionError("lan_admin_session_repository_required")
+        now_text = utc_storage(now)
         row = await self._uow.run_sync(
             lambda tx: _row_dict(
                 tx.exec_driver_sql(
@@ -703,12 +734,14 @@ class SqlAdminSessionRepository:
                     "ON subject.id=s.subject_id AND subject.household_id=s.household_id "
                     "AND subject.profile_class='owner' AND subject.active=1 "
                     "AND subject.revoked_at IS NULL AND subject.version=s.profile_version "
-                    "WHERE s.id=? AND s.revoked_at IS NULL AND s.idle_expires_at>? "
+                    "WHERE s.id=? AND s.access_mode='loopback' AND s.revoked_at IS NULL "
+                    "AND s.authenticated_at<=? AND s.idle_expires_at>? "
                     "AND s.absolute_expires_at>?",
                     (
                         str(principal.admin_session_id),
-                        utc_storage(now),
-                        utc_storage(now),
+                        now_text,
+                        now_text,
+                        now_text,
                     ),
                 ).fetchone()
             )
@@ -762,8 +795,7 @@ class SqlAdminSessionRepository:
         revoked_at: datetime,
     ) -> None:
         _require_uuid(admin_session_id, "admin session id")
-        if type(revoked_at) is not datetime:
-            raise TypeError("admin session revocation time must be an exact datetime")
+        revoked_at = _require_datetime(revoked_at, "admin session revocation time")
         await self._uow.run_sync(
             lambda tx: (
                 tx.exec_driver_sql(
@@ -788,8 +820,7 @@ class SqlLanAdminSessionRepository:
         _require_uuid(admin_session_id, "admin session id")
         if type(origin_generation) is not int or origin_generation < 1:
             raise TypeError("origin generation must be a positive integer")
-        if type(created_at) is not datetime:
-            raise TypeError("LAN session creation time must be an exact datetime")
+        created_at = _require_datetime(created_at, "LAN session creation time")
         changed = await self._uow.run_sync(
             lambda tx: _insert_lan_session_if_current(
                 tx,
@@ -820,8 +851,7 @@ class SqlLanAdminSessionRepository:
         _require_uuid(admin_session_id, "admin session id")
         if type(origin_generation) is not int or origin_generation < 1:
             raise TypeError("origin generation must be a positive integer")
-        if type(now) is not datetime:
-            raise TypeError("LAN session observation must be an exact datetime")
+        now = _require_datetime(now, "LAN session observation")
         now_text = utc_storage(now)
         row = await self._uow.run_sync(
             lambda tx: _row_dict(
@@ -871,8 +901,7 @@ class SqlLanAdminSessionRepository:
     ) -> int:
         if type(origin_generation) is not int or origin_generation < 1:
             raise TypeError("origin generation must be a positive integer")
-        if type(revoked_at) is not datetime:
-            raise TypeError("LAN session revocation time must be an exact datetime")
+        revoked_at = _require_datetime(revoked_at, "LAN session revocation time")
         if type(reason) is not str or not 1 <= len(reason) <= 64:
             raise TypeError("LAN session revocation reason must be bounded text")
         changed = await self._uow.run_sync(

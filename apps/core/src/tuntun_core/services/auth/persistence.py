@@ -71,6 +71,8 @@ class PreparedMutationRepositoryPort(Protocol):
         prepared_mutation_id: UUID,
         admin_session_id: UUID,
         idempotency_key: UUID,
+        *,
+        now: datetime,
     ) -> PreparedMutationRecord: ...
 
     async def mark_external_pending_in_uow(
@@ -79,6 +81,8 @@ class PreparedMutationRepositoryPort(Protocol):
         grant_id: UUID,
         claim_id: UUID,
         provider_name: str,
+        *,
+        now: datetime,
     ) -> PreparedMutationRecord: ...
 
     async def mark_executed_in_uow(
@@ -87,6 +91,8 @@ class PreparedMutationRepositoryPort(Protocol):
         grant_id: UUID,
         receipt_id: UUID,
         executed_at: datetime,
+        *,
+        now: datetime,
     ) -> PreparedMutationRecord: ...
 
 

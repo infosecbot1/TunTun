@@ -244,6 +244,16 @@ def downgrade() -> None:
     ).scalar_one()
     if lan_session_count:
         raise RuntimeError("admin_sessions_lan_https_requires_0008")
+    nonterminal_prepared_count = bind.exec_driver_sql(
+        "SELECT count(*) FROM prepared_mutations WHERE state IN ('open','external_pending')"
+    ).scalar_one()
+    if nonterminal_prepared_count:
+        raise RuntimeError("prepared_mutations_non_terminal_requires_0008")
+    incomplete_cleanup_count = bind.exec_driver_sql(
+        "SELECT count(*) FROM lan_origin_cleanup_jobs WHERE state!='completed'"
+    ).scalar_one()
+    if incomplete_cleanup_count:
+        raise RuntimeError("lan_origin_cleanup_jobs_incomplete_requires_0008")
     op.drop_index("ix_lan_origin_cleanup_jobs_drain", table_name="lan_origin_cleanup_jobs")
     op.drop_table("lan_origin_cleanup_jobs")
     op.drop_index(

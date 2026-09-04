@@ -254,6 +254,8 @@ def _seed_0007_admin_session(
     household_id = _owner_auth_uuid(9101)
     subject_id = _owner_auth_uuid(9102)
     admin_session_id = _owner_auth_uuid(9103)
+    device_id = _owner_auth_uuid(9104)
+    session_id = _owner_auth_uuid(9105)
     timestamp = "2026-09-04T12:00:00.000000Z"
     db.execute(
         "INSERT INTO households(id,display_label_ciphertext,timezone,created_at) VALUES (?,?,?,?)",
@@ -274,6 +276,35 @@ def _seed_0007_admin_session(
         (household_id, subject_id, timestamp),
     )
     db.execute(
+        "INSERT INTO devices "
+        "(id,household_id,kind,certificate_fingerprint,signing_public_key,"
+        "signing_key_id,last_sequence,paired_at,revoked_at) "
+        "VALUES (?,?,?,?,?,?,0,?,NULL)",
+        (
+            device_id,
+            household_id,
+            "test-device",
+            "owner-auth-migration-device",
+            b"p" * 32,
+            "owner-auth-migration-signing",
+            timestamp,
+        ),
+    )
+    db.execute(
+        "INSERT INTO sessions "
+        "(id,household_id,device_id,state,speaker_subject_id,opened_at,"
+        "last_activity_at,closed_at) VALUES (?,?,?,?,?,?,?,NULL)",
+        (
+            session_id,
+            household_id,
+            device_id,
+            "active",
+            subject_id,
+            timestamp,
+            timestamp,
+        ),
+    )
+    db.execute(
         "INSERT INTO admin_sessions "
         "(id,household_id,subject_id,auth_grant_id,owner_generation,profile_version,"
         "session_version,access_mode,authenticated_at,idle_expires_at,"
@@ -290,6 +321,232 @@ def _seed_0007_admin_session(
     )
     db.commit()
     return admin_session_id
+
+
+def _seed_0008_action_proposal(
+    db: sqlcipher3.Connection,
+    *,
+    sequence: int,
+) -> tuple[str, str]:
+    timestamp = "2026-09-04T12:00:00.000000Z"
+    proposal_id = _owner_auth_uuid(9200 + sequence)
+    idempotency_key = _owner_auth_uuid(9300 + sequence)
+    db.execute(
+        "INSERT INTO action_proposals "
+        "(id,household_id,subject_id,subject_authority_generation,session_id,"
+        "turn_id,origin,schema_version,action_name,resource_type,resource_id,"
+        "resource_scope,draft_ciphertext,draft_nonce,wrapped_dek,root_key_id,"
+        "parameter_commitment_key_id,parameter_commitment_hmac,"
+        "draft_commitment_key_id,draft_commitment_hmac,provenance_receipt_id,"
+        "provenance_commitment_key_id,provenance_commitment_hmac,"
+        "uncertainty_micros,idempotency_key,policy_version,required_assurance,"
+        "status,execution_receipt_id,created_at,expires_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            proposal_id,
+            _owner_auth_uuid(9101),
+            _owner_auth_uuid(9102),
+            1,
+            _owner_auth_uuid(9105),
+            _owner_auth_uuid(9400 + sequence),
+            "admin",
+            "1.0",
+            "credential.recovery.rotate",
+            "credential",
+            None,
+            f"credential:recovery:{sequence}",
+            b"d" * 32,
+            b"n" * 24,
+            b"w" * 48,
+            "owner-auth-action-root",
+            "owner-auth-parameter",
+            b"p" * 32,
+            "owner-auth-draft",
+            b"d" * 32,
+            _owner_auth_uuid(9500 + sequence),
+            "owner-auth-provenance",
+            b"v" * 32,
+            0,
+            idempotency_key,
+            "phase1-test",
+            "passkey_verified",
+            "pending",
+            None,
+            timestamp,
+            "2026-09-04T12:05:00.000000Z",
+        ),
+    )
+    return proposal_id, idempotency_key
+
+
+def _seed_0008_external_claim(
+    db: sqlcipher3.Connection,
+    *,
+    sequence: int,
+    proposal_id: str,
+) -> tuple[str, str]:
+    timestamp = "2026-09-04T12:00:00.000000Z"
+    challenge_id = _owner_auth_uuid(9600 + sequence)
+    grant_id = _owner_auth_uuid(9700 + sequence)
+    claim_id = _owner_auth_uuid(9800 + sequence)
+    db.execute(
+        "INSERT INTO authentication_challenges "
+        "(id,household_id,subject_id,credential_id,binding_json,binding_hmac_key_id,"
+        "binding_hmac,requested_assurance,factor,state,issued_at,expires_at,verified_at) "
+        "VALUES (?,?,?,NULL,?,?,?,?,?,?,?,?,?)",
+        (
+            challenge_id,
+            _owner_auth_uuid(9101),
+            _owner_auth_uuid(9102),
+            b"{}",
+            "owner-auth-binding",
+            b"h" * 32,
+            "passkey_verified",
+            "passkey",
+            "verified",
+            timestamp,
+            "2026-09-04T12:05:00.000000Z",
+            timestamp,
+        ),
+    )
+    db.execute(
+        "INSERT INTO authentication_grants "
+        "(id,challenge_id,household_id,subject_id,binding_json,binding_hmac_key_id,"
+        "binding_hmac,assurance,assurance_source,subject_authority_generation,"
+        "issued_at,expires_at,consumed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            grant_id,
+            challenge_id,
+            _owner_auth_uuid(9101),
+            _owner_auth_uuid(9102),
+            b"{}",
+            "owner-auth-binding",
+            b"h" * 32,
+            "passkey_verified",
+            "passkey",
+            1,
+            timestamp,
+            "2026-09-04T12:05:00.000000Z",
+            timestamp,
+        ),
+    )
+    db.execute(
+        "INSERT INTO action_execution_claims "
+        "(id,proposal_id,grant_id,provider_name,state,receipt_id,claim_hmac_key_id,"
+        "claim_hmac,created_at,sent_at,finished_at) VALUES (?,?,?,?,?,NULL,?,?,?,NULL,NULL)",
+        (
+            claim_id,
+            proposal_id,
+            grant_id,
+            "credential-recovery",
+            "pending",
+            "owner-auth-claim",
+            b"c" * 32,
+            timestamp,
+        ),
+    )
+    return grant_id, claim_id
+
+
+def _seed_0008_prepared_mutation(
+    db: sqlcipher3.Connection,
+    *,
+    state: str,
+    sequence: int = 1,
+) -> str:
+    timestamp = "2026-09-04T12:00:00.000000Z"
+    mutation_id = _owner_auth_uuid(9900 + sequence)
+    proposal_id, idempotency_key = _seed_0008_action_proposal(db, sequence=sequence)
+    grant_id = None
+    claim_id = None
+    provider_name = None
+    if state == "external_pending":
+        grant_id, claim_id = _seed_0008_external_claim(
+            db,
+            sequence=sequence,
+            proposal_id=proposal_id,
+        )
+        provider_name = "credential-recovery"
+    db.execute(
+        "INSERT INTO prepared_mutations "
+        "(id,admin_session_id,proposal_id,idempotency_key,owner_generation,"
+        "profile_version,session_version,access_mode,lan_origin_generation,"
+        "intent_commitment_key_id,intent_commitment_hmac,display_ciphertext,"
+        "display_nonce,wrapped_dek,root_key_id,state,grant_id,claim_id,"
+        "provider_name,receipt_id,created_at,expires_at,executed_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            mutation_id,
+            _owner_auth_uuid(9103),
+            proposal_id,
+            idempotency_key,
+            1,
+            1,
+            1,
+            "loopback",
+            None,
+            "owner-auth-test",
+            b"h" * 32,
+            b"d" * 32,
+            b"n" * 24,
+            b"w" * 48,
+            "owner-auth-root",
+            state,
+            grant_id,
+            claim_id,
+            provider_name,
+            None,
+            timestamp,
+            "2026-09-04T12:05:00.000000Z",
+            None,
+        ),
+    )
+    db.commit()
+    return mutation_id
+
+
+def _seed_0008_lan_origin_cleanup_job(
+    db: sqlcipher3.Connection,
+    *,
+    state: str,
+    sequence: int,
+) -> int:
+    origin_generation = sequence
+    timestamp = "2026-09-04T12:00:00.000000Z"
+    lease_owner = None
+    lease_fence = 0
+    leased_until = None
+    if state == "processing":
+        lease_owner = _owner_auth_uuid(9950 + sequence)
+        lease_fence = 1
+        leased_until = "2026-09-04T12:05:00.000000Z"
+    db.execute(
+        "INSERT INTO lan_origin_cleanup_jobs "
+        "(origin_generation,reason_code,state,socket_closed,sessions_revoked,"
+        "origin_disabled,socket_receipt_id,sessions_receipt_id,disable_receipt_id,"
+        "lease_owner,lease_fence,leased_until,attempt_count,created_at,completed_at,last_error) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            origin_generation,
+            "drift",
+            state,
+            0,
+            0,
+            0,
+            None,
+            None,
+            None,
+            lease_owner,
+            lease_fence,
+            leased_until,
+            0,
+            timestamp,
+            None,
+            None,
+        ),
+    )
+    db.commit()
+    return origin_generation
 
 
 def _valid_privacy_job(sequence: int, **overrides: object) -> dict[str, object]:
@@ -1047,6 +1304,71 @@ def test_0008_downgrade_refuses_lan_https_admin_sessions_fail_closed(
             "SELECT access_mode FROM admin_sessions WHERE id=?",
             (admin_session_id,),
         ).fetchone() == ("lan_https",)
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("state", ("open", "external_pending"))
+def test_0008_downgrade_refuses_nonterminal_prepared_mutations_fail_closed(
+    tmp_path: Path,
+    state: str,
+) -> None:
+    path = _private_path(tmp_path, f"owner-auth-prepared-{state}.db")
+    config = _config(path)
+    command.upgrade(config, "0008_prepared_mutations")
+    db = open_sqlcipher(path, KEY)
+    try:
+        _seed_0007_admin_session(db, access_mode="loopback")
+        prepared_mutation_id = _seed_0008_prepared_mutation(db, state=state)
+    finally:
+        db.close()
+
+    with pytest.raises(RuntimeError, match="prepared_mutations_non_terminal_requires_0008"):
+        command.downgrade(config, "0007_privacy_post_response_jobs")
+
+    db = open_sqlcipher(path, KEY)
+    try:
+        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+            ("0008_prepared_mutations",)
+        ]
+        assert db.execute(
+            "SELECT state FROM prepared_mutations WHERE id=?",
+            (prepared_mutation_id,),
+        ).fetchone() == (state,)
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("state", ("pending", "processing"))
+def test_0008_downgrade_refuses_incomplete_cleanup_jobs_fail_closed(
+    tmp_path: Path,
+    state: str,
+) -> None:
+    path = _private_path(tmp_path, f"owner-auth-cleanup-{state}.db")
+    config = _config(path)
+    command.upgrade(config, "0008_prepared_mutations")
+    db = open_sqlcipher(path, KEY)
+    try:
+        origin_generation = _seed_0008_lan_origin_cleanup_job(
+            db,
+            state=state,
+            sequence=1 if state == "pending" else 2,
+        )
+    finally:
+        db.close()
+
+    with pytest.raises(RuntimeError, match="lan_origin_cleanup_jobs_incomplete_requires_0008"):
+        command.downgrade(config, "0007_privacy_post_response_jobs")
+
+    db = open_sqlcipher(path, KEY)
+    try:
+        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+            ("0008_prepared_mutations",)
+        ]
+        assert db.execute(
+            "SELECT state FROM lan_origin_cleanup_jobs WHERE origin_generation=?",
+            (origin_generation,),
+        ).fetchone() == (state,)
     finally:
         db.close()
 
