@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping
 from uuid import UUID, uuid4
 
@@ -218,6 +219,40 @@ async def test_stop_playback_still_clears_incoming_audio_after_stop_sound_failur
         ("POST", "/api/media/stop_sound", None),
         ("POST", "/api/media/clear_incoming_audio", None),
     ]
+
+
+@pytest.mark.asyncio
+async def test_stop_playback_starts_both_independent_cleanup_calls_before_waiting() -> None:
+    clear_started = asyncio.Event()
+
+    class _InterlockedTransport(_RecordingTransport):
+        async def post_json(
+            self,
+            path: str,
+            payload: Mapping[str, object] | None,
+            *,
+            timeout_seconds: float,
+        ) -> object:
+            self.calls.append(("POST", path, None if payload is None else dict(payload)))
+            if path == "/api/media/stop_sound":
+                await asyncio.wait_for(clear_started.wait(), timeout=0.1)
+            elif path == "/api/media/clear_incoming_audio":
+                clear_started.set()
+            return {}
+
+    transport = _InterlockedTransport(
+        get_responses={
+            "/api/daemon/robot-app-lock-status": {"state": "free", "holder_name": None}
+        }
+    )
+
+    await _motion(transport).stop_playback()
+
+    assert clear_started.is_set()
+    assert set(transport.calls[1:]) == {
+        ("POST", "/api/media/stop_sound", None),
+        ("POST", "/api/media/clear_incoming_audio", None),
+    }
 
 
 @pytest.mark.asyncio

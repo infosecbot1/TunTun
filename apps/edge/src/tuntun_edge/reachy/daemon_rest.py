@@ -239,20 +239,20 @@ class ReachyDaemonRestMotion:
 
     async def stop_playback(self) -> None:
         await self.preflight()
-        failure = False
-        try:
-            await self._post(_STOP_SOUND_PATH, None, denial="reachy_rest_stop_playback_failed")
-        except ReachyDaemonRestDenied:
-            failure = True
-        try:
-            await self._post(
+        results = await asyncio.gather(
+            self._post(
+                _STOP_SOUND_PATH,
+                None,
+                denial="reachy_rest_stop_playback_failed",
+            ),
+            self._post(
                 _CLEAR_INCOMING_AUDIO_PATH,
                 None,
                 denial="reachy_rest_stop_playback_failed",
-            )
-        except ReachyDaemonRestDenied:
-            failure = True
-        if failure:
+            ),
+            return_exceptions=True,
+        )
+        if any(isinstance(result, BaseException) for result in results):
             raise ReachyDaemonRestDenied("reachy_rest_stop_playback_failed")
 
     async def play_stream(self, stream_id: UUID) -> None:

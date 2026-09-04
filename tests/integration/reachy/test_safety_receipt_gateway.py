@@ -900,7 +900,6 @@ def test_production_managed_edge_builder_uses_loopback_rest_motion_after_runtime
         commissioning_gate=RecordingGate([], "commissioning"),
         secure_time_gate=RecordingGate([], "secure_time"),
         controller_guard=RecordingControllerGuard([], ready=True),
-        managed_app_name="tuntun-family-assistant",
         runtime_probe=runtime_probe,
         reachy_wss_client_factory=wss_factory,
     )
@@ -910,8 +909,9 @@ def test_production_managed_edge_builder_uses_loopback_rest_motion_after_runtime
     assert type(composition.reachy_client._daemon) is ReachyDaemonRestMotion
     assert (
         composition.reachy_client._daemon._policy.expected_app_holder
-        == "tuntun-family-assistant"
+        == "com.tuntun.edge"
     )
+    assert composition.reachy_client._operation_timeout == pytest.approx(0.2)
 
 
 @pytest.mark.asyncio

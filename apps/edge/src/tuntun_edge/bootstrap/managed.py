@@ -17,6 +17,9 @@ from tuntun_edge.reachy.probe import probe_local_runtime_compatibility
 from tuntun_edge.runtime import ManagedEdgeRuntime, UnavailableGate
 from tuntun_edge.transport.websocket import EdgeTransportSupervisorState, ReachyWssClient
 
+_PRODUCTION_REST_OPERATION_TIMEOUT_SECONDS = 0.2
+_REACHY_MANAGED_APP_ID = "com.tuntun.edge"
+
 
 class WssClientFactory(Protocol):
     def __call__(self, **kwargs: Any) -> Any: ...
@@ -46,6 +49,7 @@ class ManagedEdgeComposition:
         daemon: DaemonMotion,
         buffers: MediaBuffers,
         clock: Any,
+        operation_timeout: float = 0.050,
         reachy_wss_client_factory: WssClientFactory | None = None,
         active_release_gate: Any | None = None,
         firewall_baseline: Any | None = None,
@@ -55,7 +59,12 @@ class ManagedEdgeComposition:
         controller_guard: Any | None = None,
     ) -> ManagedEdgeComposition:
         supervisor = EdgeTransportSupervisorState()
-        reachy_client = ReachyClient(daemon, buffers, clock)
+        reachy_client = ReachyClient(
+            daemon,
+            buffers,
+            clock,
+            operation_timeout=operation_timeout,
+        )
         disconnect_safety = EdgeDisconnectSafety(reachy_client)
         factory = reachy_wss_client_factory or ReachyWssClient
         wss_client = factory(
@@ -130,7 +139,6 @@ def build_production_managed_edge(
     commissioning_gate: Any | None = None,
     secure_time_gate: Any | None = None,
     controller_guard: Any | None = None,
-    managed_app_name: str = "tuntun-edge",
     runtime_probe: RuntimeCompatibilityProbe = probe_local_runtime_compatibility,
     reachy_wss_client_factory: WssClientFactory | None = None,
 ) -> ManagedEdgeComposition:
@@ -163,10 +171,11 @@ def build_production_managed_edge(
         duplex_state=duplex_state,
         daemon=ReachyDaemonRestMotion(
             ReachyDaemonRestHttpTransport(),
-            policy=ReachyDaemonRestPolicy(expected_app_holder=managed_app_name),
+            policy=ReachyDaemonRestPolicy(expected_app_holder=_REACHY_MANAGED_APP_ID),
         ),
         buffers=cast(MediaBuffers, buffers),
         clock=clock,
+        operation_timeout=_PRODUCTION_REST_OPERATION_TIMEOUT_SECONDS,
         reachy_wss_client_factory=reachy_wss_client_factory,
         active_release_gate=active_release_gate,
         firewall_baseline=firewall_baseline,
