@@ -71,6 +71,10 @@ from tuntun_core.services.actions.parameter_binding import (
     ActionParameterBindingVerifier,
 )
 from tuntun_core.services.audit.ledger import AsyncAuditLedger, AuditLedger
+from tuntun_core.services.auth.local import (
+    ActionAuthoritySubjectRevocationHandler,
+    LocalAuthenticationService,
+)
 from tuntun_core.services.budget.catalog import PriceCatalog
 from tuntun_core.services.budget.evidence import BudgetEvidenceService
 from tuntun_core.services.budget.guard import BudgetGuard
@@ -99,7 +103,6 @@ from tuntun_core.services.identity.runtime import (
     Task1IdentityKeyBundle,
     Task1IdentityKeyProviderPort,
     Task1IdentityMutationServices,
-    UnavailableTask1Authentication,
 )
 from tuntun_core.services.identity.subject_revocation import (
     BiometricTemplateSubjectAuthorityRevocationHandler,
@@ -134,6 +137,8 @@ from tuntun_core.services.personalized_turn_context import (
     ProfileProjectionPort,
     SessionLanguageRegistry,
 )
+from tuntun_core.services.policy.action_registry import ActionRegistry
+from tuntun_core.services.policy.engine import PolicyEngine
 from tuntun_core.services.providers.call_repository import ProviderCallRepository
 from tuntun_core.services.providers.consent_guard import ConsentEvidenceService, ConsentHmacVerifier
 from tuntun_core.services.providers.defaults import (
@@ -197,12 +202,16 @@ TASK1_REQUIRED_IDENTITY_REPOSITORY_FACADES = frozenset(
 )
 _CAPABILITY_OWNER_REVISIONS = {
     "search_capabilities": SEARCH_FEATURE_HEAD,
-    "action_authorities": "0003_authentication",
-    "memory_authorities": "0004_memory",
+    "action_authorities": "0004_authentication",
+    "memory_authorities": "0005_memory",
 }
 _CAPABILITY_FACADE_NAMES = {
     "search_capabilities": ("search_capabilities", "experimental_search_attempts"),
-    "action_authorities": (),
+    "action_authorities": (
+        "action_proposals",
+        "action_execution_claims",
+        "action_receipts",
+    ),
     "memory_authorities": (),
 }
 _CAPABILITY_SCHEMA_NAMES = {
@@ -211,9 +220,14 @@ _CAPABILITY_SCHEMA_NAMES = {
         "search_capabilities",
         "experimental_search_attempts",
     ),
-    "action_authorities": ("action_authorities", "action_proposals", "action_claims"),
+    "action_authorities": (
+        "action_proposals",
+        "action_execution_claims",
+        "action_receipts",
+    ),
     "memory_authorities": ("memory_authorities", "memory_proposals"),
 }
+_PRECREATED_CAPABILITY_SCHEMA_FAMILIES = frozenset({"action_authorities"})
 
 
 class CurrentProviderReviews(Protocol):
@@ -942,10 +956,17 @@ class Task1CapabilityStage:
     def require_schema_and_facade_absent(self, family: str, owning_revision: str) -> None:
         if _CAPABILITY_OWNER_REVISIONS.get(family) != owning_revision:
             raise RuntimeError("capability_owning_revision_mismatch")
+        revision_installed = owning_revision in self._installed_revisions
+        schema_installed = bool(
+            self._installed_schema_names.intersection(_CAPABILITY_SCHEMA_NAMES[family])
+        )
+        if family in _PRECREATED_CAPABILITY_SCHEMA_FAMILIES:
+            revision_installed = False
+            schema_installed = False
         if (
-            owning_revision in self._installed_revisions
+            revision_installed
             or self._installed_facades.intersection(_CAPABILITY_FACADE_NAMES[family])
-            or self._installed_schema_names.intersection(_CAPABILITY_SCHEMA_NAMES[family])
+            or schema_installed
         ):
             raise RuntimeError("not_installed_authority_handler_stale")
 
@@ -959,20 +980,21 @@ class Task1CapabilityStage:
         for facade_name in _CAPABILITY_FACADE_NAMES[family]:
             if hasattr(uow, facade_name):
                 raise RuntimeError("not_installed_authority_handler_stale")
-        schema_names = _CAPABILITY_SCHEMA_NAMES[family]
-        placeholders = ",".join("?" for _ in schema_names)
-        discovered = await uow.run_sync(
-            lambda tx: tuple(
-                row[0]
-                for row in tx.exec_driver_sql(
-                    "SELECT name FROM sqlite_master "
-                    f"WHERE type IN ('table','view') AND name IN ({placeholders})",
-                    schema_names,
-                ).fetchall()
+        if family not in _PRECREATED_CAPABILITY_SCHEMA_FAMILIES:
+            schema_names = _CAPABILITY_SCHEMA_NAMES[family]
+            placeholders = ",".join("?" for _ in schema_names)
+            discovered = await uow.run_sync(
+                lambda tx: tuple(
+                    row[0]
+                    for row in tx.exec_driver_sql(
+                        "SELECT name FROM sqlite_master "
+                        f"WHERE type IN ('table','view') AND name IN ({placeholders})",
+                        schema_names,
+                    ).fetchall()
+                )
             )
-        )
-        if discovered:
-            raise RuntimeError("not_installed_authority_handler_stale")
+            if discovered:
+                raise RuntimeError("not_installed_authority_handler_stale")
 
 
 def _repository_facade_names(async_uow_factory: AsyncUnitOfWorkFactory) -> frozenset[str]:
@@ -1155,7 +1177,16 @@ def _build_task1_identity_services(
         binding_verifier,
         clock,
     )
-    authentication = UnavailableTask1Authentication()
+    authentication = LocalAuthenticationService(
+        identity_uow_factory,
+        clock,
+        binding_verifier,
+        parameter_verifier,
+        secret_root=keys.receipt.root_key,
+        secret_key_id=keys.receipt.key_id,
+        binding_root=keys.action_parameters.root_key,
+        binding_key_id=keys.action_parameters.key_id,
+    )
     mutations = IdentityMutationCoordinator(
         mutation_scope,
         authentication,
@@ -1174,6 +1205,7 @@ def _build_task1_identity_services(
     )
     consent_evidence = ConsentEvidenceService(consents, guest_consents)
     consent_hmac_verifier = ConsentHmacVerifier(receipt_signer, consents, clock)
+    policy = PolicyEngine(ActionRegistry.default(), profiles, clock)
     return Task1IdentityMutationServices(
         profiles=profiles,
         consents=consents,
@@ -1184,6 +1216,7 @@ def _build_task1_identity_services(
         consent_evidence=consent_evidence,
         consent_hmac_verifier=consent_hmac_verifier,
         authentication=authentication,
+        policy=policy,
         audit_ledger=identity_audit_ledger,
     )
 
@@ -1233,15 +1266,11 @@ def build_task1_identity_container(
             stage,
             feature_state=search_feature_state,
         ),
-        "action_authorities": NotInstalledSubjectAuthorityHandler(
-            stage,
-            family="action_authorities",
-            owning_revision="0003_authentication",
-        ),
+        "action_authorities": ActionAuthoritySubjectRevocationHandler(),
         "memory_authorities": NotInstalledSubjectAuthorityHandler(
             stage,
             family="memory_authorities",
-            owning_revision="0004_memory",
+            owning_revision="0005_memory",
         ),
     }
     subject_revocation_cascade = SubjectAuthorityRevocationCascade(
@@ -1285,14 +1314,14 @@ def build_task1_identity_container(
             revocation_heartbeats,
             stage,
             family="action_authorities",
-            owning_revision="0003_authentication",
+            owning_revision="0004_authentication",
         ),
         "memory_authorities": NotInstalledAuthorityRevocationHandler(
             revocation_effects,
             revocation_heartbeats,
             stage,
             family="memory_authorities",
-            owning_revision="0004_memory",
+            owning_revision="0005_memory",
         ),
     }
     revocation_processor = SubjectRevocationProcessor(post_commit_revocation_handlers)

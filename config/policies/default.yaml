@@ -1,0 +1,50 @@
+version: phase1-v1
+actions:
+  privacy.on: {risk: personalization, assurance: guest, mode: preemptive, allowed_profiles: [guest, owner, adult, k2, n1]}
+  mute: {risk: personalization, assurance: guest, mode: preemptive, allowed_profiles: [guest, owner, adult, k2, n1]}
+  stop: {risk: personalization, assurance: guest, mode: preemptive, allowed_profiles: [guest, owner, adult, k2, n1]}
+  privacy.off: {risk: high, assurance: passkey_verified, allowed_profiles: [owner]}
+  mute.off: {risk: high, assurance: passkey_verified, allowed_profiles: [owner]}
+  timer.create: {risk: low, assurance: confirmed, allowed_profiles: [owner, adult, k2, n1]}
+  timer.cancel: {risk: low, assurance: confirmed, allowed_profiles: [owner, adult, k2, n1]}
+  timer.status: {risk: personalization, assurance: guest, mode: read_only, allowed_profiles: [guest, owner, adult, k2, n1]}
+  system.status: {risk: personalization, assurance: guest, mode: read_only, allowed_profiles: [guest, owner, adult, k2, n1]}
+  reachy.status: {risk: personalization, assurance: guest, mode: read_only, allowed_profiles: [guest, owner, adult, k2, n1]}
+  reachy.gesture_test: {risk: low, assurance: confirmed, allowed_profiles: [owner]}
+  offline.prompt_test: {risk: low, assurance: confirmed, allowed_profiles: [owner]}
+  memory.propose: {risk: low, assurance: confirmed, allowed_profiles: [owner, adult]}
+  memory.approve: {risk: medium, assurance: pin_verified, allowed_profiles: [owner, adult]}
+  memory.edit_approve: {risk: medium, assurance: pin_verified, allowed_profiles: [owner, adult]}
+  memory.reject: {risk: medium, assurance: pin_verified, allowed_profiles: [owner, adult]}
+  memory.expire: {risk: medium, assurance: pin_verified, allowed_profiles: [owner, adult]}
+  memory.delete: {risk: high, assurance: passkey_verified, allowed_profiles: [owner, adult]}
+  memory.export: {risk: high, assurance: passkey_verified, allowed_profiles: [owner, adult]}
+  identity.enroll: {risk: high, assurance: passkey_verified, allowed_profiles: [owner]}
+  identity.enrollment.cancel: {risk: high, assurance: passkey_verified, allowed_profiles: [owner]}
+  profile.create: {risk: high, assurance: passkey_verified, allowed_profiles: [owner]}
+  profile.edit: {risk: high, assurance: passkey_verified, allowed_profiles: [owner, adult]}
+  profile.revoke: {risk: high, assurance: passkey_verified, allowed_profiles: [owner]}
+  profile.delete: {risk: high, assurance: passkey_verified, allowed_profiles: [owner]}
+  profile.export: {risk: high, assurance: passkey_verified, allowed_profiles: [owner]}
+  consent.grant: {risk: high, assurance: passkey_verified, allowed_profiles: [owner, adult]}
+  consent.revoke: {risk: high, assurance: passkey_verified, allowed_profiles: [owner, adult]}
+  provider.review: {risk: high, assurance: passkey_verified, allowed_profiles: [owner]}
+  provider.configure: {risk: high, assurance: passkey_verified, allowed_profiles: [owner]}
+  budget.change: {risk: high, assurance: passkey_verified, allowed_profiles: [owner]}
+  access.change: {risk: high, assurance: passkey_verified, allowed_profiles: [owner]}
+  search.profile_mode.change: {risk: high, assurance: passkey_verified, allowed_profiles: [owner, adult]}
+  search.experimental.activate: {risk: high, assurance: passkey_verified, allowed_profiles: [owner]}
+  credential.passkey.add: {risk: high, assurance: passkey_verified, allowed_profiles: [owner]}
+  credential.passkey.revoke: {risk: high, assurance: passkey_verified, allowed_profiles: [owner]}
+  credential.pin.change: {risk: high, assurance: passkey_verified, allowed_profiles: [owner]}
+  credential.recovery.rotate: {risk: high, assurance: passkey_verified, allowed_profiles: [owner]}
+  audit.export: {risk: high, assurance: passkey_verified, allowed_profiles: [owner]}
+  audit.verify: {risk: low, assurance: confirmed, allowed_profiles: [owner]}
+  backup.recovery_key.create: {risk: high, assurance: passkey_verified, allowed_profiles: [owner]}
+  backup.create: {risk: high, assurance: passkey_verified, allowed_profiles: [owner]}
+  backup.verify: {risk: high, assurance: passkey_verified, allowed_profiles: [owner]}
+  backup.restore: {risk: high, assurance: passkey_verified, allowed_profiles: [owner]}
+  security.finding.suppress: {risk: high, assurance: passkey_verified, allowed_profiles: [owner]}
+  release.latency.accept: {risk: high, assurance: passkey_verified, allowed_profiles: [owner]}
+  release.family_stage.review: {risk: high, assurance: passkey_verified, allowed_profiles: [owner]}
+  release.p1r0: {risk: high, assurance: passkey_verified, allowed_profiles: [owner]}

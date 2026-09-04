@@ -1,0 +1,389 @@
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+from tuntun_contracts.actions import (
+    ComponentStatusActionDraft,
+    SafetyActionDraft,
+    TimerCreateActionDraft,
+    TimerTargetActionDraft,
+)
+from tuntun_contracts.audit import AuditDraft
+from tuntun_contracts.base import Commitment
+from tuntun_contracts.memory import ProposalContext
+from tuntun_core.adapters.sqlcipher.action_proposal_crypto import ActionProposalCrypto
+from tuntun_core.services.actions.parameter_binding import (
+    ActionBindingVerifier,
+    ActionResourceScopeBuilder,
+)
+from tuntun_core.services.actions.proposals import ActionProposalService
+from tuntun_core.services.actions.provenance import ActionProposalProvenance
+from tuntun_core.services.actions.validator import ActionValidator
+from tuntun_core.services.policy.action_registry import ActionRegistry
+
+_NOW = datetime(2026, 9, 4, 19, 0, tzinfo=UTC)
+
+
+class _Clock:
+    def now(self) -> datetime:
+        return _NOW
+
+
+class _Profiles:
+    def __init__(self, context: ProposalContext) -> None:
+        self.context = context
+        self.reads = 0
+        self.profile = SimpleNamespace(
+            household_id=context.household_id,
+            id=context.actor_subject_id,
+            active=True,
+            revoked_at=None,
+            authority_generation=7,
+        )
+
+    async def get_scoped(self, household_id, subject_id):
+        self.reads += 1
+        if household_id != self.context.household_id or subject_id != self.context.actor_subject_id:
+            raise KeyError(subject_id)
+        return self.profile
+
+
+class _ActionProposals:
+    def __init__(self) -> None:
+        self.rows_by_scope = {}
+        self.rows_by_id = {}
+        self.insert_count = 0
+        self.lookups = 0
+
+    async def find_scope_locked(self, scope):
+        self.lookups += 1
+        return self.rows_by_scope.get(scope)
+
+    async def insert(self, row):
+        self.insert_count += 1
+        self.rows_by_scope[row.idempotency_scope] = row
+        self.rows_by_id[row.proposal_id] = row
+
+    async def lock(self, proposal_id):
+        return self.rows_by_id[proposal_id]
+
+
+class _Evidence:
+    def __init__(self) -> None:
+        self.calls = []
+        self.reject = False
+
+    async def require_exact_source_in_uow(self, uow, attestation, context):
+        self.calls.append((uow, attestation, context))
+        if self.reject:
+            raise PermissionError("action_proposal_source_unverified")
+
+
+class _AuditMapper:
+    def staged(self, proposal):
+        return AuditDraft(
+            event_id=uuid4(),
+            occurred_at=proposal.created_at,
+            actor_pseudonym="action-actor",
+            action_code="action.proposal.staged",
+            outcome="succeeded",
+            reason_code="typed_proposal_persisted",
+            correlation_id=proposal.proposal_id,
+            payload_commitment=Commitment(
+                algorithm="HMAC-SHA-256",
+                key_id="action-audit-test-v1",
+                value_b64="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            ),
+        )
+
+
+class _Audit:
+    def __init__(self) -> None:
+        self.rows = []
+
+    async def append(self, uow, draft):
+        self.rows.append((uow, draft))
+
+
+class _Uow:
+    def __init__(self, profiles, proposals) -> None:
+        self.profiles = profiles
+        self.action_proposals = proposals
+        self.commits = 0
+        self.rollbacks = 0
+
+    async def commit(self):
+        self.commits += 1
+
+    async def rollback(self):
+        self.rollbacks += 1
+
+
+class _UowFactory:
+    def __init__(self, uow) -> None:
+        self.uow = uow
+
+    @asynccontextmanager
+    async def __call__(self):
+        try:
+            yield self.uow
+        except BaseException:
+            await self.uow.rollback()
+            raise
+
+
+def _context() -> ProposalContext:
+    subject_id = uuid4()
+    return ProposalContext(
+        household_id=uuid4(),
+        subject_id=subject_id,
+        actor_subject_id=subject_id,
+        session_id=uuid4(),
+        turn_id=uuid4(),
+    )
+
+
+def _commitment(value_b64: str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=") -> Commitment:
+    return Commitment(
+        algorithm="HMAC-SHA-256",
+        key_id="action-parameters-test-v1",
+        value_b64=value_b64,
+    )
+
+
+def _draft(*, idempotency_key=None, label: str = "chai") -> TimerCreateActionDraft:
+    return TimerCreateActionDraft(
+        proposal_id=uuid4(),
+        schema_version="1.0",
+        action_name="timer.create",
+        resource_type="timer",
+        resource_id=uuid4(),
+        parameters_commitment=_commitment(),
+        uncertainty_micros=10_000,
+        expires_at=_NOW + timedelta(minutes=5),
+        idempotency_key=idempotency_key or uuid4(),
+        duration_seconds=60,
+        label=label,
+    )
+
+
+def _non_proposal_draft(action_name: str):
+    base = {
+        "proposal_id": uuid4(),
+        "schema_version": "1.0",
+        "parameters_commitment": _commitment(),
+        "uncertainty_micros": 0,
+        "expires_at": _NOW + timedelta(minutes=5),
+        "idempotency_key": uuid4(),
+    }
+    if action_name in {"privacy.on", "mute", "stop"}:
+        return SafetyActionDraft(
+            **base,
+            action_name=action_name,
+            resource_type={
+                "privacy.on": "privacy",
+                "mute": "mute",
+                "stop": "stop",
+            }[action_name],
+            resource_id=None,
+            reason_code="spoken_request",
+        )
+    if action_name == "timer.status":
+        timer_id = uuid4()
+        return TimerTargetActionDraft(
+            **base,
+            action_name="timer.status",
+            resource_type="timer",
+            resource_id=timer_id,
+            timer_id=timer_id,
+        )
+    return ComponentStatusActionDraft(
+        **base,
+        action_name=action_name,
+        resource_type={"system.status": "system", "reachy.status": "reachy"}[action_name],
+        resource_id=None,
+        component=action_name.removesuffix(".status"),
+    )
+
+
+def _service(context: ProposalContext):
+    proposals = _ActionProposals()
+    profiles = _Profiles(context)
+    evidence = _Evidence()
+    audit = _Audit()
+    uow = _Uow(profiles, proposals)
+    provenance = ActionProposalProvenance(b"p" * 32, key_id="provenance-test-v1")
+    service = ActionProposalService(
+        validator=ActionValidator(
+            ActionRegistry.default(),
+            ActionResourceScopeBuilder(),
+            _Clock(),
+        ),
+        provenance=provenance,
+        source_evidence=evidence,
+        crypto=ActionProposalCrypto(
+            bytes(range(32)),
+            source_key_id="action-parameters-root-test-v1",
+        ),
+        binding_verifier=ActionBindingVerifier(),
+        uow_factory=_UowFactory(uow),
+        audit=audit,
+        audit_mapper=_AuditMapper(),
+        clock=_Clock(),
+    )
+    return service, provenance, evidence, audit, uow
+
+
+@pytest.mark.asyncio
+async def test_forged_internal_draft_without_exact_mapper_attestation_is_rejected() -> None:
+    context = _context()
+    service, _, evidence, _, uow = _service(context)
+
+    with pytest.raises(PermissionError, match="action_proposal_provenance_mismatch"):
+        await service.stage(_draft(), context)
+
+    assert evidence.calls == []
+    assert uow.profiles.reads == 0
+    assert uow.action_proposals.lookups == 0
+    assert uow.commits == 0
+    assert uow.rollbacks == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "action_name",
+    ("privacy.on", "mute", "stop", "timer.status", "system.status", "reachy.status"),
+)
+async def test_non_proposal_actions_reject_before_staging_provider_or_domain_reads(
+    action_name: str,
+) -> None:
+    context = _context()
+    service, provenance, evidence, audit, uow = _service(context)
+    draft = _non_proposal_draft(action_name)
+    provenance.attach_local(draft, context, source_receipt_id=uuid4(), origin="local")
+
+    with pytest.raises(PermissionError, match="action_not_proposal"):
+        await service.stage(draft, context)
+
+    assert evidence.calls == []
+    assert uow.profiles.reads == 0
+    assert uow.action_proposals.lookups == 0
+    assert uow.action_proposals.insert_count == 0
+    assert audit.rows == []
+    assert uow.commits == 0
+    assert uow.rollbacks == 1
+
+
+@pytest.mark.asyncio
+async def test_stage_verifies_source_and_current_authority_then_persists_encrypted() -> None:
+    context = _context()
+    service, provenance, evidence, audit, uow = _service(context)
+    draft = _draft()
+    provenance.attach_local(draft, context, source_receipt_id=uuid4(), origin="local")
+
+    staged = await service.stage(draft, context)
+
+    assert staged.validated.draft == draft
+    assert staged.status == "pending"
+    assert staged.subject_authority_generation == 7
+    assert len(evidence.calls) == 1
+    assert uow.profiles.reads == 1
+    assert uow.action_proposals.insert_count == 1
+    persisted = uow.action_proposals.rows_by_id[draft.proposal_id]
+    assert b"chai" not in persisted.encrypted_draft.ciphertext
+    assert len(audit.rows) == 1
+    assert uow.commits == 1
+
+    reloaded = await service.reload_validated_in_uow(uow, draft.proposal_id)
+    assert reloaded == staged
+
+
+@pytest.mark.asyncio
+async def test_source_evidence_denial_prevents_profile_read_or_insert() -> None:
+    context = _context()
+    service, provenance, evidence, audit, uow = _service(context)
+    draft = _draft()
+    provenance.attach_local(draft, context, source_receipt_id=uuid4(), origin="admin")
+    evidence.reject = True
+
+    with pytest.raises(PermissionError, match="action_proposal_source_unverified"):
+        await service.stage(draft, context)
+
+    assert uow.profiles.reads == 0
+    assert uow.action_proposals.insert_count == 0
+    assert audit.rows == []
+    assert uow.commits == 0
+
+
+@pytest.mark.asyncio
+async def test_exact_retry_returns_one_persisted_proposal_and_one_audit() -> None:
+    context = _context()
+    service, provenance, _, audit, uow = _service(context)
+    draft = _draft()
+    provenance.attach_local(draft, context, source_receipt_id=uuid4(), origin="local")
+
+    first = await service.stage(draft, context)
+    second = await service.stage(draft, context)
+
+    assert second == first
+    assert uow.action_proposals.insert_count == 1
+    assert len(audit.rows) == 1
+    assert uow.commits == 2
+
+
+@pytest.mark.asyncio
+async def test_same_idempotency_scope_with_changed_draft_is_rejected() -> None:
+    context = _context()
+    service, provenance, _, audit, uow = _service(context)
+    first = _draft()
+    provenance.attach_local(first, context, source_receipt_id=uuid4(), origin="local")
+    await service.stage(first, context)
+    changed = first.model_copy(update={"proposal_id": uuid4(), "label": "coffee"})
+    provenance.attach_local(changed, context, source_receipt_id=uuid4(), origin="local")
+
+    with pytest.raises(PermissionError, match="action_proposal_idempotency_conflict"):
+        await service.stage(changed, context)
+
+    assert uow.action_proposals.insert_count == 1
+    assert len(audit.rows) == 1
+
+
+@pytest.mark.asyncio
+async def test_inactive_or_generation_changed_subject_denies_current_pending_proposal() -> None:
+    context = _context()
+    service, provenance, _, _, uow = _service(context)
+    draft = _draft()
+    provenance.attach_local(draft, context, source_receipt_id=uuid4(), origin="local")
+    staged = await service.stage(draft, context)
+    uow.profiles.profile = SimpleNamespace(
+        household_id=context.household_id,
+        id=context.actor_subject_id,
+        active=True,
+        revoked_at=None,
+        authority_generation=8,
+    )
+
+    with pytest.raises(PermissionError, match="current_subject_authority_required"):
+        await service.require_pending_current_in_uow(
+            uow,
+            draft.proposal_id,
+            staged.validated.binding,
+        )
+
+
+@pytest.mark.asyncio
+async def test_action_context_cannot_split_subject_from_actor() -> None:
+    context = _context().model_copy(update={"subject_id": uuid4()})
+    service, provenance, evidence, _, uow = _service(context)
+    draft = _draft()
+    provenance.attach_local(draft, context, source_receipt_id=uuid4(), origin="admin")
+
+    with pytest.raises(PermissionError, match="action_proposal_context_mismatch"):
+        await service.stage(draft, context)
+
+    assert evidence.calls == []
+    assert uow.profiles.reads == 0

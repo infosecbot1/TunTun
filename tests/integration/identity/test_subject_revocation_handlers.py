@@ -49,6 +49,7 @@ from tuntun_core.services.identity.runtime import (
 )
 from tuntun_core.services.identity.subject_revocation import NotInstalledSubjectAuthorityHandler
 from tuntun_core.services.identity.subject_revocation_handlers import (
+    LeaseHeartbeatRunner,
     NotInstalledAuthorityRevocationHandler,
     ProviderRouteRevocationHandler,
     SearchAuthorityRevocationHandler,
@@ -62,7 +63,7 @@ from tuntun_core.services.transactions.identity_uow import (
 )
 from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
 
-from tests.identity_support import FacadeFactory
+from tests.identity_support import FacadeFactory, FakeClock
 
 EXPECTED_HANDLER_TYPES = {
     "provider_routes": ProviderRouteRevocationHandler,
@@ -242,14 +243,13 @@ async def test_task1_identity_audit_rows_do_not_persist_raw_subject_identifiers(
         assert body["actor_pseudonym"].startswith("actor:pseudonym:v1:")
 
 
-def test_task1_scope_does_not_export_future_action_or_memory_facades() -> None:
+def test_task1_scope_does_not_export_future_memory_facades() -> None:
     repo = Path(__file__).resolve().parents[3]
     base_uow = repo / "apps/core/src/tuntun_core/services/transactions/identity_uow.py"
     handlers = repo / "apps/core/src/tuntun_core/services/identity/subject_revocation_handlers.py"
 
     assert "experimental_search_attempts:" not in base_uow.read_text(encoding="utf-8")
     assert "memory_proposals:" not in base_uow.read_text(encoding="utf-8")
-    assert "class ActionAuthorityRevocationHandler" not in handlers.read_text(encoding="utf-8")
     assert "class MemoryAuthorityRevocationHandler" not in handlers.read_text(encoding="utf-8")
 
 
@@ -567,9 +567,47 @@ def test_task1_container_composes_exact_schema_stage_handlers(task1_identity_con
 
     assert set(handlers) == set(EXPECTED_HANDLER_TYPES)
     assert all(type(handlers[name]) is kind for name, kind in EXPECTED_HANDLER_TYPES.items())
-    assert handlers["action_authorities"].owning_revision == "0003_authentication"
-    assert handlers["memory_authorities"].owning_revision == "0004_memory"
+    assert handlers["action_authorities"].owning_revision == "0004_authentication"
+    assert handlers["memory_authorities"].owning_revision == "0005_memory"
     assert task1_identity_container.revocation_processor.handlers is handlers
+
+
+def test_action_authority_placeholder_waits_for_task8_facades() -> None:
+    schema_names = frozenset(
+        {
+            "action_proposals",
+            "action_execution_claims",
+            "action_receipts",
+        }
+    )
+    stage = Task1CapabilityStage(
+        frozenset({"0004_authentication"}),
+        installed_schema_names=schema_names,
+    )
+    handler = NotInstalledAuthorityRevocationHandler(
+        object(),  # type: ignore[arg-type]
+        LeaseHeartbeatRunner(FakeClock()),
+        stage,
+        family="action_authorities",
+        owning_revision="0004_authentication",
+    )
+
+    handler.require_stage_match()
+
+    stale_stage = Task1CapabilityStage(
+        frozenset({"0004_authentication"}),
+        installed_facades=frozenset({"action_proposals"}),
+        installed_schema_names=schema_names,
+    )
+    stale_handler = NotInstalledAuthorityRevocationHandler(
+        object(),  # type: ignore[arg-type]
+        LeaseHeartbeatRunner(FakeClock()),
+        stale_stage,
+        family="action_authorities",
+        owning_revision="0004_authentication",
+    )
+    with pytest.raises(RuntimeError, match="not_installed_authority_handler_stale"):
+        stale_handler.require_stage_match()
 
 
 @pytest.mark.asyncio
@@ -1053,8 +1091,8 @@ def test_task1_container_requires_sqlcipher_identity_facades(
         )
 
 
-@pytest.mark.parametrize("future_revision", ["0003_authentication", "0004_memory"])
-def test_task1_container_fails_stale_action_or_memory_placeholder_readiness(
+@pytest.mark.parametrize("future_revision", ["0005_memory"])
+def test_task1_container_fails_stale_memory_placeholder_readiness(
     migrated_sqlcipher_engine,
     clock,
     future_revision,
@@ -1116,11 +1154,29 @@ async def test_task1_sqlcipher_factory_exposes_required_identity_facades(
 
 
 @pytest.mark.asyncio
-async def test_task1_production_identity_services_fail_closed_without_auth_schema(
+async def test_task1_production_identity_services_fail_closed_without_auth_grant(
     migrated_sqlcipher_engine,
     clock,
 ) -> None:
     keys = _task1_test_keys()
+    subject_id = UUID("00000000-0000-4000-8000-000000000311")
+    binding = ActionBinding(
+        household_id=UUID("00000000-0000-4000-8000-000000000312"),
+        proposal_id=uuid4(),
+        turn_id=uuid4(),
+        idempotency_key=uuid4(),
+        action_name="profile.revoke",
+        resource_type="profile",
+        resource_id=subject_id,
+        parameter_commitment=Commitment(
+            algorithm="HMAC-SHA-256",
+            key_id=keys.action_parameters.key_id,
+            value_b64="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        ),
+        policy_version="phase1-v1",
+        session_id=uuid4(),
+        subject_id=subject_id,
+    )
     uow_factory = build_task1_sqlcipher_uow_factory(
         migrated_sqlcipher_engine.engine,
         clock,
@@ -1130,11 +1186,17 @@ async def test_task1_production_identity_services_fail_closed_without_auth_schem
 
     async with uow_factory() as uow:
         identity_uow = cast(IdentityUnitOfWork, uow)
-        with pytest.raises(RuntimeError, match="task1_authentication_unavailable"):
+        with pytest.raises(TypeError, match="action binding required"):
             await container.identity_services.authentication.consume_in_uow(
                 identity_uow,
                 UUID("00000000-0000-4000-8000-000000000310"),
                 object(),
+            )
+        with pytest.raises(PermissionError, match="auth_grant_required"):
+            await container.identity_services.authentication.consume_in_uow(
+                identity_uow,
+                UUID("00000000-0000-4000-8000-000000000310"),
+                binding,
             )
         await uow.rollback()
 

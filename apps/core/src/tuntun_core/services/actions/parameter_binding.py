@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import hmac
+import re
 from collections.abc import Mapping
 from typing import Protocol, cast
 from uuid import UUID
 
 import rfc8785
 from rfc8785._impl import _Value as Rfc8785Value
-from tuntun_contracts.actions import ActionBinding
+from tuntun_contracts.actions import ACTION_RESOURCE_TYPE_BY_NAME, ActionBinding
 from tuntun_contracts.base import Commitment
 from tuntun_contracts.commitments import commit_private
 from tuntun_contracts.identity import PersonaTraits
@@ -139,6 +140,13 @@ def safety_parameters(reason_code: str) -> dict[str, object]:
     return {"reason_code": reason_code}
 
 
+def access_change_parameters(access_mode: str, expected_access_version: int) -> dict[str, object]:
+    return {
+        "access_mode": access_mode,
+        "expected_access_version": expected_access_version,
+    }
+
+
 class ActionParameterBindingVerifier:
     def __init__(self, commitment_root: bytes, *, key_id: str) -> None:
         self._root = commitment_root
@@ -229,3 +237,26 @@ class ActionBindingVerifier:
             subject_id=subject_id,
         )
         self.require_exact(stored, supplied)
+
+
+_RESOURCE_TYPE_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,63}$", re.ASCII)
+
+
+class ActionResourceScopeBuilder:
+    def build(self, draft: object) -> str:
+        action_name = getattr(draft, "action_name", None)
+        resource_type = getattr(draft, "resource_type", None)
+        resource_id = getattr(draft, "resource_id", None)
+        if (
+            type(action_name) is not str
+            or type(resource_type) is not str
+            or _RESOURCE_TYPE_PATTERN.fullmatch(resource_type) is None
+            or ACTION_RESOURCE_TYPE_BY_NAME.get(action_name) != resource_type
+            or (resource_id is not None and type(resource_id) is not UUID)
+        ):
+            raise PermissionError("action_resource_scope_invalid")
+        suffix = "singleton" if resource_id is None else str(resource_id)
+        scope = f"{resource_type}:{suffix}"
+        if len(scope.encode("ascii")) > 256:
+            raise PermissionError("action_resource_scope_invalid")
+        return scope

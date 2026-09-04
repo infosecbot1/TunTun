@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import Column, Integer, MetaData, Table, create_engine, event, text
+from sqlalchemy import Column, Integer, MetaData, Table, create_engine, event, inspect, text
 from sqlcipher3 import dbapi2 as sqlcipher3  # type: ignore[import-untyped]
 from tuntun_core.adapters.sqlcipher import connection as connection_module
 from tuntun_core.adapters.sqlcipher import engine as engine_module
@@ -56,12 +56,19 @@ TASK1_TABLES = {
     "biometric_templates",
     "subject_revocation_outbox",
     "subject_revocation_effects",
+    "auth_credentials",
+    "authentication_challenges",
+    "authentication_grants",
+    "admin_sessions",
+    "action_proposals",
+    "action_execution_claims",
+    "action_receipts",
 }
 EXPECTED_HEAD_TABLES = EXPECTED_TABLES | TASK1_TABLES
 MAX_QUOTE_MICROS_SGD = 1_000_000_000_000
 
 assert len(EXPECTED_TABLES) == 17
-assert len(EXPECTED_HEAD_TABLES) == 26
+assert len(EXPECTED_HEAD_TABLES) == 33
 
 
 def _private_path(tmp_path: Path, name: str) -> Path:
@@ -545,7 +552,7 @@ def test_downgrade_ddl_is_atomic_when_revision_fails(
     assert _non_sqlite_tables(db) == EXPECTED_HEAD_TABLES
     assert _triggers(db) == EXPECTED_TRIGGERS
     assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
-        ("0003_biometric_template_enrollment_binding",)
+        ("0004_authentication",)
     ]
     db.close()
 
@@ -622,9 +629,91 @@ def test_enrollment_template_binding_columns_are_migrated(
     assert "enrollment_session_id" in reupgraded_template_columns
     assert "synthetic_template_id" in reupgraded_enrollment_columns
     assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
-        ("0003_biometric_template_enrollment_binding",)
+        ("0004_authentication",)
     ]
     db.close()
+
+
+def test_authentication_migration_precreates_action_restart_tables(
+    migrated_database,
+) -> None:
+    scoped = ("household_id", "action_name", "resource_scope", "idempotency_key")
+    with migrated_database.engine.connect() as connection:
+        tables = set(inspect(connection).get_table_names())
+        proposal_uniques = {
+            tuple(item["column_names"])
+            for item in inspect(connection).get_unique_constraints("action_proposals")
+        }
+        receipt_uniques = {
+            tuple(item["column_names"])
+            for item in inspect(connection).get_unique_constraints("action_receipts")
+        }
+        claim_uniques = {
+            tuple(item["column_names"])
+            for item in inspect(connection).get_unique_constraints("action_execution_claims")
+        }
+        proposal_columns = {
+            item["name"]: item["type"]
+            for item in inspect(connection).get_columns("action_proposals")
+        }
+        receipt_columns = {
+            item["name"]: item["type"]
+            for item in inspect(connection).get_columns("action_receipts")
+        }
+        claim_columns = {
+            item["name"]: item["type"]
+            for item in inspect(connection).get_columns("action_execution_claims")
+        }
+        proposal_checks = {
+            item["sqltext"]
+            for item in inspect(connection).get_check_constraints("action_proposals")
+        }
+        receipt_checks = {
+            item["sqltext"] for item in inspect(connection).get_check_constraints("action_receipts")
+        }
+        claim_checks = {
+            item["sqltext"]
+            for item in inspect(connection).get_check_constraints("action_execution_claims")
+        }
+        receipt_foreign_keys = {
+            item["referred_table"]
+            for item in inspect(connection).get_foreign_keys("action_receipts")
+        }
+        claim_foreign_keys = {
+            item["referred_table"]
+            for item in inspect(connection).get_foreign_keys("action_execution_claims")
+        }
+
+    assert {"action_proposals", "action_execution_claims", "action_receipts"} <= tables
+    assert proposal_uniques == {scoped}
+    assert receipt_uniques == {("proposal_id",), scoped}
+    assert claim_uniques == {("proposal_id",)}
+    assert proposal_columns["resource_scope"].length == 256
+    assert receipt_columns["resource_scope"].length == 256
+    assert {"claim_hmac_key_id", "claim_hmac"} <= claim_columns.keys()
+    assert "length(resource_scope) BETWEEN 1 AND 256" in proposal_checks
+    assert "length(resource_scope) BETWEEN 1 AND 256" in receipt_checks
+    assert (
+        "typeof(parameter_commitment_hmac)='blob' AND length(parameter_commitment_hmac)=32"
+        in proposal_checks
+    )
+    assert (
+        "typeof(draft_commitment_hmac)='blob' AND length(draft_commitment_hmac)=32"
+        in proposal_checks
+    )
+    assert "status IN ('pending','executed','expired')" in proposal_checks
+    assert "typeof(receipt_hmac)='blob' AND length(receipt_hmac)=32" in receipt_checks
+    assert "outcome IN ('executed','denied','duplicate','failed')" in receipt_checks
+    assert (
+        "state IN ('pending','sent','succeeded','ambiguous','cancelled_subject_revoked',"
+        "'settled_subject_revoked')" in claim_checks
+    )
+    assert "typeof(claim_hmac)='blob' AND length(claim_hmac)=32" in claim_checks
+    assert "sent_at IS NULL OR sent_at >= created_at" in claim_checks
+    assert "action_proposals" in receipt_foreign_keys
+    assert "action_proposals" in claim_foreign_keys
+    assert "authentication_grants" in claim_foreign_keys
+    assert "action_receipts" in claim_foreign_keys
 
 
 def test_offline_and_unkeyed_migration_modes_are_forbidden(tmp_path: Path) -> None:

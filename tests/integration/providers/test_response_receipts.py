@@ -121,6 +121,39 @@ async def test_validated_response_receipt_is_exact_persistent_and_tamper_evident
 
 
 @pytest.mark.asyncio
+async def test_persisted_response_receipt_can_be_reverified_in_caller_transaction(
+    response_receipt_case,
+) -> None:
+    case = response_receipt_case
+    receipt = await case.receipt_service.record(
+        case.route,
+        case.assistant_turn,
+        provider_usage_receipt_id=case.provider_response.provider_usage_receipt_id,
+    )
+
+    async with case.factory() as uow:
+        verified = await case.receipt_service.require_persisted_scope_in_uow(
+            uow,
+            receipt.receipt_id,
+            household_id=case.route.household_id,
+            subject_id=case.route.subject_id,
+            session_id=case.route.session_id,
+            turn_id=case.route.turn_id,
+        )
+        assert verified.receipt == receipt
+        with pytest.raises(PermissionError, match="provider_response_receipt_binding"):
+            await case.receipt_service.require_persisted_scope_in_uow(
+                uow,
+                receipt.receipt_id,
+                household_id=case.route.household_id,
+                subject_id=case.route.subject_id,
+                session_id=case.route.session_id,
+                turn_id=uuid4(),
+            )
+        await uow.rollback()
+
+
+@pytest.mark.asyncio
 async def test_task15_normalization_accepts_real_production_response_receipt_service(
     response_receipt_case,
 ) -> None:

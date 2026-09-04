@@ -3611,6 +3611,7 @@ def _apply_identity_migration(engine: sa.Engine) -> None:
     migration_0003 = importlib.import_module(
         "apps.core.migrations.versions.0003_biometric_template_enrollment_binding"
     )
+    migration_0004 = importlib.import_module("apps.core.migrations.versions.0004_authentication")
 
     with engine.begin() as connection:
         FOUNDATION_0001_METADATA.create_all(bind=connection)
@@ -3619,6 +3620,8 @@ def _apply_identity_migration(engine: sa.Engine) -> None:
         migration_0002.upgrade()
         migration_0003.op = Operations(context)  # type: ignore[attr-defined]
         migration_0003.upgrade()
+        migration_0004.op = Operations(context)  # type: ignore[attr-defined]
+        migration_0004.upgrade()
 
 
 def _drop_identity_migration(engine: sa.Engine) -> None:
@@ -3628,9 +3631,12 @@ def _drop_identity_migration(engine: sa.Engine) -> None:
     migration_0003 = importlib.import_module(
         "apps.core.migrations.versions.0003_biometric_template_enrollment_binding"
     )
+    migration_0004 = importlib.import_module("apps.core.migrations.versions.0004_authentication")
 
     with engine.begin() as connection:
         context = MigrationContext.configure(connection)
+        migration_0004.op = Operations(context)  # type: ignore[attr-defined]
+        migration_0004.downgrade()
         migration_0003.op = Operations(context)  # type: ignore[attr-defined]
         migration_0003.downgrade()
         migration_0002.op = Operations(context)  # type: ignore[attr-defined]
@@ -4408,14 +4414,14 @@ def _runtime_from_engine(
             heartbeats,
             stage,
             family="action_authorities",
-            owning_revision="0003_authentication",
+            owning_revision="0004_authentication",
         ),
         "memory_authorities": NotInstalledAuthorityRevocationHandler(
             effects,
             heartbeats,
             stage,
             family="memory_authorities",
-            owning_revision="0004_memory",
+            owning_revision="0005_memory",
         ),
     }
     processor = TestProcessor(handlers)

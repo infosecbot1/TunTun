@@ -418,7 +418,7 @@ class SearchAuthorityRevocationHandler(_OnceHandler):
 
 
 class NotInstalledAuthorityRevocationHandler(_OnceHandler):
-    _ALLOWED = {"action_authorities": "0003_authentication", "memory_authorities": "0004_memory"}
+    _ALLOWED = {"action_authorities": "0004_authentication", "memory_authorities": "0005_memory"}
 
     def __init__(
         self,
@@ -427,7 +427,7 @@ class NotInstalledAuthorityRevocationHandler(_OnceHandler):
         capability_stage: CapabilityStagePort,
         *,
         family: Literal["action_authorities", "memory_authorities"],
-        owning_revision: Literal["0003_authentication", "0004_memory"],
+        owning_revision: Literal["0004_authentication", "0005_memory"],
     ) -> None:
         if self._ALLOWED.get(family) != owning_revision:
             raise ValueError("closed not-installed revocation family required")
