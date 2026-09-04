@@ -74,10 +74,16 @@ class CancellationSafePrivacyActivationLock:
         remaining = deadline - self._now()
         if remaining <= 0:
             raise TimeoutError("privacy_activation_lock_deadline_elapsed")
-        waiter = asyncio.create_task(
-            self._acquire_ticket(),
-            name="privacy-activation-lock-ticket",
-        )
+        coroutine = self._acquire_ticket()
+        try:
+            waiter = asyncio.create_task(
+                coroutine,
+                name="privacy-activation-lock-ticket",
+            )
+        except BaseException:
+            with suppress(BaseException):
+                coroutine.close()
+            raise
         try:
             return await asyncio.wait_for(asyncio.shield(waiter), timeout=remaining)
         except BaseException:
@@ -132,7 +138,40 @@ class PrivacySupervisor:
                 lambda: self._finish(seed, request, source, deadline),
             )
         except BaseException:
-            return await self._finish(seed, request, source, deadline, publish=False)
+            return await self._finish_without_registry(seed, request, source, deadline)
+        return await self._await_finish(barrier, seed, source)
+
+    async def _finish_without_registry(
+        self,
+        seed: Any,
+        request: PrivacyActivation,
+        source: str,
+        deadline: float,
+    ) -> PrivacyActivationReceipt:
+        coroutine = self._finish(
+            seed,
+            request,
+            source,
+            deadline,
+            publish=False,
+            force_degraded=True,
+        )
+        try:
+            barrier = asyncio.create_task(
+                coroutine,
+                name=f"privacy-inline-finish:{seed.receipt_id}",
+            )
+        except BaseException:
+            self._request_global_sweep(
+                "privacy_inline_finish_task_start_failed",
+                seed.receipt_id,
+            )
+            receipt = await coroutine
+            owner = asyncio.current_task()
+            if owner is not None and owner.cancelling() > 0:
+                raise asyncio.CancelledError from None
+            return receipt
+        barrier.add_done_callback(_observe_task)
         return await self._await_finish(barrier, seed, source)
 
     @staticmethod
@@ -159,13 +198,14 @@ class PrivacySupervisor:
                 receipt = await asyncio.shield(barrier)
                 break
             except asyncio.CancelledError:
-                if not barrier.done():
-                    count_value = owner.cancelling() if owner is not None else 0
+                count_value = owner.cancelling() if owner is not None else 0
+                if count_value > 0:
                     for _ in range(count_value):
                         if owner is not None:
                             owner.uncancel()
-                    drained += max(1, count_value)
-                    continue
+                    drained += count_value
+                    if not barrier.done():
+                        continue
                 break
         if receipt is None:
             try:
@@ -188,11 +228,13 @@ class PrivacySupervisor:
         deadline: float,
         *,
         publish: bool = True,
+        force_degraded: bool = False,
     ) -> PrivacyActivationReceipt:
         tail_deadline = deadline - RECEIPT_TAIL_SECONDS
         ticket = None
         tasks: dict[PrivacyAckName, asyncio.Task[PrivacyComponentAckReceipt]] = {}
         requests: dict[PrivacyAckName, PrivacyComponentAckRequest] = {}
+        adopted: set[PrivacyAckName] = set()
         acknowledged: dict[PrivacyAckName, bool] = {name: False for name in ACK_NAMES}
         try:
             ticket = await self._activation_lock.acquire_until(tail_deadline)
@@ -226,14 +268,11 @@ class PrivacySupervisor:
                     acknowledged[name] = True
                 except BaseException:
                     acknowledged[name] = False
-            pending_by_name = {
-                name: task
-                for name, task in tasks.items()
-                if task in pending
-            }
+            pending_by_name = {name: task for name, task in tasks.items() if task in pending}
             if pending_by_name:
                 try:
                     self._post_response.adopt_inflight_nowait(seed.receipt_id, pending_by_name)
+                    adopted.update(pending_by_name)
                 except BaseException:
                     self._request_global_sweep(
                         "privacy_ack_adoption_failed",
@@ -251,6 +290,22 @@ class PrivacySupervisor:
                 reconciliation_pending=True,
                 recovery_state="queued_job",
             )
+            if force_degraded:
+                receipt = PrivacyActivationReceipt(
+                    receipt_id=receipt.receipt_id,
+                    authority_generation=receipt.authority_generation,
+                    local_authority_closed=True,
+                    edge_acknowledged=receipt.edge_acknowledged,
+                    state="degraded_local_blocked",
+                    missing_acknowledgements=receipt.missing_acknowledgements,
+                    source=receipt.source,
+                    reconciliation_pending=True,
+                    recovery_state="global_sweep_required",
+                )
+                self._request_global_sweep(
+                    "privacy_finish_registry_unavailable",
+                    seed.receipt_id,
+                )
             try:
                 queued = self._post_response.offer_nowait(seed, request, receipt)
             except BaseException:
@@ -267,6 +322,19 @@ class PrivacySupervisor:
                     self._finish_registry.publish(receipt)
             return receipt
         finally:
+            unfinished = {
+                name: task
+                for name, task in tasks.items()
+                if name not in adopted and not task.done()
+            }
+            if unfinished:
+                try:
+                    self._post_response.adopt_inflight_nowait(seed.receipt_id, unfinished)
+                except BaseException:
+                    self._request_global_sweep(
+                        "privacy_ack_adoption_failed",
+                        seed.receipt_id,
+                    )
             if ticket is not None:
                 ticket.release()
 

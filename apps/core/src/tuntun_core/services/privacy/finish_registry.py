@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
@@ -15,9 +16,14 @@ class _FinishEntry:
 class PrivacyFinishRegistry:
     """Process-local post-close finish barriers indexed by activation receipt."""
 
-    def __init__(self) -> None:
-        self._entries: dict[UUID, _FinishEntry] = {}
-        self._unobserved_barrier_errors: list[tuple[UUID, str]] = []
+    def __init__(self, *, max_entries: int = 1_024) -> None:
+        if type(max_entries) is not int or max_entries < 1:
+            raise ValueError("privacy finish registry capacity must be positive")
+        self._max_entries = max_entries
+        self._entries: OrderedDict[UUID, _FinishEntry] = OrderedDict()
+        self._unobserved_barrier_errors: deque[tuple[UUID, str]] = deque(
+            maxlen=max_entries,
+        )
 
     @property
     def unobserved_barrier_errors(self) -> tuple[tuple[UUID, str], ...]:
@@ -31,6 +37,7 @@ class PrivacyFinishRegistry:
             return existing.barrier
         if not callable(finish_factory):
             raise TypeError("privacy finish factory must be callable")
+        replacement_id = self._replacement_id()
         awaitable = finish_factory()
         try:
             barrier = asyncio.create_task(awaitable, name=f"privacy-finish:{receipt_id}")
@@ -43,8 +50,21 @@ class PrivacyFinishRegistry:
                 pass
             raise
         barrier.add_done_callback(lambda task: self._observe(receipt_id, task))
+        if replacement_id is not None:
+            self._entries.pop(replacement_id, None)
         self._entries[receipt_id] = _FinishEntry(barrier=barrier)
         return barrier
+
+    def _replacement_id(self) -> UUID | None:
+        if len(self._entries) < self._max_entries:
+            return None
+        terminal_id = next(
+            (receipt_id for receipt_id, entry in self._entries.items() if entry.barrier.done()),
+            None,
+        )
+        if terminal_id is None:
+            raise RuntimeError("privacy_finish_registry_capacity_exhausted")
+        return terminal_id
 
     def publish(self, receipt: object) -> None:
         receipt_id = getattr(receipt, "receipt_id", None)

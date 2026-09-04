@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from collections.abc import Callable, Coroutine
 from contextlib import suppress
 from dataclasses import dataclass
@@ -118,6 +119,20 @@ def _dispose_unobserved(task: asyncio.Task[Any]) -> None:
     task.add_done_callback(observe)
 
 
+def _create_task(
+    factory: Callable[[], Coroutine[Any, Any, Any]],
+    *,
+    name: str,
+) -> asyncio.Task[Any]:
+    coroutine = factory()
+    try:
+        return asyncio.create_task(coroutine, name=name)
+    except BaseException:
+        with suppress(BaseException):
+            coroutine.close()
+        raise
+
+
 class PrivacyPostResponseWorker:
     """Owns durable post-response persistence, effect markers and recovery."""
 
@@ -136,7 +151,10 @@ class PrivacyPostResponseWorker:
         job_effect_timeout_seconds: float = JOB_EFFECT_TIMEOUT_SECONDS,
         global_effect_timeout_seconds: float = GLOBAL_EFFECT_TIMEOUT_SECONDS,
         heartbeat_interval_seconds: float = HEARTBEAT_INTERVAL_SECONDS,
+        completed_cache_capacity: int = 1_024,
     ) -> None:
+        if type(completed_cache_capacity) is not int or completed_cache_capacity < 1:
+            raise ValueError("privacy completed cache capacity must be positive")
         self.repository = repository
         self.jobs = repository
         self._components = components
@@ -154,7 +172,8 @@ class PrivacyPostResponseWorker:
         self._owned_tasks: set[asyncio.Task[Any]] = set()
         self._inflight_processing: set[asyncio.Task[Any]] = set()
         self._active_claims: set[UUID] = set()
-        self._completed_claims: set[UUID] = set()
+        self._completed_claims: OrderedDict[UUID, None] = OrderedDict()
+        self._completed_cache_capacity = completed_cache_capacity
         self._durable_state_known = False
         self._durable_backlog_size = 0
         self._durable_corrupt = False
@@ -205,9 +224,18 @@ class PrivacyPostResponseWorker:
 
     def _forget_terminal_owned_tasks(self) -> None:
         self._owned_tasks = {task for task in self._owned_tasks if not task.done()}
-        self._inflight_processing = {
-            task for task in self._inflight_processing if not task.done()
-        }
+        self._inflight_processing = {task for task in self._inflight_processing if not task.done()}
+
+    def _retain_owned_task(self, task: asyncio.Task[Any]) -> None:
+        self._owned_tasks.add(task)
+        task.add_done_callback(self._owned_tasks.discard)
+        _dispose_unobserved(task)
+
+    def _remember_completed_claim(self, job_id: UUID) -> None:
+        self._completed_claims[job_id] = None
+        self._completed_claims.move_to_end(job_id)
+        while len(self._completed_claims) > self._completed_cache_capacity:
+            self._completed_claims.popitem(last=False)
 
     def health_snapshot(
         self,
@@ -276,6 +304,19 @@ class PrivacyPostResponseWorker:
     ) -> None:
         for component, task in tasks.items():
             key = (receipt_id, component)
+            existing = self._live_ack_tasks.get(key)
+            if existing is task:
+                continue
+            if existing is not None:
+                if existing.done():
+                    try:
+                        existing.result()
+                    except BaseException:
+                        self._live_ack_tasks[key] = task
+                        _dispose_unobserved(task)
+                        continue
+                self._retain_owned_task(task)
+                continue
             self._live_ack_tasks[key] = task
             _dispose_unobserved(task)
 
@@ -344,12 +385,21 @@ class PrivacyPostResponseWorker:
         errors: dict[str, BaseException] = {}
         for name, factory in operations.items():
             try:
-                tasks[name] = asyncio.create_task(factory(), name=f"privacy-effect:{name}")
+                task = _create_task(factory, name=f"privacy-effect:{name}")
             except BaseException as error:
                 errors[name] = error
+            else:
+                tasks[name] = task
+                self._retain_owned_task(task)
         if not tasks:
             return {}, errors, {}
-        done, pending = await asyncio.wait(set(tasks.values()), timeout=timeout_seconds)
+        try:
+            done, pending = await asyncio.wait(set(tasks.values()), timeout=timeout_seconds)
+        except BaseException:
+            for name, task in tasks.items():
+                if not task.done() and name not in noncancelable:
+                    task.cancel()
+            raise
         results: dict[str, object] = {}
         pending_by_name: dict[str, asyncio.Task[object]] = {}
         for task in pending:
@@ -357,9 +407,6 @@ class PrivacyPostResponseWorker:
             pending_by_name[name] = task
             if name not in noncancelable:
                 task.cancel()
-            self._owned_tasks.add(task)
-            task.add_done_callback(self._owned_tasks.discard)
-            _dispose_unobserved(task)
         for name, task in tasks.items():
             if task in pending:
                 errors[name] = TimeoutError(f"privacy_effect_timeout:{name}")
@@ -449,7 +496,21 @@ class PrivacyPostResponseWorker:
         )
         for name, task in pending_tasks.items():
             if name == "component:reachy" and name not in adopted_components:
-                self._live_ack_tasks[(job.activation_receipt_id, "reachy")] = task
+                self.adopt_inflight_nowait(
+                    job.activation_receipt_id,
+                    {"reachy": task},
+                )
+        for name in adopted_components:
+            request = component_requests[name]
+            adopted = self._live_ack_tasks.get(
+                (job.activation_receipt_id, request.component_code),
+            )
+            if adopted is None or not adopted.done() or name not in errors:
+                continue
+            try:
+                adopted.result()
+            except BaseException:
+                self._forget_ack((job.activation_receipt_id, request.component_code))
         for name, completed in results.items():
             if lease_lost.is_set():
                 errors[name] = RuntimeError("privacy_job_lease_lost")
@@ -458,7 +519,14 @@ class PrivacyPostResponseWorker:
                 if name.startswith("component:"):
                     request = component_requests[name]
                     component_receipt = cast(PrivacyComponentAckReceipt, completed)
-                    require_component_receipt_matches_request(request, component_receipt)
+                    try:
+                        require_component_receipt_matches_request(request, component_receipt)
+                    except BaseException:
+                        if name in adopted_components:
+                            self._forget_ack(
+                                (job.activation_receipt_id, request.component_code),
+                            )
+                        raise
                     await self.repository.mark_component_once(
                         claim,
                         component_receipt,
@@ -480,7 +548,7 @@ class PrivacyPostResponseWorker:
             codes = ",".join(sorted(errors))
             raise PrivacyEffectBatchError(f"privacy_effect_batch_failed:{codes}")
         await self.repository.complete(claim, self._clock.now())
-        self._completed_claims.add(job.job_id)
+        self._remember_completed_claim(job.job_id)
 
     async def _await_adopted_ack(self, task: asyncio.Task[Any]) -> object:
         return await asyncio.shield(task)
@@ -490,8 +558,8 @@ class PrivacyPostResponseWorker:
         claim: PrivacyPostResponseJobClaim,
         reason_code: str,
     ) -> None:
-        cleanup = asyncio.create_task(
-            self.repository.retry_pending(claim, reason_code, self._clock.now()),
+        cleanup = _create_task(
+            lambda: self.repository.retry_pending(claim, reason_code, self._clock.now()),
             name=f"privacy-retry:{claim.job.job_id}",
         )
         drained = 0
@@ -556,14 +624,19 @@ class PrivacyPostResponseWorker:
     async def _process_with_renewal(self, claim: PrivacyPostResponseJobClaim) -> None:
         stop = asyncio.Event()
         lease_lost = asyncio.Event()
-        heartbeat = asyncio.create_task(
-            self._heartbeat(claim, stop),
+        heartbeat = _create_task(
+            lambda: self._heartbeat(claim, stop),
             name=f"privacy-lease:{claim.job.job_id}",
         )
-        processing = asyncio.create_task(
-            self._process_inner(claim, lease_lost),
-            name=f"privacy-job:{claim.job.job_id}",
-        )
+        try:
+            processing = _create_task(
+                lambda: self._process_inner(claim, lease_lost),
+                name=f"privacy-job:{claim.job.job_id}",
+            )
+        except BaseException:
+            heartbeat.cancel()
+            await asyncio.gather(heartbeat, return_exceptions=True)
+            raise
         try:
             done, _pending = await asyncio.wait(
                 {heartbeat, processing},
@@ -583,17 +656,22 @@ class PrivacyPostResponseWorker:
             stop.set()
             if not heartbeat.done():
                 heartbeat.cancel()
-            _dispose_unobserved(heartbeat)
-            _dispose_unobserved(processing)
+            if not processing.done():
+                processing.cancel()
+            await asyncio.gather(heartbeat, processing, return_exceptions=True)
 
     async def process(self, claim: PrivacyPostResponseJobClaim) -> None:
         if claim.job.job_id in self._completed_claims:
             return
         self._active_claims.add(claim.job.job_id)
-        task = asyncio.create_task(
-            self._process_with_renewal(claim),
-            name=f"privacy-owned-processing:{claim.job.job_id}",
-        )
+        try:
+            task = _create_task(
+                lambda: self._process_with_renewal(claim),
+                name=f"privacy-owned-processing:{claim.job.job_id}",
+            )
+        except BaseException:
+            self._active_claims.discard(claim.job.job_id)
+            raise
         self._inflight_processing.add(task)
         task.add_done_callback(self._inflight_processing.discard)
         drained = 0
@@ -686,6 +764,10 @@ class PrivacyPostResponseWorker:
         observation = authority.state_snapshot()
         if not getattr(observation, "closed", False):
             raise RuntimeError("privacy_global_sweep_requires_closed_authority")
+        current_scope = (observation.process_epoch, observation.generation)
+        for prior_key in tuple(self._global_attempts):
+            if prior_key[1:] != current_scope:
+                self._global_attempts.pop(prior_key, None)
         attempt_key = (source, observation.process_epoch, observation.generation)
         receipt = self._global_attempts.get(attempt_key)
         if receipt is None:
