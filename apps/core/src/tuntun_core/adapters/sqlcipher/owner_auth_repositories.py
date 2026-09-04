@@ -418,6 +418,20 @@ def _require_prepared_unexpired(record: PreparedMutationRecord, now: datetime) -
         raise PermissionError("prepared_mutation_expired")
 
 
+def _require_execution_order(
+    record: PreparedMutationRecord,
+    *,
+    executed_at: datetime,
+    now: datetime,
+) -> None:
+    if executed_at < record.created_at:
+        raise PermissionError("prepared_mutation_execution_before_creation")
+    if executed_at >= record.expires_at:
+        raise PermissionError("prepared_mutation_execution_at_or_after_expiry")
+    if executed_at > now:
+        raise PermissionError("prepared_mutation_execution_in_future")
+
+
 def _insert_lan_session_if_current(
     tx: UnitOfWorkProtocol,
     *,
@@ -470,27 +484,47 @@ class SqlPreparedMutationRepository:
     async def insert_once_in_uow(
         self,
         record: PreparedMutationRecord,
+        *,
+        now: datetime,
     ) -> PreparedMutationRecord:
         if type(record) is not PreparedMutationRecord:
             raise TypeError("prepared mutation record must be exact")
+        now = _require_datetime(now, "prepared mutation observation time")
+        _require_prepared_unexpired(record, now)
         changed = await self._uow.run_sync(lambda tx: _insert_prepared(tx, record))
         if changed == 1:
             return record
         if changed != 0:
             raise RuntimeError("prepared_mutation_insert_lost_ownership")
         try:
-            existing = await self.lock_by_scope(record.admin_session_id, record.idempotency_key)
+            existing = await self._lock_by_scope_raw(
+                record.admin_session_id,
+                record.idempotency_key,
+            )
         except KeyError:
             try:
-                await self.lock_by_proposal(record.proposal_id)
+                await self._lock_by_proposal_raw(record.proposal_id)
             except KeyError:
                 raise PermissionError("prepared_mutation_scope_conflict") from None
             raise PermissionError("prepared_mutation_proposal_conflict") from None
         if existing != record:
             raise PermissionError("prepared_mutation_scope_conflict")
+        _require_prepared_unexpired(existing, now)
         return existing
 
     async def lock_by_scope(
+        self,
+        admin_session_id: UUID,
+        idempotency_key: UUID,
+        *,
+        now: datetime,
+    ) -> PreparedMutationRecord:
+        now = _require_datetime(now, "prepared mutation observation time")
+        record = await self._lock_by_scope_raw(admin_session_id, idempotency_key)
+        _require_prepared_unexpired(record, now)
+        return record
+
+    async def _lock_by_scope_raw(
         self,
         admin_session_id: UUID,
         idempotency_key: UUID,
@@ -510,7 +544,18 @@ class SqlPreparedMutationRepository:
             raise KeyError((admin_session_id, idempotency_key))
         return _prepared_from_row(row)
 
-    async def lock_by_proposal(self, proposal_id: UUID) -> PreparedMutationRecord:
+    async def lock_by_proposal(
+        self,
+        proposal_id: UUID,
+        *,
+        now: datetime,
+    ) -> PreparedMutationRecord:
+        now = _require_datetime(now, "prepared mutation observation time")
+        record = await self._lock_by_proposal_raw(proposal_id)
+        _require_prepared_unexpired(record, now)
+        return record
+
+    async def _lock_by_proposal_raw(self, proposal_id: UUID) -> PreparedMutationRecord:
         _require_uuid(proposal_id, "proposal id")
         row = await self._uow.run_sync(
             lambda tx: _row_dict(
@@ -534,7 +579,7 @@ class SqlPreparedMutationRepository:
     ) -> PreparedMutationRecord:
         _require_uuid(prepared_mutation_id, "prepared mutation id")
         now = _require_datetime(now, "prepared mutation observation time")
-        record = await self.lock_by_scope(admin_session_id, idempotency_key)
+        record = await self._lock_by_scope_raw(admin_session_id, idempotency_key)
         if record.id != prepared_mutation_id:
             raise PermissionError("prepared_mutation_scope_conflict")
         _require_prepared_unexpired(record, now)
@@ -617,11 +662,14 @@ class SqlPreparedMutationRepository:
         now = _require_datetime(now, "prepared mutation observation time")
         current = await self._lock(prepared_mutation_id)
         _require_prepared_unexpired(current, now)
+        _require_execution_order(current, executed_at=executed_at, now=now)
         if current.state == "executed":
             if current.grant_id != grant_id:
                 raise PermissionError("prepared_mutation_grant_mismatch")
             if current.receipt_id != receipt_id:
                 raise PermissionError("prepared_mutation_receipt_mismatch")
+            if current.executed_at != executed_at:
+                raise PermissionError("prepared_mutation_execution_mismatch")
             await self._require_receipt_bound(current, grant_id, receipt_id)
             return current
         if current.state not in {"open", "external_pending"}:

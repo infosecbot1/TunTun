@@ -88,7 +88,9 @@ def upgrade() -> None:
         sa.CheckConstraint(f"created_at {_UTC} AND expires_at {_UTC}"),
         sa.CheckConstraint(f"executed_at IS NULL OR executed_at {_UTC}"),
         sa.CheckConstraint("expires_at > created_at"),
-        sa.CheckConstraint("executed_at IS NULL OR executed_at >= created_at"),
+        sa.CheckConstraint(
+            "executed_at IS NULL OR (executed_at >= created_at AND executed_at < expires_at)"
+        ),
         sa.CheckConstraint(
             "(state='open' AND grant_id IS NULL AND claim_id IS NULL "
             "AND provider_name IS NULL AND receipt_id IS NULL AND executed_at IS NULL) OR "

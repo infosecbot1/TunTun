@@ -816,6 +816,35 @@ def test_0008_owner_auth_tables_fail_closed_on_false_shapes(
         )
         _assert_integrity_error(
             connection,
+            prepared_sql,
+            (
+                str(_uuid(3003)),
+                str(seed.admin_session_id),
+                str(seed.second_proposal_id),
+                str(_uuid(3099)),
+                1,
+                1,
+                1,
+                "loopback",
+                None,
+                "owner-auth-test",
+                b"h" * 32,
+                b"d" * 32,
+                b"n" * 24,
+                b"w" * 48,
+                "owner-auth-root",
+                "executed",
+                str(seed.grant_id),
+                None,
+                None,
+                str(seed.receipt_id),
+                _NOW_TEXT,
+                _LATER_TEXT,
+                _LATER_TEXT,
+            ),
+        )
+        _assert_integrity_error(
+            connection,
             lan_origin_sql,
             (2, 1, "enabled", "{}", "b" * 64, _NOW_TEXT, None, None),
         )
@@ -894,11 +923,12 @@ async def test_prepared_mutation_repository_round_trips_and_rolls_back(
         with pytest.raises(RuntimeError, match="force_rollback"):
             async with factory() as uow:
                 prepared_mutations = _prepared_mutations(uow)
-                assert await prepared_mutations.insert_once_in_uow(record) == record
+                assert await prepared_mutations.insert_once_in_uow(record, now=_NOW) == record
                 assert (
                     await prepared_mutations.lock_by_scope(
                         record.admin_session_id,
                         record.idempotency_key,
+                        now=_NOW,
                     )
                     == record
                 )
@@ -909,15 +939,19 @@ async def test_prepared_mutation_repository_round_trips_and_rolls_back(
                 await _prepared_mutations(uow).lock_by_scope(
                     record.admin_session_id,
                     record.idempotency_key,
+                    now=_NOW,
                 )
             await uow.rollback()
 
         async with factory() as uow:
-            assert await _prepared_mutations(uow).insert_once_in_uow(record) == record
+            assert await _prepared_mutations(uow).insert_once_in_uow(record, now=_NOW) == record
             await uow.commit()
 
         async with factory() as uow:
-            assert await _prepared_mutations(uow).lock_by_proposal(record.proposal_id) == record
+            assert (
+                await _prepared_mutations(uow).lock_by_proposal(record.proposal_id, now=_NOW)
+                == record
+            )
             await uow.rollback()
     finally:
         await factory.aclose()
@@ -936,12 +970,12 @@ async def test_prepared_mutation_repository_enforces_scope_and_transitions(
     conflict = _prepared(seed, proposal_id=seed.second_proposal_id)
     try:
         async with factory() as uow:
-            await _prepared_mutations(uow).insert_once_in_uow(record)
+            await _prepared_mutations(uow).insert_once_in_uow(record, now=_NOW)
             await uow.commit()
 
         async with factory() as uow:
             with pytest.raises(PermissionError, match="prepared_mutation_scope_conflict"):
-                await _prepared_mutations(uow).insert_once_in_uow(conflict)
+                await _prepared_mutations(uow).insert_once_in_uow(conflict, now=_NOW)
             await uow.rollback()
 
         async with factory() as uow:
@@ -965,7 +999,7 @@ async def test_prepared_mutation_repository_enforces_scope_and_transitions(
                 seed.grant_id,
                 seed.receipt_id,
                 _NOW + timedelta(seconds=10),
-                now=_NOW,
+                now=_NOW + timedelta(seconds=10),
             )
             assert executed.state == "executed"
             assert executed.receipt_id == seed.receipt_id
@@ -978,7 +1012,7 @@ async def test_prepared_mutation_repository_enforces_scope_and_transitions(
                     _uuid(1999),
                     seed.receipt_id,
                     _NOW + timedelta(seconds=11),
-                    now=_NOW,
+                    now=_NOW + timedelta(seconds=11),
                 )
             await uow.rollback()
     finally:
@@ -1002,12 +1036,15 @@ async def test_prepared_mutation_repository_reports_proposal_collision_explicitl
     )
     try:
         async with factory() as uow:
-            await _prepared_mutations(uow).insert_once_in_uow(record)
+            await _prepared_mutations(uow).insert_once_in_uow(record, now=_NOW)
             await uow.commit()
 
         async with factory() as uow:
             with pytest.raises(PermissionError, match="prepared_mutation_proposal_conflict"):
-                await _prepared_mutations(uow).insert_once_in_uow(same_proposal_different_scope)
+                await _prepared_mutations(uow).insert_once_in_uow(
+                    same_proposal_different_scope,
+                    now=_NOW,
+                )
             await uow.rollback()
 
         assert _prepared_state(migrated_database.engine, record.id) == (
@@ -1018,6 +1055,85 @@ async def test_prepared_mutation_repository_reports_proposal_collision_explicitl
             None,
             None,
         )
+    finally:
+        await factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_prepared_mutation_repository_rejects_expired_exact_insert_replay(
+    migrated_database: Any,
+) -> None:
+    seed = _seed_owner_auth_rows(migrated_database.engine)
+    factory = AsyncUnitOfWorkFactory(
+        migrated_database.engine,
+        owner_auth_repository_facades(),
+    )
+    record = _prepared(seed, expires_at=_NOW + timedelta(seconds=1))
+    try:
+        async with factory() as uow:
+            await _prepared_mutations(uow).insert_once_in_uow(record, now=_NOW)
+            await uow.commit()
+
+        async with factory() as uow:
+            with pytest.raises(PermissionError, match="prepared_mutation_expired"):
+                await _prepared_mutations(uow).insert_once_in_uow(
+                    record,
+                    now=_NOW + timedelta(seconds=2),
+                )
+            await uow.rollback()
+    finally:
+        await factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_prepared_mutation_repository_lock_by_scope_rejects_expired_record(
+    migrated_database: Any,
+) -> None:
+    seed = _seed_owner_auth_rows(migrated_database.engine)
+    factory = AsyncUnitOfWorkFactory(
+        migrated_database.engine,
+        owner_auth_repository_facades(),
+    )
+    record = _prepared(seed, expires_at=_NOW + timedelta(seconds=1))
+    try:
+        async with factory() as uow:
+            await _prepared_mutations(uow).insert_once_in_uow(record, now=_NOW)
+            await uow.commit()
+
+        async with factory() as uow:
+            with pytest.raises(PermissionError, match="prepared_mutation_expired"):
+                await _prepared_mutations(uow).lock_by_scope(
+                    record.admin_session_id,
+                    record.idempotency_key,
+                    now=_NOW + timedelta(seconds=2),
+                )
+            await uow.rollback()
+    finally:
+        await factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_prepared_mutation_repository_lock_by_proposal_rejects_expired_record(
+    migrated_database: Any,
+) -> None:
+    seed = _seed_owner_auth_rows(migrated_database.engine)
+    factory = AsyncUnitOfWorkFactory(
+        migrated_database.engine,
+        owner_auth_repository_facades(),
+    )
+    record = _prepared(seed, expires_at=_NOW + timedelta(seconds=1))
+    try:
+        async with factory() as uow:
+            await _prepared_mutations(uow).insert_once_in_uow(record, now=_NOW)
+            await uow.commit()
+
+        async with factory() as uow:
+            with pytest.raises(PermissionError, match="prepared_mutation_expired"):
+                await _prepared_mutations(uow).lock_by_proposal(
+                    record.proposal_id,
+                    now=_NOW + timedelta(seconds=2),
+                )
+            await uow.rollback()
     finally:
         await factory.aclose()
 
@@ -1039,7 +1155,7 @@ async def test_prepared_mutation_repository_rejects_unbound_external_claims(
     record = _prepared(seed)
     try:
         async with factory() as uow:
-            await _prepared_mutations(uow).insert_once_in_uow(record)
+            await _prepared_mutations(uow).insert_once_in_uow(record, now=_NOW)
             await uow.commit()
 
         _apply_claim_authority_case(migrated_database.engine, seed, case)
@@ -1081,7 +1197,7 @@ async def test_prepared_mutation_repository_accepts_bound_in_flight_external_cla
     record = _prepared(seed)
     try:
         async with factory() as uow:
-            await _prepared_mutations(uow).insert_once_in_uow(record)
+            await _prepared_mutations(uow).insert_once_in_uow(record, now=_NOW)
             await uow.commit()
 
         _mark_claim_in_flight(migrated_database.engine, seed, state)
@@ -1117,7 +1233,7 @@ async def test_prepared_mutation_repository_rejects_expired_require_replay(
     )
     try:
         async with factory() as uow:
-            await _prepared_mutations(uow).insert_once_in_uow(record)
+            await _prepared_mutations(uow).insert_once_in_uow(record, now=record.created_at)
             await uow.commit()
 
         async with factory() as uow:
@@ -1149,7 +1265,7 @@ async def test_prepared_mutation_repository_rejects_expired_external_pending(
     )
     try:
         async with factory() as uow:
-            await _prepared_mutations(uow).insert_once_in_uow(record)
+            await _prepared_mutations(uow).insert_once_in_uow(record, now=record.created_at)
             await uow.commit()
 
         async with factory() as uow:
@@ -1191,7 +1307,7 @@ async def test_prepared_mutation_repository_rejects_expired_direct_execute(
     )
     try:
         async with factory() as uow:
-            await _prepared_mutations(uow).insert_once_in_uow(record)
+            await _prepared_mutations(uow).insert_once_in_uow(record, now=record.created_at)
             await uow.commit()
 
         async with factory() as uow:
@@ -1202,6 +1318,86 @@ async def test_prepared_mutation_repository_rejects_expired_direct_execute(
                     seed.receipt_id,
                     _NOW,
                     now=_NOW,
+                )
+            await uow.rollback()
+
+        assert _prepared_state(migrated_database.engine, record.id) == (
+            "open",
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+    finally:
+        await factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_prepared_mutation_repository_rejects_executed_at_after_now(
+    migrated_database: Any,
+) -> None:
+    seed = _seed_owner_auth_rows(migrated_database.engine)
+    factory = AsyncUnitOfWorkFactory(
+        migrated_database.engine,
+        owner_auth_repository_facades(),
+    )
+    record = _prepared(seed)
+    try:
+        async with factory() as uow:
+            await _prepared_mutations(uow).insert_once_in_uow(record, now=_NOW)
+            await uow.commit()
+
+        async with factory() as uow:
+            with pytest.raises(PermissionError, match="prepared_mutation_execution_in_future"):
+                await _prepared_mutations(uow).mark_executed_in_uow(
+                    record.id,
+                    seed.grant_id,
+                    seed.receipt_id,
+                    _NOW + timedelta(seconds=1),
+                    now=_NOW,
+                )
+            await uow.rollback()
+
+        assert _prepared_state(migrated_database.engine, record.id) == (
+            "open",
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+    finally:
+        await factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_prepared_mutation_repository_rejects_executed_at_at_expiry(
+    migrated_database: Any,
+) -> None:
+    seed = _seed_owner_auth_rows(migrated_database.engine)
+    factory = AsyncUnitOfWorkFactory(
+        migrated_database.engine,
+        owner_auth_repository_facades(),
+    )
+    expires_at = _NOW + timedelta(seconds=5)
+    record = _prepared(seed, expires_at=expires_at)
+    try:
+        async with factory() as uow:
+            await _prepared_mutations(uow).insert_once_in_uow(record, now=_NOW)
+            await uow.commit()
+
+        async with factory() as uow:
+            with pytest.raises(
+                PermissionError,
+                match="prepared_mutation_execution_at_or_after_expiry",
+            ):
+                await _prepared_mutations(uow).mark_executed_in_uow(
+                    record.id,
+                    seed.grant_id,
+                    seed.receipt_id,
+                    expires_at,
+                    now=_NOW + timedelta(seconds=1),
                 )
             await uow.rollback()
 
@@ -1229,7 +1425,7 @@ async def test_prepared_mutation_repository_rejects_terminal_external_claim(
     record = _prepared(seed)
     try:
         async with factory() as uow:
-            await _prepared_mutations(uow).insert_once_in_uow(record)
+            await _prepared_mutations(uow).insert_once_in_uow(record, now=_NOW)
             await uow.commit()
 
         with migrated_database.engine.begin() as connection:
@@ -1274,7 +1470,7 @@ async def test_prepared_mutation_repository_rejects_unbound_receipts_without_mut
     record = _prepared(seed)
     try:
         async with factory() as uow:
-            await _prepared_mutations(uow).insert_once_in_uow(record)
+            await _prepared_mutations(uow).insert_once_in_uow(record, now=_NOW)
             await uow.commit()
 
         async with factory() as uow:
@@ -1284,7 +1480,7 @@ async def test_prepared_mutation_repository_rejects_unbound_receipts_without_mut
                     seed.grant_id,
                     seed.second_receipt_id,
                     _NOW + timedelta(seconds=10),
-                    now=_NOW,
+                    now=_NOW + timedelta(seconds=10),
                 )
             await uow.rollback()
 
@@ -1317,7 +1513,7 @@ async def test_prepared_mutation_repository_rejects_receipt_projection_mismatch(
     record = _prepared(seed)
     try:
         async with factory() as uow:
-            await _prepared_mutations(uow).insert_once_in_uow(record)
+            await _prepared_mutations(uow).insert_once_in_uow(record, now=_NOW)
             await uow.commit()
 
         _apply_receipt_binding_case(migrated_database.engine, seed, case)
@@ -1329,7 +1525,7 @@ async def test_prepared_mutation_repository_rejects_receipt_projection_mismatch(
                     seed.grant_id,
                     seed.receipt_id,
                     _NOW + timedelta(seconds=10),
-                    now=_NOW,
+                    now=_NOW + timedelta(seconds=10),
                 )
             await uow.rollback()
 
@@ -1357,7 +1553,7 @@ async def test_prepared_mutation_repository_requires_external_claim_receipt_bind
     record = _prepared(seed)
     try:
         async with factory() as uow:
-            await _prepared_mutations(uow).insert_once_in_uow(record)
+            await _prepared_mutations(uow).insert_once_in_uow(record, now=_NOW)
             await uow.commit()
 
         async with factory() as uow:
@@ -1380,7 +1576,7 @@ async def test_prepared_mutation_repository_requires_external_claim_receipt_bind
                     seed.grant_id,
                     seed.receipt_id,
                     _NOW + timedelta(seconds=10),
-                    now=_NOW,
+                    now=_NOW + timedelta(seconds=10),
                 )
             await uow.rollback()
 
@@ -1404,7 +1600,7 @@ async def test_prepared_mutation_repository_requires_external_claim_receipt_bind
                     seed.grant_id,
                     seed.receipt_id,
                     _NOW + timedelta(seconds=11),
-                    now=_NOW,
+                    now=_NOW + timedelta(seconds=11),
                 )
             await uow.rollback()
 
@@ -1415,7 +1611,7 @@ async def test_prepared_mutation_repository_requires_external_claim_receipt_bind
                 seed.grant_id,
                 seed.receipt_id,
                 _NOW + timedelta(seconds=12),
-                now=_NOW,
+                now=_NOW + timedelta(seconds=12),
             )
             assert executed.state == "executed"
             assert executed.receipt_id == seed.receipt_id

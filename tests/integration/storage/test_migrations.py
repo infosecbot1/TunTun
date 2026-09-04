@@ -448,6 +448,38 @@ def _seed_0008_external_claim(
     return grant_id, claim_id
 
 
+def _seed_0008_action_receipt(
+    db: sqlcipher3.Connection,
+    *,
+    sequence: int,
+    proposal_id: str,
+    idempotency_key: str,
+) -> str:
+    timestamp = "2026-09-04T12:00:00.000000Z"
+    receipt_id = _owner_auth_uuid(9850 + sequence)
+    db.execute(
+        "INSERT INTO action_receipts "
+        "(id,proposal_id,household_id,action_name,resource_scope,resource_id,"
+        "idempotency_key,outcome,reason_code,receipt_hmac_key_id,receipt_hmac,"
+        "occurred_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            receipt_id,
+            proposal_id,
+            _owner_auth_uuid(9101),
+            "credential.recovery.rotate",
+            f"credential:recovery:{sequence}",
+            None,
+            idempotency_key,
+            "executed",
+            "owner_auth_migration_test",
+            "owner-auth-receipt",
+            b"r" * 32,
+            timestamp,
+        ),
+    )
+    return receipt_id
+
+
 def _seed_0008_prepared_mutation(
     db: sqlcipher3.Connection,
     *,
@@ -1304,6 +1336,73 @@ def test_0008_downgrade_refuses_lan_https_admin_sessions_fail_closed(
             "SELECT access_mode FROM admin_sessions WHERE id=?",
             (admin_session_id,),
         ).fetchone() == ("lan_https",)
+    finally:
+        db.close()
+
+
+def test_0008_prepared_mutations_reject_executed_at_at_expiry(
+    tmp_path: Path,
+) -> None:
+    path = _private_path(tmp_path, "owner-auth-executed-at-expiry.db")
+    config = _config(path)
+    command.upgrade(config, "0008_prepared_mutations")
+    db = open_sqlcipher(path, KEY)
+    try:
+        _seed_0007_admin_session(db, access_mode="loopback")
+        proposal_id, idempotency_key = _seed_0008_action_proposal(db, sequence=7)
+        grant_id, _claim_id = _seed_0008_external_claim(
+            db,
+            sequence=7,
+            proposal_id=proposal_id,
+        )
+        receipt_id = _seed_0008_action_receipt(
+            db,
+            sequence=7,
+            proposal_id=proposal_id,
+            idempotency_key=idempotency_key,
+        )
+        db.commit()
+
+        _assert_integrity_error(
+            db,
+            """INSERT INTO prepared_mutations
+                (id,admin_session_id,proposal_id,idempotency_key,owner_generation,
+                 profile_version,session_version,access_mode,lan_origin_generation,
+                 intent_commitment_key_id,intent_commitment_hmac,display_ciphertext,
+                 display_nonce,wrapped_dek,root_key_id,state,grant_id,claim_id,
+                 provider_name,receipt_id,created_at,expires_at,executed_at)
+                VALUES
+                (:id,:admin_session_id,:proposal_id,:idempotency_key,:owner_generation,
+                 :profile_version,:session_version,:access_mode,:lan_origin_generation,
+                 :intent_commitment_key_id,:intent_commitment_hmac,:display_ciphertext,
+                 :display_nonce,:wrapped_dek,:root_key_id,:state,:grant_id,:claim_id,
+                 :provider_name,:receipt_id,:created_at,:expires_at,:executed_at)""",
+            {
+                "id": _owner_auth_uuid(9907),
+                "admin_session_id": _owner_auth_uuid(9103),
+                "proposal_id": proposal_id,
+                "idempotency_key": idempotency_key,
+                "owner_generation": 1,
+                "profile_version": 1,
+                "session_version": 1,
+                "access_mode": "loopback",
+                "lan_origin_generation": None,
+                "intent_commitment_key_id": "owner-auth-test",
+                "intent_commitment_hmac": b"h" * 32,
+                "display_ciphertext": b"d" * 32,
+                "display_nonce": b"n" * 24,
+                "wrapped_dek": b"w" * 48,
+                "root_key_id": "owner-auth-root",
+                "state": "executed",
+                "grant_id": grant_id,
+                "claim_id": None,
+                "provider_name": None,
+                "receipt_id": receipt_id,
+                "created_at": "2026-09-04T12:00:00.000000Z",
+                "expires_at": "2026-09-04T12:05:00.000000Z",
+                "executed_at": "2026-09-04T12:05:00.000000Z",
+            },
+        )
     finally:
         db.close()
 

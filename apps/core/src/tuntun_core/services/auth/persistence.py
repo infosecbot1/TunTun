@@ -56,15 +56,24 @@ class PreparedMutationRepositoryPort(Protocol):
     async def insert_once_in_uow(
         self,
         record: PreparedMutationRecord,
+        *,
+        now: datetime,
     ) -> PreparedMutationRecord: ...
 
     async def lock_by_scope(
         self,
         admin_session_id: UUID,
         idempotency_key: UUID,
+        *,
+        now: datetime,
     ) -> PreparedMutationRecord: ...
 
-    async def lock_by_proposal(self, proposal_id: UUID) -> PreparedMutationRecord: ...
+    async def lock_by_proposal(
+        self,
+        proposal_id: UUID,
+        *,
+        now: datetime,
+    ) -> PreparedMutationRecord: ...
 
     async def require_for_session(
         self,
