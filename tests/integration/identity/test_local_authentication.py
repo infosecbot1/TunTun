@@ -10,9 +10,12 @@ from tuntun_contracts.base import canonical_bytes, canonical_mapping_bytes
 from tuntun_contracts.commitments import commit_private
 from tuntun_contracts.policy import (
     AssuranceLevel,
+    AuthenticationChallenge,
     AuthenticationRequest,
     AuthenticationResponse,
+    AuthGrant,
 )
+from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
 from tuntun_core.bootstrap.container import (
     build_task1_identity_container,
     build_task1_sqlcipher_uow_factory,
@@ -47,6 +50,14 @@ def test_authentication_migration_installs_local_auth_tables(
         credential_columns = {
             column["name"] for column in sa.inspect(connection).get_columns("auth_credentials")
         }
+        grant_columns = {
+            column["name"]: column
+            for column in sa.inspect(connection).get_columns("authentication_grants")
+        }
+        grant_checks = {
+            item["sqltext"]
+            for item in sa.inspect(connection).get_check_constraints("authentication_grants")
+        }
         session_checks = {
             item["sqltext"]
             for item in sa.inspect(connection).get_check_constraints("admin_sessions")
@@ -60,8 +71,12 @@ def test_authentication_migration_installs_local_auth_tables(
         "throttle_until",
         "last_failed_at",
     } <= credential_columns
+    assert grant_columns["subject_authority_generation"]["nullable"] is False
     assert "verifier_scheme IN ('hmac-sha256','scrypt-sha256-v1')" in credential_checks
     assert "failed_attempts >= 0 AND failed_attempts <= 20" in credential_checks
+    assert (
+        "typeof(subject_authority_generation)='integer' AND subject_authority_generation >= 1"
+    ) in grant_checks
     assert "access_mode IN ('loopback')" in session_checks
 
 
@@ -142,6 +157,76 @@ async def test_local_passkey_grant_is_exact_expiring_and_single_use(
 
 
 @pytest.mark.asyncio
+async def test_local_auth_grant_persists_current_subject_generation_at_issuance(
+    migrated_sqlcipher_engine,
+    clock,
+) -> None:
+    (
+        uow_factory,
+        auth,
+        owner_id,
+        now,
+        _binding_value,
+        challenge,
+    ) = await _start_confirmed_timer_challenge(migrated_sqlcipher_engine, clock)
+    try:
+        with migrated_sqlcipher_engine.engine.begin() as connection:
+            connection.exec_driver_sql(
+                "UPDATE subjects SET authority_generation=2,version=2,updated_at=? WHERE id=?",
+                (utc_storage(now), str(owner_id)),
+            )
+
+        grant = await _verify_confirmed_grant(auth, challenge, now)
+
+        with migrated_sqlcipher_engine.engine.connect() as connection:
+            stored_generation = connection.exec_driver_sql(
+                "SELECT subject_authority_generation FROM authentication_grants WHERE id=?",
+                (str(grant.grant_id),),
+            ).scalar_one()
+        assert stored_generation == 2
+    finally:
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_local_auth_grant_issuance_rejects_inactive_subject_without_verifying_challenge(
+    migrated_sqlcipher_engine,
+    clock,
+) -> None:
+    (
+        uow_factory,
+        auth,
+        owner_id,
+        now,
+        _binding_value,
+        challenge,
+    ) = await _start_confirmed_timer_challenge(migrated_sqlcipher_engine, clock)
+    try:
+        with migrated_sqlcipher_engine.engine.begin() as connection:
+            connection.exec_driver_sql(
+                "UPDATE subjects SET active=0,revoked_at=?,updated_at=? WHERE id=?",
+                (utc_storage(now), utc_storage(now), str(owner_id)),
+            )
+
+        with pytest.raises(PermissionError, match="current_subject_authority_required"):
+            await _verify_confirmed_grant(auth, challenge, now)
+
+        with migrated_sqlcipher_engine.engine.connect() as connection:
+            challenge_state = connection.exec_driver_sql(
+                "SELECT state FROM authentication_challenges WHERE id=?",
+                (str(challenge.challenge_id),),
+            ).scalar_one()
+            grant_count = connection.exec_driver_sql(
+                "SELECT count(*) FROM authentication_grants WHERE challenge_id=?",
+                (str(challenge.challenge_id),),
+            ).scalar_one()
+        assert challenge_state == "open"
+        assert grant_count == 0
+    finally:
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
 async def test_consumed_grant_context_can_be_recovered_after_grant_expiry(
     migrated_sqlcipher_engine,
     clock,
@@ -208,6 +293,137 @@ async def test_consumed_grant_context_can_be_recovered_after_grant_expiry(
             await uow.rollback()
 
         assert recovered == context
+    finally:
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_local_auth_consume_rejects_stale_subject_generation(
+    migrated_sqlcipher_engine,
+    clock,
+) -> None:
+    uow_factory, auth, owner_id, now, binding, challenge = await _start_confirmed_timer_challenge(
+        migrated_sqlcipher_engine, clock
+    )
+    try:
+        grant = await _verify_confirmed_grant(auth, challenge, now)
+        with migrated_sqlcipher_engine.engine.begin() as connection:
+            connection.exec_driver_sql(
+                "UPDATE subjects SET authority_generation=authority_generation+1,"
+                "version=version+1,updated_at=? WHERE id=?",
+                (utc_storage(now), str(owner_id)),
+            )
+
+        async with uow_factory() as uow:
+            with pytest.raises(PermissionError, match="current_subject_authority_required"):
+                await auth.consume_in_uow(uow, grant.grant_id, binding)
+            await uow.rollback()
+
+        with migrated_sqlcipher_engine.engine.connect() as connection:
+            consumed_at = connection.exec_driver_sql(
+                "SELECT consumed_at FROM authentication_grants WHERE id=?",
+                (str(grant.grant_id),),
+            ).scalar_one()
+        assert consumed_at is None
+    finally:
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_local_auth_consumed_context_rejects_stale_subject_generation(
+    migrated_sqlcipher_engine,
+    clock,
+) -> None:
+    uow_factory, auth, owner_id, now, binding, challenge = await _start_confirmed_timer_challenge(
+        migrated_sqlcipher_engine, clock
+    )
+    try:
+        grant = await _verify_confirmed_grant(auth, challenge, now)
+
+        async with uow_factory() as uow:
+            await auth.consume_in_uow(uow, grant.grant_id, binding)
+            await uow.commit()
+        with migrated_sqlcipher_engine.engine.begin() as connection:
+            connection.exec_driver_sql(
+                "UPDATE subjects SET authority_generation=authority_generation+1,"
+                "version=version+1,updated_at=? WHERE id=?",
+                (utc_storage(now), str(owner_id)),
+            )
+
+        async with uow_factory() as uow:
+            with pytest.raises(PermissionError, match="current_subject_authority_required"):
+                await auth.require_consumed_context_in_uow(uow, grant.grant_id, binding)
+            await uow.rollback()
+    finally:
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ("consume", "recover"))
+async def test_local_auth_grants_reject_inactive_subject_generation(
+    migrated_sqlcipher_engine,
+    clock,
+    mode: str,
+) -> None:
+    uow_factory, auth, owner_id, now, binding, challenge = await _start_confirmed_timer_challenge(
+        migrated_sqlcipher_engine, clock
+    )
+    try:
+        grant = await _verify_confirmed_grant(auth, challenge, now)
+        if mode == "recover":
+            async with uow_factory() as uow:
+                await auth.consume_in_uow(uow, grant.grant_id, binding)
+                await uow.commit()
+        with migrated_sqlcipher_engine.engine.begin() as connection:
+            connection.exec_driver_sql(
+                "UPDATE subjects SET active=0,revoked_at=?,updated_at=? WHERE id=?",
+                (utc_storage(now), utc_storage(now), str(owner_id)),
+            )
+
+        async with uow_factory() as uow:
+            with pytest.raises(PermissionError, match="current_subject_authority_required"):
+                if mode == "consume":
+                    await auth.consume_in_uow(uow, grant.grant_id, binding)
+                else:
+                    await auth.require_consumed_context_in_uow(uow, grant.grant_id, binding)
+            await uow.rollback()
+    finally:
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ("consume", "recover"))
+@pytest.mark.parametrize("stored_generation", (0, "generation-two"))
+async def test_local_auth_grants_reject_invalid_persisted_generation(
+    migrated_sqlcipher_engine,
+    clock,
+    mode: str,
+    stored_generation: object,
+) -> None:
+    uow_factory, auth, _owner_id, now, binding, challenge = await _start_confirmed_timer_challenge(
+        migrated_sqlcipher_engine, clock
+    )
+    try:
+        grant = await _verify_confirmed_grant(auth, challenge, now)
+        if mode == "recover":
+            async with uow_factory() as uow:
+                await auth.consume_in_uow(uow, grant.grant_id, binding)
+                await uow.commit()
+        with migrated_sqlcipher_engine.engine.begin() as connection:
+            connection.exec_driver_sql("PRAGMA ignore_check_constraints=ON")
+            connection.exec_driver_sql(
+                "UPDATE authentication_grants SET subject_authority_generation=? WHERE id=?",
+                (stored_generation, str(grant.grant_id)),
+            )
+            connection.exec_driver_sql("PRAGMA ignore_check_constraints=OFF")
+
+        async with uow_factory() as uow:
+            with pytest.raises(PermissionError, match="current_subject_authority_required"):
+                if mode == "consume":
+                    await auth.consume_in_uow(uow, grant.grant_id, binding)
+                else:
+                    await auth.require_consumed_context_in_uow(uow, grant.grant_id, binding)
+            await uow.rollback()
     finally:
         await uow_factory.aclose()
 
@@ -1427,6 +1643,73 @@ def _bootstrap(auth: object) -> LocalCredentialBootstrapService:
     if not isinstance(auth, LocalAuthenticationService):
         raise TypeError("local authentication service required for bootstrap")
     return LocalCredentialBootstrapService(auth)
+
+
+async def _start_confirmed_timer_challenge(
+    migrated_sqlcipher_engine,
+    clock,
+) -> tuple[
+    AsyncUnitOfWorkFactory,
+    LocalAuthenticationService,
+    UUID,
+    datetime,
+    ActionBinding,
+    AuthenticationChallenge,
+]:
+    keys = task1_test_identity_keys()
+    household_id = uuid4()
+    owner_id = uuid4()
+    now = clock.now()
+    _seed_subject(
+        migrated_sqlcipher_engine.engine,
+        household_id=household_id,
+        subject_id=owner_id,
+        profile_class="owner",
+        now=now,
+    )
+    uow_factory = build_task1_sqlcipher_uow_factory(
+        migrated_sqlcipher_engine.engine,
+        clock,
+        keys,
+    )
+    auth = build_task1_identity_container(
+        uow_factory,
+        clock,
+        keys,
+    ).identity_services.authentication
+    if not isinstance(auth, LocalAuthenticationService):
+        raise TypeError("local authentication service required")
+    binding = _binding(
+        keys,
+        household_id=household_id,
+        actor_id=owner_id,
+        action_name="timer.create",
+        resource_type="timer",
+        resource_id=uuid4(),
+        parameters={"duration_seconds": 60, "label": "tea"},
+    )
+    challenge = await auth.start(
+        AuthenticationRequest(
+            subject_id=owner_id,
+            binding=binding,
+            requested_assurance=AssuranceLevel.CONFIRMED,
+        )
+    )
+    return uow_factory, auth, owner_id, now, binding, challenge
+
+
+async def _verify_confirmed_grant(
+    auth: LocalAuthenticationService,
+    challenge: AuthenticationChallenge,
+    now: datetime,
+) -> AuthGrant:
+    return await auth.verify(
+        AuthenticationResponse(
+            challenge_id=challenge.challenge_id,
+            response="CONFIRM",
+            occurred_at=now,
+        )
+    )
 
 
 def _seed_subject(

@@ -117,6 +117,7 @@ def upgrade() -> None:
         sa.Column("binding_hmac", sa.LargeBinary, nullable=False),
         sa.Column("assurance", sa.String(32), nullable=False),
         sa.Column("assurance_source", sa.String(32), nullable=False),
+        sa.Column("subject_authority_generation", sa.Integer, nullable=False),
         sa.Column("issued_at", sa.String(27), nullable=False),
         sa.Column("expires_at", sa.String(27), nullable=False),
         sa.Column("consumed_at", sa.String(27)),
@@ -134,6 +135,9 @@ def upgrade() -> None:
         ),
         sa.CheckConstraint(
             "assurance_source IN ('explicit_confirmation','pin','passkey','recovery')"
+        ),
+        sa.CheckConstraint(
+            "typeof(subject_authority_generation)='integer' AND subject_authority_generation >= 1"
         ),
         sa.CheckConstraint(f"issued_at {utc} AND expires_at {utc}"),
         sa.CheckConstraint(f"consumed_at IS NULL OR consumed_at {utc}"),

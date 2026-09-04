@@ -102,6 +102,7 @@ class _GrantState:
     grant_id: UUID
     household_id: UUID
     subject_id: UUID
+    subject_authority_generation: int
     binding: ActionBinding
     binding_hmac_key_id: str
     binding_hmac: bytes
@@ -366,6 +367,7 @@ class LocalAuthenticationService:
         grant = await uow.run_sync(lambda tx: self._load_grant(tx, grant_id))
         if grant is None:
             raise PermissionError("auth_grant_required")
+        await uow.run_sync(lambda tx: _require_grant_subject_current(tx, grant))
         if grant.consumed_at is not None:
             raise PermissionError("auth_grant_already_consumed")
         if grant.expires_at <= now:
@@ -374,15 +376,7 @@ class LocalAuthenticationService:
             self._bindings.require_exact(grant.binding, supplied)
         except PermissionError as exc:
             raise PermissionError("auth_grant_binding_mismatch") from exc
-        changed = await uow.run_sync(
-            lambda tx: (
-                tx.exec_driver_sql(
-                    "UPDATE authentication_grants SET consumed_at=? "
-                    "WHERE id=? AND consumed_at IS NULL",
-                    (utc_storage(now), str(grant_id)),
-                ).rowcount
-            )
-        )
+        changed = await uow.run_sync(lambda tx: _consume_current_grant(tx, grant, now))
         if changed != 1:
             raise PermissionError("auth_grant_already_consumed")
         return AuthContext(
@@ -406,6 +400,7 @@ class LocalAuthenticationService:
         grant = await uow.run_sync(lambda tx: self._load_grant(tx, grant_id))
         if grant is None:
             raise PermissionError("auth_grant_required")
+        await uow.run_sync(lambda tx: _require_grant_subject_current(tx, grant))
         if grant.consumed_at is None:
             raise PermissionError("auth_grant_not_consumed")
         try:
@@ -679,6 +674,11 @@ class LocalAuthenticationService:
         grant: AuthGrant,
         now: datetime,
     ) -> None:
+        subject_authority_generation = _require_current_subject_authority_generation(
+            tx,
+            household_id=challenge.household_id,
+            subject_id=challenge.subject_id,
+        )
         changed = tx.exec_driver_sql(
             "UPDATE authentication_challenges SET state='verified',verified_at=? "
             "WHERE id=? AND state='open'",
@@ -689,8 +689,9 @@ class LocalAuthenticationService:
         tx.exec_driver_sql(
             "INSERT INTO authentication_grants "
             "(id,challenge_id,household_id,subject_id,binding_json,binding_hmac_key_id,"
-            "binding_hmac,assurance,assurance_source,issued_at,expires_at,consumed_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,NULL)",
+            "binding_hmac,assurance,assurance_source,subject_authority_generation,"
+            "issued_at,expires_at,consumed_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
             (
                 str(grant.grant_id),
                 str(challenge.challenge_id),
@@ -701,6 +702,7 @@ class LocalAuthenticationService:
                 challenge.binding_hmac,
                 grant.assurance.value,
                 grant.assurance_source,
+                subject_authority_generation,
                 utc_storage(grant.issued_at),
                 utc_storage(grant.expires_at),
             ),
@@ -879,7 +881,8 @@ class LocalAuthenticationService:
         row = (
             tx.exec_driver_sql(
                 "SELECT id,household_id,subject_id,binding_json,binding_hmac_key_id,"
-                "binding_hmac,assurance,assurance_source,expires_at,consumed_at "
+                "binding_hmac,assurance,assurance_source,subject_authority_generation,"
+                "expires_at,consumed_at "
                 "FROM authentication_grants WHERE id=?",
                 (str(grant_id),),
             )
@@ -1038,6 +1041,7 @@ def _grant_from_row(row: Mapping[str, Any]) -> _GrantState:
         grant_id=_uuid(row["id"], "auth grant id corrupt"),
         household_id=_uuid(row["household_id"], "auth grant household corrupt"),
         subject_id=_uuid(row["subject_id"], "auth grant subject corrupt"),
+        subject_authority_generation=_authority_generation(row["subject_authority_generation"]),
         binding=_binding_from_blob(row["binding_json"]),
         binding_hmac_key_id=str(row["binding_hmac_key_id"]),
         binding_hmac=binding_hmac,
@@ -1146,6 +1150,61 @@ def _require_active_auth_subject(
         raise PermissionError("active_local_auth_subject_required")
     if str(row["profile_class"]) not in {"owner", "adult"}:
         raise PermissionError("adult_local_auth_subject_required")
+
+
+def _require_current_subject_authority_generation(
+    tx: UnitOfWorkProtocol,
+    *,
+    household_id: UUID,
+    subject_id: UUID,
+) -> int:
+    row = (
+        tx.exec_driver_sql(
+            "SELECT active,revoked_at,authority_generation "
+            "FROM subjects WHERE household_id=? AND id=?",
+            (str(household_id), str(subject_id)),
+        )
+        .mappings()
+        .one_or_none()
+    )
+    if row is None or row["active"] != 1 or row["revoked_at"] is not None:
+        raise PermissionError("current_subject_authority_required")
+    return _authority_generation(row["authority_generation"])
+
+
+def _require_grant_subject_current(tx: UnitOfWorkProtocol, grant: _GrantState) -> None:
+    current_generation = _require_current_subject_authority_generation(
+        tx,
+        household_id=grant.household_id,
+        subject_id=grant.subject_id,
+    )
+    if grant.subject_authority_generation != current_generation:
+        raise PermissionError("current_subject_authority_required")
+
+
+def _consume_current_grant(
+    tx: UnitOfWorkProtocol,
+    grant: _GrantState,
+    now: datetime,
+) -> int:
+    _require_grant_subject_current(tx, grant)
+    return int(
+        tx.exec_driver_sql(
+            "UPDATE authentication_grants SET consumed_at=? "
+            "WHERE id=? AND consumed_at IS NULL AND subject_authority_generation=?",
+            (
+                utc_storage(now),
+                str(grant.grant_id),
+                grant.subject_authority_generation,
+            ),
+        ).rowcount
+    )
+
+
+def _authority_generation(value: object) -> int:
+    if type(value) is not int or value < 1:
+        raise PermissionError("current_subject_authority_required")
+    return value
 
 
 async def _deny_challenge(
