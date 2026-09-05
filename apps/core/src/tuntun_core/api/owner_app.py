@@ -1,0 +1,82 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from starlette.types import Receive, Scope, Send
+from tuntun_core.api.middleware import OwnerApiBoundaryConfig, OwnerApiSecurityMiddleware
+from tuntun_core.api.owner_auth import OwnerAuthPorts
+from tuntun_core.api.routes.owner_auth import register_owner_auth_routes
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class OwnerAppDependencies:
+    """Closed dependency set for the Phase 1 loopback owner listener."""
+
+    boundary: OwnerApiBoundaryConfig
+    auth: OwnerAuthPorts
+
+    def __post_init__(self) -> None:
+        if type(self.boundary) is not OwnerApiBoundaryConfig:
+            raise TypeError("owner boundary configuration must be exact")
+        if self.boundary.access_mode != "loopback":
+            raise ValueError("only loopback owner application composition is available")
+        if type(self.auth) is not OwnerAuthPorts:
+            raise TypeError("owner authentication ports must be exact")
+
+
+class OwnerApiApplication:
+    """ASGI facade that cannot bypass the direct-listener security boundary."""
+
+    def __init__(self, dependencies: OwnerAppDependencies) -> None:
+        if type(dependencies) is not OwnerAppDependencies:
+            raise TypeError("owner application dependencies must be exact")
+        inner = FastAPI(
+            title="Tuntun Owner API",
+            version="1.0.0",
+            docs_url=None,
+            redoc_url=None,
+            openapi_url=None,
+        )
+        inner.router.redirect_slashes = False
+        inner.state.owner_access_mode = dependencies.boundary.access_mode
+        inner.state.owner_auth_ports = dependencies.auth
+        inner.add_exception_handler(RequestValidationError, _validation_error_handler)
+        register_owner_auth_routes(inner)
+
+        self._inner = inner
+        self._boundary = OwnerApiSecurityMiddleware(inner, dependencies.boundary)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        await self._boundary(scope, receive, send)
+
+    def openapi(self) -> dict[str, Any]:
+        """Expose schema generation without publishing an HTTP schema route."""
+
+        return self._inner.openapi()
+
+
+async def _validation_error_handler(
+    request: Request,
+    exc: Exception,
+) -> JSONResponse:
+    del request, exc
+    return JSONResponse(
+        {"status": "invalid"},
+        status_code=422,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+def create_owner_app(dependencies: OwnerAppDependencies) -> OwnerApiApplication:
+    return OwnerApiApplication(dependencies)
+
+
+__all__ = (
+    "OwnerApiApplication",
+    "OwnerAppDependencies",
+    "create_owner_app",
+)
