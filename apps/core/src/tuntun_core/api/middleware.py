@@ -12,17 +12,30 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 OwnerAccessMode = Literal["loopback", "lan_https"]
 
 _MAX_JSON_BODY_BYTES: Final = 1024 * 1024
-_SAFE_METHODS: Final = frozenset({"GET", "HEAD"})
-_ALLOWED_METHODS: Final = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"})
+_SAFE_METHODS: Final = frozenset({"GET"})
+_ALLOWED_METHODS: Final = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE"})
 _FORBIDDEN_PROXY_HEADERS: Final = frozenset({b"forwarded", b"x-real-ip"})
 _WEBSOCKET_POLICY_CLOSE_CODE: Final = 1008
-_HTTP_RESPONSE_STATUS_MIN: Final = 100
+_HTTP_RESPONSE_STATUS_MIN: Final = 200
 _HTTP_RESPONSE_STATUS_MAX: Final = 599
 _LAN_SESSION_COOKIE_NAME: Final = "tuntun_session"
+_LAN_SESSION_COOKIE_PATH: Final = "/api/v1"
 _RFC1918_NETWORKS: Final = (
     ip_network("10.0.0.0/8"),
     ip_network("172.16.0.0/12"),
     ip_network("192.168.0.0/16"),
+)
+_FORBIDDEN_RESPONSE_HEADERS: Final = frozenset(
+    {
+        b"connection",
+        b"keep-alive",
+        b"proxy-authenticate",
+        b"proxy-authorization",
+        b"te",
+        b"trailer",
+        b"transfer-encoding",
+        b"upgrade",
+    }
 )
 _SECURITY_HEADERS: Final[tuple[tuple[bytes, bytes], ...]] = (
     (
@@ -208,7 +221,7 @@ class OwnerApiSecurityMiddleware:
             await _send_json_error(send, status=400, body=b'{"status":"invalid_transport"}')
             return
 
-        replay_receive = _replay_receive(buffered.messages)
+        replay_receive = _replay_receive(buffered.messages, receive)
         path = scope.get("path")
         owner_api_response = type(path) is str and (
             path == "/api/v1" or path.startswith("/api/v1/")
@@ -332,7 +345,7 @@ class OwnerApiSecurityMiddleware:
             return False
         if self._config.access_mode == "loopback":
             return address.is_loopback
-        return _is_private_lan_or_loopback(address)
+        return _is_rfc1918_ipv4_peer(address)
 
 
 def _published_or_unpublished_protocol_error(
@@ -377,12 +390,16 @@ def _ip_literal(value: str) -> IPv4Address | IPv6Address | None:
         return None
 
 
-def _is_private_lan_or_loopback(address: IPv4Address | IPv6Address) -> bool:
-    if address.is_loopback:
-        return True
-    if isinstance(address, IPv4Address):
-        return any(address in network for network in _RFC1918_NETWORKS)
-    return address.is_private or address.is_link_local
+def _is_rfc1918_ipv4_peer(address: IPv4Address | IPv6Address) -> bool:
+    return (
+        isinstance(address, IPv4Address)
+        and not address.is_loopback
+        and not address.is_link_local
+        and not address.is_multicast
+        and not address.is_reserved
+        and not address.is_unspecified
+        and any(address in network for network in _RFC1918_NETWORKS)
+    )
 
 
 def _validated_headers(value: object) -> list[tuple[bytes, bytes]] | None:
@@ -487,14 +504,14 @@ async def _read_bounded_request(
             return _BufferedRequest(messages=tuple(messages), body_bytes=total)
 
 
-def _replay_receive(messages: tuple[Message, ...]) -> Receive:
+def _replay_receive(messages: tuple[Message, ...], upstream_receive: Receive) -> Receive:
     pending = iter(messages)
 
     async def receive() -> Message:
         try:
             return next(pending)
         except StopIteration:
-            return {"type": "http.disconnect"}
+            return await upstream_receive()
 
     return receive
 
@@ -516,6 +533,8 @@ def _protected_response_headers(
             return None
         normalized_name = _canonical_header_name(name)
         if normalized_name is None:
+            return None
+        if normalized_name in _FORBIDDEN_RESPONSE_HEADERS:
             return None
         if normalized_name == b"set-cookie":
             if (
@@ -584,7 +603,7 @@ def _lan_cookie_is_hardened(value: bytes) -> bool:
     return (
         {"secure", "httponly"} <= flags
         and attributes.get("samesite") == "strict"
-        and attributes.get("path") == "/"
+        and attributes.get("path") == _LAN_SESSION_COOKIE_PATH
         and "domain" not in attributes
     )
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from typing import Literal, cast
 
@@ -7,6 +8,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
+from starlette.responses import StreamingResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from tuntun_core.api.middleware import OwnerApiBoundaryConfig, OwnerApiSecurityMiddleware
 
@@ -284,6 +286,38 @@ async def test_lan_boundary_requires_https_and_exact_host() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "client",
+    (
+        ("127.0.0.1", 42_000),
+        ("::1", 42_000),
+        ("fd00::1", 42_000),
+        ("fe80::1", 42_000),
+        ("169.254.1.5", 42_000),
+        ("192.0.2.10", 42_000),
+    ),
+)
+async def test_lan_boundary_accepts_only_exact_rfc1918_ipv4_peers(
+    client: tuple[str, int],
+) -> None:
+    app = _wrapped_app(
+        access_mode="lan_https",
+        allowed_host="tuntun.home.arpa:8443",
+        allowed_origin="https://tuntun.home.arpa:8443",
+    )
+
+    response = await _request(
+        app,
+        "GET",
+        url="https://tuntun.home.arpa:8443/api/v1/probe",
+        client=client,
+    )
+
+    assert response.status_code == 403
+    assert response.json() == {"status": "forbidden"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "header",
     (
         "Forwarded",
@@ -335,6 +369,31 @@ async def test_safe_request_rejects_a_present_foreign_origin() -> None:
     )
 
     assert response.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_head_requests_are_rejected_before_inner_dispatch() -> None:
+    calls: list[str] = []
+
+    async def inner(scope: Scope, receive: Receive, send: Send) -> None:
+        _ = (scope, receive)
+        calls.append("dispatched")
+        await send({"type": "http.response.start", "status": 204, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+
+    sent, raised = await _invoke_scope_capturing_exception(
+        _wrapped_custom_app(inner),
+        scope=_owner_http_scope(
+            [(b"host", b"127.0.0.1:8765")],
+            method="HEAD",
+        ),
+        incoming=[{"type": "http.request", "body": b"", "more_body": False}],
+    )
+
+    assert raised is None
+    assert calls == []
+    assert _response_status(sent) == 405
+    assert _response_body(sent) == b'{"status":"method_not_allowed"}'
 
 
 @pytest.mark.asyncio
@@ -527,6 +586,7 @@ async def test_loopback_boundary_rejects_every_downstream_cookie() -> None:
 @pytest.mark.parametrize(
     "cookie",
     (
+        "tuntun_session=opaque; Path=/; Secure; HttpOnly; SameSite=Strict",
         "owner=secret; Path=/; HttpOnly; SameSite=Strict",
         "owner=secret; Path=/; Secure; SameSite=Strict",
         "owner=secret; Path=/; Secure; HttpOnly; SameSite=Lax",
@@ -581,7 +641,7 @@ async def test_lan_boundary_rejects_hardened_cookie_with_unplanned_name(
 
 @pytest.mark.asyncio
 async def test_lan_boundary_preserves_only_host_scoped_hardened_cookie() -> None:
-    cookie = "tuntun_session=opaque; Path=/; Secure; HttpOnly; SameSite=Strict"
+    cookie = "tuntun_session=opaque; Path=/api/v1; Secure; HttpOnly; SameSite=Strict"
     response = await _request(
         _wrapped_custom_app(
             _cookie_app(cookie),
@@ -741,6 +801,74 @@ async def test_response_start_status_must_be_exact_http_int(status: object) -> N
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status", (100, 101, 103, 199))
+async def test_response_start_rejects_informational_statuses(status: int) -> None:
+    sent, raised = await _invoke_raw_capturing_exception(
+        _raw_message_app(
+            [
+                {
+                    "type": "http.response.start",
+                    "status": status,
+                    "headers": [(b"x-attacker", b"leak")],
+                },
+                {"type": "http.response.body", "body": b"leak", "more_body": False},
+            ]
+        ),
+        headers=[
+            (b"host", b"127.0.0.1:8765"),
+            (b"origin", b"http://127.0.0.1:8765"),
+            (b"content-length", b"2"),
+        ],
+        incoming=[{"type": "http.request", "body": b"{}", "more_body": False}],
+    )
+
+    assert raised is None
+    _assert_unsafe_response_without_attacker_headers(sent)
+    assert b"leak" not in _response_body(sent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "header",
+    (
+        b"connection",
+        b"upgrade",
+        b"transfer-encoding",
+        b"te",
+        b"trailer",
+        b"keep-alive",
+        b"proxy-authenticate",
+        b"proxy-authorization",
+    ),
+)
+async def test_response_headers_reject_hop_by_hop_or_upgrade_controls(
+    header: bytes,
+) -> None:
+    sent, raised = await _invoke_raw_capturing_exception(
+        _raw_message_app(
+            [
+                {
+                    "type": "http.response.start",
+                    "status": 200,
+                    "headers": [(b"x-attacker", b"leak"), (header, b"upgrade")],
+                },
+                {"type": "http.response.body", "body": b"leak", "more_body": False},
+            ]
+        ),
+        headers=[
+            (b"host", b"127.0.0.1:8765"),
+            (b"origin", b"http://127.0.0.1:8765"),
+            (b"content-length", b"2"),
+        ],
+        incoming=[{"type": "http.request", "body": b"{}", "more_body": False}],
+    )
+
+    assert raised is None
+    _assert_unsafe_response_without_attacker_headers(sent)
+    assert b"leak" not in _response_body(sent)
+
+
+@pytest.mark.asyncio
 async def test_inner_exception_before_response_start_becomes_generic_error() -> None:
     sent, raised = await _invoke_raw_capturing_exception(
         _raw_message_app([], error_after_messages=RuntimeError("secret leak")),
@@ -870,6 +998,64 @@ async def test_streaming_response_chunks_are_forwarded_without_full_buffering() 
         incoming=[{"type": "http.request", "body": b"{}", "more_body": False}],
     )
 
+    assert _response_status(sent) == 200
+    assert _response_body(sent) == b"data: one\n\ndata: two\n\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "asgi_version",
+    (
+        {},
+        {"version": "3.0", "spec_version": "2.0"},
+        {"version": "3.0", "spec_version": "2.4"},
+    ),
+)
+async def test_real_streaming_response_waits_for_actual_disconnect(
+    asgi_version: dict[str, str],
+) -> None:
+    inner = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    yielded: list[str] = []
+
+    @inner.get("/api/v1/status/events")
+    async def events() -> StreamingResponse:
+        async def body() -> AsyncIterator[bytes]:
+            yielded.append("one")
+            yield b"data: one\n\n"
+            await asyncio.sleep(0)
+            yielded.append("two")
+            yield b"data: two\n\n"
+
+        return StreamingResponse(body(), media_type="text/event-stream")
+
+    request_sent = False
+    real_disconnect = asyncio.Event()
+    sent: list[Message] = []
+
+    async def receive() -> Message:
+        nonlocal request_sent
+        if not request_sent:
+            request_sent = True
+            return {"type": "http.request", "body": b"", "more_body": False}
+        await real_disconnect.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    scope = _owner_http_scope(
+        [(b"host", b"127.0.0.1:8765")],
+        method="GET",
+        path="/api/v1/status/events",
+    )
+    scope["asgi"] = asgi_version
+
+    await asyncio.wait_for(
+        _wrapped_custom_app(inner)(scope, receive, send),
+        timeout=1.0,
+    )
+
+    assert yielded == ["one", "two"]
     assert _response_status(sent) == 200
     assert _response_body(sent) == b"data: one\n\ndata: two\n\n"
 
