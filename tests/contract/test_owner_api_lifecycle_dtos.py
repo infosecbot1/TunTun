@@ -168,6 +168,7 @@ def _audit_summary_payload() -> dict[str, object]:
 def _backup_summary_payload() -> dict[str, object]:
     return {
         "backup_handle": "backh_v1_0123456789abcdef",
+        "confirmation_label": "backup-2026-08-27",
         "state": "available",
         "created_at": _aware(),
         "completed_at": _aware(60),
@@ -231,7 +232,6 @@ def _valid_payloads() -> dict[str, dict[str, object]]:
         },
         "BackupVerifyRequest": {
             **_mutation_base(),
-            "backup_handle": "backh_v1_0123456789abcdef",
         },
         "BackupVerificationView": {
             "backup_handle": "backh_v1_0123456789abcdef",
@@ -243,8 +243,7 @@ def _valid_payloads() -> dict[str, dict[str, object]]:
         },
         "BackupRestoreRequest": {
             **_mutation_base(),
-            "backup_handle": "backh_v1_0123456789abcdef",
-            "restore_acknowledged": True,
+            "exact_label": "backup-2026-08-27",
         },
     }
 
@@ -398,14 +397,6 @@ def test_lifecycle_dtos_use_versioned_opaque_handles_not_raw_uuids() -> None:
             dtos.BackupSummaryView,
             {**_backup_summary_payload(), "backup_handle": backup_handle},
         )
-        _assert_rejects_payload(
-            dtos.BackupVerifyRequest,
-            {**_valid_payloads()["BackupVerifyRequest"], "backup_handle": backup_handle},
-        )
-        _assert_rejects_payload(
-            dtos.BackupRestoreRequest,
-            {**_valid_payloads()["BackupRestoreRequest"], "backup_handle": backup_handle},
-        )
 
     for cursor in (raw_uuid, "cursor_0123456789abcdef", "curh_v2_0123456789abcdef"):
         _assert_rejects_payload(
@@ -552,6 +543,22 @@ def test_lifecycle_views_reject_inconsistent_integrity_and_lifecycle_state() -> 
             "first_audit_handle": "audh_v1_0123456789abcdef",
         },
     )
+    _assert_rejects_payload(
+        dtos.AuditVerificationView,
+        {
+            **payloads["AuditVerificationView"],
+            "checked_count_band": "single",
+            "last_audit_handle": "audh_v1_0123456789abcdeb",
+        },
+    )
+    _assert_rejects_payload(
+        dtos.AuditVerificationView,
+        {
+            **payloads["AuditVerificationView"],
+            "checked_count_band": "few",
+            "last_audit_handle": "audh_v1_0123456789abcdea",
+        },
+    )
 
     assert dtos.BackupSummaryView.model_validate(_backup_summary_payload())
     assert dtos.BackupSummaryView.model_validate(
@@ -592,6 +599,15 @@ def test_lifecycle_views_reject_inconsistent_integrity_and_lifecycle_state() -> 
             "manifest_hash_hex": None,
         },
     )
+    for state in ("verified", "restore_pending", "restore_running", "restored"):
+        _assert_rejects_payload(
+            dtos.BackupSummaryView,
+            {
+                **_backup_summary_payload(),
+                "state": state,
+                "integrity_state": "failed",
+            },
+        )
     _assert_rejects_payload(
         dtos.BackupVerificationView,
         {**payloads["BackupVerificationView"], "state": "verified", "manifest_hash_hex": None},
@@ -607,11 +623,77 @@ def test_lifecycle_views_reject_inconsistent_integrity_and_lifecycle_state() -> 
         dtos.BackupView,
         {
             **payloads["BackupView"],
-            "integrity_state": "not_verified",
+            "completed_at": _aware(180),
             "verified_at": _aware(120),
         },
     )
     _assert_rejects_payload(
+        dtos.BackupView,
+        {
+            **payloads["BackupView"],
+            "integrity_state": "not_verified",
+            "verified_at": _aware(120),
+        },
+    )
+    for state in ("creating", "verifying", "failed", "expired"):
+        completed_at = None if state in {"creating", "verifying"} else _aware(60)
+        _assert_rejects_payload(
+            dtos.BackupView,
+            {
+                **payloads["BackupView"],
+                "state": state,
+                "completed_at": completed_at,
+                "integrity_state": "not_verified",
+                "manifest_hash_hex": None,
+                "verified_at": None,
+                "restore_available": True,
+            },
+        )
+
+
+def test_backup_path_is_the_only_request_target_and_restore_requires_exact_label() -> None:
+    dtos = _lifecycle_dtos()
+    payloads = _valid_payloads()
+
+    assert tuple(dtos.BackupVerifyRequest.model_fields) == (
+        "idempotency_key",
+        "step_up_grant_id",
+    )
+    assert tuple(dtos.BackupRestoreRequest.model_fields) == (
+        "idempotency_key",
+        "step_up_grant_id",
+        "exact_label",
+    )
+
+    assert dtos.BackupVerifyRequest.model_validate(payloads["BackupVerifyRequest"])
+    assert dtos.BackupRestoreRequest.model_validate(payloads["BackupRestoreRequest"])
+    for model_name in ("BackupVerifyRequest", "BackupRestoreRequest"):
+        _assert_rejects_payload(
+            getattr(dtos, model_name),
+            {
+                **payloads[model_name],
+                "backup_handle": "backh_v1_differenttarget",
+            },
+        )
+
+    for exact_label in (
+        "",
+        " backup-2026-08-27",
+        "backup-2026-08-27 ",
+        "backup-2026-08-27\n",
+        "archive-2026-08-27",
+        "backup-é",
+        "backup-" + "a" * 122,
+    ):
+        _assert_rejects_payload(
+            dtos.BackupRestoreRequest,
+            {**payloads["BackupRestoreRequest"], "exact_label": exact_label},
+        )
+
+    _assert_rejects_payload(
         dtos.BackupRestoreRequest,
-        {**payloads["BackupRestoreRequest"], "restore_acknowledged": False},
+        {
+            **_mutation_base(),
+            "restore_acknowledged": True,
+        },
     )

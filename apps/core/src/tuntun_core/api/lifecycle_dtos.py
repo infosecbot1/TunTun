@@ -42,6 +42,14 @@ type BackupLifecycleState = Literal[
 ]
 type BackupIntegrityState = Literal["not_verified", "verified", "failed", "unavailable"]
 type BackupCreateScope = Literal["owner_private_data"]
+type BackupConfirmationLabel = Annotated[
+    str,
+    Field(
+        min_length=8,
+        max_length=128,
+        pattern=r"^backup-[A-Za-z0-9][A-Za-z0-9._-]{0,120}$",
+    ),
+]
 type LifecycleCountBand = Literal["none", "single", "few", "many"]
 type LifecycleSizeBand = Literal["empty", "small", "medium", "large"]
 type SafeLifecycleCode = Annotated[
@@ -158,6 +166,10 @@ class AuditVerificationView(LifecycleOwnerApiModel):
             raise ValueError("empty audit verification must not expose audit endpoints")
         if self.checked_count_band != "none" and any(value is None for value in endpoints):
             raise ValueError("non-empty audit verification requires bounded endpoints")
+        if self.checked_count_band == "single" and endpoints[0] != endpoints[1]:
+            raise ValueError("single-event audit verification requires one exact endpoint")
+        if self.checked_count_band in {"few", "many"} and endpoints[0] == endpoints[1]:
+            raise ValueError("multi-event audit verification requires distinct endpoints")
         if self.state == "verified" and self.root_hash_hex is None:
             raise ValueError("verified audit chain requires a root hash summary")
         if self.state == "unavailable" and any(
@@ -175,6 +187,7 @@ class AuditExportRequest(LifecycleBoundMutationRequest):
 
 class BackupSummaryView(LifecycleOwnerApiModel):
     backup_handle: OpaqueBackupHandle
+    confirmation_label: BackupConfirmationLabel
     state: BackupLifecycleState
     created_at: AwareDatetime
     completed_at: AwareDatetime | None
@@ -207,6 +220,11 @@ class BackupSummaryView(LifecycleOwnerApiModel):
             raise ValueError("available or terminal backup state requires completion time")
         if self.integrity_state == "verified" and self.manifest_hash_hex is None:
             raise ValueError("verified backup integrity requires a manifest hash summary")
+        if (
+            self.state in {"verified", "restore_pending", "restore_running", "restored"}
+            and self.integrity_state != "verified"
+        ):
+            raise ValueError("verified or restoring backup requires verified integrity")
         return self
 
 
@@ -227,17 +245,34 @@ class BackupView(BackupSummaryView):
     def backup_detail_summary_is_consistent(self) -> Self:
         if self.verified_at is not None and self.verified_at < self.created_at:
             raise ValueError("backup verification must not precede creation")
+        if (
+            self.verified_at is not None
+            and self.completed_at is not None
+            and self.verified_at < self.completed_at
+        ):
+            raise ValueError("backup verification must not precede completion")
         if self.integrity_state != "verified" and self.verified_at is not None:
             raise ValueError("unverified backup must not carry verification time")
         if self.integrity_state == "verified" and self.verified_at is None:
             raise ValueError("verified backup detail requires verification time")
         if not self.restore_available and self.state in {"restore_pending", "restore_running"}:
             raise ValueError("restore-in-progress backup must remain restore-addressable")
+        restore_addressable_states = {
+            "available",
+            "verified",
+            "restore_pending",
+            "restore_running",
+            "restored",
+        }
+        if self.restore_available and (
+            self.state not in restore_addressable_states or self.integrity_state != "verified"
+        ):
+            raise ValueError("restore-addressable backup requires verified usable state")
         return self
 
 
 class BackupVerifyRequest(LifecycleBoundMutationRequest):
-    backup_handle: OpaqueBackupHandle
+    pass
 
 
 class BackupVerificationView(LifecycleOwnerApiModel):
@@ -256,8 +291,7 @@ class BackupVerificationView(LifecycleOwnerApiModel):
 
 
 class BackupRestoreRequest(LifecycleBoundMutationRequest):
-    backup_handle: OpaqueBackupHandle
-    restore_acknowledged: Literal[True]
+    exact_label: BackupConfirmationLabel
 
 
 LIFECYCLE_DOMAIN_MUTATION_REQUEST_MODELS: Final[tuple[type[LifecycleBoundMutationRequest], ...]] = (
@@ -317,6 +351,7 @@ __all__ = (
     "AuditVerifyRequest",
     "BackupCreateRequest",
     "BackupCreateScope",
+    "BackupConfirmationLabel",
     "BackupIntegrityState",
     "BackupLifecycleState",
     "BackupListView",
