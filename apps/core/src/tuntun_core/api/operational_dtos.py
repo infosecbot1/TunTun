@@ -14,24 +14,47 @@ from tuntun_core.api.dtos import (
 )
 from tuntun_core.offline.prompts import PROMPT_CATALOG_VERSION, PromptLanguage, PromptVersion
 from tuntun_core.offline.prompts import PromptId as OfflinePromptId
+from tuntun_core.services.privacy.component_reconciliation import ACK_NAMES
 
 type AccessMode = Literal["loopback", "lan_https"]
 type DisplayText = Annotated[str, Field(min_length=1, max_length=256)]
 type OfflineCapabilityState = Literal["ready", "privacy_blocked", "unavailable"]
-type PrivacyAcknowledgementComponent = Literal["reachy", "transport", "budget", "audit"]
+type PrivacyAcknowledgementComponent = Literal[
+    "reachy",
+    "stt",
+    "llm",
+    "tts",
+    "outputs",
+    "graph",
+    "ephemeral",
+    "identity_buffers",
+    "admin_cache",
+]
 type PrivacyShieldState = Literal[
     "inactive",
     "active",
     "degraded_local_blocked",
     "failed_local_authority",
 ]
-type ReachyGestureId = Literal["wave", "nod_yes", "shake_no", "look_left", "look_right"]
+type ReachyGestureId = Literal["nod"]
 type ReachyState = Literal["not_configured", "ready", "privacy_blocked", "unavailable", "degraded"]
 
 _PROMPT_CATALOG_VERSION: Final[PromptVersion] = "guest-1"
 
 if PROMPT_CATALOG_VERSION != _PROMPT_CATALOG_VERSION:
     raise RuntimeError("offline_prompt_catalog_version_mismatch")
+if ACK_NAMES != (
+    "reachy",
+    "stt",
+    "llm",
+    "tts",
+    "outputs",
+    "graph",
+    "ephemeral",
+    "identity_buffers",
+    "admin_cache",
+):
+    raise RuntimeError("privacy_acknowledgement_registry_mismatch")
 
 
 def _validate_display_text(value: str) -> str:
@@ -64,6 +87,22 @@ class ReachyView(OperationalRouteModel):
     gesture_tests: Annotated[tuple[ReachyGestureOptionView, ...], Field(min_length=1, max_length=8)]
     updated_at: AwareDatetime
 
+    @model_validator(mode="after")
+    def truthful_state_flags(self) -> Self:
+        expected = {
+            "not_configured": (False, False),
+            "ready": (True, False),
+            "privacy_blocked": (False, True),
+            "unavailable": (False, False),
+            "degraded": (False, False),
+        }[self.state]
+        if (self.ready, self.privacy_blocked) != expected:
+            raise ValueError("Reachy state flags must be truthful")
+        gestures = tuple(option.gesture for option in self.gesture_tests)
+        if len(gestures) != len(set(gestures)):
+            raise ValueError("Reachy gesture options must be unique")
+        return self
+
 
 class GestureTestRequest(BoundMutationRequest):
     pass
@@ -91,21 +130,57 @@ class OfflineCapabilityView(OperationalRouteModel):
     prompt_tests: Annotated[tuple[OfflinePromptOptionView, ...], Field(min_length=1, max_length=12)]
     updated_at: AwareDatetime
 
+    @model_validator(mode="after")
+    def unique_current_prompt_options(self) -> Self:
+        keys = tuple((option.prompt_id, option.language) for option in self.prompt_tests)
+        if len(keys) != len(set(keys)):
+            raise ValueError("offline prompt options must be unique")
+        if any(
+            option.catalog_version != self.prompt_catalog_version for option in self.prompt_tests
+        ):
+            raise ValueError("offline prompt option catalog version mismatch")
+        return self
+
 
 class OfflinePromptTestRequest(BoundMutationRequest):
-    desired_prompt: OfflinePromptSelection
+    pass
 
 
 class PrivacyView(OperationalRouteModel):
     state: PrivacyShieldState
-    capture_blocked: bool
-    cloud_blocked: bool
     local_authority_closed: bool
+    edge_acknowledged: bool
     missing_acknowledgements: Annotated[
         tuple[PrivacyAcknowledgementComponent, ...],
-        Field(max_length=8),
+        Field(max_length=9),
     ] = ()
     updated_at: AwareDatetime
+
+    @model_validator(mode="after")
+    def truthful_state_and_acknowledgements(self) -> Self:
+        selected = set(self.missing_acknowledgements)
+        canonical_missing = tuple(name for name in ACK_NAMES if name in selected)
+        if canonical_missing != self.missing_acknowledgements:
+            raise ValueError("privacy acknowledgement list must be unique and canonical")
+        if self.state == "inactive":
+            if self.local_authority_closed or self.edge_acknowledged or canonical_missing:
+                raise ValueError("inactive privacy state cannot claim blocking acknowledgements")
+            return self
+        if self.state == "failed_local_authority":
+            if self.local_authority_closed or self.edge_acknowledged or canonical_missing:
+                raise ValueError("failed privacy authority cannot claim blocking acknowledgements")
+            return self
+        if not self.local_authority_closed:
+            raise ValueError("active privacy state requires closed local authority")
+        if self.state == "active":
+            if not self.edge_acknowledged or canonical_missing:
+                raise ValueError("active privacy state requires every acknowledgement")
+            return self
+        if not canonical_missing:
+            raise ValueError("degraded privacy state requires a missing acknowledgement")
+        if self.edge_acknowledged is ("reachy" in selected):
+            raise ValueError("Reachy acknowledgement flag contradicts missing acknowledgements")
+        return self
 
 
 class LanHttpsAccessView(OperationalRouteModel):
@@ -139,11 +214,7 @@ class AccessConfigView(OperationalRouteModel):
 
 
 REACHY_GESTURE_TEST_REGISTRY: Final[tuple[ReachyGestureOptionView, ...]] = (
-    ReachyGestureOptionView(gesture="wave", display_text="Wave hello."),
-    ReachyGestureOptionView(gesture="nod_yes", display_text="Nod yes."),
-    ReachyGestureOptionView(gesture="shake_no", display_text="Shake no."),
-    ReachyGestureOptionView(gesture="look_left", display_text="Look left."),
-    ReachyGestureOptionView(gesture="look_right", display_text="Look right."),
+    ReachyGestureOptionView(gesture="nod", display_text="Nod once."),
 )
 
 OFFLINE_PROMPT_TEST_REGISTRY: Final[tuple[OfflinePromptOptionView, ...]] = (

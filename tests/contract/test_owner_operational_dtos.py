@@ -177,10 +177,7 @@ def _valid_payloads(operational_dtos: ModuleType) -> dict[str, dict[str, object]
             "state": "ready",
             "ready": True,
             "privacy_blocked": False,
-            "gesture_tests": (
-                {"gesture": "wave", "display_text": "Wave hello."},
-                {"gesture": "nod_yes", "display_text": "Nod yes."},
-            ),
+            "gesture_tests": ({"gesture": "nod", "display_text": "Nod once."},),
             "updated_at": now,
         },
         "GestureTestRequest": {
@@ -214,16 +211,11 @@ def _valid_payloads(operational_dtos: ModuleType) -> dict[str, dict[str, object]
         "OfflinePromptTestRequest": {
             "idempotency_key": _uuid(103),
             "step_up_grant_id": _uuid(104),
-            "desired_prompt": {
-                "prompt_id": "guest_cloud_stt",
-                "language": "en",
-            },
         },
         "PrivacyView": {
             "state": "active",
-            "capture_blocked": True,
-            "cloud_blocked": True,
             "local_authority_closed": True,
+            "edge_acknowledged": True,
             "missing_acknowledgements": (),
             "updated_at": now,
         },
@@ -386,7 +378,6 @@ def test_operational_mutations_reject_authority_content_and_internal_network_fie
         operational_dtos = _operational_dtos()
     valid_payloads = _valid_payloads(operational_dtos)
     nested_payload_fields = {
-        operational_dtos.OfflinePromptTestRequest: "desired_prompt",
         operational_dtos.AccessConfigPatchRequest: "desired_access",
     }
 
@@ -420,22 +411,16 @@ def test_reachy_gesture_registry_is_closed_bounded_and_not_raw_robot_payloads() 
     operational_dtos = _operational_dtos()
     registry = operational_dtos.REACHY_GESTURE_TEST_REGISTRY
     assert type(registry) is tuple
-    assert tuple(option.gesture for option in registry) == (
-        "wave",
-        "nod_yes",
-        "shake_no",
-        "look_left",
-        "look_right",
-    )
+    assert tuple(option.gesture for option in registry) == ("nod",)
     assert len(registry) == len({option.gesture for option in registry})
 
     valid = _valid_payloads(operational_dtos)["ReachyView"]
     for unsafe_option in (
         {"gesture": "dance", "display_text": "Dance."},
-        {"gesture": "wave", "display_text": ""},
-        {"gesture": "wave", "display_text": "x" * 257},
-        {"gesture": "wave", "display_text": "Move arm\nnow."},
-        {"gesture": "wave", "display_text": "Wave.", "raw_reachy_payload": {}},
+        {"gesture": "nod", "display_text": ""},
+        {"gesture": "nod", "display_text": "x" * 257},
+        {"gesture": "nod", "display_text": "Move arm\nnow."},
+        {"gesture": "nod", "display_text": "Nod.", "raw_reachy_payload": {}},
     ):
         with pytest.raises(ValidationError):
             operational_dtos.ReachyView.model_validate(valid | {"gesture_tests": (unsafe_option,)})
@@ -465,17 +450,68 @@ def test_offline_prompt_registry_is_closed_and_request_cannot_carry_transcripts_
     assert {item.catalog_version for item in registry} == {"guest-1"}
 
     valid = _valid_payloads(operational_dtos)["OfflinePromptTestRequest"]
-    for unsafe_prompt in (
-        {"prompt_id": "guest_cloud_stt", "language": "fr"},
-        {"prompt_id": "shell", "language": "en"},
-        {"prompt_id": "guest_cloud_stt", "language": "en", "prompt_text": "say this"},
-        {"prompt_id": "guest_cloud_stt", "language": "en", "transcript": "yes"},
-        {"prompt_id": "guest_cloud_stt", "language": "en", "registered_asset_id": "x"},
-    ):
+    for unsafe_field in ("desired_prompt", "prompt_id", "language", "prompt_text", "transcript"):
         with pytest.raises(ValidationError):
             operational_dtos.OfflinePromptTestRequest.model_validate(
-                valid | {"desired_prompt": unsafe_prompt}
+                valid | {unsafe_field: "client-controlled"}
             )
+
+
+def test_privacy_view_matches_runtime_acknowledgement_vocabulary_and_truthful_states() -> None:
+    operational_dtos = _operational_dtos()
+    now = datetime(2026, 8, 27, 12, 0, tzinfo=UTC)
+    all_missing = (
+        "reachy",
+        "stt",
+        "llm",
+        "tts",
+        "outputs",
+        "graph",
+        "ephemeral",
+        "identity_buffers",
+        "admin_cache",
+    )
+    degraded = operational_dtos.PrivacyView(
+        state="degraded_local_blocked",
+        local_authority_closed=True,
+        edge_acknowledged=False,
+        missing_acknowledgements=all_missing,
+        updated_at=now,
+    )
+    assert degraded.missing_acknowledgements == all_missing
+
+    for invalid in (
+        {
+            "state": "active",
+            "local_authority_closed": True,
+            "edge_acknowledged": False,
+            "missing_acknowledgements": (),
+            "updated_at": now,
+        },
+        {
+            "state": "degraded_local_blocked",
+            "local_authority_closed": True,
+            "edge_acknowledged": True,
+            "missing_acknowledgements": ("reachy",),
+            "updated_at": now,
+        },
+        {
+            "state": "degraded_local_blocked",
+            "local_authority_closed": True,
+            "edge_acknowledged": True,
+            "missing_acknowledgements": ("stt", "stt"),
+            "updated_at": now,
+        },
+        {
+            "state": "degraded_local_blocked",
+            "local_authority_closed": True,
+            "edge_acknowledged": True,
+            "missing_acknowledgements": ("llm", "stt"),
+            "updated_at": now,
+        },
+    ):
+        with pytest.raises(ValidationError):
+            operational_dtos.PrivacyView.model_validate(invalid)
 
 
 def test_access_config_is_loopback_by_default_and_lan_patch_cannot_express_public_networks() -> (
@@ -545,6 +581,20 @@ def test_operational_views_reject_coercion_naive_times_and_over_bound_collection
 
     with pytest.raises(ValidationError):
         operational_dtos.ReachyView.model_validate(valid_payloads["ReachyView"] | {"ready": 1})
+    with pytest.raises(ValidationError, match="truthful"):
+        operational_dtos.ReachyView.model_validate(
+            valid_payloads["ReachyView"] | {"privacy_blocked": True}
+        )
+    with pytest.raises(ValidationError, match="unique"):
+        operational_dtos.ReachyView.model_validate(
+            valid_payloads["ReachyView"]
+            | {
+                "gesture_tests": (
+                    {"gesture": "nod", "display_text": "Nod once."},
+                    {"gesture": "nod", "display_text": "Nod again."},
+                )
+            }
+        )
     with pytest.raises(ValidationError):
         operational_dtos.PrivacyView.model_validate(
             valid_payloads["PrivacyView"] | {"updated_at": datetime(2026, 8, 27, 12, 0)}
@@ -552,6 +602,10 @@ def test_operational_views_reject_coercion_naive_times_and_over_bound_collection
     with pytest.raises(ValidationError):
         operational_dtos.OfflineCapabilityView.model_validate(
             valid_payloads["OfflineCapabilityView"] | {"prompt_tests": prompt_tests * 7}
+        )
+    with pytest.raises(ValidationError, match="unique"):
+        operational_dtos.OfflineCapabilityView.model_validate(
+            valid_payloads["OfflineCapabilityView"] | {"prompt_tests": prompt_tests * 2}
         )
     with pytest.raises(ValidationError):
         operational_dtos.PrivacyView.model_validate(
