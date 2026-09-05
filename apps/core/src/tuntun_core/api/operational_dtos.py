@@ -132,6 +132,13 @@ class OfflineCapabilityView(OperationalRouteModel):
 
     @model_validator(mode="after")
     def unique_current_prompt_options(self) -> Self:
+        expected_offline_asr_available = {
+            "ready": True,
+            "privacy_blocked": True,
+            "unavailable": False,
+        }[self.state]
+        if self.offline_asr_available is not expected_offline_asr_available:
+            raise ValueError("offline capability state flags must be truthful")
         keys = tuple((option.prompt_id, option.language) for option in self.prompt_tests)
         if len(keys) != len(set(keys)):
             raise ValueError("offline prompt options must be unique")

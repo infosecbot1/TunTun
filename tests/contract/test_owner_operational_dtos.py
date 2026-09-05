@@ -328,6 +328,44 @@ def test_operational_public_dtos_are_strict_frozen_extra_forbid_and_registered()
         operational_dtos.ReachyView.model_validate(valid_payloads["ReachyView"])
 
 
+def test_offline_capability_accepts_truthful_asr_state_matrix() -> None:
+    operational_dtos = _operational_dtos()
+    valid = _valid_payloads(operational_dtos)["OfflineCapabilityView"]
+
+    for state, offline_asr_available in (
+        ("ready", True),
+        ("privacy_blocked", True),
+        ("unavailable", False),
+    ):
+        view = operational_dtos.OfflineCapabilityView.model_validate(
+            valid | {"state": state, "offline_asr_available": offline_asr_available}
+        )
+
+        assert view.state == state
+        assert view.offline_asr_available is offline_asr_available
+
+
+@pytest.mark.parametrize(
+    ("state", "offline_asr_available"),
+    (
+        ("ready", False),
+        ("privacy_blocked", False),
+        ("unavailable", True),
+    ),
+)
+def test_offline_capability_rejects_untruthful_asr_state_matrix(
+    state: str,
+    offline_asr_available: bool,
+) -> None:
+    operational_dtos = _operational_dtos()
+    valid = _valid_payloads(operational_dtos)["OfflineCapabilityView"]
+
+    with pytest.raises(ValidationError, match="truthful"):
+        operational_dtos.OfflineCapabilityView.model_validate(
+            valid | {"state": state, "offline_asr_available": offline_asr_available}
+        )
+
+
 def test_operational_mutations_require_idempotency_and_nullable_step_up_grants() -> None:
     operational_dtos = _operational_dtos()
     ordinary_models = operational_dtos.OPERATIONAL_BOUND_MUTATION_REQUEST_MODELS
