@@ -13,10 +13,22 @@ const token = "t".repeat(43);
 const initialNonce = "n".repeat(43);
 const secondNonce = "o".repeat(43);
 const thirdNonce = "p".repeat(43);
+const baseOrigin = "http://127.0.0.1:8787";
 const idempotencyKey = "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588b";
 const preparedMutationId = "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588c";
 const stepUpGrantId = "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588d";
 const decoder = new TextDecoder();
+type UnsafeRaw = (
+  method: OwnerApiMethod,
+  path: string,
+  body?: unknown,
+  additionalHeaders?: Readonly<Record<string, string>>,
+) => Promise<Response>;
+type UnsafeRequest = <T>(
+  method: OwnerApiMethod,
+  path: string,
+  body?: unknown,
+) => Promise<T>;
 
 function jsonResponse(status: number, value: unknown, nextNonce: string): Response {
   return new Response(JSON.stringify(value), {
@@ -34,7 +46,7 @@ function clientFor(
   proofs: LoopbackProofInput[],
 ): TuntunClient {
   return new TuntunClient({
-    baseOrigin: "http://127.0.0.1:8787",
+    baseOrigin,
     token,
     proofNonce: initialNonce,
     idempotencyKey: () => idempotencyKey,
@@ -63,7 +75,7 @@ describe("TuntunClient", () => {
     expect(
       () =>
         new TuntunClient({
-          baseOrigin: "http://127.0.0.1:8787",
+          baseOrigin,
           token: opaqueToken,
           proofNonce: opaqueNonce,
           signProof: async () => "proof.signature",
@@ -73,7 +85,7 @@ describe("TuntunClient", () => {
     expect(
       () =>
         new TuntunClient({
-          baseOrigin: "http://127.0.0.1:8787",
+          baseOrigin,
           token: "x".repeat(42) + "\n",
           proofNonce: opaqueNonce,
           signProof: async () => "proof.signature",
@@ -86,9 +98,10 @@ describe("TuntunClient", () => {
     const calls: LoopbackTransportRequest[] = [];
     const proofs: LoopbackProofInput[] = [];
     const client = clientFor([], calls, proofs);
+    const raw = client.raw as unknown as UnsafeRaw;
 
     expect(() =>
-      client.raw("HEAD" as unknown as OwnerApiMethod, "/api/v1/overview"),
+      raw("HEAD" as unknown as OwnerApiMethod, "/api/v1/overview"),
     ).toThrow("method is not allowed");
     expect(calls).toEqual([]);
     expect(proofs).toEqual([]);
@@ -100,8 +113,12 @@ describe("TuntunClient", () => {
       .mockResolvedValue(jsonResponse(200, {status: "ok"}, secondNonce));
     const forgedRequest = {
       method: "GET",
-      url: "http://127.0.0.1:8787/api/v1/overview",
-      headers: {Accept: "application/json"},
+      url: `${baseOrigin}/api/v1/overview`,
+      headers: {
+        Accept: "application/json",
+        Authorization: `Tuntun ${token}`,
+        DPoP: "proof.signature",
+      },
       body: new Uint8Array(),
       credentials: "include",
       redirect: "follow",
@@ -109,7 +126,7 @@ describe("TuntunClient", () => {
       referrerPolicy: "unsafe-url",
     } as unknown as LoopbackTransportRequest;
 
-    await browserLoopbackTransport(forgedRequest);
+    await browserLoopbackTransport(baseOrigin)(forgedRequest);
 
     expect(fetchMock).toHaveBeenCalledWith(
       forgedRequest.url,
@@ -120,6 +137,90 @@ describe("TuntunClient", () => {
         referrerPolicy: "no-referrer",
       }),
     );
+  });
+
+  it("rejects direct browser transport targets outside the exact loopback API before fetch", async () => {
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(jsonResponse(200, {status: "ok"}, secondNonce));
+    const forgedRequests = [
+      {
+        url: "https://evil.example/api/v1/overview",
+        headers: {Authorization: `Tuntun ${token}`, DPoP: "proof.signature"},
+      },
+      {
+        url: "http://localhost:8787/api/v1/overview",
+        headers: {Authorization: `Tuntun ${token}`, DPoP: "proof.signature"},
+      },
+      {
+        url: `${baseOrigin}/outside`,
+        headers: {Authorization: `Tuntun ${token}`, DPoP: "proof.signature"},
+      },
+    ] as const;
+
+    for (const {url, headers} of forgedRequests) {
+      await expect(
+        browserLoopbackTransport(baseOrigin)({
+          method: "GET",
+          url,
+          headers,
+          body: new Uint8Array(),
+          credentials: "omit",
+          redirect: "error",
+          cache: "no-store",
+          referrerPolicy: "no-referrer",
+        }),
+      ).rejects.toBeInstanceOf(TuntunClientProtocolError);
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects direct browser transport calls to the wrong loopback port before fetch", async () => {
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(jsonResponse(200, {status: "ok"}, secondNonce));
+
+    await expect(
+      browserLoopbackTransport(baseOrigin)({
+        method: "GET",
+        url: "http://127.0.0.1:8788/api/v1/overview",
+        headers: {Authorization: `Tuntun ${token}`, DPoP: "proof.signature"},
+        body: new Uint8Array(),
+        credentials: "omit",
+        redirect: "error",
+        cache: "no-store",
+        referrerPolicy: "no-referrer",
+      }),
+    ).rejects.toBeInstanceOf(TuntunClientProtocolError);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects direct browser transport caller-controlled auth headers before fetch", async () => {
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(jsonResponse(200, {status: "ok"}, secondNonce));
+    const forgedHeaders: ReadonlyArray<Readonly<Record<string, string>>> = [
+      {Accept: "application/json"},
+      {Authorization: `Bearer ${token}`, DPoP: "proof.signature"},
+      {Authorization: `Tuntun ${token}`, DPoP: "proof.signature", Cookie: "sid=leak"},
+      {Authorization: `Tuntun ${token}`, DPoP: "proof\nsignature"},
+    ];
+
+    for (const headers of forgedHeaders) {
+      await expect(
+        browserLoopbackTransport(baseOrigin)({
+          method: "GET",
+          url: `${baseOrigin}/api/v1/overview`,
+          headers,
+          body: new Uint8Array(),
+          credentials: "omit",
+          redirect: "error",
+          cache: "no-store",
+          referrerPolicy: "no-referrer",
+        }),
+      ).rejects.toBeInstanceOf(TuntunClientProtocolError);
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("reuses one idempotency key and unchanged payload across one prepared 428", async () => {
@@ -191,7 +292,7 @@ describe("TuntunClient", () => {
       jsonResponse(200, {request: 2}, thirdNonce),
     ];
     const client = new TuntunClient({
-      baseOrigin: "http://127.0.0.1:8787",
+      baseOrigin,
       token,
       proofNonce: initialNonce,
       idempotencyKey: () => idempotencyKey,
@@ -219,7 +320,7 @@ describe("TuntunClient", () => {
     ]);
   });
 
-  it("snapshots queued request bodies before caller mutation", async () => {
+  it("snapshots queued mutation bodies before caller mutation", async () => {
     const calls: LoopbackTransportRequest[] = [];
     let releaseFirst: (() => void) | undefined;
     const firstReleased = new Promise<void>((resolve) => {
@@ -230,9 +331,10 @@ describe("TuntunClient", () => {
       jsonResponse(200, {request: 2}, thirdNonce),
     ];
     const client = new TuntunClient({
-      baseOrigin: "http://127.0.0.1:8787",
+      baseOrigin,
       token,
       proofNonce: initialNonce,
+      idempotencyKey: () => idempotencyKey,
       signProof: async ({proofNonce}) => `proof.${proofNonce}.signature`,
       transport: async (request) => {
         calls.push(request);
@@ -243,14 +345,21 @@ describe("TuntunClient", () => {
     const mutableBody = {value: 1};
 
     const first = client.request("GET", "/api/v1/overview");
-    const second = client.request("POST", "/api/v1/offline/prompts/test", mutableBody);
+    const second = client.mutate(
+      "POST",
+      "/api/v1/offline/prompts/test",
+      mutableBody,
+      async () => stepUpGrantId,
+    );
     mutableBody.value = 2;
     await vi.waitFor(() => expect(calls).toHaveLength(1));
     releaseFirst?.();
 
     await first;
     await second;
-    expect(decoder.decode(calls[1].body)).toBe('{"value":1}');
+    expect(decoder.decode(calls[1].body)).toBe(
+      `{"idempotency_key":"${idempotencyKey}","step_up_grant_id":null,"value":1}`,
+    );
   });
 
   it("does not reach transport when the session is cleared during proof signing", async () => {
@@ -264,7 +373,7 @@ describe("TuntunClient", () => {
       return "proof.after-clear.signature";
     });
     const client = new TuntunClient({
-      baseOrigin: "http://127.0.0.1:8787",
+      baseOrigin,
       token,
       proofNonce: initialNonce,
       signProof,
@@ -295,7 +404,7 @@ describe("TuntunClient", () => {
     ).resolves.toEqual({status: "ok"});
     expect(calls[0]).toMatchObject({
       method: "GET",
-      url: "http://127.0.0.1:8787/api/v1/audit?limit=25",
+      url: `${baseOrigin}/api/v1/audit?limit=25`,
       credentials: "omit",
       redirect: "error",
       cache: "no-store",
@@ -354,6 +463,29 @@ describe("TuntunClient", () => {
       }),
     ).toThrow("caller-controlled header");
     expect(calls).toHaveLength(1);
+  });
+
+  it("keeps public raw and request surfaces bodyless/read-only before proof signing", async () => {
+    const calls: LoopbackTransportRequest[] = [];
+    const proofs: LoopbackProofInput[] = [];
+    const client = clientFor([], calls, proofs);
+    const raw = client.raw as unknown as UnsafeRaw;
+    const request = client.request as unknown as UnsafeRequest;
+
+    expect(() =>
+      raw("PATCH", "/api/v1/budget", {hard_limit_micros_sgd: 150_000_000}),
+    ).toThrow("raw requests are read-only");
+    expect(() =>
+      raw("GET", "/api/v1/overview", {subject_id: idempotencyKey}),
+    ).toThrow("raw requests are bodyless");
+    await expect(
+      request("POST", "/api/v1/privacy/activate", {enabled: true}),
+    ).rejects.toThrow("read requests are bodyless GET");
+    await expect(
+      request("GET", "/api/v1/overview", {subject_id: idempotencyKey}),
+    ).rejects.toThrow("read requests are bodyless GET");
+    expect(proofs).toEqual([]);
+    expect(calls).toEqual([]);
   });
 
   it("rejects browser-authored authority fields before signing or transport", async () => {
@@ -438,16 +570,16 @@ describe("TuntunClient", () => {
       throw new Error("connection reset after write");
     });
     const client = new TuntunClient({
-      baseOrigin: "http://127.0.0.1:8787",
+      baseOrigin,
       token,
       proofNonce: initialNonce,
       signProof: async () => "proof.transport.signature",
       transport,
     });
 
-    await expect(client.request("POST", "/api/v1/privacy/activate", {})).rejects.toThrow(
-      "outcome is ambiguous",
-    );
+    await expect(
+      client.mutate("POST", "/api/v1/privacy/activate", {}, async () => stepUpGrantId),
+    ).rejects.toThrow("outcome is ambiguous");
     await expect(client.request("GET", "/api/v1/overview")).rejects.toThrow(
       "session is cleared",
     );

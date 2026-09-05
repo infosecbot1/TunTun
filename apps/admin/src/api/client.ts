@@ -137,6 +137,12 @@ export class TuntunClient {
   }
 
   raw(
+    method: "GET",
+    path: string,
+    body?: undefined,
+    additionalHeaders?: Readonly<Record<string, string>>,
+  ): Promise<Response>;
+  raw(
     method: OwnerApiMethod,
     path: string,
     body?: unknown,
@@ -145,6 +151,38 @@ export class TuntunClient {
     if (!isOwnerApiMethod(method)) {
       throw new TuntunClientProtocolError("owner API method is not allowed");
     }
+    if (method !== "GET") {
+      throw new TuntunClientProtocolError("raw requests are read-only");
+    }
+    if (body !== undefined) {
+      throw new TuntunClientProtocolError("raw requests are bodyless");
+    }
+    return this.#send(method, path, undefined, additionalHeaders);
+  }
+
+  async request<T>(method: "GET", path: string, body?: undefined): Promise<T>;
+  async request<T>(
+    method: OwnerApiMethod,
+    path: string,
+    body?: unknown,
+  ): Promise<T> {
+    if (!isOwnerApiMethod(method)) {
+      throw new TuntunClientProtocolError("owner API method is not allowed");
+    }
+    if (method !== "GET" || body !== undefined) {
+      throw new TuntunClientProtocolError("read requests are bodyless GET");
+    }
+    const response = await this.#send(method, path, undefined);
+    if (!response.ok) throw await httpError(response);
+    return parseSuccess<T>(response);
+  }
+
+  #send(
+    method: OwnerApiMethod,
+    path: string,
+    body?: unknown,
+    additionalHeaders: Readonly<Record<string, string>> = {},
+  ): Promise<Response> {
     const url = requireOwnerApiUrl(this.#baseOrigin, path);
     const bodyBytes = body === undefined ? new Uint8Array() : encodeUtf8(canonicalJson(body));
     const headers = requireAdditionalHeaders(additionalHeaders);
@@ -157,12 +195,6 @@ export class TuntunClient {
       () => undefined,
     );
     return run;
-  }
-
-  async request<T>(method: OwnerApiMethod, path: string, body?: unknown): Promise<T> {
-    const response = await this.raw(method, path, body);
-    if (!response.ok) throw await httpError(response);
-    return parseSuccess<T>(response);
   }
 
   async mutate<T>(
@@ -184,7 +216,7 @@ export class TuntunClient {
       idempotency_key: idempotencyKey,
       step_up_grant_id: null,
     };
-    const first = await this.raw(method, path, firstBody, headers);
+    const first = await this.#send(method, path, firstBody, headers);
     if (first.status !== 428) {
       if (!first.ok) throw await httpError(first);
       return parseSuccess<T>(first);
@@ -200,7 +232,7 @@ export class TuntunClient {
       idempotency_key: idempotencyKey,
       step_up_grant_id: stepUpGrantId,
     };
-    const retry = await this.raw(method, path, retryBody, headers);
+    const retry = await this.#send(method, path, retryBody, headers);
     if (retry.status === 428) {
       await readBoundedJson(retry);
       throw new TuntunClientProtocolError("prepared mutation changed or expired");
@@ -290,19 +322,125 @@ export class TuntunClient {
   }
 }
 
-export async function browserLoopbackTransport(
+export function browserLoopbackTransport(
+  baseOrigin: string,
+): (request: LoopbackTransportRequest) => Promise<Response> {
+  const transportBaseOrigin = requireLoopbackOrigin(baseOrigin);
+  return (request) => browserLoopbackFetch(transportBaseOrigin, request);
+}
+
+async function browserLoopbackFetch(
+  baseOrigin: string,
   request: LoopbackTransportRequest,
 ): Promise<Response> {
+  const {headers, url} = requireLoopbackTransportRequest(baseOrigin, request);
   const body = request.body.byteLength === 0 ? undefined : Uint8Array.from(request.body).buffer;
-  return fetch(request.url, {
+  return fetch(url, {
     method: request.method,
-    headers: request.headers,
+    headers,
     body,
     credentials: "omit",
     redirect: "error",
     cache: "no-store",
     referrerPolicy: "no-referrer",
   });
+}
+
+function requireLoopbackTransportRequest(
+  baseOrigin: string,
+  request: LoopbackTransportRequest,
+): {
+  headers: Readonly<Record<string, string>>;
+  url: string;
+} {
+  if (
+    request === null ||
+    typeof request !== "object" ||
+    !isOwnerApiMethod(request.method) ||
+    !(request.body instanceof Uint8Array)
+  ) {
+    throw new TuntunClientProtocolError("transport request is invalid");
+  }
+  const url = requireLoopbackTransportUrl(baseOrigin, request.url);
+  const headers = requireTransportHeaders(request.headers, request.body.byteLength > 0);
+  if (request.method === "GET" && request.body.byteLength !== 0) {
+    throw new TuntunClientProtocolError("GET transport body is forbidden");
+  }
+  return {headers, url};
+}
+
+function requireLoopbackTransportUrl(baseOrigin: string, value: string): string {
+  if (typeof value !== "string") {
+    throw new TuntunClientProtocolError("transport URL is invalid");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new TuntunClientProtocolError("transport URL is invalid");
+  }
+  if (parsed.origin !== baseOrigin) {
+    throw new TuntunClientProtocolError("transport URL escaped the configured origin");
+  }
+  if (parsed.username !== "" || parsed.password !== "" || parsed.hash !== "") {
+    throw new TuntunClientProtocolError("transport URL is invalid");
+  }
+  const validated = requireOwnerApiUrl(baseOrigin, `${parsed.pathname}${parsed.search}`);
+  if (validated !== value || parsed.href !== value) {
+    throw new TuntunClientProtocolError("transport URL is invalid");
+  }
+  return validated;
+}
+
+function requireTransportHeaders(
+  value: Readonly<Record<string, string>>,
+  hasBody: boolean,
+): Record<string, string> {
+  if (!isPlainObject(value)) {
+    throw new TuntunClientProtocolError("transport headers are invalid");
+  }
+  let hasAuthorization = false;
+  let hasProof = false;
+  const headers: Record<string, string> = {};
+  for (const [name, headerValue] of Object.entries(value)) {
+    if (typeof headerValue !== "string") {
+      throw new TuntunClientProtocolError("transport headers are invalid");
+    }
+    if (name === "Authorization") {
+      if (!headerValue.startsWith("Tuntun ")) {
+        throw new TuntunClientProtocolError("transport authorization is invalid");
+      }
+      requireOpaqueValue(headerValue.slice("Tuntun ".length), "transport token");
+      hasAuthorization = true;
+      headers[name] = headerValue;
+      continue;
+    }
+    if (name === "DPoP") {
+      if (!VISIBLE_ASCII.test(headerValue) || headerValue.length > 16_384) {
+        throw new TuntunClientProtocolError("transport proof is invalid");
+      }
+      hasProof = true;
+      headers[name] = headerValue;
+      continue;
+    }
+    if (name === "Accept" && (headerValue === "application/json" || headerValue === "text/event-stream")) {
+      headers[name] = headerValue;
+      continue;
+    }
+    if (name === "Content-Type" && hasBody && headerValue === "application/json") {
+      headers[name] = headerValue;
+      continue;
+    }
+    if (name === "Idempotency-Key" && UUID_VALUE.test(headerValue)) {
+      headers[name] = headerValue;
+      continue;
+    }
+    throw new TuntunClientProtocolError("transport header is forbidden");
+  }
+  if (!hasAuthorization || !hasProof) {
+    throw new TuntunClientProtocolError("transport authorization is missing");
+  }
+  return headers;
 }
 
 function requireLoopbackOrigin(value: string): string {
