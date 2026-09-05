@@ -40,23 +40,23 @@ type MemoryStorageBand = Literal["none", "low", "moderate", "high"]
 type MemoryCountBand = Literal["none", "single", "few", "many"]
 type SafeMemoryText128 = Annotated[
     str,
-    Field(max_length=128, pattern=_NO_CONTROL_CHARS_PATTERN),
+    Field(min_length=1, max_length=128, pattern=_NO_CONTROL_CHARS_PATTERN),
 ]
 type SafeMemoryText256 = Annotated[
     str,
-    Field(max_length=256, pattern=_NO_CONTROL_CHARS_PATTERN),
+    Field(min_length=1, max_length=256, pattern=_NO_CONTROL_CHARS_PATTERN),
 ]
 type SafeMemoryText512 = Annotated[
     str,
-    Field(max_length=512, pattern=_NO_CONTROL_CHARS_PATTERN),
+    Field(min_length=1, max_length=512, pattern=_NO_CONTROL_CHARS_PATTERN),
 ]
 type SafeMemoryText1000 = Annotated[
     str,
-    Field(max_length=1_000, pattern=_NO_CONTROL_CHARS_PATTERN),
+    Field(min_length=1, max_length=1_000, pattern=_NO_CONTROL_CHARS_PATTERN),
 ]
 type SafeMemoryText2000 = Annotated[
     str,
-    Field(max_length=2_000, pattern=_NO_CONTROL_CHARS_PATTERN),
+    Field(min_length=1, max_length=2_000, pattern=_NO_CONTROL_CHARS_PATTERN),
 ]
 type OwnerApiCursor = Annotated[
     str,
@@ -64,11 +64,11 @@ type OwnerApiCursor = Annotated[
 ]
 type OpaqueMemoryHandle = Annotated[
     str,
-    Field(min_length=16, max_length=128, pattern=r"^[A-Za-z0-9_-]+$"),
+    Field(min_length=16, max_length=128, pattern=r"^memh_v1_[A-Za-z0-9_]+$"),
 ]
 type OpaqueProfileHandle = Annotated[
     str,
-    Field(min_length=16, max_length=128, pattern=r"^[A-Za-z0-9_-]+$"),
+    Field(min_length=16, max_length=128, pattern=r"^profh_v1_[A-Za-z0-9_]+$"),
 ]
 type OpaqueParticipantHandle = Annotated[
     str,
@@ -122,11 +122,25 @@ class EnrollmentView(IdentityMemoryOwnerApiModel):
             raise ValueError("approved enrollment requires biometric hard expiry")
         if self.state != "approved" and self.biometric_hard_expires_at is not None:
             raise ValueError("only approved enrollment may carry biometric hard expiry")
+        if (
+            self.state in {"approved", "cancelled"}
+            and self.closed_at is not None
+            and self.closed_at > self.expires_at
+        ):
+            raise ValueError("approved or cancelled enrollment must close by expiry")
+        if (
+            self.state == "expired"
+            and self.closed_at is not None
+            and self.closed_at < self.expires_at
+        ):
+            raise ValueError("expired enrollment close time must not precede expiry")
         if self.next_reenrollment_reminder_at is not None:
             if self.state != "approved":
                 raise ValueError("reenrollment reminder requires approved enrollment")
             if self.next_reenrollment_reminder_at < self.created_at:
                 raise ValueError("reenrollment reminder must not precede creation")
+            if self.closed_at is not None and self.next_reenrollment_reminder_at <= self.closed_at:
+                raise ValueError("reenrollment reminder must be after approval close")
             if (
                 self.biometric_hard_expires_at is not None
                 and self.next_reenrollment_reminder_at >= self.biometric_hard_expires_at
@@ -137,6 +151,13 @@ class EnrollmentView(IdentityMemoryOwnerApiModel):
             and self.biometric_hard_expires_at <= self.created_at
         ):
             raise ValueError("biometric hard expiry must be after creation")
+        if (
+            self.state == "approved"
+            and self.closed_at is not None
+            and self.biometric_hard_expires_at is not None
+            and self.biometric_hard_expires_at <= self.closed_at
+        ):
+            raise ValueError("biometric hard expiry must be after approval close")
         return self
 
 
@@ -203,6 +224,7 @@ class MemoryDeleteRequest(IdentityMemoryBoundMutationRequest):
 
 
 class MemoryExportRequest(IdentityMemoryBoundMutationRequest):
+    memory_handle: OpaqueMemoryHandle
     format: Literal["json"] = "json"
 
 
