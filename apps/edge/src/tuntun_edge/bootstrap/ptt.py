@@ -28,7 +28,10 @@ from tuntun_contracts.base import (
 from tuntun_contracts.poc.framing import MAX_FEED_BYTES, PttInputMode, PttSessionOutcome
 from tuntun_contracts.python_runtime import CanonicalPythonVersion, parse_canonical_python_version
 
-from tuntun_edge.adapters.reachy.local_sdk import ReachyLocalCleanupReceipt
+from tuntun_edge.adapters.reachy.local_sdk import (
+    ReachyLocalCleanupReceipt,
+    build_production_reachy_local_ptt_binding,
+)
 from tuntun_edge.config import load_edge_config
 from tuntun_edge.poc.ports import (
     CleanupTaskSpawner,
@@ -217,6 +220,31 @@ class _PttSessionPort(Protocol):
     async def run(self) -> PttSessionOutcome: ...
 
 
+class _ProductionPttBinding(Protocol):
+    @property
+    def sdk_adapter(self) -> object: ...
+
+    @property
+    def capture_input(self) -> EdgeCaptureInputPort: ...
+
+    @property
+    def stop_input(self) -> EdgeStopInputPort: ...
+
+
+class _InjectedProductionPttBinding:
+    @property
+    def sdk_adapter(self) -> object:
+        raise ReachyProductionPttError
+
+    @property
+    def capture_input(self) -> EdgeCaptureInputPort:
+        raise ReachyProductionPttError
+
+    @property
+    def stop_input(self) -> EdgeStopInputPort:
+        raise ReachyProductionPttError
+
+
 @dataclass(frozen=True, slots=True)
 class _CleanupOutcome:
     ok: bool
@@ -314,8 +342,15 @@ class _ReachyPttManifestArtifact(ContractModel):
 
 class _ReachyPttBundleManifest(ContractModel):
     schema_version: Literal["tuntun.reachy-a05-bundle-manifest.v1"]
+    runtime_python_executable: CommandPosixPath
     entrypoint: tuple[str, Literal["-m"], Literal["tuntun_edge.cli.ptt"]]
     artifacts: Annotated[tuple[_ReachyPttManifestArtifact, ...], Field(min_length=1)]
+
+    @field_validator("runtime_python_executable")
+    @classmethod
+    def canonical_runtime_python_executable(cls, value: str) -> str:
+        _require_canonical_absolute_posix_path(value)
+        return value
 
     @field_validator("entrypoint")
     @classmethod
@@ -374,6 +409,7 @@ class ActiveReachyPttStateReader:
             executable_path, executable_sha256 = _read_active_executable_binding(
                 self._root,
                 deployment.active_bundle_sha256,
+                deployment.runtime.python_executable,
             )
             return ActiveReachyPttDeployment(
                 state_generation=deployment.state_generation,
@@ -541,8 +577,8 @@ class ProductionReachyPttEntrypoint:
     ) -> None:
         self._environ = os.environ if environ is None else dict(environ)
         self._state_reader = state_reader
-        self._sdk_factory = _unavailable_sdk_factory if sdk_factory is None else sdk_factory
-        self._input_factory = _unavailable_input_factory if input_factory is None else input_factory
+        self._sdk_factory = sdk_factory
+        self._input_factory = input_factory
         self._transport_factory = (
             ProductionStdioPttTransport if transport_factory is None else transport_factory
         )
@@ -571,12 +607,21 @@ class ProductionReachyPttEntrypoint:
             )
             _read_bound_deployment(state_reader, invocation)
             deployment = _read_bound_deployment(state_reader, invocation)
-            sdk = _require_sdk_adapter(self._sdk_factory(deployment))
+            production_binding = self._production_binding_for(deployment)
+            sdk_source = (
+                production_binding.sdk_adapter
+                if self._sdk_factory is None
+                else self._sdk_factory(deployment)
+            )
+            sdk = _require_sdk_adapter(sdk_source)
             await sdk.qualify_for_ptt(input_mode=deployment.input_mode)
             media = sdk.media
             if not isinstance(media, ReachyLocalMediaPort):
                 raise ReachyProductionPttError
-            capture_input, stop_input = self._input_ports_for(deployment)
+            capture_input, stop_input = self._input_ports_for(
+                deployment,
+                production_binding=production_binding,
+            )
             transport = _require_transport(self._transport_factory())
             session = _require_session(
                 self._session_factory(
@@ -617,13 +662,38 @@ class ProductionReachyPttEntrypoint:
     def _input_ports_for(
         self,
         deployment: ActiveReachyPttDeployment,
+        *,
+        production_binding: _ProductionPttBinding | None = None,
     ) -> tuple[EdgeCaptureInputPort | None, EdgeStopInputPort | None]:
         if deployment.input_mode is PttInputMode.CORE_TERMINAL_TOGGLE:
             return None, None
         if deployment.input_mode is PttInputMode.REACHY_LOCAL:
-            ports = self._input_factory(deployment)
+            if self._input_factory is None:
+                if production_binding is None:
+                    raise ReachyProductionPttError
+                ports = ReachyInputPorts(
+                    capture_input=production_binding.capture_input,
+                    stop_input=production_binding.stop_input,
+                )
+            else:
+                ports = self._input_factory(deployment)
             return ports.capture_input, ports.stop_input
         raise ReachyProductionPttError
+
+    def _production_binding_for(
+        self,
+        deployment: ActiveReachyPttDeployment,
+    ) -> _ProductionPttBinding:
+        injected_sdk_and_input = self._sdk_factory is not None and (
+            deployment.input_mode is not PttInputMode.REACHY_LOCAL
+            or self._input_factory is not None
+        )
+        if injected_sdk_and_input:
+            return _InjectedProductionPttBinding()
+        binding = build_production_reachy_local_ptt_binding(
+            expected_runtime=cast(Any, deployment.runtime)
+        )
+        return _require_production_binding(binding)
 
 
 def parse_private_invocation(args: Sequence[str]) -> ReachyPttInvocation:
@@ -650,14 +720,6 @@ def parse_private_invocation(args: Sequence[str]) -> ReachyPttInvocation:
         )
     except (ValueError, IndexError, TypeError):
         raise ReachyProductionPttError from None
-
-
-def _unavailable_sdk_factory(_deployment: ActiveReachyPttDeployment) -> _SdkAdapterPort:
-    raise ReachyProductionPttError
-
-
-def _unavailable_input_factory(_deployment: ActiveReachyPttDeployment) -> ReachyInputPorts:
-    raise ReachyProductionPttError
 
 
 def _require_invocation(invocation: ReachyPttInvocation) -> None:
@@ -748,6 +810,19 @@ def _require_sdk_adapter(adapter: object) -> _SdkAdapterPort:
     if not hasattr(adapter, "media"):
         raise ReachyProductionPttError
     return cast(_SdkAdapterPort, adapter)
+
+
+def _require_production_binding(binding: object) -> _ProductionPttBinding:
+    if not hasattr(binding, "sdk_adapter"):
+        raise ReachyProductionPttError
+    if not _has_async_methods(
+        getattr(binding, "capture_input", None),
+        ("wait_for_start", "wait_for_submit"),
+    ):
+        raise ReachyProductionPttError
+    if not _has_async_methods(getattr(binding, "stop_input", None), ("wait_for_stop",)):
+        raise ReachyProductionPttError
+    return cast(_ProductionPttBinding, binding)
 
 
 def _require_transport(transport: object) -> EdgeTransportPort:
@@ -957,8 +1032,14 @@ def _read_owner_remote_state(root: Path) -> bytes:
                 os.close(directory_fd)
 
 
-def _read_active_executable_binding(root: Path, active_bundle_sha256: str) -> tuple[str, str]:
+def _read_active_executable_binding(
+    root: Path,
+    active_bundle_sha256: str,
+    runtime_python_executable: str,
+) -> tuple[str, str]:
     bundle_name = _require_sha256(active_bundle_sha256)
+    _require_canonical_absolute_posix_path(runtime_python_executable)
+    expected_runtime_python = runtime_python_executable
     root_fd: int | None = None
     generations_fd: int | None = None
     generation_fd: int | None = None
@@ -996,6 +1077,8 @@ def _read_active_executable_binding(root: Path, active_bundle_sha256: str) -> tu
             max_bytes=MAX_REMOTE_STATE_BYTES,
             require_canonical=True,
         )
+        if manifest.runtime_python_executable != expected_runtime_python:
+            raise ReachyProductionPttError
         executable_record = manifest.executable_record()
         executable_raw = _read_owner_generation_member(
             generation_fd,
@@ -1010,6 +1093,7 @@ def _read_active_executable_binding(root: Path, active_bundle_sha256: str) -> tu
             executable_record.sha256,
         ):
             raise ReachyProductionPttError
+        _require_launcher_bound_to_runtime(executable_raw, expected_runtime_python)
         executable_path = root.joinpath(
             GENERATIONS_DIRNAME,
             bundle_name,
@@ -1030,6 +1114,20 @@ def _read_active_executable_binding(root: Path, active_bundle_sha256: str) -> tu
         if root_fd is not None:
             with suppress(OSError):
                 os.close(root_fd)
+
+
+def _require_launcher_bound_to_runtime(raw: bytes, runtime_python_executable: str) -> None:
+    if type(raw) is not bytes:
+        raise ReachyProductionPttError
+    try:
+        shebang = f"#!{runtime_python_executable}\n".encode("ascii")
+    except UnicodeEncodeError:
+        raise ReachyProductionPttError from None
+    if not raw.startswith(shebang):
+        raise ReachyProductionPttError
+    first_line = raw.split(b"\n", 1)[0]
+    if b"/usr/bin/env" in first_line or b"env python" in first_line:
+        raise ReachyProductionPttError
 
 
 def _read_owner_generation_member(

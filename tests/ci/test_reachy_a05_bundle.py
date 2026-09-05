@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from scripts.build_reachy_a05_bundle import (
+    LAUNCHER_BYTES,
     ReachyA05BundleBuildError,
     build_reachy_a05_bundle,
 )
@@ -18,6 +19,7 @@ CAPABILITY_SHA256 = "b" * 64
 COMMISSIONING_SHA256 = "c" * 64
 RUNTIME_SHA256 = "d" * 64
 DISPATCHER_SHA256 = "e" * 64
+RUNTIME_PYTHON_EXECUTABLE = "/venvs/apps_venv/bin/python3"
 
 
 def _wheel_bytes(
@@ -60,6 +62,7 @@ def test_build_bundle_is_deterministic_and_contains_only_two_project_wheels(
 
     first = build_reachy_a05_bundle(
         wheel_paths=(edge, contracts),
+        runtime_python_executable=RUNTIME_PYTHON_EXECUTABLE,
         source_commit=SOURCE_COMMIT,
         capability_report_sha256=CAPABILITY_SHA256,
         commissioning_state_sha256=COMMISSIONING_SHA256,
@@ -68,6 +71,7 @@ def test_build_bundle_is_deterministic_and_contains_only_two_project_wheels(
     )
     second = build_reachy_a05_bundle(
         wheel_paths=(contracts, edge),
+        runtime_python_executable=RUNTIME_PYTHON_EXECUTABLE,
         source_commit=SOURCE_COMMIT,
         capability_report_sha256=CAPABILITY_SHA256,
         commissioning_state_sha256=COMMISSIONING_SHA256,
@@ -92,13 +96,19 @@ def test_build_bundle_is_deterministic_and_contains_only_two_project_wheels(
             "wheels/tuntun_edge-0.1.0.dev0-py3-none-any.whl",
         ]
         manifest = json.loads(archive.read("manifest.json"))
+        launcher = archive.read("bin/python")
 
     assert manifest["artifacts"] == first.stage_payload["artifacts"][1:]
     assert manifest == {
         "artifacts": manifest["artifacts"],
         "entrypoint": ["bin/python", "-m", "tuntun_edge.cli.ptt"],
+        "runtime_python_executable": RUNTIME_PYTHON_EXECUTABLE,
         "schema_version": "tuntun.reachy-a05-bundle-manifest.v1",
     }
+    assert launcher == LAUNCHER_BYTES
+    assert launcher.startswith(f"#!{RUNTIME_PYTHON_EXECUTABLE}\n".encode())
+    assert b"/usr/bin/env" not in launcher
+    assert b"env python" not in launcher
     assert [artifact["path"] for artifact in first.stage_payload["artifacts"]] == [
         "manifest.json",
         "bin/python",
@@ -139,6 +149,7 @@ def test_bundle_rejects_native_or_support_wheel_members_before_archive(
     with pytest.raises(ReachyA05BundleBuildError, match="^reachy-a05-bundle-rejected$"):
         build_reachy_a05_bundle(
             wheel_paths=(contracts, edge),
+            runtime_python_executable=RUNTIME_PYTHON_EXECUTABLE,
             source_commit=SOURCE_COMMIT,
             capability_report_sha256=CAPABILITY_SHA256,
             commissioning_state_sha256=COMMISSIONING_SHA256,
@@ -157,6 +168,7 @@ def test_bundle_requires_exact_contracts_and_edge_py3_none_any_wheels(
     with pytest.raises(ReachyA05BundleBuildError, match="^reachy-a05-bundle-rejected$"):
         build_reachy_a05_bundle(
             wheel_paths=(contracts, support),
+            runtime_python_executable=RUNTIME_PYTHON_EXECUTABLE,
             source_commit=SOURCE_COMMIT,
             capability_report_sha256=CAPABILITY_SHA256,
             commissioning_state_sha256=COMMISSIONING_SHA256,

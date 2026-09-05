@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 import pytest
 from tuntun_contracts.poc.framing import PttInputMode
@@ -341,3 +343,208 @@ async def test_controller_collision_rejects_without_cleanup_or_media_calls() -> 
         )
 
     assert sdk.calls == ["observe_controller"]
+
+
+class _ProductionMedia:
+    def __init__(self, calls: list[object]) -> None:
+        self.calls = calls
+
+    def start_recording(self) -> None:
+        self.calls.append("media.start_recording")
+
+    def get_audio_sample(self) -> object | None:
+        self.calls.append("media.get_audio_sample")
+        return None
+
+    def stop_recording(self) -> None:
+        self.calls.append("media.stop_recording")
+
+    def start_playing(self) -> None:
+        self.calls.append("media.start_playing")
+
+    def push_audio_sample(self, frame: object) -> None:
+        self.calls.append(("media.push_audio_sample", frame))
+
+    def stop_playing(self) -> None:
+        self.calls.append("media.stop_playing")
+
+
+class _ProductionMini:
+    def __init__(
+        self,
+        *,
+        connection_mode: str,
+        media_backend: str,
+    ) -> None:
+        self.calls: list[object] = [("ReachyMini", connection_mode, media_backend)]
+        self.connection_mode = connection_mode
+        self.media = _ProductionMedia(self.calls)
+        self.client = SimpleNamespace(get_status=lambda: SimpleNamespace(version="4.5.6"))
+        self._antenna_positions: list[list[float]] = [[0.0, 0.0]]
+
+    def get_present_antenna_joint_positions(self) -> list[float]:
+        self.calls.append("get_present_antenna_joint_positions")
+        if len(self._antenna_positions) > 1:
+            return self._antenna_positions.pop(0)
+        return list(self._antenna_positions[0])
+
+    def cancel_move(self) -> None:
+        self.calls.append("cancel_move")
+
+    def disable_wobbling(self) -> None:
+        self.calls.append("disable_wobbling")
+
+    def disable_motors(self) -> None:
+        self.calls.append("disable_motors")
+
+    def __exit__(self, exc_type: object, exc_value: object, traceback: object) -> None:
+        del exc_type, exc_value, traceback
+        self.calls.append("__exit__")
+
+
+class _ProductionMotion:
+    def __init__(self, calls: list[object]) -> None:
+        self.calls = calls
+        self.remaining = ("11111111-1111-4111-8111-111111111111",)
+
+    async def preflight(self) -> None:
+        self.calls.append("motion.preflight")
+
+    async def running_ids(self) -> tuple[str, ...]:
+        self.calls.append("motion.running_ids")
+        ids = self.remaining
+        self.remaining = ()
+        return ids
+
+    async def stop(self, movement_id: str) -> None:
+        self.calls.append(("motion.stop", movement_id))
+
+    async def stop_playback(self) -> None:
+        self.calls.append("motion.stop_playback")
+
+
+def test_production_factory_composes_localhost_reachy_mini_sdk_media_and_inputs() -> None:
+    from tuntun_edge.adapters.reachy.local_sdk import (
+        ReachyAntennaPttInput,
+        build_production_reachy_local_ptt_binding,
+    )
+    from tuntun_edge.reachy.native_media import ReachySdkNativeMediaAdapter
+
+    constructed: list[_ProductionMini] = []
+
+    def mini_class(**kwargs: object) -> _ProductionMini:
+        assert kwargs == {"connection_mode": "localhost_only", "media_backend": "local"}
+        mini = _ProductionMini(
+            connection_mode=str(kwargs["connection_mode"]),
+            media_backend=str(kwargs["media_backend"]),
+        )
+        constructed.append(mini)
+        return mini
+
+    binding = build_production_reachy_local_ptt_binding(
+        expected_runtime=valid_runtime(),
+        reachy_mini_class=mini_class,
+        runtime_factory=lambda _mini, _motion: valid_runtime(),
+        motion_factory=lambda _mini: _ProductionMotion(constructed[0].calls),
+        input_poll_interval_seconds=0.0,
+    )
+
+    assert len(constructed) == 1
+    assert isinstance(binding.sdk_adapter, ReachyLocalSdkAdapter)
+    assert isinstance(binding.sdk_adapter.media, ReachySdkNativeMediaAdapter)
+    assert isinstance(binding.capture_input, ReachyAntennaPttInput)
+    assert binding.capture_input is binding.stop_input
+    assert constructed[0].calls == [("ReachyMini", "localhost_only", "local")]
+
+
+@pytest.mark.asyncio
+async def test_production_backend_qualifies_and_cleans_real_local_sdk_surfaces() -> None:
+    from tuntun_edge.adapters.reachy.local_sdk import (
+        build_production_reachy_local_ptt_binding,
+    )
+
+    mini = _ProductionMini(connection_mode="localhost_only", media_backend="local")
+    motion = _ProductionMotion(mini.calls)
+    binding = build_production_reachy_local_ptt_binding(
+        expected_runtime=valid_runtime(),
+        reachy_mini_class=lambda **_kwargs: mini,
+        runtime_factory=lambda _mini, _motion: valid_runtime(),
+        motion_factory=lambda _mini: motion,
+        input_poll_interval_seconds=0.0,
+    )
+
+    await binding.sdk_adapter.qualify_for_ptt(input_mode=PttInputMode.REACHY_LOCAL)
+    receipt = await binding.sdk_adapter.cleanup_once()
+
+    assert receipt.complete is True
+    assert mini.calls == [
+        ("ReachyMini", "localhost_only", "local"),
+        "motion.preflight",
+        "get_present_antenna_joint_positions",
+        "get_present_antenna_joint_positions",
+        "media.stop_recording",
+        "disable_wobbling",
+        "media.stop_recording",
+        "motion.stop_playback",
+        "media.stop_playing",
+        "motion.running_ids",
+        ("motion.stop", "11111111-1111-4111-8111-111111111111"),
+        "motion.running_ids",
+        "__exit__",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_antenna_input_maps_right_press_release_to_capture_and_left_press_to_stop() -> None:
+    from tuntun_edge.adapters.reachy.local_sdk import ReachyAntennaPttInput
+
+    class Antennas:
+        def __init__(self) -> None:
+            self.samples = [
+                [0.0, 0.0],
+                [-0.24, 0.0],
+                [-0.28, 0.0],
+                [0.0, 0.0],
+                [0.0, 0.24],
+            ]
+
+        def get_present_antenna_joint_positions(self) -> list[float]:
+            if len(self.samples) > 1:
+                return self.samples.pop(0)
+            return self.samples[0]
+
+    input_port = ReachyAntennaPttInput(Antennas(), poll_interval_seconds=0.0)
+
+    await asyncio.wait_for(input_port.wait_for_start(), timeout=0.1)
+    await asyncio.wait_for(input_port.wait_for_submit(), timeout=0.1)
+    await asyncio.wait_for(input_port.wait_for_stop(), timeout=0.1)
+
+
+@pytest.mark.parametrize(
+    "mini",
+    (
+        SimpleNamespace(connection_mode="network"),
+        SimpleNamespace(connection_mode="localhost_only", media=SimpleNamespace()),
+        SimpleNamespace(
+            connection_mode="localhost_only",
+            media=SimpleNamespace(
+                start_recording=lambda: None,
+                get_audio_sample=lambda: None,
+                stop_recording=lambda: None,
+                start_playing=lambda: None,
+                push_audio_sample=lambda _frame: None,
+                stop_playing=lambda: None,
+            ),
+        ),
+    ),
+)
+def test_production_factory_rejects_unavailable_sdk_media_or_input(mini: object) -> None:
+    from tuntun_edge.adapters.reachy.local_sdk import build_production_reachy_local_ptt_binding
+
+    with pytest.raises(ReachyLocalSdkError, match="^reachy-local-sdk-rejected$"):
+        build_production_reachy_local_ptt_binding(
+            expected_runtime=valid_runtime(),
+            reachy_mini_class=lambda **_kwargs: mini,
+            runtime_factory=lambda _mini, _motion: valid_runtime(),
+            motion_factory=lambda _mini: _ProductionMotion([]),
+        )

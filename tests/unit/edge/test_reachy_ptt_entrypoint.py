@@ -26,8 +26,9 @@ from tests.fixtures.reachy_a05_commissioning import (
 TURN_ID = UUID("63000000-0000-4000-8000-000000000001")
 NOW = datetime(2026, 8, 31, 8, 1, tzinfo=UTC)
 ACTIVE_BUNDLE_SHA256 = "b" * 64
-EXECUTABLE_RAW = b"#!/usr/bin/env python3\n"
-EXECUTABLE_SHA256 = "d682cbdb4c8b07518bf486c58990fc391783aa20a916bfb27ad211eb1d5c3642"
+EXPECTED_RUNTIME_PYTHON = "/venvs/apps_venv/bin/python3"
+EXECUTABLE_RAW = f"#!{EXPECTED_RUNTIME_PYTHON}\n".encode()
+EXECUTABLE_SHA256 = hashlib.sha256(EXECUTABLE_RAW).hexdigest()
 REMOTE_ROOT = "/home/owner/.local/share/tuntun/reachy-a05"
 EXECUTABLE_PATH = f"{REMOTE_ROOT}/generations/{ACTIVE_BUNDLE_SHA256}/bin/python"
 FUTURE_EXPIRY = datetime(2099, 1, 1, tzinfo=UTC)
@@ -257,10 +258,12 @@ def _write_active_generation(
     *,
     bundle_sha256: str = ACTIVE_BUNDLE_SHA256,
     executable_raw: bytes = EXECUTABLE_RAW,
+    runtime_python_executable: str = EXPECTED_RUNTIME_PYTHON,
 ) -> str:
     executable_sha256 = hashlib.sha256(executable_raw).hexdigest()
     manifest = {
         "schema_version": "tuntun.reachy-a05-bundle-manifest.v1",
+        "runtime_python_executable": runtime_python_executable,
         "entrypoint": ["bin/python", "-m", "tuntun_edge.cli.ptt"],
         "artifacts": [
             {
@@ -425,6 +428,24 @@ def test_state_reader_rejects_state_outside_owner_schema(
         ActiveReachyPttStateReader(root=root, now=lambda: NOW).read()
 
 
+def test_state_reader_rejects_generation_launcher_bound_to_wrong_runtime(
+    tmp_path: Path,
+) -> None:
+    from tuntun_core.adapters.reachy.commissioning import ReachyA05StateStatus
+    from tuntun_edge.bootstrap.ptt import ActiveReachyPttStateReader, ReachyProductionPttError
+
+    root = tmp_path / "home" / ".local" / "share" / "tuntun" / "reachy-a05"
+    _write_remote_state(root, status=ReachyA05StateStatus.ACTIVE)
+    _write_active_generation(
+        root,
+        executable_raw=b"#!/usr/bin/python3\n",
+        runtime_python_executable="/usr/bin/python3",
+    )
+
+    with pytest.raises(ReachyProductionPttError, match="^reachy-ptt-rejected$"):
+        ActiveReachyPttStateReader(root=root, now=lambda: NOW).read()
+
+
 @pytest.mark.asyncio
 async def test_entrypoint_requires_hardware_opt_in_before_state_or_capture() -> None:
     from tuntun_edge.bootstrap.ptt import (
@@ -468,6 +489,113 @@ async def test_entrypoint_does_not_probe_default_state_root_before_hardware_opt_
 
     with pytest.raises(ReachyProductionPttError, match="^reachy-ptt-rejected$"):
         await entrypoint.run(_bound_invocation())
+
+    assert events == []
+
+
+@pytest.mark.asyncio
+async def test_entrypoint_no_injection_path_uses_production_sdk_and_input_binding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tuntun_edge.adapters.reachy.local_sdk import ReachyLocalCleanupReceipt
+    from tuntun_edge.bootstrap import ptt as ptt_bootstrap
+    from tuntun_edge.bootstrap.ptt import (
+        ProductionReachyPttEntrypoint,
+    )
+
+    events: list[str] = []
+    deployment = _active_deployment(input_mode=PttInputMode.REACHY_LOCAL)
+    input_port = _InputDouble()
+
+    class ProductionSdk:
+        media = _MediaDouble()
+
+        async def qualify_for_ptt(self, *, input_mode: PttInputMode) -> None:
+            events.append(f"qualify:{input_mode.value}")
+
+        async def cleanup_once(self) -> ReachyLocalCleanupReceipt:
+            events.append("cleanup")
+            return ReachyLocalCleanupReceipt(
+                new_capture_rejected=True,
+                recording_stopped=True,
+                playback_stopped=True,
+                motion_stopped=True,
+                audio_reactive_disabled=True,
+                owned_buffers_cleared=True,
+            )
+
+    class ProductionBinding:
+        sdk_adapter = ProductionSdk()
+        capture_input = input_port
+        stop_input = input_port
+
+    def production_binding_factory(*, expected_runtime: object) -> ProductionBinding:
+        assert expected_runtime == deployment.runtime
+        events.append("production_binding")
+        return ProductionBinding()
+
+    monkeypatch.setattr(
+        ptt_bootstrap,
+        "build_production_reachy_local_ptt_binding",
+        production_binding_factory,
+    )
+
+    def session_factory(**kwargs: Any) -> _SessionDouble:
+        events.append(
+            "session_factory:"
+            f"{kwargs['capture_input'] is input_port}:"
+            f"{kwargs['stop_input'] is input_port}"
+        )
+        return _SessionDouble(events)
+
+    entrypoint = ProductionReachyPttEntrypoint(
+        environ={"TUNTUN_ALLOW_REACHY_HARDWARE": "1"},
+        state_reader=lambda: deployment,
+        transport_factory=lambda: _TransportDouble(events),
+        session_factory=session_factory,
+    )
+
+    outcome = await entrypoint.run(_bound_invocation(input_mode=PttInputMode.REACHY_LOCAL))
+
+    assert outcome is PttSessionOutcome.COMPLETED
+    assert events == [
+        "production_binding",
+        "qualify:reachy_local",
+        "session_factory:True:True",
+        "session.run",
+        "cleanup",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_entrypoint_rejected_bound_state_does_not_build_production_binding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tuntun_edge.bootstrap import ptt as ptt_bootstrap
+    from tuntun_edge.bootstrap.ptt import (
+        ProductionReachyPttEntrypoint,
+        ReachyProductionPttError,
+    )
+
+    events: list[str] = []
+
+    def forbidden_binding(*, expected_runtime: object) -> object:
+        del expected_runtime
+        events.append("production_binding")
+        raise AssertionError("production SDK/input binding must not be built")
+
+    monkeypatch.setattr(
+        ptt_bootstrap,
+        "build_production_reachy_local_ptt_binding",
+        forbidden_binding,
+    )
+    entrypoint = ProductionReachyPttEntrypoint(
+        environ={"TUNTUN_ALLOW_REACHY_HARDWARE": "1"},
+        state_reader=lambda: _active_deployment(state_generation=4),
+    )
+
+    with pytest.raises(ReachyProductionPttError, match="^reachy-ptt-rejected$"):
+        await entrypoint.run(_bound_invocation(state_generation=3))
 
     assert events == []
 

@@ -34,6 +34,7 @@ def _write_bundle(tmp_path: Path) -> tuple[Path, str]:
     contracts, edge = _write_project_wheels(tmp_path)
     built = build_reachy_a05_bundle(
         wheel_paths=(contracts, edge),
+        runtime_python_executable="/venvs/apps_venv/bin/python3",
         source_commit="a" * 40,
         capability_report_sha256="c" * 64,
         commissioning_state_sha256="d" * 64,

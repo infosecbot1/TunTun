@@ -45,6 +45,7 @@ MAX_RESPONSE_BYTES: Final = 4_096
 MAX_STATE_BYTES: Final = 65_536
 MAX_ARTIFACTS: Final = 32
 MAX_ARTIFACT_BYTES: Final = 32 * 1024 * 1024
+MAX_RUNTIME_INTERPRETER_BYTES: Final = 128 * 1024 * 1024
 MAX_TOTAL_ARTIFACT_BYTES: Final = 256 * 1024 * 1024
 MAX_ARTIFACT_PATH_BYTES: Final = 512
 MAX_ARTIFACT_PATH_DEPTH: Final = 16
@@ -129,7 +130,9 @@ STATUS_PAYLOAD_KEYS: Final = frozenset(
 )
 STAGE_PAYLOAD_KEYS: Final = frozenset({"bundle_sha256", "artifacts"})
 ARTIFACT_RECORD_KEYS: Final = frozenset({"path", "size", "sha256", "executable"})
-MANIFEST_KEYS: Final = frozenset({"schema_version", "entrypoint", "artifacts"})
+MANIFEST_KEYS: Final = frozenset(
+    {"schema_version", "runtime_python_executable", "entrypoint", "artifacts"}
+)
 BUNDLE_SHA_PAYLOAD_KEYS: Final = frozenset({"bundle_sha256"})
 RUN_PTT_PAYLOAD_KEYS: Final = frozenset({"turn_id", "input_mode"})
 
@@ -357,6 +360,8 @@ class _StagePlan:
 class _ExecutableHandoff:
     argv: tuple[str, ...]
     entrypoint_module: str
+    runtime_python_executable: str
+    hardware_authority: bool
     manifest_bytes: bytes
     generation_path: Path
     generation_fd: int
@@ -364,6 +369,14 @@ class _ExecutableHandoff:
     executable_fd: int
     executable_identity: _FileIdentity
     executable_sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class _RuntimeInterpreterBinding:
+    path: str
+    fd: int
+    identity: _FileIdentity
+    sha256: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -679,6 +692,9 @@ def _handle_run_ptt(root: Path, request: _Request, state: JsonObject) -> _Dispat
     active_generation = _optional_sha256(deployment["active_bundle_sha256"])
     if active_generation is None:
         _reject("ptt-generation")
+    deployment_runtime_python = _require_command_posix_absolute_path(
+        _runtime(deployment)["python_executable"]
+    )
     generation = root / GENERATIONS_DIRNAME / active_generation
     generation_fd = -1
     executable_fd = -1
@@ -686,6 +702,8 @@ def _handle_run_ptt(root: Path, request: _Request, state: JsonObject) -> _Dispat
         generation_fd = _open_owner_directory_path(generation)
         generation_identity = _FileIdentity.from_stat(os.fstat(generation_fd))
         manifest = _validate_bundle_directory(generation)
+        if _manifest_runtime_python_executable(manifest) != deployment_runtime_python:
+            _reject("ptt-runtime")
         _revalidate_owner_directory_path(generation, generation_fd, generation_identity)
         entrypoint = _entrypoint_from_manifest(manifest)
         executable_records = [
@@ -726,6 +744,8 @@ def _handle_run_ptt(root: Path, request: _Request, state: JsonObject) -> _Dispat
             handoff=_ExecutableHandoff(
                 argv=argv,
                 entrypoint_module=entrypoint[2],
+                runtime_python_executable=deployment_runtime_python,
+                hardware_authority=True,
                 manifest_bytes=_canonical_bytes(manifest),
                 generation_path=generation,
                 generation_fd=generation_fd,
@@ -1170,8 +1190,9 @@ def _validate_bundle_directory(path: Path, *, expected_bundle: str | None = None
     _require_exact_keys(manifest, MANIFEST_KEYS)
     if _require_str(manifest["schema_version"]) != BUNDLE_MANIFEST_SCHEMA_VERSION:
         _reject("manifest-schema")
+    runtime_python_executable = _manifest_runtime_python_executable(manifest)
     records = _require_artifact_records(manifest["artifacts"])
-    _entrypoint_from_manifest(manifest)
+    entrypoint = _entrypoint_from_manifest(manifest)
 
     declared_records: list[JsonObject] = []
     allowed_paths = {"manifest.json"}
@@ -1188,6 +1209,8 @@ def _validate_bundle_directory(path: Path, *, expected_bundle: str | None = None
         sha256 = _require_sha256(record["sha256"])
         if len(raw) != size or not hmac.compare_digest(hashlib.sha256(raw).hexdigest(), sha256):
             _reject("generation-digest")
+        if relative == entrypoint[0]:
+            _require_launcher_bound_to_runtime(raw, runtime_python_executable)
         declared_records.append(record)
         allowed_paths.add(relative)
 
@@ -1258,6 +1281,22 @@ def _entrypoint_from_manifest(manifest: JsonObject) -> tuple[str, ...]:
     if len(executable_records) != 1:
         _reject("entrypoint-executable")
     return entrypoint
+
+
+def _manifest_runtime_python_executable(manifest: JsonObject) -> str:
+    return _require_command_posix_absolute_path(manifest["runtime_python_executable"])
+
+
+def _require_launcher_bound_to_runtime(raw: bytes, runtime_python_executable: str) -> None:
+    try:
+        shebang = f"#!{runtime_python_executable}\n".encode("ascii")
+    except UnicodeEncodeError:
+        _reject("entrypoint-runtime")
+    if not raw.startswith(shebang):
+        _reject("entrypoint-runtime")
+    first_line = raw.split(b"\n", 1)[0]
+    if b"/usr/bin/env" in first_line or b"env python" in first_line:
+        _reject("entrypoint-runtime")
 
 
 def _read_generation_member(
@@ -2218,6 +2257,89 @@ def _open_validated_executable_at(
                     os.close(descriptor)
 
 
+def _open_validated_runtime_interpreter_path(path: str) -> _RuntimeInterpreterBinding:
+    runtime_path = _require_command_posix_absolute_path(path)
+    fd = -1
+    try:
+        fd = os.open(runtime_path, os.O_RDONLY | _required_os_flag(_O_CLOEXEC))
+        opened = os.fstat(fd)
+        _require_runtime_interpreter_regular(opened)
+        identity = _FileIdentity.from_stat(opened)
+        raw = _read_fd_bounded(
+            fd,
+            max_bytes=MAX_RUNTIME_INTERPRETER_BYTES,
+            allow_empty=False,
+        )
+        sha256 = hashlib.sha256(raw).hexdigest()
+        if os.lseek(fd, 0, os.SEEK_SET) != 0:
+            _reject("runtime-interpreter-offset")
+        named = os.stat(runtime_path, follow_symlinks=True)
+        if (
+            _FileIdentity.from_stat(named) != identity
+            or _FileIdentity.from_stat(os.fstat(fd)) != identity
+        ):
+            _reject("runtime-interpreter-race")
+        result = _RuntimeInterpreterBinding(
+            path=runtime_path,
+            fd=fd,
+            identity=identity,
+            sha256=sha256,
+        )
+        fd = -1
+        return result
+    except DispatcherRejected:
+        raise
+    except OSError:
+        _reject("runtime-interpreter-open")
+    finally:
+        with contextlib.suppress(OSError):
+            if fd >= 0:
+                os.close(fd)
+
+
+def _revalidate_runtime_interpreter_path(binding: _RuntimeInterpreterBinding) -> None:
+    path = _require_command_posix_absolute_path(binding.path)
+    if type(binding.fd) is not int or binding.fd < 0:
+        _reject("runtime-interpreter")
+    _require_sha256(binding.sha256)
+    try:
+        opened = os.fstat(binding.fd)
+        named = os.stat(path, follow_symlinks=True)
+        if (
+            _FileIdentity.from_stat(opened) != binding.identity
+            or _FileIdentity.from_stat(named) != binding.identity
+        ):
+            _reject("runtime-interpreter-race")
+        _require_runtime_interpreter_regular(opened)
+        if os.lseek(binding.fd, 0, os.SEEK_SET) != 0:
+            _reject("runtime-interpreter-offset")
+        raw = _read_fd_bounded(
+            binding.fd,
+            max_bytes=MAX_RUNTIME_INTERPRETER_BYTES,
+            allow_empty=False,
+        )
+        if not hmac.compare_digest(hashlib.sha256(raw).hexdigest(), binding.sha256):
+            _reject("runtime-interpreter-digest")
+        if os.lseek(binding.fd, 0, os.SEEK_SET) != 0:
+            _reject("runtime-interpreter-offset")
+    except DispatcherRejected:
+        raise
+    except OSError:
+        _reject("runtime-interpreter-race")
+
+
+def _require_runtime_interpreter_regular(info: os.stat_result) -> None:
+    mode = stat.S_IMODE(info.st_mode)
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_size <= 0
+        or info.st_size > MAX_RUNTIME_INTERPRETER_BYTES
+        or mode & 0o111 == 0
+        or mode & 0o022 != 0
+    ):
+        _reject("runtime-interpreter")
+
+
 def _read_generation_member_at(
     generation_fd: int,
     relative: str,
@@ -2662,6 +2784,7 @@ def _execve_supports_fd() -> bool:
 def _closed_exec_environment(
     *,
     import_snapshot_fd: int,
+    hardware_authority: bool,
 ) -> dict[str, str]:
     try:
         account = pwd.getpwuid(os.geteuid())
@@ -2680,6 +2803,8 @@ def _closed_exec_environment(
         _reject("exec-identity")
     if type(import_snapshot_fd) is not int or import_snapshot_fd < 0:
         _reject("exec-imports")
+    if type(hardware_authority) is not bool or hardware_authority is not True:
+        _reject("exec-hardware-authority")
     return {
         "HOME": account.pw_dir,
         "LANG": "C.UTF-8",
@@ -2691,6 +2816,7 @@ def _closed_exec_environment(
         "PYTHONPATH": f"/proc/self/fd/{import_snapshot_fd}",
         "PYTHONSAFEPATH": "1",
         "PYTHONUTF8": "1",
+        "TUNTUN_ALLOW_REACHY_HARDWARE": "1",
         "USER": account.pw_name,
     }
 
@@ -2703,10 +2829,17 @@ def _close_handoff(handoff: _ExecutableHandoff) -> None:
 
 def _exec_handoff(handoff: _ExecutableHandoff) -> NoReturn:
     _validate_exec_argv(handoff.argv)
+    runtime_python_executable = _require_command_posix_absolute_path(
+        handoff.runtime_python_executable
+    )
+    if type(handoff.hardware_authority) is not bool or handoff.hardware_authority is not True:
+        _reject("exec-hardware-authority")
     previous_cwd_fd = -1
     import_snapshot_fd = -1
+    runtime_interpreter: _RuntimeInterpreterBinding | None = None
     changed_directory = False
     try:
+        runtime_interpreter = _open_validated_runtime_interpreter_path(runtime_python_executable)
         _revalidate_owner_directory_path(
             handoff.generation_path,
             handoff.generation_fd,
@@ -2739,6 +2872,8 @@ def _exec_handoff(handoff: _ExecutableHandoff) -> NoReturn:
         final_manifest = _validate_bundle_directory(handoff.generation_path)
         if not hmac.compare_digest(_canonical_bytes(final_manifest), handoff.manifest_bytes):
             _reject("entrypoint-manifest")
+        if _manifest_runtime_python_executable(final_manifest) != runtime_python_executable:
+            _reject("entrypoint-runtime")
         _revalidate_owner_directory_path(
             handoff.generation_path,
             handoff.generation_fd,
@@ -2751,6 +2886,7 @@ def _exec_handoff(handoff: _ExecutableHandoff) -> NoReturn:
             or handoff.argv[1:3] != entrypoint[1:]
         ):
             _reject("entrypoint-binding")
+        _revalidate_runtime_interpreter_path(runtime_interpreter)
         import_snapshot_fd = _build_sealed_import_snapshot(
             handoff.generation_fd,
             final_manifest,
@@ -2759,13 +2895,18 @@ def _exec_handoff(handoff: _ExecutableHandoff) -> NoReturn:
         )
         execution_environment = _closed_exec_environment(
             import_snapshot_fd=import_snapshot_fd,
+            hardware_authority=handoff.hardware_authority,
         )
-        execution_argv = (f"/proc/self/fd/{handoff.executable_fd}", *handoff.argv[1:])
+        execution_argv = (
+            f"/proc/self/fd/{runtime_interpreter.fd}",
+            "-m",
+            handoff.entrypoint_module,
+            *handoff.argv[3:],
+        )
         _validate_exec_argv(execution_argv)
-        os.set_inheritable(handoff.executable_fd, True)
         os.set_inheritable(import_snapshot_fd, True)
         os.chdir("/")
-        os.execve(handoff.executable_fd, execution_argv, execution_environment)
+        os.execve(runtime_interpreter.fd, execution_argv, execution_environment)
     except DispatcherRejected:
         raise
     except OSError:
@@ -2780,6 +2921,9 @@ def _exec_handoff(handoff: _ExecutableHandoff) -> NoReturn:
         with contextlib.suppress(OSError):
             if import_snapshot_fd >= 0:
                 os.close(import_snapshot_fd)
+        with contextlib.suppress(OSError):
+            if runtime_interpreter is not None and runtime_interpreter.fd >= 0:
+                os.close(runtime_interpreter.fd)
         _close_handoff(handoff)
 
 

@@ -37,6 +37,7 @@ PREFIX = Struct(">I")
 COMMISSIONING_ID = UUID("60000000-0000-4000-8000-000000000001")
 OPERATION_ID = UUID("61000000-0000-4000-8000-000000000001")
 TURN_ID = UUID("62000000-0000-4000-8000-000000000001")
+EXPECTED_RUNTIME_PYTHON = "/venvs/apps_venv/bin/python3"
 
 
 def _digest(raw: bytes | str) -> str:
@@ -50,7 +51,7 @@ def _canonical(value: Any) -> bytes:
         ensure_ascii=False,
         separators=(",", ":"),
         sort_keys=True,
-    ).encode("utf-8")
+    ).encode()
 
 
 def _frame(value: Mapping[str, object]) -> bytes:
@@ -191,6 +192,28 @@ def _artifact(
     )
 
 
+def _launcher_bytes(runtime_python_executable: str = EXPECTED_RUNTIME_PYTHON) -> bytes:
+    return (
+        f"#!{runtime_python_executable}\n"
+        "from __future__ import annotations\n"
+        "\n"
+        "import runpy\n"
+        "import sys\n"
+        "\n"
+        "\n"
+        "def main() -> None:\n"
+        '    if len(sys.argv) < 3 or sys.argv[1] != "-m":\n'
+        "        raise SystemExit(64)\n"
+        "    module = sys.argv[2]\n"
+        "    sys.argv = [module, *sys.argv[3:]]\n"
+        '    runpy.run_module(module, run_name="__main__", alter_sys=True)\n'
+        "\n"
+        "\n"
+        'if __name__ == "__main__":\n'
+        "    main()\n"
+    ).encode()
+
+
 def _builder_wheel_bytes(distribution: str) -> bytes:
     output = io.BytesIO()
     wheel_metadata = (
@@ -216,10 +239,12 @@ def _write_builder_wheels(tmp_path: Path) -> tuple[Path, Path]:
 def _bundle_payload(
     *,
     entrypoint: tuple[str, ...] = ("bin/python", "-m", "tuntun_edge.cli.ptt"),
+    runtime_python_executable: str = EXPECTED_RUNTIME_PYTHON,
     extra_artifacts: list[tuple[dict[str, object], bytes]] | None = None,
 ) -> tuple[dict[str, object], str, bytes]:
+    launcher = _launcher_bytes(runtime_python_executable)
     runtime_artifacts = [
-        _artifact("bin/python", b"#!/usr/bin/env python3\n", executable=True),
+        _artifact("bin/python", launcher, executable=True),
         _artifact("tuntun_edge/__init__.py", b""),
         _artifact("tuntun_edge/cli/__init__.py", b""),
         _artifact("tuntun_edge/cli/ptt.py", b"def main():\n    return None\n"),
@@ -229,6 +254,7 @@ def _bundle_payload(
     runtime_records = [record for record, _raw in runtime_artifacts]
     manifest = {
         "schema_version": "tuntun.reachy-a05-bundle-manifest.v1",
+        "runtime_python_executable": runtime_python_executable,
         "entrypoint": list(entrypoint),
         "artifacts": runtime_records,
     }
@@ -274,6 +300,47 @@ def _read_state(root: Path) -> dict[str, Any]:
     return decoded
 
 
+def _patch_valid_runtime_interpreter_handoff(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> list[int]:
+    runtime_interpreter_path = tmp_path / "runtime-python"
+    _owner_write(runtime_interpreter_path, b"runtime-python", mode=0o700)
+    runtime_interpreter_fds: list[int] = []
+
+    def fake_open_runtime_interpreter(path: str) -> dispatcher._RuntimeInterpreterBinding:
+        assert path == EXPECTED_RUNTIME_PYTHON
+        runtime_fd = os.open(runtime_interpreter_path, os.O_RDONLY)
+        runtime_interpreter_fds.append(runtime_fd)
+        runtime_identity = dispatcher._FileIdentity.from_stat(os.fstat(runtime_fd))
+        runtime_raw = os.read(runtime_fd, 4096)
+        assert os.lseek(runtime_fd, 0, os.SEEK_SET) == 0
+        return dispatcher._RuntimeInterpreterBinding(
+            path=path,
+            fd=runtime_fd,
+            identity=runtime_identity,
+            sha256=hashlib.sha256(runtime_raw).hexdigest(),
+        )
+
+    def fake_revalidate_runtime_interpreter(
+        binding: dispatcher._RuntimeInterpreterBinding,
+    ) -> None:
+        assert binding.fd in runtime_interpreter_fds
+        assert binding.path == EXPECTED_RUNTIME_PYTHON
+
+    monkeypatch.setattr(
+        dispatcher,
+        "_open_validated_runtime_interpreter_path",
+        fake_open_runtime_interpreter,
+    )
+    monkeypatch.setattr(
+        dispatcher,
+        "_revalidate_runtime_interpreter_path",
+        fake_revalidate_runtime_interpreter,
+    )
+    return runtime_interpreter_fds
+
+
 def test_builder_stage_payload_is_directly_dispatchable_by_real_dispatcher(
     tmp_path: Path,
 ) -> None:
@@ -281,6 +348,7 @@ def test_builder_stage_payload_is_directly_dispatchable_by_real_dispatcher(
     contracts, edge = _write_builder_wheels(tmp_path)
     bundle = build_reachy_a05_bundle(
         wheel_paths=(contracts, edge),
+        runtime_python_executable=EXPECTED_RUNTIME_PYTHON,
         source_commit="a" * 40,
         capability_report_sha256="6" * 64,
         commissioning_state_sha256="7" * 64,
@@ -1239,7 +1307,7 @@ def test_run_ptt_returns_ready_frame_then_execs_only_validated_active_generation
             "--executable-path",
             str(root / "generations" / bundle_sha256 / "bin" / "python"),
             "--executable-sha256",
-            _digest(b"#!/usr/bin/env python3\n"),
+            _digest(_launcher_bytes()),
         )
     ]
 
@@ -1254,6 +1322,69 @@ def test_run_ptt_returns_ready_frame_then_execs_only_validated_active_generation
             ),
             exec_handoff=record_handoff,
         )
+
+
+def test_run_ptt_rejects_manifest_runtime_substitution_against_accepted_state(
+    tmp_path: Path,
+) -> None:
+    root = _fresh_root(tmp_path)
+    stage_payload, bundle_sha256, artifact_bytes = _bundle_payload(
+        runtime_python_executable="/usr/bin/python3"
+    )
+    _send(
+        root,
+        _request("stage", expected_generation=1, payload=stage_payload),
+        artifact_bytes=artifact_bytes,
+    )
+    _send(
+        root,
+        _request("activate", expected_generation=2, payload={"bundle_sha256": bundle_sha256}),
+    )
+    handoffs: list[tuple[str, ...]] = []
+
+    with pytest.raises(dispatcher.DispatcherRejected):
+        _send(
+            root,
+            _request(
+                "run_ptt",
+                expected_generation=3,
+                payload={"turn_id": str(TURN_ID), "input_mode": "reachy_local"},
+            ),
+            exec_handoff=lambda argv, _fd: handoffs.append(argv),
+        )
+
+    assert handoffs == []
+
+
+def test_run_ptt_rejected_paths_do_not_mint_hardware_authority_from_environment(
+    tmp_path: Path,
+) -> None:
+    root = _fresh_root(tmp_path)
+    stage_payload, bundle_sha256, artifact_bytes = _bundle_payload()
+    _send(
+        root,
+        _request("stage", expected_generation=1, payload=stage_payload),
+        artifact_bytes=artifact_bytes,
+    )
+    _send(
+        root,
+        _request("activate", expected_generation=2, payload={"bundle_sha256": bundle_sha256}),
+    )
+    handoffs: list[tuple[str, ...]] = []
+
+    with pytest.raises(dispatcher.DispatcherRejected):
+        _send(
+            root,
+            _request(
+                "run_ptt",
+                expected_generation=2,
+                payload={"turn_id": str(TURN_ID), "input_mode": "reachy_local"},
+            ),
+            environ={"TUNTUN_ALLOW_REACHY_HARDWARE": "1"},
+            exec_handoff=lambda argv, _fd: handoffs.append(argv),
+        )
+
+    assert handoffs == []
 
 
 def test_run_ptt_rejects_executable_replaced_after_bundle_validation(
@@ -1298,9 +1429,10 @@ def test_run_ptt_rejects_executable_replaced_after_bundle_validation(
 
 def test_exec_handoff_rejects_path_replacement_after_descriptor_validation(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     executable = tmp_path / "python"
-    executable_raw = b"#!/usr/bin/env python3\n"
+    executable_raw = _launcher_bytes()
     tmp_path.chmod(0o700)
     _owner_write(executable, executable_raw, mode=0o700)
     generation_fd = os.open(tmp_path, os.O_RDONLY)
@@ -1309,6 +1441,8 @@ def test_exec_handoff_rejects_path_replacement_after_descriptor_validation(
     handoff = dispatcher._ExecutableHandoff(
         argv=argv,
         entrypoint_module="tuntun_edge.cli.ptt",
+        runtime_python_executable=EXPECTED_RUNTIME_PYTHON,
+        hardware_authority=True,
         manifest_bytes=b"{}",
         generation_path=tmp_path,
         generation_fd=generation_fd,
@@ -1319,6 +1453,7 @@ def test_exec_handoff_rejects_path_replacement_after_descriptor_validation(
     )
     executable.unlink()
     _owner_write(executable, b"#!/bin/sh\nexec false\n", mode=0o700)
+    _patch_valid_runtime_interpreter_handoff(monkeypatch, tmp_path)
 
     with pytest.raises(dispatcher.DispatcherRejected):
         dispatcher._exec_handoff(handoff)
@@ -1358,12 +1493,12 @@ def test_exec_handoff_executes_validated_descriptor(
     )
     assert outcome.handoff is not None
     handoff = outcome.handoff
-    executable_fd = handoff.executable_fd
     argv = handoff.argv
     observed: list[object] = []
     observed_environment: dict[str, str] = {}
     observed_cwd: list[Path] = []
     snapshot_fds: list[int] = []
+    runtime_interpreter_fds: list[int] = []
 
     class ExecObserved(RuntimeError):
         pass
@@ -1378,9 +1513,12 @@ def test_exec_handoff_executes_validated_descriptor(
     monkeypatch.setenv("PYTHONPATH", "/private/tmp/attacker-imports")
     monkeypatch.setenv("PYTHONHOME", "/private/tmp/attacker-home")
     monkeypatch.setenv("PIP_INDEX_URL", "https://attacker.invalid/simple")
+    monkeypatch.setenv("TUNTUN_ALLOW_REACHY_HARDWARE", "attacker-controlled")
     monkeypatch.setattr(dispatcher, "_execve_supports_fd", lambda: True)
     snapshot_path = tmp_path / "sealed-imports.zip"
     _owner_write(snapshot_path, b"sealed-imports")
+    runtime_interpreter_path = tmp_path / "runtime-python"
+    _owner_write(runtime_interpreter_path, b"runtime-python", mode=0o700)
 
     def fake_seal(entries: tuple[tuple[str, bytes], ...]) -> int:
         assert "tuntun_edge/cli/ptt.py" in {path for path, _raw in entries}
@@ -1388,24 +1526,145 @@ def test_exec_handoff_executes_validated_descriptor(
         snapshot_fds.append(snapshot_fd)
         return snapshot_fd
 
+    def fake_open_runtime_interpreter(path: str) -> dispatcher._RuntimeInterpreterBinding:
+        assert path == EXPECTED_RUNTIME_PYTHON
+        runtime_fd = os.open(runtime_interpreter_path, os.O_RDONLY)
+        runtime_interpreter_fds.append(runtime_fd)
+        runtime_identity = dispatcher._FileIdentity.from_stat(os.fstat(runtime_fd))
+        runtime_raw = os.read(runtime_fd, 4096)
+        assert os.lseek(runtime_fd, 0, os.SEEK_SET) == 0
+        return dispatcher._RuntimeInterpreterBinding(
+            path=path,
+            fd=runtime_fd,
+            identity=runtime_identity,
+            sha256=hashlib.sha256(runtime_raw).hexdigest(),
+        )
+
+    def fake_revalidate_runtime_interpreter(
+        binding: dispatcher._RuntimeInterpreterBinding,
+    ) -> None:
+        assert runtime_interpreter_fds == [binding.fd]
+        assert binding.path == EXPECTED_RUNTIME_PYTHON
+
     monkeypatch.setattr(dispatcher, "_seal_import_snapshot", fake_seal)
+    monkeypatch.setattr(
+        dispatcher,
+        "_open_validated_runtime_interpreter_path",
+        fake_open_runtime_interpreter,
+    )
+    monkeypatch.setattr(
+        dispatcher,
+        "_revalidate_runtime_interpreter_path",
+        fake_revalidate_runtime_interpreter,
+    )
     monkeypatch.setattr(os, "execve", observe_execve)
 
     with pytest.raises(ExecObserved):
         dispatcher._exec_handoff(handoff)
 
     assert len(snapshot_fds) == 1
+    assert len(runtime_interpreter_fds) == 1
     assert observed == [
-        executable_fd,
-        (f"/proc/self/fd/{executable_fd}", *argv[1:]),
+        runtime_interpreter_fds[0],
+        (
+            f"/proc/self/fd/{runtime_interpreter_fds[0]}",
+            "-m",
+            handoff.entrypoint_module,
+            *argv[3:],
+        ),
     ]
     assert observed_cwd == [Path("/")]
     assert observed_environment == dispatcher._closed_exec_environment(
         import_snapshot_fd=snapshot_fds[0],
+        hardware_authority=True,
     )
     assert observed_environment["PYTHONPATH"] == f"/proc/self/fd/{snapshot_fds[0]}"
+    assert observed_environment["TUNTUN_ALLOW_REACHY_HARDWARE"] == "1"
     assert "PYTHONHOME" not in observed_environment
     assert "PIP_INDEX_URL" not in observed_environment
+
+
+def test_exec_handoff_rejects_runtime_interpreter_replaced_after_dispatch_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = _fresh_root(tmp_path)
+    stage_payload, bundle_sha256, artifact_bytes = _bundle_payload()
+    _send(
+        root,
+        _request("stage", expected_generation=1, payload=stage_payload),
+        artifact_bytes=artifact_bytes,
+    )
+    _send(
+        root,
+        _request("activate", expected_generation=2, payload={"bundle_sha256": bundle_sha256}),
+    )
+    request = dispatcher._parse_request_body(
+        _canonical(
+            _request(
+                "run_ptt",
+                expected_generation=3,
+                payload={"turn_id": str(TURN_ID), "input_mode": "reachy_local"},
+            )
+        )
+    )
+    outcome = dispatcher._dispatch_request(
+        request,
+        remote_root=root,
+        environ={},
+        artifact_stream=io.BytesIO(),
+        closed_artifact_stream=True,
+        enforce_process_identity=False,
+    )
+    assert outcome.handoff is not None
+    runtime_interpreter_path = tmp_path / "runtime-python"
+    _owner_write(runtime_interpreter_path, b"runtime-python", mode=0o700)
+
+    def fake_open_runtime_interpreter(path: str) -> dispatcher._RuntimeInterpreterBinding:
+        assert path == EXPECTED_RUNTIME_PYTHON
+        runtime_fd = os.open(runtime_interpreter_path, os.O_RDONLY)
+        runtime_identity = dispatcher._FileIdentity.from_stat(os.fstat(runtime_fd))
+        runtime_raw = os.read(runtime_fd, 4096)
+        assert os.lseek(runtime_fd, 0, os.SEEK_SET) == 0
+        return dispatcher._RuntimeInterpreterBinding(
+            path=path,
+            fd=runtime_fd,
+            identity=runtime_identity,
+            sha256=hashlib.sha256(runtime_raw).hexdigest(),
+        )
+
+    def reject_replaced_interpreter(_binding: dispatcher._RuntimeInterpreterBinding) -> None:
+        raise dispatcher.DispatcherRejected("runtime-interpreter-race")
+
+    def forbidden_execve(_path: object, _exec_argv: object, _environ: object) -> None:
+        raise AssertionError("replaced runtime interpreter must not be executed")
+
+    monkeypatch.setattr(dispatcher, "_execve_supports_fd", lambda: True)
+    monkeypatch.setattr(
+        dispatcher,
+        "_open_validated_runtime_interpreter_path",
+        fake_open_runtime_interpreter,
+    )
+    monkeypatch.setattr(
+        dispatcher,
+        "_revalidate_runtime_interpreter_path",
+        reject_replaced_interpreter,
+    )
+    monkeypatch.setattr(os, "execve", forbidden_execve)
+
+    with pytest.raises(dispatcher.DispatcherRejected):
+        dispatcher._exec_handoff(outcome.handoff)
+
+
+@pytest.mark.parametrize("hardware_authority", (False, None, 1, "1"))
+def test_closed_exec_environment_requires_exact_accepted_hardware_authority(
+    hardware_authority: object,
+) -> None:
+    with pytest.raises(dispatcher.DispatcherRejected):
+        dispatcher._closed_exec_environment(
+            import_snapshot_fd=0,
+            hardware_authority=hardware_authority,  # type: ignore[arg-type]
+        )
 
 
 def test_exec_handoff_rejects_module_replaced_after_dispatch_validation(
@@ -1465,6 +1724,7 @@ def test_exec_handoff_rejects_module_replaced_after_dispatch_validation(
     )
     assert outcome.handoff is not None
     monkeypatch.setattr(dispatcher, "_execve_supports_fd", lambda: True)
+    _patch_valid_runtime_interpreter_handoff(monkeypatch, tmp_path)
     monkeypatch.setattr(
         os,
         "execve",
@@ -1533,6 +1793,7 @@ def test_exec_handoff_rejects_module_replaced_after_final_validation(
     )
     assert outcome.handoff is not None
     monkeypatch.setattr(dispatcher, "_execve_supports_fd", lambda: True)
+    _patch_valid_runtime_interpreter_handoff(monkeypatch, tmp_path)
     monkeypatch.setattr(
         os,
         "execve",

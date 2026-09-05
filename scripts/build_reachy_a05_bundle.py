@@ -22,7 +22,8 @@ PROJECT_DISTRIBUTIONS: Final = ("tuntun_contracts", "tuntun_edge")
 NATIVE_SUFFIXES: Final = (".so", ".dylib", ".pyd", ".dll")
 FIXED_ZIP_DATE: Final = (1980, 1, 1, 0, 0, 0)
 ENTRYPOINT: Final = ("bin/python", "-m", "tuntun_edge.cli.ptt")
-LAUNCHER_BYTES: Final = b"""#!/usr/bin/env python3
+RUNTIME_PYTHON_EXECUTABLE: Final = "/venvs/apps_venv/bin/python3"
+LAUNCHER_TEMPLATE: Final = """#!{runtime_python_executable}
 from __future__ import annotations
 
 import runpy
@@ -40,6 +41,9 @@ def main() -> None:
 if __name__ == "__main__":
     main()
 """
+LAUNCHER_BYTES: Final = LAUNCHER_TEMPLATE.format(
+    runtime_python_executable=RUNTIME_PYTHON_EXECUTABLE
+).encode("utf-8")
 
 
 class ReachyA05BundleBuildError(ValueError):
@@ -87,17 +91,23 @@ class _WheelArtifact:
 def build_reachy_a05_bundle(
     *,
     wheel_paths: Sequence[Path],
+    runtime_python_executable: str,
     source_commit: str,
     capability_report_sha256: str,
     commissioning_state_sha256: str,
     runtime_inventory_sha256: str,
     dispatcher_sha256: str,
 ) -> ReachyA05BundleArchive:
+    runtime_python = _require_runtime_python_executable(runtime_python_executable)
     wheels = _load_project_wheels(wheel_paths)
     wheel_records = [wheel.record for wheel in wheels]
-    launcher_record = _artifact_record(ENTRYPOINT[0], LAUNCHER_BYTES, executable=True)
+    launcher_bytes = LAUNCHER_TEMPLATE.format(runtime_python_executable=runtime_python).encode(
+        "utf-8"
+    )
+    launcher_record = _artifact_record(ENTRYPOINT[0], launcher_bytes, executable=True)
     manifest: dict[str, object] = {
         "schema_version": SCHEMA_VERSION,
+        "runtime_python_executable": runtime_python,
         "entrypoint": list(ENTRYPOINT),
         "artifacts": [launcher_record, *wheel_records],
     }
@@ -110,11 +120,11 @@ def build_reachy_a05_bundle(
         launcher_record,
         *wheel_records,
     ]
-    artifact_bytes = b"".join((manifest_bytes, LAUNCHER_BYTES, *(wheel.body for wheel in wheels)))
+    artifact_bytes = b"".join((manifest_bytes, launcher_bytes, *(wheel.body for wheel in wheels)))
     archive_bytes = _zip_archive(
         (
             ("manifest.json", manifest_bytes, False),
-            (ENTRYPOINT[0], LAUNCHER_BYTES, True),
+            (ENTRYPOINT[0], launcher_bytes, True),
             *((wheel.archive_path, wheel.body, False) for wheel in wheels),
         )
     )
@@ -142,6 +152,12 @@ def build_reachy_a05_bundle(
         artifact_bytes=artifact_bytes,
         descriptor=descriptor,
     )
+
+
+def _require_runtime_python_executable(value: str) -> str:
+    if value != RUNTIME_PYTHON_EXECUTABLE:
+        raise ReachyA05BundleBuildError
+    return value
 
 
 def _load_project_wheels(wheel_paths: Sequence[Path]) -> tuple[_WheelArtifact, ...]:
@@ -256,6 +272,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wheel", action="append", required=True)
     parser.add_argument("--out", required=True)
+    parser.add_argument("--runtime-python-executable", required=True)
     parser.add_argument("--source-commit", required=True)
     parser.add_argument("--capability-report-sha256", required=True)
     parser.add_argument("--commissioning-state-sha256", required=True)
@@ -265,6 +282,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         bundle = build_reachy_a05_bundle(
             wheel_paths=tuple(Path(value) for value in args.wheel),
+            runtime_python_executable=args.runtime_python_executable,
             source_commit=args.source_commit,
             capability_report_sha256=args.capability_report_sha256,
             commissioning_state_sha256=args.commissioning_state_sha256,
