@@ -128,11 +128,19 @@ class _Proofs:
 class _Sessions:
     def __init__(self) -> None:
         self.revoked: list[str] = []
+        self.current_principal_calls = 0
+        self.reject_current_principal_after: int | None = None
 
     async def require_current_loopback_principal(
         self,
         principal: AdminSessionPrincipal,
     ) -> AdminSessionPrincipal:
+        self.current_principal_calls += 1
+        if (
+            self.reject_current_principal_after is not None
+            and self.current_principal_calls >= self.reject_current_principal_after
+        ):
+            raise PermissionError("revoked while owner read was running")
         return principal
 
     async def revoke_loopback_token(self, token: str) -> None:
@@ -435,6 +443,26 @@ async def test_owner_read_routes_delegate_exact_verified_context(
     assert type(context) is OwnerRequestContext
     assert context.principal == _principal()
     assert context.lan_origin_generation is None
+
+
+@pytest.mark.asyncio
+async def test_owner_read_revalidates_session_after_read_before_publication() -> None:
+    app, _login, sessions, reads = _app()
+    sessions.reject_current_principal_after = 2
+
+    response = await _request(
+        app,
+        "GET",
+        "/api/v1/overview",
+        headers=_owner_headers(),
+    )
+
+    assert "overview" in reads.contexts
+    assert sessions.current_principal_calls == 2
+    assert response.status_code == 401
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["dpop-nonce"] == _NEXT_NONCE
+    assert "profile_count" not in response.text
 
 
 @pytest.mark.asyncio

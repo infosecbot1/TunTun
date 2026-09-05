@@ -26,7 +26,7 @@ def register_owner_read_routes(app: FastAPI) -> None:
     ) -> OverviewView:
         await reject_owner_read_request_authority(request)
         ports = owner_read_ports_from_request(request)
-        return await require_exact_owner_read_model(ports.overview, context, OverviewView)
+        return await require_exact_owner_read_model(request, ports.overview, context, OverviewView)
 
     async def providers(
         request: Request,
@@ -34,7 +34,9 @@ def register_owner_read_routes(app: FastAPI) -> None:
     ) -> ProviderListView:
         await reject_owner_read_request_authority(request)
         ports = owner_read_ports_from_request(request)
-        return await require_exact_owner_read_model(ports.providers, context, ProviderListView)
+        return await require_exact_owner_read_model(
+            request, ports.providers, context, ProviderListView
+        )
 
     async def budget(
         request: Request,
@@ -42,7 +44,7 @@ def register_owner_read_routes(app: FastAPI) -> None:
     ) -> BudgetView:
         await reject_owner_read_request_authority(request)
         ports = owner_read_ports_from_request(request)
-        return await require_exact_owner_read_model(ports.budget, context, BudgetView)
+        return await require_exact_owner_read_model(request, ports.budget, context, BudgetView)
 
     async def reachy(
         request: Request,
@@ -50,7 +52,7 @@ def register_owner_read_routes(app: FastAPI) -> None:
     ) -> ReachyView:
         await reject_owner_read_request_authority(request)
         ports = owner_read_ports_from_request(request)
-        return await require_exact_owner_read_model(ports.reachy, context, ReachyView)
+        return await require_exact_owner_read_model(request, ports.reachy, context, ReachyView)
 
     async def offline(
         request: Request,
@@ -59,6 +61,7 @@ def register_owner_read_routes(app: FastAPI) -> None:
         await reject_owner_read_request_authority(request)
         ports = owner_read_ports_from_request(request)
         return await require_exact_owner_read_model(
+            request,
             ports.offline,
             context,
             OfflineCapabilityView,
@@ -70,7 +73,7 @@ def register_owner_read_routes(app: FastAPI) -> None:
     ) -> PrivacyView:
         await reject_owner_read_request_authority(request)
         ports = owner_read_ports_from_request(request)
-        return await require_exact_owner_read_model(ports.privacy, context, PrivacyView)
+        return await require_exact_owner_read_model(request, ports.privacy, context, PrivacyView)
 
     async def access(
         request: Request,
@@ -78,7 +81,9 @@ def register_owner_read_routes(app: FastAPI) -> None:
     ) -> AccessConfigView:
         await reject_owner_read_request_authority(request)
         ports = owner_read_ports_from_request(request)
-        return await require_exact_owner_read_model(ports.access, context, AccessConfigView)
+        return await require_exact_owner_read_model(
+            request, ports.access, context, AccessConfigView
+        )
 
     app.add_api_route(
         "/api/v1/overview",

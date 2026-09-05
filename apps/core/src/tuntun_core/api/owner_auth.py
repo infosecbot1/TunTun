@@ -285,17 +285,32 @@ async def owner_context(request: Request) -> OwnerRequestContext:
     principal = verification.principal
     if type(principal) is not AdminSessionPrincipal or principal.access_mode != "loopback":
         _fail_unauthorized("owner_dpop_proof_rejected")
+    context = OwnerRequestContext(principal=principal, lan_origin_generation=None)
+    context = await revalidate_owner_request_context(request, context)
+    request.state.owner_request_context = context
+    setattr(request.state, _NEXT_PROOF_NONCE_STATE_KEY, verification.next_nonce)
+    return context
+
+
+async def revalidate_owner_request_context(
+    request: Request,
+    context: OwnerRequestContext,
+) -> OwnerRequestContext:
+    """Require the exact authenticated principal to remain currently authorized."""
+
+    if type(context) is not OwnerRequestContext:
+        _fail_unauthorized("owner_session_rejected")
+    ports = owner_auth_ports_from_request(request)
+    if ports.sessions is None:
+        _fail_unavailable("owner_auth_ports_missing")
     try:
-        current = await ports.sessions.require_current_loopback_principal(principal)
+        current = await ports.sessions.require_current_loopback_principal(context.principal)
     except PermissionError:
         _fail_unauthorized("owner_session_rejected")
     if type(current) is not AdminSessionPrincipal or current.access_mode != "loopback":
         _fail_unauthorized("owner_session_rejected")
-    if current != principal:
+    if current != context.principal:
         _fail_unauthorized("owner_session_rejected")
-    context = OwnerRequestContext(principal=current, lan_origin_generation=None)
-    request.state.owner_request_context = context
-    setattr(request.state, _NEXT_PROOF_NONCE_STATE_KEY, verification.next_nonce)
     return context
 
 
@@ -379,6 +394,7 @@ __all__ = (
     "owner_auth_ports_from_request",
     "owner_context",
     "reject_loopback_cookies",
+    "revalidate_owner_request_context",
     "require_loopback_owner_access",
     "validate_loopback_nonce_text",
     "validate_loopback_token_text",

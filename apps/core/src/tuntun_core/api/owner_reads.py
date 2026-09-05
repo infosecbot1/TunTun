@@ -12,7 +12,7 @@ from tuntun_core.api.operational_dtos import (
     ReachyView,
 )
 from tuntun_core.api.owner_admin_dtos import BudgetView, ProviderListView
-from tuntun_core.api.owner_auth import OwnerRequestContext
+from tuntun_core.api.owner_auth import OwnerRequestContext, revalidate_owner_request_context
 from tuntun_core.api.profile_consent_dtos import OverviewView
 
 type OverviewReader = Callable[[OwnerRequestContext], Awaitable[OverviewView]]
@@ -78,6 +78,7 @@ async def reject_owner_read_request_authority(request: Request) -> None:
 
 
 async def require_exact_owner_read_model[OwnerReadModel: OwnerApiModel](
+    request: Request,
     reader: Callable[[OwnerRequestContext], Awaitable[OwnerReadModel]],
     context: OwnerRequestContext,
     model_type: type[OwnerReadModel],
@@ -88,6 +89,7 @@ async def require_exact_owner_read_model[OwnerReadModel: OwnerApiModel](
         raise owner_read_unavailable() from error
     if type(result) is not model_type:
         raise owner_read_unavailable()
+    await revalidate_owner_request_context(request, context)
     return result
 
 
