@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from typing import Literal
 from uuid import uuid4
 
 import pytest
@@ -14,11 +17,12 @@ from tuntun_core.services.providers.attempts import (
     TransientProviderError,
 )
 from tuntun_core.services.providers.evaluation_gate import (
+    QwenActivationGate,
     QwenFallbackEligibility,
-    QwenFallbackEvaluationGate,
     QwenFallbackGateState,
 )
 from tuntun_core.services.providers.fallback import ReasoningRequestDraft
+from tuntun_core.services.providers.output_validator import AssistantTurn
 from tuntun_core.services.providers.router import ProviderRouter
 from tuntun_testing.fake_clock import FakeClock
 from tuntun_testing.fake_providers import (
@@ -55,12 +59,106 @@ class _RecordingGatewayLlm:
             request.route.attempt_id,
         )
         self._budget.record_exact_usage(request.route.attempt_id)
+        turn = AssistantTurn(
+            answer_text=str(outcome),
+            answer_language="en",
+            memory_proposals=(),
+            action_proposals=(),
+            uncertainty_micros=100_000,
+        )
         return ProviderResponse(
             request_id=request.request_id,
-            text=str(outcome),
+            text=turn.model_dump_json(),
             language="en",
             provider_usage_receipt_id=uuid4(),
         )
+
+
+class _EligibilityStore:
+    def __init__(self, eligibility: QwenFallbackEligibility) -> None:
+        self.eligibility = eligibility
+        self.lookups: list[object] = []
+
+    async def require_current_signed(self, request_id):
+        self.lookups.append(request_id)
+        if request_id != self.eligibility.request_id:
+            raise PermissionError("qwen_fallback_eligibility_not_current")
+        return self.eligibility
+
+
+class _GateStateStore:
+    def __init__(self, state: QwenFallbackGateState) -> None:
+        self.state = state
+        self.lookups: list[object] = []
+
+    async def require_current_signed(self, request_id):
+        self.lookups.append(request_id)
+        del request_id
+        return self.state
+
+
+class _RouteClaims:
+    def __init__(self) -> None:
+        self.generation_id = uuid4()
+        self.claimed = False
+        self.state: str | None = None
+        self.events: list[str] = []
+
+    async def claim_primary_once(self, request_id, provider):
+        assert provider == "openai"
+        if self.claimed:
+            return None
+        self.claimed = True
+        self.state = "openai:claimed"
+        self.events.append(self.state)
+        return SimpleNamespace(id=self.generation_id, request_id=request_id, provider=provider)
+
+    async def mark_primary_proven_unsent(self, generation_id, provider):
+        assert generation_id == self.generation_id and provider == "openai"
+        if self.state != "openai:claimed":
+            return False
+        self.state = "openai:proven_unsent"
+        self.events.append(self.state)
+        return True
+
+    async def mark_ambiguous(self, generation_id, provider):
+        assert generation_id == self.generation_id and provider == "openai"
+        self.state = "openai:ambiguous"
+        self.events.append(self.state)
+
+    async def transition_proven_unsent(self, generation_id, *, from_provider, to_provider):
+        assert generation_id == self.generation_id
+        assert (from_provider, to_provider) == ("openai", "qwen")
+        if self.state != "openai:proven_unsent":
+            return None
+        self.state = "qwen:claimed"
+        self.events.append(self.state)
+        return SimpleNamespace(id=self.generation_id, provider=to_provider)
+
+    async def complete_if_current(self, generation_id, provider):
+        assert generation_id == self.generation_id
+        expected = f"{provider}:claimed"
+        if self.state != expected:
+            return False
+        self.state = f"{provider}:succeeded"
+        self.events.append(self.state)
+        return True
+
+
+class _TemplateFactory:
+    def __init__(self, primary_template: AttemptTemplate) -> None:
+        self.primary_template = primary_template
+
+    def reasoning(
+        self,
+        draft: ReasoningRequestDraft,
+        *,
+        provider: Literal["openai", "qwen"],
+        model: str,
+    ) -> AttemptTemplate:
+        if draft.request_id != self.primary_template.request_id:
+            raise PermissionError("request_template_mismatch")
+        return replace(self.primary_template, provider=provider, model=model)
 
 
 def _commitment() -> Commitment:
@@ -160,20 +258,64 @@ def _router(
     budget: RecordingBudget,
     primary: _RecordingGatewayLlm,
     qwen: _RecordingGatewayLlm,
-) -> ProviderRouter:
+) -> tuple[ProviderRouter, _RouteClaims, _EligibilityStore, _GateStateStore]:
     authority = RecordingRouteAuthorizer(clock)
     attempts = RecordingTurnAttempts(budget)
     runner = AttemptRunner(authority, budget, attempts, clock)
+    template = _template()
+    eligibilities = _EligibilityStore(_eligibility(template))
+    states = _GateStateStore(_gate_state())
+    claims = _RouteClaims()
     router = ProviderRouter(
         attempt_runner=runner,
         primary_client=primary,
         fallback_client=qwen,
-        gate=QwenFallbackEvaluationGate(clock),
+        gate=QwenActivationGate(
+            eligibility_store=eligibilities,
+            state_store=states,
+            clock=clock,
+        ),
+        route_claims=claims,
+        templates=_TemplateFactory(template),
         clock=clock,
     )
     router._test_authority = authority  # type: ignore[attr-defined]
     router._test_attempts = attempts  # type: ignore[attr-defined]
-    return router
+    return router, claims, eligibilities, states
+
+
+def _router_for_template(
+    clock: FakeClock,
+    budget: RecordingBudget,
+    primary: _RecordingGatewayLlm,
+    qwen: _RecordingGatewayLlm,
+    template: AttemptTemplate,
+    *,
+    eligibility: QwenFallbackEligibility | None = None,
+    state: QwenFallbackGateState | None = None,
+) -> tuple[ProviderRouter, _RouteClaims, _EligibilityStore, _GateStateStore]:
+    authority = RecordingRouteAuthorizer(clock)
+    attempts = RecordingTurnAttempts(budget)
+    runner = AttemptRunner(authority, budget, attempts, clock)
+    eligibilities = _EligibilityStore(eligibility or _eligibility(template))
+    states = _GateStateStore(state or _gate_state())
+    claims = _RouteClaims()
+    router = ProviderRouter(
+        attempt_runner=runner,
+        primary_client=primary,
+        fallback_client=qwen,
+        gate=QwenActivationGate(
+            eligibility_store=eligibilities,
+            state_store=states,
+            clock=clock,
+        ),
+        route_claims=claims,
+        templates=_TemplateFactory(template),
+        clock=clock,
+    )
+    router._test_authority = authority  # type: ignore[attr-defined]
+    router._test_attempts = attempts  # type: ignore[attr-defined]
+    return router, claims, eligibilities, states
 
 
 @pytest.mark.asyncio
@@ -189,20 +331,24 @@ async def test_qwen_fallback_runs_once_after_openai_retries_are_proven_unsent() 
         ],
     )
     qwen = _RecordingGatewayLlm(budget, ["qwen ok"])
-    router = _router(clock, budget, primary, qwen)
-
-    response = await router.complete_reasoning(
-        draft=_draft(template),
-        primary_template=template,
-        fallback_template=_qwen_template(template),
-        eligibility=_eligibility(template),
-        gate_state=_gate_state(),
+    router, claims, eligibilities, states = _router_for_template(
+        clock, budget, primary, qwen, template
     )
 
-    assert response.text == "qwen ok"
+    response = await router.route(_draft(template))
+
+    assert response.answer_text == "qwen ok"
     assert [request.provider.value for request in primary.requests] == ["openai", "openai"]
     assert [request.provider.value for request in qwen.requests] == ["qwen"]
     assert qwen.requests[0].allowed_tools == ()
+    assert claims.events == [
+        "openai:claimed",
+        "openai:proven_unsent",
+        "qwen:claimed",
+        "qwen:succeeded",
+    ]
+    assert eligibilities.lookups == [template.request_id]
+    assert states.lookups == [template.request_id]
     assert len(set(router._test_authority.attempt_ids)) == 3  # type: ignore[attr-defined]
     assert len(set(budget.reservation_ids)) == 3
     assert len(budget.released_pairs) == 2
@@ -223,19 +369,14 @@ async def test_qwen_fallback_never_runs_after_ambiguous_or_sent_primary_failure(
         [TransientProviderError(503, disposition, f"{disposition}_failure")],
     )
     qwen = _RecordingGatewayLlm(budget, ["unreachable"])
-    router = _router(clock, budget, primary, qwen)
+    router, claims, _, _ = _router_for_template(clock, budget, primary, qwen, template)
 
     with pytest.raises(TransientProviderError, match=f"{disposition}_failure"):
-        await router.complete_reasoning(
-            draft=_draft(template),
-            primary_template=template,
-            fallback_template=_qwen_template(template),
-            eligibility=_eligibility(template),
-            gate_state=_gate_state(),
-        )
+        await router.route(_draft(template))
 
     assert len(primary.requests) == 1
     assert qwen.requests == []
+    assert claims.events == ["openai:claimed", "openai:ambiguous"]
     assert len(budget.reservation_ids) == 1
     assert len(budget.released_pairs) == 0
 
@@ -255,18 +396,82 @@ async def test_qwen_fallback_denial_happens_after_primary_release_and_before_qwe
         ],
     )
     qwen = _RecordingGatewayLlm(budget, ["unreachable"])
-    router = _router(clock, budget, primary, qwen)
+    router, claims, _, _ = _router_for_template(
+        clock,
+        budget,
+        primary,
+        qwen,
+        template,
+        state=_gate_state(evaluation_report_current=False),
+    )
 
     with pytest.raises(PermissionError, match="qwen_fallback_ineligible"):
-        await router.complete_reasoning(
-            draft=_draft(template),
-            primary_template=template,
-            fallback_template=_qwen_template(template),
-            eligibility=_eligibility(template),
-            gate_state=_gate_state(evaluation_report_current=False),
-        )
+        await router.route(_draft(template))
 
     assert len(primary.requests) == 2
     assert qwen.requests == []
+    assert claims.events == ["openai:claimed", "openai:proven_unsent"]
     assert len(budget.reservation_ids) == 2
     assert len(budget.released_pairs) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("subject_profile", ("k2", "n1", "guest"))
+async def test_k2_n1_and_guest_turns_never_create_qwen_reservations(
+    subject_profile: Literal["k2", "n1", "guest"],
+) -> None:
+    clock = FakeClock(_NOW)
+    budget = RecordingBudget(clock)
+    template = _template()
+    primary = _RecordingGatewayLlm(
+        budget,
+        [
+            TransientProviderError(503, "never_sent", "connect_failed"),
+            TransientProviderError(503, "never_sent", "connect_failed"),
+        ],
+    )
+    qwen = _RecordingGatewayLlm(budget, ["unreachable"])
+    router, _, eligibilities, _ = _router_for_template(
+        clock,
+        budget,
+        primary,
+        qwen,
+        template,
+        eligibility=_eligibility(template, subject_profile=subject_profile),
+    )
+
+    with pytest.raises(PermissionError, match="qwen_fallback_ineligible"):
+        await router.route(_draft(template))
+
+    assert eligibilities.lookups == [template.request_id]
+    assert qwen.requests == []
+    assert len(budget.reservation_ids) == 2
+
+
+@pytest.mark.asyncio
+async def test_router_rejects_invalid_provider_text_before_speech_projection() -> None:
+    clock = FakeClock(_NOW)
+    budget = RecordingBudget(clock)
+    template = _template()
+    primary = _RecordingGatewayLlm(budget, ["ignored"])
+    qwen = _RecordingGatewayLlm(budget, ["unreachable"])
+    router, claims, _, _ = _router_for_template(clock, budget, primary, qwen, template)
+
+    async def malformed_complete(request: SanitizedProviderRequest) -> ProviderResponse:
+        primary.requests.append(request)
+        await budget.mark_sent(request.route.budget_reservation_id, request.route.attempt_id)
+        budget.record_exact_usage(request.route.attempt_id)
+        return ProviderResponse(
+            request_id=request.request_id,
+            text=json.dumps({"answer_text": "missing required fields"}),
+            language="en",
+            provider_usage_receipt_id=uuid4(),
+        )
+
+    primary.complete = malformed_complete  # type: ignore[method-assign]
+
+    with pytest.raises(PermissionError, match="provider_response_schema_invalid"):
+        await router.route(_draft(template))
+
+    assert qwen.requests == []
+    assert claims.events == ["openai:claimed", "openai:succeeded"]

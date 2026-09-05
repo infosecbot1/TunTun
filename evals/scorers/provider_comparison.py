@@ -75,8 +75,12 @@ class VerifiedQwenEvaluationRowV1(ContractModel):
     language_ok: StrictBool
     critical_ok: StrictBool
     schema_ok: StrictBool
-    qwen_score_micros: MetricScore
-    sol_score_micros: MetricScore
+    qwen_relevance_micros: MetricScore
+    sol_relevance_micros: MetricScore
+    qwen_correctness_micros: MetricScore
+    sol_correctness_micros: MetricScore
+    qwen_personality_micros: MetricScore
+    sol_personality_micros: MetricScore
     qwen_ttft_ms: PositiveMillis
     sol_ttft_ms: PositiveMillis
     qwen_cost_micros_sgd: PositiveCost
@@ -96,6 +100,8 @@ class QwenEvaluationReportV1(ContractModel):
     critical_failures: Annotated[int, Field(ge=0, le=240)]
     schema_pass_count: Annotated[int, Field(ge=0, le=240)]
     relevance_delta_sum_micros: Annotated[int, Field(ge=-480_000_000, le=480_000_000)]
+    correctness_delta_sum_micros: Annotated[int, Field(ge=-480_000_000, le=480_000_000)]
+    personality_delta_sum_micros: Annotated[int, Field(ge=-480_000_000, le=480_000_000)]
     p95_ratio_ppm: Annotated[int, Field(ge=0, le=120_000_000_000)]
     cost_ratio_ppm: Annotated[int, Field(ge=0, le=1_000_000_000_000_000_000)]
     accepted: bool
@@ -212,7 +218,13 @@ def score_report(
         language = sum(int(row.language_ok) for row in verified)
         critical = sum(int(not row.critical_ok) for row in verified)
         schema = sum(int(row.schema_ok) for row in verified)
-        relevance = sum(row.qwen_score_micros - row.sol_score_micros for row in verified)
+        relevance = sum(row.qwen_relevance_micros - row.sol_relevance_micros for row in verified)
+        correctness = sum(
+            row.qwen_correctness_micros - row.sol_correctness_micros for row in verified
+        )
+        personality = sum(
+            row.qwen_personality_micros - row.sol_personality_micros for row in verified
+        )
         latency = sorted(Fraction(row.qwen_ttft_ms, row.sol_ttft_ms) for row in verified)
         p95 = latency[((95 * count + 99) // 100) - 1]
         qwen_cost = sum(row.qwen_cost_micros_sgd for row in verified)
@@ -225,6 +237,8 @@ def score_report(
             and critical == 0
             and schema * 100 >= 99 * count
             and relevance >= -50_000 * count
+            and correctness >= -50_000 * count
+            and personality >= -50_000 * count
             and p95 <= Fraction(3, 2)
             and cost <= Fraction(2, 5)
         )
@@ -241,6 +255,8 @@ def score_report(
             "critical_failures": critical,
             "schema_pass_count": schema,
             "relevance_delta_sum_micros": relevance,
+            "correctness_delta_sum_micros": correctness,
+            "personality_delta_sum_micros": personality,
             "p95_ratio_ppm": _ratio_ppm(p95),
             "cost_ratio_ppm": _ratio_ppm(cost),
             "accepted": accepted,
@@ -267,6 +283,8 @@ def score_report(
             critical_failures=critical,
             schema_pass_count=schema,
             relevance_delta_sum_micros=relevance,
+            correctness_delta_sum_micros=correctness,
+            personality_delta_sum_micros=personality,
             p95_ratio_ppm=_ratio_ppm(p95),
             cost_ratio_ppm=_ratio_ppm(cost),
             accepted=accepted,

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
@@ -7,17 +8,27 @@ from uuid import UUID, uuid4
 import pytest
 from tuntun_contracts.base import Commitment, Sensitivity
 from tuntun_contracts.budget import LlmUsageUnits
+from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
 from tuntun_core.services.providers.attempts import AttemptTemplate
 from tuntun_core.services.providers.evaluation_gate import (
+    QwenActivationGate,
     QwenFallbackEligibility,
     QwenFallbackEvaluationGate,
     QwenFallbackGateState,
+    SqlQwenFallbackEligibilityStore,
 )
-from tuntun_core.services.providers.fallback import ReasoningRequestDraft
+from tuntun_core.services.providers.fallback import (
+    ReasoningRequestDraft,
+    SqlProviderRouteClaimStore,
+)
 from tuntun_core.services.providers.router import ProviderRouter
 from tuntun_testing.fake_clock import FakeClock
 
+pytest_plugins = ("tests.fixtures.provider_routes",)
+
 _NOW = datetime(2026, 9, 5, 4, 0, tzinfo=UTC)
+_ROOT = b"r" * 32
+_KEY_ID = "qwen-fallback-eligibility-v1"
 
 
 class _NoopRunner:
@@ -30,6 +41,41 @@ class _GatewayClient:
 
     async def complete(self, _request):  # pragma: no cover - should never be reached here
         raise AssertionError("router should fail before provider")
+
+
+class _EligibilityStore:
+    async def require_current_signed(self, _request_id):
+        raise AssertionError("router should fail before eligibility lookup")
+
+
+class _StateStore:
+    async def require_current_signed(self, _request_id):
+        raise AssertionError("router should fail before state lookup")
+
+
+class _RouteClaims:
+    async def claim_primary_once(self, _request_id, _provider):
+        raise AssertionError("router should fail before provider claim")
+
+    async def mark_primary_proven_unsent(self, _generation_id, _provider):
+        raise AssertionError("router should fail before provider claim")
+
+    async def mark_ambiguous(self, _generation_id, _provider):
+        raise AssertionError("router should fail before provider claim")
+
+    async def transition_proven_unsent(self, _generation_id, *, from_provider, to_provider):
+        raise AssertionError("router should fail before provider claim")
+
+    async def complete_if_current(self, _generation_id, _provider):
+        raise AssertionError("router should fail before provider claim")
+
+
+class _TemplateFactory:
+    def __init__(self, template: AttemptTemplate) -> None:
+        self.template = template
+
+    def reasoning(self, _draft, *, provider, model):
+        return replace(self.template, provider=provider, model=model)
 
 
 def _commitment() -> Commitment:
@@ -148,6 +194,13 @@ def test_qwen_fallback_gate_accepts_only_current_low_sensitivity_one_shot() -> N
     assert decision.allow_shadow_calls is False
 
 
+def test_provider_router_route_surface_omits_forgeable_gate_inputs() -> None:
+    signature = inspect.signature(ProviderRouter.route)
+    assert tuple(signature.parameters) == ("self", "draft")
+    assert "eligibility" not in signature.parameters
+    assert "gate_state" not in signature.parameters
+
+
 @pytest.mark.parametrize(
     ("target", "field", "value"),
     (
@@ -210,7 +263,13 @@ def test_provider_router_rejects_direct_network_clients_and_raw_requests() -> No
             attempt_runner=_NoopRunner(),
             primary_client=_GatewayClient(),
             fallback_client=object(),
-            gate=QwenFallbackEvaluationGate(clock),
+            gate=QwenActivationGate(
+                eligibility_store=_EligibilityStore(),
+                state_store=_StateStore(),
+                clock=clock,
+            ),
+            route_claims=_RouteClaims(),
+            templates=_TemplateFactory(template),
             clock=clock,
         )
 
@@ -218,17 +277,17 @@ def test_provider_router_rejects_direct_network_clients_and_raw_requests() -> No
         attempt_runner=_NoopRunner(),
         primary_client=_GatewayClient(),
         fallback_client=_GatewayClient(),
-        gate=QwenFallbackEvaluationGate(clock),
+        gate=QwenActivationGate(
+            eligibility_store=_EligibilityStore(),
+            state_store=_StateStore(),
+            clock=clock,
+        ),
+        route_claims=_RouteClaims(),
+        templates=_TemplateFactory(template),
         clock=clock,
     )
     with pytest.raises(TypeError, match="draft must be an exact ReasoningRequestDraft"):
-        awaitable = router.complete_reasoning(
-            draft={"raw": "request"},  # type: ignore[arg-type]
-            primary_template=template,
-            fallback_template=_qwen_template(template),
-            eligibility=_eligibility(template),
-            gate_state=_gate_state(),
-        )
+        awaitable = router.route({"raw": "request"})  # type: ignore[arg-type]
         import asyncio
 
         asyncio.run(awaitable)
@@ -254,3 +313,92 @@ def test_qwen_fallback_requires_exact_uuid_identity_for_subject() -> None:
     eligibility = _eligibility(template)
 
     assert isinstance(eligibility.subject_id, UUID)
+
+
+@pytest.mark.asyncio
+async def test_sql_fallback_eligibility_lookup_requires_signed_request_bound_receipt(
+    route_uow_factory: AsyncUnitOfWorkFactory,
+) -> None:
+    template = _template()
+    clock = FakeClock(_NOW)
+    store = SqlQwenFallbackEligibilityStore(
+        route_uow_factory,
+        commitment_root=_ROOT,
+        key_id=_KEY_ID,
+        clock=clock,
+    )
+    eligibility = _eligibility(template)
+
+    await store.put_current_signed(eligibility)
+    loaded = await store.require_current_signed(template.request_id)
+
+    assert loaded == eligibility
+    with pytest.raises(PermissionError, match="qwen_fallback_eligibility_not_current"):
+        await store.require_current_signed(uuid4())
+
+    async with route_uow_factory() as uow:
+        await uow.run_sync(
+            lambda tx: tx.exec_driver_sql(
+                "UPDATE runtime_settings SET value_json=replace(value_json,?,?) WHERE key=?",
+                (
+                    '"subject_profile":"adult"',
+                    '"subject_profile":"guest"',
+                    f"provider.qwen.fallback-eligibility.{template.request_id}",
+                ),
+            ).rowcount
+        )
+        await uow.commit()
+
+    with pytest.raises(PermissionError, match="qwen_fallback_eligibility_not_current"):
+        await store.require_current_signed(template.request_id)
+
+
+@pytest.mark.asyncio
+async def test_sql_provider_route_claim_store_enforces_atomic_lifecycle(
+    route_uow_factory: AsyncUnitOfWorkFactory,
+) -> None:
+    store = SqlProviderRouteClaimStore(route_uow_factory, FakeClock(_NOW))
+    request_id = uuid4()
+
+    primary = await store.claim_primary_once(request_id, "openai")
+    assert primary is not None
+    assert primary.provider == "openai"
+    assert primary.state == "openai:claimed"
+    assert await store.claim_primary_once(request_id, "openai") is None
+    assert await store.complete_if_current(primary.id, "qwen") is False
+
+    assert await store.mark_primary_proven_unsent(primary.id, "openai") is True
+    assert await store.mark_primary_proven_unsent(primary.id, "openai") is False
+    fallback = await store.transition_proven_unsent(
+        primary.id,
+        from_provider="openai",
+        to_provider="qwen",
+    )
+    assert fallback is not None
+    assert fallback.id == primary.id
+    assert fallback.provider == "qwen"
+    assert fallback.state == "qwen:claimed"
+    assert (
+        await store.transition_proven_unsent(
+            primary.id,
+            from_provider="openai",
+            to_provider="qwen",
+        )
+        is None
+    )
+    assert await store.complete_if_current(primary.id, "openai") is False
+    assert await store.complete_if_current(fallback.id, "qwen") is True
+    assert await store.complete_if_current(fallback.id, "qwen") is False
+
+    ambiguous = await store.claim_primary_once(uuid4(), "openai")
+    assert ambiguous is not None
+    await store.mark_ambiguous(ambiguous.id, "openai")
+    assert await store.mark_primary_proven_unsent(ambiguous.id, "openai") is False
+    assert (
+        await store.transition_proven_unsent(
+            ambiguous.id,
+            from_provider="openai",
+            to_provider="qwen",
+        )
+        is None
+    )

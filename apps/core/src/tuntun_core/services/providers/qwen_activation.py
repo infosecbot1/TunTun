@@ -3,13 +3,16 @@ from __future__ import annotations
 import hmac
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Protocol, Self, cast
+from typing import Annotated, Literal, Protocol, Self, cast
 
 import rfc8785
+from pydantic import AwareDatetime, Field, model_validator
 from rfc8785._impl import _Value as Rfc8785Value
 from tuntun_contracts.base import (
     Commitment,
+    ContractModel,
     ContractParseError,
+    canonical_bytes,
     canonical_mapping_bytes,
     parse_contract_json,
 )
@@ -32,6 +35,27 @@ _EXPECTED_PRICE_ROWS = (
     (256_001, 1_000_000, 1_200_000, 4_800_000),
 )
 _MATERIAL_MAX_BYTES = 65_536
+
+
+class QwenEvaluationReportReceiptV1(ContractModel):
+    schema_version: Literal["tuntun.qwen-evaluation-report-receipt.v1"]
+    report_commitment: Commitment
+    accepted: Literal[True]
+    case_count: Literal[240]
+    candidate_snapshot: Literal["qwen3.7-plus-2026-05-26"]
+    prompt_version: Annotated[str, Field(min_length=1, max_length=128)]
+    prompt_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    policy_version: Annotated[str, Field(min_length=1, max_length=128)]
+    scorer_version: Annotated[str, Field(min_length=1, max_length=128)]
+    issued_at: AwareDatetime
+    expires_at: AwareDatetime
+    receipt_commitment: Commitment
+
+    @model_validator(mode="after")
+    def current_window_is_bounded(self) -> Self:
+        if not self.issued_at < self.expires_at:
+            raise ValueError("qwen_evaluation_report_receipt_invalid")
+        return self
 
 
 class QwenWorkspaceProbeStore(Protocol):
@@ -157,6 +181,32 @@ class SqlQwenWorkspaceProbeStore:
         self._transaction = transaction
         self._root = commitment_root
 
+    def put_current_exact(self, receipt: QwenWorkspaceProbeReceiptV1, now: datetime) -> None:
+        if type(receipt) is not QwenWorkspaceProbeReceiptV1:
+            raise TypeError("receipt must be an exact QwenWorkspaceProbeReceiptV1")
+        current = _now_utc(now)
+        if current >= receipt.expires_at.astimezone(UTC):
+            raise PermissionError("qwen_workspace_probe_not_current")
+        body = receipt.model_dump(mode="json", exclude={"receipt_commitment"})
+        _verify_mapping_commitment(
+            root=self._root,
+            expected=receipt.receipt_commitment,
+            purpose="qwen.workspace-probe.v1",
+            body=body,
+        )
+        result = self._transaction.exec_driver_sql(
+            "INSERT INTO runtime_settings(key,value_json,version,updated_at) VALUES(?,?,1,?) "
+            "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,"
+            "version=runtime_settings.version+1,updated_at=excluded.updated_at",
+            (
+                f"provider.qwen.workspace-probe.{receipt.receipt_id}",
+                canonical_bytes(receipt).decode("utf-8"),
+                utc_storage(current),
+            ),
+        )
+        if result.rowcount != 1:
+            raise PermissionError("qwen_workspace_probe_not_current")
+
     def require_current_exact(
         self,
         authority: QwenEndpointAuthorityV1,
@@ -187,6 +237,76 @@ class SqlQwenWorkspaceProbeStore:
             body=body,
         )
         return receipt
+
+
+class SqlQwenEvaluationReportStore:
+    def __init__(self, transaction: UnitOfWorkProtocol, commitment_root: bytes) -> None:
+        if type(commitment_root) is not bytes or len(commitment_root) != 32:
+            raise ValueError("qwen evaluation report commitment root must be 32 bytes")
+        self._transaction = transaction
+        self._root = commitment_root
+
+    def put_current_exact(self, receipt: QwenEvaluationReportReceiptV1, now: datetime) -> None:
+        if type(receipt) is not QwenEvaluationReportReceiptV1:
+            raise TypeError("receipt must be an exact QwenEvaluationReportReceiptV1")
+        current = _now_utc(now)
+        if current >= receipt.expires_at.astimezone(UTC):
+            raise PermissionError("qwen_evaluation_report_not_current")
+        self._require_receipt_commitment(receipt)
+        result = self._transaction.exec_driver_sql(
+            "INSERT INTO runtime_settings(key,value_json,version,updated_at) VALUES(?,?,1,?) "
+            "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,"
+            "version=runtime_settings.version+1,updated_at=excluded.updated_at",
+            (
+                "provider.qwen.evaluation-report.current",
+                canonical_bytes(receipt).decode("utf-8"),
+                utc_storage(current),
+            ),
+        )
+        if result.rowcount != 1:
+            raise PermissionError("qwen_evaluation_report_not_current")
+
+    def require_current_exact(
+        self,
+        authority: QwenEndpointAuthorityV1,
+        now: datetime,
+    ) -> Commitment:
+        row = self._transaction.exec_driver_sql(
+            "SELECT value_json FROM runtime_settings WHERE key = ?",
+            ("provider.qwen.evaluation-report.current",),
+        ).fetchone()
+        if row is None or type(row[0]) is not str:
+            raise PermissionError("qwen_evaluation_report_not_current")
+        try:
+            receipt = parse_contract_json(
+                QwenEvaluationReportReceiptV1,
+                row[0].encode("utf-8", errors="strict"),
+                max_bytes=_MATERIAL_MAX_BYTES,
+                require_canonical=True,
+            )
+        except (ContractParseError, UnicodeError, ValueError):
+            raise PermissionError("qwen_evaluation_report_not_current") from None
+        current = _now_utc(now)
+        if (
+            current >= receipt.expires_at.astimezone(UTC)
+            or authority.expires_at > receipt.expires_at
+            or receipt.report_commitment != authority.evaluation_report_commitment
+            or receipt.candidate_snapshot != authority.resolved_model_snapshot
+            or receipt.prompt_version != authority.evaluation_prompt_version
+            or receipt.prompt_sha256 != authority.evaluation_prompt_sha256
+        ):
+            raise PermissionError("qwen_evaluation_report_not_current")
+        self._require_receipt_commitment(receipt)
+        return receipt.report_commitment
+
+    def _require_receipt_commitment(self, receipt: QwenEvaluationReportReceiptV1) -> None:
+        body = receipt.model_dump(mode="json", exclude={"receipt_commitment"})
+        _verify_mapping_commitment(
+            root=self._root,
+            expected=receipt.receipt_commitment,
+            purpose="qwen.evaluation-report-receipt.v1",
+            body=body,
+        )
 
 
 class QwenActivationMaterialVerifier:
@@ -333,6 +453,43 @@ class QwenActivationMaterialVerifier:
             raise PermissionError("qwen_activation_material_not_current")
 
 
+def _route_binding_from_material(
+    material: VerifiedQwenActivationMaterial,
+) -> QwenRouteActivationBindingV1:
+    return QwenRouteActivationBindingV1(
+        schema_version="tuntun.qwen-route-activation.v1",
+        owner_activation_commitment=material.authority.authority_commitment,
+        evaluation_report_commitment=material.authority.evaluation_report_commitment,
+        endpoint_authority_commitment=material.authority.authority_commitment,
+        pricing_schedule_commitment=material.authority.pricing_schedule_commitment,
+        workspace_probe_receipt_id=material.authority.workspace_probe_receipt_id,
+        workspace_probe_generation=material.authority.workspace_probe_generation,
+        workspace_probe_commitment=material.authority.workspace_probe_commitment,
+        workspace_probe_expires_at=material.authority.workspace_probe_expires_at,
+        owner_passkey_receipt_id=material.authority.owner_passkey_receipt_id,
+        workspace_id=material.authority.workspace_id,
+        region=material.authority.region,
+        base_url=material.authority.base_url,
+        resolved_model_snapshot=QWEN_MODEL_SNAPSHOT,
+        endpoint_review_version=material.authority.endpoint_review_version,
+        endpoint_source_sha256=material.authority.endpoint_source_sha256,
+        terms_review_version=material.authority.terms_review_version,
+        terms_reviewed_at=material.authority.terms_reviewed_at,
+        evaluation_prompt_version=material.authority.evaluation_prompt_version,
+        evaluation_prompt_sha256=material.authority.evaluation_prompt_sha256,
+        pricing_version=material.authority.pricing_version,
+        price_source_url=material.authority.price_source_url,
+        price_source_sha256=material.authority.price_source_sha256,
+        fx_version=material.authority.fx_version,
+        fx_micros_sgd_per_usd=material.authority.fx_micros_sgd_per_usd,
+        fx_source=material.authority.fx_source,
+        fx_source_sha256=material.authority.fx_source_sha256,
+        fx_record_commitment=material.authority.fx_record_commitment,
+        terms_source_sha256=material.authority.terms_source_sha256,
+        expires_at=material.authority.expires_at,
+    )
+
+
 class QwenActivationStore:
     def __init__(
         self,
@@ -369,33 +526,92 @@ class QwenActivationStore:
         except (AttributeError, ContractParseError, UnicodeError, ValueError):
             raise PermissionError("qwen_activation_material_not_current") from None
         material = self._verifier.require_current(authority, self._catalog, now)
-        actual = QwenRouteActivationBindingV1(
-            schema_version="tuntun.qwen-route-activation.v1",
-            owner_activation_commitment=material.authority.authority_commitment,
-            evaluation_report_commitment=material.authority.evaluation_report_commitment,
-            endpoint_authority_commitment=material.authority.authority_commitment,
-            pricing_schedule_commitment=material.authority.pricing_schedule_commitment,
-            workspace_probe_receipt_id=material.authority.workspace_probe_receipt_id,
-            workspace_probe_generation=material.authority.workspace_probe_generation,
-            workspace_probe_commitment=material.authority.workspace_probe_commitment,
-            workspace_probe_expires_at=material.authority.workspace_probe_expires_at,
-            workspace_id=material.authority.workspace_id,
-            region=material.authority.region,
-            base_url=material.authority.base_url,
-            resolved_model_snapshot=QWEN_MODEL_SNAPSHOT,
-            endpoint_review_version=material.authority.endpoint_review_version,
-            endpoint_source_sha256=material.authority.endpoint_source_sha256,
-            pricing_version=material.authority.pricing_version,
-            price_source_url=material.authority.price_source_url,
-            price_source_sha256=material.authority.price_source_sha256,
-            fx_version=material.authority.fx_version,
-            fx_micros_sgd_per_usd=material.authority.fx_micros_sgd_per_usd,
-            fx_source=material.authority.fx_source,
-            fx_source_sha256=material.authority.fx_source_sha256,
-            fx_record_commitment=material.authority.fx_record_commitment,
-            terms_review_version=material.authority.endpoint_review_version,
-            terms_source_sha256=material.authority.terms_source_sha256,
-            expires_at=material.authority.expires_at,
+        actual = _route_binding_from_material(material)
+        if expected is not None and actual != expected:
+            raise PermissionError("qwen_activation_material_not_current")
+        return actual
+
+
+class SqlQwenActivationStore:
+    def __init__(
+        self,
+        *,
+        commitment_root: bytes,
+        key_id: str,
+        catalog: PriceCatalog,
+    ) -> None:
+        if type(commitment_root) is not bytes or len(commitment_root) != 32:
+            raise ValueError("qwen activation commitment root must be 32 bytes")
+        if type(key_id) is not str or not key_id:
+            raise ValueError("qwen activation key id required")
+        self._root = commitment_root
+        self._key_id = key_id
+        self._catalog = catalog
+
+    def put_current_authority_in_transaction(
+        self,
+        transaction: UnitOfWorkProtocol,
+        *,
+        authority: QwenEndpointAuthorityV1,
+        now: datetime,
+    ) -> QwenRouteActivationBindingV1:
+        if type(authority) is not QwenEndpointAuthorityV1:
+            raise TypeError("authority must be an exact QwenEndpointAuthorityV1")
+        verifier = QwenActivationMaterialVerifier(
+            commitment_root=self._root,
+            key_id=self._key_id,
+            workspace_probes=SqlQwenWorkspaceProbeStore(transaction, self._root),
+            evaluation_reports=SqlQwenEvaluationReportStore(transaction, self._root),
+        )
+        material = verifier.require_current(authority, self._catalog, now)
+        result = transaction.exec_driver_sql(
+            "INSERT INTO runtime_settings(key,value_json,version,updated_at) VALUES(?,?,1,?) "
+            "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,"
+            "version=runtime_settings.version+1,updated_at=excluded.updated_at",
+            (
+                "provider.qwen.activation.current",
+                canonical_bytes(authority).decode("utf-8"),
+                utc_storage(_now_utc(now)),
+            ),
+        )
+        if result.rowcount != 1:
+            raise PermissionError("qwen_activation_material_not_current")
+        return _route_binding_from_material(material)
+
+    def require_current_in_transaction(
+        self,
+        transaction: UnitOfWorkProtocol,
+        *,
+        model: str,
+        purpose: str,
+        expected: QwenRouteActivationBindingV1 | None,
+        now: datetime,
+    ) -> QwenRouteActivationBindingV1:
+        if model != QWEN_MODEL or purpose != "cloud_reasoning":
+            raise PermissionError("qwen_activation_material_not_current")
+        row = transaction.exec_driver_sql(
+            "SELECT value_json FROM runtime_settings WHERE key = ?",
+            ("provider.qwen.activation.current",),
+        ).fetchone()
+        if row is None or type(row[0]) is not str:
+            raise PermissionError("qwen_activation_material_not_current")
+        try:
+            authority = parse_contract_json(
+                QwenEndpointAuthorityV1,
+                row[0].encode("utf-8", errors="strict"),
+                max_bytes=_MATERIAL_MAX_BYTES,
+                require_canonical=True,
+            )
+        except (ContractParseError, UnicodeError, ValueError):
+            raise PermissionError("qwen_activation_material_not_current") from None
+        verifier = QwenActivationMaterialVerifier(
+            commitment_root=self._root,
+            key_id=self._key_id,
+            workspace_probes=SqlQwenWorkspaceProbeStore(transaction, self._root),
+            evaluation_reports=SqlQwenEvaluationReportStore(transaction, self._root),
+        )
+        actual = _route_binding_from_material(
+            verifier.require_current(authority, self._catalog, now)
         )
         if expected is not None and actual != expected:
             raise PermissionError("qwen_activation_material_not_current")

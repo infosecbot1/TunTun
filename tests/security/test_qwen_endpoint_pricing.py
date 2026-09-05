@@ -9,15 +9,25 @@ from uuid import uuid4
 import pytest
 import rfc8785
 from pydantic import ValidationError
-from tuntun_contracts.base import Commitment
+from tuntun_contracts.base import Commitment, canonical_bytes, parse_contract_json
 from tuntun_contracts.budget import LlmUsageUnits
 from tuntun_contracts.commitments import commit_private
 from tuntun_contracts.qwen import QwenEndpointAuthorityV1, QwenWorkspaceProbeReceiptV1
+from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
 from tuntun_core.services.budget.catalog import FxRecord, PriceCatalog, PriceRecord
 from tuntun_core.services.budget.pricing import Pricing
 from tuntun_core.services.providers.defaults import load_provider_defaults
-from tuntun_core.services.providers.qwen_activation import QwenActivationMaterialVerifier
+from tuntun_core.services.providers.qwen_activation import (
+    QwenActivationMaterialVerifier,
+    QwenEvaluationReportReceiptV1,
+    SqlQwenActivationStore,
+    SqlQwenEvaluationReportStore,
+    SqlQwenWorkspaceProbeStore,
+)
+from tuntun_core.services.providers.route_authorization import QwenRouteActivationBindingV1
 from tuntun_core.services.storage_time import utc_storage
+
+pytest_plugins = ("tests.fixtures.provider_routes",)
 
 _ROOT = b"q" * 32
 _KEY_ID = "qwen-activation-v1"
@@ -95,9 +105,12 @@ def _authority_dict(**changes: object) -> dict[str, object]:
         "workspace_probe_generation": probe.generation,
         "workspace_probe_commitment": probe.receipt_commitment.model_dump(mode="json"),
         "workspace_probe_expires_at": probe.expires_at.isoformat().replace("+00:00", "Z"),
+        "owner_passkey_receipt_id": str(uuid4()),
         "endpoint_review_version": 1,
         "endpoint_source_url": _COMPAT_SOURCE,
         "endpoint_source_sha256": _SOURCE_DIGEST,
+        "terms_review_version": 2,
+        "terms_reviewed_at": (_NOW - timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
         "terms_source_url": _TERMS_SOURCE,
         "terms_source_sha256": _TERMS_DIGEST,
         "evaluation_report_commitment": _evaluation_report_commitment().model_dump(mode="json"),
@@ -107,6 +120,8 @@ def _authority_dict(**changes: object) -> dict[str, object]:
             "+00:00",
             "Z",
         ),
+        "evaluation_prompt_version": "qwen-eval-prompt-v1",
+        "evaluation_prompt_sha256": "f" * 64,
         "pricing_version": "qwen3.7-plus-sg-2026-09-05",
         "price_source_url": _PRICE_SOURCE,
         "price_source_sha256": _SOURCE_DIGEST,
@@ -128,6 +143,30 @@ def _authority_dict(**changes: object) -> dict[str, object]:
         mode="json"
     )
     return body
+
+
+def _evaluation_report_receipt(
+    authority: QwenEndpointAuthorityV1,
+    **changes: object,
+) -> QwenEvaluationReportReceiptV1:
+    body = {
+        "schema_version": "tuntun.qwen-evaluation-report-receipt.v1",
+        "report_commitment": authority.evaluation_report_commitment.model_dump(mode="json"),
+        "accepted": True,
+        "case_count": 240,
+        "candidate_snapshot": authority.resolved_model_snapshot,
+        "prompt_version": authority.evaluation_prompt_version,
+        "prompt_sha256": authority.evaluation_prompt_sha256,
+        "policy_version": "phase1-qwen-eval-v1",
+        "scorer_version": "provider-comparison-v1",
+        "issued_at": (_NOW - timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
+        "expires_at": authority.evaluation_report_expires_at.isoformat().replace("+00:00", "Z"),
+    }
+    body.update(changes)
+    body["receipt_commitment"] = _commit(
+        "qwen.evaluation-report-receipt.v1", body
+    ).model_dump(mode="json")
+    return QwenEvaluationReportReceiptV1.model_validate_json(rfc8785.dumps(body), strict=True)
 
 
 def _price_rows() -> tuple[dict[str, object], dict[str, object]]:
@@ -304,6 +343,130 @@ def test_current_qwen_schedule_has_exact_singapore_list_tiers(
         ).selected_tier_min_input_tokens
         == 256_001
     )
+
+
+def test_qwen_authority_binds_owner_passkey_terms_and_evaluation_prompt() -> None:
+    authority = _parse_authority(endpoint_review_version=5, terms_review_version=9)
+    assert authority.owner_passkey_receipt_id is not None
+    assert authority.endpoint_review_version == 5
+    assert authority.terms_review_version == 9
+    assert authority.terms_review_version != authority.endpoint_review_version
+    assert authority.evaluation_prompt_version == "qwen-eval-prompt-v1"
+    assert authority.evaluation_prompt_sha256 == "f" * 64
+
+
+@pytest.mark.asyncio
+async def test_sql_evaluation_report_store_requires_current_signed_report(
+    route_uow_factory: AsyncUnitOfWorkFactory,
+) -> None:
+    authority = _parse_authority()
+    receipt = _evaluation_report_receipt(authority)
+    async with route_uow_factory() as uow:
+        await uow.run_sync(
+            lambda transaction: SqlQwenEvaluationReportStore(
+                transaction,
+                commitment_root=_ROOT,
+            ).put_current_exact(receipt, _NOW)
+        )
+        await uow.commit()
+
+    async with route_uow_factory() as uow:
+        current = await uow.run_sync(
+            lambda transaction: SqlQwenEvaluationReportStore(
+                transaction,
+                commitment_root=_ROOT,
+            ).require_current_exact(authority, _NOW)
+        )
+        assert current == authority.evaluation_report_commitment
+        await uow.rollback()
+
+    async with route_uow_factory() as uow:
+        await uow.run_sync(
+            lambda transaction: transaction.exec_driver_sql(
+                "UPDATE runtime_settings SET value_json=replace(value_json,?,?) WHERE key=?",
+                (
+                    '"prompt_version":"qwen-eval-prompt-v1"',
+                    '"prompt_version":"qwen-eval-prompt-old"',
+                    "provider.qwen.evaluation-report.current",
+                ),
+            ).rowcount
+        )
+        await uow.commit()
+
+    async with route_uow_factory() as uow:
+        with pytest.raises(PermissionError, match="qwen_evaluation_report_not_current"):
+            await uow.run_sync(
+                lambda transaction: SqlQwenEvaluationReportStore(
+                    transaction,
+                    commitment_root=_ROOT,
+                ).require_current_exact(authority, _NOW)
+            )
+        await uow.rollback()
+
+
+@pytest.mark.asyncio
+async def test_sql_activation_store_commissions_and_requires_current_authority_in_transaction(
+    route_uow_factory: AsyncUnitOfWorkFactory,
+) -> None:
+    authority = _parse_authority()
+    probe = _parse_probe(
+        receipt_id=str(authority.workspace_probe_receipt_id),
+        generation=authority.workspace_probe_generation,
+    )
+    report = _evaluation_report_receipt(authority)
+    store = SqlQwenActivationStore(
+        commitment_root=_ROOT,
+        key_id=_KEY_ID,
+        catalog=_catalog(),
+    )
+
+    async with route_uow_factory() as uow:
+        await uow.run_sync(
+            lambda transaction: SqlQwenWorkspaceProbeStore(
+                transaction,
+                commitment_root=_ROOT,
+            ).put_current_exact(probe, _NOW)
+        )
+        await uow.run_sync(
+            lambda transaction: SqlQwenEvaluationReportStore(
+                transaction,
+                commitment_root=_ROOT,
+            ).put_current_exact(report, _NOW)
+        )
+        await uow.run_sync(
+            lambda transaction: canonical_bytes(
+                store.put_current_authority_in_transaction(
+                    transaction,
+                    authority=authority,
+                    now=_NOW,
+                )
+            ).decode("utf-8")
+        )
+        await uow.commit()
+
+    async with route_uow_factory() as uow:
+        binding_raw = await uow.run_sync(
+            lambda transaction: canonical_bytes(
+                store.require_current_in_transaction(
+                    transaction,
+                    model="qwen3.7-plus",
+                    purpose="cloud_reasoning",
+                    expected=None,
+                    now=_NOW,
+                )
+            ).decode("utf-8")
+        )
+        await uow.rollback()
+    binding = parse_contract_json(
+        QwenRouteActivationBindingV1,
+        binding_raw.encode("utf-8"),
+        max_bytes=131_072,
+        require_canonical=True,
+    )
+
+    assert binding.owner_passkey_receipt_id == authority.owner_passkey_receipt_id
+    assert binding.terms_review_version == authority.terms_review_version
+    assert binding.evaluation_prompt_sha256 == authority.evaluation_prompt_sha256
 
 
 @pytest.mark.parametrize(

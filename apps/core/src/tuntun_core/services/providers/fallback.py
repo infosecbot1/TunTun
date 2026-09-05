@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, replace
-from typing import Literal, Protocol, cast
-from uuid import UUID
+from datetime import UTC, datetime
+from types import TracebackType
+from typing import Literal, Protocol, Self, cast
+from uuid import UUID, uuid4
 
 from tuntun_contracts.provider import (
     ProviderName,
@@ -12,12 +15,94 @@ from tuntun_contracts.provider import (
     SanitizedProviderRequest,
 )
 from tuntun_core.services.providers.attempts import AttemptTemplate
+from tuntun_core.services.storage_time import utc_storage
+from tuntun_core.services.transactions.protocols import AsyncUnitOfWorkProtocol, UnitOfWorkProtocol
+
+ProviderRouteState = Literal[
+    "openai:claimed",
+    "openai:proven_unsent",
+    "openai:succeeded",
+    "openai:ambiguous",
+    "qwen:claimed",
+    "qwen:succeeded",
+]
 
 
 class GatewayBackedReasoningClient(Protocol):
     gateway_boundary: Literal["ProviderGateway"]
 
     async def complete(self, request: SanitizedProviderRequest) -> ProviderResponse: ...
+
+
+class ProviderRouteClaimStore(Protocol):
+    async def claim_primary_once(
+        self,
+        request_id: UUID,
+        provider: Literal["openai"],
+    ) -> ProviderRouteClaim | None: ...
+
+    async def mark_primary_proven_unsent(
+        self,
+        generation_id: UUID,
+        provider: Literal["openai"],
+    ) -> bool: ...
+
+    async def mark_ambiguous(
+        self,
+        generation_id: UUID,
+        provider: Literal["openai"],
+    ) -> None: ...
+
+    async def transition_proven_unsent(
+        self,
+        generation_id: UUID,
+        *,
+        from_provider: Literal["openai"],
+        to_provider: Literal["qwen"],
+    ) -> ProviderRouteClaim | None: ...
+
+    async def complete_if_current(
+        self,
+        generation_id: UUID,
+        provider: Literal["openai", "qwen"],
+    ) -> bool: ...
+
+
+class ReasoningTemplateFactory(Protocol):
+    def reasoning(
+        self,
+        draft: ReasoningRequestDraft,
+        *,
+        provider: Literal["openai", "qwen"],
+        model: str,
+    ) -> AttemptTemplate: ...
+
+
+class Clock(Protocol):
+    def now(self) -> datetime: ...
+
+
+class AsyncUnitOfWorkContext(AsyncUnitOfWorkProtocol, Protocol):
+    async def __aenter__(self) -> Self: ...
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> bool: ...
+
+
+class AsyncUnitOfWorkFactory(Protocol):
+    def __call__(self) -> AsyncUnitOfWorkContext: ...
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderRouteClaim:
+    id: UUID
+    request_id: UUID
+    provider: Literal["openai", "qwen"]
+    state: ProviderRouteState
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +170,282 @@ def build_qwen_fallback_template(primary_template: AttemptTemplate) -> AttemptTe
         provider="qwen",
         model="qwen3.7-plus",
     )
+
+
+class StaticReasoningTemplateFactory:
+    def __init__(self, primary_template: AttemptTemplate) -> None:
+        if type(primary_template) is not AttemptTemplate:
+            raise TypeError("primary_template must be an exact AttemptTemplate")
+        self._primary_template = primary_template
+
+    def reasoning(
+        self,
+        draft: ReasoningRequestDraft,
+        *,
+        provider: Literal["openai", "qwen"],
+        model: str,
+    ) -> AttemptTemplate:
+        if type(draft) is not ReasoningRequestDraft:
+            raise TypeError("draft must be an exact ReasoningRequestDraft")
+        if draft.request_id != self._primary_template.request_id:
+            raise PermissionError("request_template_mismatch")
+        return replace(self._primary_template, provider=provider, model=model)
+
+
+def _claim_key(request_id: UUID) -> str:
+    if type(request_id) is not UUID:
+        raise TypeError("request_id must be an exact UUID")
+    return f"provider.route-generation.{request_id}"
+
+
+def _claim_json(
+    *,
+    generation_id: UUID,
+    request_id: UUID,
+    provider: Literal["openai", "qwen"],
+    state: ProviderRouteState,
+    now: datetime,
+) -> str:
+    return json.dumps(
+        {
+            "generation_id": str(generation_id),
+            "provider": provider,
+            "request_id": str(request_id),
+            "schema_version": "tuntun.provider-route-generation.v1",
+            "state": state,
+            "updated_at": utc_storage(now.astimezone(UTC)),
+        },
+        allow_nan=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
+def _load_claim(value_json: object) -> ProviderRouteClaim:
+    if type(value_json) is not str:
+        raise PermissionError("provider_route_claim_corrupt")
+    try:
+        value = json.loads(value_json)
+        if not isinstance(value, dict):
+            raise ValueError("not an object")
+        generation_id = UUID(str(value["generation_id"]))
+        request_id = UUID(str(value["request_id"]))
+        provider = value["provider"]
+        state = value["state"]
+    except Exception:
+        raise PermissionError("provider_route_claim_corrupt") from None
+    if provider not in {"openai", "qwen"} or state not in {
+        "openai:claimed",
+        "openai:proven_unsent",
+        "openai:succeeded",
+        "openai:ambiguous",
+        "qwen:claimed",
+        "qwen:succeeded",
+    }:
+        raise PermissionError("provider_route_claim_corrupt")
+    return ProviderRouteClaim(
+        id=generation_id,
+        request_id=request_id,
+        provider=cast(Literal["openai", "qwen"], provider),
+        state=cast(ProviderRouteState, state),
+    )
+
+
+class SqlProviderRouteClaimStore:
+    def __init__(self, uow_factory: AsyncUnitOfWorkFactory, clock: Clock) -> None:
+        self._uow_factory = uow_factory
+        self._clock = clock
+
+    async def claim_primary_once(
+        self,
+        request_id: UUID,
+        provider: Literal["openai"],
+    ) -> ProviderRouteClaim | None:
+        if provider != "openai":
+            raise PermissionError("provider_route_claim_invalid")
+        generation_id = uuid4()
+        now = self._now()
+        value = _claim_json(
+            generation_id=generation_id,
+            request_id=request_id,
+            provider=provider,
+            state="openai:claimed",
+            now=now,
+        )
+        async with self._uow_factory() as uow:
+            inserted = await uow.run_sync(
+                lambda tx: tx.exec_driver_sql(
+                    "INSERT INTO runtime_settings(key,value_json,version,updated_at) "
+                    "VALUES(?,?,1,?) ON CONFLICT(key) DO NOTHING",
+                    (_claim_key(request_id), value, utc_storage(now)),
+                ).rowcount
+            )
+            await uow.commit()
+        if inserted != 1:
+            return None
+        return ProviderRouteClaim(
+            id=generation_id,
+            request_id=request_id,
+            provider="openai",
+            state="openai:claimed",
+        )
+
+    async def mark_primary_proven_unsent(
+        self,
+        generation_id: UUID,
+        provider: Literal["openai"],
+    ) -> bool:
+        if provider != "openai":
+            raise PermissionError("provider_route_claim_invalid")
+        return await self._transition_by_generation(
+            generation_id,
+            expected_state="openai:claimed",
+            new_provider="openai",
+            new_state="openai:proven_unsent",
+        )
+
+    async def mark_ambiguous(
+        self,
+        generation_id: UUID,
+        provider: Literal["openai"],
+    ) -> None:
+        if provider != "openai":
+            raise PermissionError("provider_route_claim_invalid")
+        await self._transition_by_generation(
+            generation_id,
+            expected_state="openai:claimed",
+            new_provider="openai",
+            new_state="openai:ambiguous",
+        )
+
+    async def transition_proven_unsent(
+        self,
+        generation_id: UUID,
+        *,
+        from_provider: Literal["openai"],
+        to_provider: Literal["qwen"],
+    ) -> ProviderRouteClaim | None:
+        if (from_provider, to_provider) != ("openai", "qwen"):
+            raise PermissionError("provider_route_claim_invalid")
+        changed = await self._transition_by_generation(
+            generation_id,
+            expected_state="openai:proven_unsent",
+            new_provider="qwen",
+            new_state="qwen:claimed",
+        )
+        if not changed:
+            return None
+        claim = await self._require_generation(generation_id)
+        if claim.state != "qwen:claimed":
+            raise PermissionError("provider_route_claim_corrupt")
+        return claim
+
+    async def complete_if_current(
+        self,
+        generation_id: UUID,
+        provider: Literal["openai", "qwen"],
+    ) -> bool:
+        expected_state: ProviderRouteState = (
+            "openai:claimed" if provider == "openai" else "qwen:claimed"
+        )
+        new_state: ProviderRouteState = (
+            "openai:succeeded" if provider == "openai" else "qwen:succeeded"
+        )
+        return await self._transition_by_generation(
+            generation_id,
+            expected_state=expected_state,
+            new_provider=provider,
+            new_state=new_state,
+        )
+
+    async def _require_generation(self, generation_id: UUID) -> ProviderRouteClaim:
+        async with self._uow_factory() as uow:
+            value_json = await uow.run_sync(
+                lambda tx: self._select_claim_json(tx, generation_id)
+            )
+            await uow.rollback()
+        if value_json is None:
+            raise PermissionError("provider_route_claim_corrupt")
+        return _load_claim(value_json)
+
+    @staticmethod
+    def _select_claim_json(
+        transaction: UnitOfWorkProtocol,
+        generation_id: UUID,
+    ) -> str | None:
+        row = transaction.exec_driver_sql(
+            "SELECT value_json FROM runtime_settings "
+            "WHERE json_extract(value_json,'$.generation_id')=?",
+            (str(generation_id),),
+        ).fetchone()
+        if row is None:
+            return None
+        if type(row[0]) is not str:
+            raise PermissionError("provider_route_claim_corrupt")
+        return row[0]
+
+    async def _transition_by_generation(
+        self,
+        generation_id: UUID,
+        *,
+        expected_state: ProviderRouteState,
+        new_provider: Literal["openai", "qwen"],
+        new_state: ProviderRouteState,
+    ) -> bool:
+        now = self._now()
+        async with self._uow_factory() as uow:
+            changed = await uow.run_sync(
+                lambda tx: self._update_locked(
+                    tx,
+                    generation_id=generation_id,
+                    expected_state=expected_state,
+                    new_provider=new_provider,
+                    new_state=new_state,
+                    now=now,
+                )
+            )
+            await uow.commit()
+        return changed
+
+    @staticmethod
+    def _update_locked(
+        transaction: UnitOfWorkProtocol,
+        *,
+        generation_id: UUID,
+        expected_state: ProviderRouteState,
+        new_provider: Literal["openai", "qwen"],
+        new_state: ProviderRouteState,
+        now: datetime,
+    ) -> bool:
+        row = transaction.exec_driver_sql(
+            "SELECT key,value_json FROM runtime_settings "
+            "WHERE json_extract(value_json,'$.generation_id')=?",
+            (str(generation_id),),
+        ).fetchone()
+        if row is None:
+            return False
+        current = _load_claim(row[1])
+        if current.state != expected_state:
+            return False
+        value = _claim_json(
+            generation_id=current.id,
+            request_id=current.request_id,
+            provider=new_provider,
+            state=new_state,
+            now=now,
+        )
+        changed = transaction.exec_driver_sql(
+            "UPDATE runtime_settings SET value_json=?,version=version+1,updated_at=? "
+            "WHERE key=? AND value_json=?",
+            (value, utc_storage(now), row[0], row[1]),
+        ).rowcount
+        return changed == 1
+
+    def _now(self) -> datetime:
+        now = self._clock.now()
+        if type(now) is not datetime or now.tzinfo is None or now.utcoffset() is None:
+            raise RuntimeError("provider route claim clock must return an aware datetime")
+        return now.astimezone(UTC)
 
 
 def require_gateway_backed_client(value: object) -> GatewayBackedReasoningClient:

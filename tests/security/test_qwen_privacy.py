@@ -17,7 +17,12 @@ from tuntun_contracts.provider import (
     SanitizedProviderMessage,
     SanitizedProviderRequest,
 )
-from tuntun_core.adapters.qwen.client import QwenClient
+from tuntun_core.adapters.keychain.provider import SECRET_IDS, InMemorySecretProvider
+from tuntun_core.adapters.qwen.client import (
+    KeychainQwenCredentialProvider,
+    QwenClient,
+    build_qwen_transport,
+)
 from tuntun_core.services.providers.gateway import ProviderUsageObservation
 from tuntun_core.services.providers.output_validator import AssistantTurn
 from tuntun_core.services.providers.qwen_activation import VerifiedQwenActivationMaterial
@@ -156,6 +161,15 @@ class FakeTransport:
         return copy.deepcopy(self.response)
 
 
+class ClosableFakeTransport(FakeTransport):
+    def __init__(self, response: dict[str, object] | None = None) -> None:
+        super().__init__(response)
+        self.closed = False
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
 class RejectingGateway:
     def __init__(self) -> None:
         self.network_calls = 0
@@ -189,6 +203,30 @@ async def test_adapter_rejects_internal_or_raw_fields(verified_qwen_material) ->
     assert client.gateway_boundary == "ProviderGateway"
     with pytest.raises(TypeError, match="SanitizedProviderRequest"):
         await client.complete({"raw_audio": b"voice"})  # type: ignore[arg-type]
+
+
+def test_qwen_transport_builder_requires_keychain_credential_provider(
+    verified_qwen_material,
+) -> None:
+    with pytest.raises(TypeError, match="QwenCredentialProvider"):
+        build_qwen_transport("sk-raw-source-value", verified_qwen_material)  # type: ignore[arg-type]
+
+    secrets = InMemorySecretProvider()
+    service, account = SECRET_IDS["qwen"]
+    secrets.set(service, account, b"sk-fixture-owner-workspace")
+    provider = KeychainQwenCredentialProvider(secrets)
+
+    assert provider.require_api_key(verified_qwen_material) == "sk-fixture-owner-workspace"
+
+
+@pytest.mark.asyncio
+async def test_qwen_client_close_releases_owned_transport(verified_qwen_material) -> None:
+    transport = ClosableFakeTransport()
+    client = QwenClient(transport, RejectingGateway(), _ROOT, Clock(), verified_qwen_material)
+
+    await client.aclose()
+
+    assert transport.closed is True
 
 
 @pytest.mark.asyncio

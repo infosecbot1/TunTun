@@ -19,6 +19,7 @@ from tuntun_contracts import (
     ports,
     privacy,
     provider,
+    qwen,
     reachy,
     reachy_assistant_qualification,
     reachy_operator,
@@ -83,7 +84,7 @@ FIXTURE_GROUP_MODULES: Mapping[str, tuple[ModuleType, ...]] = {
     "memory": (memory,),
     "policy": (policy,),
     "privacy": (privacy,),
-    "provider": (provider,),
+    "provider": (provider, qwen),
     "reachy": (reachy, reachy_assistant_qualification, reachy_operator, reachy_time),
     "search": (search,),
     "speech": (speech,),
@@ -905,6 +906,43 @@ def _provider_request_values(factory: FixtureFactory) -> dict[str, JSONValue]:
     }
 
 
+def _qwen_probe_values(factory: FixtureFactory) -> dict[str, JSONValue]:
+    workspace_id = "fixture-qwen"
+    return {
+        "workspace_id": workspace_id,
+        "base_url": qwen.qwen_workspace_base_url(workspace_id),
+        "probed_at": factory.time_json(),
+        "expires_at": factory.time_json(offset_microseconds=5_000_000),
+    }
+
+
+def _qwen_authority_values(factory: FixtureFactory) -> dict[str, JSONValue]:
+    workspace_id = "fixture-qwen"
+    commitment = _model_json(factory.build(Commitment))
+    return {
+        "workspace_id": workspace_id,
+        "base_url": qwen.qwen_workspace_base_url(workspace_id),
+        "workspace_probe_commitment": commitment,
+        "workspace_probe_expires_at": factory.time_json(offset_microseconds=5_000_000),
+        "owner_passkey_receipt_id": factory.uuid_json(),
+        "endpoint_source_sha256": "0" * 64,
+        "terms_reviewed_at": factory.time_json(),
+        "terms_source_sha256": "1" * 64,
+        "evaluation_report_commitment": commitment,
+        "evaluation_report_expires_at": factory.time_json(offset_microseconds=5_000_000),
+        "evaluation_prompt_sha256": "4" * 64,
+        "price_source_sha256": "2" * 64,
+        "pricing_schedule_commitment": commitment,
+        "fx_source_sha256": "3" * 64,
+        "fx_effective_at": factory.time_json(),
+        "fx_expires_at": factory.time_json(offset_microseconds=5_000_000),
+        "fx_record_commitment": commitment,
+        "reviewed_at": factory.time_json(),
+        "expires_at": factory.time_json(offset_microseconds=5_000_000),
+        "authority_commitment": commitment,
+    }
+
+
 def _binding(
     factory: FixtureFactory,
     *,
@@ -1369,6 +1407,37 @@ def semantic_specs() -> dict[type[ContractModel], SemanticSpec]:
         provider.SanitizedProviderRequest: SemanticSpec(
             frozenset({"request_id", "provider", "model", "route"}),
             _provider_request_values,
+        ),
+        qwen.QwenWorkspaceProbeReceiptV1: SemanticSpec(
+            frozenset({"workspace_id", "base_url", "probed_at", "expires_at"}),
+            _qwen_probe_values,
+        ),
+        qwen.QwenEndpointAuthorityV1: SemanticSpec(
+            frozenset(
+                {
+                    "workspace_id",
+                    "base_url",
+                    "workspace_probe_commitment",
+                    "workspace_probe_expires_at",
+                    "owner_passkey_receipt_id",
+                    "endpoint_source_sha256",
+                    "terms_reviewed_at",
+                    "terms_source_sha256",
+                    "evaluation_report_commitment",
+                    "evaluation_report_expires_at",
+                    "evaluation_prompt_sha256",
+                    "price_source_sha256",
+                    "pricing_schedule_commitment",
+                    "fx_source_sha256",
+                    "fx_effective_at",
+                    "fx_expires_at",
+                    "fx_record_commitment",
+                    "reviewed_at",
+                    "expires_at",
+                    "authority_commitment",
+                }
+            ),
+            _qwen_authority_values,
         ),
         provider.RedactionReceipt: SemanticSpec(
             frozenset({"removed_categories"}),

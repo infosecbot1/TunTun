@@ -41,12 +41,17 @@ def _qwen_binding_values(
         "workspace_probe_generation": 1,
         "workspace_probe_commitment": commitment,
         "workspace_probe_expires_at": clock.now() + timedelta(minutes=10),
+        "owner_passkey_receipt_id": uuid4(),
         "workspace_id": "tuntun-family",
         "region": "ap-southeast-1",
         "base_url": ("https://tuntun-family.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1"),
         "resolved_model_snapshot": "qwen3.7-plus-2026-05-26",
         "endpoint_review_version": 1,
         "endpoint_source_sha256": "a" * 64,
+        "terms_review_version": 3,
+        "terms_reviewed_at": clock.now(),
+        "evaluation_prompt_version": "qwen-eval-prompt-v1",
+        "evaluation_prompt_sha256": "e" * 64,
         "pricing_version": "qwen-2026-08-27",
         "price_source_url": ("https://www.alibabacloud.com/help/en/model-studio/model-pricing"),
         "price_source_sha256": "b" * 64,
@@ -55,7 +60,6 @@ def _qwen_binding_values(
         "fx_source": "owner_policy",
         "fx_source_sha256": "c" * 64,
         "fx_record_commitment": commitment,
-        "terms_review_version": 1,
         "terms_source_sha256": "d" * 64,
         "expires_at": clock.now() + timedelta(minutes=5),
     }
@@ -215,6 +219,10 @@ def test_qwen_activation_binds_exact_regional_endpoint_and_earliest_expiry(
     binding = QwenRouteActivationBindingV1(**values)
 
     assert binding.workspace_id == "tuntun-family"
+    assert binding.owner_passkey_receipt_id == values["owner_passkey_receipt_id"]
+    assert binding.terms_review_version == 3
+    assert binding.terms_review_version != binding.endpoint_review_version
+    assert binding.evaluation_prompt_version == "qwen-eval-prompt-v1"
     for change in (
         {"workspace_id": "Tuntun-Family"},
         {"workspace_id": "-tuntun"},

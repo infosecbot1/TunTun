@@ -75,17 +75,22 @@ class QwenEndpointAuthorityV1(ContractModel):
     workspace_probe_generation: Annotated[int, Field(ge=1)]
     workspace_probe_commitment: Commitment
     workspace_probe_expires_at: AwareDatetime
+    owner_passkey_receipt_id: UUID
     endpoint_review_version: Annotated[int, Field(ge=1)]
     endpoint_source_url: Literal[
         "https://www.alibabacloud.com/help/en/model-studio/compatibility-of-openai-with-dashscope"
     ]
     endpoint_source_sha256: Annotated[str, Field(min_length=64, max_length=64)]
+    terms_review_version: Annotated[int, Field(ge=1)]
+    terms_reviewed_at: AwareDatetime
     terms_source_url: Literal[
         "https://www.alibabacloud.com/help/en/model-studio/faq-about-alibaba-cloud-model-studio"
     ]
     terms_source_sha256: Annotated[str, Field(min_length=64, max_length=64)]
     evaluation_report_commitment: Commitment
     evaluation_report_expires_at: AwareDatetime
+    evaluation_prompt_version: Annotated[str, Field(min_length=1, max_length=128)]
+    evaluation_prompt_sha256: Annotated[str, Field(min_length=64, max_length=64)]
     pricing_version: Annotated[str, Field(min_length=1, max_length=128)]
     price_source_url: Literal["https://www.alibabacloud.com/help/en/model-studio/model-pricing"]
     price_source_sha256: Annotated[str, Field(min_length=64, max_length=64)]
@@ -111,14 +116,17 @@ class QwenEndpointAuthorityV1(ContractModel):
             self.base_url != expected
             or _DIGEST.fullmatch(self.endpoint_source_sha256) is None
             or _DIGEST.fullmatch(self.terms_source_sha256) is None
+            or _DIGEST.fullmatch(self.evaluation_prompt_sha256) is None
             or _DIGEST.fullmatch(self.price_source_sha256) is None
             or _DIGEST.fullmatch(self.fx_source_sha256) is None
             or not self.fx_effective_at < self.fx_expires_at
+            or not self.terms_reviewed_at < self.expires_at
             or not self.reviewed_at < self.expires_at
             or self.expires_at > self.workspace_probe_expires_at
             or self.expires_at > self.evaluation_report_expires_at
             or self.expires_at > self.fx_expires_at
             or self.expires_at - self.reviewed_at > timedelta(days=90)
+            or self.expires_at - self.terms_reviewed_at > timedelta(days=90)
         ):
             raise ValueError("qwen_workspace_or_endpoint_invalid")
         return self

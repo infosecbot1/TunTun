@@ -17111,6 +17111,11 @@
           "title": "Workspace Probe Expires At",
           "type": "string"
         },
+        "owner_passkey_receipt_id": {
+          "format": "uuid",
+          "title": "Owner Passkey Receipt Id",
+          "type": "string"
+        },
         "endpoint_review_version": {
           "minimum": 1,
           "title": "Endpoint Review Version",
@@ -17125,6 +17130,16 @@
           "maxLength": 64,
           "minLength": 64,
           "title": "Endpoint Source Sha256",
+          "type": "string"
+        },
+        "terms_review_version": {
+          "minimum": 1,
+          "title": "Terms Review Version",
+          "type": "integer"
+        },
+        "terms_reviewed_at": {
+          "format": "date-time",
+          "title": "Terms Reviewed At",
           "type": "string"
         },
         "terms_source_url": {
@@ -17144,6 +17159,18 @@
         "evaluation_report_expires_at": {
           "format": "date-time",
           "title": "Evaluation Report Expires At",
+          "type": "string"
+        },
+        "evaluation_prompt_version": {
+          "maxLength": 128,
+          "minLength": 1,
+          "title": "Evaluation Prompt Version",
+          "type": "string"
+        },
+        "evaluation_prompt_sha256": {
+          "maxLength": 64,
+          "minLength": 64,
+          "title": "Evaluation Prompt Sha256",
           "type": "string"
         },
         "pricing_version": {
@@ -17228,13 +17255,18 @@
         "workspace_probe_generation",
         "workspace_probe_commitment",
         "workspace_probe_expires_at",
+        "owner_passkey_receipt_id",
         "endpoint_review_version",
         "endpoint_source_url",
         "endpoint_source_sha256",
+        "terms_review_version",
+        "terms_reviewed_at",
         "terms_source_url",
         "terms_source_sha256",
         "evaluation_report_commitment",
         "evaluation_report_expires_at",
+        "evaluation_prompt_version",
+        "evaluation_prompt_sha256",
         "pricing_version",
         "price_source_url",
         "price_source_sha256",

@@ -1,23 +1,21 @@
 from __future__ import annotations
 
+from tuntun_contracts.base import ContractParseError, parse_contract_json
 from tuntun_contracts.provider import ProviderResponse, RouteAuthorization, RouteConsumption
 from tuntun_core.services.providers.attempts import (
     AttemptRunner,
-    AttemptTemplate,
     RetryPolicy,
     TransientProviderError,
 )
-from tuntun_core.services.providers.evaluation_gate import (
-    Clock,
-    QwenFallbackEligibility,
-    QwenFallbackEvaluationGate,
-    QwenFallbackGateState,
-)
+from tuntun_core.services.providers.evaluation_gate import Clock, QwenActivationGate
 from tuntun_core.services.providers.fallback import (
     GatewayBackedReasoningClient,
+    ProviderRouteClaimStore,
     ReasoningRequestDraft,
+    ReasoningTemplateFactory,
     require_gateway_backed_client,
 )
+from tuntun_core.services.providers.output_validator import AssistantTurn
 
 
 class ProviderRouter:
@@ -27,33 +25,35 @@ class ProviderRouter:
         attempt_runner: AttemptRunner,
         primary_client: GatewayBackedReasoningClient,
         fallback_client: GatewayBackedReasoningClient,
-        gate: QwenFallbackEvaluationGate,
+        gate: QwenActivationGate,
+        route_claims: ProviderRouteClaimStore,
+        templates: ReasoningTemplateFactory,
         clock: Clock,
     ) -> None:
         self._attempt_runner = attempt_runner
         self._primary_client = require_gateway_backed_client(primary_client)
         self._fallback_client = require_gateway_backed_client(fallback_client)
-        if type(gate) is not QwenFallbackEvaluationGate:
-            raise TypeError("gate must be an exact QwenFallbackEvaluationGate")
+        if type(gate) is not QwenActivationGate:
+            raise TypeError("gate must be an exact QwenActivationGate")
         self._gate = gate
+        self._route_claims = route_claims
+        self._templates = templates
         self._clock = clock
 
-    async def complete_reasoning(
-        self,
-        *,
-        draft: ReasoningRequestDraft,
-        primary_template: AttemptTemplate,
-        fallback_template: AttemptTemplate,
-        eligibility: QwenFallbackEligibility,
-        gate_state: QwenFallbackGateState,
-    ) -> ProviderResponse:
+    async def route(self, draft: ReasoningRequestDraft) -> AssistantTurn:
         if type(draft) is not ReasoningRequestDraft:
             raise TypeError("draft must be an exact ReasoningRequestDraft")
-        if (
-            type(primary_template) is not AttemptTemplate
-            or type(fallback_template) is not AttemptTemplate
-        ):
-            raise TypeError("templates must be exact AttemptTemplate")
+        primary_claim = await self._route_claims.claim_primary_once(
+            draft.request_id,
+            "openai",
+        )
+        if primary_claim is None:
+            raise RuntimeError("duplicate_route")
+        primary_template = self._templates.reasoning(
+            draft,
+            provider="openai",
+            model="gpt-5.6-sol",
+        )
 
         async def invoke_primary(
             route: RouteAuthorization,
@@ -62,22 +62,44 @@ class ProviderRouter:
             return await self._primary_client.complete(draft.to_provider_request(route))
 
         try:
-            return await self._attempt_runner.run(
+            primary_response = await self._attempt_runner.run(
                 template=primary_template,
                 policy=RetryPolicy(max_attempts=2, base_delay_ms=250),
                 invoke=invoke_primary,
             )
         except TransientProviderError as error:
             if error.disposition != "never_sent":
+                await self._route_claims.mark_ambiguous(primary_claim.id, "openai")
                 raise
+            if not await self._route_claims.mark_primary_proven_unsent(
+                primary_claim.id,
+                "openai",
+            ):
+                raise RuntimeError("primary_transition_race") from error
+            primary_response = None
 
-        decision = self._gate.require(
+        if primary_response is not None:
+            if not await self._route_claims.complete_if_current(primary_claim.id, "openai"):
+                raise RuntimeError("stale_primary_output")
+            return self._validated_turn(draft, primary_response)
+
+        fallback_template = self._templates.reasoning(
+            draft,
+            provider="qwen",
+            model="qwen3.7-plus",
+        )
+        decision = await self._gate.require(
             draft=draft,
             primary_template=primary_template,
             fallback_template=fallback_template,
-            eligibility=eligibility,
-            state=gate_state,
         )
+        fallback_claim = await self._route_claims.transition_proven_unsent(
+            primary_claim.id,
+            from_provider="openai",
+            to_provider="qwen",
+        )
+        if fallback_claim is None:
+            raise RuntimeError("fallback_transition_race")
 
         async def invoke_fallback(
             route: RouteAuthorization,
@@ -88,8 +110,33 @@ class ProviderRouter:
                 raise PermissionError("qwen_fallback_tools_forbidden")
             return await self._fallback_client.complete(request)
 
-        return await self._attempt_runner.run(
+        response = await self._attempt_runner.run(
             template=fallback_template,
             policy=RetryPolicy(max_attempts=decision.max_attempts, base_delay_ms=0),
             invoke=invoke_fallback,
         )
+        if not await self._route_claims.complete_if_current(fallback_claim.id, "qwen"):
+            raise RuntimeError("stale_fallback_output")
+        return self._validated_turn(draft, response)
+
+    async def complete_reasoning(self, **_kwargs: object) -> ProviderResponse:
+        raise TypeError("caller-supplied qwen eligibility/state is forbidden; use route(draft)")
+
+    @staticmethod
+    def _validated_turn(
+        draft: ReasoningRequestDraft,
+        response: ProviderResponse,
+    ) -> AssistantTurn:
+        if type(response) is not ProviderResponse:
+            raise TypeError("response must be an exact ProviderResponse")
+        if response.request_id != draft.request_id:
+            raise PermissionError("provider_response_request_mismatch")
+        try:
+            return parse_contract_json(
+                AssistantTurn,
+                response.text.encode("utf-8", errors="strict"),
+                max_bytes=1_048_576,
+                require_canonical=False,
+            )
+        except (ContractParseError, UnicodeError, ValueError) as error:
+            raise PermissionError("provider_response_schema_invalid") from error

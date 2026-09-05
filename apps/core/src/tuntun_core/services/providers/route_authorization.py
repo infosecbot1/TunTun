@@ -47,6 +47,7 @@ class QwenRouteActivationBindingV1(ContractModel):
     workspace_probe_generation: Annotated[int, Field(ge=1)]
     workspace_probe_commitment: Commitment
     workspace_probe_expires_at: AwareDatetime
+    owner_passkey_receipt_id: UUID
     workspace_id: Annotated[
         str,
         Field(
@@ -60,6 +61,10 @@ class QwenRouteActivationBindingV1(ContractModel):
     resolved_model_snapshot: Literal["qwen3.7-plus-2026-05-26"]
     endpoint_review_version: Annotated[int, Field(ge=1)]
     endpoint_source_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    terms_review_version: Annotated[int, Field(ge=1)]
+    terms_reviewed_at: AwareDatetime
+    evaluation_prompt_version: Annotated[str, Field(min_length=1, max_length=128)]
+    evaluation_prompt_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     pricing_version: Annotated[str, Field(min_length=1, max_length=128)]
     price_source_url: Literal["https://www.alibabacloud.com/help/en/model-studio/model-pricing"]
     price_source_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
@@ -68,7 +73,6 @@ class QwenRouteActivationBindingV1(ContractModel):
     fx_source: Annotated[str, Field(min_length=1, max_length=256)]
     fx_source_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     fx_record_commitment: Commitment
-    terms_review_version: Annotated[int, Field(ge=1)]
     terms_source_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     expires_at: AwareDatetime
 
@@ -80,6 +84,8 @@ class QwenRouteActivationBindingV1(ContractModel):
         if self.base_url != expected_base_url:
             raise ValueError("qwen_route_activation_endpoint_mismatch")
         if self.expires_at > self.workspace_probe_expires_at:
+            raise ValueError("qwen_route_activation_expiry_mismatch")
+        if not self.terms_reviewed_at < self.expires_at:
             raise ValueError("qwen_route_activation_expiry_mismatch")
         return self
 

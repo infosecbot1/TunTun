@@ -3,6 +3,7 @@ from __future__ import annotations
 import hmac
 from collections.abc import Awaitable, Callable, Iterable
 from datetime import datetime
+from inspect import isawaitable
 from typing import Literal, Protocol, cast
 from uuid import UUID
 
@@ -23,6 +24,7 @@ from tuntun_contracts.provider import (
     SanitizedProviderRequest,
 )
 from tuntun_contracts.qwen import QWEN_MODEL
+from tuntun_core.adapters.keychain.provider import SECRET_IDS, SecretProvider
 from tuntun_core.services.providers.gateway import GatewayResult, ProviderUsageObservation
 from tuntun_core.services.providers.output_validator import AssistantTurn
 from tuntun_core.services.providers.qwen_activation import (
@@ -71,13 +73,53 @@ class _AsyncOpenAIQwenTransport:
         )
         return response.model_dump(mode="json")
 
+    async def aclose(self) -> None:
+        result = self._client.close()
+        if isawaitable(result):
+            await result
+
+
+class QwenCredentialProvider(Protocol):
+    def require_api_key(self, verified_material: VerifiedQwenActivationMaterial) -> str: ...
+
+
+class KeychainQwenCredentialProvider:
+    def __init__(self, secrets: SecretProvider) -> None:
+        self._secrets = secrets
+
+    def require_api_key(self, verified_material: VerifiedQwenActivationMaterial) -> str:
+        ensure_verified_qwen_material(verified_material)
+        service, account = SECRET_IDS["qwen"]
+        try:
+            api_key = self._secrets.get(service, account).decode("ascii")
+        except Exception:
+            raise PermissionError("qwen_owner_credential_required") from None
+        if not _valid_api_key(api_key):
+            raise PermissionError("qwen_owner_credential_required")
+        return api_key
+
+
+def _valid_api_key(api_key: object) -> bool:
+    return type(api_key) is str and api_key.startswith("sk-") and api_key == api_key.strip()
+
+
+def _require_api_key(
+    credentials: object,
+    verified_material: VerifiedQwenActivationMaterial,
+) -> str:
+    if type(credentials) is str or not callable(getattr(credentials, "require_api_key", None)):
+        raise TypeError("QwenCredentialProvider required")
+    api_key = cast(QwenCredentialProvider, credentials).require_api_key(verified_material)
+    if not _valid_api_key(api_key):
+        raise PermissionError("qwen_owner_credential_required")
+    return api_key
+
 
 def build_qwen_transport(
-    api_key: str, verified_material: VerifiedQwenActivationMaterial
+    credentials: QwenCredentialProvider, verified_material: VerifiedQwenActivationMaterial
 ) -> QwenTransport:
     material = ensure_verified_qwen_material(verified_material)
-    if type(api_key) is not str or not api_key.startswith("sk-") or api_key != api_key.strip():
-        raise PermissionError("qwen_owner_credential_required")
+    api_key = _require_api_key(credentials, material)
     transport = httpx.AsyncHTTPTransport(retries=0)
     http_client = httpx.AsyncClient(
         transport=transport,
@@ -111,14 +153,14 @@ class QwenGateway(Protocol):
 
 
 def build_qwen_client(
-    api_key: str,
+    credentials: QwenCredentialProvider,
     gateway: QwenGateway,
     commitment_root: bytes,
     clock: QwenClock,
     verified_material: VerifiedQwenActivationMaterial,
 ) -> QwenClient:
     return QwenClient(
-        build_qwen_transport(api_key, verified_material),
+        build_qwen_transport(credentials, verified_material),
         gateway,
         commitment_root,
         clock,
@@ -306,3 +348,11 @@ class QwenClient:
             language=turn.answer_language,
             provider_usage_receipt_id=provider_usage_receipt_id,
         )
+
+    async def aclose(self) -> None:
+        close = getattr(self._transport, "aclose", None)
+        if not callable(close):
+            return
+        result = close()
+        if isawaitable(result):
+            await result

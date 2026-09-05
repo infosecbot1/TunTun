@@ -27,6 +27,7 @@ from tuntun_contracts import (
     memory,
     policy,
     provider,
+    qwen,
     reachy,
     reachy_assistant_qualification,
     search,
@@ -62,7 +63,7 @@ EXPECTED_GROUP_MODULES: Mapping[str, tuple[str, ...]] = {
     "memory": ("memory",),
     "policy": ("policy",),
     "privacy": ("privacy",),
-    "provider": ("provider",),
+    "provider": ("provider", "qwen"),
     "reachy": (
         "reachy",
         "reachy_assistant_qualification",
@@ -81,7 +82,7 @@ EXPECTED_GROUP_COUNTS = {
     "memory": 15,
     "policy": 10,
     "privacy": 1,
-    "provider": 9,
+    "provider": 11,
     "reachy": 14,
     "search": 12,
     "speech": 6,
@@ -135,6 +136,8 @@ EXPECTED_SEMANTIC_MODELS = cast(
             policy.AdminSessionPrincipal,
             policy.TimerIntent,
             provider.SanitizedProviderRequest,
+            qwen.QwenEndpointAuthorityV1,
+            qwen.QwenWorkspaceProbeReceiptV1,
             provider.RedactionReceipt,
             budget.BudgetReservationRequest,
             budget.BudgetReservation,
@@ -287,22 +290,26 @@ def _independent_fixture_registry() -> dict[str, dict[str, type[ContractModel]]]
     return dict(sorted(result.items()))
 
 
-def test_fixture_registry_matches_the_independent_104_model_oracle() -> None:
+def test_fixture_registry_matches_the_independent_106_model_oracle() -> None:
     preview = FixtureFactory.preview()
     assert preview.uuid_json() == "00000000-0000-0000-0000-000000000001"
     assert preview.time_json() == "2026-08-27T00:00:00+00:00"
     expected = _independent_fixture_registry()
     expected_models = {model_type for models in expected.values() for model_type in models.values()}
     assert {name: len(models) for name, models in expected.items()} == EXPECTED_GROUP_COUNTS
-    assert len(expected_models) == 116
+    assert len(expected_models) == 118
     assert expected_models == set(registered_contract_models())
     assert fixture_registry() == expected
     assert set(BUILDERS) == expected_models
+    assert set(expected["provider"]) >= {
+        "QwenEndpointAuthorityV1",
+        "QwenWorkspaceProbeReceiptV1",
+    }
 
 
 def test_semantic_partition_matches_an_independent_exact_oracle() -> None:
     expected_semantic_models = _expected_semantic_models()
-    assert len(expected_semantic_models) == 67
+    assert len(expected_semantic_models) == 69
     assert len(SCHEMA_ONLY_MODELS) == 49
     assert set(semantic_specs()) == set(expected_semantic_models)
     assert set(REQUIRED_SEMANTIC_MODELS) == set(expected_semantic_models)
@@ -352,6 +359,33 @@ def test_repaired_task5_correlations_are_explicit_and_valid() -> None:
         ),
         policy.TimerIntent: frozenset({"operation", "duration_seconds", "label_commitment"}),
         provider.SanitizedProviderRequest: frozenset({"request_id", "provider", "model", "route"}),
+        qwen.QwenWorkspaceProbeReceiptV1: frozenset(
+            {"workspace_id", "base_url", "probed_at", "expires_at"}
+        ),
+        qwen.QwenEndpointAuthorityV1: frozenset(
+            {
+                "workspace_id",
+                "base_url",
+                "workspace_probe_commitment",
+                "workspace_probe_expires_at",
+                "owner_passkey_receipt_id",
+                "endpoint_source_sha256",
+                "terms_reviewed_at",
+                "terms_source_sha256",
+                "evaluation_report_commitment",
+                "evaluation_report_expires_at",
+                "evaluation_prompt_sha256",
+                "price_source_sha256",
+                "pricing_schedule_commitment",
+                "fx_source_sha256",
+                "fx_effective_at",
+                "fx_expires_at",
+                "fx_record_commitment",
+                "reviewed_at",
+                "expires_at",
+                "authority_commitment",
+            }
+        ),
         actions.ValidatedActionProposal: frozenset({"draft", "binding"}),
         budget.ProviderUsageReceiptV1: frozenset({"category", "billable_usage"}),
         reachy.CameraWindowGrant: frozenset(
