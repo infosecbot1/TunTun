@@ -199,6 +199,7 @@ EXPECTED_OWNER_API_V1_ROUTES: tuple[tuple[str, str, str, str], ...] = (
 FORBIDDEN_CLIENT_AUTHORITY_FIELDS = frozenset(
     {
         "action_binding",
+        "action_name",
         "actor_subject_id",
         "audience_authority",
         "consent_generation",
