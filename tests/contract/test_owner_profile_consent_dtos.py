@@ -1,0 +1,490 @@
+from __future__ import annotations
+
+import copy
+import importlib
+from datetime import UTC, datetime, timedelta
+from types import ModuleType
+from typing import Any
+from uuid import UUID
+
+import pytest
+from pydantic import ValidationError
+
+SERVER_OWNED_AUTHORITY_FIELDS = frozenset(
+    {
+        "action_binding",
+        "action_name",
+        "actor_subject_id",
+        "audience_authority",
+        "consent_generation",
+        "current_object_generation",
+        "draft_commitment",
+        "expected_access_version",
+        "expected_budget_version",
+        "expected_consent_receipt_id",
+        "expected_feature_version",
+        "expected_guardian_generation",
+        "expected_lan_origin_generation",
+        "expected_latest_receipt_id",
+        "expected_object_generation",
+        "expected_pricing_version",
+        "expected_profile_version",
+        "expected_provider_version",
+        "expected_version",
+        "expected_web_consent_receipt_id",
+        "feature_generation",
+        "guardian_generation",
+        "household_id",
+        "intent_commitment",
+        "lan_origin_generation",
+        "manifest_sha256",
+        "owner_generation",
+        "parameter_commitment",
+        "parameters_commitment",
+        "policy_version",
+        "pricing_version",
+        "privacy_generation",
+        "profile_version",
+        "proposal_id",
+        "provider_generation",
+        "provider_review_version",
+        "registered_asset_id",
+        "resource_id",
+        "resource_scope",
+        "session_id",
+        "session_version",
+        "subject_id",
+        "target_profile_class",
+        "turn_id",
+    }
+)
+
+PRIVATE_CONTENT_AND_EXISTENCE_FIELDS = frozenset(
+    {
+        "audience",
+        "body",
+        "ciphertext_size",
+        "commitment",
+        "commitment_key_id",
+        "current_consent_receipt_ids",
+        "disclosure_version",
+        "encrypted_display_label",
+        "encrypted_persona_traits",
+        "expected_latest_receipt_id",
+        "memory_body",
+        "policy_version",
+        "private_provenance",
+        "proposal_claim",
+        "receipt_hmac",
+        "source_text",
+        "subject_id",
+        "title",
+    }
+)
+
+TARGET_PROFILE_CONSENT_ROWS = (
+    ("GET", "/api/v1/overview", "Empty", "OverviewView"),
+    ("GET", "/api/v1/status/events", "Empty", "text/event-stream StatusEventView"),
+    ("GET", "/api/v1/profiles", "ProfileFilter", "ProfileListView"),
+    ("POST", "/api/v1/profiles", "ProfileCreateRequest", "ProfileView"),
+    ("GET", "/api/v1/profiles/{profile_id}", "Empty", "ProfileView"),
+    ("PATCH", "/api/v1/profiles/{profile_id}", "ProfilePatchRequest", "ProfileView"),
+    (
+        "DELETE",
+        "/api/v1/profiles/{profile_id}",
+        "ProfileDeleteRequest",
+        "AcceptedOperationView",
+    ),
+    ("GET", "/api/v1/profiles/{profile_id}/consents", "Empty", "ConsentListView"),
+    (
+        "POST",
+        "/api/v1/profiles/{profile_id}/consents",
+        "ConsentGrantRequest",
+        "ConsentReceiptView",
+    ),
+    (
+        "DELETE",
+        "/api/v1/profiles/{profile_id}/consents/{purpose}",
+        "ConsentRevokeRequest",
+        "ConsentReceiptView",
+    ),
+    (
+        "POST",
+        "/api/v1/profiles/{profile_id}/exports",
+        "ProfileExportRequest",
+        "OneTimeDownloadView",
+    ),
+)
+
+
+def _module(name: str) -> ModuleType:
+    try:
+        return importlib.import_module(name)
+    except ModuleNotFoundError as error:
+        raise AssertionError(f"missing public owner API contract module {name}") from error
+
+
+def _profile_dtos() -> ModuleType:
+    return _module("tuntun_core.api.profile_consent_dtos")
+
+
+def _route_rows() -> tuple[tuple[str, str, str, str], ...]:
+    route_contract = _module("tuntun_core.api.route_contract")
+    return tuple(
+        (route.method, route.path, route.request, route.response)
+        for route in route_contract.OWNER_API_V1_ROUTES
+    )
+
+
+def _uuid(value: int) -> UUID:
+    return UUID(int=value)
+
+
+def _base_profile_summary(profile_dtos: ModuleType) -> object:
+    return profile_dtos.ProfileSummaryView(
+        profile_id=_uuid(20),
+        profile_class=profile_dtos.ProfileClass.ADULT,
+        display_label="Adult profile",
+        active=True,
+        consent_health="ok",
+        updated_at=datetime(2026, 8, 27, 12, 0, tzinfo=UTC),
+    )
+
+
+def _base_consent(profile_dtos: ModuleType) -> object:
+    return profile_dtos.ConsentView(
+        purpose=profile_dtos.ConsentPurpose.CLOUD_STT,
+        state="granted",
+        display_text="Cloud speech-to-text allowed.",
+        granted_at=datetime(2026, 8, 27, 12, 1, tzinfo=UTC),
+        expires_at=None,
+        updated_at=datetime(2026, 8, 27, 12, 2, tzinfo=UTC),
+    )
+
+
+def _valid_mutation_payloads(profile_dtos: ModuleType) -> dict[Any, dict[str, object]]:
+    idempotency_key = _uuid(1)
+    step_up_grant_id = _uuid(2)
+    return {
+        profile_dtos.ProfileCreateRequest: {
+            "idempotency_key": idempotency_key,
+            "step_up_grant_id": None,
+            "desired_profile": {
+                "profile_class": profile_dtos.ProfileClass.ADULT,
+                "display_label": "New adult",
+            },
+        },
+        profile_dtos.ProfilePatchRequest: {
+            "idempotency_key": idempotency_key,
+            "step_up_grant_id": step_up_grant_id,
+            "desired_profile": {"display_label": "Renamed adult"},
+        },
+        profile_dtos.ConsentGrantRequest: {
+            "idempotency_key": idempotency_key,
+            "step_up_grant_id": None,
+            "desired_consent": {
+                "purpose": profile_dtos.ConsentPurpose.CLOUD_STT,
+                "disclosure_acknowledged": True,
+            },
+        },
+        profile_dtos.ConsentRevokeRequest: {
+            "idempotency_key": idempotency_key,
+            "step_up_grant_id": step_up_grant_id,
+            "desired_consent": {"revoked": True},
+        },
+        profile_dtos.ProfileExportRequest: {
+            "idempotency_key": idempotency_key,
+            "step_up_grant_id": None,
+            "desired_export": {
+                "format": "json",
+                "scope": "profile_and_consent_status",
+            },
+        },
+        profile_dtos.ProfileDeleteRequest: {
+            "idempotency_key": idempotency_key,
+            "step_up_grant_id": step_up_grant_id,
+        },
+    }
+
+
+def test_profile_consent_slice_route_rows_are_exact_and_stop_before_identity() -> None:
+    rows = _route_rows()
+    assert len(rows) == 59
+    start = rows.index(TARGET_PROFILE_CONSENT_ROWS[0])
+    end = rows.index(
+        (
+            "POST",
+            "/api/v1/identity/enrollments",
+            "EnrollmentCreateRequest",
+            "EnrollmentView",
+        )
+    )
+    assert rows[start:end] == TARGET_PROFILE_CONSENT_ROWS
+
+
+def test_profile_consent_dtos_cover_exact_route_contract_names() -> None:
+    profile_dtos = _profile_dtos()
+    expected_names = {
+        "AcceptedOperationView",
+        "ConsentGrantRequest",
+        "ConsentListView",
+        "ConsentReceiptView",
+        "ConsentRevokeRequest",
+        "OneTimeDownloadView",
+        "OverviewView",
+        "ProfileCreateRequest",
+        "ProfileDeleteRequest",
+        "ProfileExportRequest",
+        "ProfileFilter",
+        "ProfileListView",
+        "ProfilePatchRequest",
+        "ProfileView",
+        "StatusEventView",
+    }
+    route_names = {
+        row[2].removeprefix("text/event-stream ")
+        for row in TARGET_PROFILE_CONSENT_ROWS
+        if row[2] != "Empty"
+    } | {
+        row[3].removeprefix("text/event-stream ")
+        for row in TARGET_PROFILE_CONSENT_ROWS
+        if row[3] not in {"204", "Empty"}
+    }
+    assert route_names == expected_names
+    assert expected_names <= set(profile_dtos.__all__)
+    for name in expected_names:
+        assert hasattr(profile_dtos, name)
+
+
+def test_profile_consent_public_dtos_are_strict_frozen_extra_forbid() -> None:
+    profile_dtos = _profile_dtos()
+    models = profile_dtos.PROFILE_CONSENT_OWNER_DTO_MODELS
+    assert type(models) is tuple
+    assert set(models) == {
+        profile_dtos.ConsentGrantFields,
+        profile_dtos.ConsentGrantRequest,
+        profile_dtos.ConsentListView,
+        profile_dtos.ConsentReceiptView,
+        profile_dtos.ConsentRevokeFields,
+        profile_dtos.ConsentRevokeRequest,
+        profile_dtos.ConsentView,
+        profile_dtos.OverviewView,
+        profile_dtos.ProfileCreateFields,
+        profile_dtos.ProfileCreateRequest,
+        profile_dtos.ProfileExportFields,
+        profile_dtos.ProfileExportRequest,
+        profile_dtos.ProfileFilter,
+        profile_dtos.ProfileListView,
+        profile_dtos.ProfilePatchFields,
+        profile_dtos.ProfilePatchRequest,
+        profile_dtos.ProfileSummaryView,
+        profile_dtos.ProfileView,
+        profile_dtos.StatusEventView,
+    }
+
+    for model in models:
+        assert issubclass(model, profile_dtos.OwnerApiModel)
+        assert model.model_config.get("strict") is True
+        assert model.model_config.get("extra") == "forbid"
+        assert model.model_config.get("frozen") is True
+
+    overview = profile_dtos.OverviewView(
+        generated_at=datetime(2026, 8, 27, 12, 0, tzinfo=UTC),
+        profile_count=1,
+        active_profile_count=1,
+        consent_health="ok",
+        pending_operation_count=0,
+    )
+    with pytest.raises(ValidationError):
+        overview.profile_count = 2
+    with pytest.raises(ValidationError, match="unexpected"):
+        profile_dtos.OverviewView.model_validate(
+            {
+                "generated_at": datetime(2026, 8, 27, 12, 0, tzinfo=UTC),
+                "profile_count": 1,
+                "active_profile_count": 1,
+                "consent_health": "ok",
+                "pending_operation_count": 0,
+                "unexpected": True,
+            }
+        )
+
+
+def test_profile_consent_mutations_require_idempotency_and_nullable_step_up_grant() -> None:
+    profile_dtos = _profile_dtos()
+    models = profile_dtos.PROFILE_CONSENT_DOMAIN_MUTATION_REQUEST_MODELS
+    assert type(models) is tuple
+    assert set(models) == {
+        profile_dtos.ConsentGrantRequest,
+        profile_dtos.ConsentRevokeRequest,
+        profile_dtos.ProfileCreateRequest,
+        profile_dtos.ProfileDeleteRequest,
+        profile_dtos.ProfileExportRequest,
+        profile_dtos.ProfilePatchRequest,
+    }
+
+    valid_payloads = _valid_mutation_payloads(profile_dtos)
+    for model in models:
+        assert issubclass(model, profile_dtos.BoundMutationRequest)
+        assert {"idempotency_key", "step_up_grant_id"} <= set(model.model_fields)
+        assert model.model_fields["idempotency_key"].is_required()
+        assert model.model_fields["step_up_grant_id"].is_required()
+        assert SERVER_OWNED_AUTHORITY_FIELDS.isdisjoint(model.model_fields)
+        payload = valid_payloads[model]
+        assert model.model_validate(payload).idempotency_key == payload["idempotency_key"]
+
+        missing_grant = dict(payload)
+        missing_grant.pop("step_up_grant_id")
+        with pytest.raises(ValidationError, match="step_up_grant_id"):
+            model.model_validate(missing_grant)
+
+    assert tuple(profile_dtos.ProfileCreateRequest.model_fields) == (
+        "idempotency_key",
+        "step_up_grant_id",
+        "desired_profile",
+    )
+    assert tuple(profile_dtos.ProfilePatchRequest.model_fields) == (
+        "idempotency_key",
+        "step_up_grant_id",
+        "desired_profile",
+    )
+    assert tuple(profile_dtos.ConsentGrantRequest.model_fields) == (
+        "idempotency_key",
+        "step_up_grant_id",
+        "desired_consent",
+    )
+    assert tuple(profile_dtos.ConsentRevokeRequest.model_fields) == (
+        "idempotency_key",
+        "step_up_grant_id",
+        "desired_consent",
+    )
+    assert tuple(profile_dtos.ProfileExportRequest.model_fields) == (
+        "idempotency_key",
+        "step_up_grant_id",
+        "desired_export",
+    )
+
+
+def test_profile_consent_mutations_recursively_reject_server_authority_fields() -> None:
+    profile_dtos = _profile_dtos()
+    valid_payloads = _valid_mutation_payloads(profile_dtos)
+    nested_payload_fields = {
+        profile_dtos.ProfileCreateRequest: "desired_profile",
+        profile_dtos.ProfilePatchRequest: "desired_profile",
+        profile_dtos.ConsentGrantRequest: "desired_consent",
+        profile_dtos.ConsentRevokeRequest: "desired_consent",
+        profile_dtos.ProfileExportRequest: "desired_export",
+    }
+
+    for model, payload in valid_payloads.items():
+        for forbidden_field in SERVER_OWNED_AUTHORITY_FIELDS:
+            top_level_payload = dict(payload)
+            top_level_payload[forbidden_field] = "server-controlled"
+            with pytest.raises(ValidationError):
+                model.model_validate(top_level_payload)
+
+        nested_field = nested_payload_fields.get(model)
+        if nested_field is None:
+            continue
+        for forbidden_field in SERVER_OWNED_AUTHORITY_FIELDS:
+            nested_payload = copy.deepcopy(payload)
+            desired_value = nested_payload[nested_field]
+            assert isinstance(desired_value, dict)
+            desired_value[forbidden_field] = "server-controlled"
+            with pytest.raises(ValidationError):
+                model.model_validate(nested_payload)
+
+
+def test_profile_consent_strings_collections_and_enums_are_bounded() -> None:
+    profile_dtos = _profile_dtos()
+    idempotency_key = _uuid(1)
+
+    with pytest.raises(ValidationError, match="display_label"):
+        profile_dtos.ProfileCreateRequest(
+            idempotency_key=idempotency_key,
+            step_up_grant_id=None,
+            desired_profile={
+                "profile_class": profile_dtos.ProfileClass.ADULT,
+                "display_label": "",
+            },
+        )
+    with pytest.raises(ValidationError, match="display_label"):
+        profile_dtos.ProfilePatchRequest(
+            idempotency_key=idempotency_key,
+            step_up_grant_id=None,
+            desired_profile={"display_label": "x" * 129},
+        )
+    with pytest.raises(ValidationError, match="limit"):
+        profile_dtos.ProfileFilter(limit=101)
+    with pytest.raises(ValidationError, match="cursor"):
+        profile_dtos.ProfileFilter(cursor="short")
+    with pytest.raises(ValidationError):
+        profile_dtos.ProfileFilter.model_validate_json('{"profile_class":"child"}')
+
+    parsed = profile_dtos.ProfileFilter.model_validate_json(
+        '{"profile_class":"k2","active":true,"limit":10}'
+    )
+    assert parsed.profile_class is profile_dtos.ProfileClass.K2
+
+    profile_summary = _base_profile_summary(profile_dtos)
+    with pytest.raises(ValidationError, match="profiles"):
+        profile_dtos.ProfileListView(
+            profiles=tuple(profile_summary for _ in range(101)),
+            next_cursor=None,
+        )
+
+    consent = _base_consent(profile_dtos)
+    with pytest.raises(ValidationError, match="consents"):
+        profile_dtos.ConsentListView(
+            profile_id=_uuid(20),
+            consents=tuple(consent for _ in range(9)),
+        )
+
+
+def test_profile_consent_views_use_aware_times_and_omit_private_content() -> None:
+    profile_dtos = _profile_dtos()
+    issued_at = datetime(2026, 8, 27, 12, 0, tzinfo=UTC)
+    view_models = (
+        profile_dtos.ConsentListView,
+        profile_dtos.ConsentReceiptView,
+        profile_dtos.ConsentView,
+        profile_dtos.OverviewView,
+        profile_dtos.ProfileListView,
+        profile_dtos.ProfileSummaryView,
+        profile_dtos.ProfileView,
+        profile_dtos.StatusEventView,
+    )
+    for model in view_models:
+        assert PRIVATE_CONTENT_AND_EXISTENCE_FIELDS.isdisjoint(model.model_fields)
+
+    profile_view = profile_dtos.ProfileView(
+        profile_id=_uuid(20),
+        profile_class=profile_dtos.ProfileClass.ADULT,
+        display_label="Adult profile",
+        active=True,
+        consent_health="ok",
+        created_at=issued_at,
+        updated_at=issued_at + timedelta(seconds=1),
+        revoked_at=None,
+    )
+    assert profile_view.profile_id == _uuid(20)
+
+    with pytest.raises(ValidationError):
+        profile_dtos.ProfileSummaryView(
+            profile_id=_uuid(20),
+            profile_class=profile_dtos.ProfileClass.ADULT,
+            display_label="Adult profile",
+            active=True,
+            consent_health="ok",
+            updated_at=datetime(2026, 8, 27, 12, 0),
+        )
+    with pytest.raises(ValidationError):
+        profile_dtos.StatusEventView(
+            event_id=_uuid(30),
+            sequence=1,
+            kind="profile_updated",
+            occurred_at=datetime(2026, 8, 27, 12, 0),
+            profile_id=_uuid(20),
+            profile_class=profile_dtos.ProfileClass.ADULT,
+            summary="Profile status changed.",
+        )

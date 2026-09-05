@@ -1,0 +1,235 @@
+from __future__ import annotations
+
+from typing import Annotated, Final, Literal
+from uuid import UUID
+
+from pydantic import AwareDatetime, Field, model_validator
+from tuntun_core.api.dtos import (
+    AcceptedOperationView,
+    BoundMutationRequest,
+    OneTimeDownloadView,
+    OwnerApiModel,
+    ProfileDeleteRequest,
+)
+from tuntun_core.domain.profile import ConsentPurpose, ProfileClass
+
+type ConsentDecision = Literal["granted", "revoked"]
+type ConsentHealth = Literal["ok", "needs_attention", "unavailable"]
+type ConsentState = Literal["granted", "revoked", "expired", "missing"]
+type ProfileExportFormat = Literal["json"]
+type ProfileExportScope = Literal["profile_metadata", "profile_and_consent_status"]
+type StatusEventKind = Literal[
+    "overview_changed",
+    "operation_state_changed",
+    "profile_created",
+    "profile_deleted",
+    "profile_export_ready",
+    "profile_updated",
+    "consent_granted",
+    "consent_revoked",
+]
+
+type DisplayLabel = Annotated[str, Field(min_length=1, max_length=128)]
+type DisplayText = Annotated[str, Field(min_length=1, max_length=256)]
+type OpaquePageCursor = Annotated[str, Field(min_length=16, max_length=512)]
+
+
+class ProfileCreateFields(OwnerApiModel):
+    profile_class: ProfileClass
+    display_label: DisplayLabel
+
+
+class ProfilePatchFields(OwnerApiModel):
+    display_label: DisplayLabel
+
+
+class ConsentGrantFields(OwnerApiModel):
+    purpose: ConsentPurpose
+    disclosure_acknowledged: Literal[True]
+
+
+class ConsentRevokeFields(OwnerApiModel):
+    revoked: Literal[True]
+
+
+class ProfileExportFields(OwnerApiModel):
+    format: ProfileExportFormat
+    scope: ProfileExportScope
+
+
+class ProfileFilter(OwnerApiModel):
+    profile_class: ProfileClass | None = None
+    active: bool | None = None
+    limit: Annotated[int, Field(ge=1, le=100)] = 50
+    cursor: OpaquePageCursor | None = None
+
+
+class ProfileCreateRequest(BoundMutationRequest):
+    desired_profile: ProfileCreateFields
+
+
+class ProfilePatchRequest(BoundMutationRequest):
+    desired_profile: ProfilePatchFields
+
+
+class ConsentGrantRequest(BoundMutationRequest):
+    desired_consent: ConsentGrantFields
+
+
+class ConsentRevokeRequest(BoundMutationRequest):
+    desired_consent: ConsentRevokeFields
+
+
+class ProfileExportRequest(BoundMutationRequest):
+    desired_export: ProfileExportFields
+
+
+class OverviewView(OwnerApiModel):
+    generated_at: AwareDatetime
+    profile_count: Annotated[int, Field(ge=0, le=16)]
+    active_profile_count: Annotated[int, Field(ge=0, le=16)]
+    consent_health: ConsentHealth
+    pending_operation_count: Annotated[int, Field(ge=0, le=128)]
+
+    @model_validator(mode="after")
+    def active_profile_count_cannot_exceed_total(self) -> OverviewView:
+        if self.active_profile_count > self.profile_count:
+            raise ValueError("active_profile_count cannot exceed profile_count")
+        return self
+
+
+class ProfileSummaryView(OwnerApiModel):
+    profile_id: UUID
+    profile_class: ProfileClass
+    display_label: DisplayLabel
+    active: bool
+    consent_health: ConsentHealth
+    updated_at: AwareDatetime
+
+
+class ProfileView(ProfileSummaryView):
+    created_at: AwareDatetime
+    revoked_at: AwareDatetime | None = None
+
+    @model_validator(mode="after")
+    def revoked_profiles_are_inactive(self) -> ProfileView:
+        if self.revoked_at is not None and self.active:
+            raise ValueError("revoked profiles must be inactive")
+        return self
+
+
+class ProfileListView(OwnerApiModel):
+    profiles: Annotated[tuple[ProfileSummaryView, ...], Field(max_length=100)] = ()
+    next_cursor: OpaquePageCursor | None = None
+
+
+class ConsentView(OwnerApiModel):
+    purpose: ConsentPurpose
+    state: ConsentState
+    display_text: DisplayText
+    granted_at: AwareDatetime | None = None
+    expires_at: AwareDatetime | None = None
+    updated_at: AwareDatetime
+
+
+class ConsentListView(OwnerApiModel):
+    profile_id: UUID
+    consents: Annotated[tuple[ConsentView, ...], Field(max_length=8)] = ()
+
+
+class ConsentReceiptView(OwnerApiModel):
+    purpose: ConsentPurpose
+    decision: ConsentDecision
+    state: ConsentState
+    display_text: DisplayText
+    issued_at: AwareDatetime
+    expires_at: AwareDatetime | None = None
+
+    @model_validator(mode="after")
+    def receipt_state_matches_decision(self) -> ConsentReceiptView:
+        if self.decision == "granted" and self.state != "granted":
+            raise ValueError("granted consent receipt must have granted state")
+        if self.decision == "revoked" and self.state != "revoked":
+            raise ValueError("revoked consent receipt must have revoked state")
+        return self
+
+
+class StatusEventView(OwnerApiModel):
+    event_id: UUID
+    sequence: Annotated[int, Field(ge=0)]
+    kind: StatusEventKind
+    occurred_at: AwareDatetime
+    profile_id: UUID | None = None
+    profile_class: ProfileClass | None = None
+    summary: DisplayText
+
+
+PROFILE_CONSENT_DOMAIN_MUTATION_REQUEST_MODELS: Final[tuple[type[BoundMutationRequest], ...]] = (
+    ProfileCreateRequest,
+    ProfilePatchRequest,
+    ProfileDeleteRequest,
+    ConsentGrantRequest,
+    ConsentRevokeRequest,
+    ProfileExportRequest,
+)
+
+PROFILE_CONSENT_OWNER_DTO_MODELS: Final[tuple[type[OwnerApiModel], ...]] = (
+    ProfileCreateFields,
+    ProfilePatchFields,
+    ConsentGrantFields,
+    ConsentRevokeFields,
+    ProfileExportFields,
+    ProfileFilter,
+    ProfileCreateRequest,
+    ProfilePatchRequest,
+    ConsentGrantRequest,
+    ConsentRevokeRequest,
+    ProfileExportRequest,
+    OverviewView,
+    ProfileSummaryView,
+    ProfileView,
+    ProfileListView,
+    ConsentView,
+    ConsentListView,
+    ConsentReceiptView,
+    StatusEventView,
+)
+
+__all__ = (
+    "AcceptedOperationView",
+    "BoundMutationRequest",
+    "ConsentDecision",
+    "ConsentGrantFields",
+    "ConsentGrantRequest",
+    "ConsentHealth",
+    "ConsentListView",
+    "ConsentPurpose",
+    "ConsentReceiptView",
+    "ConsentRevokeFields",
+    "ConsentRevokeRequest",
+    "ConsentState",
+    "ConsentView",
+    "DisplayLabel",
+    "DisplayText",
+    "OneTimeDownloadView",
+    "OpaquePageCursor",
+    "OverviewView",
+    "PROFILE_CONSENT_DOMAIN_MUTATION_REQUEST_MODELS",
+    "PROFILE_CONSENT_OWNER_DTO_MODELS",
+    "ProfileClass",
+    "ProfileCreateFields",
+    "ProfileCreateRequest",
+    "ProfileDeleteRequest",
+    "ProfileExportFields",
+    "ProfileExportFormat",
+    "ProfileExportRequest",
+    "ProfileExportScope",
+    "ProfileFilter",
+    "ProfileListView",
+    "ProfilePatchFields",
+    "ProfilePatchRequest",
+    "ProfileSummaryView",
+    "ProfileView",
+    "StatusEventKind",
+    "StatusEventView",
+)
