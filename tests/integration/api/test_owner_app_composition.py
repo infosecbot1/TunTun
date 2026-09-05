@@ -1578,6 +1578,7 @@ def test_owner_app_schema_identity_and_protected_read_inventory_are_exact() -> N
         "/api/v1/approvals",
         "/api/v1/audit",
         "/api/v1/credentials/passkeys",
+        "/api/v1/downloads/{one_time_token}",
         "/api/v1/identity/enrollments/{enrollment_id}",
         "/api/v1/memories/{memory_id}",
         "/api/v1/offline",
@@ -1587,4 +1588,16 @@ def test_owner_app_schema_identity_and_protected_read_inventory_are_exact() -> N
         "/api/v1/profiles/{profile_id}/consents",
         "/api/v1/providers",
         "/api/v1/reachy",
+        "/api/v1/status/events",
+    }
+    status_response = schema["paths"]["/api/v1/status/events"]["get"]["responses"]["200"]
+    assert set(status_response["content"]) == {"text/event-stream"}
+    assert status_response["content"]["text/event-stream"]["schema"] == {"type": "string"}
+    download_response = schema["paths"]["/api/v1/downloads/{one_time_token}"]["get"]["responses"][
+        "200"
+    ]
+    assert set(download_response["content"]) == {"application/octet-stream"}
+    assert download_response["content"]["application/octet-stream"]["schema"] == {
+        "type": "string",
+        "format": "binary",
     }

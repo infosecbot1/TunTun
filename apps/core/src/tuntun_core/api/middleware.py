@@ -66,6 +66,10 @@ _SECURITY_HEADERS: Final[tuple[tuple[bytes, bytes], ...]] = (
     ),
 )
 _NO_STORE_HEADER: Final = (b"cache-control", b"no-store")
+_IMMUTABLE_STATIC_CACHE_HEADER: Final = (
+    b"cache-control",
+    b"public, max-age=31536000, immutable",
+)
 _MANAGED_RESPONSE_HEADERS: Final = frozenset(
     {name for name, _ in _SECURITY_HEADERS} | {_NO_STORE_HEADER[0]}
 )
@@ -612,6 +616,7 @@ def _protected_response_headers(
     access_mode: OwnerAccessMode,
 ) -> tuple[list[tuple[bytes, bytes]], _DeclaredLength] | None:
     retained: list[tuple[bytes, bytes]] = []
+    cache_control_values: list[bytes] = []
     session_cookie_seen = False
     if type(value) is not list:
         return None
@@ -637,6 +642,11 @@ def _protected_response_headers(
             session_cookie_seen = True
             retained.append((normalized_name, header_value))
             continue
+        if normalized_name == b"cache-control":
+            if not _header_value_has_no_controls(header_value):
+                return None
+            cache_control_values.append(header_value)
+            continue
         if normalized_name in _MANAGED_RESPONSE_HEADERS or normalized_name.startswith(
             b"access-control-"
         ):
@@ -649,6 +659,10 @@ def _protected_response_headers(
         return None
     retained.extend(_SECURITY_HEADERS)
     if no_store:
+        retained.append(_NO_STORE_HEADER)
+    elif cache_control_values == [_IMMUTABLE_STATIC_CACHE_HEADER[1]]:
+        retained.append(_IMMUTABLE_STATIC_CACHE_HEADER)
+    else:
         retained.append(_NO_STORE_HEADER)
     return retained, declared_length
 

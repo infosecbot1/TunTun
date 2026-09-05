@@ -1,17 +1,20 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.types import Receive, Scope, Send
+from tuntun_core.api.downloads import OwnerDownloadPorts, register_owner_download_route
 from tuntun_core.api.middleware import OwnerApiBoundaryConfig, OwnerApiSecurityMiddleware
 from tuntun_core.api.owner_auth import OwnerAuthPorts
 from tuntun_core.api.owner_reads import OwnerReadPorts
 from tuntun_core.api.routes.owner_auth import register_owner_auth_routes
 from tuntun_core.api.routes.owner_reads import register_owner_read_routes
+from tuntun_core.api.routes.status import OwnerStatusPorts, register_owner_status_route
+from tuntun_core.api.static import AdminStaticBundle, register_owner_static_routes
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -21,6 +24,9 @@ class OwnerAppDependencies:
     boundary: OwnerApiBoundaryConfig
     auth: OwnerAuthPorts
     reads: OwnerReadPorts
+    downloads: OwnerDownloadPorts = field(default_factory=OwnerDownloadPorts)
+    status: OwnerStatusPorts = field(default_factory=OwnerStatusPorts)
+    static: AdminStaticBundle | None = None
 
     def __post_init__(self) -> None:
         if type(self.boundary) is not OwnerApiBoundaryConfig:
@@ -31,6 +37,12 @@ class OwnerAppDependencies:
             raise TypeError("owner authentication ports must be exact")
         if type(self.reads) is not OwnerReadPorts:
             raise TypeError("owner read ports must be exact")
+        if type(self.downloads) is not OwnerDownloadPorts:
+            raise TypeError("owner download ports must be exact")
+        if type(self.status) is not OwnerStatusPorts:
+            raise TypeError("owner status ports must be exact")
+        if self.static is not None and type(self.static) is not AdminStaticBundle:
+            raise TypeError("owner static bundle must be exact")
 
 
 class OwnerApiApplication:
@@ -50,9 +62,15 @@ class OwnerApiApplication:
         inner.state.owner_access_mode = dependencies.boundary.access_mode
         inner.state.owner_auth_ports = dependencies.auth
         inner.state.owner_read_ports = dependencies.reads
+        inner.state.owner_download_ports = dependencies.downloads
+        inner.state.owner_status_ports = dependencies.status
         inner.add_exception_handler(RequestValidationError, _validation_error_handler)
         register_owner_auth_routes(inner)
         register_owner_read_routes(inner)
+        register_owner_status_route(inner)
+        register_owner_download_route(inner)
+        if dependencies.static is not None:
+            register_owner_static_routes(inner, dependencies.static)
 
         self._inner = inner
         self._boundary = OwnerApiSecurityMiddleware(inner, dependencies.boundary)
