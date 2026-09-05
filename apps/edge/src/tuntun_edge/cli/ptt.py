@@ -1,20 +1,43 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import os
 import sys
 from collections.abc import Callable, Sequence
-from typing import TextIO
+from typing import TYPE_CHECKING, Final, TextIO
 
-import typer
-from tuntun_contracts.poc.framing import PttSessionOutcome
+if TYPE_CHECKING:
+    from tuntun_edge.bootstrap.ptt import ProductionReachyPttEntrypoint
 
-from tuntun_edge.bootstrap.ptt import (
-    GENERIC_PTT_ERROR,
-    ProductionReachyPttEntrypoint,
-    parse_private_invocation,
-)
+GENERIC_PTT_ERROR: Final = "reachy-ptt-rejected"
+PTT_LAUNCH_ACK_FD_ENV: Final = "TUNTUN_REACHY_PTT_LAUNCH_ACK_FD"
+PTT_LAUNCH_ACK_BYTE: Final = b"\x00"
 
-EntrypointFactory = Callable[[], ProductionReachyPttEntrypoint]
+type EntrypointFactory = Callable[[], "ProductionReachyPttEntrypoint"]
+
+
+def _acknowledge_private_dispatcher_launch() -> None:
+    raw_fd = os.environ.get(PTT_LAUNCH_ACK_FD_ENV)
+    if raw_fd is None:
+        return
+    if not raw_fd.isdecimal():
+        raise SystemExit(70)
+    ack_fd = int(raw_fd)
+    if ack_fd <= 2:
+        raise SystemExit(70)
+    try:
+        written = os.write(ack_fd, PTT_LAUNCH_ACK_BYTE)
+    except OSError:
+        raise SystemExit(70) from None
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(ack_fd)
+    if written != len(PTT_LAUNCH_ACK_BYTE):
+        raise SystemExit(70)
+
+
+_acknowledge_private_dispatcher_launch()
 
 
 def main(
@@ -26,6 +49,13 @@ def main(
     args = list(sys.argv[1:] if argv is None else argv)
     error_stream = sys.stderr if stderr is None else stderr
     try:
+        from tuntun_contracts.poc.framing import PttSessionOutcome
+
+        from tuntun_edge.bootstrap.ptt import (
+            ProductionReachyPttEntrypoint,
+            parse_private_invocation,
+        )
+
         invocation = parse_private_invocation(args)
         entrypoint = (
             ProductionReachyPttEntrypoint() if entrypoint_factory is None else entrypoint_factory()
@@ -45,6 +75,8 @@ def main(
 
 def ptt() -> None:
     """Run the private robot-local PTT entrypoint with no public parameters."""
+    import typer
+
     raise typer.Exit(code=main(argv=[]))
 
 

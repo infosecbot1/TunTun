@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import io
 import json
@@ -950,6 +951,29 @@ def test_private_dispatcher_invocation_rejects_missing_context_with_generic_stde
 
     assert code == 70
     assert stderr.getvalue() == "reachy-ptt-rejected\n"
+
+
+def test_private_dispatcher_launch_ack_fd_writes_once_and_closes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    read_fd, write_fd = os.pipe()
+    try:
+        monkeypatch.setenv(ptt_module.PTT_LAUNCH_ACK_FD_ENV, str(write_fd))
+
+        ptt_module._acknowledge_private_dispatcher_launch()
+
+        assert os.read(read_fd, len(ptt_module.PTT_LAUNCH_ACK_BYTE)) == (
+            ptt_module.PTT_LAUNCH_ACK_BYTE
+        )
+        assert os.read(read_fd, 1) == b""
+        with pytest.raises(OSError):
+            os.fstat(write_fd)
+        write_fd = -1
+    finally:
+        for descriptor in (read_fd, write_fd):
+            with contextlib.suppress(OSError):
+                if descriptor >= 0:
+                    os.close(descriptor)
 
 
 def test_private_dispatcher_invocation_rejects_legacy_unbound_args() -> None:

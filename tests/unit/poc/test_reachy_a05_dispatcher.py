@@ -193,6 +193,18 @@ def _prepared_handoff_for_launch_test(tmp_path: Path) -> dispatcher._PreparedExe
     )
 
 
+def _acknowledge_launch_from_prepared(
+    prepared: dispatcher._PreparedExecutableHandoff,
+) -> None:
+    raw_ack_fd = prepared.execution_environment[dispatcher.PTT_LAUNCH_ACK_FD_ENV]
+    assert raw_ack_fd.isdecimal()
+    ack_fd = int(raw_ack_fd)
+    assert os.write(ack_fd, dispatcher.PTT_LAUNCH_ACK_BYTE) == len(
+        dispatcher.PTT_LAUNCH_ACK_BYTE
+    )
+    os.close(ack_fd)
+
+
 def _fresh_root(tmp_path: Path) -> Path:
     home = tmp_path / "home"
     root = home / ".local" / "share" / "tuntun" / "reachy-a05"
@@ -1497,7 +1509,8 @@ def test_main_run_ptt_ready_frame_precedes_child_stdout_after_launch(
     def fake_seal(_entries: tuple[tuple[str, bytes], ...]) -> int:
         return os.open(snapshot_path, os.O_RDONLY)
 
-    def child_emits_before_parent_ready(_prepared: object) -> None:
+    def child_emits_before_parent_ready(prepared: dispatcher._PreparedExecutableHandoff) -> None:
+        _acknowledge_launch_from_prepared(prepared)
         os.write(1, child_stdout)
         os._exit(0)
 
@@ -1596,7 +1609,8 @@ def test_main_run_ptt_pipe_stdin_preserves_queued_child_input_after_ready(
     def fake_seal(_entries: tuple[tuple[str, bytes], ...]) -> int:
         return os.open(snapshot_path, os.O_RDONLY)
 
-    def child_reads_queued_stdin(_prepared: object) -> None:
+    def child_reads_queued_stdin(prepared: dispatcher._PreparedExecutableHandoff) -> None:
+        _acknowledge_launch_from_prepared(prepared)
         observed = b""
         while len(observed) < len(sentinel):
             chunk = original_os_read(0, len(sentinel) - len(observed))
@@ -1733,6 +1747,61 @@ def test_main_run_ptt_child_pre_exec_death_does_not_emit_ready_response(
     assert code == 1
     assert stdout.getvalue() == b""
     assert stderr.getvalue() == "reachy-a05-dispatcher-rejected\n"
+
+
+def test_fork_exec_prepared_handoff_rejects_launch_eof_when_waitpid_races(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prepared = _prepared_handoff_for_launch_test(tmp_path)
+    child_pid = -1
+    launched: dispatcher._LaunchedExecutableHandoff | None = None
+    original_fork = os.fork
+    original_waitpid = os.waitpid
+    racing_waitpid_calls = 0
+
+    def recording_fork() -> int:
+        nonlocal child_pid
+        pid = original_fork()
+        if pid > 0:
+            child_pid = pid
+        return pid
+
+    def child_dies_before_exec(_prepared: object) -> None:
+        os.kill(os.getpid(), signal.SIGKILL)
+        os._exit(127)
+
+    def racing_waitpid(pid: int, options: int) -> tuple[int, int]:
+        nonlocal racing_waitpid_calls
+        if pid == child_pid and options == os.WNOHANG:
+            racing_waitpid_calls += 1
+            if racing_waitpid_calls == 1:
+                return (0, 0)
+        return original_waitpid(pid, options)
+
+    monkeypatch.setattr(os, "fork", recording_fork)
+    monkeypatch.setattr(os, "waitpid", racing_waitpid)
+    monkeypatch.setattr(dispatcher, "_exec_prepared_handoff", child_dies_before_exec)
+
+    rejected = False
+    try:
+        try:
+            launched = dispatcher._fork_exec_prepared_handoff(prepared)
+        except dispatcher.DispatcherRejected:
+            rejected = True
+        if rejected:
+            _assert_child_already_reaped(child_pid)
+        assert rejected is True
+    finally:
+        if launched is not None:
+            dispatcher._close_launched_stdout(launched)
+            dispatcher._terminate_handoff_child(launched.child_pid)
+        elif child_pid > 0:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(child_pid, signal.SIGKILL)
+            with contextlib.suppress(ChildProcessError):
+                os.waitpid(child_pid, 0)
+        dispatcher._close_prepared_handoff(prepared)
 
 
 def test_main_run_ptt_wait_failure_terminates_and_reaps_launched_child(

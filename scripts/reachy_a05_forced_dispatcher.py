@@ -59,6 +59,9 @@ READ_CHUNK_BYTES: Final = 8192
 STREAM_EOF_SECONDS: Final = 1.0
 CHILD_LAUNCH_ACK_SECONDS: Final = 1.0
 CHILD_TERM_SECONDS: Final = 1.0
+PTT_LAUNCH_ACK_FD_ENV: Final = "TUNTUN_REACHY_PTT_LAUNCH_ACK_FD"
+PTT_LAUNCH_ACK_BYTE: Final = b"\x00"
+PTT_LAUNCH_FAILURE_BYTE: Final = b"!"
 
 REMOTE_STATE_SCHEMA_VERSION: Final = "tuntun.reachy-a05-remote-state.v1"
 DISPATCHER_PROTOCOL_VERSION: Final = "tuntun.reachy-a05-dispatcher.v1"
@@ -3106,7 +3109,8 @@ def _fork_exec_prepared_handoff(prepared: _PreparedExecutableHandoff) -> _Launch
             with contextlib.suppress(OSError):
                 os.close(stdout_write_fd)
         try:
-            _exec_prepared_handoff(prepared)
+            os.set_inheritable(launch_write_fd, True)
+            _exec_prepared_handoff(_prepared_handoff_with_launch_ack(prepared, launch_write_fd))
         except BaseException:
             _write_child_launch_failure(launch_write_fd)
             os._exit(127)
@@ -3117,7 +3121,7 @@ def _fork_exec_prepared_handoff(prepared: _PreparedExecutableHandoff) -> _Launch
         os.close(stdout_write_fd)
     stdout_write_fd = -1
     try:
-        launch_error = _read_child_launch_pipe(launch_read_fd)
+        launch_ack = _read_child_launch_pipe(launch_read_fd)
     except BaseException:
         with contextlib.suppress(OSError):
             os.close(stdout_read_fd)
@@ -3128,7 +3132,7 @@ def _fork_exec_prepared_handoff(prepared: _PreparedExecutableHandoff) -> _Launch
         with contextlib.suppress(OSError):
             os.close(launch_read_fd)
         launch_read_fd = -1
-    if launch_error != b"":
+    if launch_ack != PTT_LAUNCH_ACK_BYTE:
         with contextlib.suppress(OSError):
             os.close(stdout_read_fd)
         stdout_read_fd = -1
@@ -3169,6 +3173,24 @@ def _pipe_cloexec() -> tuple[int, int]:
         _reject("exec-pipe")
 
 
+def _prepared_handoff_with_launch_ack(
+    prepared: _PreparedExecutableHandoff,
+    launch_ack_fd: int,
+) -> _PreparedExecutableHandoff:
+    if type(launch_ack_fd) is not int or launch_ack_fd < 0:
+        _reject("exec-launch")
+    execution_environment = dict(prepared.execution_environment)
+    if PTT_LAUNCH_ACK_FD_ENV in execution_environment:
+        _reject("exec-environ")
+    execution_environment[PTT_LAUNCH_ACK_FD_ENV] = str(launch_ack_fd)
+    return _PreparedExecutableHandoff(
+        runtime_interpreter=prepared.runtime_interpreter,
+        import_snapshot_fd=prepared.import_snapshot_fd,
+        execution_argv=prepared.execution_argv,
+        execution_environment=execution_environment,
+    )
+
+
 def _read_child_launch_pipe(read_fd: int) -> bytes:
     deadline = time.monotonic() + CHILD_LAUNCH_ACK_SECONDS
     while True:
@@ -3193,7 +3215,7 @@ def _read_child_launch_pipe(read_fd: int) -> bytes:
 
 def _write_child_launch_failure(write_fd: int) -> None:
     with contextlib.suppress(BaseException):
-        os.write(write_fd, b"!")
+        os.write(write_fd, PTT_LAUNCH_FAILURE_BYTE)
     with contextlib.suppress(BaseException):
         os.close(write_fd)
 
