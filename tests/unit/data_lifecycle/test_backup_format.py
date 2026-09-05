@@ -24,14 +24,21 @@ from tuntun_core.services.data_lifecycle.backup_format import (
     BackupFormatError,
     BackupIdentity,
     BackupKeyBundle,
+    BackupKeyMaterial,
     BackupPublishContext,
     BackupReader,
     BackupRecipient,
     BackupWriter,
+    RecoveryKeyBundle,
 )
 
 LOCAL_SLOT_KEY = b"L" * 32
 ARCHIVE_KEY = b"A" * 32
+DB_KEY = b"D" * 32
+AUDIT_KEY = b"U" * 32
+AUDIT_PAYLOAD_KEY = b"V" * 32
+RECORD_ROOT = b"R" * 32
+PROFILE_ROOT = b"P" * 32
 SMALL_PLAINTEXT = b"alpha-bravo-charlie-delta-echo"
 PLAINTEXT = b"A" * CHUNK_BYTES + b"tail"
 HEADER_AUTH_ALGORITHM = "AES-256-GCM-empty"
@@ -173,6 +180,51 @@ def header_authentication_aad(
     )
 
 
+def reauthenticate_header(parsed: dict[str, Any], archive_key: bytes = ARCHIVE_KEY) -> bytes:
+    authentication = parsed["header_authentication"]
+    assert type(authentication) is dict
+    nonce_b64 = authentication["nonce_b64"]
+    assert type(nonce_b64) is str
+    tag = AESGCM(archive_key).encrypt(
+        base64.b64decode(nonce_b64),
+        b"",
+        header_authentication_aad(
+            manifest=parsed["manifest"],
+            slots=parsed["slots"],
+            nonce_b64=nonce_b64,
+        ),
+    )
+    authentication["tag_b64"] = base64.b64encode(tag).decode("ascii")
+    return canonical_mapping_bytes(parsed)
+
+
+def rewrite_header_authenticated(raw: bytes, mutator: Callable[[dict[str, Any]], None]) -> bytes:
+    header, chunks = split_archive(raw)
+    parsed = json.loads(header)
+    assert type(parsed) is dict
+    mutator(parsed)
+    return join_archive(reauthenticate_header(parsed), chunks)
+
+
+def key_material(name: str, key_id: str, root_key: bytes) -> BackupKeyMaterial:
+    return BackupKeyMaterial(name=name, key_id=key_id, root_key=root_key)
+
+
+def recovery_bundle(archive_key: bytes = ARCHIVE_KEY) -> RecoveryKeyBundle:
+    return RecoveryKeyBundle(
+        sqlcipher_db_key=key_material("sqlcipher.database", "database-root-v1", DB_KEY),
+        audit_hmac_keys=(
+            key_material("audit.chain", "audit-chain-v1", AUDIT_KEY),
+            key_material("audit.payload", "audit-payload-v1", AUDIT_PAYLOAD_KEY),
+        ),
+        record_encryption_roots=(
+            key_material("records", "records-root-v1", RECORD_ROOT),
+            key_material("identity.profile", "profile-root-v1", PROFILE_ROOT),
+        ),
+        archive_data_key=key_material("backup.archive", "archive-data-v1", archive_key),
+    )
+
+
 def authenticated_archive_with_manifest(
     path: Path,
     *,
@@ -192,8 +244,7 @@ def authenticated_archive_with_manifest(
         slot_aad(manifest, slot_public),
     )
     slots = [
-        slot_public
-        | {"encrypted_archive_key_b64": base64.b64encode(encrypted_key).decode("ascii")}
+        slot_public | {"encrypted_archive_key_b64": base64.b64encode(encrypted_key).decode("ascii")}
     ]
     header_authentication_nonce_b64 = base64.b64encode(b"H" * 12).decode("ascii")
     header_authentication_tag = AESGCM(archive_key).encrypt(
@@ -311,12 +362,12 @@ def test_x25519_recipient_round_trip_and_wrong_private_key_fails_closed(tmp_path
 
     BackupWriter(
         archive_path,
-        entropy=ScriptedEntropy(b"I" * 16, b"N" * 8, b"S" * 12, b"H" * 12),
+        entropy=ScriptedEntropy(b"I" * 16, b"N" * 8, b"S" * 12, b"B" * 12, b"H" * 12),
         x25519_ephemeral_key_source=lambda: ephemeral_private,
     ).write(
         source,
         (BackupRecipient.x25519("owner-recovery", "recovery-v1", recipient_public),),
-        BackupKeyBundle(archive_key=ARCHIVE_KEY),
+        BackupKeyBundle(archive_key=ARCHIVE_KEY, recovery_bundle=recovery_bundle()),
     )
 
     verified = BackupReader(quarantine).verify(
@@ -324,6 +375,7 @@ def test_x25519_recipient_round_trip_and_wrong_private_key_fails_closed(tmp_path
         BackupIdentity.x25519("owner-recovery", "recovery-v1", recipient_private),
     )
     assert verified.path.read_bytes() == SMALL_PLAINTEXT
+    assert verified.recovery_key_bundle == recovery_bundle()
 
     second_quarantine = tmp_path / "wrong-quarantine"
     second_quarantine.mkdir(mode=0o700)
@@ -338,6 +390,121 @@ def test_x25519_recipient_round_trip_and_wrong_private_key_fails_closed(tmp_path
             ),
         )
     assert list(second_quarantine.iterdir()) == []
+
+
+def test_x25519_recovery_slot_wraps_full_bundle_and_excludes_prohibited_keys(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "snapshot.db"
+    source.write_bytes(SMALL_PLAINTEXT)
+    os.chmod(source, 0o600)
+    quarantine = tmp_path / "quarantine"
+    quarantine.mkdir(mode=0o700)
+    os.chmod(quarantine, 0o700)
+    recipient_private = x25519.X25519PrivateKey.from_private_bytes(b"R" * 32)
+    ephemeral_private = x25519.X25519PrivateKey.from_private_bytes(b"E" * 32)
+    recipient_public = recipient_private.public_key().public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
+    )
+    expected_bundle = recovery_bundle()
+    archive_path = tmp_path / "x25519-bundle.ttbk"
+
+    BackupWriter(
+        archive_path,
+        entropy=ScriptedEntropy(b"I" * 16, b"N" * 8, b"S" * 12, b"B" * 12, b"H" * 12),
+        x25519_ephemeral_key_source=lambda: ephemeral_private,
+    ).write(
+        source,
+        (BackupRecipient.x25519("owner-recovery", "recovery-v1", recipient_public),),
+        BackupKeyBundle(archive_key=ARCHIVE_KEY, recovery_bundle=expected_bundle),
+    )
+
+    archive_bytes = archive_path.read_bytes()
+    for forbidden in (
+        expected_bundle.sqlcipher_db_key.root_key,
+        *(key.root_key for key in expected_bundle.audit_hmac_keys),
+        *(key.root_key for key in expected_bundle.record_encryption_roots),
+        expected_bundle.archive_data_key.root_key,
+        b"provider-api-secret",
+        b"tls-private-key",
+        b"passkey-private-key",
+        b"recovery-code-private-key",
+    ):
+        assert forbidden not in archive_bytes
+
+    verified = BackupReader(quarantine).verify(
+        archive_path,
+        BackupIdentity.x25519("owner-recovery", "recovery-v1", recipient_private),
+    )
+
+    assert verified.path.read_bytes() == SMALL_PLAINTEXT
+    assert verified.recovery_key_bundle == expected_bundle
+
+
+def test_recovery_bundle_tamper_truncate_and_nonce_replay_fail_closed(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "snapshot.db"
+    source.write_bytes(SMALL_PLAINTEXT)
+    os.chmod(source, 0o600)
+    recipient_private = x25519.X25519PrivateKey.from_private_bytes(b"R" * 32)
+    ephemeral_private = x25519.X25519PrivateKey.from_private_bytes(b"E" * 32)
+    recipient_public = recipient_private.public_key().public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
+    )
+    archive_path = tmp_path / "x25519-bundle.ttbk"
+    BackupWriter(
+        archive_path,
+        entropy=ScriptedEntropy(b"I" * 16, b"N" * 8, b"S" * 12, b"B" * 12, b"H" * 12),
+        x25519_ephemeral_key_source=lambda: ephemeral_private,
+    ).write(
+        source,
+        (BackupRecipient.x25519("owner-recovery", "recovery-v1", recipient_public),),
+        BackupKeyBundle(archive_key=ARCHIVE_KEY, recovery_bundle=recovery_bundle()),
+    )
+    identity = BackupIdentity.x25519("owner-recovery", "recovery-v1", recipient_private)
+
+    def _case(name: str, mutator: Callable[[dict[str, Any]], None]) -> ArchiveCase:
+        path = tmp_path / name
+        path.write_bytes(rewrite_header_authenticated(archive_path.read_bytes(), mutator))
+        os.chmod(path, 0o600)
+        quarantine = tmp_path / f"{name}.quarantine"
+        quarantine.mkdir(mode=0o700)
+        os.chmod(quarantine, 0o700)
+        return ArchiveCase(
+            path=path,
+            source=source,
+            quarantine_dir=quarantine,
+            identity=identity,
+            manifest_sha256="0" * 64,
+        )
+
+    def _tamper(parsed: dict[str, Any]) -> None:
+        slot = parsed["slots"][0]
+        assert type(slot) is dict
+        encrypted = bytearray(base64.b64decode(slot["encrypted_recovery_bundle_b64"]))
+        encrypted[-1] ^= 0x01
+        slot["encrypted_recovery_bundle_b64"] = base64.b64encode(encrypted).decode("ascii")
+
+    def _truncate(parsed: dict[str, Any]) -> None:
+        slot = parsed["slots"][0]
+        assert type(slot) is dict
+        encrypted = base64.b64decode(slot["encrypted_recovery_bundle_b64"])
+        slot["encrypted_recovery_bundle_b64"] = base64.b64encode(encrypted[:-1]).decode("ascii")
+
+    def _replay_nonce(parsed: dict[str, Any]) -> None:
+        slot = parsed["slots"][0]
+        assert type(slot) is dict
+        slot["recovery_bundle_nonce_b64"] = slot["nonce_b64"]
+
+    for name, mutator, expected in (
+        ("tampered-bundle.ttbk", _tamper, "header_authentication"),
+        ("truncated-bundle.ttbk", _truncate, "header"),
+        ("replayed-bundle-nonce.ttbk", _replay_nonce, "nonce_reuse"),
+    ):
+        assert_backup_error(_case(name, mutator), expected, identity=identity)
 
 
 def test_x25519_all_zero_public_material_maps_to_backup_error_without_residue(
@@ -362,7 +529,7 @@ def test_x25519_all_zero_public_material_maps_to_backup_error_without_residue(
                     b"\x00" * 32,
                 ),
             ),
-            BackupKeyBundle(archive_key=ARCHIVE_KEY),
+            BackupKeyBundle(archive_key=ARCHIVE_KEY, recovery_bundle=recovery_bundle()),
         )
 
     assert not archive_path.exists()
@@ -386,12 +553,12 @@ def test_x25519_malformed_ephemeral_public_material_fails_closed_without_residue
     archive_path = tmp_path / "malformed-ephemeral.ttbk"
     BackupWriter(
         archive_path,
-        entropy=ScriptedEntropy(b"I" * 16, b"N" * 8, b"S" * 12, b"H" * 12),
+        entropy=ScriptedEntropy(b"I" * 16, b"N" * 8, b"S" * 12, b"B" * 12, b"H" * 12),
         x25519_ephemeral_key_source=lambda: ephemeral_private,
     ).write(
         source,
         (BackupRecipient.x25519("owner-recovery", "recovery-v1", recipient_public),),
-        BackupKeyBundle(archive_key=ARCHIVE_KEY),
+        BackupKeyBundle(archive_key=ARCHIVE_KEY, recovery_bundle=recovery_bundle()),
     )
     tampered_path = tmp_path / "malformed-ephemeral-tampered.ttbk"
     tampered_path.write_bytes(
@@ -633,11 +800,10 @@ def test_hostile_manifest_counts_and_integer_overflow_fail_before_quarantine_all
         b'"chunk_count":1,"chunk_nonce_prefix_b64":"Tk5OTk5OTk4=",'
         b'"chunks":[{"ciphertext_length":17,"index":0,"plaintext_length":1}],'
         b'"manifest_schema":"tuntun.backup.manifest.v1","plaintext_sha256":"'
-        + b"0" * 64
+        + b"0"
+        * 64
         + b'","total_plaintext_bytes":9007199254740992},'
-        b'"manifest_sha256":"'
-        + b"0" * 64
-        + b'","slots":[]}'
+        b'"manifest_sha256":"' + b"0" * 64 + b'","slots":[]}'
     )
     huge_integer.write_bytes(b"TTBK1" + len(header).to_bytes(4, "big") + header)
     os.chmod(huge_integer, 0o600)
@@ -798,12 +964,8 @@ def test_canonical_key_collision_maps_to_backup_error_without_quarantine_residue
         b'"chunk_count":1,"chunk_nonce_prefix_b64":"Tk5OTk5OTk4=",'
         b'"chunks":[{"ciphertext_length":17,"index":0,"plaintext_length":1}],'
         b'"e\\u0301":1,"manifest_schema":"tuntun.backup.manifest.v1",'
-        b'"plaintext_sha256":"'
-        + b"0" * 64
-        + b'","total_plaintext_bytes":1,"\\u00e9":2},'
-        b'"manifest_sha256":"'
-        + b"0" * 64
-        + b'","slots":[]}'
+        b'"plaintext_sha256":"' + b"0" * 64 + b'","total_plaintext_bytes":1,"\\u00e9":2},'
+        b'"manifest_sha256":"' + b"0" * 64 + b'","slots":[]}'
     )
     colliding.write_bytes(b"TTBK1" + len(header).to_bytes(4, "big") + header)
     os.chmod(colliding, 0o600)

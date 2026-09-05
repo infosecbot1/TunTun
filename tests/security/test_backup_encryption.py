@@ -6,10 +6,13 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import x25519
 from tuntun_contracts.actions import ActionBinding
 from tuntun_contracts.base import canonical_mapping_bytes
 from tuntun_contracts.commitments import commit_private
 from tuntun_contracts.policy import AssuranceLevel, AuthContext, RiskTier
+from tuntun_core.adapters.keychain.provider import SECRET_IDS, InMemorySecretProvider
 from tuntun_core.services.actions.parameter_binding import (
     ActionBindingVerifier,
     ActionParameterBindingVerifier,
@@ -19,15 +22,31 @@ from tuntun_core.services.data_lifecycle.backup import (
     BackupRecoveryRecipientCommand,
     BackupService,
     OneTimePrivateRecoveryKeyView,
+    SecretProviderBackupKeyProvider,
+    age_public_key_to_recipient,
     backup_create_parameters,
     backup_recovery_key_create_parameters,
+    recipient_to_age_public_key,
+    recovery_private_key_to_identity,
 )
-from tuntun_core.services.data_lifecycle.backup_format import BackupKeyBundle
+from tuntun_core.services.data_lifecycle.backup_format import (
+    BackupKeyBundle,
+    RecoveryKeyBundle,
+)
+from tuntun_core.services.identity.runtime import (
+    Task1IdentityKeyBundle,
+    Task1IdentityKeyMaterial,
+)
 from tuntun_core.services.policy.action_registry import ActionRegistry
 
 NOW = datetime(2026, 9, 5, 11, 0, tzinfo=UTC)
 PARAMETER_ROOT = b"B" * 32
 PARAMETER_KEY_ID = "backup-params-v1"
+SQLCIPHER_DB_KEY = bytes(range(1, 33))
+AUDIT_HMAC_KEY = bytes(range(34, 66))
+RECORD_ROOT_KEY = bytes(range(67, 99))
+ARCHIVE_DATA_KEY = bytes(range(100, 132))
+LOCAL_SLOT_KEY = bytes(range(133, 165))
 
 
 class _PresenceVerifier:
@@ -86,7 +105,17 @@ class _KeyProvider:
         self,
     ) -> BackupKeyBundle:
         self.reads += 1
-        return BackupKeyBundle(local_slot_key=b"L" * 32, archive_key=b"A" * 32)
+        bundle = RecoveryKeyBundle.single(
+            sqlcipher_db_key=SQLCIPHER_DB_KEY,
+            audit_hmac_key=AUDIT_HMAC_KEY,
+            record_encryption_root=RECORD_ROOT_KEY,
+            archive_data_key=ARCHIVE_DATA_KEY,
+        )
+        return BackupKeyBundle(
+            local_slot_key=LOCAL_SLOT_KEY,
+            archive_key=ARCHIVE_DATA_KEY,
+            recovery_bundle=bundle,
+        )
 
     def debug_secret_storage(self) -> bytes:
         return self._stored
@@ -228,6 +257,7 @@ async def test_private_recovery_key_is_returned_once_and_never_stored(tmp_path: 
 
     assert type(view) is OneTimePrivateRecoveryKeyView
     assert view.private_key.startswith("AGE-SECRET-KEY-")
+    assert view.private_key == view.private_key.upper()
     assert view.recipient_id == "owner-recovery-v1"
     assert recipients.public_records == {"owner-recovery-v1": view.public_key}
     assert await service.read_private_key_again(view.recipient_id) is None
@@ -242,6 +272,123 @@ async def test_private_recovery_key_is_returned_once_and_never_stored(tmp_path: 
             60,
         )
     ]
+
+
+@pytest.mark.asyncio
+async def test_recovery_keys_use_age_x25519_bech32_and_round_trip_identity(
+    tmp_path: Path,
+) -> None:
+    recipients = _RecipientRepository()
+    private_key = x25519.X25519PrivateKey.from_private_bytes(bytes(range(32)))
+    service = BackupService(
+        database=_Database(tmp_path / "unused.sqlcipher"),
+        keys=_KeyProvider(),
+        recipients=recipients,
+        catalog=_Catalog(),
+        presence=_PresenceVerifier(),
+        binding_verifier=ActionBindingVerifier(),
+        parameter_verifier=ActionParameterBindingVerifier(PARAMETER_ROOT, key_id=PARAMETER_KEY_ID),
+        recovery_private_key_source=lambda: private_key,
+    )
+    command = _recovery_command("owner-recovery-v1")
+
+    view = await service.create_recovery_recipient(
+        command,
+        _auth(command.binding),
+        "signed-local-presence",
+    )
+
+    assert view.private_key.startswith("AGE-SECRET-KEY-1")
+    recipient = recipient_to_age_public_key(view.public_key)
+    assert recipient.startswith("age1")
+    assert age_public_key_to_recipient(recipient) == view.public_key
+    identity = recovery_private_key_to_identity(
+        recipient_id=view.recipient_id,
+        key_id=view.recipient_id,
+        private_key=view.private_key,
+    )
+    assert identity.x25519_private_key is not None
+    assert identity.x25519_private_key.private_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PrivateFormat.Raw,
+        encryption_algorithm=serialization.NoEncryption(),
+    ) == bytes(range(32))
+    with pytest.raises(PermissionError, match="recovery_private_key_invalid"):
+        recovery_private_key_to_identity(
+            recipient_id=view.recipient_id,
+            key_id=view.recipient_id,
+            private_key=view.private_key[:-1] + "Q",
+        )
+
+
+class _SpySecretProvider(InMemorySecretProvider):
+    def __init__(self) -> None:
+        super().__init__()
+        self.reads: list[tuple[str, str]] = []
+
+    def get(self, service: str, account: str) -> bytes:
+        self.reads.append((service, account))
+        return super().get(service, account)
+
+
+def _task1_material(seed: int, key_id: str) -> Task1IdentityKeyMaterial:
+    return Task1IdentityKeyMaterial(
+        root_key=bytes((seed + index) % 256 for index in range(32)),
+        key_id=key_id,
+    )
+
+
+@pytest.mark.asyncio
+async def test_secret_provider_backup_keys_include_recovery_bundle_and_exclude_prohibited_ids() -> (
+    None
+):
+    provider = _SpySecretProvider()
+    provider.set(*SECRET_IDS["database"], SQLCIPHER_DB_KEY)
+    provider.set(*SECRET_IDS["audit"], AUDIT_HMAC_KEY)
+    provider.set(*SECRET_IDS["backup"], LOCAL_SLOT_KEY)
+    provider.set(*SECRET_IDS["records"], RECORD_ROOT_KEY)
+    prohibited = {
+        SECRET_IDS["openai"]: b"provider-api-secret",
+        SECRET_IDS["qwen"]: b"provider-qwen-secret",
+        SECRET_IDS["edge_ca"]: b"tls-private-key",
+        ("tuntun.credentials.passkey", "private-v1"): b"passkey-private-key",
+        ("tuntun.credentials.recovery-code", "private-v1"): b"recovery-code-private-key",
+    }
+    for secret_id, value in prohibited.items():
+        provider.set(*secret_id, value)
+    identity_keys = Task1IdentityKeyBundle(
+        profile=_task1_material(10, "profile-key-v1"),
+        receipt=_task1_material(50, "receipt-key-v1"),
+        action_parameters=_task1_material(90, "action-parameters-key-v1"),
+        audit_chain=_task1_material(130, "audit-chain-key-v1"),
+        audit_payload=_task1_material(170, "audit-payload-key-v1"),
+    )
+    key_provider = SecretProviderBackupKeyProvider(
+        provider,
+        identity_keys,
+        archive_key_source=lambda: ARCHIVE_DATA_KEY,
+    )
+
+    bundle = await key_provider.required_recovery_bundle_without_provider_tls_passkey_private()
+
+    recovery = bundle.recovery_bundle
+    assert recovery is not None
+    assert bundle.local_slot_key == LOCAL_SLOT_KEY
+    assert bundle.archive_key == ARCHIVE_DATA_KEY
+    assert recovery.sqlcipher_db_key.root_key == SQLCIPHER_DB_KEY
+    assert {item.key_id for item in recovery.audit_hmac_keys} == {
+        "hmac-v1",
+        "receipt-key-v1",
+        "action-parameters-key-v1",
+        "audit-chain-key-v1",
+        "audit-payload-key-v1",
+    }
+    assert {item.key_id for item in recovery.record_encryption_roots} == {
+        "root-v1",
+        "profile-key-v1",
+    }
+    assert recovery.archive_data_key.root_key == ARCHIVE_DATA_KEY
+    assert not any(secret_id in provider.reads for secret_id in prohibited)
 
 
 def test_recovery_key_creation_is_a_registered_high_risk_action() -> None:

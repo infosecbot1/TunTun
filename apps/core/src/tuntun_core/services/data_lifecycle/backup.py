@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import base64
+import os
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -11,21 +11,32 @@ from uuid import UUID
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import x25519
-from tuntun_contracts.actions import ActionBinding
+from pydantic import ValidationError
+from tuntun_contracts.actions import (
+    ActionBinding,
+    ActionReceipt,
+    BackupActionDraft,
+    ValidatedActionProposal,
+)
 from tuntun_contracts.policy import AssuranceLevel, AuthContext
+from tuntun_core.adapters.keychain.provider import SECRET_IDS, SecretProvider
 from tuntun_core.config.secure_paths import ensure_private_directory
 from tuntun_core.services.actions.parameter_binding import (
     ActionBindingVerifier,
     ActionParameterBindingVerifier,
 )
+from tuntun_core.services.actions.providers.timer import ActionReceiptFactoryPort
+from tuntun_core.services.identity.runtime import Task1IdentityKeyBundle
 
 from .backup_format import (
     BackupIdentity,
     BackupKeyBundle,
+    BackupKeyMaterial,
     BackupManifest,
     BackupReader,
     BackupRecipient,
     BackupWriter,
+    RecoveryKeyBundle,
     VerifiedBackup,
 )
 
@@ -42,6 +53,9 @@ BackupIntegrityState = Literal["not_verified", "verified", "failed", "unavailabl
 _TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$", flags=re.ASCII)
 _LOCAL_SLOT_RECIPIENT_ID = "local-slot"
 _LOCAL_SLOT_KEY_ID = "local-slot-v1"
+_AGE_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+_AGE_SECRET_HRP = "age-secret-key-"
+_AGE_RECIPIENT_HRP = "age"
 
 
 @dataclass(frozen=True, slots=True)
@@ -217,7 +231,22 @@ class BackupCatalogPort(Protocol):
 
 
 class BackupSwitcherPort(Protocol):
-    async def atomic_restore(self, verified: VerifiedBackup) -> object: ...
+    async def atomic_restore(self, verified: VerifiedBackup) -> BackupRestoreReceipt: ...
+
+
+class BackupOperationsPort(Protocol):
+    async def create_recovery_recipient(
+        self,
+        command: BackupRecoveryRecipientCommand,
+        auth: AuthContext,
+        presence_receipt: object,
+    ) -> OneTimePrivateRecoveryKeyView: ...
+
+    async def create(self, command: BackupCreateCommand, auth: AuthContext) -> object: ...
+
+    async def verify(self, command: BackupVerifyCommand, auth: AuthContext) -> object: ...
+
+    async def restore(self, command: BackupRestoreCommand, auth: AuthContext) -> object: ...
 
 
 class InMemoryBackupRecipientRepository:
@@ -339,6 +368,99 @@ class InMemoryManagedBackupCatalog:
         return restored
 
 
+class SecretProviderBackupKeyProvider:
+    def __init__(
+        self,
+        secret_provider: SecretProvider,
+        identity_keys: Task1IdentityKeyBundle,
+        *,
+        archive_key_source: Callable[[], bytes] | None = None,
+    ) -> None:
+        if type(identity_keys) is not Task1IdentityKeyBundle:
+            raise TypeError("backup key provider requires exact Task 1 identity keys")
+        if archive_key_source is not None and not callable(archive_key_source):
+            raise TypeError("archive data key source must be callable")
+        self._secrets = secret_provider
+        self._identity_keys = identity_keys
+        self._archive_key_source = (
+            _generate_archive_data_key if archive_key_source is None else archive_key_source
+        )
+
+    async def required_recovery_bundle_without_provider_tls_passkey_private(
+        self,
+    ) -> BackupKeyBundle:
+        local_slot_key = self._read_secret("backup")
+        archive_key = self._archive_key_source()
+        _require_exact_key(archive_key, "archive data key")
+        recovery_bundle = RecoveryKeyBundle(
+            sqlcipher_db_key=BackupKeyMaterial(
+                name="sqlcipher.database",
+                key_id=SECRET_IDS["database"][1],
+                root_key=self._read_secret("database"),
+            ),
+            audit_hmac_keys=(
+                BackupKeyMaterial(
+                    name="audit.hmac",
+                    key_id=SECRET_IDS["audit"][1],
+                    root_key=self._read_secret("audit"),
+                ),
+                BackupKeyMaterial(
+                    name="identity.receipts",
+                    key_id=self._identity_keys.receipt.key_id,
+                    root_key=self._identity_keys.receipt.root_key,
+                ),
+                BackupKeyMaterial(
+                    name="identity.action_parameters",
+                    key_id=self._identity_keys.action_parameters.key_id,
+                    root_key=self._identity_keys.action_parameters.root_key,
+                ),
+                BackupKeyMaterial(
+                    name="identity.audit_chain",
+                    key_id=self._identity_keys.audit_chain.key_id,
+                    root_key=self._identity_keys.audit_chain.root_key,
+                ),
+                BackupKeyMaterial(
+                    name="identity.audit_payload",
+                    key_id=self._identity_keys.audit_payload.key_id,
+                    root_key=self._identity_keys.audit_payload.root_key,
+                ),
+            ),
+            record_encryption_roots=(
+                BackupKeyMaterial(
+                    name="records.root",
+                    key_id=SECRET_IDS["records"][1],
+                    root_key=self._read_secret("records"),
+                ),
+                BackupKeyMaterial(
+                    name="identity.profile",
+                    key_id=self._identity_keys.profile.key_id,
+                    root_key=self._identity_keys.profile.root_key,
+                ),
+            ),
+            archive_data_key=BackupKeyMaterial(
+                name="backup.archive",
+                key_id="archive-data-v1",
+                root_key=archive_key,
+            ),
+        )
+        return BackupKeyBundle(
+            local_slot_key=local_slot_key,
+            archive_key=archive_key,
+            recovery_bundle=recovery_bundle,
+        )
+
+    async def local_identity(self) -> BackupIdentity:
+        return BackupIdentity.local_slot(
+            _LOCAL_SLOT_RECIPIENT_ID,
+            _LOCAL_SLOT_KEY_ID,
+            self._read_secret("backup"),
+        )
+
+    def _read_secret(self, name: str) -> bytes:
+        service, account = SECRET_IDS[name]
+        return _require_exact_key(self._secrets.get(service, account), f"{name} secret")
+
+
 class BackupService:
     def __init__(
         self,
@@ -420,7 +542,7 @@ class BackupService:
         return OneTimePrivateRecoveryKeyView(
             recipient_id=recipient_id,
             public_key=public_bytes,
-            private_key=_age_secret(private_bytes),
+            private_key=age_secret_key_from_private_bytes(private_bytes),
         )
 
     async def create(
@@ -518,20 +640,35 @@ class BackupService:
         if backup.manifest_sha256 != command.manifest_sha256:
             raise PermissionError("backup_manifest_mismatch")
         await self._catalog.mark_restore_running(command.backup_id)
-        verified = await self._verify_archive(
-            backup,
-            command.idempotency_key,
-        )
-        if verified.manifest.manifest_sha256 != command.manifest_sha256:
-            raise PermissionError("backup_manifest_mismatch")
-        if self._switcher is not None:
-            await self._switcher.atomic_restore(verified)
-        await self._catalog.mark_restored(command.backup_id)
-        return BackupRestoreReceipt(
-            backup_id=command.backup_id,
-            manifest_sha256=verified.manifest.manifest_sha256,
-            verified=verified,
-        )
+        try:
+            verified = await self._verify_archive(
+                backup,
+                command.idempotency_key,
+            )
+            if verified.manifest.manifest_sha256 != command.manifest_sha256:
+                raise PermissionError("backup_manifest_mismatch")
+            receipt = BackupRestoreReceipt(
+                backup_id=command.backup_id,
+                manifest_sha256=verified.manifest.manifest_sha256,
+                verified=verified,
+            )
+            if self._switcher is not None:
+                receipt = await self._switcher.atomic_restore(verified)
+                if type(receipt) is not BackupRestoreReceipt:
+                    raise TypeError("backup restore switch receipt must be exact")
+                if (
+                    receipt.backup_id != command.backup_id
+                    or receipt.manifest_sha256 != command.manifest_sha256
+                    or receipt.verified != verified
+                ):
+                    raise PermissionError("backup_restore_receipt_mismatch")
+                if receipt.provider_credentials_restored or receipt.tls_credentials_restored:
+                    raise PermissionError("restore_imported_prohibited_credentials")
+            await self._catalog.mark_restored(command.backup_id)
+            return receipt
+        except BaseException as error:
+            await self._catalog.mark_failed(command.backup_id, type(error).__name__)
+            raise
 
     async def read_private_key_again(self, recipient_id: str) -> None:
         _require_token(recipient_id, "recovery recipient id")
@@ -619,6 +756,144 @@ class BackupService:
             )
 
 
+class BackupLifecycleActionCommandMapper:
+    def __init__(self, *, destination_resolver: Callable[[UUID], Path]) -> None:
+        if not callable(destination_resolver):
+            raise TypeError("backup destination resolver must be callable")
+        self._destination_resolver = destination_resolver
+
+    def backup(
+        self,
+        draft: BackupActionDraft,
+        binding: ActionBinding,
+    ) -> (
+        BackupRecoveryRecipientCommand
+        | BackupCreateCommand
+        | BackupVerifyCommand
+        | BackupRestoreCommand
+    ):
+        if type(draft) is not BackupActionDraft or type(binding) is not ActionBinding:
+            raise PermissionError("action_provider_operation_mismatch")
+        if draft.action_name == "backup.recovery_key.create":
+            if draft.recipient_key_id is None:
+                raise PermissionError("action_provider_operation_mismatch")
+            return BackupRecoveryRecipientCommand(
+                household_id=binding.household_id,
+                proposal_id=draft.proposal_id,
+                idempotency_key=draft.idempotency_key,
+                recipient_key_id=draft.recipient_key_id,
+                binding=binding,
+            )
+        if draft.action_name == "backup.create":
+            if draft.backup_id is None or draft.recipient_key_id is None:
+                raise PermissionError("action_provider_operation_mismatch")
+            return BackupCreateCommand(
+                household_id=binding.household_id,
+                proposal_id=draft.proposal_id,
+                idempotency_key=draft.idempotency_key,
+                backup_id=draft.backup_id,
+                recipient_key_id=draft.recipient_key_id,
+                destination=self._destination_resolver(draft.backup_id),
+                binding=binding,
+            )
+        if draft.action_name == "backup.verify":
+            if draft.backup_id is None or draft.manifest_sha256 is None:
+                raise PermissionError("action_provider_operation_mismatch")
+            return BackupVerifyCommand(
+                household_id=binding.household_id,
+                proposal_id=draft.proposal_id,
+                idempotency_key=draft.idempotency_key,
+                backup_id=draft.backup_id,
+                manifest_sha256=draft.manifest_sha256,
+                binding=binding,
+            )
+        if draft.action_name == "backup.restore":
+            if draft.backup_id is None or draft.manifest_sha256 is None:
+                raise PermissionError("action_provider_operation_mismatch")
+            return BackupRestoreCommand(
+                household_id=binding.household_id,
+                proposal_id=draft.proposal_id,
+                idempotency_key=draft.idempotency_key,
+                backup_id=draft.backup_id,
+                manifest_sha256=draft.manifest_sha256,
+                binding=binding,
+            )
+        raise PermissionError("action_provider_operation_mismatch")
+
+
+class BackupExternalActionProvider:
+    provider_name = "backup"
+    action_names = frozenset(
+        {
+            "backup.create",
+            "backup.verify",
+            "backup.recovery_key.create",
+            "backup.restore",
+        }
+    )
+
+    def __init__(
+        self,
+        *,
+        backups: BackupOperationsPort,
+        command_mapper: BackupLifecycleActionCommandMapper,
+        receipts: ActionReceiptFactoryPort,
+        presence_receipt_source: Callable[[ValidatedActionProposal, AuthContext], object],
+    ) -> None:
+        if type(command_mapper) is not BackupLifecycleActionCommandMapper:
+            raise TypeError("backup external provider command mapper must be exact")
+        if not callable(presence_receipt_source):
+            raise TypeError("backup presence receipt source must be callable")
+        self._backups = backups
+        self._command_mapper = command_mapper
+        self._receipts = receipts
+        self._presence_receipt_source = presence_receipt_source
+
+    async def execute(
+        self,
+        proposal: ValidatedActionProposal,
+        auth: AuthContext,
+    ) -> ActionReceipt:
+        closed = self._require_closed_operation(proposal)
+        command = self._command_mapper.backup(closed.draft, closed.binding)
+        if type(command) is BackupRecoveryRecipientCommand:
+            presence = self._presence_receipt_source(closed, auth)
+            await self._backups.create_recovery_recipient(command, auth, presence)
+        elif type(command) is BackupCreateCommand:
+            await self._backups.create(command, auth)
+        elif type(command) is BackupVerifyCommand:
+            await self._backups.verify(command, auth)
+        elif type(command) is BackupRestoreCommand:
+            await self._backups.restore(command, auth)
+        else:
+            raise PermissionError("action_provider_operation_mismatch")
+        return self._receipts.executed(closed, provider_name=self.provider_name)
+
+    @staticmethod
+    def _require_closed_operation(
+        proposal: ValidatedActionProposal,
+    ) -> ValidatedActionProposal:
+        if type(proposal) is not ValidatedActionProposal:
+            raise PermissionError("action_provider_operation_mismatch")
+        try:
+            closed = ValidatedActionProposal.model_validate(
+                proposal.model_dump(mode="python"),
+                strict=True,
+            )
+        except (TypeError, ValueError, ValidationError) as exc:
+            raise PermissionError("action_provider_operation_mismatch") from exc
+        draft = closed.draft
+        if (
+            type(draft) is not BackupActionDraft
+            or draft.action_name not in BackupExternalActionProvider.action_names
+        ):
+            raise PermissionError("action_provider_operation_mismatch")
+        suffix = "singleton" if draft.resource_id is None else str(draft.resource_id)
+        if closed.resource_scope != f"backup:{suffix}":
+            raise PermissionError("action_provider_operation_mismatch")
+        return closed
+
+
 def backup_recovery_key_create_parameters(*, recipient_key_id: str) -> dict[str, object]:
     _require_token(recipient_key_id, "recovery recipient key id")
     return {"recipient_key_id": recipient_key_id}
@@ -660,16 +935,13 @@ def recovery_private_key_to_identity(
 
 
 def _private_key_from_age_secret(value: str) -> x25519.X25519PrivateKey:
-    prefix = "AGE-SECRET-KEY-"
-    if type(value) is not str or not value.startswith(prefix):
+    if type(value) is not str:
         raise PermissionError("recovery_private_key_invalid")
-    encoded = value.removeprefix(prefix)
-    padding = "=" * (-len(encoded) % 4)
     try:
-        raw = base64.urlsafe_b64decode((encoded + padding).encode("ascii"))
-    except (ValueError, UnicodeEncodeError) as error:
+        hrp, raw = _bech32_decode(value)
+    except ValueError as error:
         raise PermissionError("recovery_private_key_invalid") from error
-    if len(raw) != 32:
+    if hrp != _AGE_SECRET_HRP or len(raw) != 32:
         raise PermissionError("recovery_private_key_invalid")
     try:
         return x25519.X25519PrivateKey.from_private_bytes(raw)
@@ -677,11 +949,123 @@ def _private_key_from_age_secret(value: str) -> x25519.X25519PrivateKey:
         raise PermissionError("recovery_private_key_invalid") from error
 
 
-def _age_secret(raw_private_key: bytes) -> str:
+def age_secret_key_from_private_bytes(raw_private_key: bytes) -> str:
     if type(raw_private_key) is not bytes or len(raw_private_key) != 32:
         raise ValueError("recovery private key must be raw X25519 bytes")
-    encoded = base64.urlsafe_b64encode(raw_private_key).decode("ascii").rstrip("=")
-    return f"AGE-SECRET-KEY-{encoded}"
+    return _bech32_encode(_AGE_SECRET_HRP, raw_private_key).upper()
+
+
+def recipient_to_age_public_key(public_key: bytes) -> str:
+    if type(public_key) is not bytes or len(public_key) != 32:
+        raise ValueError("recovery public key must be raw X25519 bytes")
+    try:
+        x25519.X25519PublicKey.from_public_bytes(public_key)
+    except ValueError as error:
+        raise ValueError("recovery public key must be valid X25519 bytes") from error
+    return _bech32_encode(_AGE_RECIPIENT_HRP, public_key)
+
+
+def age_public_key_to_recipient(value: str) -> bytes:
+    try:
+        hrp, raw = _bech32_decode(value)
+    except ValueError as error:
+        raise PermissionError("recovery_public_key_invalid") from error
+    if hrp != _AGE_RECIPIENT_HRP or len(raw) != 32:
+        raise PermissionError("recovery_public_key_invalid")
+    try:
+        x25519.X25519PublicKey.from_public_bytes(raw)
+    except ValueError as error:
+        raise PermissionError("recovery_public_key_invalid") from error
+    return raw
+
+
+def _bech32_polymod(values: Sequence[int]) -> int:
+    generator = (0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3)
+    checksum = 1
+    for value in values:
+        top = checksum >> 25
+        checksum = (checksum & 0x1FFFFFF) << 5 ^ value
+        for index, item in enumerate(generator):
+            if (top >> index) & 1:
+                checksum ^= item
+    return checksum
+
+
+def _bech32_hrp_expand(hrp: str) -> list[int]:
+    return (
+        [ord(character) >> 5 for character in hrp]
+        + [0]
+        + [ord(character) & 31 for character in hrp]
+    )
+
+
+def _bech32_checksum(hrp: str, data: Sequence[int]) -> list[int]:
+    polymod = _bech32_polymod((*_bech32_hrp_expand(hrp), *data, 0, 0, 0, 0, 0, 0)) ^ 1
+    return [(polymod >> 5 * (5 - index)) & 31 for index in range(6)]
+
+
+def _convert_bits(
+    data: Sequence[int],
+    *,
+    from_bits: int,
+    to_bits: int,
+    pad: bool,
+) -> list[int]:
+    accumulator = 0
+    bits = 0
+    maximum = (1 << to_bits) - 1
+    result: list[int] = []
+    for value in data:
+        if type(value) is not int or value < 0 or value >> from_bits:
+            raise ValueError("invalid Bech32 payload")
+        accumulator = (accumulator << from_bits) | value
+        bits += from_bits
+        while bits >= to_bits:
+            bits -= to_bits
+            result.append((accumulator >> bits) & maximum)
+    if pad:
+        if bits:
+            result.append((accumulator << (to_bits - bits)) & maximum)
+    elif bits >= from_bits or ((accumulator << (to_bits - bits)) & maximum):
+        raise ValueError("invalid Bech32 padding")
+    return result
+
+
+def _bech32_encode(hrp: str, payload: bytes) -> str:
+    if type(hrp) is not str or not hrp or any(not 33 <= ord(character) <= 126 for character in hrp):
+        raise ValueError("invalid Bech32 HRP")
+    data = _convert_bits(payload, from_bits=8, to_bits=5, pad=True)
+    combined = (*data, *_bech32_checksum(hrp, data))
+    return f"{hrp}1{''.join(_AGE_CHARSET[value] for value in combined)}"
+
+
+def _bech32_decode(value: str) -> tuple[str, bytes]:
+    if type(value) is not str or not value or value.lower() != value and value.upper() != value:
+        raise ValueError("invalid Bech32 string")
+    lowered = value.lower()
+    separator = lowered.rfind("1")
+    if separator < 1 or separator + 7 > len(lowered) or len(lowered) > 128:
+        raise ValueError("invalid Bech32 string")
+    hrp = lowered[:separator]
+    data = []
+    for character in lowered[separator + 1 :]:
+        try:
+            data.append(_AGE_CHARSET.index(character))
+        except ValueError:
+            raise ValueError("invalid Bech32 character") from None
+    if _bech32_polymod((*_bech32_hrp_expand(hrp), *data)) != 1:
+        raise ValueError("invalid Bech32 checksum")
+    return hrp, bytes(_convert_bits(data[:-6], from_bits=5, to_bits=8, pad=False))
+
+
+def _generate_archive_data_key() -> bytes:
+    return os.urandom(32)
+
+
+def _require_exact_key(value: object, label: str) -> bytes:
+    if type(value) is not bytes or len(value) != 32:
+        raise RuntimeError(f"{label} unavailable")
+    return value
 
 
 def _confirmation_label(backup_id: UUID, manifest: BackupManifest) -> str:
@@ -726,9 +1110,12 @@ __all__ = [
     "BackupCatalogPort",
     "BackupCreateCommand",
     "BackupDatabasePort",
+    "BackupExternalActionProvider",
     "BackupIntegrityState",
     "BackupKeyProviderPort",
     "BackupLifecycleState",
+    "BackupLifecycleActionCommandMapper",
+    "BackupOperationsPort",
     "BackupRecipientRepositoryPort",
     "BackupRecoveryRecipientCommand",
     "BackupRestoreCommand",
@@ -742,9 +1129,13 @@ __all__ = [
     "LocalPresenceVerifierPort",
     "ManagedBackup",
     "OneTimePrivateRecoveryKeyView",
+    "SecretProviderBackupKeyProvider",
+    "age_public_key_to_recipient",
+    "age_secret_key_from_private_bytes",
     "backup_create_parameters",
     "backup_recovery_key_create_parameters",
     "backup_restore_parameters",
     "backup_verify_parameters",
+    "recipient_to_age_public_key",
     "recovery_private_key_to_identity",
 ]

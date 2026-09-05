@@ -4,6 +4,7 @@ import sys
 from pathlib import Path
 
 import typer
+from tuntun_core.cli.commands.backup import backup_app
 from tuntun_core.cli.commands.doctor import doctor_app
 from tuntun_core.cli.commands.models import models_app
 from tuntun_core.cli.commands.reachy import reachy_app
@@ -68,6 +69,7 @@ def diagnostics_spawn_identity() -> None:
 
 app.command("simulate")(simulate)
 app.command("talk")(talk)
+app.add_typer(backup_app, name="backup")
 app.add_typer(models_app, name="models")
 app.add_typer(reachy_app, name="reachy")
 app.add_typer(storage_app, name="storage")

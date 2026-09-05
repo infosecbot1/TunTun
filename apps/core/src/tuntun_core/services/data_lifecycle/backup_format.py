@@ -49,9 +49,11 @@ MAX_ARCHIVE_BYTES = 9 + MAX_HEADER_BYTES + MAX_PLAINTEXT_BYTES + MAX_CHUNKS * (4
 _AES_KEY_BYTES = 32
 _AES_GCM_NONCE_BYTES = 12
 _AES_GCM_TAG_BYTES = 16
+_MAX_RECOVERY_BUNDLE_BYTES = 16_384
 _ARCHIVE_ID_BYTES = 16
 _CHUNK_NONCE_PREFIX_BYTES = 8
 _HEADER_AUTHENTICATION_ALGORITHM = "AES-256-GCM-empty"
+_RECOVERY_BUNDLE_SCHEMA = "tuntun.backup.recovery-key-bundle.v1"
 _HEX_SHA256 = re.compile(r"^[0-9a-f]{64}$", flags=re.ASCII)
 _HEX_ARCHIVE_ID = re.compile(r"^[0-9a-f]{32}$", flags=re.ASCII)
 _TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$", flags=re.ASCII)
@@ -91,6 +93,7 @@ class VerifiedBackup:
     inode: int
     plaintext_bytes: int
     plaintext_sha256: str
+    recovery_key_bundle: RecoveryKeyBundle | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,15 +135,106 @@ class BackupRecipient:
 
 
 @dataclass(frozen=True, slots=True)
+class BackupKeyMaterial:
+    name: str
+    key_id: str
+    root_key: bytes
+
+    def __post_init__(self) -> None:
+        _validate_token(self.name, label="key material name")
+        _validate_token(self.key_id, label="key material key id")
+        _validate_bytes(self.root_key, length=_AES_KEY_BYTES, label="key material root")
+
+
+@dataclass(frozen=True, slots=True)
+class RecoveryKeyBundle:
+    sqlcipher_db_key: BackupKeyMaterial
+    audit_hmac_keys: tuple[BackupKeyMaterial, ...]
+    record_encryption_roots: tuple[BackupKeyMaterial, ...]
+    archive_data_key: BackupKeyMaterial
+
+    @classmethod
+    def single(
+        cls,
+        *,
+        sqlcipher_db_key: bytes,
+        audit_hmac_key: bytes,
+        record_encryption_root: bytes,
+        archive_data_key: bytes,
+    ) -> RecoveryKeyBundle:
+        return cls(
+            sqlcipher_db_key=BackupKeyMaterial(
+                name="sqlcipher.database",
+                key_id="root-v1",
+                root_key=sqlcipher_db_key,
+            ),
+            audit_hmac_keys=(
+                BackupKeyMaterial(
+                    name="audit.hmac",
+                    key_id="hmac-v1",
+                    root_key=audit_hmac_key,
+                ),
+            ),
+            record_encryption_roots=(
+                BackupKeyMaterial(
+                    name="records.root",
+                    key_id="root-v1",
+                    root_key=record_encryption_root,
+                ),
+            ),
+            archive_data_key=BackupKeyMaterial(
+                name="backup.archive",
+                key_id="archive-data-v1",
+                root_key=archive_data_key,
+            ),
+        )
+
+    def __post_init__(self) -> None:
+        if type(self.sqlcipher_db_key) is not BackupKeyMaterial:
+            raise TypeError("SQLCipher database key material must be exact")
+        if type(self.archive_data_key) is not BackupKeyMaterial:
+            raise TypeError("archive data key material must be exact")
+        if (
+            type(self.audit_hmac_keys) is not tuple
+            or not self.audit_hmac_keys
+            or any(type(item) is not BackupKeyMaterial for item in self.audit_hmac_keys)
+        ):
+            raise TypeError("audit HMAC key material must be a non-empty exact tuple")
+        if (
+            type(self.record_encryption_roots) is not tuple
+            or not self.record_encryption_roots
+            or any(type(item) is not BackupKeyMaterial for item in self.record_encryption_roots)
+        ):
+            raise TypeError("record encryption roots must be a non-empty exact tuple")
+        material_ids = (
+            (self.sqlcipher_db_key.name, self.sqlcipher_db_key.key_id),
+            *((item.name, item.key_id) for item in self.audit_hmac_keys),
+            *((item.name, item.key_id) for item in self.record_encryption_roots),
+            (self.archive_data_key.name, self.archive_data_key.key_id),
+        )
+        if len(set(material_ids)) != len(material_ids):
+            raise ValueError("recovery key bundle material ids must be unique")
+
+
+@dataclass(frozen=True, slots=True)
 class BackupKeyBundle:
     local_slot_key: bytes | None = None
     archive_key: bytes | None = None
+    recovery_bundle: RecoveryKeyBundle | None = None
 
     def __post_init__(self) -> None:
         if self.local_slot_key is not None:
             _validate_bytes(self.local_slot_key, length=_AES_KEY_BYTES, label="local slot key")
         if self.archive_key is not None:
             _validate_bytes(self.archive_key, length=_AES_KEY_BYTES, label="archive key")
+        if self.recovery_bundle is not None:
+            if type(self.recovery_bundle) is not RecoveryKeyBundle:
+                raise TypeError("recovery key bundle must be exact")
+            if (
+                self.archive_key is not None
+                and self.archive_key != self.recovery_bundle.archive_data_key.root_key
+            ):
+                raise ValueError("archive key must match recovery bundle archive data key")
 
 
 @dataclass(frozen=True, slots=True)
@@ -198,6 +292,12 @@ class _Header:
     public_manifest: BackupManifest
 
 
+@dataclass(frozen=True, slots=True)
+class _UnwrappedSlot:
+    archive_key: bytes
+    recovery_key_bundle: RecoveryKeyBundle | None = None
+
+
 @dataclass(slots=True)
 class _OpenedPath:
     path: Path
@@ -225,8 +325,7 @@ class _OpenedPath:
             or not stat.S_ISREG(named.st_mode)
             or (opened.st_dev, opened.st_ino, opened.st_size)
             != (self.device, self.inode, self.size)
-            or (named.st_dev, named.st_ino, named.st_size)
-            != (self.device, self.inode, self.size)
+            or (named.st_dev, named.st_ino, named.st_size) != (self.device, self.inode, self.size)
             or opened.st_nlink != 1
             or named.st_nlink != 1
         ):
@@ -296,6 +395,27 @@ def _b64(value: object, *, expected_bytes: int, label: str) -> bytes:
     return decoded
 
 
+def _b64_bounded(
+    value: object,
+    *,
+    minimum_bytes: int,
+    maximum_bytes: int,
+    label: str,
+) -> bytes:
+    if type(value) is not str:
+        raise BackupFormatError(label)
+    try:
+        decoded = base64.b64decode(value, validate=True)
+    except (ValueError, binascii.Error) as error:
+        raise BackupFormatError(label) from error
+    if (
+        not minimum_bytes <= len(decoded) <= maximum_bytes
+        or base64.b64encode(decoded).decode("ascii") != value
+    ):
+        raise BackupFormatError(label)
+    return decoded
+
+
 def _b64_text(value: bytes) -> str:
     return base64.b64encode(value).decode("ascii")
 
@@ -322,6 +442,94 @@ def _as_sequence(value: object, *, label: str) -> Sequence[JSONValue]:
     if type(value) is not list:
         raise BackupFormatError(label)
     return cast(Sequence[JSONValue], value)
+
+
+def _key_material_mapping(material: BackupKeyMaterial) -> dict[str, object]:
+    if type(material) is not BackupKeyMaterial:
+        raise BackupFormatError("recovery_bundle")
+    return {
+        "key_id": material.key_id,
+        "name": material.name,
+        "root_key_b64": _b64_text(material.root_key),
+    }
+
+
+def _key_material_from_mapping(value: object) -> BackupKeyMaterial:
+    mapping = _as_mapping(value, label="recovery_bundle")
+    _require_keys(
+        cast(Mapping[str, object], mapping),
+        frozenset({"key_id", "name", "root_key_b64"}),
+        label="recovery_bundle",
+    )
+    return BackupKeyMaterial(
+        name=_header_token(mapping["name"]),
+        key_id=_header_token(mapping["key_id"]),
+        root_key=_b64(
+            mapping["root_key_b64"],
+            expected_bytes=_AES_KEY_BYTES,
+            label="recovery_bundle",
+        ),
+    )
+
+
+def _recovery_bundle_bytes(bundle: RecoveryKeyBundle) -> bytes:
+    if type(bundle) is not RecoveryKeyBundle:
+        raise BackupFormatError("recovery_bundle")
+    payload = {
+        "archive_data_key": _key_material_mapping(bundle.archive_data_key),
+        "audit_hmac_keys": [_key_material_mapping(material) for material in bundle.audit_hmac_keys],
+        "record_encryption_roots": [
+            _key_material_mapping(material) for material in bundle.record_encryption_roots
+        ],
+        "schema_version": _RECOVERY_BUNDLE_SCHEMA,
+        "sqlcipher_db_key": _key_material_mapping(bundle.sqlcipher_db_key),
+    }
+    encoded = _canonical(payload)
+    if len(encoded) > _MAX_RECOVERY_BUNDLE_BYTES:
+        raise BackupFormatError("recovery_bundle")
+    return encoded
+
+
+def _recovery_bundle_from_bytes(raw: bytes) -> RecoveryKeyBundle:
+    if type(raw) is not bytes or not 1 <= len(raw) <= _MAX_RECOVERY_BUNDLE_BYTES:
+        raise BackupFormatError("recovery_bundle")
+    try:
+        parsed = parse_bounded_json_value(raw, max_bytes=_MAX_RECOVERY_BUNDLE_BYTES)
+    except ContractParseError as error:
+        raise BackupFormatError("recovery_bundle") from error
+    mapping = _as_mapping(parsed, label="recovery_bundle")
+    _require_keys(
+        cast(Mapping[str, object], mapping),
+        frozenset(
+            {
+                "archive_data_key",
+                "audit_hmac_keys",
+                "record_encryption_roots",
+                "schema_version",
+                "sqlcipher_db_key",
+            }
+        ),
+        label="recovery_bundle",
+    )
+    if mapping["schema_version"] != _RECOVERY_BUNDLE_SCHEMA:
+        raise BackupFormatError("recovery_bundle")
+    audit = tuple(
+        _key_material_from_mapping(item)
+        for item in _as_sequence(mapping["audit_hmac_keys"], label="recovery_bundle")
+    )
+    records = tuple(
+        _key_material_from_mapping(item)
+        for item in _as_sequence(mapping["record_encryption_roots"], label="recovery_bundle")
+    )
+    try:
+        return RecoveryKeyBundle(
+            sqlcipher_db_key=_key_material_from_mapping(mapping["sqlcipher_db_key"]),
+            audit_hmac_keys=audit,
+            record_encryption_roots=records,
+            archive_data_key=_key_material_from_mapping(mapping["archive_data_key"]),
+        )
+    except (TypeError, ValueError) as error:
+        raise BackupFormatError("recovery_bundle") from error
 
 
 def _read_exact(descriptor: int, size: int) -> bytes:
@@ -397,16 +605,30 @@ def _slot_public(slot: Mapping[str, JSONValue]) -> dict[str, object]:
     }
     if slot["kind"] == "x25519":
         fields["ephemeral_public_key_b64"] = slot["ephemeral_public_key_b64"]
+        fields["recovery_bundle_nonce_b64"] = slot["recovery_bundle_nonce_b64"]
     return fields
 
 
 def _slot_aad(manifest: Mapping[str, JSONValue], slot_public: Mapping[str, object]) -> bytes:
-    manifest_digest = hashlib.sha256(
-        _canonical(cast(Mapping[str, object], manifest))
-    ).hexdigest()
+    manifest_digest = hashlib.sha256(_canonical(cast(Mapping[str, object], manifest))).hexdigest()
     return _canonical(
         {
             "domain": "ttbk1-key-slot",
+            "format": FORMAT,
+            "manifest_sha256": manifest_digest,
+            "slot": dict(slot_public),
+        }
+    )
+
+
+def _recovery_bundle_aad(
+    manifest: Mapping[str, JSONValue],
+    slot_public: Mapping[str, object],
+) -> bytes:
+    manifest_digest = hashlib.sha256(_canonical(cast(Mapping[str, object], manifest))).hexdigest()
+    return _canonical(
+        {
+            "domain": "ttbk1-recovery-bundle-slot",
             "format": FORMAT,
             "manifest_sha256": manifest_digest,
             "slot": dict(slot_public),
@@ -815,16 +1037,29 @@ def _validate_slot(raw_slot: JSONValue) -> Mapping[str, JSONValue]:
             frozenset(
                 {
                     "encrypted_archive_key_b64",
+                    "encrypted_recovery_bundle_b64",
                     "ephemeral_public_key_b64",
                     "key_id",
                     "kind",
                     "nonce_b64",
                     "recipient_id",
+                    "recovery_bundle_nonce_b64",
                 }
             ),
             label="header",
         )
         _b64(slot["ephemeral_public_key_b64"], expected_bytes=32, label="header")
+        _b64(
+            slot["recovery_bundle_nonce_b64"],
+            expected_bytes=_AES_GCM_NONCE_BYTES,
+            label="header",
+        )
+        _b64_bounded(
+            slot["encrypted_recovery_bundle_b64"],
+            minimum_bytes=_AES_GCM_TAG_BYTES + 1,
+            maximum_bytes=_MAX_RECOVERY_BUNDLE_BYTES + _AES_GCM_TAG_BYTES,
+            label="header",
+        )
     else:
         raise BackupFormatError("header")
     _header_token(slot["recipient_id"])
@@ -859,17 +1094,22 @@ def _validate_unique_header_nonces(
             raise BackupFormatError("recipient")
         seen_slots.add(slot_id)
         registry.add(_b64(slot["nonce_b64"], expected_bytes=_AES_GCM_NONCE_BYTES, label="header"))
+        if slot["kind"] == "x25519":
+            registry.add(
+                _b64(
+                    slot["recovery_bundle_nonce_b64"],
+                    expected_bytes=_AES_GCM_NONCE_BYTES,
+                    label="header",
+                )
+            )
 
 
-def _unwrap_archive_key(header: _Header, identity: BackupIdentity) -> bytes:
+def _unwrap_slot(header: _Header, identity: BackupIdentity) -> _UnwrappedSlot:
     for slot in header.slots:
         if (
             slot["recipient_id"] != identity.recipient_id
             or slot["key_id"] != identity.key_id
-            or (
-                (slot["kind"] == "local-slot")
-                != (identity.local_slot_key is not None)
-            )
+            or ((slot["kind"] == "local-slot") != (identity.local_slot_key is not None))
         ):
             continue
         slot_public = _slot_public(slot)
@@ -882,9 +1122,10 @@ def _unwrap_archive_key(header: _Header, identity: BackupIdentity) -> bytes:
         )
         if identity.local_slot_key is not None:
             try:
-                return AESGCM(identity.local_slot_key).decrypt(nonce, ciphertext, aad)
+                archive_key = AESGCM(identity.local_slot_key).decrypt(nonce, ciphertext, aad)
             except InvalidTag as error:
                 raise BackupFormatError("header_authentication") from error
+            return _UnwrappedSlot(archive_key=archive_key)
         if identity.x25519_private_key is None or slot["kind"] != "x25519":
             continue
         try:
@@ -901,9 +1142,27 @@ def _unwrap_archive_key(header: _Header, identity: BackupIdentity) -> bytes:
             error_label="header_authentication",
         )
         try:
-            return AESGCM(wrapping_key).decrypt(nonce, ciphertext, aad)
+            archive_key = AESGCM(wrapping_key).decrypt(nonce, ciphertext, aad)
+            bundle_plaintext = AESGCM(wrapping_key).decrypt(
+                _b64(
+                    slot["recovery_bundle_nonce_b64"],
+                    expected_bytes=_AES_GCM_NONCE_BYTES,
+                    label="header",
+                ),
+                _b64_bounded(
+                    slot["encrypted_recovery_bundle_b64"],
+                    minimum_bytes=_AES_GCM_TAG_BYTES + 1,
+                    maximum_bytes=_MAX_RECOVERY_BUNDLE_BYTES + _AES_GCM_TAG_BYTES,
+                    label="header",
+                ),
+                _recovery_bundle_aad(header.manifest, slot_public),
+            )
         except InvalidTag as error:
             raise BackupFormatError("header_authentication") from error
+        bundle = _recovery_bundle_from_bytes(bundle_plaintext)
+        if not hmac.compare_digest(bundle.archive_data_key.root_key, archive_key):
+            raise BackupFormatError("recovery_bundle")
+        return _UnwrappedSlot(archive_key=archive_key, recovery_key_bundle=bundle)
     raise BackupFormatError("recipient")
 
 
@@ -920,12 +1179,12 @@ def _verify_header_authentication(header: _Header, archive_key: bytes) -> None:
         raise BackupFormatError("header_authentication")
 
 
-def _archive_key_from_identity(header: _Header, identity: BackupIdentity) -> bytes:
-    key = _unwrap_archive_key(header, identity)
-    if type(key) is not bytes or len(key) != _AES_KEY_BYTES:
+def _slot_from_identity(header: _Header, identity: BackupIdentity) -> _UnwrappedSlot:
+    unwrapped = _unwrap_slot(header, identity)
+    if type(unwrapped.archive_key) is not bytes or len(unwrapped.archive_key) != _AES_KEY_BYTES:
         raise BackupFormatError("header_authentication")
-    _verify_header_authentication(header, key)
-    return key
+    _verify_header_authentication(header, unwrapped.archive_key)
+    return unwrapped
 
 
 class BackupWriter:
@@ -978,7 +1237,15 @@ class BackupWriter:
             if not 1 <= source_file.size <= MAX_PLAINTEXT_BYTES:
                 raise BackupFormatError("total_plaintext_bytes")
             chunk_lengths, plaintext_sha256 = self._scan_source(source_file)
-            archive_key = key_bundle.archive_key or self._random_bytes(_AES_KEY_BYTES)
+            archive_key = (
+                key_bundle.archive_key
+                or (
+                    None
+                    if key_bundle.recovery_bundle is None
+                    else key_bundle.recovery_bundle.archive_data_key.root_key
+                )
+                or self._random_bytes(_AES_KEY_BYTES)
+            )
             _validate_bytes(archive_key, length=_AES_KEY_BYTES, label="archive key")
             header = self._build_header(
                 chunk_lengths,
@@ -1143,6 +1410,15 @@ class BackupWriter:
                 raise BackupFormatError("recipient")
             wrapping_key = key_bundle.local_slot_key
         else:
+            if key_bundle.recovery_bundle is None:
+                raise BackupFormatError("recovery_bundle")
+            if not hmac.compare_digest(
+                key_bundle.recovery_bundle.archive_data_key.root_key,
+                archive_key,
+            ):
+                raise BackupFormatError("recovery_bundle")
+            bundle_nonce = self._random_bytes(_AES_GCM_NONCE_BYTES)
+            registry.add(bundle_nonce)
             public_key_raw = _validate_bytes(
                 recipient.public_key,
                 length=32,
@@ -1157,6 +1433,7 @@ class BackupWriter:
                 raise TypeError("x25519 ephemeral key source must return X25519 private keys")
             ephemeral_public = _x25519_public_bytes(ephemeral_private.public_key())
             slot_public["ephemeral_public_key_b64"] = _b64_text(ephemeral_public)
+            slot_public["recovery_bundle_nonce_b64"] = _b64_text(bundle_nonce)
             wrapping_key = _x25519_wrapping_key(
                 private_key=ephemeral_private,
                 public_key=recipient_public,
@@ -1169,7 +1446,17 @@ class BackupWriter:
             archive_key,
             _slot_aad(manifest, slot_public),
         )
-        return slot_public | {"encrypted_archive_key_b64": _b64_text(encrypted)}
+        if recipient.kind == "local-slot":
+            return slot_public | {"encrypted_archive_key_b64": _b64_text(encrypted)}
+        encrypted_bundle = AESGCM(wrapping_key).encrypt(
+            bundle_nonce,
+            _recovery_bundle_bytes(key_bundle.recovery_bundle),
+            _recovery_bundle_aad(manifest, slot_public),
+        )
+        return slot_public | {
+            "encrypted_archive_key_b64": _b64_text(encrypted),
+            "encrypted_recovery_bundle_b64": _b64_text(encrypted_bundle),
+        }
 
     def _write_archive(
         self,
@@ -1238,7 +1525,8 @@ class BackupReader:
                 raise BackupFormatError("archive_size")
             prefix = self.parse_prefix(_read_exact(archive.descriptor, 9))
             header = _parse_header(_read_exact(archive.descriptor, prefix.header_length))
-            archive_key = _archive_key_from_identity(header, identity)
+            unwrapped = _slot_from_identity(header, identity)
+            archive_key = unwrapped.archive_key
             quarantine, temporary_descriptor, temporary_name = self._create_quarantine_temp()
             digest = hashlib.sha256()
             plaintext_total = 0
@@ -1356,6 +1644,7 @@ class BackupReader:
                 inode=named.st_ino,
                 plaintext_bytes=plaintext_total,
                 plaintext_sha256=final_plaintext_sha256,
+                recovery_key_bundle=unwrapped.recovery_key_bundle,
             )
         except OSError as error:
             raise BackupFormatError("archive_or_quarantine_identity") from error
@@ -1369,14 +1658,11 @@ class BackupReader:
                         follow_symlinks=False,
                     )
                     opened = (
-                        None
-                        if temporary_descriptor is None
-                        else os.fstat(temporary_descriptor)
+                        None if temporary_descriptor is None else os.fstat(temporary_descriptor)
                     )
-                    if (
-                        opened is not None
-                        and (published.st_dev, published.st_ino)
-                        == (opened.st_dev, opened.st_ino)
+                    if opened is not None and (published.st_dev, published.st_ino) == (
+                        opened.st_dev,
+                        opened.st_ino,
                     ):
                         os.unlink(published_name, dir_fd=quarantine.fd)
                         cleanup_changed_directory = True

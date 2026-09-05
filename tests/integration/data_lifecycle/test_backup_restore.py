@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 import stat
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
-from tuntun_contracts.actions import ActionBinding
+from tuntun_contracts.actions import (
+    ActionBinding,
+    ActionReceipt,
+    BackupActionDraft,
+    ValidatedActionProposal,
+)
 from tuntun_contracts.base import canonical_mapping_bytes
 from tuntun_contracts.commitments import commit_private
 from tuntun_contracts.policy import AssuranceLevel, AuthContext
@@ -14,26 +19,40 @@ from tuntun_core.services.actions.parameter_binding import (
     ActionBindingVerifier,
     ActionParameterBindingVerifier,
 )
+from tuntun_core.services.actions.provider_registry import ActionProviderRegistry
 from tuntun_core.services.data_lifecycle.backup import (
     BackupCreateCommand,
+    BackupExternalActionProvider,
+    BackupLifecycleActionCommandMapper,
     BackupRecoveryRecipientCommand,
     BackupRestoreCommand,
+    BackupRestoreReceipt,
     BackupService,
     BackupVerifyCommand,
+    OneTimePrivateRecoveryKeyView,
     backup_create_parameters,
     backup_recovery_key_create_parameters,
     backup_restore_parameters,
     backup_verify_parameters,
+    recovery_private_key_to_identity,
 )
 from tuntun_core.services.data_lifecycle.backup_format import (
     BackupIdentity,
     BackupKeyBundle,
+    BackupKeyMaterial,
+    BackupReader,
     BackupRecipient,
+    RecoveryKeyBundle,
 )
 
 NOW = datetime(2026, 9, 5, 12, 0, tzinfo=UTC)
 PARAMETER_ROOT = b"C" * 32
 PARAMETER_KEY_ID = "backup-params-v1"
+SQLCIPHER_DB_KEY = b"D" * 32
+AUDIT_CHAIN_KEY = b"H" * 32
+AUDIT_PAYLOAD_KEY = b"I" * 32
+RECORD_ROOT_KEY = b"R" * 32
+PROFILE_ROOT_KEY = b"P" * 32
 
 
 class _PresenceVerifier:
@@ -87,6 +106,9 @@ class _Keys:
     def __init__(self) -> None:
         self.local_slot_key = b"L" * 32
         self.archive_key = b"A" * 32
+        self.sqlcipher_db_key = SQLCIPHER_DB_KEY
+        self.audit_keys = (AUDIT_CHAIN_KEY, AUDIT_PAYLOAD_KEY)
+        self.record_roots = (RECORD_ROOT_KEY, PROFILE_ROOT_KEY)
         self.bundle_reads = 0
         self.identity_reads = 0
         self.provider_tls_passkey_private = (
@@ -103,6 +125,7 @@ class _Keys:
         return BackupKeyBundle(
             local_slot_key=self.local_slot_key,
             archive_key=self.archive_key,
+            recovery_bundle=_recovery_bundle(self.archive_key),
         )
 
     async def local_identity(self) -> BackupIdentity:
@@ -115,11 +138,25 @@ class _Keys:
 
 class _Switcher:
     def __init__(self) -> None:
+        self.backup_id: UUID | None = None
+        self.provider_credentials_restored = False
+        self.tls_credentials_restored = False
+        self.fail_with: BaseException | None = None
         self.restored_paths: list[Path] = []
 
-    async def atomic_restore(self, verified) -> object:
+    async def atomic_restore(self, verified) -> BackupRestoreReceipt:
         self.restored_paths.append(verified.path)
-        return verified
+        if self.fail_with is not None:
+            raise self.fail_with
+        if self.backup_id is None:
+            raise AssertionError("test switcher backup id not set")
+        return BackupRestoreReceipt(
+            backup_id=self.backup_id,
+            manifest_sha256=verified.manifest.manifest_sha256,
+            verified=verified,
+            provider_credentials_restored=self.provider_credentials_restored,
+            tls_credentials_restored=self.tls_credentials_restored,
+        )
 
 
 def _commit(parameters: dict[str, object]):
@@ -128,6 +165,25 @@ def _commit(parameters: dict[str, object]):
         PARAMETER_KEY_ID,
         "action.parameters",
         canonical_mapping_bytes(parameters),
+    )
+
+
+def _key_material(name: str, key_id: str, root_key: bytes) -> BackupKeyMaterial:
+    return BackupKeyMaterial(name=name, key_id=key_id, root_key=root_key)
+
+
+def _recovery_bundle(archive_key: bytes) -> RecoveryKeyBundle:
+    return RecoveryKeyBundle(
+        sqlcipher_db_key=_key_material("sqlcipher.database", "database-root-v1", SQLCIPHER_DB_KEY),
+        audit_hmac_keys=(
+            _key_material("audit.chain", "audit-chain-v1", AUDIT_CHAIN_KEY),
+            _key_material("audit.payload", "audit-payload-v1", AUDIT_PAYLOAD_KEY),
+        ),
+        record_encryption_roots=(
+            _key_material("records", "records-root-v1", RECORD_ROOT_KEY),
+            _key_material("identity.profile", "profile-root-v1", PROFILE_ROOT_KEY),
+        ),
+        archive_data_key=_key_material("backup.archive", "archive-data-v1", archive_key),
     )
 
 
@@ -268,10 +324,11 @@ async def test_create_verify_restore_managed_backup_round_trip(tmp_path: Path) -
     )
 
     recipient = _recovery_command("owner-recovery-v1")
-    await service.create_recovery_recipient(
+    private_view = await service.create_recovery_recipient(
         recipient, _auth(recipient.binding), "signed-local-presence"
     )
     backup_id = uuid4()
+    switcher.backup_id = backup_id
     create = _create_command(tmp_path, backup_id, "owner-recovery-v1")
     created = await service.create(create, _auth(create.binding))
 
@@ -283,6 +340,9 @@ async def test_create_verify_restore_managed_backup_round_trip(tmp_path: Path) -
     for forbidden in (
         keys.local_slot_key,
         keys.archive_key,
+        keys.sqlcipher_db_key,
+        *keys.audit_keys,
+        *keys.record_roots,
         b"provider-api-secret",
         b"tls-private-key",
         b"passkey-private-key",
@@ -290,6 +350,19 @@ async def test_create_verify_restore_managed_backup_round_trip(tmp_path: Path) -
         plaintext,
     ):
         assert forbidden not in archive_bytes
+
+    recovery_quarantine = tmp_path / "recovery-key-quarantine"
+    recovery_quarantine.mkdir(mode=0o700)
+    recovery_quarantine.chmod(0o700)
+    recovery_verified = BackupReader(recovery_quarantine).verify(
+        created.path,
+        recovery_private_key_to_identity(
+            recipient_id=private_view.recipient_id,
+            key_id=private_view.recipient_id,
+            private_key=private_view.private_key,
+        ),
+    )
+    assert recovery_verified.recovery_key_bundle == _recovery_bundle(keys.archive_key)
 
     verify = _verify_command(backup_id, created.manifest_sha256)
     verification = await service.verify(verify, _auth(verify.binding))
@@ -337,3 +410,262 @@ async def test_restore_fails_closed_when_local_identity_is_unavailable(tmp_path:
     restore = _restore_command(backup_id, created.manifest_sha256)
     with pytest.raises(RuntimeError, match="local_backup_identity_unavailable"):
         await service.restore(restore, _auth(restore.binding))
+
+    listed = await service.list()
+    assert listed[0].backup_id == backup_id
+    assert listed[0].state == "failed"
+    assert listed[0].integrity_state == "failed"
+
+
+@pytest.mark.asyncio
+async def test_restore_marks_failed_and_never_reports_success_on_switch_failure(
+    tmp_path: Path,
+) -> None:
+    snapshot = tmp_path / "snapshot.sqlcipher"
+    snapshot.write_bytes(b"synthetic encrypted sqlcipher pages")
+    snapshot.chmod(0o600)
+    recipients = _Recipients()
+    keys = _Keys()
+    switcher = _Switcher()
+    switcher.fail_with = RuntimeError("restore_switch_failed")
+    service = BackupService(
+        database=_Database(snapshot),
+        keys=keys,
+        recipients=recipients,
+        catalog=None,
+        presence=_PresenceVerifier(),
+        switcher=switcher,
+        quarantine_dir=tmp_path / "restore-quarantine",
+        binding_verifier=ActionBindingVerifier(),
+        parameter_verifier=ActionParameterBindingVerifier(PARAMETER_ROOT, key_id=PARAMETER_KEY_ID),
+    )
+    recipient = _recovery_command("owner-recovery-v1")
+    await service.create_recovery_recipient(
+        recipient, _auth(recipient.binding), "signed-local-presence"
+    )
+    backup_id = uuid4()
+    switcher.backup_id = backup_id
+    create = _create_command(tmp_path, backup_id, "owner-recovery-v1")
+    created = await service.create(create, _auth(create.binding))
+
+    restore = _restore_command(backup_id, created.manifest_sha256)
+    with pytest.raises(RuntimeError, match="restore_switch_failed"):
+        await service.restore(restore, _auth(restore.binding))
+
+    assert (await service.list())[0].state == "failed"
+
+
+@pytest.mark.asyncio
+async def test_restore_fails_closed_on_switcher_provider_or_tls_credentials(
+    tmp_path: Path,
+) -> None:
+    snapshot = tmp_path / "snapshot.sqlcipher"
+    snapshot.write_bytes(b"synthetic encrypted sqlcipher pages")
+    snapshot.chmod(0o600)
+    recipients = _Recipients()
+    keys = _Keys()
+    switcher = _Switcher()
+    switcher.provider_credentials_restored = True
+    switcher.tls_credentials_restored = True
+    service = BackupService(
+        database=_Database(snapshot),
+        keys=keys,
+        recipients=recipients,
+        catalog=None,
+        presence=_PresenceVerifier(),
+        switcher=switcher,
+        quarantine_dir=tmp_path / "restore-quarantine",
+        binding_verifier=ActionBindingVerifier(),
+        parameter_verifier=ActionParameterBindingVerifier(PARAMETER_ROOT, key_id=PARAMETER_KEY_ID),
+    )
+    recipient = _recovery_command("owner-recovery-v1")
+    await service.create_recovery_recipient(
+        recipient, _auth(recipient.binding), "signed-local-presence"
+    )
+    backup_id = uuid4()
+    switcher.backup_id = backup_id
+    create = _create_command(tmp_path, backup_id, "owner-recovery-v1")
+    created = await service.create(create, _auth(create.binding))
+
+    restore = _restore_command(backup_id, created.manifest_sha256)
+    with pytest.raises(PermissionError, match="restore_imported_prohibited_credentials"):
+        await service.restore(restore, _auth(restore.binding))
+
+    assert (await service.list())[0].state == "failed"
+
+
+class _ReceiptFactory:
+    def __init__(self) -> None:
+        self.calls: list[tuple[UUID, str]] = []
+
+    def executed(
+        self,
+        proposal: ValidatedActionProposal,
+        *,
+        provider_name: str,
+    ) -> ActionReceipt:
+        self.calls.append((proposal.draft.proposal_id, provider_name))
+        return ActionReceipt(
+            receipt_id=uuid4(),
+            proposal_id=proposal.draft.proposal_id,
+            household_id=proposal.binding.household_id,
+            action_name=proposal.draft.action_name,
+            resource_scope=proposal.resource_scope,
+            resource_id=proposal.draft.resource_id,
+            idempotency_key=proposal.draft.idempotency_key,
+            outcome="executed",
+            reason_code=f"{provider_name}_executed",
+            occurred_at=NOW,
+        )
+
+
+class _BackupOperations:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, object, AuthContext, object | None]] = []
+
+    async def create_recovery_recipient(
+        self,
+        command: BackupRecoveryRecipientCommand,
+        auth: AuthContext,
+        presence_receipt: object,
+    ) -> OneTimePrivateRecoveryKeyView:
+        self.calls.append(("recovery_key", command, auth, presence_receipt))
+        return OneTimePrivateRecoveryKeyView(
+            recipient_id=command.recipient_key_id,
+            public_key=b"R" * 32,
+            private_key="AGE-SECRET-KEY-1SYNTHETIC",
+        )
+
+    async def create(self, command: BackupCreateCommand, auth: AuthContext) -> object:
+        self.calls.append(("create", command, auth, None))
+        return object()
+
+    async def verify(self, command: BackupVerifyCommand, auth: AuthContext) -> object:
+        self.calls.append(("verify", command, auth, None))
+        return object()
+
+    async def restore(self, command: BackupRestoreCommand, auth: AuthContext) -> object:
+        self.calls.append(("restore", command, auth, None))
+        return object()
+
+
+def _backup_proposal(
+    action_name: str,
+    *,
+    backup_id: UUID | None = None,
+    recipient_key_id: str | None = None,
+    manifest_sha256: str | None = None,
+) -> ValidatedActionProposal:
+    proposal_id = uuid4()
+    idempotency_key = uuid4()
+    actor_id = uuid4()
+    if action_name == "backup.recovery_key.create":
+        assert recipient_key_id is not None
+        parameters = backup_recovery_key_create_parameters(recipient_key_id=recipient_key_id)
+    elif action_name == "backup.create":
+        assert backup_id is not None and recipient_key_id is not None
+        parameters = backup_create_parameters(
+            backup_id=backup_id,
+            recipient_key_id=recipient_key_id,
+        )
+    elif action_name == "backup.verify":
+        assert backup_id is not None and manifest_sha256 is not None
+        parameters = backup_verify_parameters(backup_id=backup_id, manifest_sha256=manifest_sha256)
+    elif action_name == "backup.restore":
+        assert backup_id is not None and manifest_sha256 is not None
+        parameters = backup_restore_parameters(backup_id=backup_id, manifest_sha256=manifest_sha256)
+    else:
+        raise AssertionError("unsupported backup action")
+    binding = _binding(
+        action_name=action_name,
+        resource_id=backup_id,
+        actor_id=actor_id,
+        parameters=parameters,
+    )
+    draft = BackupActionDraft(
+        proposal_id=proposal_id,
+        schema_version="1.0",
+        action_name=action_name,  # type: ignore[arg-type]
+        resource_type="backup",
+        resource_id=backup_id,
+        parameters_commitment=binding.parameter_commitment,
+        uncertainty_micros=0,
+        expires_at=NOW + timedelta(minutes=10),
+        idempotency_key=idempotency_key,
+        backup_id=backup_id,
+        recipient_key_id=recipient_key_id,
+        manifest_sha256=manifest_sha256,
+    )
+    closed_binding = ActionBinding(
+        household_id=binding.household_id,
+        proposal_id=proposal_id,
+        turn_id=binding.turn_id,
+        idempotency_key=idempotency_key,
+        action_name=action_name,
+        resource_type="backup",
+        resource_id=backup_id,
+        parameter_commitment=binding.parameter_commitment,
+        policy_version=binding.policy_version,
+        session_id=binding.session_id,
+        subject_id=actor_id,
+    )
+    suffix = "singleton" if backup_id is None else str(backup_id)
+    return ValidatedActionProposal(
+        draft=draft,
+        binding=closed_binding,
+        resource_scope=f"backup:{suffix}",
+        required_assurance="passkey_verified",
+    )
+
+
+@pytest.mark.asyncio
+async def test_backup_external_provider_registers_and_executes_through_finalizer_contract(
+    tmp_path: Path,
+) -> None:
+    operations = _BackupOperations()
+    receipts = _ReceiptFactory()
+    provider = BackupExternalActionProvider(
+        backups=operations,
+        command_mapper=BackupLifecycleActionCommandMapper(
+            destination_resolver=lambda backup_id: tmp_path / f"{backup_id}.ttbk"
+        ),
+        receipts=receipts,
+        presence_receipt_source=lambda proposal, auth: "signed-local-presence",
+    )
+    registry = ActionProviderRegistry()
+    registry.register_external(provider, replay_policy="idempotent_resume")
+    backup_id = uuid4()
+    manifest_sha256 = "0" * 64
+    proposals = (
+        _backup_proposal("backup.recovery_key.create", recipient_key_id="owner-recovery-v1"),
+        _backup_proposal(
+            "backup.create",
+            backup_id=backup_id,
+            recipient_key_id="owner-recovery-v1",
+        ),
+        _backup_proposal(
+            "backup.verify",
+            backup_id=backup_id,
+            manifest_sha256=manifest_sha256,
+        ),
+        _backup_proposal(
+            "backup.restore",
+            backup_id=backup_id,
+            manifest_sha256=manifest_sha256,
+        ),
+    )
+
+    for proposal in proposals:
+        registration = registry.get(proposal.draft.action_name)
+        assert registration.provider_name == "backup"
+        receipt = await provider.execute(proposal, _auth(proposal.binding))
+        assert receipt.action_name == proposal.draft.action_name
+        assert receipt.reason_code == "backup_executed"
+
+    assert [name for name, *_ in operations.calls] == [
+        "recovery_key",
+        "create",
+        "verify",
+        "restore",
+    ]
+    assert all(provider_name == "backup" for _, provider_name in receipts.calls)
