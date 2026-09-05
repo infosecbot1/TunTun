@@ -7,7 +7,7 @@ import {
   within,
 } from "@testing-library/react";
 import {afterEach, describe, expect, it, vi} from "vitest";
-import {App, type OwnerConsoleSnapshot} from "./app";
+import {App, type ManagementViews, type OwnerConsoleSnapshot} from "./app";
 
 afterEach(() => {
   cleanup();
@@ -38,6 +38,12 @@ function expectDisconnectedLedger() {
   expect(
     screen.getByRole("button", {name: "Connect Core to activate"}),
   ).toBeDisabled();
+}
+
+function unavailableAdminClient() {
+  return {
+    read: vi.fn().mockRejectedValue(new Error("Owner API unavailable")),
+  };
 }
 
 describe("App", () => {
@@ -180,6 +186,106 @@ describe("App", () => {
       expect(window.location.hash).toBe("#owner-workspace");
     });
     expect(screen.getByRole("heading", {name: "Privacy"})).toBeVisible();
+  });
+
+  it("exposes the remaining Phase 1 management screens as owner routes", () => {
+    render(<App adminClient={unavailableAdminClient()} />);
+
+    for (const routeName of [
+      "Approvals",
+      "People & identity",
+      "Memory",
+      "AI & budget",
+      "Reachy & offline",
+      "Privacy & access",
+      "Backups",
+      "Audit",
+    ]) {
+      expect(screen.getByRole("link", {name: routeName})).toBeVisible();
+    }
+
+    fireEvent.click(screen.getByRole("link", {name: "People & identity"}));
+
+    expect(screen.getByRole("heading", {name: "People & identity"})).toBeVisible();
+    expect(
+      screen.getByRole("button", {name: "Start face enrollment"}),
+    ).toBeVisible();
+    expect(screen.queryByText(/candidate currently|unknown person/i)).not.toBeInTheDocument();
+  });
+
+  it("renders owner-not-subject memory rows without body-derived fields", () => {
+    render(
+      <App
+        initialManagementViews={{
+          memories: {
+            items: [
+              {
+                projection_kind: "opaque_admin",
+                memory_handle: "memory_opaque_test",
+                kind: "semantic",
+                state: "active",
+                sensitivity_band: "personal",
+                created_at: "2026-08-27T08:00:00Z",
+                review_at: "2026-09-26T08:00:00Z",
+                expires_at: "2026-11-25T08:00:00Z",
+                storage_impact: {storage_band: "low", pending_erasure: false},
+                count_impact: {
+                  related_count_band: "single",
+                  pending_lifecycle_actions: 0,
+                },
+                consent_health: {
+                  state: "current",
+                  next_review_at: "2026-09-26T08:00:00Z",
+                },
+              },
+            ],
+            next_cursor: null,
+          },
+        } satisfies Partial<ManagementViews>}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("link", {name: "Memory"}));
+
+    expect(screen.getByRole("heading", {name: "Memory"})).toBeVisible();
+    expect(screen.getByText("Body hidden - subject access required")).toBeVisible();
+    expect(screen.queryByText("Private body sentinel")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("memory-content-length")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("memory-content-commitment")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("memory-source-provenance")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("memory-audience-detail")).not.toBeInTheDocument();
+  });
+
+  it("does not render synthetic records when production has no API data", async () => {
+    render(<App adminClient={unavailableAdminClient()} />);
+
+    for (const routeName of [
+      "Approvals",
+      "People & identity",
+      "Memory",
+      "AI & budget",
+      "Reachy & offline",
+      "Privacy & access",
+      "Backups",
+      "Audit",
+    ]) {
+      fireEvent.click(screen.getByRole("link", {name: routeName}));
+      expect(screen.getByRole("heading", {name: routeName})).toBeVisible();
+      await waitFor(() => {
+        expect(screen.getByText("Owner API unavailable")).toBeVisible();
+      });
+    }
+
+    for (const forbidden of [
+      "Adult subject A",
+      "Child subject A",
+      "memory-proposal-2026-08-27-a",
+      "backup-2026-08-27",
+      "Private body sentinel",
+      "eligible-generation-p1-r0",
+    ]) {
+      expect(screen.queryByText(forbidden)).not.toBeInTheDocument();
+    }
   });
 
   it("shows only backend-confirmed Privacy Shield state", async () => {
