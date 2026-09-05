@@ -256,7 +256,20 @@ def test_private_envelope_rejects_subject_and_qwen_binding_mismatches(
             subject_authority_generation=1,
             qwen_activation=qwen_binding,
         )
+    qwen_route = route.model_copy(
+        update={
+            "provider": "qwen",
+            "model": "qwen3.7-plus",
+            "sanitized_input_commitment": route.request_commitment,
+            "qwen_fallback_claim_id": uuid4(),
+        }
+    )
     with pytest.raises(ValueError, match="route_qwen_activation_binding_mismatch"):
+        RouteAuthorizationEnvelopeV1(
+            route=qwen_route,
+            subject_authority_generation=1,
+        )
+    with pytest.raises(ValueError, match="qwen_fallback_route_binding_invalid"):
         RouteAuthorizationEnvelopeV1(
             route=route.model_copy(update={"provider": "qwen", "model": "other-model"}),
             subject_authority_generation=1,

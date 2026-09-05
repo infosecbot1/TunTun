@@ -287,6 +287,14 @@ class DerivedQwenFallbackGateStateStore:
                 _PrimaryHealthEvidence,
                 await self._call("require_current_primary_health", request_id, now),
             )
+            self._require_cross_commitments(
+                owner_activation=owner_activation,
+                evaluation=evaluation,
+                endpoint=endpoint,
+                workspace_probe=workspace_probe,
+                pricing=pricing,
+                fx=fx,
+            )
             expires_at = min(
                 self._expires_at(owner_passkey, "owner_passkey"),
                 self._expires_at(owner_activation, "owner_activation"),
@@ -332,6 +340,55 @@ class DerivedQwenFallbackGateStateStore:
     @staticmethod
     def _expires_at(value: _ExpiringEvidence, source: str) -> datetime:
         return _aware_utc(value.expires_at, label=f"{source} expiry")
+
+    @staticmethod
+    def _require_cross_commitments(
+        *,
+        owner_activation: object,
+        evaluation: object,
+        endpoint: object,
+        workspace_probe: object,
+        pricing: object,
+        fx: object,
+    ) -> None:
+        pairs = (
+            (
+                owner_activation,
+                "evaluation_report_commitment",
+                evaluation,
+                "report_commitment",
+            ),
+            (
+                owner_activation,
+                "endpoint_authority_commitment",
+                endpoint,
+                "authority_commitment",
+            ),
+            (
+                owner_activation,
+                "workspace_probe_commitment",
+                workspace_probe,
+                "receipt_commitment",
+            ),
+            (
+                owner_activation,
+                "pricing_schedule_commitment",
+                pricing,
+                "schedule_commitment",
+            ),
+            (owner_activation, "fx_record_commitment", fx, "record_commitment"),
+        )
+        for left_obj, left_name, right_obj, right_name in pairs:
+            left = getattr(left_obj, left_name, None)
+            right = getattr(right_obj, right_name, None)
+            if left is None and right is None:
+                continue
+            if (
+                type(left) is not Commitment
+                or type(right) is not Commitment
+                or not _commitment_equal(left, right)
+            ):
+                raise PermissionError("qwen_fallback_gate_state_not_current")
 
 
 def _eligibility_receipt_body(
@@ -574,38 +631,8 @@ class SqlQwenFallbackGateStateStore:
         raise PermissionError("qwen_fallback_gate_state_not_derived")
 
     async def require_current_signed(self, request_id: UUID) -> QwenFallbackGateState:
-        key = _runtime_key("provider.qwen.fallback-gate-state", request_id)
-        now = _aware_utc(self._clock.now(), label="gate state clock")
-        async with self._uow_factory() as uow:
-            raw = await uow.run_sync(
-                lambda tx: SqlQwenFallbackEligibilityStore._select_text(tx, key)
-            )
-            await uow.rollback()
-        if raw is None:
-            raise PermissionError("qwen_fallback_gate_state_not_current")
-        try:
-            receipt = parse_contract_json(
-                QwenFallbackGateStateReceiptV1,
-                raw.encode("utf-8", errors="strict"),
-                max_bytes=_ELIGIBILITY_MAX_BYTES,
-                require_canonical=True,
-            )
-        except (ContractParseError, UnicodeError, ValueError):
-            raise PermissionError("qwen_fallback_gate_state_not_current") from None
-        body = receipt.model_dump(mode="json", exclude={"state_commitment"})
-        actual = commit_private(
-            self._root,
-            receipt.state_commitment.key_id,
-            "qwen.fallback-gate-state.v1",
-            canonical_mapping_bytes(body),
-        )
-        if (
-            receipt.request_id != request_id
-            or now >= receipt.expires_at.astimezone(UTC)
-            or not _commitment_equal(actual, receipt.state_commitment)
-        ):
-            raise PermissionError("qwen_fallback_gate_state_not_current")
-        return _state_from_receipt(receipt)
+        del request_id
+        raise PermissionError("qwen_fallback_gate_state_not_current")
 
 
 class QwenFallbackEvaluationGate:
@@ -673,11 +700,8 @@ class QwenFallbackEvaluationGate:
             "subject_id",
             "session_id",
             "turn_id",
-            "request_commitment",
             "max_input_bytes",
             "max_input_units",
-            "input_bytes",
-            "input_units",
             "privacy_receipt_id",
             "consent_receipt_ids",
             "maximum_sensitivity",
@@ -688,6 +712,19 @@ class QwenFallbackEvaluationGate:
         if any(
             getattr(primary_template, field) != getattr(fallback_template, field)
             for field in shared_fields
+        ):
+            return False
+        if (
+            primary_template.sanitized_input_commitment is None
+            or fallback_template.sanitized_input_commitment is None
+            or not _commitment_equal(
+                primary_template.sanitized_input_commitment,
+                fallback_template.sanitized_input_commitment,
+            )
+            or _commitment_equal(
+                primary_template.request_commitment,
+                fallback_template.request_commitment,
+            )
         ):
             return False
         if (
@@ -751,6 +788,8 @@ class QwenActivationGate:
     ) -> QwenFallbackDecision:
         if type(draft) is not ReasoningRequestDraft:
             raise TypeError("draft must be an exact ReasoningRequestDraft")
+        if type(self._state_store) is not DerivedQwenFallbackGateStateStore:
+            raise PermissionError("qwen_fallback_gate_state_not_current")
         eligibility = await self._eligibility_store.require_current_signed(draft.request_id)
         state = await self._state_store.require_current_signed(draft.request_id)
         return self._gate.require(

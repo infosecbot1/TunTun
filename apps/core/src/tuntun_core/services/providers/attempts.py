@@ -89,6 +89,8 @@ class AttemptTemplate:
     month_key: str
     category: Literal["stt", "llm", "tts"]
     usage_ceiling: UsageUnits
+    sanitized_input_commitment: Commitment | None = None
+    qwen_fallback_claim_id: UUID | None = None
 
     def __post_init__(self) -> None:
         category = _CATEGORY_BY_PURPOSE.get(self.purpose)
@@ -308,6 +310,8 @@ class AttemptRunner:
                     consent_receipt_ids=template.consent_receipt_ids,
                     budget_reservation_id=reservation.reservation_id,
                     maximum_sensitivity=template.maximum_sensitivity,
+                    sanitized_input_commitment=template.sanitized_input_commitment,
+                    qwen_fallback_claim_id=template.qwen_fallback_claim_id,
                 )
             )
             consumption = RouteConsumption(
@@ -324,6 +328,8 @@ class AttemptRunner:
                 input_bytes=template.input_bytes,
                 input_units=template.input_units,
                 consumed_at=self._clock.now(),
+                sanitized_input_commitment=template.sanitized_input_commitment,
+                qwen_fallback_claim_id=template.qwen_fallback_claim_id,
             )
             return _AttemptState(route, consumption, tracked=True)
         except BaseException:
@@ -347,6 +353,8 @@ class AttemptRunner:
                     budget_reservation_id=reservation.reservation_id,
                     maximum_sensitivity=template.maximum_sensitivity,
                     expires_at=reservation.expires_at,
+                    sanitized_input_commitment=template.sanitized_input_commitment,
+                    qwen_fallback_claim_id=template.qwen_fallback_claim_id,
                 ),
                 consumption=RouteConsumption(
                     request_id=template.request_id,
@@ -362,6 +370,8 @@ class AttemptRunner:
                     input_bytes=template.input_bytes,
                     input_units=template.input_units,
                     consumed_at=self._clock.now(),
+                    sanitized_input_commitment=template.sanitized_input_commitment,
+                    qwen_fallback_claim_id=template.qwen_fallback_claim_id,
                 ),
                 tracked=tracked,
             )

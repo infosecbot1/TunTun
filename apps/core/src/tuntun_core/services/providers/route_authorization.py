@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hmac
 import json
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -475,11 +476,14 @@ def _require_active_session_in_transaction(
 
 def _require_qwen_fallback_claim_in_transaction(
     transaction: UnitOfWorkProtocol,
-    request_id: UUID,
+    request: RouteAuthorizationRequest | RouteAuthorization,
+    now: datetime,
+    *,
+    required_state: Literal["qwen:claimed", "qwen:authorized"],
 ) -> None:
     row = transaction.exec_driver_sql(
         "SELECT value_json FROM runtime_settings WHERE key = ?",
-        (f"provider.route-generation.{request_id}",),
+        (f"provider.route-generation.{request.request_id}",),
     ).fetchone()
     if row is None or type(row[0]) is not str:
         raise PermissionError("route_invalidated:qwen_fallback_state")
@@ -490,10 +494,155 @@ def _require_qwen_fallback_claim_in_transaction(
     if (
         not isinstance(value, dict)
         or value.get("schema_version") != "tuntun.provider-route-generation.v1"
-        or value.get("request_id") != str(request_id)
+        or value.get("request_id") != str(request.request_id)
+        or value.get("provider") != "qwen"
+        or value.get("state") != required_state
+        or not _qwen_claim_matches_route(value, request, now)
+    ):
+        raise PermissionError("route_invalidated:qwen_fallback_state")
+
+
+def _commitment_from_claim(value: object) -> Commitment:
+    try:
+        return Commitment.model_validate(value, strict=True)
+    except Exception:
+        raise PermissionError("route_invalidated:qwen_fallback_state") from None
+
+
+def _same_commitment(left: Commitment, right: Commitment) -> bool:
+    return (
+        hmac.compare_digest(left.algorithm, right.algorithm)
+        and hmac.compare_digest(left.key_id, right.key_id)
+        and hmac.compare_digest(left.value_b64, right.value_b64)
+    )
+
+
+def _qwen_claim_datetime(value: object) -> datetime:
+    if type(value) is not str:
+        raise PermissionError("route_invalidated:qwen_fallback_state")
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        raise PermissionError("route_invalidated:qwen_fallback_state") from None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise PermissionError("route_invalidated:qwen_fallback_state")
+    return parsed.astimezone(UTC)
+
+
+def _qwen_claim_matches_route(
+    value: dict[str, object],
+    request: RouteAuthorizationRequest | RouteAuthorization,
+    now: datetime,
+) -> bool:
+    try:
+        claim_id = UUID(str(value["qwen_fallback_claim_id"]))
+        expires_at = _qwen_claim_datetime(value["expires_at"])
+        if now >= expires_at:
+            return False
+        if request.sanitized_input_commitment is None or request.qwen_fallback_claim_id is None:
+            return False
+        if (
+            claim_id != request.qwen_fallback_claim_id
+            or value.get("household_id") != str(request.household_id)
+            or value.get("subject_id")
+            != (None if request.subject_id is None else str(request.subject_id))
+            or value.get("session_id") != str(request.session_id)
+            or value.get("turn_id") != str(request.turn_id)
+            or value.get("model") != request.model
+            or not _same_commitment(
+                _commitment_from_claim(value.get("request_commitment")),
+                request.request_commitment,
+            )
+            or not _same_commitment(
+                _commitment_from_claim(value.get("sanitized_input_commitment")),
+                request.sanitized_input_commitment,
+            )
+        ):
+            return False
+        if isinstance(request, RouteAuthorization):
+            route_expires_at = _qwen_claim_datetime(value.get("route_expires_at"))
+            return (
+                value.get("attempt_id") == str(request.attempt_id)
+                and value.get("budget_reservation_id") == str(request.budget_reservation_id)
+                and value.get("authorization_id") == str(request.authorization_id)
+                and route_expires_at == request.expires_at.astimezone(UTC)
+            )
+        return True
+    except PermissionError:
+        raise
+    except Exception:
+        raise PermissionError("route_invalidated:qwen_fallback_state") from None
+
+
+def _consume_qwen_fallback_claim_in_transaction(
+    transaction: UnitOfWorkProtocol,
+    route: RouteAuthorization,
+    now: datetime,
+) -> None:
+    row = transaction.exec_driver_sql(
+        "SELECT value_json FROM runtime_settings WHERE key = ?",
+        (f"provider.route-generation.{route.request_id}",),
+    ).fetchone()
+    if row is None or type(row[0]) is not str:
+        raise PermissionError("route_invalidated:qwen_fallback_state")
+    try:
+        value = json.loads(row[0])
+    except json.JSONDecodeError:
+        raise PermissionError("route_invalidated:qwen_fallback_state") from None
+    if (
+        not isinstance(value, dict)
+        or value.get("schema_version") != "tuntun.provider-route-generation.v1"
+        or value.get("request_id") != str(route.request_id)
         or value.get("provider") != "qwen"
         or value.get("state") != "qwen:claimed"
     ):
+        raise PermissionError("route_invalidated:qwen_fallback_state")
+    # A pending claim is matched by request fields; it does not yet contain
+    # route issuance fields. Validate that pending claim first, then bind it.
+    route_as_request = RouteAuthorizationRequest(
+        request_id=route.request_id,
+        attempt_id=route.attempt_id,
+        purpose=route.purpose,
+        household_id=route.household_id,
+        subject_id=route.subject_id,
+        session_id=route.session_id,
+        turn_id=route.turn_id,
+        provider=route.provider,
+        model=route.model,
+        request_commitment=route.request_commitment,
+        max_input_bytes=route.max_input_bytes,
+        max_input_units=route.max_input_units,
+        privacy_receipt_id=route.privacy_receipt_id,
+        consent_receipt_ids=route.consent_receipt_ids,
+        budget_reservation_id=route.budget_reservation_id,
+        maximum_sensitivity=route.maximum_sensitivity,
+        sanitized_input_commitment=route.sanitized_input_commitment,
+        qwen_fallback_claim_id=route.qwen_fallback_claim_id,
+    )
+    if not _qwen_claim_matches_route(value, route_as_request, now):
+        raise PermissionError("route_invalidated:qwen_fallback_state")
+    value = dict(value)
+    value.update(
+        {
+            "attempt_id": str(route.attempt_id),
+            "authorization_id": str(route.authorization_id),
+            "budget_reservation_id": str(route.budget_reservation_id),
+            "route_expires_at": _utc_storage(route.expires_at),
+            "state": "qwen:authorized",
+            "updated_at": _utc_storage(now),
+        }
+    )
+    changed = transaction.exec_driver_sql(
+        "UPDATE runtime_settings SET value_json=?,version=version+1,updated_at=? "
+        "WHERE key=? AND value_json=?",
+        (
+            json.dumps(value, allow_nan=False, sort_keys=True, separators=(",", ":")),
+            _utc_storage(now),
+            f"provider.route-generation.{route.request_id}",
+            row[0],
+        ),
+    ).rowcount
+    if changed != 1:
         raise PermissionError("route_invalidated:qwen_fallback_state")
 
 
@@ -626,7 +775,9 @@ class SqlRoutePrerequisites:
                 await uow.run_sync(
                     lambda transaction: _require_qwen_fallback_claim_in_transaction(
                         transaction,
-                        request.request_id,
+                        request,
+                        now,
+                        required_state="qwen:claimed",
                     )
                 )
                 raw = await uow.run_sync(
@@ -676,6 +827,8 @@ class SqlRoutePrerequisites:
         envelope: RouteAuthorizationEnvelopeV1,
         now: datetime,
     ) -> None:
+        if envelope.route.provider == "qwen":
+            _consume_qwen_fallback_claim_in_transaction(transaction, envelope.route, now)
         self._require_runtime_state(transaction, envelope, now)
 
     def require_consumable_in_transaction(
@@ -706,7 +859,12 @@ class SqlRoutePrerequisites:
             if self._qwen_activation_store is None or envelope.qwen_activation is None:
                 raise PermissionError("route_invalidated:qwen_activation")
             try:
-                _require_qwen_fallback_claim_in_transaction(transaction, route.request_id)
+                _require_qwen_fallback_claim_in_transaction(
+                    transaction,
+                    route,
+                    now,
+                    required_state="qwen:authorized",
+                )
                 actual = self._qwen_activation_store.require_current_in_transaction(
                     transaction,
                     model=route.model,

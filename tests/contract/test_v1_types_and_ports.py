@@ -1487,6 +1487,8 @@ def test_route_authorization_is_attempt_and_purpose_specific() -> None:
         "budget_reservation_id",
         "maximum_sensitivity",
         "expires_at",
+        "sanitized_input_commitment",
+        "qwen_fallback_claim_id",
     )
     with pytest.raises(ValidationError):
         RouteAuthorization.model_validate(route.model_dump() | {"consent_receipt_ids": []})

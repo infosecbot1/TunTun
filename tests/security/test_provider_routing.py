@@ -7,8 +7,11 @@ from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
-from tuntun_contracts.base import Commitment, Sensitivity
+from tuntun_contracts.base import Commitment, Sensitivity, canonical_bytes, canonical_mapping_bytes
 from tuntun_contracts.budget import LlmUsageUnits
+from tuntun_contracts.commitments import commit_private
+from tuntun_contracts.provider import SanitizedProviderMessage
+from tuntun_core.adapters.qwen.client import build_qwen_reasoning_wire_request
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
 from tuntun_core.services.providers.attempts import AttemptTemplate
 from tuntun_core.services.providers.evaluation_gate import (
@@ -17,6 +20,7 @@ from tuntun_core.services.providers.evaluation_gate import (
     QwenFallbackEligibility,
     QwenFallbackEvaluationGate,
     QwenFallbackGateState,
+    QwenFallbackGateStateReceiptV1,
     SqlQwenFallbackEligibilityStore,
     SqlQwenFallbackGateStateStore,
 )
@@ -24,6 +28,7 @@ from tuntun_core.services.providers.fallback import (
     ReasoningRequestDraft,
     SqlProviderRouteClaimStore,
 )
+from tuntun_core.services.providers.reasoning_wire import build_openai_reasoning_wire_request
 from tuntun_core.services.providers.router import ProviderRouter
 from tuntun_testing.fake_clock import FakeClock
 
@@ -56,6 +61,16 @@ class _StateStore:
         raise AssertionError("router should fail before state lookup")
 
 
+class _StaticEligibilityStore:
+    def __init__(self, eligibility: QwenFallbackEligibility) -> None:
+        self.eligibility = eligibility
+
+    async def require_current_signed(self, request_id: UUID) -> QwenFallbackEligibility:
+        if request_id != self.eligibility.request_id:
+            raise PermissionError("qwen_fallback_eligibility_not_current")
+        return self.eligibility
+
+
 class _RouteClaims:
     async def begin_or_recover_primary(self, _request_id, _provider):
         raise AssertionError("router should fail before provider claim")
@@ -69,7 +84,16 @@ class _RouteClaims:
     async def mark_ambiguous(self, _generation_id, _provider):
         raise AssertionError("router should fail before provider claim")
 
-    async def transition_proven_unsent(self, _generation_id, *, from_provider, to_provider):
+    async def transition_proven_unsent(
+        self,
+        _generation_id,
+        *,
+        from_provider,
+        to_provider,
+        fallback_template,
+        expires_at,
+    ):
+        del fallback_template, expires_at
         raise AssertionError("router should fail before provider claim")
 
     async def complete_if_current(self, _generation_id, _provider):
@@ -81,6 +105,8 @@ class _TemplateFactory:
         self.template = template
 
     def reasoning(self, _draft, *, provider, model):
+        if provider == "qwen":
+            return _qwen_template(self.template)
         return replace(self.template, provider=provider, model=model)
 
 
@@ -89,6 +115,15 @@ def _commitment() -> Commitment:
         algorithm="HMAC-SHA-256",
         key_id="qwen-route-gate-v1",
         value_b64="A" * 43 + "=",
+    )
+
+
+def _commitment_for(label: str) -> Commitment:
+    return commit_private(
+        _ROOT,
+        _KEY_ID,
+        "qwen.route-test.v1",
+        canonical_mapping_bytes({"label": label}),
     )
 
 
@@ -102,7 +137,7 @@ def _template() -> AttemptTemplate:
         turn_id=uuid4(),
         provider="openai",
         model="gpt-5.6-sol",
-        request_commitment=_commitment(),
+        request_commitment=_commitment_for("openai-wire"),
         max_input_bytes=32_000,
         max_input_units=8_000,
         input_bytes=128,
@@ -113,6 +148,7 @@ def _template() -> AttemptTemplate:
         month_key="2026-09",
         category="llm",
         usage_ceiling=LlmUsageUnits(category="llm", input_tokens=8_000, output_tokens=1_024),
+        sanitized_input_commitment=_commitment_for("shared-sanitized-input"),
     )
 
 
@@ -133,6 +169,7 @@ def _qwen_template(template: AttemptTemplate) -> AttemptTemplate:
         template,
         provider="qwen",
         model="qwen3.7-plus",
+        request_commitment=_commitment_for("qwen-wire"),
         maximum_sensitivity=Sensitivity.HOUSEHOLD,
     )
 
@@ -181,6 +218,47 @@ def _gate_state(**changes) -> QwenFallbackGateState:
     return QwenFallbackGateState(**values)
 
 
+def _legacy_gate_state_receipt(
+    request_id: UUID,
+    state: QwenFallbackGateState,
+) -> QwenFallbackGateStateReceiptV1:
+    body = {
+        "schema_version": "tuntun.qwen-fallback-gate-state.v1",
+        "request_id": str(request_id),
+        "enabled": state.enabled,
+        "live_shadow_enabled": state.live_shadow_enabled,
+        "owner_passkey_verified": state.owner_passkey_verified,
+        "owner_activation_current": state.owner_activation_current,
+        "evaluation_report_current": state.evaluation_report_current,
+        "evaluation_case_count": state.evaluation_case_count,
+        "evaluation_accepted": state.evaluation_accepted,
+        "endpoint_authority_current": state.endpoint_authority_current,
+        "workspace_probe_current": state.workspace_probe_current,
+        "pricing_current": state.pricing_current,
+        "fx_current": state.fx_current,
+        "terms_current": state.terms_current,
+        "health_current": state.health_current,
+        "policy_version": state.policy_version,
+        "runtime_model": state.runtime_model,
+        "resolved_model_snapshot": state.resolved_model_snapshot,
+        "expires_at": state.expires_at.isoformat().replace("+00:00", "Z"),
+    }
+    commitment = commit_private(
+        _ROOT,
+        _KEY_ID,
+        "qwen.fallback-gate-state.v1",
+        canonical_mapping_bytes(body),
+    )
+    return QwenFallbackGateStateReceiptV1.model_validate(
+        body
+        | {
+            "request_id": request_id,
+            "expires_at": state.expires_at,
+            "state_commitment": commitment.model_dump(mode="json"),
+        }
+    )
+
+
 def test_qwen_fallback_gate_accepts_only_current_low_sensitivity_one_shot() -> None:
     template = _template()
     gate = QwenFallbackEvaluationGate(FakeClock(_NOW))
@@ -198,6 +276,79 @@ def test_qwen_fallback_gate_accepts_only_current_low_sensitivity_one_shot() -> N
     assert decision.resolved_model_snapshot == "qwen3.7-plus-2026-05-26"
     assert decision.max_attempts == 1
     assert decision.allow_shadow_calls is False
+
+
+def test_qwen_fallback_gate_uses_shared_sanitized_input_not_provider_wire_commitment() -> None:
+    template = _template()
+    draft = _draft(template)
+    messages = tuple(
+        SanitizedProviderMessage(role=role, content=content) for role, content in draft.messages
+    )
+    _, openai_body = build_openai_reasoning_wire_request(
+        model="gpt-5.6-sol",
+        messages=messages,
+        allowed_tools=(),
+        max_output_tokens=draft.max_output_tokens,
+        store=draft.store,
+        output_schema={"type": "object", "additionalProperties": False},
+    )
+    _, qwen_body = build_qwen_reasoning_wire_request(
+        model="qwen3.7-plus",
+        messages=messages,
+        allowed_tools=(),
+        max_output_tokens=draft.max_output_tokens,
+        store=draft.store,
+    )
+    shared_sanitized = commit_private(
+        _ROOT,
+        _KEY_ID,
+        "provider.sanitized-input.v1",
+        canonical_mapping_bytes(
+            {
+                "allowed_tools": [],
+                "messages": [message.model_dump(mode="json") for message in messages],
+                "store": False,
+            }
+        ),
+    )
+    primary = replace(
+        template,
+        request_commitment=commit_private(
+            _ROOT,
+            _KEY_ID,
+            "provider.request.cloud_reasoning",
+            openai_body,
+        ),
+        input_bytes=len(openai_body),
+        sanitized_input_commitment=shared_sanitized,
+    )
+    qwen = replace(
+        template,
+        provider="qwen",
+        model="qwen3.7-plus",
+        request_commitment=commit_private(
+            _ROOT,
+            _KEY_ID,
+            "provider.request.cloud_reasoning",
+            qwen_body,
+        ),
+        input_bytes=len(qwen_body),
+        sanitized_input_commitment=shared_sanitized,
+    )
+    gate = QwenFallbackEvaluationGate(FakeClock(_NOW))
+
+    decision = gate.require(
+        draft=_draft(template),
+        primary_template=primary,
+        fallback_template=qwen,
+        eligibility=_eligibility(template),
+        state=_gate_state(),
+    )
+
+    assert decision.provider == "qwen"
+    assert openai_body != qwen_body
+    assert primary.request_commitment != qwen.request_commitment
+    assert primary.sanitized_input_commitment == qwen.sanitized_input_commitment
 
 
 def test_provider_router_route_surface_omits_forgeable_gate_inputs() -> None:
@@ -344,14 +495,16 @@ async def test_sql_fallback_eligibility_lookup_requires_signed_request_bound_rec
 
     async with route_uow_factory() as uow:
         await uow.run_sync(
-            lambda tx: tx.exec_driver_sql(
-                "UPDATE runtime_settings SET value_json=replace(value_json,?,?) WHERE key=?",
-                (
-                    '"subject_profile":"adult"',
-                    '"subject_profile":"guest"',
-                    f"provider.qwen.fallback-eligibility.{template.request_id}",
-                ),
-            ).rowcount
+            lambda tx: (
+                tx.exec_driver_sql(
+                    "UPDATE runtime_settings SET value_json=replace(value_json,?,?) WHERE key=?",
+                    (
+                        '"subject_profile":"adult"',
+                        '"subject_profile":"guest"',
+                        f"provider.qwen.fallback-eligibility.{template.request_id}",
+                    ),
+                ).rowcount
+            )
         )
         await uow.commit()
 
@@ -376,11 +529,55 @@ async def test_sql_qwen_gate_state_store_rejects_caller_built_state(
 
 
 @pytest.mark.asyncio
+async def test_legacy_signed_gate_state_receipt_cannot_enable_qwen(
+    route_uow_factory: AsyncUnitOfWorkFactory,
+) -> None:
+    template = _template()
+    clock = FakeClock(_NOW)
+    state = _gate_state()
+    legacy_receipt = _legacy_gate_state_receipt(template.request_id, state)
+    timestamp = _NOW.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    async with route_uow_factory() as uow:
+        await uow.run_sync(
+            lambda transaction: (
+                transaction.exec_driver_sql(
+                    "INSERT INTO runtime_settings(key,value_json,version,updated_at) "
+                    "VALUES(?,?,1,?)",
+                    (
+                        f"provider.qwen.fallback-gate-state.{template.request_id}",
+                        canonical_bytes(legacy_receipt).decode("utf-8"),
+                        timestamp,
+                    ),
+                ).rowcount
+            )
+        )
+        await uow.commit()
+    gate = QwenActivationGate(
+        eligibility_store=_StaticEligibilityStore(_eligibility(template)),
+        state_store=SqlQwenFallbackGateStateStore(
+            route_uow_factory,
+            commitment_root=_ROOT,
+            key_id=_KEY_ID,
+            clock=clock,
+        ),
+        clock=clock,
+    )
+
+    with pytest.raises(PermissionError, match="qwen_fallback_gate_state_not_current"):
+        await gate.require(
+            draft=_draft(template),
+            primary_template=template,
+            fallback_template=_qwen_template(template),
+        )
+
+
+@pytest.mark.asyncio
 async def test_sql_provider_route_claim_store_enforces_atomic_lifecycle(
     route_uow_factory: AsyncUnitOfWorkFactory,
 ) -> None:
     store = SqlProviderRouteClaimStore(route_uow_factory, FakeClock(_NOW))
     request_id = uuid4()
+    fallback_template = _qwen_template(replace(_template(), request_id=request_id))
 
     primary = await store.claim_primary_once(request_id, "openai")
     assert primary is not None
@@ -395,6 +592,8 @@ async def test_sql_provider_route_claim_store_enforces_atomic_lifecycle(
         primary.id,
         from_provider="openai",
         to_provider="qwen",
+        fallback_template=fallback_template,
+        expires_at=_NOW + timedelta(seconds=30),
     )
     assert fallback is not None
     assert fallback.id == primary.id
@@ -405,10 +604,24 @@ async def test_sql_provider_route_claim_store_enforces_atomic_lifecycle(
             primary.id,
             from_provider="openai",
             to_provider="qwen",
+            fallback_template=fallback_template,
+            expires_at=_NOW + timedelta(seconds=30),
         )
         is None
     )
     assert await store.complete_if_current(primary.id, "openai") is False
+    assert await store.complete_if_current(fallback.id, "qwen") is False
+    async with route_uow_factory() as uow:
+        await uow.run_sync(
+            lambda transaction: (
+                transaction.exec_driver_sql(
+                    "UPDATE runtime_settings SET value_json=json_set(value_json,'$.state',?),"
+                    "version=version+1 WHERE json_extract(value_json,'$.generation_id')=?",
+                    ("qwen:authorized", str(fallback.id)),
+                ).rowcount
+            )
+        )
+        await uow.commit()
     assert await store.complete_if_current(fallback.id, "qwen") is True
     assert await store.complete_if_current(fallback.id, "qwen") is False
 
@@ -421,6 +634,8 @@ async def test_sql_provider_route_claim_store_enforces_atomic_lifecycle(
             ambiguous.id,
             from_provider="openai",
             to_provider="qwen",
+            fallback_template=_qwen_template(_template()),
+            expires_at=_NOW + timedelta(seconds=30),
         )
         is None
     )
@@ -431,6 +646,7 @@ async def test_sql_provider_route_claim_store_resumes_only_proven_unsent_after_r
     route_uow_factory: AsyncUnitOfWorkFactory,
 ) -> None:
     request_id = uuid4()
+    fallback_template = _qwen_template(replace(_template(), request_id=request_id))
     first = SqlProviderRouteClaimStore(route_uow_factory, FakeClock(_NOW))
     primary = await first.claim_primary_once(request_id, "openai")
     assert primary is not None
@@ -446,10 +662,12 @@ async def test_sql_provider_route_claim_store_resumes_only_proven_unsent_after_r
         recovered.id,
         from_provider="openai",
         to_provider="qwen",
+        fallback_template=fallback_template,
+        expires_at=_NOW + timedelta(seconds=30),
     )
     assert fallback is not None
     assert fallback.state == "qwen:claimed"
-    assert await restarted.complete_if_current(fallback.id, "qwen") is True
+    assert await restarted.complete_if_current(fallback.id, "qwen") is False
 
 
 @pytest.mark.asyncio
@@ -466,6 +684,7 @@ async def test_sql_provider_route_claim_store_terminalizes_uncertain_restart_sta
     assert await restarted.mark_primary_proven_unsent(openai_claim.id, "openai") is False
 
     qwen_request_id = uuid4()
+    fallback_template = _qwen_template(replace(_template(), request_id=qwen_request_id))
     qwen_primary = await first.claim_primary_once(qwen_request_id, "openai")
     assert qwen_primary is not None
     assert await first.mark_primary_proven_unsent(qwen_primary.id, "openai") is True
@@ -473,6 +692,8 @@ async def test_sql_provider_route_claim_store_terminalizes_uncertain_restart_sta
         qwen_primary.id,
         from_provider="openai",
         to_provider="qwen",
+        fallback_template=fallback_template,
+        expires_at=_NOW + timedelta(seconds=30),
     )
     assert qwen_claim is not None
 

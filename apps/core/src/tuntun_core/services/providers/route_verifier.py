@@ -61,6 +61,8 @@ def authorization_from_request(
         budget_reservation_id=request.budget_reservation_id,
         maximum_sensitivity=request.maximum_sensitivity,
         expires_at=normalized_expiry,
+        sanitized_input_commitment=request.sanitized_input_commitment,
+        qwen_fallback_claim_id=request.qwen_fallback_claim_id,
     )
 
 
@@ -96,9 +98,30 @@ def verify_route_consumption(
             supplied.request_commitment.value_b64,
         )
     )
+    if route.sanitized_input_commitment is None:
+        sanitized_commitment_matches = supplied.sanitized_input_commitment is None
+    elif supplied.sanitized_input_commitment is None:
+        sanitized_commitment_matches = False
+    else:
+        sanitized_commitment_matches = (
+            hmac.compare_digest(
+                route.sanitized_input_commitment.algorithm,
+                supplied.sanitized_input_commitment.algorithm,
+            )
+            and hmac.compare_digest(
+                route.sanitized_input_commitment.key_id,
+                supplied.sanitized_input_commitment.key_id,
+            )
+            and hmac.compare_digest(
+                route.sanitized_input_commitment.value_b64,
+                supplied.sanitized_input_commitment.value_b64,
+            )
+        )
     if (
         any(getattr(route, name) != getattr(supplied, name) for name in _DIRECT_BINDINGS)
         or not commitment_matches
+        or not sanitized_commitment_matches
+        or route.qwen_fallback_claim_id != supplied.qwen_fallback_claim_id
         or supplied.input_bytes > route.max_input_bytes
         or supplied.input_units > route.max_input_units
     ):

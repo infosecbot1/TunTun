@@ -8,8 +8,9 @@ from typing import Literal
 from uuid import uuid4
 
 import pytest
-from tuntun_contracts.base import Commitment, Sensitivity
+from tuntun_contracts.base import Commitment, Sensitivity, canonical_mapping_bytes
 from tuntun_contracts.budget import LlmUsageUnits
+from tuntun_contracts.commitments import commit_private
 from tuntun_contracts.provider import ProviderResponse, SanitizedProviderRequest
 from tuntun_core.services.providers.attempts import (
     AttemptRunner,
@@ -17,6 +18,7 @@ from tuntun_core.services.providers.attempts import (
     TransientProviderError,
 )
 from tuntun_core.services.providers.evaluation_gate import (
+    DerivedQwenFallbackGateStateStore,
     QwenActivationGate,
     QwenFallbackEligibility,
     QwenFallbackGateState,
@@ -32,6 +34,8 @@ from tuntun_testing.fake_providers import (
 )
 
 _NOW = datetime(2026, 9, 5, 4, 0, tzinfo=UTC)
+_ROOT = b"f" * 32
+_KEY_ID = "failover-route-v1"
 
 
 class _RecordingGatewayLlm:
@@ -86,15 +90,80 @@ class _EligibilityStore:
         return self.eligibility
 
 
-class _GateStateStore:
+class _GateStateSources:
     def __init__(self, state: QwenFallbackGateState) -> None:
         self.state = state
-        self.lookups: list[object] = []
+        self._lookups: list[object] = []
 
-    async def require_current_signed(self, request_id):
-        self.lookups.append(request_id)
-        del request_id
-        return self.state
+    @property
+    def lookups(self) -> list[object]:
+        return list(dict.fromkeys(self._lookups))
+
+    def _record(self, request_id, now) -> None:
+        del now
+        self._lookups.append(request_id)
+
+    async def require_current_owner_passkey_activation(self, request_id, now):
+        self._record(request_id, now)
+        if not self.state.owner_passkey_verified:
+            raise PermissionError("owner_passkey_not_current")
+        return SimpleNamespace(expires_at=self.state.expires_at)
+
+    async def require_current_owner_qwen_activation(self, request_id, now):
+        self._record(request_id, now)
+        if not self.state.owner_activation_current:
+            raise PermissionError("owner_activation_not_current")
+        return SimpleNamespace(expires_at=self.state.expires_at)
+
+    async def require_current_evaluation_report(self, request_id, now):
+        self._record(request_id, now)
+        if not self.state.evaluation_report_current:
+            raise PermissionError("evaluation_report_not_current")
+        return SimpleNamespace(
+            accepted=self.state.evaluation_accepted,
+            case_count=self.state.evaluation_case_count,
+            expires_at=self.state.expires_at,
+        )
+
+    async def require_current_endpoint_authority(self, request_id, now):
+        self._record(request_id, now)
+        if not self.state.endpoint_authority_current:
+            raise PermissionError("endpoint_authority_not_current")
+        return SimpleNamespace(
+            runtime_model=self.state.runtime_model,
+            resolved_model_snapshot=self.state.resolved_model_snapshot,
+            expires_at=self.state.expires_at,
+        )
+
+    async def require_current_workspace_probe(self, request_id, now):
+        self._record(request_id, now)
+        if not self.state.workspace_probe_current:
+            raise PermissionError("workspace_probe_not_current")
+        return SimpleNamespace(expires_at=self.state.expires_at)
+
+    async def require_current_pricing(self, request_id, now):
+        self._record(request_id, now)
+        if not self.state.pricing_current:
+            raise PermissionError("pricing_not_current")
+        return SimpleNamespace(expires_at=self.state.expires_at)
+
+    async def require_current_fx(self, request_id, now):
+        self._record(request_id, now)
+        if not self.state.fx_current:
+            raise PermissionError("fx_not_current")
+        return SimpleNamespace(expires_at=self.state.expires_at)
+
+    async def require_current_terms(self, request_id, now):
+        self._record(request_id, now)
+        if not self.state.terms_current:
+            raise PermissionError("terms_not_current")
+        return SimpleNamespace(expires_at=self.state.expires_at)
+
+    async def require_current_primary_health(self, request_id, now):
+        self._record(request_id, now)
+        if not self.state.health_current:
+            raise PermissionError("primary_health_not_current")
+        return SimpleNamespace(primary_unavailable=True, expires_at=self.state.expires_at)
 
 
 class _RouteClaims:
@@ -134,22 +203,33 @@ class _RouteClaims:
         self.state = "openai:ambiguous"
         self.events.append(self.state)
 
-    async def transition_proven_unsent(self, generation_id, *, from_provider, to_provider):
+    async def transition_proven_unsent(
+        self,
+        generation_id,
+        *,
+        from_provider,
+        to_provider,
+        fallback_template,
+        expires_at,
+    ):
+        del from_provider, to_provider, fallback_template, expires_at
         assert generation_id == self.generation_id
-        assert (from_provider, to_provider) == ("openai", "qwen")
         if self.state != "openai:proven_unsent":
             return None
         self.state = "qwen:claimed"
         self.events.append(self.state)
+        self.state = "qwen:authorized"
+        self.events.append(self.state)
         return SimpleNamespace(
             id=self.generation_id,
-            provider=to_provider,
-            state=self.state,
+            provider="qwen",
+            state="qwen:claimed",
+            qwen_fallback_claim_id=uuid4(),
         )
 
     async def complete_if_current(self, generation_id, provider):
         assert generation_id == self.generation_id
-        expected = f"{provider}:claimed"
+        expected = "openai:claimed" if provider == "openai" else "qwen:authorized"
         if self.state != expected:
             return False
         self.state = f"{provider}:succeeded"
@@ -170,6 +250,8 @@ class _TemplateFactory:
     ) -> AttemptTemplate:
         if draft.request_id != self.primary_template.request_id:
             raise PermissionError("request_template_mismatch")
+        if provider == "qwen":
+            return _qwen_template(self.primary_template)
         return replace(self.primary_template, provider=provider, model=model)
 
 
@@ -178,6 +260,15 @@ def _commitment() -> Commitment:
         algorithm="HMAC-SHA-256",
         key_id="qwen-route-gate-v1",
         value_b64="A" * 43 + "=",
+    )
+
+
+def _commitment_for(label: str) -> Commitment:
+    return commit_private(
+        _ROOT,
+        _KEY_ID,
+        "provider.request.cloud_reasoning",
+        canonical_mapping_bytes({"label": label}),
     )
 
 
@@ -191,7 +282,7 @@ def _template() -> AttemptTemplate:
         turn_id=uuid4(),
         provider="openai",
         model="gpt-5.6-sol",
-        request_commitment=_commitment(),
+        request_commitment=_commitment_for("openai-wire"),
         max_input_bytes=32_000,
         max_input_units=8_000,
         input_bytes=128,
@@ -202,11 +293,17 @@ def _template() -> AttemptTemplate:
         month_key="2026-09",
         category="llm",
         usage_ceiling=LlmUsageUnits(category="llm", input_tokens=8_000, output_tokens=1_024),
+        sanitized_input_commitment=_commitment_for("shared-sanitized-input"),
     )
 
 
 def _qwen_template(template: AttemptTemplate) -> AttemptTemplate:
-    return replace(template, provider="qwen", model="qwen3.7-plus")
+    return replace(
+        template,
+        provider="qwen",
+        model="qwen3.7-plus",
+        request_commitment=_commitment_for("qwen-wire"),
+    )
 
 
 def _draft(template: AttemptTemplate) -> ReasoningRequestDraft:
@@ -270,13 +367,13 @@ def _router(
     budget: RecordingBudget,
     primary: _RecordingGatewayLlm,
     qwen: _RecordingGatewayLlm,
-) -> tuple[ProviderRouter, _RouteClaims, _EligibilityStore, _GateStateStore]:
+) -> tuple[ProviderRouter, _RouteClaims, _EligibilityStore, _GateStateSources]:
     authority = RecordingRouteAuthorizer(clock)
     attempts = RecordingTurnAttempts(budget)
     runner = AttemptRunner(authority, budget, attempts, clock)
     template = _template()
     eligibilities = _EligibilityStore(_eligibility(template))
-    states = _GateStateStore(_gate_state())
+    states = _GateStateSources(_gate_state())
     claims = _RouteClaims()
     router = ProviderRouter(
         attempt_runner=runner,
@@ -284,7 +381,7 @@ def _router(
         fallback_client=qwen,
         gate=QwenActivationGate(
             eligibility_store=eligibilities,
-            state_store=states,
+            state_store=DerivedQwenFallbackGateStateStore(states, clock=clock),
             clock=clock,
         ),
         route_claims=claims,
@@ -305,12 +402,12 @@ def _router_for_template(
     *,
     eligibility: QwenFallbackEligibility | None = None,
     state: QwenFallbackGateState | None = None,
-) -> tuple[ProviderRouter, _RouteClaims, _EligibilityStore, _GateStateStore]:
+) -> tuple[ProviderRouter, _RouteClaims, _EligibilityStore, _GateStateSources]:
     authority = RecordingRouteAuthorizer(clock)
     attempts = RecordingTurnAttempts(budget)
     runner = AttemptRunner(authority, budget, attempts, clock)
     eligibilities = _EligibilityStore(eligibility or _eligibility(template))
-    states = _GateStateStore(state or _gate_state())
+    states = _GateStateSources(state or _gate_state())
     claims = _RouteClaims()
     router = ProviderRouter(
         attempt_runner=runner,
@@ -318,7 +415,7 @@ def _router_for_template(
         fallback_client=qwen,
         gate=QwenActivationGate(
             eligibility_store=eligibilities,
-            state_store=states,
+            state_store=DerivedQwenFallbackGateStateStore(states, clock=clock),
             clock=clock,
         ),
         route_claims=claims,
@@ -357,6 +454,7 @@ async def test_qwen_fallback_runs_once_after_openai_retries_are_proven_unsent() 
         "openai:claimed",
         "openai:proven_unsent",
         "qwen:claimed",
+        "qwen:authorized",
         "qwen:succeeded",
     ]
     assert eligibilities.lookups == [template.request_id]
@@ -417,7 +515,7 @@ async def test_qwen_fallback_denial_happens_after_primary_release_and_before_qwe
         state=_gate_state(evaluation_report_current=False),
     )
 
-    with pytest.raises(PermissionError, match="qwen_fallback_ineligible"):
+    with pytest.raises(PermissionError, match="qwen_fallback_gate_state_not_current"):
         await router.route(_draft(template))
 
     assert len(primary.requests) == 2

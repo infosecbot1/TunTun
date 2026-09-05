@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 from datetime import datetime, timedelta
 from typing import Literal, cast
 from uuid import UUID, uuid4
@@ -263,6 +264,55 @@ def _qwen_activation(
     )
 
 
+def _qwen_request_with_claim(
+    request: RouteAuthorizationRequest,
+    claim_id: UUID,
+) -> RouteAuthorizationRequest:
+    return RouteAuthorizationRequest.model_validate(
+        request.model_dump(mode="python")
+        | {
+            "provider": "qwen",
+            "model": "qwen3.7-plus",
+            "sanitized_input_commitment": request.request_commitment,
+            "qwen_fallback_claim_id": claim_id,
+        },
+        strict=True,
+    )
+
+
+def _pending_qwen_claim(
+    request: RouteAuthorizationRequest,
+    route_clock: FakeClock,
+) -> str:
+    now = route_clock.now()
+    assert request.qwen_fallback_claim_id is not None
+    assert request.sanitized_input_commitment is not None
+    return json.dumps(
+        {
+            "expires_at": (now + timedelta(seconds=30)).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+            "generation_id": str(uuid4()),
+            "household_id": str(request.household_id),
+            "model": request.model,
+            "provider": "qwen",
+            "qwen_fallback_claim_id": str(request.qwen_fallback_claim_id),
+            "request_commitment": request.request_commitment.model_dump(mode="json"),
+            "request_id": str(request.request_id),
+            "sanitized_input_commitment": request.sanitized_input_commitment.model_dump(
+                mode="json"
+            ),
+            "schema_version": "tuntun.provider-route-generation.v1",
+            "session_id": str(request.session_id),
+            "state": "qwen:claimed",
+            "subject_id": None if request.subject_id is None else str(request.subject_id),
+            "turn_id": str(request.turn_id),
+            "updated_at": now.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+        },
+        allow_nan=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
 async def _seed_sql_route_prerequisites(
     factory: AsyncUnitOfWorkFactory,
     request: RouteAuthorizationRequest,
@@ -427,7 +477,11 @@ async def _record_sql_privacy_route_receipt(
             maximum_outbound_sensitivity=bound.maximum_sensitivity.value,
             provider=bound.provider,
             model=bound.model,
-            request_commitment=bound.request_commitment,
+            request_commitment=(
+                bound.sanitized_input_commitment
+                if bound.sanitized_input_commitment is not None
+                else bound.request_commitment
+            ),
             max_input_bytes=bound.max_input_bytes,
             max_input_units=bound.max_input_units,
             prompt_bundle_sha256="f" * 64,
@@ -1132,6 +1186,145 @@ async def test_sql_route_authorization_rejects_direct_qwen_request_even_with_act
         await service.authorize(qwen_request)
 
     assert await _authorization_artifact_counts(route_uow_factory) == (0, 0)
+
+
+@pytest.mark.asyncio
+async def test_sql_route_authorization_rejects_caller_selected_qwen_during_claim_window(
+    route_uow_factory: AsyncUnitOfWorkFactory,
+    route_clock: FakeClock,
+    provider_route_request: RouteAuthorizationRequest,
+) -> None:
+    qwen_request = provider_route_request.model_copy(
+        update={"provider": "qwen", "model": "qwen3.7-plus"}
+    )
+    await _seed_sql_route_prerequisites(
+        route_uow_factory,
+        qwen_request,
+        route_clock,
+    )
+    timestamp = route_clock.now().strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    claim = json.dumps(
+        {
+            "generation_id": str(uuid4()),
+            "provider": "qwen",
+            "request_id": str(qwen_request.request_id),
+            "schema_version": "tuntun.provider-route-generation.v1",
+            "state": "qwen:claimed",
+            "updated_at": timestamp,
+        },
+        allow_nan=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    async with route_uow_factory() as uow:
+        await uow.run_sync(
+            lambda transaction: (
+                transaction.exec_driver_sql(
+                    "INSERT INTO runtime_settings(key,value_json,version,updated_at) "
+                    "VALUES(?,?,1,?)",
+                    (
+                        f"provider.route-generation.{qwen_request.request_id}",
+                        claim,
+                        timestamp,
+                    ),
+                ).rowcount
+            )
+        )
+        await uow.commit()
+    service = _sql_route_service(
+        route_uow_factory,
+        qwen_request,
+        route_clock,
+        qwen_store=_SqlQwenActivationStore(_qwen_activation(qwen_request, route_clock)),
+    )
+
+    with pytest.raises(PermissionError, match="route_invalidated:qwen_fallback_state"):
+        await service.authorize(qwen_request)
+
+    assert await _authorization_artifact_counts(route_uow_factory) == (0, 0)
+
+
+@pytest.mark.asyncio
+async def test_sql_route_authorization_consumes_exact_qwen_fallback_claim_once(
+    route_uow_factory: AsyncUnitOfWorkFactory,
+    route_clock: FakeClock,
+    provider_route_request: RouteAuthorizationRequest,
+) -> None:
+    claim_id = uuid4()
+    qwen_request = _qwen_request_with_claim(provider_route_request, claim_id)
+    await _seed_sql_route_prerequisites(
+        route_uow_factory,
+        qwen_request,
+        route_clock,
+    )
+    timestamp = route_clock.now().strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    claim_key = f"provider.route-generation.{qwen_request.request_id}"
+    async with route_uow_factory() as uow:
+        await uow.run_sync(
+            lambda transaction: (
+                transaction.exec_driver_sql(
+                    "INSERT INTO runtime_settings(key,value_json,version,updated_at) "
+                    "VALUES(?,?,1,?)",
+                    (
+                        claim_key,
+                        _pending_qwen_claim(qwen_request, route_clock),
+                        timestamp,
+                    ),
+                ).rowcount
+            )
+        )
+        await uow.commit()
+    service = _sql_route_service(
+        route_uow_factory,
+        qwen_request,
+        route_clock,
+        qwen_store=_SqlQwenActivationStore(_qwen_activation(qwen_request, route_clock)),
+    )
+
+    route = await service.authorize(qwen_request)
+
+    async with route_uow_factory() as uow:
+        raw_claim = await uow.run_sync(
+            lambda transaction: transaction.exec_driver_sql(
+                "SELECT value_json FROM runtime_settings WHERE key = ?",
+                (claim_key,),
+            ).scalar_one()
+        )
+        await uow.rollback()
+    assert type(raw_claim) is str
+    consumed_claim = json.loads(raw_claim)
+    assert consumed_claim["state"] == "qwen:authorized"
+    assert consumed_claim["qwen_fallback_claim_id"] == str(claim_id)
+    assert consumed_claim["attempt_id"] == str(route.attempt_id)
+    assert consumed_claim["authorization_id"] == str(route.authorization_id)
+    assert consumed_claim["budget_reservation_id"] == str(route.budget_reservation_id)
+    assert consumed_claim["route_expires_at"] == route.expires_at.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    assert route.qwen_fallback_claim_id == claim_id
+
+    second_request = qwen_request.model_copy(
+        update={
+            "attempt_id": uuid4(),
+            "budget_reservation_id": uuid4(),
+            "privacy_receipt_id": uuid4(),
+        }
+    )
+    await _record_sql_privacy_route_receipt(
+        route_uow_factory,
+        second_request,
+        route_clock,
+        bound_request=second_request,
+    )
+    second_service = _sql_route_service(
+        route_uow_factory,
+        second_request,
+        route_clock,
+        qwen_store=_SqlQwenActivationStore(_qwen_activation(second_request, route_clock)),
+    )
+
+    with pytest.raises(PermissionError, match="route_invalidated:qwen_fallback_state"):
+        await second_service.authorize(second_request)
+
+    assert await _authorization_artifact_counts(route_uow_factory) == (1, 1)
 
 
 @pytest.mark.asyncio

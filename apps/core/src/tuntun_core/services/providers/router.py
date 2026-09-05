@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from dataclasses import replace
+from datetime import timedelta
+
 from tuntun_contracts.base import ContractParseError, parse_contract_json
 from tuntun_contracts.provider import ProviderResponse, RouteAuthorization, RouteConsumption
 from tuntun_core.services.providers.attempts import (
@@ -102,9 +105,17 @@ class ProviderRouter:
             primary_claim.id,
             from_provider="openai",
             to_provider="qwen",
+            fallback_template=fallback_template,
+            expires_at=self._clock.now() + timedelta(seconds=30),
         )
         if fallback_claim is None:
             raise RuntimeError("fallback_transition_race")
+        if fallback_claim.qwen_fallback_claim_id is None:
+            raise RuntimeError("fallback_claim_missing_nonce")
+        fallback_template = replace(
+            fallback_template,
+            qwen_fallback_claim_id=fallback_claim.qwen_fallback_claim_id,
+        )
 
         async def invoke_fallback(
             route: RouteAuthorization,

@@ -547,7 +547,12 @@ def _require_route_binding(
         or receipt.turn_id != route.turn_id
         or receipt.provider != route.provider
         or receipt.model != route.model
-        or receipt.request_commitment != route.request_commitment
+        or receipt.request_commitment
+        != (
+            route.sanitized_input_commitment
+            if route.sanitized_input_commitment is not None
+            else route.request_commitment
+        )
         or receipt.max_input_bytes != route.max_input_bytes
         or receipt.max_input_units != route.max_input_units
         or receipt.consent_receipt_ids != route.consent_receipt_ids

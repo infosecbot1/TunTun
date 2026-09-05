@@ -4,6 +4,7 @@ import hmac
 from collections.abc import Iterable, Mapping
 from datetime import datetime
 from fractions import Fraction
+from pathlib import Path
 from typing import Annotated, Literal, Protocol, cast
 from uuid import UUID
 
@@ -24,6 +25,7 @@ PositiveMillis = Annotated[int, Field(strict=True, ge=1, le=120_000)]
 PositiveCost = Annotated[int, Field(strict=True, ge=1, le=1_000_000_000_000)]
 _MAX_MANIFEST_BYTES = 262_144
 _MAX_EVAL_ROW_BYTES = 8_192
+_DEFAULT_QWEN_SCORER_MANIFEST = Path("evals/cases/qwen-fallback.scorer-manifest.json")
 
 
 class QwenEvaluationManifestV1(ContractModel):
@@ -157,6 +159,17 @@ class QwenEvaluationEvidence(Protocol):
         row: QwenEvaluationRowRefV1,
         now: datetime,
     ) -> object: ...
+
+
+def load_qwen_evaluation_manifest(
+    path: Path | str = _DEFAULT_QWEN_SCORER_MANIFEST,
+) -> QwenEvaluationManifestV1:
+    return parse_contract_json(
+        QwenEvaluationManifestV1,
+        Path(path).read_bytes(),
+        max_bytes=_MAX_MANIFEST_BYTES,
+        require_canonical=True,
+    )
 
 
 def _require_manifest_commitment(

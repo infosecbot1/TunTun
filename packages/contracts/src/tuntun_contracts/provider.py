@@ -45,6 +45,22 @@ class RouteAuthorization(ContractModel):
     budget_reservation_id: UUID
     maximum_sensitivity: Sensitivity
     expires_at: AwareDatetime
+    sanitized_input_commitment: Commitment | None = None
+    qwen_fallback_claim_id: UUID | None = None
+
+    @model_validator(mode="after")
+    def qwen_fallback_binding_shape(self) -> Self:
+        if self.provider == "qwen":
+            if (
+                self.purpose != "cloud_reasoning"
+                or self.model != "qwen3.7-plus"
+                or self.sanitized_input_commitment is None
+                or self.qwen_fallback_claim_id is None
+            ):
+                raise ValueError("qwen_fallback_route_binding_invalid")
+        elif self.qwen_fallback_claim_id is not None:
+            raise ValueError("qwen_fallback_route_binding_invalid")
+        return self
 
 
 class RouteAuthorizationRequest(ContractModel):
@@ -67,6 +83,22 @@ class RouteAuthorizationRequest(ContractModel):
     ]
     budget_reservation_id: UUID
     maximum_sensitivity: Sensitivity
+    sanitized_input_commitment: Commitment | None = None
+    qwen_fallback_claim_id: UUID | None = None
+
+    @model_validator(mode="after")
+    def qwen_fallback_request_binding_shape(self) -> Self:
+        if self.provider == "qwen":
+            if (
+                self.purpose != "cloud_reasoning"
+                or self.model != "qwen3.7-plus"
+                or self.sanitized_input_commitment is None
+                or self.qwen_fallback_claim_id is None
+            ):
+                raise ValueError("qwen_fallback_route_binding_invalid")
+        elif self.qwen_fallback_claim_id is not None:
+            raise ValueError("qwen_fallback_route_binding_invalid")
+        return self
 
 
 class RouteConsumption(ContractModel):
@@ -83,6 +115,22 @@ class RouteConsumption(ContractModel):
     input_bytes: Annotated[int, Field(ge=0, le=8_388_608)]
     input_units: Annotated[int, Field(ge=0)]
     consumed_at: AwareDatetime
+    sanitized_input_commitment: Commitment | None = None
+    qwen_fallback_claim_id: UUID | None = None
+
+    @model_validator(mode="after")
+    def qwen_fallback_consumption_binding_shape(self) -> Self:
+        if self.provider == "qwen":
+            if (
+                self.purpose != "cloud_reasoning"
+                or self.model != "qwen3.7-plus"
+                or self.sanitized_input_commitment is None
+                or self.qwen_fallback_claim_id is None
+            ):
+                raise ValueError("qwen_fallback_route_binding_invalid")
+        elif self.qwen_fallback_claim_id is not None:
+            raise ValueError("qwen_fallback_route_binding_invalid")
+        return self
 
 
 class ProviderResponseReceipt(ContractModel):

@@ -24,6 +24,7 @@ ProviderRouteState = Literal[
     "openai:succeeded",
     "openai:ambiguous",
     "qwen:claimed",
+    "qwen:authorized",
     "qwen:succeeded",
     "qwen:ambiguous",
 ]
@@ -66,6 +67,8 @@ class ProviderRouteClaimStore(Protocol):
         *,
         from_provider: Literal["openai"],
         to_provider: Literal["qwen"],
+        fallback_template: AttemptTemplate,
+        expires_at: datetime,
     ) -> ProviderRouteClaim | None: ...
 
     async def complete_if_current(
@@ -110,6 +113,8 @@ class ProviderRouteClaim:
     request_id: UUID
     provider: Literal["openai", "qwen"]
     state: ProviderRouteState
+    qwen_fallback_claim_id: UUID | None = None
+    expires_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -212,29 +217,64 @@ def _claim_json(
     provider: Literal["openai", "qwen"],
     state: ProviderRouteState,
     now: datetime,
+    extra: dict[str, object] | None = None,
 ) -> str:
+    value: dict[str, object] = {
+        "generation_id": str(generation_id),
+        "provider": provider,
+        "request_id": str(request_id),
+        "schema_version": "tuntun.provider-route-generation.v1",
+        "state": state,
+        "updated_at": utc_storage(now.astimezone(UTC)),
+    }
+    if extra is not None:
+        value.update(extra)
     return json.dumps(
-        {
-            "generation_id": str(generation_id),
-            "provider": provider,
-            "request_id": str(request_id),
-            "schema_version": "tuntun.provider-route-generation.v1",
-            "state": state,
-            "updated_at": utc_storage(now.astimezone(UTC)),
-        },
+        value,
         allow_nan=False,
         sort_keys=True,
         separators=(",", ":"),
     )
 
 
-def _load_claim(value_json: object) -> ProviderRouteClaim:
+def _claim_mapping(value_json: object) -> dict[str, object]:
     if type(value_json) is not str:
         raise PermissionError("provider_route_claim_corrupt")
     try:
         value = json.loads(value_json)
         if not isinstance(value, dict):
             raise ValueError("not an object")
+    except Exception:
+        raise PermissionError("provider_route_claim_corrupt") from None
+    return cast(dict[str, object], value)
+
+
+def _parse_optional_uuid(value: object) -> UUID | None:
+    if value is None:
+        return None
+    try:
+        return UUID(str(value))
+    except Exception:
+        raise PermissionError("provider_route_claim_corrupt") from None
+
+
+def _parse_optional_datetime(value: object) -> datetime | None:
+    if value is None:
+        return None
+    if type(value) is not str:
+        raise PermissionError("provider_route_claim_corrupt")
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        raise PermissionError("provider_route_claim_corrupt") from None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise PermissionError("provider_route_claim_corrupt")
+    return parsed.astimezone(UTC)
+
+
+def _load_claim(value_json: object) -> ProviderRouteClaim:
+    value = _claim_mapping(value_json)
+    try:
         generation_id = UUID(str(value["generation_id"]))
         request_id = UUID(str(value["request_id"]))
         provider = value["provider"]
@@ -247,6 +287,7 @@ def _load_claim(value_json: object) -> ProviderRouteClaim:
         "openai:succeeded",
         "openai:ambiguous",
         "qwen:claimed",
+        "qwen:authorized",
         "qwen:succeeded",
         "qwen:ambiguous",
     }:
@@ -256,7 +297,42 @@ def _load_claim(value_json: object) -> ProviderRouteClaim:
         request_id=request_id,
         provider=cast(Literal["openai", "qwen"], provider),
         state=cast(ProviderRouteState, state),
+        qwen_fallback_claim_id=_parse_optional_uuid(value.get("qwen_fallback_claim_id")),
+        expires_at=_parse_optional_datetime(value.get("expires_at")),
     )
+
+
+def _qwen_claim_extra(
+    template: AttemptTemplate,
+    *,
+    qwen_fallback_claim_id: UUID,
+    expires_at: datetime,
+) -> dict[str, object]:
+    if (
+        type(template) is not AttemptTemplate
+        or template.provider != "qwen"
+        or template.model != "qwen3.7-plus"
+        or template.purpose != "cloud_reasoning"
+        or template.sanitized_input_commitment is None
+    ):
+        raise PermissionError("provider_route_claim_invalid")
+    if (
+        type(expires_at) is not datetime
+        or expires_at.tzinfo is None
+        or expires_at.utcoffset() is None
+    ):
+        raise TypeError("qwen claim expiry must be timezone-aware")
+    return {
+        "expires_at": utc_storage(expires_at.astimezone(UTC)),
+        "household_id": str(template.household_id),
+        "model": template.model,
+        "qwen_fallback_claim_id": str(qwen_fallback_claim_id),
+        "request_commitment": template.request_commitment.model_dump(mode="json"),
+        "sanitized_input_commitment": template.sanitized_input_commitment.model_dump(mode="json"),
+        "session_id": str(template.session_id),
+        "subject_id": None if template.subject_id is None else str(template.subject_id),
+        "turn_id": str(template.turn_id),
+    }
 
 
 class SqlProviderRouteClaimStore:
@@ -285,11 +361,13 @@ class SqlProviderRouteClaimStore:
         )
         async with self._uow_factory() as uow:
             inserted = await uow.run_sync(
-                lambda tx: tx.exec_driver_sql(
-                    "INSERT INTO runtime_settings(key,value_json,version,updated_at) "
-                    "VALUES(?,?,1,?) ON CONFLICT(key) DO NOTHING",
-                    (_claim_key(request_id), value, utc_storage(now)),
-                ).rowcount
+                lambda tx: (
+                    tx.exec_driver_sql(
+                        "INSERT INTO runtime_settings(key,value_json,version,updated_at) "
+                        "VALUES(?,?,1,?) ON CONFLICT(key) DO NOTHING",
+                        (_claim_key(request_id), value, utc_storage(now)),
+                    ).rowcount
+                )
             )
             await uow.commit()
         if inserted != 1:
@@ -324,10 +402,10 @@ class SqlProviderRouteClaimStore:
                 new_state="openai:ambiguous",
             )
             return None
-        if existing.state == "qwen:claimed":
+        if existing.state in {"qwen:claimed", "qwen:authorized"}:
             await self._transition_by_generation(
                 existing.id,
-                expected_state="qwen:claimed",
+                expected_state=existing.state,
                 new_provider="qwen",
                 new_state="qwen:ambiguous",
             )
@@ -368,19 +446,28 @@ class SqlProviderRouteClaimStore:
         *,
         from_provider: Literal["openai"],
         to_provider: Literal["qwen"],
+        fallback_template: AttemptTemplate,
+        expires_at: datetime,
     ) -> ProviderRouteClaim | None:
         if (from_provider, to_provider) != ("openai", "qwen"):
             raise PermissionError("provider_route_claim_invalid")
+        qwen_fallback_claim_id = uuid4()
+        extra = _qwen_claim_extra(
+            fallback_template,
+            qwen_fallback_claim_id=qwen_fallback_claim_id,
+            expires_at=expires_at,
+        )
         changed = await self._transition_by_generation(
             generation_id,
             expected_state="openai:proven_unsent",
             new_provider="qwen",
             new_state="qwen:claimed",
+            extra=extra,
         )
         if not changed:
             return None
         claim = await self._require_generation(generation_id)
-        if claim.state != "qwen:claimed":
+        if claim.state != "qwen:claimed" or claim.qwen_fallback_claim_id != qwen_fallback_claim_id:
             raise PermissionError("provider_route_claim_corrupt")
         return claim
 
@@ -390,7 +477,7 @@ class SqlProviderRouteClaimStore:
         provider: Literal["openai", "qwen"],
     ) -> bool:
         expected_state: ProviderRouteState = (
-            "openai:claimed" if provider == "openai" else "qwen:claimed"
+            "openai:claimed" if provider == "openai" else "qwen:authorized"
         )
         new_state: ProviderRouteState = (
             "openai:succeeded" if provider == "openai" else "qwen:succeeded"
@@ -404,9 +491,7 @@ class SqlProviderRouteClaimStore:
 
     async def _require_generation(self, generation_id: UUID) -> ProviderRouteClaim:
         async with self._uow_factory() as uow:
-            value_json = await uow.run_sync(
-                lambda tx: self._select_claim_json(tx, generation_id)
-            )
+            value_json = await uow.run_sync(lambda tx: self._select_claim_json(tx, generation_id))
             await uow.rollback()
         if value_json is None:
             raise PermissionError("provider_route_claim_corrupt")
@@ -460,6 +545,7 @@ class SqlProviderRouteClaimStore:
         expected_state: ProviderRouteState,
         new_provider: Literal["openai", "qwen"],
         new_state: ProviderRouteState,
+        extra: dict[str, object] | None = None,
     ) -> bool:
         now = self._now()
         async with self._uow_factory() as uow:
@@ -471,6 +557,7 @@ class SqlProviderRouteClaimStore:
                     new_provider=new_provider,
                     new_state=new_state,
                     now=now,
+                    extra=extra,
                 )
             )
             await uow.commit()
@@ -485,6 +572,7 @@ class SqlProviderRouteClaimStore:
         new_provider: Literal["openai", "qwen"],
         new_state: ProviderRouteState,
         now: datetime,
+        extra: dict[str, object] | None = None,
     ) -> bool:
         row = transaction.exec_driver_sql(
             "SELECT key,value_json FROM runtime_settings "
@@ -496,12 +584,29 @@ class SqlProviderRouteClaimStore:
         current = _load_claim(row[1])
         if current.state != expected_state:
             return False
+        current_mapping = _claim_mapping(row[1])
+        preserved = {
+            key: value
+            for key, value in current_mapping.items()
+            if key
+            not in {
+                "generation_id",
+                "provider",
+                "request_id",
+                "schema_version",
+                "state",
+                "updated_at",
+            }
+        }
+        if extra is not None:
+            preserved.update(extra)
         value = _claim_json(
             generation_id=current.id,
             request_id=current.request_id,
             provider=new_provider,
             state=new_state,
             now=now,
+            extra=preserved,
         )
         changed = transaction.exec_driver_sql(
             "UPDATE runtime_settings SET value_json=?,version=version+1,updated_at=? "

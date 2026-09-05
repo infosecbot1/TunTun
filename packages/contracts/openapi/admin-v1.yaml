@@ -13690,6 +13690,18 @@ components:
           format: date-time
           title: Expires At
           type: string
+        sanitized_input_commitment:
+          anyOf:
+          - $ref: '#/components/schemas/tuntun_contracts.provider.RouteAuthorization/$defs/Commitment'
+          - type: 'null'
+          default: null
+        qwen_fallback_claim_id:
+          anyOf:
+          - format: uuid
+            type: string
+          - type: 'null'
+          default: null
+          title: Qwen Fallback Claim Id
       required:
       - authorization_id
       - request_id
@@ -13822,6 +13834,18 @@ components:
           type: string
         maximum_sensitivity:
           $ref: '#/components/schemas/tuntun_contracts.provider.RouteAuthorizationRequest/$defs/Sensitivity'
+        sanitized_input_commitment:
+          anyOf:
+          - $ref: '#/components/schemas/tuntun_contracts.provider.RouteAuthorizationRequest/$defs/Commitment'
+          - type: 'null'
+          default: null
+        qwen_fallback_claim_id:
+          anyOf:
+          - format: uuid
+            type: string
+          - type: 'null'
+          default: null
+          title: Qwen Fallback Claim Id
       required:
       - request_id
       - attempt_id
@@ -13929,6 +13953,18 @@ components:
           format: date-time
           title: Consumed At
           type: string
+        sanitized_input_commitment:
+          anyOf:
+          - $ref: '#/components/schemas/tuntun_contracts.provider.RouteConsumption/$defs/Commitment'
+          - type: 'null'
+          default: null
+        qwen_fallback_claim_id:
+          anyOf:
+          - format: uuid
+            type: string
+          - type: 'null'
+          default: null
+          title: Qwen Fallback Claim Id
       required:
       - request_id
       - attempt_id
@@ -14083,6 +14119,18 @@ components:
               format: date-time
               title: Expires At
               type: string
+            sanitized_input_commitment:
+              anyOf:
+              - $ref: '#/components/schemas/tuntun_contracts.provider.SanitizedProviderRequest/$defs/Commitment'
+              - type: 'null'
+              default: null
+            qwen_fallback_claim_id:
+              anyOf:
+              - format: uuid
+                type: string
+              - type: 'null'
+              default: null
+              title: Qwen Fallback Claim Id
           required:
           - authorization_id
           - request_id
@@ -16737,6 +16785,18 @@ components:
               format: date-time
               title: Expires At
               type: string
+            sanitized_input_commitment:
+              anyOf:
+              - $ref: '#/components/schemas/tuntun_contracts.speech.AuthorizedSynthesisRequest/$defs/Commitment'
+              - type: 'null'
+              default: null
+            qwen_fallback_claim_id:
+              anyOf:
+              - format: uuid
+                type: string
+              - type: 'null'
+              default: null
+              title: Qwen Fallback Claim Id
           required:
           - authorization_id
           - request_id
@@ -16967,6 +17027,18 @@ components:
               format: date-time
               title: Expires At
               type: string
+            sanitized_input_commitment:
+              anyOf:
+              - $ref: '#/components/schemas/tuntun_contracts.speech.AuthorizedTranscriptionRequest/$defs/Commitment'
+              - type: 'null'
+              default: null
+            qwen_fallback_claim_id:
+              anyOf:
+              - format: uuid
+                type: string
+              - type: 'null'
+              default: null
+              title: Qwen Fallback Claim Id
           required:
           - authorization_id
           - request_id

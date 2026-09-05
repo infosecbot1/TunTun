@@ -29,6 +29,8 @@ from tuntun_core.services.providers.route_authorization import QwenRouteActivati
 from tuntun_core.services.storage_time import utc_storage
 from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
 
+from evals.scorers.provider_comparison import QwenEvaluationReportV1
+
 _VERIFIED_QWEN_MATERIAL = object()
 _EXPECTED_PRICE_ROWS = (
     (0, 256_000, 400_000, 1_600_000),
@@ -71,7 +73,7 @@ class QwenEvaluationReportStore(Protocol):
         self,
         authority: QwenEndpointAuthorityV1,
         now: datetime,
-    ) -> Commitment: ...
+    ) -> QwenEvaluationReportV1: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -230,9 +232,8 @@ class SqlQwenWorkspaceProbeStore:
         except (AttributeError, ContractParseError, UnicodeError, ValueError):
             raise PermissionError("qwen_workspace_probe_not_current") from None
         current = _now_utc(now)
-        if (
-            current < receipt.probed_at.astimezone(UTC)
-            or current >= receipt.expires_at.astimezone(UTC)
+        if current < receipt.probed_at.astimezone(UTC) or current >= receipt.expires_at.astimezone(
+            UTC
         ):
             raise PermissionError("qwen_workspace_probe_not_current")
         body = receipt.model_dump(mode="json", exclude={"receipt_commitment"})
@@ -252,23 +253,26 @@ class SqlQwenEvaluationReportStore:
         self._transaction = transaction
         self._root = commitment_root
 
-    def put_current_exact(self, receipt: QwenEvaluationReportReceiptV1, now: datetime) -> None:
-        if type(receipt) is not QwenEvaluationReportReceiptV1:
-            raise TypeError("receipt must be an exact QwenEvaluationReportReceiptV1")
+    def put_current_exact(self, report: QwenEvaluationReportV1, now: datetime) -> None:
+        if type(report) is not QwenEvaluationReportV1:
+            raise TypeError("report must be an exact QwenEvaluationReportV1")
         current = _now_utc(now)
         if (
-            current < receipt.issued_at.astimezone(UTC)
-            or current >= receipt.expires_at.astimezone(UTC)
+            current < report.evaluated_at.astimezone(UTC)
+            or current >= report.expires_at.astimezone(UTC)
+            or report.accepted is not True
+            or report.case_count != 240
+            or report.critical_failures != 0
         ):
             raise PermissionError("qwen_evaluation_report_not_current")
-        self._require_receipt_commitment(receipt)
+        self._require_report_commitment(report)
         result = self._transaction.exec_driver_sql(
             "INSERT INTO runtime_settings(key,value_json,version,updated_at) VALUES(?,?,1,?) "
             "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,"
             "version=runtime_settings.version+1,updated_at=excluded.updated_at",
             (
                 "provider.qwen.evaluation-report.current",
-                canonical_bytes(receipt).decode("utf-8"),
+                canonical_bytes(report).decode("utf-8"),
                 utc_storage(current),
             ),
         )
@@ -279,7 +283,7 @@ class SqlQwenEvaluationReportStore:
         self,
         authority: QwenEndpointAuthorityV1,
         now: datetime,
-    ) -> Commitment:
+    ) -> QwenEvaluationReportV1:
         row = self._transaction.exec_driver_sql(
             "SELECT value_json FROM runtime_settings WHERE key = ?",
             ("provider.qwen.evaluation-report.current",),
@@ -287,8 +291,8 @@ class SqlQwenEvaluationReportStore:
         if row is None or type(row[0]) is not str:
             raise PermissionError("qwen_evaluation_report_not_current")
         try:
-            receipt = parse_contract_json(
-                QwenEvaluationReportReceiptV1,
+            report = parse_contract_json(
+                QwenEvaluationReportV1,
                 row[0].encode("utf-8", errors="strict"),
                 max_bytes=_MATERIAL_MAX_BYTES,
                 require_canonical=True,
@@ -297,17 +301,22 @@ class SqlQwenEvaluationReportStore:
             raise PermissionError("qwen_evaluation_report_not_current") from None
         current = _now_utc(now)
         if (
-            current < receipt.issued_at.astimezone(UTC)
-            or current >= receipt.expires_at.astimezone(UTC)
-            or authority.expires_at > receipt.expires_at
-            or receipt.report_commitment != authority.evaluation_report_commitment
-            or receipt.candidate_snapshot != authority.resolved_model_snapshot
-            or receipt.prompt_version != authority.evaluation_prompt_version
-            or receipt.prompt_sha256 != authority.evaluation_prompt_sha256
+            current < report.evaluated_at.astimezone(UTC)
+            or current >= report.expires_at.astimezone(UTC)
+            or authority.expires_at > report.expires_at
+            or not report.accepted
+            or report.case_count != 240
+            or report.critical_failures != 0
+            or not _commitment_equal(
+                report.report_commitment,
+                authority.evaluation_report_commitment,
+            )
+            or report.candidate_snapshot != authority.resolved_model_snapshot
+            or report.prompt_sha256 != authority.evaluation_prompt_sha256
         ):
             raise PermissionError("qwen_evaluation_report_not_current")
-        self._require_receipt_commitment(receipt)
-        return receipt.report_commitment
+        self._require_report_commitment(report)
+        return report
 
     def _require_receipt_commitment(self, receipt: QwenEvaluationReportReceiptV1) -> None:
         body = receipt.model_dump(mode="json", exclude={"receipt_commitment"})
@@ -315,6 +324,15 @@ class SqlQwenEvaluationReportStore:
             root=self._root,
             expected=receipt.receipt_commitment,
             purpose="qwen.evaluation-report-receipt.v1",
+            body=body,
+        )
+
+    def _require_report_commitment(self, report: QwenEvaluationReportV1) -> None:
+        body = report.model_dump(mode="json", exclude={"report_commitment"})
+        _verify_mapping_commitment(
+            root=self._root,
+            expected=report.report_commitment,
+            purpose="qwen.evaluation-report.v1",
             body=body,
         )
 
@@ -465,7 +483,7 @@ class QwenActivationMaterialVerifier:
         if now >= authority.evaluation_report_expires_at.astimezone(UTC):
             raise PermissionError("qwen_activation_material_not_current")
         current = self._evaluation_reports.require_current_exact(authority, now)
-        if not _commitment_equal(current, authority.evaluation_report_commitment):
+        if not _commitment_equal(current.report_commitment, authority.evaluation_report_commitment):
             raise PermissionError("qwen_activation_material_not_current")
 
 

@@ -5,11 +5,11 @@
     "QwenEndpointAuthorityV1": "{\"authority_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"base_url\":\"https://fixture-qwen.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1\",\"endpoint_review_version\":1,\"endpoint_source_sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"endpoint_source_url\":\"https://www.alibabacloud.com/help/en/model-studio/compatibility-of-openai-with-dashscope\",\"evaluation_prompt_sha256\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"evaluation_prompt_version\":\"x\",\"evaluation_report_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"evaluation_report_expires_at\":\"2026-08-27T00:00:05.000000Z\",\"expires_at\":\"2026-08-27T00:00:05.000000Z\",\"fx_effective_at\":\"2026-08-27T00:00:00.000000Z\",\"fx_expires_at\":\"2026-08-27T00:00:05.000000Z\",\"fx_micros_sgd_per_usd\":1,\"fx_record_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"fx_source\":\"x\",\"fx_source_sha256\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"fx_version\":\"x\",\"model\":\"qwen3.7-plus\",\"owner_passkey_receipt_id\":\"00000000-0000-0000-0000-0000000001c9\",\"price_source_sha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"price_source_url\":\"https://www.alibabacloud.com/help/en/model-studio/model-pricing\",\"pricing_schedule_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"pricing_version\":\"x\",\"region\":\"ap-southeast-1\",\"resolved_model_snapshot\":\"qwen3.7-plus-2026-05-26\",\"reviewed_at\":\"2026-08-27T00:00:00.000000Z\",\"schema_version\":\"tuntun.qwen-endpoint-authority.v1\",\"terms_review_version\":1,\"terms_reviewed_at\":\"2026-08-27T00:00:00.000000Z\",\"terms_source_sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"terms_source_url\":\"https://www.alibabacloud.com/help/en/model-studio/faq-about-alibaba-cloud-model-studio\",\"workspace_id\":\"fixture-qwen\",\"workspace_probe_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"workspace_probe_expires_at\":\"2026-08-27T00:00:05.000000Z\",\"workspace_probe_generation\":1,\"workspace_probe_receipt_id\":\"00000000-0000-0000-0000-0000000001ca\"}",
     "QwenWorkspaceProbeReceiptV1": "{\"base_url\":\"https://fixture-qwen.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1\",\"expires_at\":\"2026-08-27T00:00:05.000000Z\",\"generation\":1,\"model\":\"qwen3.7-plus\",\"probe_kind\":\"authenticated_content_free_models_check\",\"probed_at\":\"2026-08-27T00:00:00.000000Z\",\"receipt_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"receipt_id\":\"00000000-0000-0000-0000-0000000001cc\",\"region\":\"ap-southeast-1\",\"resolved_model_snapshot\":\"qwen3.7-plus-2026-05-26\",\"schema_version\":\"tuntun.qwen-workspace-probe-receipt.v1\",\"workspace_id\":\"fixture-qwen\"}",
     "RedactionReceipt": "{\"input_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"maximum_sensitivity\":\"public\",\"output_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"policy_version\":\"x\",\"purpose\":\"cloud_reasoning\",\"receipt_id\":\"00000000-0000-0000-0000-0000000001cd\",\"removed_categories\":[],\"removed_count\":0}",
-    "RouteAuthorization": "{\"attempt_id\":\"00000000-0000-0000-0000-0000000001d0\",\"authorization_id\":\"00000000-0000-0000-0000-0000000001ce\",\"budget_reservation_id\":\"00000000-0000-0000-0000-0000000001d7\",\"consent_receipt_ids\":[\"00000000-0000-0000-0000-0000000001d6\"],\"expires_at\":\"2026-08-27T00:00:00.000000Z\",\"household_id\":\"00000000-0000-0000-0000-0000000001d1\",\"max_input_bytes\":1,\"max_input_units\":1,\"maximum_sensitivity\":\"public\",\"model\":\"x\",\"privacy_receipt_id\":\"00000000-0000-0000-0000-0000000001d5\",\"provider\":\"openai\",\"purpose\":\"cloud_stt\",\"request_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"request_id\":\"00000000-0000-0000-0000-0000000001cf\",\"session_id\":\"00000000-0000-0000-0000-0000000001d3\",\"subject_id\":\"00000000-0000-0000-0000-0000000001d2\",\"turn_id\":\"00000000-0000-0000-0000-0000000001d4\"}",
-    "RouteAuthorizationRequest": "{\"attempt_id\":\"00000000-0000-0000-0000-0000000001d9\",\"budget_reservation_id\":\"00000000-0000-0000-0000-0000000001e0\",\"consent_receipt_ids\":[\"00000000-0000-0000-0000-0000000001df\"],\"household_id\":\"00000000-0000-0000-0000-0000000001da\",\"max_input_bytes\":1,\"max_input_units\":1,\"maximum_sensitivity\":\"public\",\"model\":\"x\",\"privacy_receipt_id\":\"00000000-0000-0000-0000-0000000001de\",\"provider\":\"openai\",\"purpose\":\"cloud_stt\",\"request_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"request_id\":\"00000000-0000-0000-0000-0000000001d8\",\"session_id\":\"00000000-0000-0000-0000-0000000001dc\",\"subject_id\":\"00000000-0000-0000-0000-0000000001db\",\"turn_id\":\"00000000-0000-0000-0000-0000000001dd\"}",
-    "RouteConsumption": "{\"attempt_id\":\"00000000-0000-0000-0000-0000000001e2\",\"consumed_at\":\"2026-08-27T00:00:00.000000Z\",\"household_id\":\"00000000-0000-0000-0000-0000000001e3\",\"input_bytes\":0,\"input_units\":0,\"model\":\"x\",\"provider\":\"openai\",\"purpose\":\"cloud_stt\",\"request_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"request_id\":\"00000000-0000-0000-0000-0000000001e1\",\"session_id\":\"00000000-0000-0000-0000-0000000001e5\",\"subject_id\":\"00000000-0000-0000-0000-0000000001e4\",\"turn_id\":\"00000000-0000-0000-0000-0000000001e6\"}",
+    "RouteAuthorization": "{\"attempt_id\":\"00000000-0000-0000-0000-0000000001d0\",\"authorization_id\":\"00000000-0000-0000-0000-0000000001ce\",\"budget_reservation_id\":\"00000000-0000-0000-0000-0000000001d7\",\"consent_receipt_ids\":[\"00000000-0000-0000-0000-0000000001d6\"],\"expires_at\":\"2026-08-27T00:00:00.000000Z\",\"household_id\":\"00000000-0000-0000-0000-0000000001d1\",\"max_input_bytes\":1,\"max_input_units\":1,\"maximum_sensitivity\":\"public\",\"model\":\"x\",\"privacy_receipt_id\":\"00000000-0000-0000-0000-0000000001d5\",\"provider\":\"openai\",\"purpose\":\"cloud_stt\",\"qwen_fallback_claim_id\":null,\"request_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"request_id\":\"00000000-0000-0000-0000-0000000001cf\",\"sanitized_input_commitment\":null,\"session_id\":\"00000000-0000-0000-0000-0000000001d3\",\"subject_id\":\"00000000-0000-0000-0000-0000000001d2\",\"turn_id\":\"00000000-0000-0000-0000-0000000001d4\"}",
+    "RouteAuthorizationRequest": "{\"attempt_id\":\"00000000-0000-0000-0000-0000000001d9\",\"budget_reservation_id\":\"00000000-0000-0000-0000-0000000001e0\",\"consent_receipt_ids\":[\"00000000-0000-0000-0000-0000000001df\"],\"household_id\":\"00000000-0000-0000-0000-0000000001da\",\"max_input_bytes\":1,\"max_input_units\":1,\"maximum_sensitivity\":\"public\",\"model\":\"x\",\"privacy_receipt_id\":\"00000000-0000-0000-0000-0000000001de\",\"provider\":\"openai\",\"purpose\":\"cloud_stt\",\"qwen_fallback_claim_id\":null,\"request_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"request_id\":\"00000000-0000-0000-0000-0000000001d8\",\"sanitized_input_commitment\":null,\"session_id\":\"00000000-0000-0000-0000-0000000001dc\",\"subject_id\":\"00000000-0000-0000-0000-0000000001db\",\"turn_id\":\"00000000-0000-0000-0000-0000000001dd\"}",
+    "RouteConsumption": "{\"attempt_id\":\"00000000-0000-0000-0000-0000000001e2\",\"consumed_at\":\"2026-08-27T00:00:00.000000Z\",\"household_id\":\"00000000-0000-0000-0000-0000000001e3\",\"input_bytes\":0,\"input_units\":0,\"model\":\"x\",\"provider\":\"openai\",\"purpose\":\"cloud_stt\",\"qwen_fallback_claim_id\":null,\"request_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"request_id\":\"00000000-0000-0000-0000-0000000001e1\",\"sanitized_input_commitment\":null,\"session_id\":\"00000000-0000-0000-0000-0000000001e5\",\"subject_id\":\"00000000-0000-0000-0000-0000000001e4\",\"turn_id\":\"00000000-0000-0000-0000-0000000001e6\"}",
     "SanitizedProviderMessage": "{\"content\":\"x\",\"role\":\"system\"}",
-    "SanitizedProviderRequest": "{\"allowed_tools\":[],\"max_output_tokens\":1,\"messages\":[{\"content\":\"x\",\"role\":\"system\"}],\"model\":\"fixture-model\",\"provider\":\"openai\",\"redaction_receipt_id\":\"00000000-0000-0000-0000-0000000001f2\",\"request_id\":\"00000000-0000-0000-0000-0000000001e8\",\"route\":{\"attempt_id\":\"00000000-0000-0000-0000-0000000001e9\",\"authorization_id\":\"00000000-0000-0000-0000-0000000001e7\",\"budget_reservation_id\":\"00000000-0000-0000-0000-0000000001f0\",\"consent_receipt_ids\":[\"00000000-0000-0000-0000-0000000001ef\"],\"expires_at\":\"2026-08-27T00:00:00.000000Z\",\"household_id\":\"00000000-0000-0000-0000-0000000001ea\",\"max_input_bytes\":1,\"max_input_units\":1,\"maximum_sensitivity\":\"public\",\"model\":\"fixture-model\",\"privacy_receipt_id\":\"00000000-0000-0000-0000-0000000001ee\",\"provider\":\"openai\",\"purpose\":\"cloud_reasoning\",\"request_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"request_id\":\"00000000-0000-0000-0000-0000000001e8\",\"session_id\":\"00000000-0000-0000-0000-0000000001ec\",\"subject_id\":\"00000000-0000-0000-0000-0000000001eb\",\"turn_id\":\"00000000-0000-0000-0000-0000000001ed\"},\"store\":false,\"timeout_ms\":1000}",
+    "SanitizedProviderRequest": "{\"allowed_tools\":[],\"max_output_tokens\":1,\"messages\":[{\"content\":\"x\",\"role\":\"system\"}],\"model\":\"fixture-model\",\"provider\":\"openai\",\"redaction_receipt_id\":\"00000000-0000-0000-0000-0000000001f2\",\"request_id\":\"00000000-0000-0000-0000-0000000001e8\",\"route\":{\"attempt_id\":\"00000000-0000-0000-0000-0000000001e9\",\"authorization_id\":\"00000000-0000-0000-0000-0000000001e7\",\"budget_reservation_id\":\"00000000-0000-0000-0000-0000000001f0\",\"consent_receipt_ids\":[\"00000000-0000-0000-0000-0000000001ef\"],\"expires_at\":\"2026-08-27T00:00:00.000000Z\",\"household_id\":\"00000000-0000-0000-0000-0000000001ea\",\"max_input_bytes\":1,\"max_input_units\":1,\"maximum_sensitivity\":\"public\",\"model\":\"fixture-model\",\"privacy_receipt_id\":\"00000000-0000-0000-0000-0000000001ee\",\"provider\":\"openai\",\"purpose\":\"cloud_reasoning\",\"qwen_fallback_claim_id\":null,\"request_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"request_id\":\"00000000-0000-0000-0000-0000000001e8\",\"sanitized_input_commitment\":null,\"session_id\":\"00000000-0000-0000-0000-0000000001ec\",\"subject_id\":\"00000000-0000-0000-0000-0000000001eb\",\"turn_id\":\"00000000-0000-0000-0000-0000000001ed\"},\"store\":false,\"timeout_ms\":1000}",
     "SanitizedToolReference": "{\"registered_name\":\"fixture.item\",\"schema_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"schema_version\":\"1.0\"}"
   },
   "examples": {
@@ -150,12 +150,14 @@
       "privacy_receipt_id": "00000000-0000-0000-0000-0000000001d5",
       "provider": "openai",
       "purpose": "cloud_stt",
+      "qwen_fallback_claim_id": null,
       "request_commitment": {
         "algorithm": "HMAC-SHA-256",
         "key_id": "fixture-v1",
         "value_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
       },
       "request_id": "00000000-0000-0000-0000-0000000001cf",
+      "sanitized_input_commitment": null,
       "session_id": "00000000-0000-0000-0000-0000000001d3",
       "subject_id": "00000000-0000-0000-0000-0000000001d2",
       "turn_id": "00000000-0000-0000-0000-0000000001d4"
@@ -174,12 +176,14 @@
       "privacy_receipt_id": "00000000-0000-0000-0000-0000000001de",
       "provider": "openai",
       "purpose": "cloud_stt",
+      "qwen_fallback_claim_id": null,
       "request_commitment": {
         "algorithm": "HMAC-SHA-256",
         "key_id": "fixture-v1",
         "value_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
       },
       "request_id": "00000000-0000-0000-0000-0000000001d8",
+      "sanitized_input_commitment": null,
       "session_id": "00000000-0000-0000-0000-0000000001dc",
       "subject_id": "00000000-0000-0000-0000-0000000001db",
       "turn_id": "00000000-0000-0000-0000-0000000001dd"
@@ -193,12 +197,14 @@
       "model": "x",
       "provider": "openai",
       "purpose": "cloud_stt",
+      "qwen_fallback_claim_id": null,
       "request_commitment": {
         "algorithm": "HMAC-SHA-256",
         "key_id": "fixture-v1",
         "value_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
       },
       "request_id": "00000000-0000-0000-0000-0000000001e1",
+      "sanitized_input_commitment": null,
       "session_id": "00000000-0000-0000-0000-0000000001e5",
       "subject_id": "00000000-0000-0000-0000-0000000001e4",
       "turn_id": "00000000-0000-0000-0000-0000000001e6"
@@ -236,12 +242,14 @@
         "privacy_receipt_id": "00000000-0000-0000-0000-0000000001ee",
         "provider": "openai",
         "purpose": "cloud_reasoning",
+        "qwen_fallback_claim_id": null,
         "request_commitment": {
           "algorithm": "HMAC-SHA-256",
           "key_id": "fixture-v1",
           "value_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
         },
         "request_id": "00000000-0000-0000-0000-0000000001e8",
+        "sanitized_input_commitment": null,
         "session_id": "00000000-0000-0000-0000-0000000001ec",
         "subject_id": "00000000-0000-0000-0000-0000000001eb",
         "turn_id": "00000000-0000-0000-0000-0000000001ed"

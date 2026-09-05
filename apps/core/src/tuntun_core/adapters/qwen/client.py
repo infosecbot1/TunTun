@@ -23,7 +23,9 @@ from tuntun_contracts.provider import (
     ProviderResponse,
     RouteAuthorization,
     RouteConsumption,
+    SanitizedProviderMessage,
     SanitizedProviderRequest,
+    SanitizedToolReference,
 )
 from tuntun_contracts.qwen import QWEN_MODEL
 from tuntun_core.adapters.keychain.provider import SECRET_IDS, SecretProvider
@@ -224,19 +226,52 @@ def build_qwen_client(
     )
 
 
-def _messages(request: SanitizedProviderRequest) -> list[dict[str, str]]:
-    return [{"role": message.role, "content": message.content} for message in request.messages]
+def _messages(messages: tuple[SanitizedProviderMessage, ...]) -> list[dict[str, str]]:
+    return [{"role": message.role, "content": message.content} for message in messages]
 
 
-def _wire_payload(request: SanitizedProviderRequest) -> tuple[dict[str, object], bytes]:
+def build_qwen_reasoning_wire_request(
+    *,
+    model: str,
+    messages: tuple[SanitizedProviderMessage, ...],
+    allowed_tools: tuple[SanitizedToolReference, ...],
+    max_output_tokens: int,
+    store: bool,
+) -> tuple[dict[str, object], bytes]:
+    if model != QWEN_MODEL:
+        raise ValueError("qwen_model_not_allowed")
+    if (
+        type(messages) is not tuple
+        or not 1 <= len(messages) <= 32
+        or any(type(message) is not SanitizedProviderMessage for message in messages)
+    ):
+        raise TypeError("qwen messages must be an exact non-empty sanitized tuple")
+    if any(message.role == "memory_data" for message in messages):
+        raise PermissionError("qwen_memory_data_forbidden")
+    if type(allowed_tools) is not tuple or allowed_tools:
+        raise ValueError("qwen tools are disabled in Phase 1")
+    if type(max_output_tokens) is not int or not 1 <= max_output_tokens <= 16_384:
+        raise ValueError("qwen max output tokens outside bounds")
+    if store is not False:
+        raise ValueError("qwen store must be false")
     payload: dict[str, object] = {
-        "max_tokens": request.max_output_tokens,
-        "messages": _messages(request),
-        "model": request.model,
+        "max_tokens": max_output_tokens,
+        "messages": _messages(messages),
+        "model": model,
         "response_format": {"type": "json_object"},
         "stream": False,
     }
     return payload, rfc8785.dumps(cast(Rfc8785Value, payload))
+
+
+def _wire_payload(request: SanitizedProviderRequest) -> tuple[dict[str, object], bytes]:
+    return build_qwen_reasoning_wire_request(
+        model=request.model,
+        messages=request.messages,
+        allowed_tools=request.allowed_tools,
+        max_output_tokens=request.max_output_tokens,
+        store=request.store,
+    )
 
 
 def _bounded_response_value(value: object) -> dict[str, object]:
@@ -383,6 +418,8 @@ class QwenClient:
             input_bytes=len(body),
             input_units=sum(len(message.content.encode("utf-8")) for message in request.messages),
             consumed_at=self._clock.now(),
+            sanitized_input_commitment=request.route.sanitized_input_commitment,
+            qwen_fallback_claim_id=request.route.qwen_fallback_claim_id,
         )
 
         async def invoke() -> object:

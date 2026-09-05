@@ -496,6 +496,8 @@ class RecordingRouteAuthorizer:
             budget_reservation_id=request.budget_reservation_id,
             maximum_sensitivity=request.maximum_sensitivity,
             expires_at=self.clock.now() + timedelta(seconds=30),
+            sanitized_input_commitment=request.sanitized_input_commitment,
+            qwen_fallback_claim_id=request.qwen_fallback_claim_id,
         )
 
     async def consume(

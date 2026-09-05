@@ -27,6 +27,8 @@ from tuntun_core.services.providers.qwen_activation import (
 from tuntun_core.services.providers.route_authorization import QwenRouteActivationBindingV1
 from tuntun_core.services.storage_time import utc_storage
 
+from evals.scorers.provider_comparison import QwenEvaluationReportV1
+
 pytest_plugins = ("tests.fixtures.provider_routes",)
 
 _ROOT = b"q" * 32
@@ -53,10 +55,37 @@ def _commit(purpose: str, value: object) -> Commitment:
 
 
 def _evaluation_report_commitment() -> Commitment:
-    return _commit(
-        "qwen.evaluation-report.v1",
-        {"accepted": True, "case_count": 240},
-    )
+    return _evaluation_report().report_commitment
+
+
+def _evaluation_report(**changes: object) -> QwenEvaluationReportV1:
+    body = {
+        "schema_version": "tuntun.qwen-evaluation-report.v1",
+        "manifest_commitment": _commit(
+            "qwen.evaluation-manifest.v1",
+            {"case_count": 240, "corpus_sha256": "a" * 64},
+        ).model_dump(mode="json"),
+        "corpus_sha256": "a" * 64,
+        "candidate_snapshot": "qwen3.7-plus-2026-05-26",
+        "prompt_sha256": "f" * 64,
+        "policy_sha256": "c" * 64,
+        "scorer_sha256": "d" * 64,
+        "case_count": 240,
+        "language_pass_count": 240,
+        "critical_failures": 0,
+        "schema_pass_count": 240,
+        "relevance_delta_sum_micros": 0,
+        "correctness_delta_sum_micros": 0,
+        "personality_delta_sum_micros": 0,
+        "p95_ratio_ppm": 1_000_000,
+        "cost_ratio_ppm": 200_000,
+        "accepted": True,
+        "evaluated_at": (_NOW - timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
+        "expires_at": (_NOW + timedelta(days=1)).isoformat().replace("+00:00", "Z"),
+    }
+    body.update(changes)
+    body["report_commitment"] = _commit("qwen.evaluation-report.v1", body).model_dump(mode="json")
+    return QwenEvaluationReportV1.model_validate_json(rfc8785.dumps(body), strict=True)
 
 
 def _parse_probe(**changes: object) -> QwenWorkspaceProbeReceiptV1:
@@ -163,9 +192,9 @@ def _evaluation_report_receipt(
         "expires_at": authority.evaluation_report_expires_at.isoformat().replace("+00:00", "Z"),
     }
     body.update(changes)
-    body["receipt_commitment"] = _commit(
-        "qwen.evaluation-report-receipt.v1", body
-    ).model_dump(mode="json")
+    body["receipt_commitment"] = _commit("qwen.evaluation-report-receipt.v1", body).model_dump(
+        mode="json"
+    )
     return QwenEvaluationReportReceiptV1.model_validate_json(rfc8785.dumps(body), strict=True)
 
 
@@ -277,7 +306,7 @@ def qwen_material_verifier() -> QwenActivationMaterialVerifier:
             )
         ),
         evaluation_reports=SimpleNamespace(
-            require_current_exact=lambda _authority, _now: _evaluation_report_commitment()
+            require_current_exact=lambda _authority, _now: _evaluation_report()
         ),
     )
 
@@ -383,7 +412,7 @@ def test_future_dated_qwen_workspace_probe_is_not_current(
             require_current_exact=lambda _authority, _now: future_probe
         ),
         evaluation_reports=SimpleNamespace(
-            require_current_exact=lambda _authority, _now: _evaluation_report_commitment()
+            require_current_exact=lambda _authority, _now: _evaluation_report()
         ),
     )
 
@@ -396,36 +425,75 @@ async def test_sql_evaluation_report_store_requires_current_signed_report(
     route_uow_factory: AsyncUnitOfWorkFactory,
 ) -> None:
     authority = _parse_authority()
-    receipt = _evaluation_report_receipt(authority)
+    report = _evaluation_report()
     async with route_uow_factory() as uow:
         await uow.run_sync(
             lambda transaction: SqlQwenEvaluationReportStore(
                 transaction,
                 commitment_root=_ROOT,
-            ).put_current_exact(receipt, _NOW)
+            ).put_current_exact(report, _NOW)
         )
         await uow.commit()
 
     async with route_uow_factory() as uow:
-        current = await uow.run_sync(
-            lambda transaction: SqlQwenEvaluationReportStore(
-                transaction,
-                commitment_root=_ROOT,
-            ).require_current_exact(authority, _NOW)
+        current_raw = await uow.run_sync(
+            lambda transaction: canonical_bytes(
+                SqlQwenEvaluationReportStore(
+                    transaction,
+                    commitment_root=_ROOT,
+                ).require_current_exact(authority, _NOW)
+            ).decode("utf-8")
         )
-        assert current == authority.evaluation_report_commitment
+        current = QwenEvaluationReportV1.model_validate_json(current_raw, strict=True)
+        assert current.report_commitment == authority.evaluation_report_commitment
         await uow.rollback()
 
     async with route_uow_factory() as uow:
         await uow.run_sync(
-            lambda transaction: transaction.exec_driver_sql(
-                "UPDATE runtime_settings SET value_json=replace(value_json,?,?) WHERE key=?",
-                (
-                    '"prompt_version":"qwen-eval-prompt-v1"',
-                    '"prompt_version":"qwen-eval-prompt-old"',
-                    "provider.qwen.evaluation-report.current",
-                ),
-            ).rowcount
+            lambda transaction: (
+                transaction.exec_driver_sql(
+                    "UPDATE runtime_settings SET value_json=replace(value_json,?,?) WHERE key=?",
+                    (
+                        f'"prompt_sha256":"{authority.evaluation_prompt_sha256}"',
+                        f'"prompt_sha256":"{"0" * 64}"',
+                        "provider.qwen.evaluation-report.current",
+                    ),
+                ).rowcount
+            )
+        )
+        await uow.commit()
+
+    async with route_uow_factory() as uow:
+        with pytest.raises(PermissionError, match="qwen_evaluation_report_not_current"):
+            await uow.run_sync(
+                lambda transaction: SqlQwenEvaluationReportStore(
+                    transaction,
+                    commitment_root=_ROOT,
+                ).require_current_exact(authority, _NOW)
+            )
+        await uow.rollback()
+
+
+@pytest.mark.asyncio
+async def test_sql_evaluation_report_store_rejects_legacy_receipt_without_full_report_body(
+    route_uow_factory: AsyncUnitOfWorkFactory,
+) -> None:
+    authority = _parse_authority()
+    receipt = _evaluation_report_receipt(authority)
+    timestamp = _NOW.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    async with route_uow_factory() as uow:
+        await uow.run_sync(
+            lambda transaction: (
+                transaction.exec_driver_sql(
+                    "INSERT INTO runtime_settings(key,value_json,version,updated_at) "
+                    "VALUES(?,?,1,?)",
+                    (
+                        "provider.qwen.evaluation-report.current",
+                        canonical_bytes(receipt).decode("utf-8"),
+                        timestamp,
+                    ),
+                ).rowcount
+            )
         )
         await uow.commit()
 
@@ -444,10 +512,8 @@ async def test_sql_evaluation_report_store_requires_current_signed_report(
 async def test_sql_evaluation_report_store_rejects_future_dated_report_receipt(
     route_uow_factory: AsyncUnitOfWorkFactory,
 ) -> None:
-    authority = _parse_authority()
-    receipt = _evaluation_report_receipt(
-        authority,
-        issued_at=(_NOW + timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
+    report = _evaluation_report(
+        evaluated_at=(_NOW + timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
     )
 
     async with route_uow_factory() as uow:
@@ -456,7 +522,7 @@ async def test_sql_evaluation_report_store_rejects_future_dated_report_receipt(
                 lambda transaction: SqlQwenEvaluationReportStore(
                     transaction,
                     commitment_root=_ROOT,
-                ).put_current_exact(receipt, _NOW)
+                ).put_current_exact(report, _NOW)
             )
         await uow.rollback()
 
@@ -470,7 +536,7 @@ async def test_sql_activation_store_commissions_and_requires_current_authority_i
         receipt_id=str(authority.workspace_probe_receipt_id),
         generation=authority.workspace_probe_generation,
     )
-    report = _evaluation_report_receipt(authority)
+    report = _evaluation_report()
     store = SqlQwenActivationStore(
         commitment_root=_ROOT,
         key_id=_KEY_ID,
@@ -693,7 +759,7 @@ def test_stale_or_substituted_qwen_activation_material_denies_before_transport(
         key_id=_KEY_ID,
         workspace_probes=workspace_probes,
         evaluation_reports=SimpleNamespace(
-            require_current_exact=lambda _authority, _now: _evaluation_report_commitment()
+            require_current_exact=lambda _authority, _now: _evaluation_report()
         ),
     )
     with pytest.raises(PermissionError, match="qwen_activation_material_not_current"):

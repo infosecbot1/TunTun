@@ -24,6 +24,7 @@ from tuntun_core.adapters.qwen.client import (
     BoundedQwenHttpTransport,
     KeychainQwenCredentialProvider,
     QwenClient,
+    build_qwen_reasoning_wire_request,
     build_qwen_transport,
 )
 from tuntun_core.services.providers.gateway import ProviderUsageObservation
@@ -101,21 +102,29 @@ def verified_qwen_material() -> VerifiedQwenActivationMaterial:
     )
 
 
-@pytest.fixture
-def qwen_request() -> SanitizedProviderRequest:
-    messages = (
-        SanitizedProviderMessage(role="system", content="Answer as JSON."),
-        SanitizedProviderMessage(role="user", content="Synthetic public question."),
-    )
-    body = canonical_mapping_bytes(
-        {
-            "max_tokens": 256,
-            "messages": [message.model_dump(mode="json") for message in messages],
-            "model": "qwen3.7-plus",
-            "response_format": {"type": "json_object"},
-            "stream": False,
-        }
-    )
+def _qwen_request_with_messages(
+    messages: tuple[SanitizedProviderMessage, ...],
+    *,
+    allow_forbidden_memory_route_commitment: bool = False,
+) -> SanitizedProviderRequest:
+    if allow_forbidden_memory_route_commitment:
+        body = canonical_mapping_bytes(
+            {
+                "max_tokens": 256,
+                "messages": [message.model_dump(mode="json") for message in messages],
+                "model": "qwen3.7-plus",
+                "response_format": {"type": "json_object"},
+                "stream": False,
+            }
+        )
+    else:
+        _, body = build_qwen_reasoning_wire_request(
+            model="qwen3.7-plus",
+            messages=messages,
+            allowed_tools=(),
+            max_output_tokens=256,
+            store=False,
+        )
     request_id = uuid4()
     attempt_id = uuid4()
     route = RouteAuthorization(
@@ -137,6 +146,8 @@ def qwen_request() -> SanitizedProviderRequest:
         budget_reservation_id=uuid4(),
         maximum_sensitivity=Sensitivity.HOUSEHOLD,
         expires_at=_NOW + timedelta(seconds=30),
+        sanitized_input_commitment=_commitment("shared-sanitized-input"),
+        qwen_fallback_claim_id=uuid4(),
     )
     return SanitizedProviderRequest(
         request_id=request_id,
@@ -148,6 +159,16 @@ def qwen_request() -> SanitizedProviderRequest:
         redaction_receipt_id=uuid4(),
         route=route,
         timeout_ms=30_000,
+    )
+
+
+@pytest.fixture
+def qwen_request() -> SanitizedProviderRequest:
+    return _qwen_request_with_messages(
+        (
+            SanitizedProviderMessage(role="system", content="Answer as JSON."),
+            SanitizedProviderMessage(role="user", content="Synthetic public question."),
+        )
     )
 
 
@@ -241,6 +262,29 @@ async def test_gateway_rejection_prevents_every_qwen_sdk_send(
     client = QwenClient(transport, RejectingGateway(), _ROOT, Clock(), verified_qwen_material)
     with pytest.raises(PermissionError, match="route_not_consumed"):
         await client.complete(qwen_request)
+    assert transport.calls == []
+
+
+@pytest.mark.asyncio
+async def test_qwen_adapter_rejects_memory_data_even_with_valid_qwen_route(
+    verified_qwen_material,
+) -> None:
+    request = _qwen_request_with_messages(
+        (
+            SanitizedProviderMessage(role="system", content="Answer as JSON."),
+            SanitizedProviderMessage(role="memory_data", content="Synthetic private preference."),
+            SanitizedProviderMessage(role="user", content="Synthetic public question."),
+        ),
+        allow_forbidden_memory_route_commitment=True,
+    )
+    transport = FakeTransport()
+    gateway = PersistingGateway()
+    client = QwenClient(transport, gateway, _ROOT, Clock(), verified_qwen_material)
+
+    with pytest.raises(PermissionError, match="qwen_memory_data_forbidden"):
+        await client.complete(request)
+
+    assert gateway.network_calls == 0
     assert transport.calls == []
 
 

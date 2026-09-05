@@ -59,7 +59,11 @@ class ProviderCallRepository:
                     db,
                     receipt_id=redaction_receipt_id,
                     purpose=route.purpose,
-                    output_commitment=consumption.request_commitment,
+                    output_commitment=(
+                        consumption.sanitized_input_commitment
+                        if consumption.sanitized_input_commitment is not None
+                        else consumption.request_commitment
+                    ),
                     maximum_sensitivity=route.maximum_sensitivity,
                 )
             changed = db.exec_driver_sql(
