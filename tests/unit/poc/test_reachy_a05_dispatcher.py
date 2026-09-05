@@ -31,7 +31,7 @@ from tuntun_core.adapters.reachy.commissioning import (  # type: ignore[import-u
 )
 
 import scripts.reachy_a05_forced_dispatcher as dispatcher
-from scripts.build_reachy_a05_bundle import build_reachy_a05_bundle
+from scripts.build_reachy_a05_bundle import LAUNCHER_BYTES, build_reachy_a05_bundle
 
 PREFIX = Struct(">I")
 COMMISSIONING_ID = UUID("60000000-0000-4000-8000-000000000001")
@@ -337,6 +337,14 @@ def test_builder_stage_payload_is_directly_dispatchable_by_real_dispatcher(
             str(TURN_ID),
             "--input-mode",
             "reachy_local",
+            "--state-generation",
+            "3",
+            "--active-bundle-sha256",
+            bundle.bundle_sha256,
+            "--executable-path",
+            str(root / "generations" / bundle.bundle_sha256 / "bin" / "python"),
+            "--executable-sha256",
+            hashlib.sha256(LAUNCHER_BYTES).hexdigest(),
         )
     ]
 
@@ -1224,6 +1232,14 @@ def test_run_ptt_returns_ready_frame_then_execs_only_validated_active_generation
             str(TURN_ID),
             "--input-mode",
             "reachy_local",
+            "--state-generation",
+            "3",
+            "--active-bundle-sha256",
+            bundle_sha256,
+            "--executable-path",
+            str(root / "generations" / bundle_sha256 / "bin" / "python"),
+            "--executable-sha256",
+            _digest(b"#!/usr/bin/env python3\n"),
         )
     ]
 

@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import json
 import os
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -24,6 +25,12 @@ from tests.fixtures.reachy_a05_commissioning import (
 
 TURN_ID = UUID("63000000-0000-4000-8000-000000000001")
 NOW = datetime(2026, 8, 31, 8, 1, tzinfo=UTC)
+ACTIVE_BUNDLE_SHA256 = "b" * 64
+EXECUTABLE_RAW = b"#!/usr/bin/env python3\n"
+EXECUTABLE_SHA256 = "d682cbdb4c8b07518bf486c58990fc391783aa20a916bfb27ad211eb1d5c3642"
+REMOTE_ROOT = "/home/owner/.local/share/tuntun/reachy-a05"
+EXECUTABLE_PATH = f"{REMOTE_ROOT}/generations/{ACTIVE_BUNDLE_SHA256}/bin/python"
+FUTURE_EXPIRY = datetime(2099, 1, 1, tzinfo=UTC)
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,19 +177,64 @@ class _SessionDouble:
         return self.outcome
 
 
+class _NeverCompletingSessionDouble:
+    def __init__(self, events: list[str]) -> None:
+        self.events = events
+
+    async def run(self) -> PttSessionOutcome:
+        self.events.append("session.run")
+        await asyncio.Event().wait()
+        raise AssertionError("session should be bounded by deployment expiry")
+
+
+class _BlockingCleanupSdkDouble:
+    def __init__(self, events: list[str], release_cleanup: asyncio.Event | None = None) -> None:
+        self.events = events
+        self.media = _MediaDouble()
+        self.release_cleanup = release_cleanup
+        self.cleanup_started = asyncio.Event()
+
+    async def qualify_for_ptt(self, *, input_mode: PttInputMode) -> None:
+        del input_mode
+        self.events.append("qualify")
+
+    async def cleanup_once(self) -> object:
+        from tuntun_edge.adapters.reachy.local_sdk import ReachyLocalCleanupReceipt
+
+        self.events.append("cleanup-start")
+        self.cleanup_started.set()
+        if self.release_cleanup is None:
+            await asyncio.Event().wait()
+        else:
+            await self.release_cleanup.wait()
+        self.events.append("cleanup-finish")
+        return ReachyLocalCleanupReceipt(
+            new_capture_rejected=True,
+            recording_stopped=True,
+            playback_stopped=True,
+            motion_stopped=True,
+            audio_reactive_disabled=True,
+            owned_buffers_cleared=True,
+        )
+
+
 def _write_remote_state(
     root: Path,
     *,
     status: object,
     input_mode: PttInputMode = PttInputMode.CORE_TERMINAL_TOGGLE,
+    state_generation: int = 3,
+    active_bundle_sha256: str = ACTIVE_BUNDLE_SHA256,
+    issued_at: datetime = datetime(2026, 8, 31, 8, 0, tzinfo=UTC),
+    expires_at: datetime | None = None,
 ) -> None:
     root.mkdir(parents=True)
     os.chmod(root, 0o700)
     remote_home = root.parents[3]
     deployment = deployment_for_status(
-        generation=3,
+        generation=state_generation,
         status=status,
-        issued_at=datetime(2026, 8, 31, 8, 0, tzinfo=UTC),
+        issued_at=issued_at,
         ptt_input_mode=input_mode,
     )
     deployment = deployment.model_copy(
@@ -190,6 +242,8 @@ def _write_remote_state(
             "remote_home": remote_home.as_posix(),
             "remote_root": root.as_posix(),
             "dispatcher_path": (f"{root.as_posix()}/bootstrap/reachy_a05_forced_dispatcher.py"),
+            "active_bundle_sha256": active_bundle_sha256,
+            **({} if expires_at is None else {"expires_at": expires_at}),
         }
     )
     state = valid_remote_state(deployment=deployment)
@@ -198,18 +252,145 @@ def _write_remote_state(
     os.chmod(path, 0o600)
 
 
+def _write_active_generation(
+    root: Path,
+    *,
+    bundle_sha256: str = ACTIVE_BUNDLE_SHA256,
+    executable_raw: bytes = EXECUTABLE_RAW,
+) -> str:
+    executable_sha256 = hashlib.sha256(executable_raw).hexdigest()
+    manifest = {
+        "schema_version": "tuntun.reachy-a05-bundle-manifest.v1",
+        "entrypoint": ["bin/python", "-m", "tuntun_edge.cli.ptt"],
+        "artifacts": [
+            {
+                "path": "bin/python",
+                "size": len(executable_raw),
+                "sha256": executable_sha256,
+                "executable": True,
+            },
+            {
+                "path": "tuntun_edge/cli/ptt.py",
+                "size": 18,
+                "sha256": "a" * 64,
+                "executable": False,
+            },
+        ],
+    }
+    generation = root / "generations" / bundle_sha256
+    (generation / "bin").mkdir(parents=True)
+    (generation / "tuntun_edge" / "cli").mkdir(parents=True)
+    os.chmod(root / "generations", 0o700)
+    os.chmod(generation, 0o700)
+    os.chmod(generation / "bin", 0o700)
+    os.chmod(generation / "tuntun_edge", 0o700)
+    os.chmod(generation / "tuntun_edge" / "cli", 0o700)
+    executable = generation / "bin" / "python"
+    executable.write_bytes(executable_raw)
+    os.chmod(executable, 0o700)
+    module = generation / "tuntun_edge" / "cli" / "ptt.py"
+    module.write_bytes(b"def main(): pass\n")
+    os.chmod(module, 0o600)
+    manifest_path = generation / "manifest.json"
+    manifest_path.write_bytes(
+        json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    )
+    os.chmod(manifest_path, 0o600)
+    return (generation / "bin" / "python").as_posix()
+
+
+def _bound_private_args(
+    *,
+    turn_id: UUID = TURN_ID,
+    input_mode: PttInputMode = PttInputMode.CORE_TERMINAL_TOGGLE,
+    state_generation: int = 3,
+    active_bundle_sha256: str = ACTIVE_BUNDLE_SHA256,
+    executable_path: str = EXECUTABLE_PATH,
+    executable_sha256: str = EXECUTABLE_SHA256,
+) -> list[str]:
+    return [
+        "--turn-id",
+        str(turn_id),
+        "--input-mode",
+        input_mode.value,
+        "--state-generation",
+        str(state_generation),
+        "--active-bundle-sha256",
+        active_bundle_sha256,
+        "--executable-path",
+        executable_path,
+        "--executable-sha256",
+        executable_sha256,
+    ]
+
+
+def _active_deployment(
+    *,
+    state_generation: int = 3,
+    active_bundle_sha256: str = ACTIVE_BUNDLE_SHA256,
+    input_mode: PttInputMode = PttInputMode.CORE_TERMINAL_TOGGLE,
+    expires_at: datetime = FUTURE_EXPIRY,
+    remote_root: str = REMOTE_ROOT,
+    executable_path: str | None = None,
+    executable_sha256: str = EXECUTABLE_SHA256,
+) -> Any:
+    from tuntun_edge.bootstrap.ptt import ActiveReachyPttDeployment
+
+    return ActiveReachyPttDeployment(
+        state_generation=state_generation,
+        active_bundle_sha256=active_bundle_sha256,
+        input_mode=input_mode,
+        runtime=valid_runtime(),
+        expires_at=expires_at,
+        remote_root=remote_root,
+        executable_path=(
+            f"{remote_root}/generations/{active_bundle_sha256}/bin/python"
+            if executable_path is None
+            else executable_path
+        ),
+        executable_sha256=executable_sha256,
+    )
+
+
+def _bound_invocation(
+    *,
+    turn_id: UUID = TURN_ID,
+    input_mode: PttInputMode = PttInputMode.CORE_TERMINAL_TOGGLE,
+    state_generation: int = 3,
+    active_bundle_sha256: str = ACTIVE_BUNDLE_SHA256,
+    executable_path: str = EXECUTABLE_PATH,
+    executable_sha256: str = EXECUTABLE_SHA256,
+) -> Any:
+    from tuntun_edge.bootstrap.ptt import parse_private_invocation
+
+    return parse_private_invocation(
+        _bound_private_args(
+            turn_id=turn_id,
+            input_mode=input_mode,
+            state_generation=state_generation,
+            active_bundle_sha256=active_bundle_sha256,
+            executable_path=executable_path,
+            executable_sha256=executable_sha256,
+        )
+    )
+
+
 def test_state_reader_accepts_only_active_owner_canonical_remote_state(tmp_path: Path) -> None:
     from tuntun_core.adapters.reachy.commissioning import ReachyA05StateStatus
     from tuntun_edge.bootstrap.ptt import ActiveReachyPttStateReader
 
     root = tmp_path / "home" / ".local" / "share" / "tuntun" / "reachy-a05"
     _write_remote_state(root, status=ReachyA05StateStatus.ACTIVE)
+    executable_path = _write_active_generation(root)
 
     deployment = ActiveReachyPttStateReader(root=root, now=lambda: NOW).read()
 
     assert deployment.state_generation == 3
+    assert deployment.active_bundle_sha256 == ACTIVE_BUNDLE_SHA256
     assert deployment.input_mode is PttInputMode.CORE_TERMINAL_TOGGLE
     assert deployment.runtime == valid_runtime()
+    assert deployment.executable_path == executable_path
+    assert deployment.executable_sha256 == EXECUTABLE_SHA256
 
 
 @pytest.mark.parametrize(
@@ -249,7 +430,6 @@ async def test_entrypoint_requires_hardware_opt_in_before_state_or_capture() -> 
     from tuntun_edge.bootstrap.ptt import (
         ProductionReachyPttEntrypoint,
         ReachyProductionPttError,
-        ReachyPttInvocation,
     )
 
     events: list[str] = []
@@ -262,12 +442,7 @@ async def test_entrypoint_requires_hardware_opt_in_before_state_or_capture() -> 
     )
 
     with pytest.raises(ReachyProductionPttError, match="^reachy-ptt-rejected$"):
-        await entrypoint.run(
-            ReachyPttInvocation(
-                turn_id=TURN_ID,
-                input_mode=PttInputMode.CORE_TERMINAL_TOGGLE,
-            )
-        )
+        await entrypoint.run(_bound_invocation())
 
     assert events == []
 
@@ -280,7 +455,6 @@ async def test_entrypoint_does_not_probe_default_state_root_before_hardware_opt_
     from tuntun_edge.bootstrap.ptt import (
         ProductionReachyPttEntrypoint,
         ReachyProductionPttError,
-        ReachyPttInvocation,
     )
 
     events: list[str] = []
@@ -293,12 +467,7 @@ async def test_entrypoint_does_not_probe_default_state_root_before_hardware_opt_
     entrypoint = ProductionReachyPttEntrypoint(environ={})
 
     with pytest.raises(ReachyProductionPttError, match="^reachy-ptt-rejected$"):
-        await entrypoint.run(
-            ReachyPttInvocation(
-                turn_id=TURN_ID,
-                input_mode=PttInputMode.CORE_TERMINAL_TOGGLE,
-            )
-        )
+        await entrypoint.run(_bound_invocation())
 
     assert events == []
 
@@ -310,17 +479,12 @@ async def test_entrypoint_qualifies_sdk_media_transport_and_cleans_once_on_succe
         ActiveReachyPttDeployment,
         ProductionReachyPttEntrypoint,
         ReachyInputPorts,
-        ReachyPttInvocation,
     )
 
     events: list[str] = []
     media = _MediaDouble()
     backend = _SdkBackendDouble(events)
-    deployment = ActiveReachyPttDeployment(
-        state_generation=3,
-        input_mode=PttInputMode.REACHY_LOCAL,
-        runtime=valid_runtime(),
-    )
+    deployment = _active_deployment(input_mode=PttInputMode.REACHY_LOCAL)
 
     def sdk_factory(_deployment: ActiveReachyPttDeployment) -> ReachyLocalSdkAdapter:
         events.append("sdk_factory")
@@ -352,9 +516,7 @@ async def test_entrypoint_qualifies_sdk_media_transport_and_cleans_once_on_succe
         session_factory=session_factory,
     )
 
-    outcome = await entrypoint.run(
-        ReachyPttInvocation(turn_id=TURN_ID, input_mode=PttInputMode.REACHY_LOCAL)
-    )
+    outcome = await entrypoint.run(_bound_invocation(input_mode=PttInputMode.REACHY_LOCAL))
 
     assert outcome is PttSessionOutcome.COMPLETED
     assert events == [
@@ -379,18 +541,12 @@ async def test_entrypoint_qualifies_sdk_media_transport_and_cleans_once_on_succe
 async def test_entrypoint_rejects_incomplete_sdk_cleanup_receipt() -> None:
     from tuntun_edge.adapters.reachy.local_sdk import ReachyLocalSdkAdapter
     from tuntun_edge.bootstrap.ptt import (
-        ActiveReachyPttDeployment,
         ProductionReachyPttEntrypoint,
         ReachyProductionPttError,
-        ReachyPttInvocation,
     )
 
     events: list[str] = []
-    deployment = ActiveReachyPttDeployment(
-        state_generation=3,
-        input_mode=PttInputMode.CORE_TERMINAL_TOGGLE,
-        runtime=valid_runtime(),
-    )
+    deployment = _active_deployment()
     adapter = ReachyLocalSdkAdapter(
         _SdkBackendDouble(events, cleanup_complete=False),
         expected_runtime=deployment.runtime,
@@ -405,12 +561,7 @@ async def test_entrypoint_rejects_incomplete_sdk_cleanup_receipt() -> None:
     )
 
     with pytest.raises(ReachyProductionPttError, match="^reachy-ptt-rejected$"):
-        await entrypoint.run(
-            ReachyPttInvocation(
-                turn_id=TURN_ID,
-                input_mode=PttInputMode.CORE_TERMINAL_TOGGLE,
-            )
-        )
+        await entrypoint.run(_bound_invocation())
 
     receipt = await adapter.cleanup_once()
     assert receipt.complete is False
@@ -421,19 +572,13 @@ async def test_entrypoint_rejects_incomplete_sdk_cleanup_receipt() -> None:
 async def test_entrypoint_cleans_once_when_session_is_cancelled() -> None:
     from tuntun_edge.adapters.reachy.local_sdk import ReachyLocalSdkAdapter
     from tuntun_edge.bootstrap.ptt import (
-        ActiveReachyPttDeployment,
         ProductionReachyPttEntrypoint,
-        ReachyPttInvocation,
     )
 
     events: list[str] = []
     media = _MediaDouble()
     backend = _SdkBackendDouble(events)
-    deployment = ActiveReachyPttDeployment(
-        state_generation=3,
-        input_mode=PttInputMode.CORE_TERMINAL_TOGGLE,
-        runtime=valid_runtime(),
-    )
+    deployment = _active_deployment()
 
     entrypoint = ProductionReachyPttEntrypoint(
         environ={"TUNTUN_ALLOW_REACHY_HARDWARE": "1"},
@@ -448,12 +593,7 @@ async def test_entrypoint_cleans_once_when_session_is_cancelled() -> None:
     )
 
     with pytest.raises(asyncio.CancelledError):
-        await entrypoint.run(
-            ReachyPttInvocation(
-                turn_id=TURN_ID,
-                input_mode=PttInputMode.CORE_TERMINAL_TOGGLE,
-            )
-        )
+        await entrypoint.run(_bound_invocation())
 
     assert events.count("session.run") == 1
     assert events.count("reject_new_capture") == 1
@@ -461,23 +601,81 @@ async def test_entrypoint_cleans_once_when_session_is_cancelled() -> None:
 
 
 @pytest.mark.asyncio
+async def test_entrypoint_preserves_caller_cancellation_after_in_flight_cleanup_finishes() -> None:
+    from tuntun_edge.bootstrap.ptt import (
+        ProductionReachyPttEntrypoint,
+    )
+
+    events: list[str] = []
+    cleanup_release = asyncio.Event()
+    sdk = _BlockingCleanupSdkDouble(events, release_cleanup=cleanup_release)
+    deployment = _active_deployment()
+    entrypoint = ProductionReachyPttEntrypoint(
+        environ={"TUNTUN_ALLOW_REACHY_HARDWARE": "1"},
+        state_reader=lambda: deployment,
+        sdk_factory=lambda _deployment: sdk,
+        transport_factory=lambda: _TransportDouble(events),
+        session_factory=lambda **_kwargs: _SessionDouble(events),
+    )
+
+    task = asyncio.create_task(entrypoint.run(_bound_invocation()))
+    await asyncio.wait_for(sdk.cleanup_started.wait(), timeout=0.2)
+    task.cancel()
+    cleanup_release.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=0.5)
+
+    assert events == ["qualify", "session.run", "cleanup-start", "cleanup-finish"]
+
+
+@pytest.mark.asyncio
+async def test_entrypoint_bounds_hanging_cleanup_and_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tuntun_edge.bootstrap import ptt as ptt_bootstrap
+    from tuntun_edge.bootstrap.ptt import (
+        ProductionReachyPttEntrypoint,
+        ReachyProductionPttError,
+    )
+
+    events: list[str] = []
+    sdk = _BlockingCleanupSdkDouble(events, release_cleanup=None)
+    deployment = _active_deployment()
+    monkeypatch.setattr(ptt_bootstrap, "ENTRYPOINT_CLEANUP_TIMEOUT_SECONDS", 0.01, raising=False)
+    entrypoint = ProductionReachyPttEntrypoint(
+        environ={"TUNTUN_ALLOW_REACHY_HARDWARE": "1"},
+        state_reader=lambda: deployment,
+        sdk_factory=lambda _deployment: sdk,
+        transport_factory=lambda: _TransportDouble(events),
+        session_factory=lambda **_kwargs: _SessionDouble(events),
+    )
+
+    task = asyncio.create_task(entrypoint.run(_bound_invocation()))
+    try:
+        await asyncio.wait_for(sdk.cleanup_started.wait(), timeout=0.2)
+        await asyncio.sleep(0.05)
+        assert task.done()
+        with pytest.raises(ReachyProductionPttError, match="^reachy-ptt-rejected$"):
+            await task
+    finally:
+        task.cancel()
+
+    assert events == ["qualify", "session.run", "cleanup-start"]
+
+
+@pytest.mark.asyncio
 async def test_entrypoint_closes_transport_if_session_construction_fails() -> None:
     from tuntun_edge.adapters.reachy.local_sdk import ReachyLocalSdkAdapter
     from tuntun_edge.bootstrap.ptt import (
-        ActiveReachyPttDeployment,
         ProductionReachyPttEntrypoint,
         ReachyProductionPttError,
-        ReachyPttInvocation,
     )
 
     events: list[str] = []
     media = _MediaDouble()
     backend = _SdkBackendDouble(events)
-    deployment = ActiveReachyPttDeployment(
-        state_generation=3,
-        input_mode=PttInputMode.CORE_TERMINAL_TOGGLE,
-        runtime=valid_runtime(),
-    )
+    deployment = _active_deployment()
 
     def session_factory(**_kwargs: Any) -> _SessionDouble:
         events.append("session_factory")
@@ -496,12 +694,7 @@ async def test_entrypoint_closes_transport_if_session_construction_fails() -> No
     )
 
     with pytest.raises(ReachyProductionPttError, match="^reachy-ptt-rejected$"):
-        await entrypoint.run(
-            ReachyPttInvocation(
-                turn_id=TURN_ID,
-                input_mode=PttInputMode.CORE_TERMINAL_TOGGLE,
-            )
-        )
+        await entrypoint.run(_bound_invocation())
 
     assert events.count("session_factory") == 1
     assert events.count("transport.close") == 1
@@ -513,20 +706,14 @@ async def test_entrypoint_closes_transport_if_session_construction_fails() -> No
 async def test_entrypoint_rejects_non_async_transport_before_session_construction() -> None:
     from tuntun_edge.adapters.reachy.local_sdk import ReachyLocalSdkAdapter
     from tuntun_edge.bootstrap.ptt import (
-        ActiveReachyPttDeployment,
         ProductionReachyPttEntrypoint,
         ReachyProductionPttError,
-        ReachyPttInvocation,
     )
 
     events: list[str] = []
     media = _MediaDouble()
     backend = _SdkBackendDouble(events)
-    deployment = ActiveReachyPttDeployment(
-        state_generation=3,
-        input_mode=PttInputMode.CORE_TERMINAL_TOGGLE,
-        runtime=valid_runtime(),
-    )
+    deployment = _active_deployment()
 
     entrypoint = ProductionReachyPttEntrypoint(
         environ={"TUNTUN_ALLOW_REACHY_HARDWARE": "1"},
@@ -541,12 +728,7 @@ async def test_entrypoint_rejects_non_async_transport_before_session_constructio
     )
 
     with pytest.raises(ReachyProductionPttError, match="^reachy-ptt-rejected$"):
-        await entrypoint.run(
-            ReachyPttInvocation(
-                turn_id=TURN_ID,
-                input_mode=PttInputMode.CORE_TERMINAL_TOGGLE,
-            )
-        )
+        await entrypoint.run(_bound_invocation())
 
     assert events.count("session_factory") == 0
     assert events.count("reject_new_capture") == 1
@@ -564,6 +746,212 @@ def test_private_dispatcher_invocation_rejects_missing_context_with_generic_stde
 
     assert code == 70
     assert stderr.getvalue() == "reachy-ptt-rejected\n"
+
+
+def test_private_dispatcher_invocation_rejects_legacy_unbound_args() -> None:
+    from tuntun_edge.bootstrap.ptt import ReachyProductionPttError, parse_private_invocation
+
+    with pytest.raises(ReachyProductionPttError, match="^reachy-ptt-rejected$"):
+        parse_private_invocation(
+            [
+                "--turn-id",
+                str(TURN_ID),
+                "--input-mode",
+                PttInputMode.CORE_TERMINAL_TOGGLE.value,
+            ]
+        )
+
+
+def test_private_dispatcher_invocation_parses_exact_bound_context() -> None:
+    from tuntun_edge.bootstrap.ptt import parse_private_invocation
+
+    invocation = parse_private_invocation(_bound_private_args())
+
+    assert invocation.turn_id == TURN_ID
+    assert invocation.input_mode is PttInputMode.CORE_TERMINAL_TOGGLE
+    assert invocation.state_generation == 3
+    assert invocation.active_bundle_sha256 == ACTIVE_BUNDLE_SHA256
+    assert invocation.executable_path == EXECUTABLE_PATH
+    assert invocation.executable_sha256 == EXECUTABLE_SHA256
+
+
+@pytest.mark.asyncio
+async def test_entrypoint_rejects_state_generation_substitution_before_sdk() -> None:
+    from tuntun_edge.bootstrap.ptt import (
+        ProductionReachyPttEntrypoint,
+        ReachyProductionPttError,
+        parse_private_invocation,
+    )
+
+    events: list[str] = []
+    deployment = _active_deployment(state_generation=4)
+    entrypoint = ProductionReachyPttEntrypoint(
+        environ={"TUNTUN_ALLOW_REACHY_HARDWARE": "1"},
+        state_reader=lambda: deployment,
+        sdk_factory=lambda _deployment: events.append("sdk_factory"),
+    )
+
+    with pytest.raises(ReachyProductionPttError, match="^reachy-ptt-rejected$"):
+        await entrypoint.run(parse_private_invocation(_bound_private_args(state_generation=3)))
+
+    assert events == []
+
+
+@pytest.mark.asyncio
+async def test_entrypoint_revalidates_bound_state_before_physical_activation() -> None:
+    from tuntun_edge.bootstrap.ptt import (
+        ActiveReachyPttDeployment,
+        ProductionReachyPttEntrypoint,
+        ReachyProductionPttError,
+        parse_private_invocation,
+    )
+
+    events: list[str] = []
+    deployments = [
+        _active_deployment(),
+        _active_deployment(
+            state_generation=4,
+            active_bundle_sha256="c" * 64,
+        ),
+    ]
+
+    def state_reader() -> ActiveReachyPttDeployment:
+        events.append("state_reader")
+        return deployments.pop(0)
+
+    entrypoint = ProductionReachyPttEntrypoint(
+        environ={"TUNTUN_ALLOW_REACHY_HARDWARE": "1"},
+        state_reader=state_reader,
+        sdk_factory=lambda _deployment: events.append("sdk_factory"),
+    )
+
+    with pytest.raises(ReachyProductionPttError, match="^reachy-ptt-rejected$"):
+        await entrypoint.run(parse_private_invocation(_bound_private_args()))
+
+    assert events == ["state_reader", "state_reader"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "private_args",
+    (
+        _bound_private_args(active_bundle_sha256="c" * 64),
+        _bound_private_args(
+            executable_path=(
+                f"{REMOTE_ROOT}/generations/{ACTIVE_BUNDLE_SHA256}/bin/alternate-python"
+            ),
+        ),
+    ),
+)
+async def test_entrypoint_rejects_bound_identity_substitution_before_sdk(
+    private_args: list[str],
+) -> None:
+    from tuntun_edge.bootstrap.ptt import (
+        ProductionReachyPttEntrypoint,
+        ReachyProductionPttError,
+        parse_private_invocation,
+    )
+
+    events: list[str] = []
+    deployment = _active_deployment()
+    entrypoint = ProductionReachyPttEntrypoint(
+        environ={"TUNTUN_ALLOW_REACHY_HARDWARE": "1"},
+        state_reader=lambda: deployment,
+        sdk_factory=lambda _deployment: events.append("sdk_factory"),
+    )
+
+    with pytest.raises(ReachyProductionPttError, match="^reachy-ptt-rejected$"):
+        await entrypoint.run(parse_private_invocation(private_args))
+
+    assert events == []
+
+
+@pytest.mark.asyncio
+async def test_entrypoint_rejects_executable_digest_substitution_before_sdk(
+    tmp_path: Path,
+) -> None:
+    from tuntun_core.adapters.reachy.commissioning import ReachyA05StateStatus
+    from tuntun_edge.bootstrap.ptt import (
+        ActiveReachyPttStateReader,
+        ProductionReachyPttEntrypoint,
+        ReachyProductionPttError,
+        parse_private_invocation,
+    )
+
+    events: list[str] = []
+    root = tmp_path / "home" / ".local" / "share" / "tuntun" / "reachy-a05"
+    _write_remote_state(root, status=ReachyA05StateStatus.ACTIVE)
+    executable_path = _write_active_generation(root)
+    reader = ActiveReachyPttStateReader(root=root, now=lambda: NOW)
+    entrypoint = ProductionReachyPttEntrypoint(
+        environ={"TUNTUN_ALLOW_REACHY_HARDWARE": "1"},
+        state_reader=reader.read,
+        sdk_factory=lambda _deployment: events.append("sdk_factory"),
+    )
+
+    with pytest.raises(ReachyProductionPttError, match="^reachy-ptt-rejected$"):
+        await entrypoint.run(
+            parse_private_invocation(
+                _bound_private_args(
+                    executable_path=executable_path,
+                    executable_sha256="f" * 64,
+                )
+            )
+        )
+
+    assert events == []
+
+
+@pytest.mark.asyncio
+async def test_entrypoint_hard_expires_running_session_and_cleans(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tuntun_core.adapters.reachy.commissioning import ReachyA05StateStatus
+    from tuntun_edge.bootstrap import ptt as ptt_bootstrap
+    from tuntun_edge.bootstrap.ptt import (
+        ActiveReachyPttStateReader,
+        ProductionReachyPttEntrypoint,
+        ReachyProductionPttError,
+        parse_private_invocation,
+    )
+
+    events: list[str] = []
+    root = tmp_path / "home" / ".local" / "share" / "tuntun" / "reachy-a05"
+    issued_at = NOW
+    expires_at = issued_at + timedelta(seconds=0.05)
+    _write_remote_state(
+        root,
+        status=ReachyA05StateStatus.ACTIVE,
+        issued_at=issued_at,
+        expires_at=expires_at,
+    )
+    executable_path = _write_active_generation(root)
+    monkeypatch.setattr(ptt_bootstrap, "_utc_now", lambda: issued_at)
+    sdk = _BlockingCleanupSdkDouble(events, release_cleanup=asyncio.Event())
+    sdk.release_cleanup.set()
+    reader = ActiveReachyPttStateReader(root=root)
+    entrypoint = ProductionReachyPttEntrypoint(
+        environ={"TUNTUN_ALLOW_REACHY_HARDWARE": "1"},
+        state_reader=reader.read,
+        sdk_factory=lambda _deployment: sdk,
+        transport_factory=lambda: _TransportDouble(events),
+        session_factory=lambda **_kwargs: _NeverCompletingSessionDouble(events),
+    )
+
+    with pytest.raises(ReachyProductionPttError, match="^reachy-ptt-rejected$"):
+        await asyncio.wait_for(
+            entrypoint.run(
+                parse_private_invocation(
+                    _bound_private_args(
+                        executable_path=executable_path,
+                    )
+                )
+            ),
+            timeout=0.5,
+        )
+
+    assert events == ["qualify", "session.run", "cleanup-start", "cleanup-finish"]
 
 
 def test_private_dispatcher_invocation_does_not_expand_public_typer_surface() -> None:

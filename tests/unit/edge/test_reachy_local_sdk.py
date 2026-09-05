@@ -100,6 +100,51 @@ class _SdkDouble:
         self.calls.append("motion_command")
 
 
+class _FaultingCleanupSdkDouble(_SdkDouble):
+    def __init__(self, *, cleanup_failures: set[str]) -> None:
+        super().__init__()
+        self.cleanup_failures = cleanup_failures
+
+    def _fail_if_requested(self, call: str) -> None:
+        if call in self.cleanup_failures:
+            raise RuntimeError(f"injected {call} failure")
+
+    async def reject_new_capture(self) -> bool:
+        result = await super().reject_new_capture()
+        self._fail_if_requested("reject_new_capture")
+        return result
+
+    async def disable_audio_reactive(self) -> bool:
+        result = await super().disable_audio_reactive()
+        self._fail_if_requested("disable_audio_reactive")
+        return result
+
+    async def stop_recording(self) -> bool:
+        result = await super().stop_recording()
+        self._fail_if_requested("stop_recording")
+        return result
+
+    async def stop_playback(self) -> bool:
+        result = await super().stop_playback()
+        self._fail_if_requested("stop_playback")
+        return result
+
+    async def stop_movement(self, movement_uuid: str) -> bool:
+        result = await super().stop_movement(movement_uuid)
+        self._fail_if_requested(f"stop_movement:{movement_uuid}")
+        return result
+
+    async def reinventory_movements(self) -> Sequence[ReachyMovement]:
+        result = await super().reinventory_movements()
+        self._fail_if_requested("reinventory_movements")
+        return result
+
+    async def clear_owned_buffers(self) -> bool:
+        result = await super().clear_owned_buffers()
+        self._fail_if_requested("clear_owned_buffers")
+        return result
+
+
 class _MediaDouble:
     async def open_capture(self, *, output_format: object, max_frame_bytes: int) -> None:
         del output_format, max_frame_bytes
@@ -179,6 +224,40 @@ async def test_cleanup_receipt_derives_capture_rejection_and_buffer_clear_facts(
     assert receipt.owned_buffers_cleared is False
     assert "reject_new_capture" in sdk.calls
     assert "clear_owned_buffers" in sdk.calls
+
+
+@pytest.mark.asyncio
+async def test_cleanup_attempts_every_independent_action_after_sdk_faults() -> None:
+    sdk = _FaultingCleanupSdkDouble(
+        cleanup_failures={
+            "disable_audio_reactive",
+            "stop_playback",
+            "stop_movement:head",
+            "reinventory_movements",
+            "clear_owned_buffers",
+        }
+    )
+
+    receipt = await ReachyLocalSdkAdapter(sdk, expected_runtime=valid_runtime()).cleanup_once()
+
+    assert receipt.complete is False
+    assert receipt.new_capture_rejected is True
+    assert receipt.recording_stopped is True
+    assert receipt.playback_stopped is False
+    assert receipt.motion_stopped is False
+    assert receipt.audio_reactive_disabled is False
+    assert receipt.owned_buffers_cleared is False
+    assert sdk.calls == [
+        "reject_new_capture",
+        "disable_audio_reactive",
+        "stop_recording",
+        "stop_playback",
+        "enumerate_movements",
+        "stop_movement:arm-left",
+        "stop_movement:head",
+        "reinventory_movements",
+        "clear_owned_buffers",
+    ]
 
 
 @pytest.mark.asyncio

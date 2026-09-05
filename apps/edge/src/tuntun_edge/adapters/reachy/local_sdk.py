@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
@@ -139,30 +139,54 @@ class ReachyLocalSdkAdapter:
     async def cleanup_once(self) -> ReachyLocalCleanupReceipt:
         if self._cleanup_receipt is not None:
             return self._cleanup_receipt
-        try:
-            new_capture_rejected = await self._sdk.reject_new_capture()
-            audio_reactive_disabled = await self._sdk.disable_audio_reactive()
-            recording_stopped = await self._sdk.stop_recording()
-            playback_stopped = await self._sdk.stop_playback()
-            movements = tuple(await self._sdk.enumerate_movements())
-            movement_stops: list[bool] = []
-            for movement in movements:
-                if movement.status != "idle":
-                    movement_stops.append(await self._sdk.stop_movement(movement.uuid))
-            remaining = tuple(await self._sdk.reinventory_movements())
-            owned_buffers_cleared = await self._sdk.clear_owned_buffers()
-        except BaseException:
-            raise ReachyLocalSdkError from None
+        new_capture_rejected = await self._attempt_bool(self._sdk.reject_new_capture)
+        audio_reactive_disabled = await self._attempt_bool(self._sdk.disable_audio_reactive)
+        recording_stopped = await self._attempt_bool(self._sdk.stop_recording)
+        playback_stopped = await self._attempt_bool(self._sdk.stop_playback)
+        motion_stopped = await self._attempt_motion_cleanup()
+        owned_buffers_cleared = await self._attempt_bool(self._sdk.clear_owned_buffers)
         self._cleanup_receipt = ReachyLocalCleanupReceipt(
-            new_capture_rejected=new_capture_rejected is True,
-            recording_stopped=recording_stopped is True,
-            playback_stopped=playback_stopped is True,
-            motion_stopped=all(movement_stops)
-            and all(movement.status == "idle" for movement in remaining),
-            audio_reactive_disabled=audio_reactive_disabled is True,
-            owned_buffers_cleared=owned_buffers_cleared is True,
+            new_capture_rejected=new_capture_rejected,
+            recording_stopped=recording_stopped,
+            playback_stopped=playback_stopped,
+            motion_stopped=motion_stopped,
+            audio_reactive_disabled=audio_reactive_disabled,
+            owned_buffers_cleared=owned_buffers_cleared,
         )
         return self._cleanup_receipt
+
+    async def _attempt_bool(self, operation: Callable[[], Awaitable[bool]]) -> bool:
+        try:
+            result = await operation()
+        except BaseException:
+            return False
+        return result is True
+
+    async def _attempt_motion_cleanup(self) -> bool:
+        motion_safe = True
+        try:
+            movements = tuple(await self._sdk.enumerate_movements())
+        except BaseException:
+            movements = ()
+            motion_safe = False
+        movement_stops: list[bool] = []
+        for movement in movements:
+            if movement.status == "idle":
+                continue
+            try:
+                movement_stops.append(await self._sdk.stop_movement(movement.uuid))
+            except BaseException:
+                movement_stops.append(False)
+        try:
+            remaining = tuple(await self._sdk.reinventory_movements())
+        except BaseException:
+            remaining = ()
+            motion_safe = False
+        return (
+            motion_safe
+            and all(result is True for result in movement_stops)
+            and all(movement.status == "idle" for movement in remaining)
+        )
 
 
 def _runtime_matches(actual: _RuntimeProjection, expected: _RuntimeProjection) -> bool:

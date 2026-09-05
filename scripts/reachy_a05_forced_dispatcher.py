@@ -710,6 +710,14 @@ def _handle_run_ptt(root: Path, request: _Request, state: JsonObject) -> _Dispat
             turn_id,
             "--input-mode",
             input_mode,
+            "--state-generation",
+            str(current_generation),
+            "--active-bundle-sha256",
+            active_generation,
+            "--executable-path",
+            str(executable),
+            "--executable-sha256",
+            executable_sha256,
         )
         _validate_exec_argv(argv)
         ready: JsonObject = {"ready": True, "input_mode": input_mode}
