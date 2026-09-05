@@ -19,7 +19,7 @@ def test_timer_schema_is_encrypted_and_constrains_transition_shapes(tmp_path: Pa
     database = open_sqlcipher(path, KEY)
     try:
         assert database.execute("SELECT version_num FROM alembic_version").fetchall() == [
-            ("0006_timers",)
+            ("0009_lifecycle_action_results",)
         ]
         columns = {
             str(row[1]): (str(row[2]), int(row[3]))
