@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import timedelta
 from typing import Annotated, Final, Literal, Self
 
-from pydantic import AwareDatetime, Field, model_validator
+from pydantic import AfterValidator, AwareDatetime, Field, model_validator
 from tuntun_contracts.provider import ProviderName
 from tuntun_core.api.dtos import (
     BUDGET_HARD_LIMIT_MICROS_SGD,
@@ -30,6 +30,20 @@ _PURPOSE_TO_CATEGORY: Final[dict[str, str]] = {
     "cloud_reasoning": "llm",
     "cloud_tts": "tts",
 }
+_OPENAI_ENABLED_ROUTES: Final[frozenset[tuple[str, str]]] = frozenset(
+    {
+        ("cloud_stt", "gpt-transcribe"),
+        ("cloud_reasoning", "gpt-5.6-sol"),
+        ("cloud_tts", "tts-1"),
+    }
+)
+
+
+def _require_nonzero_digest(value: str) -> str:
+    if value == "0" * 64:
+        raise ValueError("digest must not be all zeroes")
+    return value
+
 
 type AdminDisplayText = Annotated[
     str,
@@ -47,12 +61,16 @@ type OpaquePageCursor = Annotated[
     str,
     Field(min_length=16, max_length=512, pattern=_OPAQUE_CURSOR_PATTERN),
 ]
-type HexSha256 = Annotated[str, Field(pattern=_HEX_SHA256_PATTERN)]
+type HexSha256 = Annotated[
+    str,
+    Field(pattern=_HEX_SHA256_PATTERN),
+    AfterValidator(_require_nonzero_digest),
+]
 type ModelSlug = Annotated[str, Field(min_length=1, max_length=128, pattern=_MODEL_SLUG_PATTERN)]
 type MonthKey = Annotated[str, Field(pattern=_MONTH_KEY_PATTERN)]
 type MicrosSgd = Annotated[int, Field(ge=0, le=1_000_000_000_000)]
-type CountImpact = Annotated[int, Field(ge=0, le=10_000)]
-type ByteImpact = Annotated[int, Field(ge=0, le=1_000_000_000)]
+type ApprovalStorageImpact = Literal["none", "low", "moderate", "high"]
+type ApprovalCountImpact = Literal["none", "single", "few", "many"]
 
 type ApprovalKind = Literal[
     "memory",
@@ -113,15 +131,15 @@ class ApprovalSummaryView(OwnerApiModel):
     created_at: AwareDatetime
     reviewed_at: AwareDatetime | None = None
     expires_at: AwareDatetime | None = None
-    storage_impact_count: CountImpact
-    storage_impact_bytes: ByteImpact
+    storage_impact: ApprovalStorageImpact
+    count_impact: ApprovalCountImpact
     consent_health: ConsentHealth
     requires_step_up: bool
 
     @model_validator(mode="after")
     def lifecycle_state_matches_timestamps(self) -> Self:
-        if self.expires_at is not None and self.expires_at < self.created_at:
-            raise ValueError("expires_at cannot be before created_at")
+        if self.expires_at is not None and self.expires_at <= self.created_at:
+            raise ValueError("approval expiry must be after created_at")
         if self.state == "pending":
             if self.reviewed_at is not None:
                 raise ValueError("pending approvals cannot have reviewed_at")
@@ -137,6 +155,8 @@ class ApprovalSummaryView(OwnerApiModel):
                 raise ValueError("reviewed_at is required for decided approvals")
             if self.reviewed_at < self.created_at:
                 raise ValueError("reviewed_at cannot be before created_at")
+            if self.expires_at is not None and self.reviewed_at >= self.expires_at:
+                raise ValueError("reviewed_at must precede approval expiry")
         return self
 
 
@@ -298,19 +318,49 @@ class ProviderView(OwnerApiModel):
 
     @model_validator(mode="after")
     def enabled_state_requires_current_gates(self) -> Self:
+        if self.provider is not ProviderName.OPENAI and self.hard_limit is not None:
+            raise ValueError("non-OpenAI provider cannot carry OpenAI hard limit evidence")
+        if (
+            self.provider is ProviderName.OPENAI
+            and self.review.state == "current"
+            and self.hard_limit is None
+        ):
+            raise ValueError("current OpenAI review requires OpenAI hard limit evidence")
+        purposes = tuple(route.purpose for route in self.routes)
+        if len(purposes) != len(set(purposes)):
+            raise ValueError("duplicate provider route purpose")
+        enabled_routes = tuple(route for route in self.routes if route.availability == "enabled")
+        if self.provider is ProviderName.QWEN and (
+            self.availability == "enabled" or enabled_routes
+        ):
+            raise ValueError("Qwen route is not commissioned")
+        if self.provider is ProviderName.OPENAI and any(
+            (route.purpose, route.configured_model) not in _OPENAI_ENABLED_ROUTES
+            for route in enabled_routes
+        ):
+            raise ValueError("enabled route is outside the frozen OpenAI route matrix")
+        if enabled_routes and (not self.enabled or self.availability != "enabled"):
+            raise ValueError("disabled provider cannot expose enabled routes")
         if self.availability != "enabled":
             return self
         if not self.enabled:
             raise ValueError("provider gate cannot report enabled while disabled")
+        if not enabled_routes:
+            raise ValueError("enabled provider requires an enabled route")
         if self.review.state != "current" or self.pricing.state != "current":
             raise ValueError("provider gate cannot report enabled without current gates")
-        if self.provider is ProviderName.OPENAI and self.hard_limit is None:
-            raise ValueError("provider gate requires the OpenAI hard limit evidence")
         return self
 
 
 class ProviderListView(OwnerApiModel):
     providers: Annotated[tuple[ProviderView, ...], Field(max_length=8)] = ()
+
+    @model_validator(mode="after")
+    def providers_are_unique(self) -> Self:
+        names = tuple(provider.provider for provider in self.providers)
+        if len(names) != len(set(names)):
+            raise ValueError("duplicate provider")
+        return self
 
 
 class ProviderReviewView(OwnerApiModel):
@@ -321,6 +371,8 @@ class ProviderReviewView(OwnerApiModel):
 
     @model_validator(mode="after")
     def accepted_openai_review_requires_hard_limit(self) -> Self:
+        if self.provider is not ProviderName.OPENAI and self.hard_limit is not None:
+            raise ValueError("non-OpenAI provider cannot carry OpenAI hard limit evidence")
         if (
             self.provider is ProviderName.OPENAI
             and self.review.state == "current"
@@ -343,7 +395,7 @@ class BudgetView(OwnerApiModel):
     reserved_micros_sgd: MicrosSgd
     projected_micros_sgd: MicrosSgd
     state: BudgetState
-    provider_review_state: ProviderFreshnessState
+    provider_review_state: ProviderReviewState
     pricing_state: ProviderFreshnessState
     updated_at: AwareDatetime
 
@@ -354,12 +406,14 @@ class BudgetView(OwnerApiModel):
             raise ValueError("projected_micros_sgd cannot be below spent plus reserved")
         if self.updated_at > self.generated_at:
             raise ValueError("updated_at cannot be after generated_at")
-        if self.state == "ok" and self.projected_micros_sgd >= BUDGET_SOFT_LIMIT_MICROS_SGD:
-            raise ValueError("soft_warning is required at or above the soft limit")
+        if self.state != "unavailable" and (
+            self.provider_review_state != "current" or self.pricing_state != "current"
+        ):
+            raise ValueError("non-current provider gates require unavailable budget state")
+        if self.state == "ok" and self.projected_micros_sgd > BUDGET_SOFT_LIMIT_MICROS_SGD:
+            raise ValueError("soft_warning is required above the soft limit")
         if self.state == "soft_warning" and not (
-            BUDGET_SOFT_LIMIT_MICROS_SGD
-            <= self.projected_micros_sgd
-            <= self.hard_limit_micros_sgd
+            BUDGET_SOFT_LIMIT_MICROS_SGD < self.projected_micros_sgd <= self.hard_limit_micros_sgd
         ):
             raise ValueError("soft_warning requires projected spend within warning range")
         if self.state == "hard_stopped" and (
@@ -425,12 +479,14 @@ __all__ = (
     "ApprovalEditFields",
     "ApprovalFilter",
     "ApprovalHandle",
+    "ApprovalCountImpact",
     "ApprovalKind",
     "ApprovalListView",
     "ApprovalRisk",
     "ApprovalSensitivityBand",
     "ApprovalState",
     "ApprovalSummaryView",
+    "ApprovalStorageImpact",
     "ApprovalView",
     "BUDGET_HARD_LIMIT_MICROS_SGD",
     "BUDGET_SOFT_LIMIT_MICROS_SGD",
@@ -438,9 +494,7 @@ __all__ = (
     "BudgetPatchRequest",
     "BudgetState",
     "BudgetView",
-    "ByteImpact",
     "ConsentHealth",
-    "CountImpact",
     "HexSha256",
     "MicrosSgd",
     "ModelSlug",

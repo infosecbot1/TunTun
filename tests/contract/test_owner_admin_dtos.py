@@ -320,8 +320,7 @@ def test_owner_admin_public_dtos_are_strict_frozen_extra_forbid() -> None:
 
     assert type(models) is tuple
     assert models == (
-        admin_dtos.OWNER_ADMIN_ROUTE_DTO_MODELS
-        + admin_dtos.OWNER_ADMIN_SUPPORTING_DTO_MODELS
+        admin_dtos.OWNER_ADMIN_ROUTE_DTO_MODELS + admin_dtos.OWNER_ADMIN_SUPPORTING_DTO_MODELS
     )
     assert len(models) == len(set(models))
 
@@ -442,8 +441,8 @@ def test_approval_views_are_opaque_bounded_and_non_oracular() -> None:
         created_at=now,
         reviewed_at=None,
         expires_at=now + timedelta(minutes=15),
-        storage_impact_count=1,
-        storage_impact_bytes=256,
+        storage_impact="low",
+        count_impact="single",
         consent_health="ok",
         requires_step_up=True,
         updated_at=now + timedelta(seconds=1),
@@ -451,13 +450,14 @@ def test_approval_views_are_opaque_bounded_and_non_oracular() -> None:
     listed = admin_dtos.ApprovalListView(items=(approval,), next_cursor="A" * 16)
 
     assert listed.items[0].approval_id == "appr_abcdefghijklmnop"
-    assert not PRIVATE_APPROVAL_AND_MEMORY_FIELDS.intersection(
-        admin_dtos.ApprovalView.model_fields
-    )
+    assert not PRIVATE_APPROVAL_AND_MEMORY_FIELDS.intersection(admin_dtos.ApprovalView.model_fields)
     assert not PRIVATE_APPROVAL_AND_MEMORY_FIELDS.intersection(
         admin_dtos.ApprovalSummaryView.model_fields
     )
     assert "body" not in str(listed.model_dump())
+    assert {"storage_impact_count", "storage_impact_bytes"}.isdisjoint(
+        admin_dtos.ApprovalSummaryView.model_fields
+    )
 
     with pytest.raises(ValidationError, match="approval_id"):
         admin_dtos.ApprovalView.model_validate(
@@ -481,6 +481,14 @@ def test_approval_views_are_opaque_bounded_and_non_oracular() -> None:
             | {
                 "state": "approved",
                 "reviewed_at": now - timedelta(seconds=1),
+            }
+        )
+    with pytest.raises(ValidationError, match="approval expiry"):
+        admin_dtos.ApprovalView.model_validate(
+            approval.model_dump()
+            | {
+                "state": "approved",
+                "reviewed_at": now + timedelta(minutes=16),
             }
         )
     with pytest.raises(ValidationError, match="cursor"):
@@ -519,6 +527,25 @@ def test_provider_views_are_response_only_drift_safe_and_timestamp_consistent() 
             expires_at=now + timedelta(days=90, seconds=1),
             source_sha256=_digest("a"),
             dashboard_sha256=_digest("b"),
+        )
+    with pytest.raises(ValidationError, match="digest"):
+        admin_dtos.ProviderReviewStatusView(
+            state="current",
+            accepted=True,
+            reviewed_at=now,
+            expires_at=now + timedelta(days=1),
+            source_sha256="0" * 64,
+            dashboard_sha256=_digest("b"),
+        )
+    with pytest.raises(ValidationError, match="digest"):
+        admin_dtos.ProviderPricingStatusView(
+            state="current",
+            pricing_version="openai-2026-08-27",
+            fx_version="bootstrap-safety-factor-2026-08-27",
+            effective_at=now,
+            expires_at=now + timedelta(days=1),
+            price_source_sha256=_digest("c"),
+            fx_source_sha256="0" * 64,
         )
     with pytest.raises(ValidationError, match="reviewed_at"):
         admin_dtos.ProviderReviewStatusView(
@@ -564,6 +591,79 @@ def test_provider_views_are_response_only_drift_safe_and_timestamp_consistent() 
         )
 
 
+def test_provider_views_reject_ambiguous_or_parent_inconsistent_route_sets() -> None:
+    admin_dtos = _admin_dtos()
+    provider = _valid_provider_view(admin_dtos)
+    route = provider.routes[0]
+
+    with pytest.raises(ValidationError, match="duplicate provider route purpose"):
+        admin_dtos.ProviderView.model_validate(
+            provider.model_dump() | {"routes": (route.model_dump(), route.model_dump())}
+        )
+
+    with pytest.raises(ValidationError, match="disabled provider cannot expose enabled routes"):
+        admin_dtos.ProviderView.model_validate(
+            provider.model_dump()
+            | {
+                "enabled": False,
+                "availability": "disabled",
+            }
+        )
+
+    with pytest.raises(ValidationError, match="enabled provider requires an enabled route"):
+        admin_dtos.ProviderView.model_validate(provider.model_dump() | {"routes": ()})
+
+    with pytest.raises(ValidationError, match="duplicate provider"):
+        admin_dtos.ProviderListView(providers=(provider, provider))
+
+    disabled_route = route.model_copy(update={"availability": "disabled"})
+    with pytest.raises(ValidationError, match="OpenAI hard limit evidence"):
+        admin_dtos.ProviderView.model_validate(
+            provider.model_dump()
+            | {
+                "enabled": False,
+                "availability": "disabled",
+                "hard_limit": None,
+                "routes": (disabled_route.model_dump(),),
+            }
+        )
+
+    with pytest.raises(ValidationError, match="non-OpenAI provider"):
+        admin_dtos.ProviderView.model_validate(
+            provider.model_dump()
+            | {
+                "provider": admin_dtos.ProviderName.QWEN,
+                "hard_limit": provider.hard_limit.model_dump(),
+            }
+        )
+
+    review_view = admin_dtos.ProviderReviewView(
+        provider=admin_dtos.ProviderName.OPENAI,
+        review=provider.review,
+        hard_limit=provider.hard_limit,
+        updated_at=provider.updated_at,
+    )
+    with pytest.raises(ValidationError, match="non-OpenAI provider"):
+        admin_dtos.ProviderReviewView.model_validate(
+            review_view.model_dump() | {"provider": admin_dtos.ProviderName.QWEN}
+        )
+
+    wrong_openai_model = route.model_copy(update={"configured_model": "gpt-5.6-sol"})
+    with pytest.raises(ValidationError, match="frozen OpenAI route matrix"):
+        admin_dtos.ProviderView.model_validate(
+            provider.model_dump() | {"routes": (wrong_openai_model.model_dump(),)}
+        )
+
+    with pytest.raises(ValidationError, match="Qwen route is not commissioned"):
+        admin_dtos.ProviderView.model_validate(
+            provider.model_dump()
+            | {
+                "provider": admin_dtos.ProviderName.QWEN,
+                "hard_limit": None,
+            }
+        )
+
+
 def test_budget_uses_exact_integer_micro_sgd_policy_bounds_without_coercion() -> None:
     admin_dtos = _admin_dtos()
     now = _now()
@@ -583,6 +683,33 @@ def test_budget_uses_exact_integer_micro_sgd_policy_bounds_without_coercion() ->
         updated_at=now,
     )
     assert budget.projected_micros_sgd == 150_000_000
+
+    at_soft_limit = admin_dtos.BudgetView.model_validate(
+        budget.model_dump()
+        | {
+            "spent_micros_sgd": 90_000_000,
+            "reserved_micros_sgd": 10_000_000,
+            "projected_micros_sgd": 100_000_000,
+            "state": "ok",
+        }
+    )
+    assert at_soft_limit.state == "ok"
+
+    rejected_review = admin_dtos.BudgetView.model_validate(
+        budget.model_dump()
+        | {
+            "provider_review_state": "rejected",
+            "state": "unavailable",
+        }
+    )
+    assert rejected_review.provider_review_state == "rejected"
+
+    for gate_update in (
+        {"provider_review_state": "rejected"},
+        {"pricing_state": "missing"},
+    ):
+        with pytest.raises(ValidationError, match="non-current provider gates"):
+            admin_dtos.BudgetView.model_validate(budget.model_dump() | gate_update)
 
     for accepted_hard_limit in (100_000_000, 150_000_000):
         assert (
@@ -612,7 +739,17 @@ def test_budget_uses_exact_integer_micro_sgd_policy_bounds_without_coercion() ->
         )
     with pytest.raises(ValidationError, match="soft_warning"):
         admin_dtos.BudgetView.model_validate(
-            budget.model_dump() | {"state": "ok", "projected_micros_sgd": 100_000_000}
+            budget.model_dump() | {"state": "ok", "projected_micros_sgd": 100_000_001}
+        )
+    with pytest.raises(ValidationError, match="soft_warning"):
+        admin_dtos.BudgetView.model_validate(
+            budget.model_dump()
+            | {
+                "spent_micros_sgd": 90_000_000,
+                "reserved_micros_sgd": 10_000_000,
+                "projected_micros_sgd": 100_000_000,
+                "state": "soft_warning",
+            }
         )
     with pytest.raises(ValidationError, match="hard_stopped"):
         admin_dtos.BudgetView.model_validate(
