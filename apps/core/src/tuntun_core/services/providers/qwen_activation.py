@@ -187,6 +187,8 @@ class SqlQwenWorkspaceProbeStore:
         current = _now_utc(now)
         if current >= receipt.expires_at.astimezone(UTC):
             raise PermissionError("qwen_workspace_probe_not_current")
+        if current < receipt.probed_at.astimezone(UTC):
+            raise PermissionError("qwen_workspace_probe_not_current")
         body = receipt.model_dump(mode="json", exclude={"receipt_commitment"})
         _verify_mapping_commitment(
             root=self._root,
@@ -227,7 +229,11 @@ class SqlQwenWorkspaceProbeStore:
             )
         except (AttributeError, ContractParseError, UnicodeError, ValueError):
             raise PermissionError("qwen_workspace_probe_not_current") from None
-        if _now_utc(now) >= receipt.expires_at.astimezone(UTC):
+        current = _now_utc(now)
+        if (
+            current < receipt.probed_at.astimezone(UTC)
+            or current >= receipt.expires_at.astimezone(UTC)
+        ):
             raise PermissionError("qwen_workspace_probe_not_current")
         body = receipt.model_dump(mode="json", exclude={"receipt_commitment"})
         _verify_mapping_commitment(
@@ -250,7 +256,10 @@ class SqlQwenEvaluationReportStore:
         if type(receipt) is not QwenEvaluationReportReceiptV1:
             raise TypeError("receipt must be an exact QwenEvaluationReportReceiptV1")
         current = _now_utc(now)
-        if current >= receipt.expires_at.astimezone(UTC):
+        if (
+            current < receipt.issued_at.astimezone(UTC)
+            or current >= receipt.expires_at.astimezone(UTC)
+        ):
             raise PermissionError("qwen_evaluation_report_not_current")
         self._require_receipt_commitment(receipt)
         result = self._transaction.exec_driver_sql(
@@ -288,7 +297,8 @@ class SqlQwenEvaluationReportStore:
             raise PermissionError("qwen_evaluation_report_not_current") from None
         current = _now_utc(now)
         if (
-            current >= receipt.expires_at.astimezone(UTC)
+            current < receipt.issued_at.astimezone(UTC)
+            or current >= receipt.expires_at.astimezone(UTC)
             or authority.expires_at > receipt.expires_at
             or receipt.report_commitment != authority.evaluation_report_commitment
             or receipt.candidate_snapshot != authority.resolved_model_snapshot
@@ -337,7 +347,12 @@ class QwenActivationMaterialVerifier:
             current = _now_utc(now)
             if type(authority) is not QwenEndpointAuthorityV1:
                 raise TypeError("wrong authority type")
-            if current >= authority.expires_at.astimezone(UTC):
+            if (
+                current < authority.reviewed_at.astimezone(UTC)
+                or current < authority.terms_reviewed_at.astimezone(UTC)
+                or current < authority.fx_effective_at.astimezone(UTC)
+                or current >= authority.expires_at.astimezone(UTC)
+            ):
                 raise ValueError("authority expired")
             prices = catalog.current_prices("qwen", QWEN_MODEL, "llm", current)
             fx = catalog.current_fx(current)
@@ -428,6 +443,7 @@ class QwenActivationMaterialVerifier:
     ) -> None:
         if (
             type(probe) is not QwenWorkspaceProbeReceiptV1
+            or now < probe.probed_at.astimezone(UTC)
             or now >= probe.expires_at.astimezone(UTC)
             or probe.receipt_id != authority.workspace_probe_receipt_id
             or probe.generation != authority.workspace_probe_generation

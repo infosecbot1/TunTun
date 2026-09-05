@@ -355,6 +355,42 @@ def test_qwen_authority_binds_owner_passkey_terms_and_evaluation_prompt() -> Non
     assert authority.evaluation_prompt_sha256 == "f" * 64
 
 
+@pytest.mark.parametrize("field", ("reviewed_at", "terms_reviewed_at"))
+def test_future_dated_qwen_authority_review_material_is_not_current(
+    qwen_material_verifier: QwenActivationMaterialVerifier,
+    field: str,
+) -> None:
+    authority = _parse_authority(
+        **{field: (_NOW + timedelta(hours=1)).isoformat().replace("+00:00", "Z")}
+    )
+
+    with pytest.raises(PermissionError, match="qwen_activation_material_not_current"):
+        qwen_material_verifier.require_current(authority, _catalog(), _NOW)
+
+
+def test_future_dated_qwen_workspace_probe_is_not_current(
+    qwen_authority: QwenEndpointAuthorityV1,
+) -> None:
+    future_probe = _parse_probe(
+        receipt_id=str(qwen_authority.workspace_probe_receipt_id),
+        generation=qwen_authority.workspace_probe_generation,
+        probed_at=(_NOW + timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
+    )
+    verifier = QwenActivationMaterialVerifier(
+        commitment_root=_ROOT,
+        key_id=_KEY_ID,
+        workspace_probes=SimpleNamespace(
+            require_current_exact=lambda _authority, _now: future_probe
+        ),
+        evaluation_reports=SimpleNamespace(
+            require_current_exact=lambda _authority, _now: _evaluation_report_commitment()
+        ),
+    )
+
+    with pytest.raises(PermissionError, match="qwen_activation_material_not_current"):
+        verifier.require_current(qwen_authority, _catalog(), _NOW)
+
+
 @pytest.mark.asyncio
 async def test_sql_evaluation_report_store_requires_current_signed_report(
     route_uow_factory: AsyncUnitOfWorkFactory,
@@ -400,6 +436,27 @@ async def test_sql_evaluation_report_store_requires_current_signed_report(
                     transaction,
                     commitment_root=_ROOT,
                 ).require_current_exact(authority, _NOW)
+            )
+        await uow.rollback()
+
+
+@pytest.mark.asyncio
+async def test_sql_evaluation_report_store_rejects_future_dated_report_receipt(
+    route_uow_factory: AsyncUnitOfWorkFactory,
+) -> None:
+    authority = _parse_authority()
+    receipt = _evaluation_report_receipt(
+        authority,
+        issued_at=(_NOW + timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
+    )
+
+    async with route_uow_factory() as uow:
+        with pytest.raises(PermissionError, match="qwen_evaluation_report_not_current"):
+            await uow.run_sync(
+                lambda transaction: SqlQwenEvaluationReportStore(
+                    transaction,
+                    commitment_root=_ROOT,
+                ).put_current_exact(receipt, _NOW)
             )
         await uow.rollback()
 

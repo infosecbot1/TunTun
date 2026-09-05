@@ -3,6 +3,7 @@ from __future__ import annotations
 import inspect
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
@@ -11,11 +12,13 @@ from tuntun_contracts.budget import LlmUsageUnits
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
 from tuntun_core.services.providers.attempts import AttemptTemplate
 from tuntun_core.services.providers.evaluation_gate import (
+    DerivedQwenFallbackGateStateStore,
     QwenActivationGate,
     QwenFallbackEligibility,
     QwenFallbackEvaluationGate,
     QwenFallbackGateState,
     SqlQwenFallbackEligibilityStore,
+    SqlQwenFallbackGateStateStore,
 )
 from tuntun_core.services.providers.fallback import (
     ReasoningRequestDraft,
@@ -54,6 +57,9 @@ class _StateStore:
 
 
 class _RouteClaims:
+    async def begin_or_recover_primary(self, _request_id, _provider):
+        raise AssertionError("router should fail before provider claim")
+
     async def claim_primary_once(self, _request_id, _provider):
         raise AssertionError("router should fail before provider claim")
 
@@ -354,6 +360,22 @@ async def test_sql_fallback_eligibility_lookup_requires_signed_request_bound_rec
 
 
 @pytest.mark.asyncio
+async def test_sql_qwen_gate_state_store_rejects_caller_built_state(
+    route_uow_factory: AsyncUnitOfWorkFactory,
+) -> None:
+    template = _template()
+    store = SqlQwenFallbackGateStateStore(
+        route_uow_factory,
+        commitment_root=_ROOT,
+        key_id=_KEY_ID,
+        clock=FakeClock(_NOW),
+    )
+
+    with pytest.raises(PermissionError, match="qwen_fallback_gate_state_not_derived"):
+        await store.put_current_signed(template.request_id, _gate_state())
+
+
+@pytest.mark.asyncio
 async def test_sql_provider_route_claim_store_enforces_atomic_lifecycle(
     route_uow_factory: AsyncUnitOfWorkFactory,
 ) -> None:
@@ -402,3 +424,127 @@ async def test_sql_provider_route_claim_store_enforces_atomic_lifecycle(
         )
         is None
     )
+
+
+@pytest.mark.asyncio
+async def test_sql_provider_route_claim_store_resumes_only_proven_unsent_after_restart(
+    route_uow_factory: AsyncUnitOfWorkFactory,
+) -> None:
+    request_id = uuid4()
+    first = SqlProviderRouteClaimStore(route_uow_factory, FakeClock(_NOW))
+    primary = await first.claim_primary_once(request_id, "openai")
+    assert primary is not None
+    assert await first.mark_primary_proven_unsent(primary.id, "openai") is True
+
+    restarted = SqlProviderRouteClaimStore(route_uow_factory, FakeClock(_NOW))
+    recovered = await restarted.begin_or_recover_primary(request_id, "openai")
+
+    assert recovered is not None
+    assert recovered.id == primary.id
+    assert recovered.state == "openai:proven_unsent"
+    fallback = await restarted.transition_proven_unsent(
+        recovered.id,
+        from_provider="openai",
+        to_provider="qwen",
+    )
+    assert fallback is not None
+    assert fallback.state == "qwen:claimed"
+    assert await restarted.complete_if_current(fallback.id, "qwen") is True
+
+
+@pytest.mark.asyncio
+async def test_sql_provider_route_claim_store_terminalizes_uncertain_restart_states(
+    route_uow_factory: AsyncUnitOfWorkFactory,
+) -> None:
+    first = SqlProviderRouteClaimStore(route_uow_factory, FakeClock(_NOW))
+    openai_request_id = uuid4()
+    openai_claim = await first.claim_primary_once(openai_request_id, "openai")
+    assert openai_claim is not None
+
+    restarted = SqlProviderRouteClaimStore(route_uow_factory, FakeClock(_NOW))
+    assert await restarted.begin_or_recover_primary(openai_request_id, "openai") is None
+    assert await restarted.mark_primary_proven_unsent(openai_claim.id, "openai") is False
+
+    qwen_request_id = uuid4()
+    qwen_primary = await first.claim_primary_once(qwen_request_id, "openai")
+    assert qwen_primary is not None
+    assert await first.mark_primary_proven_unsent(qwen_primary.id, "openai") is True
+    qwen_claim = await first.transition_proven_unsent(
+        qwen_primary.id,
+        from_provider="openai",
+        to_provider="qwen",
+    )
+    assert qwen_claim is not None
+
+    restarted_again = SqlProviderRouteClaimStore(route_uow_factory, FakeClock(_NOW))
+    assert await restarted_again.begin_or_recover_primary(qwen_request_id, "openai") is None
+    assert await restarted_again.complete_if_current(qwen_claim.id, "qwen") is False
+
+
+class _AuthoritativeGateSources:
+    def __init__(self, expires_at: datetime) -> None:
+        self.calls: list[tuple[str, UUID, datetime]] = []
+        self.expires_at = expires_at
+
+    async def require_current_owner_passkey_activation(self, request_id: UUID, now: datetime):
+        self.calls.append(("owner_passkey", request_id, now))
+        return SimpleNamespace(expires_at=self.expires_at)
+
+    async def require_current_owner_qwen_activation(self, request_id: UUID, now: datetime):
+        self.calls.append(("owner_activation", request_id, now))
+        return SimpleNamespace(expires_at=self.expires_at)
+
+    async def require_current_evaluation_report(self, request_id: UUID, now: datetime):
+        self.calls.append(("evaluation", request_id, now))
+        return SimpleNamespace(accepted=True, case_count=240, expires_at=self.expires_at)
+
+    async def require_current_endpoint_authority(self, request_id: UUID, now: datetime):
+        self.calls.append(("endpoint_authority", request_id, now))
+        return SimpleNamespace(
+            runtime_model="qwen3.7-plus",
+            resolved_model_snapshot="qwen3.7-plus-2026-05-26",
+            expires_at=self.expires_at,
+        )
+
+    async def require_current_workspace_probe(self, request_id: UUID, now: datetime):
+        self.calls.append(("workspace_probe", request_id, now))
+        return SimpleNamespace(expires_at=self.expires_at)
+
+    async def require_current_pricing(self, request_id: UUID, now: datetime):
+        self.calls.append(("pricing", request_id, now))
+        return SimpleNamespace(expires_at=self.expires_at)
+
+    async def require_current_fx(self, request_id: UUID, now: datetime):
+        self.calls.append(("fx", request_id, now))
+        return SimpleNamespace(expires_at=self.expires_at)
+
+    async def require_current_terms(self, request_id: UUID, now: datetime):
+        self.calls.append(("terms", request_id, now))
+        return SimpleNamespace(expires_at=self.expires_at)
+
+    async def require_current_primary_health(self, request_id: UUID, now: datetime):
+        self.calls.append(("health", request_id, now))
+        return SimpleNamespace(primary_unavailable=True, expires_at=self.expires_at)
+
+
+@pytest.mark.asyncio
+async def test_derived_qwen_gate_state_store_reads_authoritative_sources_not_booleans() -> None:
+    template = _template()
+    sources = _AuthoritativeGateSources(_NOW + timedelta(minutes=5))
+    store = DerivedQwenFallbackGateStateStore(sources, clock=FakeClock(_NOW))
+
+    state = await store.require_current_signed(template.request_id)
+
+    assert not hasattr(store, "put_current_signed")
+    assert state == _gate_state(expires_at=_NOW + timedelta(minutes=5))
+    assert sources.calls == [
+        ("owner_passkey", template.request_id, _NOW),
+        ("owner_activation", template.request_id, _NOW),
+        ("evaluation", template.request_id, _NOW),
+        ("endpoint_authority", template.request_id, _NOW),
+        ("workspace_probe", template.request_id, _NOW),
+        ("pricing", template.request_id, _NOW),
+        ("fx", template.request_id, _NOW),
+        ("terms", template.request_id, _NOW),
+        ("health", template.request_id, _NOW),
+    ]

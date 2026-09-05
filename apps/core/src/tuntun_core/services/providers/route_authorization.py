@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -162,9 +163,7 @@ class RoutePrerequisites(Protocol):
     async def require_provider_activation(
         self,
         uow: AsyncUnitOfWorkProtocol,
-        provider: str,
-        model: str,
-        purpose: str,
+        request: RouteAuthorizationRequest,
         expected: QwenRouteActivationBindingV1 | None = None,
     ) -> QwenRouteActivationBindingV1 | None: ...
 
@@ -474,6 +473,30 @@ def _require_active_session_in_transaction(
         raise PermissionError("route_invalidated:turn")
 
 
+def _require_qwen_fallback_claim_in_transaction(
+    transaction: UnitOfWorkProtocol,
+    request_id: UUID,
+) -> None:
+    row = transaction.exec_driver_sql(
+        "SELECT value_json FROM runtime_settings WHERE key = ?",
+        (f"provider.route-generation.{request_id}",),
+    ).fetchone()
+    if row is None or type(row[0]) is not str:
+        raise PermissionError("route_invalidated:qwen_fallback_state")
+    try:
+        value = json.loads(row[0])
+    except json.JSONDecodeError:
+        raise PermissionError("route_invalidated:qwen_fallback_state") from None
+    if (
+        not isinstance(value, dict)
+        or value.get("schema_version") != "tuntun.provider-route-generation.v1"
+        or value.get("request_id") != str(request_id)
+        or value.get("provider") != "qwen"
+        or value.get("state") != "qwen:claimed"
+    ):
+        raise PermissionError("route_invalidated:qwen_fallback_state")
+
+
 class SqlRoutePrerequisites:
     """SQL-backed Phase-1 gates with Task-17 identity/consent ports injected."""
 
@@ -591,23 +614,27 @@ class SqlRoutePrerequisites:
     async def require_provider_activation(
         self,
         uow: AsyncUnitOfWorkProtocol,
-        provider: str,
-        model: str,
-        purpose: str,
+        request: RouteAuthorizationRequest,
         expected: QwenRouteActivationBindingV1 | None = None,
     ) -> QwenRouteActivationBindingV1 | None:
-        if provider == "qwen":
+        if request.provider == "qwen":
             qwen_activation_store = self._qwen_activation_store
             if qwen_activation_store is None:
                 raise PermissionError("route_invalidated:qwen_activation")
             now = _trusted_now(self._clock)
             try:
+                await uow.run_sync(
+                    lambda transaction: _require_qwen_fallback_claim_in_transaction(
+                        transaction,
+                        request.request_id,
+                    )
+                )
                 raw = await uow.run_sync(
                     lambda transaction: canonical_bytes(
                         qwen_activation_store.require_current_in_transaction(
                             transaction,
-                            model=model,
-                            purpose=purpose,
+                            model=request.model,
+                            purpose=request.purpose,
                             expected=expected,
                             now=now,
                         )
@@ -619,9 +646,13 @@ class SqlRoutePrerequisites:
                     max_bytes=_ROUTE_ENVELOPE_MAX_BYTES,
                     require_canonical=True,
                 )
+            except PermissionError as error:
+                if str(error) == "route_invalidated:qwen_fallback_state":
+                    raise
+                raise PermissionError("route_invalidated:qwen_activation") from None
             except Exception:
                 raise PermissionError("route_invalidated:qwen_activation") from None
-        if provider != "openai" or expected is not None:
+        if request.provider != "openai" or expected is not None:
             raise PermissionError("route_invalidated:qwen_activation")
         return None
 
@@ -675,6 +706,7 @@ class SqlRoutePrerequisites:
             if self._qwen_activation_store is None or envelope.qwen_activation is None:
                 raise PermissionError("route_invalidated:qwen_activation")
             try:
+                _require_qwen_fallback_claim_in_transaction(transaction, route.request_id)
                 actual = self._qwen_activation_store.require_current_in_transaction(
                     transaction,
                     model=route.model,
@@ -682,6 +714,10 @@ class SqlRoutePrerequisites:
                     expected=envelope.qwen_activation,
                     now=now,
                 )
+            except PermissionError as error:
+                if str(error) == "route_invalidated:qwen_fallback_state":
+                    raise
+                raise PermissionError("route_invalidated:qwen_activation") from None
             except Exception:
                 raise PermissionError("route_invalidated:qwen_activation") from None
             if actual != envelope.qwen_activation:
@@ -752,9 +788,7 @@ class RouteAuthorizationService:
             )
             qwen_activation = await self._prerequisites.require_provider_activation(
                 uow,
-                request.provider,
-                request.model,
-                request.purpose,
+                request,
             )
             await self._prerequisites.require_budget_reservation(
                 uow,

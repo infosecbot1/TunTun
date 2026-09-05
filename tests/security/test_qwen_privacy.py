@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
+import httpx
 import pytest
 from tuntun_contracts.base import Commitment, Sensitivity, canonical_mapping_bytes
 from tuntun_contracts.budget import LlmUsageUnits
@@ -19,6 +20,8 @@ from tuntun_contracts.provider import (
 )
 from tuntun_core.adapters.keychain.provider import SECRET_IDS, InMemorySecretProvider
 from tuntun_core.adapters.qwen.client import (
+    MAX_QWEN_RESPONSE_BYTES,
+    BoundedQwenHttpTransport,
     KeychainQwenCredentialProvider,
     QwenClient,
     build_qwen_transport,
@@ -292,6 +295,8 @@ async def test_qwen_returns_only_gateway_persisted_usage_receipt(
         "flat_json_overflow",
         "huge_positive_exponent",
         "huge_negative_exponent",
+        "memory_proposal",
+        "action_proposal",
     ),
 )
 async def test_malformed_qwen_response_is_closed_after_usage_is_persisted(
@@ -347,6 +352,44 @@ async def test_malformed_qwen_response_is_closed_after_usage_is_persisted(
             '{"answer_text":1e-9999,"answer_language":"en","memory_proposals":[],'
             '"action_proposals":[],"uncertainty_micros":0}'
         )
+    elif mutation == "memory_proposal":
+        response["choices"][0]["message"]["content"] = json.dumps(  # type: ignore[index]
+            {
+                "answer_text": "fallback",
+                "answer_language": "en",
+                "memory_proposals": [
+                    {
+                        "kind": "remember_preference",
+                        "subject_ref": "subject:owner",
+                        "category": "likes",
+                        "key": "fruit",
+                        "value": "mango",
+                        "confidence_micros": 900_000,
+                        "reason": "user said so",
+                    }
+                ],
+                "action_proposals": [],
+                "uncertainty_micros": 100_000,
+            }
+        )
+    elif mutation == "action_proposal":
+        response["choices"][0]["message"]["content"] = json.dumps(  # type: ignore[index]
+            {
+                "answer_text": "fallback",
+                "answer_language": "en",
+                "memory_proposals": [],
+                "action_proposals": [
+                    {
+                        "kind": "timer_create",
+                        "duration_seconds": 60,
+                        "label": "tea",
+                        "confidence_micros": 900_000,
+                        "reason": "user asked",
+                    }
+                ],
+                "uncertainty_micros": 100_000,
+            }
+        )
 
     gateway = PersistingGateway()
     client = QwenClient(FakeTransport(response), gateway, _ROOT, Clock(), verified_qwen_material)
@@ -357,3 +400,76 @@ async def test_malformed_qwen_response_is_closed_after_usage_is_persisted(
     assert gateway.network_calls == 1
     assert gateway.persisted_usage_receipts == 1
     assert len(gateway.observations) == 1
+
+
+@pytest.mark.asyncio
+async def test_owned_qwen_http_transport_rejects_declared_oversize_before_read() -> None:
+    read_started = False
+
+    class FailIfRead(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            nonlocal read_started
+            read_started = True
+            yield b"{}"
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-length": str(MAX_QWEN_RESPONSE_BYTES + 1)},
+            stream=FailIfRead(),
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+        base_url="https://llm-owner.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1/",
+        follow_redirects=False,
+        trust_env=False,
+    ) as http_client:
+        transport = BoundedQwenHttpTransport(http_client)
+        with pytest.raises(PermissionError, match="qwen_provider_response_too_large"):
+            await transport.create_chat_completion(
+                {
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "model": "qwen3.7-plus",
+                    "max_tokens": 16,
+                    "response_format": {"type": "json_object"},
+                    "stream": False,
+                },
+                timeout=1.0,
+            )
+
+    assert read_started is False
+
+
+@pytest.mark.asyncio
+async def test_owned_qwen_http_transport_caps_chunked_body_buffer_at_max_plus_one() -> None:
+    chunk = b"x" * 4_096
+
+    class OversizedChunkedBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for _ in range((MAX_QWEN_RESPONSE_BYTES // len(chunk)) + 2):
+                yield chunk
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=OversizedChunkedBody())
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+        base_url="https://llm-owner.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1/",
+        follow_redirects=False,
+        trust_env=False,
+    ) as http_client:
+        transport = BoundedQwenHttpTransport(http_client)
+        with pytest.raises(PermissionError, match="qwen_provider_response_too_large"):
+            await transport.create_chat_completion(
+                {
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "model": "qwen3.7-plus",
+                    "max_tokens": 16,
+                    "response_format": {"type": "json_object"},
+                    "stream": False,
+                },
+                timeout=1.0,
+            )
+
+    assert transport.peak_response_buffer_bytes <= MAX_QWEN_RESPONSE_BYTES + 1

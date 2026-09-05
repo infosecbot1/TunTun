@@ -43,12 +43,12 @@ class ProviderRouter:
     async def route(self, draft: ReasoningRequestDraft) -> AssistantTurn:
         if type(draft) is not ReasoningRequestDraft:
             raise TypeError("draft must be an exact ReasoningRequestDraft")
-        primary_claim = await self._route_claims.claim_primary_once(
+        primary_claim = await self._route_claims.begin_or_recover_primary(
             draft.request_id,
             "openai",
         )
         if primary_claim is None:
-            raise RuntimeError("duplicate_route")
+            raise RuntimeError("primary_outcome_ambiguous_no_fallback")
         primary_template = self._templates.reasoning(
             draft,
             provider="openai",
@@ -61,22 +61,27 @@ class ProviderRouter:
         ) -> ProviderResponse:
             return await self._primary_client.complete(draft.to_provider_request(route))
 
-        try:
-            primary_response = await self._attempt_runner.run(
-                template=primary_template,
-                policy=RetryPolicy(max_attempts=2, base_delay_ms=250),
-                invoke=invoke_primary,
-            )
-        except TransientProviderError as error:
-            if error.disposition != "never_sent":
-                await self._route_claims.mark_ambiguous(primary_claim.id, "openai")
-                raise
-            if not await self._route_claims.mark_primary_proven_unsent(
-                primary_claim.id,
-                "openai",
-            ):
-                raise RuntimeError("primary_transition_race") from error
+        if primary_claim.state == "openai:claimed":
+            try:
+                primary_response = await self._attempt_runner.run(
+                    template=primary_template,
+                    policy=RetryPolicy(max_attempts=2, base_delay_ms=250),
+                    invoke=invoke_primary,
+                )
+            except TransientProviderError as error:
+                if error.disposition != "never_sent":
+                    await self._route_claims.mark_ambiguous(primary_claim.id, "openai")
+                    raise
+                if not await self._route_claims.mark_primary_proven_unsent(
+                    primary_claim.id,
+                    "openai",
+                ):
+                    raise RuntimeError("primary_transition_race") from error
+                primary_response = None
+        elif primary_claim.state == "openai:proven_unsent":
             primary_response = None
+        else:
+            raise RuntimeError("provider_route_claim_recovery_state_invalid")
 
         if primary_response is not None:
             if not await self._route_claims.complete_if_current(primary_claim.id, "openai"):

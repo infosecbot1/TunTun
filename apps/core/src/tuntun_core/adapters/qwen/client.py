@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import hmac
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import datetime
 from inspect import isawaitable
 from typing import Literal, Protocol, cast
@@ -9,11 +10,12 @@ from uuid import UUID
 
 import httpx
 import rfc8785
-from openai import AsyncOpenAI, OpenAIError
-from openai.types.chat import ChatCompletionMessageParam
-from openai.types.shared_params import ResponseFormatJSONObject
 from rfc8785._impl import _Value as Rfc8785Value
-from tuntun_contracts.base import ContractParseError, parse_bounded_json_value, parse_contract_json
+from tuntun_contracts.base import (
+    ContractParseError,
+    parse_bounded_json_value,
+    parse_contract_json,
+)
 from tuntun_contracts.budget import LlmUsageUnits
 from tuntun_contracts.commitments import commit_private
 from tuntun_contracts.provider import (
@@ -50,12 +52,21 @@ class QwenTransport(Protocol):
     ) -> object: ...
 
 
-class _AsyncOpenAIQwenTransport:
-    def __init__(self, client: AsyncOpenAI) -> None:
+@dataclass(frozen=True, slots=True)
+class BoundedQwenResponse:
+    value: dict[str, object]
+
+
+class BoundedQwenHttpTransport:
+    def __init__(self, client: httpx.AsyncClient, api_key: str | None = None) -> None:
         self._client = client
-        self.max_retries = 0
-        self.follow_redirects = False
-        self.trust_env = False
+        if api_key is not None and not _valid_api_key(api_key):
+            raise PermissionError("qwen_owner_credential_required")
+        self._api_key = api_key
+        self.max_retries: int = 0
+        self.follow_redirects: bool = False
+        self.trust_env: bool = False
+        self.peak_response_buffer_bytes = 0
 
     async def create_chat_completion(
         self,
@@ -63,20 +74,70 @@ class _AsyncOpenAIQwenTransport:
         *,
         timeout: float,
     ) -> object:
-        response = await self._client.chat.completions.create(
-            messages=cast(Iterable[ChatCompletionMessageParam], payload["messages"]),
-            model=cast(str, payload["model"]),
-            max_tokens=cast(int, payload["max_tokens"]),
-            response_format=cast(ResponseFormatJSONObject, payload["response_format"]),
-            stream=False,
+        body = rfc8785.dumps(cast(Rfc8785Value, payload))
+        headers = {
+            "accept": "application/json",
+            "content-type": "application/json",
+        }
+        if self._api_key is not None:
+            headers["authorization"] = f"Bearer {self._api_key}"
+        async with self._client.stream(
+            "POST",
+            "chat/completions",
+            content=body,
+            headers=headers,
             timeout=timeout,
+        ) as response:
+            if 300 <= response.status_code < 400:
+                raise PermissionError("qwen_provider_transport_failed")
+            response.raise_for_status()
+            self._require_declared_response_size(response)
+            raw = await self._read_bounded_response(response)
+        parsed = parse_bounded_json_value(
+            raw,
+            max_bytes=MAX_QWEN_RESPONSE_BYTES,
+            max_depth=12,
+            max_containers=256,
+            max_structure_tokens=2_048,
         )
-        return response.model_dump(mode="json")
+        if type(parsed) is not dict:
+            raise PermissionError("qwen_provider_response_invalid")
+        return BoundedQwenResponse(cast(dict[str, object], parsed))
+
+    def _require_declared_response_size(self, response: httpx.Response) -> None:
+        declared = response.headers.get("content-length")
+        if declared is None:
+            return
+        try:
+            size = int(declared, 10)
+        except ValueError:
+            raise PermissionError("qwen_provider_response_invalid") from None
+        if size > MAX_QWEN_RESPONSE_BYTES:
+            raise PermissionError("qwen_provider_response_too_large")
+
+    async def _read_bounded_response(self, response: httpx.Response) -> bytes:
+        chunks = bytearray()
+        async for chunk in response.aiter_bytes():
+            if not chunk:
+                continue
+            remaining = MAX_QWEN_RESPONSE_BYTES + 1 - len(chunks)
+            if remaining <= 0:
+                self.peak_response_buffer_bytes = max(
+                    self.peak_response_buffer_bytes,
+                    len(chunks),
+                )
+                raise PermissionError("qwen_provider_response_too_large")
+            chunks.extend(chunk[:remaining])
+            self.peak_response_buffer_bytes = max(
+                self.peak_response_buffer_bytes,
+                len(chunks),
+            )
+            if len(chunks) > MAX_QWEN_RESPONSE_BYTES:
+                raise PermissionError("qwen_provider_response_too_large")
+        return bytes(chunks)
 
     async def aclose(self) -> None:
-        result = self._client.close()
-        if isawaitable(result):
-            await result
+        await self._client.aclose()
 
 
 class QwenCredentialProvider(Protocol):
@@ -123,18 +184,13 @@ def build_qwen_transport(
     transport = httpx.AsyncHTTPTransport(retries=0)
     http_client = httpx.AsyncClient(
         transport=transport,
+        base_url=str(material.authority.base_url).rstrip("/") + "/",
         timeout=httpx.Timeout(connect=5.0, read=60.0, write=30.0, pool=5.0),
         limits=httpx.Limits(max_connections=2, max_keepalive_connections=1),
         follow_redirects=False,
         trust_env=False,
     )
-    client = AsyncOpenAI(
-        api_key=api_key,
-        base_url=material.authority.base_url,
-        max_retries=0,
-        http_client=http_client,
-    )
-    return _AsyncOpenAIQwenTransport(client)
+    return BoundedQwenHttpTransport(http_client, api_key=api_key)
 
 
 class QwenClock(Protocol):
@@ -184,6 +240,8 @@ def _wire_payload(request: SanitizedProviderRequest) -> tuple[dict[str, object],
 
 
 def _bounded_response_value(value: object) -> dict[str, object]:
+    if type(value) is BoundedQwenResponse:
+        return value.value
     try:
         raw = rfc8785.dumps(cast(Rfc8785Value, value))
         parsed = parse_bounded_json_value(
@@ -226,12 +284,15 @@ def parse_qwen_response(response: object, expected_models: frozenset[str]) -> As
             or value.get("model") not in expected_models
         ):
             raise ValueError("provider response shape")
-        return parse_contract_json(
+        turn = parse_contract_json(
             AssistantTurn,
             content.encode("utf-8", errors="strict"),
             max_bytes=MAX_QWEN_CONTENT_BYTES,
             require_canonical=False,
         )
+        if turn.memory_proposals or turn.action_proposals:
+            raise ValueError("read-only fallback proposals")
+        return turn
     except (ContractParseError, IndexError, KeyError, TypeError, UnicodeError, ValueError):
         raise PermissionError("qwen_provider_response_invalid") from None
 
@@ -337,7 +398,7 @@ class QwenClient:
             result = await self._gateway.send(
                 request.route, consumption, request.redaction_receipt_id, invoke, observe
             )
-        except (httpx.TransportError, OpenAIError) as error:
+        except httpx.HTTPError as error:
             raise PermissionError("qwen_provider_transport_failed") from error
         response = result.value
         provider_usage_receipt_id = result.provider_usage_receipt_id

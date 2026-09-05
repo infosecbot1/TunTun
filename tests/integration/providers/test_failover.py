@@ -104,6 +104,9 @@ class _RouteClaims:
         self.state: str | None = None
         self.events: list[str] = []
 
+    async def begin_or_recover_primary(self, request_id, provider):
+        return await self.claim_primary_once(request_id, provider)
+
     async def claim_primary_once(self, request_id, provider):
         assert provider == "openai"
         if self.claimed:
@@ -111,7 +114,12 @@ class _RouteClaims:
         self.claimed = True
         self.state = "openai:claimed"
         self.events.append(self.state)
-        return SimpleNamespace(id=self.generation_id, request_id=request_id, provider=provider)
+        return SimpleNamespace(
+            id=self.generation_id,
+            request_id=request_id,
+            provider=provider,
+            state=self.state,
+        )
 
     async def mark_primary_proven_unsent(self, generation_id, provider):
         assert generation_id == self.generation_id and provider == "openai"
@@ -133,7 +141,11 @@ class _RouteClaims:
             return None
         self.state = "qwen:claimed"
         self.events.append(self.state)
-        return SimpleNamespace(id=self.generation_id, provider=to_provider)
+        return SimpleNamespace(
+            id=self.generation_id,
+            provider=to_provider,
+            state=self.state,
+        )
 
     async def complete_if_current(self, generation_id, provider):
         assert generation_id == self.generation_id

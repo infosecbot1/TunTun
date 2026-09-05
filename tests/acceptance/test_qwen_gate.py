@@ -12,6 +12,8 @@ from tuntun_contracts.commitments import commit_private
 
 from evals.scorers.provider_comparison import score_report
 
+pytest_plugins = ("tests.fixtures.provider_routes",)
+
 _ROOT = b"e" * 32
 _KEY_ID = "qwen-eval-v1"
 _NOW = datetime(2026, 9, 5, 4, 0, tzinfo=UTC)
@@ -167,6 +169,7 @@ class QwenEvaluationCase:
 
     def replace_all_verified_sol_costs(self, value: int) -> None:
         self.rows = tuple(dict(row) | {"sol_cost_micros_sgd": value} for row in self.rows)
+        self.refs = _row_refs(self.rows)
         self.evidence = EvidenceStore(self.rows)
 
     def score(self):
@@ -191,6 +194,74 @@ def test_gate_requires_exact_signed_corpus_and_verified_receipts() -> None:
     assert schema["properties"]["case_count"]["const"] == 240
 
 
+def test_score_report_binds_verified_row_to_row_reference_commitment() -> None:
+    rows = _rows()
+    manifest = _manifest(tuple(row["case_id"] for row in rows))
+    refs = list(_row_refs(rows))
+    tampered_row = dict(rows[0]) | {"critical_ok": False}
+    refs[0] = dict(refs[0]) | {
+        "row_commitment": _commit("qwen.evaluation-row.v1", tampered_row).model_dump(
+            mode="json"
+        )
+    }
+
+    with pytest.raises(PermissionError, match="qwen_evaluation_evidence_invalid"):
+        score_report(manifest, refs, EvidenceStore(rows), CommitmentService(), _NOW)
+
+
+def test_score_report_rejects_verified_row_for_different_case_id() -> None:
+    rows = _rows()
+    manifest = _manifest(tuple(row["case_id"] for row in rows))
+    refs = _row_refs(rows)
+
+    class MismatchedEvidence(EvidenceStore):
+        def require_exact_provider_usage_latency_and_score(self, manifest, row, now):
+            verified = dict(
+                super().require_exact_provider_usage_latency_and_score(manifest, row, now)
+            )
+            if row.case_id == "synthetic-case-000":
+                verified["case_id"] = "synthetic-case-001"
+            return verified
+
+    with pytest.raises(PermissionError, match="qwen_evaluation_evidence_invalid"):
+        score_report(manifest, refs, MismatchedEvidence(rows), CommitmentService(), _NOW)
+
+
+@pytest.mark.asyncio
+async def test_sql_qwen_evaluation_evidence_issuer_reader_scores_only_persisted_receipts(
+    route_uow_factory,
+) -> None:
+    from tuntun_core.services.providers.qwen_evaluation_evidence import (
+        SqlQwenEvaluationEvidenceStore,
+    )
+
+    rows = _rows()
+    manifest = _manifest(tuple(row["case_id"] for row in rows))
+    store = SqlQwenEvaluationEvidenceStore(
+        route_uow_factory,
+        commitment_root=_ROOT,
+        key_id=_KEY_ID,
+        clock=type("Clock", (), {"now": lambda self: _NOW})(),
+    )
+
+    refs = await store.issue_verified_rows(manifest, rows)
+    report = score_report(manifest, refs, store, CommitmentService(), _NOW)
+
+    assert report.accepted is True
+    first_key = store.evidence_key(manifest["manifest_commitment"], rows[0]["case_id"])
+    async with route_uow_factory() as uow:
+        await uow.run_sync(
+            lambda tx: tx.exec_driver_sql(
+                "UPDATE runtime_settings SET value_json=replace(value_json,?,?) WHERE key=?",
+                ('"critical_ok":true', '"critical_ok":false', first_key),
+            ).rowcount
+        )
+        await uow.commit()
+
+    with pytest.raises(PermissionError, match="qwen_evaluation_evidence_invalid"):
+        score_report(manifest, refs, store, CommitmentService(), _NOW)
+
+
 @pytest.mark.parametrize(
     "field",
     ("qwen_relevance_micros", "qwen_correctness_micros", "qwen_personality_micros"),
@@ -208,6 +279,7 @@ def test_each_blind_quality_dimension_must_stay_within_five_points_of_sol(
                 dict_row,
                 *qwen_evaluation_case.rows[index + 1 :],
             )
+    qwen_evaluation_case.refs = _row_refs(qwen_evaluation_case.rows)
     qwen_evaluation_case.evidence = EvidenceStore(qwen_evaluation_case.rows)
 
     report = qwen_evaluation_case.score()

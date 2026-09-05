@@ -25,6 +25,7 @@ ProviderRouteState = Literal[
     "openai:ambiguous",
     "qwen:claimed",
     "qwen:succeeded",
+    "qwen:ambiguous",
 ]
 
 
@@ -35,6 +36,12 @@ class GatewayBackedReasoningClient(Protocol):
 
 
 class ProviderRouteClaimStore(Protocol):
+    async def begin_or_recover_primary(
+        self,
+        request_id: UUID,
+        provider: Literal["openai"],
+    ) -> ProviderRouteClaim | None: ...
+
     async def claim_primary_once(
         self,
         request_id: UUID,
@@ -241,6 +248,7 @@ def _load_claim(value_json: object) -> ProviderRouteClaim:
         "openai:ambiguous",
         "qwen:claimed",
         "qwen:succeeded",
+        "qwen:ambiguous",
     }:
         raise PermissionError("provider_route_claim_corrupt")
     return ProviderRouteClaim(
@@ -263,6 +271,9 @@ class SqlProviderRouteClaimStore:
     ) -> ProviderRouteClaim | None:
         if provider != "openai":
             raise PermissionError("provider_route_claim_invalid")
+        existing = await self._require_by_request_id(request_id)
+        if existing is not None:
+            return None
         generation_id = uuid4()
         now = self._now()
         value = _claim_json(
@@ -289,6 +300,39 @@ class SqlProviderRouteClaimStore:
             provider="openai",
             state="openai:claimed",
         )
+
+    async def begin_or_recover_primary(
+        self,
+        request_id: UUID,
+        provider: Literal["openai"],
+    ) -> ProviderRouteClaim | None:
+        if provider != "openai":
+            raise PermissionError("provider_route_claim_invalid")
+        claimed = await self.claim_primary_once(request_id, provider)
+        if claimed is not None:
+            return claimed
+        existing = await self._require_by_request_id(request_id)
+        if existing is None:
+            raise PermissionError("provider_route_claim_corrupt")
+        if existing.state == "openai:proven_unsent":
+            return existing
+        if existing.state == "openai:claimed":
+            await self._transition_by_generation(
+                existing.id,
+                expected_state="openai:claimed",
+                new_provider="openai",
+                new_state="openai:ambiguous",
+            )
+            return None
+        if existing.state == "qwen:claimed":
+            await self._transition_by_generation(
+                existing.id,
+                expected_state="qwen:claimed",
+                new_provider="qwen",
+                new_state="qwen:ambiguous",
+            )
+            return None
+        return None
 
     async def mark_primary_proven_unsent(
         self,
@@ -368,6 +412,16 @@ class SqlProviderRouteClaimStore:
             raise PermissionError("provider_route_claim_corrupt")
         return _load_claim(value_json)
 
+    async def _require_by_request_id(self, request_id: UUID) -> ProviderRouteClaim | None:
+        async with self._uow_factory() as uow:
+            value_json = await uow.run_sync(
+                lambda tx: self._select_claim_json_by_request_id(tx, request_id)
+            )
+            await uow.rollback()
+        if value_json is None:
+            return None
+        return _load_claim(value_json)
+
     @staticmethod
     def _select_claim_json(
         transaction: UnitOfWorkProtocol,
@@ -377,6 +431,21 @@ class SqlProviderRouteClaimStore:
             "SELECT value_json FROM runtime_settings "
             "WHERE json_extract(value_json,'$.generation_id')=?",
             (str(generation_id),),
+        ).fetchone()
+        if row is None:
+            return None
+        if type(row[0]) is not str:
+            raise PermissionError("provider_route_claim_corrupt")
+        return row[0]
+
+    @staticmethod
+    def _select_claim_json_by_request_id(
+        transaction: UnitOfWorkProtocol,
+        request_id: UUID,
+    ) -> str | None:
+        row = transaction.exec_driver_sql(
+            "SELECT value_json FROM runtime_settings WHERE key=?",
+            (_claim_key(request_id),),
         ).fetchone()
         if row is None:
             return None

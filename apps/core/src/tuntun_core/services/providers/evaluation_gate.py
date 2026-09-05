@@ -4,7 +4,7 @@ import hmac
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from types import TracebackType
-from typing import Final, Literal, Protocol, Self
+from typing import Final, Literal, Protocol, Self, cast
 from uuid import UUID
 
 from pydantic import AwareDatetime, Field, StrictBool
@@ -216,6 +216,122 @@ class QwenFallbackEligibilityStore(Protocol):
 
 class QwenFallbackGateStateStore(Protocol):
     async def require_current_signed(self, request_id: UUID) -> QwenFallbackGateState: ...
+
+
+class _ExpiringEvidence(Protocol):
+    expires_at: datetime
+
+
+class _EvaluationEvidence(_ExpiringEvidence, Protocol):
+    accepted: bool
+    case_count: int
+
+
+class _EndpointEvidence(_ExpiringEvidence, Protocol):
+    runtime_model: str
+    resolved_model_snapshot: str
+
+
+class _PrimaryHealthEvidence(_ExpiringEvidence, Protocol):
+    primary_unavailable: bool
+
+
+class DerivedQwenFallbackGateStateStore:
+    def __init__(self, sources: object, *, clock: Clock) -> None:
+        self._sources = sources
+        self._clock = clock
+
+    async def require_current_signed(self, request_id: UUID) -> QwenFallbackGateState:
+        if type(request_id) is not UUID:
+            raise TypeError("request_id must be an exact UUID")
+        now = _aware_utc(self._clock.now(), label="gate state clock")
+        try:
+            owner_passkey = cast(
+                _ExpiringEvidence,
+                await self._call(
+                    "require_current_owner_passkey_activation",
+                    request_id,
+                    now,
+                ),
+            )
+            owner_activation = cast(
+                _ExpiringEvidence,
+                await self._call(
+                    "require_current_owner_qwen_activation",
+                    request_id,
+                    now,
+                ),
+            )
+            evaluation = cast(
+                _EvaluationEvidence,
+                await self._call("require_current_evaluation_report", request_id, now),
+            )
+            endpoint = cast(
+                _EndpointEvidence,
+                await self._call("require_current_endpoint_authority", request_id, now),
+            )
+            workspace_probe = cast(
+                _ExpiringEvidence,
+                await self._call("require_current_workspace_probe", request_id, now),
+            )
+            pricing = cast(
+                _ExpiringEvidence,
+                await self._call("require_current_pricing", request_id, now),
+            )
+            fx = cast(_ExpiringEvidence, await self._call("require_current_fx", request_id, now))
+            terms = cast(
+                _ExpiringEvidence,
+                await self._call("require_current_terms", request_id, now),
+            )
+            health = cast(
+                _PrimaryHealthEvidence,
+                await self._call("require_current_primary_health", request_id, now),
+            )
+            expires_at = min(
+                self._expires_at(owner_passkey, "owner_passkey"),
+                self._expires_at(owner_activation, "owner_activation"),
+                self._expires_at(evaluation, "evaluation"),
+                self._expires_at(endpoint, "endpoint"),
+                self._expires_at(workspace_probe, "workspace_probe"),
+                self._expires_at(pricing, "pricing"),
+                self._expires_at(fx, "fx"),
+                self._expires_at(terms, "terms"),
+                self._expires_at(health, "health"),
+            )
+            return QwenFallbackGateState(
+                enabled=True,
+                live_shadow_enabled=False,
+                owner_passkey_verified=True,
+                owner_activation_current=True,
+                evaluation_report_current=True,
+                evaluation_case_count=evaluation.case_count,
+                evaluation_accepted=evaluation.accepted,
+                endpoint_authority_current=True,
+                workspace_probe_current=True,
+                pricing_current=True,
+                fx_current=True,
+                terms_current=True,
+                health_current=health.primary_unavailable is True,
+                policy_version=_QWEN_POLICY_VERSION,
+                runtime_model=endpoint.runtime_model,
+                resolved_model_snapshot=endpoint.resolved_model_snapshot,
+                expires_at=expires_at,
+            )
+        except Exception as error:
+            raise PermissionError("qwen_fallback_gate_state_not_current") from error
+
+    async def _call(self, name: str, request_id: UUID, now: datetime) -> object:
+        method = getattr(self._sources, name, None)
+        if not callable(method):
+            raise PermissionError("qwen_fallback_gate_state_not_current")
+        value = method(request_id, now)
+        if hasattr(value, "__await__"):
+            value = await value
+        return value
+
+    @staticmethod
+    def _expires_at(value: _ExpiringEvidence, source: str) -> datetime:
+        return _aware_utc(value.expires_at, label=f"{source} expiry")
 
 
 def _eligibility_receipt_body(
@@ -454,40 +570,8 @@ class SqlQwenFallbackGateStateStore:
         self._uow_factory = uow_factory
 
     async def put_current_signed(self, request_id: UUID, state: QwenFallbackGateState) -> None:
-        if type(state) is not QwenFallbackGateState:
-            raise TypeError("state must be an exact QwenFallbackGateState")
-        body = _state_receipt_body(request_id, state)
-        commitment = commit_private(
-            self._root,
-            self._key_id,
-            "qwen.fallback-gate-state.v1",
-            canonical_mapping_bytes(body),
-        )
-        try:
-            receipt = parse_contract_json(
-                QwenFallbackGateStateReceiptV1,
-                canonical_mapping_bytes(
-                    body
-                    | {
-                        "state_commitment": commitment.model_dump(mode="json"),
-                    }
-                ),
-                max_bytes=_ELIGIBILITY_MAX_BYTES,
-                require_canonical=False,
-            )
-        except (ContractParseError, UnicodeError, ValueError):
-            raise PermissionError("qwen_fallback_gate_state_not_current") from None
-        now = _aware_utc(self._clock.now(), label="gate state clock")
-        async with self._uow_factory() as uow:
-            await uow.run_sync(
-                lambda tx: SqlQwenFallbackEligibilityStore._put_receipt(
-                    tx,
-                    key=_runtime_key("provider.qwen.fallback-gate-state", request_id),
-                    value=canonical_bytes(receipt).decode("utf-8"),
-                    now=now,
-                )
-            )
-            await uow.commit()
+        del request_id, state
+        raise PermissionError("qwen_fallback_gate_state_not_derived")
 
     async def require_current_signed(self, request_id: UUID) -> QwenFallbackGateState:
         key = _runtime_key("provider.qwen.fallback-gate-state", request_id)

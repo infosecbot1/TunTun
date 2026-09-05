@@ -212,6 +212,15 @@ def score_report(
             )
             for row in rows
         )
+        for row_ref, verified_row in zip(rows, verified, strict=True):
+            if verified_row.case_id != row_ref.case_id:
+                raise ValueError("row case mismatch")
+            row_commitment = commitments.commit_private(
+                "qwen.evaluation-row.v1",
+                canonical_mapping_bytes(verified_row.model_dump(mode="json")),
+            )
+            if not _commitment_equal(row_commitment, row_ref.row_commitment):
+                raise ValueError("row commitment mismatch")
         count = len(verified)
         if count != 240:
             raise ValueError("wrong case count")

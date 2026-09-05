@@ -208,15 +208,13 @@ class PrerequisitesFake:
     async def require_provider_activation(
         self,
         uow: object,
-        provider: str,
-        model: str,
-        purpose: str,
+        request: RouteAuthorizationRequest,
         expected: QwenRouteActivationBindingV1 | None = None,
     ) -> QwenRouteActivationBindingV1 | None:
-        del uow, model, purpose
+        del uow
         self.call_log.append("provider_activation")
         self._deny_if("qwen_activation")
-        if provider == "openai":
+        if request.provider == "openai":
             if expected is not None:
                 raise PermissionError("route_invalidated:qwen_activation")
             return None
