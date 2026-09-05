@@ -98,8 +98,7 @@ class OwnerApiRouteSentinel:
             _ensure_strict_owner_model(payload_model)
             if payload_model is not profile_consent_dtos.StatusEventView:
                 raise ValueError(
-                    "event stream sentinel payload must be "
-                    "profile_consent_dtos.StatusEventView"
+                    "event stream sentinel payload must be profile_consent_dtos.StatusEventView"
                 )
             return
         if self.payload_model is not None:
