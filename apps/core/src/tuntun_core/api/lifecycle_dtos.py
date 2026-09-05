@@ -162,9 +162,13 @@ class AuditVerificationView(LifecycleOwnerApiModel):
     @model_validator(mode="after")
     def audit_verification_summary_is_consistent(self) -> Self:
         endpoints = (self.first_audit_handle, self.last_audit_handle)
-        if self.checked_count_band == "none" and any(value is not None for value in endpoints):
-            raise ValueError("empty audit verification must not expose audit endpoints")
-        if self.checked_count_band != "none" and any(value is None for value in endpoints):
+        if self.checked_count_band == "none":
+            if any(value is not None for value in (*endpoints, self.root_hash_hex)):
+                raise ValueError("empty audit verification must not expose chain details")
+            if self.state not in {"verified", "unavailable"}:
+                raise ValueError("empty audit verification must be verified or unavailable")
+            return self
+        if any(value is None for value in endpoints):
             raise ValueError("non-empty audit verification requires bounded endpoints")
         if self.checked_count_band == "single" and endpoints[0] != endpoints[1]:
             raise ValueError("single-event audit verification requires one exact endpoint")
@@ -203,6 +207,8 @@ class BackupSummaryView(LifecycleOwnerApiModel):
             raise ValueError("backup completion must not precede creation")
         if self.expires_at is not None and self.expires_at <= self.created_at:
             raise ValueError("backup expiry must be after creation")
+        if self.state == "expired" and self.expires_at is None:
+            raise ValueError("expired backup requires expiry time")
 
         active_states = {"creating", "verifying"}
         terminal_or_available_states = {
@@ -220,6 +226,8 @@ class BackupSummaryView(LifecycleOwnerApiModel):
             raise ValueError("available or terminal backup state requires completion time")
         if self.integrity_state == "verified" and self.manifest_hash_hex is None:
             raise ValueError("verified backup integrity requires a manifest hash summary")
+        if self.integrity_state != "verified" and self.manifest_hash_hex is not None:
+            raise ValueError("unverified backup integrity must not expose manifest hash")
         if (
             self.state in {"verified", "restore_pending", "restore_running", "restored"}
             and self.integrity_state != "verified"
@@ -287,6 +295,8 @@ class BackupVerificationView(LifecycleOwnerApiModel):
     def backup_verification_summary_is_consistent(self) -> Self:
         if self.state == "verified" and self.manifest_hash_hex is None:
             raise ValueError("verified backup requires a manifest hash summary")
+        if self.state != "verified" and self.manifest_hash_hex is not None:
+            raise ValueError("unverified backup must not expose manifest hash")
         return self
 
 

@@ -651,6 +651,93 @@ def test_lifecycle_views_reject_inconsistent_integrity_and_lifecycle_state() -> 
         )
 
 
+def test_audit_verification_none_count_band_is_state_exact() -> None:
+    dtos = _lifecycle_dtos()
+    empty_verification: dict[str, object] = {
+        "state": "verified",
+        "checked_at": _aware(120),
+        "checked_count_band": "none",
+        "first_audit_handle": None,
+        "last_audit_handle": None,
+        "root_hash_hex": None,
+    }
+
+    assert dtos.AuditVerificationView.model_validate(empty_verification)
+    assert dtos.AuditVerificationView.model_validate({**empty_verification, "state": "unavailable"})
+    _assert_rejects_payload(
+        dtos.AuditVerificationView,
+        {**empty_verification, "root_hash_hex": "c" * 64},
+    )
+    for state in ("gap", "tampered"):
+        _assert_rejects_payload(
+            dtos.AuditVerificationView,
+            {**empty_verification, "state": state},
+        )
+        assert dtos.AuditVerificationView.model_validate(
+            {
+                **empty_verification,
+                "state": state,
+                "checked_count_band": "few",
+                "first_audit_handle": "audh_v1_0123456789abcdea",
+                "last_audit_handle": "audh_v1_0123456789abcdef",
+            }
+        )
+
+
+def test_backup_manifest_and_expiry_evidence_is_state_exact() -> None:
+    dtos = _lifecycle_dtos()
+    available_unverified = {
+        **_backup_summary_payload(),
+        "integrity_state": "not_verified",
+        "manifest_hash_hex": None,
+    }
+    assert dtos.BackupSummaryView.model_validate(available_unverified)
+    assert dtos.BackupSummaryView.model_validate(
+        {
+            **available_unverified,
+            "state": "creating",
+            "completed_at": None,
+            "expires_at": _aware(86_400),
+        }
+    )
+    assert dtos.BackupSummaryView.model_validate(
+        {
+            **available_unverified,
+            "state": "failed",
+            "integrity_state": "failed",
+        }
+    )
+
+    for integrity_state in ("not_verified", "failed", "unavailable"):
+        _assert_rejects_payload(
+            dtos.BackupSummaryView,
+            {
+                **_backup_summary_payload(),
+                "integrity_state": integrity_state,
+                "manifest_hash_hex": "b" * 64,
+            },
+        )
+
+    _assert_rejects_payload(
+        dtos.BackupSummaryView,
+        {**_backup_summary_payload(), "state": "expired", "expires_at": None},
+    )
+
+    verification_payload = _valid_payloads()["BackupVerificationView"]
+    assert dtos.BackupVerificationView.model_validate(verification_payload)
+    for verification_state in ("not_verified", "failed", "unavailable"):
+        without_manifest = {
+            **verification_payload,
+            "state": verification_state,
+            "manifest_hash_hex": None,
+        }
+        assert dtos.BackupVerificationView.model_validate(without_manifest)
+        _assert_rejects_payload(
+            dtos.BackupVerificationView,
+            {**without_manifest, "manifest_hash_hex": "d" * 64},
+        )
+
+
 def test_backup_path_is_the_only_request_target_and_restore_requires_exact_label() -> None:
     dtos = _lifecycle_dtos()
     payloads = _valid_payloads()
