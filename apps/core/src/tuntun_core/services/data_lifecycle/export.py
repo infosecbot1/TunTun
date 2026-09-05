@@ -6,7 +6,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import Enum
-from typing import Literal, Protocol
+from types import MappingProxyType
+from typing import Literal, Protocol, cast
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from pydantic import ValidationError
@@ -19,6 +20,7 @@ from tuntun_contracts.actions import (
 )
 from tuntun_contracts.policy import AuthContext
 from tuntun_core.services.actions.claims import ActionExecutionClaim
+from tuntun_core.services.actions.completion import ExternalActionCompletion
 from tuntun_core.services.actions.parameter_binding import (
     ActionBindingVerifier,
     ActionParameterBindingVerifier,
@@ -680,22 +682,20 @@ class MemoryExportService:
             command.memory_id,
             command.expected_version,
         )
-        return await self._action_results.publish_once(
-            ActionResult(
-                proposal_id=command.proposal_id,
-                idempotency_key=command.idempotency_key,
-                subject_id=actor_id,
-                media_type="application/json",
-                cache_control="no-store",
-                document=_one_memory_document(encrypted, body),
-                expires_at=self._clock.now() + timedelta(minutes=10),
-                grant_id=auth.grant_id,
-                receipt_id=receipt_id,
-                receipt=receipt,
-                memory_id=command.memory_id,
-                memory_version=command.expected_version,
-                filename="memory-export.json",
-            )
+        return ActionResult(
+            proposal_id=command.proposal_id,
+            idempotency_key=command.idempotency_key,
+            subject_id=actor_id,
+            media_type="application/json",
+            cache_control="no-store",
+            document=_immutable_json_object(_one_memory_document(encrypted, body)),
+            expires_at=_result_expires_at(self._clock, receipt),
+            grant_id=auth.grant_id,
+            receipt_id=receipt_id,
+            receipt=receipt,
+            memory_id=command.memory_id,
+            memory_version=command.expected_version,
+            filename="memory-export.json",
         )
 
     def _require_authorized(
@@ -758,21 +758,19 @@ class ProfileExportService:
             "recovery_private_key",
         ):
             document[key] = None
-        return await self._action_results.publish_once(
-            ActionResult(
-                proposal_id=command.proposal_id,
-                idempotency_key=command.idempotency_key,
-                subject_id=actor_id,
-                media_type="application/json",
-                cache_control="no-store",
-                document=document,
-                expires_at=self._clock.now() + timedelta(minutes=10),
-                grant_id=auth.grant_id,
-                receipt_id=receipt_id,
-                receipt=receipt,
-                profile_id=command.profile_id,
-                filename="profile-export.json",
-            )
+        return ActionResult(
+            proposal_id=command.proposal_id,
+            idempotency_key=command.idempotency_key,
+            subject_id=actor_id,
+            media_type="application/json",
+            cache_control="no-store",
+            document=_immutable_json_object(document),
+            expires_at=_result_expires_at(self._clock, receipt),
+            grant_id=auth.grant_id,
+            receipt_id=receipt_id,
+            receipt=receipt,
+            profile_id=command.profile_id,
+            filename="profile-export.json",
         )
 
     def _require_authorized(
@@ -812,7 +810,7 @@ class LifecycleExternalActionProvider:
         self,
         proposal: ValidatedActionProposal,
         auth: AuthContext,
-    ) -> ActionReceipt:
+    ) -> ActionReceipt | ExternalActionCompletion:
         closed = self._require_closed_operation(proposal)
         command = self._command_mapper.lifecycle(closed.draft, closed.binding)
         if type(command) is MemoryExportCommand:
@@ -824,7 +822,7 @@ class LifecycleExternalActionProvider:
             )
             if result.receipt is None:
                 raise PermissionError("memory_export_receipt_mismatch")
-            return result.receipt
+            return ExternalActionCompletion(receipt=receipt, result=result)
         elif type(command) is ProfileExportCommand:
             receipt = self._receipts.executed(closed, provider_name=self.provider_name)
             result = await self._profile_exports.create(
@@ -834,7 +832,7 @@ class LifecycleExternalActionProvider:
             )
             if result.receipt is None:
                 raise PermissionError("profile_export_receipt_mismatch")
-            return result.receipt
+            return ExternalActionCompletion(receipt=receipt, result=result)
         elif type(command) is ProfileDeletionCommand:
             outcome = await self._profile_deletions.delete_or_resume(command, auth)
             if type(outcome) is not ProfileDeletionOutcome:
@@ -950,6 +948,41 @@ def profile_export_parameters(
         "expected_version": expected_version,
         "subject_id": str(profile_id),
     }
+
+
+def _result_expires_at(clock: ClockPort, receipt: ActionReceipt | None) -> datetime:
+    if receipt is not None:
+        return receipt.occurred_at + timedelta(minutes=10)
+    return clock.now() + timedelta(minutes=10)
+
+
+def _immutable_json_object(value: Mapping[str, object]) -> Mapping[str, object]:
+    snapshot = _immutable_json_value(value)
+    if not isinstance(snapshot, Mapping):
+        raise TypeError("action result document must be a JSON object")
+    return cast(Mapping[str, object], snapshot)
+
+
+def _immutable_json_value(value: object) -> object:
+    if type(value) in {str, int, float, bool} or value is None:
+        return value
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, Mapping):
+        frozen: dict[str, object] = {}
+        for key, item in value.items():
+            if type(key) is not str:
+                raise TypeError("action result document keys must be text")
+            frozen[key] = _immutable_json_value(item)
+        return MappingProxyType(frozen)
+    if type(value) is tuple:
+        return tuple(_immutable_json_value(item) for item in value)
+    if type(value) is list:
+        return tuple(_immutable_json_value(item) for item in value)
+    model_dump = getattr(value, "model_dump", None)
+    if callable(model_dump):
+        return _immutable_json_value(model_dump(mode="json"))
+    raise TypeError("action result document must be JSON compatible")
 
 
 def _one_memory_document(encrypted: object, body: object) -> Mapping[str, object]:

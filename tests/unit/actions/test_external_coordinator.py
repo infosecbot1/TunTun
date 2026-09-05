@@ -14,6 +14,7 @@ from tuntun_contracts.actions import (
     ActionBinding,
     ActionReceipt,
     DiagnosticActionDraft,
+    MemoryActionDraft,
     ValidatedActionProposal,
 )
 from tuntun_contracts.base import Commitment
@@ -86,6 +87,62 @@ def _proposal() -> StagedActionProposal:
     )
 
 
+def _memory_export_proposal() -> StagedActionProposal:
+    household_id = uuid4()
+    subject_id = uuid4()
+    proposal_id = uuid4()
+    memory_id = uuid4()
+    idempotency_key = uuid4()
+    commitment = Commitment(
+        algorithm="HMAC-SHA-256",
+        key_id="parameters-test-v1",
+        value_b64="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    )
+    draft = MemoryActionDraft(
+        proposal_id=proposal_id,
+        schema_version="1.0",
+        action_name="memory.export",
+        resource_type="memory",
+        resource_id=memory_id,
+        parameters_commitment=commitment,
+        uncertainty_micros=0,
+        expires_at=_NOW + timedelta(minutes=5),
+        idempotency_key=idempotency_key,
+        subject_id=subject_id,
+        memory_id=memory_id,
+        expected_version=4,
+        export_format="json",
+    )
+    validated = ValidatedActionProposal(
+        draft=draft,
+        binding=ActionBinding(
+            household_id=household_id,
+            proposal_id=proposal_id,
+            turn_id=uuid4(),
+            idempotency_key=idempotency_key,
+            action_name=draft.action_name,
+            resource_type=draft.resource_type,
+            resource_id=memory_id,
+            parameter_commitment=commitment,
+            policy_version="phase1-v1",
+            session_id=uuid4(),
+            subject_id=subject_id,
+        ),
+        resource_scope=f"memory:{memory_id}",
+        required_assurance="passkey_verified",
+    )
+    return StagedActionProposal(
+        validated=validated,
+        origin="local",
+        provenance_receipt_id=uuid4(),
+        subject_authority_generation=1,
+        status="pending",
+        execution_receipt_id=None,
+        created_at=_NOW,
+        expires_at=draft.expires_at,
+    )
+
+
 def _auth(proposal: StagedActionProposal) -> AuthContext:
     return AuthContext(
         grant_id=uuid4(),
@@ -129,6 +186,44 @@ def _result(
         document=MappingProxyType({"observed": "reachy-ok"}),
         expires_at=receipt.occurred_at + timedelta(minutes=10),
         filename="reachy-result.json",
+    )
+
+
+def _memory_export_result(
+    proposal: StagedActionProposal,
+    auth: AuthContext,
+    receipt: ActionReceipt,
+) -> ActionResult:
+    draft = proposal.validated.draft
+    assert type(draft) is MemoryActionDraft
+    assert draft.memory_id is not None
+    assert draft.expected_version is not None
+    return ActionResult(
+        proposal_id=proposal.proposal_id,
+        idempotency_key=proposal.validated.draft.idempotency_key,
+        subject_id=auth.subject_id,
+        grant_id=auth.grant_id,
+        receipt_id=receipt.receipt_id,
+        receipt=receipt,
+        media_type="application/json",
+        cache_control="no-store",
+        document=MappingProxyType(
+            {
+                "memories": (
+                    MappingProxyType(
+                        {
+                            "memory_id": str(draft.memory_id),
+                            "version": draft.expected_version,
+                            "content": MappingProxyType({"key": "breakfast"}),
+                        }
+                    ),
+                )
+            }
+        ),
+        expires_at=receipt.occurred_at + timedelta(minutes=10),
+        memory_id=draft.memory_id,
+        memory_version=draft.expected_version,
+        filename="memory-export.json",
     )
 
 
@@ -264,10 +359,19 @@ class _Results:
             "proposal_executed",
             "receipt_audit",
         ]
-        published = replace(
+        existing = self._state.published_result
+        publishable = replace(
             result,
+            content_disposition=f'attachment; filename="{result.filename}"',
+        )
+        if existing is not None:
+            if replace(existing, token=None) != replace(publishable, token=None):
+                self._state.failure_observed.append("exact_result_replay")
+                raise PermissionError("action_result_binding_mismatch")
+            return existing
+        published = replace(
+            publishable,
             token="unit-result-token-0000000000000",
-            content_disposition='attachment; filename="reachy-result.json"',
         )
         self._state.transactional_events.append("result_published")
         self._state.published_result = published
@@ -582,7 +686,10 @@ class _Locks:
 
 
 def _environment(
-    *, replay_policy: str = "deny"
+    *,
+    proposal: StagedActionProposal | None = None,
+    provider_name: str = "reachy_external",
+    replay_policy: str = "deny",
 ) -> tuple[
     _State,
     _Scope,
@@ -593,7 +700,7 @@ def _environment(
     _Locks,
     ActionMutationCoordinator,
 ]:
-    proposal = _proposal()
+    proposal = proposal or _proposal()
     auth = _auth(proposal)
     grant_id = auth.grant_id
     assert grant_id is not None
@@ -604,7 +711,7 @@ def _environment(
             claim_id=uuid4(),
             proposal_id=proposal.proposal_id,
             grant_id=grant_id,
-            provider_name="reachy_external",
+            provider_name=provider_name,
             state="pending",
             receipt_id=None,
             created_at=_NOW,
@@ -614,9 +721,13 @@ def _environment(
         provider_receipt=_receipt(proposal),
     )
     scope = _Scope(state)
-    provider = _Provider(state)
+    provider = _Provider(
+        state,
+        provider_name=provider_name,
+        action_names=frozenset({proposal.validated.draft.action_name}),
+    )
     registration = ActionProviderRegistration(
-        action_name="reachy.gesture_test",
+        action_name=proposal.validated.draft.action_name,
         effect_kind="external_post_commit",
         replay_policy=replay_policy,  # type: ignore[arg-type]
         provider_name=provider.provider_name,
@@ -684,6 +795,66 @@ async def test_result_completion_publishes_after_final_receipt_claim_proposal_an
         "receipt_audit",
         "result_published",
     ]
+
+
+@pytest.mark.asyncio
+async def test_lifecycle_result_completion_publishes_exact_metadata_once_in_final_uow() -> None:
+    proposal = _memory_export_proposal()
+    state, _scope, provider, _executor, _claim_audits, _audit, _locks, coordinator = _environment(
+        proposal=proposal,
+        provider_name="lifecycle",
+        replay_policy="idempotent_resume",
+    )
+    state.provider_result = _memory_export_result(proposal, state.auth, state.provider_receipt)
+    grant_id = state.auth.grant_id
+    assert grant_id is not None
+
+    receipt = await coordinator.execute(state.proposal.proposal_id, grant_id)
+
+    draft = proposal.validated.draft
+    assert type(draft) is MemoryActionDraft
+    assert receipt == state.provider_receipt
+    assert len(provider.calls) == 1
+    assert state.published_result is not None
+    assert state.published_result.receipt == receipt
+    assert state.published_result.memory_id == draft.memory_id
+    assert state.published_result.memory_version == draft.expected_version
+    assert state.published_result.profile_id is None
+    assert state.published_result.token == "unit-result-token-0000000000000"
+    assert state.transactional_events.count("result_published") == 1
+    assert state.transactional_events[-5:] == [
+        "receipt",
+        "claim_succeeded",
+        "proposal_executed",
+        "receipt_audit",
+        "result_published",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_lifecycle_result_completion_rejects_non_exact_published_replay() -> None:
+    proposal = _memory_export_proposal()
+    state, _scope, _provider, _executor, _claim_audits, _audit, _locks, coordinator = _environment(
+        proposal=proposal,
+        provider_name="lifecycle",
+        replay_policy="idempotent_resume",
+    )
+    result = _memory_export_result(proposal, state.auth, state.provider_receipt)
+    state.claim = replace(state.claim, state="sent", sent_at=_NOW)
+    state.sent_committed = True
+    state.provider_result = result
+    state.published_result = replace(
+        result,
+        result_id=uuid4(),
+        token="existing-result-token-0000000000",
+        content_disposition='attachment; filename="memory-export.json"',
+    )
+
+    with pytest.raises(PermissionError, match="execution_ambiguous_requires_reconciliation"):
+        await coordinator.complete_post_commit(state.claim.claim_id)
+
+    assert state.failure_observed == ["exact_result_replay"]
+    assert "result_published" not in state.transactional_events
 
 
 @pytest.mark.asyncio

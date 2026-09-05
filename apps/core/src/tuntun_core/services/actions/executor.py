@@ -12,13 +12,20 @@ from typing import Protocol, cast
 from uuid import UUID
 
 from pydantic import ValidationError
-from tuntun_contracts.actions import ActionBinding, ActionReceipt, ValidatedActionProposal
+from tuntun_contracts.actions import (
+    ActionBinding,
+    ActionReceipt,
+    MemoryActionDraft,
+    ProfileActionDraft,
+    ValidatedActionProposal,
+)
 from tuntun_contracts.base import canonical_bytes
 from tuntun_contracts.policy import AuthContext, PolicyDecision, PolicyEffect
 from tuntun_core.services.data_lifecycle.export import ActionResult
 from tuntun_core.services.transactions.protocols import AsyncUnitOfWorkProtocol
 
 from .claims import ActionExecutionClaim
+from .completion import ExternalActionCompletion as ExternalActionCompletion
 from .proposals import StagedActionProposal
 from .provider_registry import ActionProviderRegistration
 from .receipts import ActionReceiptValidator
@@ -299,18 +306,6 @@ class PreparedExternalExecution:
             raise ValueError("prepared external execution provider name is invalid")
         if type(self.claim_created) is not bool:
             raise TypeError("prepared external execution creation flag must be an exact bool")
-
-
-@dataclass(frozen=True, slots=True)
-class ExternalActionCompletion:
-    receipt: ActionReceipt
-    result: ActionResult | None = None
-
-    def __post_init__(self) -> None:
-        if type(self.receipt) is not ActionReceipt:
-            raise TypeError("external action completion receipt must be exact")
-        if self.result is not None and type(self.result) is not ActionResult:
-            raise TypeError("external action completion result must be exact when present")
 
 
 class ActionMutationCoordinatorPort(Protocol):
@@ -1111,11 +1106,9 @@ class ActionMutationCoordinator:
             or result.grant_id != auth.grant_id
             or result.receipt_id != receipt.receipt_id
             or result.receipt != receipt
-            or result.memory_id is not None
-            or result.memory_version is not None
-            or result.profile_id is not None
         ):
             raise PermissionError("action_result_binding_mismatch")
+        ActionMutationCoordinator._require_external_result_metadata(proposal, result)
         if (
             result.media_type != _EXTERNAL_RESULT_MEDIA_TYPE
             or result.cache_control != "no-store"
@@ -1137,6 +1130,41 @@ class ActionMutationCoordinator:
         ):
             raise PermissionError("action_result_token_invalid")
         return result
+
+    @staticmethod
+    def _require_external_result_metadata(
+        proposal: ValidatedActionProposal,
+        result: ActionResult,
+    ) -> None:
+        draft = proposal.draft
+        if draft.action_name == "memory.export":
+            if (
+                type(draft) is not MemoryActionDraft
+                or draft.memory_id is None
+                or draft.expected_version is None
+                or result.memory_id != draft.memory_id
+                or result.memory_id != draft.resource_id
+                or result.memory_version != draft.expected_version
+                or result.profile_id is not None
+            ):
+                raise PermissionError("action_result_binding_mismatch")
+            return
+        if draft.action_name == "profile.export":
+            if (
+                type(draft) is not ProfileActionDraft
+                or result.profile_id != draft.subject_id
+                or result.profile_id != draft.resource_id
+                or result.memory_id is not None
+                or result.memory_version is not None
+            ):
+                raise PermissionError("action_result_binding_mismatch")
+            return
+        if (
+            result.memory_id is not None
+            or result.memory_version is not None
+            or result.profile_id is not None
+        ):
+            raise PermissionError("action_result_binding_mismatch")
 
     @staticmethod
     def _raise_ambiguous(error: BaseException) -> None:

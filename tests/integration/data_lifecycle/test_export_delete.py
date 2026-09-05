@@ -64,7 +64,10 @@ from tuntun_core.bootstrap.container import (
     build_task1_sqlcipher_uow_factory,
 )
 from tuntun_core.domain.profile import ConsentPurpose
-from tuntun_core.services.actions.executor import PreparedExternalExecution
+from tuntun_core.services.actions.executor import (
+    ExternalActionCompletion,
+    PreparedExternalExecution,
+)
 from tuntun_core.services.actions.parameter_binding import (
     ActionBindingVerifier,
     ActionParameterBindingVerifier,
@@ -208,8 +211,10 @@ class _ActionResults:
     def __init__(self) -> None:
         self._results: dict[UUID, ActionResult] = {}
         self._consumed: set[UUID] = set()
+        self.publish_once_calls = 0
 
     async def publish_once(self, result: ActionResult) -> ActionResult:
+        self.publish_once_calls += 1
         existing = self._results.get(result.proposal_id)
         if existing is not None:
             return existing
@@ -2287,14 +2292,27 @@ async def test_memory_export_is_one_exact_projected_record_and_no_store() -> Non
         receipts=_ReceiptFactory(),
     )
     proposal = _memory_export_proposal(record)
-    receipt = await provider.execute(proposal, _auth(proposal.binding))
+    completion = await provider.execute(proposal, _auth(proposal.binding))
 
+    assert type(completion) is ExternalActionCompletion
+    receipt = completion.receipt
+    result = completion.result
+    assert result is not None
+    assert result.token is None
+    assert result.content_disposition is None
+    assert result.receipt == receipt
+    assert result.receipt_id == receipt.receipt_id
+    assert action_results.publish_once_calls == 0
+    published = await action_results.publish_once(result)
     view = await action_results.consume_authenticated_once(receipt, _auth(proposal.binding))
 
+    draft = proposal.draft
+    assert type(draft) is MemoryActionDraft
+    assert published is view
     assert view.cache_control == "no-store"
     assert view.media_type == "application/json"
-    assert view.memory_id == proposal.draft.memory_id
-    assert view.memory_version == proposal.draft.expected_version
+    assert view.memory_id == draft.memory_id
+    assert view.memory_version == draft.expected_version
     assert view.document["memories"] == (
         {
             "memory_id": str(record.memory_id),
@@ -2472,7 +2490,7 @@ async def test_sql_memory_export_requires_guardian_and_child_durable_consent(
 
 
 @pytest.mark.asyncio
-async def test_lifecycle_export_replay_returns_original_receipt_bound_to_existing_token() -> None:
+async def test_lifecycle_export_completion_replay_candidate_is_not_published_by_provider() -> None:
     record = _memory_record()
     store = OneTimeActionResultStore(
         clock=_MutableClock(NOW),
@@ -2485,12 +2503,15 @@ async def test_lifecycle_export_replay_returns_original_receipt_bound_to_existin
     first = await provider.execute(proposal, auth)
     second = await provider.execute(proposal, auth)
 
-    assert second == first
-    result = store._entries_by_token["replay-token"].result
-    assert result is not None
-    assert result.receipt_id == first.receipt_id
-    consumed = await store.consume_authenticated_once("replay-token", auth, receipt=second)
-    assert consumed.token == "replay-token"
+    assert type(first) is ExternalActionCompletion
+    assert type(second) is ExternalActionCompletion
+    assert first.result is not None
+    assert second.result is not None
+    assert first.result.token is None
+    assert second.result.token is None
+    assert first.result.receipt == first.receipt
+    assert second.result.receipt == second.receipt
+    assert store._entries_by_token == {}
 
 
 @pytest.mark.asyncio
@@ -2506,10 +2527,20 @@ async def test_profile_export_publishes_one_no_store_result_without_secret_keys(
         actor_id=actor_id,
     )
 
-    receipt = await _provider(action_results=action_results).execute(
+    completion = await _provider(action_results=action_results).execute(
         proposal,
         _auth(proposal.binding),
     )
+    assert type(completion) is ExternalActionCompletion
+    receipt = completion.receipt
+    result = completion.result
+    assert result is not None
+    assert result.token is None
+    assert result.content_disposition is None
+    assert result.receipt == receipt
+    assert result.receipt_id == receipt.receipt_id
+    assert action_results.publish_once_calls == 0
+    await action_results.publish_once(result)
     result = await action_results.consume_authenticated_once(receipt, _auth(proposal.binding))
 
     assert result.cache_control == "no-store"
@@ -2537,14 +2568,19 @@ async def test_profile_export_result_requires_authorized_actor_grant_and_receipt
     )
     auth = _auth(proposal.binding)
 
-    receipt = await _provider(action_results=action_results).execute(proposal, auth)
-    result = action_results._entries_by_token["actor-bound-token"].result
+    completion = await _provider(action_results=action_results).execute(proposal, auth)
 
+    assert type(completion) is ExternalActionCompletion
+    receipt = completion.receipt
+    result = completion.result
     assert result is not None
+    assert result.token is None
+    assert result.content_disposition is None
     assert result.subject_id == actor_id
     assert result.grant_id == auth.grant_id
     assert result.receipt_id == receipt.receipt_id
     assert result.profile_id == target_profile_id
+    published = await action_results.publish_once(result)
     with pytest.raises(PermissionError, match="action_result_auth_mismatch"):
         await action_results.consume_authenticated_once(
             "actor-bound-token",
@@ -2572,7 +2608,7 @@ async def test_profile_export_result_requires_authorized_actor_grant_and_receipt
         receipt=receipt,
     )
 
-    assert consumed.result_id == result.result_id
+    assert consumed.result_id == published.result_id
     assert consumed.document["profile_id"] == str(target_profile_id)
     with pytest.raises(PermissionError, match="action_result_consumed"):
         await action_results.consume_authenticated_once("actor-bound-token", auth, receipt=receipt)
@@ -2611,6 +2647,7 @@ async def test_profile_delete_provider_receipts_only_after_reconciliation() -> N
 
     receipt = await provider.execute(proposal, _auth(proposal.binding))
 
+    assert type(receipt) is ActionReceipt
     assert receipt.outcome == "executed"
     assert receipts.calls == [(proposal.draft.proposal_id, "lifecycle")]
     assert deletion.calls == 2
@@ -2915,6 +2952,7 @@ async def test_self_profile_delete_replay_finalizes_after_post_provider_crash(
         assert sent.state == "sent"
 
         first_receipt = await provider.execute(staged.validated, auth)
+        assert type(first_receipt) is ActionReceipt
         assert first_receipt.action_name == "profile.delete"
     finally:
         await factory.aclose()
