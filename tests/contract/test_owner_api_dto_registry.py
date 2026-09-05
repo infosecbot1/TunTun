@@ -150,7 +150,7 @@ def test_owner_api_aggregate_route_sentinels_are_closed_explicit_values() -> Non
         registry.OwnerApiRouteSentinel(
             name="bounded no-store attachment stream",
             kind="attachment_stream",
-            media_type="application/octet-stream",
+            media_types=("application/json", "application/octet-stream"),
         ),
     ) == registry.OWNER_API_ROUTE_SENTINELS
 
@@ -242,6 +242,34 @@ def test_owner_api_aggregate_rejects_wrong_strict_event_stream_payload() -> None
             kind="event_stream",
             media_type="text/event-stream",
             payload_model=StatusEventView,
+        )
+
+
+@pytest.mark.parametrize(
+    "media_type,media_types",
+    (
+        ("application/octet-stream", ()),
+        (None, ("application/octet-stream",)),
+        (None, ("application/json",)),
+        (None, ("application/octet-stream", "application/json")),
+        (None, ("application/json", "application/octet-stream", "text/plain")),
+    ),
+)
+def test_owner_api_attachment_sentinel_requires_exact_download_media_types(
+    media_type: str | None,
+    media_types: tuple[str, ...],
+) -> None:
+    registry = _module("tuntun_core.api.owner_dto_registry")
+
+    with pytest.raises(
+        ValueError,
+        match="attachment stream sentinel requires exact download media types",
+    ):
+        registry.OwnerApiRouteSentinel(
+            name="bounded no-store attachment stream",
+            kind="attachment_stream",
+            media_type=media_type,
+            media_types=media_types,
         )
 
 

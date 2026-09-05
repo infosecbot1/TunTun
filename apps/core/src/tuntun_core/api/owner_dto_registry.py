@@ -28,6 +28,10 @@ from tuntun_core.api.route_contract import OWNER_API_V1_ROUTES, OwnerApiMethod
 
 _EVENT_STREAM_SENTINEL_NAME: Final = "text/event-stream StatusEventView"
 _EVENT_STREAM_SENTINEL_MEDIA_TYPE: Final = "text/event-stream"
+_ATTACHMENT_STREAM_SENTINEL_MEDIA_TYPES: Final = (
+    "application/json",
+    "application/octet-stream",
+)
 
 type OwnerApiRouteSentinelKind = Literal[
     "empty_body",
@@ -84,6 +88,7 @@ class OwnerApiRouteSentinel:
     name: OwnerApiRouteSentinelName
     kind: OwnerApiRouteSentinelKind
     media_type: str | None = None
+    media_types: tuple[str, ...] = ()
     payload_model: type[OwnerApiModel] | None = None
 
     def __post_init__(self) -> None:
@@ -91,7 +96,11 @@ class OwnerApiRouteSentinel:
             if self.name != _EVENT_STREAM_SENTINEL_NAME:
                 raise ValueError("event stream sentinel must use the frozen wire name")
             payload_model = self.payload_model
-            if self.media_type != _EVENT_STREAM_SENTINEL_MEDIA_TYPE or payload_model is None:
+            if (
+                self.media_type != _EVENT_STREAM_SENTINEL_MEDIA_TYPE
+                or self.media_types
+                or payload_model is None
+            ):
                 raise ValueError(
                     "event stream sentinel requires explicit media type and payload DTO"
                 )
@@ -103,10 +112,15 @@ class OwnerApiRouteSentinel:
             return
         if self.payload_model is not None:
             raise ValueError("non-event sentinels must not carry a payload DTO")
-        if self.kind == "attachment_stream" and self.media_type != "application/octet-stream":
-            raise ValueError("attachment stream sentinel requires explicit octet-stream media type")
-        if self.kind in {"empty_body", "no_content"} and self.media_type is not None:
-            raise ValueError("empty and no-content sentinels must not carry media type")
+        if self.kind == "attachment_stream" and (
+            self.media_type is not None
+            or self.media_types != _ATTACHMENT_STREAM_SENTINEL_MEDIA_TYPES
+        ):
+            raise ValueError("attachment stream sentinel requires exact download media types")
+        if self.kind in {"empty_body", "no_content"} and (
+            self.media_type is not None or self.media_types
+        ):
+            raise ValueError("empty and no-content sentinels must not carry media types")
 
 
 type OwnerApiRouteTarget = OwnerApiRouteDtoTarget | OwnerApiRouteUnionTarget | OwnerApiRouteSentinel
@@ -338,7 +352,7 @@ OWNER_API_ROUTE_SENTINELS: Final[tuple[OwnerApiRouteSentinel, ...]] = (
     OwnerApiRouteSentinel(
         name="bounded no-store attachment stream",
         kind="attachment_stream",
-        media_type="application/octet-stream",
+        media_types=_ATTACHMENT_STREAM_SENTINEL_MEDIA_TYPES,
     ),
 )
 OWNER_API_ROUTE_SENTINELS_BY_NAME: Final[Mapping[str, OwnerApiRouteSentinel]] = _sentinels_by_name(
