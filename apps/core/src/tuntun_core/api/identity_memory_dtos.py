@@ -70,6 +70,10 @@ type OpaqueProfileHandle = Annotated[
     str,
     Field(min_length=16, max_length=128, pattern=r"^[A-Za-z0-9_-]+$"),
 ]
+type OpaqueParticipantHandle = Annotated[
+    str,
+    Field(min_length=16, max_length=128, pattern=r"^[A-Za-z0-9_-]+$"),
+]
 
 
 class IdentityMemoryOwnerApiModel(OwnerApiModel):
@@ -243,11 +247,14 @@ class EpisodicMemoryContentView(IdentityMemoryOwnerApiModel):
     kind: Literal["episodic"]
     event_summary: SafeMemoryText2000
     occurred_at: AwareDatetime
-    participant_ids: Annotated[tuple[UUID, ...], Field(min_length=0, max_length=16)]
+    participant_handles: Annotated[
+        tuple[OpaqueParticipantHandle, ...],
+        Field(min_length=0, max_length=16),
+    ]
 
-    @field_validator("participant_ids")
+    @field_validator("participant_handles")
     @classmethod
-    def unique_participants(cls, value: tuple[UUID, ...]) -> tuple[UUID, ...]:
+    def unique_participants(cls, value: tuple[str, ...]) -> tuple[str, ...]:
         if len(set(value)) != len(value):
             raise ValueError("duplicate participant")
         return value
@@ -501,6 +508,7 @@ __all__ = (
     "OneTimeDownloadView",
     "OpaqueAdminMemoryView",
     "OpaqueMemoryHandle",
+    "OpaqueParticipantHandle",
     "OpaqueProfileHandle",
     "OwnerApiCursor",
     "PolicyMemoryContentView",

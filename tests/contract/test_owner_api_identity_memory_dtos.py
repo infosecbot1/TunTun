@@ -302,7 +302,7 @@ def _valid_payloads() -> Mapping[str, dict[str, object]]:
             "kind": "episodic",
             "event_summary": "visited the park",
             "occurred_at": _aware(-86_400),
-            "participant_ids": (UUID(int=10), UUID(int=11)),
+            "participant_handles": ("parth_0123456789abcdef", "parth_abcdef0123456789"),
         },
         "SemanticMemoryContentView": _semantic_content(),
         "PreferenceMemoryContentView": {
@@ -703,6 +703,34 @@ def test_identity_memory_dtos_bound_enums_strings_collections_and_aware_times() 
     _assert_rejects_payload(
         dtos.SemanticMemoryContentView,
         {**_semantic_content(), "object": "bad\ncontrol"},
+    )
+    _assert_rejects_payload(
+        dtos.EpisodicMemoryContentView,
+        {
+            **payloads["EpisodicMemoryContentView"],
+            "participant_handles": (UUID(int=10),),
+        },
+    )
+    _assert_rejects_payload(
+        dtos.EpisodicMemoryContentView,
+        {
+            **payloads["EpisodicMemoryContentView"],
+            "participant_ids": (UUID(int=10), UUID(int=11)),
+        },
+    )
+    _assert_rejects_payload(
+        dtos.EpisodicMemoryContentView,
+        {
+            **payloads["EpisodicMemoryContentView"],
+            "participant_handles": ("parth_0123456789abcdef", "parth_0123456789abcdef"),
+        },
+    )
+    _assert_rejects_payload(
+        dtos.EpisodicMemoryContentView,
+        {
+            **payloads["EpisodicMemoryContentView"],
+            "participant_handles": tuple(f"parth_{index:016x}" for index in range(17)),
+        },
     )
     _assert_rejects_payload(
         dtos.WorkingMemoryContentView,
