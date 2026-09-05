@@ -1,3 +1,5 @@
+from pathlib import Path
+
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from tuntun_core.cli.commands import doctor
@@ -44,6 +46,42 @@ def test_doctor_preflight_install_mode_is_not_registered_on_installed_cli() -> N
 
     assert result.exit_code == 2
     assert result.stdout == ""
+
+
+def test_recovery_command_group_is_registered() -> None:
+    recovery = CliRunner().invoke(app, ["recovery", "--help"])
+
+    assert recovery.exit_code == 0
+    assert "bootstrap-restore" in recovery.stdout
+    assert "requires wiring" not in recovery.stdout
+
+
+def test_recovery_bootstrap_restore_cli_has_bounded_dry_run_arguments(tmp_path: Path) -> None:
+    archive = tmp_path / "backup.ttbk"
+    archive.write_bytes(b"synthetic archive")
+    archive.chmod(0o600)
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "recovery",
+            "bootstrap-restore",
+            "--archive",
+            str(archive),
+            "--exact-label",
+            "backup-freshmac-0001",
+            "--recovery-private-key",
+            "AGE-SECRET-KEY-1SYNTHETIC",
+            "--local-console",
+            "--filevault",
+            "--os-auth",
+            "--dry-run",
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert "backup.bootstrap_restore" in result.stdout
+    assert "requires wiring" not in result.stdout + result.stderr
 
 
 def test_macos_local_presence_signer_uses_commissioned_keychain_material() -> None:
