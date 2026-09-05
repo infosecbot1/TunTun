@@ -29,6 +29,11 @@ import pytest
 import tuntun_contracts
 import yaml
 from tuntun_contracts.base import ContractModel, registered_contract_models
+from tuntun_core.api.owner_dto_registry import (
+    OWNER_API_CONCRETE_DTO_MODELS,
+    OWNER_API_ROUTE_UNION_TARGETS,
+)
+from tuntun_core.api.route_contract import OWNER_API_V1_ROUTES
 
 from scripts import contract_generator_common, generate_openapi, generate_schemas
 from scripts.assurance_common import (
@@ -285,6 +290,18 @@ def test_generators_freeze_metadata_exact_models_and_independent_process_determi
     assert openapi_first == openapi_second == generate_openapi.render()
 
     expected_models = _public_model_names()
+    expected_openapi_models = tuple(
+        sorted(
+            {
+                *expected_models,
+                *(_model_name(model) for model in OWNER_API_CONCRETE_DTO_MODELS),
+                *(
+                    f"{target.variants[0].__module__}.{target.name}"
+                    for target in OWNER_API_ROUTE_UNION_TARGETS
+                ),
+            }
+        )
+    )
     schema = _mapping(json.loads(schema_first))
     assert set(schema) == {"$schema", "schema_version", "models"}
     assert schema["$schema"] == "https://json-schema.org/draft/2020-12/schema"
@@ -295,14 +312,22 @@ def test_generators_freeze_metadata_exact_models_and_independent_process_determi
     assert set(openapi) == {"openapi", "info", "paths", "components"}
     assert openapi["openapi"] == "3.1.0"
     assert openapi["info"] == {
-        "title": "Tuntun Admin API",
+        "title": "Tuntun Owner API",
         "version": "1.0.0",
-        "description": "Foundation contract components; no HTTP paths are owned yet.",
+        "description": "Local, authenticated Phase 1 owner-console API.",
     }
-    assert openapi["paths"] == {}
+    assert {
+        (method.upper(), path)
+        for path, path_item in _mapping(openapi["paths"]).items()
+        for method in _mapping(path_item)
+    } == {(route.method, route.path) for route in OWNER_API_V1_ROUTES}
     components = _mapping(openapi["components"])
-    assert set(components) == {"schemas"}
-    assert tuple(_mapping(components["schemas"])) == expected_models
+    assert set(components) == {"schemas", "securitySchemes"}
+    assert tuple(_mapping(components["schemas"])) == expected_openapi_models
+    assert set(_mapping(components["securitySchemes"])) == {
+        "TuntunAuthorization",
+        "TuntunDPoP",
+    }
 
 
 @pytest.mark.parametrize(

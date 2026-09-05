@@ -1,0 +1,213 @@
+from __future__ import annotations
+
+from collections.abc import Iterator, Mapping
+from pathlib import Path
+from typing import Any, cast
+
+import yaml
+from tuntun_core.api.dtos import PREEMPTIVE_PRIVACY_REQUEST_MODELS
+from tuntun_core.api.owner_dto_registry import (
+    OWNER_API_DOMAIN_MUTATION_REQUEST_MODELS,
+    OWNER_API_ROUTE_BINDINGS,
+    OwnerApiRouteDtoTarget,
+)
+from tuntun_core.api.route_contract import OWNER_API_V1_ROUTES
+
+from scripts import generate_openapi
+
+_ROOT = Path(__file__).resolve().parents[2]
+
+_UNAUTHENTICATED_ROUTES = frozenset(
+    {
+        ("POST", "/api/v1/auth/login/passkey/options"),
+        ("POST", "/api/v1/auth/login/passkey/verify"),
+    }
+)
+
+
+def _document() -> dict[str, Any]:
+    value = yaml.safe_load(generate_openapi.render())
+    assert isinstance(value, dict)
+    return cast(dict[str, Any], value)
+
+
+def _walk_refs(value: object) -> Iterator[str]:
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if key == "$ref":
+                assert isinstance(child, str)
+                yield child
+            else:
+                yield from _walk_refs(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from _walk_refs(child)
+
+
+def _resolve(document: object, reference: str) -> object:
+    assert reference.startswith("#/")
+    current = document
+    for encoded in reference[2:].split("/"):
+        token = encoded.replace("~1", "/").replace("~0", "~")
+        if isinstance(current, dict):
+            current = current[token]
+        elif isinstance(current, list):
+            current = current[int(token)]
+        else:
+            raise AssertionError(f"reference traversed scalar: {reference}")
+    return current
+
+
+def test_owner_openapi_publishes_exact_frozen_route_set_and_identity() -> None:
+    document = _document()
+
+    assert document["info"] == {
+        "title": "Tuntun Owner API",
+        "version": "1.0.0",
+        "description": "Local, authenticated Phase 1 owner-console API.",
+    }
+    actual = {
+        (method.upper(), path)
+        for path, path_item in document["paths"].items()
+        for method in path_item
+        if method in {"delete", "get", "patch", "post", "put"}
+    }
+    expected = {(route.method, route.path) for route in OWNER_API_V1_ROUTES}
+    assert actual == expected
+    assert len(actual) == 59
+    joined_paths = "\n".join(document["paths"])
+    assert "/identity/candidates" not in joined_paths
+    assert "reencounter" not in joined_paths
+    assert "re-encounter" not in joined_paths
+
+
+def test_owner_openapi_binds_every_operation_to_registry_targets_and_unique_id() -> None:
+    document = _document()
+    operation_ids: list[str] = []
+
+    for binding in OWNER_API_ROUTE_BINDINGS:
+        operation = document["paths"][binding.path][binding.method.lower()]
+        operation_ids.append(operation["operationId"])
+        assert operation["x-tuntun-request-dto"] == binding.request.name
+        assert operation["x-tuntun-response-dto"] == binding.response.name
+
+    assert len(operation_ids) == len(set(operation_ids)) == 59
+
+
+def test_owner_openapi_has_closed_auth_and_idempotency_contracts() -> None:
+    document = _document()
+    schemas = document["components"]["schemas"]
+    domain_mutations = {model.__name__ for model in OWNER_API_DOMAIN_MUTATION_REQUEST_MODELS}
+    preemptive_mutations = {model.__name__ for model in PREEMPTIVE_PRIVACY_REQUEST_MODELS}
+
+    assert set(document["components"]["securitySchemes"]) == {
+        "TuntunAuthorization",
+        "TuntunDPoP",
+    }
+    for binding in OWNER_API_ROUTE_BINDINGS:
+        operation = document["paths"][binding.path][binding.method.lower()]
+        key = (binding.method, binding.path)
+        if key in _UNAUTHENTICATED_ROUTES:
+            assert operation["security"] == []
+        else:
+            assert operation["security"] == [{"TuntunAuthorization": [], "TuntunDPoP": []}]
+
+        parameters = operation.get("parameters", [])
+        idempotency = [item for item in parameters if item.get("name") == "Idempotency-Key"]
+        if binding.request.name in domain_mutations:
+            assert idempotency == [
+                {
+                    "name": "Idempotency-Key",
+                    "in": "header",
+                    "required": True,
+                    "schema": {"type": "string", "format": "uuid"},
+                }
+            ]
+            if binding.request.name in preemptive_mutations:
+                assert "428" not in operation["responses"]
+            else:
+                assert operation["responses"]["428"]["content"]["application/json"]["schema"][
+                    "$ref"
+                ].endswith(".StepUpRequiredView")
+        else:
+            assert idempotency == []
+            assert "428" not in operation["responses"]
+
+    assert any(name.endswith(".StepUpRequiredView") for name in schemas)
+
+
+def test_owner_openapi_models_request_body_query_path_and_response_kinds() -> None:
+    document = _document()
+
+    for binding in OWNER_API_ROUTE_BINDINGS:
+        operation = document["paths"][binding.path][binding.method.lower()]
+        parameters = operation.get("parameters", [])
+        path_names = {
+            segment[1:-1]
+            for segment in binding.path.split("/")
+            if segment.startswith("{") and segment.endswith("}")
+        }
+        assert {item["name"] for item in parameters if item["in"] == "path"} == path_names
+
+        if binding.method == "GET":
+            assert "requestBody" not in operation
+            if binding.request.name != "Empty":
+                assert isinstance(binding.request, OwnerApiRouteDtoTarget)
+                query_names = {item["name"] for item in parameters if item["in"] == "query"}
+                assert query_names == set(binding.request.model.model_fields)
+        elif binding.request.name == "Empty":
+            assert "requestBody" not in operation
+        else:
+            assert operation["requestBody"]["required"] is True
+            assert "application/json" in operation["requestBody"]["content"]
+
+        if binding.response.name == "204":
+            assert set(operation["responses"]) >= {"204"}
+            assert "content" not in operation["responses"]["204"]
+        elif binding.response.name == "text/event-stream StatusEventView":
+            response = operation["responses"]["200"]
+            assert set(response["content"]) == {"text/event-stream"}
+            assert response["content"]["text/event-stream"]["schema"]["type"] == "string"
+        elif binding.response.name == "bounded no-store attachment stream":
+            response = operation["responses"]["200"]
+            schema = response["content"]["application/octet-stream"]["schema"]
+            assert schema == {"type": "string", "format": "binary"}
+        else:
+            assert "application/json" in operation["responses"]["200"]["content"]
+
+
+def test_every_owner_openapi_reference_resolves() -> None:
+    document = _document()
+    references = tuple(_walk_refs(document))
+
+    assert references
+    for reference in references:
+        assert _resolve(document, reference) is not None
+
+
+def test_owner_openapi_output_is_deterministic_and_mapping_only() -> None:
+    first = generate_openapi.render()
+    second = generate_openapi.render()
+    document = _document()
+
+    assert first == second
+    assert isinstance(document["paths"], Mapping)
+
+
+def test_owner_openapi_client_generator_is_closed_posix_shell() -> None:
+    script = _ROOT / "scripts/generate_openapi_client.sh"
+
+    assert script.read_text(encoding="utf-8") == (
+        "#!/bin/sh\n"
+        "set -eu\n"
+        "\n"
+        'if [ "$#" -ne 0 ]; then\n'
+        "    exit 2\n"
+        "fi\n"
+        "\n"
+        "pnpm --filter @tuntun/admin generate:openapi\n"
+        "git diff --exit-code -- \\\n"
+        "    packages/contracts/openapi/admin-v1.yaml \\\n"
+        "    apps/admin/src/api/generated/admin-v1.ts\n"
+    )
+    assert script.stat().st_mode & 0o111
