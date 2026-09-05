@@ -163,11 +163,7 @@ def _replay_receive(messages: list[Message]) -> Receive:
 def _with_no_store(headers: Any) -> list[tuple[bytes, bytes]]:
     if not isinstance(headers, list):
         return [_NO_STORE_HEADER]
-    retained = [
-        (name, value)
-        for name, value in headers
-        if name.lower() != _NO_STORE_HEADER[0]
-    ]
+    retained = [(name, value) for name, value in headers if name.lower() != _NO_STORE_HEADER[0]]
     retained.append(_NO_STORE_HEADER)
     return retained
 
