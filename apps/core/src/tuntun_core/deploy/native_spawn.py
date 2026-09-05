@@ -11,7 +11,7 @@ import time
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Never, cast
+from typing import Any, Never, cast
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,13 +79,21 @@ _PREPARED_AUTHORITY = object()
 
 
 class PreparedCommand:
-    __slots__ = ("_argv", "_executable", "_runtime", "_source_policy_sha256", "_token")
+    __slots__ = (
+        "_argv",
+        "_executable",
+        "_native_spawn_bridge",
+        "_runtime",
+        "_source_policy_sha256",
+        "_token",
+    )
 
     def __init__(
         self,
         *,
         executable: ExecutableHandle,
         argv: tuple[str, ...],
+        native_spawn_bridge: ExecutableHandle | None,
         runtime: object,
         source_policy_sha256: str,
         _authority: object,
@@ -94,6 +102,7 @@ class PreparedCommand:
             raise TypeError("PreparedCommand is registry-created only")
         self._executable = executable
         self._argv = argv
+        self._native_spawn_bridge = native_spawn_bridge
         self._runtime = runtime
         self._source_policy_sha256 = source_policy_sha256
         self._token = os.urandom(32)
@@ -174,8 +183,11 @@ def prepare_verified_command(
     argv: tuple[str, ...],
     runtime: object,
     source_policy_sha256: str,
+    native_spawn_bridge: ExecutableHandle | None = None,
 ) -> PreparedCommand:
     if type(executable) is not ExecutableHandle:
+        raise RuntimeError("trusted executable unavailable")
+    if native_spawn_bridge is not None and type(native_spawn_bridge) is not ExecutableHandle:
         raise RuntimeError("trusted executable unavailable")
     if (
         type(argv) is not tuple
@@ -188,9 +200,12 @@ def prepare_verified_command(
     ):
         raise RuntimeError("trusted executable unavailable")
     executable.revalidate()
+    if native_spawn_bridge is not None:
+        native_spawn_bridge.revalidate()
     return PreparedCommand(
         executable=executable,
         argv=argv,
+        native_spawn_bridge=native_spawn_bridge,
         runtime=runtime,
         source_policy_sha256=source_policy_sha256,
         _authority=_PREPARED_AUTHORITY,
@@ -333,20 +348,12 @@ def _execveat_child(fd: int, argv: tuple[str, ...], environment: dict[str, str])
     os._exit(127)
 
 
-def _path_exec_child(path: Path, argv: tuple[str, ...], environment: dict[str, str]) -> Never:
-    try:
-        os.execve(path, argv, environment)
-    except OSError:
-        os._exit(126)
-
-
-def _spawn_child(
+def _spawn_linux_execveat_child(
     *,
     prepared: PreparedCommand,
     environment: dict[str, str],
     output_limit: int,
     timeout_seconds: int,
-    use_descriptor_exec: bool,
 ) -> CommandResult:
     stdout_read, stdout_write = _pipe()
     stderr_read, stderr_write = _pipe()
@@ -361,9 +368,7 @@ def _spawn_child(
                 with suppress(OSError):
                     if fd not in {1, 2}:
                         os.close(fd)
-            if use_descriptor_exec:
-                _execveat_child(prepared._executable._fd, prepared._argv, environment)
-            _path_exec_child(prepared._executable._path, prepared._argv, environment)
+            _execveat_child(prepared._executable._fd, prepared._argv, environment)
         except BaseException:
             os._exit(126)
     os.close(stdout_write)
@@ -379,6 +384,98 @@ def _spawn_child(
     except BaseException:
         _terminate_child_group(pid)
         raise
+
+
+def _char_pointer_array(items: tuple[bytes, ...]) -> ctypes.Array[ctypes.c_char_p]:
+    values = (ctypes.c_char_p * (len(items) + 1))()
+    for index, item in enumerate(items):
+        values[index] = item
+    return values
+
+
+def _load_native_bridge(bridge: ExecutableHandle) -> ctypes.CDLL:
+    bridge.revalidate()
+    try:
+        library = ctypes.CDLL(os.fsdecode(bridge._path))
+    except OSError:
+        raise RuntimeError("trusted executable unavailable") from None
+    bridge.revalidate()
+    present = cast(Any, library.tuntun_preflight_spawn_bridge_present)
+    present.argtypes = ()
+    present.restype = ctypes.c_int
+    if present() != 1:
+        raise RuntimeError("trusted executable unavailable")
+    return library
+
+
+def _spawn_darwin_suspended_verified(
+    *,
+    prepared: PreparedCommand,
+    environment: dict[str, str],
+    output_limit: int,
+    timeout_seconds: int,
+) -> CommandResult:
+    bridge = prepared._native_spawn_bridge
+    if bridge is None:
+        raise RuntimeError("trusted executable unavailable")
+    prepared._executable.revalidate()
+    bridge.revalidate()
+    library = _load_native_bridge(bridge)
+    start = cast(Any, library.tuntun_spawn_suspended_verified_start)
+    start.argtypes = (
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_char_p),
+        ctypes.POINTER(ctypes.c_char_p),
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_int),
+    )
+    start.restype = ctypes.c_int
+
+    stdout_read, stdout_write = _pipe()
+    stderr_read, stderr_write = _pipe()
+    pid_out = ctypes.c_int(-1)
+    argv_array = _char_pointer_array(tuple(item.encode("utf-8") for item in prepared._argv))
+    env_array = _char_pointer_array(
+        tuple(f"{key}={value}".encode() for key, value in environment.items())
+    )
+    try:
+        status = int(
+            start(
+                ctypes.c_int(prepared._executable._fd),
+                ctypes.c_char_p(os.fsencode(prepared._executable._path)),
+                argv_array,
+                env_array,
+                ctypes.c_int(stdout_write),
+                ctypes.c_int(stderr_write),
+                ctypes.byref(pid_out),
+            )
+        )
+        os.close(stdout_write)
+        os.close(stderr_write)
+        stdout_write = -1
+        stderr_write = -1
+        if status != 0 or pid_out.value <= 0:
+            raise RuntimeError("trusted executable unavailable")
+        return _collect_child(
+            pid=pid_out.value,
+            stdout_fd=stdout_read,
+            stderr_fd=stderr_read,
+            output_limit=output_limit,
+            timeout_seconds=timeout_seconds,
+        )
+    except BaseException:
+        if pid_out.value > 0:
+            _terminate_child_group(pid_out.value)
+        raise
+    finally:
+        for fd in (stdout_read, stdout_write, stderr_read, stderr_write):
+            with suppress(OSError):
+                if fd >= 0:
+                    os.close(fd)
+        prepared._executable.revalidate()
+        bridge.revalidate()
 
 
 def spawn_verified(
@@ -399,20 +496,29 @@ def spawn_verified(
         raise RuntimeError("trusted executable unavailable")
     if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 300:
         raise RuntimeError("trusted executable unavailable")
-    descriptor_exec = sys.platform.startswith("linux")
     try:
-        prepared._executable.revalidate(require_named_identity=not descriptor_exec)
-        result = _spawn_child(
-            prepared=prepared,
-            environment=environment,
-            output_limit=output_limit,
-            timeout_seconds=timeout_seconds,
-            use_descriptor_exec=descriptor_exec,
-        )
-        prepared._executable.revalidate(require_named_identity=not descriptor_exec)
-        return result
+        if sys.platform.startswith("linux"):
+            prepared._executable.revalidate(require_named_identity=False)
+            result = _spawn_linux_execveat_child(
+                prepared=prepared,
+                environment=environment,
+                output_limit=output_limit,
+                timeout_seconds=timeout_seconds,
+            )
+            prepared._executable.revalidate(require_named_identity=False)
+            return result
+        if sys.platform.startswith("darwin"):
+            return _spawn_darwin_suspended_verified(
+                prepared=prepared,
+                environment=environment,
+                output_limit=output_limit,
+                timeout_seconds=timeout_seconds,
+            )
+        raise RuntimeError("trusted executable unavailable")
     finally:
         prepared._executable.close()
+        if prepared._native_spawn_bridge is not None:
+            prepared._native_spawn_bridge.close()
 
 
 __all__ = (

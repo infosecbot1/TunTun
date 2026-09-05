@@ -115,12 +115,15 @@ def test_signed_host_approval_is_closed_signed_and_schema_valid() -> None:
     Draft202012Validator(schema, format_checker=Draft202012Validator.FORMAT_CHECKER).validate(
         signed.model_dump(mode="json")
     )
-    assert parse_contract_json(
-        SignedTrustedHostAuthorityRecord,
-        canonical_bytes(signed),
-        max_bytes=65_536,
-        require_canonical=True,
-    ) == signed
+    assert (
+        parse_contract_json(
+            SignedTrustedHostAuthorityRecord,
+            canonical_bytes(signed),
+            max_bytes=65_536,
+            require_canonical=True,
+        )
+        == signed
+    )
 
 
 def test_trusted_host_schema_publishes_exact_platform_command_sets() -> None:

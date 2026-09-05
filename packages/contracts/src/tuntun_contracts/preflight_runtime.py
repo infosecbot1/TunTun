@@ -4,7 +4,7 @@ import re
 from typing import Annotated, Literal, Self
 from unicodedata import normalize
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .base import ContractModel
 from .host_approval import Digest
@@ -38,6 +38,84 @@ EXPECTED_PLATFORM_FIXED_SYSTEM_EXECUTABLES = {
     "darwin-x86_64": DARWIN_FIXED_SYSTEM_EXECUTABLES,
     "linux-x86_64": LINUX_FIXED_SYSTEM_EXECUTABLES,
 }
+CLOSED_PREFLIGHT_ENVIRONMENT = {
+    "LANG": "C",
+    "LC_ALL": "C",
+    "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+}
+_CLOSED_MODEL_CONFIG = ConfigDict(
+    extra="forbid",
+    frozen=True,
+    strict=True,
+    allow_inf_nan=False,
+    validate_assignment=True,
+)
+
+
+class _ClosedLiteralModel(BaseModel):
+    model_config = _CLOSED_MODEL_CONFIG
+
+
+class _PreflightCommandEnvironment(_ClosedLiteralModel):
+    LANG: Literal["C"]
+    LC_ALL: Literal["C"]
+    PATH: Literal["/usr/bin:/bin:/usr/sbin:/sbin"]
+
+    def as_mapping(self) -> dict[str, str]:
+        return {"LANG": self.LANG, "LC_ALL": self.LC_ALL, "PATH": self.PATH}
+
+
+class _DarwinFixedSystemExecutablePaths(_ClosedLiteralModel):
+    fdesetup: Literal["/usr/bin/fdesetup"]
+    id: Literal["/usr/bin/id"]
+    ipconfig: Literal["/usr/sbin/ipconfig"]
+    lsof: Literal["/usr/sbin/lsof"]
+    plutil: Literal["/usr/bin/plutil"]
+    route: Literal["/sbin/route"]
+    security: Literal["/usr/bin/security"]
+    stat: Literal["/usr/bin/stat"]
+    uname: Literal["/usr/bin/uname"]
+
+    def as_mapping(self) -> dict[str, str]:
+        return {
+            "fdesetup": self.fdesetup,
+            "id": self.id,
+            "ipconfig": self.ipconfig,
+            "lsof": self.lsof,
+            "plutil": self.plutil,
+            "route": self.route,
+            "security": self.security,
+            "stat": self.stat,
+            "uname": self.uname,
+        }
+
+
+class _LinuxFixedSystemExecutablePaths(_ClosedLiteralModel):
+    id: Literal["/usr/bin/id"]
+    stat: Literal["/usr/bin/stat"]
+    uname: Literal["/usr/bin/uname"]
+
+    def as_mapping(self) -> dict[str, str]:
+        return {"id": self.id, "stat": self.stat, "uname": self.uname}
+
+
+class _PlatformFixedSystemExecutablePaths(_ClosedLiteralModel):
+    model_config = ConfigDict(
+        **_CLOSED_MODEL_CONFIG,
+        populate_by_name=True,
+        serialize_by_alias=True,
+    )
+
+    darwin_arm64: _DarwinFixedSystemExecutablePaths = Field(alias="darwin-arm64")
+    darwin_x86_64: _DarwinFixedSystemExecutablePaths = Field(alias="darwin-x86_64")
+    linux_x86_64: _LinuxFixedSystemExecutablePaths = Field(alias="linux-x86_64")
+
+    def as_wire_mapping(self) -> dict[str, dict[str, str]]:
+        return {
+            "darwin-arm64": self.darwin_arm64.as_mapping(),
+            "darwin-x86_64": self.darwin_x86_64.as_mapping(),
+            "linux-x86_64": self.linux_x86_64.as_mapping(),
+        }
 
 
 def _valid_relative_posix_path(value: str) -> bool:
@@ -166,26 +244,25 @@ class PreflightSourcePolicyV1(ContractModel):
     native_spawn_source_sha256: Digest
     entrypoint_module: Literal["tuntun_core.cli"]
     isolation_flags: tuple[Literal["-I"], Literal["-S"]]
-    environment: dict[str, str]
+    environment: _PreflightCommandEnvironment
     output_limit_bytes: Annotated[int, Field(ge=1024, le=1_048_576)]
     timeout_seconds: Annotated[int, Field(ge=1, le=300)]
     max_json_bytes: Annotated[int, Field(ge=1024, le=1_048_576)]
-    platform_fixed_system_executables: dict[str, dict[str, str]]
+    platform_fixed_system_executables: _PlatformFixedSystemExecutablePaths
 
     @model_validator(mode="after")
     def exact_policy(self) -> Self:
         if self.isolation_flags != ("-I", "-S"):
             raise ValueError("preflight Python isolation flags invalid")
-        if self.environment != {
-            "LANG": "C",
-            "LC_ALL": "C",
-            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
-        }:
+        if self.environment.as_mapping() != CLOSED_PREFLIGHT_ENVIRONMENT:
             raise ValueError("preflight environment must be closed")
-        if self.platform_fixed_system_executables != EXPECTED_PLATFORM_FIXED_SYSTEM_EXECUTABLES:
+        if (
+            self.platform_fixed_system_executables.as_wire_mapping()
+            != EXPECTED_PLATFORM_FIXED_SYSTEM_EXECUTABLES
+        ):
             raise ValueError("preflight system executable policy mismatch")
         absolute_path = re.compile(r"^/(usr/bin|usr/sbin|sbin)/[A-Za-z0-9_.-]+$")
-        for commands in self.platform_fixed_system_executables.values():
+        for commands in self.platform_fixed_system_executables.as_wire_mapping().values():
             for path in commands.values():
                 if absolute_path.fullmatch(path) is None:
                     raise ValueError("preflight command path must be fixed absolute")

@@ -177,6 +177,16 @@ def _compiled_bridge_bytes(platform_id: str) -> bytes:
             offset += command_size
         raise RuntimeError("trusted runtime unavailable")
 
+    def ad_hoc_sign_macho(path: Path) -> None:
+        try:
+            subprocess.run(
+                ("codesign", "--force", "--sign", "-", "--timestamp=none", str(path)),
+                check=True,
+                capture_output=True,
+            )
+        except (OSError, subprocess.CalledProcessError):
+            raise RuntimeError("trusted runtime unavailable") from None
+
     with tempfile.TemporaryDirectory(prefix="tuntun-preflight-bridge-") as temporary:
         output = Path(temporary) / "preflight_spawn.so"
         command = [
@@ -204,6 +214,7 @@ def _compiled_bridge_bytes(platform_id: str) -> bytes:
             raise RuntimeError("trusted runtime unavailable") from None
         if platform_id.startswith("darwin-"):
             normalize_macho_uuid(output)
+            ad_hoc_sign_macho(output)
         return output.read_bytes()
 
 
@@ -431,7 +442,10 @@ def build_preflight_runtime(
         raise RuntimeError("trusted runtime unavailable")
     policy, _policy_raw, policy_sha256 = _source_policy(locked.source_policy_path)
     _verify_policy_source_digests(policy)
-    if policy.platform_fixed_system_executables != EXPECTED_PLATFORM_FIXED_SYSTEM_EXECUTABLES:
+    if (
+        policy.platform_fixed_system_executables.as_wire_mapping()
+        != EXPECTED_PLATFORM_FIXED_SYSTEM_EXECUTABLES
+    ):
         raise RuntimeError("trusted runtime unavailable")
     entries = _base_entries(platform_id)
     tar_bytes = _deterministic_tar(entries)

@@ -191,7 +191,7 @@ def test_source_policy_artifact_is_canonical_and_platform_exact() -> None:
     Draft202012Validator(schema, format_checker=Draft202012Validator.FORMAT_CHECKER).validate(
         policy.model_dump(mode="json")
     )
-    assert policy.platform_fixed_system_executables == {
+    assert policy.platform_fixed_system_executables.as_wire_mapping() == {
         "darwin-arm64": DARWIN_COMMANDS,
         "darwin-x86_64": DARWIN_COMMANDS,
         "linux-x86_64": LINUX_COMMANDS,

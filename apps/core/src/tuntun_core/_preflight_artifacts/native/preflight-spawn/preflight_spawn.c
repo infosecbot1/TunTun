@@ -1,3 +1,9 @@
+#if defined(__linux__)
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#endif
+
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -11,7 +17,6 @@
 #include <unistd.h>
 
 #if defined(__linux__)
-#define _GNU_SOURCE
 #include <sys/syscall.h>
 #ifndef AT_EMPTY_PATH
 #define AT_EMPTY_PATH 0x1000
@@ -110,27 +115,80 @@ static int tuntun_child_codedirectory_verified(pid_t pid) {
     return 0;
 }
 
-int tuntun_spawn_suspended_verified(
+static int tuntun_add_dup2_action(
+    posix_spawn_file_actions_t *actions,
+    int source_fd,
+    int target_fd
+) {
+    if (source_fd < 0) {
+        return 1;
+    }
+    return posix_spawn_file_actions_adddup2(actions, source_fd, target_fd) == 0;
+}
+
+static int tuntun_add_close_action(
+    posix_spawn_file_actions_t *actions,
+    int source_fd,
+    int other_source_fd
+) {
+    if (source_fd < 0 || source_fd == STDOUT_FILENO || source_fd == STDERR_FILENO) {
+        return 1;
+    }
+    if (source_fd == other_source_fd) {
+        return 1;
+    }
+    return posix_spawn_file_actions_addclose(actions, source_fd) == 0;
+}
+
+int tuntun_spawn_suspended_verified_start(
     int executable_fd,
     const char *path,
     char *const argv[],
-    char *const envp[]
+    char *const envp[],
+    int stdout_fd,
+    int stderr_fd,
+    pid_t *pid_out
 ) {
     posix_spawnattr_t attr;
+    posix_spawn_file_actions_t actions;
     pid_t pid = 0;
     short flags = POSIX_SPAWN_START_SUSPENDED | POSIX_SPAWN_SETPGROUP;
+    if (pid_out == NULL || executable_fd < 0 || path == NULL || argv == NULL) {
+        return 70;
+    }
+    *pid_out = -1;
+    if (!tuntun_same_vnode(executable_fd, path)) {
+        return 78;
+    }
     if (posix_spawnattr_init(&attr) != 0) {
         return 70;
     }
+    if (posix_spawn_file_actions_init(&actions) != 0) {
+        posix_spawnattr_destroy(&attr);
+        return 70;
+    }
     if (posix_spawnattr_setflags(&attr, flags) != 0) {
+        posix_spawn_file_actions_destroy(&actions);
         posix_spawnattr_destroy(&attr);
         return 70;
     }
     if (posix_spawnattr_setpgroup(&attr, 0) != 0) {
+        posix_spawn_file_actions_destroy(&actions);
         posix_spawnattr_destroy(&attr);
         return 70;
     }
-    int rc = posix_spawn(&pid, path, NULL, &attr, argv, envp == NULL ? environ : envp);
+    if (
+        !tuntun_add_dup2_action(&actions, stdout_fd, STDOUT_FILENO) ||
+        !tuntun_add_dup2_action(&actions, stderr_fd, STDERR_FILENO) ||
+        !tuntun_add_close_action(&actions, stdout_fd, stderr_fd) ||
+        !tuntun_add_close_action(&actions, stderr_fd, stdout_fd)
+    ) {
+        posix_spawn_file_actions_destroy(&actions);
+        posix_spawnattr_destroy(&attr);
+        return 70;
+    }
+    int rc = posix_spawn(&pid, path, &actions, &attr, argv, envp == NULL ? environ : envp);
+    posix_spawn_file_actions_destroy(&actions);
     posix_spawnattr_destroy(&attr);
     if (rc != 0) {
         return 70;
@@ -146,9 +204,51 @@ int tuntun_spawn_suspended_verified(
         tuntun_kill_and_reap(pid);
         return 70;
     }
+    *pid_out = pid;
+    return 0;
+}
+
+int tuntun_spawn_suspended_verified(
+    int executable_fd,
+    const char *path,
+    char *const argv[],
+    char *const envp[]
+) {
+    pid_t pid = 0;
+    int rc = tuntun_spawn_suspended_verified_start(
+        executable_fd,
+        path,
+        argv,
+        envp,
+        -1,
+        -1,
+        &pid
+    );
+    if (rc != 0) {
+        return rc;
+    }
     return tuntun_reap(pid);
 }
 #else
+int tuntun_spawn_suspended_verified_start(
+    int executable_fd,
+    const char *path,
+    char *const argv[],
+    char *const envp[],
+    int stdout_fd,
+    int stderr_fd,
+    pid_t *pid_out
+) {
+    (void)executable_fd;
+    (void)path;
+    (void)argv;
+    (void)envp;
+    (void)stdout_fd;
+    (void)stderr_fd;
+    (void)pid_out;
+    return 78;
+}
+
 int tuntun_spawn_suspended_verified(
     int executable_fd,
     const char *path,

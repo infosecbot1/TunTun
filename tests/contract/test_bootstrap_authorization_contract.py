@@ -104,12 +104,15 @@ def test_bootstrap_authorization_is_short_lived_signed_and_schema_valid() -> Non
     Draft202012Validator(schema, format_checker=Draft202012Validator.FORMAT_CHECKER).validate(
         signed.model_dump(mode="json")
     )
-    assert parse_contract_json(
-        SignedBootstrapAuthorization,
-        canonical_bytes(signed),
-        max_bytes=65_536,
-        require_canonical=True,
-    ) == signed
+    assert (
+        parse_contract_json(
+            SignedBootstrapAuthorization,
+            canonical_bytes(signed),
+            max_bytes=65_536,
+            require_canonical=True,
+        )
+        == signed
+    )
 
 
 @pytest.mark.parametrize(
@@ -126,8 +129,7 @@ def test_bootstrap_authorization_is_short_lived_signed_and_schema_valid() -> Non
         ("valid_until", NOW + timedelta(minutes=16)),
         (
             "execution_closure",
-            _record()
-            .execution_closure.model_copy(update={"runtime_manifest_sha256": "9" * 64}),
+            _record().execution_closure.model_copy(update={"runtime_manifest_sha256": "9" * 64}),
         ),
     ),
 )

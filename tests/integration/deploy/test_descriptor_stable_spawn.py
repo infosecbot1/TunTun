@@ -1,11 +1,35 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 from tuntun_core.deploy import native_spawn
+
+
+def _native_bridge_handle(tmp_path: Path) -> native_spawn.ExecutableHandle | None:
+    if not sys.platform.startswith("darwin"):
+        return None
+    output = tmp_path / "preflight_spawn.so"
+    subprocess.run(
+        (
+            "cc",
+            "-DTUNTUN_PREFLIGHT_BRIDGE_LIBRARY=1",
+            "-O2",
+            "-g0",
+            "-fPIC",
+            "native/preflight-spawn/preflight_spawn.c",
+            "-o",
+            str(output),
+            "-dynamiclib",
+            "-Wl,-install_name,@rpath/preflight_spawn.so",
+        ),
+        check=True,
+        capture_output=True,
+    )
+    return native_spawn.open_executable_handle(output)
 
 
 def test_replaced_path_fails_closed_before_user_bytes_run_on_darwin(tmp_path: Path) -> None:
@@ -23,6 +47,7 @@ def test_replaced_path_fails_closed_before_user_bytes_run_on_darwin(tmp_path: Pa
         executable=handle,
         argv=("original.sh",),
         runtime=None,
+        native_spawn_bridge=_native_bridge_handle(tmp_path),
         source_policy_sha256="a" * 64,
     )
 
@@ -78,6 +103,7 @@ def test_prepared_command_is_exact_type_and_one_registry_bound(tmp_path: Path) -
         executable=handle,
         argv=("ok.sh",),
         runtime=None,
+        native_spawn_bridge=_native_bridge_handle(tmp_path),
         source_policy_sha256="a" * 64,
     )
 
@@ -93,6 +119,28 @@ def test_prepared_command_is_exact_type_and_one_registry_bound(tmp_path: Path) -
         ).stdout
         == "ok"
     )
+
+
+def test_darwin_spawn_fails_closed_without_verified_native_bridge(tmp_path: Path) -> None:
+    if not sys.platform.startswith("darwin"):
+        pytest.skip("Darwin-only native bridge requirement")
+    executable = tmp_path / "ok.sh"
+    executable.write_text("#!/bin/sh\nprintf ok\n")
+    executable.chmod(0o755)
+    prepared = native_spawn.prepare_verified_command(
+        executable=native_spawn.open_executable_handle(executable),
+        argv=("ok.sh",),
+        runtime=None,
+        source_policy_sha256="a" * 64,
+    )
+
+    with pytest.raises(RuntimeError, match="^trusted executable unavailable$"):
+        native_spawn.spawn_verified(
+            prepared,
+            environment={"LANG": "C", "LC_ALL": "C", "PATH": "/usr/bin:/bin"},
+            output_limit=65_536,
+            timeout_seconds=5,
+        )
 
 
 def _strip_c_comments(source: str) -> str:
@@ -111,6 +159,8 @@ def test_native_spawn_source_contains_real_platform_implementations() -> None:
         "setpgid",
         "POSIX_SPAWN_START_SUSPENDED",
         "posix_spawn",
+        "posix_spawn_file_actions_adddup2",
+        "tuntun_spawn_suspended_verified_start",
         "csops",
         "SIGCONT",
         "SIGKILL",
@@ -128,5 +178,7 @@ def test_python_spawn_wrapper_has_no_path_or_copy_execution_fallback() -> None:
         "copyfile",
         "/proc/self/fd",
         "mkdtemp",
+        "_path_exec_child",
+        "os.execve",
     )
     assert all(token not in source for token in forbidden)

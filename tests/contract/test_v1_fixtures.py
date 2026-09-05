@@ -68,6 +68,7 @@ EXPECTED_GROUP_MODULES: Mapping[str, tuple[str, ...]] = {
         "reachy_operator",
         "reachy_time",
     ),
+    "release_preflight": ("bootstrap_authorization", "host_approval", "preflight_runtime"),
     "speech": ("speech",),
 }
 EXPECTED_GROUP_COUNTS = {
@@ -81,6 +82,7 @@ EXPECTED_GROUP_COUNTS = {
     "privacy": 1,
     "provider": 9,
     "reachy": 14,
+    "release_preflight": 13,
     "speech": 6,
 }
 EXPECTED_SEMANTIC_MODELS = cast(
@@ -147,6 +149,23 @@ EXPECTED_SEMANTIC_MODELS = cast(
 EXPECTED_TASK08_SEMANTIC_MODEL_NAMES = frozenset(
     {"tuntun_contracts.reachy_operator.ReachyOperatorStateV1"}
 )
+EXPECTED_RELEASE_PREFLIGHT_SEMANTIC_MODEL_NAMES = frozenset(
+    {
+        "tuntun_contracts.bootstrap_authorization.BootstrapAuthorizationRecord",
+        "tuntun_contracts.bootstrap_authorization.SignedBootstrapAuthorization",
+        "tuntun_contracts.host_approval.DarwinTrustedExecutionClosure",
+        "tuntun_contracts.host_approval.DarwinTrustedSystemExecutableDigests",
+        "tuntun_contracts.host_approval.LinuxTrustedExecutionClosure",
+        "tuntun_contracts.host_approval.LinuxTrustedSystemExecutableDigests",
+        "tuntun_contracts.host_approval.SignedTrustedHostAuthorityRecord",
+        "tuntun_contracts.host_approval.TrustedHostAuthorityRecord",
+        "tuntun_contracts.preflight_runtime.LinkedLibraryRecordV1",
+        "tuntun_contracts.preflight_runtime.NativeModuleRecordV1",
+        "tuntun_contracts.preflight_runtime.PreflightRuntimeManifestV1",
+        "tuntun_contracts.preflight_runtime.PreflightSourcePolicyV1",
+        "tuntun_contracts.preflight_runtime.RuntimeFileV1",
+    }
+)
 EXPECTED_PRIVACY_HEADINGS = (
     "## Assets",
     "## Actors",
@@ -199,7 +218,10 @@ def _contract_model_by_name(qualified_name: str) -> type[ContractModel]:
 
 def _expected_semantic_models() -> frozenset[type[ContractModel]]:
     models: set[type[ContractModel]] = set(EXPECTED_SEMANTIC_MODELS)
-    for model_name in EXPECTED_TASK08_SEMANTIC_MODEL_NAMES:
+    for model_name in (
+        *EXPECTED_TASK08_SEMANTIC_MODEL_NAMES,
+        *EXPECTED_RELEASE_PREFLIGHT_SEMANTIC_MODEL_NAMES,
+    ):
         models.add(_contract_model_by_name(model_name))
     return frozenset(models)
 
@@ -264,6 +286,7 @@ def _independent_fixture_registry() -> dict[str, dict[str, type[ContractModel]]]
                     and issubclass(value, ContractModel)
                     and value is not ContractModel
                     and value.__module__ == module.__name__
+                    and not name.startswith("_")
                 ):
                     models[name] = value
         result[group] = dict(sorted(models.items()))
@@ -272,14 +295,14 @@ def _independent_fixture_registry() -> dict[str, dict[str, type[ContractModel]]]
     return dict(sorted(result.items()))
 
 
-def test_fixture_registry_matches_the_independent_104_model_oracle() -> None:
+def test_fixture_registry_matches_the_independent_117_model_oracle() -> None:
     preview = FixtureFactory.preview()
     assert preview.uuid_json() == "00000000-0000-0000-0000-000000000001"
     assert preview.time_json() == "2026-08-27T00:00:00+00:00"
     expected = _independent_fixture_registry()
     expected_models = {model_type for models in expected.values() for model_type in models.values()}
     assert {name: len(models) for name, models in expected.items()} == EXPECTED_GROUP_COUNTS
-    assert len(expected_models) == 104
+    assert len(expected_models) == 117
     assert expected_models == set(registered_contract_models())
     assert fixture_registry() == expected
     assert set(BUILDERS) == expected_models
@@ -287,7 +310,7 @@ def test_fixture_registry_matches_the_independent_104_model_oracle() -> None:
 
 def test_semantic_partition_matches_an_independent_exact_oracle() -> None:
     expected_semantic_models = _expected_semantic_models()
-    assert len(expected_semantic_models) == 55
+    assert len(expected_semantic_models) == 68
     assert len(SCHEMA_ONLY_MODELS) == 49
     assert set(semantic_specs()) == set(expected_semantic_models)
     assert set(REQUIRED_SEMANTIC_MODELS) == set(expected_semantic_models)
@@ -512,7 +535,7 @@ def test_semantic_misclassification_fails_before_output_creation(
     assert not output.exists()
 
 
-def test_all_104_schemas_use_the_exact_supported_keyword_and_format_matrix() -> None:
+def test_all_117_schemas_use_the_exact_supported_keyword_and_format_matrix() -> None:
     keywords: set[str] = set()
     schema_types: set[str] = set()
     formats: set[str] = set()

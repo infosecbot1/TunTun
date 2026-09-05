@@ -183,6 +183,11 @@ class HeldRuntimeClosure:
             raise RuntimeError("trusted executable unavailable") from None
         return native_spawn.open_executable_handle(frozen.path)
 
+    def open_native_spawn_bridge_handle(self) -> native_spawn.ExecutableHandle:
+        return native_spawn.open_executable_handle(
+            self.release_root / self.manifest.native_spawn_bridge_path
+        )
+
     def native_runtime_handle(self) -> Path:
         return self.release_root
 
@@ -265,7 +270,10 @@ def open_runtime_closure(
         policy, _policy_raw, policy_sha256 = _read_policy()
         if manifest.platform_id != expected_platform_id:
             raise RuntimeError
-        if policy.platform_fixed_system_executables != _expected_policy_commands():
+        if (
+            policy.platform_fixed_system_executables.as_wire_mapping()
+            != _expected_policy_commands()
+        ):
             raise RuntimeError
         _verify_runtime_manifest_bindings(manifest)
         root = Path(release_root)
@@ -390,7 +398,10 @@ class TrustedCommandRegistry:
         try:
             if held.manifest.platform_id != platform_id:
                 raise RuntimeError
-            if held.source_policy.platform_fixed_system_executables != _expected_policy_commands():
+            if (
+                held.source_policy.platform_fixed_system_executables.as_wire_mapping()
+                != _expected_policy_commands()
+            ):
                 raise RuntimeError
             if held.manifest.source_policy_sha256 != expected_source_policy_sha256:
                 raise RuntimeError
@@ -438,6 +449,7 @@ class TrustedCommandRegistry:
         self._revalidate()
         if type(argv) is not tuple or not argv:
             raise RuntimeError("trusted executable unavailable")
+        platform_id = self._expected.platform_id
         name, *tail = argv
         executable: object
         if name == "tuntunctl":
@@ -448,10 +460,16 @@ class TrustedCommandRegistry:
             child_argv = (name, *tail)
         else:
             raise RuntimeError("trusted executable unavailable")
+        native_spawn_bridge = (
+            self._held.open_native_spawn_bridge_handle()
+            if platform_id.startswith("darwin-")
+            else None
+        )
         self._revalidate()
         return native_spawn.prepare_verified_command(
             executable=executable,
             argv=tuple(child_argv),
+            native_spawn_bridge=native_spawn_bridge,
             runtime=self._held,
             source_policy_sha256=self._held.policy_sha256,
         )

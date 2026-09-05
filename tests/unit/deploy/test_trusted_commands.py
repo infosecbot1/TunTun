@@ -53,6 +53,11 @@ EXPECTED_PLATFORM_COMMANDS = {
 }
 
 
+class _PolicyCommands:
+    def as_wire_mapping(self) -> dict[str, dict[str, str]]:
+        return EXPECTED_PLATFORM_COMMANDS
+
+
 class Held:
     def __init__(
         self,
@@ -65,7 +70,7 @@ class Held:
             source_policy_sha256="b" * 64,
         )
         self.source_policy = SimpleNamespace(
-            platform_fixed_system_executables=EXPECTED_PLATFORM_COMMANDS,
+            platform_fixed_system_executables=_PolicyCommands(),
         )
         self.policy_sha256 = "b" * 64
         self.release_root = object()
@@ -87,6 +92,9 @@ class Held:
     def open_system_handle(self, name: str) -> trusted_commands.native_spawn.ExecutableHandle:
         if name not in EXPECTED_PLATFORM_COMMANDS[self.manifest.platform_id]:
             raise RuntimeError("trusted executable unavailable")
+        return trusted_commands.native_spawn.open_executable_handle(self._executable_path)
+
+    def open_native_spawn_bridge_handle(self) -> trusted_commands.native_spawn.ExecutableHandle:
         return trusted_commands.native_spawn.open_executable_handle(self._executable_path)
 
     def native_runtime_handle(self) -> object:

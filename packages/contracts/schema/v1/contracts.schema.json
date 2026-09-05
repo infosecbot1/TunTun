@@ -17589,6 +17589,146 @@
       "type": "object"
     },
     "tuntun_contracts.preflight_runtime.PreflightSourcePolicyV1": {
+      "$defs": {
+        "_DarwinFixedSystemExecutablePaths": {
+          "additionalProperties": false,
+          "properties": {
+            "fdesetup": {
+              "const": "/usr/bin/fdesetup",
+              "title": "Fdesetup",
+              "type": "string"
+            },
+            "id": {
+              "const": "/usr/bin/id",
+              "title": "Id",
+              "type": "string"
+            },
+            "ipconfig": {
+              "const": "/usr/sbin/ipconfig",
+              "title": "Ipconfig",
+              "type": "string"
+            },
+            "lsof": {
+              "const": "/usr/sbin/lsof",
+              "title": "Lsof",
+              "type": "string"
+            },
+            "plutil": {
+              "const": "/usr/bin/plutil",
+              "title": "Plutil",
+              "type": "string"
+            },
+            "route": {
+              "const": "/sbin/route",
+              "title": "Route",
+              "type": "string"
+            },
+            "security": {
+              "const": "/usr/bin/security",
+              "title": "Security",
+              "type": "string"
+            },
+            "stat": {
+              "const": "/usr/bin/stat",
+              "title": "Stat",
+              "type": "string"
+            },
+            "uname": {
+              "const": "/usr/bin/uname",
+              "title": "Uname",
+              "type": "string"
+            }
+          },
+          "required": [
+            "fdesetup",
+            "id",
+            "ipconfig",
+            "lsof",
+            "plutil",
+            "route",
+            "security",
+            "stat",
+            "uname"
+          ],
+          "title": "_DarwinFixedSystemExecutablePaths",
+          "type": "object"
+        },
+        "_LinuxFixedSystemExecutablePaths": {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "const": "/usr/bin/id",
+              "title": "Id",
+              "type": "string"
+            },
+            "stat": {
+              "const": "/usr/bin/stat",
+              "title": "Stat",
+              "type": "string"
+            },
+            "uname": {
+              "const": "/usr/bin/uname",
+              "title": "Uname",
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "stat",
+            "uname"
+          ],
+          "title": "_LinuxFixedSystemExecutablePaths",
+          "type": "object"
+        },
+        "_PlatformFixedSystemExecutablePaths": {
+          "additionalProperties": false,
+          "properties": {
+            "darwin-arm64": {
+              "$ref": "#/models/tuntun_contracts.preflight_runtime.PreflightSourcePolicyV1/$defs/_DarwinFixedSystemExecutablePaths"
+            },
+            "darwin-x86_64": {
+              "$ref": "#/models/tuntun_contracts.preflight_runtime.PreflightSourcePolicyV1/$defs/_DarwinFixedSystemExecutablePaths"
+            },
+            "linux-x86_64": {
+              "$ref": "#/models/tuntun_contracts.preflight_runtime.PreflightSourcePolicyV1/$defs/_LinuxFixedSystemExecutablePaths"
+            }
+          },
+          "required": [
+            "darwin-arm64",
+            "darwin-x86_64",
+            "linux-x86_64"
+          ],
+          "title": "_PlatformFixedSystemExecutablePaths",
+          "type": "object"
+        },
+        "_PreflightCommandEnvironment": {
+          "additionalProperties": false,
+          "properties": {
+            "LANG": {
+              "const": "C",
+              "title": "Lang",
+              "type": "string"
+            },
+            "LC_ALL": {
+              "const": "C",
+              "title": "Lc All",
+              "type": "string"
+            },
+            "PATH": {
+              "const": "/usr/bin:/bin:/usr/sbin:/sbin",
+              "title": "Path",
+              "type": "string"
+            }
+          },
+          "required": [
+            "LANG",
+            "LC_ALL",
+            "PATH"
+          ],
+          "title": "_PreflightCommandEnvironment",
+          "type": "object"
+        }
+      },
       "additionalProperties": false,
       "properties": {
         "schema_version": {
@@ -17633,11 +17773,7 @@
           "type": "array"
         },
         "environment": {
-          "additionalProperties": {
-            "type": "string"
-          },
-          "title": "Environment",
-          "type": "object"
+          "$ref": "#/models/tuntun_contracts.preflight_runtime.PreflightSourcePolicyV1/$defs/_PreflightCommandEnvironment"
         },
         "output_limit_bytes": {
           "maximum": 1048576,
@@ -17658,14 +17794,7 @@
           "type": "integer"
         },
         "platform_fixed_system_executables": {
-          "additionalProperties": {
-            "additionalProperties": {
-              "type": "string"
-            },
-            "type": "object"
-          },
-          "title": "Platform Fixed System Executables",
-          "type": "object"
+          "$ref": "#/models/tuntun_contracts.preflight_runtime.PreflightSourcePolicyV1/$defs/_PlatformFixedSystemExecutablePaths"
         }
       },
       "required": [
