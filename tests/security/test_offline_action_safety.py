@@ -760,23 +760,7 @@ async def test_mutating_offline_action_requires_confirmed_step_up_policy() -> No
 
 
 async def test_offline_confirmation_uses_current_authentication_contract() -> None:
-    binding = ActionBinding(
-        household_id=uuid4(),
-        proposal_id=uuid4(),
-        turn_id=uuid4(),
-        idempotency_key=uuid4(),
-        action_name="timer.create",
-        resource_type="timer",
-        resource_id=uuid4(),
-        parameter_commitment=Commitment(
-            algorithm="HMAC-SHA-256",
-            key_id="offline-action-test-v1",
-            value_b64="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-        ),
-        policy_version="phase1-v1",
-        session_id=uuid4(),
-        subject_id=uuid4(),
-    )
+    binding = _action_binding(subject_id=uuid4())
     auth = _AuthenticationServiceSpy(binding)
     prompts = _PromptPlayerSpy()
     responses = _ResponseListenerSpy()
@@ -805,6 +789,85 @@ async def test_offline_confirmation_uses_current_authentication_contract() -> No
     ]
 
 
+async def test_offline_confirmation_rejects_anonymous_or_malformed_requests() -> None:
+    authenticated_binding = _action_binding(subject_id=uuid4())
+    auth = _AuthenticationServiceSpy(authenticated_binding)
+    anonymous_binding = authenticated_binding.model_copy(update={"subject_id": None})
+
+    with pytest.raises(PermissionError, match="offline_confirmation_subject_required"):
+        await OfflineConfirmationAdapter(
+            auth,
+            _PromptPlayerSpy(),
+            _ResponseListenerSpy(),
+            _Clock(),
+        ).confirm_exact(anonymous_binding, "Create a timer for 1 minute.")
+
+    with pytest.raises(ValueError, match="offline_confirmation_display_invalid"):
+        await OfflineConfirmationAdapter(
+            auth,
+            _PromptPlayerSpy(),
+            _ResponseListenerSpy(),
+            _Clock(),
+        ).confirm_exact(authenticated_binding, "")
+
+    with pytest.raises(TypeError, match="offline_confirmation_binding_invalid"):
+        await OfflineConfirmationAdapter(
+            auth,
+            _PromptPlayerSpy(),
+            _ResponseListenerSpy(),
+            _Clock(),
+        ).confirm_exact(cast(Any, object()), "Create a timer for 1 minute.")
+
+
+async def test_offline_confirmation_rejects_mismatched_challenge_before_prompt() -> None:
+    binding = _action_binding(subject_id=uuid4())
+    auth = _AuthenticationServiceSpy(binding)
+    auth.challenge = auth.challenge.model_copy(update={"factor": "passkey"})
+    prompts = _PromptPlayerSpy()
+
+    with pytest.raises(PermissionError, match="offline_confirmation_challenge_mismatch"):
+        await OfflineConfirmationAdapter(
+            auth, prompts, _ResponseListenerSpy(), _Clock()
+        ).confirm_exact(
+            binding,
+            "Create a timer for 1 minute.",
+        )
+
+    assert prompts.prompts == []
+
+
+async def test_offline_confirmation_rejects_non_string_response() -> None:
+    binding = _action_binding(subject_id=uuid4())
+    auth = _AuthenticationServiceSpy(binding)
+    responses = _ResponseListenerSpy(response=object())
+
+    with pytest.raises(TypeError, match="offline_confirmation_response_invalid"):
+        await OfflineConfirmationAdapter(
+            auth,
+            _PromptPlayerSpy(),
+            responses,
+            _Clock(),
+        ).confirm_exact(binding, "Create a timer for 1 minute.")
+
+    assert auth.verified == []
+
+
+async def test_offline_confirmation_rejects_mismatched_grant() -> None:
+    binding = _action_binding(subject_id=uuid4())
+    auth = _AuthenticationServiceSpy(binding)
+    other_binding = binding.model_copy(update={"proposal_id": uuid4()})
+    assert other_binding != binding
+    auth.grant = auth.grant.model_copy(update={"binding": other_binding})
+
+    with pytest.raises(TypeError, match="offline_confirmation_grant_invalid"):
+        await OfflineConfirmationAdapter(
+            auth,
+            _PromptPlayerSpy(),
+            _ResponseListenerSpy(),
+            _Clock(),
+        ).confirm_exact(binding, "Create a timer for 1 minute.")
+
+
 async def test_offline_action_partition_has_no_privacy_reductions_or_unknown_candidates() -> None:
     all_intents = OFFLINE_READ_ONLY_INTENTS | OFFLINE_PREEMPTIVE_INTENTS | OFFLINE_MUTATING_INTENTS
     assert all_intents == {
@@ -823,6 +886,26 @@ async def test_offline_action_partition_has_no_privacy_reductions_or_unknown_can
     assert "mute_off" not in all_intents
     assert "passive_discovery" not in all_intents
     assert "candidate" not in all_intents
+
+
+def _action_binding(*, subject_id: UUID | None) -> ActionBinding:
+    return ActionBinding(
+        household_id=uuid4(),
+        proposal_id=uuid4(),
+        turn_id=uuid4(),
+        idempotency_key=uuid4(),
+        action_name="timer.create",
+        resource_type="timer",
+        resource_id=uuid4(),
+        parameter_commitment=Commitment(
+            algorithm="HMAC-SHA-256",
+            key_id="offline-action-test-v1",
+            value_b64="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        ),
+        policy_version="phase1-v1",
+        session_id=uuid4(),
+        subject_id=subject_id,
+    )
 
 
 class _AuthenticationServiceSpy:
@@ -865,9 +948,10 @@ class _PromptPlayerSpy:
 
 
 class _ResponseListenerSpy:
-    def __init__(self) -> None:
+    def __init__(self, response: object = "CONFIRM") -> None:
         self.calls: list[tuple[UUID, datetime]] = []
+        self.response = response
 
-    async def explicit_confirmation_for(self, challenge_id: UUID, expires_at: datetime) -> str:
+    async def explicit_confirmation_for(self, challenge_id: UUID, expires_at: datetime) -> object:
         self.calls.append((challenge_id, expires_at))
-        return "CONFIRM"
+        return self.response

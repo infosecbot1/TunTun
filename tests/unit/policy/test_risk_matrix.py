@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 from importlib.resources import files
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 from uuid import uuid4
 
 import pytest
@@ -53,6 +54,24 @@ def _commitment() -> Commitment:
         key_id="test-key",
         value_b64="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
     )
+
+
+def _registry_document() -> dict[str, object]:
+    registry = ActionRegistry.default()
+    return {
+        "version": registry.version,
+        "actions": {
+            name: {
+                "risk": rule.risk.value,
+                "assurance": rule.assurance.value,
+                "mode": rule.mode,
+                "allowed_profiles": sorted(item.value for item in rule.allowed_profile_classes),
+            }
+            for name in sorted(registry.names())
+            for rule in (registry.get(name),)
+            if rule is not None
+        },
+    }
 
 
 def _timer_request(
@@ -226,25 +245,124 @@ async def test_owner_only_action_denies_non_owner_before_assurance() -> None:
 
 
 def test_registry_rejects_missing_or_extra_actions() -> None:
-    registry = ActionRegistry.default()
-    document = {
-        "version": registry.version,
-        "actions": {
-            name: {
-                "risk": rule.risk.value,
-                "assurance": rule.assurance.value,
-                "mode": rule.mode,
-                "allowed_profiles": [item.value for item in rule.allowed_profile_classes],
-            }
-            for name in registry.names()
-            if name != "timer.create"
-            for rule in (registry.get(name),)
-            if rule is not None
-        },
-    }
+    document = _registry_document()
+    actions = cast(dict[str, object], document["actions"])
+    del actions["timer.create"]
 
     with pytest.raises(ValueError, match="exact coverage"):
         ActionRegistry(document)
+
+
+@pytest.mark.parametrize(
+    ("document", "message"),
+    (
+        ({}, "fields are not exact"),
+        ({"version": "phase1-v1", "actions": {}, "extra": True}, "fields are not exact"),
+        ({"version": "", "actions": {}}, "policy version is invalid"),
+        ({"version": "phase1-v1", "actions": []}, "policy actions must be a mapping"),
+    ),
+)
+def test_registry_rejects_malformed_policy_document_boundaries(
+    document: dict[str, object],
+    message: str,
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        ActionRegistry(document)
+
+
+@pytest.mark.parametrize(
+    ("action_name", "mutate", "message"),
+    (
+        (
+            "timer.create",
+            lambda rule: rule.update({"extra": "field"}),
+            "fields are not closed",
+        ),
+        (
+            "timer.create",
+            lambda rule: rule.pop("risk"),
+            "action rule is incomplete",
+        ),
+        (
+            "timer.create",
+            lambda rule: rule.update({"mode": "read_only"}),
+            "mode disagrees",
+        ),
+        (
+            "timer.create",
+            lambda rule: rule.update({"mode": 1}),
+            "policy action mode is invalid",
+        ),
+        (
+            "timer.create",
+            lambda rule: rule.update({"allowed_profiles": []}),
+            "requires allowed profiles",
+        ),
+        (
+            "timer.create",
+            lambda rule: rule.update({"allowed_profiles": ["adult", "adult"]}),
+            "repeats an allowed profile",
+        ),
+        (
+            "timer.create",
+            lambda rule: rule.update({"risk": "cosmic"}),
+            "contains an invalid enum",
+        ),
+        (
+            "privacy.on",
+            lambda rule: rule.update({"assurance": "confirmed"}),
+            "non-mutating actions cannot request step-up",
+        ),
+    ),
+)
+def test_registry_rejects_closed_rule_boundary_violations(
+    action_name: str,
+    mutate,
+    message: str,
+) -> None:
+    document = _registry_document()
+    actions = cast(dict[str, object], document["actions"])
+    rule = cast(dict[str, object], actions[action_name])
+    mutate(rule)
+
+    with pytest.raises(ValueError, match=message):
+        ActionRegistry(document)
+
+
+def test_registry_rejects_non_string_action_name_and_non_mapping_rule() -> None:
+    class _ActionName(str):
+        pass
+
+    document = _registry_document()
+    actions = cast(dict[object, object], document["actions"])
+    timer_rule = actions.pop("timer.create")
+    actions[_ActionName("timer.create")] = timer_rule
+
+    with pytest.raises(ValueError, match="policy action rule is invalid"):
+        ActionRegistry(document)
+
+    document = _registry_document()
+    actions = cast(dict[str, object], document["actions"])
+    actions["timer.create"] = []
+
+    with pytest.raises(ValueError, match="policy action rule is invalid"):
+        ActionRegistry(document)
+
+
+def test_registry_rejects_draft_adapter_set_that_is_not_closed() -> None:
+    with pytest.raises(ValueError, match="exact coverage"):
+        ActionRegistry(_registry_document(), draft_adapters={})
+
+
+def test_registry_loaders_fail_closed_for_invalid_sources(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="policy document could not be loaded"):
+        ActionRegistry.from_text(": [")
+
+    with pytest.raises(ValueError, match="policy document must be a mapping"):
+        ActionRegistry.from_text("[]")
+
+    with pytest.raises(ValueError, match="policy document could not be loaded"):
+        ActionRegistry.from_path(tmp_path / "missing.yaml")
 
 
 @pytest.mark.asyncio
