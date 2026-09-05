@@ -13,11 +13,16 @@ const token = "t".repeat(43);
 const initialNonce = "n".repeat(43);
 const secondNonce = "o".repeat(43);
 const thirdNonce = "p".repeat(43);
+const fourthNonce = "q".repeat(43);
+const fifthNonce = "r".repeat(43);
 const baseOrigin = "http://127.0.0.1:8787";
 const idempotencyKey = "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588b";
 const preparedMutationId = "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588c";
 const stepUpGrantId = "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588d";
 const decoder = new TextDecoder();
+type ClientOptionsForTest = ConstructorParameters<typeof TuntunClient>[0] & {
+  requestTimeoutMs?: number;
+};
 type UnsafeRaw = (
   method: OwnerApiMethod,
   path: string,
@@ -29,6 +34,31 @@ type UnsafeRequest = <T>(
   path: string,
   body?: unknown,
 ) => Promise<T>;
+type RequestWithSignal = LoopbackTransportRequest & {signal: AbortSignal};
+
+function loopbackRequest(
+  request: Readonly<{
+    method: OwnerApiMethod;
+    url: string;
+    headers: Readonly<Record<string, string>>;
+    body?: Uint8Array;
+    credentials?: "omit" | "include";
+    redirect?: "error" | "follow";
+    cache?: "no-store" | "default";
+    referrerPolicy?: "no-referrer" | "unsafe-url";
+    signal?: AbortSignal;
+  }>,
+): LoopbackTransportRequest {
+  return {
+    body: new Uint8Array(),
+    credentials: "omit",
+    redirect: "error",
+    cache: "no-store",
+    referrerPolicy: "no-referrer",
+    signal: new AbortController().signal,
+    ...request,
+  } as unknown as LoopbackTransportRequest;
+}
 
 function jsonResponse(status: number, value: unknown, nextNonce: string): Response {
   return new Response(JSON.stringify(value), {
@@ -38,6 +68,45 @@ function jsonResponse(status: number, value: unknown, nextNonce: string): Respon
       "DPoP-Nonce": nextNonce,
     },
   });
+}
+
+function noContentResponse(nextNonce: string): Response {
+  return new Response(null, {
+    status: 204,
+    headers: {"DPoP-Nonce": nextNonce},
+  });
+}
+
+async function flushMicrotasks(): Promise<void> {
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+}
+
+async function promiseState(
+  promise: Promise<unknown>,
+): Promise<"fulfilled" | "rejected" | "pending"> {
+  let state: "fulfilled" | "rejected" | "pending" = "pending";
+  void promise.then(
+    () => {
+      state = "fulfilled";
+    },
+    () => {
+      state = "rejected";
+    },
+  );
+  await flushMicrotasks();
+  return state;
+}
+
+function pendingPromise<T>(): Promise<T> {
+  return new Promise<T>(() => {
+    // Intentionally never settles.
+  });
+}
+
+function clientFromOptions(options: ClientOptionsForTest): TuntunClient {
+  return new TuntunClient(options as ConstructorParameters<typeof TuntunClient>[0]);
 }
 
 function clientFor(
@@ -65,6 +134,7 @@ function clientFor(
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.useRealTimers();
 });
 
 describe("TuntunClient", () => {
@@ -111,7 +181,7 @@ describe("TuntunClient", () => {
     const fetchMock = vi
       .spyOn(globalThis, "fetch")
       .mockResolvedValue(jsonResponse(200, {status: "ok"}, secondNonce));
-    const forgedRequest = {
+    const forgedRequest = loopbackRequest({
       method: "GET",
       url: `${baseOrigin}/api/v1/overview`,
       headers: {
@@ -124,7 +194,7 @@ describe("TuntunClient", () => {
       redirect: "follow",
       cache: "default",
       referrerPolicy: "unsafe-url",
-    } as unknown as LoopbackTransportRequest;
+    });
 
     await browserLoopbackTransport(baseOrigin)(forgedRequest);
 
@@ -135,6 +205,7 @@ describe("TuntunClient", () => {
         redirect: "error",
         cache: "no-store",
         referrerPolicy: "no-referrer",
+        signal: (forgedRequest as RequestWithSignal).signal,
       }),
     );
   });
@@ -160,16 +231,11 @@ describe("TuntunClient", () => {
 
     for (const {url, headers} of forgedRequests) {
       await expect(
-        browserLoopbackTransport(baseOrigin)({
+        browserLoopbackTransport(baseOrigin)(loopbackRequest({
           method: "GET",
           url,
           headers,
-          body: new Uint8Array(),
-          credentials: "omit",
-          redirect: "error",
-          cache: "no-store",
-          referrerPolicy: "no-referrer",
-        }),
+        })),
       ).rejects.toBeInstanceOf(TuntunClientProtocolError);
     }
     expect(fetchMock).not.toHaveBeenCalled();
@@ -181,16 +247,11 @@ describe("TuntunClient", () => {
       .mockResolvedValue(jsonResponse(200, {status: "ok"}, secondNonce));
 
     await expect(
-      browserLoopbackTransport(baseOrigin)({
+      browserLoopbackTransport(baseOrigin)(loopbackRequest({
         method: "GET",
         url: "http://127.0.0.1:8788/api/v1/overview",
         headers: {Authorization: `Tuntun ${token}`, DPoP: "proof.signature"},
-        body: new Uint8Array(),
-        credentials: "omit",
-        redirect: "error",
-        cache: "no-store",
-        referrerPolicy: "no-referrer",
-      }),
+      })),
     ).rejects.toBeInstanceOf(TuntunClientProtocolError);
     expect(fetchMock).not.toHaveBeenCalled();
   });
@@ -208,16 +269,11 @@ describe("TuntunClient", () => {
 
     for (const headers of forgedHeaders) {
       await expect(
-        browserLoopbackTransport(baseOrigin)({
+        browserLoopbackTransport(baseOrigin)(loopbackRequest({
           method: "GET",
           url: `${baseOrigin}/api/v1/overview`,
           headers,
-          body: new Uint8Array(),
-          credentials: "omit",
-          redirect: "error",
-          cache: "no-store",
-          referrerPolicy: "no-referrer",
-        }),
+        })),
       ).rejects.toBeInstanceOf(TuntunClientProtocolError);
     }
     expect(fetchMock).not.toHaveBeenCalled();
@@ -465,7 +521,108 @@ describe("TuntunClient", () => {
     expect(calls).toHaveLength(1);
   });
 
-  it("keeps public raw and request surfaces bodyless/read-only before proof signing", async () => {
+  it("permits only exact authenticated step-up protocol POST routes through request", async () => {
+    const calls: LoopbackTransportRequest[] = [];
+    const proofs: LoopbackProofInput[] = [];
+    const requestBody = {prepared_mutation_id: preparedMutationId, idempotency_key: idempotencyKey};
+    const client = clientFor(
+      [
+        jsonResponse(200, {step_up_grant_id: stepUpGrantId}, secondNonce),
+        jsonResponse(200, {step_up_grant_id: stepUpGrantId}, thirdNonce),
+        jsonResponse(
+          200,
+          {public_key_options_json_b64: "AA==", expires_at: "2026-09-05T00:00:00Z"},
+          fourthNonce,
+        ),
+        jsonResponse(200, {step_up_grant_id: stepUpGrantId}, fifthNonce),
+      ],
+      calls,
+      proofs,
+    );
+    const request = client.request.bind(client) as unknown as UnsafeRequest;
+
+    await expect(
+      request<{step_up_grant_id: string}>(
+        "POST",
+        "/api/v1/auth/step-up/confirmation",
+        {...requestBody, response: "confirm"},
+      ),
+    ).resolves.toEqual({step_up_grant_id: stepUpGrantId});
+    await expect(
+      request<{step_up_grant_id: string}>("POST", "/api/v1/auth/step-up/pin", {
+        ...requestBody,
+        pin: "12345678",
+      }),
+    ).resolves.toEqual({step_up_grant_id: stepUpGrantId});
+    await expect(
+      request<{public_key_options_json_b64: string}>(
+        "POST",
+        "/api/v1/auth/step-up/passkey/options",
+        requestBody,
+      ),
+    ).resolves.toEqual({
+      public_key_options_json_b64: "AA==",
+      expires_at: "2026-09-05T00:00:00Z",
+    });
+    await expect(
+      request<{step_up_grant_id: string}>(
+        "POST",
+        "/api/v1/auth/step-up/passkey/verify",
+        {
+          ...requestBody,
+          assertion: {client_data_json_b64: "Y2xpZW50", signature_b64: "c2ln"},
+        },
+      ),
+    ).resolves.toEqual({step_up_grant_id: stepUpGrantId});
+
+    expect(calls.map(({method, url}) => [method, url])).toEqual([
+      ["POST", `${baseOrigin}/api/v1/auth/step-up/confirmation`],
+      ["POST", `${baseOrigin}/api/v1/auth/step-up/pin`],
+      ["POST", `${baseOrigin}/api/v1/auth/step-up/passkey/options`],
+      ["POST", `${baseOrigin}/api/v1/auth/step-up/passkey/verify`],
+    ]);
+    expect(calls.map(({headers}) => headers["Idempotency-Key"])).toEqual([
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+    ]);
+    expect(calls.map(({body}) => decoder.decode(body))).toEqual([
+      `{"idempotency_key":"${idempotencyKey}","prepared_mutation_id":"${preparedMutationId}","response":"confirm"}`,
+      `{"idempotency_key":"${idempotencyKey}","pin":"12345678","prepared_mutation_id":"${preparedMutationId}"}`,
+      `{"idempotency_key":"${idempotencyKey}","prepared_mutation_id":"${preparedMutationId}"}`,
+      `{"assertion":{"client_data_json_b64":"Y2xpZW50","signature_b64":"c2ln"},"idempotency_key":"${idempotencyKey}","prepared_mutation_id":"${preparedMutationId}"}`,
+    ]);
+    expect(proofs.map(({body}) => decoder.decode(body))).toEqual(
+      calls.map(({body}) => decoder.decode(body)),
+    );
+    expect(JSON.stringify(calls)).not.toMatch(
+      /action_binding|policy_version|parameter_commitment|step_up_grant_id/,
+    );
+  });
+
+  it("logs out with an exact no-content protocol POST and clears retained credentials", async () => {
+    const calls: LoopbackTransportRequest[] = [];
+    const proofs: LoopbackProofInput[] = [];
+    const client = clientFor([noContentResponse(secondNonce)], calls, proofs);
+    const logout = (client as unknown as {logout: () => Promise<void>}).logout;
+
+    await expect(logout.call(client)).resolves.toBeUndefined();
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({
+      method: "POST",
+      url: `${baseOrigin}/api/v1/auth/logout`,
+    });
+    expect(calls[0].body.byteLength).toBe(0);
+    expect(calls[0].headers["Content-Type"]).toBeUndefined();
+    expect(proofs.map(({proofNonce}) => proofNonce)).toEqual([initialNonce]);
+    await expect(client.request("GET", "/api/v1/overview")).rejects.toThrow(
+      "session is cleared",
+    );
+  });
+
+  it("keeps public raw and request mutation surfaces closed before proof signing", async () => {
     const calls: LoopbackTransportRequest[] = [];
     const proofs: LoopbackProofInput[] = [];
     const client = clientFor([], calls, proofs);
@@ -480,7 +637,24 @@ describe("TuntunClient", () => {
     ).toThrow("raw requests are bodyless");
     await expect(
       request("POST", "/api/v1/privacy/activate", {enabled: true}),
-    ).rejects.toThrow("read requests are bodyless GET");
+    ).rejects.toThrow("protocol POST route is not allowed");
+    await expect(
+      request("POST", "/api/v1/auth/step-up/pin?debug=true", {
+        prepared_mutation_id: preparedMutationId,
+        idempotency_key: idempotencyKey,
+        pin: "12345678",
+      }),
+    ).rejects.toThrow("protocol POST route is not allowed");
+    await expect(
+      request("POST", "/api/v1/auth/step-up/pin", {
+        prepared_mutation_id: preparedMutationId,
+        idempotency_key: idempotencyKey,
+        nested: {policy_version: 1},
+      }),
+    ).rejects.toThrow("server-authority field");
+    await expect(
+      request("POST", "/api/v1/auth/step-up/pin", "not-an-object"),
+    ).rejects.toThrow("protocol POST body must be a JSON object");
     await expect(
       request("GET", "/api/v1/overview", {subject_id: idempotencyKey}),
     ).rejects.toThrow("read requests are bodyless GET");
@@ -584,6 +758,93 @@ describe("TuntunClient", () => {
       "session is cleared",
     );
     expect(transport).toHaveBeenCalledOnce();
+  });
+
+  it("rejects configured request deadlines outside the fixed bounds", () => {
+    const options = (requestTimeoutMs: number): ClientOptionsForTest => ({
+      baseOrigin,
+      token,
+      proofNonce: initialNonce,
+      requestTimeoutMs,
+      signProof: async () => "proof.timeout.signature",
+      transport: async () => jsonResponse(200, {}, secondNonce),
+    });
+
+    expect(() => clientFromOptions(options(99))).toThrow("request timeout");
+    expect(() => clientFromOptions(options(30_001))).toThrow("request timeout");
+    expect(() => clientFromOptions(options(100))).not.toThrow();
+    expect(() => clientFromOptions(options(30_000))).not.toThrow();
+  });
+
+  it("times out a hung proof signer, clears the session, and unblocks the nonce queue", async () => {
+    vi.useFakeTimers();
+    const proofs: LoopbackProofInput[] = [];
+    const transport = vi.fn<(request: LoopbackTransportRequest) => Promise<Response>>();
+    const client = clientFromOptions({
+      baseOrigin,
+      token,
+      proofNonce: initialNonce,
+      requestTimeoutMs: 100,
+      signProof: async (input) => {
+        proofs.push(input);
+        return pendingPromise();
+      },
+      transport,
+    });
+
+    const pending = client.request("GET", "/api/v1/overview");
+    const observed = pending.catch((error: unknown) => error);
+
+    await flushMicrotasks();
+    expect(proofs).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(101);
+    await expect(promiseState(observed)).resolves.toBe("fulfilled");
+    const error = await observed;
+
+    expect(error).toBeInstanceOf(TuntunClientProtocolError);
+    expect((error as Error).message).toContain("timed out");
+    expect(transport).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+    await expect(client.request("GET", "/api/v1/privacy")).rejects.toThrow(
+      "session is cleared",
+    );
+  });
+
+  it("times out and aborts a hung transport without permanently wedging the nonce queue", async () => {
+    vi.useFakeTimers();
+    const calls: LoopbackTransportRequest[] = [];
+    let transportSignal: AbortSignal | undefined;
+    const client = clientFromOptions({
+      baseOrigin,
+      token,
+      proofNonce: initialNonce,
+      requestTimeoutMs: 100,
+      signProof: async () => "proof.timeout.signature",
+      transport: async (request) => {
+        calls.push(request);
+        transportSignal = (request as RequestWithSignal).signal;
+        return pendingPromise();
+      },
+    });
+
+    const pending = client.request("GET", "/api/v1/overview");
+    const observed = pending.catch((error: unknown) => error);
+
+    await flushMicrotasks();
+    expect(calls).toHaveLength(1);
+    expect(transportSignal).toBeInstanceOf(AbortSignal);
+    expect(transportSignal?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(101);
+    expect(transportSignal?.aborted).toBe(true);
+    await expect(promiseState(observed)).resolves.toBe("fulfilled");
+    const error = await observed;
+
+    expect(error).toBeInstanceOf(TuntunClientProtocolError);
+    expect((error as Error).message).toContain("timed out");
+    expect(vi.getTimerCount()).toBe(0);
+    await expect(client.request("GET", "/api/v1/privacy")).rejects.toThrow(
+      "session is cleared",
+    );
   });
 
   it("does not retry when step-up returns a malformed grant identifier", async () => {

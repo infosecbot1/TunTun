@@ -1,7 +1,25 @@
 const MAX_RESPONSE_BYTES = 1024 * 1024;
+const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
+const MIN_REQUEST_TIMEOUT_MS = 100;
+const MAX_REQUEST_TIMEOUT_MS = 30_000;
 const OPAQUE_VALUE = /^[\x21-\x7e]{43,512}$/;
 const UUID_VALUE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const VISIBLE_ASCII = /^[\x21-\x7e]+$/;
+
+export const STEP_UP_PROTOCOL_PATHS = [
+  "/api/v1/auth/step-up/confirmation",
+  "/api/v1/auth/step-up/pin",
+  "/api/v1/auth/step-up/passkey/options",
+  "/api/v1/auth/step-up/passkey/verify",
+] as const;
+
+export type StepUpProtocolPath = (typeof STEP_UP_PROTOCOL_PATHS)[number];
+
+export const LOGOUT_PROTOCOL_PATH = "/api/v1/auth/logout" as const;
+
+export type LogoutProtocolPath = typeof LOGOUT_PROTOCOL_PATH;
+
+const STEP_UP_PROTOCOL_PATH_SET: ReadonlySet<string> = new Set(STEP_UP_PROTOCOL_PATHS);
 
 const SERVER_AUTHORITY_FIELDS = new Set([
   "action_binding",
@@ -65,6 +83,7 @@ export type LoopbackTransportRequest = Readonly<{
   url: string;
   headers: Readonly<Record<string, string>>;
   body: Uint8Array;
+  signal: AbortSignal;
   credentials: "omit";
   redirect: "error";
   cache: "no-store";
@@ -83,13 +102,22 @@ export type StepUpRequired = Readonly<{
   display_text: string;
 }>;
 
-type ClientOptions = Readonly<{
+export type TuntunClientOptions = Readonly<{
   baseOrigin: string;
   token: string;
   proofNonce: string;
   signProof: (input: LoopbackProofInput) => Promise<string>;
   transport: (request: LoopbackTransportRequest) => Promise<Response>;
   idempotencyKey?: () => string;
+  requestTimeoutMs?: number;
+}>;
+
+type RequestDeadline = Readonly<{
+  signal: AbortSignal;
+  promise: Promise<never>;
+  error: TuntunClientProtocolError;
+  clear: () => void;
+  timedOut: () => boolean;
 }>;
 
 export class TuntunClientProtocolError extends Error {
@@ -115,13 +143,14 @@ export class TuntunClient {
   readonly #baseOrigin: string;
   readonly #transport: (request: LoopbackTransportRequest) => Promise<Response>;
   readonly #idempotencyKey: () => string;
+  readonly #requestTimeoutMs: number;
   #signProof: ((input: LoopbackProofInput) => Promise<string>) | null;
   #token: string | null;
   #proofNonce: string | null;
   #generation = 0;
   #requestTail: Promise<void> = Promise.resolve();
 
-  constructor(options: ClientOptions) {
+  constructor(options: TuntunClientOptions) {
     this.#baseOrigin = requireLoopbackOrigin(options.baseOrigin);
     this.#token = requireOpaqueValue(options.token, "loopback token");
     this.#proofNonce = requireOpaqueValue(options.proofNonce, "proof nonce");
@@ -134,6 +163,7 @@ export class TuntunClient {
     this.#signProof = options.signProof;
     this.#transport = options.transport;
     this.#idempotencyKey = options.idempotencyKey ?? (() => crypto.randomUUID());
+    this.#requestTimeoutMs = requireRequestTimeoutMs(options.requestTimeoutMs);
   }
 
   raw(
@@ -160,7 +190,8 @@ export class TuntunClient {
     return this.#send(method, path, undefined, additionalHeaders);
   }
 
-  async request<T>(method: "GET", path: string, body?: undefined): Promise<T>;
+  request<T>(method: "GET", path: string, body?: undefined): Promise<T>;
+  request<T>(method: "POST", path: StepUpProtocolPath, body: unknown): Promise<T>;
   async request<T>(
     method: OwnerApiMethod,
     path: string,
@@ -169,12 +200,39 @@ export class TuntunClient {
     if (!isOwnerApiMethod(method)) {
       throw new TuntunClientProtocolError("owner API method is not allowed");
     }
-    if (method !== "GET" || body !== undefined) {
+    if (method === "GET") {
+      if (body !== undefined) {
+        throw new TuntunClientProtocolError("read requests are bodyless GET");
+      }
+      const response = await this.#send(method, path, undefined);
+      if (!response.ok) throw await httpError(response);
+      return parseSuccess<T>(response);
+    }
+    if (method === "POST") {
+      if (!isStepUpProtocolPath(path)) {
+        throw new TuntunClientProtocolError("protocol POST route is not allowed");
+      }
+      if (body === undefined) {
+        throw new TuntunClientProtocolError("protocol POST requests require a body");
+      }
+      if (!isPlainObject(body)) {
+        throw new TuntunClientProtocolError("protocol POST body must be a JSON object");
+      }
+      requireNoServerAuthority(body);
+      const response = await this.#send(method, path, body);
+      if (!response.ok) throw await httpError(response);
+      return parseSuccess<T>(response);
+    }
+    if (body !== undefined) {
       throw new TuntunClientProtocolError("read requests are bodyless GET");
     }
-    const response = await this.#send(method, path, undefined);
-    if (!response.ok) throw await httpError(response);
-    return parseSuccess<T>(response);
+    throw new TuntunClientProtocolError("read requests are bodyless GET");
+  }
+
+  async logout(): Promise<void> {
+    const response = await this.#send("POST", LOGOUT_PROTOCOL_PATH, undefined);
+    await requireLogoutNoContent(response);
+    this.clear();
   }
 
   #send(
@@ -255,6 +313,38 @@ export class TuntunClient {
     hasBody: boolean,
     additionalHeaders: Readonly<Record<string, string>>,
   ): Promise<Response> {
+    const deadline = createRequestDeadline(this.#requestTimeoutMs);
+    try {
+      return await Promise.race([
+        this.#rawOnceWithinDeadline(
+          method,
+          url,
+          bodyBytes,
+          hasBody,
+          additionalHeaders,
+          deadline.signal,
+        ),
+        deadline.promise,
+      ]);
+    } catch (error) {
+      if (deadline.timedOut()) {
+        this.clear();
+        throw deadline.error;
+      }
+      throw error;
+    } finally {
+      deadline.clear();
+    }
+  }
+
+  async #rawOnceWithinDeadline(
+    method: OwnerApiMethod,
+    url: string,
+    bodyBytes: Uint8Array,
+    hasBody: boolean,
+    additionalHeaders: Readonly<Record<string, string>>,
+    signal: AbortSignal,
+  ): Promise<Response> {
     if (this.#token === null || this.#proofNonce === null || this.#signProof === null) {
       throw new TuntunClientProtocolError("loopback session is cleared");
     }
@@ -292,6 +382,7 @@ export class TuntunClient {
         url,
         headers,
         body: bodyBytes,
+        signal,
         credentials: "omit",
         redirect: "error",
         cache: "no-store",
@@ -339,6 +430,7 @@ async function browserLoopbackFetch(
     method: request.method,
     headers,
     body,
+    signal: request.signal,
     credentials: "omit",
     redirect: "error",
     cache: "no-store",
@@ -357,7 +449,8 @@ function requireLoopbackTransportRequest(
     request === null ||
     typeof request !== "object" ||
     !isOwnerApiMethod(request.method) ||
-    !(request.body instanceof Uint8Array)
+    !(request.body instanceof Uint8Array) ||
+    !isAbortSignal(request.signal)
   ) {
     throw new TuntunClientProtocolError("transport request is invalid");
   }
@@ -501,6 +594,43 @@ function requireUuid(value: string, label: string): string {
   return value;
 }
 
+function requireRequestTimeoutMs(value: number | undefined): number {
+  if (value === undefined) return DEFAULT_REQUEST_TIMEOUT_MS;
+  if (
+    !Number.isSafeInteger(value) ||
+    value < MIN_REQUEST_TIMEOUT_MS ||
+    value > MAX_REQUEST_TIMEOUT_MS
+  ) {
+    throw new TuntunClientProtocolError(
+      `request timeout must be between ${MIN_REQUEST_TIMEOUT_MS} and ${MAX_REQUEST_TIMEOUT_MS} ms`,
+    );
+  }
+  return value;
+}
+
+function createRequestDeadline(timeoutMs: number): RequestDeadline {
+  const controller = new AbortController();
+  const error = new TuntunClientProtocolError("request timed out; session is cleared");
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  const promise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort(error);
+      reject(error);
+    }, timeoutMs);
+  });
+  return {
+    signal: controller.signal,
+    promise,
+    error,
+    clear: () => {
+      if (timer !== undefined) clearTimeout(timer);
+    },
+    timedOut: () => timedOut,
+  };
+}
+
 function isOwnerApiMethod(value: unknown): value is OwnerApiMethod {
   return (
     value === "DELETE" ||
@@ -508,6 +638,20 @@ function isOwnerApiMethod(value: unknown): value is OwnerApiMethod {
     value === "PATCH" ||
     value === "POST" ||
     value === "PUT"
+  );
+}
+
+function isStepUpProtocolPath(value: string): value is StepUpProtocolPath {
+  return STEP_UP_PROTOCOL_PATH_SET.has(value);
+}
+
+function isAbortSignal(value: unknown): value is AbortSignal {
+  if (value === null || typeof value !== "object") return false;
+  const candidate = value as Partial<AbortSignal>;
+  return (
+    typeof candidate.aborted === "boolean" &&
+    typeof candidate.addEventListener === "function" &&
+    typeof candidate.removeEventListener === "function"
   );
 }
 
@@ -619,6 +763,20 @@ async function parseSuccess<T>(response: Response): Promise<T> {
     return undefined as T;
   }
   return (await readBoundedJson(response)) as T;
+}
+
+async function requireLogoutNoContent(response: Response): Promise<void> {
+  if (!response.ok) throw await httpError(response);
+  if (response.status !== 204) {
+    throw new TuntunClientProtocolError("logout response must be 204 No Content");
+  }
+  const contentLength = response.headers.get("Content-Length");
+  if (contentLength !== null && contentLength !== "0") {
+    throw new TuntunClientProtocolError("logout response declared a body");
+  }
+  if (response.body !== null) {
+    throw new TuntunClientProtocolError("logout response included a body");
+  }
 }
 
 async function parseStepUpRequired(response: Response): Promise<StepUpRequired> {
