@@ -1,7 +1,7 @@
 import {expect, test} from "@playwright/test";
 
 import type {ManagementViews} from "../../apps/admin/src/app";
-import {mockAdminGet} from "./admin-api-fixtures";
+import {loginWithMockPasskey, mockAdminGet} from "./admin-api-fixtures";
 
 type MemoryListView = ManagementViews["memories"];
 
@@ -33,6 +33,7 @@ test("owner administration exposes only the non-oracular lifecycle projection", 
     next_cursor: null,
   } satisfies MemoryListView);
 
+  await loginWithMockPasskey(page);
   await page.goto("/#/memory");
 
   await expect(page.getByRole("heading", {name: "Memory"})).toBeVisible();

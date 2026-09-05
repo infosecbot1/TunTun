@@ -1,0 +1,945 @@
+import {abortableDelay, parseBoundedEventStream} from "./bounded-event-stream";
+import {parseCanonicalJson, readBoundedJson} from "./bounded-json";
+import {
+  browserLoopbackTransport,
+  TuntunClient,
+  TuntunClientProtocolError,
+  type LoopbackProofInput,
+  type LoopbackTransportRequest,
+  type StepUpRequired,
+} from "./client";
+import type {components, paths} from "./generated/admin-v1";
+import {
+  createStatusEventAccumulator,
+  isStatusEventView,
+  type StatusEventView,
+} from "./status-events";
+
+const LOGIN_OPTIONS_PATH = "/api/v1/auth/login/passkey/options" as const;
+const LOGIN_VERIFY_PATH = "/api/v1/auth/login/passkey/verify" as const;
+const REQUEST_TIMEOUT_MS = 10_000;
+const AUTHORITY_FRESH_MS = 60_000;
+
+type ApiPayload<Schema> = Schema extends object ? Omit<Schema, "$defs"> : Schema;
+type Schema<Name extends keyof components["schemas"]> = ApiPayload<
+  components["schemas"][Name]
+>;
+type JsonGetResponse<Path extends keyof paths> =
+  paths[Path] extends {
+    get: {
+      responses: {
+        200: {content: {"application/json": infer Payload}};
+      };
+    };
+  }
+    ? Payload
+    : never;
+type MutationMethodKey = "delete" | "patch" | "post" | "put";
+type OperationFor<
+  Path extends keyof paths,
+  Method extends MutationMethodKey,
+> = Method extends keyof paths[Path] ? paths[Path][Method] : never;
+type JsonMutationBody<
+  Path extends keyof paths,
+  Method extends MutationMethodKey,
+> = OperationFor<Path, Method> extends {
+  requestBody: {content: {"application/json": infer Payload}};
+}
+  ? Payload
+  : never;
+type PreparedMutationBody<
+  Path extends keyof paths,
+  Method extends MutationMethodKey,
+> = ApiPayload<JsonMutationBody<Path, Method>> extends infer Body
+  ? Body extends object
+    ? Omit<Body, "idempotency_key" | "step_up_grant_id">
+    : never
+  : never;
+type PathParameters<
+  Path extends keyof paths,
+  Method extends MutationMethodKey,
+> = OperationFor<Path, Method> extends {parameters: infer Parameters}
+  ? Parameters extends {path: infer Params}
+    ? Params
+    : never
+  : never;
+
+export type LoopbackSessionView =
+  Schema<"tuntun_core.api.auth_dtos.LoopbackOrLanSessionView">;
+export type PasskeyOptionsView =
+  Schema<"tuntun_core.api.auth_dtos.PasskeyOptionsView">;
+export type StepUpGrantView = Schema<"tuntun_core.api.dtos.StepUpGrantView">;
+export type {StepUpRequired};
+export type PrivacyView =
+  Schema<"tuntun_core.api.operational_dtos.PrivacyView">;
+
+export const adminReadPaths = {
+  access: "/api/v1/access",
+  approvals: "/api/v1/approvals",
+  audit: "/api/v1/audit",
+  backups: "/api/v1/backups",
+  budget: "/api/v1/budget",
+  memories: "/api/v1/memories",
+  offline: "/api/v1/offline",
+  overview: "/api/v1/overview",
+  privacy: "/api/v1/privacy",
+  profiles: "/api/v1/profiles",
+  providers: "/api/v1/providers",
+  reachy: "/api/v1/reachy",
+} as const satisfies Record<string, keyof paths>;
+
+export type AdminReadKey = keyof typeof adminReadPaths;
+export type AdminReadViews = {
+  [Key in AdminReadKey]: ApiPayload<
+    JsonGetResponse<(typeof adminReadPaths)[Key]>
+  >;
+};
+export type ManagementKey = Exclude<AdminReadKey, "overview">;
+export type ManagementViews = {
+  [Key in ManagementKey]: AdminReadViews[Key];
+};
+
+export type FetchLike = (
+  input: RequestInfo | URL,
+  init?: RequestInit,
+) => Promise<Response>;
+
+export type StatusStreamStaleReason = "stale_sequence" | "stream_unavailable";
+
+export type AdminMutationRequest =
+  | {
+      method: "DELETE";
+      path: "/api/v1/memories/{memory_id}";
+      pathParams: PathParameters<"/api/v1/memories/{memory_id}", "delete">;
+      payload: PreparedMutationBody<"/api/v1/memories/{memory_id}", "delete">;
+    }
+  | {
+      method: "PATCH";
+      path: "/api/v1/access";
+      payload: PreparedMutationBody<"/api/v1/access", "patch">;
+      pathParams?: never;
+    }
+  | {
+      method: "PATCH";
+      path: "/api/v1/budget";
+      payload: PreparedMutationBody<"/api/v1/budget", "patch">;
+      pathParams?: never;
+    }
+  | {
+      method: "PATCH";
+      path: "/api/v1/providers/{provider}";
+      pathParams: PathParameters<"/api/v1/providers/{provider}", "patch">;
+      payload: PreparedMutationBody<"/api/v1/providers/{provider}", "patch">;
+    }
+  | {
+      method: "POST";
+      path:
+        | "/api/v1/approvals/{approval_id}/approve"
+        | "/api/v1/approvals/{approval_id}/reject";
+      pathParams: PathParameters<
+        "/api/v1/approvals/{approval_id}/approve",
+        "post"
+      >;
+      payload: PreparedMutationBody<
+        "/api/v1/approvals/{approval_id}/approve",
+        "post"
+      >;
+    }
+  | {
+      method: "POST";
+      path: "/api/v1/identity/enrollments";
+      payload: PreparedMutationBody<"/api/v1/identity/enrollments", "post">;
+      pathParams?: never;
+    }
+  | {
+      method: "POST";
+      path: "/api/v1/memories/{memory_id}/expire";
+      pathParams: PathParameters<"/api/v1/memories/{memory_id}/expire", "post">;
+      payload: PreparedMutationBody<"/api/v1/memories/{memory_id}/expire", "post">;
+    }
+  | {
+      method: "POST";
+      path: "/api/v1/providers/{provider}/review";
+      pathParams: PathParameters<"/api/v1/providers/{provider}/review", "post">;
+      payload: PreparedMutationBody<"/api/v1/providers/{provider}/review", "post">;
+    }
+  | {
+      method: "POST";
+      path: "/api/v1/reachy/gestures/{gesture}/test";
+      pathParams: PathParameters<
+        "/api/v1/reachy/gestures/{gesture}/test",
+        "post"
+      >;
+      payload: PreparedMutationBody<
+        "/api/v1/reachy/gestures/{gesture}/test",
+        "post"
+      >;
+    }
+  | {
+      method: "POST";
+      path: "/api/v1/offline/prompts/test";
+      payload: PreparedMutationBody<"/api/v1/offline/prompts/test", "post">;
+      pathParams?: never;
+    }
+  | {
+      method: "POST";
+      path: "/api/v1/privacy/deactivate";
+      payload: PreparedMutationBody<"/api/v1/privacy/deactivate", "post">;
+      pathParams?: never;
+    }
+  | {
+      method: "POST";
+      path: "/api/v1/audit/verify";
+      payload: PreparedMutationBody<"/api/v1/audit/verify", "post">;
+      pathParams?: never;
+    }
+  | {
+      method: "POST";
+      path: "/api/v1/backups";
+      payload: PreparedMutationBody<"/api/v1/backups", "post">;
+      pathParams?: never;
+    }
+  | {
+      method: "POST";
+      path: "/api/v1/backups/{backup_id}/verify";
+      pathParams: PathParameters<"/api/v1/backups/{backup_id}/verify", "post">;
+      payload: PreparedMutationBody<"/api/v1/backups/{backup_id}/verify", "post">;
+    }
+  | {
+      method: "POST";
+      path: "/api/v1/backups/{backup_id}/restore";
+      pathParams: PathParameters<"/api/v1/backups/{backup_id}/restore", "post">;
+      payload: PreparedMutationBody<"/api/v1/backups/{backup_id}/restore", "post">;
+    };
+
+export type AdminApiClient = {
+  activatePrivacyShield: () => Promise<PrivacyView>;
+  authorityFreshMs: () => number;
+  clearSession: () => void;
+  completeStepUp: (required: StepUpRequired) => Promise<string>;
+  downloadOneTime: (oneTimeToken: string) => Promise<Uint8Array>;
+  isAuthenticated: () => boolean;
+  loginWithPasskey: () => Promise<void>;
+  logout: () => Promise<void>;
+  mutate: <Result>(
+    request: AdminMutationRequest,
+    stepUp: (required: StepUpRequired) => Promise<string>,
+  ) => Promise<Result>;
+  read: <Key extends AdminReadKey>(key: Key) => Promise<AdminReadViews[Key]>;
+  subscribeStatusEvents: (
+    onEvent: (event: StatusEventView) => void,
+    options?: {
+      maxReconnects?: number;
+      onStale?: (reason: StatusStreamStaleReason) => void;
+      signal?: AbortSignal;
+    },
+  ) => () => void;
+};
+
+export type CreateAdminApiClientOptions = {
+  baseOrigin?: string;
+  fetch?: FetchLike;
+  idempotencyKey?: () => string;
+  initialSession?: LoopbackSessionView;
+  signProof?: (input: LoopbackProofInput) => Promise<string>;
+};
+
+type ProofKeyState = {
+  privateKey: CryptoKey;
+  publicKey: CryptoKey;
+};
+
+export function createAdminApiClient(
+  options: CreateAdminApiClientOptions = {},
+): AdminApiClient {
+  const fetchImpl = options.fetch ?? globalThis.fetch?.bind(globalThis);
+  const baseOrigin = options.baseOrigin ?? currentLoopbackOrigin();
+  const authorityFreshMs = AUTHORITY_FRESH_MS;
+  let proofKey: ProofKeyState | null = null;
+  let client: TuntunClient | null =
+    options.initialSession === undefined
+      ? null
+      : clientFromSession(options.initialSession);
+
+  function clientFromSession(session: LoopbackSessionView): TuntunClient {
+    if (
+      session.access_mode !== "loopback" ||
+      typeof session.loopback_token !== "string" ||
+      typeof session.proof_nonce !== "string" ||
+      session.csrf_token !== null
+    ) {
+      throw new TuntunClientProtocolError("loopback session is invalid");
+    }
+    return new TuntunClient({
+      baseOrigin,
+      idempotencyKey: options.idempotencyKey,
+      proofNonce: session.proof_nonce,
+      signProof: options.signProof ?? defaultSignProof,
+      token: session.loopback_token,
+      transport:
+        options.fetch === undefined
+          ? browserLoopbackTransport(baseOrigin)
+          : injectedLoopbackTransport(baseOrigin, fetchImpl),
+    });
+  }
+
+  function requireClient(): TuntunClient {
+    if (client === null) {
+      throw new TuntunClientProtocolError("loopback session is cleared");
+    }
+    return client;
+  }
+
+  async function defaultSignProof(input: LoopbackProofInput): Promise<string> {
+    if (proofKey === null) {
+      throw new TuntunClientProtocolError("proof key is not available");
+    }
+    return createDpopProof(input, proofKey.privateKey);
+  }
+
+  async function publicJson(
+    path: typeof LOGIN_OPTIONS_PATH | typeof LOGIN_VERIFY_PATH,
+    body: Record<string, unknown>,
+  ): Promise<unknown> {
+    if (fetchImpl === undefined) {
+      throw new TuntunClientProtocolError("owner API fetch is unavailable");
+    }
+    return withDeadline(async (signal) => {
+      const response = await fetchImpl(ownerApiUrl(baseOrigin, path), {
+        body: JSON.stringify(body),
+        cache: "no-store",
+        credentials: "omit",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+        },
+        method: "POST",
+        redirect: "error",
+        referrerPolicy: "no-referrer",
+        signal,
+      });
+      if (response.status !== 200) {
+        throw new TuntunClientProtocolError("owner API request failed");
+      }
+      requireResponseMedia(response, "application/json");
+      return readBoundedJson(response, 262_144);
+    });
+  }
+
+  return {
+    async activatePrivacyShield() {
+      const result = await requireClient().mutate(
+        "POST",
+        "/api/v1/privacy/activate",
+        {body: {reason_code: "owner_console"}},
+      );
+      if (!isPrivacyView(result)) {
+        throw new TuntunClientProtocolError("privacy response is invalid");
+      }
+      return result;
+    },
+    authorityFreshMs() {
+      return authorityFreshMs;
+    },
+    clearSession() {
+      client?.clear();
+      client = null;
+      proofKey = null;
+    },
+    async completeStepUp(required) {
+      const authenticated = requireClient();
+      if (required.required_assurance === "confirmed") {
+        const grant = await authenticated.request(
+          "POST",
+          "/api/v1/auth/step-up/confirmation",
+          {
+            body: {
+              idempotency_key: required.idempotency_key,
+              prepared_mutation_id: required.prepared_mutation_id,
+              response: "confirm",
+            },
+          },
+        );
+        return requireStepUpGrant(grant).step_up_grant_id;
+      }
+      if (required.required_assurance === "passkey_verified") {
+        const optionsView = await authenticated.request(
+          "POST",
+          "/api/v1/auth/step-up/passkey/options",
+          {
+            body: {
+              idempotency_key: required.idempotency_key,
+              prepared_mutation_id: required.prepared_mutation_id,
+            },
+          },
+        );
+        if (!isPasskeyOptionsView(optionsView)) {
+          throw new TuntunClientProtocolError("passkey options are invalid");
+        }
+        const credential = await globalThis.navigator.credentials.get({
+          publicKey: decodePasskeyRequestOptions(
+            optionsView.public_key_options_json_b64,
+          ),
+        });
+        const grant = await authenticated.request(
+          "POST",
+          "/api/v1/auth/step-up/passkey/verify",
+          {
+            body: {
+              assertion: encodeAssertion(credential),
+              idempotency_key: required.idempotency_key,
+              prepared_mutation_id: required.prepared_mutation_id,
+            },
+          },
+        );
+        return requireStepUpGrant(grant).step_up_grant_id;
+      }
+      throw new TuntunClientProtocolError("step-up factor is unavailable");
+    },
+    downloadOneTime(oneTimeToken) {
+      return requireClient().download("/api/v1/downloads/{one_time_token}", {
+        path: {one_time_token: oneTimeToken},
+      });
+    },
+    isAuthenticated() {
+      return client !== null;
+    },
+    async loginWithPasskey() {
+      const nextProofKey = await createProofKey();
+      const optionsView = await publicJson(LOGIN_OPTIONS_PATH, {});
+      if (!isPasskeyOptionsView(optionsView)) {
+        throw new TuntunClientProtocolError("passkey options are invalid");
+      }
+      const credential = await globalThis.navigator.credentials.get({
+        publicKey: decodePasskeyRequestOptions(
+          optionsView.public_key_options_json_b64,
+        ),
+      });
+      const verified = await publicJson(LOGIN_VERIFY_PATH, {
+        assertion: encodeAssertion(credential),
+        proof_public_key_p256_jwk_b64: await exportProofPublicKey(
+          nextProofKey.publicKey,
+        ),
+      });
+      if (!isLoopbackSessionView(verified)) {
+        throw new TuntunClientProtocolError("owner session is invalid");
+      }
+      proofKey = nextProofKey;
+      client = clientFromSession(verified);
+    },
+    async logout() {
+      try {
+        await client?.logout();
+      } finally {
+        client?.clear();
+        client = null;
+        proofKey = null;
+      }
+    },
+    async mutate(request, stepUp) {
+      return runC15Mutation(requireClient(), request, stepUp);
+    },
+    read(key) {
+      const authenticated = requireClient();
+      switch (key) {
+        case "access":
+          return authenticated.read("/api/v1/access") as Promise<
+            AdminReadViews[typeof key]
+          >;
+        case "approvals":
+          return authenticated.read("/api/v1/approvals") as Promise<
+            AdminReadViews[typeof key]
+          >;
+        case "audit":
+          return authenticated.read("/api/v1/audit") as Promise<
+            AdminReadViews[typeof key]
+          >;
+        case "backups":
+          return authenticated.read("/api/v1/backups") as Promise<
+            AdminReadViews[typeof key]
+          >;
+        case "budget":
+          return authenticated.read("/api/v1/budget") as Promise<
+            AdminReadViews[typeof key]
+          >;
+        case "memories":
+          return authenticated.read("/api/v1/memories") as Promise<
+            AdminReadViews[typeof key]
+          >;
+        case "offline":
+          return authenticated.read("/api/v1/offline") as Promise<
+            AdminReadViews[typeof key]
+          >;
+        case "overview":
+          return authenticated.read("/api/v1/overview") as Promise<
+            AdminReadViews[typeof key]
+          >;
+        case "privacy":
+          return authenticated.read("/api/v1/privacy") as Promise<
+            AdminReadViews[typeof key]
+          >;
+        case "profiles":
+          return authenticated.read("/api/v1/profiles") as Promise<
+            AdminReadViews[typeof key]
+          >;
+        case "providers":
+          return authenticated.read("/api/v1/providers") as Promise<
+            AdminReadViews[typeof key]
+          >;
+        case "reachy":
+          return authenticated.read("/api/v1/reachy") as Promise<
+            AdminReadViews[typeof key]
+          >;
+      }
+    },
+    subscribeStatusEvents(onEvent, optionsForStream = {}) {
+      const controller = new AbortController();
+      const accumulator = createStatusEventAccumulator();
+      const outerSignal = optionsForStream.signal;
+      const stop = () => controller.abort();
+      const maxReconnects = normalizeReconnects(optionsForStream.maxReconnects);
+      outerSignal?.addEventListener("abort", stop, {once: true});
+
+      void (async () => {
+        let reconnects = 0;
+        let delayMs = 500;
+        while (!controller.signal.aborted && reconnects <= maxReconnects) {
+          try {
+            const response = await requireClient().raw(
+              "GET",
+              "/api/v1/status/events",
+            );
+            if (response.body === null) {
+              throw new TuntunClientProtocolError("status stream body is absent");
+            }
+            await parseBoundedEventStream(response.body, {
+              maxEventBytes: 16_384,
+              onMessage(data) {
+                const parsed = parseCanonicalJson(data, {
+                  maxBytes: 16_384,
+                  maxContainers: 64,
+                  maxDepth: 8,
+                  maxStructureTokens: 256,
+                });
+                if (!isStatusEventView(parsed)) {
+                  throw new TuntunClientProtocolError(
+                    "status event response is invalid",
+                  );
+                }
+                if (!accumulator.accept(parsed)) {
+                  optionsForStream.onStale?.("stale_sequence");
+                  controller.abort();
+                  return;
+                }
+                onEvent(parsed);
+              },
+              signal: controller.signal,
+            });
+            reconnects += 1;
+          } catch {
+            if (controller.signal.aborted) return;
+            reconnects += 1;
+            if (reconnects > maxReconnects) {
+              optionsForStream.onStale?.("stream_unavailable");
+              controller.abort();
+              return;
+            }
+          }
+          await abortableDelay(delayMs, controller.signal);
+          delayMs = Math.min(delayMs * 2, 5_000);
+        }
+      })().finally(() => {
+        outerSignal?.removeEventListener("abort", stop);
+      });
+
+      return stop;
+    },
+  };
+}
+
+function runC15Mutation<Result>(
+  client: TuntunClient,
+  request: AdminMutationRequest,
+  stepUp: (required: StepUpRequired) => Promise<string>,
+): Promise<Result> {
+  switch (request.path) {
+    case "/api/v1/memories/{memory_id}":
+      requireMethod(request.method, "DELETE");
+      return client.mutate(
+        "DELETE",
+        "/api/v1/memories/{memory_id}",
+        {body: request.payload, path: request.pathParams},
+        stepUp,
+      ) as Promise<Result>;
+    case "/api/v1/access":
+      requireMethod(request.method, "PATCH");
+      return client.mutate(
+        "PATCH",
+        "/api/v1/access",
+        {body: request.payload},
+        stepUp,
+      ) as Promise<Result>;
+    case "/api/v1/budget":
+      requireMethod(request.method, "PATCH");
+      return client.mutate(
+        "PATCH",
+        "/api/v1/budget",
+        {body: request.payload},
+        stepUp,
+      ) as Promise<Result>;
+    case "/api/v1/providers/{provider}":
+      requireMethod(request.method, "PATCH");
+      return client.mutate(
+        "PATCH",
+        "/api/v1/providers/{provider}",
+        {body: request.payload, path: request.pathParams},
+        stepUp,
+      ) as Promise<Result>;
+    case "/api/v1/approvals/{approval_id}/approve":
+      requireMethod(request.method, "POST");
+      return client.mutate(
+        "POST",
+        "/api/v1/approvals/{approval_id}/approve",
+        {body: request.payload, path: request.pathParams},
+        stepUp,
+      ) as Promise<Result>;
+    case "/api/v1/approvals/{approval_id}/reject":
+      requireMethod(request.method, "POST");
+      return client.mutate(
+        "POST",
+        "/api/v1/approvals/{approval_id}/reject",
+        {body: request.payload, path: request.pathParams},
+        stepUp,
+      ) as Promise<Result>;
+    case "/api/v1/identity/enrollments":
+      requireMethod(request.method, "POST");
+      return client.mutate(
+        "POST",
+        "/api/v1/identity/enrollments",
+        {body: request.payload},
+        stepUp,
+      ) as Promise<Result>;
+    case "/api/v1/memories/{memory_id}/expire":
+      requireMethod(request.method, "POST");
+      return client.mutate(
+        "POST",
+        "/api/v1/memories/{memory_id}/expire",
+        {body: request.payload, path: request.pathParams},
+        stepUp,
+      ) as Promise<Result>;
+    case "/api/v1/providers/{provider}/review":
+      requireMethod(request.method, "POST");
+      return client.mutate(
+        "POST",
+        "/api/v1/providers/{provider}/review",
+        {body: request.payload, path: request.pathParams},
+        stepUp,
+      ) as Promise<Result>;
+    case "/api/v1/reachy/gestures/{gesture}/test":
+      requireMethod(request.method, "POST");
+      return client.mutate(
+        "POST",
+        "/api/v1/reachy/gestures/{gesture}/test",
+        {body: request.payload, path: request.pathParams},
+        stepUp,
+      ) as Promise<Result>;
+    case "/api/v1/offline/prompts/test":
+      requireMethod(request.method, "POST");
+      return client.mutate(
+        "POST",
+        "/api/v1/offline/prompts/test",
+        {body: request.payload},
+        stepUp,
+      ) as Promise<Result>;
+    case "/api/v1/privacy/deactivate":
+      requireMethod(request.method, "POST");
+      return client.mutate(
+        "POST",
+        "/api/v1/privacy/deactivate",
+        {body: request.payload},
+        stepUp,
+      ) as Promise<Result>;
+    case "/api/v1/audit/verify":
+      requireMethod(request.method, "POST");
+      return client.mutate(
+        "POST",
+        "/api/v1/audit/verify",
+        {body: request.payload},
+        stepUp,
+      ) as Promise<Result>;
+    case "/api/v1/backups":
+      requireMethod(request.method, "POST");
+      return client.mutate(
+        "POST",
+        "/api/v1/backups",
+        {body: request.payload},
+        stepUp,
+      ) as Promise<Result>;
+    case "/api/v1/backups/{backup_id}/verify":
+      requireMethod(request.method, "POST");
+      return client.mutate(
+        "POST",
+        "/api/v1/backups/{backup_id}/verify",
+        {body: request.payload, path: request.pathParams},
+        stepUp,
+      ) as Promise<Result>;
+    case "/api/v1/backups/{backup_id}/restore":
+      requireMethod(request.method, "POST");
+      return client.mutate(
+        "POST",
+        "/api/v1/backups/{backup_id}/restore",
+        {body: request.payload, path: request.pathParams},
+        stepUp,
+      ) as Promise<Result>;
+  }
+  throw new TuntunClientProtocolError("owner UI mutation route is not registered");
+}
+
+function requireMethod(actual: string, expected: string): void {
+  if (actual !== expected) {
+    throw new TuntunClientProtocolError("owner UI mutation method mismatch");
+  }
+}
+
+function requireStepUpGrant(value: unknown): StepUpGrantView {
+  if (!isStepUpGrantView(value)) {
+    throw new TuntunClientProtocolError("step-up grant is invalid");
+  }
+  return value;
+}
+
+async function withDeadline<T>(
+  operation: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => {
+    controller.abort(new TuntunClientProtocolError("request timed out"));
+  }, REQUEST_TIMEOUT_MS);
+  try {
+    return await operation(controller.signal);
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function currentLoopbackOrigin(): string {
+  const origin = globalThis.location?.origin;
+  if (typeof origin !== "string") {
+    throw new TuntunClientProtocolError("loopback origin is unavailable");
+  }
+  return origin;
+}
+
+function ownerApiUrl(baseOrigin: string, path: string): string {
+  const url = new URL(path, baseOrigin);
+  if (
+    url.origin !== baseOrigin ||
+    url.username !== "" ||
+    url.password !== "" ||
+    url.hash !== "" ||
+    (url.pathname !== "/api/v1" && !url.pathname.startsWith("/api/v1/"))
+  ) {
+    throw new TuntunClientProtocolError("owner API path is invalid");
+  }
+  return url.toString();
+}
+
+function injectedLoopbackTransport(
+  baseOrigin: string,
+  fetchImpl: FetchLike | undefined,
+): (request: LoopbackTransportRequest) => Promise<Response> {
+  if (fetchImpl === undefined) {
+    throw new TuntunClientProtocolError("owner API fetch is unavailable");
+  }
+  return (request) =>
+    fetchImpl(ownerApiUrl(baseOrigin, request.url), {
+      body:
+        request.body.byteLength === 0
+          ? undefined
+          : Uint8Array.from(request.body).buffer,
+      cache: request.cache,
+      credentials: request.credentials,
+      headers: request.headers,
+      method: request.method,
+      redirect: request.redirect,
+      referrerPolicy: request.referrerPolicy,
+      signal: request.signal,
+    });
+}
+
+function normalizeReconnects(value: number | undefined): number {
+  if (value === undefined) return 3;
+  if (!Number.isSafeInteger(value) || value < 0 || value > 5) {
+    throw new TuntunClientProtocolError("status reconnect limit is invalid");
+  }
+  return value;
+}
+
+function requireResponseMedia(response: Response, expected: string): void {
+  const contentType = response.headers.get("Content-Type");
+  if (contentType === null || contentType.split(";", 1)[0].trim() !== expected) {
+    throw new TuntunClientProtocolError("response media does not match generated contract");
+  }
+}
+
+async function createProofKey(): Promise<ProofKeyState> {
+  const pair = await globalThis.crypto.subtle.generateKey(
+    {name: "ECDSA", namedCurve: "P-256"},
+    false,
+    ["sign", "verify"],
+  );
+  return {
+    privateKey: pair.privateKey,
+    publicKey: pair.publicKey,
+  };
+}
+
+async function exportProofPublicKey(publicKey: CryptoKey): Promise<string> {
+  const jwk = await globalThis.crypto.subtle.exportKey("jwk", publicKey);
+  return stringToBase64Url(JSON.stringify(jwk));
+}
+
+async function createDpopProof(
+  input: LoopbackProofInput,
+  privateKey: CryptoKey,
+): Promise<string> {
+  const header = stringToBase64Url(JSON.stringify({alg: "ES256", typ: "dpop+jwt"}));
+  const tokenHash = await globalThis.crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(input.token),
+  );
+  const bodyBytes = new ArrayBuffer(input.body.byteLength);
+  new Uint8Array(bodyBytes).set(input.body);
+  const bodyHash = await globalThis.crypto.subtle.digest("SHA-256", bodyBytes);
+  const payload = stringToBase64Url(
+    JSON.stringify({
+      ath: bytesToBase64Url(new Uint8Array(tokenHash)),
+      bht: bytesToBase64Url(new Uint8Array(bodyHash)),
+      htm: input.method,
+      htu: input.url,
+      iat: Math.floor(Date.now() / 1000),
+      jti: globalThis.crypto.randomUUID(),
+      nonce: input.proofNonce,
+    }),
+  );
+  const signingInput = `${header}.${payload}`;
+  const signature = await globalThis.crypto.subtle.sign(
+    {hash: "SHA-256", name: "ECDSA"},
+    privateKey,
+    new TextEncoder().encode(signingInput),
+  );
+  return `${signingInput}.${bytesToBase64Url(new Uint8Array(signature))}`;
+}
+
+function decodePasskeyRequestOptions(encoded: string): PublicKeyCredentialRequestOptions {
+  const parsed = JSON.parse(
+    new TextDecoder().decode(base64UrlToBytes(encoded)),
+  ) as Record<string, unknown>;
+  return {
+    ...parsed,
+    allowCredentials: Array.isArray(parsed.allowCredentials)
+      ? parsed.allowCredentials.map((credential) => {
+          if (!isRecord(credential) || typeof credential.id !== "string") {
+            throw new TuntunClientProtocolError("passkey descriptor is invalid");
+          }
+          return {...credential, id: base64UrlToBytes(credential.id)};
+        })
+      : undefined,
+    challenge:
+      typeof parsed.challenge === "string"
+        ? base64UrlToBytes(parsed.challenge)
+        : new Uint8Array(),
+  } as PublicKeyCredentialRequestOptions;
+}
+
+function encodeAssertion(
+  credential: Credential | null,
+): Schema<"tuntun_core.api.auth_dtos.PasskeyAssertionApi"> {
+  if (
+    !isRecord(credential) ||
+    credential.type !== "public-key" ||
+    !("rawId" in credential) ||
+    !isRecord(credential.response)
+  ) {
+    throw new TuntunClientProtocolError("passkey assertion response is invalid");
+  }
+  const response = credential.response;
+  return {
+    authenticator_data_b64: bufferSourceToBase64Url(response.authenticatorData),
+    client_data_json_b64: bufferSourceToBase64Url(response.clientDataJSON),
+    credential_id_b64: bufferSourceToBase64Url(credential.rawId),
+    signature_b64: bufferSourceToBase64Url(response.signature),
+    user_handle_b64:
+      response.userHandle === null || response.userHandle === undefined
+        ? null
+        : bufferSourceToBase64Url(response.userHandle),
+  };
+}
+
+function bufferSourceToBase64Url(value: unknown): string {
+  if (value instanceof ArrayBuffer) return bytesToBase64Url(new Uint8Array(value));
+  if (ArrayBuffer.isView(value)) {
+    return bytesToBase64Url(
+      new Uint8Array(value.buffer, value.byteOffset, value.byteLength),
+    );
+  }
+  throw new TuntunClientProtocolError("passkey binary field is invalid");
+}
+
+function stringToBase64Url(value: string): string {
+  return bytesToBase64Url(new TextEncoder().encode(value));
+}
+
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/u, "");
+}
+
+function base64UrlToBytes(value: string): Uint8Array {
+  const padded = value.replaceAll("-", "+").replaceAll("_", "/").padEnd(
+    Math.ceil(value.length / 4) * 4,
+    "=",
+  );
+  const binary = atob(padded);
+  return Uint8Array.from(binary, (character) => character.charCodeAt(0));
+}
+
+function isLoopbackSessionView(value: unknown): value is LoopbackSessionView {
+  if (!isRecord(value)) return false;
+  return (
+    value.access_mode === "loopback" &&
+    typeof value.loopback_token === "string" &&
+    typeof value.proof_nonce === "string" &&
+    value.csrf_token === null &&
+    typeof value.idle_expires_at === "string" &&
+    typeof value.absolute_expires_at === "string"
+  );
+}
+
+function isPasskeyOptionsView(value: unknown): value is PasskeyOptionsView {
+  return (
+    isRecord(value) &&
+    typeof value.public_key_options_json_b64 === "string" &&
+    typeof value.expires_at === "string"
+  );
+}
+
+function isStepUpGrantView(value: unknown): value is StepUpGrantView {
+  return isRecord(value) && typeof value.step_up_grant_id === "string";
+}
+
+function isPrivacyView(value: unknown): value is PrivacyView {
+  return (
+    isRecord(value) &&
+    typeof value.state === "string" &&
+    typeof value.local_authority_closed === "boolean" &&
+    typeof value.edge_acknowledged === "boolean" &&
+    Array.isArray(value.missing_acknowledgements) &&
+    typeof value.updated_at === "string"
+  );
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}

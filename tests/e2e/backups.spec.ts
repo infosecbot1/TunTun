@@ -1,7 +1,7 @@
 import {expect, test} from "@playwright/test";
 
 import type {ManagementViews} from "../../apps/admin/src/app";
-import {mockAdminGet} from "./admin-api-fixtures";
+import {loginWithMockPasskey, mockAdminGet} from "./admin-api-fixtures";
 
 type BackupListView = ManagementViews["backups"];
 
@@ -25,6 +25,7 @@ test("restore requires exact label and fresh passkey", async ({page}) => {
     next_cursor: null,
   } satisfies BackupListView);
 
+  await loginWithMockPasskey(page);
   await page.goto("/#/backups");
 
   await page.getByRole("button", {name: "Restore backup-2026-08-27"}).click();

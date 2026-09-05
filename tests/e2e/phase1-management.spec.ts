@@ -1,9 +1,10 @@
 import {expect, test} from "@playwright/test";
 
 import type {ManagementViews} from "../../apps/admin/src/app";
-import {mockAdminGet} from "./admin-api-fixtures";
+import {loginWithMockPasskey, mockAdminGet} from "./admin-api-fixtures";
 
 type AccessConfigView = ManagementViews["access"];
+type ApprovalListView = ManagementViews["approvals"];
 type AuditListView = ManagementViews["audit"];
 type OfflineCapabilityView = ManagementViews["offline"];
 type PrivacyApiView = ManagementViews["privacy"];
@@ -13,6 +14,10 @@ test("remaining Phase 1 management routes are privacy-safe and storage-free", as
   context,
   page,
 }) => {
+  await mockAdminGet(page, "/api/v1/approvals", {
+    items: [],
+    next_cursor: null,
+  } satisfies ApprovalListView);
   await mockAdminGet(page, "/api/v1/reachy", {
     gesture_tests: [{display_text: "Nod readiness check", gesture: "nod"}],
     privacy_blocked: false,
@@ -66,6 +71,7 @@ test("remaining Phase 1 management routes are privacy-safe and storage-free", as
     next_cursor: null,
   } satisfies AuditListView);
 
+  await loginWithMockPasskey(page);
   for (const route of [
     "approvals",
     "reachy-offline",
@@ -86,8 +92,8 @@ test("remaining Phase 1 management routes are privacy-safe and storage-free", as
 
   await page.goto("/#/privacy-access");
   await expect(page.getByText("Microphone capture")).toBeVisible();
-  await expect(page.getByText("Cloud egress")).toBeVisible();
-  await expect(page.getByText("Remote owner route")).toBeVisible();
+  await expect(page.getByText("Cloud egress", {exact: true})).toBeVisible();
+  await expect(page.getByText("Remote sessions")).toBeVisible();
 
   expect(await page.evaluate(() => [localStorage.length, sessionStorage.length])).toEqual([
     0,
@@ -100,6 +106,7 @@ test("production default does not render synthetic records without API data", as
   context,
   page,
 }) => {
+  await loginWithMockPasskey(page);
   await page.goto("/#/backups");
 
   await expect(page.getByRole("heading", {name: "Backups"})).toBeVisible();

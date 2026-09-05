@@ -1,7 +1,7 @@
 import {expect, test} from "@playwright/test";
 
 import type {ManagementViews} from "../../apps/admin/src/app";
-import {mockAdminGet} from "./admin-api-fixtures";
+import {loginWithMockPasskey, mockAdminGet} from "./admin-api-fixtures";
 
 type ProfileListView = ManagementViews["profiles"];
 
@@ -24,6 +24,7 @@ test("identity management exposes explicit enrollment but no unknown-person revi
     ],
   } satisfies ProfileListView);
 
+  await loginWithMockPasskey(page);
   await page.goto("/#/people-identity");
 
   await expect(
@@ -37,7 +38,10 @@ test("identity management exposes explicit enrollment but no unknown-person revi
     page.getByText(/candidate currently|unknown person|encounter history/i),
   ).toHaveCount(0);
   expect(
-    urls.filter((url) => /identity\/candidates|camera|frame|image|stream/.test(url)),
+    urls.filter((url) =>
+      new URL(url).pathname.startsWith("/api/") &&
+      /identity\/candidates|camera|frame|image|stream/.test(new URL(url).pathname),
+    ),
   ).toEqual([]);
   await expect(page.locator("img,video,canvas")).toHaveCount(0);
 });

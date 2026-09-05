@@ -61,6 +61,64 @@ a {
   );
 }
 
+.login-shell {
+  display: grid;
+  min-height: 100vh;
+  padding: 24px;
+  place-items: center;
+  background: var(--owner-surface);
+}
+
+.login-panel {
+  display: grid;
+  gap: 16px;
+  width: min(100%, 440px);
+  padding: clamp(22px, 5vw, 36px);
+  background: var(--owner-panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: var(--shadow);
+}
+
+.login-panel button,
+.logout-button {
+  min-height: 44px;
+  padding: 0 14px;
+  font-weight: 800;
+  color: #fff;
+  cursor: pointer;
+  background: var(--privacy-teal);
+  border: 0;
+  border-radius: 8px;
+}
+
+.login-panel button:disabled {
+  cursor: not-allowed;
+  background: var(--unknown-slate);
+}
+
+.language-control {
+  display: grid;
+  gap: 6px;
+  max-width: 240px;
+}
+
+.language-control span {
+  font-size: 0.78rem;
+  font-weight: 800;
+  color: var(--unknown-slate);
+  text-transform: uppercase;
+}
+
+.language-control select {
+  min-height: 44px;
+  padding: 0 36px 0 12px;
+  color: var(--owner-ink);
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
 .owner-rail {
   display: flex;
   flex-direction: column;
@@ -145,6 +203,9 @@ h1 {
 .toolbar-row button:focus-visible,
 .action-row button:focus-visible,
 .form-strip button:focus-visible,
+.login-panel button:focus-visible,
+.logout-button:focus-visible,
+.language-control select:focus-visible,
 input:focus-visible {
   outline: 3px solid color-mix(in srgb, var(--privacy-teal), white 55%);
   outline-offset: 2px;
@@ -539,6 +600,10 @@ input:focus-visible {
     padding: 18px;
   }
 
+  .language-control {
+    max-width: none;
+  }
+
   .plane-fact {
     min-height: 0;
   }
@@ -554,11 +619,13 @@ input:focus-visible {
 
 @media (prefers-reduced-motion: no-preference) {
   .route-button,
-  .privacy-control button,
-  .privacy-panel button,
-  .toolbar-row button,
-  .action-row button,
-  .form-strip button {
+    .privacy-control button,
+    .privacy-panel button,
+    .login-panel button,
+    .logout-button,
+    .toolbar-row button,
+    .action-row button,
+    .form-strip button {
     transition:
       background-color 0.16s ease,
       border-color 0.16s ease,
@@ -566,11 +633,43 @@ input:focus-visible {
   }
 
   .route-button:hover,
-  .privacy-control button:hover:not(:disabled),
-  .privacy-panel button:hover:not(:disabled),
-  .toolbar-row button:hover:not(:disabled),
-  .action-row button:hover:not(:disabled),
-  .form-strip button:hover:not(:disabled) {
+    .privacy-control button:hover:not(:disabled),
+    .privacy-panel button:hover:not(:disabled),
+    .login-panel button:hover:not(:disabled),
+    .logout-button:hover,
+    .toolbar-row button:hover:not(:disabled),
+    .action-row button:hover:not(:disabled),
+    .form-strip button:hover:not(:disabled) {
     transform: translateY(-1px);
+  }
+}
+
+@media (forced-colors: active) {
+  .brand-mark,
+  .connection-status,
+  .login-panel,
+  .management-card,
+  .modal-panel,
+  .plane-fact,
+  .privacy-control,
+  .privacy-panel {
+    border: 1px solid CanvasText;
+    box-shadow: none;
+  }
+
+  .login-panel button,
+  .logout-button,
+  .privacy-control button,
+  .privacy-panel button,
+  .toolbar-row button,
+  .action-row button,
+  .form-strip button {
+    color: ButtonText;
+    background: ButtonFace;
+    border: 1px solid ButtonText;
+  }
+
+  .route-button[aria-current="page"] {
+    outline: 2px solid CanvasText;
   }
 }

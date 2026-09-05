@@ -3,14 +3,17 @@ import {
   fireEvent,
   render,
   screen,
+  act,
   waitFor,
   within,
 } from "@testing-library/react";
 import {afterEach, describe, expect, it, vi} from "vitest";
-import {App, type ManagementViews, type OwnerConsoleSnapshot} from "./app";
+import {App, type AdminClient, type ManagementViews, type OwnerConsoleSnapshot} from "./app";
+import type {StatusEventView} from "./api/status-events";
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   window.history.replaceState(null, "", "/");
 });
 
@@ -42,7 +45,37 @@ function expectDisconnectedLedger() {
 
 function unavailableAdminClient() {
   return {
+    isAuthenticated: vi.fn(() => true),
     read: vi.fn().mockRejectedValue(new Error("Owner API unavailable")),
+  };
+}
+
+function neverRead(): AdminClient["read"] {
+  return vi.fn(() => new Promise(() => {})) as unknown as AdminClient["read"];
+}
+
+function pendingApprovalViews(): Partial<ManagementViews> {
+  return {
+    approvals: {
+      items: [
+        {
+          approval_id: "appr_unit_test_00001",
+          consent_health: "ok",
+          count_impact: "single",
+          created_at: "2026-08-27T09:00:00Z",
+          expires_at: "2026-08-27T10:00:00Z",
+          kind: "memory",
+          requires_step_up: true,
+          reviewed_at: null,
+          risk: "low",
+          sensitivity: "low",
+          state: "pending",
+          storage_impact: "low",
+          summary: "Approve server-prepared unit test action",
+        },
+      ],
+      next_cursor: null,
+    },
   };
 }
 
@@ -77,7 +110,7 @@ describe("App", () => {
         initialSnapshot={
           {
             ...freshSnapshot(),
-            privateProfileMemory: "daughter likes chess",
+            privateProfileMemory: "forbidden_extra_field_value",
           } as OwnerConsoleSnapshot
         }
       />,
@@ -192,6 +225,7 @@ describe("App", () => {
     render(<App adminClient={unavailableAdminClient()} />);
 
     for (const routeName of [
+      "Family + memory",
       "Approvals",
       "People & identity",
       "Memory",
@@ -211,6 +245,215 @@ describe("App", () => {
       screen.getByRole("button", {name: "Start face enrollment"}),
     ).toBeVisible();
     expect(screen.queryByText(/candidate currently|unknown person/i)).not.toBeInTheDocument();
+  });
+
+  it("disables prepared mutations until owner authority is fresh and after the freshness lease expires", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-08-27T09:00:00Z"));
+    let emitStatus: ((event: StatusEventView) => void) | null = null;
+    const client: AdminClient = {
+      isAuthenticated: vi.fn(() => true),
+      mutate: vi.fn(),
+      read: neverRead(),
+      subscribeStatusEvents: vi.fn((onEvent) => {
+        emitStatus = onEvent;
+        return () => {};
+      }),
+    };
+
+    render(
+      <App
+        adminClient={client}
+        initialManagementViews={pendingApprovalViews()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("link", {name: "Approvals"}));
+    const approve = screen.getByRole("button", {name: "Approve"});
+
+    expect(approve).toBeDisabled();
+    expect(client.subscribeStatusEvents).toHaveBeenCalledOnce();
+
+    act(() => {
+      emitStatus?.({
+        event_id: "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588b",
+        kind: "overview_changed",
+        occurred_at: "2026-08-27T09:00:00Z",
+        profile_class: null,
+        profile_id: null,
+        sequence: 1,
+        summary: "Authority fresh",
+      });
+    });
+    expect(approve).toBeEnabled();
+
+    act(() => {
+      vi.advanceTimersByTime(60_001);
+    });
+    expect(approve).toBeDisabled();
+  });
+
+  it("sends approval writes through C15 route templates with path parameters", async () => {
+    let emitStatus: ((event: StatusEventView) => void) | null = null;
+    const mutate = vi.fn().mockResolvedValue({state: "accepted"});
+    const client: AdminClient = {
+      isAuthenticated: vi.fn(() => true),
+      mutate,
+      read: neverRead(),
+      subscribeStatusEvents: vi.fn((onEvent) => {
+        emitStatus = onEvent;
+        return () => {};
+      }),
+    };
+
+    render(
+      <App
+        adminClient={client}
+        initialManagementViews={pendingApprovalViews()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("link", {name: "Approvals"}));
+    act(() => {
+      emitStatus?.({
+        event_id: "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588b",
+        kind: "overview_changed",
+        occurred_at: "2026-08-27T09:00:00Z",
+        profile_class: null,
+        profile_id: null,
+        sequence: 1,
+        summary: "Authority fresh",
+      });
+    });
+    fireEvent.click(screen.getByRole("button", {name: "Approve"}));
+
+    await waitFor(() => {
+      expect(mutate).toHaveBeenCalledWith(
+        {
+          method: "POST",
+          path: "/api/v1/approvals/{approval_id}/approve",
+          pathParams: {approval_id: "appr_unit_test_00001"},
+          payload: {desired_decision: {confirmed: true}},
+        },
+        expect.any(Function),
+      );
+    });
+  });
+
+  it("wires provider review and enablement through prepared mutations", async () => {
+    let emitStatus: ((event: StatusEventView) => void) | null = null;
+    const mutate = vi.fn().mockResolvedValue({state: "accepted"});
+    const client: AdminClient = {
+      isAuthenticated: vi.fn(() => true),
+      mutate,
+      read: neverRead(),
+      subscribeStatusEvents: vi.fn((onEvent) => {
+        emitStatus = onEvent;
+        return () => {};
+      }),
+    };
+
+    render(
+      <App
+        adminClient={client}
+        initialManagementViews={{
+          budget: {
+            generated_at: "2026-08-27T09:00:00Z",
+            hard_limit_micros_sgd: 100_000_000,
+            month_key: "2026-08",
+            pricing_state: "current",
+            projected_micros_sgd: 48_000_000,
+            provider_review_state: "current",
+            reserved_micros_sgd: 5_000_000,
+            soft_limit_micros_sgd: 100_000_000,
+            spent_micros_sgd: 30_000_000,
+            state: "ok",
+            timezone: "Asia/Singapore",
+            updated_at: "2026-08-27T09:01:00Z",
+          },
+          providers: {
+            providers: [
+              {
+                availability: "enabled",
+                enabled: true,
+                hard_limit: {
+                  currency: "USD",
+                  enforcement_status: "enforcing",
+                  interval: "provider_month",
+                  project_identity_state: "bound",
+                  runtime_admin_key_present: false,
+                  runtime_credential_kind: "project_service_account",
+                  threshold_micros_usd: 20_000_000,
+                },
+                pricing: {
+                  effective_at: "2026-08-27T00:00:00Z",
+                  expires_at: "2026-09-26T00:00:00Z",
+                  fx_source_sha256: null,
+                  fx_version: "sgd-usd-2026-08-27",
+                  price_source_sha256: null,
+                  pricing_version: "qwen-plus-2026-08-27",
+                  state: "current",
+                },
+                provider: "qwen",
+                review: {
+                  accepted: false,
+                  dashboard_sha256: null,
+                  expires_at: "2026-09-26T00:00:00Z",
+                  reviewed_at: "2026-08-27T00:00:00Z",
+                  source_sha256: null,
+                  state: "stale",
+                },
+                routes: [],
+                updated_at: "2026-08-27T09:00:00Z",
+              },
+            ],
+          },
+        }}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("link", {name: "AI & budget"}));
+    act(() => {
+      emitStatus?.({
+        event_id: "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588b",
+        kind: "overview_changed",
+        occurred_at: "2026-08-27T09:00:00Z",
+        profile_class: null,
+        profile_id: null,
+        sequence: 1,
+        summary: "Authority fresh",
+      });
+    });
+
+    fireEvent.click(screen.getByRole("button", {name: "Review provider"}));
+    fireEvent.click(screen.getByRole("button", {name: "Disable provider"}));
+
+    await waitFor(() => {
+      expect(mutate).toHaveBeenCalledWith(
+        {
+          method: "POST",
+          path: "/api/v1/providers/{provider}/review",
+          pathParams: {provider: "qwen"},
+          payload: {
+            desired_review: {
+              accept_current_evidence: true,
+              acknowledge_non_zdr_processing: true,
+              acknowledge_provider_limit_is_defense_in_depth: true,
+            },
+          },
+        },
+        expect.any(Function),
+      );
+      expect(mutate).toHaveBeenCalledWith(
+        {
+          method: "PATCH",
+          path: "/api/v1/providers/{provider}",
+          pathParams: {provider: "qwen"},
+          payload: {desired_provider: {enabled: false}},
+        },
+        expect.any(Function),
+      );
+    });
   });
 
   it("renders owner-not-subject memory rows without body-derived fields", () => {
@@ -283,6 +526,9 @@ describe("App", () => {
       "backup-2026-08-27",
       "Private body sentinel",
       "eligible-generation-p1-r0",
+      "Example profile structure",
+      "Family member",
+      "Guarded learner",
     ]) {
       expect(screen.queryByText(forbidden)).not.toBeInTheDocument();
     }

@@ -1,7 +1,11 @@
 import {expect, test} from "@playwright/test";
 
 import type {ManagementViews} from "../../apps/admin/src/app";
-import {mockAdminGet} from "./admin-api-fixtures";
+import {
+  freshDpopNonceHeaders,
+  loginWithMockPasskey,
+  mockAdminGet,
+} from "./admin-api-fixtures";
 
 type BudgetView = ManagementViews["budget"];
 type ProviderListView = ManagementViews["providers"];
@@ -67,17 +71,35 @@ test("hard-cap and Qwen changes require bound passkey", async ({page}) => {
       },
     ],
   } satisfies ProviderListView);
+  await page.route("**/api/v1/budget", async (route) => {
+    if (route.request().method() !== "PATCH") {
+      await route.fallback();
+      return;
+    }
+    const idempotencyKey = route.request().headers()["idempotency-key"] ?? "";
+    await route.fulfill({
+      body: JSON.stringify({
+        code: "step_up_required",
+        display_text: "Change AI hard limit to S$150.00",
+        idempotency_key: idempotencyKey,
+        prepared_mutation_id: "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588c",
+        required_assurance: "confirmed",
+      }),
+      contentType: "application/json",
+      headers: {"Cache-Control": "no-store", ...freshDpopNonceHeaders()},
+      status: 428,
+    });
+  });
 
+  await loginWithMockPasskey(page);
   await page.goto("/#/ai-budget");
 
   await page.getByLabel("Hard limit").fill("150");
   await page.getByRole("button", {name: "Save"}).click();
 
   await expect(
-    page.getByRole("dialog", {name: "Confirm AI budget for household"}),
+    page.getByRole("dialog", {name: "Server-prepared action"}),
   ).toBeVisible();
-  await expect(page.getByText("Server-staged action: set hard limit to S$150.00")).toBeVisible();
-  await expect(
-    page.getByRole("button", {name: "Verify passkey and save"}),
-  ).toBeDisabled();
+  await expect(page.getByText("Change AI hard limit to S$150.00")).toBeVisible();
+  await expect(page.getByText(/Server-staged action/i)).toHaveCount(0);
 });
