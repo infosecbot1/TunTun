@@ -56,14 +56,19 @@ type ClientOptionsForTest = ConstructorParameters<typeof TuntunClient>[0] & {
 type UnsafeRaw = (
   method: OwnerApiMethod,
   path: string,
-  body?: unknown,
-  additionalHeaders?: Readonly<Record<string, string>>,
+  options?: unknown,
 ) => Promise<Response>;
 type UnsafeRequest = <T>(
   method: OwnerApiMethod,
   path: string,
-  body?: unknown,
+  options?: unknown,
 ) => Promise<T>;
+type UnsafeMutate = (
+  method: "DELETE" | "PATCH" | "POST" | "PUT",
+  path: string,
+  options: unknown,
+  stepUp?: (required: StepUpRequired) => Promise<string>,
+) => Promise<unknown>;
 type RequestWithSignal = LoopbackTransportRequest & {signal: AbortSignal};
 
 function loopbackRequest(
@@ -314,6 +319,32 @@ describe("TuntunClient", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it("rejects direct browser transport non-canonical loopback API URLs before fetch", async () => {
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(jsonResponse(200, {status: "ok"}, secondNonce));
+
+    for (const path of invalidOwnerApiPaths) {
+      if (!path.startsWith("/")) continue;
+      if (parserRewrittenOwnerApiPathSet.has(path)) {
+        expectUrlParserWouldRewrite(path);
+      }
+      await expect(
+        browserLoopbackTransport(baseOrigin)(loopbackRequest({
+          method: "GET",
+          url: `${baseOrigin}${path}`,
+          headers: {
+            Accept: "application/json",
+            Authorization: `Tuntun ${token}`,
+            DPoP: "proof.signature",
+          },
+        })),
+        path,
+      ).rejects.toBeInstanceOf(TuntunClientProtocolError);
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it("rejects direct browser transport caller-controlled auth headers before fetch", async () => {
     const fetchMock = vi
       .spyOn(globalThis, "fetch")
@@ -360,10 +391,10 @@ describe("TuntunClient", () => {
     );
     const payload = {hard_limit_micros_sgd: 150_000_000};
 
-    const result = await client.mutate<{state: string}>(
+    const result = await client.mutate(
       "PATCH",
       "/api/v1/budget",
-      payload,
+      {body: payload},
       async (required) => {
         expect(required.prepared_mutation_id).toBe(preparedMutationId);
         expect(required.required_assurance).toBe("passkey_verified");
@@ -418,10 +449,10 @@ describe("TuntunClient", () => {
       `"step_up_grant_id":null}`;
 
     await expect(
-      client.mutate<{state: string}>(
+      client.mutate(
         "PATCH",
         "/api/v1/budget",
-        {hard_limit_micros_sgd: 150_000_000},
+        {body: {hard_limit_micros_sgd: 150_000_000}},
         async () => stepUpGrantId,
       ),
     ).resolves.toEqual({state: "saved"});
@@ -462,8 +493,8 @@ describe("TuntunClient", () => {
       },
     });
 
-    const first = client.request<{request: number}>("GET", "/api/v1/overview");
-    const second = client.request<{request: number}>("GET", "/api/v1/privacy");
+    const first = client.request("GET", "/api/v1/overview");
+    const second = client.request("GET", "/api/v1/privacy");
     await vi.waitFor(() => expect(calls).toHaveLength(1));
     releaseFirst?.();
 
@@ -497,23 +528,23 @@ describe("TuntunClient", () => {
         return responses[calls.length - 1];
       },
     });
-    const mutableBody = {value: 1};
+    const mutableBody = {hard_limit_micros_sgd: 150_000_000};
 
     const first = client.request("GET", "/api/v1/overview");
     const second = client.mutate(
-      "POST",
-      "/api/v1/offline/prompts/test",
-      mutableBody,
+      "PATCH",
+      "/api/v1/budget",
+      {body: mutableBody},
       async () => stepUpGrantId,
     );
-    mutableBody.value = 2;
+    mutableBody.hard_limit_micros_sgd = 100_000_000;
     await vi.waitFor(() => expect(calls).toHaveLength(1));
     releaseFirst?.();
 
     await first;
     await second;
     expect(decoder.decode(calls[1].body)).toBe(
-      `{"idempotency_key":"${idempotencyKey}","step_up_grant_id":null,"value":1}`,
+      `{"hard_limit_micros_sgd":150000000,"idempotency_key":"${idempotencyKey}","step_up_grant_id":null}`,
     );
   });
 
@@ -555,7 +586,7 @@ describe("TuntunClient", () => {
     );
 
     await expect(
-      client.request("GET", "/api/v1/audit?limit=25"),
+      client.request("GET", "/api/v1/audit", {query: {limit: 25}}),
     ).resolves.toEqual({status: "ok"});
     expect(calls[0]).toMatchObject({
       method: "GET",
@@ -568,6 +599,7 @@ describe("TuntunClient", () => {
     expect(calls[0].headers.DPoP).toBe("proof.1.signature");
     expect(localSet).not.toHaveBeenCalled();
 
+    const request = client.request.bind(client) as unknown as UnsafeRequest;
     for (const path of (
       [
         "https://evil.example/api/v1/audit",
@@ -578,14 +610,140 @@ describe("TuntunClient", () => {
         "/api/v1/audit%2fsecret",
       ] as const
     )) {
-      await expect(client.request("GET", path)).rejects.toBeInstanceOf(
+      await expect(request("GET", path)).rejects.toBeInstanceOf(
         TuntunClientProtocolError,
       );
     }
     expect(calls).toHaveLength(1);
   });
 
-  it("request rejects URL-parser-rewritten owner API paths before signing", async () => {
+  it("rejects public routes absent from the generated contract before signing", async () => {
+    const calls: LoopbackTransportRequest[] = [];
+    const proofs: LoopbackProofInput[] = [];
+    const client = clientFor([], calls, proofs);
+    const raw = client.raw.bind(client) as unknown as UnsafeRaw;
+    const request = client.request.bind(client) as unknown as UnsafeRequest;
+    const mutate = client.mutate.bind(client) as unknown as UnsafeMutate;
+
+    await expect(request("GET", "/api/v1/not-a-route")).rejects.toThrow(
+      "owner API route is not registered",
+    );
+    await expect(
+      mutate(
+        "PATCH",
+        "/api/v1/not-a-route",
+        {body: {hard_limit_micros_sgd: 150_000_000}},
+        async () => stepUpGrantId,
+      ),
+    ).rejects.toThrow("owner API mutation route is not registered");
+    expect(() => raw("GET", "/api/v1/overview")).toThrow(
+      "raw GET route is not allowed",
+    );
+    expect(proofs).toEqual([]);
+    expect(calls).toEqual([]);
+  });
+
+  it("materializes generated route templates and canonical query objects exactly", async () => {
+    const calls: LoopbackTransportRequest[] = [];
+    const proofs: LoopbackProofInput[] = [];
+    const client = clientFor(
+      [
+        jsonResponse(200, {profile_id: "p"}, secondNonce),
+        jsonResponse(200, {items: []}, thirdNonce),
+      ],
+      calls,
+      proofs,
+    );
+    const request = client.request.bind(client) as unknown as UnsafeRequest;
+
+    await expect(
+      request("GET", "/api/v1/profiles/{profile_id}", {
+        path: {profile_id: "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588f"},
+      }),
+    ).resolves.toEqual({profile_id: "p"});
+    await expect(
+      request("GET", "/api/v1/audit", {
+        query: {limit: 25, categories: ["auth", "download"], cursor: null},
+      }),
+    ).resolves.toEqual({items: []});
+
+    expect(calls.map(({url}) => url)).toEqual([
+      `${baseOrigin}/api/v1/profiles/018f6d41-7b0d-7bb7-8c2a-64e7cbf2588f`,
+      `${baseOrigin}/api/v1/audit?categories=auth&categories=download&limit=25`,
+    ]);
+    expect(proofs.map(({url}) => url)).toEqual(calls.map(({url}) => url));
+  });
+
+  it("rejects path parameter and query escape hatches before signing", async () => {
+    const calls: LoopbackTransportRequest[] = [];
+    const proofs: LoopbackProofInput[] = [];
+    const client = clientFor([], calls, proofs);
+    const request = client.request.bind(client) as unknown as UnsafeRequest;
+
+    for (const options of [
+      {},
+      {path: {}},
+      {path: {profile_id: "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588f", extra: "x"}},
+      {path: {profile_id: "../escape"}},
+      {path: {profile_id: "has/slash"}},
+      {path: {profile_id: "has\\backslash"}},
+      {path: {profile_id: "has space"}},
+      {path: {profile_id: "has\nnewline"}},
+    ]) {
+      await expect(
+        request("GET", "/api/v1/profiles/{profile_id}", options),
+        JSON.stringify(options),
+      ).rejects.toThrow("path parameter");
+    }
+    await expect(
+      request("GET", "/api/v1/audit", {query: {limit: 25, debug: true}}),
+    ).rejects.toThrow("query parameter is not registered");
+    expect(proofs).toEqual([]);
+    expect(calls).toEqual([]);
+  });
+
+  it("limits raw GET to generated SSE and one-time download streams", async () => {
+    const calls: LoopbackTransportRequest[] = [];
+    const proofs: LoopbackProofInput[] = [];
+    const client = clientFor(
+      [
+        new Response("data: {}\n\n", {
+          status: 200,
+          headers: {
+            "Content-Type": "text/event-stream",
+            "DPoP-Nonce": secondNonce,
+          },
+        }),
+        new Response("download", {
+          status: 200,
+          headers: {
+            "Content-Type": "application/octet-stream",
+            "DPoP-Nonce": thirdNonce,
+          },
+        }),
+      ],
+      calls,
+      proofs,
+    );
+    const raw = client.raw.bind(client) as unknown as UnsafeRaw;
+
+    await client.raw("GET", "/api/v1/status/events");
+    await raw("GET", "/api/v1/downloads/{one_time_token}", {
+      path: {one_time_token: "download-token-0000000000000000001"},
+    });
+
+    expect(calls.map(({url}) => url)).toEqual([
+      `${baseOrigin}/api/v1/status/events`,
+      `${baseOrigin}/api/v1/downloads/download-token-0000000000000000001`,
+    ]);
+    expect(calls.map(({headers}) => headers.Accept)).toEqual([
+      "text/event-stream",
+      "application/octet-stream",
+    ]);
+    expect(proofs.map(({url}) => url)).toEqual(calls.map(({url}) => url));
+  });
+
+  it("request rejects non-generated owner API paths before signing", async () => {
     const calls: LoopbackTransportRequest[] = [];
     const proofs: LoopbackProofInput[] = [];
     const client = clientFor(
@@ -595,20 +753,21 @@ describe("TuntunClient", () => {
       calls,
       proofs,
     );
+    const request = client.request.bind(client) as unknown as UnsafeRequest;
 
     for (const path of invalidOwnerApiPaths) {
       if (parserRewrittenOwnerApiPathSet.has(path)) {
         expectUrlParserWouldRewrite(path);
       }
-      await expect(client.request("GET", path), path).rejects.toThrow(
-        "owner API path is invalid",
+      await expect(request("GET", path), path).rejects.toThrow(
+        "owner API route is not registered",
       );
     }
     expect(proofs).toEqual([]);
     expect(calls).toEqual([]);
   });
 
-  it("raw rejects non-canonical owner API paths before signing", async () => {
+  it("raw rejects non-generated owner API paths before signing", async () => {
     const calls: LoopbackTransportRequest[] = [];
     const proofs: LoopbackProofInput[] = [];
     const client = clientFor(
@@ -631,15 +790,15 @@ describe("TuntunClient", () => {
         expectUrlParserWouldRewrite(path);
       }
       expect(
-        () => raw("GET", path, undefined, {Accept: "text/event-stream"}),
+        () => raw("GET", path),
         path,
-      ).toThrow("owner API path is invalid");
+      ).toThrow("raw GET route is not allowed");
     }
     expect(proofs).toEqual([]);
     expect(calls).toEqual([]);
   });
 
-  it("mutate rejects URL-parser-rewritten owner API paths before signing", async () => {
+  it("mutate rejects non-generated owner API paths before signing", async () => {
     const calls: LoopbackTransportRequest[] = [];
     const proofs: LoopbackProofInput[] = [];
     const client = clientFor(
@@ -649,21 +808,27 @@ describe("TuntunClient", () => {
       calls,
       proofs,
     );
+    const mutate = client.mutate.bind(client) as unknown as UnsafeMutate;
 
     for (const path of invalidOwnerApiPaths) {
       if (parserRewrittenOwnerApiPathSet.has(path)) {
         expectUrlParserWouldRewrite(path);
       }
       await expect(
-        client.mutate("PATCH", path, {hard_limit_micros_sgd: 150_000_000}, async () => stepUpGrantId),
+        mutate(
+          "PATCH",
+          path,
+          {body: {hard_limit_micros_sgd: 150_000_000}},
+          async () => stepUpGrantId,
+        ),
         path,
-      ).rejects.toThrow("owner API path is invalid");
+      ).rejects.toThrow("owner API mutation route is not registered");
     }
     expect(proofs).toEqual([]);
     expect(calls).toEqual([]);
   });
 
-  it("permits only the fixed event-stream Accept override", async () => {
+  it("sets fixed raw Accept headers without caller-controlled header input", async () => {
     const calls: LoopbackTransportRequest[] = [];
     const proofs: LoopbackProofInput[] = [];
     const client = clientFor(
@@ -679,22 +844,16 @@ describe("TuntunClient", () => {
       calls,
       proofs,
     );
+    const raw = client.raw.bind(client) as unknown as UnsafeRaw;
 
-    await client.raw("GET", "/api/v1/status/events", undefined, {
-      Accept: "text/event-stream",
-    });
+    await client.raw("GET", "/api/v1/status/events");
     expect(calls[0].headers.Accept).toBe("text/event-stream");
 
     expect(() =>
-      client.raw("GET", "/api/v1/status/events", undefined, {
-        Accept: "text/html",
-      }),
-    ).toThrow("caller-controlled header");
-    expect(() =>
-      client.raw("GET", "/api/v1/status/events", undefined, {
+      raw("GET", "/api/v1/status/events", {
         Cookie: "tuntun_session=forbidden",
       }),
-    ).toThrow("caller-controlled header");
+    ).toThrow("request option is not generated");
     expect(calls).toHaveLength(1);
   });
 
@@ -722,20 +881,22 @@ describe("TuntunClient", () => {
       request<{step_up_grant_id: string}>(
         "POST",
         "/api/v1/auth/step-up/confirmation",
-        {...requestBody, response: "confirm"},
+        {body: {...requestBody, response: "confirm"}},
       ),
     ).resolves.toEqual({step_up_grant_id: stepUpGrantId});
     await expect(
       request<{step_up_grant_id: string}>("POST", "/api/v1/auth/step-up/pin", {
-        ...requestBody,
-        pin: "12345678",
+        body: {
+          ...requestBody,
+          pin: "12345678",
+        },
       }),
     ).resolves.toEqual({step_up_grant_id: stepUpGrantId});
     await expect(
       request<{public_key_options_json_b64: string}>(
         "POST",
         "/api/v1/auth/step-up/passkey/options",
-        requestBody,
+        {body: requestBody},
       ),
     ).resolves.toEqual({
       public_key_options_json_b64: "AA==",
@@ -746,8 +907,10 @@ describe("TuntunClient", () => {
         "POST",
         "/api/v1/auth/step-up/passkey/verify",
         {
-          ...requestBody,
-          assertion: {client_data_json_b64: "Y2xpZW50", signature_b64: "c2ln"},
+          body: {
+            ...requestBody,
+            assertion: {client_data_json_b64: "Y2xpZW50", signature_b64: "c2ln"},
+          },
         },
       ),
     ).resolves.toEqual({step_up_grant_id: stepUpGrantId});
@@ -803,37 +966,41 @@ describe("TuntunClient", () => {
     const calls: LoopbackTransportRequest[] = [];
     const proofs: LoopbackProofInput[] = [];
     const client = clientFor([], calls, proofs);
-    const raw = client.raw as unknown as UnsafeRaw;
-    const request = client.request as unknown as UnsafeRequest;
+    const raw = client.raw.bind(client) as unknown as UnsafeRaw;
+    const request = client.request.bind(client) as unknown as UnsafeRequest;
 
     expect(() =>
-      raw("PATCH", "/api/v1/budget", {hard_limit_micros_sgd: 150_000_000}),
+      raw("PATCH", "/api/v1/budget", {body: {hard_limit_micros_sgd: 150_000_000}}),
     ).toThrow("raw requests are read-only");
     expect(() =>
-      raw("GET", "/api/v1/overview", {subject_id: idempotencyKey}),
+      raw("GET", "/api/v1/status/events", {body: {subject_id: idempotencyKey}}),
     ).toThrow("raw requests are bodyless");
     await expect(
-      request("POST", "/api/v1/privacy/activate", {enabled: true}),
+      request("POST", "/api/v1/privacy/activate", {body: {enabled: true}}),
     ).rejects.toThrow("protocol POST route is not allowed");
     await expect(
       request("POST", "/api/v1/auth/step-up/pin?debug=true", {
-        prepared_mutation_id: preparedMutationId,
-        idempotency_key: idempotencyKey,
-        pin: "12345678",
+        body: {
+          prepared_mutation_id: preparedMutationId,
+          idempotency_key: idempotencyKey,
+          pin: "12345678",
+        },
       }),
     ).rejects.toThrow("protocol POST route is not allowed");
     await expect(
       request("POST", "/api/v1/auth/step-up/pin", {
-        prepared_mutation_id: preparedMutationId,
-        idempotency_key: idempotencyKey,
-        nested: {policy_version: 1},
+        body: {
+          prepared_mutation_id: preparedMutationId,
+          idempotency_key: idempotencyKey,
+          nested: {policy_version: 1},
+        },
       }),
     ).rejects.toThrow("server-authority field");
     await expect(
-      request("POST", "/api/v1/auth/step-up/pin", "not-an-object"),
+      request("POST", "/api/v1/auth/step-up/pin", {body: "not-an-object"}),
     ).rejects.toThrow("protocol POST body must be a JSON object");
     await expect(
-      request("GET", "/api/v1/overview", {subject_id: idempotencyKey}),
+      request("GET", "/api/v1/overview", {body: {subject_id: idempotencyKey}}),
     ).rejects.toThrow("read requests are bodyless GET");
     expect(proofs).toEqual([]);
     expect(calls).toEqual([]);
@@ -843,12 +1010,13 @@ describe("TuntunClient", () => {
     const calls: LoopbackTransportRequest[] = [];
     const proofs: LoopbackProofInput[] = [];
     const client = clientFor([], calls, proofs);
+    const mutate = client.mutate.bind(client) as unknown as UnsafeMutate;
 
     await expect(
-      client.mutate(
+      mutate(
         "PATCH",
         "/api/v1/budget",
-        {desired_budget: {hard_limit_micros_sgd: 150_000_000, policy_version: 9}},
+        {body: {desired_budget: {hard_limit_micros_sgd: 150_000_000, policy_version: 9}}},
         async () => stepUpGrantId,
       ),
     ).rejects.toThrow("server-authority field");
@@ -929,7 +1097,9 @@ describe("TuntunClient", () => {
     });
 
     await expect(
-      client.mutate("POST", "/api/v1/privacy/activate", {}, async () => stepUpGrantId),
+      client.mutate("POST", "/api/v1/privacy/activate", {
+        body: {reason_code: "owner_console"},
+      }),
     ).rejects.toThrow("outcome is ambiguous");
     await expect(client.request("GET", "/api/v1/overview")).rejects.toThrow(
       "session is cleared",
@@ -1046,7 +1216,12 @@ describe("TuntunClient", () => {
       {
         name: "428",
         start: (client, stepUp) =>
-          client.mutate("PATCH", "/api/v1/budget", {}, stepUp),
+          client.mutate(
+            "PATCH",
+            "/api/v1/budget",
+            {body: {hard_limit_micros_sgd: 150_000_000}},
+            stepUp,
+          ),
       },
     ];
 
@@ -1189,7 +1364,12 @@ describe("TuntunClient", () => {
     );
 
     await expect(
-      client.mutate("PATCH", "/api/v1/budget", {}, async () => "not-a-grant"),
+      client.mutate(
+        "PATCH",
+        "/api/v1/budget",
+        {body: {hard_limit_micros_sgd: 150_000_000}},
+        async () => "not-a-grant",
+      ),
     ).rejects.toThrow("step-up grant id is invalid");
     expect(calls).toHaveLength(1);
   });
@@ -1215,7 +1395,12 @@ describe("TuntunClient", () => {
       malformedProofs,
     );
     await expect(
-      malformed.mutate("PATCH", "/api/v1/budget", {}, async () => stepUpGrantId),
+      malformed.mutate(
+        "PATCH",
+        "/api/v1/budget",
+        {body: {hard_limit_micros_sgd: 150_000_000}},
+        async () => stepUpGrantId,
+      ),
     ).rejects.toThrow("idempotency mismatch");
 
     const repeatedCalls: LoopbackTransportRequest[] = [];
@@ -1236,7 +1421,12 @@ describe("TuntunClient", () => {
       repeatedProofs,
     );
     await expect(
-      repeated.mutate("PATCH", "/api/v1/budget", {}, async () => stepUpGrantId),
+      repeated.mutate(
+        "PATCH",
+        "/api/v1/budget",
+        {body: {hard_limit_micros_sgd: 150_000_000}},
+        async () => stepUpGrantId,
+      ),
     ).rejects.toThrow("prepared mutation changed or expired");
   });
 

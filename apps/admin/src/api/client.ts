@@ -1,3 +1,5 @@
+import type {components, paths} from "./generated/admin-v1";
+
 const MAX_RESPONSE_BYTES = 1024 * 1024;
 const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
 const MIN_REQUEST_TIMEOUT_MS = 100;
@@ -21,6 +23,303 @@ export const LOGOUT_PROTOCOL_PATH = "/api/v1/auth/logout" as const;
 export type LogoutProtocolPath = typeof LOGOUT_PROTOCOL_PATH;
 
 const STEP_UP_PROTOCOL_PATH_SET: ReadonlySet<string> = new Set(STEP_UP_PROTOCOL_PATHS);
+
+const OWNER_JSON_GET_PATHS = [
+  "/api/v1/credentials/passkeys",
+  "/api/v1/overview",
+  "/api/v1/profiles",
+  "/api/v1/profiles/{profile_id}",
+  "/api/v1/profiles/{profile_id}/consents",
+  "/api/v1/identity/enrollments/{enrollment_id}",
+  "/api/v1/memories",
+  "/api/v1/memories/{memory_id}",
+  "/api/v1/approvals",
+  "/api/v1/providers",
+  "/api/v1/budget",
+  "/api/v1/reachy",
+  "/api/v1/offline",
+  "/api/v1/privacy",
+  "/api/v1/access",
+  "/api/v1/audit",
+  "/api/v1/backups",
+] as const satisfies ReadonlyArray<OwnerJsonReadPath>;
+
+const OWNER_RAW_GET_PATHS = [
+  "/api/v1/status/events",
+  "/api/v1/downloads/{one_time_token}",
+] as const satisfies ReadonlyArray<OwnerRawGetPath>;
+
+const OWNER_DIRECT_MUTATION_ROUTES = {
+  DELETE: [],
+  PATCH: [],
+  POST: ["/api/v1/privacy/activate"],
+  PUT: [],
+} as const satisfies {
+  readonly [M in OwnerMutationMethod]: ReadonlyArray<OwnerDirectMutationPathFor<M>>;
+};
+
+const OWNER_STEP_UP_MUTATION_ROUTES = {
+  DELETE: [
+    "/api/v1/credentials/passkeys/{credential_id}",
+    "/api/v1/profiles/{profile_id}",
+    "/api/v1/profiles/{profile_id}/consents/{purpose}",
+    "/api/v1/identity/enrollments/{enrollment_id}",
+    "/api/v1/memories/{memory_id}",
+  ],
+  PATCH: [
+    "/api/v1/profiles/{profile_id}",
+    "/api/v1/memories/{memory_id}",
+    "/api/v1/providers/{provider}",
+    "/api/v1/budget",
+    "/api/v1/access",
+  ],
+  POST: [
+    "/api/v1/credentials/passkeys/registration/options",
+    "/api/v1/credentials/passkeys/registration/verify",
+    "/api/v1/credentials/recovery-codes",
+    "/api/v1/profiles",
+    "/api/v1/profiles/{profile_id}/consents",
+    "/api/v1/profiles/{profile_id}/exports",
+    "/api/v1/identity/enrollments",
+    "/api/v1/memories/{memory_id}/expire",
+    "/api/v1/memories/exports",
+    "/api/v1/approvals/{approval_id}/approve",
+    "/api/v1/approvals/{approval_id}/edit-approve",
+    "/api/v1/approvals/{approval_id}/reject",
+    "/api/v1/providers/{provider}/review",
+    "/api/v1/reachy/gestures/{gesture}/test",
+    "/api/v1/offline/prompts/test",
+    "/api/v1/privacy/deactivate",
+    "/api/v1/audit/verify",
+    "/api/v1/audit/exports",
+    "/api/v1/backups",
+    "/api/v1/backups/{backup_id}/verify",
+    "/api/v1/backups/{backup_id}/restore",
+  ],
+  PUT: ["/api/v1/credentials/pin"],
+} as const satisfies {
+  readonly [M in OwnerMutationMethod]: ReadonlyArray<OwnerStepUpMutationPathFor<M>>;
+};
+
+const OWNER_READ_QUERY_KEYS = {
+  "/api/v1/profiles": ["active", "cursor", "limit", "profile_class"],
+  "/api/v1/memories": [
+    "consent_health",
+    "created_after",
+    "created_before",
+    "cursor",
+    "expires_before",
+    "kinds",
+    "limit",
+    "profile_id",
+    "review_before",
+    "sensitivity_bands",
+    "states",
+  ],
+  "/api/v1/approvals": ["cursor", "kind", "limit", "risk", "state"],
+  "/api/v1/audit": [
+    "categories",
+    "cursor",
+    "limit",
+    "occurred_after",
+    "occurred_before",
+    "outcomes",
+  ],
+} as const satisfies Partial<{
+  readonly [P in OwnerJsonReadPath]: readonly QueryKeyFor<P>[];
+}>;
+
+const OWNER_JSON_GET_PATH_SET: ReadonlySet<string> = new Set(OWNER_JSON_GET_PATHS);
+const OWNER_RAW_GET_PATH_SET: ReadonlySet<string> = new Set(OWNER_RAW_GET_PATHS);
+const OWNER_STEP_UP_MUTATION_ROUTE_SETS: Readonly<Record<OwnerMutationMethod, ReadonlySet<string>>> = {
+  DELETE: new Set(OWNER_STEP_UP_MUTATION_ROUTES.DELETE),
+  PATCH: new Set(OWNER_STEP_UP_MUTATION_ROUTES.PATCH),
+  POST: new Set(OWNER_STEP_UP_MUTATION_ROUTES.POST),
+  PUT: new Set(OWNER_STEP_UP_MUTATION_ROUTES.PUT),
+};
+const OWNER_DIRECT_MUTATION_ROUTE_SETS: Readonly<Record<OwnerMutationMethod, ReadonlySet<string>>> = {
+  DELETE: new Set(OWNER_DIRECT_MUTATION_ROUTES.DELETE),
+  PATCH: new Set(OWNER_DIRECT_MUTATION_ROUTES.PATCH),
+  POST: new Set(OWNER_DIRECT_MUTATION_ROUTES.POST),
+  PUT: new Set(OWNER_DIRECT_MUTATION_ROUTES.PUT),
+};
+
+type StripGeneratedSchemaMetadata<T> =
+  T extends readonly (infer Item)[]
+    ? readonly StripGeneratedSchemaMetadata<Item>[]
+    : T extends (infer Item)[]
+      ? StripGeneratedSchemaMetadata<Item>[]
+      : T extends object
+        ? {
+            [K in keyof T as K extends "$defs" ? never : K]: StripGeneratedSchemaMetadata<T[K]>;
+          }
+        : T;
+type GeneratedStepUpRequired = StripGeneratedSchemaMetadata<
+  components["schemas"]["tuntun_core.api.dtos.StepUpRequiredView"]
+>;
+type OwnerApiPath = keyof paths & string;
+type OwnerMutationMethod = "DELETE" | "PATCH" | "POST" | "PUT";
+type MethodKey<M extends OwnerApiMethod> = M extends "DELETE"
+  ? "delete"
+  : M extends "GET"
+    ? "get"
+    : M extends "PATCH"
+      ? "patch"
+      : M extends "POST"
+        ? "post"
+        : M extends "PUT"
+          ? "put"
+          : never;
+type OperationFor<
+  P extends OwnerApiPath,
+  M extends OwnerApiMethod,
+> = MethodKey<M> extends keyof paths[P] ? NonNullable<paths[P][MethodKey<M>]> : never;
+type OwnerRouteForMethod<M extends OwnerApiMethod> = {
+  [P in OwnerApiPath]: [OperationFor<P, M>] extends [never] ? never : P;
+}[OwnerApiPath];
+type ResponseMap<Operation> = Operation extends {responses: infer Responses} ? Responses : never;
+type JsonSuccessResponse<Operation> =
+  Operation extends {responses: infer Responses}
+    ? 200 extends keyof Responses
+      ? Responses[200] extends {content: {"application/json": infer Body}}
+        ? StripGeneratedSchemaMetadata<Body>
+        : never
+      : never
+    : never;
+type StreamSuccessResponse<Operation> =
+  Operation extends {responses: infer Responses}
+    ? 200 extends keyof Responses
+      ? Responses[200] extends {content: {"application/octet-stream": infer Body}}
+        ? Body
+        : Responses[200] extends {content: {"text/event-stream": infer Body}}
+          ? Body
+          : never
+      : never
+    : never;
+type OwnerSuccessResponse<Operation> = [JsonSuccessResponse<Operation>] extends [never]
+  ? 204 extends keyof ResponseMap<Operation>
+    ? void
+    : never
+  : JsonSuccessResponse<Operation>;
+type JsonRequestBody<Operation> =
+  Operation extends {requestBody: {content: {"application/json": infer Body}}}
+    ? StripGeneratedSchemaMetadata<Body>
+    : never;
+type PathParameters<Operation> =
+  Operation extends {parameters: {path: infer Parameters}} ? Parameters : never;
+type QueryParameters<Operation> =
+  Operation extends {parameters: {query?: infer Parameters}} ? Parameters : never;
+type QueryKeyFor<P extends OwnerJsonReadPath> =
+  keyof QueryParameters<OperationFor<P, "GET">> & string;
+type HeaderParameters<Operation> =
+  Operation extends {parameters: {header: infer Parameters}} ? Parameters : never;
+type HasIdempotencyHeader<Operation> =
+  HeaderParameters<Operation> extends {"Idempotency-Key": string} ? true : false;
+type HasStepUpResponse<Operation> = 428 extends keyof ResponseMap<Operation> ? true : false;
+type RequestOptions<Operation> =
+  ([PathParameters<Operation>] extends [never]
+    ? {path?: never}
+    : {path: PathParameters<Operation>}) &
+  ([QueryParameters<Operation>] extends [never]
+    ? {query?: never}
+    : {query?: QueryParameters<Operation>}) &
+  ([JsonRequestBody<Operation>] extends [never]
+    ? {body?: never}
+    : {body: JsonRequestBody<Operation>});
+type MutationPayload<Body> = Body extends Record<string, unknown>
+  ? Omit<Body, "idempotency_key" | "step_up_grant_id"> & {
+      idempotency_key?: never;
+      step_up_grant_id?: never;
+    }
+  : never;
+type MutationOptions<Operation> =
+  ([PathParameters<Operation>] extends [never]
+    ? {path?: never}
+    : {path: PathParameters<Operation>}) &
+  ([QueryParameters<Operation>] extends [never]
+    ? {query?: never}
+    : {query?: QueryParameters<Operation>}) &
+  {body: MutationPayload<JsonRequestBody<Operation>>};
+type OwnerJsonReadPath = {
+  [P in OwnerRouteForMethod<"GET">]: [JsonSuccessResponse<OperationFor<P, "GET">>] extends [never]
+    ? never
+    : P;
+}[OwnerRouteForMethod<"GET">];
+type OwnerRawGetPath = {
+  [P in OwnerRouteForMethod<"GET">]: [StreamSuccessResponse<OperationFor<P, "GET">>] extends [never]
+    ? never
+    : P;
+}[OwnerRouteForMethod<"GET">];
+type OwnerMutationPathFor<M extends OwnerMutationMethod> = {
+  [P in OwnerRouteForMethod<M>]: HasIdempotencyHeader<OperationFor<P, M>> extends true
+    ? P
+    : never;
+}[OwnerRouteForMethod<M>];
+type OwnerStepUpMutationPathFor<M extends OwnerMutationMethod> = {
+  [P in OwnerMutationPathFor<M>]: HasStepUpResponse<OperationFor<P, M>> extends true
+    ? P
+    : never;
+}[OwnerMutationPathFor<M>];
+type OwnerDirectMutationPathFor<M extends OwnerMutationMethod> = {
+  [P in OwnerMutationPathFor<M>]: HasStepUpResponse<OperationFor<P, M>> extends true
+    ? never
+    : P;
+}[OwnerMutationPathFor<M>];
+type RegisteredReadPath = (typeof OWNER_JSON_GET_PATHS)[number];
+type RegisteredRawPath = (typeof OWNER_RAW_GET_PATHS)[number];
+type RegisteredStepUpPath = (typeof STEP_UP_PROTOCOL_PATHS)[number];
+type RegisteredLoginPath =
+  | "/api/v1/auth/login/passkey/options"
+  | "/api/v1/auth/login/passkey/verify";
+type OwnerGeneratedRouteKey = {
+  [P in OwnerApiPath]: {
+    [M in OwnerApiMethod]: [OperationFor<P, M>] extends [never] ? never : `${M} ${P}`;
+  }[OwnerApiMethod];
+}[OwnerApiPath];
+type RegisteredReadRouteKey = `GET ${RegisteredReadPath}`;
+type RegisteredRawRouteKey = `GET ${RegisteredRawPath}`;
+type RegisteredStepUpRouteKey = `POST ${RegisteredStepUpPath}`;
+type RegisteredLoginRouteKey = `POST ${RegisteredLoginPath}`;
+type RegisteredLogoutRouteKey = `POST ${typeof LOGOUT_PROTOCOL_PATH}`;
+type RegisteredDirectMutationRouteKey = {
+  [M in OwnerMutationMethod]: `${M} ${(typeof OWNER_DIRECT_MUTATION_ROUTES)[M][number]}`;
+}[OwnerMutationMethod];
+type RegisteredStepUpMutationRouteKey = {
+  [M in OwnerMutationMethod]: `${M} ${(typeof OWNER_STEP_UP_MUTATION_ROUTES)[M][number]}`;
+}[OwnerMutationMethod];
+type HandledAuthenticatedRouteKey =
+  | RegisteredReadRouteKey
+  | RegisteredRawRouteKey
+  | RegisteredStepUpRouteKey
+  | RegisteredLogoutRouteKey
+  | RegisteredDirectMutationRouteKey
+  | RegisteredStepUpMutationRouteKey;
+type AssertNever<T extends never> = T;
+
+export type OwnerGeneratedRouteClassificationIsComplete = AssertNever<
+  Exclude<OwnerGeneratedRouteKey, HandledAuthenticatedRouteKey | RegisteredLoginRouteKey>
+>;
+export type OwnerGeneratedRouteClassificationHasNoExtras = AssertNever<
+  Exclude<HandledAuthenticatedRouteKey | RegisteredLoginRouteKey, OwnerGeneratedRouteKey>
+>;
+export type OwnerReadResponse<P extends OwnerJsonReadPath> = JsonSuccessResponse<
+  OperationFor<P, "GET">
+>;
+export type OwnerRequestResponse<
+  M extends "GET" | "POST",
+  P extends M extends "GET" ? OwnerJsonReadPath : StepUpProtocolPath,
+> = M extends "GET"
+  ? P extends OwnerJsonReadPath
+    ? OwnerReadResponse<P>
+    : never
+  : OwnerSuccessResponse<OperationFor<P & OwnerApiPath, M>>;
+export type OwnerMutationResponse<
+  M extends OwnerMutationMethod,
+  P extends OwnerApiPath,
+> = OwnerSuccessResponse<OperationFor<P, M>>;
+export type OwnerRawGetResponse<P extends OwnerRawGetPath> = StreamSuccessResponse<
+  OperationFor<P, "GET">
+>;
 
 const SERVER_AUTHORITY_FIELDS = new Set([
   "action_binding",
@@ -91,17 +390,7 @@ export type LoopbackTransportRequest = Readonly<{
   referrerPolicy: "no-referrer";
 }>;
 
-export type StepUpRequired = Readonly<{
-  code: "step_up_required";
-  prepared_mutation_id: string;
-  idempotency_key: string;
-  required_assurance:
-    | "confirmed"
-    | "pin_verified"
-    | "passkey_verified"
-    | "recovery_verified";
-  display_text: string;
-}>;
+export type StepUpRequired = Readonly<GeneratedStepUpRequired>;
 
 export type TuntunClientOptions = Readonly<{
   baseOrigin: string;
@@ -122,6 +411,11 @@ type RequestDeadline = Readonly<{
 }>;
 
 type ResponseHandler<T> = (response: Response, signal: AbortSignal) => Promise<T>;
+type RuntimeRequestOptions = Readonly<{
+  path?: unknown;
+  query?: unknown;
+  body?: unknown;
+}>;
 
 type MutationFirstResponse<T> =
   | Readonly<{kind: "success"; value: T}>
@@ -173,17 +467,22 @@ export class TuntunClient {
     this.#requestTimeoutMs = requireRequestTimeoutMs(options.requestTimeoutMs);
   }
 
-  raw(
+  read<P extends OwnerJsonReadPath>(
+    path: P,
+    options?: RequestOptions<OperationFor<P, "GET">>,
+  ): Promise<OwnerReadResponse<P>> {
+    return this.request("GET", path, options);
+  }
+
+  raw<P extends OwnerRawGetPath>(
     method: "GET",
-    path: string,
-    body?: undefined,
-    additionalHeaders?: Readonly<Record<string, string>>,
+    path: P,
+    options?: RequestOptions<OperationFor<P, "GET">>,
   ): Promise<Response>;
   raw(
     method: OwnerApiMethod,
-    path: string,
-    body?: unknown,
-    additionalHeaders: Readonly<Record<string, string>> = {},
+    routeTemplate: string,
+    options?: RuntimeRequestOptions,
   ): Promise<Response> {
     if (!isOwnerApiMethod(method)) {
       throw new TuntunClientProtocolError("owner API method is not allowed");
@@ -191,48 +490,70 @@ export class TuntunClient {
     if (method !== "GET") {
       throw new TuntunClientProtocolError("raw requests are read-only");
     }
-    if (body !== undefined) {
+    if (!OWNER_RAW_GET_PATH_SET.has(routeTemplate)) {
+      throw new TuntunClientProtocolError("raw GET route is not allowed");
+    }
+    const runtimeOptions = requireRuntimeOptions(options);
+    if (hasOwn(runtimeOptions, "body")) {
       throw new TuntunClientProtocolError("raw requests are bodyless");
     }
-    return this.#send(method, path, undefined, additionalHeaders);
+    const path = materializeOwnerApiPath(routeTemplate, runtimeOptions);
+    return this.#send(method, path, undefined, {
+      Accept: rawAcceptHeaderFor(routeTemplate),
+    });
   }
 
-  request<T>(method: "GET", path: string, body?: undefined): Promise<T>;
-  request<T>(method: "POST", path: StepUpProtocolPath, body: unknown): Promise<T>;
-  async request<T>(
+  request<P extends OwnerJsonReadPath>(
+    method: "GET",
+    path: P,
+    options?: RequestOptions<OperationFor<P, "GET">>,
+  ): Promise<OwnerRequestResponse<"GET", P>>;
+  request<P extends StepUpProtocolPath>(
+    method: "POST",
+    path: P,
+    options: RequestOptions<OperationFor<P, "POST">>,
+  ): Promise<OwnerRequestResponse<"POST", P>>;
+  async request(
     method: OwnerApiMethod,
-    path: string,
-    body?: unknown,
-  ): Promise<T> {
+    routeTemplate: string,
+    options?: RuntimeRequestOptions,
+  ): Promise<unknown> {
     if (!isOwnerApiMethod(method)) {
       throw new TuntunClientProtocolError("owner API method is not allowed");
     }
+    const runtimeOptions = requireRuntimeOptions(options);
     if (method === "GET") {
-      if (body !== undefined) {
+      if (!OWNER_JSON_GET_PATH_SET.has(routeTemplate)) {
+        throw new TuntunClientProtocolError("owner API route is not registered");
+      }
+      if (hasOwn(runtimeOptions, "body")) {
         throw new TuntunClientProtocolError("read requests are bodyless GET");
       }
+      const path = materializeOwnerApiPath(routeTemplate, runtimeOptions);
       return this.#sendParsed(method, path, undefined, {}, async (response, signal) => {
         if (!response.ok) throw await httpError(response, signal);
-        return parseSuccess<T>(response, signal);
+        return parseSuccess<unknown>(response, signal);
       });
     }
     if (method === "POST") {
-      if (!isStepUpProtocolPath(path)) {
+      if (!isStepUpProtocolPath(routeTemplate)) {
         throw new TuntunClientProtocolError("protocol POST route is not allowed");
       }
-      if (body === undefined) {
+      if (!hasOwn(runtimeOptions, "body")) {
         throw new TuntunClientProtocolError("protocol POST requests require a body");
       }
+      const body = runtimeOptions.body;
       if (!isPlainObject(body)) {
         throw new TuntunClientProtocolError("protocol POST body must be a JSON object");
       }
       requireNoServerAuthority(body);
+      const path = materializeOwnerApiPath(routeTemplate, runtimeOptions);
       return this.#sendParsed(method, path, body, {}, async (response, signal) => {
         if (!response.ok) throw await httpError(response, signal);
-        return parseSuccess<T>(response, signal);
+        return parseSuccess<unknown>(response, signal);
       });
     }
-    if (body !== undefined) {
+    if (hasOwn(runtimeOptions, "body")) {
       throw new TuntunClientProtocolError("read requests are bodyless GET");
     }
     throw new TuntunClientProtocolError("read requests are bodyless GET");
@@ -327,17 +648,49 @@ export class TuntunClient {
     }
   }
 
-  async mutate<T>(
-    method: "DELETE" | "PATCH" | "POST" | "PUT",
-    path: string,
-    payload: Readonly<Record<string, unknown>>,
+  mutate<M extends OwnerMutationMethod, P extends OwnerDirectMutationPathFor<M>>(
+    method: M,
+    path: P,
+    options: MutationOptions<OperationFor<P, M>>,
+  ): Promise<OwnerMutationResponse<M, P>>;
+  mutate<M extends OwnerMutationMethod, P extends OwnerStepUpMutationPathFor<M>>(
+    method: M,
+    path: P,
+    options: MutationOptions<OperationFor<P, M>>,
     stepUp: (required: StepUpRequired) => Promise<string>,
-  ): Promise<T> {
-    if (typeof stepUp !== "function") throw new TypeError("step-up callback must be callable");
+  ): Promise<OwnerMutationResponse<M, P>>;
+  async mutate(
+    method: OwnerMutationMethod,
+    routeTemplate: string,
+    options: RuntimeRequestOptions,
+    stepUp?: (required: StepUpRequired) => Promise<string>,
+  ): Promise<unknown> {
+    if (!isOwnerMutationMethod(method)) {
+      throw new TuntunClientProtocolError("owner API method is not allowed");
+    }
+    const mutationKind = ownerMutationKind(method, routeTemplate);
+    if (mutationKind === null) {
+      throw new TuntunClientProtocolError("owner API mutation route is not registered");
+    }
+    if (mutationKind === "step_up" && typeof stepUp !== "function") {
+      throw new TypeError("step-up callback must be callable");
+    }
+    if (mutationKind === "direct" && stepUp !== undefined) {
+      throw new TuntunClientProtocolError("mutation route does not use step-up");
+    }
+    const runtimeOptions = requireRuntimeOptions(options);
+    if (!hasOwn(runtimeOptions, "body")) {
+      throw new TuntunClientProtocolError("mutation requests require a body");
+    }
+    const payload = runtimeOptions.body;
+    if (!isPlainObject(payload)) {
+      throw new TuntunClientProtocolError("mutation body must be a JSON object");
+    }
     requireNoServerAuthority(payload);
     if ("idempotency_key" in payload || "step_up_grant_id" in payload) {
       throw new TuntunClientProtocolError("mutation envelope fields are client-owned");
     }
+    const path = materializeOwnerApiPath(routeTemplate, runtimeOptions);
     const snapshot = parseCanonicalObject(canonicalJson(payload));
     const idempotencyKey = requireUuid(this.#idempotencyKey(), "idempotency key");
     const headers = {"Idempotency-Key": idempotencyKey};
@@ -346,7 +699,18 @@ export class TuntunClient {
       idempotency_key: idempotencyKey,
       step_up_grant_id: null,
     };
-    const first = await this.#sendParsed<MutationFirstResponse<T>>(
+
+    if (mutationKind === "direct") {
+      return this.#sendParsed(method, path, firstBody, headers, async (response, signal) => {
+        if (!response.ok) throw await httpError(response, signal);
+        return parseSuccess<unknown>(response, signal);
+      });
+    }
+
+    if (typeof stepUp !== "function") {
+      throw new TypeError("step-up callback must be callable");
+    }
+    const first = await this.#sendParsed<MutationFirstResponse<unknown>>(
       method,
       path,
       firstBody,
@@ -354,7 +718,7 @@ export class TuntunClient {
       async (response, signal) => {
         if (response.status !== 428) {
           if (!response.ok) throw await httpError(response, signal);
-          return {kind: "success", value: await parseSuccess<T>(response, signal)};
+          return {kind: "success", value: await parseSuccess<unknown>(response, signal)};
         }
         return {kind: "step_up", required: await parseStepUpRequired(response, signal)};
       },
@@ -371,13 +735,13 @@ export class TuntunClient {
       idempotency_key: idempotencyKey,
       step_up_grant_id: stepUpGrantId,
     };
-    return this.#sendParsed<T>(method, path, retryBody, headers, async (response, signal) => {
+    return this.#sendParsed(method, path, retryBody, headers, async (response, signal) => {
       if (response.status === 428) {
         await readBoundedJson(response, signal);
         throw new TuntunClientProtocolError("prepared mutation changed or expired");
       }
       if (!response.ok) throw await httpError(response, signal);
-      return parseSuccess<T>(response, signal);
+      return parseSuccess<unknown>(response, signal);
     });
   }
 
@@ -567,7 +931,12 @@ function requireTransportHeaders(
       headers[name] = headerValue;
       continue;
     }
-    if (name === "Accept" && (headerValue === "application/json" || headerValue === "text/event-stream")) {
+    if (
+      name === "Accept" &&
+      (headerValue === "application/json" ||
+        headerValue === "application/octet-stream" ||
+        headerValue === "text/event-stream")
+    ) {
       headers[name] = headerValue;
       continue;
     }
@@ -702,6 +1071,153 @@ function isStepUpProtocolPath(value: string): value is StepUpProtocolPath {
   return STEP_UP_PROTOCOL_PATH_SET.has(value);
 }
 
+function isOwnerMutationMethod(value: unknown): value is OwnerMutationMethod {
+  return value === "DELETE" || value === "PATCH" || value === "POST" || value === "PUT";
+}
+
+function ownerMutationKind(
+  method: OwnerMutationMethod,
+  routeTemplate: string,
+): "direct" | "step_up" | null {
+  if (OWNER_DIRECT_MUTATION_ROUTE_SETS[method].has(routeTemplate)) return "direct";
+  if (OWNER_STEP_UP_MUTATION_ROUTE_SETS[method].has(routeTemplate)) return "step_up";
+  return null;
+}
+
+function rawAcceptHeaderFor(
+  routeTemplate: string,
+): "application/octet-stream" | "text/event-stream" {
+  if (routeTemplate === "/api/v1/status/events") return "text/event-stream";
+  if (routeTemplate === "/api/v1/downloads/{one_time_token}") return "application/octet-stream";
+  throw new TuntunClientProtocolError("raw GET route is not allowed");
+}
+
+function requireRuntimeOptions(value: unknown): RuntimeRequestOptions {
+  if (value === undefined) return {};
+  if (!isPlainObject(value)) {
+    throw new TuntunClientProtocolError("request options must be a plain object");
+  }
+  const options: Record<string, unknown> = {};
+  for (const [key, item] of Object.entries(value)) {
+    if (key !== "path" && key !== "query" && key !== "body") {
+      throw new TuntunClientProtocolError("request option is not generated");
+    }
+    options[key] = item;
+  }
+  return options;
+}
+
+function materializeOwnerApiPath(
+  routeTemplate: string,
+  options: RuntimeRequestOptions,
+): string {
+  const path = materializeRoutePath(routeTemplate, options.path);
+  return appendCanonicalQuery(path, options.query, queryKeysFor(routeTemplate));
+}
+
+function materializeRoutePath(routeTemplate: string, pathParameters: unknown): string {
+  const parameterNames = routeParameterNames(routeTemplate);
+  if (parameterNames.length === 0) {
+    if (pathParameters !== undefined) {
+      throw new TuntunClientProtocolError("path parameters are not generated for this route");
+    }
+    return routeTemplate;
+  }
+  if (!isPlainObject(pathParameters)) {
+    throw new TuntunClientProtocolError("path parameters are required");
+  }
+  const actualNames = Object.keys(pathParameters).sort();
+  const expectedNames = [...parameterNames].sort();
+  if (actualNames.join("\0") !== expectedNames.join("\0")) {
+    throw new TuntunClientProtocolError("path parameter set is not generated");
+  }
+  let materialized = routeTemplate;
+  for (const name of parameterNames) {
+    materialized = materialized.replace(
+      `{${name}}`,
+      requirePathSegment(pathParameters[name], name),
+    );
+  }
+  return materialized;
+}
+
+function routeParameterNames(routeTemplate: string): string[] {
+  return [...routeTemplate.matchAll(/\{([^{}]+)\}/g)].map((match) => match[1]);
+}
+
+function requirePathSegment(value: unknown, name: string): string {
+  if (
+    typeof value !== "string" ||
+    value === "." ||
+    value === ".." ||
+    !/^[A-Za-z0-9._~!$&'()*+,;=:@-]+$/.test(value)
+  ) {
+    throw new TuntunClientProtocolError(`path parameter is invalid: ${name}`);
+  }
+  return value;
+}
+
+function queryKeysFor(routeTemplate: string): readonly string[] {
+  const keysByRoute: Partial<Record<string, readonly string[]>> = OWNER_READ_QUERY_KEYS;
+  return keysByRoute[routeTemplate] ?? [];
+}
+
+function appendCanonicalQuery(
+  path: string,
+  query: unknown,
+  allowedKeys: readonly string[],
+): string {
+  if (query === undefined) return path;
+  if (allowedKeys.length === 0) {
+    throw new TuntunClientProtocolError("query parameters are not generated for this route");
+  }
+  if (!isPlainObject(query)) {
+    throw new TuntunClientProtocolError("query parameters must be a plain object");
+  }
+  const allowed = new Set(allowedKeys);
+  const parameters = new URLSearchParams();
+  for (const key of Object.keys(query).sort()) {
+    if (!allowed.has(key)) {
+      throw new TuntunClientProtocolError(`query parameter is not registered: ${key}`);
+    }
+    appendQueryValue(parameters, key, query[key]);
+  }
+  const rendered = parameters.toString();
+  return rendered === "" ? path : `${path}?${rendered}`;
+}
+
+function appendQueryValue(parameters: URLSearchParams, key: string, value: unknown): void {
+  if (value === null || value === undefined) return;
+  if (Array.isArray(value)) {
+    for (const item of value) appendQueryScalar(parameters, key, item);
+    return;
+  }
+  appendQueryScalar(parameters, key, value);
+}
+
+function appendQueryScalar(parameters: URLSearchParams, key: string, value: unknown): void {
+  if (typeof value === "string") {
+    if (containsControlCharacter(value)) {
+      throw new TuntunClientProtocolError(`query parameter is invalid: ${key}`);
+    }
+    parameters.append(key, value);
+    return;
+  }
+  if (typeof value === "boolean") {
+    parameters.append(key, value ? "true" : "false");
+    return;
+  }
+  if (typeof value === "number" && Number.isSafeInteger(value)) {
+    parameters.append(key, String(value));
+    return;
+  }
+  throw new TuntunClientProtocolError(`query parameter is invalid: ${key}`);
+}
+
+function hasOwn(value: object, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(value, key);
+}
+
 function isAbortSignal(value: unknown): value is AbortSignal {
   if (value === null || typeof value !== "object") return false;
   const candidate = value as Partial<AbortSignal>;
@@ -724,7 +1240,10 @@ function requireAdditionalHeaders(
       headers[name] = headerValue;
       continue;
     }
-    if (name === "Accept" && headerValue === "text/event-stream") {
+    if (
+      name === "Accept" &&
+      (headerValue === "application/octet-stream" || headerValue === "text/event-stream")
+    ) {
       headers[name] = headerValue;
       continue;
     }
