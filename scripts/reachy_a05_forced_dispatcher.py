@@ -496,7 +496,7 @@ def main(
     """Run as an OpenSSH forced command."""
 
     real_argv = sys.argv if argv is None else argv
-    input_stream = sys.stdin.buffer if stdin is None else stdin
+    input_stream = _production_stdin_reader() if stdin is None else stdin
     output_stream = sys.stdout.buffer if stdout is None else stdout
     error_stream = sys.stderr if stderr is None else stderr
     outcome: _DispatchOutcome | None = None
@@ -537,9 +537,9 @@ def main(
             _terminate_handoff_child(launched_child.child_pid)
             launched_child = None
             raise
-        child = launched_child
+        exit_code = _wait_for_handoff_child(launched_child.child_pid)
         launched_child = None
-        return _wait_for_handoff_child(child.child_pid)
+        return exit_code
     except BaseException:
         with contextlib.suppress(BaseException):
             error_stream.write("reachy-a05-dispatcher-rejected\n")
@@ -561,6 +561,37 @@ def _write_dispatcher_response(output_stream: BinaryIO, response: bytes) -> None
     if written is not None and written != len(response):
         _reject("stdout")
     output_stream.flush()
+
+
+class _UnbufferedFileDescriptorReader:
+    def __init__(self, descriptor: int) -> None:
+        if type(descriptor) is not int or descriptor < 0:
+            _reject("stdin")
+        self._descriptor = descriptor
+
+    def read(self, length: int = -1) -> bytes:
+        if type(length) is not int or length < 0:
+            _reject("stdin")
+        if length == 0:
+            return b""
+        while True:
+            try:
+                return os.read(self._descriptor, length)
+            except InterruptedError:
+                continue
+            except OSError:
+                _reject("stdin")
+
+    def fileno(self) -> int:
+        return self._descriptor
+
+
+def _production_stdin_reader() -> BinaryIO:
+    try:
+        descriptor = sys.stdin.buffer.fileno()
+    except (AttributeError, OSError):
+        _reject("stdin")
+    return cast(BinaryIO, _UnbufferedFileDescriptorReader(descriptor))
 
 
 def _parse_request_from_closed_bytes(raw_exchange: bytes) -> tuple[_Request, BinaryIO]:
@@ -1848,10 +1879,17 @@ def _read_exact(stdin: BinaryIO, length: int) -> bytes:
     chunks: list[bytes] = []
     remaining = length
     while remaining:
-        chunk = stdin.read(remaining)
+        try:
+            chunk = stdin.read(remaining)
+        except InterruptedError:
+            continue
+        except OSError:
+            _reject("stdin")
         if chunk == b"":
             _reject("eof")
         if type(chunk) is not bytes:
+            _reject("stdin")
+        if len(chunk) > remaining:
             _reject("stdin")
         chunks.append(chunk)
         remaining -= len(chunk)
@@ -3116,12 +3154,18 @@ def _pipe_cloexec() -> tuple[int, int]:
             return cast(tuple[int, int], pipe2(_required_os_flag(_O_CLOEXEC)))
         except OSError:
             _reject("exec-pipe")
+    read_fd = -1
+    write_fd = -1
     try:
         read_fd, write_fd = os.pipe()
         os.set_inheritable(read_fd, False)
         os.set_inheritable(write_fd, False)
         return read_fd, write_fd
     except OSError:
+        for descriptor in (read_fd, write_fd):
+            if descriptor >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(descriptor)
         _reject("exec-pipe")
 
 

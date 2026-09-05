@@ -28,6 +28,7 @@ NOW = datetime(2026, 8, 31, 8, 1, tzinfo=UTC)
 ACTIVE_BUNDLE_SHA256 = "b" * 64
 EXPECTED_RUNTIME_PYTHON = "/venvs/apps_venv/bin/python3"
 EXECUTABLE_RAW = f"#!{EXPECTED_RUNTIME_PYTHON}\n".encode()
+REPO_ROOT = Path(__file__).resolve().parents[3]
 EXECUTABLE_SHA256 = hashlib.sha256(EXECUTABLE_RAW).hexdigest()
 REMOTE_ROOT = "/home/owner/.local/share/tuntun/reachy-a05"
 EXECUTABLE_PATH = f"{REMOTE_ROOT}/generations/{ACTIVE_BUNDLE_SHA256}/bin/python"
@@ -1178,10 +1179,13 @@ def test_stdio_transport_rejects_closed_fds_immediately() -> None:
         os.close(write_fd)
 
 
-def test_production_ptt_modules_do_not_import_simulator_or_fake_voice() -> None:
+def test_production_ptt_modules_do_not_import_simulator_or_fake_voice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir("/")
     checked = (
-        Path("apps/edge/src/tuntun_edge/bootstrap/ptt.py"),
-        Path("apps/edge/src/tuntun_edge/cli/ptt.py"),
+        REPO_ROOT / "apps/edge/src/tuntun_edge/bootstrap/ptt.py",
+        REPO_ROOT / "apps/edge/src/tuntun_edge/cli/ptt.py",
     )
 
     for path in checked:
