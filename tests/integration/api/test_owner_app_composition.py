@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import cast
 from uuid import UUID
@@ -11,9 +12,18 @@ from tuntun_contracts.policy import AdminSessionPrincipal
 from tuntun_core.api.auth_dtos import (
     LoopbackOrLanSessionView,
     PasskeyAssertionRequest,
+    PasskeyListView,
     PasskeyOptionsRequest,
     PasskeyOptionsView,
 )
+from tuntun_core.api.identity_memory_dtos import (
+    EnrollmentView,
+    MemoryConsentHealthView,
+    MemoryCountImpactView,
+    MemoryStorageImpactView,
+    OpaqueAdminMemoryView,
+)
+from tuntun_core.api.lifecycle_dtos import BackupListView
 from tuntun_core.api.middleware import OwnerApiBoundaryConfig
 from tuntun_core.api.operational_dtos import (
     OFFLINE_PROMPT_TEST_REGISTRY,
@@ -41,7 +51,12 @@ from tuntun_core.api.owner_reads import (
     ProviderListReader,
     ReachyReader,
 )
-from tuntun_core.api.profile_consent_dtos import OverviewView
+from tuntun_core.api.profile_consent_dtos import (
+    ConsentListView,
+    OverviewView,
+    ProfileClass,
+    ProfileView,
+)
 
 type _ReadOverride = (
     OverviewReader
@@ -58,6 +73,9 @@ _TOKEN = "tkn_" + ("a" * 39)
 _NONCE = "nonce_" + ("b" * 43)
 _NEXT_NONCE = "next_" + ("c" * 43)
 _PROOF = "proof." + ("d" * 64)
+_PROFILE_ID = UUID("aaaaaaaa-0000-4000-8000-000000000001")
+_ENROLLMENT_ID = UUID("bbbbbbbb-0000-4000-8000-000000000001")
+_MEMORY_HANDLE = "memh_v1_abcdefghijklmnop"
 _READ_ROUTE_CASES = (
     ("overview", "/api/v1/overview"),
     ("providers", "/api/v1/providers"),
@@ -66,6 +84,30 @@ _READ_ROUTE_CASES = (
     ("offline", "/api/v1/offline"),
     ("privacy", "/api/v1/privacy"),
     ("access", "/api/v1/access"),
+)
+_ENTITY_READ_ROUTE_CASES = (
+    ("passkeys", "/api/v1/credentials/passkeys", "/api/v1/credentials/passkeys"),
+    (
+        "profile",
+        f"/api/v1/profiles/{_PROFILE_ID}",
+        "/api/v1/profiles/{profile_id}",
+    ),
+    (
+        "consents",
+        f"/api/v1/profiles/{_PROFILE_ID}/consents",
+        "/api/v1/profiles/{profile_id}/consents",
+    ),
+    (
+        "enrollment",
+        f"/api/v1/identity/enrollments/{_ENROLLMENT_ID}",
+        "/api/v1/identity/enrollments/{enrollment_id}",
+    ),
+    (
+        "memory",
+        f"/api/v1/memories/{_MEMORY_HANDLE}",
+        "/api/v1/memories/{memory_id}",
+    ),
+    ("backups", "/api/v1/backups", "/api/v1/backups"),
 )
 
 
@@ -150,6 +192,7 @@ class _Sessions:
 class _Reads:
     def __init__(self) -> None:
         self.contexts: dict[str, OwnerRequestContext] = {}
+        self.arguments: dict[str, object] = {}
 
     def _record(self, name: str, context: OwnerRequestContext) -> None:
         self.contexts[name] = context
@@ -219,6 +262,83 @@ class _Reads:
         self._record("access", context)
         return AccessConfigView(access_mode="loopback", lan_https=None, updated_at=_NOW)
 
+    async def passkeys(self, context: OwnerRequestContext) -> PasskeyListView:
+        self._record("passkeys", context)
+        return PasskeyListView(passkeys=())
+
+    async def profile(self, context: OwnerRequestContext, profile_id: UUID) -> ProfileView:
+        self._record("profile", context)
+        self.arguments["profile"] = profile_id
+        return ProfileView(
+            profile_id=profile_id,
+            profile_class=ProfileClass.ADULT,
+            display_label="Adult profile",
+            active=True,
+            consent_health="ok",
+            updated_at=_NOW,
+            created_at=_NOW - timedelta(days=1),
+            revoked_at=None,
+        )
+
+    async def consents(self, context: OwnerRequestContext, profile_id: UUID) -> ConsentListView:
+        self._record("consents", context)
+        self.arguments["consents"] = profile_id
+        return ConsentListView(profile_id=profile_id, consents=())
+
+    async def enrollment(
+        self,
+        context: OwnerRequestContext,
+        enrollment_id: UUID,
+    ) -> EnrollmentView:
+        self._record("enrollment", context)
+        self.arguments["enrollment"] = enrollment_id
+        return EnrollmentView(
+            enrollment_id=enrollment_id,
+            profile_id=_PROFILE_ID,
+            modality="voice",
+            state="requested",
+            reenrollment_days=180,
+            created_at=_NOW,
+            expires_at=_NOW + timedelta(minutes=10),
+            closed_at=None,
+            next_reenrollment_reminder_at=None,
+            biometric_hard_expires_at=None,
+        )
+
+    async def memory(
+        self,
+        context: OwnerRequestContext,
+        memory_handle: str,
+    ) -> OpaqueAdminMemoryView:
+        self._record("memory", context)
+        self.arguments["memory"] = memory_handle
+        return OpaqueAdminMemoryView(
+            projection_kind="opaque_admin",
+            memory_handle=memory_handle,
+            kind="semantic",
+            state="active",
+            sensitivity_band="personal",
+            created_at=_NOW,
+            review_at=None,
+            expires_at=None,
+            storage_impact=MemoryStorageImpactView(
+                storage_band="low",
+                pending_erasure=False,
+            ),
+            count_impact=MemoryCountImpactView(
+                related_count_band="single",
+                pending_lifecycle_actions=0,
+            ),
+            consent_health=MemoryConsentHealthView(
+                state="current",
+                next_review_at=_NOW + timedelta(days=30),
+            ),
+        )
+
+    async def backups(self, context: OwnerRequestContext) -> BackupListView:
+        self._record("backups", context)
+        return BackupListView(items=(), next_cursor=None)
+
 
 def _read_ports(reads: _Reads) -> OwnerReadPorts:
     return OwnerReadPorts(
@@ -229,6 +349,12 @@ def _read_ports(reads: _Reads) -> OwnerReadPorts:
         offline_capability_reader=reads.offline,
         privacy_reader=reads.privacy,
         access_config_reader=reads.access,
+        passkey_list_reader=reads.passkeys,
+        profile_reader=reads.profile,
+        consent_list_reader=reads.consents,
+        enrollment_reader=reads.enrollment,
+        memory_reader=reads.memory,
+        backup_list_reader=reads.backups,
     )
 
 
@@ -250,6 +376,12 @@ def _read_ports_with_override(
         else reads.offline,
         privacy_reader=cast(PrivacyReader, reader) if name == "privacy" else reads.privacy,
         access_config_reader=cast(AccessConfigReader, reader) if name == "access" else reads.access,
+        passkey_list_reader=reads.passkeys,
+        profile_reader=reads.profile,
+        consent_list_reader=reads.consents,
+        enrollment_reader=reads.enrollment,
+        memory_reader=reads.memory,
+        backup_list_reader=reads.backups,
     )
 
 
@@ -443,6 +575,261 @@ async def test_owner_read_routes_delegate_exact_verified_context(
     assert type(context) is OwnerRequestContext
     assert context.principal == _principal()
     assert context.lan_origin_generation is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("name", "path", "_schema_path"), _ENTITY_READ_ROUTE_CASES)
+async def test_owner_entity_read_routes_delegate_exact_verified_context(
+    name: str,
+    path: str,
+    _schema_path: str,
+) -> None:
+    app, login, _sessions, reads = _app()
+
+    response = await _request(app, "GET", path, headers=_owner_headers())
+
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["dpop-nonce"] == _NEXT_NONCE
+    assert login.option_calls == 0
+    context = reads.contexts[name]
+    assert type(context) is OwnerRequestContext
+    assert context.principal == _principal()
+    assert context.lan_origin_generation is None
+    if name in {"profile", "consents"}:
+        assert reads.arguments[name] == _PROFILE_ID
+    elif name == "enrollment":
+        assert reads.arguments[name] == _ENROLLMENT_ID
+    elif name == "memory":
+        assert reads.arguments[name] == _MEMORY_HANDLE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("name", "path"),
+    (
+        ("profile", "/api/v1/profiles/AAAAAAAA-0000-4000-8000-000000000001"),
+        ("consents", "/api/v1/profiles/not-a-uuid/consents"),
+        ("enrollment", "/api/v1/identity/enrollments/not-a-uuid"),
+        ("memory", "/api/v1/memories/memh_v1_short"),
+    ),
+)
+async def test_owner_entity_reads_reject_noncanonical_identifiers_before_reader(
+    name: str,
+    path: str,
+) -> None:
+    app, _login, _sessions, reads = _app()
+
+    response = await _request(app, "GET", path, headers=_owner_headers())
+
+    assert response.status_code == 422
+    assert response.json() == {"status": "invalid"}
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["dpop-nonce"] == _NEXT_NONCE
+    assert name not in reads.contexts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("name", "path", "_schema_path"), _ENTITY_READ_ROUTE_CASES)
+async def test_owner_entity_reads_reject_query_and_body_before_reader(
+    name: str,
+    path: str,
+    _schema_path: str,
+) -> None:
+    app, _login, _sessions, reads = _app()
+
+    query_response = await _request(
+        app,
+        "GET",
+        f"{path}?debug=true",
+        headers=_owner_headers(),
+    )
+    body_response = await _request(
+        app,
+        "GET",
+        path,
+        headers=_owner_headers(),
+        content=b'{"private":"do-not-reflect"}',
+    )
+
+    assert query_response.status_code == 422
+    assert body_response.status_code == 422
+    for response in (query_response, body_response):
+        assert response.headers["cache-control"] == "no-store"
+        assert response.headers["dpop-nonce"] == _NEXT_NONCE
+        assert "debug" not in response.text
+        assert "do-not-reflect" not in response.text
+    assert name not in reads.contexts
+
+
+@pytest.mark.asyncio
+async def test_owner_entity_read_revalidates_session_before_result_publication() -> None:
+    app, _login, sessions, reads = _app()
+    sessions.reject_current_principal_after = 2
+
+    response = await _request(
+        app,
+        "GET",
+        f"/api/v1/profiles/{_PROFILE_ID}",
+        headers=_owner_headers(),
+    )
+
+    assert "profile" in reads.contexts
+    assert sessions.current_principal_calls == 2
+    assert response.status_code == 401
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["dpop-nonce"] == _NEXT_NONCE
+    assert "Adult profile" not in response.text
+
+
+@pytest.mark.asyncio
+async def test_owner_entity_read_wrong_result_fails_closed_without_leakage() -> None:
+    reads = _Reads()
+    sentinel = "entity-result-private-sentinel"
+
+    async def wrong_profile(
+        context: OwnerRequestContext,
+        profile_id: UUID,
+    ) -> ProfileView:
+        reads._record("profile", context)
+        reads.arguments["profile"] = profile_id
+        return cast(ProfileView, {"private": sentinel})
+
+    app = _app_with_read_ports(replace(_read_ports(reads), profile_reader=wrong_profile))
+
+    response = await _request(
+        app,
+        "GET",
+        f"/api/v1/profiles/{_PROFILE_ID}",
+        headers=_owner_headers(),
+    )
+
+    assert response.status_code == 503
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["dpop-nonce"] == _NEXT_NONCE
+    assert sentinel not in response.text
+
+
+@pytest.mark.asyncio
+async def test_owner_memory_read_rejects_subclassed_projection() -> None:
+    reads = _Reads()
+
+    class _MemorySubclass(OpaqueAdminMemoryView):
+        pass
+
+    async def subclassed_memory(
+        context: OwnerRequestContext,
+        memory_handle: str,
+    ) -> OpaqueAdminMemoryView:
+        exact = await reads.memory(context, memory_handle)
+        return _MemorySubclass.model_validate(exact.model_dump(mode="python"))
+
+    app = _app_with_read_ports(replace(_read_ports(reads), memory_reader=subclassed_memory))
+
+    response = await _request(
+        app,
+        "GET",
+        f"/api/v1/memories/{_MEMORY_HANDLE}",
+        headers=_owner_headers(),
+    )
+
+    assert response.status_code == 503
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["dpop-nonce"] == _NEXT_NONCE
+
+
+@pytest.mark.asyncio
+async def test_owner_entity_reads_reject_cross_resource_result_substitution() -> None:
+    reads = _Reads()
+    other_uuid = UUID("cccccccc-0000-4000-8000-000000000001")
+    other_memory = "memh_v1_qrstuvwxyzabcdef"
+
+    async def wrong_profile(
+        context: OwnerRequestContext,
+        profile_id: UUID,
+    ) -> ProfileView:
+        del profile_id
+        return await reads.profile(context, other_uuid)
+
+    async def wrong_consents(
+        context: OwnerRequestContext,
+        profile_id: UUID,
+    ) -> ConsentListView:
+        del profile_id
+        return await reads.consents(context, other_uuid)
+
+    async def wrong_enrollment(
+        context: OwnerRequestContext,
+        enrollment_id: UUID,
+    ) -> EnrollmentView:
+        del enrollment_id
+        return await reads.enrollment(context, other_uuid)
+
+    async def wrong_memory(
+        context: OwnerRequestContext,
+        memory_handle: str,
+    ) -> OpaqueAdminMemoryView:
+        del memory_handle
+        return await reads.memory(context, other_memory)
+
+    cases = (
+        (
+            f"/api/v1/profiles/{_PROFILE_ID}",
+            replace(_read_ports(reads), profile_reader=wrong_profile),
+        ),
+        (
+            f"/api/v1/profiles/{_PROFILE_ID}/consents",
+            replace(_read_ports(reads), consent_list_reader=wrong_consents),
+        ),
+        (
+            f"/api/v1/identity/enrollments/{_ENROLLMENT_ID}",
+            replace(_read_ports(reads), enrollment_reader=wrong_enrollment),
+        ),
+        (
+            f"/api/v1/memories/{_MEMORY_HANDLE}",
+            replace(_read_ports(reads), memory_reader=wrong_memory),
+        ),
+    )
+
+    for path, ports in cases:
+        response = await _request(
+            _app_with_read_ports(ports),
+            "GET",
+            path,
+            headers=_owner_headers(),
+        )
+
+        assert response.status_code == 503
+        assert response.headers["cache-control"] == "no-store"
+        assert response.headers["dpop-nonce"] == _NEXT_NONCE
+        assert str(other_uuid) not in response.text
+        assert other_memory not in response.text
+
+
+def test_owner_entity_read_openapi_has_only_exact_path_authority() -> None:
+    app, _login, _sessions, _reads = _app()
+
+    schema = app.openapi()
+
+    for _name, _path, schema_path in _ENTITY_READ_ROUTE_CASES:
+        operation = schema["paths"][schema_path]["get"]
+        assert "requestBody" not in operation
+        parameters = operation.get("parameters", [])
+        if "{" not in schema_path:
+            assert parameters == []
+            continue
+        assert len(parameters) == 1
+        assert parameters[0]["in"] == "path"
+        assert parameters[0]["required"] is True
+        assert parameters[0]["name"] in {"profile_id", "enrollment_id", "memory_id"}
+        parameter_schema = parameters[0]["schema"]
+        assert parameter_schema["type"] == "string"
+        if parameters[0]["name"] == "memory_id":
+            assert parameter_schema["minLength"] == 16
+            assert parameter_schema["maxLength"] == 128
+            assert parameter_schema["pattern"] == "^memh_v1_[A-Za-z0-9_]+$"
+        else:
+            assert parameter_schema["format"] == "uuid"
 
 
 @pytest.mark.asyncio
@@ -662,6 +1049,12 @@ async def test_owner_read_route_subclass_result_fails_closed_without_detail_leak
             offline_capability_reader=reads.offline,
             privacy_reader=reads.privacy,
             access_config_reader=reads.access,
+            passkey_list_reader=reads.passkeys,
+            profile_reader=reads.profile,
+            consent_list_reader=reads.consents,
+            enrollment_reader=reads.enrollment,
+            memory_reader=reads.memory,
+            backup_list_reader=reads.backups,
         )
     )
 
@@ -691,7 +1084,7 @@ def test_owner_app_rejects_lan_mode_until_lan_auth_is_composed() -> None:
         )
 
 
-def test_owner_app_schema_identity_and_initial_route_inventory_are_exact() -> None:
+def test_owner_app_schema_identity_and_protected_read_inventory_are_exact() -> None:
     app, _login, _sessions, _reads = _app()
 
     schema = app.openapi()
@@ -703,9 +1096,15 @@ def test_owner_app_schema_identity_and_initial_route_inventory_are_exact() -> No
         "/api/v1/auth/login/passkey/verify",
         "/api/v1/auth/logout",
         "/api/v1/budget",
+        "/api/v1/backups",
+        "/api/v1/credentials/passkeys",
+        "/api/v1/identity/enrollments/{enrollment_id}",
+        "/api/v1/memories/{memory_id}",
         "/api/v1/offline",
         "/api/v1/overview",
         "/api/v1/privacy",
+        "/api/v1/profiles/{profile_id}",
+        "/api/v1/profiles/{profile_id}/consents",
         "/api/v1/providers",
         "/api/v1/reachy",
     }
