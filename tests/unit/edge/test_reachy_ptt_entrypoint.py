@@ -976,6 +976,32 @@ def test_private_dispatcher_launch_ack_fd_writes_once_and_closes(
                     os.close(descriptor)
 
 
+def test_private_dispatcher_launch_ack_fd_rejects_non_ascii_decimal_without_write(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    read_fd, write_fd = os.pipe()
+    raw_fd = "".join(chr(0xFF10 + int(digit)) for digit in str(write_fd))
+    exit_code: object = None
+    try:
+        monkeypatch.setenv(ptt_module.PTT_LAUNCH_ACK_FD_ENV, raw_fd)
+
+        try:
+            ptt_module._acknowledge_private_dispatcher_launch()
+        except SystemExit as error:
+            exit_code = error.code
+
+        with contextlib.suppress(OSError):
+            os.close(write_fd)
+        write_fd = -1
+
+        assert (exit_code, os.read(read_fd, 1)) == (70, b"")
+    finally:
+        for descriptor in (read_fd, write_fd):
+            with contextlib.suppress(OSError):
+                if descriptor >= 0:
+                    os.close(descriptor)
+
+
 def test_private_dispatcher_launch_ack_env_is_one_shot_before_fd_reuse(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

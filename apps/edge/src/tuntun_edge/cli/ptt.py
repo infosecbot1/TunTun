@@ -21,7 +21,7 @@ def _acknowledge_private_dispatcher_launch() -> None:
     raw_fd = os.environ.pop(PTT_LAUNCH_ACK_FD_ENV, None)
     if raw_fd is None:
         return
-    if not raw_fd.isdecimal():
+    if not raw_fd.isascii() or not raw_fd.isdecimal():
         raise SystemExit(70)
     ack_fd = int(raw_fd)
     if ack_fd <= 2:
