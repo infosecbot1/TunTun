@@ -1324,6 +1324,75 @@ def test_run_ptt_returns_ready_frame_then_execs_only_validated_active_generation
         )
 
 
+def test_poc_reachy_ptt_entrypoint_cannot_stage_or_ready(
+    tmp_path: Path,
+) -> None:
+    poc_artifacts = [
+        _artifact("tuntun_edge/poc/__init__.py", b""),
+        _artifact("tuntun_edge/poc/reachy_ptt.py", b"def main():\n    return None\n"),
+    ]
+    stage_payload, _stage_bundle_sha256, stage_artifact_bytes = _bundle_payload(
+        entrypoint=("bin/python", "-m", "tuntun_edge.poc.reachy_ptt"),
+        extra_artifacts=poc_artifacts,
+    )
+    stage_root = _fresh_root(tmp_path / "stage")
+
+    with pytest.raises(dispatcher.DispatcherRejected):
+        _send(
+            stage_root,
+            _request("stage", expected_generation=1, payload=stage_payload),
+            artifact_bytes=stage_artifact_bytes,
+        )
+
+    ready_payload, ready_bundle_sha256, ready_artifact_bytes = _bundle_payload(
+        entrypoint=("bin/python", "-m", "tuntun_edge.poc.reachy_ptt"),
+        extra_artifacts=poc_artifacts,
+    )
+    ready_root = _fresh_root(tmp_path / "ready")
+    generation = ready_root / "generations" / ready_bundle_sha256
+    generation.mkdir(parents=True, mode=0o700)
+    artifact_offset = 0
+    for record in ready_payload["artifacts"]:
+        assert isinstance(record, dict)
+        path = record["path"]
+        size = record["size"]
+        executable = record["executable"]
+        assert isinstance(path, str)
+        assert isinstance(size, int)
+        assert isinstance(executable, bool)
+        raw = ready_artifact_bytes[artifact_offset : artifact_offset + size]
+        artifact_offset += size
+        target = generation / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        _owner_write(target, raw, mode=0o700 if executable else 0o600)
+    assert artifact_offset == len(ready_artifact_bytes)
+    _owner_write(
+        ready_root / "remote-state.json",
+        canonical_bytes(
+            _remote_state(
+                ready_root,
+                state_generation=3,
+                status=ReachyA05StateStatus.ACTIVE,
+                active_bundle_sha256=ready_bundle_sha256,
+            )
+        ),
+    )
+    handoffs: list[tuple[str, ...]] = []
+
+    with pytest.raises(dispatcher.DispatcherRejected):
+        _send(
+            ready_root,
+            _request(
+                "run_ptt",
+                expected_generation=3,
+                payload={"turn_id": str(TURN_ID), "input_mode": "reachy_local"},
+            ),
+            exec_handoff=lambda argv, _fd: handoffs.append(argv),
+        )
+
+    assert handoffs == []
+
+
 def test_run_ptt_rejects_manifest_runtime_substitution_against_accepted_state(
     tmp_path: Path,
 ) -> None:

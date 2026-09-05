@@ -402,6 +402,32 @@ class _ProductionMini:
         self.calls.append("__exit__")
 
 
+class _ProductionMiniWithoutAntenna:
+    def __init__(
+        self,
+        *,
+        connection_mode: str,
+        media_backend: str,
+    ) -> None:
+        self.calls: list[object] = [("ReachyMini", connection_mode, media_backend)]
+        self.connection_mode = connection_mode
+        self.media = _ProductionMedia(self.calls)
+        self.client = SimpleNamespace(get_status=lambda: SimpleNamespace(version="4.5.6"))
+
+    def cancel_move(self) -> None:
+        self.calls.append("cancel_move")
+
+    def disable_wobbling(self) -> None:
+        self.calls.append("disable_wobbling")
+
+    def disable_motors(self) -> None:
+        self.calls.append("disable_motors")
+
+    def __exit__(self, exc_type: object, exc_value: object, traceback: object) -> None:
+        del exc_type, exc_value, traceback
+        self.calls.append("__exit__")
+
+
 class _ProductionMotion:
     def __init__(self, calls: list[object]) -> None:
         self.calls = calls
@@ -455,6 +481,43 @@ def test_production_factory_composes_localhost_reachy_mini_sdk_media_and_inputs(
     assert isinstance(binding.capture_input, ReachyAntennaPttInput)
     assert binding.capture_input is binding.stop_input
     assert constructed[0].calls == [("ReachyMini", "localhost_only", "local")]
+
+
+@pytest.mark.asyncio
+async def test_production_sdk_factory_composes_without_antenna_input_for_terminal_toggle() -> None:
+    from tuntun_edge.adapters.reachy.local_sdk import (
+        ReachyLocalSdkAdapter,
+        build_production_reachy_local_sdk_adapter,
+    )
+    from tuntun_edge.reachy.native_media import ReachySdkNativeMediaAdapter
+
+    constructed: list[_ProductionMiniWithoutAntenna] = []
+
+    def mini_class(**kwargs: object) -> _ProductionMiniWithoutAntenna:
+        assert kwargs == {"connection_mode": "localhost_only", "media_backend": "local"}
+        mini = _ProductionMiniWithoutAntenna(
+            connection_mode=str(kwargs["connection_mode"]),
+            media_backend=str(kwargs["media_backend"]),
+        )
+        constructed.append(mini)
+        return mini
+
+    sdk_adapter = build_production_reachy_local_sdk_adapter(
+        expected_runtime=valid_runtime(),
+        reachy_mini_class=mini_class,
+        runtime_factory=lambda _mini, _motion: valid_runtime(),
+        motion_factory=lambda _mini: _ProductionMotion(constructed[0].calls),
+    )
+
+    assert isinstance(sdk_adapter, ReachyLocalSdkAdapter)
+    assert isinstance(sdk_adapter.media, ReachySdkNativeMediaAdapter)
+
+    await sdk_adapter.qualify_for_ptt(input_mode=PttInputMode.CORE_TERMINAL_TOGGLE)
+
+    assert constructed[0].calls == [
+        ("ReachyMini", "localhost_only", "local"),
+        "motion.preflight",
+    ]
 
 
 @pytest.mark.asyncio

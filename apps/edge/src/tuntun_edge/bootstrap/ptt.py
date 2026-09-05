@@ -31,6 +31,7 @@ from tuntun_contracts.python_runtime import CanonicalPythonVersion, parse_canoni
 from tuntun_edge.adapters.reachy.local_sdk import (
     ReachyLocalCleanupReceipt,
     build_production_reachy_local_ptt_binding,
+    build_production_reachy_local_sdk_adapter,
 )
 from tuntun_edge.config import load_edge_config
 from tuntun_edge.poc.ports import (
@@ -607,11 +608,10 @@ class ProductionReachyPttEntrypoint:
             )
             _read_bound_deployment(state_reader, invocation)
             deployment = _read_bound_deployment(state_reader, invocation)
-            production_binding = self._production_binding_for(deployment)
-            sdk_source = (
-                production_binding.sdk_adapter
-                if self._sdk_factory is None
-                else self._sdk_factory(deployment)
+            production_binding = self._production_input_binding_for(deployment)
+            sdk_source = self._sdk_adapter_for(
+                deployment,
+                production_binding=production_binding,
             )
             sdk = _require_sdk_adapter(sdk_source)
             await sdk.qualify_for_ptt(input_mode=deployment.input_mode)
@@ -680,20 +680,33 @@ class ProductionReachyPttEntrypoint:
             return ports.capture_input, ports.stop_input
         raise ReachyProductionPttError
 
-    def _production_binding_for(
+    def _production_input_binding_for(
         self,
         deployment: ActiveReachyPttDeployment,
-    ) -> _ProductionPttBinding:
-        injected_sdk_and_input = self._sdk_factory is not None and (
+    ) -> _ProductionPttBinding | None:
+        if (
             deployment.input_mode is not PttInputMode.REACHY_LOCAL
             or self._input_factory is not None
-        )
-        if injected_sdk_and_input:
-            return _InjectedProductionPttBinding()
+        ):
+            return None
         binding = build_production_reachy_local_ptt_binding(
             expected_runtime=cast(Any, deployment.runtime)
         )
         return _require_production_binding(binding)
+
+    def _sdk_adapter_for(
+        self,
+        deployment: ActiveReachyPttDeployment,
+        *,
+        production_binding: _ProductionPttBinding | None,
+    ) -> object:
+        if self._sdk_factory is not None:
+            return self._sdk_factory(deployment)
+        if production_binding is not None:
+            return production_binding.sdk_adapter
+        return build_production_reachy_local_sdk_adapter(
+            expected_runtime=cast(Any, deployment.runtime)
+        )
 
 
 def parse_private_invocation(args: Sequence[str]) -> ReachyPttInvocation:

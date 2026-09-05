@@ -568,6 +568,81 @@ async def test_entrypoint_no_injection_path_uses_production_sdk_and_input_bindin
 
 
 @pytest.mark.asyncio
+async def test_entrypoint_terminal_toggle_no_injection_path_uses_production_sdk_without_local_input(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tuntun_edge.adapters.reachy.local_sdk import ReachyLocalCleanupReceipt
+    from tuntun_edge.bootstrap import ptt as ptt_bootstrap
+    from tuntun_edge.bootstrap.ptt import ProductionReachyPttEntrypoint
+
+    events: list[str] = []
+    deployment = _active_deployment(input_mode=PttInputMode.CORE_TERMINAL_TOGGLE)
+
+    class ProductionSdk:
+        media = _MediaDouble()
+
+        async def qualify_for_ptt(self, *, input_mode: PttInputMode) -> None:
+            events.append(f"qualify:{input_mode.value}")
+
+        async def cleanup_once(self) -> ReachyLocalCleanupReceipt:
+            events.append("cleanup")
+            return ReachyLocalCleanupReceipt(
+                new_capture_rejected=True,
+                recording_stopped=True,
+                playback_stopped=True,
+                motion_stopped=True,
+                audio_reactive_disabled=True,
+                owned_buffers_cleared=True,
+            )
+
+    def production_sdk_factory(*, expected_runtime: object) -> ProductionSdk:
+        assert expected_runtime == deployment.runtime
+        events.append("production_sdk")
+        return ProductionSdk()
+
+    def forbidden_reachy_local_binding(*, expected_runtime: object) -> object:
+        del expected_runtime
+        events.append("reachy_local_input_binding")
+        raise AssertionError("terminal toggle must not construct Reachy antenna input")
+
+    monkeypatch.setattr(
+        ptt_bootstrap,
+        "build_production_reachy_local_sdk_adapter",
+        production_sdk_factory,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        ptt_bootstrap,
+        "build_production_reachy_local_ptt_binding",
+        forbidden_reachy_local_binding,
+    )
+
+    def session_factory(**kwargs: Any) -> _SessionDouble:
+        events.append(
+            f"session_factory:{kwargs['capture_input'] is None}:{kwargs['stop_input'] is None}"
+        )
+        return _SessionDouble(events)
+
+    entrypoint = ProductionReachyPttEntrypoint(
+        environ={"TUNTUN_ALLOW_REACHY_HARDWARE": "1"},
+        state_reader=lambda: deployment,
+        transport_factory=lambda: _TransportDouble(events),
+        session_factory=session_factory,
+    )
+
+    outcome = await entrypoint.run(_bound_invocation(input_mode=PttInputMode.CORE_TERMINAL_TOGGLE))
+
+    assert outcome is PttSessionOutcome.COMPLETED
+    assert events == [
+        "production_sdk",
+        "qualify:core_terminal_toggle",
+        "session_factory:True:True",
+        "session.run",
+        "cleanup",
+    ]
+
+
+@pytest.mark.asyncio
 async def test_entrypoint_rejected_bound_state_does_not_build_production_binding(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

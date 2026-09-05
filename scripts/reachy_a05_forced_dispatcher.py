@@ -140,7 +140,7 @@ VERBS: Final = frozenset({"status", "stage", "activate", "run_ptt", "remove", "v
 STATUSES: Final = frozenset({"commissioned", "staged", "active", "removed", "revoked"})
 PTT_INPUT_MODES: Final = frozenset({"reachy_local", "core_terminal_toggle"})
 PYTHON_ABIS: Final = frozenset({"cp311", "cp312"})
-ALLOWED_PTT_MODULES: Final = frozenset({"tuntun_edge.cli.ptt", "tuntun_edge.poc.reachy_ptt"})
+ALLOWED_PTT_MODULES: Final = frozenset({"tuntun_edge.cli.ptt"})
 FORBIDDEN_ARGV_ITEMS: Final = frozenset(
     {"sh", "bash", "zsh", "fish", "curl", "wget", "pip", "pip3", "ensurepip"}
 )

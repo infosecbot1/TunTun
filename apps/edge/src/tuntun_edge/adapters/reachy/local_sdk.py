@@ -457,6 +457,12 @@ class ReachyLocalSdkAdapter:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class _ReachyLocalSdkComposition:
+    mini: object
+    sdk_adapter: ReachyLocalSdkAdapter
+
+
 def _runtime_matches(actual: _RuntimeProjection, expected: _RuntimeProjection) -> bool:
     fields = (
         "python_executable",
@@ -475,6 +481,23 @@ def _runtime_matches(actual: _RuntimeProjection, expected: _RuntimeProjection) -
     )
 
 
+def build_production_reachy_local_sdk_adapter(
+    *,
+    expected_runtime: _RuntimeProjection,
+    reachy_mini_class: Callable[..., object] | None = None,
+    runtime_factory: Callable[[object, _ReachyMotionPort], _RuntimeProjection] | None = None,
+    motion_factory: Callable[[object], _ReachyMotionPort] | None = None,
+) -> ReachyLocalSdkAdapter:
+    """Compose the real localhost-only Reachy SDK/media/control stack for private PTT."""
+
+    return _build_production_reachy_local_sdk_composition(
+        expected_runtime=expected_runtime,
+        reachy_mini_class=reachy_mini_class,
+        runtime_factory=runtime_factory,
+        motion_factory=motion_factory,
+    ).sdk_adapter
+
+
 def build_production_reachy_local_ptt_binding(
     *,
     expected_runtime: _RuntimeProjection,
@@ -486,16 +509,41 @@ def build_production_reachy_local_ptt_binding(
     """Compose the real localhost-only Reachy SDK/media/input stack for private PTT."""
 
     try:
+        composition = _build_production_reachy_local_sdk_composition(
+            expected_runtime=expected_runtime,
+            reachy_mini_class=reachy_mini_class,
+            runtime_factory=runtime_factory,
+            motion_factory=motion_factory,
+        )
+        input_port = ReachyAntennaPttInput(
+            composition.mini,
+            poll_interval_seconds=input_poll_interval_seconds,
+        )
+        return ReachyLocalPttBinding(
+            sdk_adapter=composition.sdk_adapter,
+            capture_input=input_port,
+            stop_input=input_port,
+        )
+    except ReachyLocalSdkError:
+        raise
+    except Exception:
+        raise ReachyLocalSdkError from None
+
+
+def _build_production_reachy_local_sdk_composition(
+    *,
+    expected_runtime: _RuntimeProjection,
+    reachy_mini_class: Callable[..., object] | None,
+    runtime_factory: Callable[[object, _ReachyMotionPort], _RuntimeProjection] | None,
+    motion_factory: Callable[[object], _ReachyMotionPort] | None,
+) -> _ReachyLocalSdkComposition:
+    try:
         _require_runtime_projection(expected_runtime)
         mini_class = _load_reachy_mini_class() if reachy_mini_class is None else reachy_mini_class
         mini = mini_class(connection_mode="localhost_only", media_backend="local")
         if getattr(mini, "connection_mode", None) != "localhost_only":
             raise ReachyLocalSdkError
         native_media = _ReachyMiniNativeMediaBackend(mini)
-        input_port = ReachyAntennaPttInput(
-            mini,
-            poll_interval_seconds=input_poll_interval_seconds,
-        )
         motion = _default_motion() if motion_factory is None else motion_factory(mini)
         runtime = (
             _observed_runtime_projection(mini, expected_runtime=expected_runtime)
@@ -509,15 +557,13 @@ def build_production_reachy_local_ptt_binding(
             runtime=runtime_projection,
             motion=motion,
         )
-        sdk_adapter = ReachyLocalSdkAdapter(
-            sdk_backend,
-            expected_runtime=expected_runtime,
-            media=ReachySdkNativeMediaAdapter(native_media),
-        )
-        return ReachyLocalPttBinding(
-            sdk_adapter=sdk_adapter,
-            capture_input=input_port,
-            stop_input=input_port,
+        return _ReachyLocalSdkComposition(
+            mini=mini,
+            sdk_adapter=ReachyLocalSdkAdapter(
+                sdk_backend,
+                expected_runtime=expected_runtime,
+                media=ReachySdkNativeMediaAdapter(native_media),
+            ),
         )
     except ReachyLocalSdkError:
         raise
@@ -723,5 +769,6 @@ __all__ = [
     "ReachyLocalSdkError",
     "ReachyMovement",
     "ReachyMiniLocalSdkBackend",
+    "build_production_reachy_local_sdk_adapter",
     "build_production_reachy_local_ptt_binding",
 ]
