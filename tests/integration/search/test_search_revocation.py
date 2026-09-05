@@ -1,16 +1,25 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from typing import cast
 from uuid import UUID
 
 import pytest
 from tuntun_contracts.base import Commitment
 from tuntun_contracts.search import SearchRouteAuthorization
+from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+from tuntun_core.adapters.sqlcipher.identity_repositories import SqlProviderCallsRevocationPort
 from tuntun_core.services.search.route_authorization import (
+    SearchActiveTaskRegistry,
     SearchRouteConsentRevocationHandler,
     SearchRouteRevocationEffects,
+    SearchRouteRevocationOutbox,
+    SearchRouteRevocationWorker,
     SqlSearchRouteAuthorizations,
 )
+from tuntun_core.services.storage_time import utc_storage
+from tuntun_core.services.transactions.identity_uow import IdentityUnitOfWorkFactory
+from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
 
 from tests.integration.search.test_search_route_persistence import Db, Uow
 
@@ -28,6 +37,7 @@ def route(identifier: int, subject_id: UUID) -> SearchRouteAuthorization:
     return SearchRouteAuthorization(
         schema_version="1.0",
         route_authorization_id=UUID(int=identifier),
+        request_id=UUID(int=identifier + 400),
         attempt_id=UUID(int=identifier + 100),
         household_id=UUID(int=1),
         subject_id=subject_id,
@@ -39,9 +49,12 @@ def route(identifier: int, subject_id: UUID) -> SearchRouteAuthorization:
         consent_receipt_id=UUID(int=4),
         consent_generation=1,
         privacy_generation=1,
+        purpose="web_search",
+        provider="openai",
+        model="gpt-5.6-sol",
         provider_review_version="provider-review-v1",
         policy_version="policy-v1",
-        pricing_version="pricing-v1",
+        pricing_version="openai-web-search-2026-08-27",
         citation_review_version="citation-review-v1",
         source_cap=8,
         pass_cap=1,
@@ -54,7 +67,14 @@ def route(identifier: int, subject_id: UUID) -> SearchRouteAuthorization:
 
 
 class Receipt:
-    def __init__(self, subject_id: UUID, purpose: str = "web_search") -> None:
+    def __init__(
+        self,
+        subject_id: UUID,
+        purpose: str = "web_search",
+        *,
+        receipt_id: UUID | None = None,
+    ) -> None:
+        self.id = UUID(int=9999) if receipt_id is None else receipt_id
         self.subject_id = subject_id
         self.purpose = type("Purpose", (), {"value": purpose})()
 
@@ -73,6 +93,9 @@ class ActiveSearchTasks:
         self.active_subjects.remove(subject_id)
         return True
 
+    def cancel_subject(self, subject_id: UUID, purpose: str) -> int:
+        return 1 if self.cancel_subject_after_commit(subject_id, purpose) else 0
+
 
 class ConservativeSettlements:
     def __init__(self) -> None:
@@ -83,6 +106,111 @@ class ConservativeSettlements:
         self.subjects.append(subject_id)
 
 
+def _insert_search_budget_reservation(
+    tx: UnitOfWorkProtocol,
+    *,
+    reservation_id: UUID,
+    request_id: UUID,
+    attempt_id: UUID,
+    transport_phase: str,
+    now: datetime,
+) -> None:
+    tx.exec_driver_sql(
+        "INSERT INTO budget_reservations "
+        "(id,request_id,attempt_id,month_key,category,provider,model,outcome,"
+        "reserved_micros_sgd,charged_micros_sgd,usage_ceiling_json,price_snapshot_json,"
+        "primary_accounting_basis,missing_evidence_policy,pricing_version,price_source_sha256,"
+        "fx_version,fx_source_sha256,pricing_commitment_key_id,pricing_commitment_hmac_b64,"
+        "estimate_overrun,state,gateway_ordering_version,transport_phase,created_at,expires_at,"
+        "settled_at,reconciled_at) VALUES "
+        "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL)",
+        (
+            str(reservation_id),
+            str(request_id),
+            str(attempt_id),
+            "2026-09",
+            "web_search",
+            "openai",
+            "gpt-5.6-sol",
+            "allow",
+            100,
+            None,
+            '{"category":"web_search","input_tokens":1,"output_tokens":1,"web_search_calls":1}',
+            "{}",
+            "provider_reported_exact",
+            "conservative_full_reservation",
+            "openai-web-search-2026-08-27",
+            "a" * 64,
+            "test-fx-v1",
+            "b" * 64,
+            "pricing-test-key",
+            "A" * 43 + "=",
+            0,
+            "reserved" if transport_phase in {"not_claimed", "claim_begun"} else "sent",
+            1,
+            transport_phase,
+            utc_storage(now),
+            utc_storage(now + timedelta(minutes=5)),
+        ),
+    )
+
+
+def _insert_started_search_provider_call(
+    tx: UnitOfWorkProtocol,
+    *,
+    call_id: UUID,
+    reservation_id: UUID,
+    request_id: UUID,
+    attempt_id: UUID,
+    authorization_id: UUID,
+    transport_phase: str,
+    now: datetime,
+) -> None:
+    tx.exec_driver_sql(
+        "INSERT INTO provider_calls "
+        "(id,request_id,attempt_id,authorization_id,budget_reservation_id,purpose,"
+        "provider,model,request_hmac_key_id,request_hmac_b64,category,outcome,"
+        "gateway_ordering_version,transport_phase,started_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            str(call_id),
+            str(request_id),
+            str(attempt_id),
+            str(authorization_id),
+            str(reservation_id),
+            "web_search",
+            "openai",
+            "gpt-5.6-sol",
+            "provider-request-v1",
+            "A" * 43 + "=",
+            "web_search",
+            "started",
+            1,
+            transport_phase,
+            utc_storage(now),
+        ),
+    )
+
+
+def _provider_revocation_rows(engine, call_id: UUID, reservation_id: UUID):
+    with engine.connect() as connection:
+        call = connection.exec_driver_sql(
+            "SELECT outcome,transport_phase,finished_at FROM provider_calls WHERE id=?",
+            (str(call_id),),
+        ).one()
+        reservation = connection.exec_driver_sql(
+            "SELECT state,transport_phase,charged_micros_sgd,settled_at "
+            "FROM budget_reservations WHERE id=?",
+            (str(reservation_id),),
+        ).one()
+    return tuple(call), tuple(reservation)
+
+
+def test_consent_revocation_requires_explicit_search_effect_path() -> None:
+    with pytest.raises(TypeError):
+        SearchRouteConsentRevocationHandler(SqlSearchRouteAuthorizations())
+
+
 @pytest.mark.asyncio
 async def test_revocation_invalidates_issued_unconsumed_route_before_next_egress() -> None:
     db = Db()
@@ -91,9 +219,20 @@ async def test_revocation_invalidates_issued_unconsumed_route_before_next_egress
     revoked = route(1000, target)
     other = route(1100, UUID(int=11))
     for item in (revoked, other):
-        db.budgets[str(item.budget_reservation_id)] = (str(item.attempt_id), "reserved")
+        db.budgets[str(item.budget_reservation_id)] = (
+            str(item.request_id),
+            str(item.attempt_id),
+            item.provider,
+            item.model,
+            item.purpose,
+            item.pricing_version,
+            "reserved",
+        )
         await repo.persist_issued_in_uow(Uow(db), item)
-    handler = SearchRouteConsentRevocationHandler(repo)
+    handler = SearchRouteConsentRevocationHandler(
+        repo,
+        SearchRouteRevocationEffects(SearchRouteRevocationOutbox()),
+    )
     await handler.apply_in_uow(
         Uow(db),
         Receipt(target),
@@ -111,11 +250,19 @@ async def test_revocation_first_cancels_active_task_after_commit_without_provide
     repo = SqlSearchRouteAuthorizations()
     subject_id = UUID(int=20)
     revoked = route(1200, subject_id)
-    db.budgets[str(revoked.budget_reservation_id)] = (str(revoked.attempt_id), "reserved")
+    db.budgets[str(revoked.budget_reservation_id)] = (
+        str(revoked.request_id),
+        str(revoked.attempt_id),
+        revoked.provider,
+        revoked.model,
+        revoked.purpose,
+        revoked.pricing_version,
+        "reserved",
+    )
     await repo.persist_issued_in_uow(Uow(db), revoked)
     active_tasks = ActiveSearchTasks({subject_id})
-    settlements = ConservativeSettlements()
-    effects = SearchRouteRevocationEffects(active_tasks, settlements)
+    outbox = SearchRouteRevocationOutbox()
+    effects = SearchRouteRevocationEffects(outbox)
     uow = Uow(db)
 
     await SearchRouteConsentRevocationHandler(repo, effects).apply_in_uow(
@@ -126,9 +273,9 @@ async def test_revocation_first_cancels_active_task_after_commit_without_provide
     )
 
     assert uow.signals == ["search_route_revocation"]
-    assert active_tasks.cancelled_subjects == [subject_id]
+    assert active_tasks.cancelled_subjects == []
     assert active_tasks.provider_recall_claimed is False
-    assert settlements.subjects == []
+    assert await outbox.pending_count_in_uow(Uow(db)) == 1
     with pytest.raises(PermissionError, match="unknown_search_route_authorization"):
         await repo.consume_once_in_uow(
             Uow(db),
@@ -143,7 +290,15 @@ async def test_consume_first_revocation_cancels_and_conservatively_settles_activ
     repo = SqlSearchRouteAuthorizations()
     subject_id = UUID(int=21)
     consumed = route(1300, subject_id)
-    db.budgets[str(consumed.budget_reservation_id)] = (str(consumed.attempt_id), "reserved")
+    db.budgets[str(consumed.budget_reservation_id)] = (
+        str(consumed.request_id),
+        str(consumed.attempt_id),
+        consumed.provider,
+        consumed.model,
+        consumed.purpose,
+        consumed.pricing_version,
+        "reserved",
+    )
     await repo.persist_issued_in_uow(Uow(db), consumed)
     await repo.consume_once_in_uow(
         Uow(db),
@@ -151,8 +306,8 @@ async def test_consume_first_revocation_cancels_and_conservatively_settles_activ
         datetime(2026, 8, 27, 12, 0, 1, tzinfo=UTC),
     )
     active_tasks = ActiveSearchTasks({subject_id})
-    settlements = ConservativeSettlements()
-    effects = SearchRouteRevocationEffects(active_tasks, settlements)
+    outbox = SearchRouteRevocationOutbox()
+    effects = SearchRouteRevocationEffects(outbox)
     uow = Uow(db)
 
     await SearchRouteConsentRevocationHandler(repo, effects).apply_in_uow(
@@ -163,6 +318,165 @@ async def test_consume_first_revocation_cancels_and_conservatively_settles_activ
     )
 
     assert uow.signals == ["search_route_revocation"]
-    assert active_tasks.cancelled_subjects == [subject_id]
+    assert active_tasks.cancelled_subjects == []
     assert active_tasks.provider_recall_claimed is False
-    assert settlements.subjects == [subject_id]
+    assert await outbox.pending_count_in_uow(Uow(db)) == 1
+
+
+@pytest.mark.asyncio
+async def test_revocation_rollback_does_not_cancel_active_search_or_enqueue_outbox(
+    migrated_sqlcipher_engine,
+    clock,
+) -> None:
+    engine = migrated_sqlcipher_engine.engine
+    uow_factory = AsyncUnitOfWorkFactory(engine)
+    subject_id = UUID("00000000-0000-4000-8000-000000000621")
+    now = clock.now()
+    route_authorization = route(1600, subject_id)
+    with engine.begin() as connection:
+        _insert_search_budget_reservation(
+            connection,
+            reservation_id=route_authorization.budget_reservation_id,
+            request_id=route_authorization.request_id,
+            attempt_id=route_authorization.attempt_id,
+            transport_phase="not_claimed",
+            now=now,
+        )
+    repo = SqlSearchRouteAuthorizations()
+    outbox = SearchRouteRevocationOutbox(cast(IdentityUnitOfWorkFactory, uow_factory))
+    effects = SearchRouteRevocationEffects(outbox)
+    registry = SearchActiveTaskRegistry()
+    active = ActiveSearchTasks({subject_id})
+    registry.register("fixture", active)
+    worker = SearchRouteRevocationWorker(
+        outbox,
+        registry,
+        SqlProviderCallsRevocationPort(cast(IdentityUnitOfWorkFactory, uow_factory), clock.now),
+        clock,
+    )
+    uow_factory.register_commit_signal("search_route_revocation", worker)
+    try:
+        async with uow_factory() as uow:
+            await repo.persist_issued_in_uow(uow, route_authorization)
+            await uow.commit()
+        async with uow_factory() as uow:
+            await SearchRouteConsentRevocationHandler(repo, effects).apply_in_uow(
+                uow,
+                Receipt(subject_id),
+                object(),
+                clock.now(),
+            )
+            await uow.rollback()
+
+        assert await outbox.pending_count() == 0
+        assert await worker.run_one_periodic_drain() == 0
+        assert active.cancelled_subjects == []
+        async with uow_factory() as uow:
+            assert (
+                await repo.require_issued_in_uow(
+                    uow,
+                    route_authorization.route_authorization_id,
+                )
+                == route_authorization
+            )
+            await uow.rollback()
+    finally:
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_revocation_worker_restart_replay_cancels_and_settles_consumed_search_call_once(
+    migrated_sqlcipher_engine,
+    clock,
+) -> None:
+    engine = migrated_sqlcipher_engine.engine
+    uow_factory = AsyncUnitOfWorkFactory(engine)
+    subject_id = UUID("00000000-0000-4000-8000-000000000631")
+    call_id = UUID("00000000-0000-4000-8000-000000000632")
+    request_id = UUID("00000000-0000-4000-8000-000000000633")
+    authorization_id = UUID("00000000-0000-4000-8000-000000000634")
+    reservation_id = UUID("00000000-0000-4000-8000-000000000635")
+    attempt_id = UUID("00000000-0000-4000-8000-000000000636")
+    event_id = UUID("00000000-0000-4000-8000-000000000637")
+    now = clock.now()
+    route_authorization = route(1700, subject_id)
+    route_authorization = route_authorization.model_copy(
+        update={
+            "route_authorization_id": authorization_id,
+            "request_id": request_id,
+            "attempt_id": attempt_id,
+            "budget_reservation_id": reservation_id,
+            "issued_at": now,
+            "expires_at": now + timedelta(seconds=30),
+        }
+    )
+    repo = SqlSearchRouteAuthorizations()
+    outbox = SearchRouteRevocationOutbox(cast(IdentityUnitOfWorkFactory, uow_factory))
+    try:
+        with engine.begin() as connection:
+            _insert_search_budget_reservation(
+                connection,
+                reservation_id=reservation_id,
+                request_id=request_id,
+                attempt_id=attempt_id,
+                transport_phase="not_claimed",
+                now=now,
+            )
+        async with uow_factory() as uow:
+            await repo.persist_issued_in_uow(uow, route_authorization)
+            await uow.commit()
+        clock.advance(seconds=1)
+        async with uow_factory() as uow:
+            assert await repo.consume_once_in_uow(uow, authorization_id, clock.now()) == (
+                route_authorization
+            )
+            await uow.commit()
+        with engine.begin() as connection:
+            connection.exec_driver_sql(
+                "UPDATE budget_reservations SET state='sent',transport_phase='marked_sent' "
+                "WHERE id=?",
+                (str(reservation_id),),
+            )
+            _insert_started_search_provider_call(
+                connection,
+                call_id=call_id,
+                reservation_id=reservation_id,
+                request_id=request_id,
+                attempt_id=attempt_id,
+                authorization_id=authorization_id,
+                transport_phase="marked_sent",
+                now=clock.now(),
+            )
+        async with uow_factory() as uow:
+            await outbox.enqueue_in_uow(
+                uow,
+                event_id=event_id,
+                subject_id=subject_id,
+                purpose="web_search",
+                revoked_route_authorization_ids=(),
+                now=clock.now(),
+            )
+            await uow.commit()
+
+        registry = SearchActiveTaskRegistry()
+        active = ActiveSearchTasks({subject_id})
+        registry.register("fixture", active)
+        restarted_worker = SearchRouteRevocationWorker(
+            outbox,
+            registry,
+            SqlProviderCallsRevocationPort(cast(IdentityUnitOfWorkFactory, uow_factory), clock.now),
+            clock,
+        )
+
+        assert await restarted_worker.run_one_periodic_drain() == 1
+        assert active.cancelled_subjects == [subject_id]
+        assert _provider_revocation_rows(engine, call_id, reservation_id) == (
+            ("ambiguous", "finished", utc_storage(clock.now())),
+            ("settled", "finished", 100, utc_storage(clock.now())),
+        )
+
+        assert await restarted_worker.run_one_periodic_drain() == 0
+        assert active.cancelled_subjects == [subject_id]
+        assert await outbox.pending_count() == 0
+    finally:
+        await uow_factory.aclose()

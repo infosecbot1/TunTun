@@ -400,6 +400,7 @@ class RecordingBudget:
                 key_id="pricing-v1",
                 value_b64="A" * 43 + "=",
             ),
+            pricing_version="pricing-v1",
             expires_at=self.clock.now() + timedelta(seconds=30),
         )
 

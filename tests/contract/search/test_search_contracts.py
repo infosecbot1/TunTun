@@ -18,10 +18,13 @@ from tuntun_contracts.search import (
     SearchModeSummaryV1,
     SearchReceipt,
     SearchRouteAuthorization,
+    SearchRouteConsumptionClaim,
     SearchSourceCandidate,
     SearchStatusV1,
     WebModeDecision,
 )
+
+_DEFAULT_ROUTE_CONSUMPTION_ROUTE_ID = UUID(int=2)
 
 
 def canonical_json(value: Any) -> str:
@@ -50,6 +53,7 @@ def route(
     return SearchRouteAuthorization(
         schema_version="1.0",
         route_authorization_id=UUID(int=101),
+        request_id=UUID(int=110),
         attempt_id=UUID(int=102),
         household_id=UUID(int=103),
         subject_id=UUID(int=104),
@@ -61,6 +65,9 @@ def route(
         consent_receipt_id=UUID(int=107),
         consent_generation=1,
         privacy_generation=1,
+        purpose="web_search",
+        provider="openai",
+        model="gpt-5.6-sol",
         provider_review_version="provider-review-v1",
         policy_version="policy-v1",
         pricing_version="pricing-v1",
@@ -75,6 +82,25 @@ def route(
     )
 
 
+def route_consumption(
+    *,
+    route_authorization_id: UUID = _DEFAULT_ROUTE_CONSUMPTION_ROUTE_ID,
+    consumed_at: datetime | None = None,
+    expires_at: datetime | None = None,
+) -> SearchRouteConsumptionClaim:
+    consumed = consumed_at or datetime(2026, 8, 27, 12, 0, 1, tzinfo=UTC)
+    return SearchRouteConsumptionClaim(
+        schema_version="1.0",
+        route_authorization_id=route_authorization_id,
+        consumption_receipt_id=UUID(int=120),
+        request_id=UUID(int=121),
+        attempt_id=UUID(int=122),
+        budget_reservation_id=UUID(int=123),
+        consumed_at=consumed,
+        expires_at=expires_at or consumed + timedelta(seconds=29),
+    )
+
+
 def sanitized_search_request(**overrides: Any) -> SanitizedSearchRequest:
     values: dict[str, Any] = {
         "schema_version": "1.0",
@@ -86,6 +112,7 @@ def sanitized_search_request(**overrides: Any) -> SanitizedSearchRequest:
         "mode": "controlled",
         "pass_number": 1,
         "route_authorization_id": UUID(int=2),
+        "route_consumption": route_consumption(),
     }
     values.update(overrides)
     return SanitizedSearchRequest(**values)
@@ -127,6 +154,7 @@ def test_sanitized_search_request_has_only_minimal_fields() -> None:
         "mode",
         "pass_number",
         "route_authorization_id",
+        "route_consumption",
     }
     forbidden = {
         "profile",
@@ -145,6 +173,22 @@ def test_sanitized_search_request_has_only_minimal_fields() -> None:
         sanitized_search_request(profile="adult")
 
 
+def test_sanitized_search_request_requires_consumed_authorization_claim() -> None:
+    missing_claim = sanitized_search_request().model_dump()
+    missing_claim.pop("route_consumption")
+    with pytest.raises(ValidationError, match="Field required"):
+        SanitizedSearchRequest(**missing_claim)
+    with pytest.raises(ValidationError, match="must bind route authorization"):
+        sanitized_search_request(
+            route_consumption=route_consumption(route_authorization_id=UUID(int=9))
+        )
+    with pytest.raises(ValidationError, match="must expire after consumption"):
+        route_consumption(
+            consumed_at=datetime(2026, 8, 27, 12, 0, 1, tzinfo=UTC),
+            expires_at=datetime(2026, 8, 27, 12, 0, 1, tzinfo=UTC),
+        )
+
+
 def test_controlled_search_request_rejects_extra_passes() -> None:
     with pytest.raises(ValidationError, match="controlled search request"):
         sanitized_search_request(pass_number=2)
@@ -154,6 +198,7 @@ def test_search_route_authorization_is_exact_and_short_lived() -> None:
     assert set(SearchRouteAuthorization.model_fields) == {
         "schema_version",
         "route_authorization_id",
+        "request_id",
         "attempt_id",
         "household_id",
         "subject_id",
@@ -165,6 +210,9 @@ def test_search_route_authorization_is_exact_and_short_lived() -> None:
         "consent_receipt_id",
         "consent_generation",
         "privacy_generation",
+        "purpose",
+        "provider",
+        "model",
         "provider_review_version",
         "policy_version",
         "pricing_version",
@@ -331,6 +379,7 @@ def test_controlled_mode_invariants_are_published_in_schema_metadata() -> None:
 
     assert constraints >= {
         "controlled-search-request-pass-number-is-one",
+        "controlled-search-request-carries-consumed-route-claim",
         "controlled-mode-carries-one-parentless-pass",
         "experimental-mode-carries-parent-capability",
         "controlled-search-receipt-has-one-pass",
@@ -348,6 +397,7 @@ def test_contract_registry_and_search_port_are_public_contracts() -> None:
         NormalizedSearchExcerpt,
         SearchAnswer,
         CitationInspection,
+        SearchRouteConsumptionClaim,
         WebModeDecision,
         SearchReceipt,
         SearchModeSummaryV1,

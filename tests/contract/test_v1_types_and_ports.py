@@ -338,8 +338,8 @@ def test_every_registered_contract_model_is_strict_closed_and_frozen() -> None:
 def test_root_exports_registry_and_public_type_families_are_exact() -> None:
     exports = tuntun_contracts.__all__
     assert type(exports) is tuple
-    assert len(exports) == len(set(exports)) == 160
-    assert len(registered_contract_models()) == 115
+    assert len(exports) == len(set(exports)) == 161
+    assert len(registered_contract_models()) == 116
 
     enum_names = {
         name
@@ -452,6 +452,7 @@ def test_reachy_and_search_registry_order_precedes_speech() -> None:
         "tuntun_contracts.search.SearchModeSummaryV1",
         "tuntun_contracts.search.SearchReceipt",
         "tuntun_contracts.search.SearchRouteAuthorization",
+        "tuntun_contracts.search.SearchRouteConsumptionClaim",
         "tuntun_contracts.search.SearchSourceCandidate",
         "tuntun_contracts.search.SearchStatusV1",
         "tuntun_contracts.search.WebModeDecision",
@@ -1133,6 +1134,7 @@ def test_budget_reservation_outcome_amount_and_quote_commitment_are_exact(
         outcome=outcome,
         amount_micros_sgd=amount,
         pricing_commitment=commitment if commitment_present else None,
+        pricing_version="pricing-v1" if commitment_present else None,
         expires_at=datetime(2026, 8, 27, tzinfo=UTC),
     )
     assert reservation.amount_micros_sgd == amount
@@ -1141,6 +1143,7 @@ def test_budget_reservation_outcome_amount_and_quote_commitment_are_exact(
             reservation.model_dump()
             | {
                 "pricing_commitment": None if commitment_present else commitment,
+                "pricing_version": None if commitment_present else "pricing-v1",
             }
         )
 

@@ -1,6 +1,5 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "schema_version": "1.0",
   "model": "tuntun_contracts.search.NormalizedSearchExcerpt",
   "schema": {
     "$defs": {
@@ -38,19 +37,11 @@
     },
     "additionalProperties": false,
     "properties": {
-      "schema_version": {
-        "const": "1.0",
-        "title": "Schema Version",
-        "type": "string"
-      },
       "citation_id": {
         "maxLength": 128,
         "minLength": 16,
         "title": "Citation Id",
         "type": "string"
-      },
-      "source_commitment": {
-        "$ref": "#/$defs/Commitment"
       },
       "domain_commitment": {
         "$ref": "#/$defs/Commitment"
@@ -64,6 +55,14 @@
         "format": "date-time",
         "title": "Observed At",
         "type": "string"
+      },
+      "schema_version": {
+        "const": "1.0",
+        "title": "Schema Version",
+        "type": "string"
+      },
+      "source_commitment": {
+        "$ref": "#/$defs/Commitment"
       },
       "valid_until": {
         "format": "date-time",
@@ -82,5 +81,6 @@
     ],
     "title": "NormalizedSearchExcerpt",
     "type": "object"
-  }
+  },
+  "schema_version": "1.0"
 }

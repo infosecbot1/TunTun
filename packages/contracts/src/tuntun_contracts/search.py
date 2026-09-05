@@ -18,6 +18,11 @@ _CONTROLLED_REQUEST_SCHEMA_EXTRA: Final[dict[str, Any]] = {
             "constraint": "controlled-search-request-pass-number-is-one",
             "fields": ["mode", "pass_number"],
             "runtime_authoritative": True,
+        },
+        {
+            "constraint": "controlled-search-request-carries-consumed-route-claim",
+            "fields": ["route_authorization_id", "route_consumption"],
+            "runtime_authoritative": True,
         }
     ]
 }
@@ -57,6 +62,23 @@ _SEARCH_RECEIPT_SCHEMA_EXTRA: Final[dict[str, Any]] = {
 }
 
 
+class SearchRouteConsumptionClaim(ContractModel):
+    schema_version: Literal["1.0"]
+    route_authorization_id: UUID
+    consumption_receipt_id: UUID
+    request_id: UUID
+    attempt_id: UUID
+    budget_reservation_id: UUID
+    consumed_at: AwareDatetime
+    expires_at: AwareDatetime
+
+    @model_validator(mode="after")
+    def bounded_claim_lifetime(self) -> Self:
+        if self.expires_at <= self.consumed_at:
+            raise ValueError("search route consumption claim must expire after consumption")
+        return self
+
+
 class SanitizedSearchRequest(ContractModel):
     model_config = ConfigDict(json_schema_extra=_CONTROLLED_REQUEST_SCHEMA_EXTRA)
 
@@ -69,17 +91,21 @@ class SanitizedSearchRequest(ContractModel):
     mode: Literal["controlled", "experimental_multi_pass"]
     pass_number: Annotated[int, Field(ge=1, le=4)]
     route_authorization_id: UUID
+    route_consumption: SearchRouteConsumptionClaim
 
     @model_validator(mode="after")
-    def controlled_pass_is_closed(self) -> Self:
+    def controlled_pass_and_claim_are_closed(self) -> Self:
         if self.mode == "controlled" and self.pass_number != 1:
             raise ValueError("controlled search request must use exactly one pass")
+        if self.route_consumption.route_authorization_id != self.route_authorization_id:
+            raise ValueError("search route consumption claim must bind route authorization")
         return self
 
 
 class SearchRouteAuthorization(ContractModel):
     schema_version: Literal["1.0"]
     route_authorization_id: UUID
+    request_id: UUID
     attempt_id: UUID
     household_id: UUID
     subject_id: UUID
@@ -91,10 +117,13 @@ class SearchRouteAuthorization(ContractModel):
     consent_receipt_id: UUID
     consent_generation: Annotated[int, Field(ge=1)]
     privacy_generation: Annotated[int, Field(ge=1)]
-    provider_review_version: str
-    policy_version: str
-    pricing_version: str
-    citation_review_version: str
+    purpose: Literal["web_search"]
+    provider: Literal["openai"]
+    model: Annotated[str, Field(min_length=1, max_length=128)]
+    provider_review_version: Annotated[str, Field(min_length=1, max_length=128)]
+    policy_version: Annotated[str, Field(min_length=1, max_length=128)]
+    pricing_version: Annotated[str, Field(min_length=1, max_length=128)]
+    citation_review_version: Annotated[str, Field(min_length=1, max_length=128)]
     source_cap: Annotated[int, Field(ge=1, le=8)]
     pass_cap: Annotated[int, Field(ge=1, le=4)]
     budget_reservation_id: UUID

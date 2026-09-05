@@ -915,6 +915,8 @@ async def start_identity_runtime(
     readiness: asyncio.Event,
     task_group: _IdentityTaskGroupPort,
     stop: _IdentityStopEventPort,
+    *,
+    search_route_revocation_worker: _IdentityRevocationWorkerPort | None = None,
 ) -> None:
     if set(handler_registry) != set(POST_COMMIT_FAMILIES):
         raise RuntimeError("complete_post_commit_revocation_handlers_required")
@@ -922,11 +924,27 @@ async def start_identity_runtime(
     if revocation_worker is None or not revocation_worker.available:
         raise RuntimeError("subject revocation worker unavailable")
     await revocation_worker.recover_and_drain_before_ready()
+    if (
+        search_route_revocation_worker is not None
+        and not search_route_revocation_worker.available
+    ):
+        raise RuntimeError("search route revocation worker unavailable")
+    if search_route_revocation_worker is not None:
+        await search_route_revocation_worker.recover_and_drain_before_ready()
     task_group.create_task(
         revocation_worker.run_periodically(
             stop,
             lambda _error: readiness.clear(),
         )
     )
+    if search_route_revocation_worker is not None:
+        task_group.create_task(
+            search_route_revocation_worker.run_periodically(
+                stop,
+                lambda _error: readiness.clear(),
+            )
+        )
     await revocation_worker.wait_running()
+    if search_route_revocation_worker is not None:
+        await search_route_revocation_worker.wait_running()
     readiness.set()

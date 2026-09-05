@@ -691,6 +691,9 @@ def _search_route_authorization(
             "subject_authority_generation": 1,
             "consent_generation": 1,
             "privacy_generation": 1,
+            "purpose": "web_search",
+            "provider": "openai",
+            "model": "gpt-5.6-sol",
             "provider_review_version": "openai-web-search-2026-08-27",
             "policy_version": "adult-web-search-v1",
             "pricing_version": "openai-web-search-2026-08-27",
@@ -702,7 +705,24 @@ def _search_route_authorization(
     return factory.validate_payload(search.SearchRouteAuthorization, payload)
 
 
+def _search_route_consumption_claim_values(factory: FixtureFactory) -> dict[str, JSONValue]:
+    consumed_at = factory.time_json()
+    return {
+        "route_authorization_id": factory.uuid_json(),
+        "consumption_receipt_id": factory.uuid_json(),
+        "request_id": factory.uuid_json(),
+        "attempt_id": factory.uuid_json(),
+        "budget_reservation_id": factory.uuid_json(),
+        "consumed_at": consumed_at,
+        "expires_at": factory.time_json(offset_microseconds=30_000_000),
+    }
+
+
 def _sanitized_search_request_values(factory: FixtureFactory) -> dict[str, JSONValue]:
+    route_authorization_id = factory.uuid_json()
+    consumption = factory.build(search.SearchRouteConsumptionClaim).model_copy(
+        update={"route_authorization_id": UUID(route_authorization_id)}
+    )
     return {
         "turn_id": factory.uuid_json(),
         "query_fragment": "synthetic weather lookup",
@@ -711,7 +731,8 @@ def _sanitized_search_request_values(factory: FixtureFactory) -> dict[str, JSONV
         "result_cap": 8,
         "mode": "controlled",
         "pass_number": 1,
-        "route_authorization_id": factory.uuid_json(),
+        "route_authorization_id": route_authorization_id,
+        "route_consumption": _model_json(consumption),
     }
 
 
@@ -1366,11 +1387,12 @@ def semantic_specs() -> dict[type[ContractModel], SemanticSpec]:
             },
         ),
         budget.BudgetReservation: SemanticSpec(
-            frozenset({"outcome", "amount_micros_sgd", "pricing_commitment"}),
+            frozenset({"outcome", "amount_micros_sgd", "pricing_commitment", "pricing_version"}),
             lambda factory: {
                 "outcome": "allow",
                 "amount_micros_sgd": 1,
                 "pricing_commitment": _model_json(factory.build(Commitment)),
+                "pricing_version": "fixture-pricing-v1",
             },
         ),
         budget.BudgetAccountingContext: SemanticSpec(
@@ -1465,13 +1487,29 @@ def semantic_specs() -> dict[type[ContractModel], SemanticSpec]:
                     "mode",
                     "pass_number",
                     "route_authorization_id",
+                    "route_consumption",
                 }
             ),
             _sanitized_search_request_values,
         ),
+        search.SearchRouteConsumptionClaim: SemanticSpec(
+            frozenset(
+                {
+                    "route_authorization_id",
+                    "consumption_receipt_id",
+                    "request_id",
+                    "attempt_id",
+                    "budget_reservation_id",
+                    "consumed_at",
+                    "expires_at",
+                }
+            ),
+            _search_route_consumption_claim_values,
+        ),
         search.SearchRouteAuthorization: SemanticSpec(
             frozenset(
                 {
+                    "request_id",
                     "experimental_parent_capability_id",
                     "pass_number",
                     "pass_cap",
@@ -1479,6 +1517,9 @@ def semantic_specs() -> dict[type[ContractModel], SemanticSpec]:
                     "subject_authority_generation",
                     "consent_generation",
                     "privacy_generation",
+                    "purpose",
+                    "provider",
+                    "model",
                     "provider_review_version",
                     "policy_version",
                     "pricing_version",

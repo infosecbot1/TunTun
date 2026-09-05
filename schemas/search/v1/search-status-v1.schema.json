@@ -1,32 +1,11 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "schema_version": "1.0",
   "model": "tuntun_contracts.search.SearchStatusV1",
   "schema": {
     "$defs": {
       "SearchModeSummaryV1": {
         "additionalProperties": false,
         "properties": {
-          "schema_version": {
-            "const": "1.0",
-            "title": "Schema Version",
-            "type": "string"
-          },
-          "web_mode": {
-            "enum": [
-              "controlled",
-              "no_web",
-              "experimental_multi_pass"
-            ],
-            "title": "Web Mode",
-            "type": "string"
-          },
-          "reason_code": {
-            "maxLength": 128,
-            "minLength": 1,
-            "title": "Reason Code",
-            "type": "string"
-          },
           "controlled_available": {
             "title": "Controlled Available",
             "type": "boolean"
@@ -34,18 +13,6 @@
           "experimental_available": {
             "title": "Experimental Available",
             "type": "boolean"
-          },
-          "source_cap": {
-            "maximum": 20,
-            "minimum": 0,
-            "title": "Source Cap",
-            "type": "integer"
-          },
-          "pass_cap": {
-            "maximum": 4,
-            "minimum": 0,
-            "title": "Pass Cap",
-            "type": "integer"
           },
           "experimental_expires_at": {
             "anyOf": [
@@ -58,6 +25,38 @@
               }
             ],
             "title": "Experimental Expires At"
+          },
+          "pass_cap": {
+            "maximum": 4,
+            "minimum": 0,
+            "title": "Pass Cap",
+            "type": "integer"
+          },
+          "reason_code": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Reason Code",
+            "type": "string"
+          },
+          "schema_version": {
+            "const": "1.0",
+            "title": "Schema Version",
+            "type": "string"
+          },
+          "source_cap": {
+            "maximum": 20,
+            "minimum": 0,
+            "title": "Source Cap",
+            "type": "integer"
+          },
+          "web_mode": {
+            "enum": [
+              "controlled",
+              "no_web",
+              "experimental_multi_pass"
+            ],
+            "title": "Web Mode",
+            "type": "string"
           }
         },
         "required": [
@@ -76,84 +75,6 @@
     },
     "additionalProperties": false,
     "properties": {
-      "schema_version": {
-        "const": "1.0",
-        "title": "Schema Version",
-        "type": "string"
-      },
-      "cloud_state": {
-        "enum": [
-          "ONLINE_ALLOWED",
-          "OFFLINE_ONLY"
-        ],
-        "title": "Cloud State",
-        "type": "string"
-      },
-      "mode": {
-        "$ref": "#/$defs/SearchModeSummaryV1"
-      },
-      "health": {
-        "enum": [
-          "healthy",
-          "unavailable",
-          "disabled"
-        ],
-        "title": "Health",
-        "type": "string"
-      },
-      "provider_review_version": {
-        "anyOf": [
-          {
-            "maxLength": 128,
-            "type": "string"
-          },
-          {
-            "type": "null"
-          }
-        ],
-        "title": "Provider Review Version"
-      },
-      "provider_review_age_seconds": {
-        "anyOf": [
-          {
-            "minimum": 0,
-            "type": "integer"
-          },
-          {
-            "type": "null"
-          }
-        ],
-        "title": "Provider Review Age Seconds"
-      },
-      "pricing_version": {
-        "anyOf": [
-          {
-            "maxLength": 128,
-            "type": "string"
-          },
-          {
-            "type": "null"
-          }
-        ],
-        "title": "Pricing Version"
-      },
-      "search_tool_version": {
-        "anyOf": [
-          {
-            "maxLength": 128,
-            "type": "string"
-          },
-          {
-            "type": "null"
-          }
-        ],
-        "title": "Search Tool Version"
-      },
-      "reserved_cost_micro_sgd": {
-        "minimum": 0,
-        "title": "Reserved Cost Micro Sgd",
-        "type": "integer"
-      },
       "actual_cost_micro_sgd": {
         "minimum": 0,
         "title": "Actual Cost Micro Sgd",
@@ -169,6 +90,23 @@
         "title": "Citation Status",
         "type": "string"
       },
+      "cloud_state": {
+        "enum": [
+          "ONLINE_ALLOWED",
+          "OFFLINE_ONLY"
+        ],
+        "title": "Cloud State",
+        "type": "string"
+      },
+      "health": {
+        "enum": [
+          "healthy",
+          "unavailable",
+          "disabled"
+        ],
+        "title": "Health",
+        "type": "string"
+      },
       "latest_receipt_id": {
         "anyOf": [
           {
@@ -181,10 +119,71 @@
         ],
         "title": "Latest Receipt Id"
       },
+      "mode": {
+        "$ref": "#/$defs/SearchModeSummaryV1"
+      },
       "observed_at": {
         "format": "date-time",
         "title": "Observed At",
         "type": "string"
+      },
+      "pricing_version": {
+        "anyOf": [
+          {
+            "maxLength": 128,
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "title": "Pricing Version"
+      },
+      "provider_review_age_seconds": {
+        "anyOf": [
+          {
+            "minimum": 0,
+            "type": "integer"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "title": "Provider Review Age Seconds"
+      },
+      "provider_review_version": {
+        "anyOf": [
+          {
+            "maxLength": 128,
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "title": "Provider Review Version"
+      },
+      "reserved_cost_micro_sgd": {
+        "minimum": 0,
+        "title": "Reserved Cost Micro Sgd",
+        "type": "integer"
+      },
+      "schema_version": {
+        "const": "1.0",
+        "title": "Schema Version",
+        "type": "string"
+      },
+      "search_tool_version": {
+        "anyOf": [
+          {
+            "maxLength": 128,
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "title": "Search Tool Version"
       },
       "valid_until": {
         "format": "date-time",
@@ -210,5 +209,6 @@
     ],
     "title": "SearchStatusV1",
     "type": "object"
-  }
+  },
+  "schema_version": "1.0"
 }

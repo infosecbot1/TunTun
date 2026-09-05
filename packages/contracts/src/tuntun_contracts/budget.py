@@ -104,6 +104,7 @@ class BudgetReservation(ContractModel):
     ]
     amount_micros_sgd: Annotated[int, Field(ge=0, le=MAX_CHARGE_MICROS_SGD)]
     pricing_commitment: Commitment | None
+    pricing_version: Annotated[str | None, Field(min_length=1, max_length=128)] = None
     expires_at: AwareDatetime
 
     @model_validator(mode="after")
@@ -112,7 +113,14 @@ class BudgetReservation(ContractModel):
             "deny_unknown_price",
             "deny_cloud_egress_frozen",
         }
-        if quote_absent != (self.pricing_commitment is None):
+        quote_fields_absent = self.pricing_commitment is None and self.pricing_version is None
+        quote_fields_present = (
+            self.pricing_commitment is not None and self.pricing_version is not None
+        )
+        if quote_absent:
+            if not quote_fields_absent:
+                raise ValueError("budget_reservation_quote_shape_invalid")
+        elif not quote_fields_present:
             raise ValueError("budget_reservation_quote_shape_invalid")
         allowed = self.outcome in {"allow", "allow_soft_warning"}
         if allowed != (self.amount_micros_sgd > 0):
