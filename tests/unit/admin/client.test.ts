@@ -21,6 +21,35 @@ const idempotencyKey = "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588b";
 const preparedMutationId = "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588c";
 const stepUpGrantId = "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588d";
 const decoder = new TextDecoder();
+const parserRewrittenOwnerApiPaths = [
+  "/api/v1/audit\n",
+  "/api/v1/audit\r",
+  "/api/v1/audit\t",
+  "/api/v1/audit ",
+  "/api/v1/audit x",
+  "/api/v1/audit\u0000x",
+  "/api/v1/audit\u001fx",
+  "/api/v1/audit\u007fx",
+  "/api/v1/audit?filter=needs space",
+  "/api/v1/audit?filter=line\nbreak",
+  "/api/v1/../audit",
+  "/api/v1\\audit",
+] as const;
+const preRejectedOwnerApiPathHazards = [
+  "/api/v1/audit%2fsecret",
+  "/api/v1/audit%2Fsecret",
+  "/api/v1/audit%00secret",
+  "/api/v1/audit#fragment",
+  "/api/v1//audit",
+  "/api/v1/./audit",
+] as const;
+const invalidOwnerApiPaths = [
+  ...parserRewrittenOwnerApiPaths,
+  ...preRejectedOwnerApiPathHazards,
+] as const;
+const parserRewrittenOwnerApiPathSet: ReadonlySet<string> = new Set(
+  parserRewrittenOwnerApiPaths,
+);
 type ClientOptionsForTest = ConstructorParameters<typeof TuntunClient>[0] & {
   requestTimeoutMs?: number;
 };
@@ -150,6 +179,15 @@ function clientFor(
       return response;
     },
   });
+}
+
+function expectUrlParserWouldRewrite(path: string): void {
+  const parsed = new URL(path, baseOrigin);
+  expect(
+    `${parsed.pathname}${parsed.search}` !== path ||
+      parsed.href !== `${baseOrigin}${path}`,
+    path,
+  ).toBe(true);
 }
 
 afterEach(() => {
@@ -504,6 +542,84 @@ describe("TuntunClient", () => {
       );
     }
     expect(calls).toHaveLength(1);
+  });
+
+  it("request rejects URL-parser-rewritten owner API paths before signing", async () => {
+    const calls: LoopbackTransportRequest[] = [];
+    const proofs: LoopbackProofInput[] = [];
+    const client = clientFor(
+      invalidOwnerApiPaths.map(() =>
+        jsonResponse(200, {status: "unexpected"}, secondNonce),
+      ),
+      calls,
+      proofs,
+    );
+
+    for (const path of invalidOwnerApiPaths) {
+      if (parserRewrittenOwnerApiPathSet.has(path)) {
+        expectUrlParserWouldRewrite(path);
+      }
+      await expect(client.request("GET", path), path).rejects.toThrow(
+        "owner API path is invalid",
+      );
+    }
+    expect(proofs).toEqual([]);
+    expect(calls).toEqual([]);
+  });
+
+  it("raw rejects non-canonical owner API paths before signing", async () => {
+    const calls: LoopbackTransportRequest[] = [];
+    const proofs: LoopbackProofInput[] = [];
+    const client = clientFor(
+      invalidOwnerApiPaths.map(() =>
+        new Response("data: {}\n\n", {
+          status: 200,
+          headers: {
+            "Content-Type": "text/event-stream",
+            "DPoP-Nonce": secondNonce,
+          },
+        }),
+      ),
+      calls,
+      proofs,
+    );
+    const raw = client.raw.bind(client) as unknown as UnsafeRaw;
+
+    for (const path of invalidOwnerApiPaths) {
+      if (parserRewrittenOwnerApiPathSet.has(path)) {
+        expectUrlParserWouldRewrite(path);
+      }
+      expect(
+        () => raw("GET", path, undefined, {Accept: "text/event-stream"}),
+        path,
+      ).toThrow("owner API path is invalid");
+    }
+    expect(proofs).toEqual([]);
+    expect(calls).toEqual([]);
+  });
+
+  it("mutate rejects URL-parser-rewritten owner API paths before signing", async () => {
+    const calls: LoopbackTransportRequest[] = [];
+    const proofs: LoopbackProofInput[] = [];
+    const client = clientFor(
+      invalidOwnerApiPaths.map(() =>
+        jsonResponse(200, {status: "unexpected"}, secondNonce),
+      ),
+      calls,
+      proofs,
+    );
+
+    for (const path of invalidOwnerApiPaths) {
+      if (parserRewrittenOwnerApiPathSet.has(path)) {
+        expectUrlParserWouldRewrite(path);
+      }
+      await expect(
+        client.mutate("PATCH", path, {hard_limit_micros_sgd: 150_000_000}, async () => stepUpGrantId),
+        path,
+      ).rejects.toThrow("owner API path is invalid");
+    }
+    expect(proofs).toEqual([]);
+    expect(calls).toEqual([]);
   });
 
   it("permits only the fixed event-stream Accept override", async () => {

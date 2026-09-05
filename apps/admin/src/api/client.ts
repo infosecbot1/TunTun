@@ -623,6 +623,12 @@ function requireOwnerApiUrl(baseOrigin: string, path: string): string {
   }
   const parsed = new URL(path, baseOrigin);
   if (
+    `${parsed.pathname}${parsed.search}` !== path ||
+    parsed.href !== `${baseOrigin}${path}`
+  ) {
+    throw new TuntunClientProtocolError("owner API path is invalid");
+  }
+  if (
     parsed.origin !== baseOrigin ||
     (parsed.pathname !== "/api/v1" && !parsed.pathname.startsWith("/api/v1/"))
   ) {
