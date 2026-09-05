@@ -1448,9 +1448,12 @@ class BackupWriter:
         )
         if recipient.kind == "local-slot":
             return slot_public | {"encrypted_archive_key_b64": _b64_text(encrypted)}
+        recovery_bundle = key_bundle.recovery_bundle
+        if recovery_bundle is None:
+            raise BackupFormatError("recipient")
         encrypted_bundle = AESGCM(wrapping_key).encrypt(
             bundle_nonce,
-            _recovery_bundle_bytes(key_bundle.recovery_bundle),
+            _recovery_bundle_bytes(recovery_bundle),
             _recovery_bundle_aad(manifest, slot_public),
         )
         return slot_public | {

@@ -855,7 +855,10 @@ class BackupExternalActionProvider:
         auth: AuthContext,
     ) -> ActionReceipt:
         closed = self._require_closed_operation(proposal)
-        command = self._command_mapper.backup(closed.draft, closed.binding)
+        draft = closed.draft
+        if type(draft) is not BackupActionDraft:
+            raise PermissionError("action_provider_operation_mismatch")
+        command = self._command_mapper.backup(draft, closed.binding)
         if type(command) is BackupRecoveryRecipientCommand:
             presence = self._presence_receipt_source(closed, auth)
             await self._backups.create_recovery_recipient(command, auth, presence)
