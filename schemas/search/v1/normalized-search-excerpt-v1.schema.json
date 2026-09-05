@@ -1,0 +1,86 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "schema_version": "1.0",
+  "model": "tuntun_contracts.search.NormalizedSearchExcerpt",
+  "schema": {
+    "$defs": {
+      "Commitment": {
+        "additionalProperties": false,
+        "properties": {
+          "algorithm": {
+            "const": "HMAC-SHA-256",
+            "title": "Algorithm",
+            "type": "string"
+          },
+          "key_id": {
+            "maxLength": 128,
+            "minLength": 8,
+            "pattern": "^[A-Za-z0-9_.:-]+$",
+            "title": "Key Id",
+            "type": "string"
+          },
+          "value_b64": {
+            "maxLength": 44,
+            "minLength": 44,
+            "pattern": "^[A-Za-z0-9+/]{43}=$",
+            "title": "Value B64",
+            "type": "string"
+          }
+        },
+        "required": [
+          "algorithm",
+          "key_id",
+          "value_b64"
+        ],
+        "title": "Commitment",
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "schema_version": {
+        "const": "1.0",
+        "title": "Schema Version",
+        "type": "string"
+      },
+      "citation_id": {
+        "maxLength": 128,
+        "minLength": 16,
+        "title": "Citation Id",
+        "type": "string"
+      },
+      "source_commitment": {
+        "$ref": "#/$defs/Commitment"
+      },
+      "domain_commitment": {
+        "$ref": "#/$defs/Commitment"
+      },
+      "normalized_text": {
+        "maxLength": 2048,
+        "title": "Normalized Text",
+        "type": "string"
+      },
+      "observed_at": {
+        "format": "date-time",
+        "title": "Observed At",
+        "type": "string"
+      },
+      "valid_until": {
+        "format": "date-time",
+        "title": "Valid Until",
+        "type": "string"
+      }
+    },
+    "required": [
+      "schema_version",
+      "citation_id",
+      "source_commitment",
+      "domain_commitment",
+      "normalized_text",
+      "observed_at",
+      "valid_until"
+    ],
+    "title": "NormalizedSearchExcerpt",
+    "type": "object"
+  }
+}

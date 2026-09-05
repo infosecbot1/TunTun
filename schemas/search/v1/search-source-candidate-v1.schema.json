@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "schema_version": "1.0",
+  "model": "tuntun_contracts.search.SearchSourceCandidate",
+  "schema": {
+    "additionalProperties": false,
+    "properties": {
+      "schema_version": {
+        "const": "1.0",
+        "title": "Schema Version",
+        "type": "string"
+      },
+      "source_url": {
+        "maxLength": 2048,
+        "minLength": 1,
+        "title": "Source Url",
+        "type": "string"
+      },
+      "observed_at": {
+        "format": "date-time",
+        "title": "Observed At",
+        "type": "string"
+      },
+      "title": {
+        "anyOf": [
+          {
+            "maxLength": 256,
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Title"
+      },
+      "cited_text": {
+        "anyOf": [
+          {
+            "maxLength": 2048,
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Cited Text"
+      }
+    },
+    "required": [
+      "schema_version",
+      "source_url",
+      "observed_at"
+    ],
+    "title": "SearchSourceCandidate",
+    "type": "object"
+  }
+}

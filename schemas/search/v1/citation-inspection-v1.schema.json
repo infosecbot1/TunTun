@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "schema_version": "1.0",
+  "model": "tuntun_contracts.search.CitationInspection",
+  "schema": {
+    "additionalProperties": false,
+    "properties": {
+      "schema_version": {
+        "const": "1.0",
+        "title": "Schema Version",
+        "type": "string"
+      },
+      "citation_id": {
+        "maxLength": 128,
+        "minLength": 16,
+        "title": "Citation Id",
+        "type": "string"
+      },
+      "status": {
+        "enum": [
+          "validated_copy_only",
+          "rejected_copy_only"
+        ],
+        "title": "Status",
+        "type": "string"
+      },
+      "display_url": {
+        "maxLength": 2048,
+        "minLength": 1,
+        "title": "Display Url",
+        "type": "string"
+      },
+      "inspected_at": {
+        "format": "date-time",
+        "title": "Inspected At",
+        "type": "string"
+      },
+      "expires_at": {
+        "format": "date-time",
+        "title": "Expires At",
+        "type": "string"
+      }
+    },
+    "required": [
+      "schema_version",
+      "citation_id",
+      "status",
+      "display_url",
+      "inspected_at",
+      "expires_at"
+    ],
+    "title": "CitationInspection",
+    "type": "object"
+  }
+}

@@ -1,0 +1,16 @@
+cloud_egress_states:
+  - ONLINE_ALLOWED
+  - OFFLINE_ONLY
+web_modes:
+  - controlled
+  - no_web
+  - experimental_multi_pass
+controlled:
+  eligible_profile_classes:
+    - owner
+    - adult
+  source_cap: 8
+  pass_cap: 1
+  route_ttl_seconds: 30
+experimental_multi_pass:
+  enabled: false

@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "schema_version": "1.0",
+  "model": "tuntun_contracts.search.SearchAnswer",
+  "schema": {
+    "additionalProperties": false,
+    "properties": {
+      "schema_version": {
+        "const": "1.0",
+        "title": "Schema Version",
+        "type": "string"
+      },
+      "answer_text": {
+        "maxLength": 12000,
+        "title": "Answer Text",
+        "type": "string"
+      },
+      "citation_ids": {
+        "items": {
+          "type": "string"
+        },
+        "maxItems": 20,
+        "title": "Citation Ids",
+        "type": "array"
+      }
+    },
+    "required": [
+      "schema_version",
+      "answer_text",
+      "citation_ids"
+    ],
+    "title": "SearchAnswer",
+    "type": "object"
+  }
+}
