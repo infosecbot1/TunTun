@@ -3,7 +3,6 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from types import MappingProxyType
 from typing import cast
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
@@ -374,14 +373,25 @@ async def test_provider_rejects_handler_reason_rewrite_without_result_or_receipt
 
 
 @pytest.mark.asyncio
-async def test_provider_rejects_result_document_until_atomic_finalizer_exists() -> None:
+@pytest.mark.parametrize(
+    ("document", "error"),
+    (
+        ({1: "not-text"}, "external action result document keys must be text"),
+        ({"nonfinite": float("nan")}, "external action result document must be JSON compatible"),
+        ({"oversized": "x" * 16_384}, "external action result document is too large"),
+    ),
+)
+async def test_provider_rejects_non_json_or_unbounded_result_document(
+    document: Mapping[object, object],
+    error: str,
+) -> None:
     proposal = _proposal("audit.export")
     receipts = _ReceiptFactory()
     spies = _spies(
         {
             "audit.export": ExternalActionOutput(
                 reason_code=CANONICAL_EXTERNAL_REASON,
-                result_document=MappingProxyType({"verified_from_ordinal": 7}),
+                result_document=cast(Mapping[str, object], document),
                 result_media_type="application/json",
                 result_filename="audit-export.json",
             )
@@ -389,11 +399,72 @@ async def test_provider_rejects_result_document_until_atomic_finalizer_exists() 
     )
     provider = _provider(spies, receipts=receipts)
 
-    with pytest.raises(PermissionError, match="external_action_result_finalizer_required"):
+    with pytest.raises((TypeError, ValueError), match=error):
         await provider.execute(proposal, _auth(proposal))
 
     assert len(spies["audit.export"].calls) == 1
-    assert receipts.calls == []
+    assert len(receipts.calls) == 1
+
+
+def test_external_action_output_rejects_non_fixed_result_metadata() -> None:
+    with pytest.raises(ValueError, match="external action result media type is invalid"):
+        ExternalActionOutput(
+            reason_code=CANONICAL_EXTERNAL_REASON,
+            result_media_type="text/plain",
+        )
+    with pytest.raises(ValueError, match="external action result filename is invalid"):
+        ExternalActionOutput(
+            reason_code=CANONICAL_EXTERNAL_REASON,
+            result_filename="",
+        )
+    with pytest.raises(ValueError, match="external action result filename is invalid"):
+        ExternalActionOutput(
+            reason_code=CANONICAL_EXTERNAL_REASON,
+            result_filename=f"{'x' * 129}.json",
+        )
+
+
+@pytest.mark.asyncio
+async def test_provider_result_document_becomes_bounded_immutable_completion_envelope() -> None:
+    proposal = _proposal("audit.export")
+    auth = _auth(proposal)
+    source_document: dict[str, object] = {"verified_from_ordinal": 7}
+    spies = _spies(
+        {
+            "audit.export": ExternalActionOutput(
+                reason_code=CANONICAL_EXTERNAL_REASON,
+                result_document=source_document,
+                result_media_type="application/json",
+                result_filename="audit-export.json",
+            )
+        }
+    )
+    provider = _provider(spies)
+
+    completion = await provider.execute(proposal, auth)
+
+    assert type(completion).__name__ == "ExternalActionCompletion"
+    receipt = completion.receipt
+    result = completion.result
+    assert receipt.action_name == "audit.export"
+    assert receipt.reason_code == CANONICAL_EXTERNAL_REASON
+    assert result is not None
+    assert result.proposal_id == proposal.draft.proposal_id
+    assert result.idempotency_key == proposal.draft.idempotency_key
+    assert result.subject_id == auth.subject_id
+    assert result.grant_id == auth.grant_id
+    assert result.receipt_id == receipt.receipt_id
+    assert result.receipt == receipt
+    assert result.media_type == "application/json"
+    assert result.cache_control == "no-store"
+    assert result.filename == "audit-export.json"
+    assert result.expires_at == receipt.occurred_at + timedelta(minutes=10)
+    assert result.document == {"verified_from_ordinal": 7}
+
+    source_document["verified_from_ordinal"] = 99
+    assert result.document == {"verified_from_ordinal": 7}
+    with pytest.raises(TypeError):
+        result.document["verified_from_ordinal"] = 99  # type: ignore[index]
 
 
 @pytest.mark.asyncio

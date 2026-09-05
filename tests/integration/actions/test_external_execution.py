@@ -1,12 +1,17 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+import json
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Literal, cast
 from uuid import UUID, uuid4
 
 import pytest
+from alembic import command
+from alembic.config import Config
 from sqlalchemy.engine import Engine
 from tuntun_contracts.actions import (
     ActionReceipt,
@@ -31,6 +36,11 @@ from tuntun_core.adapters.sqlcipher.action_repositories import (
     action_repository_facades,
 )
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+from tuntun_core.adapters.sqlcipher.data_lifecycle import (
+    SqlOneTimeActionResultStore,
+    action_result_repository_facades,
+)
+from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
 from tuntun_core.bootstrap.container import (
     build_task1_identity_container,
     build_task1_sqlcipher_uow_factory,
@@ -41,7 +51,11 @@ from tuntun_core.services.actions.claims import (
     ActionExecutionClaimAuthenticator,
     ActionExecutionClaimAuthorityService,
 )
-from tuntun_core.services.actions.executor import ActionExecutor, ActionMutationCoordinator
+from tuntun_core.services.actions.executor import (
+    ActionExecutor,
+    ActionMutationCoordinator,
+    ExternalActionCompletion,
+)
 from tuntun_core.services.actions.parameter_binding import (
     ActionBindingVerifier,
     ActionResourceScopeBuilder,
@@ -60,6 +74,7 @@ from tuntun_core.services.actions.receipts import (
 from tuntun_core.services.actions.source_receipts import AuditActionSourceReceiptService
 from tuntun_core.services.actions.validator import ActionValidator
 from tuntun_core.services.auth.local import LocalAuthenticationService
+from tuntun_core.services.data_lifecycle.export import ActionResult
 from tuntun_core.services.identity.runtime import PrivateCommitmentService
 from tuntun_core.services.policy.action_registry import ActionRegistry
 from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
@@ -68,6 +83,7 @@ from tests.identity_support import task1_test_identity_keys
 
 _NOW = datetime(2026, 9, 4, 21, 30, tzinfo=UTC)
 _OWNER_GENERATION = 7
+_SQLCIPHER_KEY = bytes(range(32))
 
 
 class _Clock:
@@ -162,6 +178,51 @@ class _MutationScope:
         return self._factory()
 
 
+class _CommitFailingMutationScope:
+    def __init__(self, factory: AsyncUnitOfWorkFactory, *, fail_commit_number: int) -> None:
+        self._factory = factory
+        self._fail_commit_number = fail_commit_number
+        self.commits = 0
+        self.failed_commit_number: int | None = None
+
+    def open(self) -> object:
+        return _CommitFailingOpenedUow(self)
+
+
+class _CommitFailingOpenedUow:
+    def __init__(self, scope: _CommitFailingMutationScope) -> None:
+        self._scope = scope
+        self._manager: object | None = None
+
+    async def __aenter__(self) -> object:
+        manager = self._scope._factory()
+        self._manager = manager
+        inner = await manager.__aenter__()
+        return _CommitFailingUow(self._scope, inner)
+
+    async def __aexit__(self, *args: object) -> bool:
+        manager = self._manager
+        if manager is None:
+            return False
+        return bool(await manager.__aexit__(*args))
+
+
+class _CommitFailingUow:
+    def __init__(self, scope: _CommitFailingMutationScope, inner: object) -> None:
+        self._scope = scope
+        self._inner = inner
+
+    async def commit(self) -> None:
+        self._scope.commits += 1
+        if self._scope.commits == self._scope._fail_commit_number:
+            self._scope.failed_commit_number = self._scope.commits
+            raise RuntimeError("injected_final_commit_failure")
+        await self._inner.commit()
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._inner, name)
+
+
 @dataclass
 class _ObservedProviderIo:
     proposal_status: str
@@ -174,9 +235,16 @@ class _SqlObservingReachyProvider:
     provider_name = "reachy_fake"
     action_names = frozenset({"reachy.gesture_test"})
 
-    def __init__(self, engine: Engine, clock: _Clock) -> None:
+    def __init__(
+        self,
+        engine: Engine,
+        clock: _Clock,
+        *,
+        include_result: bool = False,
+    ) -> None:
         self._engine = engine
         self._clock = clock
+        self._include_result = include_result
         self.calls: list[tuple[ValidatedActionProposal, AuthContext]] = []
         self.observed: list[_ObservedProviderIo] = []
         self._receipt_id = uuid4()
@@ -185,7 +253,7 @@ class _SqlObservingReachyProvider:
         self,
         proposal: ValidatedActionProposal,
         auth: AuthContext,
-    ) -> ActionReceipt:
+    ) -> ActionReceipt | ExternalActionCompletion:
         self.calls.append((proposal, auth))
         assert auth.grant_id is not None
         observed = _assert_sent_claim_is_durable_before_provider_io(
@@ -195,7 +263,7 @@ class _SqlObservingReachyProvider:
             provider_name=self.provider_name,
         )
         self.observed.append(observed)
-        return ActionReceipt(
+        receipt = ActionReceipt(
             receipt_id=self._receipt_id,
             proposal_id=proposal.draft.proposal_id,
             household_id=proposal.binding.household_id,
@@ -207,6 +275,24 @@ class _SqlObservingReachyProvider:
             reason_code="reachy_gesture_test_executed",
             occurred_at=self._clock.now(),
         )
+        if not self._include_result:
+            return receipt
+        return ExternalActionCompletion(
+            receipt=receipt,
+            result=ActionResult(
+                proposal_id=proposal.draft.proposal_id,
+                idempotency_key=proposal.draft.idempotency_key,
+                subject_id=auth.subject_id,
+                grant_id=auth.grant_id,
+                receipt_id=receipt.receipt_id,
+                receipt=receipt,
+                media_type="application/json",
+                cache_control="no-store",
+                document=MappingProxyType({"observed": "reachy-ok"}),
+                expires_at=receipt.occurred_at + timedelta(minutes=10),
+                filename="reachy-result.json",
+            ),
+        )
 
 
 @dataclass
@@ -216,9 +302,28 @@ class _ActionExecutionEnvironment:
     proposals: ActionProposalService
     provenance: ActionProposalProvenance
     source_receipts: AuditActionSourceReceiptService
+    action_results: SqlOneTimeActionResultStore
     provider: _SqlObservingReachyProvider
     coordinator: ActionMutationCoordinator
     audit: _RecordingAudit
+    mutation_scope: object
+
+
+@pytest.fixture
+def head_sqlcipher_engine(tmp_path: Path) -> Iterator[Engine]:
+    db_root = tmp_path / "private"
+    db_root.mkdir(mode=0o700)
+    db_root.chmod(0o700)
+    db_path = db_root / "external-execution.db"
+    config = Config("apps/core/alembic.ini")
+    config.attributes["sqlcipher_path"] = db_path
+    config.attributes["sqlcipher_key"] = _SQLCIPHER_KEY
+    command.upgrade(config, "head")
+    engine = create_sqlcipher_engine(db_path, _SQLCIPHER_KEY)
+    try:
+        yield engine
+    finally:
+        engine.dispose()
 
 
 def _commitment(key_id: str = "action-parameters-test-v1") -> Commitment:
@@ -304,7 +409,12 @@ def _seed_owner_authority(engine: Engine) -> tuple[UUID, UUID, UUID]:
     return household_id, subject_id, session_id
 
 
-def _build_environment(engine: Engine) -> _ActionExecutionEnvironment:
+def _build_environment(
+    engine: Engine,
+    *,
+    include_result: bool = False,
+    mutation_scope_factory: Callable[[AsyncUnitOfWorkFactory], object] | None = None,
+) -> _ActionExecutionEnvironment:
     clock = _Clock()
     keys = task1_test_identity_keys()
     factory = build_task1_sqlcipher_uow_factory(engine, clock, keys)
@@ -351,7 +461,13 @@ def _build_environment(engine: Engine) -> _ActionExecutionEnvironment:
             ),
         )
     )
-    provider = _SqlObservingReachyProvider(engine, clock)
+    action_results = SqlOneTimeActionResultStore(
+        factory,
+        clock=clock,
+        token_factory=lambda: "reachy-result-token-000000000000",
+    )
+    factory.register_repository_facades(action_result_repository_facades(action_results))
+    provider = _SqlObservingReachyProvider(engine, clock, include_result=include_result)
     providers = ActionProviderRegistry()
     providers.register_external(provider, replay_policy="deny")
     executor = ActionExecutor(
@@ -360,6 +476,11 @@ def _build_environment(engine: Engine) -> _ActionExecutionEnvironment:
         providers=providers,
         receipt_validator=receipt_validator,
         clock=clock,
+    )
+    mutation_scope = (
+        _MutationScope(factory)
+        if mutation_scope_factory is None
+        else mutation_scope_factory(factory)
     )
     coordinator = ActionMutationCoordinator(
         proposals=proposals,
@@ -372,7 +493,7 @@ def _build_environment(engine: Engine) -> _ActionExecutionEnvironment:
             PrivateCommitmentService(keys.audit_payload),
         ),
         audit=audit,
-        mutation_scope=_MutationScope(factory),
+        mutation_scope=mutation_scope,
     )
     return _ActionExecutionEnvironment(
         factory=factory,
@@ -380,9 +501,11 @@ def _build_environment(engine: Engine) -> _ActionExecutionEnvironment:
         proposals=proposals,
         provenance=provenance,
         source_receipts=source_receipts,
+        action_results=action_results,
         provider=provider,
         coordinator=coordinator,
         audit=audit,
+        mutation_scope=mutation_scope,
     )
 
 
@@ -544,6 +667,21 @@ async def _load_finished_state(
     return staged, claim, receipt
 
 
+async def _load_finished_state_allowing_missing_receipt(
+    factory: AsyncUnitOfWorkFactory,
+    proposals: ActionProposalService,
+    proposal_id: UUID,
+) -> tuple[StagedActionProposal, ActionExecutionClaim, ActionReceipt | None]:
+    async with factory() as uow:
+        staged = await proposals.reload_validated_in_uow(uow, proposal_id)
+        claim = await uow.action_execution_claims.get_by_proposal(proposal_id)
+        receipt = await uow.action_receipts.get_optional_by_proposal(proposal_id)
+        await uow.rollback()
+    if claim is None:
+        raise AssertionError("expected durable action execution claim")
+    return staged, claim, receipt
+
+
 def _grant_rows(engine: Engine, grant_ids: tuple[UUID, UUID]) -> list[Mapping[str, Any]]:
     with engine.connect() as connection:
         rows = (
@@ -556,6 +694,43 @@ def _grant_rows(engine: Engine, grant_ids: tuple[UUID, UUID]) -> list[Mapping[st
             .all()
         )
     return list(rows)
+
+
+def _result_count(engine: Engine, proposal_id: UUID) -> int:
+    with engine.connect() as connection:
+        return cast(
+            int,
+            connection.exec_driver_sql(
+                "SELECT count(*) FROM lifecycle_action_results WHERE proposal_id=?",
+                (str(proposal_id),),
+            ).scalar_one(),
+        )
+
+
+def _receipt_count(engine: Engine, proposal_id: UUID) -> int:
+    with engine.connect() as connection:
+        return cast(
+            int,
+            connection.exec_driver_sql(
+                "SELECT count(*) FROM action_receipts WHERE proposal_id=?",
+                (str(proposal_id),),
+            ).scalar_one(),
+        )
+
+
+def _result_row(engine: Engine, proposal_id: UUID) -> Mapping[str, Any]:
+    with engine.connect() as connection:
+        return cast(
+            Mapping[str, Any],
+            connection.exec_driver_sql(
+                "SELECT action_name,resource_scope,resource_id,subject_id,grant_id,receipt_id,"
+                "media_type,cache_control,filename,document_json,token,state "
+                "FROM lifecycle_action_results WHERE proposal_id=?",
+                (str(proposal_id),),
+            )
+            .mappings()
+            .one(),
+        )
 
 
 def _text(row: Mapping[str, Any], key: str) -> str:
@@ -651,5 +826,115 @@ async def test_external_execute_commits_claim_before_provider_io_and_retries_fro
         assert {_integer(row, "subject_authority_generation") for row in grant_rows} == {
             _OWNER_GENERATION
         }
+    finally:
+        await environment.factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_external_result_document_commits_atomically_and_replays_existing_token(
+    head_sqlcipher_engine: Engine,
+) -> None:
+    engine = head_sqlcipher_engine
+    household_id, subject_id, session_id = _seed_owner_authority(engine)
+    environment = _build_environment(engine, include_result=True)
+    try:
+        proposal = await _stage_reachy_gesture_test(
+            environment,
+            household_id=household_id,
+            subject_id=subject_id,
+            session_id=session_id,
+        )
+        first_grant_id = await _confirmed_grant(environment.authentication, proposal)
+
+        receipt = await environment.coordinator.execute(proposal.proposal_id, first_grant_id)
+
+        assert len(environment.provider.calls) == 1
+        provider_auth = environment.provider.calls[0][1]
+        result = await environment.action_results.recover_token_for_receipt(receipt, provider_auth)
+        assert result.token == "reachy-result-token-000000000000"
+        assert result.receipt == receipt
+        assert result.grant_id == first_grant_id
+        assert result.subject_id == subject_id
+        assert result.media_type == "application/json"
+        assert result.cache_control == "no-store"
+        assert result.filename == "reachy-result.json"
+        assert result.expires_at == receipt.occurred_at + timedelta(minutes=10)
+        assert result.document == {"observed": "reachy-ok"}
+        assert _result_count(engine, proposal.proposal_id) == 1
+        row = _result_row(engine, proposal.proposal_id)
+        assert _text(row, "action_name") == "reachy.gesture_test"
+        assert _text(row, "resource_scope") == proposal.validated.resource_scope
+        assert _text(row, "resource_id") == str(proposal.validated.draft.resource_id)
+        assert _text(row, "subject_id") == str(subject_id)
+        assert _text(row, "grant_id") == str(first_grant_id)
+        assert _text(row, "receipt_id") == str(receipt.receipt_id)
+        assert _text(row, "state") == "available"
+        assert json.loads(_text(row, "document_json")) == {"observed": "reachy-ok"}
+
+        retry_grant_id = await _confirmed_grant(environment.authentication, proposal)
+        retry_receipt = await environment.coordinator.execute(
+            proposal.proposal_id,
+            retry_grant_id,
+        )
+        recovered = await environment.action_results.recover_token_for_receipt(
+            retry_receipt,
+            provider_auth,
+        )
+
+        assert retry_receipt == receipt
+        assert recovered.token == result.token
+        assert len(environment.provider.calls) == 1
+        assert _result_count(engine, proposal.proposal_id) == 1
+    finally:
+        await environment.factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_external_result_final_commit_failure_rolls_back_receipt_and_result(
+    head_sqlcipher_engine: Engine,
+) -> None:
+    engine = head_sqlcipher_engine
+    household_id, subject_id, session_id = _seed_owner_authority(engine)
+    failing_scope: _CommitFailingMutationScope | None = None
+
+    def mutation_scope_factory(factory: AsyncUnitOfWorkFactory) -> _CommitFailingMutationScope:
+        nonlocal failing_scope
+        failing_scope = _CommitFailingMutationScope(factory, fail_commit_number=3)
+        return failing_scope
+
+    environment = _build_environment(
+        engine,
+        include_result=True,
+        mutation_scope_factory=mutation_scope_factory,
+    )
+    try:
+        proposal = await _stage_reachy_gesture_test(
+            environment,
+            household_id=household_id,
+            subject_id=subject_id,
+            session_id=session_id,
+        )
+        grant_id = await _confirmed_grant(environment.authentication, proposal)
+
+        with pytest.raises(
+            PermissionError,
+            match="execution_ambiguous_requires_reconciliation",
+        ):
+            await environment.coordinator.execute(proposal.proposal_id, grant_id)
+
+        assert failing_scope is not None
+        assert failing_scope.failed_commit_number == 3
+        assert len(environment.provider.calls) == 1
+        assert _receipt_count(engine, proposal.proposal_id) == 0
+        assert _result_count(engine, proposal.proposal_id) == 0
+        staged, claim, _unused_receipt = await _load_finished_state_allowing_missing_receipt(
+            environment.factory,
+            environment.proposals,
+            proposal.proposal_id,
+        )
+        assert staged.status == "pending"
+        assert staged.execution_receipt_id is None
+        assert claim.state == "ambiguous"
+        assert claim.receipt_id is None
     finally:
         await environment.factory.aclose()

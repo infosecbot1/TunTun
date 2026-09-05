@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from types import MappingProxyType
+from typing import cast
 from uuid import UUID, uuid4
 
 import pytest
@@ -20,11 +22,13 @@ from tuntun_core.services.actions.claims import ActionExecutionClaim
 from tuntun_core.services.actions.executor import (
     ActionExecutionLocks,
     ActionMutationCoordinator,
+    ExternalActionCompletion,
     PreparedExternalExecution,
 )
 from tuntun_core.services.actions.proposals import StagedActionProposal
 from tuntun_core.services.actions.provider_registry import ActionProviderRegistration
 from tuntun_core.services.actions.receipts import ActionReceiptValidator
+from tuntun_core.services.data_lifecycle.export import ActionResult
 
 _NOW = datetime(2026, 9, 4, 21, 0, tzinfo=UTC)
 
@@ -108,19 +112,44 @@ def _receipt(proposal: StagedActionProposal) -> ActionReceipt:
     )
 
 
+def _result(
+    proposal: StagedActionProposal,
+    auth: AuthContext,
+    receipt: ActionReceipt,
+) -> ActionResult:
+    return ActionResult(
+        proposal_id=proposal.proposal_id,
+        idempotency_key=proposal.validated.draft.idempotency_key,
+        subject_id=auth.subject_id,
+        grant_id=auth.grant_id,
+        receipt_id=receipt.receipt_id,
+        receipt=receipt,
+        media_type="application/json",
+        cache_control="no-store",
+        document=MappingProxyType({"observed": "reachy-ok"}),
+        expires_at=receipt.occurred_at + timedelta(minutes=10),
+        filename="reachy-result.json",
+    )
+
+
 @dataclass
 class _State:
     proposal: StagedActionProposal
     auth: AuthContext
     claim: ActionExecutionClaim
     provider_receipt: ActionReceipt
+    provider_result: ActionResult | None = None
     stored_receipt: ActionReceipt | None = None
+    published_result: ActionResult | None = None
     commits: int = 0
     provider_error: BaseException | None = None
     commit_error_at: int | None = None
     auth_error: BaseException | None = None
     proposal_error: BaseException | None = None
     sent_committed: bool = False
+    failure_at: str | None = None
+    failure_observed: list[str] = field(default_factory=list)
+    transactional_events: list[str] = field(default_factory=list)
 
 
 class _Claims:
@@ -143,6 +172,7 @@ class _Claims:
     async def mark_sent(self, claim_id: UUID, now: datetime) -> ActionExecutionClaim:
         current = await self.lock(claim_id)
         self.mark_sent_calls += 1
+        self._state.transactional_events.append("claim_sent")
         self._state.claim = replace(current, state="sent", sent_at=now)
         return self._state.claim
 
@@ -155,6 +185,7 @@ class _Claims:
         self.mark_ambiguous_calls += 1
         if current.state == "ambiguous":
             return current, False
+        self._state.transactional_events.append("claim_ambiguous")
         self._state.claim = replace(current, state="ambiguous", finished_at=now)
         return self._state.claim, True
 
@@ -166,6 +197,10 @@ class _Claims:
     ) -> ActionExecutionClaim:
         current = await self.lock(claim_id)
         self.mark_succeeded_calls += 1
+        if self._state.failure_at == "claim":
+            self._state.failure_observed.append("claim")
+            raise RuntimeError("injected_claim_failure")
+        self._state.transactional_events.append("claim_succeeded")
         self._state.claim = replace(
             current,
             state="succeeded",
@@ -204,8 +239,39 @@ class _Receipts:
     async def add_or_get_exact(self, receipt: ActionReceipt) -> tuple[ActionReceipt, bool]:
         if self._state.stored_receipt is not None:
             return self._state.stored_receipt, False
+        if self._state.failure_at == "receipt":
+            self._state.failure_observed.append("receipt")
+            raise RuntimeError("injected_receipt_failure")
+        self._state.transactional_events.append("receipt")
         self._state.stored_receipt = receipt
         return receipt, True
+
+
+class _Results:
+    def __init__(self, state: _State) -> None:
+        self._state = state
+
+    async def publish_once_in_uow(self, result: ActionResult) -> ActionResult:
+        if self._state.failure_at == "result":
+            self._state.failure_observed.append("result")
+            raise RuntimeError("injected_result_failure")
+        assert self._state.stored_receipt == result.receipt
+        assert self._state.claim.state == "succeeded"
+        assert self._state.proposal.status == "executed"
+        assert self._state.transactional_events[-4:] == [
+            "receipt",
+            "claim_succeeded",
+            "proposal_executed",
+            "receipt_audit",
+        ]
+        published = replace(
+            result,
+            token="unit-result-token-0000000000000",
+            content_disposition='attachment; filename="reachy-result.json"',
+        )
+        self._state.transactional_events.append("result_published")
+        self._state.published_result = published
+        return published
 
 
 class _ProposalRows:
@@ -214,6 +280,10 @@ class _ProposalRows:
 
     async def mark_executed(self, proposal_id: UUID, receipt_id: UUID) -> object:
         assert proposal_id == self._state.proposal.proposal_id
+        if self._state.failure_at == "proposal":
+            self._state.failure_observed.append("proposal")
+            raise RuntimeError("injected_proposal_failure")
+        self._state.transactional_events.append("proposal_executed")
         self._state.proposal = replace(
             self._state.proposal,
             status="executed",
@@ -228,6 +298,7 @@ class _Uow:
         self.action_execution_claims = _Claims(state)
         self.action_receipts = _Receipts(state)
         self.action_proposals = _ProposalRows(state)
+        self.action_results = _Results(state)
         self.committed = False
 
     async def commit(self) -> None:
@@ -243,13 +314,44 @@ class _OpenedUow:
     def __init__(self, scope: _Scope) -> None:
         self._scope = scope
         self.uow: _Uow | None = None
+        self._snapshot: (
+            tuple[
+                StagedActionProposal,
+                ActionExecutionClaim,
+                ActionReceipt | None,
+                ActionResult | None,
+                bool,
+                int,
+            ]
+            | None
+        ) = None
 
     async def __aenter__(self) -> _Uow:
+        state = self._scope.state
+        self._snapshot = (
+            state.proposal,
+            state.claim,
+            state.stored_receipt,
+            state.published_result,
+            state.sent_committed,
+            len(state.transactional_events),
+        )
         self.uow = _Uow(self._scope.state)
         self._scope.opened.append(self.uow)
         return self.uow
 
     async def __aexit__(self, *args: object) -> bool:
+        if self.uow is not None and not self.uow.committed and self._snapshot is not None:
+            state = self._scope.state
+            (
+                state.proposal,
+                state.claim,
+                state.stored_receipt,
+                state.published_result,
+                state.sent_committed,
+                event_count,
+            ) = self._snapshot
+            del state.transactional_events[event_count:]
         return False
 
 
@@ -334,12 +436,17 @@ class _Provider:
         self,
         proposal: ValidatedActionProposal,
         auth: AuthContext,
-    ) -> ActionReceipt:
+    ) -> ActionReceipt | ExternalActionCompletion:
         assert self.state.sent_committed
         assert self.state.claim.state in {"sent", "ambiguous"}
         self.calls.append((proposal, auth))
         if self.state.provider_error is not None:
             raise self.state.provider_error
+        if self.state.provider_result is not None:
+            return ExternalActionCompletion(
+                receipt=self.state.provider_receipt,
+                result=self.state.provider_result,
+            )
         return self.state.provider_receipt
 
 
@@ -449,6 +556,18 @@ class _Audit:
     async def append(self, uow: object, draft: object) -> None:
         if self.error is not None:
             raise self.error
+        if isinstance(draft, tuple) and draft and draft[0] == "claim":
+            state = getattr(uow, "_state", None)
+            if type(state) is _State and len(draft) > 1:
+                state.transactional_events.append(f"claim_audit:{draft[1]}")
+            self.calls.append((uow, draft))
+            return
+        state = getattr(uow, "_state", None)
+        if type(state) is _State:
+            if state.failure_at == "audit":
+                state.failure_observed.append("audit")
+                raise RuntimeError("injected_audit_failure")
+            state.transactional_events.append("receipt_audit")
         self.calls.append((uow, draft))
 
 
@@ -540,6 +659,84 @@ async def test_external_execute_commits_sent_marker_before_provider_io() -> None
     assert locks.keys == [state.proposal.proposal_id, state.claim.claim_id]
     assert [transition for transition, *_rest in claim_audits.calls] == ["sent"]
     assert len(audit.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_result_completion_publishes_after_final_receipt_claim_proposal_and_audit() -> None:
+    state, _scope, provider, _executor, _claim_audits, _audit, _locks, coordinator = _environment()
+    state.provider_result = _result(state.proposal, state.auth, state.provider_receipt)
+    grant_id = state.auth.grant_id
+    assert grant_id is not None
+
+    receipt = await coordinator.execute(state.proposal.proposal_id, grant_id)
+
+    assert receipt == state.provider_receipt
+    assert len(provider.calls) == 1
+    assert state.published_result is not None
+    assert state.published_result.receipt == receipt
+    assert state.published_result.token == "unit-result-token-0000000000000"
+    assert state.claim.state == "succeeded"
+    assert state.proposal.status == "executed"
+    assert state.transactional_events[-5:] == [
+        "receipt",
+        "claim_succeeded",
+        "proposal_executed",
+        "receipt_audit",
+        "result_published",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_at", ("receipt", "claim", "proposal", "audit", "result"))
+async def test_result_completion_failures_roll_back_result_and_terminal_action_state(
+    failure_at: str,
+) -> None:
+    state, _scope, provider, _executor, _claim_audits, _audit, _locks, coordinator = _environment()
+    state.provider_result = _result(state.proposal, state.auth, state.provider_receipt)
+    state.failure_at = failure_at
+
+    with pytest.raises(PermissionError, match="execution_ambiguous_requires_reconciliation"):
+        await coordinator.complete_post_commit(state.claim.claim_id)
+
+    assert state.failure_observed == [failure_at]
+    assert len(provider.calls) == 1
+    assert state.stored_receipt is None
+    assert state.published_result is None
+    assert state.proposal.status == "pending"
+    assert state.proposal.execution_receipt_id is None
+    assert state.claim.state == "ambiguous"
+    assert state.claim.receipt_id is None
+    assert "result_published" not in state.transactional_events
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mutate",
+    (
+        lambda result: replace(result, subject_id=uuid4()),
+        lambda result: replace(result, grant_id=uuid4()),
+        lambda result: replace(result, media_type="text/plain"),
+        lambda result: replace(result, expires_at=result.expires_at + timedelta(seconds=1)),
+        lambda result: replace(result, filename=f"{'x' * 129}.json"),
+        lambda result: replace(result, document={"mutable": "not-allowed"}),
+        lambda result: replace(result, token="prepublished-token"),
+    ),
+)
+async def test_result_completion_requires_exact_bounded_draft_before_publication(
+    mutate: object,
+) -> None:
+    state, _scope, provider, _executor, _claim_audits, _audit, _locks, coordinator = _environment()
+    valid = _result(state.proposal, state.auth, state.provider_receipt)
+    state.provider_result = cast(Callable[[ActionResult], ActionResult], mutate)(valid)
+
+    with pytest.raises(PermissionError, match="execution_ambiguous_requires_reconciliation"):
+        await coordinator.complete_post_commit(state.claim.claim_id)
+
+    assert len(provider.calls) == 1
+    assert state.stored_receipt is None
+    assert state.published_result is None
+    assert state.proposal.status == "pending"
+    assert state.claim.state == "ambiguous"
 
 
 @pytest.mark.asyncio

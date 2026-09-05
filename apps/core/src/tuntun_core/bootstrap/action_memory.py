@@ -31,6 +31,7 @@ from tuntun_core.adapters.sqlcipher.data_lifecycle import (
     SqlProfileDeletionJobRepository,
     SqlProfileExportSource,
     SqlProfileSessionRevocations,
+    action_result_repository_facades,
 )
 from tuntun_core.adapters.sqlcipher.local_memory import (
     LocalMemoryProposalService,
@@ -415,6 +416,7 @@ def build_sqlcipher_action_memory_runtime(
     action_provider_registry = ActionProviderRegistry()
     action_policy_requests = ActionPolicyRequestFactory(policy_registry, binding_verifier)
     action_results = SqlOneTimeActionResultStore(async_uow_factory, clock=clock)
+    async_uow_factory.register_repository_facades(action_result_repository_facades(action_results))
     action_executor = ActionExecutor(
         policy=cast(Any, identity_services.policy),
         policy_requests=action_policy_requests,

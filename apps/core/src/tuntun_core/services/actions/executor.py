@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import hmac
-from collections.abc import AsyncIterator
+import json
+from collections.abc import AsyncIterator, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
+from types import MappingProxyType
 from typing import Protocol, cast
 from uuid import UUID
 
@@ -13,12 +15,19 @@ from pydantic import ValidationError
 from tuntun_contracts.actions import ActionBinding, ActionReceipt, ValidatedActionProposal
 from tuntun_contracts.base import canonical_bytes
 from tuntun_contracts.policy import AuthContext, PolicyDecision, PolicyEffect
+from tuntun_core.services.data_lifecycle.export import ActionResult
 from tuntun_core.services.transactions.protocols import AsyncUnitOfWorkProtocol
 
 from .claims import ActionExecutionClaim
 from .proposals import StagedActionProposal
 from .provider_registry import ActionProviderRegistration
 from .receipts import ActionReceiptValidator
+
+_EXTERNAL_RESULT_MEDIA_TYPE = "application/json"
+_EXTERNAL_RESULT_TTL = timedelta(minutes=10)
+_MAX_EXTERNAL_RESULT_DOCUMENT_BYTES = 16_384
+_MAX_EXTERNAL_RESULT_FILENAME_CHARS = 128
+_MAPPING_PROXY_TYPE: type[object] = type(MappingProxyType({}))
 
 
 class _ClockPort(Protocol):
@@ -160,6 +169,10 @@ class _ActionExecutionClaimRepositoryPort(Protocol):
     ) -> ActionExecutionClaim: ...
 
 
+class _ActionResultRepositoryPort(Protocol):
+    async def publish_once_in_uow(self, result: ActionResult) -> ActionResult: ...
+
+
 class _ActionUnitOfWorkPort(Protocol):
     @property
     def action_receipts(self) -> _ActionReceiptRepositoryPort: ...
@@ -286,6 +299,18 @@ class PreparedExternalExecution:
             raise ValueError("prepared external execution provider name is invalid")
         if type(self.claim_created) is not bool:
             raise TypeError("prepared external execution creation flag must be an exact bool")
+
+
+@dataclass(frozen=True, slots=True)
+class ExternalActionCompletion:
+    receipt: ActionReceipt
+    result: ActionResult | None = None
+
+    def __post_init__(self) -> None:
+        if type(self.receipt) is not ActionReceipt:
+            raise TypeError("external action completion receipt must be exact")
+        if self.result is not None and type(self.result) is not ActionResult:
+            raise TypeError("external action completion result must be exact when present")
 
 
 class ActionMutationCoordinatorPort(Protocol):
@@ -635,7 +660,7 @@ class ActionMutationCoordinator:
                         prepared,
                         proposal,
                         auth,
-                        durable_receipt,
+                        ExternalActionCompletion(receipt=durable_receipt),
                     )
                     await uow.commit()
                     return finalized
@@ -667,8 +692,9 @@ class ActionMutationCoordinator:
                 raise PermissionError("action_provider_registration_changed")
             try:
                 candidate = await execute(proposal.validated, auth)
-                receipt = self._executor.require_exact_receipt(
+                completion = self._require_external_completion(
                     proposal.validated,
+                    auth,
                     candidate,
                 )
             except BaseException as error:
@@ -680,7 +706,7 @@ class ActionMutationCoordinator:
                 )
                 self._raise_ambiguous(error)
             try:
-                return await self._finalize_external(prepared, proposal, auth, receipt)
+                return await self._finalize_external(prepared, proposal, auth, completion)
             except BaseException as error:
                 await self._record_ambiguous_after_send(
                     prepared,
@@ -737,7 +763,7 @@ class ActionMutationCoordinator:
             prepared,
             proposal,
             auth,
-            receipt,
+            ExternalActionCompletion(receipt=receipt),
         )
 
     async def execute_in_uow(
@@ -911,7 +937,7 @@ class ActionMutationCoordinator:
         prepared: PreparedExternalExecution,
         proposal: StagedActionProposal,
         auth: AuthContext,
-        receipt: ActionReceipt,
+        completion: ExternalActionCompletion,
     ) -> ActionReceipt:
         if self._scope is None:
             raise RuntimeError("action mutation scope is not configured")
@@ -921,7 +947,7 @@ class ActionMutationCoordinator:
                 prepared,
                 proposal,
                 auth,
-                receipt,
+                completion,
             )
             await uow.commit()
             return exact_stored
@@ -932,7 +958,7 @@ class ActionMutationCoordinator:
         prepared: PreparedExternalExecution,
         proposal: StagedActionProposal,
         auth: AuthContext,
-        receipt: ActionReceipt,
+        completion: ExternalActionCompletion,
     ) -> ActionReceipt:
         claim = self._require_exact_claim(
             await uow.action_execution_claims.lock(prepared.claim_id),
@@ -945,8 +971,17 @@ class ActionMutationCoordinator:
             raise PermissionError("external_execution_claim_state_invalid")
         exact_receipt = self._executor.require_exact_receipt(
             proposal.validated,
-            receipt,
+            completion.receipt,
         )
+        result = None
+        if completion.result is not None:
+            result = self._require_external_result(
+                proposal.validated,
+                auth,
+                exact_receipt,
+                completion.result,
+                require_published=False,
+            )
         stored, _created = await uow.action_receipts.add_or_get_exact(exact_receipt)
         exact_stored = self._executor.require_exact_receipt(
             proposal.validated,
@@ -973,6 +1008,15 @@ class ActionMutationCoordinator:
             uow,
             self._receipt_audits.to_audit_draft(exact_stored, auth),
         )
+        if result is not None:
+            published = await _action_results_in_uow(uow).publish_once_in_uow(result)
+            self._require_external_result(
+                proposal.validated,
+                auth,
+                exact_stored,
+                published,
+                require_published=True,
+            )
         return exact_stored
 
     async def _record_ambiguous_after_send(
@@ -1026,6 +1070,75 @@ class ActionMutationCoordinator:
                 )
 
     @staticmethod
+    def _require_external_completion(
+        proposal: ValidatedActionProposal,
+        auth: AuthContext,
+        candidate: object,
+    ) -> ExternalActionCompletion:
+        if type(candidate) is ActionReceipt:
+            return ExternalActionCompletion(
+                receipt=candidate,
+            )
+        if type(candidate) is not ExternalActionCompletion:
+            raise PermissionError("action_execution_result_invalid")
+        if candidate.result is not None:
+            ActionMutationCoordinator._require_external_result(
+                proposal,
+                auth,
+                candidate.receipt,
+                candidate.result,
+                require_published=False,
+            )
+        return candidate
+
+    @staticmethod
+    def _require_external_result(
+        proposal: ValidatedActionProposal,
+        auth: AuthContext,
+        receipt: ActionReceipt,
+        result: object,
+        *,
+        require_published: bool,
+    ) -> ActionResult:
+        if type(proposal) is not ValidatedActionProposal or type(auth) is not AuthContext:
+            raise PermissionError("validated_action_and_auth_required")
+        if type(receipt) is not ActionReceipt or type(result) is not ActionResult:
+            raise PermissionError("action_result_binding_mismatch")
+        if (
+            result.proposal_id != proposal.draft.proposal_id
+            or result.idempotency_key != proposal.draft.idempotency_key
+            or result.subject_id != auth.subject_id
+            or result.grant_id != auth.grant_id
+            or result.receipt_id != receipt.receipt_id
+            or result.receipt != receipt
+            or result.memory_id is not None
+            or result.memory_version is not None
+            or result.profile_id is not None
+        ):
+            raise PermissionError("action_result_binding_mismatch")
+        if (
+            result.media_type != _EXTERNAL_RESULT_MEDIA_TYPE
+            or result.cache_control != "no-store"
+            or result.expires_at != receipt.occurred_at + _EXTERNAL_RESULT_TTL
+            or type(result.filename) is not str
+            or not 1 <= len(result.filename) <= _MAX_EXTERNAL_RESULT_FILENAME_CHARS
+        ):
+            raise PermissionError("action_result_binding_mismatch")
+        _require_external_result_document(result.document, require_immutable=not require_published)
+        if require_published and (
+            type(result.token) is not str
+            or not result.token
+            or type(result.content_disposition) is not str
+            or not result.content_disposition
+        ):
+            raise PermissionError("action_result_token_invalid")
+        if not require_published and (
+            result.token is not None or result.content_disposition is not None
+        ):
+            raise PermissionError("action_result_token_invalid")
+        return result
+
+    @staticmethod
     def _raise_ambiguous(error: BaseException) -> None:
         if isinstance(error, (asyncio.CancelledError, KeyboardInterrupt, SystemExit)):
             raise error
@@ -1050,3 +1163,69 @@ class ActionMutationCoordinator:
         ):
             raise PermissionError("action_execution_claim_state_invalid")
         return claim
+
+
+def _action_results_in_uow(uow: _ActionUnitOfWorkPort) -> _ActionResultRepositoryPort:
+    repository = getattr(uow, "action_results", None)
+    publish = getattr(repository, "publish_once_in_uow", None)
+    if repository is None or not callable(publish):
+        raise PermissionError("action_result_repository_required")
+    return cast(_ActionResultRepositoryPort, repository)
+
+
+def _require_external_result_document(
+    document: object,
+    *,
+    require_immutable: bool,
+) -> None:
+    if require_immutable and not _is_immutable_json_value(document):
+        raise PermissionError("action_result_document_mismatch")
+    ready = _plain_json_value(document)
+    if not isinstance(ready, dict):
+        raise PermissionError("action_result_document_mismatch")
+    try:
+        encoded = json.dumps(
+            ready,
+            allow_nan=False,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise PermissionError("action_result_document_mismatch") from exc
+    if len(encoded) > _MAX_EXTERNAL_RESULT_DOCUMENT_BYTES:
+        raise PermissionError("action_result_document_mismatch")
+
+
+def _plain_json_value(value: object) -> object:
+    if type(value) in {str, int, float, bool} or value is None:
+        return value
+    if isinstance(value, MappingProxyType):
+        return {
+            key: _plain_json_value(item) for key, item in cast(Mapping[str, object], value).items()
+        }
+    if isinstance(value, dict):
+        result: dict[str, object] = {}
+        for key, item in value.items():
+            if type(key) is not str:
+                raise TypeError("action result document keys must be text")
+            result[key] = _plain_json_value(item)
+        return result
+    if type(value) is tuple:
+        return [_plain_json_value(item) for item in cast(tuple[object, ...], value)]
+    if type(value) is list:
+        return [_plain_json_value(item) for item in cast(list[object], value)]
+    raise TypeError("action result document must be JSON compatible")
+
+
+def _is_immutable_json_value(value: object) -> bool:
+    if type(value) in {str, int, float, bool} or value is None:
+        return True
+    if type(value) is not _MAPPING_PROXY_TYPE and type(value) is not tuple:
+        return False
+    if type(value) is _MAPPING_PROXY_TYPE:
+        for key, item in cast(Mapping[object, object], value).items():
+            if type(key) is not str or not _is_immutable_json_value(item):
+                return False
+        return True
+    return all(_is_immutable_json_value(item) for item in cast(tuple[object, ...], value))

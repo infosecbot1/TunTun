@@ -40,7 +40,7 @@ from tuntun_core.services.data_lifecycle.export import (
 from tuntun_core.services.identity.subject_revocation import SubjectAuthorityRevocationCascade
 from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
 from tuntun_core.services.transactions.identity_uow import IdentityUnitOfWork
-from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
+from tuntun_core.services.transactions.protocols import AsyncUnitOfWorkProtocol, UnitOfWorkProtocol
 
 _PROFILE_DELETION_OPERATION = "profile.delete"
 _PROFILE_DELETION_JOB_NAMESPACE = uuid5(
@@ -61,6 +61,24 @@ _PROFILE_DELETION_TIMER_CANCEL_NAMESPACE = uuid5(
 )
 _DELETION_JOB_TTL = timedelta(days=30)
 _DeletionJobSnapshot = tuple[str, str, DeletionJobState]
+
+
+class _FacadeFactory:
+    def __init__(self, factory: Callable[[AsyncUnitOfWorkProtocol], object]) -> None:
+        self._factory = factory
+
+    def bind(self, uow: object) -> object:
+        return self._factory(cast(AsyncUnitOfWorkProtocol, uow))
+
+
+def action_result_repository_facades(
+    action_results: SqlOneTimeActionResultStore,
+) -> Mapping[str, _FacadeFactory]:
+    if type(action_results) is not SqlOneTimeActionResultStore:
+        raise TypeError("action result store must be exact")
+    return {
+        "action_results": _FacadeFactory(lambda uow: SqlActionResultRepository(uow, action_results))
+    }
 
 
 class _RowMappingSource(Protocol):
@@ -172,6 +190,7 @@ def _json_ready(value: object) -> object:
 def _json_dumps(value: object) -> str:
     return json.dumps(
         _json_ready(value),
+        allow_nan=False,
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),
@@ -376,9 +395,37 @@ class SqlOneTimeActionResultStore:
                             result=published,
                             token=token,
                             now_text=now_text,
+                            require_exact_replay=False,
                         )
                     )
                     await uow.commit()
+                return _action_result_from_row(row)
+            except SqlAlchemyIntegrityError as exc:
+                if not self._is_token_collision(exc):
+                    raise
+        raise RuntimeError("action_result_token_collision")
+
+    async def publish_once_in_uow(
+        self,
+        uow: AsyncUnitOfWorkProtocol,
+        result: ActionResult,
+    ) -> ActionResult:
+        if not isinstance(uow, AsyncUnitOfWorkProtocol):
+            raise TypeError("action result unit of work is invalid")
+        published = self._prepare_result_for_storage(result)
+        for _attempt in range(8):
+            token = self._new_token()
+            now_text = utc_storage(self._clock.now())
+            try:
+                row = await uow.run_sync(
+                    partial(
+                        self._publish_once_in_tx,
+                        result=published,
+                        token=token,
+                        now_text=now_text,
+                        require_exact_replay=True,
+                    )
+                )
                 return _action_result_from_row(row)
             except SqlAlchemyIntegrityError as exc:
                 if not self._is_token_collision(exc):
@@ -482,6 +529,7 @@ class SqlOneTimeActionResultStore:
         *,
         token: str,
         now_text: str,
+        require_exact_replay: bool,
     ) -> Mapping[str, object]:
         receipt = result.receipt
         receipt_id = result.receipt_id
@@ -498,6 +546,8 @@ class SqlOneTimeActionResultStore:
             if row["state"] != "available":
                 raise PermissionError(f"action_result_{row['state']}")
             self._require_same_result_key(row, result)
+            if require_exact_replay:
+                self._require_same_exact_result(row, result)
             tx.exec_driver_sql(
                 "UPDATE lifecycle_action_results SET last_seen_at=? WHERE proposal_id=?",
                 (now_text, str(result.proposal_id)),
@@ -725,6 +775,39 @@ class SqlOneTimeActionResultStore:
             raise PermissionError("action_result_grant_mismatch")
 
     @staticmethod
+    def _require_same_exact_result(row: Mapping[str, object], result: ActionResult) -> None:
+        SqlOneTimeActionResultStore._require_same_result_key(row, result)
+        stored_receipt = _receipt_from_action_result_row(row)
+        if result.receipt is None or stored_receipt != result.receipt:
+            raise PermissionError("action_result_receipt_mismatch")
+        if (
+            _uuid_field(row["receipt_id"], "action result row corrupt") != result.receipt_id
+            or _uuid_field(row["result_id"], "action result row corrupt") != result.result_id
+            or _optional_uuid_value(row["memory_id"], "action result row corrupt")
+            != result.memory_id
+            or _optional_int_value(row["memory_version"], "action result row corrupt")
+            != result.memory_version
+            or _optional_uuid_value(row["profile_id"], "action result row corrupt")
+            != result.profile_id
+        ):
+            raise PermissionError("action_result_binding_mismatch")
+        if (
+            _text_field(row["media_type"], "action result row corrupt", maximum=128)
+            != result.media_type
+            or _text_field(row["cache_control"], "action result row corrupt", maximum=32)
+            != result.cache_control
+            or _text_field(row["filename"], "action result row corrupt", maximum=128)
+            != result.filename
+            or _text_field(row["content_disposition"], "action result row corrupt", maximum=180)
+            != result.content_disposition
+            or _text_field(row["expires_at"], "action result row corrupt", maximum=27)
+            != utc_storage(result.expires_at)
+            or _json_dumps(_json_object(row["document_json"], "action result row corrupt"))
+            != _json_dumps(result.document)
+        ):
+            raise PermissionError("action_result_binding_mismatch")
+
+    @staticmethod
     def _require_receipt_and_auth(
         row: Mapping[str, object],
         receipt: ActionReceipt,
@@ -753,6 +836,23 @@ class SqlOneTimeActionResultStore:
     def _is_token_collision(error: SqlAlchemyIntegrityError) -> bool:
         original = getattr(error, "orig", error)
         return "lifecycle_action_results.token_sha256" in str(original)
+
+
+class SqlActionResultRepository:
+    def __init__(
+        self,
+        uow: AsyncUnitOfWorkProtocol,
+        action_results: SqlOneTimeActionResultStore,
+    ) -> None:
+        if not isinstance(uow, AsyncUnitOfWorkProtocol):
+            raise TypeError("action result unit of work is invalid")
+        if type(action_results) is not SqlOneTimeActionResultStore:
+            raise TypeError("action result store must be exact")
+        self._uow = uow
+        self._action_results = action_results
+
+    async def publish_once_in_uow(self, result: ActionResult) -> ActionResult:
+        return await self._action_results.publish_once_in_uow(self._uow, result)
 
 
 def _mark_deletion_job_tombstone_pending(
@@ -1595,6 +1695,7 @@ class SqlDatabaseMaintenance:
 __all__ = [
     "SqlDatabaseMaintenance",
     "SqlManagedBackupCatalog",
+    "SqlActionResultRepository",
     "SqlMemoryBodyDecryptor",
     "SqlMemoryExportProjectionPolicy",
     "SqlOneTimeActionResultStore",
@@ -1602,4 +1703,5 @@ __all__ = [
     "SqlProfileDeletionJobRepository",
     "SqlProfileExportSource",
     "SqlProfileSessionRevocations",
+    "action_result_repository_facades",
 ]

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import inspect
+import json
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
+from datetime import timedelta
 from types import MappingProxyType
 from typing import Literal, Protocol, cast, get_args
 from uuid import UUID
@@ -27,6 +29,7 @@ from tuntun_contracts.actions import (
     ValidatedActionProposal,
 )
 from tuntun_contracts.policy import AuthContext
+from tuntun_core.services.actions.executor import ExternalActionCompletion
 from tuntun_core.services.actions.parameter_binding import (
     ActionBindingVerifier,
     ActionParameterBindingVerifier,
@@ -36,10 +39,14 @@ from tuntun_core.services.actions.provider_registry import (
     ActionProviderRegistry,
 )
 from tuntun_core.services.actions.receipts import ActionReceiptValidator
-from tuntun_core.services.data_lifecycle.export import LifecycleExternalActionProvider
+from tuntun_core.services.data_lifecycle.export import ActionResult, LifecycleExternalActionProvider
 
 LIFECYCLE_EXTERNAL_ACTIONS = LifecycleExternalActionProvider.action_names
 EXTERNAL_SERVICE_ACTIONS = PHASE1_EXTERNAL_POST_COMMIT_ACTIONS - LIFECYCLE_EXTERNAL_ACTIONS
+_EXTERNAL_RESULT_TTL = timedelta(minutes=10)
+_EXTERNAL_RESULT_MEDIA_TYPE = "application/json"
+_MAX_EXTERNAL_RESULT_DOCUMENT_BYTES = 16_384
+_MAX_EXTERNAL_RESULT_FILENAME_CHARS = 128
 
 if not LIFECYCLE_EXTERNAL_ACTIONS <= PHASE1_EXTERNAL_POST_COMMIT_ACTIONS:
     raise RuntimeError("lifecycle external actions differ from the Phase 1 partition")
@@ -100,9 +107,12 @@ class ExternalActionOutput:
             raise ValueError("external action output reason code is invalid")
         if self.result_document is not None and not isinstance(self.result_document, Mapping):
             raise TypeError("external action result document must be a mapping")
-        if type(self.result_media_type) is not str or not self.result_media_type:
+        if self.result_media_type != _EXTERNAL_RESULT_MEDIA_TYPE:
             raise ValueError("external action result media type is invalid")
-        if type(self.result_filename) is not str or not self.result_filename:
+        if (
+            type(self.result_filename) is not str
+            or not 1 <= len(self.result_filename) <= _MAX_EXTERNAL_RESULT_FILENAME_CHARS
+        ):
             raise ValueError("external action result filename is invalid")
 
 
@@ -265,7 +275,7 @@ class ExternalServiceActionProvider:
         self,
         proposal: ValidatedActionProposal,
         auth: AuthContext,
-    ) -> ActionReceipt:
+    ) -> ActionReceipt | ExternalActionCompletion:
         closed = self._require_closed_operation(proposal)
         self._require_exact_auth(closed, auth)
         draft = closed.draft
@@ -276,9 +286,12 @@ class ExternalServiceActionProvider:
         output = await handler.execute(command, auth)
         if type(output) is not ExternalActionOutput:
             raise PermissionError("external_action_output_mismatch")
-        if output.result_document is not None:
-            raise PermissionError("external_action_result_finalizer_required")
         receipt = self._receipt_for_output(closed, output)
+        if output.result_document is not None:
+            return ExternalActionCompletion(
+                receipt=receipt,
+                result=self._result_for_output(closed, auth, receipt, output),
+            )
         return receipt
 
     def _receipt_for_output(
@@ -297,6 +310,32 @@ class ExternalServiceActionProvider:
             resource_scope=proposal.resource_scope,
             resource_id=proposal.draft.resource_id,
             idempotency_key=proposal.draft.idempotency_key,
+        )
+
+    def _result_for_output(
+        self,
+        proposal: ValidatedActionProposal,
+        auth: AuthContext,
+        receipt: ActionReceipt,
+        output: ExternalActionOutput,
+    ) -> ActionResult:
+        if type(auth.subject_id) is not UUID or type(auth.grant_id) is not UUID:
+            raise PermissionError("auth_context_mismatch")
+        if output.result_document is None:
+            raise PermissionError("external_action_result_document_required")
+        document = _result_document_snapshot(output.result_document)
+        return ActionResult(
+            proposal_id=proposal.draft.proposal_id,
+            idempotency_key=proposal.draft.idempotency_key,
+            subject_id=auth.subject_id,
+            grant_id=auth.grant_id,
+            receipt_id=receipt.receipt_id,
+            receipt=receipt,
+            media_type=_EXTERNAL_RESULT_MEDIA_TYPE,
+            cache_control="no-store",
+            document=document,
+            expires_at=receipt.occurred_at + _EXTERNAL_RESULT_TTL,
+            filename=output.result_filename,
         )
 
     def _require_exact_auth(
@@ -612,6 +651,50 @@ def _is_async_callable(value: object) -> bool:
 def _resource_scope(draft: ActionDraftBase) -> str:
     suffix = "singleton" if draft.resource_id is None else str(draft.resource_id)
     return f"{draft.resource_type}:{suffix}"
+
+
+def _result_document_snapshot(document: Mapping[str, object]) -> Mapping[str, object]:
+    plain = _plain_json_value(document)
+    if not isinstance(plain, dict):
+        raise TypeError("external action result document must be a JSON object")
+    try:
+        encoded = json.dumps(
+            plain,
+            allow_nan=False,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise TypeError("external action result document must be JSON compatible") from exc
+    if len(encoded) > _MAX_EXTERNAL_RESULT_DOCUMENT_BYTES:
+        raise ValueError("external action result document is too large")
+    return cast(Mapping[str, object], _freeze_json_value(plain))
+
+
+def _plain_json_value(value: object) -> object:
+    if type(value) in {str, int, float, bool} or value is None:
+        return value
+    if isinstance(value, Mapping):
+        result: dict[str, object] = {}
+        for key, item in value.items():
+            if type(key) is not str:
+                raise TypeError("external action result document keys must be text")
+            result[key] = _plain_json_value(item)
+        return result
+    if type(value) is tuple:
+        return [_plain_json_value(item) for item in cast(tuple[object, ...], value)]
+    if type(value) is list:
+        return [_plain_json_value(item) for item in cast(list[object], value)]
+    raise TypeError("external action result document must be JSON compatible")
+
+
+def _freeze_json_value(value: object) -> object:
+    if isinstance(value, Mapping):
+        return MappingProxyType({key: _freeze_json_value(item) for key, item in value.items()})
+    if type(value) is list:
+        return tuple(_freeze_json_value(item) for item in cast(list[object], value))
+    return value
 
 
 __all__ = [
