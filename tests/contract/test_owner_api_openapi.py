@@ -186,6 +186,32 @@ def test_owner_openapi_models_request_body_query_path_and_response_kinds() -> No
             assert "application/json" in operation["responses"]["200"]["content"]
 
 
+def test_owner_openapi_pins_array_query_serialization() -> None:
+    document = _document()
+    expected_arrays = {
+        "/api/v1/memories": {
+            "consent_health",
+            "kinds",
+            "sensitivity_bands",
+            "states",
+        },
+        "/api/v1/audit": {"categories", "outcomes"},
+    }
+
+    for path, names in expected_arrays.items():
+        operation = document["paths"][path]["get"]
+        parameters = {
+            item["name"]: item
+            for item in operation.get("parameters", [])
+            if item["in"] == "query"
+        }
+        for name in names:
+            parameter = parameters[name]
+            assert parameter["schema"]["type"] == "array"
+            assert parameter["style"] == "form"
+            assert parameter["explode"] is False
+
+
 def test_every_owner_openapi_reference_resolves() -> None:
     document = _document()
     references = tuple(_walk_refs(document))

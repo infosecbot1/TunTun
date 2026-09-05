@@ -816,6 +816,8 @@ paths:
           minItems: 0
           title: Kinds
           type: array
+        style: form
+        explode: false
       - name: states
         in: query
         required: false
@@ -827,6 +829,8 @@ paths:
           minItems: 0
           title: States
           type: array
+        style: form
+        explode: false
       - name: sensitivity_bands
         in: query
         required: false
@@ -838,6 +842,8 @@ paths:
           minItems: 0
           title: Sensitivity Bands
           type: array
+        style: form
+        explode: false
       - name: consent_health
         in: query
         required: false
@@ -849,6 +855,8 @@ paths:
           minItems: 0
           title: Consent Health
           type: array
+        style: form
+        explode: false
       - name: created_after
         in: query
         required: false
@@ -1644,6 +1652,8 @@ paths:
           minItems: 0
           title: Categories
           type: array
+        style: form
+        explode: false
       - name: outcomes
         in: query
         required: false
@@ -1655,6 +1665,8 @@ paths:
           minItems: 0
           title: Outcomes
           type: array
+        style: form
+        explode: false
       - name: occurred_after
         in: query
         required: false

@@ -381,7 +381,7 @@ const MUTATION_PAYLOAD_SPECS = {
   "POST /api/v1/privacy/activate": {
     required: ["reason_code"],
     optional: [],
-    fields: {reason_code: "token"},
+    fields: {reason_code: "privacy_activation_reason"},
   },
   "POST /api/v1/privacy/deactivate": {
     required: [],
@@ -626,6 +626,7 @@ type BodyFieldRule =
   | "json_object"
   | "memory_handle"
   | "pin"
+  | "privacy_activation_reason"
   | "reenrollment_days"
   | "token"
   | "uuid";
@@ -1596,7 +1597,7 @@ function pathSegmentMatchesRule(value: string, rule: PathParameterRule | undefin
   if (rule === "memory_handle") return /^memh_v1_[A-Za-z0-9_]+$/.test(value) && value.length <= 128;
   if (rule === "approval_handle") return /^appr_[A-Za-z0-9_-]{11,123}$/.test(value);
   if (rule === "backup_handle") {
-    return /^backup-[A-Za-z0-9][A-Za-z0-9._-]{0,120}$/.test(value);
+    return /^backh_v1_[A-Za-z0-9_]+$/.test(value) && value.length <= 128;
   }
   if (rule === "one_time_token") return value.length >= 32 && value.length <= 512;
   return false;
@@ -1645,7 +1646,7 @@ function appendQueryValue(
       throw new TuntunClientProtocolError(`query parameter is invalid: ${key}`);
     }
     const normalized = value.map((item) =>
-      requireBoundedQueryString(item, key, spec.itemMaximumLength),
+      requireCanonicalQueryListItem(item, key, spec.itemMaximumLength),
     );
     const unique = new Set(normalized);
     if (unique.size !== normalized.length) {
@@ -1710,6 +1711,18 @@ function appendQueryScalar(
     return;
   }
   throw new TuntunClientProtocolError(`query parameter is invalid: ${key}`);
+}
+
+function requireCanonicalQueryListItem(
+  value: unknown,
+  key: string,
+  maximumLength: number,
+): string {
+  const rendered = requireBoundedQueryString(value, key, maximumLength);
+  if (rendered.includes(",") || rendered.includes("%")) {
+    throw new TuntunClientProtocolError(`query parameter is invalid: ${key}`);
+  }
+  return rendered;
 }
 
 function requireBoundedQueryString(
@@ -1870,7 +1883,8 @@ function requireBodyField(rule: BodyFieldRule, key: string, value: unknown): voi
   if (rule === "backup_handle") {
     if (
       typeof value !== "string" ||
-      !/^backup-[A-Za-z0-9][A-Za-z0-9._-]{0,120}$/.test(value)
+      !/^backh_v1_[A-Za-z0-9_]+$/.test(value) ||
+      value.length > 128
     ) {
       throw new TuntunClientProtocolError(`request body field is invalid: ${key}`);
     }
@@ -1894,6 +1908,12 @@ function requireBodyField(rule: BodyFieldRule, key: string, value: unknown): voi
       value.length > 128 ||
       containsControlCharacter(value)
     ) {
+      throw new TuntunClientProtocolError(`request body field is invalid: ${key}`);
+    }
+    return;
+  }
+  if (rule === "privacy_activation_reason") {
+    if (value !== "owner_console" && value !== "suspected_exposure") {
       throw new TuntunClientProtocolError(`request body field is invalid: ${key}`);
     }
     return;

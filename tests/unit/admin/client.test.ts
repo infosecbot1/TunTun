@@ -20,6 +20,8 @@ const baseOrigin = "http://127.0.0.1:8787";
 const idempotencyKey = "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588b";
 const preparedMutationId = "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588c";
 const stepUpGrantId = "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588d";
+const backupHandle = "backh_v1_backup_0001";
+const backupConfirmationLabel = "backup-safe-label";
 const decoder = new TextDecoder();
 const parserRewrittenOwnerApiPaths = [
   "/api/v1/audit\n",
@@ -690,6 +692,66 @@ describe("TuntunClient", () => {
     expect(proofs.map(({url}) => url)).toEqual(calls.map(({url}) => url));
   });
 
+  it("round-trips BackupView handles in backup routes and rejects confirmation labels", async () => {
+    const calls: LoopbackTransportRequest[] = [];
+    const proofs: LoopbackProofInput[] = [];
+    const client = clientFor(
+      [
+        jsonResponse(200, {state: "verified"}, secondNonce),
+        jsonResponse(200, {state: "restored"}, thirdNonce),
+      ],
+      calls,
+      proofs,
+    );
+    const mutate = client.mutate.bind(client) as unknown as UnsafeMutate;
+
+    await expect(
+      mutate(
+        "POST",
+        "/api/v1/backups/{backup_id}/verify",
+        {path: {backup_id: backupHandle}, body: {}},
+        async () => stepUpGrantId,
+      ),
+    ).resolves.toEqual({state: "verified"});
+    await expect(
+      mutate(
+        "POST",
+        "/api/v1/backups/{backup_id}/restore",
+        {
+          path: {backup_id: backupHandle},
+          body: {exact_label: backupConfirmationLabel},
+        },
+        async () => stepUpGrantId,
+      ),
+    ).resolves.toEqual({state: "restored"});
+
+    expect(calls.map(({url}) => url)).toEqual([
+      `${baseOrigin}/api/v1/backups/${backupHandle}/verify`,
+      `${baseOrigin}/api/v1/backups/${backupHandle}/restore`,
+    ]);
+    expect(proofs.map(({url}) => url)).toEqual(calls.map(({url}) => url));
+
+    const invalidCalls: LoopbackTransportRequest[] = [];
+    const invalidProofs: LoopbackProofInput[] = [];
+    const invalidClient = clientFor(
+      [jsonResponse(200, {state: "unexpected"}, secondNonce)],
+      invalidCalls,
+      invalidProofs,
+    );
+    const invalidMutate = invalidClient.mutate.bind(invalidClient) as unknown as UnsafeMutate;
+
+    await expect(
+      invalidMutate(
+        "POST",
+        "/api/v1/backups/{backup_id}/verify",
+        {path: {backup_id: backupConfirmationLabel}, body: {}},
+        async () => stepUpGrantId,
+      ),
+    ).rejects.toThrow("path parameter is invalid: backup_id");
+    expect(invalidProofs).toEqual([]);
+    expect(invalidCalls).toEqual([]);
+  });
+
   it("rejects path parameter and query escape hatches before signing", async () => {
     const calls: LoopbackTransportRequest[] = [];
     const proofs: LoopbackProofInput[] = [];
@@ -720,6 +782,12 @@ describe("TuntunClient", () => {
     await expect(
       request("GET", "/api/v1/audit", {query: {categories: ["auth", "auth"]}}),
     ).rejects.toThrow("query parameter has duplicate values");
+    await expect(
+      request("GET", "/api/v1/audit", {query: {categories: ["auth,download"]}}),
+    ).rejects.toThrow("query parameter is invalid");
+    await expect(
+      request("GET", "/api/v1/audit", {query: {categories: ["auth%2Cdownload"]}}),
+    ).rejects.toThrow("query parameter is invalid");
     expect(proofs).toEqual([]);
     expect(calls).toEqual([]);
   });
@@ -773,6 +841,11 @@ describe("TuntunClient", () => {
         body: {reason_code: "owner_console", extra: "x"},
       }),
     ).rejects.toThrow("request body field is not generated");
+    await expect(
+      mutate("POST", "/api/v1/privacy/activate", {
+        body: {reason_code: "watchdog"},
+      }),
+    ).rejects.toThrow("request body field is invalid");
     expect(proofs).toEqual([]);
     expect(calls).toEqual([]);
   });

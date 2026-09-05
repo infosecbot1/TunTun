@@ -162,16 +162,21 @@ def _query_parameters(
     if not isinstance(properties, dict) or not isinstance(required, list):
         raise RuntimeError("owner query model schema is invalid")
     required_names = set(required)
-    return [
-        {
+    parameters: list[dict[str, object]] = []
+    for name, field_schema in properties.items():
+        if not isinstance(name, str) or not isinstance(field_schema, dict):
+            continue
+        parameter = {
             "name": name,
             "in": "query",
             "required": name in required_names,
             "schema": deepcopy(field_schema),
         }
-        for name, field_schema in properties.items()
-        if isinstance(name, str) and isinstance(field_schema, dict)
-    ]
+        if field_schema.get("type") == "array":
+            parameter["style"] = "form"
+            parameter["explode"] = False
+        parameters.append(parameter)
+    return parameters
 
 
 def _response_content(target: OwnerApiRouteTarget) -> dict[str, object]:
