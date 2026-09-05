@@ -64,13 +64,12 @@ class AcceptedOperationView(OwnerApiModel):
 
 class OneTimeDownloadView(OwnerApiModel):
     one_time_token: Annotated[str, Field(min_length=32, max_length=512)]
-    expires_in_seconds: Annotated[int, Field(ge=1, le=3_600)]
+    expires_in_seconds: Literal[60]
 
 
 DOMAIN_MUTATION_REQUEST_MODELS: Final[tuple[type[OwnerApiModel], ...]] = (
     BoundMutationRequest,
     BudgetPatchRequest,
-    PreemptivePrivacyMutationRequest,
     PrivacyActivateRequest,
     PrivacyDeactivateRequest,
     ProfileDeleteRequest,

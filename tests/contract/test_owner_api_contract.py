@@ -215,11 +215,15 @@ FORBIDDEN_CLIENT_AUTHORITY_FIELDS = frozenset(
         "expected_pricing_version",
         "expected_profile_version",
         "expected_provider_version",
+        "expected_version",
+        "expected_web_consent_receipt_id",
         "feature_generation",
         "guardian_generation",
         "household_id",
         "intent_commitment",
         "lan_origin_generation",
+        "manifest_sha256",
+        "owner_generation",
         "parameter_commitment",
         "parameters_commitment",
         "policy_version",
@@ -228,10 +232,14 @@ FORBIDDEN_CLIENT_AUTHORITY_FIELDS = frozenset(
         "profile_version",
         "proposal_id",
         "provider_generation",
+        "provider_review_version",
+        "registered_asset_id",
+        "resource_id",
         "resource_scope",
         "session_id",
         "session_version",
         "subject_id",
+        "target_profile_class",
         "turn_id",
     }
 )
@@ -309,12 +317,14 @@ def test_mutation_dto_foundation_requires_idempotency_and_nullable_grant() -> No
     dtos = _dtos_module()
     models = dtos.DOMAIN_MUTATION_REQUEST_MODELS
     assert type(models) is tuple
-    assert {
+    assert set(models) == {
         dtos.BoundMutationRequest,
         dtos.BudgetPatchRequest,
+        dtos.PrivacyActivateRequest,
         dtos.PrivacyDeactivateRequest,
         dtos.ProfileDeleteRequest,
-    } <= set(models)
+    }
+    assert dtos.PreemptivePrivacyMutationRequest not in models
 
     for model in models:
         assert issubclass(model, dtos.OwnerApiModel)
@@ -456,3 +466,15 @@ def test_step_up_and_shared_views_are_minimal_strict_public_dtos() -> None:
         expires_at=issued_at + timedelta(seconds=60),
     )
     assert grant.expires_at > issued_at
+
+    download = dtos.OneTimeDownloadView(
+        one_time_token="x" * 32,
+        expires_in_seconds=60,
+    )
+    assert download.expires_in_seconds == 60
+    for unsafe_expiry_seconds in (1, 59, 61, 600, 3_600):
+        with pytest.raises(ValidationError, match="expires_in_seconds"):
+            dtos.OneTimeDownloadView(
+                one_time_token="x" * 32,
+                expires_in_seconds=unsafe_expiry_seconds,
+            )
