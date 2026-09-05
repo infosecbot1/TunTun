@@ -1068,6 +1068,81 @@ describe("TuntunClient", () => {
     ).rejects.toThrow("response media does not match generated contract");
   });
 
+  it("enforces the generated one-time download token grammar before signing", async () => {
+    const invalidTokens = [
+      ".".repeat(32),
+      "!".repeat(32),
+      "a".repeat(31) + "\u00e9",
+      "a".repeat(31) + " ",
+      "a".repeat(31) + "/",
+      "",
+      "a".repeat(513),
+    ];
+
+    for (const oneTimeToken of invalidTokens) {
+      const calls: LoopbackTransportRequest[] = [];
+      const proofs: LoopbackProofInput[] = [];
+      const client = clientFor([], calls, proofs);
+      const download = (client as unknown as {download: UnsafeDownload}).download.bind(client);
+
+      await expect(
+        (async () =>
+          download("/api/v1/downloads/{one_time_token}", {
+            path: {one_time_token: oneTimeToken},
+          }))(),
+        JSON.stringify(oneTimeToken),
+      ).rejects.toThrow("path parameter is invalid: one_time_token");
+      expect(proofs, JSON.stringify(oneTimeToken)).toEqual([]);
+      expect(calls, JSON.stringify(oneTimeToken)).toEqual([]);
+    }
+
+    const minimumToken = "AZaz09_-".repeat(4);
+    const maximumToken = "A".repeat(510) + "_-";
+    const calls: LoopbackTransportRequest[] = [];
+    const proofs: LoopbackProofInput[] = [];
+    const client = clientFor(
+      [
+        new Response("minimum", {
+          status: 200,
+          headers: {
+            "Content-Type": "application/octet-stream",
+            "DPoP-Nonce": secondNonce,
+          },
+        }),
+        new Response("maximum", {
+          status: 200,
+          headers: {
+            "Content-Type": "application/octet-stream",
+            "DPoP-Nonce": thirdNonce,
+          },
+        }),
+      ],
+      calls,
+      proofs,
+    );
+    const download = (client as unknown as {download: UnsafeDownload}).download.bind(client);
+
+    expect(
+      decoder.decode(
+        await download("/api/v1/downloads/{one_time_token}", {
+          path: {one_time_token: minimumToken},
+        }),
+      ),
+    ).toBe("minimum");
+    expect(
+      decoder.decode(
+        await download("/api/v1/downloads/{one_time_token}", {
+          path: {one_time_token: maximumToken},
+        }),
+      ),
+    ).toBe("maximum");
+    expect(proofs.map(({url}) => url)).toEqual([
+      `${baseOrigin}/api/v1/downloads/${minimumToken}`,
+      `${baseOrigin}/api/v1/downloads/${maximumToken}`,
+    ]);
+    expect(calls.map(({url}) => url)).toEqual(proofs.map(({url}) => url));
+  });
+
   it("requires exact generated success status and media before returning results", async () => {
     const read = clientFor([noContentResponse(secondNonce)], [], []);
     await expect(read.request("GET", "/api/v1/overview")).rejects.toThrow(

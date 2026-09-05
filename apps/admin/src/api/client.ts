@@ -11,6 +11,7 @@ const REQUEST_TIMEOUT_MESSAGE = "request timed out; session is cleared";
 const OPAQUE_VALUE = /^[\x21-\x7e]{43,512}$/;
 const UUID_VALUE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const VISIBLE_ASCII = /^[\x21-\x7e]+$/;
+const ONE_TIME_TOKEN_VALUE = /^[A-Za-z0-9_-]{32,512}$/;
 
 const DOWNLOAD_ACCEPT_HEADER = "application/json, application/octet-stream";
 
@@ -1613,7 +1614,7 @@ function pathSegmentMatchesRule(value: string, rule: PathParameterRule | undefin
   if (rule === "backup_handle") {
     return /^backh_v1_[A-Za-z0-9_]+$/.test(value) && value.length <= 128;
   }
-  if (rule === "one_time_token") return value.length >= 32 && value.length <= 512;
+  if (rule === "one_time_token") return ONE_TIME_TOKEN_VALUE.test(value);
   return false;
 }
 
