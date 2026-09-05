@@ -394,6 +394,47 @@ describe("TuntunClient", () => {
     );
   });
 
+  it("keeps transport body bytes isolated from proof signer mutation", async () => {
+    const signerBodySnapshots: Uint8Array[] = [];
+    const transportBodySnapshots: Uint8Array[] = [];
+    const client = new TuntunClient({
+      baseOrigin,
+      token,
+      proofNonce: initialNonce,
+      idempotencyKey: () => idempotencyKey,
+      signProof: async (input) => {
+        signerBodySnapshots.push(Uint8Array.from(input.body));
+        input.body[0] = "[".charCodeAt(0);
+        signerBodySnapshots.push(Uint8Array.from(input.body));
+        return "proof.mutated.body.signature";
+      },
+      transport: async (request) => {
+        transportBodySnapshots.push(Uint8Array.from(request.body));
+        return jsonResponse(200, {state: "saved"}, secondNonce);
+      },
+    });
+    const expectedBody =
+      `{"hard_limit_micros_sgd":150000000,"idempotency_key":"${idempotencyKey}",` +
+      `"step_up_grant_id":null}`;
+
+    await expect(
+      client.mutate<{state: string}>(
+        "PATCH",
+        "/api/v1/budget",
+        {hard_limit_micros_sgd: 150_000_000},
+        async () => stepUpGrantId,
+      ),
+    ).resolves.toEqual({state: "saved"});
+
+    expect(signerBodySnapshots.map((body) => decoder.decode(body))).toEqual([
+      expectedBody,
+      expectedBody.replace("{", "["),
+    ]);
+    expect(transportBodySnapshots.map((body) => decoder.decode(body))).toEqual([
+      expectedBody,
+    ]);
+  });
+
   it("serializes requests so a proof nonce is never reused", async () => {
     const calls: LoopbackTransportRequest[] = [];
     const proofs: LoopbackProofInput[] = [];

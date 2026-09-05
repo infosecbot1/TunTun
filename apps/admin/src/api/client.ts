@@ -408,7 +408,7 @@ export class TuntunClient {
       proofNonce: priorNonce,
       method,
       url,
-      body: bodyBytes,
+      body: Uint8Array.from(bodyBytes),
     });
     if (generation !== this.#generation) {
       throw new TuntunClientProtocolError("session was cleared during request");
