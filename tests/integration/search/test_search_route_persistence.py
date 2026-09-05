@@ -31,10 +31,51 @@ class Result:
 class Db:
     def __init__(self) -> None:
         self.budgets: dict[str, tuple[str, str, str, str, str, str, str]] = {}
+        self.budget_phases: dict[str, str] = {}
+        self.budget_states: dict[str, str] = {}
         self.settings: dict[str, tuple[str, int, str]] = {}
         self.idempotency: set[tuple[str, str, str]] = set()
+        self.provider_calls: dict[str, dict[str, str | None]] = {}
+
+    def _budget_state(self, reservation_id: str) -> str:
+        budget = self.budgets[reservation_id]
+        return self.budget_states.get(reservation_id, budget[6])
+
+    def _budget_phase(self, reservation_id: str) -> str:
+        return self.budget_phases.get(reservation_id, "not_claimed")
 
     def exec_driver_sql(self, sql: str, params=()) -> Result:
+        if sql.startswith(
+            "SELECT request_id,attempt_id,provider,model,category,pricing_version,"
+            "outcome,state,gateway_ordering_version,transport_phase,"
+            "charged_micros_sgd,settled_at,reconciled_at "
+            "FROM budget_reservations"
+        ):
+            budget = self.budgets.get(str(params[0]))
+            if budget is None:
+                return Result()
+            request_id, attempt_id, provider, model, category, pricing_version, _ = budget
+            return Result(
+                rows=[
+                    (
+                        request_id,
+                        attempt_id,
+                        provider,
+                        model,
+                        category,
+                        pricing_version,
+                        "allow",
+                        self._budget_state(str(params[0])),
+                        1,
+                        self._budget_phase(str(params[0])),
+                        None,
+                        None,
+                        "2026-08-27 12:00:01.000000+00:00"
+                        if self._budget_state(str(params[0])) == "released"
+                        else None,
+                    )
+                ]
+            )
         if sql.startswith(
             "SELECT request_id,attempt_id,provider,model,category,pricing_version,"
             "outcome,state,gateway_ordering_version,transport_phase "
@@ -54,12 +95,140 @@ class Db:
                         category,
                         pricing_version,
                         "allow",
-                        state,
+                        self.budget_states.get(str(params[0]), state),
                         1,
-                        "not_claimed",
+                        self._budget_phase(str(params[0])),
                     )
                 ]
             )
+        if sql.startswith("UPDATE budget_reservations SET transport_phase='claim_begun'"):
+            (
+                reservation_id,
+                request_id,
+                attempt_id,
+                provider,
+                model,
+                category,
+                pricing_version,
+                _expires_at,
+            ) = params
+            budget = self.budgets.get(str(reservation_id))
+            if budget is None:
+                return Result(rowcount=0)
+            expected = (
+                request_id,
+                attempt_id,
+                provider,
+                model,
+                category,
+                pricing_version,
+                "reserved",
+            )
+            if budget != expected or self._budget_phase(str(reservation_id)) != "not_claimed":
+                return Result(rowcount=0)
+            self.budget_phases[str(reservation_id)] = "claim_begun"
+            return Result()
+        if sql.startswith("INSERT INTO provider_calls"):
+            (
+                call_id,
+                request_id,
+                attempt_id,
+                authorization_id,
+                budget_reservation_id,
+                purpose,
+                provider,
+                model,
+                redaction_receipt_id,
+                request_hmac_key_id,
+                request_hmac_b64,
+                category,
+                outcome,
+                started_at,
+            ) = params
+            if (
+                call_id in self.provider_calls
+                or any(call["attempt_id"] == attempt_id for call in self.provider_calls.values())
+                or any(
+                    call["authorization_id"] == authorization_id
+                    for call in self.provider_calls.values()
+                )
+                or any(
+                    call["budget_reservation_id"] == budget_reservation_id
+                    for call in self.provider_calls.values()
+                )
+            ):
+                return Result(rowcount=0)
+            self.provider_calls[str(call_id)] = {
+                "request_id": str(request_id),
+                "attempt_id": str(attempt_id),
+                "authorization_id": str(authorization_id),
+                "budget_reservation_id": str(budget_reservation_id),
+                "purpose": str(purpose),
+                "provider": str(provider),
+                "model": str(model),
+                "redaction_receipt_id": None
+                if redaction_receipt_id is None
+                else str(redaction_receipt_id),
+                "request_hmac_key_id": str(request_hmac_key_id),
+                "request_hmac_b64": str(request_hmac_b64),
+                "category": str(category),
+                "outcome": str(outcome),
+                "gateway_ordering_version": "1",
+                "transport_phase": "claim_begun",
+                "started_at": str(started_at),
+                "provider_usage_json": None,
+                "provider_usage_receipt_key_id": None,
+                "provider_usage_receipt_hmac_b64": None,
+            }
+            return Result()
+        if sql.startswith(
+            "SELECT id,gateway_ordering_version,transport_phase,outcome,"
+            "provider_usage_json,provider_usage_receipt_key_id,"
+            "provider_usage_receipt_hmac_b64 "
+            "FROM provider_calls"
+        ):
+            reservation_id, attempt_id = params
+            rows = []
+            for call_id, call in self.provider_calls.items():
+                if (
+                    call["budget_reservation_id"] == str(reservation_id)
+                    and call["attempt_id"] == str(attempt_id)
+                ):
+                    rows.append(
+                        (
+                            call_id,
+                            1,
+                            call["transport_phase"],
+                            call["outcome"],
+                            call["provider_usage_json"],
+                            call["provider_usage_receipt_key_id"],
+                            call["provider_usage_receipt_hmac_b64"],
+                        )
+                    )
+            return Result(rows=rows)
+        if sql.startswith("UPDATE provider_calls SET outcome='cancelled'"):
+            _finished_at, call_id = params
+            call_record = self.provider_calls.get(str(call_id))
+            if call_record is None or call_record["outcome"] != "started":
+                return Result(rowcount=0)
+            if call_record["transport_phase"] != "claim_begun":
+                return Result(rowcount=0)
+            call_record["outcome"] = "cancelled"
+            call_record["transport_phase"] = "finished"
+            return Result()
+        if sql.startswith("UPDATE budget_reservations SET state='released'"):
+            _reconciled_at, reservation_id, attempt_id, phase = params
+            budget = self.budgets.get(str(reservation_id))
+            if (
+                budget is None
+                or budget[1] != str(attempt_id)
+                or self._budget_state(str(reservation_id)) != "reserved"
+                or self._budget_phase(str(reservation_id)) != str(phase)
+            ):
+                return Result(rowcount=0)
+            self.budget_states[str(reservation_id)] = "released"
+            self.budget_phases[str(reservation_id)] = "finished"
+            return Result()
         if sql.startswith("INSERT INTO runtime_settings"):
             key, value, updated = params
             if key in self.settings:

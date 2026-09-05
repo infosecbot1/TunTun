@@ -19,6 +19,9 @@ from tuntun_contracts.base import (
 )
 from tuntun_contracts.commitments import commit_private
 from tuntun_contracts.provider import RouteAuthorization, RouteAuthorizationRequest
+from tuntun_core.services.search.route_authorization import (
+    release_and_delete_proven_unsent_search_routes_in_transaction,
+)
 from tuntun_core.services.storage_time import utc_storage
 from tuntun_core.services.transactions.protocols import (
     AsyncUnitOfWorkProtocol,
@@ -416,6 +419,7 @@ class PrivacyRouteReceiptRepository:
 
     async def revoke_turn(self, turn_id: UUID) -> tuple[UUID, ...]:
         _require_uuid(turn_id, "privacy route turn id must be exact UUID")
+        now = _trusted_now(self._clock)
 
         def revoke(transaction: UnitOfWorkProtocol) -> tuple[UUID, ...]:
             rows = transaction.exec_driver_sql(
@@ -446,11 +450,10 @@ class PrivacyRouteReceiptRepository:
                 if result.rowcount != 1:
                     raise PermissionError("privacy_route_receipt_binding")
                 revoked.append(legacy.receipt_id)
-            transaction.exec_driver_sql(
-                "DELETE FROM runtime_settings WHERE key GLOB 'search.route.authorization.*' "
-                "AND json_type(value_json,'$.turn_id')='text' "
-                "AND json_extract(value_json,'$.turn_id')=?",
-                (str(turn_id),),
+            release_and_delete_proven_unsent_search_routes_in_transaction(
+                transaction,
+                turn_id=turn_id,
+                now=now,
             )
             return tuple(revoked)
 

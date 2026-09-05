@@ -23,7 +23,17 @@ _CONTROLLED_REQUEST_SCHEMA_EXTRA: Final[dict[str, Any]] = {
             "constraint": "controlled-search-request-carries-consumed-route-claim",
             "fields": ["route_authorization_id", "route_consumption"],
             "runtime_authoritative": True,
-        }
+        },
+        {
+            "constraint": "controlled-search-request-binds-route-mode-parent-and-pass",
+            "fields": [
+                "mode",
+                "experimental_parent_capability_id",
+                "pass_number",
+                "route_consumption",
+            ],
+            "runtime_authoritative": True,
+        },
     ]
 }
 _WEB_MODE_DECISION_SCHEMA_EXTRA: Final[dict[str, Any]] = {
@@ -66,9 +76,13 @@ class SearchRouteConsumptionClaim(ContractModel):
     schema_version: Literal["1.0"]
     route_authorization_id: UUID
     consumption_receipt_id: UUID
+    provider_call_id: UUID
     request_id: UUID
     attempt_id: UUID
     budget_reservation_id: UUID
+    mode: Literal["controlled", "experimental_multi_pass"]
+    experimental_parent_capability_id: UUID | None = None
+    pass_number: Annotated[int, Field(ge=1, le=4)]
     consumed_at: AwareDatetime
     expires_at: AwareDatetime
 
@@ -89,16 +103,34 @@ class SanitizedSearchRequest(ContractModel):
     freshness_need: FreshnessNeed
     result_cap: Annotated[int, Field(ge=1, le=8)]
     mode: Literal["controlled", "experimental_multi_pass"]
+    experimental_parent_capability_id: UUID | None = None
     pass_number: Annotated[int, Field(ge=1, le=4)]
     route_authorization_id: UUID
     route_consumption: SearchRouteConsumptionClaim
 
     @model_validator(mode="after")
     def controlled_pass_and_claim_are_closed(self) -> Self:
-        if self.mode == "controlled" and self.pass_number != 1:
-            raise ValueError("controlled search request must use exactly one pass")
+        if (
+            self.mode == "controlled"
+            and (self.pass_number != 1 or self.experimental_parent_capability_id is not None)
+        ):
+            raise ValueError("controlled search request must use exactly one parentless pass")
+        if (
+            self.mode == "experimental_multi_pass"
+            and self.experimental_parent_capability_id is None
+        ):
+            raise ValueError("experimental search request requires parent capability")
         if self.route_consumption.route_authorization_id != self.route_authorization_id:
             raise ValueError("search route consumption claim must bind route authorization")
+        if self.route_consumption.mode != self.mode:
+            raise ValueError("search route consumption claim must bind route mode")
+        if self.route_consumption.pass_number != self.pass_number:
+            raise ValueError("search route consumption claim must bind route pass")
+        if (
+            self.route_consumption.experimental_parent_capability_id
+            != self.experimental_parent_capability_id
+        ):
+            raise ValueError("search route consumption claim must bind route parent")
         return self
 
 

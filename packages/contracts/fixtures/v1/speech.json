@@ -1,11 +1,11 @@
 {
   "canonical_examples": {
     "AudioFormat": "{\"channel_layout\":\"mono\",\"channels\":1,\"interleaved\":false,\"sample_format\":\"float32_le\",\"sample_rate_hz\":8000}",
-    "AuthorizedSynthesisRequest": "{\"dlp_receipt_id\":\"00000000-0000-0000-0000-000000000288\",\"language\":\"en\",\"request_id\":\"00000000-0000-0000-0000-00000000027d\",\"route\":{\"attempt_id\":\"00000000-0000-0000-0000-00000000027e\",\"authorization_id\":\"00000000-0000-0000-0000-00000000027c\",\"budget_reservation_id\":\"00000000-0000-0000-0000-000000000285\",\"consent_receipt_ids\":[\"00000000-0000-0000-0000-000000000284\"],\"expires_at\":\"2026-08-27T00:00:00.000000Z\",\"household_id\":\"00000000-0000-0000-0000-00000000027f\",\"max_input_bytes\":1,\"max_input_units\":1,\"maximum_sensitivity\":\"public\",\"model\":\"fixture-tts\",\"privacy_receipt_id\":\"00000000-0000-0000-0000-000000000283\",\"provider\":\"openai\",\"purpose\":\"cloud_tts\",\"request_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"request_id\":\"00000000-0000-0000-0000-00000000027d\",\"session_id\":\"00000000-0000-0000-0000-000000000281\",\"subject_id\":\"00000000-0000-0000-0000-000000000280\",\"turn_id\":\"00000000-0000-0000-0000-000000000282\"},\"segment_count\":1,\"segment_index\":0,\"text\":\"x\",\"text_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"turn_id\":\"00000000-0000-0000-0000-000000000282\"}",
-    "AuthorizedTranscriptionRequest": "{\"audio_bytes\":1,\"audio_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"audio_format\":{\"channel_layout\":\"mono\",\"channels\":1,\"interleaved\":false,\"sample_format\":\"float32_le\",\"sample_rate_hz\":8000},\"duration_ms\":1,\"language_hints\":[\"en\",\"hi\"],\"request_id\":\"00000000-0000-0000-0000-000000000294\",\"route\":{\"attempt_id\":\"00000000-0000-0000-0000-000000000295\",\"authorization_id\":\"00000000-0000-0000-0000-000000000293\",\"budget_reservation_id\":\"00000000-0000-0000-0000-00000000029c\",\"consent_receipt_ids\":[\"00000000-0000-0000-0000-00000000029b\"],\"expires_at\":\"2026-08-27T00:00:00.000000Z\",\"household_id\":\"00000000-0000-0000-0000-000000000296\",\"max_input_bytes\":1,\"max_input_units\":1,\"maximum_sensitivity\":\"public\",\"model\":\"fixture-stt\",\"privacy_receipt_id\":\"00000000-0000-0000-0000-00000000029a\",\"provider\":\"openai\",\"purpose\":\"cloud_stt\",\"request_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"request_id\":\"00000000-0000-0000-0000-000000000294\",\"session_id\":\"00000000-0000-0000-0000-000000000298\",\"subject_id\":\"00000000-0000-0000-0000-000000000297\",\"turn_id\":\"00000000-0000-0000-0000-000000000299\"},\"turn_id\":\"00000000-0000-0000-0000-000000000299\"}",
-    "OfflineSynthesisRequest": "{\"language\":\"en\",\"request_id\":\"00000000-0000-0000-0000-0000000002a9\",\"text\":\"x\",\"turn_id\":\"00000000-0000-0000-0000-0000000002aa\"}",
-    "SpeechChunk": "{\"final\":false,\"pcm\":\"\",\"request_id\":\"00000000-0000-0000-0000-0000000002ab\",\"sequence\":0}",
-    "TranscriptResult": "{\"duration_ms\":0,\"language\":\"en\",\"request_id\":\"00000000-0000-0000-0000-0000000002ac\",\"text\":\"x\"}"
+    "AuthorizedSynthesisRequest": "{\"dlp_receipt_id\":\"00000000-0000-0000-0000-00000000028b\",\"language\":\"en\",\"request_id\":\"00000000-0000-0000-0000-000000000280\",\"route\":{\"attempt_id\":\"00000000-0000-0000-0000-000000000281\",\"authorization_id\":\"00000000-0000-0000-0000-00000000027f\",\"budget_reservation_id\":\"00000000-0000-0000-0000-000000000288\",\"consent_receipt_ids\":[\"00000000-0000-0000-0000-000000000287\"],\"expires_at\":\"2026-08-27T00:00:00.000000Z\",\"household_id\":\"00000000-0000-0000-0000-000000000282\",\"max_input_bytes\":1,\"max_input_units\":1,\"maximum_sensitivity\":\"public\",\"model\":\"fixture-tts\",\"privacy_receipt_id\":\"00000000-0000-0000-0000-000000000286\",\"provider\":\"openai\",\"purpose\":\"cloud_tts\",\"request_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"request_id\":\"00000000-0000-0000-0000-000000000280\",\"session_id\":\"00000000-0000-0000-0000-000000000284\",\"subject_id\":\"00000000-0000-0000-0000-000000000283\",\"turn_id\":\"00000000-0000-0000-0000-000000000285\"},\"segment_count\":1,\"segment_index\":0,\"text\":\"x\",\"text_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"turn_id\":\"00000000-0000-0000-0000-000000000285\"}",
+    "AuthorizedTranscriptionRequest": "{\"audio_bytes\":1,\"audio_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"audio_format\":{\"channel_layout\":\"mono\",\"channels\":1,\"interleaved\":false,\"sample_format\":\"float32_le\",\"sample_rate_hz\":8000},\"duration_ms\":1,\"language_hints\":[\"en\",\"hi\"],\"request_id\":\"00000000-0000-0000-0000-000000000297\",\"route\":{\"attempt_id\":\"00000000-0000-0000-0000-000000000298\",\"authorization_id\":\"00000000-0000-0000-0000-000000000296\",\"budget_reservation_id\":\"00000000-0000-0000-0000-00000000029f\",\"consent_receipt_ids\":[\"00000000-0000-0000-0000-00000000029e\"],\"expires_at\":\"2026-08-27T00:00:00.000000Z\",\"household_id\":\"00000000-0000-0000-0000-000000000299\",\"max_input_bytes\":1,\"max_input_units\":1,\"maximum_sensitivity\":\"public\",\"model\":\"fixture-stt\",\"privacy_receipt_id\":\"00000000-0000-0000-0000-00000000029d\",\"provider\":\"openai\",\"purpose\":\"cloud_stt\",\"request_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"request_id\":\"00000000-0000-0000-0000-000000000297\",\"session_id\":\"00000000-0000-0000-0000-00000000029b\",\"subject_id\":\"00000000-0000-0000-0000-00000000029a\",\"turn_id\":\"00000000-0000-0000-0000-00000000029c\"},\"turn_id\":\"00000000-0000-0000-0000-00000000029c\"}",
+    "OfflineSynthesisRequest": "{\"language\":\"en\",\"request_id\":\"00000000-0000-0000-0000-0000000002ac\",\"text\":\"x\",\"turn_id\":\"00000000-0000-0000-0000-0000000002ad\"}",
+    "SpeechChunk": "{\"final\":false,\"pcm\":\"\",\"request_id\":\"00000000-0000-0000-0000-0000000002ae\",\"sequence\":0}",
+    "TranscriptResult": "{\"duration_ms\":0,\"language\":\"en\",\"request_id\":\"00000000-0000-0000-0000-0000000002af\",\"text\":\"x\"}"
   },
   "examples": {
     "AudioFormat": {
@@ -16,23 +16,23 @@
       "sample_rate_hz": 8000
     },
     "AuthorizedSynthesisRequest": {
-      "dlp_receipt_id": "00000000-0000-0000-0000-000000000288",
+      "dlp_receipt_id": "00000000-0000-0000-0000-00000000028b",
       "language": "en",
-      "request_id": "00000000-0000-0000-0000-00000000027d",
+      "request_id": "00000000-0000-0000-0000-000000000280",
       "route": {
-        "attempt_id": "00000000-0000-0000-0000-00000000027e",
-        "authorization_id": "00000000-0000-0000-0000-00000000027c",
-        "budget_reservation_id": "00000000-0000-0000-0000-000000000285",
+        "attempt_id": "00000000-0000-0000-0000-000000000281",
+        "authorization_id": "00000000-0000-0000-0000-00000000027f",
+        "budget_reservation_id": "00000000-0000-0000-0000-000000000288",
         "consent_receipt_ids": [
-          "00000000-0000-0000-0000-000000000284"
+          "00000000-0000-0000-0000-000000000287"
         ],
         "expires_at": "2026-08-27T00:00:00Z",
-        "household_id": "00000000-0000-0000-0000-00000000027f",
+        "household_id": "00000000-0000-0000-0000-000000000282",
         "max_input_bytes": 1,
         "max_input_units": 1,
         "maximum_sensitivity": "public",
         "model": "fixture-tts",
-        "privacy_receipt_id": "00000000-0000-0000-0000-000000000283",
+        "privacy_receipt_id": "00000000-0000-0000-0000-000000000286",
         "provider": "openai",
         "purpose": "cloud_tts",
         "request_commitment": {
@@ -40,10 +40,10 @@
           "key_id": "fixture-v1",
           "value_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
         },
-        "request_id": "00000000-0000-0000-0000-00000000027d",
-        "session_id": "00000000-0000-0000-0000-000000000281",
-        "subject_id": "00000000-0000-0000-0000-000000000280",
-        "turn_id": "00000000-0000-0000-0000-000000000282"
+        "request_id": "00000000-0000-0000-0000-000000000280",
+        "session_id": "00000000-0000-0000-0000-000000000284",
+        "subject_id": "00000000-0000-0000-0000-000000000283",
+        "turn_id": "00000000-0000-0000-0000-000000000285"
       },
       "segment_count": 1,
       "segment_index": 0,
@@ -53,7 +53,7 @@
         "key_id": "fixture-v1",
         "value_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
       },
-      "turn_id": "00000000-0000-0000-0000-000000000282"
+      "turn_id": "00000000-0000-0000-0000-000000000285"
     },
     "AuthorizedTranscriptionRequest": {
       "audio_bytes": 1,
@@ -74,21 +74,21 @@
         "en",
         "hi"
       ],
-      "request_id": "00000000-0000-0000-0000-000000000294",
+      "request_id": "00000000-0000-0000-0000-000000000297",
       "route": {
-        "attempt_id": "00000000-0000-0000-0000-000000000295",
-        "authorization_id": "00000000-0000-0000-0000-000000000293",
-        "budget_reservation_id": "00000000-0000-0000-0000-00000000029c",
+        "attempt_id": "00000000-0000-0000-0000-000000000298",
+        "authorization_id": "00000000-0000-0000-0000-000000000296",
+        "budget_reservation_id": "00000000-0000-0000-0000-00000000029f",
         "consent_receipt_ids": [
-          "00000000-0000-0000-0000-00000000029b"
+          "00000000-0000-0000-0000-00000000029e"
         ],
         "expires_at": "2026-08-27T00:00:00Z",
-        "household_id": "00000000-0000-0000-0000-000000000296",
+        "household_id": "00000000-0000-0000-0000-000000000299",
         "max_input_bytes": 1,
         "max_input_units": 1,
         "maximum_sensitivity": "public",
         "model": "fixture-stt",
-        "privacy_receipt_id": "00000000-0000-0000-0000-00000000029a",
+        "privacy_receipt_id": "00000000-0000-0000-0000-00000000029d",
         "provider": "openai",
         "purpose": "cloud_stt",
         "request_commitment": {
@@ -96,29 +96,29 @@
           "key_id": "fixture-v1",
           "value_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
         },
-        "request_id": "00000000-0000-0000-0000-000000000294",
-        "session_id": "00000000-0000-0000-0000-000000000298",
-        "subject_id": "00000000-0000-0000-0000-000000000297",
-        "turn_id": "00000000-0000-0000-0000-000000000299"
+        "request_id": "00000000-0000-0000-0000-000000000297",
+        "session_id": "00000000-0000-0000-0000-00000000029b",
+        "subject_id": "00000000-0000-0000-0000-00000000029a",
+        "turn_id": "00000000-0000-0000-0000-00000000029c"
       },
-      "turn_id": "00000000-0000-0000-0000-000000000299"
+      "turn_id": "00000000-0000-0000-0000-00000000029c"
     },
     "OfflineSynthesisRequest": {
       "language": "en",
-      "request_id": "00000000-0000-0000-0000-0000000002a9",
+      "request_id": "00000000-0000-0000-0000-0000000002ac",
       "text": "x",
-      "turn_id": "00000000-0000-0000-0000-0000000002aa"
+      "turn_id": "00000000-0000-0000-0000-0000000002ad"
     },
     "SpeechChunk": {
       "final": false,
       "pcm": "",
-      "request_id": "00000000-0000-0000-0000-0000000002ab",
+      "request_id": "00000000-0000-0000-0000-0000000002ae",
       "sequence": 0
     },
     "TranscriptResult": {
       "duration_ms": 0,
       "language": "en",
-      "request_id": "00000000-0000-0000-0000-0000000002ac",
+      "request_id": "00000000-0000-0000-0000-0000000002af",
       "text": "x"
     }
   },

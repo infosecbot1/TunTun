@@ -1484,7 +1484,6 @@ async def test_sql_provider_revocation_uses_consumed_search_route_metadata_to_se
     session_id = UUID("00000000-0000-4000-8000-000000000543")
     turn_id = UUID("00000000-0000-4000-8000-000000000544")
     consent_id = UUID("00000000-0000-4000-8000-000000000545")
-    call_id = UUID("00000000-0000-4000-8000-000000000546")
     reservation_id = UUID("00000000-0000-4000-8000-000000000547")
     request_id = UUID("00000000-0000-4000-8000-000000000548")
     attempt_id = UUID("00000000-0000-4000-8000-000000000549")
@@ -1518,24 +1517,19 @@ async def test_sql_provider_revocation_uses_consumed_search_route_metadata_to_se
     clock.advance(seconds=1)
     now = clock.now()
     async with uow_factory() as uow:
-        assert await routes.consume_once_in_uow(uow, authorization_id, now) == route
+        consumed_route, claim = await routes.consume_for_adapter_in_uow(uow, authorization_id, now)
+        assert consumed_route == route
         await uow.commit()
+    call_id = claim.provider_call_id
     with engine.begin() as connection:
         connection.exec_driver_sql(
             "UPDATE budget_reservations SET state='sent',transport_phase='marked_sent' "
             "WHERE id=?",
             (str(reservation_id),),
         )
-        _insert_started_search_provider_call(
-            connection,
-            call_id=call_id,
-            reservation_id=reservation_id,
-            request_id=request_id,
-            attempt_id=attempt_id,
-            authorization_id=authorization_id,
-            transport_phase="marked_sent",
-            now=now,
-            insert_budget=False,
+        connection.exec_driver_sql(
+            "UPDATE provider_calls SET transport_phase='marked_sent' WHERE id=?",
+            (str(call_id),),
         )
 
     summary = await SqlProviderCallsRevocationPort(

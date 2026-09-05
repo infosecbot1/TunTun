@@ -11,6 +11,7 @@ from typing import Any, Literal, Protocol, TypeVar, cast
 from uuid import UUID, uuid4, uuid5
 
 from pydantic import AwareDatetime, Field
+from sqlalchemy.exc import IntegrityError
 from tuntun_contracts.base import (
     ContractModel,
     ContractParseError,
@@ -28,9 +29,6 @@ from tuntun_contracts.search import (
 from tuntun_core.domain.profile import ConsentPurpose, ConsentReceipt, ProfileClass
 from tuntun_core.services.budget.evidence import parse_usage_units_json
 from tuntun_core.services.identity.consent import ConsentDenied
-from tuntun_core.services.identity.subject_revocation_handlers import (
-    ProviderCallsRevocationPort,
-)
 from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
 from tuntun_core.services.transactions.identity_uow import (
     IdentityUnitOfWork,
@@ -44,6 +42,7 @@ _REVOCATION_PROCESSED_OPERATION = "search.route.revocation.processed"
 _MAX_SAFE_REVOCATION_BACKLOG = 10_000
 _PERIODIC_REVOCATION_DRAIN_SECONDS = 30
 _T = TypeVar("_T")
+SearchAdapterMode = Literal["controlled", "experimental_multi_pass"]
 
 
 class SearchDenied(PermissionError):
@@ -84,6 +83,18 @@ class SearchRouteRevocationAfterCommitPort(Protocol):
         revoked_route_authorization_ids: tuple[UUID, ...],
         now: datetime,
     ) -> None: ...
+
+
+class SearchProviderCallsRevocationPort(Protocol):
+    async def reconcile_revoked_subject_once(
+        self,
+        *,
+        event_id: UUID,
+        family: str,
+        subject_id: UUID,
+        through_generation: int,
+        idempotency_key: UUID,
+    ) -> Any: ...
 
 
 class SearchRouteAuthoritativePrerequisitesPort(Protocol):
@@ -327,7 +338,7 @@ class SearchRouteRevocationWorker:
         self,
         outbox: SearchRouteRevocationOutbox,
         active_tasks: SearchActiveTaskRegistry,
-        provider_calls: ProviderCallsRevocationPort,
+        provider_calls: SearchProviderCallsRevocationPort,
         clock: SearchRouteRevocationClockPort,
     ) -> None:
         self._outbox = outbox
@@ -527,6 +538,10 @@ def _parse_persisted_search_route(raw: object) -> SearchRouteAuthorization:
         raise PermissionError("search_route_authorization_corrupt") from None
 
 
+def parse_persisted_search_route_authorization(raw: object) -> SearchRouteAuthorization:
+    return _parse_persisted_search_route(raw)
+
+
 def _parse_current_consent_receipt_ids(raw: object) -> tuple[UUID, ...]:
     if isinstance(raw, memoryview):
         data = raw.tobytes()
@@ -559,7 +574,30 @@ def _trusted_route_boundary_now(now: datetime) -> datetime:
     return now.astimezone(UTC)
 
 
-def _budget_row_matches_route(row: object, route: SearchRouteAuthorization) -> bool:
+def derive_search_route_adapter_mode(route: SearchRouteAuthorization) -> SearchAdapterMode:
+    if type(route) is not SearchRouteAuthorization:
+        raise TypeError("route must be an exact SearchRouteAuthorization")
+    if (
+        route.experimental_parent_capability_id is None
+        and route.pass_number == 1
+        and route.pass_cap == 1
+    ):
+        return "controlled"
+    if (
+        route.experimental_parent_capability_id is not None
+        and route.pass_cap >= 2
+        and 1 <= route.pass_number <= route.pass_cap
+    ):
+        return "experimental_multi_pass"
+    raise PermissionError("search_route_mode_shape_mismatch")
+
+
+def _budget_row_matches_route(
+    row: object,
+    route: SearchRouteAuthorization,
+    *,
+    transport_phases: tuple[str, ...] = ("not_claimed",),
+) -> bool:
     values: tuple[Any, ...] = tuple(cast(Any, row))
     if len(values) < 10:
         return False
@@ -573,8 +611,145 @@ def _budget_row_matches_route(row: object, route: SearchRouteAuthorization) -> b
         and values[6] in {"allow", "allow_soft_warning"}
         and values[7] == "reserved"
         and values[8] == 1
-        and values[9] == "not_claimed"
+        and values[9] in transport_phases
     )
+
+
+def _release_proven_unsent_search_route_budget_in_transaction(
+    db: UnitOfWorkProtocol,
+    route: SearchRouteAuthorization,
+    now: datetime,
+) -> None:
+    boundary_now = _trusted_route_boundary_now(now)
+    row = db.exec_driver_sql(
+        "SELECT request_id,attempt_id,provider,model,category,pricing_version,"
+        "outcome,state,gateway_ordering_version,transport_phase,"
+        "charged_micros_sgd,settled_at,reconciled_at "
+        "FROM budget_reservations WHERE id=? AND attempt_id=?",
+        (str(route.budget_reservation_id), str(route.attempt_id)),
+    ).fetchone()
+    if row is None:
+        raise PermissionError("search_route_budget_not_proven_unsent")
+    values: tuple[Any, ...] = tuple(cast(Any, row))
+    bound_to_route = (
+        len(values) >= 10
+        and values[0] == str(route.request_id)
+        and values[1] == str(route.attempt_id)
+        and values[2] == route.provider
+        and values[3] == route.model
+        and values[4] == route.purpose
+        and values[5] == route.pricing_version
+        and values[6] in {"allow", "allow_soft_warning"}
+        and values[8] == 1
+    )
+    if not bound_to_route:
+        raise PermissionError("search_route_budget_not_proven_unsent")
+    if (
+        len(values) >= 13
+        and values[9] == "finished"
+        and (
+            (
+                values[7] == "released"
+                and values[10] is None
+                and values[11] is None
+                and values[12] is not None
+            )
+            or (values[7] == "settled" and values[10] is not None and values[11] is not None)
+        )
+    ):
+        return
+    if not _budget_row_matches_route(
+        values[:10],
+        route,
+        transport_phases=("not_claimed", "claim_begun"),
+    ):
+        raise PermissionError("search_route_budget_not_proven_unsent")
+    phase = str(values[9])
+    calls = db.exec_driver_sql(
+        "SELECT id,gateway_ordering_version,transport_phase,outcome,"
+        "provider_usage_json,provider_usage_receipt_key_id,"
+        "provider_usage_receipt_hmac_b64 "
+        "FROM provider_calls WHERE budget_reservation_id=? AND attempt_id=?",
+        (str(route.budget_reservation_id), str(route.attempt_id)),
+    ).fetchall()
+    proven = (
+        (phase == "not_claimed" and calls == [])
+        or (
+            phase == "claim_begun"
+            and len(calls) == 1
+            and tuple(calls[0][1:4]) == (1, "claim_begun", "started")
+            and all(value is None for value in calls[0][4:])
+        )
+    )
+    if not proven:
+        raise PermissionError("search_route_budget_not_proven_unsent")
+    if calls:
+        closed = db.exec_driver_sql(
+            "UPDATE provider_calls SET outcome='cancelled',"
+            "transport_phase='finished',finished_at=? "
+            "WHERE id=? AND outcome='started' AND gateway_ordering_version=1 "
+            "AND transport_phase='claim_begun'",
+            (utc_storage(boundary_now), calls[0][0]),
+        )
+        if closed.rowcount != 1:
+            raise PermissionError("search_route_budget_not_proven_unsent")
+    released = db.exec_driver_sql(
+        "UPDATE budget_reservations SET state='released',"
+        "transport_phase='finished',reconciled_at=? "
+        "WHERE id=? AND attempt_id=? AND state='reserved' "
+        "AND gateway_ordering_version=1 AND transport_phase=?",
+        (
+            utc_storage(boundary_now),
+            str(route.budget_reservation_id),
+            str(route.attempt_id),
+            phase,
+        ),
+    )
+    if released.rowcount != 1:
+        raise PermissionError("search_route_budget_not_proven_unsent")
+
+
+def release_and_delete_proven_unsent_search_routes_in_transaction(
+    db: UnitOfWorkProtocol,
+    *,
+    now: datetime,
+    subject_id: UUID | None = None,
+    purpose: str | None = None,
+    turn_id: UUID | None = None,
+) -> tuple[UUID, ...]:
+    boundary_now = _trusted_route_boundary_now(now)
+    if subject_id is not None and type(subject_id) is not UUID:
+        raise TypeError("search route subject_id must be an exact UUID")
+    if turn_id is not None and type(turn_id) is not UUID:
+        raise TypeError("search route turn_id must be an exact UUID")
+    if purpose is not None and purpose != ConsentPurpose.WEB_SEARCH.value:
+        raise ValueError("search route release requires web_search purpose")
+    rows = db.exec_driver_sql(
+        "SELECT key,value_json FROM runtime_settings "
+        "WHERE key LIKE 'search.route.authorization.%'"
+    ).fetchall()
+    deleted_route_ids: list[UUID] = []
+    for key, raw in rows:
+        if type(key) is not str:
+            raise PermissionError("search_route_authorization_corrupt")
+        route = _parse_persisted_search_route(raw)
+        if subject_id is not None and route.subject_id != subject_id:
+            continue
+        if purpose is not None and route.purpose != purpose:
+            continue
+        if turn_id is not None and route.turn_id != turn_id:
+            continue
+        try:
+            _release_proven_unsent_search_route_budget_in_transaction(db, route, boundary_now)
+        except PermissionError as error:
+            if str(error) == "search_route_budget_not_proven_unsent":
+                continue
+            raise
+        deleted = db.exec_driver_sql("DELETE FROM runtime_settings WHERE key=?", (key,))
+        if deleted.rowcount != 1:
+            raise RuntimeError("search route deletion lost ownership")
+        deleted_route_ids.append(route.route_authorization_id)
+    return tuple(deleted_route_ids)
 
 
 class StaticSearchPolicyVersion:
@@ -834,6 +1009,22 @@ class SqlSearchRouteAuthorizations:
 
         return await uow.run_sync(require)
 
+    async def require_unconsumed_in_uow(
+        self,
+        uow: SearchRouteUnitOfWorkPort,
+        route: SearchRouteAuthorization,
+    ) -> None:
+        def require(db: UnitOfWorkProtocol) -> None:
+            consumed = db.exec_driver_sql(
+                "SELECT 1 FROM idempotency_receipts WHERE operation='search.route.consume' "
+                "AND scope=? AND idempotency_key=?",
+                (str(route.route_authorization_id), str(route.attempt_id)),
+            ).fetchone()
+            if consumed is not None:
+                raise PermissionError("search_route_authorization_consumed")
+
+        await uow.run_sync(require)
+
     async def consume_once_in_uow(
         self,
         uow: SearchRouteUnitOfWorkPort,
@@ -851,6 +1042,7 @@ class SqlSearchRouteAuthorizations:
     ) -> tuple[SearchRouteAuthorization, SearchRouteConsumptionClaim]:
         boundary_now = _trusted_route_boundary_now(now)
         consumption_receipt_id = uuid4()
+        provider_call_id = uuid4()
 
         def consume(db: UnitOfWorkProtocol) -> tuple[
             SearchRouteAuthorization,
@@ -870,6 +1062,14 @@ class SqlSearchRouteAuthorizations:
                 raise RuntimeError("search route authorization clock moved backwards")
             if boundary_now >= route_expires:
                 raise PermissionError("expired_search_route_authorization")
+            mode = derive_search_route_adapter_mode(route)
+            consumed = db.exec_driver_sql(
+                "SELECT 1 FROM idempotency_receipts WHERE operation='search.route.consume' "
+                "AND scope=? AND idempotency_key=?",
+                (str(route.route_authorization_id), str(route.attempt_id)),
+            ).fetchone()
+            if consumed is not None:
+                raise PermissionError("search_route_authorization_consumed")
             budget = db.exec_driver_sql(
                 "SELECT request_id,attempt_id,provider,model,category,pricing_version,"
                 "outcome,state,gateway_ordering_version,transport_phase "
@@ -878,13 +1078,6 @@ class SqlSearchRouteAuthorizations:
             ).fetchone()
             if budget is None or not _budget_row_matches_route(budget, route):
                 raise PermissionError("search_route_budget_attempt_mismatch")
-            consumed = db.exec_driver_sql(
-                "SELECT 1 FROM idempotency_receipts WHERE operation='search.route.consume' "
-                "AND scope=? AND idempotency_key=?",
-                (str(route.route_authorization_id), str(route.attempt_id)),
-            ).fetchone()
-            if consumed is not None:
-                raise PermissionError("search_route_authorization_consumed")
             consumed_insert = db.exec_driver_sql(
                 "INSERT INTO idempotency_receipts"
                 "(id,operation,scope,idempotency_key,state,first_seen_at,last_seen_at,expires_at) "
@@ -903,18 +1096,70 @@ class SqlSearchRouteAuthorizations:
             )
             if consumed_insert.rowcount != 1:
                 raise PermissionError("search_route_authorization_consumed")
+            claimed = db.exec_driver_sql(
+                "UPDATE budget_reservations SET transport_phase='claim_begun' "
+                "WHERE id=? AND request_id=? AND attempt_id=? AND provider=? AND model=? "
+                "AND category=? AND pricing_version=? AND outcome IN "
+                "('allow','allow_soft_warning') AND state='reserved' "
+                "AND gateway_ordering_version=1 AND transport_phase='not_claimed' "
+                "AND expires_at>?",
+                (
+                    str(route.budget_reservation_id),
+                    str(route.request_id),
+                    str(route.attempt_id),
+                    route.provider,
+                    route.model,
+                    "web_search",
+                    route.pricing_version,
+                    utc_storage(boundary_now),
+                ),
+            )
+            if claimed.rowcount != 1:
+                raise PermissionError("search_route_budget_claim_conflict")
+            call_insert = db.exec_driver_sql(
+                "INSERT INTO provider_calls "
+                "(id,request_id,attempt_id,authorization_id,budget_reservation_id,purpose,"
+                "provider,model,redaction_receipt_id,request_hmac_key_id,request_hmac_b64,"
+                "category,outcome,gateway_ordering_version,transport_phase,started_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,1,'claim_begun',?)",
+                (
+                    str(provider_call_id),
+                    str(route.request_id),
+                    str(route.attempt_id),
+                    str(route.route_authorization_id),
+                    str(route.budget_reservation_id),
+                    route.purpose,
+                    route.provider,
+                    route.model,
+                    None,
+                    route.request_commitment.key_id,
+                    route.request_commitment.value_b64,
+                    "web_search",
+                    "started",
+                    utc_storage(boundary_now),
+                ),
+            )
+            if call_insert.rowcount != 1:
+                raise PermissionError("search_provider_call_claim_conflict")
             return route, SearchRouteConsumptionClaim(
                 schema_version="1.0",
                 route_authorization_id=route.route_authorization_id,
                 consumption_receipt_id=consumption_receipt_id,
+                provider_call_id=provider_call_id,
                 request_id=route.request_id,
                 attempt_id=route.attempt_id,
                 budget_reservation_id=route.budget_reservation_id,
+                mode=mode,
+                experimental_parent_capability_id=route.experimental_parent_capability_id,
+                pass_number=route.pass_number,
                 consumed_at=boundary_now,
                 expires_at=route.expires_at,
             )
 
-        return await uow.run_sync(consume)
+        try:
+            return await uow.run_sync(consume)
+        except IntegrityError:
+            raise PermissionError("search_provider_call_claim_conflict") from None
 
     async def invalidate_subject_purpose_in_uow(
         self,
@@ -931,27 +1176,12 @@ class SqlSearchRouteAuthorizations:
             raise TypeError("now must be timezone-aware")
 
         def invalidate(db: UnitOfWorkProtocol) -> tuple[UUID, ...]:
-            rows = db.exec_driver_sql(
-                "SELECT key,value_json FROM runtime_settings "
-                "WHERE key LIKE 'search.route.authorization.%'"
-            ).fetchall()
-            revoked: list[UUID] = []
-            for key, value_json in rows:
-                route = _parse_persisted_search_route(value_json)
-                if route.subject_id != subject_id:
-                    continue
-                consumed = db.exec_driver_sql(
-                    "SELECT 1 FROM idempotency_receipts WHERE operation='search.route.consume' "
-                    "AND scope=? AND idempotency_key=?",
-                    (str(route.route_authorization_id), str(route.attempt_id)),
-                ).fetchone()
-                if consumed is not None:
-                    continue
-                deleted = db.exec_driver_sql("DELETE FROM runtime_settings WHERE key=?", (key,))
-                if deleted.rowcount != 1:
-                    raise RuntimeError("search route revocation lost ownership")
-                revoked.append(route.route_authorization_id)
-            return tuple(revoked)
+            return release_and_delete_proven_unsent_search_routes_in_transaction(
+                db,
+                subject_id=subject_id,
+                purpose=purpose,
+                now=now,
+            )
 
         return await uow.run_sync(invalidate)
 
@@ -979,16 +1209,17 @@ class SearchRouteAdapterAuthorizer:
         locale: Literal["en", "hi", "hinglish"],
         freshness_need: FreshnessNeed,
         result_cap: int,
-        mode: Literal["controlled", "experimental_multi_pass"],
         pass_number: int,
     ) -> SanitizedSearchRequest:
         now = _trusted_route_boundary_now(self._clock())
         async with self._uow_factory() as uow:
             route = await self._routes.require_issued_in_uow(uow, route_authorization_id)
+            mode = derive_search_route_adapter_mode(route)
             if route.turn_id != turn_id:
                 raise PermissionError("search_route_turn_mismatch")
             if pass_number != route.pass_number or result_cap > route.source_cap:
                 raise PermissionError("search_route_pass_or_source_cap_mismatch")
+            await self._routes.require_unconsumed_in_uow(uow, route)
             await self._prerequisites.require_current_in_uow(uow, route, now)
             _, consumption = await self._routes.consume_for_adapter_in_uow(
                 uow,
@@ -1003,6 +1234,7 @@ class SearchRouteAdapterAuthorizer:
                 freshness_need=freshness_need,
                 result_cap=result_cap,
                 mode=mode,
+                experimental_parent_capability_id=route.experimental_parent_capability_id,
                 pass_number=pass_number,
                 route_authorization_id=route_authorization_id,
                 route_consumption=consumption,

@@ -97,6 +97,14 @@ class ActiveSearchTasks:
         return 1 if self.cancel_subject_after_commit(subject_id, purpose) else 0
 
 
+class CommitSignalProbe:
+    def __init__(self) -> None:
+        self.offer_count = 0
+
+    def offer_nowait(self) -> None:
+        self.offer_count += 1
+
+
 class ConservativeSettlements:
     def __init__(self) -> None:
         self.subjects: list[UUID] = []
@@ -199,11 +207,22 @@ def _provider_revocation_rows(engine, call_id: UUID, reservation_id: UUID):
             (str(call_id),),
         ).one()
         reservation = connection.exec_driver_sql(
-            "SELECT state,transport_phase,charged_micros_sgd,settled_at "
+            "SELECT state,transport_phase,charged_micros_sgd,coalesce(settled_at,reconciled_at) "
             "FROM budget_reservations WHERE id=?",
             (str(reservation_id),),
         ).one()
     return tuple(call), tuple(reservation)
+
+
+def _budget_phase_row(engine, reservation_id: UUID) -> tuple[str, str, int | None, str | None]:
+    with engine.connect() as connection:
+        row = connection.exec_driver_sql(
+            "SELECT state,transport_phase,charged_micros_sgd,reconciled_at "
+            "FROM budget_reservations WHERE id=?",
+            (str(reservation_id),),
+        ).one()
+    state, phase, charged, reconciled_at = tuple(row)
+    return str(state), str(phase), charged, reconciled_at
 
 
 def test_consent_revocation_requires_explicit_search_effect_path() -> None:
@@ -371,6 +390,12 @@ async def test_revocation_rollback_does_not_cancel_active_search_or_enqueue_outb
         assert await outbox.pending_count() == 0
         assert await worker.run_one_periodic_drain() == 0
         assert active.cancelled_subjects == []
+        assert _budget_phase_row(engine, route_authorization.budget_reservation_id) == (
+            "reserved",
+            "not_claimed",
+            None,
+            None,
+        )
         async with uow_factory() as uow:
             assert (
                 await repo.require_issued_in_uow(
@@ -385,6 +410,63 @@ async def test_revocation_rollback_does_not_cancel_active_search_or_enqueue_outb
 
 
 @pytest.mark.asyncio
+async def test_consent_revocation_releases_unconsumed_search_budget_in_same_transaction(
+    migrated_sqlcipher_engine,
+    clock,
+) -> None:
+    engine = migrated_sqlcipher_engine.engine
+    uow_factory = AsyncUnitOfWorkFactory(engine)
+    subject_id = UUID("00000000-0000-4000-8000-000000000641")
+    now = clock.now()
+    route_authorization = route(1800, subject_id).model_copy(
+        update={"issued_at": now, "expires_at": now + timedelta(seconds=30)}
+    )
+    repo = SqlSearchRouteAuthorizations()
+    outbox = SearchRouteRevocationOutbox(cast(IdentityUnitOfWorkFactory, uow_factory))
+    effects = SearchRouteRevocationEffects(outbox)
+    signal = CommitSignalProbe()
+    uow_factory.register_commit_signal("search_route_revocation", signal)
+    try:
+        with engine.begin() as connection:
+            _insert_search_budget_reservation(
+                connection,
+                reservation_id=route_authorization.budget_reservation_id,
+                request_id=route_authorization.request_id,
+                attempt_id=route_authorization.attempt_id,
+                transport_phase="not_claimed",
+                now=now,
+            )
+        async with uow_factory() as uow:
+            await repo.persist_issued_in_uow(uow, route_authorization)
+            await uow.commit()
+
+        async with uow_factory() as uow:
+            await SearchRouteConsentRevocationHandler(repo, effects).apply_in_uow(
+                uow,
+                Receipt(subject_id),
+                object(),
+                clock.now(),
+            )
+            await uow.commit()
+
+        assert signal.offer_count == 1
+        assert _budget_phase_row(engine, route_authorization.budget_reservation_id)[0:3] == (
+            "released",
+            "finished",
+            None,
+        )
+        async with uow_factory() as uow:
+            with pytest.raises(PermissionError, match="unknown_search_route_authorization"):
+                await repo.require_issued_in_uow(
+                    uow,
+                    route_authorization.route_authorization_id,
+                )
+            await uow.rollback()
+    finally:
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
 async def test_revocation_worker_restart_replay_cancels_and_settles_consumed_search_call_once(
     migrated_sqlcipher_engine,
     clock,
@@ -392,7 +474,6 @@ async def test_revocation_worker_restart_replay_cancels_and_settles_consumed_sea
     engine = migrated_sqlcipher_engine.engine
     uow_factory = AsyncUnitOfWorkFactory(engine)
     subject_id = UUID("00000000-0000-4000-8000-000000000631")
-    call_id = UUID("00000000-0000-4000-8000-000000000632")
     request_id = UUID("00000000-0000-4000-8000-000000000633")
     authorization_id = UUID("00000000-0000-4000-8000-000000000634")
     reservation_id = UUID("00000000-0000-4000-8000-000000000635")
@@ -427,25 +508,23 @@ async def test_revocation_worker_restart_replay_cancels_and_settles_consumed_sea
             await uow.commit()
         clock.advance(seconds=1)
         async with uow_factory() as uow:
-            assert await repo.consume_once_in_uow(uow, authorization_id, clock.now()) == (
-                route_authorization
+            consumed_route, claim = await repo.consume_for_adapter_in_uow(
+                uow,
+                authorization_id,
+                clock.now(),
             )
+            assert consumed_route == route_authorization
             await uow.commit()
+        call_id = claim.provider_call_id
         with engine.begin() as connection:
             connection.exec_driver_sql(
                 "UPDATE budget_reservations SET state='sent',transport_phase='marked_sent' "
                 "WHERE id=?",
                 (str(reservation_id),),
             )
-            _insert_started_search_provider_call(
-                connection,
-                call_id=call_id,
-                reservation_id=reservation_id,
-                request_id=request_id,
-                attempt_id=attempt_id,
-                authorization_id=authorization_id,
-                transport_phase="marked_sent",
-                now=clock.now(),
+            connection.exec_driver_sql(
+                "UPDATE provider_calls SET transport_phase='marked_sent' WHERE id=?",
+                (str(call_id),),
             )
         async with uow_factory() as uow:
             await outbox.enqueue_in_uow(
@@ -478,5 +557,77 @@ async def test_revocation_worker_restart_replay_cancels_and_settles_consumed_sea
         assert await restarted_worker.run_one_periodic_drain() == 0
         assert active.cancelled_subjects == [subject_id]
         assert await outbox.pending_count() == 0
+    finally:
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_revocation_worker_restart_replay_releases_consumed_unsent_search_call_once(
+    migrated_sqlcipher_engine,
+    clock,
+) -> None:
+    engine = migrated_sqlcipher_engine.engine
+    uow_factory = AsyncUnitOfWorkFactory(engine)
+    subject_id = UUID("00000000-0000-4000-8000-000000000651")
+    event_id = UUID("00000000-0000-4000-8000-000000000652")
+    now = clock.now()
+    route_authorization = route(1900, subject_id).model_copy(
+        update={"issued_at": now, "expires_at": now + timedelta(seconds=30)}
+    )
+    repo = SqlSearchRouteAuthorizations()
+    outbox = SearchRouteRevocationOutbox(cast(IdentityUnitOfWorkFactory, uow_factory))
+    try:
+        with engine.begin() as connection:
+            _insert_search_budget_reservation(
+                connection,
+                reservation_id=route_authorization.budget_reservation_id,
+                request_id=route_authorization.request_id,
+                attempt_id=route_authorization.attempt_id,
+                transport_phase="not_claimed",
+                now=now,
+            )
+        async with uow_factory() as uow:
+            await repo.persist_issued_in_uow(uow, route_authorization)
+            await uow.commit()
+        clock.advance(seconds=1)
+        async with uow_factory() as uow:
+            _, claim = await repo.consume_for_adapter_in_uow(
+                uow,
+                route_authorization.route_authorization_id,
+                clock.now(),
+            )
+            await uow.commit()
+        async with uow_factory() as uow:
+            await outbox.enqueue_in_uow(
+                uow,
+                event_id=event_id,
+                subject_id=subject_id,
+                purpose="web_search",
+                revoked_route_authorization_ids=(),
+                now=clock.now(),
+            )
+            await uow.commit()
+
+        registry = SearchActiveTaskRegistry()
+        active = ActiveSearchTasks({subject_id})
+        registry.register("fixture", active)
+        restarted_worker = SearchRouteRevocationWorker(
+            outbox,
+            registry,
+            SqlProviderCallsRevocationPort(cast(IdentityUnitOfWorkFactory, uow_factory), clock.now),
+            clock,
+        )
+
+        assert await restarted_worker.run_one_periodic_drain() == 1
+        assert active.cancelled_subjects == [subject_id]
+        assert _provider_revocation_rows(
+            engine,
+            claim.provider_call_id,
+            route_authorization.budget_reservation_id,
+        ) == (
+            ("cancelled", "finished", utc_storage(clock.now())),
+            ("released", "finished", None, utc_storage(clock.now())),
+        )
+        assert await restarted_worker.run_one_periodic_drain() == 0
     finally:
         await uow_factory.aclose()

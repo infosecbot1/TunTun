@@ -43,3 +43,41 @@ Finish the in-place CW01 controlled-web repair on `feat/cw01-controlled-web-cont
 8. Regenerate deterministic search schema/fixtures and OpenAPI TypeScript client, then check for no drift.
 9. Run focused CW01 and adjacent provider/budget/identity tests, Ruff, strict mypy for changed Python, and `git diff --check`.
 10. Write `.superpowers/sdd/cw01-repair-report.md`, commit all repair changes, verify a clean worktree, and report only the required status summary.
+
+## Second review repair addendum for `1a34cd6`
+
+### Findings to verify
+
+- [ ] Route consumption currently inserts only `search.route.consume`, leaving
+  budget `reserved/not_claimed` and no `provider_calls` record across a crash.
+- [ ] Unconsumed search route deletion paths delete runtime settings without
+  releasing linked proven-unsent budget reservations.
+- [ ] Adapter `mode` is caller-supplied instead of derived from the persisted
+  route parent/pass shape.
+
+### TDD repair tasks
+
+- [ ] Add RED regression tests proving adapter authorization atomically consumes
+  the route, moves the budget to `claim_begun`, and inserts one started
+  `provider_calls` row with the returned provider-call id.
+- [ ] Add RED rollback/crash/restart/concurrency/idempotency regressions:
+  provider-call insertion failure rolls back route consumption and budget claim;
+  competing adapter consumers produce exactly one claim; restart-time revocation
+  releases a consumed-but-unsent `claim_begun` search call exactly once.
+- [ ] Add RED deletion-path regressions for adult consent revocation, privacy
+  turn revocation, and profile deletion: each collects the route's
+  reservation/attempt pair and releases proven-unsent budget in the same
+  transaction before deleting the route setting; rollback preserves both.
+- [ ] Add RED mode-substitution regressions: parentless single-pass controlled
+  route cannot be emitted as `experimental_multi_pass`; experimental parent and
+  child route shapes derive `experimental_multi_pass`; invalid parent/pass shape
+  fails before consumption.
+- [ ] Implement the smallest shared helpers in
+  `apps/core/src/tuntun_core/services/search/route_authorization.py` for
+  authoritative mode derivation, atomic search provider-call claim, and
+  proven-unsent route-budget release.
+- [ ] Replace privacy/profile bulk search-route deletes with parsed per-route
+  release/delete loops using the shared helper.
+- [ ] Regenerate schemas/fixtures/OpenAPI/TS client and rerun bounded CW01,
+  contract, adjacent provider/budget/identity/privacy/data-lifecycle tests,
+  Ruff, strict mypy for changed source Python, and diff checks.

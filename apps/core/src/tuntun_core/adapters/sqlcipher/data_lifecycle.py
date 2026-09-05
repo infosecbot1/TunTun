@@ -38,6 +38,9 @@ from tuntun_core.services.data_lifecycle.export import (
     _sanitize_result_filename,
 )
 from tuntun_core.services.identity.subject_revocation import SubjectAuthorityRevocationCascade
+from tuntun_core.services.search.route_authorization import (
+    release_and_delete_proven_unsent_search_routes_in_transaction,
+)
 from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
 from tuntun_core.services.transactions.identity_uow import IdentityUnitOfWork
 from tuntun_core.services.transactions.protocols import AsyncUnitOfWorkProtocol, UnitOfWorkProtocol
@@ -926,11 +929,10 @@ def _close_profile_deletion_inventories(
             "AND json_extract(value_json,'$.route.subject_id')=?",
             (str(profile_id),),
         )
-        tx.exec_driver_sql(
-            "DELETE FROM runtime_settings WHERE key GLOB 'search.route.authorization.*' "
-            "AND json_type(value_json,'$.subject_id')='text' "
-            "AND json_extract(value_json,'$.subject_id')=?",
-            (str(profile_id),),
+        release_and_delete_proven_unsent_search_routes_in_transaction(
+            tx,
+            subject_id=profile_id,
+            now=parse_utc_storage(now_text),
         )
     if _table_exists(tx, "auth_credentials"):
         tx.exec_driver_sql(
