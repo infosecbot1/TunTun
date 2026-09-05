@@ -564,17 +564,14 @@ async def test_production_container_exposes_action_memory_runtime_and_facades(
         for action_name in LIFECYCLE_ACTION_NAMES:
             provider = production.action_memory.action_provider_registry.get(action_name).provider
             assert type(provider) is LifecycleExternalActionProvider
-            assert (
-                provider._memory_exports._action_results is production.action_memory.action_results
-            )
-            assert (
-                provider._profile_exports._action_results is production.action_memory.action_results
-            )
+            assert not hasattr(provider._memory_exports, "_action_results")
+            assert not hasattr(provider._profile_exports, "_action_results")
         async with async_uow_factory() as uow:
             for facade_name in (
                 "action_proposals",
                 "action_execution_claims",
                 "action_receipts",
+                "action_results",
             ):
                 assert hasattr(uow, facade_name), facade_name
             await uow.rollback()
