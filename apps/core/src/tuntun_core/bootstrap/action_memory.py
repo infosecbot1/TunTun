@@ -300,14 +300,12 @@ def build_sqlcipher_lifecycle_external_action_provider(
         memories=memory_repository,
         projection_policy=SqlMemoryExportProjectionPolicy(memory_queries),
         decryptor=SqlMemoryBodyDecryptor(),
-        action_results=action_results,
         binding_verifier=binding_verifier,
         parameter_verifier=parameter_verifier,
         clock=clock,
     )
     profile_exports = ProfileExportService(
         profiles=SqlProfileExportSource(async_uow_factory),
-        action_results=action_results,
         binding_verifier=binding_verifier,
         parameter_verifier=parameter_verifier,
         clock=clock,

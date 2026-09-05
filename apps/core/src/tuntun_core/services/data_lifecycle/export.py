@@ -409,10 +409,6 @@ class MemoryBodyDecryptorPort(Protocol):
     ) -> object: ...
 
 
-class ActionResultStorePort(Protocol):
-    async def publish_once(self, result: ActionResult) -> ActionResult: ...
-
-
 def _authorized_result_subject(auth: AuthContext) -> UUID:
     subject_id = auth.subject_id
     if type(subject_id) is not UUID:
@@ -633,7 +629,6 @@ class MemoryExportService:
         memories: MemoryExportRepositoryPort,
         projection_policy: MemoryProjectionPolicyPort,
         decryptor: MemoryBodyDecryptorPort,
-        action_results: ActionResultStorePort,
         binding_verifier: ActionBindingVerifier,
         parameter_verifier: ActionParameterBindingVerifier | None,
         clock: ClockPort,
@@ -641,7 +636,6 @@ class MemoryExportService:
         self._memories = memories
         self._projection_policy = projection_policy
         self._decryptor = decryptor
-        self._action_results = action_results
         self._binding_verifier = binding_verifier
         self._parameter_verifier = parameter_verifier
         self._clock = clock
@@ -717,13 +711,11 @@ class ProfileExportService:
         self,
         *,
         profiles: ProfileExportSourcePort,
-        action_results: ActionResultStorePort,
         binding_verifier: ActionBindingVerifier,
         parameter_verifier: ActionParameterBindingVerifier | None,
         clock: ClockPort,
     ) -> None:
         self._profiles = profiles
-        self._action_results = action_results
         self._binding_verifier = binding_verifier
         self._parameter_verifier = parameter_verifier
         self._clock = clock

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -112,6 +113,11 @@ PARAMETER_ROOT = b"P" * 32
 PARAMETER_KEY_ID = "params-v1"
 SQLCIPHER_KEY = bytes(range(32))
 OWNER_PASSKEY_SECRET = "owner-passkey-fixture-0123456789abcdef0123456789abcdef"
+
+
+def test_export_services_do_not_receive_direct_result_publication_capability() -> None:
+    assert "action_results" not in inspect.signature(MemoryExportService).parameters
+    assert "action_results" not in inspect.signature(ProfileExportService).parameters
 
 
 @dataclass(frozen=True, slots=True)
@@ -896,7 +902,6 @@ def _sql_memory_export_service(
             )
         ),
         decryptor=SqlMemoryBodyDecryptor(),
-        action_results=action_results,
         binding_verifier=ActionBindingVerifier(),
         parameter_verifier=ActionParameterBindingVerifier(PARAMETER_ROOT, key_id=PARAMETER_KEY_ID),
         clock=clock,
@@ -1639,26 +1644,22 @@ def _profile_proposal(
 def _provider(
     *,
     memory_repository: _MemoryRepository | None = None,
-    action_results: Any | None = None,
     deletion_service: _DeletionService | ProfileDeletionService | None = None,
     receipts: _ReceiptFactory | None = None,
     profile_source: _ProfileBundleSource | None = None,
 ) -> LifecycleExternalActionProvider:
-    results = action_results or _ActionResults()
     parameter_verifier = ActionParameterBindingVerifier(PARAMETER_ROOT, key_id=PARAMETER_KEY_ID)
     record = memory_repository or _MemoryRepository(_memory_record())
     memory_exports = MemoryExportService(
         memories=record,
         projection_policy=_ProjectionPolicy(),
         decryptor=_MemoryDecryptor(),
-        action_results=results,
         binding_verifier=ActionBindingVerifier(),
         parameter_verifier=parameter_verifier,
         clock=_Clock(),
     )
     profile_exports = ProfileExportService(
         profiles=profile_source or _ProfileBundleSource(),
-        action_results=results,
         binding_verifier=ActionBindingVerifier(),
         parameter_verifier=parameter_verifier,
         clock=_Clock(),
@@ -2273,7 +2274,6 @@ async def test_memory_export_is_one_exact_projected_record_and_no_store() -> Non
         memories=memory_repository,
         projection_policy=_ProjectionPolicy(),
         decryptor=decryptor,
-        action_results=action_results,
         binding_verifier=ActionBindingVerifier(),
         parameter_verifier=parameter_verifier,
         clock=_Clock(),
@@ -2282,7 +2282,6 @@ async def test_memory_export_is_one_exact_projected_record_and_no_store() -> Non
         memory_exports=memory_exports,
         profile_exports=ProfileExportService(
             profiles=_ProfileBundleSource(),
-            action_results=action_results,
             binding_verifier=ActionBindingVerifier(),
             parameter_verifier=parameter_verifier,
             clock=_Clock(),
@@ -2497,7 +2496,7 @@ async def test_lifecycle_export_completion_replay_candidate_is_not_published_by_
         token_factory=lambda: "replay-token",
     )
     proposal = _memory_export_proposal(record)
-    provider = _provider(memory_repository=_MemoryRepository(record), action_results=store)
+    provider = _provider(memory_repository=_MemoryRepository(record))
     auth = _auth(proposal.binding)
 
     first = await provider.execute(proposal, auth)
@@ -2527,7 +2526,7 @@ async def test_profile_export_publishes_one_no_store_result_without_secret_keys(
         actor_id=actor_id,
     )
 
-    completion = await _provider(action_results=action_results).execute(
+    completion = await _provider().execute(
         proposal,
         _auth(proposal.binding),
     )
@@ -2568,7 +2567,7 @@ async def test_profile_export_result_requires_authorized_actor_grant_and_receipt
     )
     auth = _auth(proposal.binding)
 
-    completion = await _provider(action_results=action_results).execute(proposal, auth)
+    completion = await _provider().execute(proposal, auth)
 
     assert type(completion) is ExternalActionCompletion
     receipt = completion.receipt
