@@ -208,7 +208,7 @@ def _valid_mutation_payloads(admin_dtos: ModuleType) -> dict[type[Any], dict[str
     }
 
 
-def _valid_provider_view(admin_dtos: ModuleType) -> object:
+def _valid_provider_view(admin_dtos: ModuleType) -> Any:
     now = _now()
     review = admin_dtos.ProviderReviewStatusView(
         state="current",
@@ -591,6 +591,46 @@ def test_provider_views_are_response_only_drift_safe_and_timestamp_consistent() 
         )
 
 
+def test_provider_review_and_pricing_reject_partial_evidence_groups() -> None:
+    admin_dtos = _admin_dtos()
+    now = _now()
+
+    partial_review_groups = (
+        {
+            "state": "stale",
+            "accepted": False,
+            "source_sha256": _digest("a"),
+        },
+        {
+            "state": "drifted",
+            "accepted": False,
+            "expires_at": now + timedelta(days=1),
+        },
+        {
+            "state": "rejected",
+            "accepted": False,
+            "dashboard_sha256": _digest("b"),
+        },
+    )
+    for payload in partial_review_groups:
+        with pytest.raises(ValidationError, match="provider review evidence"):
+            admin_dtos.ProviderReviewStatusView(**payload)
+
+    partial_pricing_groups = (
+        {
+            "state": "stale",
+            "fx_version": "bootstrap-safety-factor-2026-08-27",
+        },
+        {
+            "state": "drifted",
+            "price_source_sha256": _digest("c"),
+        },
+    )
+    for pricing_payload in partial_pricing_groups:
+        with pytest.raises(ValidationError, match="provider pricing evidence"):
+            admin_dtos.ProviderPricingStatusView(**pricing_payload)
+
+
 def test_provider_views_reject_ambiguous_or_parent_inconsistent_route_sets() -> None:
     admin_dtos = _admin_dtos()
     provider = _valid_provider_view(admin_dtos)
@@ -625,6 +665,32 @@ def test_provider_views_reject_ambiguous_or_parent_inconsistent_route_sets() -> 
                 "availability": "disabled",
                 "hard_limit": None,
                 "routes": (disabled_route.model_dump(),),
+            }
+        )
+
+    wrong_disabled_openai_model = route.model_copy(
+        update={"availability": "disabled", "configured_model": "qwen3.7-plus"}
+    )
+    with pytest.raises(ValidationError, match="frozen OpenAI route matrix"):
+        admin_dtos.ProviderView.model_validate(
+            provider.model_dump()
+            | {
+                "enabled": False,
+                "availability": "disabled",
+                "routes": (wrong_disabled_openai_model.model_dump(),),
+            }
+        )
+
+    qwen_disabled_route = route.model_copy(update={"availability": "disabled"})
+    with pytest.raises(ValidationError, match="Qwen route is not commissioned"):
+        admin_dtos.ProviderView.model_validate(
+            provider.model_dump()
+            | {
+                "provider": admin_dtos.ProviderName.QWEN,
+                "enabled": False,
+                "availability": "disabled",
+                "hard_limit": None,
+                "routes": (qwen_disabled_route.model_dump(),),
             }
         )
 

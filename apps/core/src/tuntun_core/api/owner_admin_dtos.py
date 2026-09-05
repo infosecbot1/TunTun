@@ -205,14 +205,14 @@ class ProviderReviewStatusView(OwnerApiModel):
 
     @model_validator(mode="after")
     def review_state_matches_timestamp_and_source_shape(self) -> Self:
+        evidence_values = (
+            self.reviewed_at,
+            self.expires_at,
+            self.source_sha256,
+            self.dashboard_sha256,
+        )
         if self.state == "missing":
-            if (
-                self.accepted
-                or self.reviewed_at is not None
-                or self.expires_at is not None
-                or self.source_sha256 is not None
-                or self.dashboard_sha256 is not None
-            ):
+            if self.accepted or any(value is not None for value in evidence_values):
                 raise ValueError("missing provider review must not carry review evidence")
             return self
 
@@ -225,20 +225,19 @@ class ProviderReviewStatusView(OwnerApiModel):
                 raise ValueError("expires_at is required for current provider review")
             if self.source_sha256 is None or self.dashboard_sha256 is None:
                 raise ValueError("current provider review requires source evidence")
-            if self.reviewed_at >= self.expires_at:
-                raise ValueError("reviewed_at must be before expires_at")
-            if self.expires_at - self.reviewed_at > _PROVIDER_REVIEW_MAX_AGE:
-                raise ValueError("provider review expires_at must be within 90 days")
-            return self
-
-        if self.accepted:
-            raise ValueError("non-current provider review cannot be accepted")
-        if (
-            self.reviewed_at is not None
-            and self.expires_at is not None
-            and self.reviewed_at >= self.expires_at
-        ):
+        else:
+            if self.accepted:
+                raise ValueError("non-current provider review cannot be accepted")
+            if any(value is None for value in evidence_values):
+                raise ValueError("provider review evidence must be complete for this state")
+        if self.reviewed_at is None or self.expires_at is None:
+            raise ValueError("provider review evidence must be complete for this state")
+        if self.source_sha256 is None or self.dashboard_sha256 is None:
+            raise ValueError("provider review evidence must be complete for this state")
+        if self.reviewed_at >= self.expires_at:
             raise ValueError("reviewed_at must be before expires_at")
+        if self.expires_at - self.reviewed_at > _PROVIDER_REVIEW_MAX_AGE:
+            raise ValueError("provider review expires_at must be within 90 days")
         return self
 
 
@@ -266,13 +265,13 @@ class ProviderPricingStatusView(OwnerApiModel):
                 raise ValueError("missing provider pricing must not carry pricing evidence")
             return self
 
-        if self.state == "current" and any(value is None for value in values):
-            raise ValueError("current provider pricing requires complete evidence")
-        if (
-            self.effective_at is not None
-            and self.expires_at is not None
-            and self.effective_at >= self.expires_at
-        ):
+        if any(value is None for value in values):
+            if self.state == "current":
+                raise ValueError("current provider pricing requires complete evidence")
+            raise ValueError("provider pricing evidence must be complete for this state")
+        if self.effective_at is None or self.expires_at is None:
+            raise ValueError("provider pricing evidence must be complete for this state")
+        if self.effective_at >= self.expires_at:
             raise ValueError("effective_at must be before expires_at")
         return self
 
@@ -330,15 +329,13 @@ class ProviderView(OwnerApiModel):
         if len(purposes) != len(set(purposes)):
             raise ValueError("duplicate provider route purpose")
         enabled_routes = tuple(route for route in self.routes if route.availability == "enabled")
-        if self.provider is ProviderName.QWEN and (
-            self.availability == "enabled" or enabled_routes
-        ):
+        if self.provider is ProviderName.QWEN and (self.availability == "enabled" or self.routes):
             raise ValueError("Qwen route is not commissioned")
         if self.provider is ProviderName.OPENAI and any(
             (route.purpose, route.configured_model) not in _OPENAI_ENABLED_ROUTES
-            for route in enabled_routes
+            for route in self.routes
         ):
-            raise ValueError("enabled route is outside the frozen OpenAI route matrix")
+            raise ValueError("provider route is outside the frozen OpenAI route matrix")
         if enabled_routes and (not self.enabled or self.availability != "enabled"):
             raise ValueError("disabled provider cannot expose enabled routes")
         if self.availability != "enabled":
