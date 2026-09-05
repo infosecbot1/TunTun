@@ -12,6 +12,8 @@ const OPAQUE_VALUE = /^[\x21-\x7e]{43,512}$/;
 const UUID_VALUE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const VISIBLE_ASCII = /^[\x21-\x7e]+$/;
 
+const DOWNLOAD_ACCEPT_HEADER = "application/json, application/octet-stream";
+
 export const STEP_UP_PROTOCOL_PATHS = [
   "/api/v1/auth/step-up/confirmation",
   "/api/v1/auth/step-up/pin",
@@ -431,6 +433,10 @@ const OWNER_CREDENTIAL_CAPABILITIES: ReadonlySet<unknown> = new Set([
   "owner_admin",
   "adult_self_consent",
   "profile_persona",
+]);
+const DOWNLOAD_RESPONSE_MEDIA_TYPES: ReadonlySet<ExpectedResponseBodyMedia> = new Set([
+  "application/json",
+  "application/octet-stream",
 ]);
 
 const OWNER_PATH_PARAMETER_RULE_LOOKUP: Partial<
@@ -926,9 +932,9 @@ export class TuntunClient {
     }
     const materializedPath = materializeOwnerApiPath(path, runtimeOptions);
     return this.#sendParsed("GET", materializedPath, undefined, {
-      Accept: "application/octet-stream",
+      Accept: DOWNLOAD_ACCEPT_HEADER,
     }, async (response, signal) => {
-      await requireGeneratedSuccessResponse(response, signal, 200, "application/octet-stream");
+      await requireGeneratedSuccessResponse(response, signal, 200, DOWNLOAD_RESPONSE_MEDIA_TYPES);
       return readBoundedBytes(response, signal, MAX_DOWNLOAD_BYTES, "download");
     });
   }
@@ -1365,6 +1371,7 @@ function requireTransportHeaders(
     if (
       name === "Accept" &&
       (headerValue === "application/json" ||
+        headerValue === DOWNLOAD_ACCEPT_HEADER ||
         headerValue === "application/octet-stream" ||
         headerValue === "text/event-stream")
     ) {
@@ -1776,7 +1783,9 @@ function requireAdditionalHeaders(
     }
     if (
       name === "Accept" &&
-      (headerValue === "application/octet-stream" || headerValue === "text/event-stream")
+      (headerValue === DOWNLOAD_ACCEPT_HEADER ||
+        headerValue === "application/octet-stream" ||
+        headerValue === "text/event-stream")
     ) {
       headers[name] = headerValue;
       continue;
@@ -2021,7 +2030,14 @@ function requireProofMaterialBounds(url: string, bodyBytes: Uint8Array): void {
   }
 }
 
-type ExpectedSuccessMedia = "application/json" | "application/octet-stream" | "text/event-stream" | "none";
+type ExpectedResponseBodyMedia =
+  | "application/json"
+  | "application/octet-stream"
+  | "text/event-stream";
+type ExpectedSuccessMedia =
+  | ExpectedResponseBodyMedia
+  | ReadonlySet<ExpectedResponseBodyMedia>
+  | "none";
 
 async function requireGeneratedSuccessResponse(
   response: Response,
@@ -2050,9 +2066,18 @@ async function requireGeneratedSuccessResponse(
   requireResponseMedia(response, expectedMedia);
 }
 
-function requireResponseMedia(response: Response, expectedMedia: Exclude<ExpectedSuccessMedia, "none">): void {
+function requireResponseMedia(
+  response: Response,
+  expectedMedia: Exclude<ExpectedSuccessMedia, "none">,
+): void {
   const contentType = response.headers.get("Content-Type");
-  if (contentType === null || contentType.split(";", 1)[0].trim() !== expectedMedia) {
+  const actualMedia = contentType?.split(";", 1)[0].trim();
+  if (
+    actualMedia === undefined ||
+    (typeof expectedMedia === "string"
+      ? actualMedia !== expectedMedia
+      : !expectedMedia.has(actualMedia as ExpectedResponseBodyMedia))
+  ) {
     throw new TuntunClientProtocolError(
       "response media does not match generated contract",
     );

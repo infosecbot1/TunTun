@@ -1004,7 +1004,7 @@ describe("TuntunClient", () => {
     ]);
     expect(calls.map(({headers}) => headers.Accept)).toEqual([
       "text/event-stream",
-      "application/octet-stream",
+      "application/json, application/octet-stream",
     ]);
     expect(proofs.map(({url}) => url)).toEqual(calls.map(({url}) => url));
     expect(() =>
@@ -1012,6 +1012,60 @@ describe("TuntunClient", () => {
         path: {one_time_token: "download-token-0000000000000000001"},
       }),
     ).toThrow("raw GET route is not allowed");
+  });
+
+  it("accepts generated one-time download media variants without content sniffing", async () => {
+    for (const [contentType, body] of [
+      ["application/json", "{\"kind\":\"audit_export\",\"items\":[]}"],
+      ["application/octet-stream", "download"],
+    ] as const) {
+      const calls: LoopbackTransportRequest[] = [];
+      const proofs: LoopbackProofInput[] = [];
+      const client = clientFor(
+        [
+          new Response(body, {
+            status: 200,
+            headers: {
+              "Content-Type": contentType,
+              "DPoP-Nonce": secondNonce,
+            },
+          }),
+        ],
+        calls,
+        proofs,
+      );
+      const download = (client as unknown as {download: UnsafeDownload}).download.bind(client);
+
+      const downloaded = await download("/api/v1/downloads/{one_time_token}", {
+        path: {one_time_token: "download-token-0000000000000000001"},
+      });
+
+      expect(decoder.decode(downloaded), contentType).toBe(body);
+      expect(calls[0].headers.Accept, contentType).toBe(
+        "application/json, application/octet-stream",
+      );
+      expect(proofs[0].url, contentType).toBe(calls[0].url);
+    }
+
+    const client = clientFor(
+      [
+        new Response("not a generated download", {
+          status: 200,
+          headers: {
+            "Content-Type": "text/plain",
+            "DPoP-Nonce": secondNonce,
+          },
+        }),
+      ],
+      [],
+      [],
+    ) as unknown as {download: UnsafeDownload};
+
+    await expect(
+      client.download("/api/v1/downloads/{one_time_token}", {
+        path: {one_time_token: "download-token-0000000000000000001"},
+      }),
+    ).rejects.toThrow("response media does not match generated contract");
   });
 
   it("requires exact generated success status and media before returning results", async () => {

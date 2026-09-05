@@ -22,7 +22,6 @@ def owner_download_response_content() -> dict[str, object]:
         },
     }
 
-
 type OwnerApiMethod = Literal["DELETE", "GET", "PATCH", "POST", "PUT"]
 
 
