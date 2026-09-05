@@ -722,6 +722,18 @@ def test_backup_manifest_and_expiry_evidence_is_state_exact() -> None:
         dtos.BackupSummaryView,
         {**_backup_summary_payload(), "state": "expired", "expires_at": None},
     )
+    for expires_at in (_aware(30), _aware(60)):
+        _assert_rejects_payload(
+            dtos.BackupSummaryView,
+            {**_backup_summary_payload(), "expires_at": expires_at},
+        )
+
+    backup_view = _valid_payloads()["BackupView"]
+    for expires_at in (_aware(90), _aware(120)):
+        _assert_rejects_payload(
+            dtos.BackupView,
+            {**backup_view, "expires_at": expires_at},
+        )
 
     verification_payload = _valid_payloads()["BackupVerificationView"]
     assert dtos.BackupVerificationView.model_validate(verification_payload)

@@ -207,6 +207,12 @@ class BackupSummaryView(LifecycleOwnerApiModel):
             raise ValueError("backup completion must not precede creation")
         if self.expires_at is not None and self.expires_at <= self.created_at:
             raise ValueError("backup expiry must be after creation")
+        if (
+            self.completed_at is not None
+            and self.expires_at is not None
+            and self.expires_at <= self.completed_at
+        ):
+            raise ValueError("backup expiry must be after completion")
         if self.state == "expired" and self.expires_at is None:
             raise ValueError("expired backup requires expiry time")
 
@@ -259,6 +265,12 @@ class BackupView(BackupSummaryView):
             and self.verified_at < self.completed_at
         ):
             raise ValueError("backup verification must not precede completion")
+        if (
+            self.verified_at is not None
+            and self.expires_at is not None
+            and self.expires_at <= self.verified_at
+        ):
+            raise ValueError("backup expiry must be after verification")
         if self.integrity_state != "verified" and self.verified_at is not None:
             raise ValueError("unverified backup must not carry verification time")
         if self.integrity_state == "verified" and self.verified_at is None:
