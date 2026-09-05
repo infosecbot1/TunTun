@@ -4,7 +4,7 @@ import os
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal, Protocol
 from uuid import UUID
@@ -19,7 +19,6 @@ from tuntun_contracts.actions import (
     ValidatedActionProposal,
 )
 from tuntun_contracts.policy import AssuranceLevel, AuthContext
-from tuntun_core.adapters.keychain.provider import SECRET_IDS, SecretProvider
 from tuntun_core.config.secure_paths import ensure_private_directory
 from tuntun_core.services.actions.parameter_binding import (
     ActionBindingVerifier,
@@ -27,6 +26,7 @@ from tuntun_core.services.actions.parameter_binding import (
 )
 from tuntun_core.services.actions.providers.timer import ActionReceiptFactoryPort
 from tuntun_core.services.identity.runtime import Task1IdentityKeyBundle
+from tuntun_core.services.secrets import SECRET_IDS, SecretProvider
 
 from .backup_format import (
     BackupIdentity,
@@ -63,6 +63,31 @@ class OneTimePrivateRecoveryKeyView:
     recipient_id: str
     public_key: bytes
     private_key: str
+
+
+@dataclass(frozen=True, slots=True)
+class BackupLocalPresenceReceipt:
+    nonce: UUID
+    binding: ActionBinding
+    purpose: str
+    issued_at: datetime
+    physical_non_ssh: bool
+    ssh: bool = False
+
+    def __post_init__(self) -> None:
+        _require_uuid(self.nonce, "backup local presence nonce")
+        if type(self.binding) is not ActionBinding:
+            raise TypeError("backup local presence binding must be exact")
+        if type(self.purpose) is not str or not self.purpose:
+            raise ValueError("backup local presence purpose is invalid")
+        if (
+            type(self.issued_at) is not datetime
+            or self.issued_at.tzinfo is None
+            or self.issued_at.utcoffset() != timedelta(0)
+        ):
+            raise ValueError("backup local presence issued-at must be UTC")
+        if type(self.physical_non_ssh) is not bool or type(self.ssh) is not bool:
+            raise TypeError("backup local presence flags must be exact bools")
 
 
 @dataclass(frozen=True, slots=True)
@@ -200,8 +225,48 @@ class LocalPresenceVerifierPort(Protocol):
     ) -> None: ...
 
 
+class BackupLocalPresenceVerifier:
+    def __init__(self, *, clock: Callable[[], datetime]) -> None:
+        if not callable(clock):
+            raise TypeError("backup local presence clock must be callable")
+        self._clock = clock
+        self._consumed: set[UUID] = set()
+
+    async def verify_and_consume(
+        self,
+        presence_receipt: object,
+        *,
+        binding: ActionBinding,
+        purpose: str,
+        physical_non_ssh: bool,
+        max_age_seconds: int,
+    ) -> None:
+        if type(presence_receipt) is not BackupLocalPresenceReceipt:
+            raise PermissionError("backup_owner_presence_receipt_required")
+        if type(binding) is not ActionBinding:
+            raise TypeError("backup presence binding must be exact")
+        if (
+            presence_receipt.binding != binding
+            or presence_receipt.purpose != purpose
+            or presence_receipt.ssh
+            or presence_receipt.physical_non_ssh is not physical_non_ssh
+        ):
+            raise PermissionError("backup_owner_presence_receipt_mismatch")
+        if presence_receipt.nonce in self._consumed:
+            raise PermissionError("backup_owner_presence_receipt_replay")
+        if type(max_age_seconds) is not int or max_age_seconds < 1:
+            raise ValueError("backup local presence max age is invalid")
+        now = self._clock()
+        if type(now) is not datetime or now.tzinfo is None or now.utcoffset() != timedelta(0):
+            raise RuntimeError("backup local presence clock invalid")
+        age = now - presence_receipt.issued_at
+        if age < timedelta(0) or age > timedelta(seconds=max_age_seconds):
+            raise PermissionError("backup_owner_presence_receipt_expired")
+        self._consumed.add(presence_receipt.nonce)
+
+
 class BackupCatalogPort(Protocol):
-    async def begin_create(self, command: BackupCreateCommand) -> None: ...
+    async def begin_create(self, command: BackupCreateCommand) -> ManagedBackup | None: ...
 
     async def complete_create(
         self,
@@ -231,7 +296,9 @@ class BackupCatalogPort(Protocol):
 
 
 class BackupSwitcherPort(Protocol):
-    async def atomic_restore(self, verified: VerifiedBackup) -> BackupRestoreReceipt: ...
+    async def atomic_restore(
+        self, backup_id: UUID, verified: VerifiedBackup
+    ) -> BackupRestoreReceipt: ...
 
 
 class BackupOperationsPort(Protocol):
@@ -276,14 +343,20 @@ class InMemoryManagedBackupCatalog:
     def __init__(self, *, clock: Callable[[], datetime] | None = None) -> None:
         self._clock = clock or _utc_now
         self._backups: dict[UUID, ManagedBackup] = {}
+        self._create_idempotency: dict[UUID, UUID] = {}
 
-    async def begin_create(self, command: BackupCreateCommand) -> None:
+    async def begin_create(self, command: BackupCreateCommand) -> ManagedBackup | None:
         if type(command) is not BackupCreateCommand:
             raise TypeError("managed backup create command must be exact")
         if command.backup_id in self._backups:
             existing = self._backups[command.backup_id]
-            if existing.state != "failed":
+            if self._create_idempotency.get(command.backup_id) != command.idempotency_key:
                 raise PermissionError("managed_backup_idempotency_conflict")
+            if existing.state == "failed":
+                raise PermissionError("managed_backup_create_failed")
+            return existing
+        self._create_idempotency[command.backup_id] = command.idempotency_key
+        return None
 
     async def complete_create(
         self,
@@ -306,6 +379,7 @@ class InMemoryManagedBackupCatalog:
             completed_at=now,
         )
         self._backups[record.backup_id] = record
+        self._create_idempotency[record.backup_id] = command.idempotency_key
         return record
 
     async def mark_failed(self, backup_id: UUID, reason: str) -> None:
@@ -480,12 +554,16 @@ class BackupService:
     ) -> None:
         if type(binding_verifier) is not ActionBindingVerifier:
             raise TypeError("backup service requires an exact binding verifier")
+        if catalog is None:
+            raise TypeError("backup catalog required")
+        if switcher is None:
+            raise TypeError("backup restore switcher required")
         if recovery_private_key_source is not None and not callable(recovery_private_key_source):
             raise TypeError("recovery private key source must be callable")
         self._database = database
         self._keys = keys
         self._recipients = recipients
-        self._catalog = catalog or InMemoryManagedBackupCatalog()
+        self._catalog = catalog
         self._presence = presence
         self._binding_verifier = binding_verifier
         self._parameter_verifier = parameter_verifier
@@ -561,7 +639,9 @@ class BackupService:
             ),
         )
         ensure_private_directory(command.destination.parent)
-        await self._catalog.begin_create(command)
+        existing = await self._catalog.begin_create(command)
+        if existing is not None:
+            return existing
         try:
             snapshot = await self._database.verified_online_backup_after_checkpoint()
             key_bundle = (
@@ -647,23 +727,17 @@ class BackupService:
             )
             if verified.manifest.manifest_sha256 != command.manifest_sha256:
                 raise PermissionError("backup_manifest_mismatch")
-            receipt = BackupRestoreReceipt(
-                backup_id=command.backup_id,
-                manifest_sha256=verified.manifest.manifest_sha256,
-                verified=verified,
-            )
-            if self._switcher is not None:
-                receipt = await self._switcher.atomic_restore(verified)
-                if type(receipt) is not BackupRestoreReceipt:
-                    raise TypeError("backup restore switch receipt must be exact")
-                if (
-                    receipt.backup_id != command.backup_id
-                    or receipt.manifest_sha256 != command.manifest_sha256
-                    or receipt.verified != verified
-                ):
-                    raise PermissionError("backup_restore_receipt_mismatch")
-                if receipt.provider_credentials_restored or receipt.tls_credentials_restored:
-                    raise PermissionError("restore_imported_prohibited_credentials")
+            receipt = await self._switcher.atomic_restore(command.backup_id, verified)
+            if type(receipt) is not BackupRestoreReceipt:
+                raise TypeError("backup restore switch receipt must be exact")
+            if (
+                receipt.backup_id != command.backup_id
+                or receipt.manifest_sha256 != command.manifest_sha256
+                or receipt.verified != verified
+            ):
+                raise PermissionError("backup_restore_receipt_mismatch")
+            if receipt.provider_credentials_restored or receipt.tls_credentials_restored:
+                raise PermissionError("restore_imported_prohibited_credentials")
             await self._catalog.mark_restored(command.backup_id)
             return receipt
         except BaseException as error:
@@ -1107,7 +1181,7 @@ def _require_exact_key(value: object, label: str) -> bytes:
 
 
 def _confirmation_label(backup_id: UUID, manifest: BackupManifest) -> str:
-    return f"backup-{backup_id.hex[:12]}-{manifest.archive_id[:12]}"
+    return f"backup-{backup_id.hex[:12]}-{manifest.archive_id[:12]}-{manifest.manifest_sha256[:12]}"
 
 
 def _command_binding(command: object) -> ActionBinding:

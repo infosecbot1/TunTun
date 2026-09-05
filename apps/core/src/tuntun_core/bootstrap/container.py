@@ -1800,6 +1800,7 @@ class ProductionContainer:
         privacy_audit_appender: object | None = None,
         provider_secret_provider: SecretProvider | None = None,
         allow_test_provider_secret_provider: bool = False,
+        secret_provider: SecretProvider | None = None,
     ) -> ProductionContainer:
         if not configured_state_root.is_absolute():
             raise ValueError("production_state_root_requires_absolute_path")
@@ -1824,6 +1825,7 @@ class ProductionContainer:
                 not owns_reachy_transport
             ):
                 raise TypeError("production reachy transport composition incomplete")
+            secrets = MacOSKeychainSecretProvider() if secret_provider is None else secret_provider
             task1_keys = task1_identity_key_provider.current_keys()
             install_task1_sqlcipher_repository_facades(
                 sqlcipher_uow_factory,
@@ -2015,6 +2017,9 @@ class ProductionContainer:
                 task1_keys,
                 receipts=action_memory.action_receipts,
                 destination_root=configured_state_root / "backups",
+                async_uow_factory=sqlcipher_uow_factory,
+                clock=clock,
+                secret_provider=secrets,
             )
             install_backup_external_action_provider(
                 action_memory.action_provider_registry,

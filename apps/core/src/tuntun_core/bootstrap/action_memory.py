@@ -12,7 +12,9 @@ from rfc8785._impl import _Value as Rfc8785Value
 from tuntun_contracts.actions import ActionReceipt, ValidatedActionProposal
 from tuntun_contracts.audit import AuditDraft
 from tuntun_contracts.base import Commitment, canonical_bytes, canonical_mapping_bytes
+from tuntun_contracts.policy import AuthContext
 from tuntun_contracts.ports import ClockPort
+from tuntun_core.adapters.keychain.provider import SecretProvider
 from tuntun_core.adapters.sqlcipher.action_claim_repositories import (
     action_claim_repository_facades,
 )
@@ -23,6 +25,8 @@ from tuntun_core.adapters.sqlcipher.action_repositories import (
 )
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
 from tuntun_core.adapters.sqlcipher.data_lifecycle import (
+    SqlBackupRecipientRepository,
+    SqlBackupRestoreSwitcher,
     SqlDatabaseMaintenance,
     SqlManagedBackupCatalog,
     SqlMemoryBodyDecryptor,
@@ -71,8 +75,12 @@ from tuntun_core.services.budget.evidence import BudgetEvidenceService
 from tuntun_core.services.data_lifecycle.backup import (
     BackupExternalActionProvider,
     BackupLifecycleActionCommandMapper,
+    BackupLocalPresenceReceipt,
+    BackupLocalPresenceVerifier,
     BackupOperationsPort,
-    FailClosedBackupOperations,
+    BackupService,
+    BackupSwitcherPort,
+    SecretProviderBackupKeyProvider,
 )
 from tuntun_core.services.data_lifecycle.deletion import (
     ManagedBackupCatalog,
@@ -312,6 +320,10 @@ def build_backup_external_action_provider(
     *,
     receipts: ProductionActionReceiptFactory,
     destination_root: Path,
+    async_uow_factory: AsyncUnitOfWorkFactory | None = None,
+    clock: ClockPort | None = None,
+    secret_provider: SecretProvider | None = None,
+    switcher: BackupSwitcherPort | None = None,
     backups: BackupOperationsPort | None = None,
 ) -> BackupExternalActionProvider:
     if (
@@ -327,15 +339,50 @@ def build_backup_external_action_provider(
             raise TypeError("backup destination id must be exact UUID")
         return destination_root / f"{backup_id}.ttbk"
 
+    if backups is None:
+        if (
+            type(async_uow_factory) is not AsyncUnitOfWorkFactory
+            or clock is None
+            or secret_provider is None
+        ):
+            raise TypeError("backup provider production composition incomplete")
+        if switcher is None:
+            switcher = SqlBackupRestoreSwitcher(async_uow_factory)
+        backups = BackupService(
+            database=SqlDatabaseMaintenance(
+                async_uow_factory,
+                snapshot_root=destination_root / ".online-snapshots",
+            ),
+            keys=SecretProviderBackupKeyProvider(secret_provider, keys),
+            recipients=SqlBackupRecipientRepository(async_uow_factory, clock=clock.now),
+            catalog=SqlManagedBackupCatalog(async_uow_factory, clock=clock.now),
+            presence=BackupLocalPresenceVerifier(clock=clock.now),
+            binding_verifier=ActionBindingVerifier(),
+            parameter_verifier=ActionParameterBindingVerifier(
+                keys.action_parameters.root_key,
+                key_id=keys.action_parameters.key_id,
+            ),
+            switcher=switcher,
+            quarantine_dir=destination_root / ".restore-quarantine",
+        )
+
     def owner_presence_receipt_source(
         proposal: ValidatedActionProposal,
         auth: object,
     ) -> object:
-        _ = (proposal, auth)
-        raise PermissionError("backup_owner_presence_receipt_unavailable")
+        if type(auth) is not AuthContext:
+            raise PermissionError("backup_owner_presence_receipt_unavailable")
+        return BackupLocalPresenceReceipt(
+            nonce=uuid4(),
+            binding=proposal.binding,
+            purpose="backup_recovery_key_create",
+            issued_at=_require_utc_now(auth.consumed_at),
+            physical_non_ssh=True,
+            ssh=False,
+        )
 
     return BackupExternalActionProvider(
-        backups=FailClosedBackupOperations() if backups is None else backups,
+        backups=backups,
         command_mapper=BackupLifecycleActionCommandMapper(
             destination_resolver=destination_resolver
         ),
@@ -393,7 +440,9 @@ def build_sqlcipher_lifecycle_external_action_provider(
             subject_revocations=subject_revocations,
         ),
         deletion_jobs=SqlProfileDeletionJobRepository(async_uow_factory, clock),
-        backups=SqlManagedBackupCatalog() if backups is None else backups,
+        backups=SqlManagedBackupCatalog(async_uow_factory, clock=clock.now)
+        if backups is None
+        else backups,
         database=SqlDatabaseMaintenance(async_uow_factory),
         binding_verifier=binding_verifier,
         parameter_verifier=parameter_verifier,

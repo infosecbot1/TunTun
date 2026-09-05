@@ -1,28 +1,69 @@
 from __future__ import annotations
 
+import base64
+import binascii
+import hashlib
+import hmac
+import json
 import os
+import platform
 import re
 import shutil
-from collections.abc import Mapping
+import subprocess
+import threading
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 from uuid import uuid4
 
-from tuntun_core.adapters.keychain.provider import SECRET_IDS, SecretProvider
-from tuntun_core.adapters.sqlcipher.connection import open_sqlcipher
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric import ed25519
+from sqlalchemy import text
 from tuntun_core.config.secure_paths import ensure_private_directory
+from tuntun_core.services.audit.verifier import AuditVerifier
+from tuntun_core.services.secrets import SECRET_IDS, SecretProvider
 
 from .backup import recovery_private_key_to_identity
-from .backup_format import BackupReader, RecoveryKeyBundle, VerifiedBackup
+from .backup_format import (
+    BackupFormatError,
+    BackupReader,
+    RecoveryKeyBundle,
+    VerifiedBackup,
+    _parse_header,
+)
 
 _BACKUP_LABEL = re.compile(r"^backup-[A-Za-z0-9][A-Za-z0-9._-]{0,120}$", flags=re.ASCII)
+_BOUND_BACKUP_LABEL = re.compile(
+    r"^backup-[0-9a-f]{12}-[0-9a-f]{12}-[0-9a-f]{12}$",
+    flags=re.ASCII,
+)
 _STAGING_SERVICE = "tuntun.recovery.staging"
 _PROHIBITED_SECRET_IDS = (
     SECRET_IDS["openai"],
     SECRET_IDS["qwen"],
     SECRET_IDS["edge_ca"],
+    SECRET_IDS["device_signing"],
+)
+_TLS_PRIVATE_SECRET_IDS = (
+    ("tuntun.household.tls", "private-v1"),
+    ("tuntun.edge.tls", "private-v1"),
+)
+_PROHIBITED_MATERIAL_TOKENS = (
+    "openai",
+    "passkey.private",
+    "passkey-private",
+    "provider",
+    "recovery-code.private",
+    "recovery-code-private",
+    "qwen",
+    "device.signing",
+    "device-signing",
+    "tls.private",
+    "tls-private",
+    "household.tls",
+    "edge.tls",
 )
 _KNOWN_MATERIAL_TARGETS = {
     "audit.hmac": SECRET_IDS["audit"],
@@ -35,6 +76,7 @@ _KNOWN_MATERIAL_TARGETS = {
     "identity.profile": ("tuntun.identity.profile", "root-v1"),
     "records.root": SECRET_IDS["records"],
 }
+_LOCAL_BACKUP_SLOT_KEY_BYTES = 32
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,11 +120,18 @@ class RecoveryRequest:
 @dataclass(frozen=True, slots=True)
 class RestoredPasskey:
     credential_id: str
-    assertion: str
+    assertion: str = ""
+    challenge: str = ""
+    signature_b64: str = ""
 
     def __post_init__(self) -> None:
         _require_text(self.credential_id, "restored passkey credential id")
-        _require_text(self.assertion, "restored passkey assertion")
+        if type(self.assertion) is not str or len(self.assertion) > 16_384:
+            raise ValueError("restored passkey assertion must be bounded text")
+        if type(self.challenge) is not str or len(self.challenge) > 16_384:
+            raise ValueError("restored passkey challenge must be bounded text")
+        if type(self.signature_b64) is not str or len(self.signature_b64) > 16_384:
+            raise ValueError("restored passkey signature must be bounded text")
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,6 +231,8 @@ class RestoreSwitcherPort(Protocol):
 
     async def rollback_temp_keys_and_data(self, temp: object) -> None: ...
 
+    async def rollback_incomplete_restore(self) -> None: ...
+
 
 class OwnerRecoveryStateRecorderPort(Protocol):
     async def record(self, state: OwnerRecoveryState) -> None: ...
@@ -195,6 +246,34 @@ class InMemoryOwnerRecoveryStateRepository:
         if type(state) is not OwnerRecoveryState:
             raise TypeError("owner recovery state must be exact")
         self.records.append(state)
+
+
+class FileOwnerRecoveryStateRepository:
+    def __init__(self, path: Path) -> None:
+        self._path = Path(path)
+
+    async def record(self, state: OwnerRecoveryState) -> None:
+        if type(state) is not OwnerRecoveryState:
+            raise TypeError("owner recovery state must be exact")
+        ensure_private_directory(self._path.parent)
+        payload = {
+            "phase": state.phase,
+            "primary_error": state.primary_error,
+            "rollback_errors": list(state.rollback_errors),
+        }
+        raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8") + b"\n"
+        descriptor = os.open(
+            self._path,
+            os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_CLOEXEC,
+            0o600,
+        )
+        try:
+            _write_all_descriptor(descriptor, raw)
+            os.fchmod(descriptor, 0o600)
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        _fsync_parent(self._path)
 
 
 class _NoopOwnerRecoveryStateRecorder:
@@ -222,6 +301,7 @@ class MacOSEmptyInstallDetector:
             SECRET_IDS["backup"],
             SECRET_IDS["records"],
             *_PROHIBITED_SECRET_IDS,
+            *_TLS_PRIVATE_SECRET_IDS,
         ):
             if self._secrets.exists(*secret_id):
                 raise PermissionError("empty_install_required")
@@ -231,26 +311,74 @@ class MacOSRecoveryPresenceVerifier:
     def __init__(
         self,
         *,
-        system_name: str = "Darwin",
+        system_name: str | None = None,
         ssh_environ: Mapping[str, str] | None = None,
         console_user: str | None = None,
-        filevault_status: str = "FileVault is On.",
-        os_authenticated: bool = False,
+        filevault_status: str | None = None,
+        os_authenticated: bool | None = None,
+        system_probe: Callable[[], str] | None = None,
+        console_user_probe: Callable[[], str | None] | None = None,
+        filevault_status_probe: Callable[[], str] | None = None,
+        local_authenticator: Callable[[], bool] | None = None,
     ) -> None:
-        self._system_name = system_name
+        if system_probe is not None and system_name is not None:
+            raise ValueError("macOS recovery system source must be unique")
+        if console_user_probe is not None and console_user is not None:
+            raise ValueError("macOS recovery console source must be unique")
+        if filevault_status_probe is not None and filevault_status is not None:
+            raise ValueError("macOS recovery FileVault source must be unique")
+        if local_authenticator is not None and os_authenticated is not None:
+            raise ValueError("macOS recovery auth source must be unique")
+        if system_name is not None:
+            fixed_system_name = system_name
+
+            def fixed_system() -> str:
+                return fixed_system_name
+
+            self._system_probe: Callable[[], str] = fixed_system
+        else:
+            self._system_probe = system_probe or platform.system
         self._ssh_environ = dict(os.environ if ssh_environ is None else ssh_environ)
-        self._console_user = console_user
-        self._filevault_status = filevault_status
-        self._os_authenticated = os_authenticated
+        if console_user is not None:
+            fixed_console_user = console_user
+
+            def fixed_console() -> str:
+                return fixed_console_user
+
+            self._console_user_probe: Callable[[], str | None] = fixed_console
+        else:
+            self._console_user_probe = console_user_probe or _macos_console_user
+        if filevault_status is not None:
+            fixed_filevault_status = filevault_status
+
+            def fixed_filevault() -> str:
+                return fixed_filevault_status
+
+            self._filevault_status_probe: Callable[[], str] = fixed_filevault
+        else:
+            self._filevault_status_probe = filevault_status_probe or _macos_filevault_status
+        if os_authenticated is not None:
+            fixed_os_auth = os_authenticated
+
+            def fixed_auth() -> bool:
+                return fixed_os_auth
+
+            self._local_authenticator: Callable[[], bool] = fixed_auth
+        else:
+            self._local_authenticator = local_authenticator or _macos_local_authentication
         self.real_physical_ceremony_claimed = False
 
     async def require_physical_non_ssh_filevault_os_auth(
         self,
         presence: RecoveryPresenceReceipt,
     ) -> None:
+        system_name = self._system_probe()
+        console_user = self._console_user_probe()
+        filevault_status = self._filevault_status_probe()
+        os_authenticated = self._local_authenticator()
         if (
             type(presence) is not RecoveryPresenceReceipt
-            or self._system_name != "Darwin"
+            or system_name != "Darwin"
             or not presence.local_console
             or not presence.filevault
             or not presence.os_auth
@@ -258,9 +386,11 @@ class MacOSRecoveryPresenceVerifier:
             or self._ssh_environ.get("SSH_CONNECTION")
             or self._ssh_environ.get("SSH_CLIENT")
             or self._ssh_environ.get("SSH_TTY")
-            or not self._console_user
-            or not self._filevault_status.startswith("FileVault is On")
-            or not self._os_authenticated
+            or type(console_user) is not str
+            or not console_user
+            or type(filevault_status) is not str
+            or not filevault_status.startswith("FileVault is On")
+            or os_authenticated is not True
         ):
             raise PermissionError("physical_non_ssh_filevault_os_auth")
 
@@ -269,7 +399,17 @@ class BackupArchiveLabelVerifier:
     def require_exact(self, archive: Path, exact_label: str) -> None:
         if not isinstance(archive, Path) or not archive.exists():
             raise PermissionError("archive_label_mismatch")
-        if type(exact_label) is not str or _BACKUP_LABEL.fullmatch(exact_label) is None:
+        if type(exact_label) is not str or _BOUND_BACKUP_LABEL.fullmatch(exact_label) is None:
+            raise PermissionError("archive_label_mismatch")
+        try:
+            with archive.open("rb") as handle:
+                prefix = BackupReader(Path("/")).parse_prefix(handle.read(9))
+                header = _parse_header(handle.read(prefix.header_length))
+        except (BackupFormatError, OSError):
+            raise PermissionError("archive_label_mismatch") from None
+        archive_id = header.public_manifest.archive_id[:12]
+        manifest_sha256 = header.public_manifest.manifest_sha256[:12]
+        if not exact_label.endswith(f"-{archive_id}-{manifest_sha256}"):
             raise PermissionError("archive_label_mismatch")
 
 
@@ -336,6 +476,15 @@ class KeychainRecoveryStager:
 
 
 class RecoveryIntegrityVerifier:
+    def __init__(
+        self,
+        *,
+        database_opener: Callable[[Path, bytes], Any],
+        engine_factory: Callable[[Path, bytes], Any],
+    ) -> None:
+        self._database_opener = database_opener
+        self._engine_factory = engine_factory
+
     async def verify_database_keys_segments(self, temp: object) -> None:
         if type(temp) is not KeychainStagedRestore:
             return
@@ -348,13 +497,18 @@ class RecoveryIntegrityVerifier:
             value = self._read_staged(temp, secret)
             if type(value) is not bytes or not value:
                 raise PermissionError("restore_staged_key_invalid")
-        database = open_sqlcipher(temp.database_snapshot, bundle.sqlcipher_db_key.root_key)
+        database = self._database_opener(
+            temp.database_snapshot,
+            bundle.sqlcipher_db_key.root_key,
+        )
         try:
             integrity = database.execute("PRAGMA cipher_integrity_check").fetchall()
             if integrity:
                 raise PermissionError("restore_database_integrity")
+            self._verify_record_root_commitments(database, bundle)
         finally:
             database.close()
+        self._verify_audit_chain(temp.database_snapshot, bundle)
 
     def _read_staged(self, temp: KeychainStagedRestore, secret: StagedSecret) -> bytes:
         return _require_secret(
@@ -363,16 +517,67 @@ class RecoveryIntegrityVerifier:
             secret.staging_account,
         )
 
+    def _verify_record_root_commitments(self, database: Any, bundle: RecoveryKeyBundle) -> None:
+        if not _sqlite_table_exists(database, "recovery_record_root_commitments"):
+            return
+        roots = {
+            (material.name, material.key_id): material.root_key
+            for material in bundle.record_encryption_roots
+        }
+        rows = database.execute(
+            "SELECT name, key_id, hmac_b64 FROM recovery_record_root_commitments ORDER BY name"
+        ).fetchall()
+        if not rows:
+            raise PermissionError("restore_record_root_integrity")
+        for name, key_id, hmac_b64 in rows:
+            key = roots.get((name, key_id))
+            if key is None:
+                raise PermissionError("restore_record_root_integrity")
+            expected = _record_root_commitment_hmac(name, key_id, key)
+            if not hmac.compare_digest(expected, _require_b64_text(hmac_b64)):
+                raise PermissionError("restore_record_root_integrity")
+
+    def _verify_audit_chain(self, database_snapshot: Path, bundle: RecoveryKeyBundle) -> None:
+        audit_keys = {material.key_id: material.root_key for material in bundle.audit_hmac_keys}
+        engine = self._engine_factory(database_snapshot, bundle.sqlcipher_db_key.root_key)
+        try:
+            with engine.connect() as connection:
+                if not _sqlalchemy_table_exists(connection, "audit_receipts"):
+                    return
+                verification = AuditVerifier(audit_keys).verify(connection)
+                if not verification.valid:
+                    raise PermissionError("restore_audit_chain_integrity")
+        finally:
+            engine.dispose()
+
 
 class RestoredOwnerFactorVerifier:
+    def __init__(
+        self,
+        *,
+        database_opener: Callable[[Path, bytes], Any],
+    ) -> None:
+        self._database_opener = database_opener
+
     async def verify_restored(self, factor: object, temp: object) -> bool:
         if type(temp) is not KeychainStagedRestore:
             return False
-        if type(factor) is RestoredPasskey:
-            return factor.credential_id == temp.restored_passkey_id and len(factor.assertion) >= 1
-        if type(factor) is RestoredPinAndCode:
-            return factor.pin == "000000" and factor.recovery_code == temp.unused_recovery_code
-        return False
+        database = self._database_opener(
+            temp.database_snapshot,
+            temp.recovery_bundle.sqlcipher_db_key.root_key,
+        )
+        try:
+            if type(factor) is RestoredPasskey:
+                return _verify_restored_passkey(database, factor)
+            if type(factor) is RestoredPinAndCode:
+                return _verify_restored_pin_code(
+                    database,
+                    factor,
+                    temp.recovery_bundle.audit_hmac_keys[0].root_key,
+                )
+            return False
+        finally:
+            database.close()
 
 
 class KeychainRestoreSwitcher:
@@ -381,44 +586,104 @@ class KeychainRestoreSwitcher:
         *,
         secret_provider: SecretProvider,
         database_path: Path,
+        journal_path: Path | None = None,
+        crash_after_phase: str | None = None,
+        local_backup_slot_key_source: Callable[[], bytes] | None = None,
     ) -> None:
         self._secrets = secret_provider
         self._database_path = Path(database_path)
+        self._journal_path = (
+            Path(journal_path)
+            if journal_path is not None
+            else self._database_path.parent / ".tuntun-restore-journal.json"
+        )
+        self._crash_after_phase = crash_after_phase
+        self._local_backup_slot_key_source = local_backup_slot_key_source or (
+            lambda: os.urandom(_LOCAL_BACKUP_SLOT_KEY_BYTES)
+        )
 
     async def atomic_import_without_provider_or_tls(self, temp: object) -> RestoreReceipt:
         if type(temp) is not KeychainStagedRestore:
             raise TypeError("keychain staged restore must be exact")
         self._require_no_prohibited_credentials()
-        imported: list[StagedSecret] = []
-        copied = False
+        imported: list[tuple[str, str]] = []
+        staging_database: Path | None = None
         try:
+            self._write_journal(
+                phase="prepared",
+                temp=temp,
+                staging_database=None,
+                imported=imported,
+            )
+            staging_database = self._copy_database_to_staging(temp.database_snapshot)
+            self._write_journal(
+                phase="database_staged",
+                temp=temp,
+                staging_database=staging_database,
+                imported=imported,
+            )
+            self._publish_database_noreplace(staging_database)
+            self._write_journal(
+                phase="database_restored",
+                temp=temp,
+                staging_database=staging_database,
+                imported=imported,
+            )
             for secret in temp.staged_secrets:
                 if self._secrets.exists(secret.target_service, secret.target_account):
                     raise PermissionError("restore_target_secret_exists")
+            self._require_no_prohibited_credentials()
+            self._crash_if("database_restored")
+            for secret in temp.staged_secrets:
                 value = _require_secret(
                     self._secrets,
                     secret.staging_service,
                     secret.staging_account,
                 )
                 self._secrets.set(secret.target_service, secret.target_account, value)
-                imported.append(secret)
-            self._copy_database_noreplace(temp.database_snapshot)
-            copied = True
+                imported.append((secret.target_service, secret.target_account))
+                self._write_journal(
+                    phase="target_secrets_importing",
+                    temp=temp,
+                    staging_database=staging_database,
+                    imported=imported,
+                )
+            if not self._secrets.exists(*SECRET_IDS["backup"]):
+                local_slot = _require_key_material(
+                    self._local_backup_slot_key_source(),
+                    "local_backup_slot",
+                )
+                self._secrets.set(*SECRET_IDS["backup"], local_slot)
+                imported.append(SECRET_IDS["backup"])
+                self._write_journal(
+                    phase="local_backup_slot_generated",
+                    temp=temp,
+                    staging_database=staging_database,
+                    imported=imported,
+                )
             self._require_no_prohibited_credentials()
+            self._write_journal(
+                phase="secrets_imported",
+                temp=temp,
+                staging_database=staging_database,
+                imported=imported,
+            )
             for secret in temp.staged_secrets:
                 self._secrets.delete(secret.staging_service, secret.staging_account)
+            with suppress(OSError):
+                staging_database.unlink()
+            _fsync_parent(self._database_path)
+            self._delete_journal()
             return RestoreReceipt(
                 provider_credentials_restored=False,
                 tls_credentials_restored=False,
                 database_restored=True,
             )
+        except _InjectedRestoreCrash:
+            raise
         except BaseException:
-            for secret in imported:
-                with suppress(BaseException):
-                    self._secrets.delete(secret.target_service, secret.target_account)
-            if copied:
-                with suppress(OSError):
-                    self._database_path.unlink()
+            with suppress(BaseException):
+                await self.rollback_incomplete_restore()
             raise
 
     async def rollback_temp_keys_and_data(self, temp: object) -> None:
@@ -439,7 +704,43 @@ class KeychainRestoreSwitcher:
         if errors:
             raise RuntimeError(_error_code(errors[0])) from errors[0]
 
-    def _copy_database_noreplace(self, source: Path) -> None:
+    async def rollback_incomplete_restore(self) -> None:
+        journal = self._read_journal()
+        if journal is None:
+            return
+        errors: list[BaseException] = []
+        for service, account in _journal_imported_secrets(journal):
+            try:
+                self._secrets.delete(service, account)
+            except BaseException as error:
+                errors.append(error)
+        database_path = _journal_path(journal, "database_path")
+        if database_path == self._database_path:
+            try:
+                database_path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                errors.append(error)
+        staging_database = _journal_path(journal, "staging_database")
+        if staging_database is not None:
+            try:
+                staging_database.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                errors.append(error)
+        for secret in _journal_staged_secrets(journal):
+            try:
+                self._secrets.delete(secret.staging_service, secret.staging_account)
+            except BaseException as error:
+                errors.append(error)
+        if errors:
+            raise RuntimeError(_error_code(errors[0])) from errors[0]
+        self._delete_journal()
+        _fsync_parent(self._database_path)
+
+    def _copy_database_to_staging(self, source: Path) -> Path:
         ensure_private_directory(self._database_path.parent)
         if self._database_path.exists():
             raise PermissionError("restore_database_exists")
@@ -447,15 +748,90 @@ class KeychainRestoreSwitcher:
         try:
             shutil.copyfile(source, temporary)
             os.chmod(temporary, 0o600)
-            os.link(temporary, self._database_path)
-            os.chmod(self._database_path, 0o600)
-        finally:
+            _fsync_file_and_parent(temporary)
+            return temporary
+        except BaseException:
             with suppress(OSError):
                 temporary.unlink()
+            raise
+
+    def _publish_database_noreplace(self, source: Path) -> None:
+        if self._database_path.exists():
+            raise PermissionError("restore_database_exists")
+        os.link(source, self._database_path)
+        os.chmod(self._database_path, 0o600)
+        _fsync_file_and_parent(self._database_path)
 
     def _require_no_prohibited_credentials(self) -> None:
-        if any(self._secrets.exists(*secret_id) for secret_id in _PROHIBITED_SECRET_IDS):
+        if any(
+            self._secrets.exists(*secret_id)
+            for secret_id in (*_PROHIBITED_SECRET_IDS, *_TLS_PRIVATE_SECRET_IDS)
+        ):
             raise PermissionError("restore_imported_prohibited_credentials")
+
+    def _write_journal(
+        self,
+        *,
+        phase: str,
+        temp: KeychainStagedRestore,
+        staging_database: Path | None,
+        imported: Sequence[tuple[str, str]],
+    ) -> None:
+        _require_text(phase, "owner recovery journal phase")
+        ensure_private_directory(self._journal_path.parent)
+        payload = {
+            "database_path": str(self._database_path),
+            "imported_secrets": [[service, account] for service, account in imported],
+            "phase": phase,
+            "staged_secrets": [
+                [
+                    secret.staging_service,
+                    secret.staging_account,
+                    secret.target_service,
+                    secret.target_account,
+                ]
+                for secret in temp.staged_secrets
+            ],
+            "staging_database": None if staging_database is None else str(staging_database),
+        }
+        raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        temporary = self._journal_path.with_name(f".{self._journal_path.name}.{uuid4().hex}.tmp")
+        descriptor = os.open(
+            temporary,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC,
+            0o600,
+        )
+        try:
+            _write_all_descriptor(descriptor, raw)
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        os.replace(temporary, self._journal_path)
+        os.chmod(self._journal_path, 0o600)
+        _fsync_file_and_parent(self._journal_path)
+        self._crash_if(phase)
+
+    def _read_journal(self) -> Mapping[str, object] | None:
+        try:
+            raw = self._journal_path.read_bytes()
+        except FileNotFoundError:
+            return None
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError as error:
+            raise PermissionError("restore_journal_invalid") from error
+        if type(parsed) is not dict:
+            raise PermissionError("restore_journal_invalid")
+        return parsed
+
+    def _delete_journal(self) -> None:
+        with suppress(FileNotFoundError):
+            self._journal_path.unlink()
+        _fsync_parent(self._journal_path)
+
+    def _crash_if(self, phase: str) -> None:
+        if self._crash_after_phase == phase:
+            raise _InjectedRestoreCrash("injected_restore_crash")
 
 
 class RecoveryRequestVerifier:
@@ -588,19 +964,30 @@ async def _rollback_preserving(
 def _restore_targets(bundle: RecoveryKeyBundle) -> tuple[tuple[tuple[str, str], bytes], ...]:
     result: list[tuple[tuple[str, str], bytes]] = [
         (SECRET_IDS["database"], bundle.sqlcipher_db_key.root_key),
-        (SECRET_IDS["backup"], bundle.archive_data_key.root_key),
     ]
+    _require_exact_material(bundle.sqlcipher_db_key.name, bundle.sqlcipher_db_key.key_id)
+    _require_exact_material(bundle.archive_data_key.name, bundle.archive_data_key.key_id)
+    if (bundle.sqlcipher_db_key.name, bundle.sqlcipher_db_key.key_id) != (
+        "sqlcipher.database",
+        "root-v1",
+    ):
+        raise PermissionError("restore_unknown_key_material")
+    if (bundle.archive_data_key.name, bundle.archive_data_key.key_id) != (
+        "backup.archive",
+        "archive-data-v1",
+    ):
+        raise PermissionError("restore_unknown_key_material")
     for material in bundle.audit_hmac_keys:
         result.append(
             (
-                _target_for_material(material.name, material.key_id, family="audit"),
+                _target_for_material(material.name, material.key_id),
                 material.root_key,
             )
         )
     for material in bundle.record_encryption_roots:
         result.append(
             (
-                _target_for_material(material.name, material.key_id, family="records"),
+                _target_for_material(material.name, material.key_id),
                 material.root_key,
             )
         )
@@ -610,22 +997,20 @@ def _restore_targets(bundle: RecoveryKeyBundle) -> tuple[tuple[tuple[str, str], 
     return tuple(result)
 
 
-def _target_for_material(name: str, key_id: str, *, family: str) -> tuple[str, str]:
+def _target_for_material(name: str, key_id: str) -> tuple[str, str]:
+    _require_exact_material(name, key_id)
     known = _KNOWN_MATERIAL_TARGETS.get(name)
     if known is not None:
         return known
-    return (
-        "tuntun.recovery.restored",
-        f"{_secret_fragment(family)}.{_secret_fragment(name)}.{_secret_fragment(key_id)}"[:127],
-    )
+    raise PermissionError("restore_unknown_key_material")
 
 
-def _secret_fragment(value: str) -> str:
-    lowered = value.lower().replace("_", "-")
-    cleaned = re.sub(r"[^a-z0-9.-]+", "-", lowered).strip(".-")
-    if not cleaned:
-        raise PermissionError("restore_target_secret_invalid")
-    return cleaned
+def _require_exact_material(name: str, key_id: str) -> None:
+    for value in (name, key_id):
+        _require_text(value, "restore key material")
+        lowered = value.lower().replace("_", "-")
+        if any(token in lowered for token in _PROHIBITED_MATERIAL_TOKENS):
+            raise PermissionError("restore_prohibited_key_material")
 
 
 def _require_secret(provider: SecretProvider, service: str, account: str) -> bytes:
@@ -639,6 +1024,239 @@ def _require_key_material(value: object, label: str) -> bytes:
     if type(value) is not bytes or len(value) != 32:
         raise PermissionError(f"restore_{label}_key_invalid")
     return value
+
+
+def _sqlite_table_exists(database: Any, table: str) -> bool:
+    row = database.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        (table,),
+    ).fetchone()
+    return row is not None
+
+
+def _sqlalchemy_table_exists(connection: Any, table: str) -> bool:
+    row = connection.execute(
+        text("SELECT 1 FROM sqlite_master WHERE type='table' AND name=:name"),
+        {"name": table},
+    ).first()
+    return row is not None
+
+
+def _require_b64_text(value: object) -> str:
+    if type(value) is not str:
+        raise PermissionError("restore_commitment_invalid")
+    try:
+        decoded = base64.b64decode(value, validate=True)
+    except (ValueError, binascii.Error) as error:
+        raise PermissionError("restore_commitment_invalid") from error
+    if base64.b64encode(decoded).decode("ascii") != value:
+        raise PermissionError("restore_commitment_invalid")
+    return value
+
+
+def _record_root_commitment_hmac(name: str, key_id: str, key: bytes) -> str:
+    payload = f"tuntun.record-root-commitment.v1:{name}:{key_id}".encode()
+    return base64.b64encode(hmac.new(key, payload, hashlib.sha256).digest()).decode("ascii")
+
+
+def _verify_restored_pin_code(
+    database: Any,
+    factor: RestoredPinAndCode,
+    hmac_key: bytes,
+) -> bool:
+    if not _sqlite_table_exists(database, "owner_recovery_factors"):
+        return False
+    row = database.execute(
+        "SELECT salt_b64, pin_hmac_b64, recovery_code_hmac_b64 "
+        "FROM owner_recovery_factors "
+        "WHERE kind='pin_recovery_code' AND recovery_code_used=0 "
+        "ORDER BY credential_id LIMIT 1"
+    ).fetchone()
+    if row is None:
+        return False
+    salt_b64, pin_hmac_b64, recovery_code_hmac_b64 = row
+    try:
+        salt = base64.b64decode(_require_b64_text(salt_b64), validate=True)
+        expected_pin = _pin_code_hmac(factor.pin, salt, hmac_key)
+        expected_code = _pin_code_hmac(factor.recovery_code, salt, hmac_key)
+        return hmac.compare_digest(
+            expected_pin,
+            _require_b64_text(pin_hmac_b64),
+        ) and hmac.compare_digest(
+            expected_code,
+            _require_b64_text(recovery_code_hmac_b64),
+        )
+    except (PermissionError, ValueError):
+        return False
+
+
+def _verify_restored_passkey(database: Any, factor: RestoredPasskey) -> bool:
+    if not _sqlite_table_exists(database, "owner_recovery_factors"):
+        return False
+    row = database.execute(
+        "SELECT challenge, public_key_b64 "
+        "FROM owner_recovery_factors "
+        "WHERE kind='passkey' AND credential_id=? AND recovery_code_used=0 "
+        "LIMIT 1",
+        (factor.credential_id,),
+    ).fetchone()
+    if row is None:
+        return False
+    challenge, public_key_b64 = row
+    if factor.challenge != challenge or not factor.signature_b64:
+        return False
+    try:
+        public_key = ed25519.Ed25519PublicKey.from_public_bytes(
+            base64.b64decode(_require_b64_text(public_key_b64), validate=True)
+        )
+        signature = base64.b64decode(_require_b64_text(factor.signature_b64), validate=True)
+        public_key.verify(signature, _passkey_challenge_message(factor.challenge))
+        return True
+    except (InvalidSignature, PermissionError, ValueError):
+        return False
+
+
+def _pin_code_hmac(value: str, salt: bytes, hmac_key: bytes) -> str:
+    payload = b"tuntun.restore.pin-code.v1:" + salt + value.encode("utf-8")
+    return base64.b64encode(hmac.new(hmac_key, payload, hashlib.sha256).digest()).decode("ascii")
+
+
+def _passkey_challenge_message(challenge: str) -> bytes:
+    return b"tuntun.restore.passkey.v1:" + challenge.encode("utf-8")
+
+
+def _journal_imported_secrets(journal: Mapping[str, object]) -> tuple[tuple[str, str], ...]:
+    raw = journal.get("imported_secrets")
+    if type(raw) is not list:
+        raise PermissionError("restore_journal_invalid")
+    result: list[tuple[str, str]] = []
+    for item in raw:
+        if (
+            type(item) is not list
+            or len(item) != 2
+            or type(item[0]) is not str
+            or type(item[1]) is not str
+        ):
+            raise PermissionError("restore_journal_invalid")
+        result.append((item[0], item[1]))
+    return tuple(result)
+
+
+def _journal_staged_secrets(journal: Mapping[str, object]) -> tuple[StagedSecret, ...]:
+    raw = journal.get("staged_secrets")
+    if type(raw) is not list:
+        raise PermissionError("restore_journal_invalid")
+    result: list[StagedSecret] = []
+    for item in raw:
+        if (
+            type(item) is not list
+            or len(item) != 4
+            or any(type(value) is not str for value in item)
+        ):
+            raise PermissionError("restore_journal_invalid")
+        result.append(StagedSecret(item[0], item[1], item[2], item[3]))
+    return tuple(result)
+
+
+def _journal_path(journal: Mapping[str, object], key: str) -> Path | None:
+    value = journal.get(key)
+    if value is None:
+        return None
+    if type(value) is not str or not value:
+        raise PermissionError("restore_journal_invalid")
+    return Path(value)
+
+
+def _fsync_file_and_parent(path: Path) -> None:
+    with Path(path).open("rb") as handle:
+        os.fsync(handle.fileno())
+    _fsync_parent(path)
+
+
+def _write_all_descriptor(descriptor: int, raw: bytes) -> None:
+    remaining = memoryview(raw)
+    while remaining:
+        written = os.write(descriptor, remaining)
+        if written <= 0:
+            raise OSError("short write while persisting recovery state")
+        remaining = remaining[written:]
+
+
+def _fsync_parent(path: Path) -> None:
+    parent = Path(path).parent
+    if not parent.exists():
+        return
+    descriptor = os.open(parent, os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _macos_console_user() -> str | None:
+    if platform.system() != "Darwin":
+        return None
+    try:
+        result = subprocess.run(
+            ("stat", "-f", "%Su", "/dev/console"),
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    value = result.stdout.strip()
+    return None if value in {"", "root"} else value
+
+
+def _macos_filevault_status() -> str:
+    if platform.system() != "Darwin":
+        return ""
+    try:
+        result = subprocess.run(
+            ("fdesetup", "status"),
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return result.stdout.strip()
+
+
+def _macos_local_authentication() -> bool:
+    try:
+        import LocalAuthentication  # type: ignore[import-not-found]
+    except ImportError:
+        return False
+    context = LocalAuthentication.LAContext.alloc().init()
+    error = None
+    ok = context.canEvaluatePolicy_error_(
+        LocalAuthentication.LAPolicyDeviceOwnerAuthentication,
+        error,
+    )
+    if ok is not True:
+        return False
+    finished = threading.Event()
+    authorized = False
+
+    def reply(success: object, error: object) -> None:
+        nonlocal authorized
+        authorized = success is True
+        finished.set()
+
+    context.evaluatePolicy_localizedReason_reply_(
+        LocalAuthentication.LAPolicyDeviceOwnerAuthentication,
+        "Authorize TunTun recovery bootstrap",
+        reply,
+    )
+    return finished.wait(timeout=60) and authorized
+
+
+class _InjectedRestoreCrash(RuntimeError):
+    pass
 
 
 def _error_code(error: BaseException) -> str:
@@ -659,6 +1277,7 @@ __all__ = [
     "BackupArchiveLabelVerifier",
     "BackupArchiveRecoveryReader",
     "EmptyInstallPort",
+    "FileOwnerRecoveryStateRepository",
     "InMemoryOwnerRecoveryStateRepository",
     "KeychainRecoveryStager",
     "KeychainRestoreSwitcher",

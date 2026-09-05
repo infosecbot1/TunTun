@@ -20,9 +20,14 @@ from tuntun_contracts.commitments import commit_private
 from tuntun_contracts.policy import AssuranceLevel, AuthContext
 from tuntun_contracts.provider import RouteAuthorization
 from tuntun_contracts.reachy import SafetyReceipt
+from tuntun_core.adapters.keychain.provider import SECRET_IDS, InMemorySecretProvider
 from tuntun_core.adapters.sqlcipher.action_proposal_crypto import ActionProposalCrypto
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
-from tuntun_core.adapters.sqlcipher.data_lifecycle import SqlOneTimeActionResultStore
+from tuntun_core.adapters.sqlcipher.data_lifecycle import (
+    SqlBackupRecipientRepository,
+    SqlManagedBackupCatalog,
+    SqlOneTimeActionResultStore,
+)
 from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
 from tuntun_core.adapters.sqlcipher.timer_repository import SqlTimerRepository
 from tuntun_core.bootstrap.action_memory import ActionMemoryRuntime, ProductionActionReceiptFactory
@@ -46,7 +51,7 @@ from tuntun_core.services.actions.providers.timer import TimerLocalActionProvide
 from tuntun_core.services.auth.local import ActionAuthoritySubjectRevocationHandler
 from tuntun_core.services.budget.catalog import FxRecord, PriceCatalog, PriceRecord
 from tuntun_core.services.budget.evidence import BudgetEvidenceService
-from tuntun_core.services.data_lifecycle.backup import BackupExternalActionProvider
+from tuntun_core.services.data_lifecycle.backup import BackupExternalActionProvider, BackupService
 from tuntun_core.services.data_lifecycle.export import (
     LifecycleExternalActionProvider,
 )
@@ -224,6 +229,13 @@ def _state_root(tmp_path: Path) -> Path:
     return path
 
 
+def _backup_secret_provider() -> InMemorySecretProvider:
+    provider = InMemorySecretProvider()
+    for index, name in enumerate(("database", "audit", "backup", "records"), start=1):
+        provider.set(*SECRET_IDS[name], bytes([index]) * 32)
+    return provider
+
+
 def _ensure_timer_schema(async_uow_factory: AsyncUnitOfWorkFactory) -> None:
     engine = async_uow_factory._engine
     with engine.begin() as connection:
@@ -240,21 +252,28 @@ def _ensure_lifecycle_action_result_schema(
 ) -> None:
     engine = async_uow_factory._engine
     with engine.begin() as connection:
-        if sa.inspect(connection).has_table("lifecycle_action_results"):
+        inspector = sa.inspect(connection)
+        if inspector.has_table("backup_restore_journals"):
             return
-        if not sa.inspect(connection).has_table("privacy_post_response_jobs"):
+        if not inspector.has_table("privacy_post_response_jobs"):
             migration_0007 = importlib.import_module(
                 "apps.core.migrations.versions.0007_privacy_post_response_jobs"
             )
             context = MigrationContext.configure(connection)
             migration_0007.op = Operations(context)  # type: ignore[attr-defined]
             migration_0007.upgrade()
-        migration_0009 = importlib.import_module(
-            "apps.core.migrations.versions.0009_lifecycle_action_results"
-        )
         context = MigrationContext.configure(connection)
-        migration_0009.op = Operations(context)  # type: ignore[attr-defined]
-        migration_0009.upgrade()
+        if not inspector.has_table("lifecycle_action_results"):
+            migration_0009 = importlib.import_module(
+                "apps.core.migrations.versions.0009_lifecycle_action_results"
+            )
+            migration_0009.op = Operations(context)  # type: ignore[attr-defined]
+            migration_0009.upgrade()
+        migration_0010 = importlib.import_module(
+            "apps.core.migrations.versions.0010_managed_backups"
+        )
+        migration_0010.op = Operations(context)  # type: ignore[attr-defined]
+        migration_0010.upgrade()
 
 
 def _build_production_container(
@@ -282,6 +301,7 @@ def _build_production_container(
         budget_evidence=_budget_evidence(clock),
         provider_defaults_path=_provider_defaults_path(tmp_path),
         privacy_post_response_enabled=privacy_post_response_enabled,
+        secret_provider=_backup_secret_provider(),
     )
 
 
@@ -657,6 +677,7 @@ async def test_production_container_build_registers_timer_provider_once_on_actio
         runtime_provider_identities=_RuntimeProviderIdentities(),
         budget_evidence=_budget_evidence(clock),
         provider_defaults_path=_provider_defaults_path(tmp_path),
+        secret_provider=_backup_secret_provider(),
     )
     try:
         assert type(production.action_memory) is ActionMemoryRuntime
@@ -682,6 +703,10 @@ async def test_production_container_build_registers_timer_provider_once_on_actio
             assert registration.replay_policy == "idempotent_resume"
             assert registration.provider_name == "backup"
             assert type(registration.provider) is BackupExternalActionProvider
+            backup_provider = registration.provider
+            assert type(backup_provider._backups) is BackupService
+            assert type(backup_provider._backups._catalog) is SqlManagedBackupCatalog
+            assert type(backup_provider._backups._recipients) is SqlBackupRecipientRepository
     finally:
         production.core_process_lease.release_after_shutdown()
         await async_uow_factory.aclose()
@@ -962,6 +987,7 @@ async def test_production_build_fails_closed_before_timer_provider_without_promp
                 runtime_provider_identities=_RuntimeProviderIdentities(),
                 budget_evidence=_budget_evidence(clock),
                 provider_defaults_path=_provider_defaults_path(tmp_path),
+                secret_provider=_backup_secret_provider(),
             )
     finally:
         await async_uow_factory.aclose()
@@ -988,6 +1014,7 @@ async def test_production_build_fails_closed_before_registration_when_timer_prom
                 runtime_provider_identities=_RuntimeProviderIdentities(),
                 budget_evidence=_budget_evidence(clock),
                 provider_defaults_path=_provider_defaults_path(tmp_path),
+                secret_provider=_backup_secret_provider(),
             )
     finally:
         await async_uow_factory.aclose()

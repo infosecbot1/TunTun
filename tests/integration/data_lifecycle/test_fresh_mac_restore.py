@@ -1,19 +1,31 @@
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
+import os
+import sys
+import types
 from dataclasses import dataclass
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import x25519
+from cryptography.hazmat.primitives.asymmetric import ed25519, x25519
 from tuntun_core.adapters.keychain.provider import SECRET_IDS, InMemorySecretProvider
 from tuntun_core.adapters.sqlcipher.connection import open_sqlcipher
+from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
+from tuntun_core.services.data_lifecycle import recovery as recovery_module
 from tuntun_core.services.data_lifecycle.backup import age_secret_key_from_private_bytes
 from tuntun_core.services.data_lifecycle.backup_format import (
     BackupKeyBundle,
+    BackupKeyMaterial,
+    BackupManifest,
     BackupRecipient,
     BackupWriter,
     RecoveryKeyBundle,
+    VerifiedBackup,
 )
 from tuntun_core.services.data_lifecycle.recovery import (
     BackupArchiveLabelVerifier,
@@ -23,6 +35,7 @@ from tuntun_core.services.data_lifecycle.recovery import (
     KeychainRestoreSwitcher,
     MacOSEmptyInstallDetector,
     MacOSRecoveryPresenceVerifier,
+    OwnerRecoveryState,
     RecoveryBootstrap,
     RecoveryIntegrityVerifier,
     RecoveryPresenceReceipt,
@@ -108,23 +121,33 @@ class _Stager:
         return self.temp
 
 
+def _require_temp(value: object) -> _TempRestore:
+    if type(value) is not _TempRestore:
+        raise TypeError("test temp restore must be exact")
+    return value
+
+
 class _Integrity:
     def __init__(self, fail_with: BaseException | None = None) -> None:
         self.fail_with = fail_with
         self.calls: list[_TempRestore] = []
 
-    async def verify_database_keys_segments(self, temp: _TempRestore) -> None:
-        self.calls.append(temp)
+    async def verify_database_keys_segments(self, temp: object) -> None:
+        checked = _require_temp(temp)
+        self.calls.append(checked)
         if self.fail_with is not None:
             raise self.fail_with
 
 
 class _Factors:
-    async def verify_restored(self, factor: object, temp: _TempRestore) -> bool:
+    async def verify_restored(self, factor: object, temp: object) -> bool:
+        checked = _require_temp(temp)
         if type(factor) is RestoredPinAndCode:
-            return factor.pin == "correct" and factor.recovery_code == temp.unused_recovery_code
+            return factor.pin == "correct" and factor.recovery_code == checked.unused_recovery_code
         if type(factor) is RestoredPasskey:
-            return factor.credential_id == temp.restored_passkey_id and factor.assertion == "valid"
+            return (
+                factor.credential_id == checked.restored_passkey_id and factor.assertion == "valid"
+            )
         return False
 
 
@@ -148,9 +171,10 @@ class _Switcher:
 
     async def atomic_import_without_provider_or_tls(
         self,
-        temp: _TempRestore,
+        temp: object,
     ) -> RestoreReceipt:
-        self.imports.append(temp)
+        checked = _require_temp(temp)
+        self.imports.append(checked)
         if self.fail_import:
             raise RuntimeError("atomic_import_failed")
         self.install.empty = False
@@ -160,19 +184,25 @@ class _Switcher:
             database_restored=True,
         )
 
-    async def rollback_temp_keys_and_data(self, temp: _TempRestore) -> None:
-        self.rollbacks.append(temp)
+    async def rollback_temp_keys_and_data(self, temp: object) -> None:
+        checked = _require_temp(temp)
+        self.rollbacks.append(checked)
         if self.fail_rollback:
             raise RuntimeError("rollback_temp_failed")
         self.install.empty = True
         self.install.listeners.clear()
 
+    async def rollback_incomplete_restore(self) -> None:
+        self.install.empty = True
+
 
 class _StateRecorder:
     def __init__(self) -> None:
-        self.records: list[object] = []
+        self.records: list[OwnerRecoveryState] = []
 
     async def record(self, state: object) -> None:
+        if type(state) is not OwnerRecoveryState:
+            raise TypeError("owner recovery state must be exact")
         self.records.append(state)
 
 
@@ -399,13 +429,314 @@ def _bundle() -> RecoveryKeyBundle:
     )
 
 
-def _write_sqlcipher_fixture(path: Path) -> None:
+def _pin_hmac(value: str, salt: bytes) -> str:
+    payload = b"tuntun.restore.pin-code.v1:" + salt + value.encode("utf-8")
+    return base64.b64encode(hmac.new(AUDIT_KEY, payload, hashlib.sha256).digest()).decode("ascii")
+
+
+def _record_root_commitment() -> str:
+    payload = b"tuntun.record-root-commitment.v1:records.root:root-v1"
+    return base64.b64encode(hmac.new(RECORD_ROOT, payload, hashlib.sha256).digest()).decode("ascii")
+
+
+def _write_sqlcipher_fixture(
+    path: Path,
+    *,
+    include_factor_commitments: bool = True,
+    passkey_public_key: bytes | None = None,
+) -> None:
     database = open_sqlcipher(path, DB_KEY)
     try:
         database.execute("CREATE TABLE proof (kind TEXT PRIMARY KEY, value TEXT NOT NULL)")
         database.execute("INSERT INTO proof(kind, value) VALUES ('db', 'restored')")
+        database.execute(
+            "CREATE TABLE recovery_record_root_commitments "
+            "(name TEXT PRIMARY KEY, key_id TEXT NOT NULL, hmac_b64 TEXT NOT NULL)"
+        )
+        database.execute(
+            "INSERT INTO recovery_record_root_commitments(name,key_id,hmac_b64) "
+            "VALUES ('records.root','root-v1',?)",
+            (_record_root_commitment(),),
+        )
+        if include_factor_commitments:
+            salt = b"S" * 16
+            public_key = passkey_public_key or b"P" * 32
+            database.execute(
+                "CREATE TABLE owner_recovery_factors "
+                "(kind TEXT NOT NULL, credential_id TEXT NOT NULL, challenge TEXT, "
+                "public_key_b64 TEXT, salt_b64 TEXT, pin_hmac_b64 TEXT, "
+                "recovery_code_hmac_b64 TEXT, recovery_code_used INTEGER NOT NULL DEFAULT 0)"
+            )
+            database.execute(
+                "INSERT INTO owner_recovery_factors"
+                "(kind,credential_id,salt_b64,pin_hmac_b64,recovery_code_hmac_b64,"
+                "recovery_code_used) VALUES ('pin_recovery_code','owner-pin-v1',?,?,?,0)",
+                (
+                    base64.b64encode(salt).decode("ascii"),
+                    _pin_hmac("000000", salt),
+                    _pin_hmac("unused-code-1", salt),
+                ),
+            )
+            database.execute(
+                "INSERT INTO owner_recovery_factors"
+                "(kind,credential_id,challenge,public_key_b64,recovery_code_used) "
+                "VALUES ('passkey','restored-passkey','restore-challenge-v1',?,0)",
+                (base64.b64encode(public_key).decode("ascii"),),
+            )
+        database.commit()
     finally:
         database.close()
+
+
+def _verified_restore(path: Path, bundle: RecoveryKeyBundle) -> VerifiedBackup:
+    return VerifiedBackup(
+        manifest=BackupManifest(
+            archive_id="a" * 32,
+            manifest_sha256="b" * 64,
+            plaintext_sha256="c" * 64,
+            total_plaintext_bytes=path.stat().st_size,
+            chunk_count=1,
+        ),
+        path=path,
+        device=path.stat().st_dev,
+        inode=path.stat().st_ino,
+        plaintext_bytes=path.stat().st_size,
+        plaintext_sha256="c" * 64,
+        recovery_key_bundle=bundle,
+    )
+
+
+def test_archive_label_verifier_binds_label_to_archive_manifest(tmp_path: Path) -> None:
+    source_db = tmp_path / "source.sqlcipher"
+    _write_sqlcipher_fixture(source_db)
+    archive = tmp_path / "freshmac.ttbk"
+    private = x25519.X25519PrivateKey.from_private_bytes(bytes(range(32)))
+    public = private.public_key().public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
+    )
+    manifest = BackupWriter(archive).write(
+        source_db,
+        (BackupRecipient.x25519("owner-recovery", "owner-recovery", public),),
+        BackupKeyBundle(archive_key=ARCHIVE_KEY, recovery_bundle=_bundle()),
+    )
+    verifier = BackupArchiveLabelVerifier()
+    backup_id = uuid4()
+    exact = (
+        f"backup-{backup_id.hex[:12]}-{manifest.archive_id[:12]}-{manifest.manifest_sha256[:12]}"
+    )
+
+    verifier.require_exact(archive, exact)
+    with pytest.raises(PermissionError, match="archive_label_mismatch"):
+        verifier.require_exact(
+            archive,
+            f"backup-{backup_id.hex[:12]}-{manifest.archive_id[:12]}-{'0' * 12}",
+        )
+
+
+@pytest.mark.asyncio
+async def test_recovery_stager_rejects_unknown_and_prohibited_key_material_without_staging(
+    tmp_path: Path,
+) -> None:
+    source_db = tmp_path / "source.sqlcipher"
+    _write_sqlcipher_fixture(source_db)
+    provider = InMemorySecretProvider()
+    unknown = RecoveryKeyBundle(
+        sqlcipher_db_key=BackupKeyMaterial("sqlcipher.database", "root-v1", DB_KEY),
+        audit_hmac_keys=(BackupKeyMaterial("audit.unknown", "hmac-v1", AUDIT_KEY),),
+        record_encryption_roots=(BackupKeyMaterial("records.root", "root-v1", RECORD_ROOT),),
+        archive_data_key=BackupKeyMaterial("backup.archive", "archive-data-v1", ARCHIVE_KEY),
+    )
+    prohibited = RecoveryKeyBundle(
+        sqlcipher_db_key=BackupKeyMaterial("sqlcipher.database", "root-v1", DB_KEY),
+        audit_hmac_keys=(BackupKeyMaterial("audit.hmac", "hmac-v1", AUDIT_KEY),),
+        record_encryption_roots=(
+            BackupKeyMaterial("passkey.private", "passkey-private-v1", RECORD_ROOT),
+        ),
+        archive_data_key=BackupKeyMaterial("backup.archive", "archive-data-v1", ARCHIVE_KEY),
+    )
+    stager = KeychainRecoveryStager(secret_provider=provider)
+
+    for bundle in (unknown, prohibited):
+        with pytest.raises(PermissionError, match="restore_.*key_material"):
+            await stager.decrypt_private(_verified_restore(source_db, bundle))
+
+    assert repr(provider) == "InMemorySecretProvider(entries=0)"
+
+
+@pytest.mark.asyncio
+async def test_recovery_stager_rejects_provider_named_material_as_prohibited(
+    tmp_path: Path,
+) -> None:
+    source_db = tmp_path / "source.sqlcipher"
+    _write_sqlcipher_fixture(source_db)
+    provider = InMemorySecretProvider()
+    prohibited = RecoveryKeyBundle(
+        sqlcipher_db_key=BackupKeyMaterial("sqlcipher.database", "root-v1", DB_KEY),
+        audit_hmac_keys=(BackupKeyMaterial("audit.hmac", "hmac-v1", AUDIT_KEY),),
+        record_encryption_roots=(
+            BackupKeyMaterial("openai.provider_credentials", "root-v1", RECORD_ROOT),
+        ),
+        archive_data_key=BackupKeyMaterial("backup.archive", "archive-data-v1", ARCHIVE_KEY),
+    )
+
+    with pytest.raises(PermissionError, match="restore_prohibited_key_material"):
+        await KeychainRecoveryStager(secret_provider=provider).decrypt_private(
+            _verified_restore(source_db, prohibited)
+        )
+
+    assert repr(provider) == "InMemorySecretProvider(entries=0)"
+
+
+@pytest.mark.asyncio
+async def test_recovery_stager_does_not_overwrite_local_backup_slot_with_archive_key(
+    tmp_path: Path,
+) -> None:
+    source_db = tmp_path / "source.sqlcipher"
+    _write_sqlcipher_fixture(source_db)
+    provider = InMemorySecretProvider()
+    temp = await KeychainRecoveryStager(secret_provider=provider).decrypt_private(
+        _verified_restore(source_db, _bundle())
+    )
+
+    assert all(
+        (secret.target_service, secret.target_account) != SECRET_IDS["backup"]
+        for secret in temp.staged_secrets
+    )
+
+
+@pytest.mark.asyncio
+async def test_restored_owner_factor_verifier_requires_restored_db_commitments(
+    tmp_path: Path,
+) -> None:
+    source_db = tmp_path / "source.sqlcipher"
+    _write_sqlcipher_fixture(source_db, include_factor_commitments=False)
+    provider = InMemorySecretProvider()
+    temp = await KeychainRecoveryStager(secret_provider=provider).decrypt_private(
+        _verified_restore(source_db, _bundle())
+    )
+
+    verified = await RestoredOwnerFactorVerifier(database_opener=open_sqlcipher).verify_restored(
+        RestoredPinAndCode(pin="000000", recovery_code="unused-code-1"),
+        temp,
+    )
+
+    assert verified is False
+
+
+@pytest.mark.asyncio
+async def test_restored_owner_factor_verifier_accepts_signed_restored_passkey(
+    tmp_path: Path,
+) -> None:
+    private = ed25519.Ed25519PrivateKey.generate()
+    public = private.public_key().public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
+    )
+    source_db = tmp_path / "source.sqlcipher"
+    _write_sqlcipher_fixture(source_db, passkey_public_key=public)
+    provider = InMemorySecretProvider()
+    temp = await KeychainRecoveryStager(secret_provider=provider).decrypt_private(
+        _verified_restore(source_db, _bundle())
+    )
+    challenge = "restore-challenge-v1"
+    signature = private.sign(b"tuntun.restore.passkey.v1:" + challenge.encode("utf-8"))
+
+    verifier = RestoredOwnerFactorVerifier(database_opener=open_sqlcipher)
+    verified = await verifier.verify_restored(
+        RestoredPasskey(
+            credential_id="restored-passkey",
+            challenge=challenge,
+            signature_b64=base64.b64encode(signature).decode("ascii"),
+        ),
+        temp,
+    )
+    stale = await verifier.verify_restored(
+        RestoredPasskey(
+            credential_id="restored-passkey",
+            challenge="stale-challenge",
+            signature_b64=base64.b64encode(signature).decode("ascii"),
+        ),
+        temp,
+    )
+
+    assert verified is True
+    assert stale is False
+
+
+@pytest.mark.asyncio
+async def test_keychain_restore_switcher_replays_crash_journal_and_wipes_partial_imports(
+    tmp_path: Path,
+) -> None:
+    source_db = tmp_path / "source.sqlcipher"
+    _write_sqlcipher_fixture(source_db)
+    provider = InMemorySecretProvider()
+    temp = await KeychainRecoveryStager(secret_provider=provider).decrypt_private(
+        _verified_restore(source_db, _bundle())
+    )
+    target_db = tmp_path / "fresh" / "database.sqlcipher"
+    journal = tmp_path / "fresh" / "restore-journal.json"
+    switcher = KeychainRestoreSwitcher(
+        secret_provider=provider,
+        database_path=target_db,
+        journal_path=journal,
+        crash_after_phase="secrets_imported",
+        local_backup_slot_key_source=lambda: b"L" * 32,
+    )
+
+    with pytest.raises(RuntimeError, match="injected_restore_crash"):
+        await switcher.atomic_import_without_provider_or_tls(temp)
+
+    assert journal.exists()
+    assert target_db.exists()
+    assert provider.exists(*SECRET_IDS["database"])
+
+    restarted = KeychainRestoreSwitcher(
+        secret_provider=provider,
+        database_path=target_db,
+        journal_path=journal,
+        local_backup_slot_key_source=lambda: b"L" * 32,
+    )
+    await restarted.rollback_incomplete_restore()
+
+    assert not journal.exists()
+    assert not target_db.exists()
+    assert not provider.exists(*SECRET_IDS["database"])
+    assert not provider.exists(*SECRET_IDS["audit"])
+    assert not provider.exists(*SECRET_IDS["records"])
+
+
+@pytest.mark.asyncio
+async def test_keychain_restore_switcher_journal_survives_partial_writes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source_db = tmp_path / "source.sqlcipher"
+    _write_sqlcipher_fixture(source_db)
+    provider = InMemorySecretProvider()
+    temp = await KeychainRecoveryStager(secret_provider=provider).decrypt_private(
+        _verified_restore(source_db, _bundle())
+    )
+    target_db = tmp_path / "fresh" / "database.sqlcipher"
+    journal = tmp_path / "fresh" / "restore-journal.json"
+    switcher = KeychainRestoreSwitcher(
+        secret_provider=provider,
+        database_path=target_db,
+        journal_path=journal,
+        crash_after_phase="prepared",
+        local_backup_slot_key_source=lambda: b"L" * 32,
+    )
+    real_write = os.write
+
+    def partial_write(descriptor: int, data: bytes) -> int:
+        return real_write(descriptor, data[: max(1, min(len(data), 7))])
+
+    monkeypatch.setattr(recovery_module.os, "write", partial_write)
+
+    with pytest.raises(RuntimeError, match="injected_restore_crash"):
+        await switcher.atomic_import_without_provider_or_tls(temp)
+
+    assert recovery_module.json.loads(journal.read_text())["phase"] == "prepared"
 
 
 @pytest.mark.asyncio
@@ -420,10 +751,14 @@ async def test_production_adapters_restore_fresh_mac_and_reopen_db_audit_records
         format=serialization.PublicFormat.Raw,
     )
     archive = tmp_path / "freshmac.ttbk"
-    BackupWriter(archive).write(
+    manifest = BackupWriter(archive).write(
         source_db,
         (BackupRecipient.x25519("owner-recovery", "owner-recovery", recipient_public),),
         BackupKeyBundle(archive_key=ARCHIVE_KEY, recovery_bundle=_bundle()),
+    )
+    backup_id = uuid4()
+    exact_label = (
+        f"backup-{backup_id.hex[:12]}-{manifest.archive_id[:12]}-{manifest.manifest_sha256[:12]}"
     )
     provider = InMemorySecretProvider()
     state = InMemoryOwnerRecoveryStateRepository()
@@ -443,11 +778,15 @@ async def test_production_adapters_restore_fresh_mac_and_reopen_db_audit_records
         archive_labels=BackupArchiveLabelVerifier(),
         reader=BackupArchiveRecoveryReader(quarantine_dir=tmp_path / "quarantine"),
         stager=KeychainRecoveryStager(secret_provider=provider),
-        integrity=RecoveryIntegrityVerifier(),
-        factor_verifier=RestoredOwnerFactorVerifier(),
+        integrity=RecoveryIntegrityVerifier(
+            database_opener=open_sqlcipher,
+            engine_factory=create_sqlcipher_engine,
+        ),
+        factor_verifier=RestoredOwnerFactorVerifier(database_opener=open_sqlcipher),
         switcher=KeychainRestoreSwitcher(
             secret_provider=provider,
             database_path=target_db,
+            local_backup_slot_key_source=lambda: b"L" * 32,
         ),
         state_recorder=state,
     )
@@ -455,7 +794,7 @@ async def test_production_adapters_restore_fresh_mac_and_reopen_db_audit_records
     staged = await bootstrap.stage(
         RecoveryRequest(
             archive=archive,
-            exact_label="backup-freshmac-0001",
+            exact_label=exact_label,
             recovery_private_key=age_secret_key_from_private_bytes(bytes(range(32))),
             presence=RecoveryPresenceReceipt(
                 local_console=True,
@@ -471,6 +810,7 @@ async def test_production_adapters_restore_fresh_mac_and_reopen_db_audit_records
     assert receipt.tls_credentials_restored is False
     assert provider.get(*SECRET_IDS["database"]) == DB_KEY
     assert provider.get(*SECRET_IDS["audit"]) == AUDIT_KEY
+    assert provider.get(*SECRET_IDS["backup"]) == b"L" * 32
     assert provider.get(*SECRET_IDS["records"]) == RECORD_ROOT
     assert not provider.exists(*SECRET_IDS["openai"])
     assert not provider.exists(*SECRET_IDS["qwen"])
@@ -483,6 +823,18 @@ async def test_production_adapters_restore_fresh_mac_and_reopen_db_audit_records
     finally:
         restored.close()
     assert state.records[-1].phase == "activated"
+
+
+def test_empty_install_detector_rejects_tls_private_credentials(tmp_path: Path) -> None:
+    provider = InMemorySecretProvider()
+    provider.set("tuntun.household.tls", "private-v1", b"T" * 32)
+    detector = MacOSEmptyInstallDetector(
+        secret_provider=provider,
+        database_path=tmp_path / "fresh" / "database.sqlcipher",
+    )
+
+    with pytest.raises(PermissionError, match="empty_install_required"):
+        detector.require_empty()
 
 
 @pytest.mark.asyncio
@@ -506,3 +858,42 @@ async def test_production_presence_adapter_fails_closed_and_never_claims_real_ce
         )
 
     assert verifier.real_physical_ceremony_claimed is False
+
+
+def test_macos_local_authentication_prompts_device_owner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _Context:
+        def __init__(self) -> None:
+            self.prompted = False
+
+        def canEvaluatePolicy_error_(self, policy: object, error: object) -> bool:
+            return policy == "device-owner"
+
+        def evaluatePolicy_localizedReason_reply_(
+            self,
+            policy: object,
+            reason: str,
+            reply: object,
+        ) -> None:
+            self.prompted = policy == "device-owner" and "TunTun recovery" in reason
+            reply(True, None)
+
+    context = _Context()
+
+    class _ContextFactory:
+        @classmethod
+        def alloc(cls) -> object:
+            return cls()
+
+        def init(self) -> _Context:
+            return context
+
+    fake_local_auth = types.SimpleNamespace(
+        LAContext=_ContextFactory,
+        LAPolicyDeviceOwnerAuthentication="device-owner",
+    )
+    monkeypatch.setitem(sys.modules, "LocalAuthentication", fake_local_auth)
+
+    assert recovery_module._macos_local_authentication() is True
+    assert context.prompted is True

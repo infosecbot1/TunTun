@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import importlib
 import stat
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
 from tuntun_contracts.actions import (
     ActionBinding,
     ActionReceipt,
@@ -15,6 +18,8 @@ from tuntun_contracts.actions import (
 from tuntun_contracts.base import canonical_mapping_bytes
 from tuntun_contracts.commitments import commit_private
 from tuntun_contracts.policy import AssuranceLevel, AuthContext
+from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+from tuntun_core.adapters.sqlcipher.data_lifecycle import SqlManagedBackupCatalog
 from tuntun_core.services.actions.parameter_binding import (
     ActionBindingVerifier,
     ActionParameterBindingVerifier,
@@ -29,6 +34,7 @@ from tuntun_core.services.data_lifecycle.backup import (
     BackupRestoreReceipt,
     BackupService,
     BackupVerifyCommand,
+    InMemoryManagedBackupCatalog,
     OneTimePrivateRecoveryKeyView,
     backup_create_parameters,
     backup_recovery_key_create_parameters,
@@ -40,6 +46,7 @@ from tuntun_core.services.data_lifecycle.backup_format import (
     BackupIdentity,
     BackupKeyBundle,
     BackupKeyMaterial,
+    BackupManifest,
     BackupReader,
     BackupRecipient,
     RecoveryKeyBundle,
@@ -144,14 +151,16 @@ class _Switcher:
         self.fail_with: BaseException | None = None
         self.restored_paths: list[Path] = []
 
-    async def atomic_restore(self, verified) -> BackupRestoreReceipt:
+    async def atomic_restore(self, backup_id: UUID, verified) -> BackupRestoreReceipt:
         self.restored_paths.append(verified.path)
         if self.fail_with is not None:
             raise self.fail_with
         if self.backup_id is None:
-            raise AssertionError("test switcher backup id not set")
+            self.backup_id = backup_id
+        if self.backup_id != backup_id:
+            raise AssertionError("test switcher backup id mismatch")
         return BackupRestoreReceipt(
-            backup_id=self.backup_id,
+            backup_id=backup_id,
             manifest_sha256=verified.manifest.manifest_sha256,
             verified=verified,
             provider_credentials_restored=self.provider_credentials_restored,
@@ -302,6 +311,86 @@ def _restore_command(backup_id: UUID, manifest_sha256: str) -> BackupRestoreComm
     )
 
 
+def test_backup_service_requires_activation_switcher(tmp_path: Path) -> None:
+    snapshot = tmp_path / "snapshot.sqlcipher"
+    snapshot.write_bytes(b"synthetic encrypted sqlcipher pages")
+    snapshot.chmod(0o600)
+
+    with pytest.raises(TypeError, match="backup restore switcher required"):
+        BackupService(
+            database=_Database(snapshot),
+            keys=_Keys(),
+            recipients=_Recipients(),
+            catalog=InMemoryManagedBackupCatalog(clock=lambda: NOW),
+            presence=_PresenceVerifier(),
+            quarantine_dir=tmp_path / "restore-quarantine",
+            binding_verifier=ActionBindingVerifier(),
+            parameter_verifier=ActionParameterBindingVerifier(
+                PARAMETER_ROOT,
+                key_id=PARAMETER_KEY_ID,
+            ),
+        )
+
+
+@pytest.mark.asyncio
+async def test_sql_managed_backup_catalog_persists_lifecycle_and_idempotency(
+    migrated_sqlcipher_engine,
+    tmp_path: Path,
+) -> None:
+    migration = importlib.import_module("apps.core.migrations.versions.0010_managed_backups")
+    with migrated_sqlcipher_engine.engine.begin() as connection:
+        migration.op = Operations(MigrationContext.configure(connection))  # type: ignore[attr-defined]
+        migration.upgrade()
+    factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
+    catalog = SqlManagedBackupCatalog(factory, clock=lambda: NOW)
+    backup_id = uuid4()
+    command = _create_command(tmp_path, backup_id, "owner-recovery-v1")
+    manifest = BackupManifest(
+        archive_id="b" * 32,
+        plaintext_sha256="c" * 64,
+        manifest_sha256="e" * 64,
+        chunk_count=1,
+        total_plaintext_bytes=128,
+    )
+    path = tmp_path / "managed" / "backup.ttbk"
+
+    await catalog.begin_create(command)
+    created = await catalog.complete_create(
+        command,
+        manifest=manifest,
+        path=path,
+        confirmation_label="backup-bbbb-eeeeeeeeeeee",
+    )
+
+    restarted = SqlManagedBackupCatalog(factory, clock=lambda: NOW + timedelta(seconds=5))
+    listed = await restarted.list_backups()
+    assert listed == (created,)
+    assert await restarted.require_backup(backup_id) == created
+
+    replay = await restarted.begin_create(command)
+    assert replay == created
+    with pytest.raises(PermissionError, match="managed_backup_idempotency_conflict"):
+        await restarted.begin_create(
+            BackupCreateCommand(
+                household_id=command.household_id,
+                proposal_id=command.proposal_id,
+                idempotency_key=uuid4(),
+                backup_id=backup_id,
+                recipient_key_id=command.recipient_key_id,
+                destination=command.destination,
+                binding=command.binding,
+            )
+        )
+
+    verified = await restarted.mark_verified(backup_id, manifest_sha256=manifest.manifest_sha256)
+    assert verified.integrity_state == "verified"
+    assert verified.state == "verified"
+    running = await restarted.mark_restore_running(backup_id)
+    assert running.state == "restore_running"
+    restored = await restarted.mark_restored(backup_id)
+    assert restored.state == "restored"
+
+
 @pytest.mark.asyncio
 async def test_create_verify_restore_managed_backup_round_trip(tmp_path: Path) -> None:
     snapshot = tmp_path / "snapshot.sqlcipher"
@@ -315,7 +404,7 @@ async def test_create_verify_restore_managed_backup_round_trip(tmp_path: Path) -
         database=_Database(snapshot),
         keys=keys,
         recipients=recipients,
-        catalog=None,
+        catalog=InMemoryManagedBackupCatalog(clock=lambda: NOW),
         presence=_PresenceVerifier(),
         switcher=switcher,
         quarantine_dir=tmp_path / "restore-quarantine",
@@ -388,8 +477,9 @@ async def test_restore_fails_closed_when_local_identity_is_unavailable(tmp_path:
         database=_Database(snapshot),
         keys=keys,
         recipients=recipients,
-        catalog=None,
+        catalog=InMemoryManagedBackupCatalog(clock=lambda: NOW),
         presence=_PresenceVerifier(),
+        switcher=_Switcher(),
         quarantine_dir=tmp_path / "restore-quarantine",
         binding_verifier=ActionBindingVerifier(),
         parameter_verifier=ActionParameterBindingVerifier(PARAMETER_ROOT, key_id=PARAMETER_KEY_ID),
@@ -432,7 +522,7 @@ async def test_restore_marks_failed_and_never_reports_success_on_switch_failure(
         database=_Database(snapshot),
         keys=keys,
         recipients=recipients,
-        catalog=None,
+        catalog=InMemoryManagedBackupCatalog(clock=lambda: NOW),
         presence=_PresenceVerifier(),
         switcher=switcher,
         quarantine_dir=tmp_path / "restore-quarantine",
@@ -471,7 +561,7 @@ async def test_restore_fails_closed_on_switcher_provider_or_tls_credentials(
         database=_Database(snapshot),
         keys=keys,
         recipients=recipients,
-        catalog=None,
+        catalog=InMemoryManagedBackupCatalog(clock=lambda: NOW),
         presence=_PresenceVerifier(),
         switcher=switcher,
         quarantine_dir=tmp_path / "restore-quarantine",

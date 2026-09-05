@@ -90,6 +90,11 @@ WEBAUTHN_TABLES = {
     "loopback_session_proofs",
     "loopback_dpop_replays",
 }
+BACKUP_TABLES = {
+    "managed_backups",
+    "backup_recovery_recipients",
+    "backup_restore_journals",
+}
 EXPECTED_HEAD_TABLES = (
     EXPECTED_TABLES
     | TASK1_TABLES
@@ -98,11 +103,12 @@ EXPECTED_HEAD_TABLES = (
     | OWNER_AUTH_TABLES
     | LIFECYCLE_TABLES
     | WEBAUTHN_TABLES
+    | BACKUP_TABLES
 )
 MAX_QUOTE_MICROS_SGD = 1_000_000_000_000
 
 assert len(EXPECTED_TABLES) == 17
-assert len(EXPECTED_HEAD_TABLES) == 49
+assert len(EXPECTED_HEAD_TABLES) == 52
 
 PRIVACY_ACK_NAMES = {
     "reachy",
@@ -181,6 +187,44 @@ LIFECYCLE_ACTION_RESULT_COLUMNS = {
     "consumed_at",
     "cancelled_at",
     "expired_at",
+}
+MANAGED_BACKUP_COLUMNS = {
+    "backup_id",
+    "household_id",
+    "proposal_id",
+    "create_idempotency_key",
+    "recipient_key_id",
+    "path",
+    "confirmation_label",
+    "manifest_json",
+    "manifest_sha256",
+    "archive_id",
+    "state",
+    "integrity_state",
+    "created_at",
+    "completed_at",
+    "verified_at",
+    "restore_started_at",
+    "restored_at",
+    "last_error",
+}
+BACKUP_RECOVERY_RECIPIENT_COLUMNS = {
+    "recipient_key_id",
+    "recipient_id",
+    "public_key_b64",
+    "state",
+    "created_at",
+    "last_used_at",
+}
+BACKUP_RESTORE_JOURNAL_COLUMNS = {
+    "restore_id",
+    "backup_id",
+    "manifest_sha256",
+    "phase",
+    "journal_json",
+    "created_at",
+    "updated_at",
+    "rollback_error",
 }
 
 PRIVACY_JOB_SQL = """INSERT INTO privacy_post_response_jobs
@@ -1143,7 +1187,7 @@ def test_downgrade_ddl_is_atomic_when_revision_fails(
     assert _non_sqlite_tables(db) == EXPECTED_HEAD_TABLES
     assert _triggers(db) == EXPECTED_TRIGGERS
     assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
-        ("0010_production_webauthn",)
+        ("0010_managed_backups",)
     ]
     db.close()
 
@@ -1220,7 +1264,7 @@ def test_enrollment_template_binding_columns_are_migrated(
     assert "enrollment_session_id" in reupgraded_template_columns
     assert "synthetic_template_id" in reupgraded_enrollment_columns
     assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
-        ("0010_production_webauthn",)
+        ("0010_managed_backups",)
     ]
     db.close()
 
@@ -1577,6 +1621,65 @@ def test_0009_adds_proposal_keyed_lifecycle_action_result_rows(
         assert "lifecycle_action_results" not in _non_sqlite_tables(db)
         assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
             ("0008_prepared_mutations",)
+        ]
+    finally:
+        db.close()
+
+
+def test_0010_adds_durable_managed_backup_state_and_restore_journals(
+    tmp_path: Path,
+) -> None:
+    path = _private_path(tmp_path, "managed-backups.db")
+    config = _config(path)
+    command.upgrade(config, "0010_managed_backups")
+    db = open_sqlcipher(path, KEY)
+    try:
+        assert _non_sqlite_tables(db) >= BACKUP_TABLES
+        assert set(_table_columns(db, "managed_backups")) == MANAGED_BACKUP_COLUMNS
+        assert set(_table_columns(db, "backup_recovery_recipients")) == (
+            BACKUP_RECOVERY_RECIPIENT_COLUMNS
+        )
+        assert set(_table_columns(db, "backup_restore_journals")) == (
+            BACKUP_RESTORE_JOURNAL_COLUMNS
+        )
+        assert _primary_key_columns(db, "managed_backups") == ("backup_id",)
+        assert _primary_key_columns(db, "backup_recovery_recipients") == ("recipient_key_id",)
+        assert _primary_key_columns(db, "backup_restore_journals") == ("restore_id",)
+        assert _unique_column_sets(db, "managed_backups") == {
+            ("backup_id",),
+            ("create_idempotency_key",),
+        }
+        assert "ix_managed_backups_state" in _index_names(db, "managed_backups")
+        assert _index_columns(db, "ix_managed_backups_state") == ("state", "created_at")
+        assert "ix_backup_restore_journals_backup" in _index_names(
+            db,
+            "backup_restore_journals",
+        )
+        assert _index_columns(db, "ix_backup_restore_journals_backup") == ("backup_id",)
+        managed_schema = _table_schema(db, "managed_backups")
+        journal_schema = _table_schema(db, "backup_restore_journals")
+        for expected in (
+            "state IN ('creating','available','verified','restore_running','restored','failed')",
+            "integrity_state IN ('not_verified','verified','failed','unavailable')",
+            "state='creating' AND manifest_json IS NULL",
+            "state<>'creating' AND manifest_json IS NOT NULL",
+        ):
+            assert expected in managed_schema
+        assert "length(journal_json) BETWEEN 2 AND 65536" in journal_schema
+        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+            ("0010_managed_backups",)
+        ]
+    finally:
+        db.close()
+
+    command.downgrade(config, "0009_lifecycle_action_results")
+    db = open_sqlcipher(path, KEY)
+    try:
+        remaining = _non_sqlite_tables(db)
+        assert not (remaining & BACKUP_TABLES)
+        assert "lifecycle_action_results" in remaining
+        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+            ("0009_lifecycle_action_results",)
         ]
     finally:
         db.close()

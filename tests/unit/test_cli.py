@@ -1,8 +1,9 @@
 from pathlib import Path
 
+import pytest
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
-from tuntun_core.cli.commands import doctor
+from tuntun_core.cli.commands import doctor, recovery as recovery_commands
 from tuntun_core.cli.main import app
 from typer.testing import CliRunner
 
@@ -69,7 +70,7 @@ def test_recovery_bootstrap_restore_cli_has_bounded_dry_run_arguments(tmp_path: 
             "--archive",
             str(archive),
             "--exact-label",
-            "backup-freshmac-0001",
+            "backup-123456789abc-aaaaaaaaaaaa-bbbbbbbbbbbb",
             "--recovery-private-key",
             "AGE-SECRET-KEY-1SYNTHETIC",
             "--local-console",
@@ -82,6 +83,58 @@ def test_recovery_bootstrap_restore_cli_has_bounded_dry_run_arguments(tmp_path: 
     assert result.exit_code == 0
     assert "backup.bootstrap_restore" in result.stdout
     assert "requires wiring" not in result.stdout + result.stderr
+
+
+def test_recovery_bootstrap_restore_non_dry_run_routes_exact_payload_to_runtime(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[dict[str, object]] = []
+
+    class Runtime:
+        def bootstrap_restore(self, payload: dict[str, object]) -> dict[str, object]:
+            calls.append(payload)
+            return {"state": "staged"}
+
+    monkeypatch.setattr(recovery_commands, "build_recovery_cli_runtime", lambda: Runtime())
+    archive = tmp_path / "backup.ttbk"
+    archive.write_bytes(b"synthetic archive")
+    archive.chmod(0o600)
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "recovery",
+            "bootstrap-restore",
+            "--archive",
+            str(archive),
+            "--exact-label",
+            "backup-123456789abc-aaaaaaaaaaaa-bbbbbbbbbbbb",
+            "--recovery-private-key",
+            "AGE-SECRET-KEY-1SYNTHETIC",
+            "--local-console",
+            "--filevault",
+            "--os-auth",
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert "owner-console-recovery-runtime-unavailable" not in result.stderr
+    assert calls == [
+        {
+            "action": "backup.bootstrap_restore",
+            "archive": archive,
+            "exact_label": "backup-123456789abc-aaaaaaaaaaaa-bbbbbbbbbbbb",
+            "factor": None,
+            "presence": {
+                "filevault": True,
+                "local_console": True,
+                "os_auth": True,
+                "ssh": False,
+            },
+            "recovery_private_key": "AGE-SECRET-KEY-1SYNTHETIC",
+        }
+    ]
 
 
 def test_macos_local_presence_signer_uses_commissioned_keychain_material() -> None:

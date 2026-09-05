@@ -1,15 +1,20 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
+import os
 import secrets
+import shutil
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from dataclasses import replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from enum import Enum
 from functools import partial
 from json import JSONDecodeError
+from pathlib import Path
 from typing import Protocol, cast
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
@@ -22,7 +27,20 @@ from tuntun_contracts.policy import AuthContext
 from tuntun_contracts.ports import ClockPort
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
 from tuntun_core.adapters.sqlcipher.local_memory import LocalMemoryQueryService
+from tuntun_core.config.secure_paths import ensure_private_directory
 from tuntun_core.domain.profile import Profile
+from tuntun_core.services.data_lifecycle.backup import (
+    BackupCreateCommand,
+    BackupIntegrityState,
+    BackupLifecycleState,
+    BackupRestoreReceipt,
+    ManagedBackup,
+)
+from tuntun_core.services.data_lifecycle.backup_format import (
+    BackupManifest,
+    BackupRecipient,
+    VerifiedBackup,
+)
 from tuntun_core.services.data_lifecycle.deletion import (
     BackupReconciliationResult,
     DeletionJobState,
@@ -82,6 +100,10 @@ def action_result_repository_facades(
     return {
         "action_results": _FacadeFactory(lambda uow: SqlActionResultRepository(uow, action_results))
     }
+
+
+def _now_datetime() -> datetime:
+    return datetime.now(UTC)
 
 
 class _RowMappingSource(Protocol):
@@ -198,6 +220,108 @@ def _json_dumps(value: object) -> str:
         sort_keys=True,
         separators=(",", ":"),
     )
+
+
+def _backup_manifest_json(manifest: BackupManifest) -> str:
+    if type(manifest) is not BackupManifest:
+        raise TypeError("backup manifest must be exact")
+    return json.dumps(
+        {
+            "archive_id": manifest.archive_id,
+            "manifest_sha256": manifest.manifest_sha256,
+            "plaintext_sha256": manifest.plaintext_sha256,
+            "total_plaintext_bytes": manifest.total_plaintext_bytes,
+            "chunk_count": manifest.chunk_count,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
+def _backup_manifest_from_json(value: object) -> BackupManifest:
+    document = _json_object(value, "managed backup manifest row corrupt")
+    return BackupManifest(
+        archive_id=_text_field(
+            document["archive_id"], "managed backup manifest row corrupt", maximum=32
+        ),
+        manifest_sha256=_text_field(
+            document["manifest_sha256"],
+            "managed backup manifest row corrupt",
+            maximum=64,
+        ),
+        plaintext_sha256=_text_field(
+            document["plaintext_sha256"],
+            "managed backup manifest row corrupt",
+            maximum=64,
+        ),
+        total_plaintext_bytes=_int_field(
+            document["total_plaintext_bytes"],
+            "managed backup manifest row corrupt",
+        ),
+        chunk_count=_int_field(document["chunk_count"], "managed backup manifest row corrupt"),
+    )
+
+
+def _backup_lifecycle_state(value: object) -> BackupLifecycleState:
+    if value in {"creating", "available", "verified", "restore_running", "restored", "failed"}:
+        return cast(BackupLifecycleState, value)
+    raise ValueError("managed backup state row corrupt")
+
+
+def _backup_integrity_state(value: object) -> BackupIntegrityState:
+    if value in {"not_verified", "verified", "failed", "unavailable"}:
+        return cast(BackupIntegrityState, value)
+    raise ValueError("managed backup integrity row corrupt")
+
+
+def _optional_datetime(value: object, reason: str) -> datetime | None:
+    if value is None:
+        return None
+    return parse_utc_storage(_text_field(value, reason, maximum=27))
+
+
+def _managed_backup_from_row(row: Mapping[str, object]) -> ManagedBackup:
+    manifest_json = row["manifest_json"]
+    manifest_sha256 = row["manifest_sha256"]
+    confirmation_label = row["confirmation_label"]
+    if manifest_json is None or manifest_sha256 is None or confirmation_label is None:
+        raise ValueError("managed backup row corrupt")
+    return ManagedBackup(
+        backup_id=_uuid_field(row["backup_id"], "managed backup row corrupt"),
+        path=Path(_text_field(row["path"], "managed backup row corrupt", maximum=4096)),
+        confirmation_label=_text_field(
+            confirmation_label,
+            "managed backup row corrupt",
+            maximum=128,
+        ),
+        manifest=_backup_manifest_from_json(manifest_json),
+        manifest_sha256=_text_field(manifest_sha256, "managed backup row corrupt", maximum=64),
+        state=_backup_lifecycle_state(row["state"]),
+        integrity_state=_backup_integrity_state(row["integrity_state"]),
+        created_at=parse_utc_storage(
+            _text_field(row["created_at"], "managed backup row corrupt", maximum=27)
+        ),
+        completed_at=_optional_datetime(row["completed_at"], "managed backup row corrupt"),
+        verified_at=_optional_datetime(row["verified_at"], "managed backup row corrupt"),
+    )
+
+
+def _backup_public_key_b64(public_key: bytes) -> str:
+    if type(public_key) is not bytes or len(public_key) != 32:
+        raise ValueError("backup recovery recipient public key must be raw X25519 bytes")
+    return base64.b64encode(public_key).decode("ascii")
+
+
+def _backup_public_key_from_b64(value: object) -> bytes:
+    text = _text_field(value, "backup recovery recipient row corrupt", maximum=44)
+    try:
+        decoded = base64.b64decode(text.encode("ascii"), validate=True)
+    except (ValueError, UnicodeEncodeError) as exc:
+        raise ValueError("backup recovery recipient row corrupt") from exc
+    if len(decoded) != 32:
+        raise ValueError("backup recovery recipient row corrupt")
+    return decoded
 
 
 def _json_object(value: object, reason: str) -> Mapping[str, object]:
@@ -1660,7 +1784,381 @@ class SqlProfileDeletionJobRepository:
         return _job_from_snapshot(snapshot)
 
 
+class SqlBackupRecipientRepository:
+    def __init__(
+        self,
+        uow_factory: AsyncUnitOfWorkFactory,
+        *,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        if type(uow_factory) is not AsyncUnitOfWorkFactory:
+            raise TypeError("SQL backup recipient repository requires exact unit-of-work factory")
+        if clock is not None and not callable(clock):
+            raise TypeError("SQL backup recipient repository clock must be callable")
+        self._uow_factory = uow_factory
+        self._clock = clock or _now_datetime
+
+    async def store_public_recovery_recipient(
+        self,
+        *,
+        recipient_key_id: str,
+        public_key: bytes,
+    ) -> str:
+        key_b64 = _backup_public_key_b64(public_key)
+        now_text = utc_storage(self._clock())
+
+        def store_in_tx(tx: UnitOfWorkProtocol) -> None:
+            existing = _row_to_dict(
+                tx.exec_driver_sql(
+                    "SELECT public_key_b64,state FROM backup_recovery_recipients "
+                    "WHERE recipient_key_id=?",
+                    (recipient_key_id,),
+                ).fetchone()
+            )
+            if existing is not None:
+                if existing["public_key_b64"] != key_b64 or existing["state"] != "active":
+                    raise PermissionError("backup_recovery_recipient_conflict")
+                return
+            tx.exec_driver_sql(
+                "INSERT INTO backup_recovery_recipients "
+                "(recipient_key_id,recipient_id,public_key_b64,state,created_at) "
+                "VALUES (?,?,?,?,?)",
+                (recipient_key_id, recipient_key_id, key_b64, "active", now_text),
+            )
+
+        async with self._uow_factory() as uow:
+            await uow.run_sync(store_in_tx)
+            await uow.commit()
+        return recipient_key_id
+
+    async def active_recipients(self) -> tuple[BackupRecipient, ...]:
+        async with self._uow_factory() as uow:
+            rows = await uow.run_sync(
+                lambda tx: tuple(
+                    _row_to_dict(row)
+                    for row in tx.exec_driver_sql(
+                        "SELECT recipient_id,recipient_key_id,public_key_b64 "
+                        "FROM backup_recovery_recipients WHERE state='active' "
+                        "ORDER BY recipient_key_id"
+                    ).fetchall()
+                )
+            )
+            await uow.commit()
+        return tuple(
+            BackupRecipient.x25519(
+                _text_field(
+                    row["recipient_id"], "backup recovery recipient row corrupt", maximum=128
+                ),
+                _text_field(
+                    row["recipient_key_id"],
+                    "backup recovery recipient row corrupt",
+                    maximum=128,
+                ),
+                _backup_public_key_from_b64(row["public_key_b64"]),
+            )
+            for row in rows
+            if row is not None
+        )
+
+
 class SqlManagedBackupCatalog:
+    def __init__(
+        self,
+        uow_factory: AsyncUnitOfWorkFactory | None = None,
+        *,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        if uow_factory is not None and type(uow_factory) is not AsyncUnitOfWorkFactory:
+            raise TypeError("SQL managed backup catalog requires exact unit-of-work factory")
+        if clock is not None and not callable(clock):
+            raise TypeError("SQL managed backup catalog clock must be callable")
+        self._uow_factory = uow_factory
+        self._clock = clock or _now_datetime
+
+    async def begin_create(self, command: BackupCreateCommand) -> ManagedBackup | None:
+        if type(command) is not BackupCreateCommand:
+            raise TypeError("managed backup create command must be exact")
+        factory = self._require_backup_uow_factory()
+        now_text = utc_storage(self._clock())
+
+        def begin_in_tx(tx: UnitOfWorkProtocol) -> Mapping[str, object] | None:
+            existing = _row_to_dict(
+                tx.exec_driver_sql(
+                    "SELECT * FROM managed_backups WHERE backup_id=?",
+                    (str(command.backup_id),),
+                ).fetchone()
+            )
+            if existing is not None:
+                if existing["create_idempotency_key"] != str(command.idempotency_key):
+                    raise PermissionError("managed_backup_idempotency_conflict")
+                state = _backup_lifecycle_state(existing["state"])
+                if state == "creating":
+                    return None
+                if state == "failed":
+                    raise PermissionError("managed_backup_create_failed")
+                return existing
+            tx.exec_driver_sql(
+                "INSERT INTO managed_backups "
+                "(backup_id,household_id,proposal_id,create_idempotency_key,recipient_key_id,"
+                "path,state,integrity_state,created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                (
+                    str(command.backup_id),
+                    str(command.household_id),
+                    str(command.proposal_id),
+                    str(command.idempotency_key),
+                    command.recipient_key_id,
+                    str(command.destination),
+                    "creating",
+                    "unavailable",
+                    now_text,
+                ),
+            )
+            return None
+
+        async with factory() as uow:
+            row = await uow.run_sync(begin_in_tx)
+            await uow.commit()
+        return None if row is None else _managed_backup_from_row(row)
+
+    async def complete_create(
+        self,
+        command: BackupCreateCommand,
+        *,
+        manifest: BackupManifest,
+        path: Path,
+        confirmation_label: str,
+    ) -> ManagedBackup:
+        if type(command) is not BackupCreateCommand:
+            raise TypeError("managed backup create command must be exact")
+        if not isinstance(path, Path):
+            raise TypeError("managed backup path must be a pathlib path")
+        if type(confirmation_label) is not str or not 1 <= len(confirmation_label) <= 128:
+            raise ValueError("managed backup confirmation label invalid")
+        factory = self._require_backup_uow_factory()
+        now_text = utc_storage(self._clock())
+        manifest_json = _backup_manifest_json(manifest)
+
+        def complete_in_tx(tx: UnitOfWorkProtocol) -> Mapping[str, object]:
+            existing = _row_to_dict(
+                tx.exec_driver_sql(
+                    "SELECT * FROM managed_backups WHERE backup_id=?",
+                    (str(command.backup_id),),
+                ).fetchone()
+            )
+            if existing is None:
+                raise PermissionError("managed_backup_not_found")
+            if existing["create_idempotency_key"] != str(command.idempotency_key):
+                raise PermissionError("managed_backup_idempotency_conflict")
+            state = _backup_lifecycle_state(existing["state"])
+            if state in {"available", "verified", "restore_running", "restored"}:
+                return existing
+            if state == "failed":
+                raise PermissionError("managed_backup_create_failed")
+            tx.exec_driver_sql(
+                "UPDATE managed_backups SET path=?,confirmation_label=?,manifest_json=?,"
+                "manifest_sha256=?,archive_id=?,state='available',integrity_state='not_verified',"
+                "completed_at=?,last_error=NULL WHERE backup_id=?",
+                (
+                    str(path),
+                    confirmation_label,
+                    manifest_json,
+                    manifest.manifest_sha256,
+                    manifest.archive_id,
+                    now_text,
+                    str(command.backup_id),
+                ),
+            )
+            row = _row_to_dict(
+                tx.exec_driver_sql(
+                    "SELECT * FROM managed_backups WHERE backup_id=?",
+                    (str(command.backup_id),),
+                ).fetchone()
+            )
+            if row is None:
+                raise PermissionError("managed_backup_not_found")
+            return row
+
+        async with factory() as uow:
+            row = await uow.run_sync(complete_in_tx)
+            await uow.commit()
+        return _managed_backup_from_row(row)
+
+    async def mark_failed(self, backup_id: UUID, reason: str) -> None:
+        if type(backup_id) is not UUID:
+            raise TypeError("managed backup id must be exact UUID")
+        if type(reason) is not str or not reason:
+            raise ValueError("managed backup failure reason invalid")
+        factory = self._require_backup_uow_factory()
+        now_text = utc_storage(self._clock())
+        async with factory() as uow:
+            await uow.run_sync(
+                lambda tx: tx.exec_driver_sql(
+                    "UPDATE managed_backups SET state='failed',integrity_state='failed',"
+                    "last_error=?,completed_at=COALESCE(completed_at,?) WHERE backup_id=?",
+                    (reason[:128], now_text, str(backup_id)),
+                )
+            )
+            await uow.commit()
+
+    async def list_backups(self) -> tuple[ManagedBackup, ...]:
+        factory = self._require_backup_uow_factory()
+        async with factory() as uow:
+            rows = await uow.run_sync(
+                lambda tx: tuple(
+                    _row_to_dict(row)
+                    for row in tx.exec_driver_sql(
+                        "SELECT * FROM managed_backups WHERE state<>'creating' "
+                        "ORDER BY created_at DESC, backup_id DESC"
+                    ).fetchall()
+                )
+            )
+            await uow.commit()
+        return tuple(_managed_backup_from_row(row) for row in rows if row is not None)
+
+    async def require_backup(self, backup_id: UUID) -> ManagedBackup:
+        if type(backup_id) is not UUID:
+            raise TypeError("managed backup id must be exact UUID")
+        factory = self._require_backup_uow_factory()
+        async with factory() as uow:
+            row = await uow.run_sync(
+                lambda tx: _row_to_dict(
+                    tx.exec_driver_sql(
+                        "SELECT * FROM managed_backups WHERE backup_id=? AND state<>'creating'",
+                        (str(backup_id),),
+                    ).fetchone()
+                )
+            )
+            await uow.commit()
+        if row is None:
+            raise PermissionError("managed_backup_not_found")
+        return _managed_backup_from_row(row)
+
+    async def mark_verified(
+        self,
+        backup_id: UUID,
+        *,
+        manifest_sha256: str,
+    ) -> ManagedBackup:
+        return await self._mark_state(
+            backup_id,
+            manifest_sha256=manifest_sha256,
+            state="verified",
+            integrity_state="verified",
+            timestamp_column="verified_at",
+        )
+
+    async def mark_restore_running(self, backup_id: UUID) -> ManagedBackup:
+        if type(backup_id) is not UUID:
+            raise TypeError("managed backup id must be exact UUID")
+        factory = self._require_backup_uow_factory()
+        now_text = utc_storage(self._clock())
+        async with factory() as uow:
+            row = await uow.run_sync(
+                lambda tx: self._mark_restore_running_in_tx(
+                    tx,
+                    backup_id=backup_id,
+                    now_text=now_text,
+                )
+            )
+            await uow.commit()
+        return _managed_backup_from_row(row)
+
+    async def mark_restored(self, backup_id: UUID) -> ManagedBackup:
+        existing = await self.require_backup(backup_id)
+        return await self._mark_state(
+            backup_id,
+            manifest_sha256=existing.manifest_sha256,
+            state="restored",
+            integrity_state="verified",
+            timestamp_column="restored_at",
+        )
+
+    def _require_backup_uow_factory(self) -> AsyncUnitOfWorkFactory:
+        if self._uow_factory is None:
+            raise ManagedBackupReconciliationPending("managed_backup_catalog_unavailable")
+        return self._uow_factory
+
+    def _mark_restore_running_in_tx(
+        self,
+        tx: UnitOfWorkProtocol,
+        *,
+        backup_id: UUID,
+        now_text: str,
+    ) -> Mapping[str, object]:
+        existing = _row_to_dict(
+            tx.exec_driver_sql(
+                "SELECT * FROM managed_backups WHERE backup_id=? AND state<>'creating'",
+                (str(backup_id),),
+            ).fetchone()
+        )
+        if existing is None:
+            raise PermissionError("managed_backup_not_found")
+        if _backup_lifecycle_state(existing["state"]) == "failed":
+            raise PermissionError("managed_backup_not_found")
+        tx.exec_driver_sql(
+            "UPDATE managed_backups SET state='restore_running',restore_started_at=? "
+            "WHERE backup_id=?",
+            (now_text, str(backup_id)),
+        )
+        row = _row_to_dict(
+            tx.exec_driver_sql(
+                "SELECT * FROM managed_backups WHERE backup_id=?",
+                (str(backup_id),),
+            ).fetchone()
+        )
+        if row is None:
+            raise PermissionError("managed_backup_not_found")
+        return row
+
+    async def _mark_state(
+        self,
+        backup_id: UUID,
+        *,
+        manifest_sha256: str,
+        state: BackupLifecycleState,
+        integrity_state: BackupIntegrityState,
+        timestamp_column: str,
+    ) -> ManagedBackup:
+        if type(backup_id) is not UUID:
+            raise TypeError("managed backup id must be exact UUID")
+        if type(manifest_sha256) is not str or len(manifest_sha256) != 64:
+            raise ValueError("managed backup manifest sha256 invalid")
+        if timestamp_column not in {"verified_at", "restored_at"}:
+            raise ValueError("managed backup timestamp column invalid")
+        factory = self._require_backup_uow_factory()
+        now_text = utc_storage(self._clock())
+
+        def mark_in_tx(tx: UnitOfWorkProtocol) -> Mapping[str, object]:
+            existing = _row_to_dict(
+                tx.exec_driver_sql(
+                    "SELECT * FROM managed_backups WHERE backup_id=? AND state<>'creating'",
+                    (str(backup_id),),
+                ).fetchone()
+            )
+            if existing is None:
+                raise PermissionError("managed_backup_not_found")
+            if existing["manifest_sha256"] != manifest_sha256:
+                raise PermissionError("backup_manifest_mismatch")
+            tx.exec_driver_sql(
+                f"UPDATE managed_backups SET state=?,integrity_state=?,{timestamp_column}=? "
+                "WHERE backup_id=?",
+                (state, integrity_state, now_text, str(backup_id)),
+            )
+            row = _row_to_dict(
+                tx.exec_driver_sql(
+                    "SELECT * FROM managed_backups WHERE backup_id=?",
+                    (str(backup_id),),
+                ).fetchone()
+            )
+            if row is None:
+                raise PermissionError("managed_backup_not_found")
+            return row
+
+        async with factory() as uow:
+            row = await uow.run_sync(mark_in_tx)
+            await uow.commit()
+        return _managed_backup_from_row(row)
+
     async def delete_all_containing(self, profile_id: UUID) -> BackupReconciliationResult:
         if type(profile_id) is not UUID:
             raise TypeError("managed backup profile id must be exact UUID")
@@ -1677,11 +2175,20 @@ class SqlManagedBackupCatalog:
 
 
 class SqlDatabaseMaintenance:
-    def __init__(self, uow_factory: AsyncUnitOfWorkFactory) -> None:
+    def __init__(
+        self,
+        uow_factory: AsyncUnitOfWorkFactory,
+        *,
+        snapshot_root: Path | None = None,
+    ) -> None:
         self._engine: Engine = uow_factory._engine
+        self._snapshot_root = snapshot_root
 
     async def checkpoint_truncate_wal(self) -> None:
         await asyncio.to_thread(self._checkpoint_truncate_wal_sync)
+
+    async def verified_online_backup_after_checkpoint(self) -> Path:
+        return await asyncio.to_thread(self._verified_online_backup_after_checkpoint_sync)
 
     def _checkpoint_truncate_wal_sync(self) -> None:
         with self._engine.connect() as connection:
@@ -1699,8 +2206,105 @@ class SqlDatabaseMaintenance:
         ):
             raise ManagedBackupReconciliationPending("wal_checkpoint_incomplete")
 
+    def _verified_online_backup_after_checkpoint_sync(self) -> Path:
+        self._checkpoint_truncate_wal_sync()
+        source = self._database_path_sync()
+        root = source.parent / ".tuntun-online-backups"
+        if self._snapshot_root is not None:
+            root = self._snapshot_root
+        ensure_private_directory(root)
+        destination = root / f"sqlcipher-online-{uuid4().hex}.db"
+        shutil.copyfile(source, destination)
+        os.chmod(destination, 0o600)
+        _fsync_file_and_parent(destination)
+        return destination
+
+    def _database_path_sync(self) -> Path:
+        with self._engine.connect() as connection:
+            row = connection.exec_driver_sql("PRAGMA database_list").fetchone()
+        if row is None or len(row) < 3 or type(row[2]) is not str or not row[2]:
+            raise ManagedBackupReconciliationPending("database_path_unavailable")
+        path = Path(row[2])
+        if not path.is_absolute() or not path.exists():
+            raise ManagedBackupReconciliationPending("database_path_unavailable")
+        return path
+
+
+class SqlBackupRestoreSwitcher:
+    def __init__(
+        self, uow_factory: AsyncUnitOfWorkFactory, *, database_path: Path | None = None
+    ) -> None:
+        if type(uow_factory) is not AsyncUnitOfWorkFactory:
+            raise TypeError("SQL backup restore switcher requires exact unit-of-work factory")
+        self._engine: Engine = uow_factory._engine
+        self._database_path = database_path
+
+    async def atomic_restore(
+        self, backup_id: UUID, verified: VerifiedBackup
+    ) -> BackupRestoreReceipt:
+        if type(backup_id) is not UUID:
+            raise TypeError("backup id must be exact UUID")
+        if type(verified) is not VerifiedBackup:
+            raise TypeError("verified backup must be exact")
+        await asyncio.to_thread(self._replace_database_sync, verified.path)
+        return BackupRestoreReceipt(
+            backup_id=backup_id,
+            manifest_sha256=verified.manifest.manifest_sha256,
+            verified=verified,
+            provider_credentials_restored=False,
+            tls_credentials_restored=False,
+        )
+
+    def _replace_database_sync(self, source: Path) -> None:
+        target = self._database_path or self._database_path_sync()
+        ensure_private_directory(target.parent)
+        backup = target.with_name(f".{target.name}.{uuid4().hex}.rollback")
+        staging = target.with_name(f".{target.name}.{uuid4().hex}.restore")
+        if not source.is_file():
+            raise PermissionError("restore_verified_snapshot_unavailable")
+        shutil.copyfile(source, staging)
+        os.chmod(staging, 0o600)
+        _fsync_file_and_parent(staging)
+        if target.exists():
+            os.replace(target, backup)
+        try:
+            os.replace(staging, target)
+            os.chmod(target, 0o600)
+            _fsync_file_and_parent(target)
+            with suppress(OSError):
+                backup.unlink()
+        except BaseException:
+            with suppress(OSError):
+                staging.unlink()
+            if backup.exists() and not target.exists():
+                with suppress(OSError):
+                    os.replace(backup, target)
+            raise
+
+    def _database_path_sync(self) -> Path:
+        with self._engine.connect() as connection:
+            row = connection.exec_driver_sql("PRAGMA database_list").fetchone()
+        if row is None or len(row) < 3 or type(row[2]) is not str or not row[2]:
+            raise ManagedBackupReconciliationPending("database_path_unavailable")
+        path = Path(row[2])
+        if not path.is_absolute():
+            raise ManagedBackupReconciliationPending("database_path_unavailable")
+        return path
+
+
+def _fsync_file_and_parent(path: Path) -> None:
+    with path.open("rb") as handle:
+        os.fsync(handle.fileno())
+    parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(parent_fd)
+    finally:
+        os.close(parent_fd)
+
 
 __all__ = [
+    "SqlBackupRecipientRepository",
+    "SqlBackupRestoreSwitcher",
     "SqlDatabaseMaintenance",
     "SqlManagedBackupCatalog",
     "SqlActionResultRepository",

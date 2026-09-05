@@ -127,6 +127,12 @@ class _Catalog:
         raise AssertionError("substitution must fail before catalog journaling")
 
 
+class _NoopSwitcher:
+    async def atomic_restore(self, backup_id: object, verified: object) -> object:
+        del backup_id, verified
+        raise AssertionError("this test must not activate a backup restore")
+
+
 def _commit(parameters: dict[str, object]):
     return commit_private(
         PARAMETER_ROOT,
@@ -227,6 +233,7 @@ def _service(tmp_path: Path) -> tuple[BackupService, _Database, _KeyProvider]:
                 PARAMETER_ROOT,
                 key_id=PARAMETER_KEY_ID,
             ),
+            switcher=_NoopSwitcher(),
         ),
         _Database(snapshot),
         keys,
@@ -246,6 +253,7 @@ async def test_private_recovery_key_is_returned_once_and_never_stored(tmp_path: 
         presence=presence,
         binding_verifier=ActionBindingVerifier(),
         parameter_verifier=ActionParameterBindingVerifier(PARAMETER_ROOT, key_id=PARAMETER_KEY_ID),
+        switcher=_NoopSwitcher(),
     )
     command = _recovery_command("owner-recovery-v1")
 
@@ -289,6 +297,7 @@ async def test_recovery_keys_use_age_x25519_bech32_and_round_trip_identity(
         binding_verifier=ActionBindingVerifier(),
         parameter_verifier=ActionParameterBindingVerifier(PARAMETER_ROOT, key_id=PARAMETER_KEY_ID),
         recovery_private_key_source=lambda: private_key,
+        switcher=_NoopSwitcher(),
     )
     command = _recovery_command("owner-recovery-v1")
 
@@ -416,6 +425,7 @@ async def test_backup_operation_substitution_fails_before_snapshot_or_key_read(
         presence=_PresenceVerifier(),
         binding_verifier=ActionBindingVerifier(),
         parameter_verifier=ActionParameterBindingVerifier(PARAMETER_ROOT, key_id=PARAMETER_KEY_ID),
+        switcher=_NoopSwitcher(),
     )
     valid = _create_command(tmp_path, recipient_key_id="owner-recovery-v1")
     substituted = replace(valid, backup_id=uuid4())
