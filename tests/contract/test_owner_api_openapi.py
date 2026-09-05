@@ -209,7 +209,7 @@ def test_owner_openapi_pins_array_query_serialization() -> None:
             parameter = parameters[name]
             assert parameter["schema"]["type"] == "array"
             assert parameter["style"] == "form"
-            assert parameter["explode"] is False
+            assert parameter["explode"] is True
 
 
 def test_every_owner_openapi_reference_resolves() -> None:

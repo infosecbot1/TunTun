@@ -174,7 +174,7 @@ def _query_parameters(
         }
         if field_schema.get("type") == "array":
             parameter["style"] = "form"
-            parameter["explode"] = False
+            parameter["explode"] = True
         parameters.append(parameter)
     return parameters
 

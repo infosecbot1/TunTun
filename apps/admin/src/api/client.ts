@@ -1653,7 +1653,7 @@ function appendQueryValue(
       throw new TuntunClientProtocolError(`query parameter has duplicate values: ${key}`);
     }
     const ordered = [...unique].sort();
-    if (ordered.length > 0) parameters.append(key, ordered.join(","));
+    for (const item of ordered) parameters.append(key, item);
     return;
   }
   if (Array.isArray(value)) {

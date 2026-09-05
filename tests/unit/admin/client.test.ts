@@ -668,6 +668,7 @@ describe("TuntunClient", () => {
       [
         jsonResponse(200, {profile_id: "p"}, secondNonce),
         jsonResponse(200, {items: []}, thirdNonce),
+        jsonResponse(200, {items: []}, fourthNonce),
       ],
       calls,
       proofs,
@@ -681,13 +682,30 @@ describe("TuntunClient", () => {
     ).resolves.toEqual({profile_id: "p"});
     await expect(
       request("GET", "/api/v1/audit", {
-        query: {limit: 25, categories: ["download", "auth"], cursor: null},
+        query: {
+          categories: ["download", "auth"],
+          cursor: null,
+          limit: 25,
+          outcomes: ["redacted", "allowed"],
+        },
+      }),
+    ).resolves.toEqual({items: []});
+    await expect(
+      request("GET", "/api/v1/memories", {
+        query: {
+          consent_health: ["stale", "current"],
+          kinds: ["working", "episodic"],
+          limit: 10,
+          sensitivity_bands: ["personal", "low"],
+          states: ["expired", "active"],
+        },
       }),
     ).resolves.toEqual({items: []});
 
     expect(calls.map(({url}) => url)).toEqual([
       `${baseOrigin}/api/v1/profiles/018f6d41-7b0d-7bb7-8c2a-64e7cbf2588f`,
-      `${baseOrigin}/api/v1/audit?categories=auth%2Cdownload&limit=25`,
+      `${baseOrigin}/api/v1/audit?categories=auth&categories=download&limit=25&outcomes=allowed&outcomes=redacted`,
+      `${baseOrigin}/api/v1/memories?consent_health=current&consent_health=stale&kinds=episodic&kinds=working&limit=10&sensitivity_bands=low&sensitivity_bands=personal&states=active&states=expired`,
     ]);
     expect(proofs.map(({url}) => url)).toEqual(calls.map(({url}) => url));
   });
@@ -787,6 +805,12 @@ describe("TuntunClient", () => {
     ).rejects.toThrow("query parameter is invalid");
     await expect(
       request("GET", "/api/v1/audit", {query: {categories: ["auth%2Cdownload"]}}),
+    ).rejects.toThrow("query parameter is invalid");
+    await expect(
+      request("GET", "/api/v1/memories", {query: {kinds: ["episodic,working"]}}),
+    ).rejects.toThrow("query parameter is invalid");
+    await expect(
+      request("GET", "/api/v1/memories", {query: {kinds: ["episodic%2Cworking"]}}),
     ).rejects.toThrow("query parameter is invalid");
     expect(proofs).toEqual([]);
     expect(calls).toEqual([]);

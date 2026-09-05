@@ -817,7 +817,7 @@ paths:
           title: Kinds
           type: array
         style: form
-        explode: false
+        explode: true
       - name: states
         in: query
         required: false
@@ -830,7 +830,7 @@ paths:
           title: States
           type: array
         style: form
-        explode: false
+        explode: true
       - name: sensitivity_bands
         in: query
         required: false
@@ -843,7 +843,7 @@ paths:
           title: Sensitivity Bands
           type: array
         style: form
-        explode: false
+        explode: true
       - name: consent_health
         in: query
         required: false
@@ -856,7 +856,7 @@ paths:
           title: Consent Health
           type: array
         style: form
-        explode: false
+        explode: true
       - name: created_after
         in: query
         required: false
@@ -1653,7 +1653,7 @@ paths:
           title: Categories
           type: array
         style: form
-        explode: false
+        explode: true
       - name: outcomes
         in: query
         required: false
@@ -1666,7 +1666,7 @@ paths:
           title: Outcomes
           type: array
         style: form
-        explode: false
+        explode: true
       - name: occurred_after
         in: query
         required: false
