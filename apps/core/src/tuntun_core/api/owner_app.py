@@ -9,7 +9,9 @@ from fastapi.responses import JSONResponse
 from starlette.types import Receive, Scope, Send
 from tuntun_core.api.middleware import OwnerApiBoundaryConfig, OwnerApiSecurityMiddleware
 from tuntun_core.api.owner_auth import OwnerAuthPorts
+from tuntun_core.api.owner_reads import OwnerReadPorts
 from tuntun_core.api.routes.owner_auth import register_owner_auth_routes
+from tuntun_core.api.routes.owner_reads import register_owner_read_routes
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -18,6 +20,7 @@ class OwnerAppDependencies:
 
     boundary: OwnerApiBoundaryConfig
     auth: OwnerAuthPorts
+    reads: OwnerReadPorts
 
     def __post_init__(self) -> None:
         if type(self.boundary) is not OwnerApiBoundaryConfig:
@@ -26,6 +29,8 @@ class OwnerAppDependencies:
             raise ValueError("only loopback owner application composition is available")
         if type(self.auth) is not OwnerAuthPorts:
             raise TypeError("owner authentication ports must be exact")
+        if type(self.reads) is not OwnerReadPorts:
+            raise TypeError("owner read ports must be exact")
 
 
 class OwnerApiApplication:
@@ -44,8 +49,10 @@ class OwnerApiApplication:
         inner.router.redirect_slashes = False
         inner.state.owner_access_mode = dependencies.boundary.access_mode
         inner.state.owner_auth_ports = dependencies.auth
+        inner.state.owner_read_ports = dependencies.reads
         inner.add_exception_handler(RequestValidationError, _validation_error_handler)
         register_owner_auth_routes(inner)
+        register_owner_read_routes(inner)
 
         self._inner = inner
         self._boundary = OwnerApiSecurityMiddleware(inner, dependencies.boundary)
