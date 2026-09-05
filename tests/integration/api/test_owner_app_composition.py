@@ -1600,10 +1600,14 @@ def test_owner_app_schema_identity_and_protected_read_inventory_are_exact() -> N
         "application/json",
         "application/octet-stream",
     }
-    assert all(
-        media["schema"] == {"type": "string", "format": "binary"}
-        for media in download_response["content"].values()
-    )
+    assert download_response["content"]["application/json"]["schema"] == {
+        "additionalProperties": True,
+        "type": "object",
+    }
+    assert download_response["content"]["application/octet-stream"]["schema"] == {
+        "format": "binary",
+        "type": "string",
+    }
     token = next(
         item
         for item in schema["paths"]["/api/v1/downloads/{one_time_token}"]["get"]["parameters"]

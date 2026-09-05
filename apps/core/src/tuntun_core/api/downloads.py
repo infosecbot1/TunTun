@@ -15,7 +15,10 @@ from tuntun_core.api.owner_auth import (
     owner_context,
     revalidate_owner_request_context,
 )
-from tuntun_core.api.route_contract import OWNER_DOWNLOAD_MEDIA_TYPES
+from tuntun_core.api.route_contract import (
+    OWNER_DOWNLOAD_MEDIA_TYPES,
+    owner_download_response_content,
+)
 
 _SAFE_DOWNLOAD_NAME: Final = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,126}\Z")
 MAX_DOWNLOAD_BYTES: Final = 512 << 20
@@ -281,10 +284,7 @@ def register_owner_download_route(app: FastAPI) -> None:
         response_class=StreamingResponse,
         responses={
             200: {
-                "content": {
-                    media_type: {"schema": {"type": "string", "format": "binary"}}
-                    for media_type in OWNER_DOWNLOAD_MEDIA_TYPES
-                },
+                "content": owner_download_response_content(),
                 "description": "Bounded one-time attachment stream",
             }
         },

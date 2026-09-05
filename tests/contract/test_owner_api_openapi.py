@@ -174,10 +174,14 @@ def test_owner_openapi_models_request_body_query_path_and_response_kinds() -> No
                 "application/json",
                 "application/octet-stream",
             }
-            assert all(
-                media["schema"] == {"type": "string", "format": "binary"}
-                for media in response["content"].values()
-            )
+            assert response["content"]["application/json"]["schema"] == {
+                "additionalProperties": True,
+                "type": "object",
+            }
+            assert response["content"]["application/octet-stream"]["schema"] == {
+                "format": "binary",
+                "type": "string",
+            }
         else:
             assert "application/json" in operation["responses"]["200"]["content"]
 
@@ -189,6 +193,15 @@ def test_every_owner_openapi_reference_resolves() -> None:
     assert references
     for reference in references:
         assert _resolve(document, reference) is not None
+
+
+def test_generated_admin_client_preserves_both_download_media_variants() -> None:
+    generated = (_ROOT / "apps/admin/src/api/generated/admin-v1.ts").read_text(encoding="utf-8")
+    marker = "    owner_get_downloads_by_one_time_token: {"
+    operation = generated.split(marker, maxsplit=1)[1].split("\n    };", maxsplit=1)[0]
+
+    assert '"application/json":' in operation
+    assert '"application/octet-stream": string;' in operation
 
 
 def test_download_token_path_schema_matches_runtime_canonical_alphabet() -> None:

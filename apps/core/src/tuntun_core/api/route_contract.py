@@ -11,6 +11,18 @@ OWNER_DOWNLOAD_MEDIA_TYPES: Final[tuple[str, ...]] = (
     "application/octet-stream",
 )
 
+
+def owner_download_response_content() -> dict[str, object]:
+    return {
+        "application/json": {
+            "schema": {"additionalProperties": True, "type": "object"},
+        },
+        "application/octet-stream": {
+            "schema": {"format": "binary", "type": "string"},
+        },
+    }
+
+
 type OwnerApiMethod = Literal["DELETE", "GET", "PATCH", "POST", "PUT"]
 
 
@@ -227,4 +239,5 @@ __all__ = (
     "OWNER_API_V1_ROUTE_KEYS",
     "OwnerApiMethod",
     "OwnerApiRoute",
+    "owner_download_response_content",
 )

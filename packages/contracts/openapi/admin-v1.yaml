@@ -1917,12 +1917,12 @@ paths:
           content:
             application/json:
               schema:
-                type: string
-                format: binary
+                additionalProperties: true
+                type: object
             application/octet-stream:
               schema:
-                type: string
                 format: binary
+                type: string
 components:
   schemas:
     tuntun_contracts.actions.ActionBinding:
