@@ -2,15 +2,16 @@
   "canonical_examples": {
     "CitationInspection": "{\"citation_id\":\"citation_fixture_001\",\"display_url\":\"https://example.com/tuntun-search-fixture\",\"expires_at\":\"2026-08-27T00:10:00.000000Z\",\"inspected_at\":\"2026-08-27T00:00:00.000000Z\",\"schema_version\":\"1.0\",\"status\":\"validated_copy_only\"}",
     "NormalizedSearchExcerpt": "{\"citation_id\":\"citation_fixture_001\",\"domain_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"normalized_text\":\"Synthetic normalized excerpt.\",\"observed_at\":\"2026-08-27T00:00:00.000000Z\",\"schema_version\":\"1.0\",\"source_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"valid_until\":\"2026-08-27T00:10:00.000000Z\"}",
-    "SanitizedSearchRequest": "{\"freshness_need\":\"current\",\"locale\":\"en\",\"mode\":\"controlled\",\"pass_number\":1,\"query_fragment\":\"synthetic weather lookup\",\"result_cap\":8,\"route_authorization_id\":\"00000000-0000-0000-0000-00000000020a\",\"schema_version\":\"1.0\",\"turn_id\":\"00000000-0000-0000-0000-000000000209\"}",
+    "SanitizedSearchRequest": "{\"freshness_need\":\"current\",\"locale\":\"en\",\"mode\":\"controlled\",\"pass_number\":1,\"query_fragment\":\"synthetic weather lookup\",\"result_cap\":8,\"route_authorization_id\":\"00000000-0000-0000-0000-000000000209\",\"route_consumption\":{\"attempt_id\":\"00000000-0000-0000-0000-00000000020d\",\"budget_reservation_id\":\"00000000-0000-0000-0000-00000000020e\",\"consumed_at\":\"2026-08-27T00:00:00.000000Z\",\"consumption_receipt_id\":\"00000000-0000-0000-0000-00000000020b\",\"expires_at\":\"2026-08-27T00:00:30.000000Z\",\"request_id\":\"00000000-0000-0000-0000-00000000020c\",\"route_authorization_id\":\"00000000-0000-0000-0000-000000000209\",\"schema_version\":\"1.0\"},\"schema_version\":\"1.0\",\"turn_id\":\"00000000-0000-0000-0000-000000000214\"}",
     "SearchAnswer": "{\"answer_text\":\"Synthetic fixture answer.\",\"citation_ids\":[\"citation_fixture_001\"],\"schema_version\":\"1.0\"}",
-    "SearchFirstPassResult": "{\"observed_at\":\"2026-08-27T00:00:00.000000Z\",\"response_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"route_authorization_id\":\"00000000-0000-0000-0000-00000000020d\",\"schema_version\":\"1.0\",\"sources\":[{\"cited_text\":\"Synthetic excerpt used only for contract fixtures.\",\"observed_at\":\"2026-08-27T00:00:00.000000Z\",\"schema_version\":\"1.0\",\"source_url\":\"https://example.com/tuntun-search-fixture\",\"title\":\"Synthetic fixture source\"}],\"turn_id\":\"00000000-0000-0000-0000-000000000212\"}",
+    "SearchFirstPassResult": "{\"observed_at\":\"2026-08-27T00:00:00.000000Z\",\"response_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"route_authorization_id\":\"00000000-0000-0000-0000-000000000221\",\"schema_version\":\"1.0\",\"sources\":[{\"cited_text\":\"Synthetic excerpt used only for contract fixtures.\",\"observed_at\":\"2026-08-27T00:00:00.000000Z\",\"schema_version\":\"1.0\",\"source_url\":\"https://example.com/tuntun-search-fixture\",\"title\":\"Synthetic fixture source\"}],\"turn_id\":\"00000000-0000-0000-0000-000000000227\"}",
     "SearchModeSummaryV1": "{\"controlled_available\":true,\"experimental_available\":false,\"experimental_expires_at\":null,\"pass_cap\":1,\"reason_code\":\"controlled_web_search_available\",\"schema_version\":\"1.0\",\"source_cap\":8,\"web_mode\":\"controlled\"}",
-    "SearchReceipt": "{\"actual_cost_micro_sgd\":1,\"budget_reservation_ids\":[\"00000000-0000-0000-0000-00000000021f\"],\"budget_settlement_ids\":[\"00000000-0000-0000-0000-000000000221\"],\"citation_count\":1,\"decision_code\":\"answered_with_citations\",\"mode\":\"controlled\",\"occurred_at\":\"2026-08-27T00:00:00.000000Z\",\"pass_count\":1,\"provider_id\":\"openai\",\"provider_review_version\":\"openai-web-search-2026-08-27\",\"receipt_id\":\"00000000-0000-0000-0000-000000000222\",\"request_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"result_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"route_authorization_ids\":[\"00000000-0000-0000-0000-000000000218\"],\"schema_version\":\"1.0\",\"source_count\":1,\"source_set_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"turn_id\":\"00000000-0000-0000-0000-00000000021d\"}",
-    "SearchRouteAuthorization": "{\"attempt_id\":\"00000000-0000-0000-0000-000000000229\",\"budget_reservation_id\":\"00000000-0000-0000-0000-00000000022f\",\"citation_review_version\":\"citation-copy-only-v1\",\"consent_generation\":1,\"consent_receipt_id\":\"00000000-0000-0000-0000-00000000022e\",\"experimental_parent_capability_id\":null,\"expires_at\":\"2026-08-27T00:00:30.000000Z\",\"household_id\":\"00000000-0000-0000-0000-00000000022a\",\"idempotency_key\":\"00000000-0000-0000-0000-000000000230\",\"issued_at\":\"2026-08-27T00:00:00.000000Z\",\"pass_cap\":1,\"pass_number\":1,\"policy_version\":\"adult-web-search-v1\",\"pricing_version\":\"openai-web-search-2026-08-27\",\"privacy_generation\":1,\"provider_review_version\":\"openai-web-search-2026-08-27\",\"request_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"route_authorization_id\":\"00000000-0000-0000-0000-000000000228\",\"schema_version\":\"1.0\",\"session_id\":\"00000000-0000-0000-0000-00000000022c\",\"source_cap\":8,\"subject_authority_generation\":1,\"subject_id\":\"00000000-0000-0000-0000-00000000022b\",\"turn_id\":\"00000000-0000-0000-0000-00000000022d\"}",
+    "SearchReceipt": "{\"actual_cost_micro_sgd\":1,\"budget_reservation_ids\":[\"00000000-0000-0000-0000-000000000235\"],\"budget_settlement_ids\":[\"00000000-0000-0000-0000-000000000237\"],\"citation_count\":1,\"decision_code\":\"answered_with_citations\",\"mode\":\"controlled\",\"occurred_at\":\"2026-08-27T00:00:00.000000Z\",\"pass_count\":1,\"provider_id\":\"openai\",\"provider_review_version\":\"openai-web-search-2026-08-27\",\"receipt_id\":\"00000000-0000-0000-0000-000000000238\",\"request_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"result_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"route_authorization_ids\":[\"00000000-0000-0000-0000-00000000022d\"],\"schema_version\":\"1.0\",\"source_count\":1,\"source_set_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"turn_id\":\"00000000-0000-0000-0000-000000000233\"}",
+    "SearchRouteAuthorization": "{\"attempt_id\":\"00000000-0000-0000-0000-000000000240\",\"budget_reservation_id\":\"00000000-0000-0000-0000-000000000246\",\"citation_review_version\":\"citation-copy-only-v1\",\"consent_generation\":1,\"consent_receipt_id\":\"00000000-0000-0000-0000-000000000245\",\"experimental_parent_capability_id\":null,\"expires_at\":\"2026-08-27T00:00:30.000000Z\",\"household_id\":\"00000000-0000-0000-0000-000000000241\",\"idempotency_key\":\"00000000-0000-0000-0000-000000000247\",\"issued_at\":\"2026-08-27T00:00:00.000000Z\",\"model\":\"gpt-5.6-sol\",\"pass_cap\":1,\"pass_number\":1,\"policy_version\":\"adult-web-search-v1\",\"pricing_version\":\"openai-web-search-2026-08-27\",\"privacy_generation\":1,\"provider\":\"openai\",\"provider_review_version\":\"openai-web-search-2026-08-27\",\"purpose\":\"web_search\",\"request_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"request_id\":\"00000000-0000-0000-0000-00000000023f\",\"route_authorization_id\":\"00000000-0000-0000-0000-00000000023e\",\"schema_version\":\"1.0\",\"session_id\":\"00000000-0000-0000-0000-000000000243\",\"source_cap\":8,\"subject_authority_generation\":1,\"subject_id\":\"00000000-0000-0000-0000-000000000242\",\"turn_id\":\"00000000-0000-0000-0000-000000000244\"}",
+    "SearchRouteConsumptionClaim": "{\"attempt_id\":\"00000000-0000-0000-0000-000000000255\",\"budget_reservation_id\":\"00000000-0000-0000-0000-000000000256\",\"consumed_at\":\"2026-08-27T00:00:00.000000Z\",\"consumption_receipt_id\":\"00000000-0000-0000-0000-000000000253\",\"expires_at\":\"2026-08-27T00:00:30.000000Z\",\"request_id\":\"00000000-0000-0000-0000-000000000254\",\"route_authorization_id\":\"00000000-0000-0000-0000-000000000252\",\"schema_version\":\"1.0\"}",
     "SearchSourceCandidate": "{\"cited_text\":\"Synthetic excerpt used only for contract fixtures.\",\"observed_at\":\"2026-08-27T00:00:00.000000Z\",\"schema_version\":\"1.0\",\"source_url\":\"https://example.com/tuntun-search-fixture\",\"title\":\"Synthetic fixture source\"}",
-    "SearchStatusV1": "{\"actual_cost_micro_sgd\":1,\"citation_status\":\"validated\",\"cloud_state\":\"ONLINE_ALLOWED\",\"health\":\"healthy\",\"latest_receipt_id\":\"00000000-0000-0000-0000-00000000023a\",\"mode\":{\"controlled_available\":true,\"experimental_available\":false,\"experimental_expires_at\":null,\"pass_cap\":1,\"reason_code\":\"controlled_web_search_available\",\"schema_version\":\"1.0\",\"source_cap\":8,\"web_mode\":\"controlled\"},\"observed_at\":\"2026-08-27T00:00:00.000000Z\",\"pricing_version\":\"openai-web-search-2026-08-27\",\"provider_review_age_seconds\":1,\"provider_review_version\":\"openai-web-search-2026-08-27\",\"reserved_cost_micro_sgd\":1,\"schema_version\":\"1.0\",\"search_tool_version\":\"controlled-web-v1\",\"valid_until\":\"2026-08-27T00:10:00.000000Z\"}",
-    "WebModeDecision": "{\"cloud_state\":\"ONLINE_ALLOWED\",\"reason_code\":\"controlled_web_search_available\",\"reasoning_route_allowed\":true,\"schema_version\":\"1.0\",\"search_authorization\":{\"attempt_id\":\"00000000-0000-0000-0000-00000000023d\",\"budget_reservation_id\":\"00000000-0000-0000-0000-000000000243\",\"citation_review_version\":\"citation-copy-only-v1\",\"consent_generation\":1,\"consent_receipt_id\":\"00000000-0000-0000-0000-000000000242\",\"experimental_parent_capability_id\":null,\"expires_at\":\"2026-08-27T00:00:30.000000Z\",\"household_id\":\"00000000-0000-0000-0000-00000000023e\",\"idempotency_key\":\"00000000-0000-0000-0000-000000000244\",\"issued_at\":\"2026-08-27T00:00:00.000000Z\",\"pass_cap\":1,\"pass_number\":1,\"policy_version\":\"adult-web-search-v1\",\"pricing_version\":\"openai-web-search-2026-08-27\",\"privacy_generation\":1,\"provider_review_version\":\"openai-web-search-2026-08-27\",\"request_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"route_authorization_id\":\"00000000-0000-0000-0000-00000000023c\",\"schema_version\":\"1.0\",\"session_id\":\"00000000-0000-0000-0000-000000000240\",\"source_cap\":8,\"subject_authority_generation\":1,\"subject_id\":\"00000000-0000-0000-0000-00000000023f\",\"turn_id\":\"00000000-0000-0000-0000-000000000241\"},\"web_mode\":\"controlled\"}"
+    "SearchStatusV1": "{\"actual_cost_micro_sgd\":1,\"citation_status\":\"validated\",\"cloud_state\":\"ONLINE_ALLOWED\",\"health\":\"healthy\",\"latest_receipt_id\":\"00000000-0000-0000-0000-00000000025c\",\"mode\":{\"controlled_available\":true,\"experimental_available\":false,\"experimental_expires_at\":null,\"pass_cap\":1,\"reason_code\":\"controlled_web_search_available\",\"schema_version\":\"1.0\",\"source_cap\":8,\"web_mode\":\"controlled\"},\"observed_at\":\"2026-08-27T00:00:00.000000Z\",\"pricing_version\":\"openai-web-search-2026-08-27\",\"provider_review_age_seconds\":1,\"provider_review_version\":\"openai-web-search-2026-08-27\",\"reserved_cost_micro_sgd\":1,\"schema_version\":\"1.0\",\"search_tool_version\":\"controlled-web-v1\",\"valid_until\":\"2026-08-27T00:10:00.000000Z\"}",
+    "WebModeDecision": "{\"cloud_state\":\"ONLINE_ALLOWED\",\"reason_code\":\"controlled_web_search_available\",\"reasoning_route_allowed\":true,\"schema_version\":\"1.0\",\"search_authorization\":{\"attempt_id\":\"00000000-0000-0000-0000-000000000260\",\"budget_reservation_id\":\"00000000-0000-0000-0000-000000000266\",\"citation_review_version\":\"citation-copy-only-v1\",\"consent_generation\":1,\"consent_receipt_id\":\"00000000-0000-0000-0000-000000000265\",\"experimental_parent_capability_id\":null,\"expires_at\":\"2026-08-27T00:00:30.000000Z\",\"household_id\":\"00000000-0000-0000-0000-000000000261\",\"idempotency_key\":\"00000000-0000-0000-0000-000000000267\",\"issued_at\":\"2026-08-27T00:00:00.000000Z\",\"model\":\"gpt-5.6-sol\",\"pass_cap\":1,\"pass_number\":1,\"policy_version\":\"adult-web-search-v1\",\"pricing_version\":\"openai-web-search-2026-08-27\",\"privacy_generation\":1,\"provider\":\"openai\",\"provider_review_version\":\"openai-web-search-2026-08-27\",\"purpose\":\"web_search\",\"request_commitment\":{\"algorithm\":\"HMAC-SHA-256\",\"key_id\":\"fixture-v1\",\"value_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"},\"request_id\":\"00000000-0000-0000-0000-00000000025f\",\"route_authorization_id\":\"00000000-0000-0000-0000-00000000025e\",\"schema_version\":\"1.0\",\"session_id\":\"00000000-0000-0000-0000-000000000263\",\"source_cap\":8,\"subject_authority_generation\":1,\"subject_id\":\"00000000-0000-0000-0000-000000000262\",\"turn_id\":\"00000000-0000-0000-0000-000000000264\"},\"web_mode\":\"controlled\"}"
   },
   "examples": {
     "CitationInspection": {
@@ -45,9 +46,19 @@
       "pass_number": 1,
       "query_fragment": "synthetic weather lookup",
       "result_cap": 8,
-      "route_authorization_id": "00000000-0000-0000-0000-00000000020a",
+      "route_authorization_id": "00000000-0000-0000-0000-000000000209",
+      "route_consumption": {
+        "attempt_id": "00000000-0000-0000-0000-00000000020d",
+        "budget_reservation_id": "00000000-0000-0000-0000-00000000020e",
+        "consumed_at": "2026-08-27T00:00:00Z",
+        "consumption_receipt_id": "00000000-0000-0000-0000-00000000020b",
+        "expires_at": "2026-08-27T00:00:30Z",
+        "request_id": "00000000-0000-0000-0000-00000000020c",
+        "route_authorization_id": "00000000-0000-0000-0000-000000000209",
+        "schema_version": "1.0"
+      },
       "schema_version": "1.0",
-      "turn_id": "00000000-0000-0000-0000-000000000209"
+      "turn_id": "00000000-0000-0000-0000-000000000214"
     },
     "SearchAnswer": {
       "answer_text": "Synthetic fixture answer.",
@@ -63,7 +74,7 @@
         "key_id": "fixture-v1",
         "value_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
       },
-      "route_authorization_id": "00000000-0000-0000-0000-00000000020d",
+      "route_authorization_id": "00000000-0000-0000-0000-000000000221",
       "schema_version": "1.0",
       "sources": [
         {
@@ -74,7 +85,7 @@
           "title": "Synthetic fixture source"
         }
       ],
-      "turn_id": "00000000-0000-0000-0000-000000000212"
+      "turn_id": "00000000-0000-0000-0000-000000000227"
     },
     "SearchModeSummaryV1": {
       "controlled_available": true,
@@ -89,10 +100,10 @@
     "SearchReceipt": {
       "actual_cost_micro_sgd": 1,
       "budget_reservation_ids": [
-        "00000000-0000-0000-0000-00000000021f"
+        "00000000-0000-0000-0000-000000000235"
       ],
       "budget_settlement_ids": [
-        "00000000-0000-0000-0000-000000000221"
+        "00000000-0000-0000-0000-000000000237"
       ],
       "citation_count": 1,
       "decision_code": "answered_with_citations",
@@ -101,7 +112,7 @@
       "pass_count": 1,
       "provider_id": "openai",
       "provider_review_version": "openai-web-search-2026-08-27",
-      "receipt_id": "00000000-0000-0000-0000-000000000222",
+      "receipt_id": "00000000-0000-0000-0000-000000000238",
       "request_commitment": {
         "algorithm": "HMAC-SHA-256",
         "key_id": "fixture-v1",
@@ -113,7 +124,7 @@
         "value_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
       },
       "route_authorization_ids": [
-        "00000000-0000-0000-0000-000000000218"
+        "00000000-0000-0000-0000-00000000022d"
       ],
       "schema_version": "1.0",
       "source_count": 1,
@@ -122,37 +133,51 @@
         "key_id": "fixture-v1",
         "value_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
       },
-      "turn_id": "00000000-0000-0000-0000-00000000021d"
+      "turn_id": "00000000-0000-0000-0000-000000000233"
     },
     "SearchRouteAuthorization": {
-      "attempt_id": "00000000-0000-0000-0000-000000000229",
-      "budget_reservation_id": "00000000-0000-0000-0000-00000000022f",
+      "attempt_id": "00000000-0000-0000-0000-000000000240",
+      "budget_reservation_id": "00000000-0000-0000-0000-000000000246",
       "citation_review_version": "citation-copy-only-v1",
       "consent_generation": 1,
-      "consent_receipt_id": "00000000-0000-0000-0000-00000000022e",
+      "consent_receipt_id": "00000000-0000-0000-0000-000000000245",
       "experimental_parent_capability_id": null,
       "expires_at": "2026-08-27T00:00:30Z",
-      "household_id": "00000000-0000-0000-0000-00000000022a",
-      "idempotency_key": "00000000-0000-0000-0000-000000000230",
+      "household_id": "00000000-0000-0000-0000-000000000241",
+      "idempotency_key": "00000000-0000-0000-0000-000000000247",
       "issued_at": "2026-08-27T00:00:00Z",
+      "model": "gpt-5.6-sol",
       "pass_cap": 1,
       "pass_number": 1,
       "policy_version": "adult-web-search-v1",
       "pricing_version": "openai-web-search-2026-08-27",
       "privacy_generation": 1,
+      "provider": "openai",
       "provider_review_version": "openai-web-search-2026-08-27",
+      "purpose": "web_search",
       "request_commitment": {
         "algorithm": "HMAC-SHA-256",
         "key_id": "fixture-v1",
         "value_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
       },
-      "route_authorization_id": "00000000-0000-0000-0000-000000000228",
+      "request_id": "00000000-0000-0000-0000-00000000023f",
+      "route_authorization_id": "00000000-0000-0000-0000-00000000023e",
       "schema_version": "1.0",
-      "session_id": "00000000-0000-0000-0000-00000000022c",
+      "session_id": "00000000-0000-0000-0000-000000000243",
       "source_cap": 8,
       "subject_authority_generation": 1,
-      "subject_id": "00000000-0000-0000-0000-00000000022b",
-      "turn_id": "00000000-0000-0000-0000-00000000022d"
+      "subject_id": "00000000-0000-0000-0000-000000000242",
+      "turn_id": "00000000-0000-0000-0000-000000000244"
+    },
+    "SearchRouteConsumptionClaim": {
+      "attempt_id": "00000000-0000-0000-0000-000000000255",
+      "budget_reservation_id": "00000000-0000-0000-0000-000000000256",
+      "consumed_at": "2026-08-27T00:00:00Z",
+      "consumption_receipt_id": "00000000-0000-0000-0000-000000000253",
+      "expires_at": "2026-08-27T00:00:30Z",
+      "request_id": "00000000-0000-0000-0000-000000000254",
+      "route_authorization_id": "00000000-0000-0000-0000-000000000252",
+      "schema_version": "1.0"
     },
     "SearchSourceCandidate": {
       "cited_text": "Synthetic excerpt used only for contract fixtures.",
@@ -166,7 +191,7 @@
       "citation_status": "validated",
       "cloud_state": "ONLINE_ALLOWED",
       "health": "healthy",
-      "latest_receipt_id": "00000000-0000-0000-0000-00000000023a",
+      "latest_receipt_id": "00000000-0000-0000-0000-00000000025c",
       "mode": {
         "controlled_available": true,
         "experimental_available": false,
@@ -192,34 +217,38 @@
       "reasoning_route_allowed": true,
       "schema_version": "1.0",
       "search_authorization": {
-        "attempt_id": "00000000-0000-0000-0000-00000000023d",
-        "budget_reservation_id": "00000000-0000-0000-0000-000000000243",
+        "attempt_id": "00000000-0000-0000-0000-000000000260",
+        "budget_reservation_id": "00000000-0000-0000-0000-000000000266",
         "citation_review_version": "citation-copy-only-v1",
         "consent_generation": 1,
-        "consent_receipt_id": "00000000-0000-0000-0000-000000000242",
+        "consent_receipt_id": "00000000-0000-0000-0000-000000000265",
         "experimental_parent_capability_id": null,
         "expires_at": "2026-08-27T00:00:30Z",
-        "household_id": "00000000-0000-0000-0000-00000000023e",
-        "idempotency_key": "00000000-0000-0000-0000-000000000244",
+        "household_id": "00000000-0000-0000-0000-000000000261",
+        "idempotency_key": "00000000-0000-0000-0000-000000000267",
         "issued_at": "2026-08-27T00:00:00Z",
+        "model": "gpt-5.6-sol",
         "pass_cap": 1,
         "pass_number": 1,
         "policy_version": "adult-web-search-v1",
         "pricing_version": "openai-web-search-2026-08-27",
         "privacy_generation": 1,
+        "provider": "openai",
         "provider_review_version": "openai-web-search-2026-08-27",
+        "purpose": "web_search",
         "request_commitment": {
           "algorithm": "HMAC-SHA-256",
           "key_id": "fixture-v1",
           "value_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
         },
-        "route_authorization_id": "00000000-0000-0000-0000-00000000023c",
+        "request_id": "00000000-0000-0000-0000-00000000025f",
+        "route_authorization_id": "00000000-0000-0000-0000-00000000025e",
         "schema_version": "1.0",
-        "session_id": "00000000-0000-0000-0000-000000000240",
+        "session_id": "00000000-0000-0000-0000-000000000263",
         "source_cap": 8,
         "subject_authority_generation": 1,
-        "subject_id": "00000000-0000-0000-0000-00000000023f",
-        "turn_id": "00000000-0000-0000-0000-000000000241"
+        "subject_id": "00000000-0000-0000-0000-000000000262",
+        "turn_id": "00000000-0000-0000-0000-000000000264"
       },
       "web_mode": "controlled"
     }

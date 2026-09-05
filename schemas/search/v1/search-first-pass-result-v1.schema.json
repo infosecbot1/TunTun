@@ -1,6 +1,5 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "schema_version": "1.0",
   "model": "tuntun_contracts.search.SearchFirstPassResult",
   "schema": {
     "$defs": {
@@ -38,6 +37,24 @@
       "SearchSourceCandidate": {
         "additionalProperties": false,
         "properties": {
+          "cited_text": {
+            "anyOf": [
+              {
+                "maxLength": 2048,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Cited Text"
+          },
+          "observed_at": {
+            "format": "date-time",
+            "title": "Observed At",
+            "type": "string"
+          },
           "schema_version": {
             "const": "1.0",
             "title": "Schema Version",
@@ -47,11 +64,6 @@
             "maxLength": 2048,
             "minLength": 1,
             "title": "Source Url",
-            "type": "string"
-          },
-          "observed_at": {
-            "format": "date-time",
-            "title": "Observed At",
             "type": "string"
           },
           "title": {
@@ -66,19 +78,6 @@
             ],
             "default": null,
             "title": "Title"
-          },
-          "cited_text": {
-            "anyOf": [
-              {
-                "maxLength": 2048,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Cited Text"
           }
         },
         "required": [
@@ -92,19 +91,22 @@
     },
     "additionalProperties": false,
     "properties": {
-      "schema_version": {
-        "const": "1.0",
-        "title": "Schema Version",
+      "observed_at": {
+        "format": "date-time",
+        "title": "Observed At",
         "type": "string"
       },
-      "turn_id": {
-        "format": "uuid",
-        "title": "Turn Id",
-        "type": "string"
+      "response_commitment": {
+        "$ref": "#/$defs/Commitment"
       },
       "route_authorization_id": {
         "format": "uuid",
         "title": "Route Authorization Id",
+        "type": "string"
+      },
+      "schema_version": {
+        "const": "1.0",
+        "title": "Schema Version",
         "type": "string"
       },
       "sources": {
@@ -115,12 +117,9 @@
         "title": "Sources",
         "type": "array"
       },
-      "response_commitment": {
-        "$ref": "#/$defs/Commitment"
-      },
-      "observed_at": {
-        "format": "date-time",
-        "title": "Observed At",
+      "turn_id": {
+        "format": "uuid",
+        "title": "Turn Id",
         "type": "string"
       }
     },
@@ -134,5 +133,6 @@
     ],
     "title": "SearchFirstPassResult",
     "type": "object"
-  }
+  },
+  "schema_version": "1.0"
 }

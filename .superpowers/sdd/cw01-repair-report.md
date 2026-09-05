@@ -1,104 +1,173 @@
-# CW01 Controlled Web Repair Report
+# CW01 controlled-web repair report
 
 ## Scope
 
-Continued the interrupted CW01 controlled-web repair in-place on branch
-`feat/cw01-controlled-web-contracts`, preserving the existing uncommitted repair work.
+Continued the interrupted CW01 controlled-web repair in-place on
+`feat/cw01-controlled-web-contracts`.
 
-CW01 remains a contracts/spine implementation only: no live browser or live web-search provider
-adapter was added. The implemented behavior is deny-by-default and limited to one bounded,
-production-reviewed controlled-web route.
+This repair stays inside the CW01 contracts/spine boundary: it adds no live
+browsing implementation and no provider-side recall claim. The intended behavior
+is deny-by-default. Only an owner/adult with current web-search consent, current
+subject/privacy/policy/provider/citation/budget authority, and a fresh single-use
+route can produce the consumed route claim required immediately before adapter
+I/O.
 
-## Findings verified and repaired
+## Review findings verified and repaired
 
-- Production BudgetGuard/web-purpose route:
-  - Verified the budget guard did not previously recognize `web_search` as an activated purpose
-    in the same production prerequisite path as cloud routes.
-  - Repaired category/purpose mapping so web-search reservations require current activation and
-    matching reservation ownership.
-- Provider terms/review path:
-  - Verified web search now uses the production provider-review/current-review path for
-    `("web_search", "gpt-5.6-sol")`.
-  - Kept provider review hard-limit and drift checks production-backed rather than fixture-only.
-- Unknown identity state:
-  - Repaired search consent authorization to allow only exact `identity_state == "identified"`
-    with an owner/adult profile and non-null subject id.
-  - Child, Guest, null subject, and unknown/stale/conflicting states deny before consent/provider
-    work.
-- Expiry/revocation cleanup and active work:
-  - Added consume-time expiry/clock-boundary checks for search route authorizations.
-  - Retained consumed search route metadata so active provider calls can still be reconciled and
-    conservatively settled after revocation.
-  - Wired subject authority revocation to invalidate search routes alongside cloud provider routes.
-  - Added the CW01 active-search cancellation/conservative-settlement seam; production keeps the
-    no-op default because CW01 intentionally has no live web adapter.
-  - Extended privacy turn cleanup and profile deletion cleanup to delete matching unconsumed search
-    route settings.
-- Reservation orphaning:
-  - Repaired the web mode policy so if route persistence fails after budget reservation, the
-    unsent web-search reservation is released with a transport proof before the failure is
-    propagated.
-- Reservation/persistence/finalization atomicity:
-  - Added exact replay-safe route persistence.
-  - Fixed SQLAlchemy row comparison in route persistence/consume checks.
-  - Kept route metadata after consume and made second consume fail through the idempotency receipt.
-  - Fixed search route persistence/consume SQL timestamps to use canonical UTC storage strings.
-- Controlled one-pass/source/parent invariants:
-  - Added validators and generated schema extensions for controlled search request, mode decision,
-    and receipt invariants.
-  - Locked controlled mode to one parentless pass, pass cap 1, and source cap 8.
-- Root export/fixture registry:
-  - Added deterministic search fixture generation and root exports.
-  - Updated the registry count/order assertions to include the new search contract slice before
-    speech contracts.
+### 1. Production consent revocation no-op/default
 
-## RED/GREEN evidence
+- Removed the silent `NoopSearchRouteRevocationEffects` path.
+- Made `SearchRouteConsentRevocationHandler` require explicit revocation effects.
+- Added `SearchRouteRevocationOutbox`, a durable same-transaction outbox stored
+  under `search.route.revocation.*` runtime settings.
+- Added `SearchActiveTaskRegistry`, the CW02-facing production seam where a live
+  search adapter can register cancellers for active work.
+- Added `SearchRouteRevocationWorker` and production lifecycle wiring:
+  - drains only after successful commit/registered commit signal;
+  - rollback leaves no outbox event and cancels nothing;
+  - restart/replay drains pending events idempotently;
+  - local active tasks are cancelled;
+  - consume-first in-flight races are conservatively reconciled through
+    provider-call/budget revocation accounting.
+- Kept the boundary honest: the code cancels local work and settles budget state;
+  it does not claim provider-side recall after network I/O.
 
-- RED regression run:
-  - `.venv/bin/python -m pytest tests/integration/search/test_search_route_persistence.py::test_route_attempt_survives_restart_and_drives_consume_provider_and_settlement tests/integration/identity/test_subject_revocation_handlers.py::test_sql_provider_revocation_uses_consumed_search_route_metadata_to_settle_active_call -q`
-  - Result before production fixes: 2 failed.
-  - Exposed duplicate route persistence not being replay-safe and real SQL budget/route persistence
-    failures.
-- GREEN regression run:
-  - Same command.
-  - Result after fixes: 2 passed, 1 warning.
-- Focused registry/regression check:
-  - `.venv/bin/python -m pytest tests/contract/test_v1_types_and_ports.py::test_root_exports_registry_and_public_type_families_are_exact tests/contract/test_v1_types_and_ports.py::test_reachy_and_search_registry_order_precedes_speech tests/integration/search/test_search_route_persistence.py::test_route_attempt_survives_restart_and_drives_consume_provider_and_settlement tests/integration/identity/test_subject_revocation_handlers.py::test_sql_provider_revocation_uses_consumed_search_route_metadata_to_settle_active_call -q`
-  - Result: 4 passed, 1 warning.
+### 2. Immediate-before-adapter-I/O route consumer
 
-## Verification commands
+- Added `SearchRouteConsumptionClaim` to the public search contracts and root
+  registry/exports.
+- Made `SanitizedSearchRequest` require a bound consumed route claim.
+- Added `SearchRouteAdapterAuthorizer`, which performs the immediate-before-I/O
+  authoritative boundary and commits the route consumption before returning the
+  sanitized request.
+- Added `SqlSearchRouteAuthoritativePrerequisites`, which revalidates:
+  - subject exists, is active, owner/adult, not revoked, and authority generation
+    matches;
+  - adult self `web_search` consent receipt is current and generation-bound;
+  - route TTL and single-use state;
+  - privacy generation and open privacy authority;
+  - active policy version;
+  - current provider review;
+  - current citation/terms review;
+  - persisted budget reservation/request/attempt/provider/model/pricing binding.
+- Added tests showing unknown/stale subject state denies before consumption and
+  before any provider/network path can be reached.
 
-- Affected CW01 unit/integration/security/contract suite:
-  - `.venv/bin/python -m pytest tests/unit/search/test_mode_policy.py tests/security/search/test_search_consent.py tests/integration/search/test_search_route_persistence.py tests/integration/search/test_search_revocation.py tests/unit/budget/test_boundaries.py tests/security/test_provider_review_freshness.py tests/unit/identity/test_subject_revocation.py tests/unit/privacy/test_route_receipts.py tests/contract/search/test_search_contracts.py tests/contract/test_v1_fixtures.py tests/contract/test_v1_types_and_ports.py tests/integration/data_lifecycle/test_export_delete.py tests/integration/identity/test_subject_revocation_handlers.py`
-  - Result: 344 passed, 2 warnings.
-- Adjacent budget/provider integration coverage:
-  - `.venv/bin/python -m pytest tests/integration/search/test_search_budget.py tests/integration/providers/test_route_authorization_once.py tests/integration/providers/test_call_proof_repository.py -q`
-  - Result: 98 passed, 2 warnings.
-- Generated schema/fixture/OpenAPI determinism:
-  - `.venv/bin/python scripts/generate_schemas.py --check`
+### 3. Version derivation from authoritative server state
+
+- Removed `provider_review_version`, `policy_version`, and `pricing_version` from
+  `SearchModeContext`.
+- `WebModePolicy` now derives:
+  - provider review version from the provider-review port;
+  - policy version from the active policy-version port;
+  - citation review version from citation compliance;
+  - pricing version from the persisted budget reservation/pricing snapshot.
+- The web-search budget reservation now returns/binds `request_id`, `attempt_id`,
+  and `pricing_version`; mismatches release the unsent reservation and reject the
+  route.
+- `BudgetReservation` now models `pricing_version` alongside
+  `pricing_commitment`, with quote fields present only for allow outcomes.
+
+### 4. Schema, fixture, and OpenAPI drift
+
+- Regenerated deterministic contract schema and fixtures.
+- Added standalone search schema for `SearchRouteConsumptionClaim`.
+- Regenerated `packages/contracts/openapi/admin-v1.yaml`.
+- Regenerated the checked-in admin TypeScript client so search schemas are
+  present in `apps/admin/src/api/generated/admin-v1.ts`.
+- Updated independent fixture/root-export registry counts and ordering.
+
+## TDD / RED evidence
+
+The following regressions were added/verified against the broken behavior before
+implementation and then made green:
+
+- Revocation path:
+  - constructor rejects missing production effects;
+  - rollback does not enqueue or cancel active search work;
+  - successful commit enqueues a durable outbox event and worker drains it;
+  - restart/replay cancels active tasks once and completes idempotently;
+  - consumed/in-flight provider calls are conservatively settled.
+- Adapter authorization:
+  - stale subject, consent, privacy generation, provider review, citation review,
+    or budget binding fails before consumption;
+  - unknown subject state creates zero route-consumption receipts;
+  - successful authorization returns a consumed claim bound to the route/request/
+    attempt/budget reservation;
+  - second use of the same route is rejected.
+- Version derivation:
+  - caller-owned version fields are absent from `SearchModeContext`;
+  - route metadata comes from authoritative provider/policy/citation/budget
+    paths;
+  - substituted budget request/attempt/pricing binding rejects and releases the
+    unsent reservation.
+
+## Verification commands and results
+
+- Focused CW01 search unit/integration/contract suite:
+  - `uv run pytest tests/contract/search/test_search_contracts.py tests/unit/search/test_route_adapter_authorization.py tests/integration/search/test_search_route_persistence.py tests/integration/search/test_search_revocation.py tests/unit/search/test_mode_policy.py -q`
+  - Result: `57 passed, 1 warning in 1.96s`.
+- Contract/schema/OpenAPI test batch:
+  - `uv run pytest tests/contract/search tests/contract/test_v1_fixtures.py tests/contract/test_v1_types_and_ports.py tests/contract/test_owner_api_openapi.py -q`
+  - Result: `132 passed, 1 warning in 57.44s`.
+- Adjacent budget/identity/data-lifecycle/provider-review/cloud-boundary slice:
+  - `uv run pytest tests/unit/budget tests/integration/identity/test_production_container_wiring.py tests/integration/identity/test_subject_revocation_handlers.py tests/integration/data_lifecycle/test_export_delete.py tests/security/test_provider_review_freshness.py tests/security/test_poc_cloud_boundary.py -q`
+  - First result after inherited repair work: `1 failed, 242 passed, 2 warnings`
+    because export services were incorrectly given direct `action_results`
+    publication capability.
+  - Fix: removed that direct capability and changed production wiring assertions
+    to enforce the runtime-owned one-time result store boundary.
+  - Final result: `243 passed, 2 warnings in 252.53s`.
+- Exact invariant rerun after narrowing the action-results wiring:
+  - `uv run pytest tests/integration/data_lifecycle/test_export_delete.py::test_export_services_do_not_receive_direct_result_publication_capability tests/integration/identity/test_production_container_wiring.py::test_production_container_exposes_action_memory_runtime_and_facades -q`
+  - Result: `2 passed, 1 warning in 2.05s`.
+- Tiny final formatting/invariant rerun:
+  - `uv run ruff check tests/contract/test_v1_types_and_ports.py tests/unit/search/test_route_adapter_authorization.py`
+  - Result: `All checks passed!`
+  - `uv run pytest tests/contract/test_v1_types_and_ports.py::test_reachy_and_search_registry_order_precedes_speech tests/integration/data_lifecycle/test_export_delete.py::test_export_services_do_not_receive_direct_result_publication_capability tests/integration/identity/test_production_container_wiring.py::test_production_container_exposes_action_memory_runtime_and_facades -q`
+  - Result: `3 passed, 1 warning in 1.87s`.
+- Deterministic generators:
+  - `uv run python scripts/generate_schemas.py --check`
   - Result: passed.
-  - `.venv/bin/python scripts/generate_contract_fixtures.py --check`
+  - `uv run python scripts/generate_contract_fixtures.py --check`
   - Result: passed.
-  - `.venv/bin/python scripts/generate_openapi.py --check`
+  - `uv run python scripts/generate_openapi.py --check`
   - Result: passed.
-- Ruff:
-  - `.venv/bin/python -m ruff check .`
-  - Result: all checks passed.
-- Strict mypy, package source paths:
-  - `.venv/bin/python -m mypy apps/core/src apps/edge/src packages/contracts/src packages/testing/src`
-  - Result: success, no issues found in 293 source files.
-- Strict mypy, changed generator scripts:
-  - `env MYPYPATH=apps/core/src:packages/contracts/src .venv/bin/python -m mypy scripts/contract_fixture_builders.py scripts/generate_contract_fixtures.py scripts/generate_schemas.py scripts/generate_openapi.py`
-  - Result: success, no issues found in 4 source files.
+- TypeScript OpenAPI generation:
+  - `pnpm --dir apps/admin run generate:openapi`
+  - Result: passed; generated `apps/admin/src/api/generated/admin-v1.ts`.
+  - `bash scripts/generate_openapi_client.sh`
+  - Pre-commit result: generated successfully, then exited non-zero because the
+    script intentionally runs `git diff --exit-code` and the regenerated client
+    was not committed yet. This is expected before the repair commit.
+  - Staged no-drift result: passed before commit after all generated files were
+    staged.
+- Ruff on changed Python:
+  - `uv run ruff check apps/core/src/tuntun_core/bootstrap/container.py apps/core/src/tuntun_core/bootstrap/lifecycle.py apps/core/src/tuntun_core/services/budget/guard.py apps/core/src/tuntun_core/services/search/mode_policy.py apps/core/src/tuntun_core/services/search/route_authorization.py packages/contracts/src/tuntun_contracts/__init__.py packages/contracts/src/tuntun_contracts/budget.py packages/contracts/src/tuntun_contracts/search.py packages/testing/src/tuntun_testing/fake_providers.py scripts/contract_fixture_builders.py tests/contract/search/test_search_contracts.py tests/contract/test_v1_fixtures.py tests/contract/test_v1_types_and_ports.py tests/integration/data_lifecycle/test_export_delete.py tests/integration/identity/test_production_container_wiring.py tests/integration/identity/test_subject_revocation_handlers.py tests/integration/search/test_search_revocation.py tests/integration/search/test_search_route_persistence.py tests/security/test_poc_cloud_boundary.py tests/unit/privacy/test_route_receipts.py tests/unit/search/test_mode_policy.py tests/unit/search/test_route_adapter_authorization.py`
+  - Result: `All checks passed!`.
+- Strict mypy on changed source/generator Python:
+  - `uv run mypy apps/core/src/tuntun_core/bootstrap/container.py apps/core/src/tuntun_core/bootstrap/lifecycle.py apps/core/src/tuntun_core/services/budget/guard.py apps/core/src/tuntun_core/services/search/mode_policy.py apps/core/src/tuntun_core/services/search/route_authorization.py packages/contracts/src/tuntun_contracts/__init__.py packages/contracts/src/tuntun_contracts/budget.py packages/contracts/src/tuntun_contracts/search.py packages/testing/src/tuntun_testing/fake_providers.py scripts/contract_fixture_builders.py`
+  - Result: `Success: no issues found in 10 source files`.
+- Strict mypy probe on changed test files:
+  - `uv run mypy ...changed test files...`
+  - Result: failed with existing test-suite strict-typing noise.
+  - Retry with explicit project source path:
+    `env MYPYPATH=apps/core/src:packages/contracts/src:packages/testing/src uv run mypy ...changed test files...`
+  - Result: `Found 177 errors in 9 files (checked 12 source files)`, dominated
+    by existing test helper protocol/private-attribute/untyped-fixture patterns.
+    Production/source strict mypy remains clean.
 - Whitespace:
   - `git diff --check`
   - Result: passed.
 
 ## Concerns
 
-- Non-blocking test-environment warnings remain:
+- Strict mypy is clean for changed production/source/generator Python. The
+  changed test-file mypy probe is not clean because this repository's tests use
+  existing patterns that strict mypy rejects when tests are targeted directly.
+- Non-blocking warnings remain from the test environment:
   - `LangChainPendingDeprecationWarning` from `langgraph.checkpoint.serde.jsonplus`.
-  - `PytestAssertRewriteWarning` for `tests.fixtures.provider_routes` already being imported.
-- The production search revocation effect is intentionally a no-op until a live controlled-web
-  adapter/task registry exists; tests pin the cancellation/conservative-settlement interface future
-  adapter work must implement.
+  - `PytestAssertRewriteWarning` for `tests.fixtures.provider_routes` already
+    being imported in the adjacent slice.
+- `pnpm install --frozen-lockfile` completed from cache before the TS generator,
+  with pnpm's standard warning that the `esbuild` build script was ignored.

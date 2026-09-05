@@ -248,6 +248,7 @@ class BudgetGuard:
                 pricing_commitment=None
                 if persisted_snapshot is None
                 else persisted_snapshot.commitment,
+                pricing_version=pricing_version,
                 expires_at=expires_at,
             )
 

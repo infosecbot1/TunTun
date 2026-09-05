@@ -966,6 +966,7 @@ def _search_route_authorization(
     return SearchRouteAuthorization(
         schema_version="1.0",
         route_authorization_id=route_authorization_id,
+        request_id=uuid4(),
         attempt_id=uuid4(),
         household_id=household_id,
         subject_id=subject_id,
@@ -977,6 +978,9 @@ def _search_route_authorization(
         consent_receipt_id=consent_id,
         consent_generation=1,
         privacy_generation=1,
+        purpose="web_search",
+        provider="openai",
+        model="gpt-5.6-sol",
         provider_review_version="provider-review-v1",
         policy_version="policy-v1",
         pricing_version="pricing-v1",

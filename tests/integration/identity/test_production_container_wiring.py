@@ -6,7 +6,7 @@ import inspect
 import shutil
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 import sqlalchemy as sa
@@ -63,6 +63,11 @@ from tuntun_core.services.providers.output_pipeline import (
 from tuntun_core.services.providers.output_validator import AssistantTurn
 from tuntun_core.services.providers.response_receipts import VerifiedProviderResponseReceipt
 from tuntun_core.services.providers.review import RuntimeProviderIdentity
+from tuntun_core.services.search.route_authorization import (
+    SearchActiveTaskRegistry,
+    SearchRouteRevocationOutbox,
+    SearchRouteRevocationWorker,
+)
 from tuntun_core.services.storage_time import utc_storage
 from tuntun_core.services.timers.service import TimerService
 from tuntun_core.workflows.conversation import ProviderEgressAuthorizer
@@ -129,6 +134,19 @@ class _OfflineResponseListener:
 class _OfflineIdentityContext:
     async def require_current_for_turn(self, turn_id):
         raise AssertionError(turn_id)
+
+
+class _SearchActiveTasks:
+    def __init__(self, subject_id: UUID) -> None:
+        self._subject_id = subject_id
+        self.cancelled: list[UUID] = []
+
+    def cancel_subject(self, subject_id: UUID, purpose: str) -> int:
+        assert purpose == "web_search"
+        if subject_id != self._subject_id or subject_id in self.cancelled:
+            return 0
+        self.cancelled.append(subject_id)
+        return 1
 
 
 class _OfflineProfileProjection:
@@ -1350,6 +1368,68 @@ async def test_production_authentication_port_does_not_expose_credential_provisi
         assert not hasattr(auth, "provision_credential")
     finally:
         production.core_process_lease.release_after_shutdown()
+        if production.task1_identity is not None and production.task1_identity.uow_factory is not (
+            async_uow_factory
+        ):
+            await production.task1_identity.uow_factory.aclose()
+        await async_uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_production_container_wires_search_revocation_outbox_registry_and_worker(
+    migrated_sqlcipher_engine,
+    clock,
+    tmp_path: Path,
+) -> None:
+    async_uow_factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
+    reachy = _ReachyStartupSafety()
+    production = _build_production_container(
+        tmp_path=tmp_path,
+        async_uow_factory=async_uow_factory,
+        clock=clock,
+        reachy=reachy,
+    )
+    started = False
+    try:
+        assert production.task1_identity is not None
+        assert type(production.task1_identity.search_route_revocation_outbox) is (
+            SearchRouteRevocationOutbox
+        )
+        assert type(production.task1_identity.search_active_tasks) is SearchActiveTaskRegistry
+        assert type(production.task1_identity.search_route_revocation_worker) is (
+            SearchRouteRevocationWorker
+        )
+        subject_id = UUID("00000000-0000-4000-8000-000000000741")
+        event_id = UUID("00000000-0000-4000-8000-000000000742")
+        active = _SearchActiveTasks(subject_id)
+        production.task1_identity.search_active_tasks.register("fixture", active)
+        async with async_uow_factory() as uow:
+            await production.task1_identity.search_route_revocation_outbox.enqueue_in_uow(
+                uow,
+                event_id=event_id,
+                subject_id=subject_id,
+                purpose="web_search",
+                revoked_route_authorization_ids=(),
+                now=clock.now(),
+            )
+            await uow.commit()
+        assert await production.task1_identity.search_route_revocation_outbox.pending_count() == 1
+
+        await production.start()
+        started = True
+
+        production.identity_lifecycle.require_ready()
+        assert active.cancelled == [subject_id]
+        assert await production.task1_identity.search_route_revocation_outbox.pending_count() == 0
+        assert production.task1_identity.search_route_revocation_worker.completed_event_ids == (
+            event_id,
+        )
+        assert async_uow_factory.failed_commit_signal_count("search_route_revocation") == 0
+    finally:
+        if started:
+            await production.stop()
+        else:
+            production.core_process_lease.release_after_shutdown()
         if production.task1_identity is not None and production.task1_identity.uow_factory is not (
             async_uow_factory
         ):

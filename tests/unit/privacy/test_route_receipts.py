@@ -92,6 +92,7 @@ def _search_route(
     return SearchRouteAuthorization(
         schema_version="1.0",
         route_authorization_id=UUID(int=50_000 + index),
+        request_id=UUID(int=58_000 + index),
         attempt_id=UUID(int=51_000 + index),
         household_id=UUID(int=52_000 + index),
         subject_id=subject_id,
@@ -103,6 +104,9 @@ def _search_route(
         consent_receipt_id=UUID(int=54_000 + index),
         consent_generation=1,
         privacy_generation=1,
+        purpose="web_search",
+        provider="openai",
+        model="gpt-5.6-sol",
         provider_review_version="provider-review-v1",
         policy_version="policy-v1",
         pricing_version="pricing-v1",

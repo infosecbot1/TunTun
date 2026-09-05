@@ -204,7 +204,12 @@ from tuntun_core.services.providers.route_authorization import (
     SqlRoutePrerequisites,
 )
 from tuntun_core.services.search.route_authorization import (
+    SearchActiveTaskRegistry,
     SearchRouteConsentRevocationHandler,
+    SearchRouteRevocationAfterCommitPort,
+    SearchRouteRevocationEffects,
+    SearchRouteRevocationOutbox,
+    SearchRouteRevocationWorker,
     SqlSearchRouteAuthorizations,
 )
 from tuntun_core.services.sessions.manager import SessionManager
@@ -498,6 +503,7 @@ class Task1IdentityRuntimeSupervisor:
                 self._readiness,
                 self._tasks,
                 self._stop,
+                search_route_revocation_worker=self.identity.search_route_revocation_worker,
             )
         except RuntimeError:
             await self._cleanup_failed_start()
@@ -515,6 +521,7 @@ class Task1IdentityRuntimeSupervisor:
         self._readiness.clear()
         self._stop.set()
         self.identity.revocation_worker.offer_nowait()
+        self.identity.search_route_revocation_worker.offer_nowait()
         try:
             await self._cancel_workers()
         finally:
@@ -557,6 +564,7 @@ class Task1IdentityRuntimeSupervisor:
         self._readiness.clear()
         self._stop.set()
         self.identity.revocation_worker.offer_nowait()
+        self.identity.search_route_revocation_worker.offer_nowait()
         primary: BaseException | None = None
         try:
             await self._cancel_workers()
@@ -1692,6 +1700,7 @@ def _build_task1_identity_services(
     async_uow_factory: AsyncUnitOfWorkFactory,
     identity_uow_factory: IdentityUnitOfWorkFactory,
     subject_revocations: SubjectAuthorityRevocationCascade,
+    search_route_revocation_effects: SearchRouteRevocationAfterCommitPort,
     clock: ClockPort,
     keys: Task1IdentityKeyBundle,
 ) -> Task1IdentityMutationServices:
@@ -1715,7 +1724,10 @@ def _build_task1_identity_services(
     cloud_route_revocation = CloudRouteConsentRevocationHandler(
         _DiscardingCloudRouteRevocation(SqlProviderRouteAuthorityRevocation())
     )
-    search_route_revocation = SearchRouteConsentRevocationHandler(SqlSearchRouteAuthorizations())
+    search_route_revocation = SearchRouteConsentRevocationHandler(
+        SqlSearchRouteAuthorizations(),
+        search_route_revocation_effects,
+    )
     biometric_revocation = BiometricConsentRevocationHandler(identity_audit_ledger)
     consent_revocations = ConsentRevocationCascade(
         {
@@ -1807,6 +1819,9 @@ def _build_task1_identity_services(
 class Task1IdentityContainer:
     uow_factory: AsyncUnitOfWorkFactory
     identity_services: Task1IdentityMutationServices
+    search_route_revocation_outbox: SearchRouteRevocationOutbox
+    search_active_tasks: SearchActiveTaskRegistry
+    search_route_revocation_worker: SearchRouteRevocationWorker
     revocation_outbox: SubjectRevocationOutboxRepository
     revocation_effects: SubjectRevocationEffectRepository
     revocation_heartbeats: LeaseHeartbeatRunner
@@ -1841,6 +1856,15 @@ def build_task1_identity_container(
     revocation_outbox = SubjectRevocationOutboxRepository(identity_uow_factory)
     revocation_effects = SubjectRevocationEffectRepository(identity_uow_factory)
     revocation_heartbeats = LeaseHeartbeatRunner(revocation_clock)
+    search_route_revocation_outbox = SearchRouteRevocationOutbox(identity_uow_factory)
+    search_active_tasks = SearchActiveTaskRegistry()
+    search_provider_calls = SqlProviderCallsRevocationPort(identity_uow_factory, clock.now)
+    search_route_revocation_worker = SearchRouteRevocationWorker(
+        search_route_revocation_outbox,
+        search_active_tasks,
+        cast(ProviderCallsRevocationPort, search_provider_calls),
+        runtime_clock,
+    )
     transactional_subject_revocation_handlers: dict[str, SubjectAuthorityRevocationHandler] = {
         "sessions": SessionSubjectAuthorityRevocationHandler(),
         "consents": ConsentSubjectAuthorityRevocationHandler(),
@@ -1864,6 +1888,7 @@ def build_task1_identity_container(
         async_uow_factory,
         identity_uow_factory,
         subject_revocation_cascade,
+        SearchRouteRevocationEffects(search_route_revocation_outbox),
         runtime_clock,
         keys,
     )
@@ -1923,9 +1948,16 @@ def build_task1_identity_container(
         worker_clock,
     )
     async_uow_factory.register_commit_signal("subject_revocation", revocation_worker)
+    async_uow_factory.register_commit_signal(
+        "search_route_revocation",
+        search_route_revocation_worker,
+    )
     return Task1IdentityContainer(
         uow_factory=async_uow_factory,
         identity_services=identity_services,
+        search_route_revocation_outbox=search_route_revocation_outbox,
+        search_active_tasks=search_active_tasks,
+        search_route_revocation_worker=search_route_revocation_worker,
         revocation_outbox=revocation_outbox,
         revocation_effects=revocation_effects,
         revocation_heartbeats=revocation_heartbeats,

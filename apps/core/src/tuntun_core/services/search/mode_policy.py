@@ -38,9 +38,6 @@ class SearchModeContext:
     privacy_generation: int
     provider: Literal["openai"]
     model: str
-    provider_review_version: str
-    policy_version: str
-    pricing_version: str
     request_commitment: Commitment
     no_web_requested: bool
     input_token_ceiling: int
@@ -69,6 +66,24 @@ class RoutePersistencePort(Protocol):
     async def persist_issued(self, route: SearchRouteAuthorization) -> None: ...
 
 
+class ProviderReviewRecordPort(Protocol):
+    review_version: int | str
+
+
+class ProviderReviewPort(Protocol):
+    def require_current(
+        self,
+        provider: str,
+        model: str,
+        purpose: str,
+        now: datetime,
+    ) -> ProviderReviewRecordPort: ...
+
+
+class PolicyVersionPort(Protocol):
+    def current_policy_version(self) -> str: ...
+
+
 class CitationReviewPort(Protocol):
     review_version: str
 
@@ -91,6 +106,8 @@ class WebModePolicy:
         budget: SearchBudgetPort,
         routes: RoutePersistencePort,
         citation_compliance: CitationCompliancePort,
+        provider_reviews: ProviderReviewPort,
+        policy_versions: PolicyVersionPort,
         id_factory: Callable[[], UUID] = uuid4,
     ) -> None:
         self._clock = clock
@@ -98,6 +115,8 @@ class WebModePolicy:
         self._budget = budget
         self._routes = routes
         self._citation_compliance = citation_compliance
+        self._provider_reviews = provider_reviews
+        self._policy_versions = policy_versions
         self._id_factory = id_factory
 
     async def decide(
@@ -130,6 +149,19 @@ class WebModePolicy:
                 raise SearchDenied("actor_ineligible") from exc
             return self._no_web("web_search_adult_self_consent_required")
         try:
+            provider_review = self._provider_reviews.require_current(
+                context.provider,
+                context.model,
+                "web_search",
+                self._clock(),
+            )
+            provider_review_version = str(provider_review.review_version)
+        except (PermissionError, TypeError, ValueError, AttributeError):
+            return self._no_web("provider_review_required")
+        policy_version = self._policy_versions.current_policy_version()
+        if type(policy_version) is not str or not 1 <= len(policy_version) <= 128:
+            raise PermissionError("search_policy_version_unavailable")
+        try:
             citation_review = self._citation_compliance.require_current(
                 context.provider,
                 "web_search",
@@ -141,11 +173,12 @@ class WebModePolicy:
         if subject_id is None:
             raise SearchDenied("actor_ineligible")
         attempt_id = self._id_factory()
+        request_id = self._id_factory()
         budget_reservation = await self._budget.reserve_one_call(
             context=SimpleNamespace(
                 household_id=context.household_id,
                 turn_id=context.turn_id,
-                request_id=self._id_factory(),
+                request_id=request_id,
                 attempt_id=attempt_id,
                 month_key=self._clock().strftime("%Y-%m"),
             ),
@@ -155,10 +188,26 @@ class WebModePolicy:
         budget_reservation_id = getattr(budget_reservation, "reservation_id", budget_reservation)
         if type(budget_reservation_id) is not UUID:
             raise TypeError("search budget reservation id must be an exact UUID")
+        budget_attempt_id = getattr(budget_reservation, "attempt_id", None)
+        budget_request_id = getattr(budget_reservation, "request_id", None)
+        pricing_version = getattr(budget_reservation, "pricing_version", None)
+        if (
+            budget_attempt_id != attempt_id
+            or budget_request_id != request_id
+            or type(pricing_version) is not str
+            or not 1 <= len(pricing_version) <= 128
+        ):
+            await self._budget.release_unsent_one_call(
+                budget_reservation_id,
+                attempt_id,
+                now=self._clock(),
+            )
+            raise PermissionError("search_budget_reservation_binding_mismatch")
         now = self._clock()
         route = SearchRouteAuthorization(
             schema_version="1.0",
             route_authorization_id=self._id_factory(),
+            request_id=request_id,
             attempt_id=attempt_id,
             household_id=context.household_id,
             subject_id=subject_id,
@@ -170,9 +219,12 @@ class WebModePolicy:
             consent_receipt_id=consent_receipt_id,
             consent_generation=consent_generation,
             privacy_generation=context.privacy_generation,
-            provider_review_version=context.provider_review_version,
-            policy_version=context.policy_version,
-            pricing_version=context.pricing_version,
+            purpose="web_search",
+            provider=context.provider,
+            model=context.model,
+            provider_review_version=provider_review_version,
+            policy_version=policy_version,
+            pricing_version=pricing_version,
             citation_review_version=citation_review.review_version,
             source_cap=8,
             pass_cap=1,

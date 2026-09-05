@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "model": "tuntun_contracts.search.SearchRouteConsumptionClaim",
+  "schema": {
+    "additionalProperties": false,
+    "properties": {
+      "attempt_id": {
+        "format": "uuid",
+        "title": "Attempt Id",
+        "type": "string"
+      },
+      "budget_reservation_id": {
+        "format": "uuid",
+        "title": "Budget Reservation Id",
+        "type": "string"
+      },
+      "consumed_at": {
+        "format": "date-time",
+        "title": "Consumed At",
+        "type": "string"
+      },
+      "consumption_receipt_id": {
+        "format": "uuid",
+        "title": "Consumption Receipt Id",
+        "type": "string"
+      },
+      "expires_at": {
+        "format": "date-time",
+        "title": "Expires At",
+        "type": "string"
+      },
+      "request_id": {
+        "format": "uuid",
+        "title": "Request Id",
+        "type": "string"
+      },
+      "route_authorization_id": {
+        "format": "uuid",
+        "title": "Route Authorization Id",
+        "type": "string"
+      },
+      "schema_version": {
+        "const": "1.0",
+        "title": "Schema Version",
+        "type": "string"
+      }
+    },
+    "required": [
+      "schema_version",
+      "route_authorization_id",
+      "consumption_receipt_id",
+      "request_id",
+      "attempt_id",
+      "budget_reservation_id",
+      "consumed_at",
+      "expires_at"
+    ],
+    "title": "SearchRouteConsumptionClaim",
+    "type": "object"
+  },
+  "schema_version": "1.0"
+}

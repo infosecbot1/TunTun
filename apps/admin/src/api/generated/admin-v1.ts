@@ -3939,6 +3939,11 @@ export interface components {
             amount_micros_sgd: number;
             pricing_commitment: components["schemas"]["tuntun_contracts.budget.BudgetReservation"]["$defs"]["Commitment"] | null;
             /**
+             * Pricing Version
+             * @default null
+             */
+            pricing_version: string | null;
+            /**
              * Expires At
              * Format: date-time
              */
@@ -8394,6 +8399,729 @@ export interface components {
             schema_version: "tuntun.core-time-request.v1";
             /** Request Nonce B64 */
             request_nonce_b64: string;
+        };
+        /** CitationInspection */
+        "tuntun_contracts.search.CitationInspection": {
+            /**
+             * Schema Version
+             * @constant
+             */
+            schema_version: "1.0";
+            /** Citation Id */
+            citation_id: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "validated_copy_only" | "rejected_copy_only";
+            /** Display Url */
+            display_url: string;
+            /**
+             * Inspected At
+             * Format: date-time
+             */
+            inspected_at: string;
+            /**
+             * Expires At
+             * Format: date-time
+             */
+            expires_at: string;
+        };
+        /** NormalizedSearchExcerpt */
+        "tuntun_contracts.search.NormalizedSearchExcerpt": {
+            /**
+             * Schema Version
+             * @constant
+             */
+            schema_version: "1.0";
+            /** Citation Id */
+            citation_id: string;
+            source_commitment: components["schemas"]["tuntun_contracts.search.NormalizedSearchExcerpt"]["$defs"]["Commitment"];
+            domain_commitment: components["schemas"]["tuntun_contracts.search.NormalizedSearchExcerpt"]["$defs"]["Commitment"];
+            /** Normalized Text */
+            normalized_text: string;
+            /**
+             * Observed At
+             * Format: date-time
+             */
+            observed_at: string;
+            /**
+             * Valid Until
+             * Format: date-time
+             */
+            valid_until: string;
+            $defs: {
+                /** Commitment */
+                Commitment: {
+                    /**
+                     * Algorithm
+                     * @constant
+                     */
+                    algorithm: "HMAC-SHA-256";
+                    /** Key Id */
+                    key_id: string;
+                    /** Value B64 */
+                    value_b64: string;
+                };
+            };
+        };
+        /** SanitizedSearchRequest */
+        "tuntun_contracts.search.SanitizedSearchRequest": {
+            /**
+             * Schema Version
+             * @constant
+             */
+            schema_version: "1.0";
+            /**
+             * Turn Id
+             * Format: uuid
+             */
+            turn_id: string;
+            /** Query Fragment */
+            query_fragment: string;
+            /**
+             * Locale
+             * @enum {string}
+             */
+            locale: "en" | "hi" | "hinglish";
+            /**
+             * Freshness Need
+             * @enum {string}
+             */
+            freshness_need: "none" | "recent" | "current" | "source_attribution";
+            /** Result Cap */
+            result_cap: number;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "controlled" | "experimental_multi_pass";
+            /** Pass Number */
+            pass_number: number;
+            /**
+             * Route Authorization Id
+             * Format: uuid
+             */
+            route_authorization_id: string;
+            route_consumption: components["schemas"]["tuntun_contracts.search.SanitizedSearchRequest"]["$defs"]["SearchRouteConsumptionClaim"];
+            $defs: {
+                /** SearchRouteConsumptionClaim */
+                SearchRouteConsumptionClaim: {
+                    /**
+                     * Schema Version
+                     * @constant
+                     */
+                    schema_version: "1.0";
+                    /**
+                     * Route Authorization Id
+                     * Format: uuid
+                     */
+                    route_authorization_id: string;
+                    /**
+                     * Consumption Receipt Id
+                     * Format: uuid
+                     */
+                    consumption_receipt_id: string;
+                    /**
+                     * Request Id
+                     * Format: uuid
+                     */
+                    request_id: string;
+                    /**
+                     * Attempt Id
+                     * Format: uuid
+                     */
+                    attempt_id: string;
+                    /**
+                     * Budget Reservation Id
+                     * Format: uuid
+                     */
+                    budget_reservation_id: string;
+                    /**
+                     * Consumed At
+                     * Format: date-time
+                     */
+                    consumed_at: string;
+                    /**
+                     * Expires At
+                     * Format: date-time
+                     */
+                    expires_at: string;
+                };
+            };
+        };
+        /** SearchAnswer */
+        "tuntun_contracts.search.SearchAnswer": {
+            /**
+             * Schema Version
+             * @constant
+             */
+            schema_version: "1.0";
+            /** Answer Text */
+            answer_text: string;
+            /** Citation Ids */
+            citation_ids: string[];
+        };
+        /** SearchFirstPassResult */
+        "tuntun_contracts.search.SearchFirstPassResult": {
+            /**
+             * Schema Version
+             * @constant
+             */
+            schema_version: "1.0";
+            /**
+             * Turn Id
+             * Format: uuid
+             */
+            turn_id: string;
+            /**
+             * Route Authorization Id
+             * Format: uuid
+             */
+            route_authorization_id: string;
+            /** Sources */
+            sources: components["schemas"]["tuntun_contracts.search.SearchFirstPassResult"]["$defs"]["SearchSourceCandidate"][];
+            response_commitment: components["schemas"]["tuntun_contracts.search.SearchFirstPassResult"]["$defs"]["Commitment"];
+            /**
+             * Observed At
+             * Format: date-time
+             */
+            observed_at: string;
+            $defs: {
+                /** Commitment */
+                Commitment: {
+                    /**
+                     * Algorithm
+                     * @constant
+                     */
+                    algorithm: "HMAC-SHA-256";
+                    /** Key Id */
+                    key_id: string;
+                    /** Value B64 */
+                    value_b64: string;
+                };
+                /** SearchSourceCandidate */
+                SearchSourceCandidate: {
+                    /**
+                     * Schema Version
+                     * @constant
+                     */
+                    schema_version: "1.0";
+                    /** Source Url */
+                    source_url: string;
+                    /**
+                     * Observed At
+                     * Format: date-time
+                     */
+                    observed_at: string;
+                    /**
+                     * Title
+                     * @default null
+                     */
+                    title: string | null;
+                    /**
+                     * Cited Text
+                     * @default null
+                     */
+                    cited_text: string | null;
+                };
+            };
+        };
+        /** SearchModeSummaryV1 */
+        "tuntun_contracts.search.SearchModeSummaryV1": {
+            /**
+             * Schema Version
+             * @constant
+             */
+            schema_version: "1.0";
+            /**
+             * Web Mode
+             * @enum {string}
+             */
+            web_mode: "controlled" | "no_web" | "experimental_multi_pass";
+            /** Reason Code */
+            reason_code: string;
+            /** Controlled Available */
+            controlled_available: boolean;
+            /** Experimental Available */
+            experimental_available: boolean;
+            /** Source Cap */
+            source_cap: number;
+            /** Pass Cap */
+            pass_cap: number;
+            /** Experimental Expires At */
+            experimental_expires_at: string | null;
+        };
+        /** SearchReceipt */
+        "tuntun_contracts.search.SearchReceipt": {
+            /**
+             * Schema Version
+             * @constant
+             */
+            schema_version: "1.0";
+            /**
+             * Receipt Id
+             * Format: uuid
+             */
+            receipt_id: string;
+            /** Route Authorization Ids */
+            route_authorization_ids: string[];
+            /**
+             * Turn Id
+             * Format: uuid
+             */
+            turn_id: string;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "controlled" | "experimental_multi_pass";
+            /** Provider Id */
+            provider_id: string;
+            /** Provider Review Version */
+            provider_review_version: string;
+            /** Source Count */
+            source_count: number;
+            /** Citation Count */
+            citation_count: number;
+            /** Pass Count */
+            pass_count: number;
+            request_commitment: components["schemas"]["tuntun_contracts.search.SearchReceipt"]["$defs"]["Commitment"];
+            source_set_commitment: components["schemas"]["tuntun_contracts.search.SearchReceipt"]["$defs"]["Commitment"];
+            result_commitment: components["schemas"]["tuntun_contracts.search.SearchReceipt"]["$defs"]["Commitment"];
+            /** Budget Reservation Ids */
+            budget_reservation_ids: string[];
+            /** Budget Settlement Ids */
+            budget_settlement_ids: string[];
+            /** Actual Cost Micro Sgd */
+            actual_cost_micro_sgd: number;
+            /** Decision Code */
+            decision_code: string;
+            /**
+             * Occurred At
+             * Format: date-time
+             */
+            occurred_at: string;
+            $defs: {
+                /** Commitment */
+                Commitment: {
+                    /**
+                     * Algorithm
+                     * @constant
+                     */
+                    algorithm: "HMAC-SHA-256";
+                    /** Key Id */
+                    key_id: string;
+                    /** Value B64 */
+                    value_b64: string;
+                };
+            };
+        };
+        /** SearchRouteAuthorization */
+        "tuntun_contracts.search.SearchRouteAuthorization": {
+            /**
+             * Schema Version
+             * @constant
+             */
+            schema_version: "1.0";
+            /**
+             * Route Authorization Id
+             * Format: uuid
+             */
+            route_authorization_id: string;
+            /**
+             * Request Id
+             * Format: uuid
+             */
+            request_id: string;
+            /**
+             * Attempt Id
+             * Format: uuid
+             */
+            attempt_id: string;
+            /**
+             * Household Id
+             * Format: uuid
+             */
+            household_id: string;
+            /**
+             * Subject Id
+             * Format: uuid
+             */
+            subject_id: string;
+            /** Subject Authority Generation */
+            subject_authority_generation: number;
+            /**
+             * Session Id
+             * Format: uuid
+             */
+            session_id: string;
+            /**
+             * Turn Id
+             * Format: uuid
+             */
+            turn_id: string;
+            /**
+             * Experimental Parent Capability Id
+             * @default null
+             */
+            experimental_parent_capability_id: string | null;
+            /** Pass Number */
+            pass_number: number;
+            /**
+             * Consent Receipt Id
+             * Format: uuid
+             */
+            consent_receipt_id: string;
+            /** Consent Generation */
+            consent_generation: number;
+            /** Privacy Generation */
+            privacy_generation: number;
+            /**
+             * Purpose
+             * @constant
+             */
+            purpose: "web_search";
+            /**
+             * Provider
+             * @constant
+             */
+            provider: "openai";
+            /** Model */
+            model: string;
+            /** Provider Review Version */
+            provider_review_version: string;
+            /** Policy Version */
+            policy_version: string;
+            /** Pricing Version */
+            pricing_version: string;
+            /** Citation Review Version */
+            citation_review_version: string;
+            /** Source Cap */
+            source_cap: number;
+            /** Pass Cap */
+            pass_cap: number;
+            /**
+             * Budget Reservation Id
+             * Format: uuid
+             */
+            budget_reservation_id: string;
+            /**
+             * Idempotency Key
+             * Format: uuid
+             */
+            idempotency_key: string;
+            request_commitment: components["schemas"]["tuntun_contracts.search.SearchRouteAuthorization"]["$defs"]["Commitment"];
+            /**
+             * Issued At
+             * Format: date-time
+             */
+            issued_at: string;
+            /**
+             * Expires At
+             * Format: date-time
+             */
+            expires_at: string;
+            $defs: {
+                /** Commitment */
+                Commitment: {
+                    /**
+                     * Algorithm
+                     * @constant
+                     */
+                    algorithm: "HMAC-SHA-256";
+                    /** Key Id */
+                    key_id: string;
+                    /** Value B64 */
+                    value_b64: string;
+                };
+            };
+        };
+        /** SearchRouteConsumptionClaim */
+        "tuntun_contracts.search.SearchRouteConsumptionClaim": {
+            /**
+             * Schema Version
+             * @constant
+             */
+            schema_version: "1.0";
+            /**
+             * Route Authorization Id
+             * Format: uuid
+             */
+            route_authorization_id: string;
+            /**
+             * Consumption Receipt Id
+             * Format: uuid
+             */
+            consumption_receipt_id: string;
+            /**
+             * Request Id
+             * Format: uuid
+             */
+            request_id: string;
+            /**
+             * Attempt Id
+             * Format: uuid
+             */
+            attempt_id: string;
+            /**
+             * Budget Reservation Id
+             * Format: uuid
+             */
+            budget_reservation_id: string;
+            /**
+             * Consumed At
+             * Format: date-time
+             */
+            consumed_at: string;
+            /**
+             * Expires At
+             * Format: date-time
+             */
+            expires_at: string;
+        };
+        /** SearchSourceCandidate */
+        "tuntun_contracts.search.SearchSourceCandidate": {
+            /**
+             * Schema Version
+             * @constant
+             */
+            schema_version: "1.0";
+            /** Source Url */
+            source_url: string;
+            /**
+             * Observed At
+             * Format: date-time
+             */
+            observed_at: string;
+            /**
+             * Title
+             * @default null
+             */
+            title: string | null;
+            /**
+             * Cited Text
+             * @default null
+             */
+            cited_text: string | null;
+        };
+        /** SearchStatusV1 */
+        "tuntun_contracts.search.SearchStatusV1": {
+            /**
+             * Schema Version
+             * @constant
+             */
+            schema_version: "1.0";
+            /**
+             * Cloud State
+             * @enum {string}
+             */
+            cloud_state: "ONLINE_ALLOWED" | "OFFLINE_ONLY";
+            mode: components["schemas"]["tuntun_contracts.search.SearchStatusV1"]["$defs"]["SearchModeSummaryV1"];
+            /**
+             * Health
+             * @enum {string}
+             */
+            health: "healthy" | "unavailable" | "disabled";
+            /** Provider Review Version */
+            provider_review_version: string | null;
+            /** Provider Review Age Seconds */
+            provider_review_age_seconds: number | null;
+            /** Pricing Version */
+            pricing_version: string | null;
+            /** Search Tool Version */
+            search_tool_version: string | null;
+            /** Reserved Cost Micro Sgd */
+            reserved_cost_micro_sgd: number;
+            /** Actual Cost Micro Sgd */
+            actual_cost_micro_sgd: number;
+            /**
+             * Citation Status
+             * @enum {string}
+             */
+            citation_status: "not_started" | "validated" | "rejected" | "partial";
+            /** Latest Receipt Id */
+            latest_receipt_id: string | null;
+            /**
+             * Observed At
+             * Format: date-time
+             */
+            observed_at: string;
+            /**
+             * Valid Until
+             * Format: date-time
+             */
+            valid_until: string;
+            $defs: {
+                /** SearchModeSummaryV1 */
+                SearchModeSummaryV1: {
+                    /**
+                     * Schema Version
+                     * @constant
+                     */
+                    schema_version: "1.0";
+                    /**
+                     * Web Mode
+                     * @enum {string}
+                     */
+                    web_mode: "controlled" | "no_web" | "experimental_multi_pass";
+                    /** Reason Code */
+                    reason_code: string;
+                    /** Controlled Available */
+                    controlled_available: boolean;
+                    /** Experimental Available */
+                    experimental_available: boolean;
+                    /** Source Cap */
+                    source_cap: number;
+                    /** Pass Cap */
+                    pass_cap: number;
+                    /** Experimental Expires At */
+                    experimental_expires_at: string | null;
+                };
+            };
+        };
+        /** WebModeDecision */
+        "tuntun_contracts.search.WebModeDecision": {
+            /**
+             * Schema Version
+             * @constant
+             */
+            schema_version: "1.0";
+            /**
+             * Cloud State
+             * @enum {string}
+             */
+            cloud_state: "ONLINE_ALLOWED" | "OFFLINE_ONLY";
+            /**
+             * Web Mode
+             * @enum {string}
+             */
+            web_mode: "controlled" | "no_web" | "experimental_multi_pass";
+            /** Reason Code */
+            reason_code: string;
+            /** Reasoning Route Allowed */
+            reasoning_route_allowed: boolean;
+            search_authorization: components["schemas"]["tuntun_contracts.search.WebModeDecision"]["$defs"]["SearchRouteAuthorization"] | null;
+            $defs: {
+                /** Commitment */
+                Commitment: {
+                    /**
+                     * Algorithm
+                     * @constant
+                     */
+                    algorithm: "HMAC-SHA-256";
+                    /** Key Id */
+                    key_id: string;
+                    /** Value B64 */
+                    value_b64: string;
+                };
+                /** SearchRouteAuthorization */
+                SearchRouteAuthorization: {
+                    /**
+                     * Schema Version
+                     * @constant
+                     */
+                    schema_version: "1.0";
+                    /**
+                     * Route Authorization Id
+                     * Format: uuid
+                     */
+                    route_authorization_id: string;
+                    /**
+                     * Request Id
+                     * Format: uuid
+                     */
+                    request_id: string;
+                    /**
+                     * Attempt Id
+                     * Format: uuid
+                     */
+                    attempt_id: string;
+                    /**
+                     * Household Id
+                     * Format: uuid
+                     */
+                    household_id: string;
+                    /**
+                     * Subject Id
+                     * Format: uuid
+                     */
+                    subject_id: string;
+                    /** Subject Authority Generation */
+                    subject_authority_generation: number;
+                    /**
+                     * Session Id
+                     * Format: uuid
+                     */
+                    session_id: string;
+                    /**
+                     * Turn Id
+                     * Format: uuid
+                     */
+                    turn_id: string;
+                    /**
+                     * Experimental Parent Capability Id
+                     * @default null
+                     */
+                    experimental_parent_capability_id: string | null;
+                    /** Pass Number */
+                    pass_number: number;
+                    /**
+                     * Consent Receipt Id
+                     * Format: uuid
+                     */
+                    consent_receipt_id: string;
+                    /** Consent Generation */
+                    consent_generation: number;
+                    /** Privacy Generation */
+                    privacy_generation: number;
+                    /**
+                     * Purpose
+                     * @constant
+                     */
+                    purpose: "web_search";
+                    /**
+                     * Provider
+                     * @constant
+                     */
+                    provider: "openai";
+                    /** Model */
+                    model: string;
+                    /** Provider Review Version */
+                    provider_review_version: string;
+                    /** Policy Version */
+                    policy_version: string;
+                    /** Pricing Version */
+                    pricing_version: string;
+                    /** Citation Review Version */
+                    citation_review_version: string;
+                    /** Source Cap */
+                    source_cap: number;
+                    /** Pass Cap */
+                    pass_cap: number;
+                    /**
+                     * Budget Reservation Id
+                     * Format: uuid
+                     */
+                    budget_reservation_id: string;
+                    /**
+                     * Idempotency Key
+                     * Format: uuid
+                     */
+                    idempotency_key: string;
+                    request_commitment: components["schemas"]["tuntun_contracts.search.WebModeDecision"]["$defs"]["Commitment"];
+                    /**
+                     * Issued At
+                     * Format: date-time
+                     */
+                    issued_at: string;
+                    /**
+                     * Expires At
+                     * Format: date-time
+                     */
+                    expires_at: string;
+                };
+            };
         };
         /** AudioFormat */
         "tuntun_contracts.speech.AudioFormat": {

@@ -30,22 +30,68 @@ class Result:
 
 class Db:
     def __init__(self) -> None:
-        self.budgets: dict[str, tuple[str, str]] = {}
+        self.budgets: dict[str, tuple[str, str, str, str, str, str, str]] = {}
         self.settings: dict[str, tuple[str, int, str]] = {}
         self.idempotency: set[tuple[str, str, str]] = set()
 
     def exec_driver_sql(self, sql: str, params=()) -> Result:
-        if sql.startswith("SELECT attempt_id FROM budget_reservations"):
+        if sql.startswith(
+            "SELECT request_id,attempt_id,provider,model,category,pricing_version,"
+            "outcome,state,gateway_ordering_version,transport_phase "
+            "FROM budget_reservations"
+        ):
             budget = self.budgets.get(str(params[0]))
-            if budget is None or budget[1] != "reserved":
+            if budget is None:
                 return Result()
-            return Result(rows=[(budget[0],)])
+            request_id, attempt_id, provider, model, category, pricing_version, state = budget
+            return Result(
+                rows=[
+                    (
+                        request_id,
+                        attempt_id,
+                        provider,
+                        model,
+                        category,
+                        pricing_version,
+                        "allow",
+                        state,
+                        1,
+                        "not_claimed",
+                    )
+                ]
+            )
         if sql.startswith("INSERT INTO runtime_settings"):
             key, value, updated = params
             if key in self.settings:
                 return Result(rowcount=0)
             self.settings[key] = (value, 1, updated)
             return Result()
+        if sql.startswith(
+            "SELECT value_json FROM runtime_settings "
+            "WHERE key LIKE 'search.route.revocation.%'"
+        ):
+            return Result(
+                rows=[
+                    (value[0],)
+                    for key, value in sorted(self.settings.items())
+                    if key.startswith("search.route.revocation.")
+                ]
+            )
+        if sql.startswith(
+            "SELECT count(*) FROM runtime_settings "
+            "WHERE key LIKE 'search.route.revocation.%'"
+        ):
+            return Result(
+                rows=[
+                    (
+                        sum(
+                            1
+                            for key in self.settings
+                            if key.startswith("search.route.revocation.")
+                        ),
+                    )
+                ]
+            )
         if sql.startswith("SELECT value_json FROM runtime_settings"):
             row = self.settings.get(str(params[0]))
             return Result(rows=[] if row is None else [(row[0],)])
@@ -71,7 +117,13 @@ class Db:
             "SELECT key,value_json FROM runtime_settings "
             "WHERE key LIKE 'search.route.authorization.%'"
         ):
-            return Result(rows=[(key, value[0]) for key, value in sorted(self.settings.items())])
+            return Result(
+                rows=[
+                    (key, value[0])
+                    for key, value in sorted(self.settings.items())
+                    if key.startswith("search.route.authorization.")
+                ]
+            )
         raise AssertionError(sql)
 
 
@@ -102,6 +154,7 @@ def route(
     return SearchRouteAuthorization(
         schema_version="1.0",
         route_authorization_id=UUID(int=1001),
+        request_id=UUID(int=1010),
         attempt_id=attempt_id or UUID(int=1002),
         household_id=UUID(int=1003),
         subject_id=subject_id or UUID(int=1004),
@@ -113,6 +166,9 @@ def route(
         consent_receipt_id=UUID(int=1007),
         consent_generation=1,
         privacy_generation=1,
+        purpose="web_search",
+        provider="openai",
+        model="gpt-5.6-sol",
         provider_review_version="provider-review-v1",
         policy_version="policy-v1",
         pricing_version="pricing-v1",
@@ -132,7 +188,12 @@ async def test_route_attempt_survives_restart_and_drives_consume_provider_and_se
     db = Db()
     authorized_route = route()
     db.budgets[str(authorized_route.budget_reservation_id)] = (
+        str(authorized_route.request_id),
         str(authorized_route.attempt_id),
+        authorized_route.provider,
+        authorized_route.model,
+        authorized_route.purpose,
+        authorized_route.pricing_version,
         "reserved",
     )
     repo = SqlSearchRouteAuthorizations()
@@ -173,7 +234,15 @@ async def test_route_attempt_survives_restart_and_drives_consume_provider_and_se
 async def test_persist_rejects_route_budget_attempt_mismatch() -> None:
     db = Db()
     authorized_route = route()
-    db.budgets[str(authorized_route.budget_reservation_id)] = (str(uuid4()), "reserved")
+    db.budgets[str(authorized_route.budget_reservation_id)] = (
+        str(authorized_route.request_id),
+        str(uuid4()),
+        authorized_route.provider,
+        authorized_route.model,
+        authorized_route.purpose,
+        authorized_route.pricing_version,
+        "reserved",
+    )
     with pytest.raises(PermissionError, match="search_route_budget_attempt_mismatch"):
         await SqlSearchRouteAuthorizations().persist_issued_in_uow(Uow(db), authorized_route)
 
@@ -183,7 +252,12 @@ async def test_consume_rejects_naive_now_before_mutation() -> None:
     db = Db()
     authorized_route = route()
     db.budgets[str(authorized_route.budget_reservation_id)] = (
+        str(authorized_route.request_id),
         str(authorized_route.attempt_id),
+        authorized_route.provider,
+        authorized_route.model,
+        authorized_route.purpose,
+        authorized_route.pricing_version,
         "reserved",
     )
     repo = SqlSearchRouteAuthorizations()
@@ -205,7 +279,12 @@ async def test_consume_rejects_expired_route_before_mutation() -> None:
     db = Db()
     authorized_route = route()
     db.budgets[str(authorized_route.budget_reservation_id)] = (
+        str(authorized_route.request_id),
         str(authorized_route.attempt_id),
+        authorized_route.provider,
+        authorized_route.model,
+        authorized_route.purpose,
+        authorized_route.pricing_version,
         "reserved",
     )
     repo = SqlSearchRouteAuthorizations()

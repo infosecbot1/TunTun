@@ -7466,6 +7466,20 @@
             }
           ]
         },
+        "pricing_version": {
+          "anyOf": [
+            {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Pricing Version"
+        },
         "expires_at": {
           "format": "date-time",
           "title": "Expires At",
@@ -18174,6 +18188,65 @@
       "type": "object"
     },
     "tuntun_contracts.search.SanitizedSearchRequest": {
+      "$defs": {
+        "SearchRouteConsumptionClaim": {
+          "additionalProperties": false,
+          "properties": {
+            "schema_version": {
+              "const": "1.0",
+              "title": "Schema Version",
+              "type": "string"
+            },
+            "route_authorization_id": {
+              "format": "uuid",
+              "title": "Route Authorization Id",
+              "type": "string"
+            },
+            "consumption_receipt_id": {
+              "format": "uuid",
+              "title": "Consumption Receipt Id",
+              "type": "string"
+            },
+            "request_id": {
+              "format": "uuid",
+              "title": "Request Id",
+              "type": "string"
+            },
+            "attempt_id": {
+              "format": "uuid",
+              "title": "Attempt Id",
+              "type": "string"
+            },
+            "budget_reservation_id": {
+              "format": "uuid",
+              "title": "Budget Reservation Id",
+              "type": "string"
+            },
+            "consumed_at": {
+              "format": "date-time",
+              "title": "Consumed At",
+              "type": "string"
+            },
+            "expires_at": {
+              "format": "date-time",
+              "title": "Expires At",
+              "type": "string"
+            }
+          },
+          "required": [
+            "schema_version",
+            "route_authorization_id",
+            "consumption_receipt_id",
+            "request_id",
+            "attempt_id",
+            "budget_reservation_id",
+            "consumed_at",
+            "expires_at"
+          ],
+          "title": "SearchRouteConsumptionClaim",
+          "type": "object"
+        }
+      },
       "additionalProperties": false,
       "properties": {
         "schema_version": {
@@ -18235,6 +18308,9 @@
           "format": "uuid",
           "title": "Route Authorization Id",
           "type": "string"
+        },
+        "route_consumption": {
+          "$ref": "#/models/tuntun_contracts.search.SanitizedSearchRequest/$defs/SearchRouteConsumptionClaim"
         }
       },
       "required": [
@@ -18246,7 +18322,8 @@
         "result_cap",
         "mode",
         "pass_number",
-        "route_authorization_id"
+        "route_authorization_id",
+        "route_consumption"
       ],
       "title": "SanitizedSearchRequest",
       "type": "object",
@@ -18256,6 +18333,14 @@
           "fields": [
             "mode",
             "pass_number"
+          ],
+          "runtime_authoritative": true
+        },
+        {
+          "constraint": "controlled-search-request-carries-consumed-route-claim",
+          "fields": [
+            "route_authorization_id",
+            "route_consumption"
           ],
           "runtime_authoritative": true
         }
@@ -18728,6 +18813,11 @@
           "title": "Route Authorization Id",
           "type": "string"
         },
+        "request_id": {
+          "format": "uuid",
+          "title": "Request Id",
+          "type": "string"
+        },
         "attempt_id": {
           "format": "uuid",
           "title": "Attempt Id",
@@ -18792,19 +18882,43 @@
           "title": "Privacy Generation",
           "type": "integer"
         },
+        "purpose": {
+          "const": "web_search",
+          "title": "Purpose",
+          "type": "string"
+        },
+        "provider": {
+          "const": "openai",
+          "title": "Provider",
+          "type": "string"
+        },
+        "model": {
+          "maxLength": 128,
+          "minLength": 1,
+          "title": "Model",
+          "type": "string"
+        },
         "provider_review_version": {
+          "maxLength": 128,
+          "minLength": 1,
           "title": "Provider Review Version",
           "type": "string"
         },
         "policy_version": {
+          "maxLength": 128,
+          "minLength": 1,
           "title": "Policy Version",
           "type": "string"
         },
         "pricing_version": {
+          "maxLength": 128,
+          "minLength": 1,
           "title": "Pricing Version",
           "type": "string"
         },
         "citation_review_version": {
+          "maxLength": 128,
+          "minLength": 1,
           "title": "Citation Review Version",
           "type": "string"
         },
@@ -18847,6 +18961,7 @@
       "required": [
         "schema_version",
         "route_authorization_id",
+        "request_id",
         "attempt_id",
         "household_id",
         "subject_id",
@@ -18857,6 +18972,9 @@
         "consent_receipt_id",
         "consent_generation",
         "privacy_generation",
+        "purpose",
+        "provider",
+        "model",
         "provider_review_version",
         "policy_version",
         "pricing_version",
@@ -18870,6 +18988,63 @@
         "expires_at"
       ],
       "title": "SearchRouteAuthorization",
+      "type": "object"
+    },
+    "tuntun_contracts.search.SearchRouteConsumptionClaim": {
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": {
+          "const": "1.0",
+          "title": "Schema Version",
+          "type": "string"
+        },
+        "route_authorization_id": {
+          "format": "uuid",
+          "title": "Route Authorization Id",
+          "type": "string"
+        },
+        "consumption_receipt_id": {
+          "format": "uuid",
+          "title": "Consumption Receipt Id",
+          "type": "string"
+        },
+        "request_id": {
+          "format": "uuid",
+          "title": "Request Id",
+          "type": "string"
+        },
+        "attempt_id": {
+          "format": "uuid",
+          "title": "Attempt Id",
+          "type": "string"
+        },
+        "budget_reservation_id": {
+          "format": "uuid",
+          "title": "Budget Reservation Id",
+          "type": "string"
+        },
+        "consumed_at": {
+          "format": "date-time",
+          "title": "Consumed At",
+          "type": "string"
+        },
+        "expires_at": {
+          "format": "date-time",
+          "title": "Expires At",
+          "type": "string"
+        }
+      },
+      "required": [
+        "schema_version",
+        "route_authorization_id",
+        "consumption_receipt_id",
+        "request_id",
+        "attempt_id",
+        "budget_reservation_id",
+        "consumed_at",
+        "expires_at"
+      ],
+      "title": "SearchRouteConsumptionClaim",
       "type": "object"
     },
     "tuntun_contracts.search.SearchSourceCandidate": {
@@ -19181,6 +19356,11 @@
               "title": "Route Authorization Id",
               "type": "string"
             },
+            "request_id": {
+              "format": "uuid",
+              "title": "Request Id",
+              "type": "string"
+            },
             "attempt_id": {
               "format": "uuid",
               "title": "Attempt Id",
@@ -19245,19 +19425,43 @@
               "title": "Privacy Generation",
               "type": "integer"
             },
+            "purpose": {
+              "const": "web_search",
+              "title": "Purpose",
+              "type": "string"
+            },
+            "provider": {
+              "const": "openai",
+              "title": "Provider",
+              "type": "string"
+            },
+            "model": {
+              "maxLength": 128,
+              "minLength": 1,
+              "title": "Model",
+              "type": "string"
+            },
             "provider_review_version": {
+              "maxLength": 128,
+              "minLength": 1,
               "title": "Provider Review Version",
               "type": "string"
             },
             "policy_version": {
+              "maxLength": 128,
+              "minLength": 1,
               "title": "Policy Version",
               "type": "string"
             },
             "pricing_version": {
+              "maxLength": 128,
+              "minLength": 1,
               "title": "Pricing Version",
               "type": "string"
             },
             "citation_review_version": {
+              "maxLength": 128,
+              "minLength": 1,
               "title": "Citation Review Version",
               "type": "string"
             },
@@ -19300,6 +19504,7 @@
           "required": [
             "schema_version",
             "route_authorization_id",
+            "request_id",
             "attempt_id",
             "household_id",
             "subject_id",
@@ -19310,6 +19515,9 @@
             "consent_receipt_id",
             "consent_generation",
             "privacy_generation",
+            "purpose",
+            "provider",
+            "model",
             "provider_review_version",
             "policy_version",
             "pricing_version",
