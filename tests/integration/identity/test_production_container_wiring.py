@@ -218,12 +218,12 @@ def _ensure_lifecycle_action_result_schema(
             context = MigrationContext.configure(connection)
             migration_0007.op = Operations(context)  # type: ignore[attr-defined]
             migration_0007.upgrade()
-        migration_0008 = importlib.import_module(
-            "apps.core.migrations.versions.0008_lifecycle_action_results"
+        migration_0009 = importlib.import_module(
+            "apps.core.migrations.versions.0009_lifecycle_action_results"
         )
         context = MigrationContext.configure(connection)
-        migration_0008.op = Operations(context)  # type: ignore[attr-defined]
-        migration_0008.upgrade()
+        migration_0009.op = Operations(context)  # type: ignore[attr-defined]
+        migration_0009.upgrade()
 
 
 def _build_production_container(
