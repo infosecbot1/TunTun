@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from uuid import UUID
 
 import pytest
@@ -37,8 +38,25 @@ class ConsentRepo:
 
 
 class Budget:
+    def __init__(self) -> None:
+        self.live_reservations: set[UUID] = set()
+        self.released: list[tuple[UUID, UUID]] = []
+
     async def reserve_one_call(self, **_kwargs):
+        reservation_id = UUID(int=801)
+        self.live_reservations.add(reservation_id)
         return UUID(int=801)
+
+    async def release_unsent_one_call(
+        self,
+        reservation_id: UUID,
+        attempt_id: UUID,
+        *,
+        now: datetime,
+    ) -> None:
+        assert now == NOW
+        self.live_reservations.discard(reservation_id)
+        self.released.append((reservation_id, attempt_id))
 
 
 class Routes:
@@ -47,6 +65,15 @@ class Routes:
 
     async def persist_issued(self, route: SearchRouteAuthorization) -> None:
         self.persisted.append(route)
+
+
+class FailingRoutes:
+    def __init__(self) -> None:
+        self.attempted: list[SearchRouteAuthorization] = []
+
+    async def persist_issued(self, route: SearchRouteAuthorization) -> None:
+        self.attempted.append(route)
+        raise RuntimeError("injected_route_persist_failure")
 
 
 def commitment() -> Commitment:
@@ -132,6 +159,33 @@ async def test_child_and_guest_deny_precedes_consent_lookup(profile_class, ident
             ),
             context(profile_class=profile_class, identity_state=identity_state),
         )
+    assert consents.lookup_calls == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("identity_state", ["forged", None, object()])
+async def test_mode_policy_rejects_unknown_identity_state_before_consent_lookup(
+    identity_state: Any,
+) -> None:
+    consents = ConsentRepo()
+    policy = WebModePolicy(
+        clock=lambda: NOW,
+        consents=consents,
+        budget=Budget(),
+        routes=Routes(),
+        citation_compliance=compliance_store(),
+    )
+
+    with pytest.raises(SearchDenied, match="actor_ineligible"):
+        await policy.decide(
+            CloudPreflight(
+                cloud_state="ONLINE_ALLOWED",
+                reason_code="online",
+                reasoning_route_allowed=True,
+            ),
+            context(identity_state=identity_state),
+        )
+
     assert consents.lookup_calls == 0
 
 
@@ -255,3 +309,37 @@ async def test_adult_controlled_mode_mints_one_parentless_short_lived_route() ->
     assert route.source_cap == 8
     assert route.expires_at - route.issued_at == timedelta(seconds=30)
     assert routes.persisted == [route]
+
+
+@pytest.mark.asyncio
+async def test_route_persistence_failure_releases_unsent_search_budget_reservation() -> None:
+    budget = Budget()
+    routes = FailingRoutes()
+    with pytest.raises(RuntimeError, match="injected_route_persist_failure"):
+        await WebModePolicy(
+            clock=lambda: NOW,
+            consents=ConsentRepo(),
+            budget=budget,
+            routes=routes,
+            citation_compliance=compliance_store(),
+            id_factory=iter(
+                (
+                    UUID(int=101),
+                    UUID(int=102),
+                    UUID(int=103),
+                    UUID(int=104),
+                )
+            ).__next__,
+        ).decide(
+            CloudPreflight(
+                cloud_state="ONLINE_ALLOWED",
+                reason_code="online",
+                reasoning_route_allowed=True,
+            ),
+            context(),
+        )
+
+    assert routes.attempted
+    failed_route = routes.attempted[0]
+    assert budget.live_reservations == set()
+    assert budget.released == [(failed_route.budget_reservation_id, failed_route.attempt_id)]

@@ -8,6 +8,7 @@ from tuntun_contracts.base import Commitment
 from tuntun_contracts.search import SearchRouteAuthorization
 from tuntun_core.services.search.route_authorization import (
     SearchRouteConsentRevocationHandler,
+    SearchRouteRevocationEffects,
     SqlSearchRouteAuthorizations,
 )
 
@@ -58,6 +59,30 @@ class Receipt:
         self.purpose = type("Purpose", (), {"value": purpose})()
 
 
+class ActiveSearchTasks:
+    def __init__(self, active_subjects: set[UUID]) -> None:
+        self.active_subjects = set(active_subjects)
+        self.cancelled_subjects: list[UUID] = []
+        self.provider_recall_claimed = False
+
+    def cancel_subject_after_commit(self, subject_id: UUID, purpose: str) -> bool:
+        assert purpose == "web_search"
+        if subject_id not in self.active_subjects:
+            return False
+        self.cancelled_subjects.append(subject_id)
+        self.active_subjects.remove(subject_id)
+        return True
+
+
+class ConservativeSettlements:
+    def __init__(self) -> None:
+        self.subjects: list[UUID] = []
+
+    def settle_subject_after_commit(self, subject_id: UUID, purpose: str) -> None:
+        assert purpose == "web_search"
+        self.subjects.append(subject_id)
+
+
 @pytest.mark.asyncio
 async def test_revocation_invalidates_issued_unconsumed_route_before_next_egress() -> None:
     db = Db()
@@ -78,3 +103,66 @@ async def test_revocation_invalidates_issued_unconsumed_route_before_next_egress
     with pytest.raises(PermissionError, match="unknown_search_route_authorization"):
         await repo.require_issued_in_uow(Uow(db), revoked.route_authorization_id)
     assert await repo.require_issued_in_uow(Uow(db), other.route_authorization_id) == other
+
+
+@pytest.mark.asyncio
+async def test_revocation_first_cancels_active_task_after_commit_without_provider_recall() -> None:
+    db = Db()
+    repo = SqlSearchRouteAuthorizations()
+    subject_id = UUID(int=20)
+    revoked = route(1200, subject_id)
+    db.budgets[str(revoked.budget_reservation_id)] = (str(revoked.attempt_id), "reserved")
+    await repo.persist_issued_in_uow(Uow(db), revoked)
+    active_tasks = ActiveSearchTasks({subject_id})
+    settlements = ConservativeSettlements()
+    effects = SearchRouteRevocationEffects(active_tasks, settlements)
+    uow = Uow(db)
+
+    await SearchRouteConsentRevocationHandler(repo, effects).apply_in_uow(
+        uow,
+        Receipt(subject_id),
+        object(),
+        datetime(2026, 8, 27, 12, 0, 1, tzinfo=UTC),
+    )
+
+    assert uow.signals == ["search_route_revocation"]
+    assert active_tasks.cancelled_subjects == [subject_id]
+    assert active_tasks.provider_recall_claimed is False
+    assert settlements.subjects == []
+    with pytest.raises(PermissionError, match="unknown_search_route_authorization"):
+        await repo.consume_once_in_uow(
+            Uow(db),
+            revoked.route_authorization_id,
+            datetime(2026, 8, 27, 12, 0, 2, tzinfo=UTC),
+        )
+
+
+@pytest.mark.asyncio
+async def test_consume_first_revocation_cancels_and_conservatively_settles_active_task() -> None:
+    db = Db()
+    repo = SqlSearchRouteAuthorizations()
+    subject_id = UUID(int=21)
+    consumed = route(1300, subject_id)
+    db.budgets[str(consumed.budget_reservation_id)] = (str(consumed.attempt_id), "reserved")
+    await repo.persist_issued_in_uow(Uow(db), consumed)
+    await repo.consume_once_in_uow(
+        Uow(db),
+        consumed.route_authorization_id,
+        datetime(2026, 8, 27, 12, 0, 1, tzinfo=UTC),
+    )
+    active_tasks = ActiveSearchTasks({subject_id})
+    settlements = ConservativeSettlements()
+    effects = SearchRouteRevocationEffects(active_tasks, settlements)
+    uow = Uow(db)
+
+    await SearchRouteConsentRevocationHandler(repo, effects).apply_in_uow(
+        uow,
+        Receipt(subject_id),
+        object(),
+        datetime(2026, 8, 27, 12, 0, 2, tzinfo=UTC),
+    )
+
+    assert uow.signals == ["search_route_revocation"]
+    assert active_tasks.cancelled_subjects == [subject_id]
+    assert active_tasks.provider_recall_claimed is False
+    assert settlements.subjects == [subject_id]

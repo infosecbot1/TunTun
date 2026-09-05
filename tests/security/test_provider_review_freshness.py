@@ -242,6 +242,8 @@ def test_current_canonical_openai_review_is_accepted(route_database: RouteDataba
         ("gpt-5.6-sol", "cloud_tts"),
         ("gpt-transcribe", "cloud_tts"),
         ("tts-1", "cloud_stt"),
+        ("gpt-transcribe", "web_search"),
+        ("tts-1", "web_search"),
     ],
 )
 def test_openai_review_rejects_invalid_purpose_model_cross_products(
@@ -250,6 +252,7 @@ def test_openai_review_rejects_invalid_purpose_model_cross_products(
     purpose: str,
 ) -> None:
     value = _valid_review()
+    value["purposes"] = ["cloud_stt", "cloud_reasoning", "cloud_tts", "web_search"]
     value["models"] = ["gpt-transcribe", "gpt-5.6-sol", "tts-1"]
     _insert_review(route_database, canonical_mapping_bytes(value).decode("utf-8"))
 
@@ -268,6 +271,7 @@ def test_openai_review_rejects_invalid_purpose_model_cross_products(
         ("gpt-transcribe", "cloud_stt"),
         ("gpt-5.6-sol", "cloud_reasoning"),
         ("tts-1", "cloud_tts"),
+        ("gpt-5.6-sol", "web_search"),
     ],
 )
 def test_openai_review_accepts_every_frozen_purpose_model_pair(
@@ -276,6 +280,7 @@ def test_openai_review_accepts_every_frozen_purpose_model_pair(
     purpose: str,
 ) -> None:
     value = _valid_review()
+    value["purposes"] = ["cloud_stt", "cloud_reasoning", "cloud_tts", "web_search"]
     value["models"] = ["gpt-transcribe", "gpt-5.6-sol", "tts-1"]
     _insert_review(route_database, canonical_mapping_bytes(value).decode("utf-8"))
 

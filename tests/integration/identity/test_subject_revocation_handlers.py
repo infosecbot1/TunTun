@@ -16,6 +16,7 @@ from tuntun_contracts.base import Commitment, Sensitivity, canonical_bytes
 from tuntun_contracts.commitments import commit_private
 from tuntun_contracts.policy import AssuranceLevel, AuthContext
 from tuntun_contracts.provider import RouteAuthorization
+from tuntun_contracts.search import SearchRouteAuthorization
 from tuntun_core.adapters.keychain.provider import InMemorySecretProvider
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
 from tuntun_core.adapters.sqlcipher.identity_repositories import (
@@ -57,6 +58,7 @@ from tuntun_core.services.identity.subject_revocation_handlers import (
     _OnceHandler,
 )
 from tuntun_core.services.providers.route_authorization import RouteAuthorizationEnvelopeV1
+from tuntun_core.services.search.route_authorization import SqlSearchRouteAuthorizations
 from tuntun_core.services.storage_time import utc_storage
 from tuntun_core.services.transactions.identity_uow import (
     IdentityUnitOfWork,
@@ -487,7 +489,7 @@ def _insert_started_provider_call(
             "pricing-test-key",
             "A" * 43 + "=",
             0,
-            "sent" if transport_phase != "claim_begun" else "reserved",
+            "sent" if transport_phase not in {"not_claimed", "claim_begun"} else "reserved",
             1,
             transport_phase,
             utc_storage(now),
@@ -512,6 +514,143 @@ def _insert_started_provider_call(
             "provider-request-v1",
             "A" * 43 + "=",
             "llm",
+            "started",
+            1,
+            transport_phase,
+            utc_storage(now),
+        ),
+    )
+
+
+def _search_route_authorization(
+    *,
+    route_authorization_id: UUID,
+    household_id: UUID,
+    subject_id: UUID,
+    session_id: UUID,
+    turn_id: UUID,
+    consent_id: UUID,
+    request_id: UUID,
+    attempt_id: UUID,
+    reservation_id: UUID,
+    now: datetime,
+) -> SearchRouteAuthorization:
+    return SearchRouteAuthorization(
+        schema_version="1.0",
+        route_authorization_id=route_authorization_id,
+        attempt_id=attempt_id,
+        household_id=household_id,
+        subject_id=subject_id,
+        subject_authority_generation=1,
+        session_id=session_id,
+        turn_id=turn_id,
+        experimental_parent_capability_id=None,
+        pass_number=1,
+        consent_receipt_id=consent_id,
+        consent_generation=1,
+        privacy_generation=1,
+        provider_review_version="provider-review-v1",
+        policy_version="policy-v1",
+        pricing_version="pricing-v1",
+        citation_review_version="citation-review-v1",
+        source_cap=8,
+        pass_cap=1,
+        budget_reservation_id=reservation_id,
+        idempotency_key=UUID("00000000-0000-4000-8000-0000000005ff"),
+        request_commitment=_test_commitment(),
+        issued_at=now,
+        expires_at=now + timedelta(seconds=30),
+    )
+
+
+def _insert_search_budget_reservation(
+    tx: UnitOfWorkProtocol,
+    *,
+    reservation_id: UUID,
+    request_id: UUID,
+    attempt_id: UUID,
+    transport_phase: str,
+    now: datetime,
+) -> None:
+    tx.exec_driver_sql(
+        "INSERT INTO budget_reservations "
+        "(id,request_id,attempt_id,month_key,category,provider,model,outcome,"
+        "reserved_micros_sgd,charged_micros_sgd,usage_ceiling_json,price_snapshot_json,"
+        "primary_accounting_basis,missing_evidence_policy,pricing_version,price_source_sha256,"
+        "fx_version,fx_source_sha256,pricing_commitment_key_id,pricing_commitment_hmac_b64,"
+        "estimate_overrun,state,gateway_ordering_version,transport_phase,created_at,expires_at,"
+        "settled_at,reconciled_at) VALUES "
+        "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL)",
+        (
+            str(reservation_id),
+            str(request_id),
+            str(attempt_id),
+            "2026-09",
+            "web_search",
+            "openai",
+            "gpt-5.6-sol",
+            "allow",
+            100,
+            None,
+            '{"category":"web_search","input_tokens":1,"output_tokens":1,"web_search_calls":1}',
+            "{}",
+            "provider_reported_exact",
+            "conservative_full_reservation",
+            "openai-web-search-2026-08-27",
+            "a" * 64,
+            "test-fx-v1",
+            "b" * 64,
+            "pricing-test-key",
+            "A" * 43 + "=",
+            0,
+            "reserved" if transport_phase in {"not_claimed", "claim_begun"} else "sent",
+            1,
+            transport_phase,
+            utc_storage(now),
+            utc_storage(now + timedelta(minutes=5)),
+        ),
+    )
+
+
+def _insert_started_search_provider_call(
+    tx: UnitOfWorkProtocol,
+    *,
+    call_id: UUID,
+    reservation_id: UUID,
+    request_id: UUID,
+    attempt_id: UUID,
+    authorization_id: UUID,
+    transport_phase: str,
+    now: datetime,
+    insert_budget: bool = True,
+) -> None:
+    if insert_budget:
+        _insert_search_budget_reservation(
+            tx,
+            reservation_id=reservation_id,
+            request_id=request_id,
+            attempt_id=attempt_id,
+            transport_phase=transport_phase,
+            now=now,
+        )
+    tx.exec_driver_sql(
+        "INSERT INTO provider_calls "
+        "(id,request_id,attempt_id,authorization_id,budget_reservation_id,purpose,"
+        "provider,model,request_hmac_key_id,request_hmac_b64,category,outcome,"
+        "gateway_ordering_version,transport_phase,started_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            str(call_id),
+            str(request_id),
+            str(attempt_id),
+            str(authorization_id),
+            str(reservation_id),
+            "web_search",
+            "openai",
+            "gpt-5.6-sol",
+            "provider-request-v1",
+            "A" * 43 + "=",
+            "web_search",
             "started",
             1,
             transport_phase,
@@ -1323,6 +1462,90 @@ async def test_sql_provider_revocation_closes_call_and_settles_budget_atomically
         idempotency_key=UUID("00000000-0000-4000-8000-00000000051a"),
     )
     assert replay.network_started_reservation_ids == ()
+    assert _provider_revocation_rows(engine, call_id, reservation_id) == (
+        ("ambiguous", "finished", utc_storage(now)),
+        ("settled", "finished", 100, utc_storage(now)),
+    )
+
+
+@pytest.mark.asyncio
+async def test_sql_provider_revocation_uses_consumed_search_route_metadata_to_settle_active_call(
+    migrated_sqlcipher_engine,
+    clock,
+) -> None:
+    engine = migrated_sqlcipher_engine.engine
+    uow_factory = build_task1_sqlcipher_uow_factory(engine, clock, _task1_test_keys())
+    subject_id = UUID("00000000-0000-4000-8000-000000000541")
+    household_id = UUID("00000000-0000-4000-8000-000000000542")
+    session_id = UUID("00000000-0000-4000-8000-000000000543")
+    turn_id = UUID("00000000-0000-4000-8000-000000000544")
+    consent_id = UUID("00000000-0000-4000-8000-000000000545")
+    call_id = UUID("00000000-0000-4000-8000-000000000546")
+    reservation_id = UUID("00000000-0000-4000-8000-000000000547")
+    request_id = UUID("00000000-0000-4000-8000-000000000548")
+    attempt_id = UUID("00000000-0000-4000-8000-000000000549")
+    authorization_id = UUID("00000000-0000-4000-8000-00000000054a")
+    issued_at = clock.now()
+    route = _search_route_authorization(
+        route_authorization_id=authorization_id,
+        household_id=household_id,
+        subject_id=subject_id,
+        session_id=session_id,
+        turn_id=turn_id,
+        consent_id=consent_id,
+        request_id=request_id,
+        attempt_id=attempt_id,
+        reservation_id=reservation_id,
+        now=issued_at,
+    )
+    with engine.begin() as connection:
+        _insert_search_budget_reservation(
+            connection,
+            reservation_id=reservation_id,
+            request_id=request_id,
+            attempt_id=attempt_id,
+            transport_phase="not_claimed",
+            now=issued_at,
+        )
+    routes = SqlSearchRouteAuthorizations()
+    async with uow_factory() as uow:
+        await routes.persist_issued_in_uow(uow, route)
+        await uow.commit()
+    clock.advance(seconds=1)
+    now = clock.now()
+    async with uow_factory() as uow:
+        assert await routes.consume_once_in_uow(uow, authorization_id, now) == route
+        await uow.commit()
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "UPDATE budget_reservations SET state='sent',transport_phase='marked_sent' "
+            "WHERE id=?",
+            (str(reservation_id),),
+        )
+        _insert_started_search_provider_call(
+            connection,
+            call_id=call_id,
+            reservation_id=reservation_id,
+            request_id=request_id,
+            attempt_id=attempt_id,
+            authorization_id=authorization_id,
+            transport_phase="marked_sent",
+            now=now,
+            insert_budget=False,
+        )
+
+    summary = await SqlProviderCallsRevocationPort(
+        cast(IdentityUnitOfWorkFactory, uow_factory),
+        clock.now,
+    ).reconcile_revoked_subject_once(
+        event_id=UUID("00000000-0000-4000-8000-00000000054b"),
+        family="provider_routes",
+        subject_id=subject_id,
+        through_generation=2,
+        idempotency_key=UUID("00000000-0000-4000-8000-00000000054c"),
+    )
+
+    assert summary.network_started_reservation_ids == (reservation_id,)
     assert _provider_revocation_rows(engine, call_id, reservation_id) == (
         ("ambiguous", "finished", utc_storage(now)),
         ("settled", "finished", 100, utc_storage(now)),

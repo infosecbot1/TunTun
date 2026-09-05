@@ -926,6 +926,12 @@ def _close_profile_deletion_inventories(
             "AND json_extract(value_json,'$.route.subject_id')=?",
             (str(profile_id),),
         )
+        tx.exec_driver_sql(
+            "DELETE FROM runtime_settings WHERE key GLOB 'search.route.authorization.*' "
+            "AND json_type(value_json,'$.subject_id')='text' "
+            "AND json_extract(value_json,'$.subject_id')=?",
+            (str(profile_id),),
+        )
     if _table_exists(tx, "auth_credentials"):
         tx.exec_driver_sql(
             "UPDATE auth_credentials SET active=0,revoked_at=? "

@@ -78,6 +78,16 @@
       "route_authorization_id"
     ],
     "title": "SanitizedSearchRequest",
-    "type": "object"
+    "type": "object",
+    "x-tuntun-cross-field-invariants": [
+      {
+        "constraint": "controlled-search-request-pass-number-is-one",
+        "fields": [
+          "mode",
+          "pass_number"
+        ],
+        "runtime_authoritative": true
+      }
+    ]
   }
 }

@@ -1,19 +1,65 @@
 from __future__ import annotations
 
 from datetime import timedelta
-from typing import Annotated, Literal, Self
+from typing import Annotated, Any, Final, Literal, Self
 from uuid import UUID
 
-from pydantic import AwareDatetime, Field, model_validator
+from pydantic import AwareDatetime, ConfigDict, Field, model_validator
 
 from .base import Commitment, ContractModel
 
 CloudEgressState = Literal["ONLINE_ALLOWED", "OFFLINE_ONLY"]
 WebMode = Literal["controlled", "no_web", "experimental_multi_pass"]
 FreshnessNeed = Literal["none", "recent", "current", "source_attribution"]
+_CROSS_FIELD_INVARIANTS_EXTENSION_KEY: Final = "x-tuntun-cross-field-invariants"
+_CONTROLLED_REQUEST_SCHEMA_EXTRA: Final[dict[str, Any]] = {
+    _CROSS_FIELD_INVARIANTS_EXTENSION_KEY: [
+        {
+            "constraint": "controlled-search-request-pass-number-is-one",
+            "fields": ["mode", "pass_number"],
+            "runtime_authoritative": True,
+        }
+    ]
+}
+_WEB_MODE_DECISION_SCHEMA_EXTRA: Final[dict[str, Any]] = {
+    _CROSS_FIELD_INVARIANTS_EXTENSION_KEY: [
+        {
+            "constraint": "controlled-mode-carries-one-parentless-pass",
+            "fields": ["web_mode", "search_authorization"],
+            "runtime_authoritative": True,
+        },
+        {
+            "constraint": "experimental-mode-carries-parent-capability",
+            "fields": ["web_mode", "search_authorization"],
+            "runtime_authoritative": True,
+        },
+    ]
+}
+_SEARCH_RECEIPT_SCHEMA_EXTRA: Final[dict[str, Any]] = {
+    _CROSS_FIELD_INVARIANTS_EXTENSION_KEY: [
+        {
+            "constraint": "controlled-search-receipt-has-one-pass",
+            "fields": [
+                "mode",
+                "pass_count",
+                "route_authorization_ids",
+                "budget_reservation_ids",
+                "budget_settlement_ids",
+            ],
+            "runtime_authoritative": True,
+        },
+        {
+            "constraint": "controlled-search-receipt-source-count-at-most-eight",
+            "fields": ["mode", "source_count"],
+            "runtime_authoritative": True,
+        },
+    ]
+}
 
 
 class SanitizedSearchRequest(ContractModel):
+    model_config = ConfigDict(json_schema_extra=_CONTROLLED_REQUEST_SCHEMA_EXTRA)
+
     schema_version: Literal["1.0"]
     turn_id: UUID
     query_fragment: Annotated[str, Field(min_length=1, max_length=512)]
@@ -23,6 +69,12 @@ class SanitizedSearchRequest(ContractModel):
     mode: Literal["controlled", "experimental_multi_pass"]
     pass_number: Annotated[int, Field(ge=1, le=4)]
     route_authorization_id: UUID
+
+    @model_validator(mode="after")
+    def controlled_pass_is_closed(self) -> Self:
+        if self.mode == "controlled" and self.pass_number != 1:
+            raise ValueError("controlled search request must use exactly one pass")
+        return self
 
 
 class SearchRouteAuthorization(ContractModel):
@@ -122,6 +174,8 @@ class CitationInspection(ContractModel):
 
 
 class WebModeDecision(ContractModel):
+    model_config = ConfigDict(json_schema_extra=_WEB_MODE_DECISION_SCHEMA_EXTRA)
+
     schema_version: Literal["1.0"]
     cloud_state: CloudEgressState
     web_mode: WebMode
@@ -145,10 +199,26 @@ class WebModeDecision(ContractModel):
             raise ValueError(
                 "online web-mode decision requires the separately authorized reasoning route"
             )
+        if self.search_authorization is not None:
+            route = self.search_authorization
+            if self.web_mode == "controlled" and (
+                route.experimental_parent_capability_id is not None
+                or route.pass_number != 1
+                or route.pass_cap != 1
+                or route.source_cap > 8
+            ):
+                raise ValueError("controlled mode requires one parentless pass")
+            if (
+                self.web_mode == "experimental_multi_pass"
+                and route.experimental_parent_capability_id is None
+            ):
+                raise ValueError("experimental mode requires parent capability")
         return self
 
 
 class SearchReceipt(ContractModel):
+    model_config = ConfigDict(json_schema_extra=_SEARCH_RECEIPT_SCHEMA_EXTRA)
+
     schema_version: Literal["1.0"]
     receipt_id: UUID
     route_authorization_ids: Annotated[tuple[UUID, ...], Field(min_length=1, max_length=4)]
@@ -177,6 +247,11 @@ class SearchReceipt(ContractModel):
             == self.pass_count
         ):
             raise ValueError("one route and budget lifecycle required per search pass")
+        if self.mode == "controlled":
+            if self.pass_count != 1:
+                raise ValueError("controlled receipt requires one pass")
+            if self.source_count > 8:
+                raise ValueError("controlled receipt source cap exceeded")
         return self
 
 

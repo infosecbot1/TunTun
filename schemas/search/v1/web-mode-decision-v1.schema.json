@@ -247,6 +247,24 @@
       "search_authorization"
     ],
     "title": "WebModeDecision",
-    "type": "object"
+    "type": "object",
+    "x-tuntun-cross-field-invariants": [
+      {
+        "constraint": "controlled-mode-carries-one-parentless-pass",
+        "fields": [
+          "web_mode",
+          "search_authorization"
+        ],
+        "runtime_authoritative": true
+      },
+      {
+        "constraint": "experimental-mode-carries-parent-capability",
+        "fields": [
+          "web_mode",
+          "search_authorization"
+        ],
+        "runtime_authoritative": true
+      }
+    ]
   }
 }

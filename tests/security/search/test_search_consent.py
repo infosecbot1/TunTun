@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from typing import Any
 from uuid import UUID
 
 import pytest
@@ -73,6 +74,24 @@ async def test_adult_subject_uses_canonical_web_search_consent() -> None:
     )
     assert (receipt_id, generation) == (UUID(int=56), 1)
     assert repo.lookup_calls == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("identity_state", ["forged", "IDENTIFIED", "", None, object()])
+async def test_search_authorizer_only_allows_exact_identified_identity_state(
+    identity_state: Any,
+) -> None:
+    repo = ConsentRepo()
+    authorizer = SearchConsentAuthorizer(repo, clock=lambda: NOW)
+
+    with pytest.raises(SearchDenied, match="actor_ineligible"):
+        await authorizer.require_adult_web_search(
+            profile_class=ProfileClass.ADULT,
+            identity_state=identity_state,
+            subject_id=UUID(int=55),
+        )
+
+    assert repo.lookup_calls == 0
 
 
 @pytest.mark.asyncio

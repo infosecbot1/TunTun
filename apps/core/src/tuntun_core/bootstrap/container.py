@@ -1846,7 +1846,9 @@ def build_task1_identity_container(
         "consents": ConsentSubjectAuthorityRevocationHandler(),
         "enrollments": EnrollmentSubjectAuthorityRevocationHandler(),
         "biometric_templates": BiometricTemplateSubjectAuthorityRevocationHandler(),
-        "provider_routes": ProviderRouteSubjectAuthorityRevocationHandler(),
+        "provider_routes": ProviderRouteSubjectAuthorityRevocationHandler(
+            search_route_authorizations=SqlSearchRouteAuthorizations(),
+        ),
         "search_capabilities": SearchCapabilitySubjectAuthorityRevocationHandler(
             stage,
             feature_state=search_feature_state,

@@ -15007,6 +15007,1038 @@ components:
       - request_nonce_b64
       title: CoreTimeRequestV1
       type: object
+    tuntun_contracts.search.CitationInspection:
+      additionalProperties: false
+      properties:
+        schema_version:
+          const: '1.0'
+          title: Schema Version
+          type: string
+        citation_id:
+          maxLength: 128
+          minLength: 16
+          title: Citation Id
+          type: string
+        status:
+          enum:
+          - validated_copy_only
+          - rejected_copy_only
+          title: Status
+          type: string
+        display_url:
+          maxLength: 2048
+          minLength: 1
+          title: Display Url
+          type: string
+        inspected_at:
+          format: date-time
+          title: Inspected At
+          type: string
+        expires_at:
+          format: date-time
+          title: Expires At
+          type: string
+      required:
+      - schema_version
+      - citation_id
+      - status
+      - display_url
+      - inspected_at
+      - expires_at
+      title: CitationInspection
+      type: object
+    tuntun_contracts.search.NormalizedSearchExcerpt:
+      $defs:
+        Commitment:
+          additionalProperties: false
+          properties:
+            algorithm:
+              const: HMAC-SHA-256
+              title: Algorithm
+              type: string
+            key_id:
+              maxLength: 128
+              minLength: 8
+              pattern: ^[A-Za-z0-9_.:-]+$
+              title: Key Id
+              type: string
+            value_b64:
+              maxLength: 44
+              minLength: 44
+              pattern: ^[A-Za-z0-9+/]{43}=$
+              title: Value B64
+              type: string
+          required:
+          - algorithm
+          - key_id
+          - value_b64
+          title: Commitment
+          type: object
+      additionalProperties: false
+      properties:
+        schema_version:
+          const: '1.0'
+          title: Schema Version
+          type: string
+        citation_id:
+          maxLength: 128
+          minLength: 16
+          title: Citation Id
+          type: string
+        source_commitment:
+          $ref: '#/components/schemas/tuntun_contracts.search.NormalizedSearchExcerpt/$defs/Commitment'
+        domain_commitment:
+          $ref: '#/components/schemas/tuntun_contracts.search.NormalizedSearchExcerpt/$defs/Commitment'
+        normalized_text:
+          maxLength: 2048
+          title: Normalized Text
+          type: string
+        observed_at:
+          format: date-time
+          title: Observed At
+          type: string
+        valid_until:
+          format: date-time
+          title: Valid Until
+          type: string
+      required:
+      - schema_version
+      - citation_id
+      - source_commitment
+      - domain_commitment
+      - normalized_text
+      - observed_at
+      - valid_until
+      title: NormalizedSearchExcerpt
+      type: object
+    tuntun_contracts.search.SanitizedSearchRequest:
+      additionalProperties: false
+      properties:
+        schema_version:
+          const: '1.0'
+          title: Schema Version
+          type: string
+        turn_id:
+          format: uuid
+          title: Turn Id
+          type: string
+        query_fragment:
+          maxLength: 512
+          minLength: 1
+          title: Query Fragment
+          type: string
+        locale:
+          enum:
+          - en
+          - hi
+          - hinglish
+          title: Locale
+          type: string
+        freshness_need:
+          enum:
+          - none
+          - recent
+          - current
+          - source_attribution
+          title: Freshness Need
+          type: string
+        result_cap:
+          maximum: 8
+          minimum: 1
+          title: Result Cap
+          type: integer
+        mode:
+          enum:
+          - controlled
+          - experimental_multi_pass
+          title: Mode
+          type: string
+        pass_number:
+          maximum: 4
+          minimum: 1
+          title: Pass Number
+          type: integer
+        route_authorization_id:
+          format: uuid
+          title: Route Authorization Id
+          type: string
+      required:
+      - schema_version
+      - turn_id
+      - query_fragment
+      - locale
+      - freshness_need
+      - result_cap
+      - mode
+      - pass_number
+      - route_authorization_id
+      title: SanitizedSearchRequest
+      type: object
+      x-tuntun-cross-field-invariants:
+      - constraint: controlled-search-request-pass-number-is-one
+        fields:
+        - mode
+        - pass_number
+        runtime_authoritative: true
+    tuntun_contracts.search.SearchAnswer:
+      additionalProperties: false
+      properties:
+        schema_version:
+          const: '1.0'
+          title: Schema Version
+          type: string
+        answer_text:
+          maxLength: 12000
+          title: Answer Text
+          type: string
+        citation_ids:
+          items:
+            type: string
+          maxItems: 20
+          title: Citation Ids
+          type: array
+      required:
+      - schema_version
+      - answer_text
+      - citation_ids
+      title: SearchAnswer
+      type: object
+    tuntun_contracts.search.SearchFirstPassResult:
+      $defs:
+        Commitment:
+          additionalProperties: false
+          properties:
+            algorithm:
+              const: HMAC-SHA-256
+              title: Algorithm
+              type: string
+            key_id:
+              maxLength: 128
+              minLength: 8
+              pattern: ^[A-Za-z0-9_.:-]+$
+              title: Key Id
+              type: string
+            value_b64:
+              maxLength: 44
+              minLength: 44
+              pattern: ^[A-Za-z0-9+/]{43}=$
+              title: Value B64
+              type: string
+          required:
+          - algorithm
+          - key_id
+          - value_b64
+          title: Commitment
+          type: object
+        SearchSourceCandidate:
+          additionalProperties: false
+          properties:
+            schema_version:
+              const: '1.0'
+              title: Schema Version
+              type: string
+            source_url:
+              maxLength: 2048
+              minLength: 1
+              title: Source Url
+              type: string
+            observed_at:
+              format: date-time
+              title: Observed At
+              type: string
+            title:
+              anyOf:
+              - maxLength: 256
+                type: string
+              - type: 'null'
+              default: null
+              title: Title
+            cited_text:
+              anyOf:
+              - maxLength: 2048
+                type: string
+              - type: 'null'
+              default: null
+              title: Cited Text
+          required:
+          - schema_version
+          - source_url
+          - observed_at
+          title: SearchSourceCandidate
+          type: object
+      additionalProperties: false
+      properties:
+        schema_version:
+          const: '1.0'
+          title: Schema Version
+          type: string
+        turn_id:
+          format: uuid
+          title: Turn Id
+          type: string
+        route_authorization_id:
+          format: uuid
+          title: Route Authorization Id
+          type: string
+        sources:
+          items:
+            $ref: '#/components/schemas/tuntun_contracts.search.SearchFirstPassResult/$defs/SearchSourceCandidate'
+          maxItems: 8
+          title: Sources
+          type: array
+        response_commitment:
+          $ref: '#/components/schemas/tuntun_contracts.search.SearchFirstPassResult/$defs/Commitment'
+        observed_at:
+          format: date-time
+          title: Observed At
+          type: string
+      required:
+      - schema_version
+      - turn_id
+      - route_authorization_id
+      - sources
+      - response_commitment
+      - observed_at
+      title: SearchFirstPassResult
+      type: object
+    tuntun_contracts.search.SearchModeSummaryV1:
+      additionalProperties: false
+      properties:
+        schema_version:
+          const: '1.0'
+          title: Schema Version
+          type: string
+        web_mode:
+          enum:
+          - controlled
+          - no_web
+          - experimental_multi_pass
+          title: Web Mode
+          type: string
+        reason_code:
+          maxLength: 128
+          minLength: 1
+          title: Reason Code
+          type: string
+        controlled_available:
+          title: Controlled Available
+          type: boolean
+        experimental_available:
+          title: Experimental Available
+          type: boolean
+        source_cap:
+          maximum: 20
+          minimum: 0
+          title: Source Cap
+          type: integer
+        pass_cap:
+          maximum: 4
+          minimum: 0
+          title: Pass Cap
+          type: integer
+        experimental_expires_at:
+          anyOf:
+          - format: date-time
+            type: string
+          - type: 'null'
+          title: Experimental Expires At
+      required:
+      - schema_version
+      - web_mode
+      - reason_code
+      - controlled_available
+      - experimental_available
+      - source_cap
+      - pass_cap
+      - experimental_expires_at
+      title: SearchModeSummaryV1
+      type: object
+    tuntun_contracts.search.SearchReceipt:
+      $defs:
+        Commitment:
+          additionalProperties: false
+          properties:
+            algorithm:
+              const: HMAC-SHA-256
+              title: Algorithm
+              type: string
+            key_id:
+              maxLength: 128
+              minLength: 8
+              pattern: ^[A-Za-z0-9_.:-]+$
+              title: Key Id
+              type: string
+            value_b64:
+              maxLength: 44
+              minLength: 44
+              pattern: ^[A-Za-z0-9+/]{43}=$
+              title: Value B64
+              type: string
+          required:
+          - algorithm
+          - key_id
+          - value_b64
+          title: Commitment
+          type: object
+      additionalProperties: false
+      properties:
+        schema_version:
+          const: '1.0'
+          title: Schema Version
+          type: string
+        receipt_id:
+          format: uuid
+          title: Receipt Id
+          type: string
+        route_authorization_ids:
+          items:
+            format: uuid
+            type: string
+          maxItems: 4
+          minItems: 1
+          title: Route Authorization Ids
+          type: array
+        turn_id:
+          format: uuid
+          title: Turn Id
+          type: string
+        mode:
+          enum:
+          - controlled
+          - experimental_multi_pass
+          title: Mode
+          type: string
+        provider_id:
+          maxLength: 128
+          minLength: 1
+          title: Provider Id
+          type: string
+        provider_review_version:
+          maxLength: 128
+          minLength: 1
+          title: Provider Review Version
+          type: string
+        source_count:
+          maximum: 20
+          minimum: 0
+          title: Source Count
+          type: integer
+        citation_count:
+          maximum: 20
+          minimum: 0
+          title: Citation Count
+          type: integer
+        pass_count:
+          maximum: 4
+          minimum: 1
+          title: Pass Count
+          type: integer
+        request_commitment:
+          $ref: '#/components/schemas/tuntun_contracts.search.SearchReceipt/$defs/Commitment'
+        source_set_commitment:
+          $ref: '#/components/schemas/tuntun_contracts.search.SearchReceipt/$defs/Commitment'
+        result_commitment:
+          $ref: '#/components/schemas/tuntun_contracts.search.SearchReceipt/$defs/Commitment'
+        budget_reservation_ids:
+          items:
+            format: uuid
+            type: string
+          maxItems: 4
+          minItems: 1
+          title: Budget Reservation Ids
+          type: array
+        budget_settlement_ids:
+          items:
+            format: uuid
+            type: string
+          maxItems: 4
+          minItems: 1
+          title: Budget Settlement Ids
+          type: array
+        actual_cost_micro_sgd:
+          minimum: 0
+          title: Actual Cost Micro Sgd
+          type: integer
+        decision_code:
+          maxLength: 128
+          minLength: 1
+          title: Decision Code
+          type: string
+        occurred_at:
+          format: date-time
+          title: Occurred At
+          type: string
+      required:
+      - schema_version
+      - receipt_id
+      - route_authorization_ids
+      - turn_id
+      - mode
+      - provider_id
+      - provider_review_version
+      - source_count
+      - citation_count
+      - pass_count
+      - request_commitment
+      - source_set_commitment
+      - result_commitment
+      - budget_reservation_ids
+      - budget_settlement_ids
+      - actual_cost_micro_sgd
+      - decision_code
+      - occurred_at
+      title: SearchReceipt
+      type: object
+      x-tuntun-cross-field-invariants:
+      - constraint: controlled-search-receipt-has-one-pass
+        fields:
+        - mode
+        - pass_count
+        - route_authorization_ids
+        - budget_reservation_ids
+        - budget_settlement_ids
+        runtime_authoritative: true
+      - constraint: controlled-search-receipt-source-count-at-most-eight
+        fields:
+        - mode
+        - source_count
+        runtime_authoritative: true
+    tuntun_contracts.search.SearchRouteAuthorization:
+      $defs:
+        Commitment:
+          additionalProperties: false
+          properties:
+            algorithm:
+              const: HMAC-SHA-256
+              title: Algorithm
+              type: string
+            key_id:
+              maxLength: 128
+              minLength: 8
+              pattern: ^[A-Za-z0-9_.:-]+$
+              title: Key Id
+              type: string
+            value_b64:
+              maxLength: 44
+              minLength: 44
+              pattern: ^[A-Za-z0-9+/]{43}=$
+              title: Value B64
+              type: string
+          required:
+          - algorithm
+          - key_id
+          - value_b64
+          title: Commitment
+          type: object
+      additionalProperties: false
+      properties:
+        schema_version:
+          const: '1.0'
+          title: Schema Version
+          type: string
+        route_authorization_id:
+          format: uuid
+          title: Route Authorization Id
+          type: string
+        attempt_id:
+          format: uuid
+          title: Attempt Id
+          type: string
+        household_id:
+          format: uuid
+          title: Household Id
+          type: string
+        subject_id:
+          format: uuid
+          title: Subject Id
+          type: string
+        subject_authority_generation:
+          minimum: 1
+          title: Subject Authority Generation
+          type: integer
+        session_id:
+          format: uuid
+          title: Session Id
+          type: string
+        turn_id:
+          format: uuid
+          title: Turn Id
+          type: string
+        experimental_parent_capability_id:
+          anyOf:
+          - format: uuid
+            type: string
+          - type: 'null'
+          default: null
+          title: Experimental Parent Capability Id
+        pass_number:
+          maximum: 4
+          minimum: 1
+          title: Pass Number
+          type: integer
+        consent_receipt_id:
+          format: uuid
+          title: Consent Receipt Id
+          type: string
+        consent_generation:
+          minimum: 1
+          title: Consent Generation
+          type: integer
+        privacy_generation:
+          minimum: 1
+          title: Privacy Generation
+          type: integer
+        provider_review_version:
+          title: Provider Review Version
+          type: string
+        policy_version:
+          title: Policy Version
+          type: string
+        pricing_version:
+          title: Pricing Version
+          type: string
+        citation_review_version:
+          title: Citation Review Version
+          type: string
+        source_cap:
+          maximum: 8
+          minimum: 1
+          title: Source Cap
+          type: integer
+        pass_cap:
+          maximum: 4
+          minimum: 1
+          title: Pass Cap
+          type: integer
+        budget_reservation_id:
+          format: uuid
+          title: Budget Reservation Id
+          type: string
+        idempotency_key:
+          format: uuid
+          title: Idempotency Key
+          type: string
+        request_commitment:
+          $ref: '#/components/schemas/tuntun_contracts.search.SearchRouteAuthorization/$defs/Commitment'
+        issued_at:
+          format: date-time
+          title: Issued At
+          type: string
+        expires_at:
+          format: date-time
+          title: Expires At
+          type: string
+      required:
+      - schema_version
+      - route_authorization_id
+      - attempt_id
+      - household_id
+      - subject_id
+      - subject_authority_generation
+      - session_id
+      - turn_id
+      - pass_number
+      - consent_receipt_id
+      - consent_generation
+      - privacy_generation
+      - provider_review_version
+      - policy_version
+      - pricing_version
+      - citation_review_version
+      - source_cap
+      - pass_cap
+      - budget_reservation_id
+      - idempotency_key
+      - request_commitment
+      - issued_at
+      - expires_at
+      title: SearchRouteAuthorization
+      type: object
+    tuntun_contracts.search.SearchSourceCandidate:
+      additionalProperties: false
+      properties:
+        schema_version:
+          const: '1.0'
+          title: Schema Version
+          type: string
+        source_url:
+          maxLength: 2048
+          minLength: 1
+          title: Source Url
+          type: string
+        observed_at:
+          format: date-time
+          title: Observed At
+          type: string
+        title:
+          anyOf:
+          - maxLength: 256
+            type: string
+          - type: 'null'
+          default: null
+          title: Title
+        cited_text:
+          anyOf:
+          - maxLength: 2048
+            type: string
+          - type: 'null'
+          default: null
+          title: Cited Text
+      required:
+      - schema_version
+      - source_url
+      - observed_at
+      title: SearchSourceCandidate
+      type: object
+    tuntun_contracts.search.SearchStatusV1:
+      $defs:
+        SearchModeSummaryV1:
+          additionalProperties: false
+          properties:
+            schema_version:
+              const: '1.0'
+              title: Schema Version
+              type: string
+            web_mode:
+              enum:
+              - controlled
+              - no_web
+              - experimental_multi_pass
+              title: Web Mode
+              type: string
+            reason_code:
+              maxLength: 128
+              minLength: 1
+              title: Reason Code
+              type: string
+            controlled_available:
+              title: Controlled Available
+              type: boolean
+            experimental_available:
+              title: Experimental Available
+              type: boolean
+            source_cap:
+              maximum: 20
+              minimum: 0
+              title: Source Cap
+              type: integer
+            pass_cap:
+              maximum: 4
+              minimum: 0
+              title: Pass Cap
+              type: integer
+            experimental_expires_at:
+              anyOf:
+              - format: date-time
+                type: string
+              - type: 'null'
+              title: Experimental Expires At
+          required:
+          - schema_version
+          - web_mode
+          - reason_code
+          - controlled_available
+          - experimental_available
+          - source_cap
+          - pass_cap
+          - experimental_expires_at
+          title: SearchModeSummaryV1
+          type: object
+      additionalProperties: false
+      properties:
+        schema_version:
+          const: '1.0'
+          title: Schema Version
+          type: string
+        cloud_state:
+          enum:
+          - ONLINE_ALLOWED
+          - OFFLINE_ONLY
+          title: Cloud State
+          type: string
+        mode:
+          $ref: '#/components/schemas/tuntun_contracts.search.SearchStatusV1/$defs/SearchModeSummaryV1'
+        health:
+          enum:
+          - healthy
+          - unavailable
+          - disabled
+          title: Health
+          type: string
+        provider_review_version:
+          anyOf:
+          - maxLength: 128
+            type: string
+          - type: 'null'
+          title: Provider Review Version
+        provider_review_age_seconds:
+          anyOf:
+          - minimum: 0
+            type: integer
+          - type: 'null'
+          title: Provider Review Age Seconds
+        pricing_version:
+          anyOf:
+          - maxLength: 128
+            type: string
+          - type: 'null'
+          title: Pricing Version
+        search_tool_version:
+          anyOf:
+          - maxLength: 128
+            type: string
+          - type: 'null'
+          title: Search Tool Version
+        reserved_cost_micro_sgd:
+          minimum: 0
+          title: Reserved Cost Micro Sgd
+          type: integer
+        actual_cost_micro_sgd:
+          minimum: 0
+          title: Actual Cost Micro Sgd
+          type: integer
+        citation_status:
+          enum:
+          - not_started
+          - validated
+          - rejected
+          - partial
+          title: Citation Status
+          type: string
+        latest_receipt_id:
+          anyOf:
+          - format: uuid
+            type: string
+          - type: 'null'
+          title: Latest Receipt Id
+        observed_at:
+          format: date-time
+          title: Observed At
+          type: string
+        valid_until:
+          format: date-time
+          title: Valid Until
+          type: string
+      required:
+      - schema_version
+      - cloud_state
+      - mode
+      - health
+      - provider_review_version
+      - provider_review_age_seconds
+      - pricing_version
+      - search_tool_version
+      - reserved_cost_micro_sgd
+      - actual_cost_micro_sgd
+      - citation_status
+      - latest_receipt_id
+      - observed_at
+      - valid_until
+      title: SearchStatusV1
+      type: object
+    tuntun_contracts.search.WebModeDecision:
+      $defs:
+        Commitment:
+          additionalProperties: false
+          properties:
+            algorithm:
+              const: HMAC-SHA-256
+              title: Algorithm
+              type: string
+            key_id:
+              maxLength: 128
+              minLength: 8
+              pattern: ^[A-Za-z0-9_.:-]+$
+              title: Key Id
+              type: string
+            value_b64:
+              maxLength: 44
+              minLength: 44
+              pattern: ^[A-Za-z0-9+/]{43}=$
+              title: Value B64
+              type: string
+          required:
+          - algorithm
+          - key_id
+          - value_b64
+          title: Commitment
+          type: object
+        SearchRouteAuthorization:
+          additionalProperties: false
+          properties:
+            schema_version:
+              const: '1.0'
+              title: Schema Version
+              type: string
+            route_authorization_id:
+              format: uuid
+              title: Route Authorization Id
+              type: string
+            attempt_id:
+              format: uuid
+              title: Attempt Id
+              type: string
+            household_id:
+              format: uuid
+              title: Household Id
+              type: string
+            subject_id:
+              format: uuid
+              title: Subject Id
+              type: string
+            subject_authority_generation:
+              minimum: 1
+              title: Subject Authority Generation
+              type: integer
+            session_id:
+              format: uuid
+              title: Session Id
+              type: string
+            turn_id:
+              format: uuid
+              title: Turn Id
+              type: string
+            experimental_parent_capability_id:
+              anyOf:
+              - format: uuid
+                type: string
+              - type: 'null'
+              default: null
+              title: Experimental Parent Capability Id
+            pass_number:
+              maximum: 4
+              minimum: 1
+              title: Pass Number
+              type: integer
+            consent_receipt_id:
+              format: uuid
+              title: Consent Receipt Id
+              type: string
+            consent_generation:
+              minimum: 1
+              title: Consent Generation
+              type: integer
+            privacy_generation:
+              minimum: 1
+              title: Privacy Generation
+              type: integer
+            provider_review_version:
+              title: Provider Review Version
+              type: string
+            policy_version:
+              title: Policy Version
+              type: string
+            pricing_version:
+              title: Pricing Version
+              type: string
+            citation_review_version:
+              title: Citation Review Version
+              type: string
+            source_cap:
+              maximum: 8
+              minimum: 1
+              title: Source Cap
+              type: integer
+            pass_cap:
+              maximum: 4
+              minimum: 1
+              title: Pass Cap
+              type: integer
+            budget_reservation_id:
+              format: uuid
+              title: Budget Reservation Id
+              type: string
+            idempotency_key:
+              format: uuid
+              title: Idempotency Key
+              type: string
+            request_commitment:
+              $ref: '#/components/schemas/tuntun_contracts.search.WebModeDecision/$defs/Commitment'
+            issued_at:
+              format: date-time
+              title: Issued At
+              type: string
+            expires_at:
+              format: date-time
+              title: Expires At
+              type: string
+          required:
+          - schema_version
+          - route_authorization_id
+          - attempt_id
+          - household_id
+          - subject_id
+          - subject_authority_generation
+          - session_id
+          - turn_id
+          - pass_number
+          - consent_receipt_id
+          - consent_generation
+          - privacy_generation
+          - provider_review_version
+          - policy_version
+          - pricing_version
+          - citation_review_version
+          - source_cap
+          - pass_cap
+          - budget_reservation_id
+          - idempotency_key
+          - request_commitment
+          - issued_at
+          - expires_at
+          title: SearchRouteAuthorization
+          type: object
+      additionalProperties: false
+      properties:
+        schema_version:
+          const: '1.0'
+          title: Schema Version
+          type: string
+        cloud_state:
+          enum:
+          - ONLINE_ALLOWED
+          - OFFLINE_ONLY
+          title: Cloud State
+          type: string
+        web_mode:
+          enum:
+          - controlled
+          - no_web
+          - experimental_multi_pass
+          title: Web Mode
+          type: string
+        reason_code:
+          maxLength: 128
+          minLength: 1
+          title: Reason Code
+          type: string
+        reasoning_route_allowed:
+          title: Reasoning Route Allowed
+          type: boolean
+        search_authorization:
+          anyOf:
+          - $ref: '#/components/schemas/tuntun_contracts.search.WebModeDecision/$defs/SearchRouteAuthorization'
+          - type: 'null'
+      required:
+      - schema_version
+      - cloud_state
+      - web_mode
+      - reason_code
+      - reasoning_route_allowed
+      - search_authorization
+      title: WebModeDecision
+      type: object
+      x-tuntun-cross-field-invariants:
+      - constraint: controlled-mode-carries-one-parentless-pass
+        fields:
+        - web_mode
+        - search_authorization
+        runtime_authoritative: true
+      - constraint: experimental-mode-carries-parent-capability
+        fields:
+        - web_mode
+        - search_authorization
+        runtime_authoritative: true
     tuntun_contracts.speech.AudioFormat:
       additionalProperties: false
       properties:

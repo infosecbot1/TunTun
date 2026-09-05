@@ -29,6 +29,7 @@ from tuntun_contracts import (
     provider,
     reachy,
     reachy_assistant_qualification,
+    search,
     speech,
 )
 from tuntun_contracts.base import (
@@ -68,6 +69,7 @@ EXPECTED_GROUP_MODULES: Mapping[str, tuple[str, ...]] = {
         "reachy_operator",
         "reachy_time",
     ),
+    "search": ("search",),
     "speech": ("speech",),
 }
 EXPECTED_GROUP_COUNTS = {
@@ -81,6 +83,7 @@ EXPECTED_GROUP_COUNTS = {
     "privacy": 1,
     "provider": 9,
     "reachy": 14,
+    "search": 11,
     "speech": 6,
 }
 EXPECTED_SEMANTIC_MODELS = cast(
@@ -141,6 +144,17 @@ EXPECTED_SEMANTIC_MODELS = cast(
             reachy.ReachyCommand,
             reachy.CameraWindowGrant,
             reachy_assistant_qualification.ReachyAssistantInventoryV1,
+            search.SanitizedSearchRequest,
+            search.SearchRouteAuthorization,
+            search.SearchSourceCandidate,
+            search.SearchFirstPassResult,
+            search.NormalizedSearchExcerpt,
+            search.SearchAnswer,
+            search.CitationInspection,
+            search.WebModeDecision,
+            search.SearchReceipt,
+            search.SearchModeSummaryV1,
+            search.SearchStatusV1,
         }
     ),
 )
@@ -279,7 +293,7 @@ def test_fixture_registry_matches_the_independent_104_model_oracle() -> None:
     expected = _independent_fixture_registry()
     expected_models = {model_type for models in expected.values() for model_type in models.values()}
     assert {name: len(models) for name, models in expected.items()} == EXPECTED_GROUP_COUNTS
-    assert len(expected_models) == 104
+    assert len(expected_models) == 115
     assert expected_models == set(registered_contract_models())
     assert fixture_registry() == expected
     assert set(BUILDERS) == expected_models
@@ -287,7 +301,7 @@ def test_fixture_registry_matches_the_independent_104_model_oracle() -> None:
 
 def test_semantic_partition_matches_an_independent_exact_oracle() -> None:
     expected_semantic_models = _expected_semantic_models()
-    assert len(expected_semantic_models) == 55
+    assert len(expected_semantic_models) == 66
     assert len(SCHEMA_ONLY_MODELS) == 49
     assert set(semantic_specs()) == set(expected_semantic_models)
     assert set(REQUIRED_SEMANTIC_MODELS) == set(expected_semantic_models)

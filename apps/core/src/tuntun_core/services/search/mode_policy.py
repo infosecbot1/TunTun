@@ -56,6 +56,14 @@ class SearchBudgetPort(Protocol):
         output_token_ceiling: int,
     ) -> object: ...
 
+    async def release_unsent_one_call(
+        self,
+        reservation_id: UUID,
+        attempt_id: UUID,
+        *,
+        now: datetime,
+    ) -> None: ...
+
 
 class RoutePersistencePort(Protocol):
     async def persist_issued(self, route: SearchRouteAuthorization) -> None: ...
@@ -174,7 +182,15 @@ class WebModePolicy:
             issued_at=now,
             expires_at=now + timedelta(seconds=30),
         )
-        await self._persist_route(route)
+        try:
+            await self._persist_route(route)
+        except Exception:
+            await self._budget.release_unsent_one_call(
+                route.budget_reservation_id,
+                route.attempt_id,
+                now=self._clock(),
+            )
+            raise
         return WebModeDecision(
             schema_version="1.0",
             cloud_state="ONLINE_ALLOWED",

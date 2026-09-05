@@ -20,7 +20,7 @@ from tuntun_contracts.actions import (
     ProfileActionDraft,
     ValidatedActionProposal,
 )
-from tuntun_contracts.base import Sensitivity, canonical_mapping_bytes
+from tuntun_contracts.base import Commitment, Sensitivity, canonical_bytes, canonical_mapping_bytes
 from tuntun_contracts.commitments import commit_private
 from tuntun_contracts.memory import (
     ApprovedMemory,
@@ -38,6 +38,7 @@ from tuntun_contracts.policy import (
     AuthenticationResponse,
 )
 from tuntun_contracts.provider import RouteAuthorization
+from tuntun_contracts.search import SearchRouteAuthorization
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
 from tuntun_core.adapters.sqlcipher.data_lifecycle import (
     SqlDatabaseMaintenance,
@@ -953,6 +954,47 @@ def _route_envelope(
     return RouteAuthorizationEnvelopeV1(route=route, subject_authority_generation=1)
 
 
+def _search_route_authorization(
+    *,
+    route_authorization_id: UUID,
+    household_id: UUID,
+    subject_id: UUID,
+    session_id: UUID,
+    turn_id: UUID,
+    consent_id: UUID,
+) -> SearchRouteAuthorization:
+    return SearchRouteAuthorization(
+        schema_version="1.0",
+        route_authorization_id=route_authorization_id,
+        attempt_id=uuid4(),
+        household_id=household_id,
+        subject_id=subject_id,
+        subject_authority_generation=1,
+        session_id=session_id,
+        turn_id=turn_id,
+        experimental_parent_capability_id=None,
+        pass_number=1,
+        consent_receipt_id=consent_id,
+        consent_generation=1,
+        privacy_generation=1,
+        provider_review_version="provider-review-v1",
+        policy_version="policy-v1",
+        pricing_version="pricing-v1",
+        citation_review_version="citation-review-v1",
+        source_cap=8,
+        pass_cap=1,
+        budget_reservation_id=uuid4(),
+        idempotency_key=uuid4(),
+        request_commitment=Commitment(
+            algorithm="HMAC-SHA-256",
+            key_id="route-hmac-v1",
+            value_b64="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        ),
+        issued_at=NOW,
+        expires_at=NOW + timedelta(seconds=30),
+    )
+
+
 def _seed_deletion_inventory(
     database: _LifecycleDatabase,
     *,
@@ -1270,6 +1312,22 @@ def _seed_deletion_inventory(
             "INSERT INTO runtime_settings(key,value_json,version,updated_at) VALUES(?,?,1,?)",
             (f"route.authorization.{route_id}", route_json, now_text),
         )
+        search_route = _search_route_authorization(
+            route_authorization_id=uuid4(),
+            household_id=household_id,
+            subject_id=profile_id,
+            session_id=actual_session_id,
+            turn_id=uuid4(),
+            consent_id=consent_id,
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO runtime_settings(key,value_json,version,updated_at) VALUES(?,?,1,?)",
+            (
+                f"search.route.authorization.{search_route.route_authorization_id}",
+                canonical_bytes(search_route).decode("utf-8"),
+                now_text,
+            ),
+        )
 
 
 async def _seed_deleted_profile_memory(
@@ -1383,6 +1441,14 @@ def _usable_inventory_counts(
                     "SELECT count(*) FROM runtime_settings "
                     "WHERE key GLOB 'route.authorization.*' "
                     "AND json_extract(value_json,'$.route.subject_id')=?",
+                    (str(profile_id),),
+                ).scalar_one()
+            ),
+            "search_routes": int(
+                connection.exec_driver_sql(
+                    "SELECT count(*) FROM runtime_settings "
+                    "WHERE key GLOB 'search.route.authorization.*' "
+                    "AND json_extract(value_json,'$.subject_id')=?",
                     (str(profile_id),),
                 ).scalar_one()
             ),

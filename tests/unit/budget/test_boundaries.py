@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import hashlib
 from datetime import timedelta
 from uuid import uuid4
 
 import pytest
 from pydantic import ValidationError
+from tuntun_contracts.base import canonical_mapping_bytes
 from tuntun_contracts.budget import (
     BudgetReservationRequest,
     LlmUsageUnits,
@@ -18,8 +20,83 @@ from tuntun_core.services.providers.review import (
     RuntimeProviderIdentity,
     SqlcipherCurrentProviderReviews,
 )
+from tuntun_core.services.storage_time import utc_storage
 
 pytest_plugins = ("tests.fixtures.provider_egress",)
+
+
+class RuntimeIdentities:
+    def require_current(self, provider: str) -> RuntimeProviderIdentity:
+        assert provider == "openai"
+        return RuntimeProviderIdentity(
+            project_id_commitment_sha256="a" * 64,
+            credential_kind="project_service_account",
+            admin_key_present=False,
+        )
+
+
+def _recommit_hard_limit(value: dict[str, object]) -> None:
+    committed = {
+        key: value[key]
+        for key in (
+            "project_id_commitment_sha256",
+            "threshold_micros_usd",
+            "currency",
+            "interval",
+            "enforcement_status",
+            "dashboard_evidence_sha256",
+        )
+    }
+    value["settings_commitment_sha256"] = hashlib.sha256(
+        canonical_mapping_bytes(committed)
+    ).hexdigest()
+
+
+def _valid_openai_provider_review(now) -> dict[str, object]:
+    hard_limit: dict[str, object] = {
+        "project_id_commitment_sha256": "a" * 64,
+        "threshold_micros_usd": 100_000_000,
+        "currency": "USD",
+        "interval": "provider_month",
+        "enforcement_status": "enforcing",
+        "dashboard_evidence_sha256": "b" * 64,
+        "settings_commitment_sha256": "0" * 64,
+        "runtime_credential_kind": "project_service_account",
+        "runtime_admin_key_present": False,
+    }
+    _recommit_hard_limit(hard_limit)
+    return {
+        "schema_version": "tuntun.provider-review.v1",
+        "provider": "openai",
+        "accepted": True,
+        "expires_at": utc_storage(now + timedelta(days=90)),
+        "source_changed": False,
+        "dashboard_changed": False,
+        "purposes": ["cloud_stt", "cloud_reasoning", "cloud_tts", "web_search"],
+        "models": ["gpt-5.6-sol"],
+        "endpoint": "https://api.openai.com/v1",
+        "workspace_id": None,
+        "region": "global",
+        "review_version": 1,
+        "source_sha256": "c" * 64,
+        "provider_hard_limit": hard_limit,
+    }
+
+
+async def _insert_openai_provider_review(async_uow_factory, route_clock, review) -> None:
+    def insert_review(db) -> None:
+        db.exec_driver_sql(
+            "INSERT INTO runtime_settings(key,value_json,version,updated_at) VALUES(?,?,1,?)",
+            (
+                "provider.review.openai",
+                canonical_mapping_bytes(review).decode("utf-8"),
+                utc_storage(route_clock.now()),
+            ),
+        )
+
+    async with async_uow_factory() as uow:
+        await uow.run_sync(insert_review)
+        await uow.commit()
 
 
 @pytest.mark.asyncio
@@ -189,15 +266,6 @@ async def test_missing_real_provider_review_denies_without_reservation_insert(
     catalog,
     budget_evidence,
 ) -> None:
-    class RuntimeIdentities:
-        def require_current(self, provider: str) -> RuntimeProviderIdentity:
-            assert provider == "openai"
-            return RuntimeProviderIdentity(
-                project_id_commitment_sha256="a" * 64,
-                credential_kind="project_service_account",
-                admin_key_present=False,
-            )
-
     guard = BudgetGuard(
         async_uow_factory,
         route_clock,
@@ -233,18 +301,20 @@ async def test_missing_real_provider_review_denies_without_reservation_insert(
 
 
 @pytest.mark.asyncio
-async def test_web_search_budget_shape_is_dormant_and_inserts_nothing(
+async def test_web_search_budget_requires_exact_current_provider_review_purpose(
     async_uow_factory,
     route_clock,
     catalog,
-    provider_reviews,
     budget_evidence,
 ) -> None:
+    review = _valid_openai_provider_review(route_clock.now())
+    review["purposes"] = ["cloud_stt", "cloud_reasoning", "cloud_tts"]
+    await _insert_openai_provider_review(async_uow_factory, route_clock, review)
     guard = BudgetGuard(
         async_uow_factory,
         route_clock,
         catalog,
-        provider_reviews,
+        SqlcipherCurrentProviderReviews(RuntimeIdentities()),
         budget_evidence,
         hard_limit=150_000_000,
     )
@@ -264,7 +334,7 @@ async def test_web_search_budget_shape_is_dormant_and_inserts_nothing(
         ),
         month_key="2026-08",
     )
-    with pytest.raises(PermissionError, match="budget_category_not_activated"):
+    with pytest.raises(PermissionError, match="provider_review_not_current"):
         await guard.reserve(request)
     async with async_uow_factory() as uow:
         count = await uow.run_sync(
@@ -277,6 +347,68 @@ async def test_web_search_budget_shape_is_dormant_and_inserts_nothing(
         )
         await uow.rollback()
     assert count == 0
+
+
+@pytest.mark.asyncio
+async def test_web_search_budget_uses_real_provider_review_price_and_inserts_reservation(
+    async_uow_factory,
+    route_clock,
+    catalog,
+    budget_evidence,
+) -> None:
+    await _insert_openai_provider_review(
+        async_uow_factory,
+        route_clock,
+        _valid_openai_provider_review(route_clock.now()),
+    )
+    guard = BudgetGuard(
+        async_uow_factory,
+        route_clock,
+        catalog,
+        SqlcipherCurrentProviderReviews(RuntimeIdentities()),
+        budget_evidence,
+        hard_limit=150_000_000,
+    )
+    request = BudgetReservationRequest(
+        household_id=uuid4(),
+        turn_id=uuid4(),
+        request_id=uuid4(),
+        attempt_id=uuid4(),
+        provider="openai",
+        model="gpt-5.6-sol",
+        category="web_search",
+        usage_ceiling=WebSearchUsageUnits(
+            category="web_search",
+            input_tokens=1,
+            output_tokens=1,
+            web_search_calls=1,
+        ),
+        month_key="2026-08",
+    )
+
+    reservation = await guard.reserve(request)
+
+    assert reservation.outcome == "allow"
+    assert reservation.amount_micros_sgd > 0
+    assert reservation.pricing_commitment is not None
+    async with async_uow_factory() as uow:
+        row = await uow.run_sync(
+            lambda db: tuple(
+                db.exec_driver_sql(
+                    "SELECT category,state,primary_accounting_basis,missing_evidence_policy,"
+                    "pricing_version FROM budget_reservations WHERE attempt_id=?",
+                    (str(request.attempt_id),),
+                ).one()
+            )
+        )
+        await uow.rollback()
+    assert row == (
+        "web_search",
+        "reserved",
+        "provider_reported_exact",
+        "conservative_full_reservation",
+        "openai-web-search-2026-08-27",
+    )
 
 
 @pytest.mark.asyncio

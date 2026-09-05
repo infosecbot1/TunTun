@@ -8,7 +8,8 @@ from uuid import UUID
 
 import pytest
 import pytest_asyncio
-from tuntun_contracts.base import Commitment, parse_contract_json
+from tuntun_contracts.base import Commitment, canonical_bytes, parse_contract_json
+from tuntun_contracts.search import SearchRouteAuthorization
 from tuntun_core.services.privacy.route_receipts import (
     PrivacyReceiptBindingV1,
     PrivacyRouteReceiptConflict,
@@ -78,6 +79,69 @@ def _draft(index: int, *, turn_id: UUID | None = None) -> PrivacyRouteReceiptDra
         retention_actions=("provider_store_false", "local_commitments_only"),
         expires_at=NOW + timedelta(seconds=30),
     )
+
+
+def _search_route(
+    index: int,
+    *,
+    turn_id: UUID,
+    subject_id: UUID | None = None,
+) -> SearchRouteAuthorization:
+    if subject_id is None:
+        subject_id = UUID(int=55_000)
+    return SearchRouteAuthorization(
+        schema_version="1.0",
+        route_authorization_id=UUID(int=50_000 + index),
+        attempt_id=UUID(int=51_000 + index),
+        household_id=UUID(int=52_000 + index),
+        subject_id=subject_id,
+        subject_authority_generation=1,
+        session_id=UUID(int=53_000 + index),
+        turn_id=turn_id,
+        experimental_parent_capability_id=None,
+        pass_number=1,
+        consent_receipt_id=UUID(int=54_000 + index),
+        consent_generation=1,
+        privacy_generation=1,
+        provider_review_version="provider-review-v1",
+        policy_version="policy-v1",
+        pricing_version="pricing-v1",
+        citation_review_version="citation-review-v1",
+        source_cap=8,
+        pass_cap=1,
+        budget_reservation_id=UUID(int=56_000 + index),
+        idempotency_key=UUID(int=57_000 + index),
+        request_commitment=Commitment(
+            algorithm="HMAC-SHA-256",
+            key_id="route-hmac-v1",
+            value_b64="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        ),
+        issued_at=NOW,
+        expires_at=NOW + timedelta(seconds=30),
+    )
+
+
+def _insert_search_route(database: SqlcipherDatabase, route: SearchRouteAuthorization) -> None:
+    with database.engine.begin() as connection:
+        connection.exec_driver_sql(
+            "INSERT INTO runtime_settings(key,value_json,version,updated_at) VALUES(?,?,1,?)",
+            (
+                f"search.route.authorization.{route.route_authorization_id}",
+                canonical_bytes(route).decode("utf-8"),
+                route.issued_at.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+            ),
+        )
+
+
+def _search_route_exists(database: SqlcipherDatabase, route: SearchRouteAuthorization) -> bool:
+    with database.engine.connect() as connection:
+        return (
+            connection.exec_driver_sql(
+                "SELECT 1 FROM runtime_settings WHERE key=?",
+                (f"search.route.authorization.{route.route_authorization_id}",),
+            ).fetchone()
+            is not None
+        )
 
 
 @pytest.mark.asyncio
@@ -227,3 +291,26 @@ async def test_route_receipt_revokes_active_bindings_for_one_turn_only(
             == other
         )
         await uow.rollback()
+
+
+@pytest.mark.asyncio
+async def test_privacy_turn_revocation_removes_matching_search_route_authorizations(
+    route_database: SqlcipherDatabase,
+) -> None:
+    repository = PrivacyRouteReceiptRepository(
+        route_database.factory,
+        clock=_Clock(),
+        receipt_hmac_root=bytes(range(32)),
+        receipt_hmac_key_id="privacy-route-hmac-v1",
+    )
+    turn_id = UUID(int=44_000)
+    first = await repository.record_once(_draft(8, turn_id=turn_id))
+    target_route = _search_route(8, turn_id=turn_id)
+    other_route = _search_route(9, turn_id=UUID(int=44_001))
+    _insert_search_route(route_database, target_route)
+    _insert_search_route(route_database, other_route)
+
+    assert await repository.revoke_turn(turn_id) == (first.receipt_id,)
+
+    assert _search_route_exists(route_database, target_route) is False
+    assert _search_route_exists(route_database, other_route) is True
