@@ -81,6 +81,7 @@ Build commands must use previously built project wheels and must not download, t
   --wheel dist/tuntun_contracts-0.1.0.dev0-py3-none-any.whl \
   --wheel dist/tuntun_edge-0.1.0.dev0-py3-none-any.whl \
   --out var/hardware/reachy-a05-bundle.zip \
+  --runtime-python-executable /venvs/apps_venv/bin/python3 \
   --source-commit <40-hex-commit> \
   --capability-report-sha256 <64-hex-digest> \
   --commissioning-state-sha256 <64-hex-digest> \

@@ -4,8 +4,9 @@
 The dispatcher is deliberately small and standard-library-only.  It consumes one
 canonical length-prefixed JSON command, validates the canonical Task-0 remote
 state record under the fixed owner-local root, and stages artifact bytes only
-from the same forced-command stdin stream in manifest order.  ``run_ptt`` emits
-the core bridge's ready response and then execs the validated active generation.
+from the same forced-command stdin stream in manifest order.  ``run_ptt``
+prepares the validated active generation, launches it behind an exec
+acknowledgement pipe, and only then emits the core bridge's ready response.
 """
 
 from __future__ import annotations
@@ -22,8 +23,10 @@ import os
 import pwd
 import secrets
 import select
+import signal
 import stat
 import sys
+import time
 import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -54,6 +57,8 @@ MAX_IMPORT_SNAPSHOT_ENTRIES: Final = 4_096
 MAX_JSON_INT: Final = 2**53 - 1
 READ_CHUNK_BYTES: Final = 8192
 STREAM_EOF_SECONDS: Final = 1.0
+CHILD_LAUNCH_ACK_SECONDS: Final = 1.0
+CHILD_TERM_SECONDS: Final = 1.0
 
 REMOTE_STATE_SCHEMA_VERSION: Final = "tuntun.reachy-a05-remote-state.v1"
 DISPATCHER_PROTOCOL_VERSION: Final = "tuntun.reachy-a05-dispatcher.v1"
@@ -380,6 +385,20 @@ class _RuntimeInterpreterBinding:
 
 
 @dataclass(frozen=True, slots=True)
+class _PreparedExecutableHandoff:
+    runtime_interpreter: _RuntimeInterpreterBinding
+    import_snapshot_fd: int
+    execution_argv: tuple[str, ...]
+    execution_environment: dict[str, str]
+
+
+@dataclass(frozen=True, slots=True)
+class _LaunchedExecutableHandoff:
+    child_pid: int
+    stdout_fd: int
+
+
+@dataclass(frozen=True, slots=True)
 class _DispatchOutcome:
     response: bytes
     handoff: _ExecutableHandoff | None = None
@@ -481,6 +500,10 @@ def main(
     output_stream = sys.stdout.buffer if stdout is None else stdout
     error_stream = sys.stderr if stderr is None else stderr
     outcome: _DispatchOutcome | None = None
+    prepared: _PreparedExecutableHandoff | None = None
+    launched_child: _LaunchedExecutableHandoff | None = None
+    launched_stdout_closed = False
+    handoff_closed = False
     try:
         if len(real_argv) != 1:
             _reject("argv")
@@ -493,19 +516,51 @@ def main(
             closed_artifact_stream=False,
             enforce_process_identity=True,
         )
-        output_stream.write(outcome.response)
-        output_stream.flush()
-        if outcome.handoff is not None:
-            _exec_handoff(outcome.handoff)
-        return 0
+        if outcome.handoff is None:
+            _write_dispatcher_response(output_stream, outcome.response)
+            return 0
+        prepared = _prepare_exec_handoff(outcome.handoff)
+        _close_handoff(outcome.handoff)
+        handoff_closed = True
+        launched_child = _fork_exec_prepared_handoff(prepared)
+        _close_prepared_handoff(prepared)
+        prepared = None
+        try:
+            _write_dispatcher_response(output_stream, outcome.response)
+            _proxy_child_stdout_to_stream(launched_child.stdout_fd, output_stream)
+            _close_launched_stdout(launched_child)
+            launched_stdout_closed = True
+        except BaseException:
+            if not launched_stdout_closed:
+                _close_launched_stdout(launched_child)
+                launched_stdout_closed = True
+            _terminate_handoff_child(launched_child.child_pid)
+            launched_child = None
+            raise
+        child = launched_child
+        launched_child = None
+        return _wait_for_handoff_child(child.child_pid)
     except BaseException:
         with contextlib.suppress(BaseException):
             error_stream.write("reachy-a05-dispatcher-rejected\n")
             error_stream.flush()
         return 1
     finally:
-        if outcome is not None and outcome.handoff is not None:
+        if launched_child is not None:
+            if not launched_stdout_closed:
+                _close_launched_stdout(launched_child)
+            _terminate_handoff_child(launched_child.child_pid)
+        if prepared is not None:
+            _close_prepared_handoff(prepared)
+        if outcome is not None and outcome.handoff is not None and not handoff_closed:
             _close_handoff(outcome.handoff)
+
+
+def _write_dispatcher_response(output_stream: BinaryIO, response: bytes) -> None:
+    written = output_stream.write(response)
+    if written is not None and written != len(response):
+        _reject("stdout")
+    output_stream.flush()
 
 
 def _parse_request_from_closed_bytes(raw_exchange: bytes) -> tuple[_Request, BinaryIO]:
@@ -2827,7 +2882,13 @@ def _close_handoff(handoff: _ExecutableHandoff) -> None:
             os.close(descriptor)
 
 
-def _exec_handoff(handoff: _ExecutableHandoff) -> NoReturn:
+def _close_prepared_handoff(prepared: _PreparedExecutableHandoff) -> None:
+    for descriptor in (prepared.import_snapshot_fd, prepared.runtime_interpreter.fd):
+        with contextlib.suppress(OSError):
+            os.close(descriptor)
+
+
+def _prepare_exec_handoff(handoff: _ExecutableHandoff) -> _PreparedExecutableHandoff:
     _validate_exec_argv(handoff.argv)
     runtime_python_executable = _require_command_posix_absolute_path(
         handoff.runtime_python_executable
@@ -2904,9 +2965,15 @@ def _exec_handoff(handoff: _ExecutableHandoff) -> NoReturn:
             *handoff.argv[3:],
         )
         _validate_exec_argv(execution_argv)
-        os.set_inheritable(import_snapshot_fd, True)
-        os.chdir("/")
-        os.execve(runtime_interpreter.fd, execution_argv, execution_environment)
+        result = _PreparedExecutableHandoff(
+            runtime_interpreter=runtime_interpreter,
+            import_snapshot_fd=import_snapshot_fd,
+            execution_argv=execution_argv,
+            execution_environment=execution_environment,
+        )
+        runtime_interpreter = None
+        import_snapshot_fd = -1
+        return result
     except DispatcherRejected:
         raise
     except OSError:
@@ -2924,7 +2991,263 @@ def _exec_handoff(handoff: _ExecutableHandoff) -> NoReturn:
         with contextlib.suppress(OSError):
             if runtime_interpreter is not None and runtime_interpreter.fd >= 0:
                 os.close(runtime_interpreter.fd)
+
+
+def _exec_prepared_handoff(prepared: _PreparedExecutableHandoff) -> NoReturn:
+    try:
+        _validate_exec_argv(prepared.execution_argv)
+        _require_command_posix_absolute_path(prepared.runtime_interpreter.path)
+        if type(prepared.execution_environment) is not dict:
+            _reject("exec-environ")
+        os.set_inheritable(prepared.import_snapshot_fd, True)
+        os.chdir("/")
+        os.execve(
+            prepared.runtime_interpreter.fd,
+            prepared.execution_argv,
+            prepared.execution_environment,
+        )
+    except DispatcherRejected:
+        raise
+    except OSError:
+        _reject("exec")
+    finally:
+        _close_prepared_handoff(prepared)
+
+
+def _exec_handoff(handoff: _ExecutableHandoff) -> NoReturn:
+    prepared: _PreparedExecutableHandoff | None = None
+    handoff_closed = False
+    try:
+        prepared = _prepare_exec_handoff(handoff)
         _close_handoff(handoff)
+        handoff_closed = True
+        prepared_to_exec = prepared
+        prepared = None
+        _exec_prepared_handoff(prepared_to_exec)
+    finally:
+        if prepared is not None:
+            _close_prepared_handoff(prepared)
+        if not handoff_closed:
+            _close_handoff(handoff)
+
+
+def _fork_exec_prepared_handoff(prepared: _PreparedExecutableHandoff) -> _LaunchedExecutableHandoff:
+    launch_read_fd = -1
+    launch_write_fd = -1
+    stdout_read_fd = -1
+    stdout_write_fd = -1
+    child_pid = -1
+    try:
+        launch_read_fd, launch_write_fd = _pipe_cloexec()
+        stdout_read_fd, stdout_write_fd = _pipe_cloexec()
+    except BaseException:
+        for descriptor in (launch_read_fd, launch_write_fd, stdout_read_fd, stdout_write_fd):
+            if descriptor >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(descriptor)
+        raise
+    try:
+        child_pid = os.fork()
+    except OSError:
+        for descriptor in (launch_read_fd, launch_write_fd, stdout_read_fd, stdout_write_fd):
+            if descriptor >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(descriptor)
+        _reject("exec-fork")
+    if child_pid == 0:
+        with contextlib.suppress(OSError):
+            os.close(launch_read_fd)
+        with contextlib.suppress(OSError):
+            os.close(stdout_read_fd)
+        try:
+            os.dup2(stdout_write_fd, 1)
+        except OSError:
+            _write_child_launch_failure(launch_write_fd)
+            os._exit(127)
+        if stdout_write_fd != 1:
+            with contextlib.suppress(OSError):
+                os.close(stdout_write_fd)
+        try:
+            _exec_prepared_handoff(prepared)
+        except BaseException:
+            _write_child_launch_failure(launch_write_fd)
+            os._exit(127)
+    with contextlib.suppress(OSError):
+        os.close(launch_write_fd)
+    launch_write_fd = -1
+    with contextlib.suppress(OSError):
+        os.close(stdout_write_fd)
+    stdout_write_fd = -1
+    try:
+        launch_error = _read_child_launch_pipe(launch_read_fd)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(stdout_read_fd)
+        stdout_read_fd = -1
+        _terminate_handoff_child(child_pid)
+        raise
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(launch_read_fd)
+        launch_read_fd = -1
+    if launch_error != b"":
+        with contextlib.suppress(OSError):
+            os.close(stdout_read_fd)
+        stdout_read_fd = -1
+        _terminate_handoff_child(child_pid)
+        _reject("exec-launch")
+    try:
+        _require_child_exec_observable(child_pid, prepared)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(stdout_read_fd)
+        stdout_read_fd = -1
+        _terminate_handoff_child(child_pid)
+        raise
+    launched = _LaunchedExecutableHandoff(child_pid=child_pid, stdout_fd=stdout_read_fd)
+    stdout_read_fd = -1
+    return launched
+
+
+def _pipe_cloexec() -> tuple[int, int]:
+    pipe2 = getattr(os, "pipe2", None)
+    if callable(pipe2):
+        try:
+            return cast(tuple[int, int], pipe2(_required_os_flag(_O_CLOEXEC)))
+        except OSError:
+            _reject("exec-pipe")
+    try:
+        read_fd, write_fd = os.pipe()
+        os.set_inheritable(read_fd, False)
+        os.set_inheritable(write_fd, False)
+        return read_fd, write_fd
+    except OSError:
+        _reject("exec-pipe")
+
+
+def _read_child_launch_pipe(read_fd: int) -> bytes:
+    deadline = time.monotonic() + CHILD_LAUNCH_ACK_SECONDS
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _reject("exec-launch-timeout")
+        try:
+            readable, _, _ = select.select([read_fd], [], [], remaining)
+        except InterruptedError:
+            continue
+        except (OSError, ValueError):
+            _reject("exec-launch")
+        if not readable:
+            _reject("exec-launch-timeout")
+        try:
+            return os.read(read_fd, 1)
+        except InterruptedError:
+            continue
+        except OSError:
+            _reject("exec-launch")
+
+
+def _write_child_launch_failure(write_fd: int) -> None:
+    with contextlib.suppress(BaseException):
+        os.write(write_fd, b"!")
+    with contextlib.suppress(BaseException):
+        os.close(write_fd)
+
+
+def _require_child_exec_observable(
+    child_pid: int,
+    prepared: _PreparedExecutableHandoff,
+) -> None:
+    try:
+        waited, _child_status = os.waitpid(child_pid, os.WNOHANG)
+    except ChildProcessError:
+        _reject("exec-launch")
+    except OSError:
+        _reject("exec-launch")
+    if waited != 0:
+        _reject("exec-launch")
+    if sys.platform.startswith("linux"):
+        try:
+            observed = os.stat(f"/proc/{child_pid}/exe", follow_symlinks=True)
+        except OSError:
+            _reject("exec-launch")
+        expected = prepared.runtime_interpreter.identity
+        if observed.st_dev != expected.device or observed.st_ino != expected.inode:
+            _reject("exec-launch")
+
+
+def _close_launched_stdout(launched: _LaunchedExecutableHandoff) -> None:
+    with contextlib.suppress(OSError):
+        os.close(launched.stdout_fd)
+
+
+def _proxy_child_stdout_to_stream(stdout_fd: int, output_stream: BinaryIO) -> None:
+    while True:
+        try:
+            chunk = os.read(stdout_fd, READ_CHUNK_BYTES)
+        except InterruptedError:
+            continue
+        except OSError:
+            _reject("exec-stdout")
+        if chunk == b"":
+            return
+        written = output_stream.write(chunk)
+        if written is not None and written != len(chunk):
+            _reject("stdout")
+        output_stream.flush()
+
+
+def _wait_for_handoff_child(child_pid: int) -> int:
+    while True:
+        try:
+            waited, child_status = os.waitpid(child_pid, 0)
+            break
+        except InterruptedError:
+            continue
+        except OSError:
+            _reject("exec-child")
+    if waited != child_pid:
+        _reject("exec-child")
+    if os.WIFEXITED(child_status):
+        return os.WEXITSTATUS(child_status)
+    if os.WIFSIGNALED(child_status):
+        return 128 + os.WTERMSIG(child_status)
+    return 1
+
+
+def _terminate_handoff_child(child_pid: int) -> None:
+    if child_pid <= 0:
+        return
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(child_pid, signal.SIGTERM)
+    deadline = time.monotonic() + CHILD_TERM_SECONDS
+    while True:
+        try:
+            waited, _child_status = os.waitpid(child_pid, os.WNOHANG)
+        except ChildProcessError:
+            return
+        except InterruptedError:
+            continue
+        except OSError:
+            return
+        if waited == child_pid:
+            return
+        if time.monotonic() >= deadline:
+            break
+        with contextlib.suppress(OSError):
+            select.select([], [], [], 0.01)
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(child_pid, signal.SIGKILL)
+    while True:
+        try:
+            os.waitpid(child_pid, 0)
+            return
+        except ChildProcessError:
+            return
+        except InterruptedError:
+            continue
+        except OSError:
+            return
 
 
 def _reject(code: str = "rejected") -> NoReturn:

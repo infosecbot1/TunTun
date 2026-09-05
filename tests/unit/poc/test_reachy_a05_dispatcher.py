@@ -7,6 +7,7 @@ import io
 import json
 import os
 import pwd
+import signal
 import stat
 import sys
 import threading
@@ -69,6 +70,28 @@ def _decode_frame(raw: bytes) -> dict[str, object]:
     assert isinstance(decoded, dict)
     assert _canonical(decoded) == body
     return decoded
+
+
+def _read_fd_to_eof(descriptor: int) -> bytes:
+    chunks: list[bytes] = []
+    while True:
+        chunk = os.read(descriptor, 4096)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _assert_parent_descriptors_closed(descriptors: list[int]) -> None:
+    for descriptor in descriptors:
+        with pytest.raises(OSError):
+            os.fstat(descriptor)
+
+
+def _assert_child_already_reaped(child_pid: int) -> None:
+    assert child_pid > 0
+    with pytest.raises(ChildProcessError):
+        os.waitpid(child_pid, os.WNOHANG)
 
 
 def _runtime() -> ReachyA05RuntimeBinding:
@@ -145,6 +168,29 @@ def _remote_state(
 def _owner_write(path: Path, raw: bytes, *, mode: int = 0o600) -> None:
     path.write_bytes(raw)
     path.chmod(mode)
+
+
+def _prepared_handoff_for_launch_test(tmp_path: Path) -> dispatcher._PreparedExecutableHandoff:
+    runtime_interpreter_path = tmp_path / "runtime-python"
+    import_snapshot_path = tmp_path / "sealed-imports.zip"
+    _owner_write(runtime_interpreter_path, b"runtime-python", mode=0o700)
+    _owner_write(import_snapshot_path, b"sealed-imports")
+    runtime_fd = os.open(runtime_interpreter_path, os.O_RDONLY)
+    import_snapshot_fd = os.open(import_snapshot_path, os.O_RDONLY)
+    runtime_identity = dispatcher._FileIdentity.from_stat(os.fstat(runtime_fd))
+    runtime_raw = os.read(runtime_fd, 4096)
+    assert os.lseek(runtime_fd, 0, os.SEEK_SET) == 0
+    return dispatcher._PreparedExecutableHandoff(
+        runtime_interpreter=dispatcher._RuntimeInterpreterBinding(
+            path=EXPECTED_RUNTIME_PYTHON,
+            fd=runtime_fd,
+            identity=runtime_identity,
+            sha256=hashlib.sha256(runtime_raw).hexdigest(),
+        ),
+        import_snapshot_fd=import_snapshot_fd,
+        execution_argv=(f"/proc/self/fd/{runtime_fd}", "-m", "tuntun_edge.cli.ptt"),
+        execution_environment={"PYTHONPATH": f"/proc/self/fd/{import_snapshot_fd}"},
+    )
 
 
 def _fresh_root(tmp_path: Path) -> Path:
@@ -1322,6 +1368,335 @@ def test_run_ptt_returns_ready_frame_then_execs_only_validated_active_generation
             ),
             exec_handoff=record_handoff,
         )
+
+
+def test_main_run_ptt_handoff_validation_failure_does_not_emit_ready_response(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = _fresh_root(tmp_path)
+    stage_payload, bundle_sha256, artifact_bytes = _bundle_payload()
+    _send(
+        root,
+        _request("stage", expected_generation=1, payload=stage_payload),
+        artifact_bytes=artifact_bytes,
+    )
+    _send(
+        root,
+        _request("activate", expected_generation=2, payload={"bundle_sha256": bundle_sha256}),
+    )
+
+    def reject_runtime_interpreter(_path: str) -> dispatcher._RuntimeInterpreterBinding:
+        raise dispatcher.DispatcherRejected("runtime-interpreter-open")
+
+    monkeypatch.setattr(dispatcher, "_resolve_remote_root", lambda _value: root)
+    monkeypatch.setattr(dispatcher, "_require_process_identity", lambda _deployment, _root: None)
+    monkeypatch.setattr(
+        dispatcher,
+        "_open_validated_runtime_interpreter_path",
+        reject_runtime_interpreter,
+    )
+    stdin = io.BytesIO(
+        _frame(
+            _request(
+                "run_ptt",
+                expected_generation=3,
+                payload={"turn_id": str(TURN_ID), "input_mode": "reachy_local"},
+            )
+        )
+    )
+    stdout = io.BytesIO()
+    stderr = io.StringIO()
+
+    code = dispatcher.main(
+        argv=["reachy_a05_forced_dispatcher.py"],
+        stdin=stdin,
+        stdout=stdout,
+        stderr=stderr,
+    )
+
+    assert code == 1
+    assert stdout.getvalue() == b""
+    assert stderr.getvalue() == "reachy-a05-dispatcher-rejected\n"
+
+
+def test_main_run_ptt_execve_failure_does_not_emit_ready_response(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = _fresh_root(tmp_path)
+    stage_payload, bundle_sha256, artifact_bytes = _bundle_payload()
+    _send(
+        root,
+        _request("stage", expected_generation=1, payload=stage_payload),
+        artifact_bytes=artifact_bytes,
+    )
+    _send(
+        root,
+        _request("activate", expected_generation=2, payload={"bundle_sha256": bundle_sha256}),
+    )
+    snapshot_path = tmp_path / "sealed-imports.zip"
+    _owner_write(snapshot_path, b"sealed-imports")
+
+    def fake_seal(entries: tuple[tuple[str, bytes], ...]) -> int:
+        assert "tuntun_edge/cli/ptt.py" in {path for path, _raw in entries}
+        return os.open(snapshot_path, os.O_RDONLY)
+
+    def reject_execve(_path: object, _argv: object, _environ: object) -> None:
+        raise OSError("simulated-execve-failure")
+
+    monkeypatch.setattr(dispatcher, "_resolve_remote_root", lambda _value: root)
+    monkeypatch.setattr(dispatcher, "_require_process_identity", lambda _deployment, _root: None)
+    monkeypatch.setattr(dispatcher, "_execve_supports_fd", lambda: True)
+    monkeypatch.setattr(dispatcher, "_seal_import_snapshot", fake_seal)
+    monkeypatch.setattr(os, "execve", reject_execve)
+    _patch_valid_runtime_interpreter_handoff(monkeypatch, tmp_path)
+    stdin = io.BytesIO(
+        _frame(
+            _request(
+                "run_ptt",
+                expected_generation=3,
+                payload={"turn_id": str(TURN_ID), "input_mode": "reachy_local"},
+            )
+        )
+    )
+    stdout = io.BytesIO()
+    stderr = io.StringIO()
+
+    code = dispatcher.main(
+        argv=["reachy_a05_forced_dispatcher.py"],
+        stdin=stdin,
+        stdout=stdout,
+        stderr=stderr,
+    )
+
+    assert code == 1
+    assert stdout.getvalue() == b""
+    assert stderr.getvalue() == "reachy-a05-dispatcher-rejected\n"
+
+
+def test_main_run_ptt_ready_frame_precedes_child_stdout_after_launch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = _fresh_root(tmp_path)
+    stage_payload, bundle_sha256, artifact_bytes = _bundle_payload()
+    _send(
+        root,
+        _request("stage", expected_generation=1, payload=stage_payload),
+        artifact_bytes=artifact_bytes,
+    )
+    _send(
+        root,
+        _request("activate", expected_generation=2, payload={"bundle_sha256": bundle_sha256}),
+    )
+    snapshot_path = tmp_path / "sealed-imports.zip"
+    _owner_write(snapshot_path, b"sealed-imports")
+    child_stdout = b"child-ptt-frame-before-ready"
+
+    def fake_seal(_entries: tuple[tuple[str, bytes], ...]) -> int:
+        return os.open(snapshot_path, os.O_RDONLY)
+
+    def child_emits_before_parent_ready(_prepared: object) -> None:
+        os.write(1, child_stdout)
+        os._exit(0)
+
+    monkeypatch.setattr(dispatcher, "_resolve_remote_root", lambda _value: root)
+    monkeypatch.setattr(dispatcher, "_require_process_identity", lambda _deployment, _root: None)
+    monkeypatch.setattr(dispatcher, "_execve_supports_fd", lambda: True)
+    monkeypatch.setattr(dispatcher, "_seal_import_snapshot", fake_seal)
+    monkeypatch.setattr(dispatcher, "_exec_prepared_handoff", child_emits_before_parent_ready)
+    monkeypatch.setattr(
+        dispatcher,
+        "_require_child_exec_observable",
+        lambda _pid, _prepared: None,
+        raising=False,
+    )
+    _patch_valid_runtime_interpreter_handoff(monkeypatch, tmp_path)
+    stdin = io.BytesIO(
+        _frame(
+            _request(
+                "run_ptt",
+                expected_generation=3,
+                payload={"turn_id": str(TURN_ID), "input_mode": "reachy_local"},
+            )
+        )
+    )
+    stderr = io.StringIO()
+    read_fd, write_fd = os.pipe()
+    saved_stdout = os.dup(1)
+    output_stream: io.BufferedWriter | None = None
+    try:
+        os.dup2(write_fd, 1)
+        os.close(write_fd)
+        write_fd = -1
+        output_stream = os.fdopen(os.dup(1), "wb", buffering=0)
+        code = dispatcher.main(
+            argv=["reachy_a05_forced_dispatcher.py"],
+            stdin=stdin,
+            stdout=output_stream,
+            stderr=stderr,
+        )
+        output_stream.close()
+        output_stream = None
+        os.dup2(saved_stdout, 1)
+        os.close(saved_stdout)
+        saved_stdout = -1
+        raw_stdout = _read_fd_to_eof(read_fd)
+    finally:
+        if output_stream is not None:
+            output_stream.close()
+        if saved_stdout >= 0:
+            os.dup2(saved_stdout, 1)
+            os.close(saved_stdout)
+        for descriptor in (write_fd, read_fd):
+            with contextlib.suppress(OSError):
+                if descriptor >= 0:
+                    os.close(descriptor)
+
+    assert code == 0
+    assert stderr.getvalue() == ""
+    assert len(raw_stdout) >= PREFIX.size
+    declared_length = PREFIX.unpack(raw_stdout[: PREFIX.size])[0]
+    assert PREFIX.size + declared_length <= len(raw_stdout)
+    ready = _decode_frame(raw_stdout[: PREFIX.size + declared_length])
+    assert ready["payload"] == {"input_mode": "reachy_local", "ready": True}
+    assert raw_stdout[PREFIX.size + declared_length :] == child_stdout
+
+
+def test_main_run_ptt_child_pre_exec_death_does_not_emit_ready_response(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = _fresh_root(tmp_path)
+    stage_payload, bundle_sha256, artifact_bytes = _bundle_payload()
+    _send(
+        root,
+        _request("stage", expected_generation=1, payload=stage_payload),
+        artifact_bytes=artifact_bytes,
+    )
+    _send(
+        root,
+        _request("activate", expected_generation=2, payload={"bundle_sha256": bundle_sha256}),
+    )
+    snapshot_path = tmp_path / "sealed-imports.zip"
+    _owner_write(snapshot_path, b"sealed-imports")
+
+    def fake_seal(_entries: tuple[tuple[str, bytes], ...]) -> int:
+        return os.open(snapshot_path, os.O_RDONLY)
+
+    def child_dies_before_exec(_prepared: object) -> None:
+        os.kill(os.getpid(), signal.SIGKILL)
+        os._exit(127)
+
+    monkeypatch.setattr(dispatcher, "_resolve_remote_root", lambda _value: root)
+    monkeypatch.setattr(dispatcher, "_require_process_identity", lambda _deployment, _root: None)
+    monkeypatch.setattr(dispatcher, "_execve_supports_fd", lambda: True)
+    monkeypatch.setattr(dispatcher, "_seal_import_snapshot", fake_seal)
+    monkeypatch.setattr(dispatcher, "_exec_prepared_handoff", child_dies_before_exec)
+    _patch_valid_runtime_interpreter_handoff(monkeypatch, tmp_path)
+    stdin = io.BytesIO(
+        _frame(
+            _request(
+                "run_ptt",
+                expected_generation=3,
+                payload={"turn_id": str(TURN_ID), "input_mode": "reachy_local"},
+            )
+        )
+    )
+    stdout = io.BytesIO()
+    stderr = io.StringIO()
+
+    code = dispatcher.main(
+        argv=["reachy_a05_forced_dispatcher.py"],
+        stdin=stdin,
+        stdout=stdout,
+        stderr=stderr,
+    )
+
+    assert code == 1
+    assert stdout.getvalue() == b""
+    assert stderr.getvalue() == "reachy-a05-dispatcher-rejected\n"
+
+
+def test_fork_exec_prepared_handoff_launch_timeout_closes_fds_and_reaps_child(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prepared = _prepared_handoff_for_launch_test(tmp_path)
+    opened_parent_fds: list[int] = []
+    child_pid = -1
+    original_pipe_cloexec = dispatcher._pipe_cloexec
+    original_fork = os.fork
+
+    def recording_pipe_cloexec() -> tuple[int, int]:
+        fds = original_pipe_cloexec()
+        opened_parent_fds.extend(fds)
+        return fds
+
+    def recording_fork() -> int:
+        nonlocal child_pid
+        pid = original_fork()
+        if pid > 0:
+            child_pid = pid
+        return pid
+
+    def child_holds_launch_pipe_open(_prepared: object) -> None:
+        time.sleep(30)
+        os._exit(0)
+
+    monkeypatch.setattr(dispatcher, "CHILD_LAUNCH_ACK_SECONDS", 0.01)
+    monkeypatch.setattr(dispatcher, "_pipe_cloexec", recording_pipe_cloexec)
+    monkeypatch.setattr(os, "fork", recording_fork)
+    monkeypatch.setattr(dispatcher, "_exec_prepared_handoff", child_holds_launch_pipe_open)
+
+    try:
+        with pytest.raises(dispatcher.DispatcherRejected):
+            dispatcher._fork_exec_prepared_handoff(prepared)
+        _assert_child_already_reaped(child_pid)
+        _assert_parent_descriptors_closed(opened_parent_fds)
+    finally:
+        if child_pid > 0:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(child_pid, signal.SIGKILL)
+            with contextlib.suppress(ChildProcessError):
+                os.waitpid(child_pid, 0)
+        for descriptor in opened_parent_fds:
+            with contextlib.suppress(OSError):
+                os.close(descriptor)
+        dispatcher._close_prepared_handoff(prepared)
+
+
+def test_fork_exec_prepared_handoff_second_pipe_failure_closes_launch_pipe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prepared = _prepared_handoff_for_launch_test(tmp_path)
+    opened_parent_fds: list[int] = []
+    original_pipe_cloexec = dispatcher._pipe_cloexec
+    pipe_calls = 0
+
+    def first_pipe_then_reject() -> tuple[int, int]:
+        nonlocal pipe_calls
+        pipe_calls += 1
+        if pipe_calls == 1:
+            fds = original_pipe_cloexec()
+            opened_parent_fds.extend(fds)
+            return fds
+        raise dispatcher.DispatcherRejected("exec-pipe")
+
+    monkeypatch.setattr(dispatcher, "_pipe_cloexec", first_pipe_then_reject)
+
+    try:
+        with pytest.raises(dispatcher.DispatcherRejected):
+            dispatcher._fork_exec_prepared_handoff(prepared)
+        assert pipe_calls == 2
+        _assert_parent_descriptors_closed(opened_parent_fds)
+    finally:
+        for descriptor in opened_parent_fds:
+            with contextlib.suppress(OSError):
+                os.close(descriptor)
+        dispatcher._close_prepared_handoff(prepared)
 
 
 def test_poc_reachy_ptt_entrypoint_cannot_stage_or_ready(
