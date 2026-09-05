@@ -4,24 +4,6 @@
   "schema": {
     "additionalProperties": false,
     "properties": {
-      "cited_text": {
-        "anyOf": [
-          {
-            "maxLength": 2048,
-            "type": "string"
-          },
-          {
-            "type": "null"
-          }
-        ],
-        "default": null,
-        "title": "Cited Text"
-      },
-      "observed_at": {
-        "format": "date-time",
-        "title": "Observed At",
-        "type": "string"
-      },
       "schema_version": {
         "const": "1.0",
         "title": "Schema Version",
@@ -31,6 +13,11 @@
         "maxLength": 2048,
         "minLength": 1,
         "title": "Source Url",
+        "type": "string"
+      },
+      "observed_at": {
+        "format": "date-time",
+        "title": "Observed At",
         "type": "string"
       },
       "title": {
@@ -45,6 +32,19 @@
         ],
         "default": null,
         "title": "Title"
+      },
+      "cited_text": {
+        "anyOf": [
+          {
+            "maxLength": 2048,
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Cited Text"
       }
     },
     "required": [
