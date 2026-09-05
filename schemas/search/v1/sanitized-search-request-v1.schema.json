@@ -1,0 +1,83 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "schema_version": "1.0",
+  "model": "tuntun_contracts.search.SanitizedSearchRequest",
+  "schema": {
+    "additionalProperties": false,
+    "properties": {
+      "schema_version": {
+        "const": "1.0",
+        "title": "Schema Version",
+        "type": "string"
+      },
+      "turn_id": {
+        "format": "uuid",
+        "title": "Turn Id",
+        "type": "string"
+      },
+      "query_fragment": {
+        "maxLength": 512,
+        "minLength": 1,
+        "title": "Query Fragment",
+        "type": "string"
+      },
+      "locale": {
+        "enum": [
+          "en",
+          "hi",
+          "hinglish"
+        ],
+        "title": "Locale",
+        "type": "string"
+      },
+      "freshness_need": {
+        "enum": [
+          "none",
+          "recent",
+          "current",
+          "source_attribution"
+        ],
+        "title": "Freshness Need",
+        "type": "string"
+      },
+      "result_cap": {
+        "maximum": 8,
+        "minimum": 1,
+        "title": "Result Cap",
+        "type": "integer"
+      },
+      "mode": {
+        "enum": [
+          "controlled",
+          "experimental_multi_pass"
+        ],
+        "title": "Mode",
+        "type": "string"
+      },
+      "pass_number": {
+        "maximum": 4,
+        "minimum": 1,
+        "title": "Pass Number",
+        "type": "integer"
+      },
+      "route_authorization_id": {
+        "format": "uuid",
+        "title": "Route Authorization Id",
+        "type": "string"
+      }
+    },
+    "required": [
+      "schema_version",
+      "turn_id",
+      "query_fragment",
+      "locale",
+      "freshness_need",
+      "result_cap",
+      "mode",
+      "pass_number",
+      "route_authorization_id"
+    ],
+    "title": "SanitizedSearchRequest",
+    "type": "object"
+  }
+}

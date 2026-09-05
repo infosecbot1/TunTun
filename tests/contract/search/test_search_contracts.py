@@ -1,0 +1,281 @@
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from uuid import UUID
+
+import pytest
+from pydantic import ValidationError
+from tuntun_contracts.base import Commitment, ContractModel, registered_contract_models
+from tuntun_contracts.ports import SearchPort
+from tuntun_contracts.search import (
+    CitationInspection,
+    NormalizedSearchExcerpt,
+    SanitizedSearchRequest,
+    SearchAnswer,
+    SearchFirstPassResult,
+    SearchModeSummaryV1,
+    SearchReceipt,
+    SearchRouteAuthorization,
+    SearchSourceCandidate,
+    SearchStatusV1,
+    WebModeDecision,
+)
+
+
+def canonical_json(value: Any) -> str:
+    if isinstance(value, ContractModel):
+        value = value.model_dump(mode="json")
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def commitment(seed: str = "A") -> Commitment:
+    return Commitment(
+        algorithm="HMAC-SHA-256",
+        key_id="fixture-v1",
+        value_b64=seed * 43 + "=",
+    )
+
+
+def route(
+    *,
+    issued_at: datetime | None = None,
+    expires_at: datetime | None = None,
+    parent: UUID | None = None,
+    pass_number: int = 1,
+    pass_cap: int = 1,
+) -> SearchRouteAuthorization:
+    issued = issued_at or datetime(2026, 8, 27, 12, 0, tzinfo=UTC)
+    return SearchRouteAuthorization(
+        schema_version="1.0",
+        route_authorization_id=UUID(int=101),
+        attempt_id=UUID(int=102),
+        household_id=UUID(int=103),
+        subject_id=UUID(int=104),
+        subject_authority_generation=1,
+        session_id=UUID(int=105),
+        turn_id=UUID(int=106),
+        experimental_parent_capability_id=parent,
+        pass_number=pass_number,
+        consent_receipt_id=UUID(int=107),
+        consent_generation=1,
+        privacy_generation=1,
+        provider_review_version="provider-review-v1",
+        policy_version="policy-v1",
+        pricing_version="pricing-v1",
+        citation_review_version="citation-review-v1",
+        source_cap=8,
+        pass_cap=pass_cap,
+        budget_reservation_id=UUID(int=108),
+        idempotency_key=UUID(int=109),
+        request_commitment=commitment(),
+        issued_at=issued,
+        expires_at=expires_at or issued + timedelta(seconds=30),
+    )
+
+
+def test_sanitized_search_request_has_only_minimal_fields() -> None:
+    assert set(SanitizedSearchRequest.model_fields) == {
+        "schema_version",
+        "turn_id",
+        "query_fragment",
+        "locale",
+        "freshness_need",
+        "result_cap",
+        "mode",
+        "pass_number",
+        "route_authorization_id",
+    }
+    forbidden = {
+        "profile",
+        "memory",
+        "history",
+        "child_id",
+        "action",
+        "memory_proposal",
+        "credential",
+    }
+    schema_text = canonical_json(SanitizedSearchRequest.model_json_schema())
+    assert all(token not in schema_text for token in forbidden)
+    with pytest.raises(ValidationError):
+        SanitizedSearchRequest(
+            schema_version="1.0",
+            turn_id=UUID(int=1),
+            query_fragment="x" * 513,
+            locale="en",
+            freshness_need="current",
+            result_cap=1,
+            mode="controlled",
+            pass_number=1,
+            route_authorization_id=UUID(int=2),
+        )
+    with pytest.raises(ValidationError):
+        SanitizedSearchRequest(
+            schema_version="1.0",
+            turn_id=UUID(int=1),
+            query_fragment="current weather",
+            locale="en",
+            freshness_need="current",
+            result_cap=1,
+            mode="controlled",
+            pass_number=1,
+            route_authorization_id=UUID(int=2),
+            profile="adult",
+        )
+
+
+def test_search_route_authorization_is_exact_and_short_lived() -> None:
+    assert set(SearchRouteAuthorization.model_fields) == {
+        "schema_version",
+        "route_authorization_id",
+        "attempt_id",
+        "household_id",
+        "subject_id",
+        "session_id",
+        "turn_id",
+        "subject_authority_generation",
+        "experimental_parent_capability_id",
+        "pass_number",
+        "consent_receipt_id",
+        "consent_generation",
+        "privacy_generation",
+        "provider_review_version",
+        "policy_version",
+        "pricing_version",
+        "citation_review_version",
+        "source_cap",
+        "pass_cap",
+        "budget_reservation_id",
+        "idempotency_key",
+        "request_commitment",
+        "issued_at",
+        "expires_at",
+    }
+    issued = datetime(2026, 8, 27, 12, 0, tzinfo=UTC)
+    with pytest.raises(ValidationError, match="at most 30 seconds"):
+        route(issued_at=issued, expires_at=issued + timedelta(seconds=31))
+    with pytest.raises(ValidationError, match="controlled search"):
+        route(pass_number=2)
+
+
+def test_search_route_attempt_is_one_closed_persisted_identity() -> None:
+    original = route()
+    restored = SearchRouteAuthorization.model_validate_json(original.model_dump_json())
+    assert restored.attempt_id == original.attempt_id
+    assert restored.attempt_id not in {
+        restored.route_authorization_id,
+        restored.idempotency_key,
+        restored.budget_reservation_id,
+    }
+
+
+def test_source_contract_does_not_invent_provider_redirect_metadata() -> None:
+    fields = set(SearchSourceCandidate.model_fields)
+    assert fields == {"schema_version", "source_url", "title", "cited_text", "observed_at"}
+    assert {"provider_source_id", "final_url", "redirect_chain", "page_body"}.isdisjoint(fields)
+
+
+def test_first_pass_and_durable_receipt_are_content_minimized() -> None:
+    assert set(SearchFirstPassResult.model_fields) == {
+        "schema_version",
+        "turn_id",
+        "route_authorization_id",
+        "sources",
+        "response_commitment",
+        "observed_at",
+    }
+    assert set(SearchReceipt.model_fields) == {
+        "schema_version",
+        "receipt_id",
+        "route_authorization_ids",
+        "turn_id",
+        "mode",
+        "provider_id",
+        "provider_review_version",
+        "source_count",
+        "citation_count",
+        "pass_count",
+        "request_commitment",
+        "source_set_commitment",
+        "result_commitment",
+        "budget_reservation_ids",
+        "budget_settlement_ids",
+        "actual_cost_micro_sgd",
+        "decision_code",
+        "occurred_at",
+    }
+    receipt_schema = canonical_json(SearchReceipt.model_json_schema())
+    for forbidden in (
+        "query_fragment",
+        "source_url",
+        "page_body",
+        "normalized_text",
+        "answer_text",
+    ):
+        assert forbidden not in receipt_schema
+
+
+def test_mode_decision_and_console_models_have_exact_safe_fields() -> None:
+    assert set(WebModeDecision.model_fields) == {
+        "schema_version",
+        "cloud_state",
+        "web_mode",
+        "reason_code",
+        "reasoning_route_allowed",
+        "search_authorization",
+    }
+    assert set(SearchModeSummaryV1.model_fields) == {
+        "schema_version",
+        "web_mode",
+        "reason_code",
+        "controlled_available",
+        "experimental_available",
+        "source_cap",
+        "pass_cap",
+        "experimental_expires_at",
+    }
+    assert set(SearchStatusV1.model_fields) == {
+        "schema_version",
+        "cloud_state",
+        "mode",
+        "health",
+        "provider_review_version",
+        "provider_review_age_seconds",
+        "pricing_version",
+        "search_tool_version",
+        "reserved_cost_micro_sgd",
+        "actual_cost_micro_sgd",
+        "citation_status",
+        "latest_receipt_id",
+        "observed_at",
+        "valid_until",
+    }
+    browser_schema = canonical_json(SearchStatusV1.model_json_schema())
+    for forbidden in (
+        "query_fragment",
+        "source_url",
+        "page_body",
+        "normalized_text",
+        "answer_text",
+    ):
+        assert forbidden not in browser_schema
+
+
+def test_contract_registry_and_search_port_are_public_contracts() -> None:
+    registered = set(registered_contract_models())
+    for model in (
+        SanitizedSearchRequest,
+        SearchRouteAuthorization,
+        SearchSourceCandidate,
+        SearchFirstPassResult,
+        NormalizedSearchExcerpt,
+        SearchAnswer,
+        CitationInspection,
+        WebModeDecision,
+        SearchReceipt,
+        SearchModeSummaryV1,
+        SearchStatusV1,
+    ):
+        assert model in registered
+    assert hasattr(SearchPort, "search")

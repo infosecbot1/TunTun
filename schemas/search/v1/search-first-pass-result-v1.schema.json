@@ -1,0 +1,138 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "schema_version": "1.0",
+  "model": "tuntun_contracts.search.SearchFirstPassResult",
+  "schema": {
+    "$defs": {
+      "Commitment": {
+        "additionalProperties": false,
+        "properties": {
+          "algorithm": {
+            "const": "HMAC-SHA-256",
+            "title": "Algorithm",
+            "type": "string"
+          },
+          "key_id": {
+            "maxLength": 128,
+            "minLength": 8,
+            "pattern": "^[A-Za-z0-9_.:-]+$",
+            "title": "Key Id",
+            "type": "string"
+          },
+          "value_b64": {
+            "maxLength": 44,
+            "minLength": 44,
+            "pattern": "^[A-Za-z0-9+/]{43}=$",
+            "title": "Value B64",
+            "type": "string"
+          }
+        },
+        "required": [
+          "algorithm",
+          "key_id",
+          "value_b64"
+        ],
+        "title": "Commitment",
+        "type": "object"
+      },
+      "SearchSourceCandidate": {
+        "additionalProperties": false,
+        "properties": {
+          "schema_version": {
+            "const": "1.0",
+            "title": "Schema Version",
+            "type": "string"
+          },
+          "source_url": {
+            "maxLength": 2048,
+            "minLength": 1,
+            "title": "Source Url",
+            "type": "string"
+          },
+          "observed_at": {
+            "format": "date-time",
+            "title": "Observed At",
+            "type": "string"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Title"
+          },
+          "cited_text": {
+            "anyOf": [
+              {
+                "maxLength": 2048,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Cited Text"
+          }
+        },
+        "required": [
+          "schema_version",
+          "source_url",
+          "observed_at"
+        ],
+        "title": "SearchSourceCandidate",
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "schema_version": {
+        "const": "1.0",
+        "title": "Schema Version",
+        "type": "string"
+      },
+      "turn_id": {
+        "format": "uuid",
+        "title": "Turn Id",
+        "type": "string"
+      },
+      "route_authorization_id": {
+        "format": "uuid",
+        "title": "Route Authorization Id",
+        "type": "string"
+      },
+      "sources": {
+        "items": {
+          "$ref": "#/$defs/SearchSourceCandidate"
+        },
+        "maxItems": 8,
+        "title": "Sources",
+        "type": "array"
+      },
+      "response_commitment": {
+        "$ref": "#/$defs/Commitment"
+      },
+      "observed_at": {
+        "format": "date-time",
+        "title": "Observed At",
+        "type": "string"
+      }
+    },
+    "required": [
+      "schema_version",
+      "turn_id",
+      "route_authorization_id",
+      "sources",
+      "response_commitment",
+      "observed_at"
+    ],
+    "title": "SearchFirstPassResult",
+    "type": "object"
+  }
+}

@@ -53,6 +53,7 @@ from .reachy import (
     SafetyReceipt,
     StopSignal,
 )
+from .search import SanitizedSearchRequest, SearchFirstPassResult
 from .speech import (
     AudioFormat,
     AuthorizedSynthesisRequest,
@@ -124,6 +125,11 @@ class TextToSpeechPort(Protocol):
 @runtime_checkable
 class LanguageModelPort(Protocol):
     async def complete(self, request: SanitizedProviderRequest) -> ProviderResponse: ...
+
+
+@runtime_checkable
+class SearchPort(Protocol):
+    async def search(self, request: SanitizedSearchRequest) -> SearchFirstPassResult: ...
 
 
 @runtime_checkable

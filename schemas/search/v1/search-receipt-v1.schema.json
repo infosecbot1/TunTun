@@ -1,0 +1,173 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "schema_version": "1.0",
+  "model": "tuntun_contracts.search.SearchReceipt",
+  "schema": {
+    "$defs": {
+      "Commitment": {
+        "additionalProperties": false,
+        "properties": {
+          "algorithm": {
+            "const": "HMAC-SHA-256",
+            "title": "Algorithm",
+            "type": "string"
+          },
+          "key_id": {
+            "maxLength": 128,
+            "minLength": 8,
+            "pattern": "^[A-Za-z0-9_.:-]+$",
+            "title": "Key Id",
+            "type": "string"
+          },
+          "value_b64": {
+            "maxLength": 44,
+            "minLength": 44,
+            "pattern": "^[A-Za-z0-9+/]{43}=$",
+            "title": "Value B64",
+            "type": "string"
+          }
+        },
+        "required": [
+          "algorithm",
+          "key_id",
+          "value_b64"
+        ],
+        "title": "Commitment",
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "schema_version": {
+        "const": "1.0",
+        "title": "Schema Version",
+        "type": "string"
+      },
+      "receipt_id": {
+        "format": "uuid",
+        "title": "Receipt Id",
+        "type": "string"
+      },
+      "route_authorization_ids": {
+        "items": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "maxItems": 4,
+        "minItems": 1,
+        "title": "Route Authorization Ids",
+        "type": "array"
+      },
+      "turn_id": {
+        "format": "uuid",
+        "title": "Turn Id",
+        "type": "string"
+      },
+      "mode": {
+        "enum": [
+          "controlled",
+          "experimental_multi_pass"
+        ],
+        "title": "Mode",
+        "type": "string"
+      },
+      "provider_id": {
+        "maxLength": 128,
+        "minLength": 1,
+        "title": "Provider Id",
+        "type": "string"
+      },
+      "provider_review_version": {
+        "maxLength": 128,
+        "minLength": 1,
+        "title": "Provider Review Version",
+        "type": "string"
+      },
+      "source_count": {
+        "maximum": 20,
+        "minimum": 0,
+        "title": "Source Count",
+        "type": "integer"
+      },
+      "citation_count": {
+        "maximum": 20,
+        "minimum": 0,
+        "title": "Citation Count",
+        "type": "integer"
+      },
+      "pass_count": {
+        "maximum": 4,
+        "minimum": 1,
+        "title": "Pass Count",
+        "type": "integer"
+      },
+      "request_commitment": {
+        "$ref": "#/$defs/Commitment"
+      },
+      "source_set_commitment": {
+        "$ref": "#/$defs/Commitment"
+      },
+      "result_commitment": {
+        "$ref": "#/$defs/Commitment"
+      },
+      "budget_reservation_ids": {
+        "items": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "maxItems": 4,
+        "minItems": 1,
+        "title": "Budget Reservation Ids",
+        "type": "array"
+      },
+      "budget_settlement_ids": {
+        "items": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "maxItems": 4,
+        "minItems": 1,
+        "title": "Budget Settlement Ids",
+        "type": "array"
+      },
+      "actual_cost_micro_sgd": {
+        "minimum": 0,
+        "title": "Actual Cost Micro Sgd",
+        "type": "integer"
+      },
+      "decision_code": {
+        "maxLength": 128,
+        "minLength": 1,
+        "title": "Decision Code",
+        "type": "string"
+      },
+      "occurred_at": {
+        "format": "date-time",
+        "title": "Occurred At",
+        "type": "string"
+      }
+    },
+    "required": [
+      "schema_version",
+      "receipt_id",
+      "route_authorization_ids",
+      "turn_id",
+      "mode",
+      "provider_id",
+      "provider_review_version",
+      "source_count",
+      "citation_count",
+      "pass_count",
+      "request_commitment",
+      "source_set_commitment",
+      "result_commitment",
+      "budget_reservation_ids",
+      "budget_settlement_ids",
+      "actual_cost_micro_sgd",
+      "decision_code",
+      "occurred_at"
+    ],
+    "title": "SearchReceipt",
+    "type": "object"
+  }
+}

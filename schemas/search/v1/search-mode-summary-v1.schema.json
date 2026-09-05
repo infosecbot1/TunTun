@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "schema_version": "1.0",
+  "model": "tuntun_contracts.search.SearchModeSummaryV1",
+  "schema": {
+    "additionalProperties": false,
+    "properties": {
+      "schema_version": {
+        "const": "1.0",
+        "title": "Schema Version",
+        "type": "string"
+      },
+      "web_mode": {
+        "enum": [
+          "controlled",
+          "no_web",
+          "experimental_multi_pass"
+        ],
+        "title": "Web Mode",
+        "type": "string"
+      },
+      "reason_code": {
+        "maxLength": 128,
+        "minLength": 1,
+        "title": "Reason Code",
+        "type": "string"
+      },
+      "controlled_available": {
+        "title": "Controlled Available",
+        "type": "boolean"
+      },
+      "experimental_available": {
+        "title": "Experimental Available",
+        "type": "boolean"
+      },
+      "source_cap": {
+        "maximum": 20,
+        "minimum": 0,
+        "title": "Source Cap",
+        "type": "integer"
+      },
+      "pass_cap": {
+        "maximum": 4,
+        "minimum": 0,
+        "title": "Pass Cap",
+        "type": "integer"
+      },
+      "experimental_expires_at": {
+        "anyOf": [
+          {
+            "format": "date-time",
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "title": "Experimental Expires At"
+      }
+    },
+    "required": [
+      "schema_version",
+      "web_mode",
+      "reason_code",
+      "controlled_available",
+      "experimental_available",
+      "source_cap",
+      "pass_cap",
+      "experimental_expires_at"
+    ],
+    "title": "SearchModeSummaryV1",
+    "type": "object"
+  }
+}

@@ -203,6 +203,10 @@ from tuntun_core.services.providers.route_authorization import (
     RouteAuthorizationService,
     SqlRoutePrerequisites,
 )
+from tuntun_core.services.search.route_authorization import (
+    SearchRouteConsentRevocationHandler,
+    SqlSearchRouteAuthorizations,
+)
 from tuntun_core.services.sessions.manager import SessionManager
 from tuntun_core.services.sessions.turn_coordinator import (
     OfflineActionRouterPort,
@@ -1711,6 +1715,7 @@ def _build_task1_identity_services(
     cloud_route_revocation = CloudRouteConsentRevocationHandler(
         _DiscardingCloudRouteRevocation(SqlProviderRouteAuthorityRevocation())
     )
+    search_route_revocation = SearchRouteConsentRevocationHandler(SqlSearchRouteAuthorizations())
     biometric_revocation = BiometricConsentRevocationHandler(identity_audit_ledger)
     consent_revocations = ConsentRevocationCascade(
         {
@@ -1719,6 +1724,7 @@ def _build_task1_identity_services(
             ConsentPurpose.CLOUD_STT: cloud_route_revocation,
             ConsentPurpose.CLOUD_REASONING: cloud_route_revocation,
             ConsentPurpose.CLOUD_TTS: cloud_route_revocation,
+            ConsentPurpose.WEB_SEARCH: search_route_revocation,
         },
         Task1ConsentRevocationAuditMapper(audit_commitments),
         identity_audit_ledger,
