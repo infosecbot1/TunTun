@@ -556,6 +556,15 @@ def test_identity_memory_read_views_reject_inconsistent_lifecycle_state() -> Non
     assert dtos.EnrollmentView.model_validate(
         {
             **payloads["EnrollmentView"],
+            "state": "approved",
+            "closed_at": _aware(600),
+            "next_reenrollment_reminder_at": None,
+            "biometric_hard_expires_at": None,
+        }
+    )
+    assert dtos.EnrollmentView.model_validate(
+        {
+            **payloads["EnrollmentView"],
             "state": "cancelled",
             "closed_at": _aware(600),
         }
@@ -581,7 +590,18 @@ def test_identity_memory_read_views_reject_inconsistent_lifecycle_state() -> Non
             **payloads["EnrollmentView"],
             "state": "approved",
             "closed_at": _aware(600),
+            "next_reenrollment_reminder_at": _aware(86_400),
             "biometric_hard_expires_at": None,
+        },
+    )
+    _assert_rejects_payload(
+        dtos.EnrollmentView,
+        {
+            **payloads["EnrollmentView"],
+            "state": "approved",
+            "closed_at": _aware(600),
+            "next_reenrollment_reminder_at": None,
+            "biometric_hard_expires_at": _aware(31_536_000),
         },
     )
     _assert_rejects_payload(

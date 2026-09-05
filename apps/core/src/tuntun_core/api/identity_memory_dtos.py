@@ -118,10 +118,17 @@ class EnrollmentView(IdentityMemoryOwnerApiModel):
             raise ValueError("active enrollment states must not carry a close time")
         if self.state in terminal_states and self.closed_at is None:
             raise ValueError("terminal enrollment states require a close time")
-        if self.state == "approved" and self.biometric_hard_expires_at is None:
-            raise ValueError("approved enrollment requires biometric hard expiry")
-        if self.state != "approved" and self.biometric_hard_expires_at is not None:
-            raise ValueError("only approved enrollment may carry biometric hard expiry")
+        child_schedule_values = (
+            self.next_reenrollment_reminder_at,
+            self.biometric_hard_expires_at,
+        )
+        if (
+            self.state == "approved"
+            and sum(value is not None for value in child_schedule_values) == 1
+        ):
+            raise ValueError("approved child enrollment requires a complete reenrollment schedule")
+        if self.state != "approved" and any(value is not None for value in child_schedule_values):
+            raise ValueError("only approved enrollment may carry a reenrollment schedule")
         if (
             self.state in {"approved", "cancelled"}
             and self.closed_at is not None
