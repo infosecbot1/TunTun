@@ -9,6 +9,7 @@ import {
   type OwnerApiMethod,
   type StepUpRequired,
 } from "../../../apps/admin/src/api/client";
+import type {components} from "../../../apps/admin/src/api/generated/admin-v1";
 
 const token = "t".repeat(43);
 const initialNonce = "n".repeat(43);
@@ -73,6 +74,14 @@ type UnsafeMutate = (
 ) => Promise<unknown>;
 type UnsafeDownload = (path: string, options?: unknown) => Promise<Uint8Array>;
 type RequestWithSignal = LoopbackTransportRequest & {signal: AbortSignal};
+type PasskeyRegistrationOptionsRequest =
+  components["schemas"]["tuntun_core.api.auth_dtos.PasskeyRegistrationOptionsRequest"];
+type OwnerCredentialCapability = PasskeyRegistrationOptionsRequest["capability"];
+const ownerCredentialCapabilities: readonly OwnerCredentialCapability[] = [
+  "owner_admin",
+  "adult_self_consent",
+  "profile_persona",
+];
 
 function loopbackRequest(
   request: Readonly<{
@@ -872,6 +881,89 @@ describe("TuntunClient", () => {
     ).rejects.toThrow("request body field is invalid");
     expect(proofs).toEqual([]);
     expect(calls).toEqual([]);
+  });
+
+  it("sends each generated passkey registration capability through signed transport", async () => {
+    for (const capability of ownerCredentialCapabilities) {
+      const calls: LoopbackTransportRequest[] = [];
+      const proofs: LoopbackProofInput[] = [];
+      const client = clientFor(
+        [
+          jsonResponse(
+            200,
+            {
+              public_key_options_json_b64: "b3B0aW9ucw==",
+              expires_at: "2026-09-05T00:00:00Z",
+            },
+            secondNonce,
+          ),
+        ],
+        calls,
+        proofs,
+      );
+      const mutate = client.mutate.bind(client) as unknown as UnsafeMutate;
+
+      await expect(
+        mutate(
+          "POST",
+          "/api/v1/credentials/passkeys/registration/options",
+          {body: {capability}},
+          async () => {
+            throw new Error("step-up should not be requested");
+          },
+        ),
+        capability,
+      ).resolves.toEqual({
+        public_key_options_json_b64: "b3B0aW9ucw==",
+        expires_at: "2026-09-05T00:00:00Z",
+      });
+
+      expect(calls, capability).toHaveLength(1);
+      expect(proofs, capability).toHaveLength(1);
+      expect(calls[0]).toMatchObject({
+        method: "POST",
+        url: `${baseOrigin}/api/v1/credentials/passkeys/registration/options`,
+      });
+      expect(decoder.decode(calls[0].body), capability).toBe(
+        `{"capability":"${capability}","idempotency_key":"${idempotencyKey}","step_up_grant_id":null}`,
+      );
+      expect(decoder.decode(proofs[0].body), capability).toBe(
+        decoder.decode(calls[0].body),
+      );
+    }
+  });
+
+  it("rejects malformed passkey registration capabilities before signing", async () => {
+    const invalidCapabilities = [
+      "",
+      "watchdog",
+      "owner_admin,profile_persona",
+      "owner_admin%2Cprofile_persona",
+      42,
+      true,
+      null,
+      ["owner_admin"],
+      {capability: "owner_admin"},
+    ];
+
+    for (const capability of invalidCapabilities) {
+      const calls: LoopbackTransportRequest[] = [];
+      const proofs: LoopbackProofInput[] = [];
+      const client = clientFor([], calls, proofs);
+      const mutate = client.mutate.bind(client) as unknown as UnsafeMutate;
+
+      await expect(
+        mutate(
+          "POST",
+          "/api/v1/credentials/passkeys/registration/options",
+          {body: {capability}},
+          async () => stepUpGrantId,
+        ),
+        JSON.stringify(capability),
+      ).rejects.toThrow("request body field is invalid: capability");
+      expect(proofs, JSON.stringify(capability)).toEqual([]);
+      expect(calls, JSON.stringify(capability)).toEqual([]);
+    }
   });
 
   it("limits raw GET to generated SSE and consumes one-time downloads boundedly", async () => {

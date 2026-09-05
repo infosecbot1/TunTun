@@ -246,7 +246,7 @@ const MUTATION_PAYLOAD_SPECS = {
   "POST /api/v1/credentials/passkeys/registration/options": {
     required: ["capability"],
     optional: [],
-    fields: {capability: "json_object"},
+    fields: {capability: "owner_credential_capability"},
   },
   "POST /api/v1/credentials/passkeys/registration/verify": {
     required: ["attestation"],
@@ -426,6 +426,12 @@ const MUTATION_PAYLOAD_SPECS = {
     fields: {exact_label: "bounded_text"},
   },
 } as const satisfies Record<RegisteredDirectMutationRouteKey | RegisteredStepUpMutationRouteKey, BodySpec>;
+
+const OWNER_CREDENTIAL_CAPABILITIES: ReadonlySet<unknown> = new Set([
+  "owner_admin",
+  "adult_self_consent",
+  "profile_persona",
+]);
 
 const OWNER_PATH_PARAMETER_RULE_LOOKUP: Partial<
   Record<OwnerApiPath, Readonly<Record<string, PathParameterRule>>>
@@ -625,6 +631,7 @@ type BodyFieldRule =
   | "date_time"
   | "json_object"
   | "memory_handle"
+  | "owner_credential_capability"
   | "pin"
   | "privacy_activation_reason"
   | "reenrollment_days"
@@ -1805,6 +1812,12 @@ function requireBodyField(rule: BodyFieldRule, key: string, value: unknown): voi
   }
   if (rule === "json_object") {
     if (!isPlainObject(value)) {
+      throw new TuntunClientProtocolError(`request body field is invalid: ${key}`);
+    }
+    return;
+  }
+  if (rule === "owner_credential_capability") {
+    if (!OWNER_CREDENTIAL_CAPABILITIES.has(value)) {
       throw new TuntunClientProtocolError(`request body field is invalid: ${key}`);
     }
     return;
