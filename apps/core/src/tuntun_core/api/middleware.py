@@ -12,9 +12,23 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 OwnerAccessMode = Literal["loopback", "lan_https"]
 
 _MAX_JSON_BODY_BYTES: Final = 1024 * 1024
+_MAX_REQUEST_MESSAGES: Final = 1024
 _SAFE_METHODS: Final = frozenset({"GET"})
 _ALLOWED_METHODS: Final = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE"})
 _FORBIDDEN_PROXY_HEADERS: Final = frozenset({b"forwarded", b"x-real-ip"})
+_FORBIDDEN_REQUEST_HEADERS: Final = frozenset(
+    {
+        b"keep-alive",
+        b"proxy-authenticate",
+        b"proxy-authorization",
+        b"proxy-connection",
+        b"te",
+        b"trailer",
+        b"upgrade",
+    }
+)
+_ALLOWED_CONNECTION_VALUES: Final = frozenset({b"close", b"keep-alive"})
+_STRIPPED_REQUEST_HEADERS: Final = frozenset({b"connection", b"transfer-encoding"})
 _WEBSOCKET_POLICY_CLOSE_CODE: Final = 1008
 _HTTP_RESPONSE_STATUS_MIN: Final = 200
 _HTTP_RESPONSE_STATUS_MAX: Final = 599
@@ -56,6 +70,13 @@ _MANAGED_RESPONSE_HEADERS: Final = frozenset(
 )
 _HEADER_NAME_OCTETS: Final = frozenset(b"!#$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyz")
 _HEADER_VALUE_CONTROL_OCTETS: Final = frozenset(range(0x20)) | frozenset({0x7F})
+_COOKIE_VALUE_OCTETS: Final = (
+    frozenset({0x21})
+    | frozenset(range(0x23, 0x2C))
+    | frozenset(range(0x2D, 0x3B))
+    | frozenset(range(0x3C, 0x5C))
+    | frozenset(range(0x5D, 0x7F))
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,6 +191,9 @@ class OwnerApiSecurityMiddleware:
         ):
             await _send_json_error(send, status=400, body=b'{"status":"invalid_transport"}')
             return
+        if not _request_headers_are_safe(headers) or not _request_target_is_canonical(scope):
+            await _send_json_error(send, status=400, body=b'{"status":"invalid_transport"}')
+            return
 
         host_values = _header_values(headers, b"host")
         if len(host_values) != 1 or not _constant_time_ascii_equal(
@@ -226,13 +250,20 @@ class OwnerApiSecurityMiddleware:
         owner_api_response = type(path) is str and (
             path == "/api/v1" or path.startswith("/api/v1/")
         )
+        app_scope = dict(scope)
+        app_scope["headers"] = [
+            (name, value) for name, value in headers if name not in _STRIPPED_REQUEST_HEADERS
+        ]
 
         response_rejected = False
         response_started = False
         response_closed = False
+        response_body_bytes = 0
+        response_declared_length = _DeclaredLength(present=False, value=0)
 
         async def protected_send(message: Message) -> None:
-            nonlocal response_closed, response_rejected, response_started
+            nonlocal response_body_bytes, response_closed, response_declared_length
+            nonlocal response_rejected, response_started
             if response_rejected:
                 return
             if type(message) is not dict:
@@ -253,12 +284,12 @@ class OwnerApiSecurityMiddleware:
                 ):
                     response_rejected = True
                     raise _UnsafeOwnerApiResponse()
-                protected_headers = _protected_response_headers(
+                protected_response = _protected_response_headers(
                     message.get("headers", []),
                     no_store=owner_api_response,
                     access_mode=self._config.access_mode,
                 )
-                if protected_headers is None:
+                if protected_response is None:
                     response_rejected = True
                     await _send_json_error(
                         send,
@@ -266,6 +297,7 @@ class OwnerApiSecurityMiddleware:
                         body=b'{"status":"unsafe_response"}',
                     )
                     return
+                protected_headers, response_declared_length = protected_response
                 response_started = True
                 await send(
                     {
@@ -284,6 +316,13 @@ class OwnerApiSecurityMiddleware:
                 if type(body) is not bytes or type(more_body) is not bool:
                     response_rejected = True
                     raise _PublishedOwnerApiResponseProtocolError()
+                next_body_bytes = response_body_bytes + len(body)
+                if response_declared_length.present and (
+                    next_body_bytes > response_declared_length.value
+                    or (not more_body and next_body_bytes != response_declared_length.value)
+                ):
+                    response_rejected = True
+                    raise _PublishedOwnerApiResponseProtocolError()
                 await send(
                     {
                         "type": "http.response.body",
@@ -291,6 +330,7 @@ class OwnerApiSecurityMiddleware:
                         "more_body": more_body,
                     }
                 )
+                response_body_bytes = next_body_bytes
                 if not more_body:
                     response_closed = True
                 return
@@ -298,7 +338,7 @@ class OwnerApiSecurityMiddleware:
             raise _published_or_unpublished_protocol_error(response_started)
 
         try:
-            await self._app(scope, replay_receive, protected_send)
+            await self._app(app_scope, replay_receive, protected_send)
         except _UnsafeOwnerApiResponse:
             await _send_json_error(
                 send,
@@ -326,6 +366,8 @@ class OwnerApiSecurityMiddleware:
                 body=b'{"status":"unsafe_response"}',
             )
             return
+        if response_started and not response_closed:
+            raise _PublishedOwnerApiResponseProtocolError()
 
     def _transport_is_allowed(self, scope: Scope) -> bool:
         required_scheme = "http" if self._config.access_mode == "loopback" else "https"
@@ -421,6 +463,48 @@ def _validated_headers(value: object) -> list[tuple[bytes, bytes]] | None:
     return validated
 
 
+def _request_headers_are_safe(headers: list[tuple[bytes, bytes]]) -> bool:
+    if any(name in _FORBIDDEN_REQUEST_HEADERS for name, _ in headers):
+        return False
+    connection_values = _header_values(headers, b"connection")
+    return len(connection_values) <= 1 and (
+        not connection_values
+        or connection_values[0].strip(b" ").lower() in _ALLOWED_CONNECTION_VALUES
+    )
+
+
+def _request_target_is_canonical(scope: Scope) -> bool:
+    path = scope.get("path")
+    raw_path = scope.get("raw_path")
+    root_path = scope.get("root_path", "")
+    query_string = scope.get("query_string", b"")
+    if (
+        type(path) is not str
+        or type(raw_path) is not bytes
+        or type(root_path) is not str
+        or root_path
+        or type(query_string) is not bytes
+    ):
+        return False
+    try:
+        encoded_path = path.encode("ascii")
+    except UnicodeEncodeError:
+        return False
+    if (
+        raw_path != encoded_path
+        or not path.startswith("/")
+        or "\\" in path
+        or "%" in path
+        or (path != "/" and path.endswith("/"))
+        or any(octet <= 0x20 or octet >= 0x7F for octet in raw_path)
+        or any(octet <= 0x20 or octet >= 0x7F for octet in query_string)
+        or b"#" in query_string
+    ):
+        return False
+    segments = path.split("/")[1:]
+    return path == "/" or not any(segment in {"", ".", ".."} for segment in segments)
+
+
 def _header_values(headers: list[tuple[bytes, bytes]], name: bytes) -> list[bytes]:
     return [value for header_name, value in headers if header_name == name]
 
@@ -487,6 +571,10 @@ async def _read_bounded_request(
     messages: list[Message] = []
     while True:
         message = await receive()
+        if type(message) is not dict:
+            return _BodyReadStatus.INVALID
+        if len(messages) >= _MAX_REQUEST_MESSAGES:
+            return _BodyReadStatus.INVALID
         message_type = message.get("type")
         if message_type == "http.disconnect":
             return _BodyReadStatus.DISCONNECTED
@@ -521,8 +609,9 @@ def _protected_response_headers(
     *,
     no_store: bool,
     access_mode: OwnerAccessMode,
-) -> list[tuple[bytes, bytes]] | None:
+) -> tuple[list[tuple[bytes, bytes]], _DeclaredLength] | None:
     retained: list[tuple[bytes, bytes]] = []
+    session_cookie_seen = False
     if type(value) is not list:
         return None
     for item in value:
@@ -538,11 +627,13 @@ def _protected_response_headers(
             return None
         if normalized_name == b"set-cookie":
             if (
-                not _header_value_has_no_controls(header_value)
+                session_cookie_seen
+                or not _header_value_has_no_controls(header_value)
                 or access_mode == "loopback"
                 or not _lan_cookie_is_hardened(header_value)
             ):
                 return None
+            session_cookie_seen = True
             retained.append((normalized_name, header_value))
             continue
         if normalized_name in _MANAGED_RESPONSE_HEADERS or normalized_name.startswith(
@@ -552,10 +643,13 @@ def _protected_response_headers(
         if not _header_value_has_no_controls(header_value):
             return None
         retained.append((normalized_name, header_value))
+    declared_length = _content_length(retained)
+    if declared_length is None:
+        return None
     retained.extend(_SECURITY_HEADERS)
     if no_store:
         retained.append(_NO_STORE_HEADER)
-    return retained
+    return retained, declared_length
 
 
 def _header_value_has_no_controls(value: bytes) -> bool:
@@ -576,6 +670,7 @@ def _lan_cookie_is_hardened(value: bytes) -> bool:
     if (
         cookie_name != _LAN_SESSION_COOKIE_NAME
         or not cookie_value
+        or any(ord(character) not in _COOKIE_VALUE_OCTETS for character in cookie_value)
         or any(ord(character) not in _HEADER_NAME_OCTETS for character in cookie_name)
     ):
         return False
@@ -595,14 +690,14 @@ def _lan_cookie_is_hardened(value: bytes) -> bool:
             continue
         name, attribute_value = part.split("=", 1)
         normalized_name = name.strip().lower()
-        normalized_value = attribute_value.strip().lower()
-        if not normalized_name or not normalized_value or normalized_name in seen_attributes:
+        stripped_value = attribute_value.strip()
+        if not normalized_name or not stripped_value or normalized_name in seen_attributes:
             return False
         seen_attributes.add(normalized_name)
-        attributes[normalized_name] = normalized_value
+        attributes[normalized_name] = stripped_value
     return (
         {"secure", "httponly"} <= flags
-        and attributes.get("samesite") == "strict"
+        and attributes.get("samesite", "").lower() == "strict"
         and attributes.get("path") == _LAN_SESSION_COOKIE_PATH
         and "domain" not in attributes
     )
