@@ -69,6 +69,12 @@ class AllowingTtsEvidenceVerifier:
             review_receipt_id=evidence.review_receipt_id,
             provenance_receipt_id=evidence.provenance_receipt_id,
             measured_at=evidence.measured_at,
+            purpose="cloud_tts",
+            provider=evidence.provider,
+            model=evidence.model,
+            provider_request_id=evidence.provider_request_id,
+            request_capture_sha256_b64=evidence.request_capture_sha256_b64,
+            response_capture_sha256_b64=evidence.pcm_capture_sha256_b64,
         )
 
 
@@ -112,6 +118,7 @@ def _cloud_evidence(**overrides: object) -> CloudRequestBoundTtsEvidence:
         "measured_at": datetime(2026, 8, 27, 12, tzinfo=UTC),
         "provider": "openai",
         "model": "tts-1",
+        "provider_request_id": "req_tts_capture_v1",
         "accounting_basis": "request_bound_exact",
         "binary_response_has_usage": False,
         "character_limit": 4_096,
@@ -122,6 +129,7 @@ def _cloud_evidence(**overrides: object) -> CloudRequestBoundTtsEvidence:
         "pcm_channels": 1,
         "pcm_interleaved": False,
         "pcm_container": "raw",
+        "request_capture_sha256_b64": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
         "pcm_capture_sha256_b64": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
     }
     values.update(overrides)
@@ -168,6 +176,19 @@ def test_tts_readiness_evidence_requires_explicit_reviewed_provenance() -> None:
         OfflineMacOSSayEvidence()  # type: ignore[call-arg]
 
 
+def test_cloud_tts_evidence_and_verifier_receipt_bind_capture_and_provider_request() -> None:
+    assert {
+        "provider_request_id",
+        "request_capture_sha256_b64",
+        "pcm_capture_sha256_b64",
+    } <= set(CloudRequestBoundTtsEvidence.__annotations__)
+    assert {
+        "provider_request_id",
+        "request_capture_sha256_b64",
+        "response_capture_sha256_b64",
+    } <= set(CloudActivationReceipt.__annotations__)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("cloud", "offline", "expected"),
@@ -190,7 +211,18 @@ async def test_family_voice_requires_one_verified_branch(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "tamper",
-    ("receipt_id", "review_receipt_id", "provenance_receipt_id", "measured_at"),
+    (
+        "receipt_id",
+        "review_receipt_id",
+        "provenance_receipt_id",
+        "measured_at",
+        "purpose",
+        "provider",
+        "model",
+        "provider_request_id",
+        "request_capture_sha256_b64",
+        "response_capture_sha256_b64",
+    ),
 )
 async def test_cloud_tts_verifier_receipt_must_bind_review_provenance_and_measurement(
     tamper: str,
@@ -198,15 +230,29 @@ async def test_cloud_tts_verifier_receipt_must_bind_review_provenance_and_measur
     evidence = _cloud_evidence()
     tampered = CloudActivationReceipt(
         receipt_id=UUID(int=0) if tamper == "receipt_id" else uuid4(),
-        review_receipt_id=uuid4()
-        if tamper == "review_receipt_id"
-        else evidence.review_receipt_id,
+        review_receipt_id=uuid4() if tamper == "review_receipt_id" else evidence.review_receipt_id,
         provenance_receipt_id=uuid4()
         if tamper == "provenance_receipt_id"
         else evidence.provenance_receipt_id,
         measured_at=evidence.measured_at + timedelta(seconds=1)
         if tamper == "measured_at"
         else evidence.measured_at,
+        purpose="cloud_stt" if tamper == "purpose" else "cloud_tts",
+        provider="other" if tamper == "provider" else evidence.provider,  # type: ignore[arg-type]
+        model="gpt-transcribe" if tamper == "model" else evidence.model,
+        provider_request_id="req_other"
+        if tamper == "provider_request_id"
+        else evidence.provider_request_id,
+        request_capture_sha256_b64=(
+            "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM="
+            if tamper == "request_capture_sha256_b64"
+            else evidence.request_capture_sha256_b64
+        ),
+        response_capture_sha256_b64=(
+            "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM="
+            if tamper == "response_capture_sha256_b64"
+            else evidence.pcm_capture_sha256_b64
+        ),
     )
     gate, readiness = _case(
         cloud=evidence,
@@ -257,6 +303,10 @@ async def test_cloud_tts_evidence_requires_exact_contract_limit(
 @pytest.mark.parametrize(
     ("cloud_failure", "bad_value"),
     (
+        ("provider_request_id", ""),
+        ("provider_request_id", "req with space"),
+        ("provider_request_id", "réq"),
+        ("provider_request_id", "r" * 129),
         ("response_format", "wav"),
         ("pcm_evidence_kind", "official_docs_only"),
         ("pcm_sample_format", "float32_le"),
@@ -267,8 +317,15 @@ async def test_cloud_tts_evidence_requires_exact_contract_limit(
         ("pcm_channels", True),
         ("pcm_interleaved", True),
         ("pcm_container", "wav"),
+        ("request_capture_sha256_b64", ""),
+        ("request_capture_sha256_b64", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+        (
+            "request_capture_sha256_b64",
+            "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQF=",
+        ),
         ("pcm_capture_sha256_b64", ""),
         ("pcm_capture_sha256_b64", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+        ("pcm_capture_sha256_b64", "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQF="),
     ),
 )
 async def test_cloud_tts_evidence_requires_exact_raw_pcm_capture_binding(

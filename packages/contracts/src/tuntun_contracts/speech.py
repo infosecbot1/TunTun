@@ -11,6 +11,8 @@ from pydantic import Field, ModelWrapValidatorHandler, field_validator, model_va
 from .base import Commitment, ContractModel
 from .provider import RouteAuthorization
 
+PCM16_MONO_WAV_HEADER_BYTES = 44
+
 
 class AudioFormat(ContractModel):
     sample_format: Literal["float32_le", "s16le"]

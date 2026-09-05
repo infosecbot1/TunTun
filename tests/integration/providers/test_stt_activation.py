@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from typing import Any, cast
 from uuid import UUID, uuid4
 
@@ -77,6 +77,12 @@ class AllowingSttEvidenceVerifier:
             review_receipt_id=evidence.review_receipt_id,
             provenance_receipt_id=evidence.provenance_receipt_id,
             measured_at=evidence.measured_at,
+            purpose=evidence.purpose,
+            provider=evidence.provider,
+            model=evidence.model,
+            provider_request_id=evidence.provider_request_id,
+            request_capture_sha256_b64=evidence.request_capture_sha256_b64,
+            response_capture_sha256_b64=evidence.response_capture_sha256_b64,
         )
 
 
@@ -166,6 +172,7 @@ def _cloud_stt_evidence(**overrides: object) -> CloudRequestBoundSttEvidence:
         "purpose": "cloud_stt",
         "endpoint_path": "/audio/transcriptions",
         "method": "POST",
+        "provider_request_id": "req_stt_capture_v1",
         "request_transport": "multipart/form-data",
         "request_file_container": "wav",
         "request_file_content_type": "audio/wav",
@@ -207,6 +214,19 @@ def test_stt_readiness_evidence_requires_explicit_reviewed_provenance() -> None:
         CloudRequestBoundSttEvidence()  # type: ignore[call-arg]
 
 
+def test_stt_evidence_and_verifier_receipt_bind_captures_and_provider_request() -> None:
+    assert {
+        "provider_request_id",
+        "request_capture_sha256_b64",
+        "response_capture_sha256_b64",
+    } <= set(CloudRequestBoundSttEvidence.__annotations__)
+    assert {
+        "provider_request_id",
+        "request_capture_sha256_b64",
+        "response_capture_sha256_b64",
+    } <= set(CloudActivationReceipt.__annotations__)
+
+
 @pytest.mark.asyncio
 async def test_cloud_stt_requires_verified_request_response_evidence() -> None:
     request = _request()
@@ -219,9 +239,65 @@ async def test_cloud_stt_requires_verified_request_response_evidence() -> None:
 
 
 @pytest.mark.asyncio
+async def test_cloud_stt_file_limit_includes_the_wav_header() -> None:
+    request = _request().model_copy(update={"audio_bytes": 8_388_565})
+    gate, readiness = _case(cloud=_cloud_stt_evidence())
+
+    with pytest.raises(RuntimeError, match="cloud_stt_unavailable"):
+        await gate.require_cloud_transcription(request)
+
+    assert readiness.withdrawn_reason == "cloud_stt_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_cloud_stt_accepts_exact_maximum_pcm_payload_below_file_limit() -> None:
+    request = _request().model_copy(update={"audio_bytes": 8_388_564})
+    gate, readiness = _case(cloud=_cloud_stt_evidence())
+
+    assert await gate.require_cloud_transcription(request) == "cloud_request_response_bound_exact"
+    assert readiness.stt_mode == "cloud_request_response_bound_exact"
+
+
+@pytest.mark.asyncio
+async def test_cloud_stt_withdraws_readiness_when_evidence_timezone_is_malformed() -> None:
+    class BrokenTimezone(tzinfo):
+        def utcoffset(self, value: datetime | None) -> timedelta | None:
+            del value
+            raise RuntimeError("broken timezone")
+
+        def dst(self, value: datetime | None) -> timedelta | None:
+            del value
+            return None
+
+        def tzname(self, value: datetime | None) -> str | None:
+            del value
+            return "broken"
+
+    request = _request()
+    measured_at = datetime(2026, 8, 27, 12, tzinfo=BrokenTimezone())
+    gate, readiness = _case(cloud=_cloud_stt_evidence(measured_at=measured_at))
+
+    with pytest.raises(RuntimeError, match="cloud_stt_unavailable"):
+        await gate.require_cloud_transcription(request)
+
+    assert readiness.withdrawn_reason == "cloud_stt_unavailable"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "tamper",
-    ("receipt_id", "review_receipt_id", "provenance_receipt_id", "measured_at"),
+    (
+        "receipt_id",
+        "review_receipt_id",
+        "provenance_receipt_id",
+        "measured_at",
+        "purpose",
+        "provider",
+        "model",
+        "provider_request_id",
+        "request_capture_sha256_b64",
+        "response_capture_sha256_b64",
+    ),
 )
 async def test_cloud_stt_verifier_receipt_must_bind_review_provenance_and_measurement(
     tamper: str,
@@ -230,15 +306,29 @@ async def test_cloud_stt_verifier_receipt_must_bind_review_provenance_and_measur
     evidence = _cloud_stt_evidence()
     tampered = CloudActivationReceipt(
         receipt_id=UUID(int=0) if tamper == "receipt_id" else uuid4(),
-        review_receipt_id=uuid4()
-        if tamper == "review_receipt_id"
-        else evidence.review_receipt_id,
+        review_receipt_id=uuid4() if tamper == "review_receipt_id" else evidence.review_receipt_id,
         provenance_receipt_id=uuid4()
         if tamper == "provenance_receipt_id"
         else evidence.provenance_receipt_id,
         measured_at=evidence.measured_at + timedelta(seconds=1)
         if tamper == "measured_at"
         else evidence.measured_at,
+        purpose="cloud_tts" if tamper == "purpose" else evidence.purpose,
+        provider="other" if tamper == "provider" else evidence.provider,  # type: ignore[arg-type]
+        model="tts-1" if tamper == "model" else evidence.model,
+        provider_request_id="req_other"
+        if tamper == "provider_request_id"
+        else evidence.provider_request_id,
+        request_capture_sha256_b64=(
+            "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM="
+            if tamper == "request_capture_sha256_b64"
+            else evidence.request_capture_sha256_b64
+        ),
+        response_capture_sha256_b64=(
+            "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM="
+            if tamper == "response_capture_sha256_b64"
+            else evidence.response_capture_sha256_b64
+        ),
     )
     gate, readiness = _case(
         cloud=evidence,
@@ -276,6 +366,10 @@ async def test_cloud_stt_remains_unavailable_without_authoritative_capture_verif
         ("purpose", "cloud_tts"),
         ("endpoint_path", "/audio/speech"),
         ("method", "GET"),
+        ("provider_request_id", ""),
+        ("provider_request_id", "req with space"),
+        ("provider_request_id", "réq"),
+        ("provider_request_id", "r" * 129),
         ("request_transport", "application/json"),
         ("request_file_container", "raw"),
         ("request_file_content_type", "application/octet-stream"),
@@ -309,8 +403,16 @@ async def test_cloud_stt_remains_unavailable_without_authoritative_capture_verif
         ("response_max_bytes", True),
         ("request_capture_sha256_b64", ""),
         ("request_capture_sha256_b64", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+        (
+            "request_capture_sha256_b64",
+            "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQF=",
+        ),
         ("response_capture_sha256_b64", ""),
         ("response_capture_sha256_b64", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+        (
+            "response_capture_sha256_b64",
+            "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgJ=",
+        ),
     ),
 )
 async def test_cloud_stt_evidence_requires_exact_openai_transcription_contract(

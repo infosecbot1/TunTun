@@ -12,7 +12,12 @@ from tuntun_contracts.base import ContractParseError, JSONValue, parse_bounded_j
 from tuntun_contracts.budget import MAX_AUDIO_MILLIS, SttUsageUnits
 from tuntun_contracts.commitments import commit_private
 from tuntun_contracts.provider import RouteConsumption
-from tuntun_contracts.speech import AudioFormat, AuthorizedTranscriptionRequest, TranscriptResult
+from tuntun_contracts.speech import (
+    PCM16_MONO_WAV_HEADER_BYTES,
+    AudioFormat,
+    AuthorizedTranscriptionRequest,
+    TranscriptResult,
+)
 from tuntun_core.adapters.openai.errors import translate_openai_error
 from tuntun_core.services.providers.attempts import TransientProviderError
 from tuntun_core.services.providers.gateway import ProviderUsageObservation
@@ -21,7 +26,6 @@ from openai import OpenAIError
 
 _MAX_TRANSCRIPTION_RESPONSE_BYTES = 1_048_576
 _MAX_AUDIO_BYTES = 8_388_608
-_WAV_HEADER_BYTES = 44
 _PCM16_BYTES_PER_SAMPLE = 2
 _STT_TIMEOUT_SECONDS = 30.0
 _TranscriptLanguage = Literal["en", "hi", "hinglish", "unknown"]
@@ -58,7 +62,7 @@ def require_openai_stt_source_format(value: AudioFormat) -> AudioFormat:
 def _build_pcm16_mono_wav(pcm: bytes) -> bytes:
     if type(pcm) is not bytes or not pcm or len(pcm) % _PCM16_BYTES_PER_SAMPLE:
         raise ValueError("stt audio payload invalid")
-    wav_size = _WAV_HEADER_BYTES + len(pcm)
+    wav_size = PCM16_MONO_WAV_HEADER_BYTES + len(pcm)
     if wav_size > _MAX_AUDIO_BYTES:
         raise ValueError("stt wav payload too large")
     riff_chunk_size = wav_size - 8
@@ -210,7 +214,7 @@ class OpenAITranscriber:
     ) -> None:
         if type(commitment_root) is not bytes or len(commitment_root) != 32:
             raise ValueError("OpenAI route commitment root must be 32 bytes")
-        if not hasattr(activation_gate, "require_cloud_transcription"):
+        if not callable(getattr(activation_gate, "require_cloud_transcription", None)):
             raise TypeError("openai_stt_activation_gate_required")
         self._client = client
         self._gateway = gateway

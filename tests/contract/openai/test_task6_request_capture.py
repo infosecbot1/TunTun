@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import AsyncIterator
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -199,6 +200,14 @@ def test_openai_transcriber_requires_activation_gate_at_construction() -> None:
             b"o" * 32,
             object(),
         )
+    with pytest.raises(TypeError, match="openai_stt_activation_gate_required"):
+        transcribe_module.OpenAITranscriber(
+            object(),
+            object(),
+            b"o" * 32,
+            object(),
+            SimpleNamespace(require_cloud_transcription=None),
+        )
 
 
 @pytest.mark.asyncio
@@ -265,7 +274,9 @@ def test_tts_request_requires_source_format_proof_before_network(
 
 def test_openai_tts_requires_explicit_source_format_at_construction() -> None:
     with pytest.raises(TypeError):
-        tts_module.OpenAITTS(object(), object(), b"o" * 32, object())
+        tts_module.OpenAITTS(  # type: ignore[call-arg]
+            object(), object(), b"o" * 32, object()
+        )
 
 
 def test_openai_tts_rejects_pcm_format_drift_at_construction_before_network() -> None:

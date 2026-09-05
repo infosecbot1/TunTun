@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, Protocol
 from uuid import UUID
 
-from tuntun_contracts.speech import AuthorizedTranscriptionRequest
+from tuntun_contracts.speech import PCM16_MONO_WAV_HEADER_BYTES, AuthorizedTranscriptionRequest
 
 
 @dataclass(frozen=True, slots=True)
@@ -16,6 +16,7 @@ class CloudRequestBoundTtsEvidence:
     measured_at: datetime
     provider: Literal["openai"]
     model: Literal["tts-1"]
+    provider_request_id: str
     accounting_basis: Literal["request_bound_exact"]
     binary_response_has_usage: bool
     character_limit: int
@@ -26,6 +27,7 @@ class CloudRequestBoundTtsEvidence:
     pcm_channels: int
     pcm_interleaved: bool
     pcm_container: Literal["raw"]
+    request_capture_sha256_b64: str
     pcm_capture_sha256_b64: str
 
 
@@ -39,6 +41,7 @@ class CloudRequestBoundSttEvidence:
     purpose: Literal["cloud_stt"]
     endpoint_path: Literal["/audio/transcriptions"]
     method: Literal["POST"]
+    provider_request_id: str
     request_transport: Literal["multipart/form-data"]
     request_file_container: Literal["wav"]
     request_file_content_type: Literal["audio/wav"]
@@ -74,6 +77,12 @@ class CloudActivationReceipt:
     review_receipt_id: UUID
     provenance_receipt_id: UUID
     measured_at: datetime
+    purpose: Literal["cloud_stt", "cloud_tts"]
+    provider: Literal["openai"]
+    model: Literal["gpt-transcribe", "tts-1"]
+    provider_request_id: str
+    request_capture_sha256_b64: str
+    response_capture_sha256_b64: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -213,20 +222,19 @@ class SttActivationGate:
         try:
             now = _trusted_now(self._clock)
             cloud = await self._cloud_probe.current_request_bound_receipt()
+            if _stt_cloud_ready(
+                cloud,
+                request,
+                self._cloud_verifier,
+                now,
+                self._max_age_seconds,
+            ):
+                self._readiness.set_stt_mode("cloud_request_response_bound_exact")
+                return "cloud_request_response_bound_exact"
         except Exception:
-            self._readiness.withdraw("cloud_stt_unavailable")
-            raise RuntimeError("cloud_stt_unavailable") from None
-        if _stt_cloud_ready(
-            cloud,
-            request,
-            self._cloud_verifier,
-            now,
-            self._max_age_seconds,
-        ):
-            self._readiness.set_stt_mode("cloud_request_response_bound_exact")
-            return "cloud_request_response_bound_exact"
+            pass
         self._readiness.withdraw("cloud_stt_unavailable")
-        raise RuntimeError("cloud_stt_unavailable")
+        raise RuntimeError("cloud_stt_unavailable") from None
 
 
 def _cloud_ready(
@@ -240,6 +248,7 @@ def _cloud_ready(
     if not (
         _exact_text(value.provider, "openai")
         and _exact_text(value.model, "tts-1")
+        and _provider_request_id(value.provider_request_id)
         and _exact_text(value.accounting_basis, "request_bound_exact")
         and value.binary_response_has_usage is False
         and type(value.character_limit) is int
@@ -253,6 +262,7 @@ def _cloud_ready(
         and value.pcm_channels == 1
         and value.pcm_interleaved is False
         and _exact_text(value.pcm_container, "raw")
+        and _nonzero_sha256_b64(value.request_capture_sha256_b64)
         and _nonzero_sha256_b64(value.pcm_capture_sha256_b64)
         and _fresh_from_measured_at(value, now, max_age_seconds)
     ):
@@ -261,7 +271,12 @@ def _cloud_ready(
         receipt = verifier.require_bound_receipt(value, now=now, max_age_seconds=max_age_seconds)
     except Exception:
         return False
-    return _valid_cloud_activation_receipt(receipt, value)
+    return _valid_cloud_activation_receipt(
+        receipt,
+        value,
+        purpose="cloud_tts",
+        response_capture_sha256_b64=value.pcm_capture_sha256_b64,
+    )
 
 
 def _stt_cloud_ready(
@@ -281,6 +296,7 @@ def _stt_cloud_ready(
         and _exact_text(value.purpose, "cloud_stt")
         and _exact_text(value.endpoint_path, "/audio/transcriptions")
         and _exact_text(value.method, "POST")
+        and _provider_request_id(value.provider_request_id)
         and _exact_text(value.request_transport, "multipart/form-data")
         and _exact_text(value.request_file_container, "wav")
         and _exact_text(value.request_file_content_type, "audio/wav")
@@ -322,7 +338,7 @@ def _stt_cloud_ready(
         and request.audio_format.channels == value.source_channels
         and request.audio_format.interleaved is value.source_interleaved
         and request.audio_format.channel_layout == value.source_channel_layout
-        and request.audio_bytes <= value.max_audio_bytes
+        and request.audio_bytes + PCM16_MONO_WAV_HEADER_BYTES <= value.max_audio_bytes
         and request.duration_ms <= value.max_audio_millis
         and len(request.language_hints) <= value.language_hints_max_count
         and _fresh_from_measured_at(value, now, max_age_seconds)
@@ -337,7 +353,12 @@ def _stt_cloud_ready(
         )
     except Exception:
         return False
-    return _valid_cloud_activation_receipt(receipt, value)
+    return _valid_cloud_activation_receipt(
+        receipt,
+        value,
+        purpose="cloud_stt",
+        response_capture_sha256_b64=value.response_capture_sha256_b64,
+    )
 
 
 def _offline_ready(value: object) -> bool:
@@ -400,7 +421,13 @@ def _fresh_from_measured_at(value: Any, now: datetime, max_age_seconds: int) -> 
     return measured_at <= now and now - measured_at <= timedelta(seconds=max_age_seconds)
 
 
-def _valid_cloud_activation_receipt(receipt: object, evidence: Any) -> bool:
+def _valid_cloud_activation_receipt(
+    receipt: object,
+    evidence: Any,
+    *,
+    purpose: Literal["cloud_stt", "cloud_tts"],
+    response_capture_sha256_b64: str,
+) -> bool:
     return (
         type(receipt) is CloudActivationReceipt
         and type(receipt.receipt_id) is UUID
@@ -409,6 +436,13 @@ def _valid_cloud_activation_receipt(receipt: object, evidence: Any) -> bool:
         and receipt.provenance_receipt_id == evidence.provenance_receipt_id
         and type(receipt.measured_at) is datetime
         and receipt.measured_at == evidence.measured_at
+        and _exact_text(receipt.purpose, purpose)
+        and _exact_text(receipt.provider, evidence.provider)
+        and _exact_text(receipt.model, evidence.model)
+        and _provider_request_id(receipt.provider_request_id)
+        and receipt.provider_request_id == evidence.provider_request_id
+        and receipt.request_capture_sha256_b64 == evidence.request_capture_sha256_b64
+        and receipt.response_capture_sha256_b64 == response_capture_sha256_b64
     )
 
 
@@ -450,7 +484,20 @@ def _nonzero_sha256_b64(value: str) -> bool:
         decoded = base64.b64decode(value, validate=True)
     except ValueError:
         return False
-    return len(decoded) == 32 and decoded != b"\x00" * 32
+    return (
+        len(decoded) == 32
+        and decoded != b"\x00" * 32
+        and base64.b64encode(decoded).decode("ascii") == value
+    )
+
+
+def _provider_request_id(value: object) -> bool:
+    return (
+        type(value) is str
+        and 1 <= len(value) <= 128
+        and value.isascii()
+        and all(0x21 <= ord(character) <= 0x7E for character in value)
+    )
 
 
 def _voice_id(value: str) -> bool:
