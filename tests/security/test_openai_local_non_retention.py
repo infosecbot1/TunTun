@@ -60,6 +60,15 @@ class _Clock:
         return datetime(2026, 8, 27, tzinfo=UTC)
 
 
+class _AllowingSttActivationGate:
+    async def require_cloud_transcription(
+        self,
+        request: AuthorizedTranscriptionRequest,
+    ) -> str:
+        del request
+        return "cloud_request_response_bound_exact"
+
+
 @pytest.mark.asyncio
 async def test_stt_rejects_chunk_type_and_capacity_before_extending_buffer() -> None:
     audio = b"RIFF" + b"0" * 16
@@ -82,7 +91,7 @@ async def test_stt_rejects_chunk_type_and_capacity_before_extending_buffer() -> 
         route=route,
     )
     gateway = RecordingSendGateway()
-    adapter = OpenAITranscriber(_Client(), gateway, ROOT, _Clock())
+    adapter = OpenAITranscriber(_Client(), gateway, ROOT, _Clock(), _AllowingSttActivationGate())
 
     async def hostile_audio():
         yield bytearray(audio)

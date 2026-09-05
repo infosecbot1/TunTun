@@ -15,6 +15,18 @@ from tuntun_core.adapters.openai.transcribe import (
 from tuntun_core.services.providers.gateway import ProviderUsageUnknownError
 
 
+class DenyingSttActivationGate:
+    def __init__(self) -> None:
+        self.requests: list[AuthorizedTranscriptionRequest] = []
+
+    async def require_cloud_transcription(
+        self,
+        request: AuthorizedTranscriptionRequest,
+    ) -> str:
+        self.requests.append(request)
+        raise RuntimeError("cloud_stt_unavailable")
+
+
 def _exact_phase1_stt_format() -> AudioFormat:
     return AudioFormat(
         sample_format="s16le",
@@ -162,6 +174,21 @@ async def test_transcriber_serializes_committed_pcm_as_real_wav_before_network(
 
     _assert_pcm16_mono_wav(_submitted_wav_bytes(case.sent_parameters), case.audio)
     assert case.request.audio_format == _exact_phase1_stt_format()
+
+
+@pytest.mark.asyncio
+async def test_transcriber_requires_activation_before_gateway_claim_or_network(
+    stt_accounting_case,
+) -> None:
+    activation_gate = DenyingSttActivationGate()
+    case = await stt_accounting_case(activation_gate=activation_gate)
+
+    with pytest.raises(RuntimeError, match="cloud_stt_unavailable"):
+        await case.invoke()
+
+    assert activation_gate.requests == [case.request]
+    assert case.gateway.calls == 0
+    assert case.sent_parameters == {}
 
 
 @pytest.mark.asyncio

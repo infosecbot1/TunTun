@@ -1,15 +1,24 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from uuid import UUID, uuid4
 
 import pytest
+from tuntun_contracts.base import Commitment, Sensitivity
+from tuntun_contracts.provider import RouteAuthorization
+from tuntun_contracts.speech import AudioFormat, AuthorizedTranscriptionRequest
 from tuntun_core.services.providers.tts_activation import (
+    CloudActivationReceipt,
     CloudRequestBoundSttEvidence,
+    CloudSttActivationEvidenceVerifier,
+    FailClosedCloudSttActivationEvidenceVerifier,
     SttActivationGate,
 )
+
+ROOT = b"o" * 32
+KEY_ID = "route-hmac-v1"
 
 
 class Probe:
@@ -35,20 +44,123 @@ class Readiness:
         self.family_private_beta_ready = False
 
 
-def _case(*, cloud: object | None = None) -> tuple[SttActivationGate, Readiness]:
+class FixedClock:
+    def __init__(self, now: datetime | None = None) -> None:
+        self._now = now or datetime(2026, 8, 27, 12, tzinfo=UTC)
+
+    def now(self) -> datetime:
+        return self._now
+
+
+class AllowingSttEvidenceVerifier:
+    def __init__(self) -> None:
+        self.requests: list[AuthorizedTranscriptionRequest] = []
+
+    def require_bound_receipt(
+        self,
+        evidence: CloudRequestBoundSttEvidence,
+        request: AuthorizedTranscriptionRequest,
+        *,
+        now: datetime,
+        max_age_seconds: int,
+    ) -> CloudActivationReceipt:
+        assert now == datetime(2026, 8, 27, 12, tzinfo=UTC)
+        assert max_age_seconds == 86_400
+        assert evidence.request_capture_sha256_b64
+        assert evidence.response_capture_sha256_b64
+        assert request.route.provider == evidence.provider
+        assert request.route.model == evidence.model
+        assert request.route.purpose == evidence.purpose
+        self.requests.append(request)
+        return CloudActivationReceipt(
+            receipt_id=uuid4(),
+            review_receipt_id=evidence.review_receipt_id,
+            provenance_receipt_id=evidence.provenance_receipt_id,
+            measured_at=evidence.measured_at,
+        )
+
+
+class TamperingSttEvidenceVerifier:
+    def __init__(self, receipt: CloudActivationReceipt) -> None:
+        self._receipt = receipt
+
+    def require_bound_receipt(
+        self,
+        evidence: CloudRequestBoundSttEvidence,
+        request: AuthorizedTranscriptionRequest,
+        *,
+        now: datetime,
+        max_age_seconds: int,
+    ) -> CloudActivationReceipt:
+        del evidence, request, now, max_age_seconds
+        return self._receipt
+
+
+def _case(
+    *,
+    cloud: object | None = None,
+    clock: FixedClock | None = None,
+    verifier: CloudSttActivationEvidenceVerifier | None = None,
+) -> tuple[SttActivationGate, Readiness]:
     readiness = Readiness()
-    gate = SttActivationGate(Probe(cloud), readiness)
+    gate = SttActivationGate(
+        Probe(cloud),
+        verifier or AllowingSttEvidenceVerifier(),
+        clock or FixedClock(),
+        readiness,
+    )
     return gate, readiness
+
+
+def _request() -> AuthorizedTranscriptionRequest:
+    commitment = Commitment(
+        algorithm="HMAC-SHA-256",
+        key_id=KEY_ID,
+        value_b64="A" * 43 + "=",
+    )
+    route = RouteAuthorization(
+        authorization_id=uuid4(),
+        request_id=uuid4(),
+        attempt_id=uuid4(),
+        purpose="cloud_stt",
+        household_id=uuid4(),
+        subject_id=uuid4(),
+        session_id=uuid4(),
+        turn_id=uuid4(),
+        provider="openai",
+        model="gpt-transcribe",
+        request_commitment=commitment,
+        max_input_bytes=8,
+        max_input_units=1_000,
+        privacy_receipt_id=uuid4(),
+        consent_receipt_ids=(uuid4(),),
+        budget_reservation_id=uuid4(),
+        maximum_sensitivity=Sensitivity.PERSONAL,
+        expires_at=datetime(2026, 8, 27, 12, 0, 30, tzinfo=UTC),
+    )
+    return AuthorizedTranscriptionRequest(
+        request_id=route.request_id,
+        turn_id=route.turn_id,
+        audio_format=AudioFormat(
+            sample_format="s16le",
+            sample_rate_hz=16_000,
+            channels=1,
+            interleaved=False,
+            channel_layout="mono",
+        ),
+        audio_commitment=commitment,
+        audio_bytes=8,
+        duration_ms=1_000,
+        language_hints=("en", "hi"),
+        route=route,
+    )
 
 
 def _cloud_stt_evidence(**overrides: object) -> CloudRequestBoundSttEvidence:
     values: dict[str, object] = {
         "review_receipt_id": uuid4(),
         "provenance_receipt_id": uuid4(),
-        "measured_at": datetime(2026, 8, 27, tzinfo=UTC),
-        "is_current": True,
-        "evidence_age_seconds": 0,
-        "max_age_seconds": 86_400,
+        "measured_at": datetime(2026, 8, 27, 12, tzinfo=UTC),
         "provider": "openai",
         "model": "gpt-transcribe",
         "purpose": "cloud_stt",
@@ -97,10 +209,62 @@ def test_stt_readiness_evidence_requires_explicit_reviewed_provenance() -> None:
 
 @pytest.mark.asyncio
 async def test_cloud_stt_requires_verified_request_response_evidence() -> None:
-    gate, readiness = _case(cloud=_cloud_stt_evidence())
+    request = _request()
+    verifier = AllowingSttEvidenceVerifier()
+    gate, readiness = _case(cloud=_cloud_stt_evidence(), verifier=verifier)
 
-    assert await gate.require_cloud_transcription() == "cloud_request_response_bound_exact"
+    assert await gate.require_cloud_transcription(request) == "cloud_request_response_bound_exact"
     assert readiness.stt_mode == "cloud_request_response_bound_exact"
+    assert verifier.requests == [request]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tamper",
+    ("receipt_id", "review_receipt_id", "provenance_receipt_id", "measured_at"),
+)
+async def test_cloud_stt_verifier_receipt_must_bind_review_provenance_and_measurement(
+    tamper: str,
+) -> None:
+    request = _request()
+    evidence = _cloud_stt_evidence()
+    tampered = CloudActivationReceipt(
+        receipt_id=UUID(int=0) if tamper == "receipt_id" else uuid4(),
+        review_receipt_id=uuid4()
+        if tamper == "review_receipt_id"
+        else evidence.review_receipt_id,
+        provenance_receipt_id=uuid4()
+        if tamper == "provenance_receipt_id"
+        else evidence.provenance_receipt_id,
+        measured_at=evidence.measured_at + timedelta(seconds=1)
+        if tamper == "measured_at"
+        else evidence.measured_at,
+    )
+    gate, readiness = _case(
+        cloud=evidence,
+        verifier=TamperingSttEvidenceVerifier(tampered),
+    )
+
+    with pytest.raises(RuntimeError, match="cloud_stt_unavailable"):
+        await gate.require_cloud_transcription(request)
+
+    assert not readiness.family_private_beta_ready
+    assert readiness.withdrawn_reason == "cloud_stt_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_cloud_stt_remains_unavailable_without_authoritative_capture_verifier() -> None:
+    request = _request()
+    gate, readiness = _case(
+        cloud=_cloud_stt_evidence(),
+        verifier=FailClosedCloudSttActivationEvidenceVerifier(),
+    )
+
+    with pytest.raises(RuntimeError, match="cloud_stt_unavailable"):
+        await gate.require_cloud_transcription(request)
+
+    assert not readiness.family_private_beta_ready
+    assert readiness.withdrawn_reason == "cloud_stt_unavailable"
 
 
 @pytest.mark.asyncio
@@ -153,10 +317,11 @@ async def test_cloud_stt_evidence_requires_exact_openai_transcription_contract(
     cloud_failure: str,
     bad_value: object,
 ) -> None:
+    request = _request()
     gate, readiness = _case(cloud=_mutated_evidence(cloud_failure, bad_value))
 
     with pytest.raises(RuntimeError, match="cloud_stt_unavailable"):
-        await gate.require_cloud_transcription()
+        await gate.require_cloud_transcription(request)
 
     assert not readiness.family_private_beta_ready
     assert readiness.withdrawn_reason == "cloud_stt_unavailable"
@@ -169,21 +334,17 @@ async def test_cloud_stt_evidence_requires_exact_openai_transcription_contract(
         ("review_receipt_id", UUID(int=0)),
         ("provenance_receipt_id", UUID(int=0)),
         ("measured_at", datetime(2026, 8, 27)),
-        ("is_current", False),
-        ("evidence_age_seconds", 86_401),
-        ("evidence_age_seconds", True),
-        ("max_age_seconds", 604_800),
-        ("max_age_seconds", True),
     ),
 )
 async def test_cloud_stt_evidence_requires_reviewed_current_provenance(
     cloud_failure: str,
     bad_value: object,
 ) -> None:
+    request = _request()
     gate, readiness = _case(cloud=_mutated_evidence(cloud_failure, bad_value))
 
     with pytest.raises(RuntimeError, match="cloud_stt_unavailable"):
-        await gate.require_cloud_transcription()
+        await gate.require_cloud_transcription(request)
 
     assert not readiness.family_private_beta_ready
     assert readiness.withdrawn_reason == "cloud_stt_unavailable"
@@ -191,10 +352,46 @@ async def test_cloud_stt_evidence_requires_reviewed_current_provenance(
 
 @pytest.mark.asyncio
 async def test_legacy_or_wrong_family_evidence_cannot_activate_cloud_stt() -> None:
+    request = _request()
     gate, readiness = _case(cloud=object())
 
     with pytest.raises(RuntimeError, match="cloud_stt_unavailable"):
-        await gate.require_cloud_transcription()
+        await gate.require_cloud_transcription(request)
 
     assert not readiness.family_private_beta_ready
     assert readiness.withdrawn_reason == "cloud_stt_unavailable"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "measured_at",
+    (
+        datetime(2026, 8, 26, 11, 59, 59, tzinfo=UTC),
+        datetime(2026, 8, 27, 12, 0, 1, tzinfo=UTC),
+    ),
+)
+async def test_cloud_stt_freshness_is_derived_from_trusted_clock(
+    measured_at: datetime,
+) -> None:
+    request = _request()
+    gate, readiness = _case(cloud=_cloud_stt_evidence(measured_at=measured_at))
+
+    with pytest.raises(RuntimeError, match="cloud_stt_unavailable"):
+        await gate.require_cloud_transcription(request)
+
+    assert not readiness.family_private_beta_ready
+    assert readiness.withdrawn_reason == "cloud_stt_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_cloud_stt_rejects_untrusted_clock_before_verifier() -> None:
+    request = _request()
+    gate, readiness = _case(
+        cloud=_cloud_stt_evidence(),
+        clock=FixedClock(datetime(2026, 8, 27, 12) + timedelta(seconds=1)),
+    )
+
+    with pytest.raises(RuntimeError, match="cloud_stt_unavailable"):
+        await gate.require_cloud_transcription(request)
+
+    assert not readiness.family_private_beta_ready

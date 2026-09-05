@@ -10,6 +10,7 @@ import pytest
 from tuntun_contracts.provider import SanitizedProviderMessage
 from tuntun_contracts.speech import AudioFormat
 from tuntun_core.adapters.openai import client as client_module
+from tuntun_core.adapters.openai import transcribe as transcribe_module
 from tuntun_core.adapters.openai import tts as tts_module
 from tuntun_core.adapters.openai.errors import translate_openai_error
 from tuntun_core.services.providers.output_validator import AssistantTurn
@@ -188,6 +189,16 @@ def test_reasoning_wire_serializes_store_false_no_tools_and_standard_tier() -> N
         }
         & set(payload)
     )
+
+
+def test_openai_transcriber_requires_activation_gate_at_construction() -> None:
+    with pytest.raises(TypeError):
+        transcribe_module.OpenAITranscriber(  # type: ignore[call-arg]
+            object(),
+            object(),
+            b"o" * 32,
+            object(),
+        )
 
 
 @pytest.mark.asyncio

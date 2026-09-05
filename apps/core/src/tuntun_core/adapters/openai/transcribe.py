@@ -200,13 +200,23 @@ async def _read_bounded_provider_body(response: Any) -> _BoundedProviderBody:
 
 
 class OpenAITranscriber:
-    def __init__(self, client: Any, gateway: Any, commitment_root: bytes, clock: Any) -> None:
+    def __init__(
+        self,
+        client: Any,
+        gateway: Any,
+        commitment_root: bytes,
+        clock: Any,
+        activation_gate: Any,
+    ) -> None:
         if type(commitment_root) is not bytes or len(commitment_root) != 32:
             raise ValueError("OpenAI route commitment root must be 32 bytes")
+        if not hasattr(activation_gate, "require_cloud_transcription"):
+            raise TypeError("openai_stt_activation_gate_required")
         self._client = client
         self._gateway = gateway
         self._root = commitment_root
         self._clock = clock
+        self._activation_gate = activation_gate
         self.peak_audio_buffer_bytes = 0
 
     async def transcribe(
@@ -223,6 +233,7 @@ class OpenAITranscriber:
         ):
             raise PermissionError("openai_transcription_route_required")
         require_openai_stt_source_format(request.audio_format)
+        await self._activation_gate.require_cloud_transcription(request)
         audio_bytes = await self._buffer_audio(request, audio)
         expected = commit_private(
             self._root,

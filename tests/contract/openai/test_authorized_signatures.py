@@ -21,6 +21,10 @@ def test_openai_adapters_expose_only_frozen_authorized_contracts() -> None:
     assert not hasattr(OpenAITTS, "synthesize_segment")
     for adapter in (OpenAITranscriber, OpenAISol, OpenAITTS):
         assert "gateway" in inspect.signature(adapter.__init__).parameters
+    transcriber_activation = inspect.signature(OpenAITranscriber.__init__).parameters[
+        "activation_gate"
+    ]
+    assert transcriber_activation.default is inspect.Parameter.empty
 
 
 @pytest.mark.asyncio

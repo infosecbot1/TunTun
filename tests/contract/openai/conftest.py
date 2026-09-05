@@ -332,6 +332,18 @@ class RecordingSendGateway:
         return GatewayResult(value=value, provider_usage_receipt_id=self.receipt_id)
 
 
+class AllowingSttActivationGate:
+    def __init__(self) -> None:
+        self.requests: list[AuthorizedTranscriptionRequest] = []
+
+    async def require_cloud_transcription(
+        self,
+        request: AuthorizedTranscriptionRequest,
+    ) -> str:
+        self.requests.append(request)
+        return "cloud_request_response_bound_exact"
+
+
 class SttAccountingCase:
     def __init__(
         self,
@@ -340,6 +352,7 @@ class SttAccountingCase:
         raw: FakeTranscriptionRaw,
         audio: bytes,
         reserved_audio_millis: int,
+        activation_gate: Any | None = None,
     ) -> None:
         self.gateway = RecordingSendGateway()
         self.client = FakeTranscriptionClient(raw)
@@ -368,7 +381,14 @@ class SttAccountingCase:
             language_hints=("en", "hi"),
             route=self.route,
         )
-        self.adapter = OpenAITranscriber(self.client, self.gateway, ROOT, FixedClock())
+        self.activation_gate = activation_gate or AllowingSttActivationGate()
+        self.adapter = OpenAITranscriber(
+            self.client,
+            self.gateway,
+            ROOT,
+            FixedClock(),
+            self.activation_gate,
+        )
         self.audio = audio
         self.body = body
 
@@ -409,6 +429,7 @@ def stt_accounting_case():
         response_transport: str | None = None,
         response_bytes: int | None = None,
         chunk_bytes: int = 65_536,
+        activation_gate: Any | None = None,
     ) -> SttAccountingCase:
         payload: dict[str, object] = {
             "text": "ok",
@@ -450,6 +471,7 @@ def stt_accounting_case():
             raw=FakeTranscriptionRaw(headers=headers, chunks=chunks),
             audio=audio,
             reserved_audio_millis=reserved_audio_millis,
+            activation_gate=activation_gate,
         )
 
     return create
