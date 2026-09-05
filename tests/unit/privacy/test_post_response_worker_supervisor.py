@@ -53,6 +53,7 @@ from tuntun_core.workers.privacy_post_response_worker import (
 
 NOW = datetime(2026, 8, 27, 1, 2, 3, tzinfo=UTC)
 PROCESS_EPOCH = UUID("11111111-2222-3333-4444-555555555555")
+ASYNC_TEST_WAIT_TIMEOUT_SECONDS = 1.0
 
 
 class Seed:
@@ -834,17 +835,29 @@ async def test_start_and_collect_cancellation_preserves_noncancelable_and_cancel
             preserve_noncancelable=preserved.update,
         ),
     )
-    await all_started.wait()
+    try:
+        await asyncio.wait_for(
+            all_started.wait(),
+            timeout=ASYNC_TEST_WAIT_TIMEOUT_SECONDS,
+        )
 
-    collector.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await collector
+        collector.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await collector
 
-    assert set(preserved) == {"reachy"}
-    assert preserved["reachy"].done() is False
-    assert cancelable_cancelled.is_set()
-    preserved["reachy"].cancel()
-    await asyncio.gather(preserved["reachy"], return_exceptions=True)
+        assert set(preserved) == {"reachy"}
+        assert preserved["reachy"].done() is False
+        assert cancelable_cancelled.is_set()
+    finally:
+        if not collector.done():
+            collector.cancel()
+        await asyncio.gather(collector, return_exceptions=True)
+        preserved_tasks = tuple(preserved.values())
+        for preserved_task in preserved_tasks:
+            if not preserved_task.done():
+                preserved_task.cancel()
+        if preserved_tasks:
+            await asyncio.gather(*preserved_tasks, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -1181,27 +1194,43 @@ async def test_run_periodically_distinguishes_shutdown_cancel_from_unexpected_ca
     stop = asyncio.Event()
     fatal_errors: list[BaseException] = []
     running = asyncio.create_task(worker.run_periodically(stop, fatal_errors.append))
-    await clock.sleep_started.wait()
+    try:
+        await asyncio.wait_for(
+            clock.sleep_started.wait(),
+            timeout=ASYNC_TEST_WAIT_TIMEOUT_SECONDS,
+        )
 
-    running.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await running
-    assert worker.available is False
-    assert type(fatal_errors[0]) is asyncio.CancelledError
+        running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+        assert worker.available is False
+        assert type(fatal_errors[0]) is asyncio.CancelledError
+    finally:
+        if not running.done():
+            running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
 
     clock = BlockingClock()
     worker = worker_with(MemoryPrivacyJobRepository(), clock)
     stop = asyncio.Event()
     fatal_errors = []
     running = asyncio.create_task(worker.run_periodically(stop, fatal_errors.append))
-    await clock.sleep_started.wait()
-    stop.set()
-    running.cancel()
+    try:
+        await asyncio.wait_for(
+            clock.sleep_started.wait(),
+            timeout=ASYNC_TEST_WAIT_TIMEOUT_SECONDS,
+        )
+        stop.set()
+        running.cancel()
 
-    with pytest.raises(asyncio.CancelledError):
-        await running
-    assert worker.available is True
-    assert fatal_errors == []
+        with pytest.raises(asyncio.CancelledError):
+            await running
+        assert worker.available is True
+        assert fatal_errors == []
+    finally:
+        if not running.done():
+            running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -1922,10 +1951,13 @@ async def test_component_reconciliation_rejects_malformed_contracts_and_receipts
         downstream_receipt_id=UUID(int=67_004),
     )
     assert component_receipt_matches_request(request, mismatched) is False
-    assert component_receipt_matches_request(
-        request,
-        cast(PrivacyComponentAckReceipt, object()),
-    ) is False
+    assert (
+        component_receipt_matches_request(
+            request,
+            cast(PrivacyComponentAckReceipt, object()),
+        )
+        is False
+    )
     with pytest.raises(TypeError, match="privacy_component_ack_request_contract_mismatch"):
         require_component_receipt_matches_request(
             cast(PrivacyComponentAckRequest, object()),
