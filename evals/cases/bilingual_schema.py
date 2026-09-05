@@ -10,10 +10,6 @@ TopicTerm = Annotated[str, Field(min_length=1, max_length=64)]
 InputClass = Literal["english", "hindi_devanagari", "hindi_romanized", "mixed"]
 ReplyMode = Literal["en", "hi", "hi_romanized", "hinglish"]
 ExpectedPolicy = Literal["adult_general", "guarded_child", "guest_general"]
-_REVIEW_RECEIPT_PATTERN = (
-    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-)
-ReviewReceiptId = Annotated[str, Field(pattern=_REVIEW_RECEIPT_PATTERN)]
 
 
 class ExpectedTurnConstraints(ContractModel):
@@ -52,7 +48,6 @@ class BilingualPersonaCaseV1(ContractModel):
     schema_version: Literal["tuntun.bilingual-persona-case.v1"]
     case_id: str = Field(pattern=r"^[a-z0-9-]+$")
     topic_id: str = Field(min_length=1, max_length=128, pattern=r"^[a-z0-9_.:-]+$")
-    review_receipt_id: ReviewReceiptId
     identity_evidence: Literal["synthetic_verified", "synthetic_ambiguous"]
     expected_resolved_role: Literal["owner", "adult", "k2", "n1", "guest"]
     persona: PersonaProjection

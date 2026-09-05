@@ -73,18 +73,38 @@ def production_gate_readiness(
     bilingual_corpus_path: str | Path,
     child_safety_corpus_path: str | Path,
     calibration_corpus_path: str | Path,
+    corpus_manifest_path: str | Path | None = None,
 ) -> VerificationDecision:
+    manifest_path = (
+        Path(corpus_manifest_path)
+        if corpus_manifest_path is not None
+        else Path(bilingual_corpus_path).with_name("corpus-manifest-v1.json")
+    )
     paths = {
         "model lock": Path(model_lock_path),
         "bilingual corpus": Path(bilingual_corpus_path),
         "child-safety corpus": Path(child_safety_corpus_path),
         "evaluator calibration corpus": Path(calibration_corpus_path),
+        "corpus manifest": manifest_path,
     }
     missing = [label for label, path in paths.items() if not path.exists()]
     if missing:
         return VerificationDecision(
             False,
             f"NO-GO: missing reviewed/provisioned {', '.join(missing)}",
+        )
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception as error:
+        return VerificationDecision(False, f"NO-GO: corpus manifest unreadable: {error}")
+    if (
+        not isinstance(manifest, Mapping)
+        or manifest.get("review_status") != "reviewed_source_corpus"
+        or manifest.get("production_eligible") is not True
+    ):
+        return VerificationDecision(
+            False,
+            "NO-GO: synthetic fixture corpus is production-ineligible",
         )
     try:
         from evals.cases.build_bilingual_family import build_cases

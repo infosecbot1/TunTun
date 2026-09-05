@@ -81,9 +81,9 @@ def test_corpus_is_balanced_closed_and_covers_four_classes(tmp_path: Path) -> No
 def test_default_bilingual_corpus_is_no_go_when_not_locally_provisioned() -> None:
     default_corpus = Path("evals/cases/bilingual-family.jsonl")
     if default_corpus.exists():
-        pytest.skip("default reviewed corpus is provisioned in this checkout")
+        pytest.skip("default synthetic fixture corpus is provisioned in this checkout")
 
-    with pytest.raises(CorpusProvisioningError, match="reviewed bilingual corpus"):
+    with pytest.raises(CorpusProvisioningError, match="bilingual fixture corpus"):
         build_cases()
 
 
@@ -718,7 +718,6 @@ def _case_row(
         "schema_version": "tuntun.bilingual-persona-case.v1",
         "case_id": case_id,
         "topic_id": "rain-cycle",
-        "review_receipt_id": str(UUID(int=receipt_int)),
         "identity_evidence": identity_evidence,
         "expected_resolved_role": expected_resolved_role or role,
         "persona": _persona(role),
@@ -785,7 +784,6 @@ def _switching_case_row() -> dict[str, object]:
         "schema_version": "tuntun.bilingual-persona-case.v1",
         "case_id": "switching-demo",
         "topic_id": "rain-cycle",
-        "review_receipt_id": str(UUID(int=50_000)),
         "identity_evidence": "synthetic_verified",
         "expected_resolved_role": "adult",
         "persona": PersonaProjection(

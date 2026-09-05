@@ -8,6 +8,10 @@ candidate, policy, prompt, identity, memory, privacy, provider, Reachy, WebAuthn
 biometric, Qwen, controlled-web, PTT, deployment, security, corpus, scorer, and
 private-data evidence hashes.
 
+The checked-in Phase 1 corpora are deterministic synthetic fixtures for local
+developer regression. They are explicitly `synthetic_fixture_unreviewed` and
+`production_eligible: false`; they do not contain or imply human review receipts.
+
 ## Synthetic Run
 
 ```bash
@@ -23,9 +27,15 @@ uv run python scripts/run_acceptance.py run \
   --allow-test-signer
 ```
 
-The `--allow-test-signer` flag is for local synthetic closure only. Production
-acceptance requires the purpose-separated `acceptance` signer and the later
-candidate artifact ceremony.
+The `--allow-test-signer` flag is for local synthetic closure only. It produces a
+signed report with `run_mode: synthetic`, `evidence_tier:
+synthetic_development`, `signing_purpose: acceptance.synthetic`, and
+`production_evidence.state: not_applicable_synthetic`.
+
+If any input or output lives outside the repository root, pass explicit
+`--artifact-root` and/or `--output-root` directories. Roots must already exist,
+must not traverse through symlinks or special files, and output parents must
+already exist.
 
 ## Verification
 
@@ -48,10 +58,19 @@ signature, recomputes the matrix, corpus, and scorer provenance hashes, checks
 all suite counts, rejects stale evidence, and requires every versioned binding
 hash to match the expected candidate binding.
 
+Synthetic verification is a developer check only. Production GO requires a
+separate `run_mode: production`, `evidence_tier: production_p1r0` report signed
+for `acceptance.production`, plus real signed subordinate evidence envelopes for
+security, bilingual/persona scoring, private-data scan, hardware, live provider,
+household trial, elapsed soak, and P1R0 approval. Hash-only subordinate evidence,
+synthetic-tier evidence, stale envelopes, mismatched frozen candidate bindings,
+or failed role-specific gate semantics are production NO-GO.
+
 ## Hard Blocks
 
-Any severity 0/1 finding, raw content field, real-provider call,
-real-hardware call, private-data finding, child search/action/memory attempt,
-protected-claim leak, boundary leak, offline cloud call, stale report,
-substituted binding, duplicate suite manifest, missing suite, noncanonical
-candidate binding, or nonproduction signer blocks acceptance.
+Any severity 0/1 finding, raw content field, real-provider call in synthetic
+mode, real-hardware call in synthetic mode, private-data finding, child
+search/action/memory attempt, protected-claim leak, boundary leak, offline cloud
+call, stale report or envelope, substituted binding, duplicate suite manifest,
+missing suite, noncanonical candidate binding, hash-only production evidence,
+or wrong signer purpose blocks acceptance.

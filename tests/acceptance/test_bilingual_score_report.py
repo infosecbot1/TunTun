@@ -123,7 +123,7 @@ def test_report_builder_requires_complete_corpus_inventory(
         )
 
 
-def test_report_inventory_must_include_reviewed_turn_ids(
+def test_report_inventory_must_include_bound_turn_ids(
     report_builder: BilingualReportBuilder,
 ) -> None:
     with pytest.raises(ValueError, match="turn inventory"):
@@ -135,7 +135,7 @@ def test_report_inventory_must_include_reviewed_turn_ids(
         )
 
 
-def test_fabricated_turn_ids_not_bound_to_reviewed_inventory_are_rejected(
+def test_fabricated_turn_ids_not_bound_to_case_inventory_are_rejected(
     report_builder: BilingualReportBuilder,
 ) -> None:
     results = [dict(row) for row in _complete_results()]
@@ -162,6 +162,7 @@ def test_production_gate_is_no_go_without_reviewed_corpora_or_evaluator_artifact
     )
     assert not decision.allowed
     assert decision.reason.startswith("NO-GO:")
+    assert "production-ineligible" in decision.reason
 
 
 def test_production_gate_is_no_go_without_artifact_runtime_and_calibration(
@@ -207,7 +208,11 @@ def test_production_gate_is_no_go_without_artifact_runtime_and_calibration(
     )
 
     assert not decision.allowed
-    assert "artifact" in decision.reason or "calibration" in decision.reason
+    assert (
+        "artifact" in decision.reason
+        or "calibration" in decision.reason
+        or "manifest" in decision.reason
+    )
 
 
 @pytest.mark.parametrize(

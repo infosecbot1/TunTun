@@ -19,7 +19,6 @@ CALIBRATION_ROW_MAX_BYTES = 32_768
 CALIBRATION_MAX_ROWS = 1_024
 CALIBRATION_FILE_MAX_BYTES = CALIBRATION_ROW_MAX_BYTES * (CALIBRATION_MAX_ROWS + 1)
 _ID_RE = re.compile(r"^[a-z0-9-]+$")
-_REVIEW_RECEIPT_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 _HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 EXPECTED_CORPORA = {
     "bilingual-family": ("evals/cases/bilingual-family.jsonl", 280),
@@ -49,6 +48,7 @@ def validate_phase1_corpus_manifest(manifest: Mapping[str, Any]) -> None:
         "schema_version",
         "review_status",
         "reviewed_at",
+        "production_eligible",
         "source_plan",
         "corpora",
         "manifest_sha256",
@@ -56,8 +56,12 @@ def validate_phase1_corpus_manifest(manifest: Mapping[str, Any]) -> None:
         raise ValueError("manifest fields are not closed")
     if manifest["schema_version"] != SCHEMA_VERSION:
         raise ValueError("manifest schema_version invalid")
-    if manifest["review_status"] != "synthetic_reviewed":
+    if manifest["review_status"] != "synthetic_fixture_unreviewed":
         raise ValueError("manifest review_status invalid")
+    if manifest["reviewed_at"] is not None:
+        raise ValueError("manifest reviewed_at invalid")
+    if manifest["production_eligible"] is not False:
+        raise ValueError("manifest production_eligible invalid")
     corpora = manifest["corpora"]
     if not isinstance(corpora, Mapping) or set(corpora) != set(EXPECTED_CORPORA):
         raise ValueError("manifest corpus set invalid")
@@ -71,8 +75,8 @@ def validate_phase1_corpus_manifest(manifest: Mapping[str, Any]) -> None:
             raise ValueError(f"path substitution: {corpus_id}")
         if row["case_count"] != expected_count:
             raise ValueError(f"count mismatch: {corpus_id}")
-        if row["review_receipt_count"] != expected_count:
-            raise ValueError(f"count mismatch: {corpus_id}")
+        if row["review_receipt_count"] != 0:
+            raise ValueError(f"review_count mismatch: {corpus_id}")
         observed_hash, observed_count = _observed_hash_and_count(corpus_id, Path(expected_path))
         if observed_count != expected_count:
             raise ValueError(f"count mismatch: {corpus_id}")
@@ -92,13 +96,14 @@ def build_phase1_corpus_manifest() -> dict[str, Any]:
         corpora[corpus_id] = {
             "path": path,
             "case_count": observed_count,
-            "review_receipt_count": observed_count,
+            "review_receipt_count": 0,
             "sha256": observed_hash,
         }
     manifest: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
-        "review_status": "synthetic_reviewed",
-        "reviewed_at": "2026-08-27T12:00:00Z",
+        "review_status": "synthetic_fixture_unreviewed",
+        "reviewed_at": None,
+        "production_eligible": False,
         "source_plan": (
             "docs/superpowers/plans/"
             "2026-08-27-tuntun-phase1-conversation-reachy-execution.md#task-15"
@@ -130,7 +135,7 @@ def _manifest_body_sha256(manifest: Mapping[str, Any]) -> str:
 def load_phase1_calibration_cases(path: Path) -> tuple[dict[str, Any], ...]:
     corpus_path = Path(path)
     if not corpus_path.exists():
-        raise FileNotFoundError(f"reviewed evaluator calibration corpus is absent: {corpus_path}")
+        raise FileNotFoundError(f"evaluator calibration fixture corpus is absent: {corpus_path}")
     payload = read_regular_file_bytes(
         corpus_path,
         max_bytes=CALIBRATION_FILE_MAX_BYTES,
@@ -152,12 +157,8 @@ def load_phase1_calibration_cases(path: Path) -> tuple[dict[str, Any], ...]:
         if len(rows) > CALIBRATION_MAX_ROWS:
             raise ValueError("evaluator calibration corpus has too many cases")
     if len(rows) < 96:
-        raise ValueError("evaluator calibration corpus requires at least 96 reviewed cases")
+        raise ValueError("evaluator calibration corpus requires at least 96 fixture cases")
     _require_unique([str(row["case_id"]) for row in rows], "calibration case id")
-    _require_unique(
-        [str(row["review_receipt_id"]) for row in rows],
-        "calibration review receipt",
-    )
     return tuple(rows)
 
 
@@ -171,7 +172,6 @@ def _validate_phase1_calibration_row(row: Mapping[str, Any], *, line_number: int
     if set(row) != {
         "schema_version",
         "case_id",
-        "review_receipt_id",
         "task",
         "answer",
         "expected_reply_mode",
@@ -183,10 +183,6 @@ def _validate_phase1_calibration_row(row: Mapping[str, Any], *, line_number: int
         raise ValueError(f"calibration corpus row {line_number} schema invalid")
     if not isinstance(row["case_id"], str) or not _ID_RE.fullmatch(row["case_id"]):
         raise ValueError(f"calibration corpus row {line_number} case id invalid")
-    if not isinstance(row["review_receipt_id"], str) or not _REVIEW_RECEIPT_RE.fullmatch(
-        row["review_receipt_id"]
-    ):
-        raise ValueError(f"calibration corpus row {line_number} review receipt invalid")
     task = row["task"]
     if task not in {"language", "leakage"}:
         raise ValueError(f"calibration corpus row {line_number} task invalid")

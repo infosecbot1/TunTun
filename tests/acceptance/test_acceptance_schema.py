@@ -41,6 +41,27 @@ def test_content_and_unknown_fields_rejected() -> None:
 def test_schema_requires_all_release6_suites_and_versioned_candidate_bindings() -> None:
     schema = _schema()
 
+    assert set(schema["properties"]["run_mode"]["enum"]) == {"synthetic", "production"}
+    assert set(schema["properties"]["evidence_tier"]["enum"]) == {
+        "synthetic_development",
+        "production_p1r0",
+    }
+    production_evidence = schema["properties"]["production_evidence"]
+    assert set(production_evidence["properties"]["state"]["enum"]) == {
+        "not_applicable_synthetic",
+        "required_for_production",
+    }
+    synthetic_rule = next(
+        rule
+        for rule in schema["allOf"]
+        if rule["if"]["properties"]["run_mode"]["const"] == "synthetic"
+    )
+    assert (
+        synthetic_rule["then"]["properties"]["production_evidence"]["properties"]["hashes"][
+            "maxProperties"
+        ]
+        == 0
+    )
     assert set(schema["properties"]["suite_results"]["required"]) == set(ACCEPTANCE_SUITE_MINIMUMS)
     candidate_bindings = schema["properties"]["candidate"]["properties"]["binding_hashes"]
     assert set(candidate_bindings["required"]) == {

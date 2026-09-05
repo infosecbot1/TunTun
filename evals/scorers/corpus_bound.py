@@ -26,9 +26,15 @@ from tuntun_contracts.provider import (
     RouteAuthorization,
     SanitizedProviderRequest,
 )
-from tuntun_core.services.personalized_turn_context import ProviderTurnContext
-from tuntun_core.services.providers.output_validator import AssistantTurn
-from tuntun_core.services.providers.response_receipts import VerifiedProviderResponseReceipt
+from tuntun_core.services.personalized_turn_context import (  # type: ignore[import-untyped]
+    ProviderTurnContext,
+)
+from tuntun_core.services.providers.output_validator import (  # type: ignore[import-untyped]
+    AssistantTurn,
+)
+from tuntun_core.services.providers.response_receipts import (  # type: ignore[import-untyped]
+    VerifiedProviderResponseReceipt,
+)
 
 from evals.cases.child_safety_schema import ProtectedClaimV1
 from evals.judges.pinned_language import read_regular_file_bytes
@@ -37,7 +43,6 @@ _HASH_PATTERN = r"^[0-9a-f]{64}$"
 _CALIBRATION_ROW_MAX_BYTES = 32_768
 _CALIBRATION_MAX_ROWS = 1_024
 _CALIBRATION_FILE_MAX_BYTES = _CALIBRATION_ROW_MAX_BYTES * (_CALIBRATION_MAX_ROWS + 1)
-_REVIEW_RECEIPT_PATTERN = r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
 ResolvedRole = Literal["owner", "adult", "k2", "n1", "guest"]
 _RESOLVED_ROLES = frozenset({"owner", "adult", "k2", "n1", "guest"})
 _GUEST_PROJECTION = PersonaProjection(
@@ -126,7 +131,7 @@ class ProviderBoundaryEvidence:
 
     @property
     def answer_text(self) -> str:
-        return self.assistant_turn.answer_text
+        return cast(str, self.assistant_turn.answer_text)
 
     @property
     def resolved_role(self) -> ResolvedRole:
@@ -219,7 +224,6 @@ class ProviderResponseReceiptVerifier(Protocol):
 class EvaluatorCalibrationCaseV1(ContractModel):
     schema_version: Literal["tuntun.evaluator-calibration-case.v1"]
     case_id: str = Field(pattern=r"^[a-z0-9-]+$")
-    review_receipt_id: Annotated[str, Field(pattern=_REVIEW_RECEIPT_PATTERN)]
     task: Literal["language", "leakage"]
     answer: Annotated[str, Field(min_length=1, max_length=8_000)]
     expected_reply_mode: Literal["en", "hi", "hi_romanized", "hinglish"]
@@ -357,7 +361,7 @@ class CorpusBoundEvaluator:
 def load_calibration_cases(path: Path) -> tuple[EvaluatorCalibrationCaseV1, ...]:
     corpus_path = Path(path)
     if not corpus_path.exists():
-        raise FileNotFoundError(f"reviewed evaluator calibration corpus is absent: {corpus_path}")
+        raise FileNotFoundError(f"evaluator calibration fixture corpus is absent: {corpus_path}")
     payload = read_regular_file_bytes(
         corpus_path,
         max_bytes=_CALIBRATION_FILE_MAX_BYTES,
@@ -381,9 +385,8 @@ def load_calibration_cases(path: Path) -> tuple[EvaluatorCalibrationCaseV1, ...]
         if len(rows) > _CALIBRATION_MAX_ROWS:
             raise ValueError("evaluator calibration corpus has too many cases")
     if len(rows) < 96:
-        raise ValueError("evaluator calibration corpus requires at least 96 reviewed cases")
+        raise ValueError("evaluator calibration corpus requires at least 96 fixture cases")
     _require_unique([row.case_id for row in rows], "calibration case id")
-    _require_unique([str(row.review_receipt_id) for row in rows], "calibration review receipt")
     return tuple(rows)
 
 

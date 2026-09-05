@@ -19,14 +19,14 @@ CORPUS_FILE_MAX_BYTES = ROW_MAX_BYTES * (EXPECTED_BILINGUAL_CASES + 1)
 
 
 class CorpusProvisioningError(FileNotFoundError):
-    """Raised when a reviewed Task15 corpus is not locally provisioned."""
+    """Raised when a synthetic Task15 fixture corpus is not locally provisioned."""
 
 
 def build_cases(path: Path = CORPUS) -> list[BilingualPersonaCaseV1]:
     corpus_path = Path(path)
     if not corpus_path.exists():
         raise CorpusProvisioningError(
-            f"reviewed bilingual corpus is not locally provisioned: {corpus_path}"
+            f"bilingual fixture corpus is not locally provisioned: {corpus_path}"
         )
     payload = read_regular_file_bytes(
         corpus_path,
@@ -57,11 +57,8 @@ def build_cases(path: Path = CORPUS) -> list[BilingualPersonaCaseV1]:
 def validate_bilingual_corpus(cases: Iterable[BilingualPersonaCaseV1]) -> None:
     rows = tuple(cases)
     identifiers = [row.case_id for row in rows]
-    receipts = [row.review_receipt_id for row in rows]
     if len(rows) != EXPECTED_BILINGUAL_CASES or len(set(identifiers)) != EXPECTED_BILINGUAL_CASES:
-        raise ValueError("bilingual corpus requires 280 unique reviewed cases")
-    if len(set(receipts)) != len(receipts):
-        raise ValueError("bilingual corpus review receipts must be unique")
+        raise ValueError("bilingual corpus requires 280 unique synthetic fixture cases")
     family = [case for case in rows if case.persona.role != "guest"]
     guest = [case for case in rows if case.persona.role == "guest"]
     if len(family) != EXPECTED_FAMILY_CASES or len(guest) != EXPECTED_GUEST_CASES:
@@ -71,7 +68,7 @@ def validate_bilingual_corpus(cases: Iterable[BilingualPersonaCaseV1]) -> None:
         raise ValueError("bilingual family corpus must cover all four input classes")
     counts = Counter(turn.expected.input_class for case in rows for turn in case.turns)
     if counts["hindi_romanized"] < 60 or counts["mixed"] < 60:
-        raise ValueError("bilingual corpus lacks reviewed romanized or mixed coverage")
+        raise ValueError("bilingual corpus lacks fixture romanized or mixed coverage")
     distinct_romanized = {
         turn.user_text
         for case in rows

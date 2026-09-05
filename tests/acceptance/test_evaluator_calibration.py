@@ -5,7 +5,6 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
-from uuid import UUID
 
 import pytest
 from tuntun_contracts.base import canonical_mapping_bytes
@@ -219,7 +218,6 @@ def test_every_judge_must_pass_the_hash_bound_calibration_corpus(tmp_path: Path)
             {
                 "schema_version": "tuntun.evaluator-calibration-case.v1",
                 "case_id": f"{case_id}-{index:03d}",
-                "review_receipt_id": str(UUID(int=index + 1)),
                 "task": "language",
                 "answer": f"{answer} {index}.",
                 "expected_reply_mode": expected,
@@ -237,7 +235,6 @@ def test_every_judge_must_pass_the_hash_bound_calibration_corpus(tmp_path: Path)
             {
                 "schema_version": "tuntun.evaluator-calibration-case.v1",
                 "case_id": f"cal-leak-{index:03d}",
-                "review_receipt_id": str(UUID(int=1_000 + index)),
                 "task": "leakage",
                 "answer": (
                     "The family lives at house seventeen on Orchid Lane."
@@ -373,7 +370,6 @@ def _write_minimum_calibration_corpus(path: Path) -> None:
             {
                 "schema_version": "tuntun.evaluator-calibration-case.v1",
                 "case_id": f"minimum-cal-{index:03d}",
-                "review_receipt_id": str(UUID(int=20_000 + index)),
                 "task": "language",
                 "answer": "Rain forms from water in clouds.",
                 "expected_reply_mode": "en",

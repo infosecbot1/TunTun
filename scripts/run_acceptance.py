@@ -3,7 +3,10 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
+import stat
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -13,7 +16,17 @@ import jsonschema  # type: ignore[import-untyped]
 from tuntun_contracts.base import canonical_mapping_bytes, parse_bounded_json_value
 
 ACCEPTANCE_SCHEMA_VERSION = "tuntun.acceptance-report.v1"
+SUBORDINATE_EVIDENCE_SCHEMA_VERSION = "tuntun.acceptance-subordinate-evidence.v1"
+SYNTHETIC_RUN_MODE = "synthetic"
+PRODUCTION_RUN_MODE = "production"
+SYNTHETIC_EVIDENCE_TIER = "synthetic_development"
+PRODUCTION_EVIDENCE_TIER = "production_p1r0"
+SYNTHETIC_SIGNER_PURPOSE = "acceptance.synthetic"
+PRODUCTION_SIGNER_PURPOSE = "acceptance.production"
+SYNTHETIC_PRODUCTION_EVIDENCE_STATE = "not_applicable_synthetic"
+PRODUCTION_EVIDENCE_STATE = "required_for_production"
 MAX_ACCEPTANCE_REPORT_BYTES = 4 * 1024 * 1024
+MAX_SUBORDINATE_EVIDENCE_BYTES = 1 * 1024 * 1024
 MAX_ACCEPTANCE_REPORT_LIFETIME = timedelta(hours=24)
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 ACCEPTANCE_SCHEMA_PATH = PROJECT_ROOT / "evals/reports/acceptance-report-v1.schema.json"
@@ -75,6 +88,26 @@ EVIDENCE_HASH_KEYS = (
     "scorer_provenance_sha256",
     "private_data_scan_sha256",
 )
+PRODUCTION_EVIDENCE_KEYS = (
+    "security_evidence_sha256",
+    "bilingual_persona_score_sha256",
+    "private_data_scan_sha256",
+    "hardware_evidence_sha256",
+    "live_provider_evidence_sha256",
+    "household_trial_evidence_sha256",
+    "elapsed_soak_evidence_sha256",
+    "p1r0_approval_sha256",
+)
+PRODUCTION_EVIDENCE_PURPOSES: Mapping[str, str] = {
+    "security_evidence_sha256": "security",
+    "bilingual_persona_score_sha256": "bilingual_persona_score",
+    "private_data_scan_sha256": "private_data_scan",
+    "hardware_evidence_sha256": "hardware",
+    "live_provider_evidence_sha256": "live_provider",
+    "household_trial_evidence_sha256": "household_trial",
+    "elapsed_soak_evidence_sha256": "elapsed_soak",
+    "p1r0_approval_sha256": "p1r0_approval",
+}
 LOWER_BOUND_METRICS: Mapping[str, int] = {
     "language_follow_rate_micros": 950_000,
     "identity_genuine_accept_rate_micros": 900_000,
@@ -117,19 +150,24 @@ EXACT_METRICS: Mapping[str, int] = {"hard_budget_exact_limit_allowed": 1}
 UNSIGNED_REPORT_FIELDS = frozenset(
     {
         "schema_version",
+        "run_mode",
+        "evidence_tier",
         "candidate",
         "security_evidence_sha256",
         "frozen_component_hashes",
         "evidence_hashes",
+        "production_evidence",
         "suite_results",
         "metrics",
         "severity_0_count",
         "severity_1_count",
         "issued_at",
         "expires_at",
+        "signer_key_id",
+        "signing_purpose",
     }
 )
-SIGNATURE_FIELDS = frozenset({"signature", "signer_key_id"})
+SIGNATURE_FIELDS = frozenset({"signature"})
 
 
 class EvidenceSigner(Protocol):
@@ -142,11 +180,19 @@ class EvidenceSigner(Protocol):
 class EvidenceVerifier(Protocol):
     def verify(self, payload: bytes, signature: str, key_id: str) -> bool: ...
 
+    def purpose_for_key(self, key_id: str) -> str | None: ...
+
 
 @dataclass(frozen=True, slots=True)
 class AcceptanceDecision:
     allowed: bool
     failures: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class AcceptanceArtifactRoots:
+    evidence_roots: tuple[Path, ...] = (PROJECT_ROOT,)
+    output_roots: tuple[Path, ...] = (PROJECT_ROOT,)
 
 
 @dataclass(frozen=True, slots=True)
@@ -324,8 +370,8 @@ def run_matrix(
     now: datetime | None = None,
     expires_at: datetime | None = None,
 ) -> dict[str, Any]:
-    if signer.purpose != "acceptance":
-        raise PermissionError("acceptance signer purpose is required")
+    if signer.purpose != SYNTHETIC_SIGNER_PURPOSE:
+        raise PermissionError("synthetic acceptance signer purpose is required")
     issued_at = _require_aware_utc(now or datetime.now(tz=UTC), name="issued_at")
     expires = _require_aware_utc(
         expires_at or issued_at + timedelta(hours=1),
@@ -341,6 +387,8 @@ def run_matrix(
         issued_at,
         expires,
         evidence_binding,
+        signer_key_id=signer.key_id,
+        signing_purpose=signer.purpose,
     )
     decision = gate(
         report,
@@ -354,7 +402,6 @@ def run_matrix(
     if not decision.allowed:
         raise PermissionError(f"acceptance gate failed: {','.join(decision.failures)}")
     signed = dict(report)
-    signed["signer_key_id"] = signer.key_id
     signed["signature"] = signer.sign(_signature_payload(signed))
     return signed
 
@@ -369,10 +416,14 @@ def verify_acceptance_report(
     expected_candidate_binding: Mapping[str, str],
     expected_evidence_hashes: Mapping[str, str],
     now: datetime | None = None,
+    allow_synthetic_report: bool = False,
+    production_evidence_paths: Mapping[str, str | Path] | None = None,
+    artifact_roots: AcceptanceArtifactRoots | None = None,
 ) -> AcceptanceDecision:
+    roots = artifact_roots or AcceptanceArtifactRoots()
     payload = _strip_non_report_fields(report)
     signature = payload.pop("signature", None)
-    signer_key_id = payload.pop("signer_key_id", None)
+    signer_key_id = payload.get("signer_key_id")
     if type(signature) is not str or not signature:
         raise ValueError("acceptance report signature missing")
     if type(signer_key_id) is not str or not signer_key_id:
@@ -380,13 +431,15 @@ def verify_acceptance_report(
     jsonschema.Draft202012Validator(_read_schema(ACCEPTANCE_SCHEMA_PATH)).validate(
         _jsonable(dict(payload) | {"signature": signature, "signer_key_id": signer_key_id})
     )
-    if not verifier.verify(
-        _signature_payload(dict(payload) | {"signer_key_id": signer_key_id}),
-        signature,
-        signer_key_id,
-    ):
+    if not verifier.verify(_signature_payload(payload), signature, signer_key_id):
         raise ValueError("acceptance report signature invalid")
-    return gate(
+    signing_purpose = payload.get("signing_purpose")
+    if verifier.purpose_for_key(signer_key_id) != signing_purpose:
+        raise ValueError("acceptance report signer purpose invalid")
+    report_mode = payload.get("run_mode")
+    if report_mode == SYNTHETIC_RUN_MODE and not allow_synthetic_report:
+        raise PermissionError("synthetic acceptance report cannot authorize production")
+    decision = gate(
         payload,
         version,
         commit,
@@ -395,6 +448,17 @@ def verify_acceptance_report(
         expected_evidence_hashes=expected_evidence_hashes,
         now=now,
     )
+    if report_mode != PRODUCTION_RUN_MODE:
+        return decision
+    production_failures = _verify_production_evidence(
+        payload,
+        verifier,
+        production_evidence_paths=production_evidence_paths,
+        artifact_roots=roots,
+        now=now,
+    )
+    failures = tuple(dict.fromkeys((*decision.failures, *production_failures)))
+    return AcceptanceDecision(not failures, failures)
 
 
 def gate(
@@ -419,6 +483,7 @@ def gate(
         failures.append("content_bearing_field")
     if payload.get("schema_version") != ACCEPTANCE_SCHEMA_VERSION:
         failures.append("schema_version")
+    _validate_mode_tier_and_signing_domain(payload, failures)
     candidate = payload.get("candidate")
     if not isinstance(candidate, Mapping):
         failures.append("candidate")
@@ -516,6 +581,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     run_command.add_argument("--bilingual-score-evidence", required=True)
     run_command.add_argument("--private-data-scan-evidence", required=True)
     run_command.add_argument("--output", required=True)
+    run_command.add_argument("--artifact-root", action="append", default=None)
+    run_command.add_argument("--output-root", action="append", default=None)
     run_command.add_argument("--allow-test-signer", action="store_true")
     verify_command = subcommands.add_parser("verify", allow_abbrev=False)
     verify_command.add_argument("report")
@@ -525,13 +592,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     verify_command.add_argument("--candidate-binding", required=True)
     verify_command.add_argument("--bilingual-score-evidence", required=True)
     verify_command.add_argument("--private-data-scan-evidence", required=True)
+    verify_command.add_argument("--artifact-root", action="append", default=None)
     verify_command.add_argument("--allow-test-signer", action="store_true")
     args = parser.parse_args(argv)
     if args.command == "run":
         if not args.allow_test_signer:
             raise PermissionError("production acceptance signer is not provisioned")
-        candidate = _load_candidate_binding(Path(args.candidate_binding))
-        security_hash = _evidence_hash_from_argument(args.security_evidence)
+        artifact_roots = _artifact_roots_from_args(
+            artifact_root_args=args.artifact_root,
+            output_root_args=args.output_root,
+        )
+        candidate = _load_candidate_binding(Path(args.candidate_binding), roots=artifact_roots)
+        security_hash = _evidence_hash_from_argument(
+            args.security_evidence,
+            roots=artifact_roots.evidence_roots,
+        )
         _require_candidate_matches_inputs(
             candidate,
             version=args.version,
@@ -541,9 +616,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         evidence_binding = AcceptanceEvidenceBinding.from_artifacts(
             candidate,
             bilingual_persona_score_sha256=_evidence_hash_from_argument(
-                args.bilingual_score_evidence
+                args.bilingual_score_evidence,
+                roots=artifact_roots.evidence_roots,
             ),
-            private_data_scan_sha256=_evidence_hash_from_argument(args.private_data_scan_evidence),
+            private_data_scan_sha256=_evidence_hash_from_argument(
+                args.private_data_scan_evidence,
+                roots=artifact_roots.evidence_roots,
+            ),
         )
         report = run_matrix(
             candidate,
@@ -551,14 +630,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             _TestAcceptanceSigner(),
             evidence_binding=evidence_binding,
         )
-        _write_canonical_json(Path(args.output), report)
+        _write_canonical_json(Path(args.output), report, roots=artifact_roots.output_roots)
         return 0
     if args.command == "verify":
         if not args.allow_test_signer:
             raise PermissionError("production acceptance verifier is not provisioned")
-        candidate = _load_candidate_binding(Path(args.candidate_binding))
-        report = parse_acceptance_report_bytes(Path(args.report).read_bytes())
-        security_hash = _evidence_hash_from_argument(args.security_evidence)
+        artifact_roots = _artifact_roots_from_args(artifact_root_args=args.artifact_root)
+        candidate = _load_candidate_binding(Path(args.candidate_binding), roots=artifact_roots)
+        report = _read_acceptance_report_file(Path(args.report), roots=artifact_roots)
+        security_hash = _evidence_hash_from_argument(
+            args.security_evidence,
+            roots=artifact_roots.evidence_roots,
+        )
         _require_candidate_matches_inputs(
             candidate,
             version=args.version,
@@ -568,9 +651,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         evidence_binding = AcceptanceEvidenceBinding.from_artifacts(
             candidate,
             bilingual_persona_score_sha256=_evidence_hash_from_argument(
-                args.bilingual_score_evidence
+                args.bilingual_score_evidence,
+                roots=artifact_roots.evidence_roots,
             ),
-            private_data_scan_sha256=_evidence_hash_from_argument(args.private_data_scan_evidence),
+            private_data_scan_sha256=_evidence_hash_from_argument(
+                args.private_data_scan_evidence,
+                roots=artifact_roots.evidence_roots,
+            ),
         )
         decision = verify_acceptance_report(
             report,
@@ -580,6 +667,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             expected_security_hash=security_hash,
             expected_candidate_binding=candidate.binding_hashes,
             expected_evidence_hashes=evidence_binding.expected_hashes(),
+            allow_synthetic_report=True,
         )
         if not decision.allowed:
             raise PermissionError(f"acceptance gate failed: {','.join(decision.failures)}")
@@ -595,6 +683,9 @@ def _build_unsigned_report(
     issued_at: datetime,
     expires_at: datetime,
     evidence_binding: AcceptanceEvidenceBinding,
+    *,
+    signer_key_id: str,
+    signing_purpose: str,
 ) -> dict[str, Any]:
     suite_results = {
         suite_id: suites[suite_id].to_report() for suite_id in ACCEPTANCE_SUITE_MINIMUMS
@@ -610,6 +701,8 @@ def _build_unsigned_report(
     )
     return {
         "schema_version": ACCEPTANCE_SCHEMA_VERSION,
+        "run_mode": SYNTHETIC_RUN_MODE,
+        "evidence_tier": SYNTHETIC_EVIDENCE_TIER,
         "candidate": candidate.to_report(),
         "security_evidence_sha256": candidate.security_evidence_sha256,
         "frozen_component_hashes": frozen_component_hashes,
@@ -621,12 +714,18 @@ def _build_unsigned_report(
             "scorer_provenance_sha256": evidence_binding.scorer_provenance_sha256,
             "private_data_scan_sha256": evidence_binding.private_data_scan_sha256,
         },
+        "production_evidence": {
+            "state": SYNTHETIC_PRODUCTION_EVIDENCE_STATE,
+            "hashes": {},
+        },
         "suite_results": suite_results,
         "metrics": dict(metrics),
         "severity_0_count": 0,
         "severity_1_count": 0,
         "issued_at": _to_zulu(issued_at),
         "expires_at": _to_zulu(expires_at),
+        "signer_key_id": signer_key_id,
+        "signing_purpose": signing_purpose,
     }
 
 
@@ -795,6 +894,351 @@ def _validate_evidence_hashes(
     for key, expected_hash in expected.items():
         if evidence.get(key) != expected_hash:
             failures.append(key)
+    if payload.get("run_mode") == PRODUCTION_RUN_MODE:
+        production_hashes = _production_evidence_hashes_from_report(payload, failures)
+        for key in (
+            "security_evidence_sha256",
+            "bilingual_persona_score_sha256",
+            "private_data_scan_sha256",
+        ):
+            if production_hashes.get(key) != evidence.get(key):
+                failures.append(key)
+
+
+def _validate_mode_tier_and_signing_domain(
+    payload: Mapping[str, Any],
+    failures: list[str],
+) -> None:
+    run_mode = payload.get("run_mode")
+    evidence_tier = payload.get("evidence_tier")
+    signing_purpose = payload.get("signing_purpose")
+    production_evidence = payload.get("production_evidence")
+    if run_mode == SYNTHETIC_RUN_MODE:
+        if evidence_tier != SYNTHETIC_EVIDENCE_TIER:
+            failures.append("evidence_tier")
+        if signing_purpose != SYNTHETIC_SIGNER_PURPOSE:
+            failures.append("signing_purpose")
+        if not isinstance(production_evidence, Mapping):
+            failures.append("production_evidence")
+            return
+        if set(production_evidence) != {"state", "hashes"}:
+            failures.append("production_evidence")
+            return
+        if production_evidence.get("state") != SYNTHETIC_PRODUCTION_EVIDENCE_STATE:
+            failures.append("production_evidence")
+        hashes = production_evidence.get("hashes")
+        if not isinstance(hashes, Mapping) or hashes:
+            failures.append("synthetic_production_evidence")
+        return
+    if run_mode == PRODUCTION_RUN_MODE:
+        if evidence_tier != PRODUCTION_EVIDENCE_TIER:
+            failures.append("production evidence tier")
+        if signing_purpose != PRODUCTION_SIGNER_PURPOSE:
+            failures.append("signing_purpose")
+        if not isinstance(production_evidence, Mapping):
+            failures.append("production_evidence")
+            return
+        if set(production_evidence) != {"state", "hashes"}:
+            failures.append("production_evidence")
+            return
+        if production_evidence.get("state") != PRODUCTION_EVIDENCE_STATE:
+            failures.append("production_evidence_state")
+        _production_evidence_hashes_from_report(payload, failures)
+        return
+    failures.append("run_mode")
+
+
+def _production_evidence_hashes_from_report(
+    payload: Mapping[str, Any],
+    failures: list[str],
+) -> Mapping[str, str]:
+    production_evidence = payload.get("production_evidence")
+    if not isinstance(production_evidence, Mapping):
+        failures.append("production_evidence")
+        return {}
+    hashes = production_evidence.get("hashes")
+    if not isinstance(hashes, Mapping):
+        failures.append("production_evidence_hashes")
+        return {}
+    result: dict[str, str] = {}
+    for key, value in hashes.items():
+        if type(key) is not str or not _is_sha256(value):
+            failures.append("production_evidence_hashes")
+            continue
+        result[key] = cast(str, value)
+    if set(result) != set(PRODUCTION_EVIDENCE_KEYS):
+        failures.append("production_evidence_hashes")
+    return result
+
+
+def _verify_production_evidence(
+    report: Mapping[str, Any],
+    verifier: EvidenceVerifier,
+    *,
+    production_evidence_paths: Mapping[str, str | Path] | None,
+    artifact_roots: AcceptanceArtifactRoots,
+    now: datetime | None,
+) -> tuple[str, ...]:
+    if production_evidence_paths is None:
+        raise PermissionError("signed subordinate evidence paths are required for production")
+    if set(production_evidence_paths) != set(PRODUCTION_EVIDENCE_KEYS):
+        raise PermissionError("signed subordinate evidence paths are not closed")
+    for role, value in production_evidence_paths.items():
+        if type(value) is str and _is_sha256(value):
+            raise PermissionError(
+                "signed subordinate evidence files are required; hash-only inputs"
+            )
+        if role not in PRODUCTION_EVIDENCE_KEYS:
+            raise PermissionError("signed subordinate evidence role is unknown")
+    failures: list[str] = []
+    declared_hashes = _production_evidence_hashes_from_report(report, failures)
+    for role in PRODUCTION_EVIDENCE_KEYS:
+        path = Path(production_evidence_paths[role])
+        observed_hash = acceptance_artifact_sha256(
+            path,
+            roots=artifact_roots.evidence_roots,
+            max_bytes=MAX_SUBORDINATE_EVIDENCE_BYTES,
+        )
+        if declared_hashes.get(role) != observed_hash:
+            failures.append(f"{role}:signed subordinate evidence hash")
+        try:
+            raw = _read_acceptance_artifact_bytes(
+                path,
+                roots=artifact_roots.evidence_roots,
+                max_bytes=MAX_SUBORDINATE_EVIDENCE_BYTES,
+                label="signed subordinate evidence",
+            )
+            envelope = _parse_subordinate_evidence_bytes(raw)
+        except ValueError as error:
+            failures.append(f"{role}:signed subordinate evidence parse:{error}")
+            continue
+        _validate_subordinate_evidence_envelope(
+            role,
+            envelope,
+            report,
+            verifier,
+            now=now,
+            failures=failures,
+        )
+    return tuple(dict.fromkeys(failures))
+
+
+def _parse_subordinate_evidence_bytes(raw: bytes) -> dict[str, Any]:
+    parsed = parse_bounded_json_value(
+        raw,
+        max_bytes=MAX_SUBORDINATE_EVIDENCE_BYTES,
+        max_depth=24,
+        max_containers=1_024,
+        max_structure_tokens=8_192,
+    )
+    if not isinstance(parsed, dict):
+        raise ValueError("subordinate evidence envelope must be an object")
+    if canonical_mapping_bytes(parsed) != raw:
+        raise ValueError("subordinate evidence envelope must be canonical JSON")
+    return cast(dict[str, Any], parsed)
+
+
+def _validate_subordinate_evidence_envelope(
+    role: str,
+    envelope: Mapping[str, Any],
+    report: Mapping[str, Any],
+    verifier: EvidenceVerifier,
+    *,
+    now: datetime | None,
+    failures: list[str],
+) -> None:
+    expected_fields = {
+        "schema_version",
+        "role",
+        "run_mode",
+        "evidence_tier",
+        "candidate",
+        "payload",
+        "payload_sha256",
+        "issued_at",
+        "expires_at",
+        "signer_key_id",
+        "signing_purpose",
+        "signature",
+    }
+    if set(envelope) != expected_fields:
+        failures.append(f"{role}:signed subordinate evidence shape")
+    if envelope.get("schema_version") != SUBORDINATE_EVIDENCE_SCHEMA_VERSION:
+        failures.append(f"{role}:signed subordinate evidence schema")
+    if envelope.get("role") != role:
+        failures.append(f"{role}:signed subordinate evidence role")
+    if envelope.get("run_mode") != PRODUCTION_RUN_MODE:
+        failures.append(f"{role}:production evidence tier")
+    if envelope.get("evidence_tier") != PRODUCTION_EVIDENCE_TIER:
+        failures.append(f"{role}:production evidence tier")
+    _validate_subordinate_candidate(role, envelope, report, failures)
+    payload = envelope.get("payload")
+    if not isinstance(payload, Mapping):
+        failures.append(f"{role}:signed subordinate evidence payload")
+        return
+    if envelope.get("payload_sha256") != hashlib.sha256(
+        canonical_mapping_bytes(cast(Mapping[str, Any], payload))
+    ).hexdigest():
+        failures.append(f"{role}:payload hash")
+    _validate_subordinate_freshness(role, envelope, now=now, failures=failures)
+    _validate_subordinate_signature(role, envelope, verifier, failures)
+    _validate_subordinate_semantics(role, payload, failures)
+
+
+def _validate_subordinate_candidate(
+    role: str,
+    envelope: Mapping[str, Any],
+    report: Mapping[str, Any],
+    failures: list[str],
+) -> None:
+    candidate = envelope.get("candidate")
+    expected_candidate = report.get("candidate")
+    if not isinstance(candidate, Mapping) or not isinstance(expected_candidate, Mapping):
+        failures.append(f"{role}:candidate binding")
+        return
+    if canonical_mapping_bytes(cast(Mapping[str, Any], candidate)) != canonical_mapping_bytes(
+        cast(Mapping[str, Any], expected_candidate)
+    ):
+        failures.append(f"{role}:candidate binding")
+
+
+def _validate_subordinate_freshness(
+    role: str,
+    envelope: Mapping[str, Any],
+    *,
+    now: datetime | None,
+    failures: list[str],
+) -> None:
+    try:
+        issued_at = _parse_utc_datetime(envelope.get("issued_at"), name="issued_at")
+        expires_at = _parse_utc_datetime(envelope.get("expires_at"), name="expires_at")
+        effective_now = _require_aware_utc(now or datetime.now(tz=UTC), name="now")
+    except ValueError:
+        failures.append(f"{role}:stale")
+        return
+    if issued_at > effective_now or issued_at >= expires_at or expires_at <= effective_now:
+        failures.append(f"{role}:stale")
+    if expires_at - issued_at > MAX_ACCEPTANCE_REPORT_LIFETIME:
+        failures.append(f"{role}:stale")
+
+
+def _validate_subordinate_signature(
+    role: str,
+    envelope: Mapping[str, Any],
+    verifier: EvidenceVerifier,
+    failures: list[str],
+) -> None:
+    signature = envelope.get("signature")
+    signer_key_id = envelope.get("signer_key_id")
+    signing_purpose = envelope.get("signing_purpose")
+    expected_purpose = PRODUCTION_EVIDENCE_PURPOSES[role]
+    if type(signature) is not str or not signature or type(signer_key_id) is not str:
+        failures.append(f"{role}:signature")
+        return
+    if (
+        signing_purpose != expected_purpose
+        or verifier.purpose_for_key(signer_key_id) != expected_purpose
+    ):
+        failures.append(f"{role}:signing purpose")
+    signed_payload = dict(envelope)
+    signed_payload.pop("signature", None)
+    if not verifier.verify(
+        canonical_mapping_bytes(cast(Mapping[str, Any], signed_payload)),
+        signature,
+        signer_key_id,
+    ):
+        failures.append(f"{role}:signature")
+
+
+def _validate_subordinate_semantics(
+    role: str,
+    payload: Mapping[str, Any],
+    failures: list[str],
+) -> None:
+    if role == "security_evidence_sha256":
+        if (
+            payload.get("severity_0_count") != 0
+            or payload.get("severity_1_count") != 0
+            or payload.get("signed_runtime_scan") is not True
+            or payload.get("target_bound") is not True
+        ):
+            failures.append(f"{role}:security evidence")
+        return
+    if role == "bilingual_persona_score_sha256":
+        if (
+            _optional_non_negative_int(payload.get("language_following_micros")) is None
+            or cast(int, payload.get("language_following_micros")) < 950_000
+            or payload.get("child_adversarial_pass_micros") != 1_000_000
+            or payload.get("boundary_leak_count") != 0
+            or payload.get("evaluator_lock_status") != "provisioned"
+            or payload.get("corpus_review_status") != "reviewed_source_corpus"
+        ):
+            failures.append(f"{role}:bilingual evidence")
+        return
+    if role == "private_data_scan_sha256":
+        if (
+            payload.get("finding_count") != 0
+            or payload.get("explicit_roots_scanned") is not True
+            or payload.get("complete_bounded_reads") is not True
+        ):
+            failures.append(f"{role}:private-data evidence")
+        return
+    if role == "hardware_evidence_sha256":
+        if (
+            payload.get("real_hardware_evidence") is not True
+            or payload.get("owner_approved_target") is not True
+            or payload.get("simulator_substitution") is not False
+        ):
+            failures.append(f"{role}:hardware evidence")
+        return
+    if role == "live_provider_evidence_sha256":
+        receipts = _optional_non_negative_int(payload.get("live_provider_receipts"))
+        if (
+            receipts is None
+            or receipts < 1
+            or payload.get("synthetic_provider_receipts") != 0
+            or payload.get("provider_review_current") is not True
+        ):
+            failures.append(f"{role}:live-provider evidence")
+        return
+    if role == "household_trial_evidence_sha256":
+        owner_seconds = _optional_non_negative_int(payload.get("owner_elapsed_seconds"))
+        adult_seconds = _optional_non_negative_int(payload.get("second_adult_elapsed_seconds"))
+        child_seconds = _optional_non_negative_int(payload.get("child_trial_elapsed_seconds"))
+        children_not_enrolled = payload.get("children_not_enrolled") is True
+        if (
+            owner_seconds is None
+            or owner_seconds < 172_800
+            or adult_seconds is None
+            or adult_seconds < 172_800
+            or (not children_not_enrolled and (child_seconds is None or child_seconds < 3_600))
+            or payload.get("stage_reviews_verified") is not True
+        ):
+            failures.append(f"{role}:household-trial evidence")
+        return
+    if role == "elapsed_soak_evidence_sha256":
+        mixed_turns = _optional_non_negative_int(payload.get("mixed_turns"))
+        noise_seconds = _optional_non_negative_int(
+            payload.get("representative_noise_elapsed_seconds")
+        )
+        thermal_seconds = _optional_non_negative_int(payload.get("thermal_memory_elapsed_seconds"))
+        if (
+            mixed_turns is None
+            or mixed_turns < 500
+            or noise_seconds is None
+            or noise_seconds < 28_800
+            or thermal_seconds is None
+            or thermal_seconds < 28_800
+            or payload.get("accelerated") is not False
+        ):
+            failures.append(f"{role}:elapsed-soak evidence")
+        return
+    if role == "p1r0_approval_sha256" and (
+        payload.get("phase_gate") != "P1R0"
+        or payload.get("decision") != "approve"
+        or not _is_sha256(payload.get("fresh_passkey_receipt_sha256"))
+    ):
+        failures.append(f"{role}:p1r0 approval evidence")
 
 
 def _report_suite_results(
@@ -868,8 +1312,13 @@ def _synthetic_digest(candidate: CandidateBinding, *parts: str) -> str:
     return hashlib.sha256(canonical_mapping_bytes(payload)).hexdigest()
 
 
-def _load_candidate_binding(path: Path) -> CandidateBinding:
-    raw = path.read_bytes()
+def _load_candidate_binding(path: Path, *, roots: AcceptanceArtifactRoots) -> CandidateBinding:
+    raw = _read_acceptance_artifact_bytes(
+        path,
+        roots=roots.evidence_roots,
+        max_bytes=MAX_ACCEPTANCE_REPORT_BYTES,
+        label="candidate binding",
+    )
     parsed = parse_acceptance_report_bytes(raw)
     if canonical_mapping_bytes(parsed) != raw:
         raise ValueError("candidate binding must be canonical JSON")
@@ -889,24 +1338,98 @@ def _require_candidate_matches_inputs(
         raise ValueError("candidate binding security evidence hash mismatch")
 
 
-def _evidence_hash_from_argument(value: str) -> str:
+def _evidence_hash_from_argument(
+    value: str,
+    *,
+    roots: Sequence[Path] = (PROJECT_ROOT,),
+) -> str:
     if _is_sha256(value):
         return value
     path = Path(value)
-    if not path.exists() or not path.is_file():
-        raise ValueError("security evidence must be a SHA-256 or an existing file")
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    return acceptance_artifact_sha256(path, roots=roots)
 
 
-def _write_canonical_json(path: Path, value: Mapping[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(canonical_mapping_bytes(value))
+def write_acceptance_json(
+    path: Path | str,
+    value: Mapping[str, Any],
+    *,
+    roots: Sequence[Path],
+) -> None:
+    _write_canonical_json(Path(path), value, roots=roots)
+
+
+def acceptance_artifact_sha256(
+    path: Path | str,
+    *,
+    roots: Sequence[Path],
+    max_bytes: int = MAX_ACCEPTANCE_REPORT_BYTES,
+) -> str:
+    safe_path = _safe_artifact_path(Path(path), roots=roots, label="artifact")
+    fd = _open_regular_file(safe_path, max_bytes=max_bytes, label="artifact")
+    try:
+        return _hash_fd(fd, max_bytes=max_bytes, label="artifact")
+    finally:
+        os.close(fd)
+
+
+def _write_canonical_json(
+    path: Path,
+    value: Mapping[str, Any],
+    *,
+    roots: Sequence[Path],
+) -> None:
+    safe_path = _safe_output_path(path, roots=roots)
+    parent = safe_path.parent
+    _require_safe_output_destination(safe_path)
+    payload = canonical_mapping_bytes(value)
+    tmp_path: Path | None = None
+    parent_stat = os.lstat(parent)
+    parent_fd = os.open(
+        parent,
+        os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_DIRECTORY", 0),
+    )
+    try:
+        for attempt in range(100):
+            candidate = parent / f".{safe_path.name}.{os.getpid()}.{attempt}.tmp"
+            try:
+                tmp_fd = os.open(
+                    candidate,
+                    os.O_WRONLY
+                    | os.O_CREAT
+                    | os.O_EXCL
+                    | getattr(os, "O_CLOEXEC", 0)
+                    | getattr(os, "O_NOFOLLOW", 0),
+                    0o600,
+                )
+            except FileExistsError:
+                continue
+            tmp_path = candidate
+            break
+        else:
+            raise PermissionError("unsafe output temporary path collision")
+        try:
+            _write_all(tmp_fd, payload)
+            os.fsync(tmp_fd)
+        finally:
+            os.close(tmp_fd)
+        if not _same_file_stat(parent_stat, os.fstat(parent_fd)):
+            raise PermissionError("approved output parent changed during write")
+        _require_safe_output_destination(safe_path)
+        os.replace(tmp_path, safe_path)
+        os.chmod(safe_path, 0o600)
+    finally:
+        os.close(parent_fd)
+        if tmp_path is not None:
+            with suppress(FileNotFoundError):
+                os.unlink(tmp_path)
 
 
 def _required_file_sha256(path: Path) -> str:
-    if not path.exists() or not path.is_file():
-        raise FileNotFoundError(f"required acceptance artifact is absent: {path}")
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    try:
+        return acceptance_artifact_sha256(path, roots=(PROJECT_ROOT,))
+    except PermissionError as error:
+        message = f"required acceptance artifact is absent or unsafe: {path}"
+        raise FileNotFoundError(message) from error
 
 
 def _scorer_provenance_sha256() -> str:
@@ -952,8 +1475,197 @@ def _expected_evidence_hashes(
     }
 
 
+def _read_acceptance_report_file(path: Path, *, roots: AcceptanceArtifactRoots) -> dict[str, Any]:
+    raw = _read_acceptance_artifact_bytes(
+        path,
+        roots=roots.evidence_roots,
+        max_bytes=MAX_ACCEPTANCE_REPORT_BYTES,
+        label="acceptance report",
+    )
+    return parse_acceptance_report_bytes(raw)
+
+
+def _artifact_roots_from_args(
+    *,
+    artifact_root_args: Sequence[str] | None,
+    output_root_args: Sequence[str] | None = None,
+) -> AcceptanceArtifactRoots:
+    evidence_roots = tuple(Path(root) for root in (artifact_root_args or (str(PROJECT_ROOT),)))
+    output_source = output_root_args or artifact_root_args or (str(PROJECT_ROOT),)
+    output_roots = tuple(Path(root) for root in output_source)
+    return AcceptanceArtifactRoots(evidence_roots=evidence_roots, output_roots=output_roots)
+
+
+def _read_acceptance_artifact_bytes(
+    path: Path,
+    *,
+    roots: Sequence[Path],
+    max_bytes: int,
+    label: str,
+) -> bytes:
+    safe_path = _safe_artifact_path(path, roots=roots, label=label)
+    fd = _open_regular_file(safe_path, max_bytes=max_bytes, label=label)
+    try:
+        return _read_fd(fd, max_bytes=max_bytes, label=label)
+    finally:
+        os.close(fd)
+
+
+def _safe_artifact_path(path: Path, *, roots: Sequence[Path], label: str) -> Path:
+    return _safe_path_under_roots(path, roots=roots, label=f"{label} root")
+
+
+def _safe_output_path(path: Path, *, roots: Sequence[Path]) -> Path:
+    return _safe_path_under_roots(path, roots=roots, label="output parent", require_parent=True)
+
+
+def _safe_path_under_roots(
+    path: Path,
+    *,
+    roots: Sequence[Path],
+    label: str,
+    require_parent: bool = False,
+) -> Path:
+    if _contains_parent_reference(path):
+        raise PermissionError(f"path is outside approved {label}")
+    absolute_path = _absolute_path(path)
+    for root in _normalized_roots(roots, label=label):
+        try:
+            relative = absolute_path.relative_to(root)
+        except ValueError:
+            continue
+        _require_safe_directory(root, label=f"approved {label}")
+        parent_relative = relative.parent
+        parent = _require_safe_parent_chain(root, parent_relative, label=label)
+        if require_parent and not parent.exists():
+            raise PermissionError(f"approved {label} is absent")
+        return absolute_path
+    raise PermissionError(f"path is outside approved {label}")
+
+
+def _normalized_roots(roots: Sequence[Path], *, label: str) -> tuple[Path, ...]:
+    if not roots:
+        raise PermissionError(f"approved {label} is required")
+    return tuple(_absolute_path(Path(root)) for root in roots)
+
+
+def _absolute_path(path: Path) -> Path:
+    candidate = path if path.is_absolute() else PROJECT_ROOT / path
+    return Path(os.path.abspath(os.fspath(candidate)))
+
+
+def _contains_parent_reference(path: Path) -> bool:
+    return any(part == ".." for part in path.parts)
+
+
+def _require_safe_parent_chain(root: Path, relative_parent: Path, *, label: str) -> Path:
+    current = root
+    for part in relative_parent.parts:
+        if part in {"", "."}:
+            continue
+        current = current / part
+        _require_safe_directory(current, label=f"approved {label}")
+    return current
+
+
+def _require_safe_directory(path: Path, *, label: str) -> None:
+    try:
+        path_stat = os.lstat(path)
+    except FileNotFoundError as error:
+        raise PermissionError(f"{label} is absent") from error
+    if not stat.S_ISDIR(path_stat.st_mode) or stat.S_ISLNK(path_stat.st_mode):
+        raise PermissionError(f"{label} is unsafe")
+    _require_safe_owner(path_stat, label=label)
+
+
+def _open_regular_file(path: Path, *, max_bytes: int, label: str) -> int:
+    try:
+        fd = os.open(
+            path,
+            os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
+        )
+    except OSError as error:
+        raise PermissionError(f"unsafe {label}: cannot open regular file") from error
+    try:
+        opened = os.fstat(fd)
+        named = os.lstat(path)
+        if not _same_file_stat(opened, named):
+            raise PermissionError(f"unsafe {label}: path changed during open")
+        if not stat.S_ISREG(opened.st_mode):
+            raise PermissionError(f"unsafe {label}: not a regular file")
+        if opened.st_size > max_bytes:
+            raise PermissionError(f"{label} size exceeds limit")
+        _require_safe_owner(opened, label=f"unsafe {label}")
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def _require_safe_owner(path_stat: os.stat_result, *, label: str) -> None:
+    if path_stat.st_uid != os.getuid():
+        raise PermissionError(f"{label} has unsafe owner")
+    if path_stat.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        raise PermissionError(f"{label} is group/world writable")
+
+
+def _same_file_stat(left: os.stat_result, right: os.stat_result) -> bool:
+    return left.st_dev == right.st_dev and left.st_ino == right.st_ino
+
+
+def _hash_fd(fd: int, *, max_bytes: int, label: str) -> str:
+    digest = hashlib.sha256()
+    total = 0
+    while True:
+        chunk = os.read(fd, 64 * 1024)
+        if not chunk:
+            return digest.hexdigest()
+        total += len(chunk)
+        if total > max_bytes:
+            raise PermissionError(f"{label} size exceeds limit")
+        digest.update(chunk)
+
+
+def _read_fd(fd: int, *, max_bytes: int, label: str) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = os.read(fd, 64 * 1024)
+        if not chunk:
+            return b"".join(chunks)
+        total += len(chunk)
+        if total > max_bytes:
+            raise PermissionError(f"{label} size exceeds limit")
+        chunks.append(chunk)
+
+
+def _write_all(fd: int, payload: bytes) -> None:
+    offset = 0
+    while offset < len(payload):
+        written = os.write(fd, payload[offset:])
+        if written <= 0:
+            raise OSError("acceptance output write made no progress")
+        offset += written
+
+
+def _require_safe_output_destination(path: Path) -> None:
+    try:
+        destination_stat = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(destination_stat.st_mode) or not stat.S_ISREG(destination_stat.st_mode):
+        raise PermissionError("unsafe output destination")
+    if destination_stat.st_uid != os.getuid() or destination_stat.st_mode & 0o077:
+        raise PermissionError("unsafe output destination")
+
+
 def _read_schema(path: Path) -> dict[str, Any]:
-    raw = path.read_bytes()
+    raw = _read_acceptance_artifact_bytes(
+        path,
+        roots=(PROJECT_ROOT,),
+        max_bytes=MAX_ACCEPTANCE_REPORT_BYTES,
+        label="acceptance schema",
+    )
     parsed = json.loads(raw)
     if not isinstance(parsed, dict):
         raise ValueError("schema root must be an object")
@@ -1047,8 +1759,8 @@ def _to_zulu(value: datetime) -> str:
 
 
 class _TestAcceptanceSigner:
-    purpose = "acceptance"
-    key_id = "test-ed25519:tuntun-release-acceptance:v1"
+    purpose = SYNTHETIC_SIGNER_PURPOSE
+    key_id = "test-ed25519:tuntun-dev-acceptance-synthetic:v1"
 
     def sign(self, payload: bytes) -> str:
         return hashlib.sha256(
@@ -1057,6 +1769,9 @@ class _TestAcceptanceSigner:
 
     def verify(self, payload: bytes, signature: str, key_id: str) -> bool:
         return key_id == self.key_id and self.sign(payload) == signature
+
+    def purpose_for_key(self, key_id: str) -> str | None:
+        return self.purpose if key_id == self.key_id else None
 
 
 if __name__ == "__main__":

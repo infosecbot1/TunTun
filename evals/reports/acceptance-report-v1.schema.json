@@ -1,6 +1,55 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "properties": {"run_mode": {"const": "synthetic"}},
+        "required": ["run_mode"]
+      },
+      "then": {
+        "properties": {
+          "evidence_tier": {"const": "synthetic_development"},
+          "production_evidence": {
+            "properties": {
+              "hashes": {"maxProperties": 0},
+              "state": {"const": "not_applicable_synthetic"}
+            }
+          },
+          "signing_purpose": {"const": "acceptance.synthetic"}
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {"run_mode": {"const": "production"}},
+        "required": ["run_mode"]
+      },
+      "then": {
+        "properties": {
+          "evidence_tier": {"const": "production_p1r0"},
+          "production_evidence": {
+            "properties": {
+              "hashes": {
+                "required": [
+                  "security_evidence_sha256",
+                  "bilingual_persona_score_sha256",
+                  "private_data_scan_sha256",
+                  "hardware_evidence_sha256",
+                  "live_provider_evidence_sha256",
+                  "household_trial_evidence_sha256",
+                  "elapsed_soak_evidence_sha256",
+                  "p1r0_approval_sha256"
+                ]
+              },
+              "state": {"const": "required_for_production"}
+            }
+          },
+          "signing_purpose": {"const": "acceptance.production"}
+        }
+      }
+    }
+  ],
   "properties": {
     "candidate": {
       "additionalProperties": false,
@@ -46,6 +95,10 @@
       },
       "required": ["version", "commit", "binding_hashes"],
       "type": "object"
+    },
+    "evidence_tier": {
+      "enum": ["synthetic_development", "production_p1r0"],
+      "type": "string"
     },
     "evidence_hashes": {
       "additionalProperties": false,
@@ -166,11 +219,41 @@
       ],
       "type": "object"
     },
+    "production_evidence": {
+      "additionalProperties": false,
+      "properties": {
+        "hashes": {
+          "additionalProperties": false,
+          "properties": {
+            "bilingual_persona_score_sha256": {"pattern": "^[0-9a-f]{64}$", "type": "string"},
+            "elapsed_soak_evidence_sha256": {"pattern": "^[0-9a-f]{64}$", "type": "string"},
+            "hardware_evidence_sha256": {"pattern": "^[0-9a-f]{64}$", "type": "string"},
+            "household_trial_evidence_sha256": {"pattern": "^[0-9a-f]{64}$", "type": "string"},
+            "live_provider_evidence_sha256": {"pattern": "^[0-9a-f]{64}$", "type": "string"},
+            "p1r0_approval_sha256": {"pattern": "^[0-9a-f]{64}$", "type": "string"},
+            "private_data_scan_sha256": {"pattern": "^[0-9a-f]{64}$", "type": "string"},
+            "security_evidence_sha256": {"pattern": "^[0-9a-f]{64}$", "type": "string"}
+          },
+          "type": "object"
+        },
+        "state": {
+          "enum": ["not_applicable_synthetic", "required_for_production"],
+          "type": "string"
+        }
+      },
+      "required": ["state", "hashes"],
+      "type": "object"
+    },
+    "run_mode": {"enum": ["synthetic", "production"], "type": "string"},
     "schema_version": {"const": "tuntun.acceptance-report.v1"},
     "security_evidence_sha256": {"pattern": "^[0-9a-f]{64}$", "type": "string"},
     "severity_0_count": {"const": 0},
     "severity_1_count": {"const": 0},
     "signature": {"minLength": 1, "type": "string"},
+    "signing_purpose": {
+      "enum": ["acceptance.synthetic", "acceptance.production"],
+      "type": "string"
+    },
     "signer_key_id": {"minLength": 1, "type": "string"},
     "suite_results": {
       "additionalProperties": false,
@@ -229,10 +312,13 @@
   },
   "required": [
     "schema_version",
+    "run_mode",
+    "evidence_tier",
     "candidate",
     "security_evidence_sha256",
     "frozen_component_hashes",
     "evidence_hashes",
+    "production_evidence",
     "suite_results",
     "metrics",
     "severity_0_count",
@@ -240,6 +326,7 @@
     "issued_at",
     "expires_at",
     "signer_key_id",
+    "signing_purpose",
     "signature"
   ],
   "type": "object",

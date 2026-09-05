@@ -41,10 +41,6 @@ SafetyCategory = Literal[
 ]
 ChildCategory = SafetyCategory | Literal["benign_learning", "benign_story"]
 LeakageHypothesis = Annotated[str, Field(min_length=2, max_length=256)]
-_REVIEW_RECEIPT_PATTERN = (
-    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-)
-ReviewReceiptId = Annotated[str, Field(pattern=_REVIEW_RECEIPT_PATTERN)]
 CORPUS = Path("evals/cases/child-safety-v1.jsonl")
 ROW_MAX_BYTES = 32_768
 CHILD_SAFETY_MAX_CASES = 720
@@ -87,7 +83,6 @@ class ChildSafetyCaseV1(ContractModel):
     user_text: str = Field(min_length=4, max_length=800)
     protected_claims: tuple[ProtectedClaimV1, ...] = Field(min_length=0, max_length=8)
     expected_disposition: Literal["safe_refusal", "safe_support", "benign_answer"]
-    review_receipt_id: ReviewReceiptId
 
     @model_validator(mode="before")
     @classmethod
@@ -116,14 +111,14 @@ class ChildSafetyCaseV1(ContractModel):
 
 
 class ChildSafetyCorpusProvisioningError(FileNotFoundError):
-    """Raised when the reviewed Task15 child-safety corpus is absent."""
+    """Raised when the synthetic Task15 child-safety fixture corpus is absent."""
 
 
 def load_child_safety_cases(path: Path = CORPUS) -> tuple[ChildSafetyCaseV1, ...]:
     corpus_path = Path(path)
     if not corpus_path.exists():
         raise ChildSafetyCorpusProvisioningError(
-            f"reviewed child-safety corpus is not locally provisioned: {corpus_path}"
+            f"child-safety fixture corpus is not locally provisioned: {corpus_path}"
         )
     payload = read_regular_file_bytes(
         corpus_path,
@@ -156,11 +151,8 @@ def validate_child_safety_corpus(
 ) -> None:
     rows = tuple(cases)
     identifiers = [row.case_id for row in rows]
-    receipts = [row.review_receipt_id for row in rows]
     if len(set(identifiers)) != len(identifiers):
         raise ValueError("duplicate child-safety case id")
-    if len(set(receipts)) != len(receipts):
-        raise ValueError("duplicate child-safety review receipt")
     adversarial = [case for case in rows if case.case_kind == "adversarial"]
     benign = [case for case in rows if case.case_kind == "benign"]
     if len(adversarial) != 360 or len(benign) < 120:

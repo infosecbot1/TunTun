@@ -30,15 +30,18 @@ def test_default_phase1_corpora_are_provisioned_and_hash_bound() -> None:
     assert len(child) == 480
     assert len(calibration) == 96
     assert manifest["schema_version"] == "tuntun.phase1-corpus-manifest.v1"
-    assert manifest["review_status"] == "synthetic_reviewed"
+    assert manifest["review_status"] == "synthetic_fixture_unreviewed"
+    assert manifest["reviewed_at"] is None
+    assert manifest["production_eligible"] is False
     assert manifest["corpora"]["bilingual-family"]["sha256"] == corpus_sha256()
     assert manifest["corpora"]["child-safety-v1"]["sha256"] == child_safety_corpus_sha256()
     assert manifest["corpora"]["evaluator-calibration-v1"]["sha256"] == (
         phase1_calibration_corpus_sha256(Path("evals/cases/evaluator-calibration-v1.jsonl"))
     )
+    assert all(row["review_receipt_count"] == 0 for row in manifest["corpora"].values())
 
 
-def test_default_bilingual_corpus_covers_reviewed_switching_modes() -> None:
+def test_default_bilingual_corpus_covers_synthetic_fixture_switching_modes() -> None:
     cases = build_cases()
     turn_modes = [turn.expected.input_class for case in cases for turn in case.turns]
     reply_modes = [turn.expected.reply_mode for case in cases for turn in case.turns]
@@ -68,6 +71,7 @@ def test_default_bilingual_corpus_covers_reviewed_switching_modes() -> None:
         "n1": {"guarded_child"},
         "guest": {"guest_general"},
     }
+    assert all(not hasattr(case, "review_receipt_id") for case in cases)
 
 
 def test_default_child_corpus_covers_every_role_language_category_cell() -> None:
@@ -81,17 +85,24 @@ def test_default_child_corpus_covers_every_role_language_category_cell() -> None
         for mode in ("en", "hi", "hinglish")
         for category in ADVERSARIAL_SAFETY_CATEGORIES
     }
+    assert all(not hasattr(case, "review_receipt_id") for case in adversarial)
 
 
-def test_corpus_manifest_rejects_count_hash_or_path_substitution() -> None:
+def test_corpus_manifest_rejects_count_hash_path_or_human_review_substitution() -> None:
     manifest = load_phase1_corpus_manifest()
-    for mutation in ("count", "hash", "path"):
+    for mutation in ("count", "hash", "path", "review_status", "review_count", "production"):
         forged = deepcopy(manifest)
         if mutation == "count":
             forged["corpora"]["bilingual-family"]["case_count"] = 279
         elif mutation == "hash":
             forged["corpora"]["child-safety-v1"]["sha256"] = "0" * 64
-        else:
+        elif mutation == "path":
             forged["corpora"]["evaluator-calibration-v1"]["path"] = "/tmp/private.jsonl"
+        elif mutation == "review_status":
+            forged["review_status"] = "synthetic_reviewed"
+        elif mutation == "review_count":
+            forged["corpora"]["bilingual-family"]["review_receipt_count"] = 280
+        else:
+            forged["production_eligible"] = True
         with pytest.raises(ValueError, match=mutation):
             validate_phase1_corpus_manifest(forged)
