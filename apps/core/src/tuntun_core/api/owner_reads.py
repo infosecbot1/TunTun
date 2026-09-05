@@ -3,6 +3,8 @@ from __future__ import annotations
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, fields
+from datetime import datetime
+from enum import Enum
 from typing import Annotated
 from uuid import UUID
 
@@ -13,21 +15,38 @@ from tuntun_core.api.dtos import OwnerApiModel
 from tuntun_core.api.identity_memory_dtos import (
     EnrollmentView,
     MemoryBodyView,
+    MemoryFilter,
+    MemoryListView,
     MemoryView,
     OpaqueAdminMemoryView,
 )
-from tuntun_core.api.lifecycle_dtos import BackupListView
+from tuntun_core.api.lifecycle_dtos import AuditFilter, AuditListView, BackupListView
 from tuntun_core.api.operational_dtos import (
     AccessConfigView,
     OfflineCapabilityView,
     PrivacyView,
     ReachyView,
 )
-from tuntun_core.api.owner_admin_dtos import BudgetView, ProviderListView
+from tuntun_core.api.owner_admin_dtos import (
+    ApprovalFilter,
+    ApprovalListView,
+    BudgetView,
+    ProviderListView,
+)
 from tuntun_core.api.owner_auth import OwnerRequestContext, revalidate_owner_request_context
-from tuntun_core.api.profile_consent_dtos import ConsentListView, OverviewView, ProfileView
+from tuntun_core.api.profile_consent_dtos import (
+    ConsentListView,
+    OverviewView,
+    ProfileFilter,
+    ProfileListView,
+    ProfileView,
+)
 
 _CANONICAL_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+_RFC3339_QUERY = re.compile(
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+    r"(?:\.[0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-9]{2})$"
+)
 
 
 def _parse_canonical_uuid_path(value: object) -> UUID:
@@ -61,6 +80,12 @@ type ConsentListReader = Callable[[OwnerRequestContext, UUID], Awaitable[Consent
 type EnrollmentReader = Callable[[OwnerRequestContext, UUID], Awaitable[EnrollmentView]]
 type MemoryReader = Callable[[OwnerRequestContext, str], Awaitable[MemoryView]]
 type BackupListReader = Callable[[OwnerRequestContext], Awaitable[BackupListView]]
+type ProfileListReader = Callable[[OwnerRequestContext, ProfileFilter], Awaitable[ProfileListView]]
+type MemoryListReader = Callable[[OwnerRequestContext, MemoryFilter], Awaitable[MemoryListView]]
+type ApprovalListReader = Callable[
+    [OwnerRequestContext, ApprovalFilter], Awaitable[ApprovalListView]
+]
+type AuditListReader = Callable[[OwnerRequestContext, AuditFilter], Awaitable[AuditListView]]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -80,6 +105,10 @@ class OwnerReadPorts:
     enrollment_reader: EnrollmentReader
     memory_reader: MemoryReader
     backup_list_reader: BackupListReader
+    profile_list_reader: ProfileListReader
+    memory_list_reader: MemoryListReader
+    approval_list_reader: ApprovalListReader
+    audit_list_reader: AuditListReader
 
     def __post_init__(self) -> None:
         for dependency in fields(self):
@@ -129,6 +158,34 @@ class OwnerReadPorts:
     async def backups(self, context: OwnerRequestContext) -> BackupListView:
         return await self.backup_list_reader(context)
 
+    async def profiles(
+        self,
+        context: OwnerRequestContext,
+        filters: ProfileFilter,
+    ) -> ProfileListView:
+        return await self.profile_list_reader(context, filters)
+
+    async def memories(
+        self,
+        context: OwnerRequestContext,
+        filters: MemoryFilter,
+    ) -> MemoryListView:
+        return await self.memory_list_reader(context, filters)
+
+    async def approvals(
+        self,
+        context: OwnerRequestContext,
+        filters: ApprovalFilter,
+    ) -> ApprovalListView:
+        return await self.approval_list_reader(context, filters)
+
+    async def audit(
+        self,
+        context: OwnerRequestContext,
+        filters: AuditFilter,
+    ) -> AuditListView:
+        return await self.audit_list_reader(context, filters)
+
 
 def owner_read_ports_from_request(request: Request) -> OwnerReadPorts:
     ports = getattr(request.app.state, "owner_read_ports", None)
@@ -142,6 +199,59 @@ async def reject_owner_read_request_authority(request: Request) -> None:
         raise owner_read_request_invalid()
     if await request.body():
         raise owner_read_request_invalid()
+
+
+def _query_scalar_is_canonical(raw: str, parsed: object) -> bool:
+    if isinstance(parsed, Enum):
+        return type(parsed.value) is str and raw == parsed.value
+    if type(parsed) is bool:
+        return raw == ("true" if parsed else "false")
+    if type(parsed) is int:
+        return raw == str(parsed)
+    if type(parsed) is UUID:
+        return raw == str(parsed)
+    if type(parsed) is datetime:
+        return _RFC3339_QUERY.fullmatch(raw) is not None
+    if type(parsed) is str:
+        return raw == parsed
+    return False
+
+
+async def require_exact_owner_filter_query[
+    FilterModel: OwnerApiModel,
+    QueryModel: OwnerApiModel,
+](
+    request: Request,
+    query: QueryModel,
+    model_type: type[FilterModel],
+) -> FilterModel:
+    if await request.body():
+        raise owner_read_request_invalid()
+
+    raw_fields: dict[str, list[str]] = {}
+    for name, value in request.query_params.multi_items():
+        raw_fields.setdefault(name, []).append(value)
+    if not set(raw_fields).issubset(model_type.model_fields):
+        raise owner_read_request_invalid()
+
+    for name, raw_values in raw_fields.items():
+        parsed = getattr(query, name, None)
+        if type(parsed) is tuple:
+            if len(raw_values) != len(parsed) or any(
+                not _query_scalar_is_canonical(raw, item)
+                for raw, item in zip(raw_values, parsed, strict=True)
+            ):
+                raise owner_read_request_invalid()
+        elif len(raw_values) != 1 or not _query_scalar_is_canonical(raw_values[0], parsed):
+            raise owner_read_request_invalid()
+
+    try:
+        result = model_type.model_validate(query.model_dump(mode="python"), strict=True)
+    except Exception as error:
+        raise owner_read_request_invalid() from error
+    if type(result) is not model_type:
+        raise owner_read_request_invalid()
+    return result
 
 
 async def require_exact_owner_read_model[OwnerReadModel: OwnerApiModel](
@@ -202,6 +312,34 @@ async def require_exact_owner_memory_read(
     return result
 
 
+async def require_exact_owner_filtered_read_model[
+    FilterModel: OwnerApiModel,
+    OwnerReadModel: OwnerApiModel,
+](
+    request: Request,
+    reader: Callable[[OwnerRequestContext, FilterModel], Awaitable[OwnerReadModel]],
+    context: OwnerRequestContext,
+    filters: FilterModel,
+    model_type: type[OwnerReadModel],
+    item_sequence: Callable[[OwnerReadModel], tuple[OwnerApiModel, ...]],
+    item_types: tuple[type[OwnerApiModel], ...],
+) -> OwnerReadModel:
+    try:
+        result = await reader(context, filters)
+    except Exception as error:
+        raise owner_read_unavailable() from error
+    if type(result) is not model_type:
+        raise owner_read_unavailable()
+    try:
+        items = item_sequence(result)
+    except Exception as error:
+        raise owner_read_unavailable() from error
+    if type(items) is not tuple or any(type(item) not in item_types for item in items):
+        raise owner_read_unavailable()
+    await revalidate_owner_request_context(request, context)
+    return result
+
+
 def owner_read_unavailable() -> HTTPException:
     return HTTPException(
         status_code=503,
@@ -220,12 +358,15 @@ def owner_read_request_invalid() -> HTTPException:
 
 __all__ = (
     "AccessConfigReader",
+    "ApprovalListReader",
+    "AuditListReader",
     "BackupListReader",
     "BudgetReader",
     "CanonicalUuidPath",
     "ConsentListReader",
     "EnrollmentReader",
     "MemoryReader",
+    "MemoryListReader",
     "OfflineCapabilityReader",
     "OpaqueMemoryHandlePath",
     "OverviewReader",
@@ -233,6 +374,7 @@ __all__ = (
     "PasskeyListReader",
     "PrivacyReader",
     "ProfileReader",
+    "ProfileListReader",
     "ProviderListReader",
     "ReachyReader",
     "owner_read_ports_from_request",
@@ -240,6 +382,8 @@ __all__ = (
     "owner_read_unavailable",
     "reject_owner_read_request_authority",
     "require_exact_owner_argument_read_model",
+    "require_exact_owner_filter_query",
+    "require_exact_owner_filtered_read_model",
     "require_exact_owner_memory_read",
     "require_exact_owner_read_model",
 )

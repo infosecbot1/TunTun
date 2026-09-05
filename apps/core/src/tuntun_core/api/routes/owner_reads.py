@@ -1,16 +1,37 @@
 from __future__ import annotations
 
-from fastapi import Depends, FastAPI, Request
+from typing import Annotated
+
+from fastapi import Depends, FastAPI, Query, Request
+from pydantic import ConfigDict
 from tuntun_core.api.auth_dtos import PasskeyListView
-from tuntun_core.api.identity_memory_dtos import EnrollmentView, MemoryView
-from tuntun_core.api.lifecycle_dtos import BackupListView
+from tuntun_core.api.identity_memory_dtos import (
+    EnrollmentView,
+    MemoryBodyView,
+    MemoryFilter,
+    MemoryListView,
+    MemoryView,
+    OpaqueAdminMemoryView,
+)
+from tuntun_core.api.lifecycle_dtos import (
+    AuditEventSummaryView,
+    AuditFilter,
+    AuditListView,
+    BackupListView,
+)
 from tuntun_core.api.operational_dtos import (
     AccessConfigView,
     OfflineCapabilityView,
     PrivacyView,
     ReachyView,
 )
-from tuntun_core.api.owner_admin_dtos import BudgetView, ProviderListView
+from tuntun_core.api.owner_admin_dtos import (
+    ApprovalFilter,
+    ApprovalListView,
+    ApprovalSummaryView,
+    BudgetView,
+    ProviderListView,
+)
 from tuntun_core.api.owner_auth import OwnerRequestContext, owner_context
 from tuntun_core.api.owner_reads import (
     CanonicalUuidPath,
@@ -18,12 +39,43 @@ from tuntun_core.api.owner_reads import (
     owner_read_ports_from_request,
     reject_owner_read_request_authority,
     require_exact_owner_argument_read_model,
+    require_exact_owner_filter_query,
+    require_exact_owner_filtered_read_model,
     require_exact_owner_memory_read,
     require_exact_owner_read_model,
 )
-from tuntun_core.api.profile_consent_dtos import ConsentListView, OverviewView, ProfileView
+from tuntun_core.api.profile_consent_dtos import (
+    ConsentListView,
+    OverviewView,
+    ProfileFilter,
+    ProfileListView,
+    ProfileSummaryView,
+    ProfileView,
+)
 
 _OWNER_CONTEXT_DEPENDENCY = Depends(owner_context)
+
+
+class _ProfileFilterQuery(ProfileFilter):
+    model_config = ConfigDict(strict=False)
+
+
+class _MemoryFilterQuery(MemoryFilter):
+    model_config = ConfigDict(strict=False)
+
+
+class _ApprovalFilterQuery(ApprovalFilter):
+    model_config = ConfigDict(strict=False)
+
+
+class _AuditFilterQuery(AuditFilter):
+    model_config = ConfigDict(strict=False)
+
+
+type _ProfileFilterQueryParameter = Annotated[_ProfileFilterQuery, Query()]
+type _MemoryFilterQueryParameter = Annotated[_MemoryFilterQuery, Query()]
+type _ApprovalFilterQueryParameter = Annotated[_ApprovalFilterQuery, Query()]
+type _AuditFilterQueryParameter = Annotated[_AuditFilterQuery, Query()]
 
 
 def register_owner_read_routes(app: FastAPI) -> None:
@@ -180,6 +232,74 @@ def register_owner_read_routes(app: FastAPI) -> None:
             BackupListView,
         )
 
+    async def profiles(
+        request: Request,
+        query: _ProfileFilterQueryParameter,
+        context: OwnerRequestContext = _OWNER_CONTEXT_DEPENDENCY,
+    ) -> ProfileListView:
+        filters = await require_exact_owner_filter_query(request, query, ProfileFilter)
+        ports = owner_read_ports_from_request(request)
+        return await require_exact_owner_filtered_read_model(
+            request,
+            ports.profiles,
+            context,
+            filters,
+            ProfileListView,
+            lambda result: result.profiles,
+            (ProfileSummaryView,),
+        )
+
+    async def memories(
+        request: Request,
+        query: _MemoryFilterQueryParameter,
+        context: OwnerRequestContext = _OWNER_CONTEXT_DEPENDENCY,
+    ) -> MemoryListView:
+        filters = await require_exact_owner_filter_query(request, query, MemoryFilter)
+        ports = owner_read_ports_from_request(request)
+        return await require_exact_owner_filtered_read_model(
+            request,
+            ports.memories,
+            context,
+            filters,
+            MemoryListView,
+            lambda result: result.items,
+            (OpaqueAdminMemoryView, MemoryBodyView),
+        )
+
+    async def approvals(
+        request: Request,
+        query: _ApprovalFilterQueryParameter,
+        context: OwnerRequestContext = _OWNER_CONTEXT_DEPENDENCY,
+    ) -> ApprovalListView:
+        filters = await require_exact_owner_filter_query(request, query, ApprovalFilter)
+        ports = owner_read_ports_from_request(request)
+        return await require_exact_owner_filtered_read_model(
+            request,
+            ports.approvals,
+            context,
+            filters,
+            ApprovalListView,
+            lambda result: result.items,
+            (ApprovalSummaryView,),
+        )
+
+    async def audit(
+        request: Request,
+        query: _AuditFilterQueryParameter,
+        context: OwnerRequestContext = _OWNER_CONTEXT_DEPENDENCY,
+    ) -> AuditListView:
+        filters = await require_exact_owner_filter_query(request, query, AuditFilter)
+        ports = owner_read_ports_from_request(request)
+        return await require_exact_owner_filtered_read_model(
+            request,
+            ports.audit,
+            context,
+            filters,
+            AuditListView,
+            lambda result: result.items,
+            (AuditEventSummaryView,),
+        )
+
     app.add_api_route(
         "/api/v1/overview",
         overview,
@@ -270,6 +390,34 @@ def register_owner_read_routes(app: FastAPI) -> None:
         methods=["GET"],
         response_model=BackupListView,
         name="owner_reads.backups",
+    )
+    app.add_api_route(
+        "/api/v1/profiles",
+        profiles,
+        methods=["GET"],
+        response_model=ProfileListView,
+        name="owner_reads.profiles",
+    )
+    app.add_api_route(
+        "/api/v1/memories",
+        memories,
+        methods=["GET"],
+        response_model=MemoryListView,
+        name="owner_reads.memories",
+    )
+    app.add_api_route(
+        "/api/v1/approvals",
+        approvals,
+        methods=["GET"],
+        response_model=ApprovalListView,
+        name="owner_reads.approvals",
+    )
+    app.add_api_route(
+        "/api/v1/audit",
+        audit,
+        methods=["GET"],
+        response_model=AuditListView,
+        name="owner_reads.audit",
     )
 
 

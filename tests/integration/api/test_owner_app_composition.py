@@ -20,10 +20,17 @@ from tuntun_core.api.identity_memory_dtos import (
     EnrollmentView,
     MemoryConsentHealthView,
     MemoryCountImpactView,
+    MemoryFilter,
+    MemoryListView,
     MemoryStorageImpactView,
     OpaqueAdminMemoryView,
 )
-from tuntun_core.api.lifecycle_dtos import BackupListView
+from tuntun_core.api.lifecycle_dtos import (
+    AuditEventSummaryView,
+    AuditFilter,
+    AuditListView,
+    BackupListView,
+)
 from tuntun_core.api.middleware import OwnerApiBoundaryConfig
 from tuntun_core.api.operational_dtos import (
     OFFLINE_PROMPT_TEST_REGISTRY,
@@ -33,7 +40,13 @@ from tuntun_core.api.operational_dtos import (
     PrivacyView,
     ReachyView,
 )
-from tuntun_core.api.owner_admin_dtos import BudgetView, ProviderListView
+from tuntun_core.api.owner_admin_dtos import (
+    ApprovalFilter,
+    ApprovalListView,
+    ApprovalSummaryView,
+    BudgetView,
+    ProviderListView,
+)
 from tuntun_core.api.owner_app import OwnerApiApplication, OwnerAppDependencies, create_owner_app
 from tuntun_core.api.owner_auth import (
     LoopbackProofRequest,
@@ -55,6 +68,9 @@ from tuntun_core.api.profile_consent_dtos import (
     ConsentListView,
     OverviewView,
     ProfileClass,
+    ProfileFilter,
+    ProfileListView,
+    ProfileSummaryView,
     ProfileView,
 )
 
@@ -108,6 +124,12 @@ _ENTITY_READ_ROUTE_CASES = (
         "/api/v1/memories/{memory_id}",
     ),
     ("backups", "/api/v1/backups", "/api/v1/backups"),
+)
+_FILTERED_READ_ROUTE_CASES = (
+    ("profiles", "/api/v1/profiles"),
+    ("memories", "/api/v1/memories"),
+    ("approvals", "/api/v1/approvals"),
+    ("audit", "/api/v1/audit"),
 )
 
 
@@ -339,6 +361,42 @@ class _Reads:
         self._record("backups", context)
         return BackupListView(items=(), next_cursor=None)
 
+    async def profiles(
+        self,
+        context: OwnerRequestContext,
+        filters: ProfileFilter,
+    ) -> ProfileListView:
+        self._record("profiles", context)
+        self.arguments["profiles"] = filters
+        return ProfileListView(profiles=(), next_cursor=None)
+
+    async def memories(
+        self,
+        context: OwnerRequestContext,
+        filters: MemoryFilter,
+    ) -> MemoryListView:
+        self._record("memories", context)
+        self.arguments["memories"] = filters
+        return MemoryListView(items=(), next_cursor=None)
+
+    async def approvals(
+        self,
+        context: OwnerRequestContext,
+        filters: ApprovalFilter,
+    ) -> ApprovalListView:
+        self._record("approvals", context)
+        self.arguments["approvals"] = filters
+        return ApprovalListView(items=(), next_cursor=None)
+
+    async def audit(
+        self,
+        context: OwnerRequestContext,
+        filters: AuditFilter,
+    ) -> AuditListView:
+        self._record("audit", context)
+        self.arguments["audit"] = filters
+        return AuditListView(items=(), next_cursor=None)
+
 
 def _read_ports(reads: _Reads) -> OwnerReadPorts:
     return OwnerReadPorts(
@@ -355,6 +413,10 @@ def _read_ports(reads: _Reads) -> OwnerReadPorts:
         enrollment_reader=reads.enrollment,
         memory_reader=reads.memory,
         backup_list_reader=reads.backups,
+        profile_list_reader=reads.profiles,
+        memory_list_reader=reads.memories,
+        approval_list_reader=reads.approvals,
+        audit_list_reader=reads.audit,
     )
 
 
@@ -382,6 +444,10 @@ def _read_ports_with_override(
         enrollment_reader=reads.enrollment,
         memory_reader=reads.memory,
         backup_list_reader=reads.backups,
+        profile_list_reader=reads.profiles,
+        memory_list_reader=reads.memories,
+        approval_list_reader=reads.approvals,
+        audit_list_reader=reads.audit,
     )
 
 
@@ -602,6 +668,412 @@ async def test_owner_entity_read_routes_delegate_exact_verified_context(
         assert reads.arguments[name] == _ENROLLMENT_ID
     elif name == "memory":
         assert reads.arguments[name] == _MEMORY_HANDLE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("name", "path"), _FILTERED_READ_ROUTE_CASES)
+async def test_owner_filtered_read_routes_delegate_default_filter(
+    name: str,
+    path: str,
+) -> None:
+    app, _login, _sessions, reads = _app()
+
+    response = await _request(app, "GET", path, headers=_owner_headers())
+
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["dpop-nonce"] == _NEXT_NONCE
+    assert name in reads.contexts
+    filters = reads.arguments[name]
+    expected_types = {
+        "profiles": ProfileFilter,
+        "memories": MemoryFilter,
+        "approvals": ApprovalFilter,
+        "audit": AuditFilter,
+    }
+    assert type(filters) is expected_types[name]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("name", "path", "expected"),
+    (
+        (
+            "profiles",
+            "/api/v1/profiles?profile_class=adult&active=true&limit=20&cursor=abcdefghijklmnop",
+            ProfileFilter(
+                profile_class=ProfileClass.ADULT,
+                active=True,
+                limit=20,
+                cursor="abcdefghijklmnop",
+            ),
+        ),
+        (
+            "memories",
+            f"/api/v1/memories?profile_id={_PROFILE_ID}"
+            "&kinds=semantic&kinds=policy&states=active&states=expired"
+            "&sensitivity_bands=personal&consent_health=current"
+            "&created_after=2026-09-01T00:00:00Z"
+            "&created_before=2026-09-02T00:00:00Z"
+            "&review_before=2026-09-03T00:00:00Z"
+            "&expires_before=2026-09-04T00:00:00Z&limit=25&cursor=cursor_1",
+            MemoryFilter(
+                profile_id=_PROFILE_ID,
+                kinds=("semantic", "policy"),
+                states=("active", "expired"),
+                sensitivity_bands=("personal",),
+                consent_health=("current",),
+                created_after=datetime(2026, 9, 1, tzinfo=UTC),
+                created_before=datetime(2026, 9, 2, tzinfo=UTC),
+                review_before=datetime(2026, 9, 3, tzinfo=UTC),
+                expires_before=datetime(2026, 9, 4, tzinfo=UTC),
+                limit=25,
+                cursor="cursor_1",
+            ),
+        ),
+        (
+            "approvals",
+            "/api/v1/approvals?state=pending&kind=memory&risk=high"
+            "&limit=30&cursor=abcdefghijklmnop",
+            ApprovalFilter(
+                state="pending",
+                kind="memory",
+                risk="high",
+                limit=30,
+                cursor="abcdefghijklmnop",
+            ),
+        ),
+        (
+            "audit",
+            "/api/v1/audit?categories=auth&categories=memory"
+            "&outcomes=allowed&outcomes=redacted"
+            "&occurred_after=2026-09-01T00:00:00Z"
+            "&occurred_before=2026-09-02T00:00:00Z"
+            "&limit=40&cursor=curh_v1_abcdefghijkl",
+            AuditFilter(
+                categories=("auth", "memory"),
+                outcomes=("allowed", "redacted"),
+                occurred_after=datetime(2026, 9, 1, tzinfo=UTC),
+                occurred_before=datetime(2026, 9, 2, tzinfo=UTC),
+                limit=40,
+                cursor="curh_v1_abcdefghijkl",
+            ),
+        ),
+    ),
+)
+async def test_owner_filtered_reads_delegate_exact_canonical_filter(
+    name: str,
+    path: str,
+    expected: object,
+) -> None:
+    app, _login, _sessions, reads = _app()
+
+    response = await _request(app, "GET", path, headers=_owner_headers())
+
+    assert response.status_code == 200
+    assert type(reads.arguments[name]) is type(expected)
+    assert reads.arguments[name] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("name", "path"),
+    (
+        ("profiles", "/api/v1/profiles?limit=050"),
+        ("profiles", "/api/v1/profiles?active=1"),
+        ("profiles", "/api/v1/profiles?limit=10&limit=20"),
+        ("profiles", "/api/v1/profiles?unknown=private-query-sentinel"),
+        (
+            "memories",
+            "/api/v1/memories?profile_id=AAAAAAAA-0000-4000-8000-000000000001",
+        ),
+        ("memories", "/api/v1/memories?kinds=semantic&kinds=semantic"),
+        ("memories", "/api/v1/memories?created_after=2026-09-01"),
+        (
+            "memories",
+            "/api/v1/memories?created_after=2026-09-02T00:00:00Z"
+            "&created_before=2026-09-01T00:00:00Z",
+        ),
+        ("approvals", "/api/v1/approvals?state=unknown"),
+        ("audit", "/api/v1/audit?categories=auth&categories=auth"),
+        (
+            "audit",
+            "/api/v1/audit?occurred_after=2026-09-02T00:00:00Z"
+            "&occurred_before=2026-09-01T00:00:00Z",
+        ),
+    ),
+)
+async def test_owner_filtered_reads_reject_noncanonical_or_invalid_query_before_reader(
+    name: str,
+    path: str,
+) -> None:
+    app, _login, _sessions, reads = _app()
+
+    response = await _request(app, "GET", path, headers=_owner_headers())
+
+    assert response.status_code == 422
+    assert response.json() in (
+        {"status": "invalid"},
+        {"detail": {"code": "owner_read_request_invalid"}},
+    )
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["dpop-nonce"] == _NEXT_NONCE
+    assert "private-query-sentinel" not in response.text
+    assert name not in reads.contexts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("name", "path"), _FILTERED_READ_ROUTE_CASES)
+async def test_owner_filtered_reads_reject_body_before_reader(name: str, path: str) -> None:
+    app, _login, _sessions, reads = _app()
+
+    response = await _request(
+        app,
+        "GET",
+        path,
+        headers=_owner_headers(),
+        content=b'{"private":"filtered-body-sentinel"}',
+    )
+
+    assert response.status_code == 422
+    assert response.json() == {"detail": {"code": "owner_read_request_invalid"}}
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["dpop-nonce"] == _NEXT_NONCE
+    assert "filtered-body-sentinel" not in response.text
+    assert name not in reads.contexts
+
+
+@pytest.mark.asyncio
+async def test_owner_filtered_read_revalidates_session_before_result_publication() -> None:
+    app, _login, sessions, reads = _app()
+    sessions.reject_current_principal_after = 2
+
+    response = await _request(
+        app,
+        "GET",
+        "/api/v1/profiles?active=true",
+        headers=_owner_headers(),
+    )
+
+    assert "profiles" in reads.contexts
+    assert sessions.current_principal_calls == 2
+    assert response.status_code == 401
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["dpop-nonce"] == _NEXT_NONCE
+
+
+@pytest.mark.asyncio
+async def test_owner_filtered_read_subclass_result_fails_closed() -> None:
+    reads = _Reads()
+
+    class _ProfileListSubclass(ProfileListView):
+        pass
+
+    async def wrong_profiles(
+        context: OwnerRequestContext,
+        filters: ProfileFilter,
+    ) -> ProfileListView:
+        await reads.profiles(context, filters)
+        return _ProfileListSubclass(profiles=(), next_cursor=None)
+
+    app = _app_with_read_ports(replace(_read_ports(reads), profile_list_reader=wrong_profiles))
+
+    response = await _request(
+        app,
+        "GET",
+        "/api/v1/profiles",
+        headers=_owner_headers(),
+    )
+
+    assert response.status_code == 503
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["dpop-nonce"] == _NEXT_NONCE
+
+
+@pytest.mark.asyncio
+async def test_owner_filtered_reads_accept_exact_nonempty_item_models() -> None:
+    reads = _Reads()
+
+    async def exact_profiles(
+        context: OwnerRequestContext,
+        filters: ProfileFilter,
+    ) -> ProfileListView:
+        await reads.profiles(context, filters)
+        return ProfileListView(
+            profiles=(
+                ProfileSummaryView(
+                    profile_id=_PROFILE_ID,
+                    profile_class=ProfileClass.ADULT,
+                    display_label="Adult profile",
+                    active=True,
+                    consent_health="ok",
+                    updated_at=_NOW,
+                ),
+            ),
+            next_cursor=None,
+        )
+
+    async def exact_memories(
+        context: OwnerRequestContext,
+        filters: MemoryFilter,
+    ) -> MemoryListView:
+        await reads.memories(context, filters)
+        memory = await reads.memory(context, _MEMORY_HANDLE)
+        return MemoryListView(items=(memory,), next_cursor=None)
+
+    async def exact_approvals(
+        context: OwnerRequestContext,
+        filters: ApprovalFilter,
+    ) -> ApprovalListView:
+        await reads.approvals(context, filters)
+        return ApprovalListView(
+            items=(
+                ApprovalSummaryView(
+                    approval_id="appr_abcdefghijkl",
+                    kind="memory",
+                    state="pending",
+                    risk="medium",
+                    sensitivity="moderate",
+                    summary="Review memory proposal",
+                    created_at=_NOW,
+                    reviewed_at=None,
+                    expires_at=_NOW + timedelta(minutes=5),
+                    storage_impact="low",
+                    count_impact="single",
+                    consent_health="ok",
+                    requires_step_up=True,
+                ),
+            ),
+            next_cursor=None,
+        )
+
+    async def exact_audit(
+        context: OwnerRequestContext,
+        filters: AuditFilter,
+    ) -> AuditListView:
+        await reads.audit(context, filters)
+        return AuditListView(
+            items=(
+                AuditEventSummaryView(
+                    audit_handle="audh_v1_abcdefghijkl",
+                    occurred_at=_NOW,
+                    category="auth",
+                    outcome="allowed",
+                    reason_code="owner_login",
+                    integrity_state="verified",
+                    public_hash_hex="1" * 64,
+                ),
+            ),
+            next_cursor=None,
+        )
+
+    cases = (
+        (
+            "/api/v1/profiles",
+            replace(_read_ports(reads), profile_list_reader=exact_profiles),
+        ),
+        (
+            "/api/v1/memories",
+            replace(_read_ports(reads), memory_list_reader=exact_memories),
+        ),
+        (
+            "/api/v1/approvals",
+            replace(_read_ports(reads), approval_list_reader=exact_approvals),
+        ),
+        (
+            "/api/v1/audit",
+            replace(_read_ports(reads), audit_list_reader=exact_audit),
+        ),
+    )
+
+    for path, ports in cases:
+        response = await _request(
+            _app_with_read_ports(ports),
+            "GET",
+            path,
+            headers=_owner_headers(),
+        )
+
+        assert response.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_owner_filtered_read_rejects_subclassed_list_item() -> None:
+    reads = _Reads()
+
+    class _ProfileSummarySubclass(ProfileSummaryView):
+        private_detail: str
+
+    async def wrong_profiles(
+        context: OwnerRequestContext,
+        filters: ProfileFilter,
+    ) -> ProfileListView:
+        await reads.profiles(context, filters)
+        return ProfileListView(
+            profiles=(
+                _ProfileSummarySubclass(
+                    profile_id=_PROFILE_ID,
+                    profile_class=ProfileClass.ADULT,
+                    display_label="Adult profile",
+                    active=True,
+                    consent_health="ok",
+                    updated_at=_NOW,
+                    private_detail="list-item-private-sentinel",
+                ),
+            ),
+            next_cursor=None,
+        )
+
+    app = _app_with_read_ports(replace(_read_ports(reads), profile_list_reader=wrong_profiles))
+
+    response = await _request(
+        app,
+        "GET",
+        "/api/v1/profiles",
+        headers=_owner_headers(),
+    )
+
+    assert response.status_code == 503
+    assert "list-item-private-sentinel" not in response.text
+
+
+def test_owner_filtered_read_openapi_has_exact_query_authority() -> None:
+    app, _login, _sessions, _reads = _app()
+    expected_names = {
+        "/api/v1/profiles": {"profile_class", "active", "limit", "cursor"},
+        "/api/v1/memories": {
+            "profile_id",
+            "kinds",
+            "states",
+            "sensitivity_bands",
+            "consent_health",
+            "created_after",
+            "created_before",
+            "review_before",
+            "expires_before",
+            "limit",
+            "cursor",
+        },
+        "/api/v1/approvals": {"state", "kind", "risk", "limit", "cursor"},
+        "/api/v1/audit": {
+            "categories",
+            "outcomes",
+            "occurred_after",
+            "occurred_before",
+            "limit",
+            "cursor",
+        },
+    }
+
+    schema = app.openapi()
+
+    for path, names in expected_names.items():
+        operation = schema["paths"][path]["get"]
+        assert "requestBody" not in operation
+        parameters = operation["parameters"]
+        assert {parameter["name"] for parameter in parameters} == names
+        assert {parameter["in"] for parameter in parameters} == {"query"}
+        assert all(parameter["required"] is False for parameter in parameters)
 
 
 @pytest.mark.asyncio
@@ -1055,6 +1527,10 @@ async def test_owner_read_route_subclass_result_fails_closed_without_detail_leak
             enrollment_reader=reads.enrollment,
             memory_reader=reads.memory,
             backup_list_reader=reads.backups,
+            profile_list_reader=reads.profiles,
+            memory_list_reader=reads.memories,
+            approval_list_reader=reads.approvals,
+            audit_list_reader=reads.audit,
         )
     )
 
@@ -1097,6 +1573,10 @@ def test_owner_app_schema_identity_and_protected_read_inventory_are_exact() -> N
         "/api/v1/auth/logout",
         "/api/v1/budget",
         "/api/v1/backups",
+        "/api/v1/profiles",
+        "/api/v1/memories",
+        "/api/v1/approvals",
+        "/api/v1/audit",
         "/api/v1/credentials/passkeys",
         "/api/v1/identity/enrollments/{enrollment_id}",
         "/api/v1/memories/{memory_id}",
