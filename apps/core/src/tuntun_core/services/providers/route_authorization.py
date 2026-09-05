@@ -562,10 +562,13 @@ class SqlRoutePrerequisites:
         purpose: str,
     ) -> None:
         if provider == "qwen":
-            # Task 03 has no Qwen provider-review/runtime-account reader yet.
-            # Keep the production SQL adapter disabled even if a future activation
-            # store is accidentally injected.
-            raise PermissionError("route_invalidated:qwen_activation")
+            if (
+                self._qwen_activation_store is None
+                or model != "qwen3.7-plus"
+                or purpose != "cloud_reasoning"
+            ):
+                raise PermissionError("route_invalidated:qwen_activation")
+            return
         now = _trusted_now(self._clock)
 
         def require(transaction: UnitOfWorkProtocol) -> None:
@@ -588,10 +591,32 @@ class SqlRoutePrerequisites:
         expected: QwenRouteActivationBindingV1 | None = None,
     ) -> QwenRouteActivationBindingV1 | None:
         if provider == "qwen":
-            raise PermissionError("route_invalidated:qwen_activation")
+            qwen_activation_store = self._qwen_activation_store
+            if qwen_activation_store is None:
+                raise PermissionError("route_invalidated:qwen_activation")
+            now = _trusted_now(self._clock)
+            try:
+                raw = await uow.run_sync(
+                    lambda transaction: canonical_bytes(
+                        qwen_activation_store.require_current_in_transaction(
+                            transaction,
+                            model=model,
+                            purpose=purpose,
+                            expected=expected,
+                            now=now,
+                        )
+                    ).decode("utf-8")
+                )
+                return parse_contract_json(
+                    QwenRouteActivationBindingV1,
+                    raw.encode("utf-8"),
+                    max_bytes=_ROUTE_ENVELOPE_MAX_BYTES,
+                    require_canonical=True,
+                )
+            except Exception:
+                raise PermissionError("route_invalidated:qwen_activation") from None
         if provider != "openai" or expected is not None:
             raise PermissionError("route_invalidated:qwen_activation")
-        del uow, model, purpose
         return None
 
     async def require_budget_reservation(
@@ -640,15 +665,31 @@ class SqlRoutePrerequisites:
             self._privacy_receipts.require_route_in_transaction(transaction, route, now)
         except Exception:
             raise PermissionError("route_invalidated:privacy") from None
-        if route.provider == "qwen" or envelope.qwen_activation is not None:
-            raise PermissionError("route_invalidated:qwen_activation")
-        try:
-            ProviderReviewStore(
-                transaction,
-                self._runtime_identities,
-            ).require_current(route.provider, route.model, route.purpose, now)
-        except PermissionError:
-            raise PermissionError("route_invalidated:provider_review") from None
+        if route.provider == "qwen":
+            if self._qwen_activation_store is None or envelope.qwen_activation is None:
+                raise PermissionError("route_invalidated:qwen_activation")
+            try:
+                actual = self._qwen_activation_store.require_current_in_transaction(
+                    transaction,
+                    model=route.model,
+                    purpose=route.purpose,
+                    expected=envelope.qwen_activation,
+                    now=now,
+                )
+            except Exception:
+                raise PermissionError("route_invalidated:qwen_activation") from None
+            if actual != envelope.qwen_activation:
+                raise PermissionError("route_invalidated:qwen_activation")
+        else:
+            if envelope.qwen_activation is not None:
+                raise PermissionError("route_invalidated:qwen_activation")
+            try:
+                ProviderReviewStore(
+                    transaction,
+                    self._runtime_identities,
+                ).require_current(route.provider, route.model, route.purpose, now)
+            except PermissionError:
+                raise PermissionError("route_invalidated:provider_review") from None
         _require_budget_reservation_in_transaction(transaction, route, now)
 
 

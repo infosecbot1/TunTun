@@ -15,3 +15,12 @@ providers:
       maximum_threshold_micros_usd: 100000000
       enforcement_status: enforcing
       runtime_admin_key_forbidden: true
+  qwen:
+    enabled: false
+    live_shadow: false
+    region: ap-southeast-1
+    endpoint_authority_receipt_id: null
+    sdk_retries: 0
+    runtime_models: [qwen3.7-plus]
+    benchmark_only_models: [qwen3.7-max]
+    maximum_sensitivity: household

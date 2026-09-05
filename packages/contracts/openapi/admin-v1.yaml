@@ -14258,6 +14258,281 @@ components:
       - schema_commitment
       title: SanitizedToolReference
       type: object
+    tuntun_contracts.qwen.QwenEndpointAuthorityV1:
+      $defs:
+        Commitment:
+          additionalProperties: false
+          properties:
+            algorithm:
+              const: HMAC-SHA-256
+              title: Algorithm
+              type: string
+            key_id:
+              maxLength: 128
+              minLength: 8
+              pattern: ^[A-Za-z0-9_.:-]+$
+              title: Key Id
+              type: string
+            value_b64:
+              maxLength: 44
+              minLength: 44
+              pattern: ^[A-Za-z0-9+/]{43}=$
+              title: Value B64
+              type: string
+          required:
+          - algorithm
+          - key_id
+          - value_b64
+          title: Commitment
+          type: object
+      additionalProperties: false
+      properties:
+        schema_version:
+          const: tuntun.qwen-endpoint-authority.v1
+          title: Schema Version
+          type: string
+        workspace_id:
+          title: Workspace Id
+          type: string
+        base_url:
+          maxLength: 256
+          minLength: 1
+          title: Base Url
+          type: string
+        region:
+          const: ap-southeast-1
+          title: Region
+          type: string
+        model:
+          const: qwen3.7-plus
+          title: Model
+          type: string
+        resolved_model_snapshot:
+          const: qwen3.7-plus-2026-05-26
+          title: Resolved Model Snapshot
+          type: string
+        workspace_probe_receipt_id:
+          format: uuid
+          title: Workspace Probe Receipt Id
+          type: string
+        workspace_probe_generation:
+          minimum: 1
+          title: Workspace Probe Generation
+          type: integer
+        workspace_probe_commitment:
+          $ref: '#/components/schemas/tuntun_contracts.qwen.QwenEndpointAuthorityV1/$defs/Commitment'
+        workspace_probe_expires_at:
+          format: date-time
+          title: Workspace Probe Expires At
+          type: string
+        endpoint_review_version:
+          minimum: 1
+          title: Endpoint Review Version
+          type: integer
+        endpoint_source_url:
+          const: https://www.alibabacloud.com/help/en/model-studio/compatibility-of-openai-with-dashscope
+          title: Endpoint Source Url
+          type: string
+        endpoint_source_sha256:
+          maxLength: 64
+          minLength: 64
+          title: Endpoint Source Sha256
+          type: string
+        terms_source_url:
+          const: https://www.alibabacloud.com/help/en/model-studio/faq-about-alibaba-cloud-model-studio
+          title: Terms Source Url
+          type: string
+        terms_source_sha256:
+          maxLength: 64
+          minLength: 64
+          title: Terms Source Sha256
+          type: string
+        evaluation_report_commitment:
+          $ref: '#/components/schemas/tuntun_contracts.qwen.QwenEndpointAuthorityV1/$defs/Commitment'
+        evaluation_report_expires_at:
+          format: date-time
+          title: Evaluation Report Expires At
+          type: string
+        pricing_version:
+          maxLength: 128
+          minLength: 1
+          title: Pricing Version
+          type: string
+        price_source_url:
+          const: https://www.alibabacloud.com/help/en/model-studio/model-pricing
+          title: Price Source Url
+          type: string
+        price_source_sha256:
+          maxLength: 64
+          minLength: 64
+          title: Price Source Sha256
+          type: string
+        pricing_schedule_commitment:
+          $ref: '#/components/schemas/tuntun_contracts.qwen.QwenEndpointAuthorityV1/$defs/Commitment'
+        fx_micros_sgd_per_usd:
+          maximum: 10000000
+          minimum: 1
+          title: Fx Micros Sgd Per Usd
+          type: integer
+        fx_version:
+          maxLength: 128
+          minLength: 1
+          title: Fx Version
+          type: string
+        fx_source:
+          maxLength: 256
+          minLength: 1
+          title: Fx Source
+          type: string
+        fx_source_sha256:
+          maxLength: 64
+          minLength: 64
+          title: Fx Source Sha256
+          type: string
+        fx_effective_at:
+          format: date-time
+          title: Fx Effective At
+          type: string
+        fx_expires_at:
+          format: date-time
+          title: Fx Expires At
+          type: string
+        fx_record_commitment:
+          $ref: '#/components/schemas/tuntun_contracts.qwen.QwenEndpointAuthorityV1/$defs/Commitment'
+        reviewed_at:
+          format: date-time
+          title: Reviewed At
+          type: string
+        expires_at:
+          format: date-time
+          title: Expires At
+          type: string
+        authority_commitment:
+          $ref: '#/components/schemas/tuntun_contracts.qwen.QwenEndpointAuthorityV1/$defs/Commitment'
+      required:
+      - schema_version
+      - workspace_id
+      - base_url
+      - region
+      - model
+      - resolved_model_snapshot
+      - workspace_probe_receipt_id
+      - workspace_probe_generation
+      - workspace_probe_commitment
+      - workspace_probe_expires_at
+      - endpoint_review_version
+      - endpoint_source_url
+      - endpoint_source_sha256
+      - terms_source_url
+      - terms_source_sha256
+      - evaluation_report_commitment
+      - evaluation_report_expires_at
+      - pricing_version
+      - price_source_url
+      - price_source_sha256
+      - pricing_schedule_commitment
+      - fx_micros_sgd_per_usd
+      - fx_version
+      - fx_source
+      - fx_source_sha256
+      - fx_effective_at
+      - fx_expires_at
+      - fx_record_commitment
+      - reviewed_at
+      - expires_at
+      - authority_commitment
+      title: QwenEndpointAuthorityV1
+      type: object
+    tuntun_contracts.qwen.QwenWorkspaceProbeReceiptV1:
+      $defs:
+        Commitment:
+          additionalProperties: false
+          properties:
+            algorithm:
+              const: HMAC-SHA-256
+              title: Algorithm
+              type: string
+            key_id:
+              maxLength: 128
+              minLength: 8
+              pattern: ^[A-Za-z0-9_.:-]+$
+              title: Key Id
+              type: string
+            value_b64:
+              maxLength: 44
+              minLength: 44
+              pattern: ^[A-Za-z0-9+/]{43}=$
+              title: Value B64
+              type: string
+          required:
+          - algorithm
+          - key_id
+          - value_b64
+          title: Commitment
+          type: object
+      additionalProperties: false
+      properties:
+        schema_version:
+          const: tuntun.qwen-workspace-probe-receipt.v1
+          title: Schema Version
+          type: string
+        receipt_id:
+          format: uuid
+          title: Receipt Id
+          type: string
+        generation:
+          minimum: 1
+          title: Generation
+          type: integer
+        workspace_id:
+          title: Workspace Id
+          type: string
+        base_url:
+          maxLength: 256
+          minLength: 1
+          title: Base Url
+          type: string
+        region:
+          const: ap-southeast-1
+          title: Region
+          type: string
+        model:
+          const: qwen3.7-plus
+          title: Model
+          type: string
+        resolved_model_snapshot:
+          const: qwen3.7-plus-2026-05-26
+          title: Resolved Model Snapshot
+          type: string
+        probe_kind:
+          const: authenticated_content_free_models_check
+          title: Probe Kind
+          type: string
+        probed_at:
+          format: date-time
+          title: Probed At
+          type: string
+        expires_at:
+          format: date-time
+          title: Expires At
+          type: string
+        receipt_commitment:
+          $ref: '#/components/schemas/tuntun_contracts.qwen.QwenWorkspaceProbeReceiptV1/$defs/Commitment'
+      required:
+      - schema_version
+      - receipt_id
+      - generation
+      - workspace_id
+      - base_url
+      - region
+      - model
+      - resolved_model_snapshot
+      - probe_kind
+      - probed_at
+      - expires_at
+      - receipt_commitment
+      title: QwenWorkspaceProbeReceiptV1
+      type: object
     tuntun_contracts.reachy.CameraWindowGrant:
       $defs:
         Commitment:

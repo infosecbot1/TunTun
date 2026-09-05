@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 from tuntun_contracts.base import ContractModel
 from tuntun_core.config.loader import read_bounded_strict_yaml
 
@@ -41,8 +41,27 @@ class OpenAIProviderDefaultsV1(ContractModel):
     provider_hard_limit: OpenAIProviderHardLimitPolicyV1
 
 
+class QwenProviderDefaultsV1(ContractModel):
+    enabled: Literal[False]
+    live_shadow: Literal[False]
+    region: Literal["ap-southeast-1"]
+    endpoint_authority_receipt_id: None
+    sdk_retries: Annotated[int, Field(ge=0, le=0)]
+    runtime_models: tuple[Literal["qwen3.7-plus"], ...] = Field(min_length=1, max_length=1)
+    benchmark_only_models: tuple[Literal["qwen3.7-max"], ...] = Field(min_length=1, max_length=1)
+    maximum_sensitivity: Literal["household"]
+
+    @field_validator("runtime_models", "benchmark_only_models", mode="before")
+    @classmethod
+    def yaml_lists_to_contract_tuples(cls, value: Any) -> Any:
+        if isinstance(value, list):
+            return tuple(value)
+        return value
+
+
 class ProviderDefaultsProvidersV1(ContractModel):
     openai: OpenAIProviderDefaultsV1
+    qwen: QwenProviderDefaultsV1 | None = None
 
 
 class ProviderDefaultsDocumentV1(ContractModel):

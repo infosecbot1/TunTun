@@ -1101,7 +1101,7 @@ async def test_sql_budget_release_between_authorize_and_consume_denies(
 
 
 @pytest.mark.asyncio
-async def test_sql_phase1_adapter_keeps_qwen_disabled_even_with_activation_store(
+async def test_sql_phase1_adapter_authorizes_qwen_only_with_activation_binding(
     route_uow_factory: AsyncUnitOfWorkFactory,
     route_clock: FakeClock,
     provider_route_request: RouteAuthorizationRequest,
@@ -1125,19 +1125,18 @@ async def test_sql_phase1_adapter_keeps_qwen_disabled_even_with_activation_store
     )
     service = RouteAuthorizationService(route_uow_factory, prerequisites, route_clock)
 
-    with pytest.raises(PermissionError, match="^route_invalidated:qwen_activation$"):
-        await service.authorize(qwen_request)
-
-    assert await _authorization_artifact_counts(route_uow_factory) == (0, 0)
+    route = await service.authorize(qwen_request)
+    _, envelope = await _stored_envelope(route_uow_factory, route.authorization_id)
+    assert envelope.qwen_activation == qwen_store.current
 
     async with route_uow_factory() as uow:
-        with pytest.raises(PermissionError, match="^route_invalidated:qwen_activation$"):
-            await prerequisites.require_provider_activation(
-                uow,
-                qwen_request.provider,
-                qwen_request.model,
-                qwen_request.purpose,
-            )
+        binding = await prerequisites.require_provider_activation(
+            uow,
+            qwen_request.provider,
+            qwen_request.model,
+            qwen_request.purpose,
+        )
+        assert binding == qwen_store.current
         qwen_route = authorization_from_request(
             qwen_request,
             authorization_id=uuid4(),
@@ -1168,16 +1167,38 @@ async def test_sql_phase1_adapter_keeps_qwen_disabled_even_with_activation_store
             input_units=1,
             consumed_at=route_clock.now(),
         )
-        with pytest.raises(PermissionError, match="^route_invalidated:qwen_activation$"):
-            await uow.run_sync(
-                lambda transaction: prerequisites.require_consumable_in_transaction(
-                    transaction,
-                    qwen_envelope,
-                    qwen_consumption,
-                    route_clock.now(),
-                )
+        await uow.run_sync(
+            lambda transaction: prerequisites.require_consumable_in_transaction(
+                transaction,
+                qwen_envelope,
+                qwen_consumption,
+                route_clock.now(),
             )
+        )
         await uow.rollback()
+
+    qwen_consumption = RouteConsumption(
+        **qwen_request.model_dump(
+            mode="python",
+            include={
+                "request_id",
+                "attempt_id",
+                "purpose",
+                "household_id",
+                "subject_id",
+                "session_id",
+                "turn_id",
+                "provider",
+                "model",
+                "request_commitment",
+            },
+        ),
+        input_bytes=1,
+        input_units=1,
+        consumed_at=route_clock.now(),
+    )
+    await service.consume(route.authorization_id, qwen_consumption)
+    assert await service.count_consumptions(route.authorization_id) == 1
 
 
 @pytest.mark.asyncio

@@ -1,0 +1,6 @@
+pricing_version: qwen3.7-plus-sg-2026-09-05
+retrieved_at: "2026-09-05T00:00:00.000000Z"
+expires_at: "2026-12-04T00:00:00.000000Z"
+records:
+  - {provider: qwen, model: qwen3.7-plus, category: llm, native_currency: USD, tier_basis: llm_input_tokens, tier_min_input_tokens: 0, tier_max_input_tokens: 256000, input_micro_usd_per_million: 400000, output_micro_usd_per_million: 1600000, audio_micro_usd_per_minute: 0, web_search_micro_usd_per_call: 0, primary_accounting_basis: provider_reported_exact, missing_evidence_policy: freeze_unknown_overage, source_url: "https://www.alibabacloud.com/help/en/model-studio/model-pricing", source_sha256: "9e74a6f75da4c0aa74fecf5cbe587c0426bf673c99bed58e264f95bd0f44c3d7"}
+  - {provider: qwen, model: qwen3.7-plus, category: llm, native_currency: USD, tier_basis: llm_input_tokens, tier_min_input_tokens: 256001, tier_max_input_tokens: 1000000, input_micro_usd_per_million: 1200000, output_micro_usd_per_million: 4800000, audio_micro_usd_per_minute: 0, web_search_micro_usd_per_call: 0, primary_accounting_basis: provider_reported_exact, missing_evidence_policy: freeze_unknown_overage, source_url: "https://www.alibabacloud.com/help/en/model-studio/model-pricing", source_sha256: "9e74a6f75da4c0aa74fecf5cbe587c0426bf673c99bed58e264f95bd0f44c3d7"}

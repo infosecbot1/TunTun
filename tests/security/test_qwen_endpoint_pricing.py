@@ -1,0 +1,491 @@
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+import rfc8785
+from pydantic import ValidationError
+from tuntun_contracts.base import Commitment
+from tuntun_contracts.budget import LlmUsageUnits
+from tuntun_contracts.commitments import commit_private
+from tuntun_contracts.qwen import QwenEndpointAuthorityV1, QwenWorkspaceProbeReceiptV1
+from tuntun_core.services.budget.catalog import FxRecord, PriceCatalog, PriceRecord
+from tuntun_core.services.budget.pricing import Pricing
+from tuntun_core.services.providers.defaults import load_provider_defaults
+from tuntun_core.services.providers.qwen_activation import QwenActivationMaterialVerifier
+from tuntun_core.services.storage_time import utc_storage
+
+_ROOT = b"q" * 32
+_KEY_ID = "qwen-activation-v1"
+_NOW = datetime(2026, 9, 5, 4, 0, tzinfo=UTC)
+_PRICE_SOURCE = "https://www.alibabacloud.com/help/en/model-studio/model-pricing"
+_COMPAT_SOURCE = (
+    "https://www.alibabacloud.com/help/en/model-studio/compatibility-of-openai-with-dashscope"
+)
+_TERMS_SOURCE = (
+    "https://www.alibabacloud.com/help/en/model-studio/faq-about-alibaba-cloud-model-studio"
+)
+_SOURCE_DIGEST = "9e74a6f75da4c0aa74fecf5cbe587c0426bf673c99bed58e264f95bd0f44c3d7"
+_TERMS_DIGEST = "c4580cfe48e8b37a1c0d05ad135fb281a53862429b1a3bb00e3030d332c1e5b7"
+
+
+class Clock:
+    def now(self) -> datetime:
+        return _NOW
+
+
+def _commit(purpose: str, value: object) -> Commitment:
+    return commit_private(_ROOT, _KEY_ID, purpose, rfc8785.dumps(value))
+
+
+def _evaluation_report_commitment() -> Commitment:
+    return _commit(
+        "qwen.evaluation-report.v1",
+        {"accepted": True, "case_count": 240},
+    )
+
+
+def _parse_probe(**changes: object) -> QwenWorkspaceProbeReceiptV1:
+    return QwenWorkspaceProbeReceiptV1.model_validate_json(
+        rfc8785.dumps(_probe_dict(**changes)),
+        strict=True,
+    )
+
+
+def _parse_authority(**changes: object) -> QwenEndpointAuthorityV1:
+    return QwenEndpointAuthorityV1.model_validate_json(
+        rfc8785.dumps(_authority_dict(**changes)),
+        strict=True,
+    )
+
+
+def _probe_dict(**changes: object) -> dict[str, object]:
+    body = {
+        "schema_version": "tuntun.qwen-workspace-probe-receipt.v1",
+        "receipt_id": str(uuid4()),
+        "generation": 1,
+        "workspace_id": "llm-owner",
+        "base_url": "https://llm-owner.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+        "region": "ap-southeast-1",
+        "model": "qwen3.7-plus",
+        "resolved_model_snapshot": "qwen3.7-plus-2026-05-26",
+        "probe_kind": "authenticated_content_free_models_check",
+        "probed_at": (_NOW - timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
+        "expires_at": (_NOW + timedelta(days=6)).isoformat().replace("+00:00", "Z"),
+    }
+    body.update(changes)
+    body["receipt_commitment"] = _commit("qwen.workspace-probe.v1", body).model_dump(mode="json")
+    return body
+
+
+def _authority_dict(**changes: object) -> dict[str, object]:
+    probe = _parse_probe()
+    body = {
+        "schema_version": "tuntun.qwen-endpoint-authority.v1",
+        "workspace_id": "llm-owner",
+        "base_url": "https://llm-owner.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+        "region": "ap-southeast-1",
+        "model": "qwen3.7-plus",
+        "resolved_model_snapshot": "qwen3.7-plus-2026-05-26",
+        "workspace_probe_receipt_id": str(probe.receipt_id),
+        "workspace_probe_generation": probe.generation,
+        "workspace_probe_commitment": probe.receipt_commitment.model_dump(mode="json"),
+        "workspace_probe_expires_at": probe.expires_at.isoformat().replace("+00:00", "Z"),
+        "endpoint_review_version": 1,
+        "endpoint_source_url": _COMPAT_SOURCE,
+        "endpoint_source_sha256": _SOURCE_DIGEST,
+        "terms_source_url": _TERMS_SOURCE,
+        "terms_source_sha256": _TERMS_DIGEST,
+        "evaluation_report_commitment": _evaluation_report_commitment().model_dump(mode="json"),
+        "evaluation_report_expires_at": (_NOW + timedelta(days=1))
+        .isoformat()
+        .replace(
+            "+00:00",
+            "Z",
+        ),
+        "pricing_version": "qwen3.7-plus-sg-2026-09-05",
+        "price_source_url": _PRICE_SOURCE,
+        "price_source_sha256": _SOURCE_DIGEST,
+        "pricing_schedule_commitment": _commit(
+            "qwen.pricing-schedule.v1", _price_rows()
+        ).model_dump(mode="json"),
+        "fx_micros_sgd_per_usd": 1_500_000,
+        "fx_version": "owner-signed-current-fx-2026-09-05",
+        "fx_source": "owner_signed_bank_rate",
+        "fx_source_sha256": "e" * 64,
+        "fx_effective_at": (_NOW - timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
+        "fx_expires_at": (_NOW + timedelta(days=1)).isoformat().replace("+00:00", "Z"),
+        "fx_record_commitment": _commit("qwen.fx-record.v1", _fx_body()).model_dump(mode="json"),
+        "reviewed_at": (_NOW - timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
+        "expires_at": (_NOW + timedelta(days=1)).isoformat().replace("+00:00", "Z"),
+    }
+    body.update(changes)
+    body["authority_commitment"] = _commit("qwen.endpoint-authority.v1", body).model_dump(
+        mode="json"
+    )
+    return body
+
+
+def _price_rows() -> tuple[dict[str, object], dict[str, object]]:
+    return (
+        {
+            "provider": "qwen",
+            "model": "qwen3.7-plus",
+            "category": "llm",
+            "native_currency": "USD",
+            "tier_basis": "llm_input_tokens",
+            "tier_min_input_tokens": 0,
+            "tier_max_input_tokens": 256_000,
+            "input_micro_usd_per_million": 400_000,
+            "output_micro_usd_per_million": 1_600_000,
+            "audio_micro_usd_per_minute": 0,
+            "web_search_micro_usd_per_call": 0,
+            "primary_accounting_basis": "provider_reported_exact",
+            "missing_evidence_policy": "freeze_unknown_overage",
+            "source_url": _PRICE_SOURCE,
+            "source_sha256": _SOURCE_DIGEST,
+        },
+        {
+            "provider": "qwen",
+            "model": "qwen3.7-plus",
+            "category": "llm",
+            "native_currency": "USD",
+            "tier_basis": "llm_input_tokens",
+            "tier_min_input_tokens": 256_001,
+            "tier_max_input_tokens": 1_000_000,
+            "input_micro_usd_per_million": 1_200_000,
+            "output_micro_usd_per_million": 4_800_000,
+            "audio_micro_usd_per_minute": 0,
+            "web_search_micro_usd_per_call": 0,
+            "primary_accounting_basis": "provider_reported_exact",
+            "missing_evidence_policy": "freeze_unknown_overage",
+            "source_url": _PRICE_SOURCE,
+            "source_sha256": _SOURCE_DIGEST,
+        },
+    )
+
+
+def _fx_body() -> dict[str, object]:
+    return {
+        "micros_sgd_per_usd": 1_500_000,
+        "fx_version": "owner-signed-current-fx-2026-09-05",
+        "source": "owner_signed_bank_rate",
+        "source_sha256": "e" * 64,
+        "effective_at": utc_storage(_NOW - timedelta(hours=1)),
+        "expires_at": utc_storage(_NOW + timedelta(days=1)),
+    }
+
+
+def _catalog(**row_changes: object) -> PriceCatalog:
+    start = _NOW - timedelta(days=1)
+    end = _NOW + timedelta(days=30)
+    rows = []
+    for row in _price_rows():
+        row = row | row_changes
+        rows.append(
+            PriceRecord(
+                provider=row["provider"],
+                model=row["model"],
+                category=row["category"],
+                native_currency=row["native_currency"],
+                input_micro_usd_per_million=row["input_micro_usd_per_million"],
+                output_micro_usd_per_million=row["output_micro_usd_per_million"],
+                audio_micro_usd_per_minute=row["audio_micro_usd_per_minute"],
+                web_search_micro_usd_per_call=row["web_search_micro_usd_per_call"],
+                primary_accounting_basis=row["primary_accounting_basis"],
+                missing_evidence_policy=row["missing_evidence_policy"],
+                pricing_version="qwen3.7-plus-sg-2026-09-05",
+                effective_at=start,
+                expires_at=end,
+                source_url=row["source_url"],
+                source_sha256=row["source_sha256"],
+                tier_basis=row["tier_basis"],
+                tier_min_input_tokens=row["tier_min_input_tokens"],
+                tier_max_input_tokens=row["tier_max_input_tokens"],
+            )
+        )
+    return PriceCatalog(
+        prices=tuple(rows),
+        fx=FxRecord(
+            micros_sgd_per_usd=1_500_000,
+            fx_version="owner-signed-current-fx-2026-09-05",
+            effective_at=_NOW - timedelta(hours=1),
+            expires_at=_NOW + timedelta(days=1),
+            source="owner_signed_bank_rate",
+            source_sha256="e" * 64,
+        ),
+    )
+
+
+@pytest.fixture
+def qwen_authority() -> QwenEndpointAuthorityV1:
+    return _parse_authority()
+
+
+@pytest.fixture
+def qwen_material_verifier() -> QwenActivationMaterialVerifier:
+    return QwenActivationMaterialVerifier(
+        commitment_root=_ROOT,
+        key_id=_KEY_ID,
+        workspace_probes=SimpleNamespace(
+            require_current_exact=lambda authority, now: _parse_probe(
+                receipt_id=str(authority.workspace_probe_receipt_id),
+                generation=authority.workspace_probe_generation,
+            )
+        ),
+        evaluation_reports=SimpleNamespace(
+            require_current_exact=lambda _authority, _now: _evaluation_report_commitment()
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "workspace_id",
+    ("", "-llm-a", "llm-a-", "LLM-a", "llm_a", "a" * 64, "trial", "token-plan", "dashscope-intl"),
+)
+def test_workspace_id_is_one_closed_non_shared_dns_label(workspace_id: str) -> None:
+    with pytest.raises(ValidationError, match="qwen_workspace_or_endpoint_invalid"):
+        _parse_authority(workspace_id=workspace_id)
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    (
+        "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+        "https://trial.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+        "https://llm-owner.ap-northeast-1.maas.aliyuncs.com/compatible-mode/v1",
+        "https://llm-owner.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1/",
+        "https://llm-owner.ap-southeast-1.maas.aliyuncs.com:443/compatible-mode/v1",
+        "https://llm-owner.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1?x=1",
+        "http://llm-owner.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+        "https://other.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+    ),
+)
+def test_legacy_cross_region_or_substituted_endpoint_is_rejected(base_url: str) -> None:
+    with pytest.raises(ValidationError, match="qwen_workspace_or_endpoint_invalid"):
+        _parse_authority(base_url=base_url)
+
+
+def test_current_qwen_schedule_has_exact_singapore_list_tiers(
+    qwen_authority: QwenEndpointAuthorityV1,
+    qwen_material_verifier: QwenActivationMaterialVerifier,
+) -> None:
+    catalog = _catalog()
+    verified = qwen_material_verifier.require_current(qwen_authority, catalog, _NOW)
+    assert verified.model == "qwen3.7-plus"
+    assert verified.resolved_model_snapshot == "qwen3.7-plus-2026-05-26"
+    assert [
+        (
+            row.tier_min_input_tokens,
+            row.tier_max_input_tokens,
+            row.input_micro_usd_per_million,
+            row.output_micro_usd_per_million,
+        )
+        for row in verified.price_schedule
+    ] == [(0, 256_000, 400_000, 1_600_000), (256_001, 1_000_000, 1_200_000, 4_800_000)]
+    pricing = Pricing(catalog, Clock())
+    assert (
+        pricing.quote(
+            "qwen",
+            "qwen3.7-plus",
+            LlmUsageUnits(category="llm", input_tokens=256_000, output_tokens=1),
+        ).selected_tier_max_input_tokens
+        == 256_000
+    )
+    assert (
+        pricing.quote(
+            "qwen",
+            "qwen3.7-plus",
+            LlmUsageUnits(category="llm", input_tokens=256_001, output_tokens=1),
+        ).selected_tier_min_input_tokens
+        == 256_001
+    )
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    (
+        "expired_at_equality",
+        "price_source_digest",
+        "pricing_version",
+        "missing_low_tier",
+        "missing_high_tier",
+        "extra_tier",
+        "tier_gap",
+        "tier_overlap",
+        "row_provider",
+        "row_model",
+        "native_currency",
+        "accounting_basis",
+        "missing_evidence_policy",
+        "input_rate",
+        "output_rate",
+        "price_source_url",
+        "model_snapshot",
+        "authority_commitment",
+        "evaluation_report_commitment",
+        "evaluation_report_expired",
+        "workspace_probe_missing",
+        "workspace_probe_generation",
+        "workspace_probe_commitment",
+        "workspace_probe_endpoint",
+        "workspace_probe_snapshot",
+        "workspace_probe_expiry_equality",
+        "fx_expired",
+        "fx_expiry_equality",
+        "fx_version",
+        "fx_source_digest",
+        "fx_rate",
+        "fx_source",
+        "fx_record_commitment",
+    ),
+)
+def test_stale_or_substituted_qwen_activation_material_denies_before_transport(
+    qwen_authority: QwenEndpointAuthorityV1,
+    mutation: str,
+) -> None:
+    catalog = _catalog()
+    try:
+        authority = qwen_authority
+        probe = _parse_probe()
+        workspace_probes = SimpleNamespace(require_current_exact=lambda _authority, _now: probe)
+        now = _NOW
+        if mutation == "expired_at_equality":
+            authority = _parse_authority(expires_at=_NOW.isoformat().replace("+00:00", "Z"))
+        elif mutation == "price_source_digest":
+            authority = _parse_authority(price_source_sha256="f" * 64)
+        elif mutation == "pricing_version":
+            authority = _parse_authority(pricing_version="other")
+        elif mutation == "missing_low_tier":
+            catalog = replace(catalog, prices=(catalog.prices[1],))
+        elif mutation == "missing_high_tier":
+            catalog = replace(catalog, prices=(catalog.prices[0],))
+        elif mutation == "extra_tier":
+            catalog = replace(
+                catalog,
+                prices=(
+                    *catalog.prices,
+                    replace(
+                        catalog.prices[1],
+                        tier_min_input_tokens=1_000_001,
+                        tier_max_input_tokens=2_000_000,
+                    ),
+                ),
+            )
+        elif mutation == "tier_gap":
+            catalog = replace(
+                catalog,
+                prices=(
+                    catalog.prices[0],
+                    replace(catalog.prices[1], tier_min_input_tokens=256_002),
+                ),
+            )
+        elif mutation == "tier_overlap":
+            catalog = replace(
+                catalog,
+                prices=(
+                    catalog.prices[0],
+                    replace(catalog.prices[1], tier_min_input_tokens=256_000),
+                ),
+            )
+        elif mutation == "row_provider":
+            catalog = _catalog(provider="openai")
+        elif mutation == "row_model":
+            catalog = _catalog(model="qwen3.7-max")
+        elif mutation == "native_currency":
+            catalog = _catalog(native_currency="EUR")
+        elif mutation == "accounting_basis":
+            catalog = _catalog(primary_accounting_basis="request_bound_exact")
+        elif mutation == "missing_evidence_policy":
+            catalog = _catalog(missing_evidence_policy="conservative_full_reservation")
+        elif mutation == "input_rate":
+            catalog = _catalog(input_micro_usd_per_million=1)
+        elif mutation == "output_rate":
+            catalog = _catalog(output_micro_usd_per_million=1)
+        elif mutation == "price_source_url":
+            catalog = _catalog(source_url="https://example.com/pricing")
+        elif mutation == "model_snapshot":
+            authority = _parse_authority(resolved_model_snapshot="qwen3.7-plus-2026-01-01")
+        elif mutation == "authority_commitment":
+            authority = _parse_authority(
+                authority_commitment=_commit(
+                    "qwen.endpoint-authority.v1",
+                    {"bad": True},
+                ).model_dump(mode="json")
+            )
+        elif mutation == "evaluation_report_commitment":
+            authority = _parse_authority(
+                evaluation_report_commitment=_commit(
+                    "qwen.evaluation-report.v1",
+                    {"bad": True},
+                ).model_dump(mode="json")
+            )
+        elif mutation == "evaluation_report_expired":
+            authority = _parse_authority(
+                evaluation_report_expires_at=_NOW.isoformat().replace("+00:00", "Z")
+            )
+        elif mutation == "workspace_probe_missing":
+            workspace_probes = SimpleNamespace(require_current_exact=lambda _authority, _now: None)
+        elif mutation == "workspace_probe_generation":
+            probe = _parse_probe(generation=2)
+        elif mutation == "workspace_probe_commitment":
+            probe = _parse_probe(
+                receipt_commitment=_commit(
+                    "qwen.workspace-probe.v1",
+                    {"bad": True},
+                ).model_dump(mode="json")
+            )
+        elif mutation == "workspace_probe_endpoint":
+            probe = _parse_probe(workspace_id="other")
+        elif mutation == "workspace_probe_snapshot":
+            probe = _parse_probe(resolved_model_snapshot="qwen3.7-plus-2026-01-01")
+        elif mutation == "workspace_probe_expiry_equality":
+            probe = _parse_probe(expires_at=_NOW.isoformat().replace("+00:00", "Z"))
+        elif mutation == "fx_expired":
+            catalog = replace(
+                catalog, fx=replace(catalog.fx, expires_at=_NOW - timedelta(seconds=1))
+            )
+        elif mutation == "fx_expiry_equality":
+            catalog = replace(catalog, fx=replace(catalog.fx, expires_at=_NOW))
+        elif mutation == "fx_version":
+            authority = _parse_authority(fx_version="other")
+        elif mutation == "fx_source_digest":
+            authority = _parse_authority(fx_source_sha256="f" * 64)
+        elif mutation == "fx_rate":
+            authority = _parse_authority(fx_micros_sgd_per_usd=1)
+        elif mutation == "fx_source":
+            authority = _parse_authority(fx_source="other")
+        elif mutation == "fx_record_commitment":
+            authority = _parse_authority(
+                fx_record_commitment=_commit("qwen.fx-record.v1", {"bad": True}).model_dump(
+                    mode="json"
+                )
+            )
+    except (ValidationError, ValueError):
+        return
+
+    verifier = QwenActivationMaterialVerifier(
+        commitment_root=_ROOT,
+        key_id=_KEY_ID,
+        workspace_probes=workspace_probes,
+        evaluation_reports=SimpleNamespace(
+            require_current_exact=lambda _authority, _now: _evaluation_report_commitment()
+        ),
+    )
+    with pytest.raises(PermissionError, match="qwen_activation_material_not_current"):
+        verifier.require_current(authority, catalog, now)
+
+
+def test_default_install_has_no_endpoint_authority_and_is_disabled(tmp_path: Path) -> None:
+    path = tmp_path / "defaults.yaml"
+    path.write_text(Path("config/providers/default.yaml").read_text(), encoding="utf-8")
+    defaults = load_provider_defaults(path)
+    assert defaults.providers.qwen.enabled is False
+    assert defaults.providers.qwen.endpoint_authority_receipt_id is None
+    assert defaults.providers.qwen.live_shadow is False
+    assert defaults.providers.qwen.sdk_retries == 0
+    assert not hasattr(defaults.providers.qwen, "endpoint")
