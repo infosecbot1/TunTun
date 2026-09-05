@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+import base64
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, cast
 from uuid import UUID
@@ -10,6 +12,7 @@ import sqlalchemy as sa
 from sqlalchemy.exc import IntegrityError
 from tuntun_contracts.base import Commitment
 from tuntun_contracts.policy import AdminSessionPrincipal
+from tuntun_core.adapters.sqlcipher import owner_auth_repositories as owner_auth
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
 from tuntun_core.adapters.sqlcipher.owner_auth_repositories import (
     owner_auth_repository_facades,
@@ -110,6 +113,135 @@ def _admin_sessions(uow: object) -> AdminSessionRepositoryPort:
 
 def _lan_admin_sessions(uow: object) -> LanAdminSessionRepositoryPort:
     return cast(LanAdminSessionRepositoryPort, cast(Any, uow).lan_admin_sessions)
+
+
+class _StaticRunSyncUow:
+    def __init__(self, value: object) -> None:
+        self._value = value
+
+    async def run_sync(self, fn: Callable[[Any], object]) -> object:
+        del fn
+        return self._value
+
+
+class _TxRunSyncUow:
+    def __init__(self, tx: object) -> None:
+        self._tx = tx
+
+    async def run_sync(self, fn: Callable[[Any], object]) -> object:
+        return fn(self._tx)
+
+
+class _MappedRow:
+    def __init__(self, mapping: Mapping[str, object]) -> None:
+        self._mapping = mapping
+
+
+class _Result:
+    def __init__(self, *, row: object | None = None, rowcount: int = 0) -> None:
+        self._row = row
+        self.rowcount = rowcount
+
+    def fetchone(self) -> object | None:
+        return self._row
+
+
+class _OwnerAuthConcurrentTx:
+    def __init__(
+        self,
+        *,
+        prepared_row: Mapping[str, object],
+        claim_row: Mapping[str, object] | None = None,
+        receipt_row: Mapping[str, object] | None = None,
+    ) -> None:
+        self._prepared_row = prepared_row
+        self._claim_row = claim_row
+        self._receipt_row = receipt_row
+
+    def exec_driver_sql(self, statement: str, values: tuple[object, ...]) -> _Result:
+        del values
+        if statement.startswith("SELECT * FROM prepared_mutations"):
+            return _Result(row=_MappedRow(self._prepared_row))
+        if "FROM action_execution_claims" in statement:
+            if self._claim_row is None:
+                return _Result()
+            return _Result(row=_MappedRow(self._claim_row))
+        if "FROM action_receipts AS r" in statement:
+            if self._receipt_row is None:
+                return _Result()
+            return _Result(row=_MappedRow(self._receipt_row))
+        if statement.startswith("UPDATE prepared_mutations"):
+            return _Result(rowcount=0)
+        raise AssertionError(statement)
+
+
+def _prepared_db_row(record: PreparedMutationRecord) -> dict[str, object]:
+    return {
+        "id": str(record.id),
+        "admin_session_id": str(record.admin_session_id),
+        "proposal_id": str(record.proposal_id),
+        "idempotency_key": str(record.idempotency_key),
+        "owner_generation": record.owner_generation,
+        "profile_version": record.profile_version,
+        "session_version": record.session_version,
+        "access_mode": record.access_mode,
+        "lan_origin_generation": record.lan_origin_generation,
+        "intent_commitment_key_id": record.intent_commitment.key_id,
+        "intent_commitment_hmac": base64.b64decode(
+            record.intent_commitment.value_b64,
+            validate=True,
+        ),
+        "display_ciphertext": record.encrypted_display.ciphertext,
+        "display_nonce": record.encrypted_display.nonce,
+        "wrapped_dek": record.encrypted_display.wrapped_dek,
+        "root_key_id": record.encrypted_display.root_key_id,
+        "state": record.state,
+        "grant_id": None if record.grant_id is None else str(record.grant_id),
+        "claim_id": None if record.claim_id is None else str(record.claim_id),
+        "provider_name": record.provider_name,
+        "receipt_id": None if record.receipt_id is None else str(record.receipt_id),
+        "created_at": utc_storage(record.created_at),
+        "expires_at": utc_storage(record.expires_at),
+        "executed_at": None if record.executed_at is None else utc_storage(record.executed_at),
+    }
+
+
+def _claim_db_row(
+    seed: _SeededOwnerAuthRows,
+    *,
+    provider_name: str = "credential-recovery",
+    state: str = "pending",
+    receipt_id: UUID | None = None,
+) -> dict[str, object]:
+    return {
+        "proposal_id": str(seed.proposal_id),
+        "grant_id": str(seed.grant_id),
+        "provider_name": provider_name,
+        "state": state,
+        "receipt_id": None if receipt_id is None else str(receipt_id),
+    }
+
+
+def _receipt_join_row(
+    seed: _SeededOwnerAuthRows,
+    *,
+    outcome: str = "executed",
+) -> dict[str, object]:
+    return {
+        "receipt_proposal_id": str(seed.proposal_id),
+        "receipt_household_id": str(seed.household_id),
+        "receipt_action_name": "credential.recovery.rotate",
+        "receipt_resource_scope": "credential:recovery",
+        "receipt_resource_id": None,
+        "receipt_idempotency_key": str(seed.idempotency_key),
+        "receipt_outcome": outcome,
+        "proposal_id": str(seed.proposal_id),
+        "proposal_household_id": str(seed.household_id),
+        "proposal_action_name": "credential.recovery.rotate",
+        "proposal_resource_scope": "credential:recovery",
+        "proposal_resource_id": None,
+        "proposal_idempotency_key": str(seed.idempotency_key),
+    }
 
 
 def _seed_owner_auth_rows(engine: sa.Engine) -> _SeededOwnerAuthRows:
@@ -676,6 +808,526 @@ async def _execute_external_pending_prepared(
             now=executed_at,
         )
         await uow.commit()
+
+
+def test_owner_auth_row_helpers_fail_closed_on_malformed_persisted_values() -> None:
+    assert owner_auth._row_dict(None) is None
+    with pytest.raises(ValueError, match="owner auth row is invalid"):
+        owner_auth._row_dict(object())
+    with pytest.raises(ValueError, match="owner auth row text is invalid"):
+        owner_auth._row_text({"value": ""}, "value")
+    with pytest.raises(ValueError, match="owner auth row UUID is invalid"):
+        owner_auth._row_uuid({"id": "short"}, "id")
+    with pytest.raises(ValueError, match="owner auth row UUID is invalid"):
+        owner_auth._row_uuid({"id": "z" * 36}, "id")
+    with pytest.raises(ValueError, match="owner auth row UUID is invalid"):
+        owner_auth._row_uuid({"id": "AAAAAAAA-0000-4000-8000-000000000001"}, "id")
+    with pytest.raises(ValueError, match="owner auth row integer is invalid"):
+        owner_auth._row_int({"count": "1"}, "count")
+
+    assert (
+        owner_auth._blob({"payload": bytearray(b"abc")}, "payload", minimum=3, maximum=3) == b"abc"
+    )
+    assert (
+        owner_auth._blob({"payload": memoryview(b"abcd")}, "payload", minimum=4, maximum=4)
+        == b"abcd"
+    )
+    with pytest.raises(ValueError, match="owner auth row blob is invalid"):
+        owner_auth._blob({"payload": "not-bytes"}, "payload", minimum=1, maximum=8)
+    with pytest.raises(ValueError, match="owner auth row blob is invalid"):
+        owner_auth._blob({"payload": b""}, "payload", minimum=1, maximum=8)
+    with pytest.raises(TypeError, match="owner auth commitment must be HMAC-SHA-256"):
+        owner_auth._digest(cast(Any, object()))
+    with pytest.raises(ValueError, match="owner auth commitment is invalid"):
+        owner_auth._digest(
+            Commitment.model_construct(
+                algorithm="HMAC-SHA-256",
+                key_id="owner-auth-test",
+                value_b64="not-base64",
+            )
+        )
+    with pytest.raises(ValueError, match="owner auth commitment is invalid"):
+        owner_auth._digest(
+            Commitment.model_construct(
+                algorithm="HMAC-SHA-256",
+                key_id="owner-auth-test",
+                value_b64=base64.b64encode(b"too-short").decode("ascii"),
+            )
+        )
+
+
+@pytest.mark.asyncio
+async def test_owner_auth_repositories_raise_on_lost_ownership_rowcounts(
+    migrated_database: Any,
+) -> None:
+    seed = _seed_owner_auth_rows(migrated_database.engine)
+    record = _prepared(seed)
+    prepared_row = _prepared_db_row(record)
+
+    with pytest.raises(RuntimeError, match="prepared_mutation_insert_lost_ownership"):
+        await owner_auth.SqlPreparedMutationRepository(
+            cast(Any, _StaticRunSyncUow(2))
+        ).insert_once_in_uow(record, now=_NOW)
+
+    with pytest.raises(RuntimeError, match="prepared_mutation_concurrent_transition"):
+        await owner_auth.SqlPreparedMutationRepository(
+            cast(
+                Any,
+                _TxRunSyncUow(
+                    _OwnerAuthConcurrentTx(
+                        prepared_row=prepared_row,
+                        claim_row=_claim_db_row(seed),
+                    )
+                ),
+            )
+        ).mark_external_pending_in_uow(
+            record.id,
+            seed.grant_id,
+            seed.claim_id,
+            "credential-recovery",
+            now=_NOW,
+        )
+
+    with pytest.raises(RuntimeError, match="prepared_mutation_concurrent_transition"):
+        await owner_auth.SqlPreparedMutationRepository(
+            cast(
+                Any,
+                _TxRunSyncUow(
+                    _OwnerAuthConcurrentTx(
+                        prepared_row=prepared_row,
+                        receipt_row=_receipt_join_row(seed),
+                    )
+                ),
+            )
+        ).mark_executed_in_uow(
+            record.id,
+            seed.grant_id,
+            seed.receipt_id,
+            _NOW + timedelta(seconds=1),
+            now=_NOW + timedelta(seconds=1),
+        )
+
+    with pytest.raises(RuntimeError, match="admin_session_insert_lost_ownership"):
+        await owner_auth.SqlAdminSessionRepository(cast(Any, _StaticRunSyncUow(0))).insert_in_uow(
+            seed.principal,
+            None,
+        )
+
+    with pytest.raises(RuntimeError, match="lan_admin_session_insert_lost_ownership"):
+        await owner_auth.SqlLanAdminSessionRepository(
+            cast(Any, _StaticRunSyncUow(2))
+        ).create_in_uow(
+            seed.admin_session_id,
+            origin_generation=1,
+            created_at=_NOW,
+        )
+
+
+@pytest.mark.asyncio
+async def test_prepared_mutation_repository_replays_exact_scope_and_executes_open_record(
+    migrated_database: Any,
+) -> None:
+    seed = _seed_owner_auth_rows(migrated_database.engine)
+    factory = AsyncUnitOfWorkFactory(
+        migrated_database.engine,
+        owner_auth_repository_facades(),
+    )
+    record = _prepared(seed)
+    try:
+        async with factory() as uow:
+            assert await _prepared_mutations(uow).insert_once_in_uow(record, now=_NOW) == record
+            await uow.commit()
+
+        async with factory() as uow:
+            assert await _prepared_mutations(uow).insert_once_in_uow(record, now=_NOW) == record
+            assert (
+                await _prepared_mutations(uow).require_for_session(
+                    record.id,
+                    record.admin_session_id,
+                    record.idempotency_key,
+                    now=_NOW,
+                )
+                == record
+            )
+            with pytest.raises(PermissionError, match="prepared_mutation_scope_conflict"):
+                await _prepared_mutations(uow).require_for_session(
+                    _uuid(2999),
+                    record.admin_session_id,
+                    record.idempotency_key,
+                    now=_NOW,
+                )
+            await uow.rollback()
+
+        async with factory() as uow:
+            executed = await _prepared_mutations(uow).mark_executed_in_uow(
+                record.id,
+                seed.grant_id,
+                seed.receipt_id,
+                _NOW + timedelta(seconds=1),
+                now=_NOW + timedelta(seconds=1),
+            )
+            assert executed.state == "executed"
+            assert executed.claim_id is None
+            await uow.commit()
+
+        assert _prepared_state(migrated_database.engine, record.id) == (
+            "executed",
+            str(seed.grant_id),
+            None,
+            None,
+            str(seed.receipt_id),
+            utc_storage(_NOW + timedelta(seconds=1)),
+        )
+    finally:
+        await factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_prepared_mutation_repository_rejects_replay_and_binding_drifts(
+    migrated_database: Any,
+) -> None:
+    seed = _seed_owner_auth_rows(migrated_database.engine)
+    record = _prepared(seed)
+
+    assert (
+        owner_auth._claim_matches_prepared(
+            cast(Any, _OwnerAuthConcurrentTx(prepared_row=_prepared_db_row(record))),
+            claim_id=seed.claim_id,
+            proposal_id=seed.proposal_id,
+            grant_id=seed.grant_id,
+            provider_name="credential-recovery",
+            receipt_id=None,
+            allow_in_flight=False,
+        )
+        is False
+    )
+    assert (
+        owner_auth._claim_matches_prepared(
+            cast(
+                Any,
+                _OwnerAuthConcurrentTx(
+                    prepared_row=_prepared_db_row(record),
+                    claim_row={
+                        **_claim_db_row(seed),
+                        "proposal_id": "not-a-canonical-uuid",
+                    },
+                ),
+            ),
+            claim_id=seed.claim_id,
+            proposal_id=seed.proposal_id,
+            grant_id=seed.grant_id,
+            provider_name="credential-recovery",
+            receipt_id=None,
+            allow_in_flight=False,
+        )
+        is False
+    )
+
+    external = replace(
+        record,
+        state="external_pending",
+        grant_id=seed.grant_id,
+        claim_id=seed.claim_id,
+        provider_name="credential-recovery",
+    )
+    with pytest.raises(PermissionError, match="prepared_mutation_external_mismatch"):
+        await owner_auth.SqlPreparedMutationRepository(
+            cast(
+                Any,
+                _TxRunSyncUow(
+                    _OwnerAuthConcurrentTx(
+                        prepared_row=_prepared_db_row(external),
+                        claim_row=_claim_db_row(seed),
+                    )
+                ),
+            )
+        ).mark_external_pending_in_uow(
+            record.id,
+            seed.grant_id,
+            seed.claim_id,
+            "credential-recovery-alt",
+            now=_NOW,
+        )
+
+    with pytest.raises(PermissionError, match="prepared_mutation_claim_mismatch"):
+        await owner_auth.SqlPreparedMutationRepository(
+            cast(
+                Any,
+                _TxRunSyncUow(
+                    _OwnerAuthConcurrentTx(
+                        prepared_row=_prepared_db_row(external),
+                        claim_row=_claim_db_row(seed, provider_name="credential-recovery-alt"),
+                    )
+                ),
+            )
+        ).mark_external_pending_in_uow(
+            record.id,
+            seed.grant_id,
+            seed.claim_id,
+            "credential-recovery",
+            now=_NOW,
+        )
+
+    terminal = replace(
+        record,
+        state="executed",
+        grant_id=seed.grant_id,
+        receipt_id=seed.receipt_id,
+        executed_at=_NOW + timedelta(seconds=1),
+    )
+    with pytest.raises(PermissionError, match="prepared_mutation_not_open"):
+        await owner_auth.SqlPreparedMutationRepository(
+            cast(
+                Any,
+                _TxRunSyncUow(
+                    _OwnerAuthConcurrentTx(prepared_row=_prepared_db_row(terminal)),
+                ),
+            )
+        ).mark_external_pending_in_uow(
+            record.id,
+            seed.grant_id,
+            seed.claim_id,
+            "credential-recovery",
+            now=_NOW,
+        )
+
+    expired_state = replace(record, state="expired")
+    with pytest.raises(PermissionError, match="prepared_mutation_not_open"):
+        await owner_auth.SqlPreparedMutationRepository(
+            cast(
+                Any,
+                _TxRunSyncUow(
+                    _OwnerAuthConcurrentTx(
+                        prepared_row=_prepared_db_row(expired_state),
+                        receipt_row=_receipt_join_row(seed),
+                    )
+                ),
+            )
+        ).mark_executed_in_uow(
+            record.id,
+            seed.grant_id,
+            seed.receipt_id,
+            _NOW + timedelta(seconds=1),
+            now=_NOW + timedelta(seconds=1),
+        )
+
+    grant_drift = replace(
+        record,
+        state="external_pending",
+        grant_id=seed.second_grant_id,
+        claim_id=seed.claim_id,
+        provider_name="credential-recovery",
+    )
+    with pytest.raises(PermissionError, match="prepared_mutation_grant_mismatch"):
+        await owner_auth.SqlPreparedMutationRepository(
+            cast(
+                Any,
+                _TxRunSyncUow(
+                    _OwnerAuthConcurrentTx(
+                        prepared_row=_prepared_db_row(grant_drift),
+                        receipt_row=_receipt_join_row(seed),
+                    )
+                ),
+            )
+        ).mark_executed_in_uow(
+            record.id,
+            seed.grant_id,
+            seed.receipt_id,
+            _NOW + timedelta(seconds=1),
+            now=_NOW + timedelta(seconds=1),
+        )
+
+    assert (
+        await owner_auth.SqlPreparedMutationRepository(
+            cast(Any, _StaticRunSyncUow(None))
+        )._claim_matches_current(
+            record,
+            receipt_id=None,
+        )
+        is False
+    )
+    missing_provider = replace(
+        record,
+        grant_id=seed.grant_id,
+        claim_id=seed.claim_id,
+        provider_name=None,
+    )
+    with pytest.raises(PermissionError, match="prepared_mutation_grant_mismatch"):
+        await owner_auth.SqlPreparedMutationRepository(
+            cast(
+                Any,
+                _TxRunSyncUow(
+                    _OwnerAuthConcurrentTx(
+                        prepared_row=_prepared_db_row(missing_provider),
+                        receipt_row=_receipt_join_row(seed),
+                    )
+                ),
+            )
+        )._require_receipt_bound(missing_provider, seed.grant_id, seed.receipt_id)
+
+
+@pytest.mark.asyncio
+async def test_prepared_mutation_repository_rejects_bad_inputs_before_mutation(
+    migrated_database: Any,
+) -> None:
+    seed = _seed_owner_auth_rows(migrated_database.engine)
+    factory = AsyncUnitOfWorkFactory(
+        migrated_database.engine,
+        owner_auth_repository_facades(),
+    )
+    record = _prepared(seed)
+    try:
+        async with factory() as uow:
+            with pytest.raises(TypeError, match="prepared mutation record must be exact"):
+                await _prepared_mutations(uow).insert_once_in_uow(cast(Any, object()), now=_NOW)
+            with pytest.raises(TypeError, match="observation time must be an exact datetime"):
+                await _prepared_mutations(uow).insert_once_in_uow(record, now=cast(Any, "now"))
+            await _prepared_mutations(uow).insert_once_in_uow(record, now=_NOW)
+            await uow.commit()
+
+        async with factory() as uow:
+            with pytest.raises(TypeError, match="provider name must be bounded text"):
+                await _prepared_mutations(uow).mark_external_pending_in_uow(
+                    record.id,
+                    seed.grant_id,
+                    seed.claim_id,
+                    "",
+                    now=_NOW,
+                )
+            with pytest.raises(KeyError):
+                await _prepared_mutations(uow).mark_external_pending_in_uow(
+                    _uuid(2998),
+                    seed.grant_id,
+                    seed.claim_id,
+                    "credential-recovery",
+                    now=_NOW,
+                )
+            with pytest.raises(KeyError):
+                await _prepared_mutations(uow).lock_by_proposal(_uuid(2997), now=_NOW)
+            with pytest.raises(
+                PermissionError,
+                match="prepared_mutation_execution_before_creation",
+            ):
+                await _prepared_mutations(uow).mark_executed_in_uow(
+                    record.id,
+                    seed.grant_id,
+                    seed.receipt_id,
+                    _NOW - timedelta(microseconds=1),
+                    now=_NOW,
+                )
+            await uow.rollback()
+
+        assert _prepared_state(migrated_database.engine, record.id) == (
+            "open",
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+    finally:
+        await factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_admin_and_lan_repositories_validate_shape_and_revoke_transactionally(
+    migrated_database: Any,
+) -> None:
+    seed = _seed_owner_auth_rows(migrated_database.engine)
+    lan_session_id = _uuid(4090)
+    _insert_admin_session(migrated_database.engine, seed, lan_session_id)
+    _replace_lan_origin(migrated_database.engine)
+    factory = AsyncUnitOfWorkFactory(
+        migrated_database.engine,
+        owner_auth_repository_facades(),
+    )
+    try:
+        async with factory() as uow:
+            admin_sessions = _admin_sessions(uow)
+            with pytest.raises(TypeError, match="admin session principal must be exact"):
+                await admin_sessions.require_principal_in_uow(cast(Any, object()), _NOW)
+            with pytest.raises(
+                TypeError, match="admin session observation must be an exact datetime"
+            ):
+                await admin_sessions.require_principal_in_uow(seed.principal, cast(Any, "now"))
+            with pytest.raises(PermissionError, match="admin_session_principal_mismatch"):
+                await admin_sessions.require_principal_in_uow(
+                    seed.principal.model_copy(update={"session_version": 2}),
+                    _NOW,
+                )
+            with pytest.raises(TypeError, match="admin session principal must be exact"):
+                await admin_sessions.insert_in_uow(cast(Any, object()), None)
+            with pytest.raises(TypeError, match="auth grant id must be an exact UUID"):
+                await admin_sessions.insert_in_uow(
+                    seed.principal.model_copy(update={"admin_session_id": _uuid(4091)}),
+                    cast(Any, "bad-grant"),
+                )
+            with pytest.raises(TypeError, match="admin session id must be an exact UUID"):
+                await admin_sessions.revoke_in_uow(cast(Any, "bad-session"), _NOW)
+            with pytest.raises(
+                TypeError, match="admin session revocation time must be an exact datetime"
+            ):
+                await admin_sessions.revoke_in_uow(seed.admin_session_id, cast(Any, "now"))
+            await admin_sessions.revoke_in_uow(seed.admin_session_id, _NOW + timedelta(seconds=1))
+            await uow.commit()
+
+        with migrated_database.engine.connect() as connection:
+            assert connection.exec_driver_sql(
+                "SELECT revoked_at FROM admin_sessions WHERE id=?",
+                (str(seed.admin_session_id),),
+            ).scalar_one() == utc_storage(_NOW + timedelta(seconds=1))
+
+        async with factory() as uow:
+            lan_admin_sessions = _lan_admin_sessions(uow)
+            with pytest.raises(TypeError, match="origin generation must be a positive integer"):
+                await lan_admin_sessions.create_in_uow(
+                    lan_session_id,
+                    origin_generation=0,
+                    created_at=_NOW,
+                )
+            with pytest.raises(TypeError, match="origin generation must be a positive integer"):
+                await lan_admin_sessions.require_current_in_uow(
+                    lan_session_id,
+                    origin_generation=0,
+                    now=_NOW,
+                )
+            with pytest.raises(TypeError, match="origin generation must be a positive integer"):
+                await lan_admin_sessions.revoke_generation_in_uow(
+                    0,
+                    revoked_at=_NOW,
+                    reason="drift",
+                )
+            with pytest.raises(
+                TypeError, match="LAN session revocation reason must be bounded text"
+            ):
+                await lan_admin_sessions.revoke_generation_in_uow(
+                    1,
+                    revoked_at=_NOW,
+                    reason="",
+                )
+            await lan_admin_sessions.create_in_uow(
+                lan_session_id,
+                origin_generation=1,
+                created_at=_NOW,
+            )
+            assert (
+                await lan_admin_sessions.revoke_generation_in_uow(
+                    1,
+                    revoked_at=_NOW + timedelta(seconds=2),
+                    reason="origin_drift",
+                )
+                == 1
+            )
+            await uow.commit()
+
+        with migrated_database.engine.connect() as connection:
+            assert connection.exec_driver_sql(
+                "SELECT revoked_at,revocation_reason FROM lan_admin_sessions "
+                "WHERE admin_session_id=?",
+                (str(lan_session_id),),
+            ).one() == (utc_storage(_NOW + timedelta(seconds=2)), "origin_drift")
+    finally:
+        await factory.aclose()
 
 
 def test_0008_owner_auth_schema_uses_actual_admin_session_key(

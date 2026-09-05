@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Literal
+from typing import Any, Literal, cast
 from uuid import UUID, uuid4
 
 import pytest
@@ -20,8 +20,13 @@ from tuntun_contracts.policy import (
     PolicyDecision,
     PolicyEffect,
 )
+from tuntun_core.services.actions import executor as executor_module
 from tuntun_core.services.actions.claims import ActionExecutionClaim
-from tuntun_core.services.actions.executor import ActionExecutor, PreparedExternalExecution
+from tuntun_core.services.actions.executor import (
+    ActionExecutionLocks,
+    ActionExecutor,
+    PreparedExternalExecution,
+)
 from tuntun_core.services.actions.provider_registry import ActionProviderRegistration
 from tuntun_core.services.actions.receipts import ActionReceiptValidator
 
@@ -193,6 +198,23 @@ class _ExternalProvider:
         return _receipt(proposal)
 
 
+class _RecoveringExternalProvider(_ExternalProvider):
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        self.recoveries: list[tuple[object, ValidatedActionProposal, AuthContext]] = []
+
+    async def recover_receipt_after_authority_loss_in_uow(
+        self,
+        uow: object,
+        proposal: ValidatedActionProposal,
+        auth: AuthContext,
+        claim: ActionExecutionClaim,
+    ) -> ActionReceipt:
+        self.recoveries.append((uow, proposal, auth))
+        assert claim.proposal_id == proposal.draft.proposal_id
+        return _receipt(proposal)
+
+
 class _Claims:
     def __init__(self, claim: ActionExecutionClaim | None = None) -> None:
         self.current = claim
@@ -218,6 +240,12 @@ class _Claims:
                 finished_at=None,
             )
         return self.current, True
+
+
+class _BadCreatedClaims(_Claims):
+    async def claim(self, **values: object) -> tuple[ActionExecutionClaim, bool]:
+        claim, _created = await super().claim(**values)
+        return claim, cast(Any, "yes")
 
 
 @dataclass
@@ -261,6 +289,335 @@ def _receipt(
         reason_code="ok",
         occurred_at=_NOW,
     )
+
+
+@pytest.mark.asyncio
+async def test_action_execution_locks_validate_exact_keys_and_cleanup_after_errors() -> None:
+    locks = ActionExecutionLocks()
+
+    with pytest.raises(TypeError, match="action execution lock key must be an exact UUID"):
+        async with locks.for_key(cast(Any, "not-a-uuid")):
+            pass
+
+    key = uuid4()
+    with pytest.raises(RuntimeError, match="synthetic lock body failure"):
+        async with locks.for_key(key):
+            raise RuntimeError("synthetic lock body failure")
+
+    assert locks._entries == {}
+    async with locks.for_key(key):
+        assert key in locks._entries
+    assert locks._entries == {}
+
+
+def test_prepared_external_execution_validates_exact_contract_shape() -> None:
+    with pytest.raises(
+        TypeError,
+        match="prepared external execution identifiers must be exact UUID values",
+    ):
+        PreparedExternalExecution(cast(Any, "bad-claim"), uuid4(), "reachy_external", False)
+    with pytest.raises(ValueError, match="prepared external execution provider name is invalid"):
+        PreparedExternalExecution(uuid4(), uuid4(), "", False)
+    with pytest.raises(
+        TypeError,
+        match="prepared external execution creation flag must be an exact bool",
+    ):
+        PreparedExternalExecution(uuid4(), uuid4(), "reachy_external", cast(Any, 1))
+
+
+def test_require_exact_auth_context_rejects_tampered_or_non_exact_values() -> None:
+    proposal = _proposal()
+    auth = _auth(proposal)
+    assert auth.grant_id is not None
+
+    assert (
+        executor_module._require_exact_auth_context(
+            auth,
+            grant_id=auth.grant_id,
+            binding=proposal.binding,
+        )
+        == auth
+    )
+    with pytest.raises(PermissionError, match="auth_context_mismatch"):
+        executor_module._require_exact_auth_context(
+            object(),
+            grant_id=auth.grant_id,
+            binding=proposal.binding,
+        )
+    with pytest.raises(PermissionError, match="auth_context_mismatch"):
+        executor_module._require_exact_auth_context(
+            auth.model_copy(update={"grant_id": uuid4()}),
+            grant_id=auth.grant_id,
+            binding=proposal.binding,
+        )
+    with pytest.raises(PermissionError, match="auth_context_mismatch"):
+        executor_module._require_exact_auth_context(
+            auth,
+            grant_id=auth.grant_id,
+            binding=proposal.binding.model_copy(update={"policy_version": "phase1-v2"}),
+        )
+
+
+@pytest.mark.asyncio
+async def test_action_executor_rejects_invalid_prepare_inputs_and_provider_shapes() -> None:
+    proposal = _proposal()
+    auth = _auth(proposal)
+    policy = _Policy(_decision(PolicyEffect.ALLOW))
+
+    executor = ActionExecutor(
+        policy=policy,
+        policy_requests=_PolicyRequests(),
+        providers=_Providers(
+            ActionProviderRegistration(
+                action_name="timer.create",
+                effect_kind="database_local",
+                replay_policy="not_applicable",
+                provider_name="timer_local",
+                provider=object(),
+            )
+        ),
+        receipt_validator=ActionReceiptValidator(),
+        clock=_Clock(),
+    )
+    with pytest.raises(PermissionError, match="validated_action_and_auth_required"):
+        await executor.prepare_in_uow(object(), cast(Any, object()), auth)
+    with pytest.raises(PermissionError, match="action_provider_not_registered"):
+        await executor.prepare_in_uow(object(), proposal, auth)
+
+    executor = ActionExecutor(
+        policy=policy,
+        policy_requests=_PolicyRequests(),
+        providers=_Providers(
+            ActionProviderRegistration(
+                action_name="timer.create",
+                effect_kind=cast(Any, "network_local"),
+                replay_policy="not_applicable",
+                provider_name="timer_local",
+                provider=object(),
+            )
+        ),
+        receipt_validator=ActionReceiptValidator(),
+        clock=_Clock(),
+    )
+    with pytest.raises(PermissionError, match="action_provider_registration_changed"):
+        await executor.prepare_in_uow(object(), proposal, auth)
+
+
+@pytest.mark.asyncio
+async def test_action_executor_receipt_and_completion_guards_validate_exact_inputs() -> None:
+    proposal = _external_proposal()
+    auth = _auth(proposal)
+    provider = _ExternalProvider()
+    executor = ActionExecutor(
+        policy=_Policy(_decision(PolicyEffect.ALLOW)),
+        policy_requests=_PolicyRequests(),
+        providers=_Providers(
+            ActionProviderRegistration(
+                action_name="reachy.gesture_test",
+                effect_kind="external_post_commit",
+                replay_policy=cast(Any, "not_applicable"),
+                provider_name=provider.provider_name,
+                provider=provider,
+            )
+        ),
+        receipt_validator=ActionReceiptValidator(),
+        clock=_Clock(),
+    )
+
+    with pytest.raises(PermissionError, match="validated_action_and_auth_required"):
+        executor.require_exact_receipt(cast(Any, object()), _receipt(proposal))
+    with pytest.raises(PermissionError, match="validated_action_and_auth_required"):
+        await executor.require_external_completion_in_uow(
+            object(),
+            proposal,
+            auth,
+            cast(Any, object()),
+        )
+    with pytest.raises(PermissionError, match="action_provider_registration_changed"):
+        await executor.require_external_completion_in_uow(
+            object(),
+            proposal,
+            auth,
+            provider.provider_name,
+        )
+
+
+@pytest.mark.asyncio
+async def test_action_executor_recovers_authority_lost_receipt_only_for_exact_claims() -> None:
+    proposal = _external_proposal()
+    auth = _auth(proposal)
+    assert auth.grant_id is not None
+    claim = ActionExecutionClaim(
+        claim_id=uuid4(),
+        proposal_id=proposal.draft.proposal_id,
+        grant_id=auth.grant_id,
+        provider_name="reachy_external",
+        state="sent",
+        receipt_id=None,
+        created_at=_NOW - timedelta(seconds=2),
+        sent_at=_NOW - timedelta(seconds=1),
+        finished_at=None,
+    )
+    provider = _RecoveringExternalProvider()
+    uow = object()
+    executor = ActionExecutor(
+        policy=_Policy(_decision(PolicyEffect.ALLOW)),
+        policy_requests=_PolicyRequests(),
+        providers=_Providers(
+            ActionProviderRegistration(
+                action_name="reachy.gesture_test",
+                effect_kind="external_post_commit",
+                replay_policy="idempotent_resume",
+                provider_name=provider.provider_name,
+                provider=provider,
+            )
+        ),
+        receipt_validator=ActionReceiptValidator(),
+        clock=_Clock(),
+    )
+
+    receipt = await executor.recover_external_receipt_after_authority_loss_in_uow(
+        uow,
+        proposal,
+        auth,
+        claim,
+    )
+
+    assert receipt.proposal_id == proposal.draft.proposal_id
+    assert provider.recoveries == [(uow, proposal, auth)]
+    with pytest.raises(PermissionError, match="current_subject_authority_required"):
+        await executor.recover_external_receipt_after_authority_loss_in_uow(
+            uow,
+            cast(Any, object()),
+            auth,
+            claim,
+        )
+
+    bad_provider = _RecoveringExternalProvider(provider_name="reachy_recovery_alt")
+    executor = ActionExecutor(
+        policy=_Policy(_decision(PolicyEffect.ALLOW)),
+        policy_requests=_PolicyRequests(),
+        providers=_Providers(
+            ActionProviderRegistration(
+                action_name="reachy.gesture_test",
+                effect_kind="external_post_commit",
+                replay_policy="idempotent_resume",
+                provider_name=bad_provider.provider_name,
+                provider=bad_provider,
+            )
+        ),
+        receipt_validator=ActionReceiptValidator(),
+        clock=_Clock(),
+    )
+    with pytest.raises(PermissionError, match="current_subject_authority_required"):
+        await executor.recover_external_receipt_after_authority_loss_in_uow(
+            uow,
+            proposal,
+            auth,
+            claim,
+        )
+
+
+@pytest.mark.asyncio
+async def test_action_executor_policy_and_external_claim_guards_fail_closed() -> None:
+    proposal = _external_proposal()
+    auth = _auth(proposal)
+    assert auth.grant_id is not None
+    provider = _ExternalProvider()
+    registration = ActionProviderRegistration(
+        action_name="reachy.gesture_test",
+        effect_kind="external_post_commit",
+        replay_policy="deny",
+        provider_name=provider.provider_name,
+        provider=provider,
+    )
+
+    for decision, expected in (
+        (cast(Any, object()), "invalid_policy_decision"),
+        (
+            _decision(PolicyEffect.ALLOW).model_copy(update={"policy_version": "phase1-v2"}),
+            "policy_version_changed",
+        ),
+        (
+            _decision(PolicyEffect.ALLOW).model_copy(update={"expires_at": _NOW}),
+            "policy_decision_expired",
+        ),
+        (_decision(PolicyEffect.DENY), "policy_allow"),
+    ):
+        executor = ActionExecutor(
+            policy=_Policy(decision),
+            policy_requests=_PolicyRequests(),
+            providers=_Providers(registration),
+            receipt_validator=ActionReceiptValidator(),
+            clock=_Clock(),
+        )
+        with pytest.raises(PermissionError, match=expected):
+            await executor.prepare_in_uow(_ExternalUow(_Claims()), proposal, auth)
+
+    executor = ActionExecutor(
+        policy=_Policy(_decision(PolicyEffect.ALLOW)),
+        policy_requests=_PolicyRequests(),
+        providers=_Providers(registration),
+        receipt_validator=ActionReceiptValidator(),
+        clock=_Clock(),
+    )
+    with pytest.raises(PermissionError, match="external_action_grant_required"):
+        await executor.prepare_in_uow(
+            _ExternalUow(_Claims()),
+            proposal,
+            auth.model_copy(update={"grant_id": None}),
+        )
+    with pytest.raises(PermissionError, match="action_execution_claim_repository_required"):
+        await executor.prepare_in_uow(object(), proposal, auth)
+
+    for claim, expected in (
+        (
+            ActionExecutionClaim(
+                claim_id=uuid4(),
+                proposal_id=uuid4(),
+                grant_id=auth.grant_id,
+                provider_name=provider.provider_name,
+                state="pending",
+                receipt_id=None,
+                created_at=_NOW,
+                sent_at=None,
+                finished_at=None,
+            ),
+            "action_execution_claim_conflict",
+        ),
+        (
+            ActionExecutionClaim(
+                claim_id=uuid4(),
+                proposal_id=proposal.draft.proposal_id,
+                grant_id=auth.grant_id,
+                provider_name=provider.provider_name,
+                state="succeeded",
+                receipt_id=uuid4(),
+                created_at=_NOW,
+                sent_at=_NOW,
+                finished_at=_NOW,
+            ),
+            "action_execution_claim_state_invalid",
+        ),
+        (
+            ActionExecutionClaim(
+                claim_id=uuid4(),
+                proposal_id=proposal.draft.proposal_id,
+                grant_id=uuid4(),
+                provider_name=provider.provider_name,
+                state="pending",
+                receipt_id=None,
+                created_at=_NOW,
+                sent_at=None,
+                finished_at=None,
+            ),
+            "action_execution_claim_conflict",
+        ),
+    ):
+        with pytest.raises(PermissionError, match=expected):
+            await executor.prepare_in_uow(_ExternalUow(_Claims(claim)), proposal, auth)
+
+    assert provider.calls == []
 
 
 @pytest.mark.asyncio
@@ -369,6 +726,59 @@ async def test_action_executor_prepares_external_claim_without_provider_io() -> 
             "now": _NOW,
         }
     ]
+    assert provider.calls == []
+
+
+@pytest.mark.asyncio
+async def test_action_executor_rejects_malformed_external_claim_state_before_io() -> None:
+    proposal = _external_proposal()
+    auth = _auth(proposal)
+    provider = _ExternalProvider()
+    registration = ActionProviderRegistration(
+        action_name="reachy.gesture_test",
+        effect_kind="external_post_commit",
+        replay_policy="deny",
+        provider_name=provider.provider_name,
+        provider=provider,
+    )
+    executor = ActionExecutor(
+        policy=_Policy(_decision(PolicyEffect.ALLOW)),
+        policy_requests=_PolicyRequests(),
+        providers=_Providers(registration),
+        receipt_validator=ActionReceiptValidator(),
+        clock=_Clock(),
+    )
+
+    with pytest.raises(PermissionError, match="action_execution_claim_state_invalid"):
+        await executor.prepare_in_uow(_ExternalUow(_Claims(cast(Any, object()))), proposal, auth)
+
+    assert provider.calls == []
+
+
+@pytest.mark.asyncio
+async def test_action_executor_rejects_claim_creation_contract_drift_before_io() -> None:
+    proposal = _external_proposal()
+    auth = _auth(proposal)
+    provider = _ExternalProvider()
+    claims = _BadCreatedClaims()
+    registration = ActionProviderRegistration(
+        action_name="reachy.gesture_test",
+        effect_kind="external_post_commit",
+        replay_policy="deny",
+        provider_name=provider.provider_name,
+        provider=provider,
+    )
+    executor = ActionExecutor(
+        policy=_Policy(_decision(PolicyEffect.ALLOW)),
+        policy_requests=_PolicyRequests(),
+        providers=_Providers(registration),
+        receipt_validator=ActionReceiptValidator(),
+        clock=_Clock(),
+    )
+
+    with pytest.raises(PermissionError, match="action_execution_claim_state_invalid"):
+        await executor.prepare_in_uow(_ExternalUow(claims), proposal, auth)
+
     assert provider.calls == []
 
 

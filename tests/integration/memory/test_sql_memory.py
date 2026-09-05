@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Protocol, cast
+from typing import Any, Protocol, cast
 from uuid import UUID, uuid4
 
 import pytest
@@ -249,6 +249,71 @@ class _RevokingAfterVerificationChildMemoryConsentVerifier(_ChildMemoryConsentVe
         current = await super().require_current_in_uow(uow, subject_id, purpose, now)
         self._revoke_on_another_connection(subject_id, purpose)
         return current
+
+
+class _ReassigningGuardianInUowChildMemoryConsentVerifier(_ChildMemoryConsentVerifier):
+    async def require_current_in_uow(
+        self,
+        uow: IdentityUnitOfWork,
+        subject_id: UUID,
+        purpose: ConsentPurpose,
+        now: datetime,
+    ) -> object:
+        current = await super().require_current_in_uow(uow, subject_id, purpose, now)
+
+        def reassign_guardian(tx: UnitOfWorkProtocol) -> None:
+            tx.exec_driver_sql(
+                "UPDATE subjects SET guardian_id=?,guardian_generation=? WHERE id=?",
+                (str(SUBJECT_ID), 2, str(subject_id)),
+            )
+
+        await uow.run_sync(reassign_guardian)
+        return current
+
+
+class _SoftDeletingAfterVerificationChildMemoryConsentVerifier(_ChildMemoryConsentVerifier):
+    def __init__(self, database: _MemoryDatabase, memory_id: UUID) -> None:
+        super().__init__(database)
+        self._memory_id = memory_id
+
+    async def require_current_in_uow(
+        self,
+        uow: IdentityUnitOfWork,
+        subject_id: UUID,
+        purpose: ConsentPurpose,
+        now: datetime,
+    ) -> object:
+        current = await super().require_current_in_uow(uow, subject_id, purpose, now)
+
+        def soft_delete_memory(tx: UnitOfWorkProtocol) -> None:
+            tx.exec_driver_sql(
+                "UPDATE memory_records SET deleted_at=?,deleted_by_subject_id=?,"
+                "deleted_proposal_id=?,updated_at=? WHERE memory_id=?",
+                (
+                    utc_storage(now),
+                    str(CHILD_SUBJECT_ID),
+                    str(uuid4()),
+                    utc_storage(now),
+                    str(self._memory_id),
+                ),
+            )
+
+        await uow.run_sync(soft_delete_memory)
+        return current
+
+
+class _RowcountResult:
+    def __init__(self, rowcount: int) -> None:
+        self.rowcount = rowcount
+
+
+class _RowcountTx:
+    def __init__(self, rowcount: int) -> None:
+        self._rowcount = rowcount
+
+    def exec_driver_sql(self, statement: str, values: tuple[object, ...]) -> _RowcountResult:
+        del statement, values
+        return _RowcountResult(self._rowcount)
 
 
 def _private_path(tmp_path: Path, name: str) -> Path:
@@ -622,6 +687,447 @@ def _insert_child_durable_memory_consent(
                 utc_storage(expires_at),
             ),
         )
+
+
+def test_memory_local_persistence_helpers_fail_closed_on_corrupt_rows() -> None:
+    with pytest.raises(ValueError, match="memory proposal id corrupt"):
+        memory_local._uuid_field("short", "memory proposal id corrupt")
+    with pytest.raises(ValueError, match="memory proposal id corrupt"):
+        memory_local._uuid_field("z" * 36, "memory proposal id corrupt")
+    with pytest.raises(ValueError, match="memory proposal commitment corrupt"):
+        memory_local._json_field("", "memory proposal commitment corrupt")
+    with pytest.raises(ValueError, match="pending proposal status cannot be written"):
+        memory_local._update_proposal_status(
+            cast(Any, _RowcountTx(1)),
+            _draft(),
+            _auth("memory.reject"),
+            "pending",
+            utc_storage(NOW),
+        )
+    with pytest.raises(PermissionError, match="memory decision authorization denied"):
+        memory_local._update_proposal_status(
+            cast(Any, _RowcountTx(0)),
+            _draft(),
+            _auth("memory.reject"),
+            "rejected",
+            utc_storage(NOW),
+        )
+
+
+def test_memory_local_rejects_malformed_approved_decision_shapes() -> None:
+    approve_with_edit = DecideMemoryProposal(
+        proposal_id=PROPOSAL_ID,
+        decision="approve",
+        edited_content=_content(MemoryKind.SEMANTIC, 1),
+        expected_version=1,
+    )
+    approve_without_edit = DecideMemoryProposal(
+        proposal_id=PROPOSAL_ID,
+        decision="approve",
+        edited_content=None,
+        expected_version=1,
+    )
+
+    with pytest.raises(PermissionError, match="memory decision authorization denied"):
+        memory_local._apply_approved_memory_decision(
+            cast(Any, object()),
+            _draft(operation="delete"),
+            approve_with_edit,
+            utc_storage(NOW),
+        )
+    with pytest.raises(PermissionError, match="memory decision authorization denied"):
+        memory_local._apply_approved_memory_decision(
+            cast(Any, object()),
+            _draft().model_copy(update={"content": None}),
+            approve_without_edit,
+            utc_storage(NOW),
+        )
+    with pytest.raises(PermissionError, match="memory decision authorization denied"):
+        memory_local._apply_approved_memory_decision(
+            cast(Any, object()),
+            _draft(operation="replace").model_copy(update={"target_memory_id": None}),
+            approve_without_edit,
+            utc_storage(NOW),
+        )
+    with pytest.raises(PermissionError, match="memory decision authorization denied"):
+        memory_local._apply_approved_memory_decision(
+            cast(Any, object()),
+            _draft(operation="replace").model_copy(update={"expected_version": None}),
+            approve_without_edit,
+            utc_storage(NOW),
+        )
+    with pytest.raises(PermissionError, match="memory decision authorization denied"):
+        memory_local._delete_memory_from_approved_proposal(
+            cast(Any, object()),
+            _draft(operation="delete").model_copy(update={"target_memory_id": None}),
+            utc_storage(NOW),
+        )
+
+
+@pytest.mark.asyncio
+async def test_memory_local_requires_child_consent_verifier_for_child_reads() -> None:
+    with pytest.raises(PermissionError, match="child durable memory consent required"):
+        await memory_local._require_child_memory_consent(
+            None,
+            uow=cast(Any, object()),
+            child_subject_id=CHILD_SUBJECT_ID,
+            now=NOW,
+        )
+
+
+@pytest.mark.asyncio
+async def test_memory_local_rows_return_none_for_missing_persistence(
+    memory_database: _MemoryDatabase,
+) -> None:
+    async with _uow_factory(memory_database)() as uow:
+        assert await uow.run_sync(lambda tx: memory_local._proposal_row(tx, uuid4())) is None
+        assert (
+            await uow.run_sync(
+                lambda tx: memory_local._subject_profile_row(tx, HOUSEHOLD_ID, uuid4())
+            )
+            is None
+        )
+        await uow.rollback()
+
+
+@pytest.mark.asyncio
+async def test_memory_proposal_service_expires_and_rejects_malformed_commands(
+    memory_database: _MemoryDatabase,
+) -> None:
+    clock = _Clock()
+    repository = _repository(memory_database, clock)
+    service = LocalMemoryProposalService(_uow_factory(memory_database), repository, clock)
+
+    with pytest.raises(TypeError, match="memory proposal stage requires exact contract values"):
+        await service.stage(cast(Any, object()), _context())
+
+    expired_stage = await service.stage(
+        _draft(proposal_id=uuid4(), expires_at=NOW - timedelta(seconds=1)),
+        _context(),
+    )
+
+    with memory_database.engine.connect() as connection:
+        staged_count = connection.exec_driver_sql(
+            "SELECT count(*) FROM memory_proposals",
+        ).scalar_one()
+
+    unknown_proposal_id = uuid4()
+    with pytest.raises(TypeError, match="memory proposal decision requires exact contract values"):
+        await service.decide(cast(Any, object()), _auth())
+    with pytest.raises(PermissionError, match="memory decision authorization denied"):
+        await service.decide(
+            DecideMemoryProposal(
+                proposal_id=unknown_proposal_id,
+                decision="approve",
+                edited_content=None,
+                expected_version=1,
+            ),
+            _auth("memory.approve", proposal_id=unknown_proposal_id),
+        )
+
+    draft = _draft(proposal_id=uuid4(), expires_at=NOW + timedelta(seconds=1))
+    await service.stage(draft, _context())
+    clock.current = NOW + timedelta(seconds=2)
+    expired_decision = await service.decide(
+        DecideMemoryProposal(
+            proposal_id=draft.proposal_id,
+            decision="approve",
+            edited_content=None,
+            expected_version=1,
+        ),
+        _auth("memory.approve", proposal_id=draft.proposal_id),
+    )
+
+    with pytest.raises(PermissionError, match="memory decision authorization denied"):
+        await service.decide(
+            DecideMemoryProposal(
+                proposal_id=draft.proposal_id,
+                decision="reject",
+                edited_content=None,
+                expected_version=1,
+            ),
+            _auth("memory.reject", proposal_id=draft.proposal_id),
+        )
+
+    assert expired_stage.status == "expired"
+    assert staged_count == 0
+    assert expired_decision.status == "expired"
+    assert await repository.query(_query()) == ()
+
+
+@pytest.mark.asyncio
+async def test_memory_proposal_service_applies_replace_and_delete_decisions_atomically(
+    memory_database: _MemoryDatabase,
+) -> None:
+    repository = _repository(memory_database)
+    service = LocalMemoryProposalService(_uow_factory(memory_database), repository, _Clock())
+    created = await repository.create(_approved_memory(MemoryKind.PREFERENCE))
+    replacement_content = SemanticContent(
+        kind="semantic",
+        subject="tea",
+        predicate="likes",
+        object="mint",
+    )
+    replace_draft = _draft(proposal_id=uuid4(), operation="replace").model_copy(
+        update={
+            "target_memory_id": created.memory_id,
+            "expected_version": created.version,
+            "content": replacement_content,
+        }
+    )
+    await service.stage(replace_draft, _context())
+
+    replaced_proposal = await service.decide(
+        DecideMemoryProposal(
+            proposal_id=replace_draft.proposal_id,
+            decision="approve",
+            edited_content=None,
+            expected_version=1,
+        ),
+        _auth("memory.approve", proposal_id=replace_draft.proposal_id),
+    )
+    records = await repository.query(_query())
+    replaced = next(record for record in records if record.memory_id == created.memory_id)
+
+    delete_draft = _draft(proposal_id=uuid4(), operation="delete").model_copy(
+        update={"target_memory_id": created.memory_id, "expected_version": replaced.version}
+    )
+    await service.stage(delete_draft, _context())
+    deleted_proposal = await service.decide(
+        DecideMemoryProposal(
+            proposal_id=delete_draft.proposal_id,
+            decision="approve",
+            edited_content=None,
+            expected_version=1,
+        ),
+        _auth("memory.approve", proposal_id=delete_draft.proposal_id),
+    )
+
+    stale_record = await repository.create(_approved_memory())
+    missing_draft = _draft(proposal_id=uuid4(), operation="delete").model_copy(
+        update={
+            "target_memory_id": stale_record.memory_id,
+            "expected_version": stale_record.version,
+        }
+    )
+    await service.stage(missing_draft, _context())
+    with memory_database.engine.begin() as connection:
+        connection.exec_driver_sql(
+            "UPDATE memory_records SET deleted_at=?,deleted_by_subject_id=?,"
+            "deleted_proposal_id=?,updated_at=? WHERE memory_id=?",
+            (
+                utc_storage(NOW),
+                str(SUBJECT_ID),
+                str(uuid4()),
+                utc_storage(NOW),
+                str(stale_record.memory_id),
+            ),
+        )
+    with pytest.raises(PermissionError, match="memory record authorization denied"):
+        await service.decide(
+            DecideMemoryProposal(
+                proposal_id=missing_draft.proposal_id,
+                decision="approve",
+                edited_content=None,
+                expected_version=1,
+            ),
+            _auth("memory.approve", proposal_id=missing_draft.proposal_id),
+        )
+
+    other_record = await repository.create(_approved_memory(subject_id=OTHER_SUBJECT_ID))
+    mismatch_draft = _draft(proposal_id=uuid4(), operation="delete").model_copy(
+        update={
+            "target_memory_id": other_record.memory_id,
+            "expected_version": other_record.version,
+        }
+    )
+    await service.stage(mismatch_draft, _context())
+    with pytest.raises(PermissionError, match="memory record authorization denied"):
+        await service.decide(
+            DecideMemoryProposal(
+                proposal_id=mismatch_draft.proposal_id,
+                decision="approve",
+                edited_content=None,
+                expected_version=1,
+            ),
+            _auth("memory.approve", proposal_id=mismatch_draft.proposal_id),
+        )
+
+    assert replaced_proposal.status == "approved"
+    assert replaced.version == 2
+    assert replaced.content == replacement_content
+    assert deleted_proposal.status == "approved"
+    assert await repository.query(_query()) == ()
+
+
+@pytest.mark.asyncio
+async def test_memory_query_service_rejects_bad_contexts_and_inactive_profiles(
+    memory_database: _MemoryDatabase,
+) -> None:
+    repository = _repository(memory_database)
+    service = memory_local.LocalMemoryQueryService(_uow_factory(memory_database), _Clock())
+    record = await repository.create(_approved_memory())
+    context = MemoryReadContext(household_id=HOUSEHOLD_ID, actor_subject_id=SUBJECT_ID)
+    other_private_record = await repository.create(
+        _approved_memory(subject_id=OTHER_SUBJECT_ID, audience=MemoryAudience.SUBJECT_PRIVATE)
+    )
+
+    with pytest.raises(TypeError, match="memory query service requires exact contract values"):
+        await service.query(cast(Any, object()), context)
+    with pytest.raises(PermissionError, match="memory query authorization denied"):
+        await service.query(
+            _query().model_copy(update={"household_id": uuid4()}),
+            context,
+        )
+    with pytest.raises(PermissionError, match="memory query authorization denied"):
+        await service.query(
+            _query(),
+            MemoryReadContext(household_id=HOUSEHOLD_ID, actor_subject_id=uuid4()),
+        )
+    with pytest.raises(
+        TypeError, match="memory record authorization requires exact contract values"
+    ):
+        await service.authorize_record_body(cast(Any, object()), context)
+    with pytest.raises(PermissionError, match="memory query authorization denied"):
+        await service.authorize_record_body(
+            record.model_copy(update={"household_id": uuid4()}),
+            context,
+        )
+    with pytest.raises(PermissionError, match="memory query authorization denied"):
+        await service.authorize_record_body(
+            record,
+            MemoryReadContext(household_id=HOUSEHOLD_ID, actor_subject_id=uuid4()),
+        )
+    assert await service.authorize_record_body(record, context) is True
+    assert await service.authorize_record_body(other_private_record, context) is False
+
+    with memory_database.engine.begin() as connection:
+        connection.exec_driver_sql("UPDATE subjects SET active=0 WHERE id=?", (str(SUBJECT_ID),))
+
+    with pytest.raises(PermissionError, match="memory query authorization denied"):
+        await service.query(_query(), context)
+
+
+@pytest.mark.asyncio
+async def test_memory_query_service_returns_empty_without_current_child_audience(
+    memory_database: _MemoryDatabase,
+) -> None:
+    _insert_subject(memory_database, OWNER_SUBJECT_ID, profile_class="owner")
+    _insert_subject(
+        memory_database,
+        CHILD_SUBJECT_ID,
+        profile_class="k2",
+        guardian_id=OWNER_SUBJECT_ID,
+        guardian_generation=1,
+    )
+    _insert_child_durable_memory_consent(memory_database, guardian_id=OWNER_SUBJECT_ID)
+    repository = _repository(memory_database)
+    household_record = await repository.create(
+        _approved_memory(
+            MemoryKind.PROCEDURAL,
+            subject_id=CHILD_SUBJECT_ID,
+            audience=MemoryAudience.HOUSEHOLD_ALL,
+        )
+    )
+    child_consents = _ChildMemoryConsentVerifier(memory_database)
+    service = memory_local.LocalMemoryQueryService(
+        _uow_factory(memory_database),
+        _Clock(),
+        child_memory_consents=child_consents,
+    )
+
+    assert (
+        await service.query(
+            _query(subject_id=CHILD_SUBJECT_ID),
+            MemoryReadContext(household_id=HOUSEHOLD_ID, actor_subject_id=OTHER_SUBJECT_ID),
+        )
+        == ()
+    )
+    assert await service.query(
+        _query(subject_id=CHILD_SUBJECT_ID),
+        MemoryReadContext(household_id=HOUSEHOLD_ID, actor_subject_id=CHILD_SUBJECT_ID),
+    ) == (household_record,)
+    assert child_consents.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_memory_query_service_rechecks_child_audience_after_consent_verification(
+    memory_database: _MemoryDatabase,
+) -> None:
+    _insert_subject(
+        memory_database,
+        CHILD_SUBJECT_ID,
+        profile_class="k2",
+        guardian_id=OTHER_SUBJECT_ID,
+        guardian_generation=1,
+    )
+    repository = _repository(memory_database)
+    await repository.create(
+        _approved_memory(
+            MemoryKind.PROCEDURAL,
+            subject_id=CHILD_SUBJECT_ID,
+            audience=MemoryAudience.GUARDIAN_CHILD,
+        )
+    )
+    _insert_child_durable_memory_consent(memory_database)
+    service = memory_local.LocalMemoryQueryService(
+        _uow_factory(memory_database),
+        _Clock(),
+        child_memory_consents=_ReassigningGuardianInUowChildMemoryConsentVerifier(memory_database),
+    )
+
+    assert (
+        await service.query(
+            _query(subject_id=CHILD_SUBJECT_ID),
+            MemoryReadContext(household_id=HOUSEHOLD_ID, actor_subject_id=OTHER_SUBJECT_ID),
+        )
+        == ()
+    )
+
+
+@pytest.mark.asyncio
+async def test_memory_record_body_authorization_rechecks_authority_and_liveness(
+    memory_database: _MemoryDatabase,
+) -> None:
+    _insert_subject(
+        memory_database,
+        CHILD_SUBJECT_ID,
+        profile_class="k2",
+        guardian_id=OTHER_SUBJECT_ID,
+        guardian_generation=1,
+    )
+    repository = _repository(memory_database)
+    child_record = await repository.create(
+        _approved_memory(
+            MemoryKind.PROCEDURAL,
+            subject_id=CHILD_SUBJECT_ID,
+            audience=MemoryAudience.GUARDIAN_CHILD,
+        )
+    )
+    _insert_child_durable_memory_consent(memory_database)
+    context = MemoryReadContext(household_id=HOUSEHOLD_ID, actor_subject_id=OTHER_SUBJECT_ID)
+
+    assert (
+        await memory_local.LocalMemoryQueryService(
+            _uow_factory(memory_database),
+            _Clock(),
+            child_memory_consents=_ReassigningGuardianInUowChildMemoryConsentVerifier(
+                memory_database,
+            ),
+        ).authorize_record_body(child_record, context)
+        is False
+    )
+    assert (
+        await memory_local.LocalMemoryQueryService(
+            _uow_factory(memory_database),
+            _Clock(),
+            child_memory_consents=_SoftDeletingAfterVerificationChildMemoryConsentVerifier(
+                memory_database,
+                child_record.memory_id,
+            ),
+        ).authorize_record_body(child_record, context)
+        is False
+    )
 
 
 @pytest.mark.asyncio
