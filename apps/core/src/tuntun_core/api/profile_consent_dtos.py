@@ -16,6 +16,7 @@ from tuntun_core.domain.profile import ConsentPurpose, ProfileClass
 type ConsentDecision = Literal["granted", "revoked"]
 type ConsentHealth = Literal["ok", "needs_attention", "unavailable"]
 type ConsentState = Literal["granted", "revoked", "expired", "missing"]
+type CreatableProfileClass = Literal[ProfileClass.ADULT, ProfileClass.K2, ProfileClass.N1]
 type ProfileExportFormat = Literal["json"]
 type ProfileExportScope = Literal["profile_metadata", "profile_and_consent_status"]
 type StatusEventKind = Literal[
@@ -35,7 +36,7 @@ type OpaquePageCursor = Annotated[str, Field(min_length=16, max_length=512)]
 
 
 class ProfileCreateFields(OwnerApiModel):
-    profile_class: ProfileClass
+    profile_class: CreatableProfileClass
     display_label: DisplayLabel
 
 
@@ -164,6 +165,39 @@ class StatusEventView(OwnerApiModel):
     summary: DisplayText
 
 
+PROFILE_CONSENT_ROUTE_DTO_MODELS: Final[tuple[type[OwnerApiModel], ...]] = (
+    OverviewView,
+    StatusEventView,
+    ProfileFilter,
+    ProfileListView,
+    ProfileCreateRequest,
+    ProfileView,
+    ProfilePatchRequest,
+    ProfileDeleteRequest,
+    AcceptedOperationView,
+    ConsentListView,
+    ConsentGrantRequest,
+    ConsentReceiptView,
+    ConsentRevokeRequest,
+    ProfileExportRequest,
+    OneTimeDownloadView,
+)
+
+PROFILE_CONSENT_SUPPORTING_DTO_MODELS: Final[tuple[type[OwnerApiModel], ...]] = (
+    ProfileCreateFields,
+    ProfilePatchFields,
+    ConsentGrantFields,
+    ConsentRevokeFields,
+    ProfileExportFields,
+    ConsentView,
+    ProfileSummaryView,
+)
+
+PROFILE_CONSENT_SHARED_BASE_MODELS: Final[tuple[type[OwnerApiModel], ...]] = (
+    OwnerApiModel,
+    BoundMutationRequest,
+)
+
 PROFILE_CONSENT_DOMAIN_MUTATION_REQUEST_MODELS: Final[tuple[type[BoundMutationRequest], ...]] = (
     ProfileCreateRequest,
     ProfilePatchRequest,
@@ -174,25 +208,7 @@ PROFILE_CONSENT_DOMAIN_MUTATION_REQUEST_MODELS: Final[tuple[type[BoundMutationRe
 )
 
 PROFILE_CONSENT_OWNER_DTO_MODELS: Final[tuple[type[OwnerApiModel], ...]] = (
-    ProfileCreateFields,
-    ProfilePatchFields,
-    ConsentGrantFields,
-    ConsentRevokeFields,
-    ProfileExportFields,
-    ProfileFilter,
-    ProfileCreateRequest,
-    ProfilePatchRequest,
-    ConsentGrantRequest,
-    ConsentRevokeRequest,
-    ProfileExportRequest,
-    OverviewView,
-    ProfileSummaryView,
-    ProfileView,
-    ProfileListView,
-    ConsentView,
-    ConsentListView,
-    ConsentReceiptView,
-    StatusEventView,
+    PROFILE_CONSENT_ROUTE_DTO_MODELS + PROFILE_CONSENT_SUPPORTING_DTO_MODELS
 )
 
 __all__ = (
@@ -209,13 +225,18 @@ __all__ = (
     "ConsentRevokeRequest",
     "ConsentState",
     "ConsentView",
+    "CreatableProfileClass",
     "DisplayLabel",
     "DisplayText",
     "OneTimeDownloadView",
     "OpaquePageCursor",
+    "OwnerApiModel",
     "OverviewView",
     "PROFILE_CONSENT_DOMAIN_MUTATION_REQUEST_MODELS",
     "PROFILE_CONSENT_OWNER_DTO_MODELS",
+    "PROFILE_CONSENT_ROUTE_DTO_MODELS",
+    "PROFILE_CONSENT_SHARED_BASE_MODELS",
+    "PROFILE_CONSENT_SUPPORTING_DTO_MODELS",
     "ProfileClass",
     "ProfileCreateFields",
     "ProfileCreateRequest",

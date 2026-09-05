@@ -140,6 +140,31 @@ def _uuid(value: int) -> UUID:
     return UUID(int=value)
 
 
+def _json_schema_field(model: Any, field_name: str) -> dict[str, object]:
+    schema = model.model_json_schema()
+    assert isinstance(schema, dict)
+    properties = schema["properties"]
+    assert isinstance(properties, dict)
+    field_schema = properties[field_name]
+    assert isinstance(field_schema, dict)
+    ref = field_schema.get("$ref")
+    if not isinstance(ref, str):
+        return field_schema
+    assert ref.startswith("#/$defs/")
+    definitions = schema["$defs"]
+    assert isinstance(definitions, dict)
+    resolved = definitions[ref.removeprefix("#/$defs/")]
+    assert isinstance(resolved, dict)
+    return resolved
+
+
+def _json_schema_enum_values(field_schema: dict[str, object]) -> set[str]:
+    raw_enum = field_schema.get("enum")
+    assert isinstance(raw_enum, list)
+    assert all(isinstance(item, str) for item in raw_enum)
+    return set(raw_enum)
+
+
 def _base_profile_summary(profile_dtos: ModuleType) -> object:
     return profile_dtos.ProfileSummaryView(
         profile_id=_uuid(20),
@@ -224,7 +249,7 @@ def test_profile_consent_slice_route_rows_are_exact_and_stop_before_identity() -
 
 def test_profile_consent_dtos_cover_exact_route_contract_names() -> None:
     profile_dtos = _profile_dtos()
-    expected_names = {
+    expected_names = (
         "AcceptedOperationView",
         "ConsentGrantRequest",
         "ConsentListView",
@@ -240,7 +265,7 @@ def test_profile_consent_dtos_cover_exact_route_contract_names() -> None:
         "ProfilePatchRequest",
         "ProfileView",
         "StatusEventView",
-    }
+    )
     route_names = {
         row[2].removeprefix("text/event-stream ")
         for row in TARGET_PROFILE_CONSENT_ROWS
@@ -250,17 +275,64 @@ def test_profile_consent_dtos_cover_exact_route_contract_names() -> None:
         for row in TARGET_PROFILE_CONSENT_ROWS
         if row[3] not in {"204", "Empty"}
     }
-    assert route_names == expected_names
-    assert expected_names <= set(profile_dtos.__all__)
+    assert route_names == set(expected_names)
+    assert set(expected_names) <= set(profile_dtos.__all__)
     for name in expected_names:
         assert hasattr(profile_dtos, name)
+
+    routed_models = profile_dtos.PROFILE_CONSENT_ROUTE_DTO_MODELS
+    assert type(routed_models) is tuple
+    assert tuple(model.__name__ for model in routed_models) == (
+        "OverviewView",
+        "StatusEventView",
+        "ProfileFilter",
+        "ProfileListView",
+        "ProfileCreateRequest",
+        "ProfileView",
+        "ProfilePatchRequest",
+        "ProfileDeleteRequest",
+        "AcceptedOperationView",
+        "ConsentListView",
+        "ConsentGrantRequest",
+        "ConsentReceiptView",
+        "ConsentRevokeRequest",
+        "ProfileExportRequest",
+        "OneTimeDownloadView",
+    )
+    assert len(routed_models) == len(set(routed_models)) == len(expected_names)
+    assert {getattr(profile_dtos, name) for name in expected_names} == set(routed_models)
+    for shared_route_dto in (
+        profile_dtos.AcceptedOperationView,
+        profile_dtos.OneTimeDownloadView,
+        profile_dtos.ProfileDeleteRequest,
+    ):
+        assert routed_models.count(shared_route_dto) == 1
 
 
 def test_profile_consent_public_dtos_are_strict_frozen_extra_forbid() -> None:
     profile_dtos = _profile_dtos()
+    assert (
+        profile_dtos.OwnerApiModel,
+        profile_dtos.BoundMutationRequest,
+    ) == profile_dtos.PROFILE_CONSENT_SHARED_BASE_MODELS
+    assert (
+        profile_dtos.ProfileCreateFields,
+        profile_dtos.ProfilePatchFields,
+        profile_dtos.ConsentGrantFields,
+        profile_dtos.ConsentRevokeFields,
+        profile_dtos.ProfileExportFields,
+        profile_dtos.ConsentView,
+        profile_dtos.ProfileSummaryView,
+    ) == profile_dtos.PROFILE_CONSENT_SUPPORTING_DTO_MODELS
     models = profile_dtos.PROFILE_CONSENT_OWNER_DTO_MODELS
     assert type(models) is tuple
+    assert models == (
+        profile_dtos.PROFILE_CONSENT_ROUTE_DTO_MODELS
+        + profile_dtos.PROFILE_CONSENT_SUPPORTING_DTO_MODELS
+    )
+    assert len(models) == len(set(models))
     assert set(models) == {
+        profile_dtos.AcceptedOperationView,
         profile_dtos.ConsentGrantFields,
         profile_dtos.ConsentGrantRequest,
         profile_dtos.ConsentListView,
@@ -268,9 +340,11 @@ def test_profile_consent_public_dtos_are_strict_frozen_extra_forbid() -> None:
         profile_dtos.ConsentRevokeFields,
         profile_dtos.ConsentRevokeRequest,
         profile_dtos.ConsentView,
+        profile_dtos.OneTimeDownloadView,
         profile_dtos.OverviewView,
         profile_dtos.ProfileCreateFields,
         profile_dtos.ProfileCreateRequest,
+        profile_dtos.ProfileDeleteRequest,
         profile_dtos.ProfileExportFields,
         profile_dtos.ProfileExportRequest,
         profile_dtos.ProfileFilter,
@@ -438,6 +512,46 @@ def test_profile_consent_strings_collections_and_enums_are_bounded() -> None:
         profile_dtos.ConsentListView(
             profile_id=_uuid(20),
             consents=tuple(consent for _ in range(9)),
+        )
+
+
+def test_profile_create_uses_future_expansion_safe_creatable_class_literal() -> None:
+    profile_dtos = _profile_dtos()
+    creatable_schema = _json_schema_field(profile_dtos.ProfileCreateFields, "profile_class")
+    creatable_values = _json_schema_enum_values(creatable_schema)
+    domain_values = {profile_class.value for profile_class in profile_dtos.ProfileClass}
+    assert creatable_values == {"adult", "k2", "n1"}
+    assert creatable_values < domain_values
+    assert {"owner", "guest", "child", "teen"}.isdisjoint(creatable_values)
+
+    for allowed_profile_class in ("adult", "k2", "n1"):
+        create = profile_dtos.ProfileCreateFields.model_validate_json(
+            f'{{"profile_class":"{allowed_profile_class}","display_label":"Profile"}}'
+        )
+        assert create.profile_class.value == allowed_profile_class
+
+    for rejected_profile_class in ("owner", "guest", "child", "teen"):
+        with pytest.raises(ValidationError):
+            profile_dtos.ProfileCreateFields.model_validate_json(
+                f'{{"profile_class":"{rejected_profile_class}","display_label":"Profile"}}'
+            )
+
+    for stored_profile_class in (
+        profile_dtos.ProfileClass.OWNER,
+        profile_dtos.ProfileClass.ADULT,
+        profile_dtos.ProfileClass.K2,
+        profile_dtos.ProfileClass.N1,
+    ):
+        assert (
+            profile_dtos.ProfileSummaryView(
+                profile_id=_uuid(20),
+                profile_class=stored_profile_class,
+                display_label="Stored profile",
+                active=True,
+                consent_health="ok",
+                updated_at=datetime(2026, 8, 27, 12, 0, tzinfo=UTC),
+            ).profile_class
+            is stored_profile_class
         )
 
 
