@@ -1384,6 +1384,8 @@ with Path(os.environ["TUNTUN_UV_LOG"]).open("a", encoding="utf-8") as handle:
         '"privacy_post_response_jobs", "privacy_post_response_component_jobs"'
     ) in makefile
     assert "0008_prepared_mutations" in makefile
+    assert "0009_lifecycle_action_results" in makefile
+    assert '"lifecycle_action_results" in lifecycle_tables' in makefile
     assert '"synthetic_template_id" in enrollment_columns' in makefile
     assert '"enrollment_session_id" in template_columns' in makefile
     assert '"content_json" in memory_columns' in makefile
@@ -1416,6 +1418,9 @@ with Path(os.environ["TUNTUN_UV_LOG"]).open("a", encoding="utf-8") as handle:
     )
     assert force_include["migrations/versions/0008_prepared_mutations.py"] == (
         "tuntun_core/_migration_assets/migrations/versions/0008_prepared_mutations.py"
+    )
+    assert force_include["migrations/versions/0009_lifecycle_action_results.py"] == (
+        "tuntun_core/_migration_assets/migrations/versions/0009_lifecycle_action_results.py"
     )
     assert all("policies/default.yaml" not in source for source in force_include)
 
