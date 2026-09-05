@@ -7,6 +7,7 @@ import {
   type LoopbackProofInput,
   type LoopbackTransportRequest,
   type OwnerApiMethod,
+  type StepUpRequired,
 } from "../../../apps/admin/src/api/client";
 
 const token = "t".repeat(43);
@@ -75,6 +76,25 @@ function noContentResponse(nextNonce: string): Response {
     status: 204,
     headers: {"DPoP-Nonce": nextNonce},
   });
+}
+
+function hangingJsonResponse(
+  status: number,
+  nextNonce: string,
+  onCancel: () => void,
+): Response {
+  return new Response(
+    new ReadableStream<Uint8Array>({
+      cancel: onCancel,
+    }),
+    {
+      status,
+      headers: {
+        "Content-Type": "application/json",
+        "DPoP-Nonce": nextNonce,
+      },
+    },
+  );
 }
 
 async function flushMicrotasks(): Promise<void> {
@@ -845,6 +865,149 @@ describe("TuntunClient", () => {
     await expect(client.request("GET", "/api/v1/privacy")).rejects.toThrow(
       "session is cleared",
     );
+  });
+
+  it("applies the request deadline to success, error, and 428 body reads", async () => {
+    vi.useFakeTimers();
+    const bodyReadCases: ReadonlyArray<
+      Readonly<{
+        name: string;
+        start: (
+          client: TuntunClient,
+          stepUp: (required: StepUpRequired) => Promise<string>,
+        ) => Promise<unknown>;
+      }>
+    > = [
+      {
+        name: "success",
+        start: (client) => client.request("GET", "/api/v1/overview"),
+      },
+      {
+        name: "error",
+        start: (client) => client.request("GET", "/api/v1/overview"),
+      },
+      {
+        name: "428",
+        start: (client, stepUp) =>
+          client.mutate("PATCH", "/api/v1/budget", {}, stepUp),
+      },
+    ];
+
+    for (const [index, {name, start}] of bodyReadCases.entries()) {
+      const cancels = vi.fn<() => void>();
+      const calls: LoopbackTransportRequest[] = [];
+      const stepUp = vi.fn(async () => stepUpGrantId);
+      const client = clientFromOptions({
+        baseOrigin,
+        token,
+        proofNonce: initialNonce,
+        requestTimeoutMs: 100,
+        signProof: async () => `proof.${name}.signature`,
+        transport: async (request) => {
+          calls.push(request);
+          return hangingJsonResponse(
+            index === 0 ? 200 : index === 1 ? 500 : 428,
+            secondNonce,
+            cancels,
+          );
+        },
+      });
+
+      const observed = start(client, stepUp).catch((error: unknown) => error);
+
+      await flushMicrotasks();
+      expect(calls, name).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(101);
+      await expect(promiseState(observed), name).resolves.toBe("fulfilled");
+      const error = await observed;
+
+      expect(error, name).toBeInstanceOf(TuntunClientProtocolError);
+      expect((error as Error).message, name).toContain("timed out");
+      expect(cancels, name).toHaveBeenCalledOnce();
+      expect(stepUp, name).not.toHaveBeenCalled();
+      expect(vi.getTimerCount(), name).toBe(0);
+      await expect(client.request("GET", "/api/v1/privacy"), name).rejects.toThrow(
+        "session is cleared",
+      );
+      expect(calls, name).toHaveLength(1);
+    }
+  });
+
+  it("clears logout credentials in finally for failed, malformed, timeout, and protocol outcomes", async () => {
+    const cases: ReadonlyArray<
+      Readonly<{
+        name: string;
+        requestTimeoutMs?: number;
+        signProof: () => Promise<string>;
+        transport: (request: LoopbackTransportRequest) => Promise<Response>;
+        advance?: () => Promise<void>;
+      }>
+    > = [
+      {
+        name: "non-OK",
+        signProof: async () => "proof.logout.nonok.signature",
+        transport: async () =>
+          jsonResponse(500, {status: "server_error"}, secondNonce),
+      },
+      {
+        name: "malformed streaming response",
+        signProof: async () => "proof.logout.streaming.signature",
+        transport: async () =>
+          new Response(new ReadableStream<Uint8Array>(), {
+            status: 200,
+            headers: {
+              "Content-Type": "text/event-stream",
+              "DPoP-Nonce": secondNonce,
+            },
+          }),
+      },
+      {
+        name: "timeout",
+        requestTimeoutMs: 100,
+        signProof: async () => "proof.logout.timeout.signature",
+        transport: async () => pendingPromise(),
+        advance: async () => {
+          await vi.advanceTimersByTimeAsync(101);
+        },
+      },
+      {
+        name: "protocol",
+        signProof: async () => "proof\ninvalid",
+        transport: async () => noContentResponse(secondNonce),
+      },
+    ];
+
+    for (const {name, requestTimeoutMs, signProof, transport, advance} of cases) {
+      if (advance !== undefined) vi.useFakeTimers();
+      const calls: LoopbackTransportRequest[] = [];
+      let signProofCalls = 0;
+      const client = clientFromOptions({
+        baseOrigin,
+        token,
+        proofNonce: initialNonce,
+        requestTimeoutMs,
+        signProof: async () => {
+          signProofCalls += 1;
+          if (signProofCalls === 1) return signProof();
+          return "proof.after-logout.signature";
+        },
+        transport: async (request) => {
+          calls.push(request);
+          if (calls.length === 1) return transport(request);
+          return jsonResponse(200, {status: "still-authenticated"}, thirdNonce);
+        },
+      });
+
+      const observed = client.logout().catch((error: unknown) => error);
+      await flushMicrotasks();
+      await advance?.();
+      await expect(observed, name).resolves.toBeInstanceOf(Error);
+      await expect(client.request("GET", "/api/v1/overview"), name).rejects.toThrow(
+        "session is cleared",
+      );
+      expect(calls, name).toHaveLength(name === "protocol" ? 0 : 1);
+      if (advance !== undefined) vi.useRealTimers();
+    }
   });
 
   it("does not retry when step-up returns a malformed grant identifier", async () => {

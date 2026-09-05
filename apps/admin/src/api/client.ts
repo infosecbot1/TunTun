@@ -2,6 +2,7 @@ const MAX_RESPONSE_BYTES = 1024 * 1024;
 const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
 const MIN_REQUEST_TIMEOUT_MS = 100;
 const MAX_REQUEST_TIMEOUT_MS = 30_000;
+const REQUEST_TIMEOUT_MESSAGE = "request timed out; session is cleared";
 const OPAQUE_VALUE = /^[\x21-\x7e]{43,512}$/;
 const UUID_VALUE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const VISIBLE_ASCII = /^[\x21-\x7e]+$/;
@@ -120,6 +121,12 @@ type RequestDeadline = Readonly<{
   timedOut: () => boolean;
 }>;
 
+type ResponseHandler<T> = (response: Response, signal: AbortSignal) => Promise<T>;
+
+type MutationFirstResponse<T> =
+  | Readonly<{kind: "success"; value: T}>
+  | Readonly<{kind: "step_up"; required: StepUpRequired}>;
+
 export class TuntunClientProtocolError extends Error {
   constructor(message: string) {
     super(message);
@@ -204,9 +211,10 @@ export class TuntunClient {
       if (body !== undefined) {
         throw new TuntunClientProtocolError("read requests are bodyless GET");
       }
-      const response = await this.#send(method, path, undefined);
-      if (!response.ok) throw await httpError(response);
-      return parseSuccess<T>(response);
+      return this.#sendParsed(method, path, undefined, {}, async (response, signal) => {
+        if (!response.ok) throw await httpError(response, signal);
+        return parseSuccess<T>(response, signal);
+      });
     }
     if (method === "POST") {
       if (!isStepUpProtocolPath(path)) {
@@ -219,9 +227,10 @@ export class TuntunClient {
         throw new TuntunClientProtocolError("protocol POST body must be a JSON object");
       }
       requireNoServerAuthority(body);
-      const response = await this.#send(method, path, body);
-      if (!response.ok) throw await httpError(response);
-      return parseSuccess<T>(response);
+      return this.#sendParsed(method, path, body, {}, async (response, signal) => {
+        if (!response.ok) throw await httpError(response, signal);
+        return parseSuccess<T>(response, signal);
+      });
     }
     if (body !== undefined) {
       throw new TuntunClientProtocolError("read requests are bodyless GET");
@@ -230,9 +239,17 @@ export class TuntunClient {
   }
 
   async logout(): Promise<void> {
-    const response = await this.#send("POST", LOGOUT_PROTOCOL_PATH, undefined);
-    await requireLogoutNoContent(response);
-    this.clear();
+    try {
+      await this.#sendParsed(
+        "POST",
+        LOGOUT_PROTOCOL_PATH,
+        undefined,
+        {},
+        requireLogoutNoContent,
+      );
+    } finally {
+      this.clear();
+    }
   }
 
   #send(
@@ -244,15 +261,70 @@ export class TuntunClient {
     const url = requireOwnerApiUrl(this.#baseOrigin, path);
     const bodyBytes = body === undefined ? new Uint8Array() : encodeUtf8(canonicalJson(body));
     const headers = requireAdditionalHeaders(additionalHeaders);
+    return this.#enqueueRequest((deadline) =>
+      this.#rawOnceWithinDeadline(
+        method,
+        url,
+        bodyBytes,
+        body !== undefined,
+        headers,
+        deadline.signal,
+      ),
+    );
+  }
+
+  #sendParsed<T>(
+    method: OwnerApiMethod,
+    path: string,
+    body: unknown,
+    additionalHeaders: Readonly<Record<string, string>>,
+    handler: ResponseHandler<T>,
+  ): Promise<T> {
+    const url = requireOwnerApiUrl(this.#baseOrigin, path);
+    const bodyBytes = body === undefined ? new Uint8Array() : encodeUtf8(canonicalJson(body));
+    const headers = requireAdditionalHeaders(additionalHeaders);
+    return this.#enqueueRequest(async (deadline) => {
+      const response = await this.#rawOnceWithinDeadline(
+        method,
+        url,
+        bodyBytes,
+        body !== undefined,
+        headers,
+        deadline.signal,
+      );
+      return handler(response, deadline.signal);
+    });
+  }
+
+  #enqueueRequest<T>(
+    operation: (deadline: RequestDeadline) => Promise<T>,
+  ): Promise<T> {
     const run = this.#requestTail.then(
-      () => this.#rawOnce(method, url, bodyBytes, body !== undefined, headers),
-      () => this.#rawOnce(method, url, bodyBytes, body !== undefined, headers),
+      () => this.#runWithDeadline(operation),
+      () => this.#runWithDeadline(operation),
     );
     this.#requestTail = run.then(
       () => undefined,
       () => undefined,
     );
     return run;
+  }
+
+  async #runWithDeadline<T>(
+    operation: (deadline: RequestDeadline) => Promise<T>,
+  ): Promise<T> {
+    const deadline = createRequestDeadline(this.#requestTimeoutMs);
+    try {
+      return await Promise.race([operation(deadline), deadline.promise]);
+    } catch (error) {
+      if (deadline.timedOut()) {
+        this.clear();
+        throw deadline.error;
+      }
+      throw error;
+    } finally {
+      deadline.clear();
+    }
   }
 
   async mutate<T>(
@@ -274,13 +346,22 @@ export class TuntunClient {
       idempotency_key: idempotencyKey,
       step_up_grant_id: null,
     };
-    const first = await this.#send(method, path, firstBody, headers);
-    if (first.status !== 428) {
-      if (!first.ok) throw await httpError(first);
-      return parseSuccess<T>(first);
-    }
+    const first = await this.#sendParsed<MutationFirstResponse<T>>(
+      method,
+      path,
+      firstBody,
+      headers,
+      async (response, signal) => {
+        if (response.status !== 428) {
+          if (!response.ok) throw await httpError(response, signal);
+          return {kind: "success", value: await parseSuccess<T>(response, signal)};
+        }
+        return {kind: "step_up", required: await parseStepUpRequired(response, signal)};
+      },
+    );
+    if (first.kind === "success") return first.value;
 
-    const required = await parseStepUpRequired(first);
+    const {required} = first;
     if (required.idempotency_key !== idempotencyKey) {
       throw new TuntunClientProtocolError("prepared mutation idempotency mismatch");
     }
@@ -290,13 +371,14 @@ export class TuntunClient {
       idempotency_key: idempotencyKey,
       step_up_grant_id: stepUpGrantId,
     };
-    const retry = await this.#send(method, path, retryBody, headers);
-    if (retry.status === 428) {
-      await readBoundedJson(retry);
-      throw new TuntunClientProtocolError("prepared mutation changed or expired");
-    }
-    if (!retry.ok) throw await httpError(retry);
-    return parseSuccess<T>(retry);
+    return this.#sendParsed<T>(method, path, retryBody, headers, async (response, signal) => {
+      if (response.status === 428) {
+        await readBoundedJson(response, signal);
+        throw new TuntunClientProtocolError("prepared mutation changed or expired");
+      }
+      if (!response.ok) throw await httpError(response, signal);
+      return parseSuccess<T>(response, signal);
+    });
   }
 
   clear(): void {
@@ -304,37 +386,6 @@ export class TuntunClient {
     this.#token = null;
     this.#proofNonce = null;
     this.#signProof = null;
-  }
-
-  async #rawOnce(
-    method: OwnerApiMethod,
-    url: string,
-    bodyBytes: Uint8Array,
-    hasBody: boolean,
-    additionalHeaders: Readonly<Record<string, string>>,
-  ): Promise<Response> {
-    const deadline = createRequestDeadline(this.#requestTimeoutMs);
-    try {
-      return await Promise.race([
-        this.#rawOnceWithinDeadline(
-          method,
-          url,
-          bodyBytes,
-          hasBody,
-          additionalHeaders,
-          deadline.signal,
-        ),
-        deadline.promise,
-      ]);
-    } catch (error) {
-      if (deadline.timedOut()) {
-        this.clear();
-        throw deadline.error;
-      }
-      throw error;
-    } finally {
-      deadline.clear();
-    }
   }
 
   async #rawOnceWithinDeadline(
@@ -610,7 +661,7 @@ function requireRequestTimeoutMs(value: number | undefined): number {
 
 function createRequestDeadline(timeoutMs: number): RequestDeadline {
   const controller = new AbortController();
-  const error = new TuntunClientProtocolError("request timed out; session is cleared");
+  const error = new TuntunClientProtocolError(REQUEST_TIMEOUT_MESSAGE);
   let timer: ReturnType<typeof setTimeout> | undefined;
   let timedOut = false;
   const promise = new Promise<never>((_resolve, reject) => {
@@ -754,7 +805,7 @@ function encodeUtf8(value: string): Uint8Array {
   return new TextEncoder().encode(value);
 }
 
-async function parseSuccess<T>(response: Response): Promise<T> {
+async function parseSuccess<T>(response: Response, signal: AbortSignal): Promise<T> {
   if (response.status === 204) {
     const contentLength = response.headers.get("Content-Length");
     if (contentLength !== null && contentLength !== "0") {
@@ -762,11 +813,11 @@ async function parseSuccess<T>(response: Response): Promise<T> {
     }
     return undefined as T;
   }
-  return (await readBoundedJson(response)) as T;
+  return (await readBoundedJson(response, signal)) as T;
 }
 
-async function requireLogoutNoContent(response: Response): Promise<void> {
-  if (!response.ok) throw await httpError(response);
+async function requireLogoutNoContent(response: Response, signal: AbortSignal): Promise<void> {
+  if (!response.ok) throw await httpError(response, signal);
   if (response.status !== 204) {
     throw new TuntunClientProtocolError("logout response must be 204 No Content");
   }
@@ -779,8 +830,8 @@ async function requireLogoutNoContent(response: Response): Promise<void> {
   }
 }
 
-async function parseStepUpRequired(response: Response): Promise<StepUpRequired> {
-  const value = await readBoundedJson(response);
+async function parseStepUpRequired(response: Response, signal: AbortSignal): Promise<StepUpRequired> {
+  const value = await readBoundedJson(response, signal);
   if (!isPlainObject(value)) {
     throw new TuntunClientProtocolError("step-up response must be an object");
   }
@@ -828,10 +879,10 @@ function containsControlCharacter(value: string): boolean {
   });
 }
 
-async function httpError(response: Response): Promise<TuntunHttpError> {
+async function httpError(response: Response, signal: AbortSignal): Promise<TuntunHttpError> {
   let code: string | null = null;
   try {
-    const value = await readBoundedJson(response);
+    const value = await readBoundedJson(response, signal);
     if (
       isPlainObject(value) &&
       typeof value.status === "string" &&
@@ -839,13 +890,14 @@ async function httpError(response: Response): Promise<TuntunHttpError> {
     ) {
       code = value.status;
     }
-  } catch {
+  } catch (error: unknown) {
+    if (isRequestDeadlineError(error, signal)) throw error;
     code = null;
   }
   return new TuntunHttpError(response.status, code);
 }
 
-async function readBoundedJson(response: Response): Promise<unknown> {
+async function readBoundedJson(response: Response, signal: AbortSignal): Promise<unknown> {
   const contentType = response.headers.get("Content-Type");
   if (contentType === null || contentType.split(";", 1)[0].trim() !== "application/json") {
     throw new TuntunClientProtocolError("response is not canonical JSON");
@@ -865,15 +917,27 @@ async function readBoundedJson(response: Response): Promise<unknown> {
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
-  while (true) {
-    const result = await reader.read();
-    if (result.done) break;
-    total += result.value.byteLength;
-    if (total > MAX_RESPONSE_BYTES) {
-      await reader.cancel();
-      throw new TuntunClientProtocolError("response exceeds the fixed byte limit");
+  const cancelOnAbort = (): void => {
+    void reader.cancel(requestDeadlineError(signal)).catch(() => undefined);
+  };
+  if (signal.aborted) {
+    cancelOnAbort();
+    throw requestDeadlineError(signal);
+  }
+  signal.addEventListener("abort", cancelOnAbort, {once: true});
+  try {
+    while (true) {
+      const result = await readBodyChunk(reader, signal);
+      if (result.done) break;
+      total += result.value.byteLength;
+      if (total > MAX_RESPONSE_BYTES) {
+        await reader.cancel();
+        throw new TuntunClientProtocolError("response exceeds the fixed byte limit");
+      }
+      chunks.push(result.value);
     }
-    chunks.push(result.value);
+  } finally {
+    signal.removeEventListener("abort", cancelOnAbort);
   }
   if (declaredLength !== null && Number(declaredLength) !== total) {
     throw new TuntunClientProtocolError("response content length does not match body");
@@ -895,4 +959,50 @@ async function readBoundedJson(response: Response): Promise<unknown> {
   } catch {
     throw new TuntunClientProtocolError("response JSON is invalid");
   }
+}
+
+async function readBodyChunk(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  signal: AbortSignal,
+): Promise<ReadableStreamReadResult<Uint8Array>> {
+  if (signal.aborted) throw requestDeadlineError(signal);
+  return new Promise<ReadableStreamReadResult<Uint8Array>>((resolve, reject) => {
+    let settled = false;
+    const abort = (): void => {
+      if (settled) return;
+      settled = true;
+      reject(requestDeadlineError(signal));
+    };
+    signal.addEventListener("abort", abort, {once: true});
+    reader.read().then(
+      (result) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", abort);
+        resolve(result);
+      },
+      (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", abort);
+        reject(error);
+      },
+    );
+  });
+}
+
+function requestDeadlineError(signal: AbortSignal): TuntunClientProtocolError {
+  const reason: unknown = signal.reason;
+  if (reason instanceof TuntunClientProtocolError) return reason;
+  return new TuntunClientProtocolError(REQUEST_TIMEOUT_MESSAGE);
+}
+
+function isRequestDeadlineError(error: unknown, signal: AbortSignal): boolean {
+  const reason: unknown = signal.reason;
+  return (
+    signal.aborted &&
+    (error === reason ||
+      (error instanceof TuntunClientProtocolError &&
+        error.message === REQUEST_TIMEOUT_MESSAGE))
+  );
 }
