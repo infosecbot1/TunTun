@@ -31,6 +31,48 @@ class CloudRequestBoundTtsEvidence:
 
 
 @dataclass(frozen=True, slots=True)
+class CloudRequestBoundSttEvidence:
+    review_receipt_id: UUID
+    provenance_receipt_id: UUID
+    measured_at: datetime
+    is_current: bool
+    evidence_age_seconds: int
+    max_age_seconds: int
+    provider: Literal["openai"]
+    model: Literal["gpt-transcribe"]
+    purpose: Literal["cloud_stt"]
+    endpoint_path: Literal["/audio/transcriptions"]
+    method: Literal["POST"]
+    request_transport: Literal["multipart/form-data"]
+    request_file_container: Literal["wav"]
+    request_file_content_type: Literal["audio/wav"]
+    request_file_name: Literal["turn.wav"]
+    source_sample_format: Literal["s16le"]
+    source_sample_rate_hz: int
+    source_channels: int
+    source_interleaved: bool
+    source_channel_layout: Literal["mono"]
+    max_audio_bytes: int
+    max_audio_millis: int
+    language_hints_parameter: Literal["languages"]
+    language_hints_max_count: int
+    chunking_strategy_parameter_sent: bool
+    keywords_parameter_sent: bool
+    known_speaker_names_parameter_sent: bool
+    known_speaker_references_parameter_sent: bool
+    language_parameter_sent: bool
+    response_format: Literal["json"]
+    stream_parameter_sent: bool
+    include_parameter_sent: bool
+    prompt_parameter_sent: bool
+    timestamp_granularities_parameter_sent: bool
+    response_usage_basis: Literal["duration"]
+    response_max_bytes: int
+    request_capture_sha256_b64: str
+    response_capture_sha256_b64: str
+
+
+@dataclass(frozen=True, slots=True)
 class OfflineMacOSSayEvidence:
     review_receipt_id: UUID
     provenance_receipt_id: UUID
@@ -79,6 +121,20 @@ class TtsActivationGate:
         raise RuntimeError("family_voice_unavailable")
 
 
+class SttActivationGate:
+    def __init__(self, cloud_probe: Any, readiness: Any) -> None:
+        self._cloud_probe = cloud_probe
+        self._readiness = readiness
+
+    async def require_cloud_transcription(self) -> str:
+        cloud = await self._cloud_probe.current_request_bound_receipt()
+        if _stt_cloud_ready(cloud):
+            self._readiness.set_stt_mode("cloud_request_response_bound_exact")
+            return "cloud_request_response_bound_exact"
+        self._readiness.withdraw("cloud_stt_unavailable")
+        raise RuntimeError("cloud_stt_unavailable")
+
+
 def _cloud_ready(value: object) -> bool:
     return (
         type(value) is CloudRequestBoundTtsEvidence
@@ -98,6 +154,52 @@ def _cloud_ready(value: object) -> bool:
         and value.pcm_interleaved is False
         and value.pcm_container == "raw"
         and _nonzero_sha256_b64(value.pcm_capture_sha256_b64)
+        and _reviewed_provenance(value)
+        and _current_fresh(value)
+    )
+
+
+def _stt_cloud_ready(value: object) -> bool:
+    return (
+        type(value) is CloudRequestBoundSttEvidence
+        and _exact_text(value.provider, "openai")
+        and _exact_text(value.model, "gpt-transcribe")
+        and _exact_text(value.purpose, "cloud_stt")
+        and _exact_text(value.endpoint_path, "/audio/transcriptions")
+        and _exact_text(value.method, "POST")
+        and _exact_text(value.request_transport, "multipart/form-data")
+        and _exact_text(value.request_file_container, "wav")
+        and _exact_text(value.request_file_content_type, "audio/wav")
+        and _exact_text(value.request_file_name, "turn.wav")
+        and _exact_text(value.source_sample_format, "s16le")
+        and type(value.source_sample_rate_hz) is int
+        and value.source_sample_rate_hz == 16_000
+        and type(value.source_channels) is int
+        and value.source_channels == 1
+        and value.source_interleaved is False
+        and _exact_text(value.source_channel_layout, "mono")
+        and type(value.max_audio_bytes) is int
+        and value.max_audio_bytes == 8_388_608
+        and type(value.max_audio_millis) is int
+        and value.max_audio_millis == 90_000
+        and _exact_text(value.language_hints_parameter, "languages")
+        and type(value.language_hints_max_count) is int
+        and value.language_hints_max_count == 2
+        and value.chunking_strategy_parameter_sent is False
+        and value.keywords_parameter_sent is False
+        and value.known_speaker_names_parameter_sent is False
+        and value.known_speaker_references_parameter_sent is False
+        and value.language_parameter_sent is False
+        and _exact_text(value.response_format, "json")
+        and value.stream_parameter_sent is False
+        and value.include_parameter_sent is False
+        and value.prompt_parameter_sent is False
+        and value.timestamp_granularities_parameter_sent is False
+        and _exact_text(value.response_usage_basis, "duration")
+        and type(value.response_max_bytes) is int
+        and value.response_max_bytes == 1_048_576
+        and _nonzero_sha256_b64(value.request_capture_sha256_b64)
+        and _nonzero_sha256_b64(value.response_capture_sha256_b64)
         and _reviewed_provenance(value)
         and _current_fresh(value)
     )
@@ -133,6 +235,10 @@ def _offline_ready(value: object) -> bool:
         and value.p95_total_ms <= 3_000
         and _current_fresh(value)
     )
+
+
+def _exact_text(value: object, expected: str) -> bool:
+    return type(value) is str and value == expected
 
 
 def _reviewed_provenance(value: Any) -> bool:
