@@ -7,7 +7,7 @@ from types import ModuleType
 from uuid import UUID
 
 import pytest
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 from tuntun_contracts.base import ContractModel
 
 from tests.contract.test_owner_api_contract import FORBIDDEN_CLIENT_AUTHORITY_FIELDS
@@ -32,11 +32,16 @@ IDENTITY_MEMORY_ROUTE_ROWS: tuple[tuple[str, str, str, str], ...] = (
         "204",
     ),
     ("GET", "/api/v1/memories", "MemoryFilter", "MemoryListView"),
-    ("GET", "/api/v1/memories/{memory_id}", "Empty", "MemoryView"),
-    ("PATCH", "/api/v1/memories/{memory_id}", "MemoryEditRequest", "MemoryView"),
-    ("POST", "/api/v1/memories/{memory_id}/expire", "MemoryExpireRequest", "MemoryView"),
-    ("DELETE", "/api/v1/memories/{memory_id}", "MemoryDeleteRequest", "204"),
-    ("POST", "/api/v1/memories/exports", "MemoryExportRequest", "OneTimeDownloadView"),
+    ("GET", "/api/v1/memories/{memory_handle}", "Empty", "MemoryView"),
+    ("PATCH", "/api/v1/memories/{memory_handle}", "MemoryEditRequest", "MemoryView"),
+    ("POST", "/api/v1/memories/{memory_handle}/expire", "MemoryExpireRequest", "MemoryView"),
+    ("DELETE", "/api/v1/memories/{memory_handle}", "MemoryDeleteRequest", "204"),
+    (
+        "POST",
+        "/api/v1/memories/{memory_handle}/exports",
+        "MemoryExportRequest",
+        "OneTimeDownloadView",
+    ),
 )
 
 EXPECTED_PUBLIC_MODEL_NAMES: tuple[str, ...] = (
@@ -51,8 +56,24 @@ EXPECTED_PUBLIC_MODEL_NAMES: tuple[str, ...] = (
     "MemoryStorageImpactView",
     "MemoryCountImpactView",
     "MemoryConsentHealthView",
-    "MemoryView",
+    "WorkingMemoryContentView",
+    "EpisodicMemoryContentView",
+    "SemanticMemoryContentView",
+    "PreferenceMemoryContentView",
+    "ProceduralMemoryContentView",
+    "RelationalMemoryContentView",
+    "PolicyMemoryContentView",
+    "OpaqueAdminMemoryView",
+    "MemoryBodyView",
     "MemoryListView",
+)
+
+EXPECTED_ROUTE_RESPONSE_MODEL_NAMES: tuple[str, ...] = (
+    "EnrollmentView",
+    "OpaqueAdminMemoryView",
+    "MemoryBodyView",
+    "MemoryListView",
+    "OneTimeDownloadView",
 )
 
 EXPECTED_DOMAIN_MUTATION_MODEL_NAMES: tuple[str, ...] = (
@@ -66,7 +87,7 @@ EXPECTED_DOMAIN_MUTATION_MODEL_NAMES: tuple[str, ...] = (
 
 OPAQUE_MEMORY_FIELDS: tuple[str, ...] = (
     "projection_kind",
-    "opaque_id",
+    "memory_handle",
     "kind",
     "state",
     "sensitivity_band",
@@ -76,6 +97,22 @@ OPAQUE_MEMORY_FIELDS: tuple[str, ...] = (
     "storage_impact",
     "count_impact",
     "consent_health",
+)
+
+BODY_MEMORY_FIELDS: tuple[str, ...] = (
+    "projection_kind",
+    "memory_handle",
+    "kind",
+    "state",
+    "audience",
+    "sensitivity",
+    "created_at",
+    "review_at",
+    "expires_at",
+    "storage_impact",
+    "count_impact",
+    "consent_health",
+    "content",
 )
 
 PRIVATE_MEMORY_SIGNAL_FIELDS = frozenset(
@@ -165,10 +202,10 @@ def _consent_health() -> dict[str, object]:
     }
 
 
-def _memory_view_payload() -> dict[str, object]:
+def _opaque_memory_view_payload() -> dict[str, object]:
     return {
         "projection_kind": "opaque_admin",
-        "opaque_id": "memopq_0123456789abcdef",
+        "memory_handle": "memh_0123456789abcdef",
         "kind": "working",
         "state": "active",
         "sensitivity_band": "personal",
@@ -178,6 +215,33 @@ def _memory_view_payload() -> dict[str, object]:
         "storage_impact": _storage_impact(),
         "count_impact": _count_impact(),
         "consent_health": _consent_health(),
+    }
+
+
+def _semantic_content() -> dict[str, object]:
+    return {
+        "kind": "semantic",
+        "subject": "speaker",
+        "predicate": "likes",
+        "object": "mangoes",
+    }
+
+
+def _body_memory_view_payload() -> dict[str, object]:
+    return {
+        "projection_kind": "authorized_body",
+        "memory_handle": "memh_0123456789abcdef",
+        "kind": "semantic",
+        "state": "active",
+        "audience": "subject_private",
+        "sensitivity": "personal",
+        "created_at": _aware(),
+        "review_at": _aware(86_400),
+        "expires_at": None,
+        "storage_impact": _storage_impact(),
+        "count_impact": _count_impact(),
+        "consent_health": _consent_health(),
+        "content": _semantic_content(),
     }
 
 
@@ -224,15 +288,52 @@ def _valid_payloads() -> Mapping[str, dict[str, object]]:
         "MemoryDeleteRequest": _mutation_base(),
         "MemoryExportRequest": {
             **_mutation_base(),
-            "memory_id": UUID(int=12),
             "format": "json",
         },
         "MemoryStorageImpactView": _storage_impact(),
         "MemoryCountImpactView": _count_impact(),
         "MemoryConsentHealthView": _consent_health(),
-        "MemoryView": _memory_view_payload(),
+        "WorkingMemoryContentView": {
+            "kind": "working",
+            "state_summary": "current safe summary",
+            "unresolved_intents": ("ask_guardian",),
+        },
+        "EpisodicMemoryContentView": {
+            "kind": "episodic",
+            "event_summary": "visited the park",
+            "occurred_at": _aware(-86_400),
+            "participant_ids": (UUID(int=10), UUID(int=11)),
+        },
+        "SemanticMemoryContentView": _semantic_content(),
+        "PreferenceMemoryContentView": {
+            "kind": "preference",
+            "category": "food",
+            "key": "fruit",
+            "value": "mango",
+            "strength_micros": 750_000,
+        },
+        "ProceduralMemoryContentView": {
+            "kind": "procedural",
+            "name": "packing checklist",
+            "steps": ("check water", "check snacks"),
+            "tool_label": None,
+        },
+        "RelationalMemoryContentView": {
+            "kind": "relational",
+            "subject_profile_handle": "profh_0123456789abcdef",
+            "relation": "sibling",
+            "object_profile_handle": "profh_abcdef0123456789",
+            "note": None,
+        },
+        "PolicyMemoryContentView": {
+            "kind": "policy",
+            "key": "web_mode",
+            "value": "no_web",
+        },
+        "OpaqueAdminMemoryView": _opaque_memory_view_payload(),
+        "MemoryBodyView": _body_memory_view_payload(),
         "MemoryListView": {
-            "items": (_memory_view_payload(),),
+            "items": (_opaque_memory_view_payload(), _body_memory_view_payload()),
             "next_cursor": None,
         },
     }
@@ -274,23 +375,36 @@ def test_identity_memory_public_dto_registry_is_exhaustive_and_separate() -> Non
         "MemoryDeleteRequest",
         "MemoryExportRequest",
     )
-    assert tuple(model.__name__ for model in dtos.IDENTITY_MEMORY_ROUTE_RESPONSE_MODELS) == (
-        "EnrollmentView",
-        "MemoryView",
-        "MemoryListView",
+    assert (
+        tuple(model.__name__ for model in dtos.IDENTITY_MEMORY_ROUTE_RESPONSE_MODELS)
+        == EXPECTED_ROUTE_RESPONSE_MODEL_NAMES
     )
 
     route_request_names = {row[2] for row in IDENTITY_MEMORY_ROUTE_ROWS} - {"Empty"}
-    route_response_names = {row[3] for row in IDENTITY_MEMORY_ROUTE_ROWS} - {
-        "204",
-        "OneTimeDownloadView",
-    }
+    route_response_names = {row[3] for row in IDENTITY_MEMORY_ROUTE_ROWS} - {"204"}
     assert route_request_names == {
         model.__name__ for model in dtos.IDENTITY_MEMORY_ROUTE_REQUEST_MODELS
     }
-    assert route_response_names == {
+    concrete_route_responses = {
         model.__name__ for model in dtos.IDENTITY_MEMORY_ROUTE_RESPONSE_MODELS
     }
+    assert concrete_route_responses == {
+        "EnrollmentView",
+        "OpaqueAdminMemoryView",
+        "MemoryBodyView",
+        "MemoryListView",
+        "OneTimeDownloadView",
+    }
+    assert route_response_names == {
+        "EnrollmentView",
+        "MemoryView",
+        "MemoryListView",
+        "OneTimeDownloadView",
+    }
+    assert TypeAdapter(dtos.MemoryView)
+    assert dtos.OneTimeDownloadView.__module__ == "tuntun_core.api.dtos"
+    assert dtos.IDENTITY_MEMORY_ROUTE_RESPONSE_MODELS.count(dtos.OneTimeDownloadView) == 1
+    assert dtos.OneTimeDownloadView not in dtos.IDENTITY_MEMORY_PUBLIC_DTO_MODELS
 
     for model_name in EXPECTED_PUBLIC_MODEL_NAMES:
         model = _model(dtos, model_name)
@@ -341,24 +455,24 @@ def test_identity_memory_dtos_reject_authority_fields_recursively() -> None:
             payload = {**payloads[model_name], forbidden_field: UUID(int=99)}
             _assert_rejects_payload(model, payload)
 
-    memory_view = _memory_view_payload()
+    memory_view = _opaque_memory_view_payload()
     nested_storage_authority = {
         **memory_view,
         "storage_impact": {**_storage_impact(), "owner_generation": 7},
     }
-    _assert_rejects_payload(dtos.MemoryView, nested_storage_authority)
+    _assert_rejects_payload(dtos.OpaqueAdminMemoryView, nested_storage_authority)
 
     nested_count_authority = {
         **memory_view,
         "count_impact": {**_count_impact(), "subject_id": UUID(int=99)},
     }
-    _assert_rejects_payload(dtos.MemoryView, nested_count_authority)
+    _assert_rejects_payload(dtos.OpaqueAdminMemoryView, nested_count_authority)
 
     nested_consent_authority = {
         **memory_view,
         "consent_health": {**_consent_health(), "expected_consent_receipt_id": UUID(int=98)},
     }
-    _assert_rejects_payload(dtos.MemoryView, nested_consent_authority)
+    _assert_rejects_payload(dtos.OpaqueAdminMemoryView, nested_consent_authority)
 
     list_payload: dict[str, object] = {
         "items": ({**memory_view, "audience": "subject_private"},),
@@ -369,20 +483,141 @@ def test_identity_memory_dtos_reject_authority_fields_recursively() -> None:
 
 def test_memory_projection_dto_has_only_the_opaque_owner_administration_fields() -> None:
     dtos = _identity_memory_dtos()
-    assert tuple(dtos.MemoryView.model_fields) == OPAQUE_MEMORY_FIELDS
-    assert PRIVATE_MEMORY_SIGNAL_FIELDS.isdisjoint(dtos.MemoryView.model_fields)
+    assert tuple(dtos.OpaqueAdminMemoryView.model_fields) == OPAQUE_MEMORY_FIELDS
+    assert PRIVATE_MEMORY_SIGNAL_FIELDS.isdisjoint(dtos.OpaqueAdminMemoryView.model_fields)
     assert tuple(dtos.MemoryListView.model_fields) == ("items", "next_cursor")
     assert {"total_count", "hidden_count", "empty_reason", "requested_memory_id"}.isdisjoint(
         dtos.MemoryListView.model_fields
     )
 
-    view = dtos.MemoryView.model_validate(_memory_view_payload())
+    view = dtos.OpaqueAdminMemoryView.model_validate(_opaque_memory_view_payload())
     assert view.projection_kind == "opaque_admin"
     assert set(view.model_dump()) == set(OPAQUE_MEMORY_FIELDS)
 
     for private_signal in PRIVATE_MEMORY_SIGNAL_FIELDS:
-        payload = {**_memory_view_payload(), private_signal: "leak"}
-        _assert_rejects_payload(dtos.MemoryView, payload)
+        payload = {**_opaque_memory_view_payload(), private_signal: "leak"}
+        _assert_rejects_payload(dtos.OpaqueAdminMemoryView, payload)
+
+
+def test_memory_view_is_a_closed_discriminated_safe_projection_union() -> None:
+    dtos = _identity_memory_dtos()
+    adapter = TypeAdapter(dtos.MemoryView)
+
+    opaque = adapter.validate_python(_opaque_memory_view_payload())
+    assert isinstance(opaque, dtos.OpaqueAdminMemoryView)
+    assert opaque.projection_kind == "opaque_admin"
+
+    body = adapter.validate_python(_body_memory_view_payload())
+    assert isinstance(body, dtos.MemoryBodyView)
+    assert body.projection_kind == "authorized_body"
+    assert tuple(dtos.MemoryBodyView.model_fields) == BODY_MEMORY_FIELDS
+    assert body.content.kind == body.kind
+
+    with pytest.raises(ValidationError):
+        adapter.validate_python({**_opaque_memory_view_payload(), "projection_kind": "redacted"})
+    with pytest.raises(ValidationError):
+        adapter.validate_python({**_opaque_memory_view_payload(), "content": _semantic_content()})
+    with pytest.raises(ValidationError):
+        adapter.validate_python(
+            {
+                **_body_memory_view_payload(),
+                "kind": "preference",
+            }
+        )
+
+    list_view = dtos.MemoryListView.model_validate(
+        {
+            "items": (_opaque_memory_view_payload(), _body_memory_view_payload()),
+            "next_cursor": "cursor_0123456789abcdef",
+        }
+    )
+    assert isinstance(list_view.items[0], dtos.OpaqueAdminMemoryView)
+    assert isinstance(list_view.items[1], dtos.MemoryBodyView)
+
+
+def test_identity_memory_read_views_reject_inconsistent_lifecycle_state() -> None:
+    dtos = _identity_memory_dtos()
+    payloads = _valid_payloads()
+
+    assert dtos.EnrollmentView.model_validate(payloads["EnrollmentView"])
+    assert dtos.EnrollmentView.model_validate(
+        {
+            **payloads["EnrollmentView"],
+            "state": "approved",
+            "closed_at": _aware(600),
+            "next_reenrollment_reminder_at": _aware(86_400),
+            "biometric_hard_expires_at": _aware(31_536_000),
+        }
+    )
+    _assert_rejects_payload(
+        dtos.EnrollmentView,
+        {**payloads["EnrollmentView"], "state": "requested", "closed_at": _aware(600)},
+    )
+    _assert_rejects_payload(
+        dtos.EnrollmentView,
+        {**payloads["EnrollmentView"], "state": "approved", "closed_at": None},
+    )
+    _assert_rejects_payload(
+        dtos.EnrollmentView,
+        {
+            **payloads["EnrollmentView"],
+            "state": "approved",
+            "closed_at": _aware(600),
+            "biometric_hard_expires_at": None,
+        },
+    )
+    _assert_rejects_payload(
+        dtos.EnrollmentView,
+        {**payloads["EnrollmentView"], "next_reenrollment_reminder_at": _aware(-1)},
+    )
+    _assert_rejects_payload(
+        dtos.EnrollmentView,
+        {
+            **payloads["EnrollmentView"],
+            "state": "approved",
+            "closed_at": _aware(600),
+            "next_reenrollment_reminder_at": _aware(90_000),
+            "biometric_hard_expires_at": _aware(86_400),
+        },
+    )
+
+    assert dtos.OpaqueAdminMemoryView.model_validate(_opaque_memory_view_payload())
+    assert TypeAdapter(dtos.MemoryView).validate_python(
+        {
+            **_body_memory_view_payload(),
+            "state": "expired",
+            "review_at": _aware(600),
+            "expires_at": _aware(1_200),
+        }
+    )
+    for inconsistent in (
+        {
+            **_opaque_memory_view_payload(),
+            "review_at": _aware(1_200),
+            "expires_at": _aware(600),
+        },
+        {**_opaque_memory_view_payload(), "state": "expired", "expires_at": None},
+        {
+            **_opaque_memory_view_payload(),
+            "state": "active",
+            "storage_impact": {**_storage_impact(), "pending_erasure": True},
+        },
+        {
+            **_opaque_memory_view_payload(),
+            "state": "pending_delete",
+            "storage_impact": {**_storage_impact(), "pending_erasure": False},
+            "count_impact": {**_count_impact(), "pending_lifecycle_actions": 0},
+        },
+        {
+            **_opaque_memory_view_payload(),
+            "consent_health": {"state": "current", "next_review_at": None},
+        },
+        {
+            **_opaque_memory_view_payload(),
+            "consent_health": {"state": "current", "next_review_at": _aware(-1)},
+        },
+    ):
+        _assert_rejects_payload(dtos.OpaqueAdminMemoryView, inconsistent)
 
 
 def test_identity_memory_dtos_bound_enums_strings_collections_and_aware_times() -> None:
@@ -443,19 +678,22 @@ def test_identity_memory_dtos_bound_enums_strings_collections_and_aware_times() 
         {**payloads["MemoryFilter"], "created_after": datetime(2026, 8, 27, 9, 30)},
     )
 
-    _assert_rejects_payload(dtos.MemoryView, {**_memory_view_payload(), "opaque_id": "short"})
     _assert_rejects_payload(
-        dtos.MemoryView,
-        {**_memory_view_payload(), "sensitivity_band": "sensitive"},
+        dtos.OpaqueAdminMemoryView,
+        {**_opaque_memory_view_payload(), "memory_handle": "short"},
     )
     _assert_rejects_payload(
-        dtos.MemoryView,
-        {**_memory_view_payload(), "storage_impact": {"storage_band": "exact_bytes"}},
+        dtos.OpaqueAdminMemoryView,
+        {**_opaque_memory_view_payload(), "sensitivity_band": "sensitive"},
     )
     _assert_rejects_payload(
-        dtos.MemoryView,
+        dtos.OpaqueAdminMemoryView,
+        {**_opaque_memory_view_payload(), "storage_impact": {"storage_band": "exact_bytes"}},
+    )
+    _assert_rejects_payload(
+        dtos.OpaqueAdminMemoryView,
         {
-            **_memory_view_payload(),
+            **_opaque_memory_view_payload(),
             "count_impact": {
                 "related_count_band": "single",
                 "pending_lifecycle_actions": 65,
@@ -463,8 +701,20 @@ def test_identity_memory_dtos_bound_enums_strings_collections_and_aware_times() 
         },
     )
     _assert_rejects_payload(
+        dtos.SemanticMemoryContentView,
+        {**_semantic_content(), "object": "bad\ncontrol"},
+    )
+    _assert_rejects_payload(
+        dtos.WorkingMemoryContentView,
+        {
+            "kind": "working",
+            "state_summary": "ok",
+            "unresolved_intents": tuple(f"intent-{index}" for index in range(9)),
+        },
+    )
+    _assert_rejects_payload(
         dtos.MemoryListView,
-        {"items": tuple(_memory_view_payload() for _ in range(101)), "next_cursor": None},
+        {"items": tuple(_opaque_memory_view_payload() for _ in range(101)), "next_cursor": None},
     )
 
 
@@ -487,7 +737,6 @@ def test_memory_mutation_requests_select_targets_and_safe_desired_values_only() 
     assert tuple(dtos.MemoryExportRequest.model_fields) == (
         "idempotency_key",
         "step_up_grant_id",
-        "memory_id",
         "format",
     )
 
@@ -504,17 +753,23 @@ def test_memory_mutation_requests_select_targets_and_safe_desired_values_only() 
     export = dtos.MemoryExportRequest.model_validate(
         {
             **_mutation_base(),
-            "memory_id": UUID(int=12),
             "format": "json",
         }
     )
     assert export.format == "json"
-    for unsafe_export_field in ("expected_version", "resource_id", "audience", "profile_id"):
+    for unsafe_export_field in (
+        "expected_version",
+        "resource_id",
+        "audience",
+        "profile_id",
+        "memory_id",
+        "opaque_id",
+        "memory_handle",
+    ):
         _assert_rejects_payload(
             dtos.MemoryExportRequest,
             {
                 **_mutation_base(),
-                "memory_id": UUID(int=12),
                 "format": "json",
                 unsafe_export_field: UUID(int=13),
             },
