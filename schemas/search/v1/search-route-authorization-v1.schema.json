@@ -37,30 +37,49 @@
     },
     "additionalProperties": false,
     "properties": {
+      "schema_version": {
+        "const": "1.0",
+        "title": "Schema Version",
+        "type": "string"
+      },
+      "route_authorization_id": {
+        "format": "uuid",
+        "title": "Route Authorization Id",
+        "type": "string"
+      },
+      "request_id": {
+        "format": "uuid",
+        "title": "Request Id",
+        "type": "string"
+      },
       "attempt_id": {
         "format": "uuid",
         "title": "Attempt Id",
         "type": "string"
       },
-      "budget_reservation_id": {
+      "household_id": {
         "format": "uuid",
-        "title": "Budget Reservation Id",
+        "title": "Household Id",
         "type": "string"
       },
-      "citation_review_version": {
-        "maxLength": 128,
-        "minLength": 1,
-        "title": "Citation Review Version",
+      "subject_id": {
+        "format": "uuid",
+        "title": "Subject Id",
         "type": "string"
       },
-      "consent_generation": {
+      "subject_authority_generation": {
         "minimum": 1,
-        "title": "Consent Generation",
+        "title": "Subject Authority Generation",
         "type": "integer"
       },
-      "consent_receipt_id": {
+      "session_id": {
         "format": "uuid",
-        "title": "Consent Receipt Id",
+        "title": "Session Id",
+        "type": "string"
+      },
+      "turn_id": {
+        "format": "uuid",
+        "title": "Turn Id",
         "type": "string"
       },
       "experimental_parent_capability_id": {
@@ -76,24 +95,35 @@
         "default": null,
         "title": "Experimental Parent Capability Id"
       },
-      "expires_at": {
-        "format": "date-time",
-        "title": "Expires At",
-        "type": "string"
+      "pass_number": {
+        "maximum": 4,
+        "minimum": 1,
+        "title": "Pass Number",
+        "type": "integer"
       },
-      "household_id": {
+      "consent_receipt_id": {
         "format": "uuid",
-        "title": "Household Id",
+        "title": "Consent Receipt Id",
         "type": "string"
       },
-      "idempotency_key": {
-        "format": "uuid",
-        "title": "Idempotency Key",
+      "consent_generation": {
+        "minimum": 1,
+        "title": "Consent Generation",
+        "type": "integer"
+      },
+      "privacy_generation": {
+        "minimum": 1,
+        "title": "Privacy Generation",
+        "type": "integer"
+      },
+      "purpose": {
+        "const": "web_search",
+        "title": "Purpose",
         "type": "string"
       },
-      "issued_at": {
-        "format": "date-time",
-        "title": "Issued At",
+      "provider": {
+        "const": "openai",
+        "title": "Provider",
         "type": "string"
       },
       "model": {
@@ -102,17 +132,11 @@
         "title": "Model",
         "type": "string"
       },
-      "pass_cap": {
-        "maximum": 4,
-        "minimum": 1,
-        "title": "Pass Cap",
-        "type": "integer"
-      },
-      "pass_number": {
-        "maximum": 4,
-        "minimum": 1,
-        "title": "Pass Number",
-        "type": "integer"
+      "provider_review_version": {
+        "maxLength": 128,
+        "minLength": 1,
+        "title": "Provider Review Version",
+        "type": "string"
       },
       "policy_version": {
         "maxLength": 128,
@@ -126,48 +150,10 @@
         "title": "Pricing Version",
         "type": "string"
       },
-      "privacy_generation": {
-        "minimum": 1,
-        "title": "Privacy Generation",
-        "type": "integer"
-      },
-      "provider": {
-        "const": "openai",
-        "title": "Provider",
-        "type": "string"
-      },
-      "provider_review_version": {
+      "citation_review_version": {
         "maxLength": 128,
         "minLength": 1,
-        "title": "Provider Review Version",
-        "type": "string"
-      },
-      "purpose": {
-        "const": "web_search",
-        "title": "Purpose",
-        "type": "string"
-      },
-      "request_commitment": {
-        "$ref": "#/$defs/Commitment"
-      },
-      "request_id": {
-        "format": "uuid",
-        "title": "Request Id",
-        "type": "string"
-      },
-      "route_authorization_id": {
-        "format": "uuid",
-        "title": "Route Authorization Id",
-        "type": "string"
-      },
-      "schema_version": {
-        "const": "1.0",
-        "title": "Schema Version",
-        "type": "string"
-      },
-      "session_id": {
-        "format": "uuid",
-        "title": "Session Id",
+        "title": "Citation Review Version",
         "type": "string"
       },
       "source_cap": {
@@ -176,19 +162,33 @@
         "title": "Source Cap",
         "type": "integer"
       },
-      "subject_authority_generation": {
+      "pass_cap": {
+        "maximum": 4,
         "minimum": 1,
-        "title": "Subject Authority Generation",
+        "title": "Pass Cap",
         "type": "integer"
       },
-      "subject_id": {
+      "budget_reservation_id": {
         "format": "uuid",
-        "title": "Subject Id",
+        "title": "Budget Reservation Id",
         "type": "string"
       },
-      "turn_id": {
+      "idempotency_key": {
         "format": "uuid",
-        "title": "Turn Id",
+        "title": "Idempotency Key",
+        "type": "string"
+      },
+      "request_commitment": {
+        "$ref": "#/$defs/Commitment"
+      },
+      "issued_at": {
+        "format": "date-time",
+        "title": "Issued At",
+        "type": "string"
+      },
+      "expires_at": {
+        "format": "date-time",
+        "title": "Expires At",
         "type": "string"
       }
     },

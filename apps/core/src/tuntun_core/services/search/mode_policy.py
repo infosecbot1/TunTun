@@ -10,6 +10,7 @@ from uuid import UUID, uuid4
 from tuntun_contracts.base import Commitment
 from tuntun_contracts.search import CloudEgressState, SearchRouteAuthorization, WebModeDecision
 from tuntun_core.domain.profile import ProfileClass
+from tuntun_core.services.budget.month import singapore_month_key
 
 from .citation_compliance import CitationPresentationComplianceRequired
 from .route_authorization import SearchConsentAuthorizer, SearchConsentRepositoryPort
@@ -135,10 +136,11 @@ class WebModePolicy:
             )
         if context.no_web_requested:
             return self._no_web("profile_or_session_no_web")
+        now = self._decision_time()
         try:
             consent_receipt_id, consent_generation = await SearchConsentAuthorizer(
                 self._consents,
-                clock=self._clock,
+                clock=lambda: now,
             ).require_adult_web_search(
                 profile_class=context.profile_class,
                 identity_state=context.identity_state,
@@ -153,7 +155,7 @@ class WebModePolicy:
                 context.provider,
                 context.model,
                 "web_search",
-                self._clock(),
+                now,
             )
             provider_review_version = str(provider_review.review_version)
         except (PermissionError, TypeError, ValueError, AttributeError):
@@ -165,7 +167,7 @@ class WebModePolicy:
             citation_review = self._citation_compliance.require_current(
                 context.provider,
                 "web_search",
-                self._clock(),
+                now,
             )
         except CitationPresentationComplianceRequired:
             return self._no_web("citation_presentation_compliance_required")
@@ -180,7 +182,7 @@ class WebModePolicy:
                 turn_id=context.turn_id,
                 request_id=request_id,
                 attempt_id=attempt_id,
-                month_key=self._clock().strftime("%Y-%m"),
+                month_key=singapore_month_key(now),
             ),
             input_token_ceiling=context.input_token_ceiling,
             output_token_ceiling=context.output_token_ceiling,
@@ -200,10 +202,9 @@ class WebModePolicy:
             await self._budget.release_unsent_one_call(
                 budget_reservation_id,
                 attempt_id,
-                now=self._clock(),
+                now=now,
             )
             raise PermissionError("search_budget_reservation_binding_mismatch")
-        now = self._clock()
         route = SearchRouteAuthorization(
             schema_version="1.0",
             route_authorization_id=self._id_factory(),
@@ -240,7 +241,7 @@ class WebModePolicy:
             await self._budget.release_unsent_one_call(
                 route.budget_reservation_id,
                 route.attempt_id,
-                now=self._clock(),
+                now=now,
             )
             raise
         return WebModeDecision(
@@ -261,6 +262,18 @@ class WebModePolicy:
             reasoning_route_allowed=True,
             search_authorization=None,
         )
+
+    def _decision_time(self) -> datetime:
+        now = self._clock()
+        if not isinstance(now, datetime):
+            raise PermissionError("search_clock_invalid")
+        try:
+            offset = now.utcoffset()
+        except Exception as exc:
+            raise PermissionError("search_clock_invalid") from exc
+        if now.tzinfo is None or offset is None:
+            raise PermissionError("search_clock_invalid")
+        return now
 
     async def _persist_route(self, route: SearchRouteAuthorization) -> None:
         await self._routes.persist_issued(route)

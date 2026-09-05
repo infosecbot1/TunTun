@@ -4,6 +4,11 @@
   "schema": {
     "additionalProperties": false,
     "properties": {
+      "schema_version": {
+        "const": "1.0",
+        "title": "Schema Version",
+        "type": "string"
+      },
       "answer_text": {
         "maxLength": 12000,
         "title": "Answer Text",
@@ -16,11 +21,6 @@
         "maxItems": 20,
         "title": "Citation Ids",
         "type": "array"
-      },
-      "schema_version": {
-        "const": "1.0",
-        "title": "Schema Version",
-        "type": "string"
       }
     },
     "required": [

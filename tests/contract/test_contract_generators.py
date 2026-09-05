@@ -29,6 +29,20 @@ import pytest
 import tuntun_contracts
 import yaml
 from tuntun_contracts.base import ContractModel, registered_contract_models
+from tuntun_contracts.search import (
+    CitationInspection,
+    NormalizedSearchExcerpt,
+    SanitizedSearchRequest,
+    SearchAnswer,
+    SearchFirstPassResult,
+    SearchModeSummaryV1,
+    SearchReceipt,
+    SearchRouteAuthorization,
+    SearchRouteConsumptionClaim,
+    SearchSourceCandidate,
+    SearchStatusV1,
+    WebModeDecision,
+)
 from tuntun_core.api.owner_dto_registry import (
     OWNER_API_CONCRETE_DTO_MODELS,
     OWNER_API_ROUTE_UNION_TARGETS,
@@ -46,6 +60,21 @@ from scripts.contract_generator_common import GeneratorError
 
 SCHEMA_OUTPUT = Path("packages/contracts/schema/v1/contracts.schema.json")
 OPENAPI_OUTPUT = Path("packages/contracts/openapi/admin-v1.yaml")
+STANDALONE_SEARCH_SCHEMA_OUTPUT = Path("schemas/search/v1")
+STANDALONE_SEARCH_SCHEMA_MODELS = (
+    ("citation-inspection-v1.schema.json", CitationInspection),
+    ("normalized-search-excerpt-v1.schema.json", NormalizedSearchExcerpt),
+    ("sanitized-search-request-v1.schema.json", SanitizedSearchRequest),
+    ("search-answer-v1.schema.json", SearchAnswer),
+    ("search-first-pass-result-v1.schema.json", SearchFirstPassResult),
+    ("search-mode-summary-v1.schema.json", SearchModeSummaryV1),
+    ("search-receipt-v1.schema.json", SearchReceipt),
+    ("search-route-authorization-v1.schema.json", SearchRouteAuthorization),
+    ("search-route-consumption-claim-v1.schema.json", SearchRouteConsumptionClaim),
+    ("search-source-candidate-v1.schema.json", SearchSourceCandidate),
+    ("search-status-v1.schema.json", SearchStatusV1),
+    ("web-mode-decision-v1.schema.json", WebModeDecision),
+)
 REQUIRED_TASK4_MODELS = frozenset(
     {
         "tuntun_contracts.base.Commitment",
@@ -120,6 +149,20 @@ def _mapping(value: object) -> Mapping[str, object]:
 
 def _model_name(model: type[ContractModel]) -> str:
     return f"{model.__module__}.{model.__qualname__}"
+
+
+def _standalone_model_schema(model: type[ContractModel]) -> bytes:
+    return contract_generator_common.render_json_document(
+        {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "model": _model_name(model),
+            "schema": model.model_json_schema(
+                mode="validation",
+                ref_template="#/$defs/{model}",
+            ),
+            "schema_version": "1.0",
+        }
+    )
 
 
 def _public_contract_models() -> tuple[type[ContractModel], ...]:
@@ -328,6 +371,50 @@ def test_generators_freeze_metadata_exact_models_and_independent_process_determi
         "TuntunAuthorization",
         "TuntunDPoP",
     }
+
+
+def test_standalone_search_schemas_exactly_match_authoritative_contract_models() -> None:
+    expected_names = tuple(name for name, _model in STANDALONE_SEARCH_SCHEMA_MODELS)
+    schema_directory = ROOT / STANDALONE_SEARCH_SCHEMA_OUTPUT
+    assert tuple(sorted(path.name for path in schema_directory.iterdir())) == expected_names
+
+    for filename, model in STANDALONE_SEARCH_SCHEMA_MODELS:
+        expected = _standalone_model_schema(model)
+        actual = read_regular_file(
+            schema_directory / filename,
+            max_bytes=contract_generator_common.MAX_GENERATED_BYTES,
+        )
+        assert actual == expected
+
+
+def test_generate_schemas_check_rejects_stale_standalone_search_schema(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    aggregate_output = tmp_path / "aggregate" / SCHEMA_OUTPUT.name
+    aggregate_output.parent.mkdir()
+    aggregate_output.write_bytes(generate_schemas.render())
+    aggregate_output.chmod(0o600)
+
+    standalone_output = tmp_path / "search-v1"
+    standalone_output.mkdir()
+    rendered = generate_schemas.render_standalone_search_schemas()
+    for filename, raw in rendered.items():
+        target = standalone_output / filename
+        target.write_bytes(raw)
+        target.chmod(0o600)
+    (standalone_output / "search-route-consumption-claim-v1.schema.json").write_bytes(
+        b'{"stale":true}\n'
+    )
+
+    monkeypatch.setattr(generate_schemas, "OUTPUT_PATH", aggregate_output)
+    monkeypatch.setattr(
+        generate_schemas,
+        "STANDALONE_SEARCH_OUTPUT_DIRECTORY",
+        standalone_output,
+    )
+
+    assert generate_schemas.main(["--check"]) == 1
 
 
 @pytest.mark.parametrize(

@@ -37,10 +37,77 @@
     },
     "additionalProperties": false,
     "properties": {
-      "actual_cost_micro_sgd": {
+      "schema_version": {
+        "const": "1.0",
+        "title": "Schema Version",
+        "type": "string"
+      },
+      "receipt_id": {
+        "format": "uuid",
+        "title": "Receipt Id",
+        "type": "string"
+      },
+      "route_authorization_ids": {
+        "items": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "maxItems": 4,
+        "minItems": 1,
+        "title": "Route Authorization Ids",
+        "type": "array"
+      },
+      "turn_id": {
+        "format": "uuid",
+        "title": "Turn Id",
+        "type": "string"
+      },
+      "mode": {
+        "enum": [
+          "controlled",
+          "experimental_multi_pass"
+        ],
+        "title": "Mode",
+        "type": "string"
+      },
+      "provider_id": {
+        "maxLength": 128,
+        "minLength": 1,
+        "title": "Provider Id",
+        "type": "string"
+      },
+      "provider_review_version": {
+        "maxLength": 128,
+        "minLength": 1,
+        "title": "Provider Review Version",
+        "type": "string"
+      },
+      "source_count": {
+        "maximum": 20,
         "minimum": 0,
-        "title": "Actual Cost Micro Sgd",
+        "title": "Source Count",
         "type": "integer"
+      },
+      "citation_count": {
+        "maximum": 20,
+        "minimum": 0,
+        "title": "Citation Count",
+        "type": "integer"
+      },
+      "pass_count": {
+        "maximum": 4,
+        "minimum": 1,
+        "title": "Pass Count",
+        "type": "integer"
+      },
+      "request_commitment": {
+        "$ref": "#/$defs/Commitment"
+      },
+      "source_set_commitment": {
+        "$ref": "#/$defs/Commitment"
+      },
+      "result_commitment": {
+        "$ref": "#/$defs/Commitment"
       },
       "budget_reservation_ids": {
         "items": {
@@ -62,10 +129,9 @@
         "title": "Budget Settlement Ids",
         "type": "array"
       },
-      "citation_count": {
-        "maximum": 20,
+      "actual_cost_micro_sgd": {
         "minimum": 0,
-        "title": "Citation Count",
+        "title": "Actual Cost Micro Sgd",
         "type": "integer"
       },
       "decision_code": {
@@ -74,75 +140,9 @@
         "title": "Decision Code",
         "type": "string"
       },
-      "mode": {
-        "enum": [
-          "controlled",
-          "experimental_multi_pass"
-        ],
-        "title": "Mode",
-        "type": "string"
-      },
       "occurred_at": {
         "format": "date-time",
         "title": "Occurred At",
-        "type": "string"
-      },
-      "pass_count": {
-        "maximum": 4,
-        "minimum": 1,
-        "title": "Pass Count",
-        "type": "integer"
-      },
-      "provider_id": {
-        "maxLength": 128,
-        "minLength": 1,
-        "title": "Provider Id",
-        "type": "string"
-      },
-      "provider_review_version": {
-        "maxLength": 128,
-        "minLength": 1,
-        "title": "Provider Review Version",
-        "type": "string"
-      },
-      "receipt_id": {
-        "format": "uuid",
-        "title": "Receipt Id",
-        "type": "string"
-      },
-      "request_commitment": {
-        "$ref": "#/$defs/Commitment"
-      },
-      "result_commitment": {
-        "$ref": "#/$defs/Commitment"
-      },
-      "route_authorization_ids": {
-        "items": {
-          "format": "uuid",
-          "type": "string"
-        },
-        "maxItems": 4,
-        "minItems": 1,
-        "title": "Route Authorization Ids",
-        "type": "array"
-      },
-      "schema_version": {
-        "const": "1.0",
-        "title": "Schema Version",
-        "type": "string"
-      },
-      "source_count": {
-        "maximum": 20,
-        "minimum": 0,
-        "title": "Source Count",
-        "type": "integer"
-      },
-      "source_set_commitment": {
-        "$ref": "#/$defs/Commitment"
-      },
-      "turn_id": {
-        "format": "uuid",
-        "title": "Turn Id",
         "type": "string"
       }
     },
