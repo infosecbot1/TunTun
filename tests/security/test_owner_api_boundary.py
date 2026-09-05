@@ -1,0 +1,435 @@
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from typing import Literal
+
+import httpx
+import pytest
+from fastapi import FastAPI
+from fastapi.responses import JSONResponse
+from starlette.types import Message, Scope
+from tuntun_core.api.middleware import OwnerApiBoundaryConfig, OwnerApiSecurityMiddleware
+
+
+def _inner_app() -> FastAPI:
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+    @app.api_route("/api/v1/probe", methods=["GET", "POST"])
+    async def probe() -> JSONResponse:
+        return JSONResponse({"status": "ok"})
+
+    return app
+
+
+def _wrapped_app(
+    *,
+    access_mode: Literal["loopback", "lan_https"] = "loopback",
+    allowed_host: str = "127.0.0.1:8765",
+    allowed_origin: str = "http://127.0.0.1:8765",
+    max_body_bytes: int = 1024 * 1024,
+) -> OwnerApiSecurityMiddleware:
+    return OwnerApiSecurityMiddleware(
+        _inner_app(),
+        OwnerApiBoundaryConfig(
+            access_mode=access_mode,
+            allowed_host=allowed_host,
+            allowed_origin=allowed_origin,
+            max_body_bytes=max_body_bytes,
+        ),
+    )
+
+
+def _wrapped_custom_app(
+    app: FastAPI,
+    *,
+    access_mode: Literal["loopback", "lan_https"] = "loopback",
+    allowed_host: str = "127.0.0.1:8765",
+    allowed_origin: str = "http://127.0.0.1:8765",
+) -> OwnerApiSecurityMiddleware:
+    return OwnerApiSecurityMiddleware(
+        app,
+        OwnerApiBoundaryConfig(
+            access_mode=access_mode,
+            allowed_host=allowed_host,
+            allowed_origin=allowed_origin,
+        ),
+    )
+
+
+async def _invoke_raw(
+    app: OwnerApiSecurityMiddleware,
+    *,
+    headers: list[tuple[bytes, bytes]],
+    incoming: list[Message],
+) -> list[Message]:
+    scope: Scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "http_version": "1.1",
+        "server": ("127.0.0.1", 8765),
+        "client": ("127.0.0.1", 42_000),
+        "scheme": "http",
+        "method": "POST",
+        "root_path": "",
+        "path": "/api/v1/probe",
+        "raw_path": b"/api/v1/probe",
+        "query_string": b"",
+        "headers": headers,
+        "state": {},
+    }
+    pending = iter(incoming)
+    sent: list[Message] = []
+
+    async def receive() -> Message:
+        return next(pending, {"type": "http.disconnect"})
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    await app(scope, receive, send)
+    return sent
+
+
+def _response_status(messages: list[Message]) -> int:
+    starts = [message for message in messages if message["type"] == "http.response.start"]
+    assert len(starts) == 1
+    status = starts[0]["status"]
+    assert type(status) is int
+    return status
+
+
+async def _request(
+    app: OwnerApiSecurityMiddleware,
+    method: str,
+    *,
+    url: str = "http://127.0.0.1:8765/api/v1/probe",
+    client: tuple[str, int] = ("127.0.0.1", 42_000),
+    headers: dict[str, str] | None = None,
+    content: bytes | AsyncIterator[bytes] | None = None,
+) -> httpx.Response:
+    transport = httpx.ASGITransport(app=app, client=client)
+    async with httpx.AsyncClient(transport=transport) as browser:
+        return await browser.request(method, url, headers=headers, content=content)
+
+
+@pytest.mark.asyncio
+async def test_loopback_boundary_accepts_exact_local_transport() -> None:
+    response = await _request(_wrapped_app(), "GET")
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("url", "client", "expected_status"),
+    (
+        ("http://localhost:8765/api/v1/probe", ("127.0.0.1", 42_000), 421),
+        ("http://127.0.0.1:8766/api/v1/probe", ("127.0.0.1", 42_000), 421),
+        ("https://127.0.0.1:8765/api/v1/probe", ("127.0.0.1", 42_000), 403),
+        ("http://127.0.0.1:8765/api/v1/probe", ("192.0.2.10", 42_000), 403),
+    ),
+)
+async def test_loopback_boundary_rejects_host_scheme_or_peer_drift(
+    url: str,
+    client: tuple[str, int],
+    expected_status: int,
+) -> None:
+    response = await _request(_wrapped_app(), "GET", url=url, client=client)
+
+    assert response.status_code == expected_status
+    assert response.json() == {"status": "forbidden"}
+
+
+@pytest.mark.asyncio
+async def test_lan_boundary_requires_https_and_exact_host() -> None:
+    app = _wrapped_app(
+        access_mode="lan_https",
+        allowed_host="tuntun.home.arpa:8443",
+        allowed_origin="https://tuntun.home.arpa:8443",
+    )
+
+    accepted = await _request(
+        app,
+        "GET",
+        url="https://tuntun.home.arpa:8443/api/v1/probe",
+        client=("192.168.1.30", 42_000),
+    )
+    wrong_scheme = await _request(
+        app,
+        "GET",
+        url="http://tuntun.home.arpa:8443/api/v1/probe",
+        client=("192.168.1.30", 42_000),
+    )
+
+    assert accepted.status_code == 200
+    assert wrong_scheme.status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "header",
+    (
+        "Forwarded",
+        "X-Forwarded-For",
+        "X-Forwarded-Host",
+        "X-Forwarded-Proto",
+        "X-Real-IP",
+    ),
+)
+async def test_proxy_identity_headers_are_rejected_before_dispatch(header: str) -> None:
+    response = await _request(
+        _wrapped_app(),
+        "GET",
+        headers={header: "127.0.0.1"},
+    )
+
+    assert response.status_code == 400
+    assert response.json() == {"status": "invalid_transport"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ("POST", "PUT", "PATCH", "DELETE"))
+async def test_mutations_require_exact_same_origin(method: str) -> None:
+    missing = await _request(_wrapped_app(), method, content=b"{}")
+    foreign = await _request(
+        _wrapped_app(),
+        method,
+        headers={"Origin": "http://evil.example"},
+        content=b"{}",
+    )
+    accepted = await _request(
+        _wrapped_app(),
+        method,
+        headers={"Origin": "http://127.0.0.1:8765"},
+        content=b"{}",
+    )
+
+    assert missing.status_code == 403
+    assert foreign.status_code == 403
+    assert accepted.status_code in {200, 405}
+
+
+@pytest.mark.asyncio
+async def test_safe_request_rejects_a_present_foreign_origin() -> None:
+    response = await _request(
+        _wrapped_app(),
+        "GET",
+        headers={"Origin": "http://evil.example"},
+    )
+
+    assert response.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_streamed_request_body_is_bounded_without_dispatch() -> None:
+    async def oversized() -> AsyncIterator[bytes]:
+        yield b"1234"
+        yield b"5"
+
+    response = await _request(
+        _wrapped_app(max_body_bytes=4),
+        "POST",
+        headers={"Origin": "http://127.0.0.1:8765"},
+        content=oversized(),
+    )
+
+    assert response.status_code == 413
+    assert response.json() == {"status": "too_large"}
+
+
+@pytest.mark.asyncio
+async def test_declared_oversized_body_is_rejected_before_read() -> None:
+    response = await _request(
+        _wrapped_app(max_body_bytes=4),
+        "POST",
+        headers={
+            "Origin": "http://127.0.0.1:8765",
+            "Content-Length": "5",
+        },
+        content=b"",
+    )
+
+    assert response.status_code == 413
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("declared", "body"),
+    ((b"1", b"{}"), (b"3", b"{}")),
+)
+async def test_declared_content_length_must_equal_received_bytes(
+    declared: bytes,
+    body: bytes,
+) -> None:
+    sent = await _invoke_raw(
+        _wrapped_app(),
+        headers=[
+            (b"host", b"127.0.0.1:8765"),
+            (b"origin", b"http://127.0.0.1:8765"),
+            (b"content-length", declared),
+        ],
+        incoming=[{"type": "http.request", "body": body, "more_body": False}],
+    )
+
+    assert _response_status(sent) == 400
+
+
+@pytest.mark.asyncio
+async def test_disconnect_before_complete_body_never_dispatches() -> None:
+    calls: list[str] = []
+    inner = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+    @inner.post("/api/v1/probe")
+    async def probe() -> JSONResponse:
+        calls.append("dispatched")
+        return JSONResponse({"status": "ok"})
+
+    sent = await _invoke_raw(
+        _wrapped_custom_app(inner),
+        headers=[
+            (b"host", b"127.0.0.1:8765"),
+            (b"origin", b"http://127.0.0.1:8765"),
+            (b"content-length", b"2"),
+        ],
+        incoming=[{"type": "http.disconnect"}],
+    )
+
+    assert calls == []
+    assert sent == []
+
+
+@pytest.mark.asyncio
+async def test_conflicting_content_length_and_transfer_encoding_is_rejected() -> None:
+    sent = await _invoke_raw(
+        _wrapped_app(),
+        headers=[
+            (b"host", b"127.0.0.1:8765"),
+            (b"origin", b"http://127.0.0.1:8765"),
+            (b"content-length", b"2"),
+            (b"transfer-encoding", b"chunked"),
+        ],
+        incoming=[{"type": "http.request", "body": b"{}", "more_body": False}],
+    )
+
+    assert _response_status(sent) == 400
+
+
+def _cookie_app(cookie: str) -> FastAPI:
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+    @app.get("/api/v1/probe")
+    async def probe() -> JSONResponse:
+        response = JSONResponse({"status": "ok"})
+        response.headers.append("Set-Cookie", cookie)
+        return response
+
+    return app
+
+
+@pytest.mark.asyncio
+async def test_loopback_boundary_rejects_every_downstream_cookie() -> None:
+    response = await _request(
+        _wrapped_custom_app(_cookie_app("owner=secret; Path=/")),
+        "GET",
+    )
+
+    assert response.status_code == 500
+    assert response.json() == {"status": "unsafe_response"}
+    assert "set-cookie" not in response.headers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cookie",
+    (
+        "owner=secret; Path=/; HttpOnly; SameSite=Strict",
+        "owner=secret; Path=/; Secure; SameSite=Strict",
+        "owner=secret; Path=/; Secure; HttpOnly; SameSite=Lax",
+        "owner=secret; Domain=tuntun.home.arpa; Path=/; Secure; HttpOnly; SameSite=Strict",
+        "owner=secret; Path=/; Secure; Secure=1; HttpOnly; SameSite=Strict",
+    ),
+)
+async def test_lan_boundary_rejects_cookie_without_exact_security_attributes(cookie: str) -> None:
+    response = await _request(
+        _wrapped_custom_app(
+            _cookie_app(cookie),
+            access_mode="lan_https",
+            allowed_host="tuntun.home.arpa:8443",
+            allowed_origin="https://tuntun.home.arpa:8443",
+        ),
+        "GET",
+        url="https://tuntun.home.arpa:8443/api/v1/probe",
+        client=("192.168.1.30", 42_000),
+    )
+
+    assert response.status_code == 500
+    assert "set-cookie" not in response.headers
+
+
+@pytest.mark.asyncio
+async def test_lan_boundary_preserves_only_host_scoped_hardened_cookie() -> None:
+    cookie = "owner=opaque; Path=/; Secure; HttpOnly; SameSite=Strict"
+    response = await _request(
+        _wrapped_custom_app(
+            _cookie_app(cookie),
+            access_mode="lan_https",
+            allowed_host="tuntun.home.arpa:8443",
+            allowed_origin="https://tuntun.home.arpa:8443",
+        ),
+        "GET",
+        url="https://tuntun.home.arpa:8443/api/v1/probe",
+        client=("192.168.1.30", 42_000),
+    )
+
+    assert response.status_code == 200
+    assert response.headers.get_list("set-cookie") == [cookie]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "method",
+    ("GET", "POST"),
+)
+async def test_owner_api_responses_receive_fixed_security_headers(method: str) -> None:
+    headers = {"Origin": "http://127.0.0.1:8765"} if method == "POST" else None
+    response = await _request(_wrapped_app(), method, headers=headers, content=b"{}")
+
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["content-security-policy"] == (
+        "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; "
+        "form-action 'self'; object-src 'none'"
+    )
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert response.headers["referrer-policy"] == "no-referrer"
+    assert response.headers["permissions-policy"] == (
+        "camera=(), geolocation=(), microphone=(), payment=(), usb=()"
+    )
+    assert "access-control-allow-origin" not in response.headers
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    (
+        {"access_mode": "public"},
+        {"allowed_host": "*"},
+        {"allowed_host": "tuntun.home.arpa"},
+        {"allowed_host": "127.0.0.1:0", "allowed_origin": "http://127.0.0.1:0"},
+        {"allowed_origin": "*"},
+        {"allowed_origin": "http://127.0.0.1:8765/path"},
+        {"max_body_bytes": 0},
+        {"max_body_bytes": 1024 * 1024 + 1},
+    ),
+)
+def test_boundary_configuration_rejects_unsafe_or_unbounded_values(
+    kwargs: dict[str, object],
+) -> None:
+    baseline: dict[str, object] = {
+        "access_mode": "loopback",
+        "allowed_host": "127.0.0.1:8765",
+        "allowed_origin": "http://127.0.0.1:8765",
+        "max_body_bytes": 1024 * 1024,
+    }
+
+    with pytest.raises((TypeError, ValueError)):
+        OwnerApiBoundaryConfig(**(baseline | kwargs))  # type: ignore[arg-type]
