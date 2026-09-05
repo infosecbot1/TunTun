@@ -18,7 +18,7 @@ type EntrypointFactory = Callable[[], "ProductionReachyPttEntrypoint"]
 
 
 def _acknowledge_private_dispatcher_launch() -> None:
-    raw_fd = os.environ.get(PTT_LAUNCH_ACK_FD_ENV)
+    raw_fd = os.environ.pop(PTT_LAUNCH_ACK_FD_ENV, None)
     if raw_fd is None:
         return
     if not raw_fd.isdecimal():

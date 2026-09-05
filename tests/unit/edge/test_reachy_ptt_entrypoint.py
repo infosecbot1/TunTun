@@ -976,6 +976,68 @@ def test_private_dispatcher_launch_ack_fd_writes_once_and_closes(
                     os.close(descriptor)
 
 
+def test_private_dispatcher_launch_ack_env_is_one_shot_before_fd_reuse(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first_read_fd, first_write_fd = os.pipe()
+    reused_fd = first_write_fd
+    victim_read_fd = -1
+    victim_write_fd = -1
+    duplicated_victim_write_fd = -1
+    original_write = os.write
+    env_values_during_write: list[str | None] = []
+    second_exit_code: object = None
+
+    def observing_write(descriptor: int, data: bytes) -> int:
+        if descriptor == reused_fd:
+            env_values_during_write.append(os.environ.get(ptt_module.PTT_LAUNCH_ACK_FD_ENV))
+        return original_write(descriptor, data)
+
+    monkeypatch.setattr(os, "write", observing_write)
+    try:
+        monkeypatch.setenv(ptt_module.PTT_LAUNCH_ACK_FD_ENV, str(first_write_fd))
+
+        ptt_module._acknowledge_private_dispatcher_launch()
+
+        assert os.read(first_read_fd, len(ptt_module.PTT_LAUNCH_ACK_BYTE)) == (
+            ptt_module.PTT_LAUNCH_ACK_BYTE
+        )
+        assert os.read(first_read_fd, 1) == b""
+        os.close(first_read_fd)
+        first_read_fd = -1
+        first_write_fd = -1
+        victim_read_fd, victim_write_fd = os.pipe()
+        os.dup2(victim_write_fd, reused_fd)
+        duplicated_victim_write_fd = reused_fd
+        if victim_write_fd != reused_fd:
+            os.close(victim_write_fd)
+            victim_write_fd = -1
+
+        try:
+            ptt_module._acknowledge_private_dispatcher_launch()
+        except SystemExit as error:
+            second_exit_code = error.code
+
+        with contextlib.suppress(OSError):
+            os.close(duplicated_victim_write_fd)
+        duplicated_victim_write_fd = -1
+
+        assert env_values_during_write == [None]
+        assert second_exit_code is None
+        assert os.read(victim_read_fd, 1) == b""
+    finally:
+        for descriptor in (
+            first_read_fd,
+            first_write_fd,
+            victim_read_fd,
+            victim_write_fd,
+            duplicated_victim_write_fd,
+        ):
+            with contextlib.suppress(OSError):
+                if descriptor >= 0:
+                    os.close(descriptor)
+
+
 def test_private_dispatcher_invocation_rejects_legacy_unbound_args() -> None:
     from tuntun_edge.bootstrap.ptt import ReachyProductionPttError, parse_private_invocation
 
