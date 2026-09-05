@@ -6,7 +6,7 @@ import unicodedata
 from collections.abc import Awaitable
 from dataclasses import dataclass
 from typing import Protocol
-from urllib.parse import unquote_to_bytes, urlsplit, urlunsplit
+from urllib.parse import quote, unquote_to_bytes, urlsplit, urlunsplit
 
 import idna
 from tuntun_contracts.search import SearchSourceCandidate
@@ -61,7 +61,7 @@ def _canonical_component(value: str) -> str:
         if byte < 0x20 or byte == 0x7F or byte == 0x5C:
             raise SourceRejected("source_url_invalid")
         index += 1
-    return canonical
+    return quote(canonical, safe="/?:@!$&'()*+,;=-._~%")
 
 
 def _without_tracking_parameters(value: str) -> str:

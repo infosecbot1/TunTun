@@ -102,6 +102,22 @@ async def test_tracking_parameters_are_removed_without_reordering_real_query_fie
 
 
 @pytest.mark.asyncio
+async def test_unicode_and_spaces_are_canonicalized_to_an_ascii_request_url() -> None:
+    resolver = RecordingResolver(("93.184.216.34",))
+
+    source = await SourceGate(resolver).validate(
+        candidate("https://public.example.test/हिंदी लेख?q=हिंदी value")
+    )
+
+    assert source.canonical_url == (
+        "https://public.example.test/"
+        "%E0%A4%B9%E0%A4%BF%E0%A4%82%E0%A4%A6%E0%A5%80%20"
+        "%E0%A4%B2%E0%A5%87%E0%A4%96?"
+        "q=%E0%A4%B9%E0%A4%BF%E0%A4%82%E0%A4%A6%E0%A5%80%20value"
+    )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "url",
     (
