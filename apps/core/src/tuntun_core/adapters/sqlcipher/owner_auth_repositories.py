@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import json
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -13,7 +14,11 @@ from tuntun_contracts.policy import AdminSessionPrincipal
 from tuntun_core.services.auth.persistence import (
     EncryptedPreparedMutationDisplay,
     LanAdminSessionRecord,
+    PasskeyTransport,
     PreparedMutationRecord,
+    WebAuthnChallengePurpose,
+    WebAuthnChallengeRecord,
+    WebAuthnCredentialRecord,
 )
 from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
 from tuntun_core.services.transactions.protocols import (
@@ -41,6 +46,8 @@ def owner_auth_repository_facades() -> Mapping[str, _FacadeFactory]:
         "admin_sessions": _FacadeFactory(SqlAdminSessionRepository),
         "prepared_mutations": _FacadeFactory(SqlPreparedMutationRepository),
         "lan_admin_sessions": _FacadeFactory(SqlLanAdminSessionRepository),
+        "webauthn_challenges": _FacadeFactory(SqlWebAuthnChallengeRepository),
+        "webauthn_credentials": _FacadeFactory(SqlWebAuthnCredentialRepository),
     }
 
 
@@ -149,6 +156,428 @@ def _time(row: Mapping[str, object], key: str) -> datetime:
 
 def _optional_time(row: Mapping[str, object], key: str) -> datetime | None:
     return None if row.get(key) is None else _time(row, key)
+
+
+_WEBAUTHN_PURPOSES = frozenset({"login", "registration", "step_up"})
+_WEBAUTHN_CAPABILITIES = frozenset({"owner_admin", "adult_self_consent", "profile_persona"})
+_WEBAUTHN_TRANSPORTS = frozenset({"ble", "hybrid", "internal", "nfc", "usb"})
+
+
+def _digest_bytes(value: bytes, label: str) -> bytes:
+    if type(value) is not bytes or len(value) != _HMAC_BYTES:
+        raise ValueError(f"{label} must be a SHA-256 digest")
+    return value
+
+
+def _optional_capability(row: Mapping[str, object], key: str) -> str | None:
+    if row.get(key) is None:
+        return None
+    return _literal(row.get(key), _WEBAUTHN_CAPABILITIES, "webauthn capability is invalid")
+
+
+def _transport_json(transports: tuple[PasskeyTransport, ...]) -> str:
+    if type(transports) is not tuple:
+        raise TypeError("webauthn transports must be an exact tuple")
+    for transport in transports:
+        _literal(transport, _WEBAUTHN_TRANSPORTS, "webauthn transport is invalid")
+    return json.dumps(list(transports), separators=(",", ":"))
+
+
+def _transports_from_json(value: object) -> tuple[PasskeyTransport, ...]:
+    if type(value) is not str:
+        raise ValueError("webauthn transports row is invalid")
+    try:
+        payload = json.loads(value)
+    except json.JSONDecodeError as error:
+        raise ValueError("webauthn transports row is invalid") from error
+    if type(payload) is not list or len(payload) > 5:
+        raise ValueError("webauthn transports row is invalid")
+    return tuple(
+        cast(
+            PasskeyTransport,
+            _literal(item, _WEBAUTHN_TRANSPORTS, "webauthn transport is invalid"),
+        )
+        for item in payload
+    )
+
+
+def _webauthn_challenge_from_row(row: Mapping[str, object]) -> WebAuthnChallengeRecord:
+    return WebAuthnChallengeRecord(
+        id=_row_uuid(row, "id"),
+        purpose=cast(
+            WebAuthnChallengePurpose,
+            _literal(row.get("purpose"), _WEBAUTHN_PURPOSES, "webauthn purpose is invalid"),
+        ),
+        challenge_sha256=_blob(row, "challenge_sha256", minimum=_HMAC_BYTES, maximum=_HMAC_BYTES),
+        public_key_options_json=_blob(
+            row,
+            "public_key_options_json",
+            minimum=2,
+            maximum=16_384,
+        ),
+        household_id=_row_uuid(row, "household_id"),
+        subject_id=_optional_uuid(row, "subject_id"),
+        credential_id=_optional_uuid(row, "credential_id"),
+        prepared_mutation_id=_optional_uuid(row, "prepared_mutation_id"),
+        auth_grant_id=_optional_uuid(row, "auth_grant_id"),
+        admin_session_id=_optional_uuid(row, "admin_session_id"),
+        idempotency_key=_optional_uuid(row, "idempotency_key"),
+        access_mode=cast(
+            Literal["loopback", "lan_https"],
+            _literal(
+                row.get("access_mode"),
+                frozenset({"loopback", "lan_https"}),
+                "webauthn access mode is invalid",
+            ),
+        ),
+        rp_id=_row_text(row, "rp_id", maximum=253),
+        origin=_row_text(row, "origin", maximum=512),
+        capability=cast(
+            Literal["owner_admin", "adult_self_consent", "profile_persona"] | None,
+            _optional_capability(row, "capability"),
+        ),
+        owner_generation=_row_int(row, "owner_generation"),
+        profile_version=_row_int(row, "profile_version"),
+        session_version=_optional_int(row, "session_version"),
+        issued_at=_time(row, "issued_at"),
+        expires_at=_time(row, "expires_at"),
+        consumed_at=_optional_time(row, "consumed_at"),
+    )
+
+
+def _webauthn_credential_from_row(row: Mapping[str, object]) -> WebAuthnCredentialRecord:
+    return WebAuthnCredentialRecord(
+        id=_row_uuid(row, "id"),
+        household_id=_row_uuid(row, "household_id"),
+        subject_id=_row_uuid(row, "subject_id"),
+        capability=cast(
+            Literal["owner_admin", "adult_self_consent", "profile_persona"],
+            _literal(
+                row.get("capability"),
+                _WEBAUTHN_CAPABILITIES,
+                "webauthn capability is invalid",
+            ),
+        ),
+        credential_id_bytes=_blob(row, "credential_id_bytes", minimum=1, maximum=1024),
+        credential_id_sha256=_blob(
+            row,
+            "credential_id_sha256",
+            minimum=_HMAC_BYTES,
+            maximum=_HMAC_BYTES,
+        ),
+        public_key_cose=_blob(row, "public_key_cose", minimum=16, maximum=8192),
+        user_handle=_blob(row, "user_handle", minimum=1, maximum=64),
+        sign_count=_row_int(row, "sign_count"),
+        transports=_transports_from_json(row.get("transports_json")),
+        rp_id=_row_text(row, "rp_id", maximum=253),
+        origin=_row_text(row, "origin", maximum=512),
+        owner_generation=_row_int(row, "owner_generation"),
+        profile_version=_row_int(row, "profile_version"),
+        credential_version=_row_int(row, "credential_version"),
+        aaguid=_row_text(row, "aaguid", maximum=36),
+        attestation_format=_row_text(row, "attestation_format", maximum=32),
+        device_type=_row_text(row, "device_type", maximum=32),
+        backed_up=bool(_row_int(row, "backed_up")),
+        created_at=_time(row, "created_at"),
+        last_used_at=_optional_time(row, "last_used_at"),
+        revoked_at=_optional_time(row, "revoked_at"),
+    )
+
+
+def _insert_webauthn_challenge(
+    tx: UnitOfWorkProtocol,
+    record: WebAuthnChallengeRecord,
+) -> WebAuthnChallengeRecord:
+    tx.exec_driver_sql(
+        "INSERT INTO webauthn_challenges "
+        "(id,purpose,challenge_sha256,public_key_options_json,household_id,subject_id,"
+        "credential_id,prepared_mutation_id,auth_grant_id,admin_session_id,idempotency_key,"
+        "access_mode,rp_id,origin,capability,owner_generation,profile_version,session_version,"
+        "issued_at,expires_at,consumed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            str(record.id),
+            record.purpose,
+            record.challenge_sha256,
+            record.public_key_options_json,
+            str(record.household_id),
+            None if record.subject_id is None else str(record.subject_id),
+            None if record.credential_id is None else str(record.credential_id),
+            None if record.prepared_mutation_id is None else str(record.prepared_mutation_id),
+            None if record.auth_grant_id is None else str(record.auth_grant_id),
+            None if record.admin_session_id is None else str(record.admin_session_id),
+            None if record.idempotency_key is None else str(record.idempotency_key),
+            record.access_mode,
+            record.rp_id,
+            record.origin,
+            record.capability,
+            record.owner_generation,
+            record.profile_version,
+            record.session_version,
+            utc_storage(record.issued_at),
+            utc_storage(record.expires_at),
+            None if record.consumed_at is None else utc_storage(record.consumed_at),
+        ),
+    )
+    return record
+
+
+def _insert_webauthn_credential(
+    tx: UnitOfWorkProtocol,
+    record: WebAuthnCredentialRecord,
+) -> WebAuthnCredentialRecord:
+    tx.exec_driver_sql(
+        "INSERT INTO webauthn_credentials "
+        "(id,household_id,subject_id,capability,credential_id_bytes,credential_id_sha256,"
+        "public_key_cose,user_handle,sign_count,transports_json,rp_id,origin,owner_generation,"
+        "profile_version,credential_version,aaguid,attestation_format,device_type,backed_up,"
+        "created_at,last_used_at,revoked_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            str(record.id),
+            str(record.household_id),
+            str(record.subject_id),
+            record.capability,
+            record.credential_id_bytes,
+            record.credential_id_sha256,
+            record.public_key_cose,
+            record.user_handle,
+            record.sign_count,
+            _transport_json(record.transports),
+            record.rp_id,
+            record.origin,
+            record.owner_generation,
+            record.profile_version,
+            record.credential_version,
+            record.aaguid,
+            record.attestation_format,
+            record.device_type,
+            1 if record.backed_up else 0,
+            utc_storage(record.created_at),
+            None if record.last_used_at is None else utc_storage(record.last_used_at),
+            None if record.revoked_at is None else utc_storage(record.revoked_at),
+        ),
+    )
+    return record
+
+
+class SqlWebAuthnChallengeRepository:
+    def __init__(self, uow: AsyncUnitOfWorkProtocol) -> None:
+        self._uow = uow
+
+    async def insert_in_uow(
+        self,
+        record: WebAuthnChallengeRecord,
+    ) -> WebAuthnChallengeRecord:
+        if type(record) is not WebAuthnChallengeRecord:
+            raise TypeError("webauthn challenge record must be exact")
+        _digest_bytes(record.challenge_sha256, "webauthn challenge hash")
+        return await self._uow.run_sync(lambda tx: _insert_webauthn_challenge(tx, record))
+
+    async def find_open_by_challenge_hash_in_uow(
+        self,
+        purpose: WebAuthnChallengePurpose,
+        challenge_sha256: bytes,
+        *,
+        now: datetime,
+    ) -> WebAuthnChallengeRecord:
+        purpose = cast(
+            WebAuthnChallengePurpose,
+            _literal(purpose, _WEBAUTHN_PURPOSES, "webauthn purpose is invalid"),
+        )
+        challenge_sha256 = _digest_bytes(challenge_sha256, "webauthn challenge hash")
+        now = _require_datetime(now, "webauthn challenge observation")
+        now_text = utc_storage(now)
+        row = await self._uow.run_sync(
+            lambda tx: _row_dict(
+                tx.exec_driver_sql(
+                    "SELECT * FROM webauthn_challenges "
+                    "WHERE purpose=? AND challenge_sha256=? AND consumed_at IS NULL "
+                    "AND issued_at<=? AND expires_at>?",
+                    (purpose, challenge_sha256, now_text, now_text),
+                ).fetchone()
+            )
+        )
+        if row is None:
+            raise PermissionError("webauthn_challenge_not_open")
+        return _webauthn_challenge_from_row(row)
+
+    async def consume_by_challenge_hash_in_uow(
+        self,
+        purpose: WebAuthnChallengePurpose,
+        challenge_sha256: bytes,
+        *,
+        now: datetime,
+    ) -> WebAuthnChallengeRecord:
+        purpose = cast(
+            WebAuthnChallengePurpose,
+            _literal(purpose, _WEBAUTHN_PURPOSES, "webauthn purpose is invalid"),
+        )
+        challenge_sha256 = _digest_bytes(challenge_sha256, "webauthn challenge hash")
+        now = _require_datetime(now, "webauthn challenge observation")
+        now_text = utc_storage(now)
+
+        def consume(tx: UnitOfWorkProtocol) -> WebAuthnChallengeRecord:
+            row = _row_dict(
+                tx.exec_driver_sql(
+                    "UPDATE webauthn_challenges SET consumed_at=? "
+                    "WHERE purpose=? AND challenge_sha256=? AND consumed_at IS NULL "
+                    "AND issued_at<=? AND expires_at>? "
+                    "RETURNING *",
+                    (now_text, purpose, challenge_sha256, now_text, now_text),
+                ).fetchone()
+            )
+            if row is not None:
+                return _webauthn_challenge_from_row(row)
+            existing = _row_dict(
+                tx.exec_driver_sql(
+                    "SELECT consumed_at,expires_at FROM webauthn_challenges "
+                    "WHERE purpose=? AND challenge_sha256=?",
+                    (purpose, challenge_sha256),
+                ).fetchone()
+            )
+            if existing is None:
+                raise PermissionError("webauthn_challenge_unknown")
+            if existing.get("consumed_at") is not None:
+                raise PermissionError("webauthn_challenge_consumed")
+            raise PermissionError("webauthn_challenge_expired")
+
+        return await self._uow.run_sync(consume)
+
+
+class SqlWebAuthnCredentialRepository:
+    def __init__(self, uow: AsyncUnitOfWorkProtocol) -> None:
+        self._uow = uow
+
+    async def insert_in_uow(
+        self,
+        record: WebAuthnCredentialRecord,
+    ) -> WebAuthnCredentialRecord:
+        if type(record) is not WebAuthnCredentialRecord:
+            raise TypeError("webauthn credential record must be exact")
+        _digest_bytes(record.credential_id_sha256, "webauthn credential hash")
+        return await self._uow.run_sync(lambda tx: _insert_webauthn_credential(tx, record))
+
+    async def find_active_by_credential_id_hash_in_uow(
+        self,
+        credential_id_sha256: bytes,
+        *,
+        now: datetime,
+    ) -> WebAuthnCredentialRecord:
+        credential_id_sha256 = _digest_bytes(credential_id_sha256, "webauthn credential hash")
+        now = _require_datetime(now, "webauthn credential observation")
+        now_text = utc_storage(now)
+        row = await self._uow.run_sync(
+            lambda tx: _row_dict(
+                tx.exec_driver_sql(
+                    "SELECT * FROM webauthn_credentials "
+                    "WHERE credential_id_sha256=? AND revoked_at IS NULL AND created_at<=?",
+                    (credential_id_sha256, now_text),
+                ).fetchone()
+            )
+        )
+        if row is None:
+            raise PermissionError("webauthn_credential_not_active")
+        return _webauthn_credential_from_row(row)
+
+    async def list_active_for_subject_in_uow(
+        self,
+        household_id: UUID,
+        subject_id: UUID,
+        *,
+        now: datetime,
+    ) -> tuple[WebAuthnCredentialRecord, ...]:
+        _require_uuid(household_id, "webauthn household id")
+        _require_uuid(subject_id, "webauthn subject id")
+        now = _require_datetime(now, "webauthn credential observation")
+        now_text = utc_storage(now)
+
+        def query(tx: UnitOfWorkProtocol) -> tuple[WebAuthnCredentialRecord, ...]:
+            rows = tx.exec_driver_sql(
+                "SELECT * FROM webauthn_credentials "
+                "WHERE household_id=? AND subject_id=? AND revoked_at IS NULL "
+                "AND created_at<=? ORDER BY created_at,id",
+                (str(household_id), str(subject_id), now_text),
+            ).fetchall()
+            return tuple(_webauthn_credential_from_row(_row_dict(row) or {}) for row in rows)
+
+        return await self._uow.run_sync(query)
+
+    async def active_count_for_subject_in_uow(
+        self,
+        household_id: UUID,
+        subject_id: UUID,
+        *,
+        now: datetime,
+    ) -> int:
+        _require_uuid(household_id, "webauthn household id")
+        _require_uuid(subject_id, "webauthn subject id")
+        now = _require_datetime(now, "webauthn credential observation")
+        now_text = utc_storage(now)
+        count = await self._uow.run_sync(
+            lambda tx: tx.exec_driver_sql(
+                "SELECT count(*) FROM webauthn_credentials "
+                "WHERE household_id=? AND subject_id=? AND revoked_at IS NULL "
+                "AND created_at<=?",
+                (str(household_id), str(subject_id), now_text),
+            ).scalar_one()
+        )
+        if type(count) is not int:
+            raise RuntimeError("webauthn credential count is invalid")
+        return count
+
+    async def update_sign_count_in_uow(
+        self,
+        credential_id: UUID,
+        *,
+        current_sign_count: int,
+        new_sign_count: int,
+        now: datetime,
+    ) -> WebAuthnCredentialRecord:
+        _require_uuid(credential_id, "webauthn credential id")
+        if (
+            type(current_sign_count) is not int
+            or type(new_sign_count) is not int
+            or current_sign_count < 0
+            or new_sign_count < 0
+        ):
+            raise ValueError("webauthn sign count must be non-negative")
+        now = _require_datetime(now, "webauthn credential observation")
+        now_text = utc_storage(now)
+
+        def update(tx: UnitOfWorkProtocol) -> WebAuthnCredentialRecord:
+            row = _row_dict(
+                tx.exec_driver_sql(
+                    "UPDATE webauthn_credentials SET sign_count=?, last_used_at=? "
+                    "WHERE id=? AND sign_count=? AND revoked_at IS NULL RETURNING *",
+                    (new_sign_count, now_text, str(credential_id), current_sign_count),
+                ).fetchone()
+            )
+            if row is None:
+                raise PermissionError("webauthn_sign_count_conflict")
+            return _webauthn_credential_from_row(row)
+
+        return await self._uow.run_sync(update)
+
+    async def revoke_in_uow(
+        self,
+        credential_id: UUID,
+        household_id: UUID,
+        *,
+        revoked_at: datetime,
+    ) -> None:
+        _require_uuid(credential_id, "webauthn credential id")
+        _require_uuid(household_id, "webauthn household id")
+        revoked_at = _require_datetime(revoked_at, "webauthn credential revocation")
+        revoked_text = utc_storage(revoked_at)
+        changed = await self._uow.run_sync(
+            lambda tx: tx.exec_driver_sql(
+                "UPDATE webauthn_credentials SET revoked_at=? "
+                "WHERE id=? AND household_id=? AND revoked_at IS NULL",
+                (revoked_text, str(credential_id), str(household_id)),
+            ).rowcount
+        )
+        if changed != 1:
+            raise PermissionError("webauthn_credential_not_active")
 
 
 def _prepared_from_row(row: Mapping[str, object]) -> PreparedMutationRecord:

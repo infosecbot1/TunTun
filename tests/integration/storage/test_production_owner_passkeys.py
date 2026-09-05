@@ -1,0 +1,1315 @@
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+from datetime import UTC, datetime, timedelta
+from typing import Any, cast
+from uuid import UUID
+
+import cbor2
+import pytest
+import sqlalchemy as sa
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
+from tuntun_contracts.actions import ActionBinding
+from tuntun_contracts.base import Commitment, canonical_bytes
+from tuntun_contracts.policy import AdminSessionPrincipal, AssuranceLevel
+from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+from tuntun_core.adapters.sqlcipher.owner_auth_repositories import owner_auth_repository_facades
+from tuntun_core.api.auth_dtos import (
+    BoundActionRequest,
+    BoundPasskeyAssertionRequest,
+    LoopbackOrLanSessionView,
+    PasskeyAssertionApi,
+    PasskeyAssertionRequest,
+    PasskeyOptionsRequest,
+    PasskeyRegistrationApi,
+    PasskeyRegistrationOptionsRequest,
+    PasskeyRegistrationRequest,
+)
+from tuntun_core.api.dtos import BoundMutationRequest
+from tuntun_core.api.owner_auth import OwnerRequestContext
+from tuntun_core.services.actions.parameter_binding import (
+    ActionBindingVerifier,
+    ActionParameterBindingVerifier,
+)
+from tuntun_core.services.auth.local import LocalAuthenticationService
+from tuntun_core.services.auth.owner_passkeys import ProductionOwnerPasskeyAuthService
+from tuntun_core.services.auth.webauthn import WebAuthnRelyingParty
+from tuntun_core.services.storage_time import utc_storage
+
+pytestmark = pytest.mark.asyncio
+
+_NOW = datetime(2026, 9, 5, 12, 0, tzinfo=UTC)
+_RP_ID = "localhost"
+_ORIGIN = "http://localhost:8787"
+_CREDENTIAL_ID = bytes(range(1, 33))
+_BINDING_ROOT = bytes(range(32))
+_BINDING_KEY_ID = "test-passkey-binding"
+
+
+class _Clock:
+    def now(self) -> datetime:
+        return _NOW
+
+
+def _uuid(value: int) -> UUID:
+    return UUID(f"00000000-0000-4000-8000-{value:012d}")
+
+
+def _b64(raw: bytes) -> str:
+    return base64.b64encode(raw).decode("ascii")
+
+
+def _b64url(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _unb64url(value: str) -> bytes:
+    padding = "=" * ((4 - (len(value) % 4)) % 4)
+    return base64.urlsafe_b64decode(value + padding)
+
+
+def _json_bytes(payload: dict[str, object]) -> bytes:
+    return json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+
+
+def _user_handle(household_id: UUID, subject_id: UUID) -> bytes:
+    payload = f"{household_id}:{subject_id}:1:1".encode("ascii")
+    return hashlib.sha256(payload).digest()[:32]
+
+
+def _cose_p256_public_key(private_key: ec.EllipticCurvePrivateKey) -> bytes:
+    numbers = private_key.public_key().public_numbers()
+    return cbor2.dumps(
+        {
+            1: 2,
+            3: -7,
+            -1: 1,
+            -2: numbers.x.to_bytes(32, "big"),
+            -3: numbers.y.to_bytes(32, "big"),
+        }
+    )
+
+
+def _proof_public_key_b64(private_key: ec.EllipticCurvePrivateKey) -> str:
+    numbers = private_key.public_key().public_numbers()
+    jwk = json.dumps(
+        {
+            "crv": "P-256",
+            "kty": "EC",
+            "x": _b64url(numbers.x.to_bytes(32, "big")),
+            "y": _b64url(numbers.y.to_bytes(32, "big")),
+        },
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    return _b64(jwk)
+
+
+def _seed_owner_and_passkey(
+    engine: sa.Engine,
+    private_key: ec.EllipticCurvePrivateKey,
+) -> tuple[UUID, UUID]:
+    household_id = _uuid(9401)
+    subject_id = _uuid(9402)
+    now_text = utc_storage(_NOW)
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "INSERT INTO households (id,display_label_ciphertext,timezone,created_at) "
+            "VALUES (?,?,?,?)",
+            (str(household_id), b"service-passkey-household", "Asia/Singapore", now_text),
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO subjects "
+            "(id,household_id,guardian_id,guardian_generation,profile_class,"
+            "encrypted_display_label,encrypted_persona_traits,current_consent_receipt_ids,"
+            "active,authority_generation,version,next_reenrollment_reminder_at,"
+            "created_at,updated_at,revoked_at) "
+            "VALUES (?,?,NULL,0,'owner',?,NULL,?,1,1,1,NULL,?,?,NULL)",
+            (
+                str(subject_id),
+                str(household_id),
+                b"service-passkey-owner",
+                b"[]",
+                now_text,
+                now_text,
+            ),
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO current_owner_authority "
+            "(household_id,subject_id,owner_generation,changed_at) VALUES (?,?,1,?)",
+            (str(household_id), str(subject_id), now_text),
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO webauthn_credentials "
+            "(id,household_id,subject_id,capability,credential_id_bytes,credential_id_sha256,"
+            "public_key_cose,user_handle,sign_count,transports_json,rp_id,origin,"
+            "owner_generation,profile_version,credential_version,aaguid,attestation_format,"
+            "device_type,backed_up,created_at,last_used_at,revoked_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL)",
+            (
+                str(_uuid(9403)),
+                str(household_id),
+                str(subject_id),
+                "owner_admin",
+                _CREDENTIAL_ID,
+                hashlib.sha256(_CREDENTIAL_ID).digest(),
+                _cose_p256_public_key(private_key),
+                _user_handle(household_id, subject_id),
+                0,
+                '["internal"]',
+                _RP_ID,
+                _ORIGIN,
+                1,
+                1,
+                1,
+                "00000000-0000-0000-0000-000000000000",
+                "none",
+                "single_device",
+                0,
+                now_text,
+            ),
+        )
+    return household_id, subject_id
+
+
+def _principal(household_id: UUID, subject_id: UUID) -> AdminSessionPrincipal:
+    return AdminSessionPrincipal(
+        admin_session_id=_uuid(9410),
+        household_id=household_id,
+        subject_id=subject_id,
+        owner_generation=1,
+        profile_version=1,
+        session_version=1,
+        access_mode="loopback",
+        authenticated_at=_NOW,
+        idle_expires_at=_NOW + timedelta(minutes=15),
+        absolute_expires_at=_NOW + timedelta(hours=8),
+    )
+
+
+def _credential_binding(
+    principal: AdminSessionPrincipal,
+    *,
+    idempotency_key: UUID,
+    action_name: str = "credential.passkey.add",
+    resource_id: UUID | None = None,
+    session_id: UUID | None = None,
+) -> ActionBinding:
+    return ActionBinding(
+        household_id=principal.household_id,
+        proposal_id=_uuid(9411),
+        turn_id=_uuid(9412),
+        idempotency_key=idempotency_key,
+        action_name=action_name,
+        resource_type="credential",
+        resource_id=resource_id,
+        parameter_commitment=Commitment(
+            algorithm="HMAC-SHA-256",
+            key_id="test-credential-commitment",
+            value_b64=_b64(b"c" * 32),
+        ),
+        policy_version="phase1-owner-admin",
+        session_id=principal.admin_session_id if session_id is None else session_id,
+        subject_id=principal.subject_id,
+    )
+
+
+def _prepared_action_binding(
+    principal: AdminSessionPrincipal,
+    *,
+    session_id: UUID,
+    idempotency_key: UUID,
+) -> ActionBinding:
+    return ActionBinding(
+        household_id=principal.household_id,
+        proposal_id=_uuid(9461),
+        turn_id=_uuid(9462),
+        idempotency_key=idempotency_key,
+        action_name="backup.restore",
+        resource_type="backup",
+        resource_id=_uuid(9463),
+        parameter_commitment=Commitment(
+            algorithm="HMAC-SHA-256",
+            key_id="test-action-commitment",
+            value_b64=_b64(b"p" * 32),
+        ),
+        policy_version="phase1-owner-admin",
+        session_id=session_id,
+        subject_id=principal.subject_id,
+    )
+
+
+def _binding_hmac(binding: ActionBinding) -> bytes:
+    return hmac.new(
+        _BINDING_ROOT,
+        b"auth.binding\0" + canonical_bytes(binding),
+        hashlib.sha256,
+    ).digest()
+
+
+def _seed_admin_session_and_grant(
+    engine: sa.Engine,
+    principal: AdminSessionPrincipal,
+    binding: ActionBinding,
+    *,
+    grant_id: UUID,
+    consumed: bool = False,
+    expired: bool = False,
+) -> None:
+    now_text = utc_storage(_NOW)
+    expires_at = _NOW - timedelta(seconds=1) if expired else _NOW + timedelta(seconds=120)
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "INSERT OR IGNORE INTO authentication_challenges "
+            "(id,household_id,subject_id,credential_id,binding_json,binding_hmac_key_id,"
+            "binding_hmac,requested_assurance,factor,state,issued_at,expires_at,verified_at) "
+            "VALUES (?,?,?,NULL,?,?,?,?,?,?,?,?,?)",
+            (
+                str(_uuid(9413)),
+                str(principal.household_id),
+                str(principal.subject_id),
+                canonical_bytes(binding),
+                _BINDING_KEY_ID,
+                _binding_hmac(binding),
+                "passkey_verified",
+                "passkey",
+                "verified",
+                now_text,
+                utc_storage(expires_at),
+                now_text,
+            ),
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO authentication_grants "
+            "(id,challenge_id,household_id,subject_id,binding_json,binding_hmac_key_id,"
+            "binding_hmac,assurance,assurance_source,subject_authority_generation,"
+            "issued_at,expires_at,consumed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                str(grant_id),
+                str(_uuid(9413)),
+                str(principal.household_id),
+                str(principal.subject_id),
+                canonical_bytes(binding),
+                _BINDING_KEY_ID,
+                _binding_hmac(binding),
+                "passkey_verified",
+                "passkey",
+                1,
+                now_text,
+                utc_storage(expires_at),
+                now_text if consumed else None,
+            ),
+        )
+        connection.exec_driver_sql(
+            "INSERT OR IGNORE INTO admin_sessions "
+            "(id,household_id,subject_id,auth_grant_id,owner_generation,profile_version,"
+            "session_version,access_mode,authenticated_at,idle_expires_at,"
+            "absolute_expires_at,revoked_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,NULL)",
+            (
+                str(principal.admin_session_id),
+                str(principal.household_id),
+                str(principal.subject_id),
+                None,
+                principal.owner_generation,
+                principal.profile_version,
+                principal.session_version,
+                principal.access_mode,
+                now_text,
+                utc_storage(principal.idle_expires_at),
+                utc_storage(principal.absolute_expires_at),
+            ),
+        )
+
+
+def _seed_admin_session(engine: sa.Engine, principal: AdminSessionPrincipal) -> None:
+    now_text = utc_storage(_NOW)
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "INSERT OR IGNORE INTO admin_sessions "
+            "(id,household_id,subject_id,auth_grant_id,owner_generation,profile_version,"
+            "session_version,access_mode,authenticated_at,idle_expires_at,"
+            "absolute_expires_at,revoked_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,NULL)",
+            (
+                str(principal.admin_session_id),
+                str(principal.household_id),
+                str(principal.subject_id),
+                None,
+                principal.owner_generation,
+                principal.profile_version,
+                principal.session_version,
+                principal.access_mode,
+                now_text,
+                utc_storage(principal.idle_expires_at),
+                utc_storage(principal.absolute_expires_at),
+            ),
+        )
+
+
+def _insert_extra_passkeys(
+    engine: sa.Engine,
+    private_key: ec.EllipticCurvePrivateKey,
+    *,
+    household_id: UUID,
+    subject_id: UUID,
+    count: int,
+    start: int,
+) -> None:
+    public_key_cose = _cose_p256_public_key(private_key)
+    now_text = utc_storage(_NOW)
+    with engine.begin() as connection:
+        for index in range(count):
+            credential_id = f"extra-passkey-{start + index:04d}".encode("ascii")
+            connection.exec_driver_sql(
+                "INSERT INTO webauthn_credentials "
+                "(id,household_id,subject_id,capability,credential_id_bytes,"
+                "credential_id_sha256,public_key_cose,user_handle,sign_count,"
+                "transports_json,rp_id,origin,owner_generation,profile_version,"
+                "credential_version,aaguid,attestation_format,device_type,backed_up,"
+                "created_at,last_used_at,revoked_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL)",
+                (
+                    str(_uuid(start + index)),
+                    str(household_id),
+                    str(subject_id),
+                    "owner_admin",
+                    credential_id,
+                    hashlib.sha256(credential_id).digest(),
+                    public_key_cose,
+                    _user_handle(household_id, subject_id),
+                    0,
+                    '["internal"]',
+                    _RP_ID,
+                    _ORIGIN,
+                    1,
+                    1,
+                    1,
+                    "00000000-0000-0000-0000-000000000000",
+                    "none",
+                    "single_device",
+                    0,
+                    now_text,
+                ),
+            )
+
+
+class _RegistrationOptionsRace:
+    def __init__(
+        self,
+        delegate: Any,
+        engine: sa.Engine,
+        private_key: ec.EllipticCurvePrivateKey,
+        *,
+        household_id: UUID,
+        subject_id: UUID,
+    ) -> None:
+        self._delegate = delegate
+        self._engine = engine
+        self._private_key = private_key
+        self._household_id = household_id
+        self._subject_id = subject_id
+        self._raced = False
+
+    def registration_options(self, *args: Any, **kwargs: Any) -> Any:
+        if not self._raced:
+            self._raced = True
+            _insert_extra_passkeys(
+                self._engine,
+                self._private_key,
+                household_id=self._household_id,
+                subject_id=self._subject_id,
+                count=31,
+                start=9500,
+            )
+        return self._delegate.registration_options(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._delegate, name)
+
+
+def _seed_prepared_action(
+    engine: sa.Engine,
+    principal: AdminSessionPrincipal,
+    binding: ActionBinding,
+    *,
+    prepared_mutation_id: UUID,
+) -> None:
+    now_text = utc_storage(_NOW)
+    expires_text = utc_storage(_NOW + timedelta(seconds=120))
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "INSERT INTO devices "
+            "(id,household_id,kind,certificate_fingerprint,signing_public_key,"
+            "signing_key_id,last_sequence,paired_at,revoked_at) "
+            "VALUES (?,?,?,?,?,?,0,?,NULL)",
+            (
+                str(_uuid(9464)),
+                str(principal.household_id),
+                "reachy-mini",
+                "production-passkey-step-up-device",
+                b"p" * 32,
+                "production-passkey-step-up-signing",
+                now_text,
+            ),
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO sessions "
+            "(id,household_id,device_id,state,speaker_subject_id,opened_at,"
+            "last_activity_at,closed_at) VALUES (?,?,?,?,?,?,?,NULL)",
+            (
+                str(binding.session_id),
+                str(principal.household_id),
+                str(_uuid(9464)),
+                "active",
+                str(principal.subject_id),
+                now_text,
+                now_text,
+            ),
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO admin_sessions "
+            "(id,household_id,subject_id,auth_grant_id,owner_generation,profile_version,"
+            "session_version,access_mode,authenticated_at,idle_expires_at,"
+            "absolute_expires_at,revoked_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,NULL)",
+            (
+                str(principal.admin_session_id),
+                str(principal.household_id),
+                str(principal.subject_id),
+                None,
+                principal.owner_generation,
+                principal.profile_version,
+                principal.session_version,
+                principal.access_mode,
+                now_text,
+                utc_storage(principal.idle_expires_at),
+                utc_storage(principal.absolute_expires_at),
+            ),
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO action_proposals "
+            "(id,household_id,subject_id,subject_authority_generation,session_id,"
+            "turn_id,origin,schema_version,action_name,resource_type,resource_id,"
+            "resource_scope,draft_ciphertext,draft_nonce,wrapped_dek,root_key_id,"
+            "parameter_commitment_key_id,parameter_commitment_hmac,draft_commitment_key_id,"
+            "draft_commitment_hmac,provenance_receipt_id,provenance_commitment_key_id,"
+            "provenance_commitment_hmac,uncertainty_micros,idempotency_key,policy_version,"
+            "required_assurance,status,execution_receipt_id,created_at,expires_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?)",
+            (
+                str(binding.proposal_id),
+                str(principal.household_id),
+                str(principal.subject_id),
+                1,
+                str(binding.session_id),
+                str(binding.turn_id),
+                "admin",
+                "1.0",
+                binding.action_name,
+                binding.resource_type,
+                str(binding.resource_id),
+                f"{binding.resource_type}:{binding.resource_id}",
+                b"draft",
+                b"n" * 24,
+                b"w" * 48,
+                "test-action-root",
+                binding.parameter_commitment.key_id,
+                base64.b64decode(binding.parameter_commitment.value_b64),
+                "test-draft-commitment",
+                b"d" * 32,
+                str(_uuid(9465)),
+                "test-provenance-commitment",
+                b"v" * 32,
+                0,
+                str(binding.idempotency_key),
+                binding.policy_version,
+                AssuranceLevel.PASSKEY_VERIFIED.value,
+                "pending",
+                now_text,
+                expires_text,
+            ),
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO prepared_mutations "
+            "(id,admin_session_id,proposal_id,idempotency_key,owner_generation,"
+            "profile_version,session_version,access_mode,lan_origin_generation,"
+            "intent_commitment_key_id,intent_commitment_hmac,display_ciphertext,"
+            "display_nonce,wrapped_dek,root_key_id,state,grant_id,claim_id,provider_name,"
+            "receipt_id,created_at,expires_at,executed_at) "
+            "VALUES (?,?,?,?,?,?,?,?,NULL,?,?,?,?,?,?,'open',NULL,NULL,NULL,NULL,?,?,NULL)",
+            (
+                str(prepared_mutation_id),
+                str(principal.admin_session_id),
+                str(binding.proposal_id),
+                str(binding.idempotency_key),
+                principal.owner_generation,
+                principal.profile_version,
+                principal.session_version,
+                principal.access_mode,
+                "test-intent-commitment",
+                b"i" * 32,
+                b"display",
+                b"m" * 24,
+                b"e" * 48,
+                "test-display-root",
+                now_text,
+                expires_text,
+            ),
+        )
+
+
+def _assertion(
+    *,
+    private_key: ec.EllipticCurvePrivateKey,
+    challenge: bytes,
+    user_handle: bytes,
+    sign_count: int = 2,
+) -> PasskeyAssertionApi:
+    client_data_json = _json_bytes(
+        {
+            "type": "webauthn.get",
+            "challenge": _b64url(challenge),
+            "origin": _ORIGIN,
+            "crossOrigin": False,
+        }
+    )
+    authenticator_data = (
+        hashlib.sha256(_RP_ID.encode("ascii")).digest()
+        + bytes([0x05])
+        + sign_count.to_bytes(4, "big")
+    )
+    signature = private_key.sign(
+        authenticator_data + hashlib.sha256(client_data_json).digest(),
+        ec.ECDSA(hashes.SHA256()),
+    )
+    return PasskeyAssertionApi(
+        credential_id_b64=_b64(_CREDENTIAL_ID),
+        client_data_json_b64=_b64(client_data_json),
+        authenticator_data_b64=_b64(authenticator_data),
+        signature_b64=_b64(signature),
+        user_handle_b64=_b64(user_handle),
+    )
+
+
+def _registration_attestation(
+    *,
+    private_key: ec.EllipticCurvePrivateKey,
+    challenge: bytes,
+    credential_id: bytes,
+) -> PasskeyRegistrationApi:
+    client_data_json = _json_bytes(
+        {
+            "type": "webauthn.create",
+            "challenge": _b64url(challenge),
+            "origin": _ORIGIN,
+            "crossOrigin": False,
+        }
+    )
+    authenticator_data = (
+        hashlib.sha256(_RP_ID.encode("ascii")).digest()
+        + bytes([0x45])
+        + (0).to_bytes(4, "big")
+        + bytes(16)
+        + len(credential_id).to_bytes(2, "big")
+        + credential_id
+        + _cose_p256_public_key(private_key)
+    )
+    attestation_object = cbor2.dumps(
+        {
+            "fmt": "none",
+            "attStmt": {},
+            "authData": authenticator_data,
+        }
+    )
+    return PasskeyRegistrationApi(
+        credential_id_b64=_b64(credential_id),
+        client_data_json_b64=_b64(client_data_json),
+        attestation_object_b64=_b64(attestation_object),
+        transports=("internal",),
+    )
+
+
+async def test_production_passkey_login_issues_dpop_bound_session_and_rejects_replay(
+    migrated_database: Any,
+) -> None:
+    passkey_private_key = ec.generate_private_key(ec.SECP256R1())
+    proof_private_key = ec.generate_private_key(ec.SECP256R1())
+    household_id, subject_id = _seed_owner_and_passkey(
+        migrated_database.engine,
+        passkey_private_key,
+    )
+    factory = AsyncUnitOfWorkFactory(
+        migrated_database.engine,
+        owner_auth_repository_facades(),
+    )
+    service = ProductionOwnerPasskeyAuthService(
+        uow_factory=factory,
+        clock=_Clock(),
+        relying_party=WebAuthnRelyingParty(
+            rp_id=_RP_ID,
+            origin=_ORIGIN,
+            rp_name="Tuntun Owner Console",
+        ),
+        local_authentication=None,
+        binding_root=_BINDING_ROOT,
+        binding_key_id=_BINDING_KEY_ID,
+    )
+    try:
+        options = await service.create_passkey_options(PasskeyOptionsRequest())
+        payload = json.loads(base64.b64decode(options.public_key_options_json_b64))
+        challenge = _unb64url(str(payload["challenge"]))
+
+        request = PasskeyAssertionRequest(
+            assertion=_assertion(
+                private_key=passkey_private_key,
+                challenge=challenge,
+                user_handle=_user_handle(household_id, subject_id),
+            ),
+            proof_public_key_p256_jwk_b64=_proof_public_key_b64(proof_private_key),
+        )
+        session_result = await service.verify_passkey_assertion(request)
+
+        assert type(session_result) is LoopbackOrLanSessionView
+        session = session_result
+        assert session.access_mode == "loopback"
+        assert session.loopback_token is not None
+        assert session.proof_nonce is not None
+        assert session.csrf_token is None
+        with migrated_database.engine.connect() as connection:
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT count(*) FROM webauthn_challenges WHERE consumed_at IS NOT NULL"
+                ).scalar_one()
+                == 1
+            )
+            assert (
+                connection.exec_driver_sql("SELECT count(*) FROM admin_sessions").scalar_one()
+                == 1
+            )
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT count(*) FROM loopback_session_proofs"
+                ).scalar_one()
+                == 1
+            )
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT sign_count FROM webauthn_credentials WHERE id=?",
+                    (str(_uuid(9403)),),
+                ).scalar_one()
+                == 2
+            )
+
+        with pytest.raises(PermissionError, match="webauthn_challenge_not_open"):
+            await service.verify_passkey_assertion(request)
+    finally:
+        await factory.aclose()
+
+
+async def test_passkey_step_up_assertion_creates_locally_consumable_action_grant(
+    migrated_database: Any,
+) -> None:
+    passkey_private_key = ec.generate_private_key(ec.SECP256R1())
+    household_id, subject_id = _seed_owner_and_passkey(
+        migrated_database.engine,
+        passkey_private_key,
+    )
+    principal = _principal(household_id, subject_id)
+    prepared_mutation_id = _uuid(9466)
+    binding = _prepared_action_binding(
+        principal,
+        session_id=_uuid(9467),
+        idempotency_key=_uuid(9468),
+    )
+    _seed_prepared_action(
+        migrated_database.engine,
+        principal,
+        binding,
+        prepared_mutation_id=prepared_mutation_id,
+    )
+    factory = AsyncUnitOfWorkFactory(
+        migrated_database.engine,
+        owner_auth_repository_facades(),
+    )
+    service = ProductionOwnerPasskeyAuthService(
+        uow_factory=factory,
+        clock=_Clock(),
+        relying_party=WebAuthnRelyingParty(
+            rp_id=_RP_ID,
+            origin=_ORIGIN,
+            rp_name="Tuntun Owner Console",
+        ),
+        local_authentication=None,
+        binding_root=_BINDING_ROOT,
+        binding_key_id=_BINDING_KEY_ID,
+    )
+    local_auth = LocalAuthenticationService(
+        cast(Any, factory),
+        _Clock(),
+        ActionBindingVerifier(),
+        ActionParameterBindingVerifier(b"a" * 32, key_id="test-action-commitment"),
+        secret_root=b"s" * 32,
+        secret_key_id="test-local-auth-secret",
+        binding_root=_BINDING_ROOT,
+        binding_key_id=_BINDING_KEY_ID,
+    )
+    context = OwnerRequestContext(principal=principal)
+    try:
+        options = await service.create_passkey_options(
+            BoundActionRequest(
+                prepared_mutation_id=prepared_mutation_id,
+                idempotency_key=binding.idempotency_key,
+            ),
+            context,
+        )
+        payload = json.loads(base64.b64decode(options.public_key_options_json_b64))
+        challenge = _unb64url(str(payload["challenge"]))
+        step_up = await service.verify_passkey_assertion(
+            BoundPasskeyAssertionRequest(
+                prepared_mutation_id=prepared_mutation_id,
+                idempotency_key=binding.idempotency_key,
+                assertion=_assertion(
+                    private_key=passkey_private_key,
+                    challenge=challenge,
+                    user_handle=_user_handle(household_id, subject_id),
+                ),
+            ),
+            context,
+        )
+
+        async with factory() as uow:
+            auth = await local_auth.consume_in_uow(
+                cast(Any, uow),
+                step_up.step_up_grant_id,
+                binding,
+            )
+            await uow.commit()
+
+        assert auth.grant_id == step_up.step_up_grant_id
+        assert auth.binding == binding
+        assert auth.assurance is AssuranceLevel.PASSKEY_VERIFIED
+        assert auth.assurance_source == "passkey"
+    finally:
+        await factory.aclose()
+
+
+async def test_passkey_step_up_assertion_rejects_other_admin_session(
+    migrated_database: Any,
+) -> None:
+    passkey_private_key = ec.generate_private_key(ec.SECP256R1())
+    household_id, subject_id = _seed_owner_and_passkey(
+        migrated_database.engine,
+        passkey_private_key,
+    )
+    principal = _principal(household_id, subject_id)
+    other_principal = cast(
+        AdminSessionPrincipal,
+        principal.model_copy(update={"admin_session_id": _uuid(9481)}),
+    )
+    prepared_mutation_id = _uuid(9466)
+    binding = _prepared_action_binding(
+        principal,
+        session_id=_uuid(9467),
+        idempotency_key=_uuid(9468),
+    )
+    _seed_prepared_action(
+        migrated_database.engine,
+        principal,
+        binding,
+        prepared_mutation_id=prepared_mutation_id,
+    )
+    _seed_admin_session(migrated_database.engine, other_principal)
+    factory = AsyncUnitOfWorkFactory(
+        migrated_database.engine,
+        owner_auth_repository_facades(),
+    )
+    service = ProductionOwnerPasskeyAuthService(
+        uow_factory=factory,
+        clock=_Clock(),
+        relying_party=WebAuthnRelyingParty(
+            rp_id=_RP_ID,
+            origin=_ORIGIN,
+            rp_name="Tuntun Owner Console",
+        ),
+        local_authentication=None,
+        binding_root=_BINDING_ROOT,
+        binding_key_id=_BINDING_KEY_ID,
+    )
+    try:
+        options = await service.create_passkey_options(
+            BoundActionRequest(
+                prepared_mutation_id=prepared_mutation_id,
+                idempotency_key=binding.idempotency_key,
+            ),
+            OwnerRequestContext(principal=principal),
+        )
+        payload = json.loads(base64.b64decode(options.public_key_options_json_b64))
+        challenge = _unb64url(str(payload["challenge"]))
+
+        with pytest.raises(PermissionError):
+            await service.verify_passkey_assertion(
+                BoundPasskeyAssertionRequest(
+                    prepared_mutation_id=prepared_mutation_id,
+                    idempotency_key=binding.idempotency_key,
+                    assertion=_assertion(
+                        private_key=passkey_private_key,
+                        challenge=challenge,
+                        user_handle=_user_handle(household_id, subject_id),
+                    ),
+                ),
+                OwnerRequestContext(principal=other_principal),
+            )
+    finally:
+        await factory.aclose()
+
+
+async def test_passkey_registration_options_consume_action_bound_step_up_grant_once(
+    migrated_database: Any,
+) -> None:
+    passkey_private_key = ec.generate_private_key(ec.SECP256R1())
+    household_id, subject_id = _seed_owner_and_passkey(
+        migrated_database.engine,
+        passkey_private_key,
+    )
+    principal = _principal(household_id, subject_id)
+    idempotency_key = _uuid(9420)
+    grant_id = _uuid(9421)
+    _seed_admin_session_and_grant(
+        migrated_database.engine,
+        principal,
+        _credential_binding(
+            principal,
+            idempotency_key=idempotency_key,
+            session_id=_uuid(9422),
+        ),
+        grant_id=grant_id,
+    )
+    factory = AsyncUnitOfWorkFactory(
+        migrated_database.engine,
+        owner_auth_repository_facades(),
+    )
+    service = ProductionOwnerPasskeyAuthService(
+        uow_factory=factory,
+        clock=_Clock(),
+        relying_party=WebAuthnRelyingParty(
+            rp_id=_RP_ID,
+            origin=_ORIGIN,
+            rp_name="Tuntun Owner Console",
+        ),
+        local_authentication=None,
+        binding_root=_BINDING_ROOT,
+        binding_key_id=_BINDING_KEY_ID,
+    )
+    request = PasskeyRegistrationOptionsRequest(
+        idempotency_key=idempotency_key,
+        step_up_grant_id=grant_id,
+        capability="owner_admin",
+    )
+    context = OwnerRequestContext(principal=principal)
+    try:
+        options = await service.create_passkey_registration_options(request, context)
+        payload = json.loads(base64.b64decode(options.public_key_options_json_b64))
+        challenge = str(payload["challenge"])
+
+        assert options.public_key_options_json_b64
+        with migrated_database.engine.connect() as connection:
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT count(*) FROM webauthn_challenges "
+                    "WHERE purpose='registration' AND consumed_at IS NULL"
+                ).scalar_one()
+                == 1
+            )
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT consumed_at FROM authentication_grants WHERE id=?",
+                    (str(grant_id),),
+                ).scalar_one()
+                == utc_storage(_NOW)
+            )
+
+        with pytest.raises(PermissionError, match="auth_grant_already_consumed"):
+            await service.create_passkey_registration_options(request, context)
+        with pytest.raises(PermissionError, match="webauthn_registration_binding_mismatch"):
+            await service.verify_passkey_registration(
+                PasskeyRegistrationRequest(
+                    idempotency_key=idempotency_key,
+                    step_up_grant_id=_uuid(9422),
+                    attestation=PasskeyRegistrationApi(
+                        credential_id_b64=_b64(b"registration-credential"),
+                        client_data_json_b64=_b64(
+                            _json_bytes(
+                                {
+                                    "type": "webauthn.create",
+                                    "challenge": challenge,
+                                    "origin": _ORIGIN,
+                                    "crossOrigin": False,
+                                }
+                            )
+                        ),
+                        attestation_object_b64=_b64(b"not-cbor"),
+                        transports=("internal",),
+                    ),
+                ),
+                context,
+            )
+    finally:
+        await factory.aclose()
+
+
+async def test_passkey_registration_verify_rejects_other_admin_session(
+    migrated_database: Any,
+) -> None:
+    passkey_private_key = ec.generate_private_key(ec.SECP256R1())
+    household_id, subject_id = _seed_owner_and_passkey(
+        migrated_database.engine,
+        passkey_private_key,
+    )
+    principal = _principal(household_id, subject_id)
+    other_principal = cast(
+        AdminSessionPrincipal,
+        principal.model_copy(update={"admin_session_id": _uuid(9482)}),
+    )
+    idempotency_key = _uuid(9420)
+    grant_id = _uuid(9421)
+    _seed_admin_session_and_grant(
+        migrated_database.engine,
+        principal,
+        _credential_binding(
+            principal,
+            idempotency_key=idempotency_key,
+            session_id=_uuid(9422),
+        ),
+        grant_id=grant_id,
+    )
+    _seed_admin_session(migrated_database.engine, other_principal)
+    factory = AsyncUnitOfWorkFactory(
+        migrated_database.engine,
+        owner_auth_repository_facades(),
+    )
+    service = ProductionOwnerPasskeyAuthService(
+        uow_factory=factory,
+        clock=_Clock(),
+        relying_party=WebAuthnRelyingParty(
+            rp_id=_RP_ID,
+            origin=_ORIGIN,
+            rp_name="Tuntun Owner Console",
+        ),
+        local_authentication=None,
+        binding_root=_BINDING_ROOT,
+        binding_key_id=_BINDING_KEY_ID,
+    )
+    try:
+        options = await service.create_passkey_registration_options(
+            PasskeyRegistrationOptionsRequest(
+                idempotency_key=idempotency_key,
+                step_up_grant_id=grant_id,
+                capability="owner_admin",
+            ),
+            OwnerRequestContext(principal=principal),
+        )
+        payload = json.loads(base64.b64decode(options.public_key_options_json_b64))
+        challenge = _unb64url(str(payload["challenge"]))
+
+        with pytest.raises(PermissionError, match="webauthn_registration_binding_mismatch"):
+            await service.verify_passkey_registration(
+                PasskeyRegistrationRequest(
+                    idempotency_key=idempotency_key,
+                    step_up_grant_id=grant_id,
+                    attestation=_registration_attestation(
+                        private_key=ec.generate_private_key(ec.SECP256R1()),
+                        challenge=challenge,
+                        credential_id=b"registration-other-session",
+                    ),
+                ),
+                OwnerRequestContext(principal=other_principal),
+            )
+    finally:
+        await factory.aclose()
+
+
+async def test_passkey_registration_options_reject_mismatched_step_up_grant_binding(
+    migrated_database: Any,
+) -> None:
+    passkey_private_key = ec.generate_private_key(ec.SECP256R1())
+    household_id, subject_id = _seed_owner_and_passkey(
+        migrated_database.engine,
+        passkey_private_key,
+    )
+    principal = _principal(household_id, subject_id)
+    idempotency_key = _uuid(9430)
+    grant_id = _uuid(9431)
+    _seed_admin_session_and_grant(
+        migrated_database.engine,
+        principal,
+        _credential_binding(
+            principal,
+            idempotency_key=idempotency_key,
+            action_name="credential.passkey.revoke",
+            resource_id=_uuid(9403),
+        ),
+        grant_id=grant_id,
+    )
+    factory = AsyncUnitOfWorkFactory(
+        migrated_database.engine,
+        owner_auth_repository_facades(),
+    )
+    service = ProductionOwnerPasskeyAuthService(
+        uow_factory=factory,
+        clock=_Clock(),
+        relying_party=WebAuthnRelyingParty(
+            rp_id=_RP_ID,
+            origin=_ORIGIN,
+            rp_name="Tuntun Owner Console",
+        ),
+        local_authentication=None,
+        binding_root=_BINDING_ROOT,
+        binding_key_id=_BINDING_KEY_ID,
+    )
+    try:
+        with pytest.raises(PermissionError, match="auth_grant_binding_mismatch"):
+            await service.create_passkey_registration_options(
+                PasskeyRegistrationOptionsRequest(
+                    idempotency_key=idempotency_key,
+                    step_up_grant_id=grant_id,
+                    capability="owner_admin",
+                ),
+                OwnerRequestContext(principal=principal),
+            )
+        with migrated_database.engine.connect() as connection:
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT count(*) FROM webauthn_challenges WHERE purpose='registration'"
+                ).scalar_one()
+                == 0
+            )
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT consumed_at FROM authentication_grants WHERE id=?",
+                    (str(grant_id),),
+                ).scalar_one()
+                is None
+            )
+    finally:
+        await factory.aclose()
+
+
+async def test_passkey_registration_options_rechecks_limit_before_consuming_grant(
+    migrated_database: Any,
+) -> None:
+    passkey_private_key = ec.generate_private_key(ec.SECP256R1())
+    household_id, subject_id = _seed_owner_and_passkey(
+        migrated_database.engine,
+        passkey_private_key,
+    )
+    principal = _principal(household_id, subject_id)
+    idempotency_key = _uuid(9470)
+    grant_id = _uuid(9471)
+    _seed_admin_session_and_grant(
+        migrated_database.engine,
+        principal,
+        _credential_binding(
+            principal,
+            idempotency_key=idempotency_key,
+            session_id=_uuid(9472),
+        ),
+        grant_id=grant_id,
+    )
+    factory = AsyncUnitOfWorkFactory(
+        migrated_database.engine,
+        owner_auth_repository_facades(),
+    )
+    service = ProductionOwnerPasskeyAuthService(
+        uow_factory=factory,
+        clock=_Clock(),
+        relying_party=WebAuthnRelyingParty(
+            rp_id=_RP_ID,
+            origin=_ORIGIN,
+            rp_name="Tuntun Owner Console",
+        ),
+        local_authentication=None,
+        binding_root=_BINDING_ROOT,
+        binding_key_id=_BINDING_KEY_ID,
+    )
+    service._verifier = _RegistrationOptionsRace(  # noqa: SLF001
+        service._verifier,  # noqa: SLF001
+        migrated_database.engine,
+        passkey_private_key,
+        household_id=household_id,
+        subject_id=subject_id,
+    )
+    try:
+        with pytest.raises(PermissionError, match="passkey_limit_reached"):
+            await service.create_passkey_registration_options(
+                PasskeyRegistrationOptionsRequest(
+                    idempotency_key=idempotency_key,
+                    step_up_grant_id=grant_id,
+                    capability="owner_admin",
+                ),
+                OwnerRequestContext(principal=principal),
+            )
+        with migrated_database.engine.connect() as connection:
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT count(*) FROM webauthn_challenges WHERE purpose='registration'"
+                ).scalar_one()
+                == 0
+            )
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT consumed_at FROM authentication_grants WHERE id=?",
+                    (str(grant_id),),
+                ).scalar_one()
+                is None
+            )
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT count(*) FROM webauthn_credentials WHERE household_id=? "
+                    "AND subject_id=? AND revoked_at IS NULL",
+                    (str(household_id), str(subject_id)),
+                ).scalar_one()
+                == 32
+            )
+    finally:
+        await factory.aclose()
+
+
+async def test_passkey_revoke_consumes_action_bound_step_up_grant_once(
+    migrated_database: Any,
+) -> None:
+    passkey_private_key = ec.generate_private_key(ec.SECP256R1())
+    household_id, subject_id = _seed_owner_and_passkey(
+        migrated_database.engine,
+        passkey_private_key,
+    )
+    principal = _principal(household_id, subject_id)
+    credential_id = _uuid(9403)
+    idempotency_key = _uuid(9440)
+    grant_id = _uuid(9441)
+    _seed_admin_session_and_grant(
+        migrated_database.engine,
+        principal,
+        _credential_binding(
+            principal,
+            idempotency_key=idempotency_key,
+            action_name="credential.passkey.revoke",
+            resource_id=credential_id,
+            session_id=_uuid(9442),
+        ),
+        grant_id=grant_id,
+    )
+    factory = AsyncUnitOfWorkFactory(
+        migrated_database.engine,
+        owner_auth_repository_facades(),
+    )
+    service = ProductionOwnerPasskeyAuthService(
+        uow_factory=factory,
+        clock=_Clock(),
+        relying_party=WebAuthnRelyingParty(
+            rp_id=_RP_ID,
+            origin=_ORIGIN,
+            rp_name="Tuntun Owner Console",
+        ),
+        local_authentication=None,
+        binding_root=_BINDING_ROOT,
+        binding_key_id=_BINDING_KEY_ID,
+    )
+    request = BoundMutationRequest(
+        idempotency_key=idempotency_key,
+        step_up_grant_id=grant_id,
+    )
+    try:
+        await service.revoke_passkey(
+            credential_id,
+            request,
+            OwnerRequestContext(principal=principal),
+        )
+
+        with migrated_database.engine.connect() as connection:
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT consumed_at FROM authentication_grants WHERE id=?",
+                    (str(grant_id),),
+                ).scalar_one()
+                == utc_storage(_NOW)
+            )
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT revoked_at FROM webauthn_credentials WHERE id=?",
+                    (str(credential_id),),
+                ).scalar_one()
+                == utc_storage(_NOW)
+            )
+        with pytest.raises(PermissionError, match="auth_grant_already_consumed"):
+            await service.revoke_passkey(
+                credential_id,
+                request,
+                OwnerRequestContext(principal=principal),
+            )
+    finally:
+        await factory.aclose()
+
+
+async def test_passkey_revoke_rejects_mismatched_step_up_grant_binding(
+    migrated_database: Any,
+) -> None:
+    passkey_private_key = ec.generate_private_key(ec.SECP256R1())
+    household_id, subject_id = _seed_owner_and_passkey(
+        migrated_database.engine,
+        passkey_private_key,
+    )
+    principal = _principal(household_id, subject_id)
+    credential_id = _uuid(9403)
+    idempotency_key = _uuid(9450)
+    grant_id = _uuid(9451)
+    _seed_admin_session_and_grant(
+        migrated_database.engine,
+        principal,
+        _credential_binding(principal, idempotency_key=idempotency_key),
+        grant_id=grant_id,
+    )
+    factory = AsyncUnitOfWorkFactory(
+        migrated_database.engine,
+        owner_auth_repository_facades(),
+    )
+    service = ProductionOwnerPasskeyAuthService(
+        uow_factory=factory,
+        clock=_Clock(),
+        relying_party=WebAuthnRelyingParty(
+            rp_id=_RP_ID,
+            origin=_ORIGIN,
+            rp_name="Tuntun Owner Console",
+        ),
+        local_authentication=None,
+        binding_root=_BINDING_ROOT,
+        binding_key_id=_BINDING_KEY_ID,
+    )
+    try:
+        with pytest.raises(PermissionError, match="auth_grant_binding_mismatch"):
+            await service.revoke_passkey(
+                credential_id,
+                BoundMutationRequest(
+                    idempotency_key=idempotency_key,
+                    step_up_grant_id=grant_id,
+                ),
+                OwnerRequestContext(principal=principal),
+            )
+        with migrated_database.engine.connect() as connection:
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT consumed_at FROM authentication_grants WHERE id=?",
+                    (str(grant_id),),
+                ).scalar_one()
+                is None
+            )
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT revoked_at FROM webauthn_credentials WHERE id=?",
+                    (str(credential_id),),
+                ).scalar_one()
+                is None
+            )
+    finally:
+        await factory.aclose()

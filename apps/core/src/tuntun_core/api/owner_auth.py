@@ -2,16 +2,27 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Final, Literal, NoReturn, Protocol
+from uuid import UUID
 
 from fastapi import HTTPException, Request
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from tuntun_contracts.policy import AdminSessionPrincipal
 from tuntun_core.api.auth_dtos import (
+    BoundActionRequest,
+    BoundPasskeyAssertionRequest,
+    CredentialStatusView,
     LoopbackOrLanSessionView,
+    OneTimeRecoveryCodesView,
     PasskeyAssertionRequest,
     PasskeyOptionsRequest,
     PasskeyOptionsView,
+    PasskeyRegistrationOptionsRequest,
+    PasskeyRegistrationRequest,
+    PasskeyView,
+    PinChallengeRequest,
+    PinSetRequest,
 )
+from tuntun_core.api.dtos import BoundMutationRequest, StepUpGrantView
 
 type OwnerAccessMode = Literal["loopback", "lan_https"]
 
@@ -193,11 +204,81 @@ class OwnerLoginPort(Protocol):
         """Verify passkey assertion and issue a loopback owner session."""
 
 
+class OwnerStepUpPort(Protocol):
+    async def confirm(
+        self,
+        request: BoundActionRequest,
+        context: OwnerRequestContext,
+    ) -> StepUpGrantView:
+        """Issue a short action-bound confirmation grant."""
+
+    async def verify_pin(
+        self,
+        request: PinChallengeRequest,
+        context: OwnerRequestContext,
+    ) -> StepUpGrantView:
+        """Verify the owner PIN and issue a short action-bound grant."""
+
+    async def create_passkey_options(
+        self,
+        request: BoundActionRequest,
+        context: OwnerRequestContext,
+    ) -> PasskeyOptionsView:
+        """Create action-bound passkey assertion options for step-up."""
+
+    async def verify_passkey_assertion(
+        self,
+        request: BoundPasskeyAssertionRequest,
+        context: OwnerRequestContext,
+    ) -> StepUpGrantView:
+        """Verify an action-bound passkey assertion and issue a short grant."""
+
+
+class OwnerCredentialPort(Protocol):
+    async def create_passkey_registration_options(
+        self,
+        request: PasskeyRegistrationOptionsRequest,
+        context: OwnerRequestContext,
+    ) -> PasskeyOptionsView:
+        """Create passkey registration options for the authenticated owner."""
+
+    async def verify_passkey_registration(
+        self,
+        request: PasskeyRegistrationRequest,
+        context: OwnerRequestContext,
+    ) -> PasskeyView:
+        """Verify and persist a new bound passkey."""
+
+    async def revoke_passkey(
+        self,
+        credential_id: UUID,
+        request: BoundMutationRequest,
+        context: OwnerRequestContext,
+    ) -> None:
+        """Revoke a bound passkey after action-bound step-up."""
+
+    async def set_pin(
+        self,
+        request: PinSetRequest,
+        context: OwnerRequestContext,
+    ) -> CredentialStatusView:
+        """Set or rotate the local recovery PIN after passkey step-up."""
+
+    async def rotate_recovery_codes(
+        self,
+        request: BoundMutationRequest,
+        context: OwnerRequestContext,
+    ) -> OneTimeRecoveryCodesView:
+        """Rotate one-time recovery codes after passkey step-up."""
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class OwnerAuthPorts:
     login: OwnerLoginPort | None
     loopback_proofs: LoopbackProofVerifierPort | None
     sessions: OwnerSessionAuthorityPort | None
+    step_up: OwnerStepUpPort | None = None
+    credentials: OwnerCredentialPort | None = None
 
 
 def validate_loopback_token_text(value: str) -> None:
@@ -385,10 +466,12 @@ __all__ = (
     "LoopbackProofVerifierPort",
     "OwnerAccessMode",
     "OwnerAuthPorts",
+    "OwnerCredentialPort",
     "OwnerLoginPort",
     "OwnerProofNonceMiddleware",
     "OwnerRequestContext",
     "OwnerSessionAuthorityPort",
+    "OwnerStepUpPort",
     "dpop_proof_from_request",
     "loopback_token_from_request",
     "owner_auth_ports_from_request",

@@ -1,0 +1,1338 @@
+from __future__ import annotations
+
+import base64
+import binascii
+import hashlib
+import hmac
+import json
+import secrets
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Any, Protocol, cast
+from uuid import UUID, uuid4
+
+from sqlalchemy.exc import IntegrityError
+from tuntun_contracts.actions import ActionBinding
+from tuntun_contracts.base import Commitment, canonical_bytes, parse_contract_json
+from tuntun_contracts.policy import (
+    AdminSessionPrincipal,
+    AssuranceLevel,
+    AuthenticationRequest,
+    AuthenticationResponse,
+)
+from tuntun_core.api.auth_dtos import (
+    BoundActionRequest,
+    BoundPasskeyAssertionRequest,
+    CredentialStatusView,
+    LoopbackOrLanSessionView,
+    OneTimeRecoveryCodesView,
+    PasskeyAssertionRequest,
+    PasskeyListView,
+    PasskeyOptionsRequest,
+    PasskeyOptionsView,
+    PasskeyRegistrationOptionsRequest,
+    PasskeyRegistrationRequest,
+    PasskeyView,
+    PinChallengeRequest,
+    PinSetRequest,
+)
+from tuntun_core.api.dtos import BoundMutationRequest, StepUpGrantView
+from tuntun_core.api.owner_auth import (
+    LoopbackProofRequest,
+    LoopbackProofVerification,
+    OwnerRequestContext,
+)
+from tuntun_core.services.auth.dpop import LoopbackDpopRejected, LoopbackDpopVerifier
+from tuntun_core.services.auth.local import LocalAuthenticationService
+from tuntun_core.services.auth.persistence import (
+    WebAuthnChallengeRecord,
+    WebAuthnCredentialRecord,
+)
+from tuntun_core.services.auth.webauthn import (
+    StoredWebAuthnCredential,
+    WebAuthnCeremonyRejected,
+    WebAuthnCeremonyVerifier,
+    WebAuthnRelyingParty,
+)
+from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
+from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
+
+_CEREMONY_SECONDS = 120
+_LOOPBACK_IDLE_SECONDS = 15 * 60
+_LOOPBACK_ABSOLUTE_SECONDS = 8 * 60 * 60
+_TOKEN_BYTES = 48
+_NONCE_BYTES = 48
+_USER_HANDLE_BYTES = 32
+_MAX_PASSKEYS_PER_SUBJECT = 32
+
+
+class _Clock(Protocol):
+    def now(self) -> datetime: ...
+
+
+class _UowFactory(Protocol):
+    def __call__(self) -> Any: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _CurrentOwner:
+    household_id: UUID
+    subject_id: UUID
+    owner_generation: int
+    profile_version: int
+
+
+@dataclass(frozen=True, slots=True)
+class _CredentialStepUpGrant:
+    grant_id: UUID
+    household_id: UUID
+    subject_id: UUID
+    binding: ActionBinding
+    binding_hmac_key_id: str
+    binding_hmac: bytes
+    assurance: str
+    assurance_source: str
+    subject_authority_generation: int
+    expires_at: datetime
+    consumed_at: datetime | None
+
+
+class ProductionOwnerPasskeyAuthService:
+    """Concrete owner auth ports backed by platform WebAuthn and SQLCipher state."""
+
+    def __init__(
+        self,
+        *,
+        uow_factory: _UowFactory,
+        clock: _Clock,
+        relying_party: WebAuthnRelyingParty,
+        local_authentication: LocalAuthenticationService | None = None,
+        binding_root: bytes,
+        binding_key_id: str,
+    ) -> None:
+        if not callable(uow_factory):
+            raise TypeError("uow_factory must be callable")
+        if not callable(getattr(clock, "now", None)):
+            raise TypeError("clock must provide now")
+        if type(relying_party) is not WebAuthnRelyingParty:
+            raise TypeError("relying_party must be WebAuthnRelyingParty")
+        if type(binding_root) is not bytes or len(binding_root) != 32:
+            raise ValueError("binding root must be 32 bytes")
+        if type(binding_key_id) is not str or not 1 <= len(binding_key_id) <= 128:
+            raise ValueError("binding key id must be bounded")
+        self._uow_factory = uow_factory
+        self._clock = clock
+        self._rp = relying_party
+        self._verifier = WebAuthnCeremonyVerifier(relying_party)
+        self._local_authentication = local_authentication
+        self._binding_root = binding_root
+        self._binding_key_id = binding_key_id
+
+    async def _create_login_passkey_options(
+        self,
+        request: PasskeyOptionsRequest,
+    ) -> PasskeyOptionsView:
+        if type(request) is not PasskeyOptionsRequest:
+            raise TypeError("passkey options request must be exact")
+        now = _aware_now(self._clock)
+        owner = await self._load_single_current_owner(now)
+        challenge = secrets.token_bytes(32)
+        options = self._verifier.authentication_options(challenge=challenge)
+        record = WebAuthnChallengeRecord(
+            id=uuid4(),
+            purpose="login",
+            challenge_sha256=hashlib.sha256(challenge).digest(),
+            public_key_options_json=options.public_key_options_json.encode("utf-8"),
+            household_id=owner.household_id,
+            subject_id=None,
+            credential_id=None,
+            prepared_mutation_id=None,
+            auth_grant_id=None,
+            admin_session_id=None,
+            idempotency_key=None,
+            access_mode="loopback",
+            rp_id=self._rp.rp_id,
+            origin=self._rp.origin,
+            capability="owner_admin",
+            owner_generation=owner.owner_generation,
+            profile_version=owner.profile_version,
+            session_version=None,
+            issued_at=now,
+            expires_at=now + timedelta(seconds=_CEREMONY_SECONDS),
+            consumed_at=None,
+        )
+        async with self._uow_factory() as uow:
+            await uow.webauthn_challenges.insert_in_uow(record)
+            await uow.commit()
+        return PasskeyOptionsView(
+            public_key_options_json_b64=_b64(record.public_key_options_json),
+            expires_at=record.expires_at,
+        )
+
+    async def _verify_login_passkey_assertion(
+        self,
+        request: PasskeyAssertionRequest,
+    ) -> LoopbackOrLanSessionView:
+        if type(request) is not PasskeyAssertionRequest:
+            raise TypeError("passkey assertion request must be exact")
+        proof_key = _decode_proof_key(request.proof_public_key_p256_jwk_b64)
+        challenge = _challenge_from_client_data_b64(request.assertion.client_data_json_b64)
+        challenge_hash = hashlib.sha256(challenge).digest()
+        credential_hash = _credential_hash(request.assertion.credential_id_b64)
+        now = _aware_now(self._clock)
+        async with self._uow_factory() as uow:
+            challenge_record = await uow.webauthn_challenges.find_open_by_challenge_hash_in_uow(
+                "login",
+                challenge_hash,
+                now=now,
+            )
+            credential = await uow.webauthn_credentials.find_active_by_credential_id_hash_in_uow(
+                credential_hash,
+                now=now,
+            )
+            await uow.rollback()
+        self._require_login_binding(challenge_record, credential)
+        verified = self._verify_assertion(request.assertion, challenge, credential)
+        now = _aware_now(self._clock)
+        async with self._uow_factory() as uow:
+            await uow.run_sync(lambda tx: _require_current_owner_credential(tx, credential, now))
+            consumed = await uow.webauthn_challenges.consume_by_challenge_hash_in_uow(
+                "login",
+                challenge_hash,
+                now=now,
+            )
+            self._require_same_challenge(consumed, challenge_record)
+            await uow.webauthn_credentials.update_sign_count_in_uow(
+                credential.id,
+                current_sign_count=credential.sign_count,
+                new_sign_count=verified.new_sign_count,
+                now=now,
+            )
+            principal = AdminSessionPrincipal(
+                admin_session_id=uuid4(),
+                household_id=credential.household_id,
+                subject_id=credential.subject_id,
+                owner_generation=credential.owner_generation,
+                profile_version=credential.profile_version,
+                session_version=1,
+                access_mode="loopback",
+                authenticated_at=now,
+                idle_expires_at=now + timedelta(seconds=_LOOPBACK_IDLE_SECONDS),
+                absolute_expires_at=now + timedelta(seconds=_LOOPBACK_ABSOLUTE_SECONDS),
+            )
+            await uow.admin_sessions.insert_in_uow(principal, None)
+            token = "tkn_" + secrets.token_urlsafe(_TOKEN_BYTES)
+            nonce = "nonce_" + secrets.token_urlsafe(_NONCE_BYTES)
+            await uow.run_sync(
+                lambda tx: _insert_loopback_proof(
+                    tx,
+                    principal.admin_session_id,
+                    token,
+                    nonce,
+                    proof_key,
+                    now,
+                )
+            )
+            await uow.commit()
+        return LoopbackOrLanSessionView(
+            access_mode="loopback",
+            loopback_token=token,
+            proof_nonce=nonce,
+            csrf_token=None,
+            idle_expires_at=principal.idle_expires_at,
+            absolute_expires_at=principal.absolute_expires_at,
+        )
+
+    async def verify_once(self, request: LoopbackProofRequest) -> LoopbackProofVerification:
+        now = _aware_now(self._clock)
+        token_hash = hashlib.sha256(request.token.encode("ascii")).digest()
+        async with self._uow_factory() as uow:
+            session = await uow.run_sync(lambda tx: _load_loopback_proof(tx, token_hash, now))
+            verifier = LoopbackDpopVerifier(
+                proof_public_key_p256_jwk_json=session["proof_public_key_p256_jwk_json"]
+            )
+            try:
+                verified = verifier.verify(
+                    request,
+                    expected_nonce_sha256=session["current_nonce_sha256"],
+                    now=now,
+                )
+            except LoopbackDpopRejected as error:
+                raise PermissionError("loopback_dpop_rejected") from error
+            next_nonce = "nonce_" + secrets.token_urlsafe(_NONCE_BYTES)
+            await uow.run_sync(
+                lambda tx: _rotate_loopback_nonce(
+                    tx,
+                    token_hash=verified.token_sha256,
+                    current_nonce_sha256=session["current_nonce_sha256"],
+                    next_nonce=next_nonce,
+                    jti_sha256=verified.jti_sha256,
+                    now=now,
+                    expires_at=session["absolute_expires_at"],
+                )
+            )
+            principal = await uow.admin_sessions.require_principal_in_uow(
+                session["principal"],
+                now,
+            )
+            await uow.commit()
+        return LoopbackProofVerification(principal=principal, next_nonce=next_nonce)
+
+    async def require_current_loopback_principal(
+        self,
+        principal: AdminSessionPrincipal,
+    ) -> AdminSessionPrincipal:
+        now = _aware_now(self._clock)
+        async with self._uow_factory() as uow:
+            current = cast(
+                AdminSessionPrincipal,
+                await uow.admin_sessions.require_principal_in_uow(principal, now),
+            )
+            await uow.commit()
+            return current
+
+    async def revoke_loopback_token(self, token: str) -> None:
+        now = _aware_now(self._clock)
+        token_hash = hashlib.sha256(token.encode("ascii")).digest()
+        async with self._uow_factory() as uow:
+            admin_session_id = await uow.run_sync(
+                lambda tx: _revoke_loopback_proof(tx, token_hash, now)
+            )
+            await uow.admin_sessions.revoke_in_uow(admin_session_id, now)
+            await uow.commit()
+
+    async def create_passkey_options(
+        self,
+        request: PasskeyOptionsRequest | BoundActionRequest,
+        context: OwnerRequestContext | None = None,
+    ) -> PasskeyOptionsView:
+        if type(request) is PasskeyOptionsRequest and context is None:
+            return await self._create_login_passkey_options(request)
+        if type(request) is not BoundActionRequest:
+            raise TypeError("bound action request must be exact")
+        if context is None:
+            raise TypeError("owner request context is required")
+        _require_context(context)
+        now = _aware_now(self._clock)
+        async with self._uow_factory() as uow:
+            await uow.admin_sessions.require_principal_in_uow(context.principal, now)
+            prepared = await uow.prepared_mutations.require_for_session(
+                request.prepared_mutation_id,
+                context.principal.admin_session_id,
+                request.idempotency_key,
+                now=now,
+            )
+            credentials = await uow.webauthn_credentials.list_active_for_subject_in_uow(
+                context.principal.household_id,
+                context.principal.subject_id,
+                now=now,
+            )
+            await uow.rollback()
+        if not credentials:
+            raise PermissionError("webauthn_credential_not_active")
+        credential_ids = tuple(credential.credential_id_bytes for credential in credentials)
+        challenge = secrets.token_bytes(32)
+        options = self._verifier.authentication_options(
+            challenge=challenge,
+            allow_credential_ids=credential_ids,
+        )
+        record = WebAuthnChallengeRecord(
+            id=uuid4(),
+            purpose="step_up",
+            challenge_sha256=hashlib.sha256(challenge).digest(),
+            public_key_options_json=options.public_key_options_json.encode("utf-8"),
+            household_id=context.principal.household_id,
+            subject_id=context.principal.subject_id,
+            credential_id=None,
+            prepared_mutation_id=prepared.id,
+            auth_grant_id=None,
+            admin_session_id=context.principal.admin_session_id,
+            idempotency_key=prepared.idempotency_key,
+            access_mode=context.principal.access_mode,
+            rp_id=self._rp.rp_id,
+            origin=self._rp.origin,
+            capability="owner_admin",
+            owner_generation=context.principal.owner_generation,
+            profile_version=context.principal.profile_version,
+            session_version=context.principal.session_version,
+            issued_at=now,
+            expires_at=now + timedelta(seconds=_CEREMONY_SECONDS),
+            consumed_at=None,
+        )
+        async with self._uow_factory() as uow:
+            await uow.webauthn_challenges.insert_in_uow(record)
+            await uow.commit()
+        return PasskeyOptionsView(
+            public_key_options_json_b64=_b64(record.public_key_options_json),
+            expires_at=record.expires_at,
+        )
+
+    async def verify_passkey_assertion(
+        self,
+        request: PasskeyAssertionRequest | BoundPasskeyAssertionRequest,
+        context: OwnerRequestContext | None = None,
+    ) -> LoopbackOrLanSessionView | StepUpGrantView:
+        if type(request) is PasskeyAssertionRequest and context is None:
+            return await self._verify_login_passkey_assertion(request)
+        if type(request) is not BoundPasskeyAssertionRequest:
+            raise TypeError("bound passkey assertion request must be exact")
+        if context is None:
+            raise TypeError("owner request context is required")
+        _require_context(context)
+        challenge = _challenge_from_client_data_b64(request.assertion.client_data_json_b64)
+        challenge_hash = hashlib.sha256(challenge).digest()
+        credential_hash = _credential_hash(request.assertion.credential_id_b64)
+        now = _aware_now(self._clock)
+        async with self._uow_factory() as uow:
+            challenge_record = await uow.webauthn_challenges.find_open_by_challenge_hash_in_uow(
+                "step_up",
+                challenge_hash,
+                now=now,
+            )
+            credential = await uow.webauthn_credentials.find_active_by_credential_id_hash_in_uow(
+                credential_hash,
+                now=now,
+            )
+            binding = await uow.run_sync(
+                lambda tx: _binding_for_prepared(
+                    tx,
+                    challenge_record.prepared_mutation_id,
+                    context,
+                    request.idempotency_key,
+                )
+            )
+            await uow.rollback()
+        self._require_step_up_binding(challenge_record, credential, context, request)
+        verified = self._verify_assertion(request.assertion, challenge, credential)
+        now = _aware_now(self._clock)
+        grant_id = uuid4()
+        auth_challenge_id = uuid4()
+        async with self._uow_factory() as uow:
+            await uow.admin_sessions.require_principal_in_uow(context.principal, now)
+            await uow.run_sync(lambda tx: _require_current_owner_credential(tx, credential, now))
+            consumed = await uow.webauthn_challenges.consume_by_challenge_hash_in_uow(
+                "step_up",
+                challenge_hash,
+                now=now,
+            )
+            self._require_same_challenge(consumed, challenge_record)
+            await uow.webauthn_credentials.update_sign_count_in_uow(
+                credential.id,
+                current_sign_count=credential.sign_count,
+                new_sign_count=verified.new_sign_count,
+                now=now,
+            )
+            await uow.run_sync(
+                lambda tx: _insert_passkey_grant(
+                    tx,
+                    challenge_id=auth_challenge_id,
+                    grant_id=grant_id,
+                    household_id=context.principal.household_id,
+                    subject_id=context.principal.subject_id,
+                    binding=binding,
+                    binding_key_id=self._binding_key_id,
+                    binding_hmac=_binding_hmac(self._binding_root, binding),
+                    now=now,
+                )
+            )
+            await uow.commit()
+        return StepUpGrantView(
+            step_up_grant_id=grant_id,
+            expires_at=now + timedelta(seconds=_CEREMONY_SECONDS),
+        )
+
+    async def confirm(
+        self,
+        request: BoundActionRequest,
+        context: OwnerRequestContext,
+    ) -> StepUpGrantView:
+        if self._local_authentication is None:
+            raise PermissionError("confirmation_unavailable")
+        _require_context(context)
+        now = _aware_now(self._clock)
+        async with self._uow_factory() as uow:
+            await uow.admin_sessions.require_principal_in_uow(context.principal, now)
+            binding = await uow.run_sync(
+                lambda tx: _binding_for_prepared(
+                    tx,
+                    request.prepared_mutation_id,
+                    context,
+                    request.idempotency_key,
+                )
+            )
+            await uow.rollback()
+        challenge = await self._local_authentication.start(
+            AuthenticationRequest(
+                subject_id=context.principal.subject_id,
+                binding=binding,
+                requested_assurance=AssuranceLevel.CONFIRMED,
+            )
+        )
+        grant = await self._local_authentication.verify(
+            AuthenticationResponse(
+                challenge_id=challenge.challenge_id,
+                response="CONFIRM",
+                occurred_at=now,
+            )
+        )
+        return StepUpGrantView(step_up_grant_id=grant.grant_id, expires_at=grant.expires_at)
+
+    async def verify_pin(
+        self,
+        request: PinChallengeRequest,
+        context: OwnerRequestContext,
+    ) -> StepUpGrantView:
+        del request, context
+        raise PermissionError("pin_step_up_unavailable")
+
+    async def create_passkey_registration_options(
+        self,
+        request: PasskeyRegistrationOptionsRequest,
+        context: OwnerRequestContext,
+    ) -> PasskeyOptionsView:
+        if type(request) is not PasskeyRegistrationOptionsRequest:
+            raise TypeError("passkey registration options request must be exact")
+        _require_context(context)
+        if request.step_up_grant_id is None:
+            raise PermissionError("passkey_registration_step_up_required")
+        now = _aware_now(self._clock)
+        async with self._uow_factory() as uow:
+            await uow.admin_sessions.require_principal_in_uow(context.principal, now)
+            existing = await uow.webauthn_credentials.list_active_for_subject_in_uow(
+                context.principal.household_id,
+                context.principal.subject_id,
+                now=now,
+            )
+            if len(existing) >= _MAX_PASSKEYS_PER_SUBJECT:
+                raise PermissionError("passkey_limit_reached")
+            await uow.rollback()
+        user_handle = _user_handle(context.principal)
+        challenge = secrets.token_bytes(32)
+        options = self._verifier.registration_options(
+            challenge=challenge,
+            user_handle=user_handle,
+            user_name=str(context.principal.subject_id),
+            user_display_name="Tuntun Owner",
+            exclude_credential_ids=tuple(credential.credential_id_bytes for credential in existing),
+        )
+        record = WebAuthnChallengeRecord(
+            id=uuid4(),
+            purpose="registration",
+            challenge_sha256=hashlib.sha256(challenge).digest(),
+            public_key_options_json=options.public_key_options_json.encode("utf-8"),
+            household_id=context.principal.household_id,
+            subject_id=context.principal.subject_id,
+            credential_id=None,
+            prepared_mutation_id=None,
+            auth_grant_id=request.step_up_grant_id,
+            admin_session_id=context.principal.admin_session_id,
+            idempotency_key=request.idempotency_key,
+            access_mode=context.principal.access_mode,
+            rp_id=self._rp.rp_id,
+            origin=self._rp.origin,
+            capability=request.capability,
+            owner_generation=context.principal.owner_generation,
+            profile_version=context.principal.profile_version,
+            session_version=context.principal.session_version,
+            issued_at=now,
+            expires_at=now + timedelta(seconds=_CEREMONY_SECONDS),
+            consumed_at=None,
+        )
+        async with self._uow_factory() as uow:
+            await uow.admin_sessions.require_principal_in_uow(context.principal, now)
+            current_count = await uow.webauthn_credentials.active_count_for_subject_in_uow(
+                context.principal.household_id,
+                context.principal.subject_id,
+                now=now,
+            )
+            if current_count >= _MAX_PASSKEYS_PER_SUBJECT:
+                raise PermissionError("passkey_limit_reached")
+            await uow.run_sync(
+                lambda tx: _consume_credential_step_up_grant(
+                    tx,
+                    grant_id=request.step_up_grant_id,
+                    context=context,
+                    idempotency_key=request.idempotency_key,
+                    action_name="credential.passkey.add",
+                    resource_id=None,
+                    binding_root=self._binding_root,
+                    binding_key_id=self._binding_key_id,
+                    now=now,
+                )
+            )
+            await uow.webauthn_challenges.insert_in_uow(record)
+            await uow.commit()
+        return PasskeyOptionsView(
+            public_key_options_json_b64=_b64(record.public_key_options_json),
+            expires_at=record.expires_at,
+        )
+
+    async def verify_passkey_registration(
+        self,
+        request: PasskeyRegistrationRequest,
+        context: OwnerRequestContext,
+    ) -> PasskeyView:
+        if type(request) is not PasskeyRegistrationRequest:
+            raise TypeError("passkey registration request must be exact")
+        _require_context(context)
+        if request.step_up_grant_id is None:
+            raise PermissionError("passkey_registration_step_up_required")
+        challenge = _challenge_from_client_data_b64(request.attestation.client_data_json_b64)
+        challenge_hash = hashlib.sha256(challenge).digest()
+        now = _aware_now(self._clock)
+        async with self._uow_factory() as uow:
+            challenge_record = await uow.webauthn_challenges.find_open_by_challenge_hash_in_uow(
+                "registration",
+                challenge_hash,
+                now=now,
+            )
+            await uow.rollback()
+        self._require_registration_binding(challenge_record, context, request)
+        verified = self._verifier.verify_registration(
+            attestation=request.attestation,
+            expected_challenge=challenge,
+            expected_user_handle=_user_handle(context.principal),
+        )
+        credential = WebAuthnCredentialRecord(
+            id=uuid4(),
+            household_id=context.principal.household_id,
+            subject_id=context.principal.subject_id,
+            capability=cast(Any, challenge_record.capability),
+            credential_id_bytes=verified.credential_id,
+            credential_id_sha256=hashlib.sha256(verified.credential_id).digest(),
+            public_key_cose=verified.public_key_cose,
+            user_handle=_user_handle(context.principal),
+            sign_count=verified.sign_count,
+            transports=verified.transports,
+            rp_id=self._rp.rp_id,
+            origin=self._rp.origin,
+            owner_generation=context.principal.owner_generation,
+            profile_version=context.principal.profile_version,
+            credential_version=1,
+            aaguid=verified.aaguid,
+            attestation_format=verified.attestation_format,
+            device_type=verified.device_type,
+            backed_up=verified.backed_up,
+            created_at=now,
+            last_used_at=None,
+            revoked_at=None,
+        )
+        async with self._uow_factory() as uow:
+            await uow.admin_sessions.require_principal_in_uow(context.principal, now)
+            consumed = await uow.webauthn_challenges.consume_by_challenge_hash_in_uow(
+                "registration",
+                challenge_hash,
+                now=now,
+            )
+            self._require_same_challenge(consumed, challenge_record)
+            await uow.webauthn_credentials.insert_in_uow(credential)
+            await uow.commit()
+        return PasskeyView(
+            credential_id=credential.id,
+            capability=credential.capability,
+            factor="passkey",
+            created_at=credential.created_at,
+            last_used_at=None,
+        )
+
+    async def revoke_passkey(
+        self,
+        credential_id: UUID,
+        request: BoundMutationRequest,
+        context: OwnerRequestContext,
+    ) -> None:
+        _require_context(context)
+        if type(request) is not BoundMutationRequest or request.step_up_grant_id is None:
+            raise PermissionError("passkey_revoke_step_up_required")
+        now = _aware_now(self._clock)
+        async with self._uow_factory() as uow:
+            await uow.admin_sessions.require_principal_in_uow(context.principal, now)
+            await uow.run_sync(
+                lambda tx: _consume_credential_step_up_grant(
+                    tx,
+                    grant_id=request.step_up_grant_id,
+                    context=context,
+                    idempotency_key=request.idempotency_key,
+                    action_name="credential.passkey.revoke",
+                    resource_id=credential_id,
+                    binding_root=self._binding_root,
+                    binding_key_id=self._binding_key_id,
+                    now=now,
+                )
+            )
+            await uow.webauthn_credentials.revoke_in_uow(
+                credential_id,
+                context.principal.household_id,
+                revoked_at=now,
+            )
+            await uow.commit()
+
+    async def set_pin(
+        self,
+        request: PinSetRequest,
+        context: OwnerRequestContext,
+    ) -> CredentialStatusView:
+        del request, context
+        raise PermissionError("pin_setup_unavailable")
+
+    async def rotate_recovery_codes(
+        self,
+        request: BoundMutationRequest,
+        context: OwnerRequestContext,
+    ) -> OneTimeRecoveryCodesView:
+        del request, context
+        raise PermissionError("recovery_codes_unavailable")
+
+    async def passkeys(self, context: OwnerRequestContext) -> PasskeyListView:
+        _require_context(context)
+        now = _aware_now(self._clock)
+        async with self._uow_factory() as uow:
+            await uow.admin_sessions.require_principal_in_uow(context.principal, now)
+            records = await uow.webauthn_credentials.list_active_for_subject_in_uow(
+                context.principal.household_id,
+                context.principal.subject_id,
+                now=now,
+            )
+            await uow.commit()
+        return PasskeyListView(
+            passkeys=tuple(
+                PasskeyView(
+                    credential_id=record.id,
+                    capability=record.capability,
+                    factor="passkey",
+                    created_at=record.created_at,
+                    last_used_at=record.last_used_at,
+                )
+                for record in records
+            )
+        )
+
+    def _verify_assertion(
+        self,
+        assertion: Any,
+        challenge: bytes,
+        credential: WebAuthnCredentialRecord,
+    ) -> Any:
+        try:
+            return self._verifier.verify_assertion(
+                assertion=assertion,
+                expected_challenge=challenge,
+                credential=StoredWebAuthnCredential(
+                    credential_id=credential.credential_id_bytes,
+                    public_key_cose=credential.public_key_cose,
+                    current_sign_count=credential.sign_count,
+                    user_handle=credential.user_handle,
+                ),
+            )
+        except WebAuthnCeremonyRejected as error:
+            raise PermissionError("webauthn_assertion_rejected") from error
+
+    def _require_login_binding(
+        self,
+        challenge: WebAuthnChallengeRecord,
+        credential: WebAuthnCredentialRecord,
+    ) -> None:
+        if (
+            challenge.household_id != credential.household_id
+            or challenge.capability != "owner_admin"
+            or credential.capability != "owner_admin"
+            or challenge.owner_generation != credential.owner_generation
+            or challenge.profile_version != credential.profile_version
+        ):
+            raise PermissionError("webauthn_login_binding_mismatch")
+
+    def _require_step_up_binding(
+        self,
+        challenge: WebAuthnChallengeRecord,
+        credential: WebAuthnCredentialRecord,
+        context: OwnerRequestContext,
+        request: BoundPasskeyAssertionRequest,
+    ) -> None:
+        if (
+            challenge.prepared_mutation_id != request.prepared_mutation_id
+            or challenge.idempotency_key != request.idempotency_key
+            or challenge.household_id != context.principal.household_id
+            or challenge.subject_id != context.principal.subject_id
+            or credential.household_id != context.principal.household_id
+            or credential.subject_id != context.principal.subject_id
+            or credential.capability != "owner_admin"
+            or challenge.owner_generation != context.principal.owner_generation
+            or challenge.profile_version != context.principal.profile_version
+            or challenge.session_version != context.principal.session_version
+            or challenge.admin_session_id != context.principal.admin_session_id
+        ):
+            raise PermissionError("webauthn_step_up_binding_mismatch")
+
+    def _require_registration_binding(
+        self,
+        challenge: WebAuthnChallengeRecord,
+        context: OwnerRequestContext,
+        request: PasskeyRegistrationRequest,
+    ) -> None:
+        if (
+            challenge.household_id != context.principal.household_id
+            or challenge.subject_id != context.principal.subject_id
+            or challenge.owner_generation != context.principal.owner_generation
+            or challenge.profile_version != context.principal.profile_version
+            or challenge.session_version != context.principal.session_version
+            or challenge.admin_session_id != context.principal.admin_session_id
+            or challenge.auth_grant_id != request.step_up_grant_id
+            or request.idempotency_key != challenge.idempotency_key
+        ):
+            raise PermissionError("webauthn_registration_binding_mismatch")
+
+    def _require_same_challenge(
+        self,
+        current: WebAuthnChallengeRecord,
+        snapshot: WebAuthnChallengeRecord,
+    ) -> None:
+        if current.id != snapshot.id or current.challenge_sha256 != snapshot.challenge_sha256:
+            raise PermissionError("webauthn_challenge_replay")
+
+    async def _load_single_current_owner(self, now: datetime) -> _CurrentOwner:
+        async with self._uow_factory() as uow:
+            owner = cast(
+                _CurrentOwner,
+                await uow.run_sync(lambda tx: _single_current_owner(tx, now)),
+            )
+            await uow.commit()
+            return owner
+
+
+def build_production_owner_auth_ports(
+    *,
+    uow_factory: _UowFactory,
+    clock: _Clock,
+    relying_party: WebAuthnRelyingParty,
+    local_authentication: LocalAuthenticationService | None,
+    binding_root: bytes,
+    binding_key_id: str,
+) -> Any:
+    service = ProductionOwnerPasskeyAuthService(
+        uow_factory=uow_factory,
+        clock=clock,
+        relying_party=relying_party,
+        local_authentication=local_authentication,
+        binding_root=binding_root,
+        binding_key_id=binding_key_id,
+    )
+    from tuntun_core.api.owner_auth import (
+        LoopbackProofVerifierPort,
+        OwnerAuthPorts,
+        OwnerCredentialPort,
+        OwnerLoginPort,
+        OwnerSessionAuthorityPort,
+        OwnerStepUpPort,
+    )
+
+    return OwnerAuthPorts(
+        login=cast(OwnerLoginPort, service),
+        loopback_proofs=cast(LoopbackProofVerifierPort, service),
+        sessions=cast(OwnerSessionAuthorityPort, service),
+        step_up=cast(OwnerStepUpPort, service),
+        credentials=cast(OwnerCredentialPort, service),
+    )
+
+
+def _insert_loopback_proof(
+    tx: UnitOfWorkProtocol,
+    admin_session_id: UUID,
+    token: str,
+    nonce: str,
+    proof_key_json: bytes,
+    now: datetime,
+) -> None:
+    tx.exec_driver_sql(
+        "INSERT INTO loopback_session_proofs "
+        "(token_sha256,admin_session_id,proof_public_key_p256_jwk_json,current_nonce_sha256,"
+        "issued_at,nonce_issued_at,revoked_at) VALUES (?,?,?,?,?,?,NULL)",
+        (
+            hashlib.sha256(token.encode("ascii")).digest(),
+            str(admin_session_id),
+            proof_key_json,
+            hashlib.sha256(nonce.encode("ascii")).digest(),
+            utc_storage(now),
+            utc_storage(now),
+        ),
+    )
+
+
+def _load_loopback_proof(
+    tx: UnitOfWorkProtocol,
+    token_sha256: bytes,
+    now: datetime,
+) -> dict[str, Any]:
+    row = tx.exec_driver_sql(
+        "SELECT p.proof_public_key_p256_jwk_json,p.current_nonce_sha256,"
+        "s.id,s.household_id,s.subject_id,s.owner_generation,s.profile_version,"
+        "s.session_version,s.access_mode,s.authenticated_at,s.idle_expires_at,"
+        "s.absolute_expires_at "
+        "FROM loopback_session_proofs AS p "
+        "JOIN admin_sessions AS s ON s.id=p.admin_session_id "
+        "WHERE p.token_sha256=? AND p.revoked_at IS NULL AND s.revoked_at IS NULL",
+        (token_sha256,),
+    ).mappings().one_or_none()
+    if row is None:
+        raise PermissionError("loopback_token_required")
+    data = dict(row)
+    principal = AdminSessionPrincipal(
+        admin_session_id=UUID(str(data["id"])),
+        household_id=UUID(str(data["household_id"])),
+        subject_id=UUID(str(data["subject_id"])),
+        owner_generation=int(data["owner_generation"]),
+        profile_version=int(data["profile_version"]),
+        session_version=int(data["session_version"]),
+        access_mode=cast(Any, data["access_mode"]),
+        authenticated_at=parse_utc_storage(str(data["authenticated_at"])),
+        idle_expires_at=parse_utc_storage(str(data["idle_expires_at"])),
+        absolute_expires_at=parse_utc_storage(str(data["absolute_expires_at"])),
+    )
+    if principal.idle_expires_at <= now or principal.absolute_expires_at <= now:
+        raise PermissionError("loopback_session_expired")
+    proof_key = data["proof_public_key_p256_jwk_json"]
+    nonce_hash = data["current_nonce_sha256"]
+    if not isinstance(proof_key, bytes) or not isinstance(nonce_hash, bytes):
+        raise PermissionError("loopback_proof_state_invalid")
+    return {
+        "principal": principal,
+        "proof_public_key_p256_jwk_json": proof_key,
+        "current_nonce_sha256": nonce_hash,
+        "absolute_expires_at": principal.absolute_expires_at,
+    }
+
+
+def _rotate_loopback_nonce(
+    tx: UnitOfWorkProtocol,
+    *,
+    token_hash: bytes,
+    current_nonce_sha256: bytes,
+    next_nonce: str,
+    jti_sha256: bytes,
+    now: datetime,
+    expires_at: datetime,
+) -> None:
+    try:
+        tx.exec_driver_sql(
+            "INSERT INTO loopback_dpop_replays "
+            "(jti_sha256,token_sha256,seen_at,expires_at) VALUES (?,?,?,?)",
+            (jti_sha256, token_hash, utc_storage(now), utc_storage(expires_at)),
+        )
+    except IntegrityError as error:
+        raise PermissionError("loopback_dpop_replay") from error
+    changed = tx.exec_driver_sql(
+        "UPDATE loopback_session_proofs SET current_nonce_sha256=?,nonce_issued_at=? "
+        "WHERE token_sha256=? AND current_nonce_sha256=? AND revoked_at IS NULL",
+        (
+            hashlib.sha256(next_nonce.encode("ascii")).digest(),
+            utc_storage(now),
+            token_hash,
+            current_nonce_sha256,
+        ),
+    ).rowcount
+    if changed != 1:
+        raise PermissionError("loopback_nonce_replay")
+
+
+def _revoke_loopback_proof(
+    tx: UnitOfWorkProtocol,
+    token_hash: bytes,
+    now: datetime,
+) -> UUID:
+    row = tx.exec_driver_sql(
+        "UPDATE loopback_session_proofs SET revoked_at=? "
+        "WHERE token_sha256=? AND revoked_at IS NULL RETURNING admin_session_id",
+        (utc_storage(now), token_hash),
+    ).mappings().one_or_none()
+    if row is None:
+        raise PermissionError("loopback_token_required")
+    return UUID(str(row["admin_session_id"]))
+
+
+def _single_current_owner(tx: UnitOfWorkProtocol, now: datetime) -> _CurrentOwner:
+    rows = tx.exec_driver_sql(
+        "SELECT owner.household_id,owner.subject_id,owner.owner_generation,subject.version "
+        "FROM current_owner_authority AS owner "
+        "JOIN subjects AS subject ON subject.household_id=owner.household_id "
+        "AND subject.id=owner.subject_id AND subject.profile_class='owner' "
+        "AND subject.active=1 AND subject.revoked_at IS NULL "
+        "WHERE owner.changed_at<=?",
+        (utc_storage(now),),
+    ).mappings().fetchall()
+    if len(rows) != 1:
+        raise PermissionError("current_owner_authority_required")
+    row = rows[0]
+    return _CurrentOwner(
+        household_id=UUID(str(row["household_id"])),
+        subject_id=UUID(str(row["subject_id"])),
+        owner_generation=int(row["owner_generation"]),
+        profile_version=int(row["version"]),
+    )
+
+
+def _require_current_owner_credential(
+    tx: UnitOfWorkProtocol,
+    credential: WebAuthnCredentialRecord,
+    now: datetime,
+) -> None:
+    row = tx.exec_driver_sql(
+        "SELECT 1 FROM current_owner_authority AS owner "
+        "JOIN subjects AS subject ON subject.household_id=owner.household_id "
+        "AND subject.id=owner.subject_id "
+        "WHERE owner.household_id=? AND owner.subject_id=? "
+        "AND owner.owner_generation=? AND owner.changed_at<=? "
+        "AND subject.profile_class='owner' AND subject.active=1 "
+        "AND subject.revoked_at IS NULL AND subject.version=?",
+        (
+            str(credential.household_id),
+            str(credential.subject_id),
+            credential.owner_generation,
+            utc_storage(now),
+            credential.profile_version,
+        ),
+    ).scalar_one_or_none()
+    if row != 1:
+        raise PermissionError("current_owner_authority_required")
+
+
+def _consume_credential_step_up_grant(
+    tx: UnitOfWorkProtocol,
+    *,
+    grant_id: UUID,
+    context: OwnerRequestContext,
+    idempotency_key: UUID,
+    action_name: str,
+    resource_id: UUID | None,
+    binding_root: bytes,
+    binding_key_id: str,
+    now: datetime,
+) -> None:
+    if type(grant_id) is not UUID:
+        raise TypeError("auth grant id must be an exact UUID")
+    row = tx.exec_driver_sql(
+        "SELECT id,household_id,subject_id,binding_json,binding_hmac_key_id,binding_hmac,"
+        "assurance,assurance_source,subject_authority_generation,expires_at,consumed_at "
+        "FROM authentication_grants WHERE id=?",
+        (str(grant_id),),
+    ).mappings().one_or_none()
+    if row is None:
+        raise PermissionError("auth_grant_required")
+    grant = _credential_step_up_grant_from_row(cast(Mapping[str, object], row))
+    _require_credential_grant_integrity(
+        grant,
+        binding_root=binding_root,
+        binding_key_id=binding_key_id,
+    )
+    if grant.consumed_at is not None:
+        raise PermissionError("auth_grant_already_consumed")
+    if grant.expires_at <= now:
+        raise PermissionError("auth_grant_expired")
+    _require_credential_grant_subject_current(tx, grant)
+    _require_credential_grant_binding(
+        grant,
+        context=context,
+        idempotency_key=idempotency_key,
+        action_name=action_name,
+        resource_id=resource_id,
+    )
+    changed = tx.exec_driver_sql(
+        "UPDATE authentication_grants SET consumed_at=? "
+        "WHERE id=? AND consumed_at IS NULL AND subject_authority_generation=?",
+        (utc_storage(now), str(grant.grant_id), grant.subject_authority_generation),
+    ).rowcount
+    if changed != 1:
+        raise PermissionError("auth_grant_already_consumed")
+
+
+def _credential_step_up_grant_from_row(row: Mapping[str, object]) -> _CredentialStepUpGrant:
+    binding_hmac = _bytes_from_blob(row.get("binding_hmac"), "auth grant hmac corrupt")
+    if len(binding_hmac) != 32:
+        raise ValueError("auth grant hmac corrupt")
+    return _CredentialStepUpGrant(
+        grant_id=_uuid_from_row(row.get("id"), "auth grant id corrupt"),
+        household_id=_uuid_from_row(row.get("household_id"), "auth grant household corrupt"),
+        subject_id=_uuid_from_row(row.get("subject_id"), "auth grant subject corrupt"),
+        binding=_binding_from_blob(row.get("binding_json")),
+        binding_hmac_key_id=_row_text(row.get("binding_hmac_key_id"), "auth grant key corrupt"),
+        binding_hmac=binding_hmac,
+        assurance=_row_text(row.get("assurance"), "auth grant assurance corrupt"),
+        assurance_source=_row_text(row.get("assurance_source"), "auth grant source corrupt"),
+        subject_authority_generation=_positive_int(
+            row.get("subject_authority_generation"),
+            "current_subject_authority_required",
+        ),
+        expires_at=_time_from_row(row.get("expires_at"), "auth grant expiry corrupt"),
+        consumed_at=(
+            None
+            if row.get("consumed_at") is None
+            else _time_from_row(row.get("consumed_at"), "auth grant consumed corrupt")
+        ),
+    )
+
+
+def _require_credential_grant_integrity(
+    grant: _CredentialStepUpGrant,
+    *,
+    binding_root: bytes,
+    binding_key_id: str,
+) -> None:
+    if grant.binding_hmac_key_id != binding_key_id:
+        raise PermissionError("auth_binding_key_mismatch")
+    if not hmac.compare_digest(_binding_hmac(binding_root, grant.binding), grant.binding_hmac):
+        raise PermissionError("auth_binding_hmac_invalid")
+
+
+def _require_credential_grant_subject_current(
+    tx: UnitOfWorkProtocol,
+    grant: _CredentialStepUpGrant,
+) -> None:
+    current_generation = tx.exec_driver_sql(
+        "SELECT authority_generation FROM subjects "
+        "WHERE id=? AND household_id=? AND active=1 AND revoked_at IS NULL",
+        (str(grant.subject_id), str(grant.household_id)),
+    ).scalar_one_or_none()
+    if (
+        type(current_generation) is not int
+        or current_generation != grant.subject_authority_generation
+    ):
+        raise PermissionError("current_subject_authority_required")
+
+
+def _require_credential_grant_binding(
+    grant: _CredentialStepUpGrant,
+    *,
+    context: OwnerRequestContext,
+    idempotency_key: UUID,
+    action_name: str,
+    resource_id: UUID | None,
+) -> None:
+    binding = grant.binding
+    if (
+        grant.assurance != "passkey_verified"
+        or grant.assurance_source != "passkey"
+        or grant.household_id != context.principal.household_id
+        or grant.subject_id != context.principal.subject_id
+        or binding.household_id != context.principal.household_id
+        or binding.subject_id != context.principal.subject_id
+        or binding.idempotency_key != idempotency_key
+        or binding.action_name != action_name
+        or binding.resource_type != "credential"
+        or binding.resource_id != resource_id
+    ):
+        raise PermissionError("auth_grant_binding_mismatch")
+
+
+def _binding_for_prepared(
+    tx: UnitOfWorkProtocol,
+    prepared_mutation_id: UUID | None,
+    context: OwnerRequestContext,
+    idempotency_key: UUID,
+) -> ActionBinding:
+    if prepared_mutation_id is None:
+        raise PermissionError("prepared_mutation_required")
+    row = tx.exec_driver_sql(
+        "SELECT proposal.id AS proposal_id,proposal.household_id,proposal.subject_id,"
+        "proposal.session_id,proposal.turn_id,proposal.action_name,proposal.resource_type,"
+        "proposal.resource_id,proposal.parameter_commitment_key_id,"
+        "proposal.parameter_commitment_hmac,proposal.policy_version,proposal.idempotency_key "
+        "FROM prepared_mutations AS prepared "
+        "JOIN action_proposals AS proposal ON proposal.id=prepared.proposal_id "
+        "WHERE prepared.id=? AND prepared.admin_session_id=? AND prepared.idempotency_key=? "
+        "AND prepared.state='open'",
+        (str(prepared_mutation_id), str(context.principal.admin_session_id), str(idempotency_key)),
+    ).mappings().one_or_none()
+    if row is None:
+        raise PermissionError("prepared_mutation_required")
+    return ActionBinding(
+        household_id=UUID(str(row["household_id"])),
+        proposal_id=UUID(str(row["proposal_id"])),
+        turn_id=UUID(str(row["turn_id"])),
+        idempotency_key=UUID(str(row["idempotency_key"])),
+        action_name=str(row["action_name"]),
+        resource_type=str(row["resource_type"]),
+        resource_id=None if row["resource_id"] is None else UUID(str(row["resource_id"])),
+        parameter_commitment=Commitment(
+            algorithm="HMAC-SHA-256",
+            key_id=str(row["parameter_commitment_key_id"]),
+            value_b64=base64.b64encode(cast(bytes, row["parameter_commitment_hmac"])).decode(
+                "ascii"
+            ),
+        ),
+        policy_version=str(row["policy_version"]),
+        session_id=UUID(str(row["session_id"])),
+        subject_id=None if row["subject_id"] is None else UUID(str(row["subject_id"])),
+    )
+
+
+def _insert_passkey_grant(
+    tx: UnitOfWorkProtocol,
+    *,
+    challenge_id: UUID,
+    grant_id: UUID,
+    household_id: UUID,
+    subject_id: UUID,
+    binding: ActionBinding,
+    binding_key_id: str,
+    binding_hmac: bytes,
+    now: datetime,
+) -> None:
+    subject_generation = tx.exec_driver_sql(
+        "SELECT authority_generation FROM subjects "
+        "WHERE id=? AND household_id=? AND active=1 AND revoked_at IS NULL",
+        (str(subject_id), str(household_id)),
+    ).scalar_one_or_none()
+    if type(subject_generation) is not int:
+        raise PermissionError("current_subject_authority_required")
+    expires_at = now + timedelta(seconds=_CEREMONY_SECONDS)
+    tx.exec_driver_sql(
+        "INSERT INTO authentication_challenges "
+        "(id,household_id,subject_id,credential_id,binding_json,binding_hmac_key_id,"
+        "binding_hmac,requested_assurance,factor,state,issued_at,expires_at,verified_at) "
+        "VALUES (?,?,?,NULL,?,?,?,?,?,?,?,?,?)",
+        (
+            str(challenge_id),
+            str(household_id),
+            str(subject_id),
+            canonical_bytes(binding),
+            binding_key_id,
+            binding_hmac,
+            "passkey_verified",
+            "passkey",
+            "verified",
+            utc_storage(now),
+            utc_storage(expires_at),
+            utc_storage(now),
+        ),
+    )
+    tx.exec_driver_sql(
+        "INSERT INTO authentication_grants "
+        "(id,challenge_id,household_id,subject_id,binding_json,binding_hmac_key_id,"
+        "binding_hmac,assurance,assurance_source,subject_authority_generation,"
+        "issued_at,expires_at,consumed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
+        (
+            str(grant_id),
+            str(challenge_id),
+            str(household_id),
+            str(subject_id),
+            canonical_bytes(binding),
+            binding_key_id,
+            binding_hmac,
+            "passkey_verified",
+            "passkey",
+            subject_generation,
+            utc_storage(now),
+            utc_storage(expires_at),
+        ),
+    )
+
+
+def _decode_proof_key(value: str) -> bytes:
+    try:
+        decoded = base64.b64decode(value, validate=True)
+    except (ValueError, binascii.Error) as error:
+        raise PermissionError("loopback_proof_key_invalid") from error
+    from tuntun_core.services.auth.dpop import canonicalize_p256_jwk_json
+
+    return canonicalize_p256_jwk_json(decoded)
+
+
+def _credential_hash(credential_id_b64: str) -> bytes:
+    try:
+        credential_id = base64.b64decode(credential_id_b64, validate=True)
+    except (ValueError, binascii.Error) as error:
+        raise PermissionError("webauthn_credential_id_invalid") from error
+    return hashlib.sha256(credential_id).digest()
+
+
+def _challenge_from_client_data_b64(value: str) -> bytes:
+    try:
+        client_data = json.loads(base64.b64decode(value, validate=True).decode("utf-8"))
+    except (ValueError, binascii.Error, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise PermissionError("webauthn_client_data_invalid") from error
+    if type(client_data) is not dict or type(client_data.get("challenge")) is not str:
+        raise PermissionError("webauthn_challenge_invalid")
+    return _decode_b64url(str(client_data["challenge"]))
+
+
+def _decode_b64url(value: str) -> bytes:
+    try:
+        return base64.urlsafe_b64decode(value + ("=" * ((4 - (len(value) % 4)) % 4)))
+    except (ValueError, binascii.Error) as error:
+        raise PermissionError("webauthn_challenge_invalid") from error
+
+
+def _binding_hmac(root: bytes, binding: ActionBinding) -> bytes:
+    return hmac.new(root, b"auth.binding\0" + canonical_bytes(binding), hashlib.sha256).digest()
+
+
+def _binding_from_blob(value: object) -> ActionBinding:
+    raw = _bytes_from_blob(value, "auth binding corrupt")
+    return parse_contract_json(ActionBinding, raw, max_bytes=8192, require_canonical=True)
+
+
+def _bytes_from_blob(value: object, reason: str) -> bytes:
+    if isinstance(value, memoryview):
+        value = value.tobytes()
+    if type(value) is not bytes:
+        raise ValueError(reason)
+    return value
+
+
+def _uuid_from_row(value: object, reason: str) -> UUID:
+    if type(value) is not str:
+        raise ValueError(reason)
+    try:
+        return UUID(value)
+    except ValueError:
+        raise ValueError(reason) from None
+
+
+def _row_text(value: object, reason: str) -> str:
+    if type(value) is not str or not 1 <= len(value) <= 128:
+        raise ValueError(reason)
+    return value
+
+
+def _positive_int(value: object, reason: str) -> int:
+    if type(value) is not int or value < 1:
+        raise PermissionError(reason)
+    return value
+
+
+def _time_from_row(value: object, reason: str) -> datetime:
+    if type(value) is not str:
+        raise ValueError(reason)
+    try:
+        return parse_utc_storage(value)
+    except ValueError:
+        raise ValueError(reason) from None
+
+
+def _user_handle(principal: AdminSessionPrincipal) -> bytes:
+    payload = (
+        f"{principal.household_id}:{principal.subject_id}:"
+        f"{principal.owner_generation}:{principal.profile_version}"
+    ).encode("ascii")
+    return hashlib.sha256(payload).digest()[:_USER_HANDLE_BYTES]
+
+
+def _b64(raw: bytes) -> str:
+    return base64.b64encode(raw).decode("ascii")
+
+
+def _aware_now(clock: _Clock) -> datetime:
+    now = clock.now()
+    if type(now) is not datetime or now.tzinfo is None:
+        raise RuntimeError("auth clock must return an aware datetime")
+    return now
+
+
+def _require_context(context: OwnerRequestContext) -> None:
+    if type(context) is not OwnerRequestContext:
+        raise TypeError("owner request context must be exact")
+
+
+__all__ = (
+    "ProductionOwnerPasskeyAuthService",
+    "build_production_owner_auth_ports",
+)

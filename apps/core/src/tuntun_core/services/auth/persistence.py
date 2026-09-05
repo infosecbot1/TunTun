@@ -7,9 +7,12 @@ from uuid import UUID
 
 from tuntun_contracts.base import Commitment
 from tuntun_contracts.policy import AdminSessionPrincipal
+from tuntun_core.api.auth_dtos import OwnerCredentialCapability
 
 PreparedMutationState = Literal["open", "external_pending", "executed", "expired"]
 OwnerAccessMode = Literal["loopback", "lan_https"]
+WebAuthnChallengePurpose = Literal["login", "registration", "step_up"]
+PasskeyTransport = Literal["ble", "hybrid", "internal", "nfc", "usb"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,6 +53,57 @@ class LanAdminSessionRecord:
     created_at: datetime
     revoked_at: datetime | None
     revocation_reason: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class WebAuthnChallengeRecord:
+    id: UUID
+    purpose: WebAuthnChallengePurpose
+    challenge_sha256: bytes
+    public_key_options_json: bytes
+    household_id: UUID
+    subject_id: UUID | None
+    credential_id: UUID | None
+    prepared_mutation_id: UUID | None
+    auth_grant_id: UUID | None
+    admin_session_id: UUID | None
+    idempotency_key: UUID | None
+    access_mode: OwnerAccessMode
+    rp_id: str
+    origin: str
+    capability: OwnerCredentialCapability | None
+    owner_generation: int
+    profile_version: int
+    session_version: int | None
+    issued_at: datetime
+    expires_at: datetime
+    consumed_at: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
+class WebAuthnCredentialRecord:
+    id: UUID
+    household_id: UUID
+    subject_id: UUID
+    capability: OwnerCredentialCapability
+    credential_id_bytes: bytes
+    credential_id_sha256: bytes
+    public_key_cose: bytes
+    user_handle: bytes
+    sign_count: int
+    transports: tuple[PasskeyTransport, ...]
+    rp_id: str
+    origin: str
+    owner_generation: int
+    profile_version: int
+    credential_version: int
+    aaguid: str
+    attestation_format: str
+    device_type: str
+    backed_up: bool
+    created_at: datetime
+    last_used_at: datetime | None
+    revoked_at: datetime | None
 
 
 class PreparedMutationRepositoryPort(Protocol):
@@ -157,3 +211,67 @@ class LanAdminSessionRepositoryPort(Protocol):
         revoked_at: datetime,
         reason: str,
     ) -> int: ...
+
+
+class WebAuthnChallengeRepositoryPort(Protocol):
+    async def insert_in_uow(self, record: WebAuthnChallengeRecord) -> WebAuthnChallengeRecord: ...
+
+    async def find_open_by_challenge_hash_in_uow(
+        self,
+        purpose: WebAuthnChallengePurpose,
+        challenge_sha256: bytes,
+        *,
+        now: datetime,
+    ) -> WebAuthnChallengeRecord: ...
+
+    async def consume_by_challenge_hash_in_uow(
+        self,
+        purpose: WebAuthnChallengePurpose,
+        challenge_sha256: bytes,
+        *,
+        now: datetime,
+    ) -> WebAuthnChallengeRecord: ...
+
+
+class WebAuthnCredentialRepositoryPort(Protocol):
+    async def insert_in_uow(self, record: WebAuthnCredentialRecord) -> WebAuthnCredentialRecord: ...
+
+    async def find_active_by_credential_id_hash_in_uow(
+        self,
+        credential_id_sha256: bytes,
+        *,
+        now: datetime,
+    ) -> WebAuthnCredentialRecord: ...
+
+    async def list_active_for_subject_in_uow(
+        self,
+        household_id: UUID,
+        subject_id: UUID,
+        *,
+        now: datetime,
+    ) -> tuple[WebAuthnCredentialRecord, ...]: ...
+
+    async def active_count_for_subject_in_uow(
+        self,
+        household_id: UUID,
+        subject_id: UUID,
+        *,
+        now: datetime,
+    ) -> int: ...
+
+    async def update_sign_count_in_uow(
+        self,
+        credential_id: UUID,
+        *,
+        current_sign_count: int,
+        new_sign_count: int,
+        now: datetime,
+    ) -> WebAuthnCredentialRecord: ...
+
+    async def revoke_in_uow(
+        self,
+        credential_id: UUID,
+        household_id: UUID,
+        *,
+        revoked_at: datetime,
+    ) -> None: ...
