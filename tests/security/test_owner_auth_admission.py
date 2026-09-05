@@ -160,6 +160,13 @@ def _protected_app(
         del context
         raise HTTPException(status_code=428, detail={"code": "step_up_required"})
 
+    @app.get("/api/v1/crash")
+    async def crash(
+        context: OwnerRequestContext = _OWNER_CONTEXT_DEPENDENCY,
+    ) -> None:
+        del context
+        raise RuntimeError("sensitive route failure")
+
     return app
 
 
@@ -277,6 +284,38 @@ async def test_verified_proof_rotates_nonce_on_exception_response() -> None:
 
     assert response.status_code == 428
     assert response.headers["dpop-nonce"] == _NEXT_NONCE
+
+
+async def test_verified_proof_rotates_nonce_on_unhandled_route_failure() -> None:
+    app = _protected_app()
+    transport = httpx.ASGITransport(
+        app=app,
+        client=("127.0.0.1", 47000),
+        raise_app_exceptions=False,
+    )
+
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://127.0.0.1:8787",
+    ) as client:
+        response = await client.get("/api/v1/crash", headers=_auth_headers())
+
+    assert response.status_code == 500
+    assert response.headers["dpop-nonce"] == _NEXT_NONCE
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json() == {"status": "error"}
+
+
+async def test_unhandled_route_failure_remains_observable_after_safe_response() -> None:
+    app = _protected_app()
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 47000))
+
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://127.0.0.1:8787",
+    ) as client:
+        with pytest.raises(RuntimeError, match="sensitive route failure"):
+            await client.get("/api/v1/crash", headers=_auth_headers())
 
 
 async def test_loopback_owner_context_delegates_proof_mismatch_to_verifier() -> None:

@@ -23,6 +23,7 @@ _MAX_CANONICAL_URL_BYTES: Final = 8_192
 _MAX_DPOP_BYTES: Final = 16_384
 _MIN_LOOPBACK_TOKEN_BYTES: Final = 43
 _MAX_LOOPBACK_TOKEN_BYTES: Final = 512
+_GENERIC_ERROR_BODY: Final = b'{"status":"error"}'
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -85,16 +86,18 @@ class OwnerProofNonceMiddleware:
             await self._app(scope, receive, send)
             return
 
+        response_started = False
+
         async def nonce_send(message: Message) -> None:
+            nonlocal response_started
             if message.get("type") != "http.response.start":
                 await send(message)
                 return
-            state = scope.get("state")
-            nonce = state.pop(_NEXT_PROOF_NONCE_STATE_KEY, None) if type(state) is dict else None
+            response_started = True
+            nonce = _take_next_proof_nonce(scope)
             if nonce is None:
                 await send(message)
                 return
-            validate_loopback_nonce_text(nonce)
             raw_headers = message.get("headers", [])
             if type(raw_headers) is not list:
                 raise RuntimeError("owner response headers must be an ASGI list")
@@ -112,7 +115,39 @@ class OwnerProofNonceMiddleware:
             updated["headers"] = retained
             await send(updated)
 
-        await self._app(scope, receive, nonce_send)
+        try:
+            await self._app(scope, receive, nonce_send)
+        except Exception:
+            if response_started:
+                raise
+            nonce = _take_next_proof_nonce(scope)
+            if nonce is None:
+                raise
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 500,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"content-length", str(len(_GENERIC_ERROR_BODY)).encode("ascii")),
+                        (b"cache-control", b"no-store"),
+                        (b"dpop-nonce", nonce.encode("ascii")),
+                    ],
+                }
+            )
+            await send({"type": "http.response.body", "body": _GENERIC_ERROR_BODY})
+            raise
+
+
+def _take_next_proof_nonce(scope: Scope) -> str | None:
+    state = scope.get("state")
+    nonce = state.pop(_NEXT_PROOF_NONCE_STATE_KEY, None) if type(state) is dict else None
+    if nonce is None:
+        return None
+    if type(nonce) is not str:
+        raise RuntimeError("owner proof nonce state is invalid")
+    validate_loopback_nonce_text(nonce)
+    return nonce
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
