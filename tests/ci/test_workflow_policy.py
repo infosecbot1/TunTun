@@ -257,6 +257,61 @@ CHECK_STEPS = [
     },
     {"shell": ARCHITECTURE_CHECK_SHELL, "run": MAKE_CHECK_COMMAND},
 ]
+SECURITY_STEPS = [
+    {"uses": CHECKOUT_ACTION},
+    {"uses": SETUP_UV_ACTION, "with": {"version": "0.8.13", "enable-cache": True}},
+    {
+        "uses": SETUP_PNPM_ACTION,
+        "with": {"version": "10.15.0", "run_install": False},
+    },
+    {
+        "uses": SETUP_NODE_ACTION,
+        "with": {"node-version": "22", "cache": "pnpm"},
+    },
+    {"shell": ARCHITECTURE_CHECK_SHELL, "run": MANAGED_SYNC_COMMAND},
+    {"shell": ARCHITECTURE_CHECK_SHELL, "run": "pnpm install --frozen-lockfile"},
+    {
+        "shell": ARCHITECTURE_CHECK_SHELL,
+        "run": (
+            "/usr/bin/make security-scan model-manifest-check sbom license-check "
+            "listener-scan egress-scan fuzz"
+        ),
+    },
+    {"shell": ARCHITECTURE_CHECK_SHELL, "run": "/usr/bin/make verify-release-evidence"},
+]
+UPLOAD_ARTIFACT_ACTION = "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02"
+ATTEST_BUILD_PROVENANCE_ACTION = (
+    "actions/attest-build-provenance@db473fddc028af60658334401dc6fa3ffd8669fd"
+)
+RELEASE_STEPS = [
+    {
+        "name": ARCHITECTURE_CHECK_STEP_NAME,
+        "shell": ARCHITECTURE_CHECK_SHELL,
+        "run": ARCHITECTURE_CHECK_SCRIPT,
+    },
+    {"uses": CHECKOUT_ACTION},
+    {"uses": SETUP_UV_ACTION, "with": {"version": "0.8.13", "enable-cache": True}},
+    {
+        "uses": SETUP_PNPM_ACTION,
+        "with": {"version": "10.15.0", "run_install": False},
+    },
+    {
+        "uses": SETUP_NODE_ACTION,
+        "with": {"node-version": "22", "cache": "pnpm"},
+    },
+    {"shell": ARCHITECTURE_CHECK_SHELL, "run": MANAGED_SYNC_COMMAND},
+    {"shell": ARCHITECTURE_CHECK_SHELL, "run": "pnpm install --frozen-lockfile"},
+    {"shell": ARCHITECTURE_CHECK_SHELL, "run": "/usr/bin/make qualify-release-artifacts"},
+    {"shell": ARCHITECTURE_CHECK_SHELL, "run": "/usr/bin/make verify-release-evidence"},
+    {
+        "uses": UPLOAD_ARTIFACT_ACTION,
+        "with": {"name": "phase1-v0.1.0-beta.1-candidate", "path": "dist/release-candidate"},
+    },
+    {
+        "uses": ATTEST_BUILD_PROVENANCE_ACTION,
+        "with": {"subject-path": "dist/release-candidate/**"},
+    },
+]
 
 
 def test_edge_package_exposes_only_frozen_runtime_dependencies_and_script() -> None:
@@ -314,11 +369,19 @@ def _assert_no_secret_channel(value: object) -> None:
         assert SECRET_EXPRESSION.search(value) is None
 
 
-def _assert_permissions(owner: Mapping[str, object], *, required: bool) -> None:
+def _assert_permissions(
+    owner: Mapping[str, object],
+    *,
+    required: bool,
+    allow_id_token: bool = False,
+) -> None:
     if "permissions" not in owner:
         assert not required
         return
-    assert owner["permissions"] == {"contents": "read"}
+    expected = {"contents": "read"}
+    if allow_id_token:
+        expected["id-token"] = "write"
+    assert owner["permissions"] == expected
 
 
 def _assert_strategy_matches_runner(job: Mapping[str, object]) -> None:
@@ -455,7 +518,7 @@ def test_foundation_plan_acceptance_requires_every_mandatory_ci_row() -> None:
         assert FOUNDATION_ACTIVE_HOST_RULING in section
 
 
-def _assert_workflow_policy(path: Path) -> None:
+def _assert_common_workflow_safety(path: Path) -> object:
     assert path.is_file() and not path.is_symlink()
     raw = path.read_text(encoding="utf-8")
     _assert_literal_workflow_root(raw)
@@ -474,11 +537,32 @@ def _assert_workflow_policy(path: Path) -> None:
         assert forbidden not in lowered, (path, forbidden)
     workflow = yaml.safe_load(raw)
     assert isinstance(workflow, dict) and isinstance(workflow.get("jobs"), dict)
+    _assert_no_secret_channel(workflow)
+    for job in workflow["jobs"].values():
+        assert isinstance(job, dict)
+        runner = job.get("runs-on")
+        if runner != MATRIX_RUNNER:
+            assert runner in FIXED_RUNNERS
+        _assert_strategy_matches_runner(job)
+        for step in job["steps"]:
+            if "uses" in step:
+                _assert_uses_is_immutable(step["uses"])
+            else:
+                assert "shell" in step
+                assert "run" in step
+                assert step["shell"] == ARCHITECTURE_CHECK_SHELL
+                run = step["run"]
+                assert "GITHUB_PATH" not in run
+                assert "GITHUB_ENV" not in run
+    return workflow
+
+
+def _assert_ci_workflow_policy(path: Path) -> None:
+    workflow = _assert_common_workflow_safety(path)
     assert set(workflow) == {"name", True, "permissions", "jobs"}
     assert workflow["name"] == "ci"
     assert workflow[True] == ["push", "pull_request"]
     _assert_permissions(workflow, required=True)
-    _assert_no_secret_channel(workflow)
     jobs = workflow["jobs"]
     assert set(jobs) == {"contracts-edge-python311", "openssh-forced-command-local", "check"}
     contract_job = jobs["contracts-edge-python311"]
@@ -498,19 +582,86 @@ def _assert_workflow_policy(path: Path) -> None:
     _assert_strategy_matches_runner(check_job)
     _assert_matrix_job_checks_expected_architecture(check_job)
     for job in jobs.values():
-        assert isinstance(job, dict)
         for step in job["steps"]:
-            if "uses" in step:
-                _assert_uses_is_immutable(step["uses"])
-            else:
+            if "uses" not in step:
                 assert step["shell"] == ARCHITECTURE_CHECK_SHELL
-                run = step["run"]
-                assert "GITHUB_PATH" not in run
-                assert "GITHUB_ENV" not in run
+
+
+def _assert_workflow_policy(path: Path) -> None:
+    if path.name == "ci.yml":
+        _assert_ci_workflow_policy(path)
+    elif path.name == "security.yml":
+        _assert_security_workflow_policy(path)
+    elif path.name in {"release.yml", "release.yaml"}:
+        _assert_release_workflow_policy(path)
+    else:
+        workflow = _assert_common_workflow_safety(path)
+        _assert_permissions(workflow, required=True)
+
+
+def _assert_security_workflow_policy(path: Path) -> None:
+    workflow = _assert_common_workflow_safety(path)
+    assert set(workflow) == {"name", True, "permissions", "jobs"}
+    assert workflow["name"] == "security"
+    assert workflow[True] == ["push", "pull_request"]
+    _assert_permissions(workflow, required=True)
+    jobs = workflow["jobs"]
+    assert set(jobs) == {"security"}
+    assert jobs["security"] == {"runs-on": "ubuntu-24.04", "steps": SECURITY_STEPS}
+
+
+def _assert_release_workflow_policy(path: Path) -> None:
+    workflow = _assert_common_workflow_safety(path)
+    assert set(workflow) == {"name", True, "permissions", "jobs"}
+    assert workflow["name"] == "release"
+    assert workflow[True] == {"workflow_dispatch": {}}
+    _assert_permissions(workflow, required=True, allow_id_token=True)
+    jobs = workflow["jobs"]
+    assert set(jobs) == {"build-attest"}
+    job = jobs["build-attest"]
+    assert set(job) == {"strategy", "runs-on", "steps"}
+    assert job["runs-on"] == MATRIX_RUNNER
+    assert job["strategy"] == {
+        "fail-fast": False,
+        "matrix": {"os": ["ubuntu-24.04", "macos-26", "macos-15-intel"]},
+    }
+    assert job["steps"] == RELEASE_STEPS
+    assert all("publish" not in step.get("run", "").casefold() for step in RELEASE_STEPS)
+    assert any(step.get("uses") == UPLOAD_ARTIFACT_ACTION for step in RELEASE_STEPS)
+    assert any(step.get("uses") == ATTEST_BUILD_PROVENANCE_ACTION for step in RELEASE_STEPS)
 
 
 def test_every_yml_and_yaml_workflow_has_only_fixed_runners_and_full_sha_actions() -> None:
+    assert {"ci.yml", "security.yml", "release.yml"} <= {path.name for path in workflow_paths()}
     for path in workflow_paths():
+        _assert_workflow_policy(path)
+
+
+def test_task5_policy_allows_additive_preflight_workflow(tmp_path: Path) -> None:
+    root = tmp_path / ".github" / "workflows"
+    root.mkdir(parents=True)
+    for source in workflow_paths():
+        (root / source.name).write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
+    preflight = {
+        "name": "preflight",
+        True: ["push", "pull_request"],
+        "permissions": {"contents": "read"},
+        "jobs": {
+            "preflight": {
+                "runs-on": "ubuntu-24.04",
+                "steps": [
+                    {"uses": CHECKOUT_ACTION},
+                    {"shell": ARCHITECTURE_CHECK_SHELL, "run": "/usr/bin/make security-scan"},
+                ],
+            }
+        },
+    }
+    _write_workflow_mutation(root / "preflight.yml", preflight)
+
+    assert {"ci.yml", "security.yml", "release.yml", "preflight.yml"} <= {
+        path.name for path in workflow_paths(root)
+    }
+    for path in workflow_paths(root):
         _assert_workflow_policy(path)
 
 

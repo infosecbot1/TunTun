@@ -304,6 +304,47 @@ def test_visible_untracked_source_file_is_scanned(tmp_path: Path) -> None:
     )
 
 
+def test_exact_synthetic_openai_fixture_is_not_treated_as_private_data(tmp_path: Path) -> None:
+    root = _source_repository(tmp_path)
+    synthetic_project_key = "sk-" + "proj-task6-synthetic-key"
+    allowed = root / "synthetic-openai-fixture.txt"
+    allowed.write_text(f"{synthetic_project_key}\n", encoding="utf-8")
+    assert scan(root) == ()
+
+    longer = root / "longer-openai-fixture.txt"
+    longer.write_text(f"{synthetic_project_key}-extra\n", encoding="utf-8")
+    assert any(
+        finding.path == Path("longer-openai-fixture.txt")
+        and finding.reason == "credential-pattern"
+        for finding in scan(root)
+    )
+
+
+def test_release_private_data_command_scans_explicit_dist_and_var_roots(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root = _source_repository(tmp_path)
+    (root / ".gitignore").write_text("dist/\nvar/\n", encoding="utf-8")
+    _git(root, "add", ".gitignore")
+    (root / "dist").mkdir()
+    (root / "var").mkdir()
+    (root / "dist" / "candidate.txt").write_text("synthetic release artifact\n", encoding="utf-8")
+    (root / "var" / "evidence-fragment.txt").write_bytes(_credential())
+    monkeypatch.chdir(root)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["scripts/verify_private_data.py", ".", "dist", "var"],
+    )
+
+    assert private_data_scanner.main() == 1
+    output = capsys.readouterr().out
+    assert "var/evidence-fragment.txt" in output
+    assert "credential-pattern" in output
+
+
 def test_staged_index_blob_is_scanned_even_when_worktree_copy_is_clean(
     tmp_path: Path,
 ) -> None:

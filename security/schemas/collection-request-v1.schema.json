@@ -1,0 +1,20 @@
+{
+  "$defs": {
+    "nonce": {"maxLength": 44, "minLength": 44, "pattern": "^[A-Za-z0-9+/]{43}=$", "type": "string"}
+  },
+  "$id": "https://tuntun.local/schemas/security/collection-request-v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "max_rtt_ns": {"const": 30000000000},
+    "nonce_b64": {"$ref": "#/$defs/nonce"},
+    "ordinal": {"enum": [0, 1, 2]},
+    "request_id": {"format": "uuid", "type": "string"},
+    "role": {"enum": ["target_runtime", "lan_scan", "outer_scan"]},
+    "run_id": {"format": "uuid", "type": "string"},
+    "schema_version": {"const": "tuntun.collection-request.v1"},
+    "sent_monotonic_ns": {"maximum": 9007199254740991, "minimum": 0, "type": "integer"}
+  },
+  "required": ["schema_version", "run_id", "request_id", "nonce_b64", "role", "ordinal", "sent_monotonic_ns", "max_rtt_ns"],
+  "type": "object"
+}

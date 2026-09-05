@@ -1,0 +1,41 @@
+{
+  "$defs": {
+    "digest": {"pattern": "^[0-9a-f]{64}$", "type": "string"},
+    "scanner_identities": {
+      "additionalProperties": false,
+      "properties": {
+        "lan": {"items": {"maxLength": 128, "minLength": 1, "type": "string"}, "minItems": 1, "type": "array", "uniqueItems": true},
+        "outer": {"items": {"maxLength": 128, "minLength": 1, "type": "string"}, "minItems": 1, "type": "array", "uniqueItems": true}
+      },
+      "required": ["lan", "outer"],
+      "type": "object"
+    },
+    "scan_targets": {
+      "additionalProperties": false,
+      "properties": {
+        "lan": {"maxLength": 255, "minLength": 1, "type": "string"},
+        "outer": {"maxLength": 255, "minLength": 1, "type": "string"}
+      },
+      "required": ["lan", "outer"],
+      "type": "object"
+    }
+  },
+  "$id": "https://tuntun.local/schemas/security/target-commissioning-receipt-v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "hardware_identity_sha256": {"$ref": "#/$defs/digest"},
+    "qualification_manifest_sha256": {"$ref": "#/$defs/digest"},
+    "scan_targets": {"$ref": "#/$defs/scan_targets"},
+    "scanner_identities": {"$ref": "#/$defs/scanner_identities"},
+    "schema_version": {"const": "tuntun.target-commissioning.v1"},
+    "target_evidence_cert_fingerprint": {"$ref": "#/$defs/digest"},
+    "target_evidence_key_id": {"maxLength": 128, "minLength": 8, "pattern": "^[A-Za-z0-9_.:-]+$", "type": "string"},
+    "target_evidence_namespace": {"const": "tuntun.release.qualification-target.v1"},
+    "target_host_id": {"$ref": "#/$defs/digest"},
+    "valid_from": {"format": "date-time", "type": "string"},
+    "valid_until": {"format": "date-time", "type": "string"}
+  },
+  "required": ["schema_version", "target_host_id", "hardware_identity_sha256", "target_evidence_namespace", "target_evidence_key_id", "target_evidence_cert_fingerprint", "qualification_manifest_sha256", "scanner_identities", "scan_targets", "valid_from", "valid_until"],
+  "type": "object"
+}

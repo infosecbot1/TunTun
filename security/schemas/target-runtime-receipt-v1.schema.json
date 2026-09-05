@@ -1,0 +1,68 @@
+{
+  "$defs": {
+    "clock": {
+      "additionalProperties": false,
+      "properties": {
+        "attested_at": {"format": "date-time", "type": "string"},
+        "offset_us": {"maximum": 9007199254740991, "minimum": -9007199254740991, "type": "integer"},
+        "source": {"const": "signed_ntp_v1"},
+        "uncertainty_us": {"maximum": 2000000, "minimum": 0, "type": "integer"}
+      },
+      "required": ["source", "offset_us", "uncertainty_us", "attested_at"],
+      "type": "object"
+    },
+    "digest": {"pattern": "^[0-9a-f]{64}$", "type": "string"},
+    "fact": {
+      "additionalProperties": false,
+      "properties": {
+        "sha256": {"$ref": "#/$defs/digest"},
+        "size": {"maximum": 1048576, "minimum": 0, "type": "integer"}
+      },
+      "required": ["sha256", "size"],
+      "type": "object"
+    },
+    "facts": {
+      "additionalProperties": false,
+      "properties": {
+        "dns": {"$ref": "#/$defs/fact"},
+        "listeners": {"$ref": "#/$defs/fact"},
+        "packet_egress": {"$ref": "#/$defs/fact"},
+        "process_tree": {"$ref": "#/$defs/fact"},
+        "sockets": {"$ref": "#/$defs/fact"}
+      },
+      "required": ["process_tree", "dns", "listeners", "sockets", "packet_egress"],
+      "type": "object"
+    }
+  },
+  "$id": "https://tuntun.local/schemas/security/target-runtime-receipt-v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "boot_id": {"$ref": "#/$defs/digest"},
+    "candidate_version": {"const": "0.1.0-beta.1"},
+    "clock_attestation": {"$ref": "#/$defs/clock"},
+    "collection_nonce_b64": {"maxLength": 44, "minLength": 44, "pattern": "^[A-Za-z0-9+/]{43}=$", "type": "string"},
+    "collection_request_id": {"format": "uuid", "type": "string"},
+    "collection_request_sha256": {"$ref": "#/$defs/digest"},
+    "collection_run_id": {"format": "uuid", "type": "string"},
+    "collector_version": {"maxLength": 128, "minLength": 1, "type": "string"},
+    "commit": {"pattern": "^[0-9a-f]{40}$", "type": "string"},
+    "config_sha256": {"$ref": "#/$defs/digest"},
+    "fact_artifacts": {"$ref": "#/$defs/facts"},
+    "hardware_identity_sha256": {"$ref": "#/$defs/digest"},
+    "installed_artifact_sha256": {"$ref": "#/$defs/digest"},
+    "installed_core_leaf_fingerprint": {"$ref": "#/$defs/digest"},
+    "installed_manifest_sha256": {"$ref": "#/$defs/digest"},
+    "observed_from": {"format": "date-time", "type": "string"},
+    "observed_until": {"format": "date-time", "type": "string"},
+    "request_bracket_commitment": {"$ref": "#/$defs/digest"},
+    "schema_version": {"const": "tuntun.target-runtime.v1"},
+    "target_evidence_cert_fingerprint": {"$ref": "#/$defs/digest"},
+    "target_evidence_key_id": {"maxLength": 128, "minLength": 8, "pattern": "^[A-Za-z0-9_.:-]+$", "type": "string"},
+    "target_evidence_namespace": {"const": "tuntun.release.qualification-target.v1"},
+    "target_host_id": {"$ref": "#/$defs/digest"},
+    "unexpected_endpoint_count": {"const": 0}
+  },
+  "required": ["schema_version", "candidate_version", "commit", "installed_artifact_sha256", "installed_manifest_sha256", "installed_core_leaf_fingerprint", "target_host_id", "hardware_identity_sha256", "target_evidence_namespace", "target_evidence_key_id", "target_evidence_cert_fingerprint", "config_sha256", "boot_id", "collection_run_id", "collection_request_id", "collection_nonce_b64", "request_bracket_commitment", "collection_request_sha256", "observed_from", "observed_until", "clock_attestation", "collector_version", "fact_artifacts", "unexpected_endpoint_count"],
+  "type": "object"
+}

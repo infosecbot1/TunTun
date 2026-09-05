@@ -1,0 +1,520 @@
+from __future__ import annotations
+
+import base64
+import binascii
+import os
+import re
+import stat
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any, Literal, Protocol, cast
+from uuid import UUID
+
+import jsonschema  # type: ignore[import-untyped]
+import rfc8785
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
+from tuntun_contracts.base import ContractParseError, parse_bounded_json_value
+from tuntun_core.adapters.keychain.provider import (  # type: ignore[import-untyped]
+    SecretProvider,
+    validate_secret_identifier,
+    validate_secret_value,
+)
+
+type EvidencePurpose = Literal[
+    "qualification",
+    "security",
+    "collection_request",
+    "target_commissioning",
+    "target_runtime",
+    "network_scan",
+    "acceptance",
+    "soak_run",
+    "soak_bundle",
+    "latency_deviation",
+    "family_stage",
+    "family_review",
+    "family_trial",
+    "p1r0_approval",
+    "publication",
+]
+type JSONPrimitive = str | int | bool | None
+type JSONValue = JSONPrimitive | list["JSONValue"] | dict[str, "JSONValue"]
+
+MAX_SIGNED_EVIDENCE_BYTES = 2_097_152
+MAX_CONTROL_JSON_BYTES = 524_288
+OWNER_PURPOSES = frozenset(
+    {"target_commissioning", "latency_deviation", "family_review", "p1r0_approval", "publication"}
+)
+AUTOMATION_PURPOSES = frozenset(
+    {
+        "qualification",
+        "security",
+        "collection_request",
+        "target_runtime",
+        "network_scan",
+        "acceptance",
+        "soak_run",
+        "soak_bundle",
+        "family_stage",
+        "family_trial",
+    }
+)
+DOMAIN = b"tuntun:release-evidence:v1\0"
+RELEASE_SIGNER_SERVICE = re.compile(r"^tuntun\.release\.[a-z0-9][a-z0-9._-]{0,96}$")
+RELEASE_SIGNER_ACCOUNT = re.compile(r"^ed25519-v[1-9][0-9]{0,8}$")
+
+
+class Clock(Protocol):
+    def now(self) -> datetime: ...
+
+
+class EvidenceSigningService(Protocol):
+    key_id: str
+    purpose: EvidencePurpose | str
+
+    def sign(self, payload: Mapping[str, Any]) -> SignedEvidence: ...
+
+
+def _json_ready(value: Any) -> Any:
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            raise ValueError("datetime must be timezone-aware")
+        return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
+    if isinstance(value, UUID):
+        return str(value)
+    if isinstance(value, bytes):
+        return base64.b64encode(value).decode("ascii")
+    if isinstance(value, Mapping):
+        result: dict[str, Any] = {}
+        for key, item in value.items():
+            if type(key) is not str:
+                raise TypeError("canonical JSON mapping keys must be strings")
+            if key in result:
+                raise ValueError("canonical JSON mapping keys duplicate")
+            result[key] = _json_ready(item)
+        return result
+    if isinstance(value, tuple):
+        return [_json_ready(item) for item in value]
+    if isinstance(value, list):
+        return [_json_ready(item) for item in value]
+    return value
+
+
+def canonical(value: Any) -> bytes:
+    try:
+        return rfc8785.dumps(_json_ready(value))
+    except (TypeError, ValueError, rfc8785.CanonicalizationError) as error:
+        raise ValueError("evidence canonicalization rejected") from error
+
+
+def _strict_json_value(value: Any) -> JSONValue:
+    if value is None or type(value) in {str, int, bool}:
+        return cast(JSONValue, value)
+    if isinstance(value, list):
+        return [_strict_json_value(item) for item in value]
+    if isinstance(value, tuple):
+        return [_strict_json_value(item) for item in value]
+    if isinstance(value, Mapping):
+        result: dict[str, JSONValue] = {}
+        for key, item in value.items():
+            if type(key) is not str:
+                raise ValueError("evidence payload key invalid")
+            result[key] = _strict_json_value(item)
+        return result
+    raise ValueError("evidence payload must contain JSON values only")
+
+
+class ProtectedEvidenceHeader(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid", frozen=True, strict=True, revalidate_instances="always"
+    )
+
+    envelope_version: Literal["tuntun.signed-evidence.v1"] = "tuntun.signed-evidence.v1"
+    key_id: str = Field(min_length=8, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")
+    algorithm: Literal["Ed25519"] = "Ed25519"
+    purpose: EvidencePurpose
+    signed_at: AwareDatetime
+
+
+class SignedEvidence(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid", frozen=True, strict=True, revalidate_instances="always"
+    )
+
+    protected: ProtectedEvidenceHeader
+    payload: dict[str, Any] = Field(max_length=4096)
+    signature_b64: str = Field(min_length=88, max_length=88, pattern=r"^[A-Za-z0-9+/]{86}==$")
+
+    @field_validator("payload", mode="before")
+    @classmethod
+    def bounded_payload_keys(cls, value: Any) -> dict[str, JSONValue]:
+        if not isinstance(value, Mapping):
+            raise ValueError("evidence payload must be an object")
+        result: dict[str, JSONValue] = {}
+        for key, item in value.items():
+            if type(key) is not str or not 1 <= len(key) <= 128:
+                raise ValueError("evidence payload key invalid")
+            result[key] = _strict_json_value(item)
+        return result
+
+    @field_validator("signature_b64")
+    @classmethod
+    def canonical_ed25519_signature(cls, value: str) -> str:
+        try:
+            decoded = base64.b64decode(value, validate=True)
+        except (ValueError, binascii.Error) as error:
+            raise ValueError("evidence signature is not canonical base64") from error
+        if len(decoded) != 64 or base64.b64encode(decoded).decode("ascii") != value:
+            raise ValueError("evidence signature must encode exactly 64 bytes")
+        return value
+
+
+@dataclass(frozen=True, slots=True)
+class SignerRecord:
+    key_id: str
+    algorithm: Literal["Ed25519"]
+    public_key: Ed25519PublicKey
+    public_key_bytes: bytes
+    key_role: Literal["automation", "owner"]
+    purposes: frozenset[str]
+    not_before: datetime
+    not_after: datetime
+    revoked_at: datetime | None
+
+
+def _read_stable_file(path: Path, *, max_bytes: int) -> bytes:
+    named = path.stat(follow_symlinks=False)
+    if not stat.S_ISREG(named.st_mode) or named.st_size > max_bytes:
+        raise ValueError("control JSON path is not a bounded regular file")
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        opened = os.fstat(fd)
+        if (opened.st_dev, opened.st_ino, opened.st_size) != (
+            named.st_dev,
+            named.st_ino,
+            named.st_size,
+        ):
+            raise ValueError("control JSON changed before read")
+        chunks = []
+        remaining = opened.st_size
+        while remaining:
+            chunk = os.read(fd, min(remaining, 1024 * 1024))
+            if not chunk:
+                raise ValueError("control JSON changed during read")
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        after = os.fstat(fd)
+        named_after = path.stat(follow_symlinks=False)
+        if (
+            after.st_dev,
+            after.st_ino,
+            after.st_size,
+            after.st_mtime_ns,
+            after.st_ctime_ns,
+        ) != (
+            opened.st_dev,
+            opened.st_ino,
+            opened.st_size,
+            opened.st_mtime_ns,
+            opened.st_ctime_ns,
+        ) or (named_after.st_dev, named_after.st_ino) != (opened.st_dev, opened.st_ino):
+            raise ValueError("control JSON changed after read")
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def read_stable_bytes(path: Path, *, max_bytes: int) -> bytes:
+    return _read_stable_file(path, max_bytes=max_bytes)
+
+
+def _canonical_compare(raw: bytes) -> bytes:
+    return raw[:-1] if raw.endswith(b"\n") else raw
+
+
+def parse_control_json_bytes(
+    raw: bytes,
+    *,
+    max_bytes: int = MAX_CONTROL_JSON_BYTES,
+    require_canonical: bool = False,
+) -> Any:
+    value = parse_bounded_json_value(
+        raw,
+        max_bytes=max_bytes,
+        max_depth=32,
+        max_containers=4096,
+        max_structure_tokens=16_384,
+    )
+    if require_canonical and canonical(value) != _canonical_compare(raw):
+        raise ValueError("control JSON is not canonical JCS")
+    return value
+
+
+def parse_control_json(
+    path: Path,
+    *,
+    max_bytes: int = MAX_CONTROL_JSON_BYTES,
+    require_canonical: bool = False,
+) -> Any:
+    return parse_control_json_bytes(
+        _read_stable_file(path, max_bytes=max_bytes),
+        max_bytes=max_bytes,
+        require_canonical=require_canonical,
+    )
+
+
+class SignerRegistry:
+    def __init__(self, records: Mapping[str, SignerRecord]) -> None:
+        self.records = MappingProxyType(dict(records))
+
+    @classmethod
+    def load(cls, schema_path: Path, registry_path: Path) -> SignerRegistry:
+        schema = parse_control_json(schema_path, max_bytes=262_144, require_canonical=False)
+        raw = parse_control_json(registry_path, max_bytes=131_072, require_canonical=True)
+        try:
+            jsonschema.Draft202012Validator.check_schema(schema)
+            jsonschema.Draft202012Validator(
+                schema, format_checker=jsonschema.FormatChecker()
+            ).validate(raw)
+        except jsonschema.ValidationError as error:
+            raise ValueError("evidence signer registry schema rejected") from error
+        records: dict[str, SignerRecord] = {}
+        seen_material: set[bytes] = set()
+        for item in raw["signers"]:
+            material = base64.b64decode(item["public_key_b64"], validate=True)
+            if len(material) != 32:
+                raise ValueError("evidence public key must be Ed25519 raw key bytes")
+            if material in seen_material:
+                raise ValueError("duplicate evidence public-key alias")
+            seen_material.add(material)
+            purposes = frozenset(item["purposes"])
+            if len(purposes) != 1:
+                raise ValueError("one evidence purpose per key")
+            role = item["key_role"]
+            if (role == "owner" and not purposes <= OWNER_PURPOSES) or (
+                role == "automation" and not purposes <= AUTOMATION_PURPOSES
+            ):
+                raise ValueError("evidence purpose/key-role mismatch")
+            not_before = datetime.fromisoformat(item["not_before"])
+            not_after = datetime.fromisoformat(item["not_after"])
+            revoked = (
+                None if item["revoked_at"] is None else datetime.fromisoformat(item["revoked_at"])
+            )
+            if not_before.tzinfo is None or not_after.tzinfo is None:
+                raise ValueError("evidence key validity must be timezone-aware")
+            if not_before >= not_after:
+                raise ValueError("invalid evidence key validity window")
+            if item["key_id"] in records:
+                raise ValueError("duplicate evidence key id")
+            records[item["key_id"]] = SignerRecord(
+                key_id=item["key_id"],
+                algorithm=item["algorithm"],
+                public_key=Ed25519PublicKey.from_public_bytes(material),
+                public_key_bytes=material,
+                key_role=role,
+                purposes=purposes,
+                not_before=not_before,
+                not_after=not_after,
+                revoked_at=revoked,
+            )
+        return cls(records)
+
+
+class EvidenceSigner:
+    def __init__(
+        self,
+        key_id: str,
+        purpose: EvidencePurpose | str,
+        private_key: Ed25519PrivateKey,
+        clock: Clock,
+    ) -> None:
+        self.key_id = key_id
+        self.purpose = purpose
+        self.private_key = private_key
+        self.clock = clock
+
+    def sign(self, payload: Mapping[str, Any]) -> SignedEvidence:
+        encoded = canonical(payload)
+        bounded = parse_bounded_json_value(
+            encoded,
+            max_bytes=MAX_SIGNED_EVIDENCE_BYTES,
+            max_depth=32,
+            max_containers=4096,
+            max_structure_tokens=16_384,
+        )
+        if not isinstance(bounded, dict):
+            raise ValueError("evidence payload must be an object")
+        header = ProtectedEvidenceHeader(
+            key_id=self.key_id,
+            purpose=cast(EvidencePurpose, self.purpose),
+            signed_at=self.clock.now(),
+        )
+        body = canonical({"protected": header.model_dump(mode="json"), "payload": bounded})
+        signature = self.private_key.sign(DOMAIN + body)
+        return SignedEvidence(
+            protected=header,
+            payload=bounded,
+            signature_b64=base64.b64encode(signature).decode("ascii"),
+        )
+
+
+class KeychainEvidenceSigner:
+    __slots__ = ("key_id", "purpose", "_provider", "_service", "_account", "_clock")
+
+    def __init__(
+        self,
+        *,
+        key_id: str,
+        purpose: EvidencePurpose | str,
+        provider: SecretProvider,
+        service: str,
+        account: str,
+        clock: Clock,
+    ) -> None:
+        try:
+            service, account = validate_secret_identifier(service, account)
+        except ValueError as error:
+            raise ValueError("release evidence signer service invalid") from error
+        if (
+            RELEASE_SIGNER_SERVICE.fullmatch(service) is None
+            or RELEASE_SIGNER_ACCOUNT.fullmatch(account) is None
+        ):
+            raise ValueError("release evidence signer service invalid")
+        self.key_id = key_id
+        self.purpose = purpose
+        self._provider = provider
+        self._service = service
+        self._account = account
+        self._clock = clock
+
+    def sign(self, payload: Mapping[str, Any]) -> SignedEvidence:
+        try:
+            seed = validate_secret_value(self._provider.get(self._service, self._account))
+            if len(seed) != 32:
+                raise ValueError("Ed25519 seed must be 32 bytes")
+            private_key = Ed25519PrivateKey.from_private_bytes(seed)
+        except Exception as error:
+            raise RuntimeError("invalid release evidence signing key") from error
+        return EvidenceSigner(self.key_id, self.purpose, private_key, self._clock).sign(payload)
+
+
+def macos_keychain_evidence_signer(
+    *,
+    key_id: str,
+    purpose: EvidencePurpose | str,
+    service: str,
+    account: str,
+    clock: Clock,
+) -> KeychainEvidenceSigner:
+    from tuntun_core.adapters.keychain.macos import (  # type: ignore[import-untyped]
+        MacOSKeychainSecretProvider,
+    )
+
+    return KeychainEvidenceSigner(
+        key_id=key_id,
+        purpose=purpose,
+        provider=MacOSKeychainSecretProvider(),
+        service=service,
+        account=account,
+        clock=clock,
+    )
+
+
+def signed_body(envelope: SignedEvidence) -> bytes:
+    return canonical(
+        {
+            "protected": envelope.protected.model_dump(mode="json"),
+            "payload": envelope.payload,
+        }
+    )
+
+
+def _freeze(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return MappingProxyType({str(key): _freeze(item) for key, item in value.items()})
+    if isinstance(value, list):
+        return tuple(_freeze(item) for item in value)
+    return value
+
+
+def _validate_schema_first(envelope: SignedEvidence, schema: Mapping[str, Any]) -> None:
+    try:
+        jsonschema.Draft202012Validator.check_schema(schema)
+        jsonschema.Draft202012Validator(schema, format_checker=jsonschema.FormatChecker()).validate(
+            envelope.payload
+        )
+    except jsonschema.ValidationError as error:
+        raise ValueError("invalid evidence envelope or payload schema") from error
+
+
+def _detached_envelope(value: SignedEvidence | Mapping[str, Any]) -> SignedEvidence:
+    try:
+        raw = value.model_dump(mode="python") if isinstance(value, SignedEvidence) else dict(value)
+        return SignedEvidence.model_validate(raw, strict=True)
+    except Exception as error:
+        raise ValueError("invalid evidence envelope or payload schema") from error
+
+
+def open_signed_evidence(
+    envelope: SignedEvidence | Mapping[str, Any],
+    schema: Mapping[str, Any],
+    registry: SignerRegistry,
+    expected_purpose: EvidencePurpose | str,
+    now: datetime,
+) -> Mapping[str, Any]:
+    checked = _detached_envelope(envelope)
+    _validate_schema_first(checked, schema)
+    record = registry.records.get(checked.protected.key_id)
+    if record is None or checked.protected.algorithm != record.algorithm:
+        raise ValueError("unauthorized evidence key or algorithm")
+    if checked.protected.purpose != expected_purpose or expected_purpose not in record.purposes:
+        raise ValueError("wrong evidence purpose")
+    signed_at = checked.protected.signed_at
+    if signed_at.tzinfo is None:
+        raise ValueError("evidence signed_at must be timezone-aware")
+    if record.revoked_at is not None:
+        raise ValueError("revoked evidence key")
+    if not record.not_before <= signed_at <= record.not_after or signed_at > now + timedelta(
+        minutes=5
+    ):
+        raise ValueError("evidence outside signer validity")
+    try:
+        signature = base64.b64decode(checked.signature_b64, validate=True)
+        record.public_key.verify(signature, DOMAIN + signed_body(checked))
+    except (InvalidSignature, ValueError, binascii.Error) as error:
+        raise ValueError("invalid evidence signature") from error
+    payload = parse_bounded_json_value(
+        canonical(checked.payload),
+        max_bytes=MAX_SIGNED_EVIDENCE_BYTES,
+        max_depth=32,
+        max_containers=4096,
+        max_structure_tokens=16_384,
+    )
+    if not isinstance(payload, dict):
+        raise ValueError("evidence payload must be an object")
+    return cast(Mapping[str, Any], _freeze(payload))
+
+
+def signed_envelope_sha256(envelope: SignedEvidence) -> str:
+    return sha256(canonical(envelope.model_dump(mode="json"))).hexdigest()
+
+
+def parse_signed_evidence(raw: bytes) -> SignedEvidence:
+    if type(raw) is not bytes:
+        raise TypeError("signed evidence raw input must be bytes")
+    value = parse_bounded_json_value(
+        raw,
+        max_bytes=MAX_SIGNED_EVIDENCE_BYTES,
+        max_depth=32,
+        max_containers=4096,
+        max_structure_tokens=16_384,
+    )
+    if canonical(value) != raw:
+        raise ContractParseError("signed evidence is not canonical JCS")
+    return SignedEvidence.model_validate_json(raw, strict=True)

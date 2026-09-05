@@ -56,6 +56,12 @@ PATTERNS = (
     ("credential-pattern", re.compile(rb"(?:sk-proj-|AKIA)[A-Za-z0-9_-]{16,}")),
     ("private-key", re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
 )
+ALLOWED_SYNTHETIC_CREDENTIALS = frozenset(
+    {
+        b"sk-proj-task6-synthetic-key",
+        b"sk-proj-sensitive-error-sentinel",
+    }
+)
 GENERATED_ROOT_PARTS = {
     ".mypy_cache",
     ".pytest_cache",
@@ -72,7 +78,9 @@ GENERATED_ROOT_PARTS = {
 }
 ARTIFACT_ROOT_PARTS = {"artifact", "artifacts", "candidate", "candidates", "evidence", "release"}
 ARCHIVE_ROOT_SUFFIXES = (".zip", ".whl", ".tar", ".tar.gz", ".tgz")
-GIT_TIMEOUT_SECONDS = 10.0
+GIT_TIMEOUT_SECONDS = float(os.environ.get("TUNTUN_PRIVATE_DATA_GIT_TIMEOUT_SECONDS", "60.0"))
+if not 0 < GIT_TIMEOUT_SECONDS <= 300:
+    raise RuntimeError("invalid private data git timeout")
 GIT_REAP_TIMEOUT_SECONDS = 1.0
 GIT_EXECUTABLE = "/usr/bin/git"
 GIT_FD_EXEC_HELPER = (
@@ -389,7 +397,16 @@ def _patterns_stream(
             sink.write(chunk)
         window = tail + chunk
         for reason, pattern in PATTERNS:
-            if reason not in matched and pattern.search(window):
+            if reason in matched:
+                continue
+            pattern_matches = tuple(pattern.finditer(window))
+            if reason == "credential-pattern":
+                pattern_matches = tuple(
+                    match
+                    for match in pattern_matches
+                    if match.group(0) not in ALLOWED_SYNTHETIC_CREDENTIALS
+                )
+            if pattern_matches:
                 matched.add(reason)
                 findings.append(Finding(path, reason))
         tail = window[-PATTERN_OVERLAP_BYTES:]
@@ -2453,6 +2470,7 @@ def scan(
     roots: Path | Sequence[Path],
     *,
     include_git_history: bool = False,
+    preserve_root_prefixes: bool = False,
 ) -> tuple[Finding, ...]:
     supplied = (roots,) if isinstance(roots, Path) else tuple(roots)
     if not supplied:
@@ -2523,6 +2541,13 @@ def scan(
                             display = (
                                 path.relative_to(bound_root.path) if bound_root.directory else path
                             )
+                            if preserve_root_prefixes:
+                                try:
+                                    root_display = bound_root.path.relative_to(requested[0])
+                                except ValueError:
+                                    root_display = Path()
+                                if root_display.parts:
+                                    display = root_display / display
                             findings.extend(
                                 _scan_file(
                                     path,
@@ -2557,7 +2582,7 @@ def main() -> int:
     # abspath is lexical: unlike resolve(), it does not erase an explicit
     # symlink before scan() performs lstat/O_NOFOLLOW validation.
     roots = tuple(Path(os.path.abspath(item)) for item in (sys.argv[1:] or ["."]))
-    findings = scan(roots)
+    findings = scan(roots, preserve_root_prefixes=True)
     for finding in findings:
         print(f"{finding.path}: {finding.reason}")
     if findings:

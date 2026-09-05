@@ -1,0 +1,28 @@
+schema_version: tuntun.release-license-policy.v1
+candidate_version: 0.1.0-beta.1
+default_decision: review
+allow:
+  - Apache-2.0
+  - BSD-2-Clause
+  - BSD-3-Clause
+  - ISC
+  - MIT
+review:
+  - MPL-2.0
+  - PSF-2.0
+  - Unicode-DFS-2016
+deny:
+  - AGPL-1.0
+  - AGPL-3.0
+  - CC-BY-NC-4.0
+  - GPL-2.0
+  - GPL-3.0
+  - Non-Commercial
+model_policy:
+  public_artifacts_exclude_weights: true
+  required_fields:
+    - model_id
+    - source
+    - license
+    - sha256
+    - provenance

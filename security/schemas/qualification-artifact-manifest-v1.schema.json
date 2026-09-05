@@ -1,0 +1,41 @@
+{
+  "$defs": {
+    "artifact": {
+      "additionalProperties": false,
+      "properties": {
+        "path": {"maxLength": 512, "minLength": 1, "not": {"pattern": "^/"}, "pattern": "^[A-Za-z0-9._/-]+$", "type": "string"},
+        "platform": {"maxLength": 32, "minLength": 2, "type": "string"},
+        "role": {"enum": ["admin_assets", "license_inventory", "model_manifest", "npm_sbom", "provenance", "python_sbom", "python_wheels", "reachy_package", "reachy_package_manifest", "reachy_package_sha256", "source_archive"]},
+        "sha256": {"$ref": "#/$defs/digest"},
+        "size": {"maximum": 4294967296, "minimum": 0, "type": "integer"},
+        "toolchain": {"maxLength": 128, "minLength": 1, "type": "string"}
+      },
+      "required": ["role", "path", "sha256", "size", "platform", "toolchain"],
+      "type": "object"
+    },
+    "digest": {"pattern": "^[0-9a-f]{64}$", "type": "string"},
+    "reproducibility": {
+      "additionalProperties": false,
+      "properties": {
+        "build_count": {"const": 2},
+        "identical": {"const": true},
+        "manifest_sha256": {"$ref": "#/$defs/digest"}
+      },
+      "required": ["build_count", "identical", "manifest_sha256"],
+      "type": "object"
+    }
+  },
+  "$id": "https://tuntun.local/schemas/security/qualification-artifact-manifest-v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "artifacts": {"items": {"$ref": "#/$defs/artifact"}, "maxItems": 128, "minItems": 0, "type": "array"},
+    "candidate_version": {"const": "0.1.0-beta.1"},
+    "commit": {"pattern": "^[0-9a-f]{40}$", "type": "string"},
+    "reproducibility": {"$ref": "#/$defs/reproducibility"},
+    "schema_version": {"const": "tuntun.qualification-artifact-manifest.v1"},
+    "source_date_epoch": {"maximum": 9007199254740991, "minimum": 0, "type": "integer"}
+  },
+  "required": ["schema_version", "candidate_version", "commit", "source_date_epoch", "reproducibility", "artifacts"],
+  "type": "object"
+}

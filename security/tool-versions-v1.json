@@ -1,0 +1,21 @@
+{
+  "schema_version": "tuntun.release-tool-versions.v1",
+  "tools": {
+    "bandit": {"command": "uv run bandit", "version": "external-pinned-with-sha256", "source": "release ceremony environment"},
+    "check-model-manifest": {"command": "uv run python scripts/check_model_manifest.py", "version": "source-bound", "source": "git commit"},
+    "cyclonedx-npm": {"command": "pnpm exec cyclonedx-npm", "version": "external-pinned-with-sha256", "source": "release ceremony environment"},
+    "cyclonedx-py": {"command": "uv run cyclonedx-py", "version": "external-pinned-with-sha256", "source": "release ceremony environment"},
+    "gitleaks": {"command": "gitleaks git --log-opts=--all", "version": "external-pinned-with-sha256", "source": "release ceremony environment"},
+    "mypy": {"command": "uv run mypy", "version": ">=1.17,<2", "source": "pyproject.toml"},
+    "pip-audit": {"command": "uv run pip-audit", "version": "external-pinned-with-sha256", "source": "release ceremony environment"},
+    "pip-licenses": {"command": "uv run pip-licenses", "version": "external-pinned-with-sha256", "source": "release ceremony environment"},
+    "pnpm": {"command": "pnpm", "version": "10.15.0", "source": "GitHub Actions setup-pnpm"},
+    "pnpm-audit": {"command": "pnpm audit --prod --json", "version": "locked-by-pnpm", "source": "pnpm-lock.yaml"},
+    "pnpm-licenses": {"command": "pnpm licenses list --json", "version": "locked-by-pnpm", "source": "pnpm-lock.yaml"},
+    "pytest": {"command": "uv run pytest", "version": ">=8.4,<9", "source": "pyproject.toml"},
+    "ruff": {"command": "uv run ruff", "version": ">=0.12,<1", "source": "pyproject.toml"},
+    "semgrep": {"command": "uv run semgrep", "version": "external-pinned-with-sha256", "source": "release ceremony environment"},
+    "uv": {"command": "uv", "version": "0.8.13", "source": "GitHub Actions setup-uv"},
+    "verify-private-data": {"command": "uv run python scripts/verify_private_data.py . dist var", "version": "source-bound", "source": "git commit"}
+  }
+}

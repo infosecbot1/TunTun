@@ -1,0 +1,64 @@
+{
+  "$id": "https://tuntun.local/schemas/security/evidence-signers-v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {"const": "tuntun.evidence-signers.v1"},
+    "signers": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "algorithm": {"const": "Ed25519"},
+          "key_id": {"maxLength": 128, "minLength": 8, "pattern": "^[A-Za-z0-9_.:-]+$", "type": "string"},
+          "key_role": {"enum": ["automation", "owner"]},
+          "not_after": {"format": "date-time", "type": "string"},
+          "not_before": {"format": "date-time", "type": "string"},
+          "public_key_b64": {"maxLength": 44, "minLength": 44, "pattern": "^[A-Za-z0-9+/]{43}=$", "type": "string"},
+          "purposes": {
+            "items": {
+              "enum": [
+                "qualification",
+                "security",
+                "collection_request",
+                "target_commissioning",
+                "target_runtime",
+                "network_scan",
+                "acceptance",
+                "soak_run",
+                "soak_bundle",
+                "latency_deviation",
+                "family_stage",
+                "family_review",
+                "family_trial",
+                "p1r0_approval",
+                "publication"
+              ],
+              "type": "string"
+            },
+            "maxItems": 1,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "revoked_at": {"oneOf": [{"type": "null"}, {"format": "date-time", "type": "string"}]}
+        },
+        "required": [
+          "key_id",
+          "algorithm",
+          "public_key_b64",
+          "key_role",
+          "purposes",
+          "not_before",
+          "not_after",
+          "revoked_at"
+        ],
+        "type": "object"
+      },
+      "maxItems": 32,
+      "minItems": 0,
+      "type": "array"
+    }
+  },
+  "required": ["schema_version", "signers"],
+  "type": "object"
+}

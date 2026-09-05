@@ -1,4 +1,4 @@
-.PHONY: bootstrap format lint typecheck test test-security test-contract web-test web-build web-e2e scenario-typecheck scenario-check privacy-atomic-build-deps privacy-atomic-wheel-smoke core-wheel-smoke check verify-private-data
+.PHONY: bootstrap format lint typecheck test test-security test-contract web-test web-build web-e2e scenario-typecheck scenario-check privacy-atomic-build-deps privacy-atomic-wheel-smoke core-wheel-smoke check verify-private-data security-scan model-manifest-check sbom license-check listener-scan egress-scan fuzz qualify-release-artifacts verify-release-evidence
 bootstrap:
 	uv sync --all-packages
 	pnpm install --frozen-lockfile
@@ -26,6 +26,32 @@ web-e2e:
 	pnpm --filter @tuntun/admin e2e
 verify-private-data:
 	uv run python scripts/verify_private_data.py .
+security-scan:
+	uv run python scripts/verify_release_evidence.py check-schemas --schema-root security/schemas --registry security/evidence-signers-v1.json
+	uv run python scripts/verify_release_evidence.py check-tool-versions --tool-versions security/tool-versions-v1.json
+	mkdir -p dist var
+	uv run python scripts/verify_private_data.py . dist var
+model-manifest-check:
+	uv run python scripts/check_model_manifest.py models/manifest.yaml
+sbom:
+	uv run python scripts/verify_release_evidence.py check-tool-versions --tool-versions security/tool-versions-v1.json
+license-check:
+	uv run python scripts/verify_release_evidence.py check-license-policy --policy security/license-policy-v1.yaml
+listener-scan:
+	uv run pytest tests/security/test_private_data_scanner.py::test_release_private_data_command_scans_explicit_dist_and_var_roots -q
+egress-scan:
+	uv run pytest tests/security/test_supply_chain_evidence.py::test_every_required_tool_consumes_qualified_bytes_without_rebuild -q
+fuzz:
+	uv run pytest tests/property/test_backup_parser_fuzz.py -q
+qualify-release-artifacts:
+	uv run pytest tests/release/test_reproducible_build.py -q
+verify-release-evidence:
+	uv run pytest tests/security/test_evidence_signature.py tests/security/test_release_qualification.py tests/security/test_supply_chain_evidence.py tests/security/test_target_host_evidence.py tests/security/test_target_collectors.py tests/release/test_reproducible_build.py -q
+	uv run python scripts/verify_release_evidence.py check-schemas --schema-root security/schemas --registry security/evidence-signers-v1.json
+	uv run python scripts/verify_release_evidence.py check-tool-versions --tool-versions security/tool-versions-v1.json
+	uv run python scripts/verify_release_evidence.py check-license-policy --policy security/license-policy-v1.yaml
+	mkdir -p dist var
+	uv run python scripts/verify_private_data.py . dist var
 scenario-typecheck:
 	uv run --offline --no-sync python -I -S scripts/run_isolated_module.py mypy
 scenario-check:

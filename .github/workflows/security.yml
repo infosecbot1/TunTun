@@ -1,0 +1,25 @@
+name: security
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  security:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        with: {version: "0.8.13", enable-cache: true}
+      - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6.0.10
+        with: {version: "10.15.0", run_install: false}
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with: {node-version: "22", cache: pnpm}
+      - shell: /bin/bash --noprofile --norc -p -euo pipefail {0}
+        run: uv sync --all-packages --locked --managed-python
+      - shell: /bin/bash --noprofile --norc -p -euo pipefail {0}
+        run: pnpm install --frozen-lockfile
+      - shell: /bin/bash --noprofile --norc -p -euo pipefail {0}
+        run: >-
+          /usr/bin/make security-scan model-manifest-check sbom license-check
+          listener-scan egress-scan fuzz
+      - shell: /bin/bash --noprofile --norc -p -euo pipefail {0}
+        run: /usr/bin/make verify-release-evidence

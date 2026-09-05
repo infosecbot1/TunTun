@@ -1,0 +1,194 @@
+{
+  "$defs": {
+    "artifact": {
+      "additionalProperties": false,
+      "properties": {
+        "path": {"maxLength": 512, "minLength": 1, "not": {"pattern": "^/"}, "pattern": "^[A-Za-z0-9._/-]+$", "type": "string"},
+        "platform": {"maxLength": 32, "minLength": 2, "type": "string"},
+        "role": {"maxLength": 64, "minLength": 1, "type": "string"},
+        "sha256": {"$ref": "#/$defs/digest"},
+        "size": {"maximum": 4294967296, "minimum": 0, "type": "integer"},
+        "toolchain": {"maxLength": 128, "minLength": 1, "type": "string"}
+      },
+      "required": ["role", "path", "sha256", "size", "platform", "toolchain"],
+      "type": "object"
+    },
+    "bracket": {
+      "additionalProperties": false,
+      "properties": {
+        "max_rtt_ns": {"const": 30000000000},
+        "nonce_b64": {"maxLength": 44, "minLength": 44, "pattern": "^[A-Za-z0-9+/]{43}=$", "type": "string"},
+        "ordinal": {"enum": [0, 1, 2]},
+        "receipt_sha256": {"$ref": "#/$defs/digest"},
+        "received_at": {"format": "date-time", "type": "string"},
+        "received_monotonic_ns": {"maximum": 9007199254740991, "minimum": 0, "type": "integer"},
+        "request_bracket_commitment": {"$ref": "#/$defs/digest"},
+        "request_envelope_sha256": {"$ref": "#/$defs/digest"},
+        "request_id": {"format": "uuid", "type": "string"},
+        "role": {"enum": ["target_runtime", "lan_scan", "outer_scan"]},
+        "run_id": {"format": "uuid", "type": "string"},
+        "sent_at": {"format": "date-time", "type": "string"},
+        "sent_monotonic_ns": {"maximum": 9007199254740991, "minimum": 0, "type": "integer"}
+      },
+      "required": ["role", "ordinal", "run_id", "request_id", "nonce_b64", "request_bracket_commitment", "request_envelope_sha256", "sent_monotonic_ns", "received_monotonic_ns", "max_rtt_ns", "sent_at", "received_at", "receipt_sha256"],
+      "type": "object"
+    },
+    "digest": {"pattern": "^[0-9a-f]{64}$", "type": "string"},
+    "history_scan": {
+      "additionalProperties": false,
+      "properties": {"clean": {"const": true}, "scope": {"const": "all_reachable_history"}},
+      "required": ["scope", "clean"],
+      "type": "object"
+    },
+    "licenses": {
+      "additionalProperties": false,
+      "properties": {
+        "allowed": {"items": {"type": "string"}, "type": "array"},
+        "denied": {"items": {"type": "string"}, "maxItems": 0, "type": "array"},
+        "review": {"items": {"type": "string"}, "type": "array"}
+      },
+      "required": ["allowed", "review", "denied"],
+      "type": "object"
+    },
+    "private_data": {
+      "additionalProperties": false,
+      "properties": {
+        "findings": {"const": 0},
+        "roots": {"const": [".", "dist", "var"]}
+      },
+      "required": ["roots", "findings"],
+      "type": "object"
+    },
+    "provenance": {
+      "additionalProperties": false,
+      "properties": {
+        "build_type": {"const": "tuntun.phase1.release-evidence.v1"},
+        "builder": {"maxLength": 128, "minLength": 1, "type": "string"},
+        "source_commit": {"pattern": "^[0-9a-f]{40}$", "type": "string"},
+        "source_date_epoch": {"maximum": 9007199254740991, "minimum": 0, "type": "integer"}
+      },
+      "required": ["builder", "build_type", "source_commit", "source_date_epoch"],
+      "type": "object"
+    },
+    "receipt_hashes": {
+      "additionalProperties": false,
+      "properties": {
+        "lan_scan": {"$ref": "#/$defs/digest"},
+        "outer_scan": {"$ref": "#/$defs/digest"},
+        "request_lan_scan": {"$ref": "#/$defs/digest"},
+        "request_outer_scan": {"$ref": "#/$defs/digest"},
+        "request_target_runtime": {"$ref": "#/$defs/digest"},
+        "target_commissioning": {"$ref": "#/$defs/digest"},
+        "target_runtime": {"$ref": "#/$defs/digest"}
+      },
+      "required": ["target_commissioning", "target_runtime", "lan_scan", "outer_scan", "request_target_runtime", "request_lan_scan", "request_outer_scan"],
+      "type": "object"
+    },
+    "reproducibility": {
+      "additionalProperties": false,
+      "properties": {
+        "build_count": {"const": 2},
+        "identical": {"const": true},
+        "manifest_sha256": {"$ref": "#/$defs/digest"}
+      },
+      "required": ["build_count", "identical", "manifest_sha256"],
+      "type": "object"
+    },
+    "scan_results": {
+      "additionalProperties": false,
+      "properties": {
+        "private_data": {"$ref": "#/$defs/private_data"},
+        "secrets": {
+          "additionalProperties": false,
+          "properties": {"findings": {"const": 0}, "scope": {"const": "all_reachable_history"}},
+          "required": ["findings", "scope"],
+          "type": "object"
+        },
+        "vulnerabilities": {
+          "additionalProperties": false,
+          "properties": {"critical": {"const": 0}, "high": {"const": 0}, "suppressed": {"minimum": 0, "type": "integer"}},
+          "required": ["critical", "high", "suppressed"],
+          "type": "object"
+        }
+      },
+      "required": ["vulnerabilities", "secrets", "private_data"],
+      "type": "object"
+    },
+    "sbom_item": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {"maxLength": 128, "minLength": 1, "type": "string"},
+        "sha256": {"$ref": "#/$defs/digest"},
+        "version": {"maxLength": 128, "minLength": 1, "type": "string"}
+      },
+      "required": ["name", "version", "sha256"],
+      "type": "object"
+    },
+    "sboms": {
+      "additionalProperties": false,
+      "properties": {
+        "npm": {"items": {"$ref": "#/$defs/sbom_item"}, "type": "array"},
+        "python": {"items": {"$ref": "#/$defs/sbom_item"}, "type": "array"}
+      },
+      "required": ["python", "npm"],
+      "type": "object"
+    },
+    "tool": {
+      "additionalProperties": false,
+      "properties": {
+        "sha256": {"$ref": "#/$defs/digest"},
+        "source": {"maxLength": 128, "minLength": 1, "type": "string"},
+        "version": {"maxLength": 128, "minLength": 1, "type": "string"}
+      },
+      "required": ["version", "sha256", "source"],
+      "type": "object"
+    },
+    "tool_versions": {
+      "additionalProperties": false,
+      "properties": {
+        "bandit": {"$ref": "#/$defs/tool"},
+        "check-model-manifest": {"$ref": "#/$defs/tool"},
+        "cyclonedx-npm": {"$ref": "#/$defs/tool"},
+        "cyclonedx-py": {"$ref": "#/$defs/tool"},
+        "gitleaks": {"$ref": "#/$defs/tool"},
+        "mypy": {"$ref": "#/$defs/tool"},
+        "pip-audit": {"$ref": "#/$defs/tool"},
+        "pip-licenses": {"$ref": "#/$defs/tool"},
+        "pnpm": {"$ref": "#/$defs/tool"},
+        "pnpm-audit": {"$ref": "#/$defs/tool"},
+        "pnpm-licenses": {"$ref": "#/$defs/tool"},
+        "pytest": {"$ref": "#/$defs/tool"},
+        "ruff": {"$ref": "#/$defs/tool"},
+        "semgrep": {"$ref": "#/$defs/tool"},
+        "uv": {"$ref": "#/$defs/tool"},
+        "verify-private-data": {"$ref": "#/$defs/tool"}
+      },
+      "required": ["bandit", "check-model-manifest", "cyclonedx-npm", "cyclonedx-py", "gitleaks", "mypy", "pip-audit", "pip-licenses", "pnpm", "pnpm-audit", "pnpm-licenses", "pytest", "ruff", "semgrep", "uv", "verify-private-data"],
+      "type": "object"
+    }
+  },
+  "$id": "https://tuntun.local/schemas/security/security-evidence-v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "artifacts": {"items": {"$ref": "#/$defs/artifact"}, "maxItems": 256, "minItems": 0, "type": "array"},
+    "candidate_version": {"const": "0.1.0-beta.1"},
+    "commit": {"pattern": "^[0-9a-f]{40}$", "type": "string"},
+    "generated_at": {"format": "date-time", "type": "string"},
+    "history_scan": {"$ref": "#/$defs/history_scan"},
+    "licenses": {"$ref": "#/$defs/licenses"},
+    "model_manifest_sha256": {"$ref": "#/$defs/digest"},
+    "provenance": {"$ref": "#/$defs/provenance"},
+    "qualification_manifest_sha256": {"$ref": "#/$defs/digest"},
+    "reproducibility": {"$ref": "#/$defs/reproducibility"},
+    "sboms": {"$ref": "#/$defs/sboms"},
+    "scan_results": {"$ref": "#/$defs/scan_results"},
+    "schema_version": {"const": "tuntun.security-evidence.v1"},
+    "source_date_epoch": {"maximum": 9007199254740991, "minimum": 0, "type": "integer"},
+    "target_collection_brackets": {"items": {"$ref": "#/$defs/bracket"}, "maxItems": 3, "type": "array"},
+    "target_receipt_hashes": {"$ref": "#/$defs/receipt_hashes"},
+    "tool_versions": {"$ref": "#/$defs/tool_versions"}
+  },
+  "required": ["schema_version", "candidate_version", "commit", "source_date_epoch", "tool_versions", "scan_results", "history_scan", "sboms", "licenses", "model_manifest_sha256", "reproducibility", "qualification_manifest_sha256", "target_receipt_hashes", "target_collection_brackets", "artifacts", "provenance", "generated_at"],
+  "type": "object"
+}
