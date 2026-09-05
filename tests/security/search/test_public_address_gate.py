@@ -88,6 +88,20 @@ async def test_source_is_canonicalized_and_bound_to_every_public_address() -> No
 
 
 @pytest.mark.asyncio
+async def test_tracking_parameters_are_removed_without_reordering_real_query_fields() -> None:
+    resolver = RecordingResolver(("93.184.216.34",))
+
+    source = await SourceGate(resolver).validate(
+        candidate(
+            "https://public.example.test/article?utm_source=mail&q=first&"
+            "GCLID=tracking&q=second&utm%5Fmedium=email"
+        )
+    )
+
+    assert source.canonical_url == "https://public.example.test/article?q=first&q=second"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "url",
     (

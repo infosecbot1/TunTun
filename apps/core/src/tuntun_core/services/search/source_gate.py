@@ -6,7 +6,7 @@ import unicodedata
 from collections.abc import Awaitable
 from dataclasses import dataclass
 from typing import Protocol
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote_to_bytes, urlsplit, urlunsplit
 
 import idna
 from tuntun_contracts.search import SearchSourceCandidate
@@ -14,6 +14,17 @@ from tuntun_contracts.search import SearchSourceCandidate
 _MAX_RESOLVED_ADDRESSES = 16
 _INVALID_PERCENT_ESCAPE = re.compile(r"%(?![0-9A-Fa-f]{2})")
 _PERCENT_ESCAPE = re.compile(r"%([0-9A-Fa-f]{2})")
+_TRACKING_QUERY_KEYS = frozenset(
+    {
+        "dclid",
+        "fbclid",
+        "gclid",
+        "igshid",
+        "mc_cid",
+        "mc_eid",
+        "msclkid",
+    }
+)
 
 
 class SourceRejected(PermissionError):
@@ -51,6 +62,24 @@ def _canonical_component(value: str) -> str:
             raise SourceRejected("source_url_invalid")
         index += 1
     return canonical
+
+
+def _without_tracking_parameters(value: str) -> str:
+    canonical = _canonical_component(value)
+    retained: list[str] = []
+    for field in canonical.split("&"):
+        raw_key = field.partition("=")[0]
+        try:
+            key = unicodedata.normalize(
+                "NFC",
+                unquote_to_bytes(raw_key).decode("utf-8", errors="strict"),
+            ).casefold()
+        except UnicodeError as error:
+            raise SourceRejected("source_url_invalid") from error
+        if key.startswith("utm_") or key in _TRACKING_QUERY_KEYS:
+            continue
+        retained.append(field)
+    return "&".join(retained)
 
 
 def _canonical_hostname(hostname: str) -> tuple[str, bool]:
@@ -100,7 +129,7 @@ def _canonical_source_url(raw: str) -> tuple[str, str, int]:
         raise SourceRejected("source_url_invalid")
     canonical_hostname, ipv6_literal = _canonical_hostname(hostname)
     path = _canonical_component(parsed.path or "/")
-    query = _canonical_component(parsed.query)
+    query = _without_tracking_parameters(parsed.query)
     authority = f"[{canonical_hostname}]" if ipv6_literal else canonical_hostname
     canonical = urlunsplit(("https", authority, path, query, ""))
     return canonical, canonical_hostname, 443
