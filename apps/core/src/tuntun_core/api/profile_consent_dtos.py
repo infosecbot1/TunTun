@@ -13,6 +13,9 @@ from tuntun_core.api.dtos import (
 )
 from tuntun_core.domain.profile import ConsentPurpose, ProfileClass
 
+_NO_CONTROL_CHARS_PATTERN: Final = r"^[^\x00-\x1f\x7f]+$"
+_OPAQUE_CURSOR_PATTERN: Final = r"^[A-Za-z0-9_-]+$"
+
 type ConsentDecision = Literal["granted", "revoked"]
 type ConsentHealth = Literal["ok", "needs_attention", "unavailable"]
 type ConsentState = Literal["granted", "revoked", "expired", "missing"]
@@ -28,11 +31,24 @@ type StatusEventKind = Literal[
     "profile_updated",
     "consent_granted",
     "consent_revoked",
+    "approval_state_changed",
+    "budget_changed",
+    "provider_review_changed",
+    "provider_state_changed",
 ]
 
-type DisplayLabel = Annotated[str, Field(min_length=1, max_length=128)]
-type DisplayText = Annotated[str, Field(min_length=1, max_length=256)]
-type OpaquePageCursor = Annotated[str, Field(min_length=16, max_length=512)]
+type DisplayLabel = Annotated[
+    str,
+    Field(min_length=1, max_length=128, pattern=_NO_CONTROL_CHARS_PATTERN),
+]
+type DisplayText = Annotated[
+    str,
+    Field(min_length=1, max_length=256, pattern=_NO_CONTROL_CHARS_PATTERN),
+]
+type OpaquePageCursor = Annotated[
+    str,
+    Field(min_length=16, max_length=512, pattern=_OPAQUE_CURSOR_PATTERN),
+]
 
 
 class ProfileCreateFields(OwnerApiModel):

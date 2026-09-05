@@ -13,6 +13,9 @@ type StepUpRequiredAssurance = Literal[
     "recovery_verified",
 ]
 
+BUDGET_SOFT_LIMIT_MICROS_SGD: Final = 100_000_000
+BUDGET_HARD_LIMIT_MICROS_SGD: Final = 150_000_000
+
 
 class OwnerApiModel(ContractModel):
     """Base class for owner-console wire DTOs."""
@@ -37,7 +40,10 @@ class PrivacyDeactivateRequest(BoundMutationRequest):
 
 
 class BudgetPatchRequest(BoundMutationRequest):
-    hard_limit_micros_sgd: Annotated[int, Field(ge=1)]
+    hard_limit_micros_sgd: Annotated[
+        int,
+        Field(ge=BUDGET_SOFT_LIMIT_MICROS_SGD, le=BUDGET_HARD_LIMIT_MICROS_SGD),
+    ]
 
 
 class ProfileDeleteRequest(BoundMutationRequest):
@@ -81,6 +87,8 @@ PREEMPTIVE_PRIVACY_REQUEST_MODELS: Final[tuple[type[PreemptivePrivacyMutationReq
 
 __all__ = (
     "AcceptedOperationView",
+    "BUDGET_HARD_LIMIT_MICROS_SGD",
+    "BUDGET_SOFT_LIMIT_MICROS_SGD",
     "BoundMutationRequest",
     "BudgetPatchRequest",
     "DOMAIN_MUTATION_REQUEST_MODELS",
