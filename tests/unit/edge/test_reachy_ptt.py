@@ -7385,22 +7385,22 @@ def test_edge_cli_has_exact_parameter_free_ptt_surface() -> None:
     assert command.commands["ptt"].params == []  # type: ignore[attr-defined]
 
 
-def test_edge_ptt_placeholder_is_content_free_and_rejects_runtime_overrides() -> None:
+def test_edge_ptt_entrypoint_is_content_free_and_rejects_runtime_overrides() -> None:
     from tuntun_edge.cli.main import app
     from typer.testing import CliRunner
 
     runner = CliRunner()
     result = runner.invoke(app, ["ptt"])
 
-    assert result.exit_code == 1
+    assert result.exit_code == 70
     assert result.stdout == ""
-    assert result.stderr == "reachy-ptt-unavailable\n"
+    assert result.stderr == "reachy-ptt-rejected\n"
 
     for arguments in (["ptt", "--mode", "reachy_local"], ["ptt", "--motion"]):
         rejected = runner.invoke(app, arguments)
         assert rejected.exit_code == 2
         assert rejected.stdout == ""
-        assert "reachy-ptt-unavailable" not in rejected.stderr
+        assert "reachy-ptt-rejected" not in rejected.stderr
 
 
 def test_edge_cli_help_stays_outside_binary_mode() -> None:
@@ -7430,9 +7430,9 @@ def test_installed_edge_script_runs_without_pythonpath(tmp_path: Path) -> None:
         timeout=5,
     )
 
-    assert result.returncode == 1
+    assert result.returncode == 70
     assert result.stdout == b""
-    assert result.stderr == b"reachy-ptt-unavailable\n"
+    assert result.stderr == b"reachy-ptt-rejected\n"
 
 
 @pytest.mark.asyncio

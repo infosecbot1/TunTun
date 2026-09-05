@@ -1,0 +1,796 @@
+"""Fail-closed production composition for the robot-local Reachy PTT entrypoint."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import os
+import pwd
+import stat
+import time
+from collections.abc import Callable, Coroutine, Mapping, Sequence
+from contextlib import suppress
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path, PurePosixPath
+from typing import Annotated, Any, Final, Literal, Protocol, Self, cast
+from uuid import UUID
+
+from pydantic import AfterValidator, AwareDatetime, Field, field_validator, model_validator
+from tuntun_contracts.base import (
+    JCS_MAX_SAFE_INTEGER,
+    ContractModel,
+    ContractParseError,
+    parse_contract_json,
+)
+from tuntun_contracts.poc.framing import MAX_FEED_BYTES, PttInputMode, PttSessionOutcome
+from tuntun_contracts.python_runtime import CanonicalPythonVersion, parse_canonical_python_version
+
+from tuntun_edge.config import load_edge_config
+from tuntun_edge.poc.ports import (
+    CleanupTaskSpawner,
+    EdgeCaptureInputPort,
+    EdgeStopInputPort,
+    EdgeTransportPort,
+    MutableAudioBuffer,
+    ReachyLocalMediaPort,
+)
+from tuntun_edge.poc.reachy_ptt import ReachyPttSession
+
+Sha256 = Annotated[str, Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")]
+
+
+def _sanitized_version_token(value: str) -> str:
+    if "xn--" in value.casefold():
+        raise ValueError("version token contains a private A-label marker")
+    return value
+
+
+VersionToken = Annotated[
+    str,
+    Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9._+!-]{0,63}$"),
+    AfterValidator(_sanitized_version_token),
+]
+
+
+def _non_root_posix_principal(value: str) -> str:
+    if value == "root":
+        raise ValueError("Reachy PTT principal must be non-root")
+    return value
+
+
+PosixPrincipal = Annotated[
+    str,
+    Field(min_length=1, max_length=32, pattern=r"^[a-z_][a-z0-9_-]{0,31}$"),
+    AfterValidator(_non_root_posix_principal),
+]
+CommandPosixPath = Annotated[
+    str,
+    Field(min_length=2, max_length=512, pattern=r"^/(?:[A-Za-z0-9._+-]+/)*[A-Za-z0-9._+-]+$"),
+]
+
+REMOTE_STATE_SCHEMA_VERSION: Final = "tuntun.reachy-a05-remote-state.v1"
+REMOTE_STATE_NAME: Final = "remote-state.json"
+REMOTE_ROOT_SUFFIX: Final = (".local", "share", "tuntun", "reachy-a05")
+DISPATCHER_BASENAME: Final = "reachy_a05_forced_dispatcher.py"
+MAX_REMOTE_STATE_BYTES: Final = 65_536
+GENERIC_PTT_ERROR: Final = "reachy-ptt-rejected"
+
+_READ_CHUNK_BYTES: Final = 8192
+
+
+class ReachyProductionPttError(PermissionError):
+    """Content-free production PTT rejection."""
+
+    def __init__(self) -> None:
+        super().__init__(GENERIC_PTT_ERROR)
+
+    def __repr__(self) -> str:
+        return "ReachyProductionPttError()"
+
+
+@dataclass(frozen=True, slots=True)
+class ReachyPttInvocation:
+    turn_id: UUID
+    input_mode: PttInputMode
+
+    def __post_init__(self) -> None:
+        if type(self.turn_id) is not UUID or type(self.input_mode) is not PttInputMode:
+            raise ReachyProductionPttError
+
+
+@dataclass(frozen=True, slots=True)
+class ActiveReachyPttDeployment:
+    state_generation: int
+    input_mode: PttInputMode
+    runtime: object
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.state_generation) is not int
+            or not 1 <= self.state_generation <= JCS_MAX_SAFE_INTEGER
+            or type(self.input_mode) is not PttInputMode
+            or not _has_runtime_projection(self.runtime)
+        ):
+            raise ReachyProductionPttError
+
+
+@dataclass(frozen=True, slots=True)
+class ReachyInputPorts:
+    capture_input: EdgeCaptureInputPort
+    stop_input: EdgeStopInputPort
+
+    def __post_init__(self) -> None:
+        if not _has_async_methods(self.capture_input, ("wait_for_start", "wait_for_submit")):
+            raise ReachyProductionPttError
+        if not _has_async_methods(self.stop_input, ("wait_for_stop",)):
+            raise ReachyProductionPttError
+
+
+@dataclass(frozen=True, slots=True)
+class _FileIdentity:
+    device: int
+    inode: int
+    mode: int
+    uid: int
+    links: int
+    size: int
+    modified_ns: int
+    changed_ns: int
+
+    @classmethod
+    def from_stat(cls, value: os.stat_result) -> Self:
+        return cls(
+            device=value.st_dev,
+            inode=value.st_ino,
+            mode=stat.S_IMODE(value.st_mode),
+            uid=value.st_uid,
+            links=value.st_nlink,
+            size=value.st_size,
+            modified_ns=value.st_mtime_ns,
+            changed_ns=value.st_ctime_ns,
+        )
+
+
+class _RuntimeProjection(Protocol):
+    python_executable: object
+    python_version: object
+    python_abi: object
+    selected_wheel_tag: object
+    target_tag_set_sha256: object
+    sdk_version: object
+    sdk_artifact_sha256: object
+    daemon_version: object
+    daemon_artifact_sha256: object
+    runtime_inventory_sha256: object
+
+
+class _SdkAdapterPort(Protocol):
+    @property
+    def media(self) -> ReachyLocalMediaPort: ...
+
+    async def qualify_for_ptt(self, *, input_mode: PttInputMode) -> None: ...
+
+    async def cleanup_once(self) -> object: ...
+
+
+class _PttSessionPort(Protocol):
+    async def run(self) -> PttSessionOutcome: ...
+
+
+class ReachyPttRuntimeBinding(ContractModel):
+    python_executable: CommandPosixPath
+    python_version: CanonicalPythonVersion
+    python_abi: Literal["cp311", "cp312"]
+    selected_wheel_tag: Literal["py3-none-any"]
+    target_tag_set_sha256: Sha256
+    sdk_version: VersionToken
+    sdk_artifact_sha256: Sha256
+    daemon_version: VersionToken
+    daemon_artifact_sha256: Sha256
+    runtime_inventory_sha256: Sha256
+
+    @field_validator("python_executable")
+    @classmethod
+    def canonical_absolute_posix_command(cls, value: str) -> str:
+        _require_canonical_absolute_posix_path(value)
+        return value
+
+    @model_validator(mode="after")
+    def supported_interpreter_pair(self) -> ReachyPttRuntimeBinding:
+        major, minor, _patch = parse_canonical_python_version(self.python_version)
+        if (major, minor, self.python_abi) not in {(3, 11, "cp311"), (3, 12, "cp312")}:
+            raise ValueError("unsupported Reachy PTT Python ABI")
+        return self
+
+    def __eq__(self, other: object) -> bool:
+        return _runtime_values_match(self, other)
+
+
+class _ReachyPttDeploymentBinding(ContractModel):
+    commissioning_id: UUID
+    state_generation: Annotated[int, Field(ge=1, le=JCS_MAX_SAFE_INTEGER)]
+    status: Literal["active"]
+    issued_at: AwareDatetime
+    expires_at: AwareDatetime
+    boot_identity_sha256: Sha256
+    capability_report_sha256: Sha256
+    ptt_input_mode: PttInputMode
+    runtime: ReachyPttRuntimeBinding
+    ssh_principal: PosixPrincipal
+    remote_home: CommandPosixPath
+    remote_root: CommandPosixPath
+    dispatcher_path: CommandPosixPath
+    dispatcher_protocol_version: Literal["tuntun.reachy-a05-dispatcher.v1"]
+    dispatcher_sha256: Sha256
+    authorized_key_line_sha256: Sha256
+    staged_bundle_sha256: None
+    active_bundle_sha256: Sha256
+
+    @field_validator("remote_home", "remote_root", "dispatcher_path")
+    @classmethod
+    def canonical_absolute_posix_paths(cls, value: str) -> str:
+        _require_canonical_absolute_posix_path(value)
+        return value
+
+    @model_validator(mode="after")
+    def fixed_remote_layout(self) -> _ReachyPttDeploymentBinding:
+        expected_root = f"{self.remote_home}/.local/share/tuntun/reachy-a05"
+        expected_dispatcher = f"{expected_root}/bootstrap/{DISPATCHER_BASENAME}"
+        if self.remote_root != expected_root or self.dispatcher_path != expected_dispatcher:
+            raise ValueError("Reachy PTT remote layout is not fixed")
+        return self
+
+    @model_validator(mode="after")
+    def bounded_freshness(self) -> _ReachyPttDeploymentBinding:
+        freshness = self.expires_at - self.issued_at
+        if not timedelta(0) < freshness <= timedelta(hours=24):
+            raise ValueError("Reachy PTT state freshness invalid")
+        return self
+
+
+class _ReachyPttRemoteStateV1(ContractModel):
+    schema_version: Literal["tuntun.reachy-a05-remote-state.v1"]
+    deployment: _ReachyPttDeploymentBinding
+
+
+class ActiveReachyPttStateReader:
+    def __init__(
+        self,
+        *,
+        root: Path | None = None,
+        now: Callable[[], datetime] | None = None,
+    ) -> None:
+        self._root = _fixed_remote_root() if root is None else _absolute_lexical_path(root)
+        self._now = _utc_now if now is None else now
+
+    def read(self) -> ActiveReachyPttDeployment:
+        try:
+            raw = _read_owner_remote_state(self._root)
+            state = parse_contract_json(
+                _ReachyPttRemoteStateV1,
+                raw,
+                max_bytes=MAX_REMOTE_STATE_BYTES,
+                require_canonical=True,
+            )
+            deployment = state.deployment
+            if deployment.remote_root != self._root.as_posix():
+                raise ReachyProductionPttError
+            now = _coerce_aware_utc(self._now())
+            if not deployment.issued_at <= now < deployment.expires_at:
+                raise ReachyProductionPttError
+            return ActiveReachyPttDeployment(
+                state_generation=deployment.state_generation,
+                input_mode=deployment.ptt_input_mode,
+                runtime=deployment.runtime,
+            )
+        except ReachyProductionPttError:
+            raise
+        except (ContractParseError, OSError, ValueError, TypeError, RecursionError):
+            raise ReachyProductionPttError from None
+
+
+class ProductionStdioPttTransport:
+    def __init__(self, *, stdin_fd: int = 0, stdout_fd: int = 1) -> None:
+        if type(stdin_fd) is not int or type(stdout_fd) is not int or stdin_fd < 0 or stdout_fd < 0:
+            raise ReachyProductionPttError
+        self._stdin_fd = stdin_fd
+        self._stdout_fd = stdout_fd
+        self._closed = False
+        self._read_waiter: asyncio.Future[None] | None = None
+        self._write_waiter: asyncio.Future[None] | None = None
+        _make_nonblocking(stdin_fd)
+        _make_nonblocking(stdout_fd)
+
+    async def receive(self, max_bytes: int) -> bytes:
+        if type(max_bytes) is not int or not 1 <= max_bytes <= MAX_FEED_BYTES:
+            raise ReachyProductionPttError
+        while True:
+            if self._closed:
+                return b""
+            try:
+                return os.read(self._stdin_fd, max_bytes)
+            except BlockingIOError:
+                await self._wait_for_fd(self._stdin_fd, writer=False)
+            except InterruptedError:
+                continue
+            except OSError:
+                raise ReachyProductionPttError from None
+
+    async def send(self, frame: bytes) -> None:
+        if type(frame) is not bytes or not frame:
+            raise ReachyProductionPttError
+        offset = 0
+        while offset < len(frame):
+            if self._closed:
+                raise ReachyProductionPttError
+            try:
+                written = os.write(self._stdout_fd, frame[offset:])
+            except BlockingIOError:
+                await self._wait_for_fd(self._stdout_fd, writer=True)
+                continue
+            except InterruptedError:
+                continue
+            except OSError:
+                raise ReachyProductionPttError from None
+            if written <= 0:
+                raise ReachyProductionPttError
+            offset += written
+
+    async def close(self) -> None:
+        self._closed = True
+        _wake_waiter(self._read_waiter)
+        _wake_waiter(self._write_waiter)
+
+    async def _wait_for_fd(self, fd: int, *, writer: bool) -> None:
+        loop = asyncio.get_running_loop()
+        waiter = loop.create_future()
+        current = self._write_waiter if writer else self._read_waiter
+        if current is not None:
+            raise ReachyProductionPttError
+        if writer:
+            self._write_waiter = waiter
+        else:
+            self._read_waiter = waiter
+
+        def wake() -> None:
+            _wake_waiter(waiter)
+
+        try:
+            if writer:
+                loop.add_writer(fd, wake)
+            else:
+                loop.add_reader(fd, wake)
+        except (NotImplementedError, OSError, RuntimeError):
+            if writer:
+                self._write_waiter = None
+            else:
+                self._read_waiter = None
+            raise ReachyProductionPttError from None
+        try:
+            await waiter
+        finally:
+            if writer:
+                with suppress(OSError, RuntimeError):
+                    loop.remove_writer(fd)
+                if self._write_waiter is waiter:
+                    self._write_waiter = None
+            else:
+                with suppress(OSError, RuntimeError):
+                    loop.remove_reader(fd)
+                if self._read_waiter is waiter:
+                    self._read_waiter = None
+
+
+class ProductionMonotonicClock:
+    def now(self) -> float:
+        return time.monotonic()
+
+    async def sleep_until(self, deadline: float) -> None:
+        await asyncio.sleep(max(0.0, deadline - self.now()))
+
+
+class OwnedAudioBuffer:
+    def __init__(self) -> None:
+        self._data = bytearray()
+
+    def append(self, data: bytes) -> None:
+        if type(data) is not bytes:
+            raise ReachyProductionPttError
+        self._data.extend(data)
+
+    def take(self, max_bytes: int) -> bytes:
+        if type(max_bytes) is not int or max_bytes < 0:
+            raise ReachyProductionPttError
+        result = bytes(self._data[:max_bytes])
+        del self._data[:max_bytes]
+        return result
+
+    def clear(self) -> bool:
+        self._data.clear()
+        return True
+
+    def is_empty(self) -> bool:
+        return not self._data
+
+
+class AsyncioCleanupTaskSpawner(CleanupTaskSpawner):
+    def start(
+        self,
+        operation: Coroutine[Any, Any, bool],
+        *,
+        name: str,
+    ) -> asyncio.Task[bool]:
+        return asyncio.create_task(operation, name=name)
+
+
+class ProductionReachyPttEntrypoint:
+    def __init__(
+        self,
+        *,
+        environ: Mapping[str, str] | None = None,
+        state_reader: Callable[[], ActiveReachyPttDeployment] | None = None,
+        sdk_factory: Callable[[ActiveReachyPttDeployment], _SdkAdapterPort] | None = None,
+        input_factory: Callable[[ActiveReachyPttDeployment], ReachyInputPorts] | None = None,
+        transport_factory: Callable[[], EdgeTransportPort] | None = None,
+        session_factory: Callable[..., _PttSessionPort] | None = None,
+        clock_factory: Callable[[], ProductionMonotonicClock] | None = None,
+        buffer_factory: Callable[[], MutableAudioBuffer] | None = None,
+        task_spawner_factory: Callable[[], CleanupTaskSpawner] | None = None,
+    ) -> None:
+        self._environ = os.environ if environ is None else dict(environ)
+        self._state_reader = state_reader
+        self._sdk_factory = _unavailable_sdk_factory if sdk_factory is None else sdk_factory
+        self._input_factory = _unavailable_input_factory if input_factory is None else input_factory
+        self._transport_factory = (
+            ProductionStdioPttTransport if transport_factory is None else transport_factory
+        )
+        self._session_factory = ReachyPttSession if session_factory is None else session_factory
+        self._clock_factory = ProductionMonotonicClock if clock_factory is None else clock_factory
+        self._buffer_factory = OwnedAudioBuffer if buffer_factory is None else buffer_factory
+        self._task_spawner_factory = (
+            AsyncioCleanupTaskSpawner if task_spawner_factory is None else task_spawner_factory
+        )
+
+    async def run(self, invocation: ReachyPttInvocation) -> PttSessionOutcome:
+        sdk: _SdkAdapterPort | None = None
+        transport: EdgeTransportPort | None = None
+        session_started = False
+        primary: BaseException | None = None
+        outcome: PttSessionOutcome | None = None
+        cleanup_ok = True
+        try:
+            _require_invocation(invocation)
+            if load_edge_config(self._environ).reachy.allow_hardware is not True:
+                raise ReachyProductionPttError
+            state_reader = (
+                ActiveReachyPttStateReader().read
+                if self._state_reader is None
+                else self._state_reader
+            )
+            deployment = state_reader()
+            _require_active_deployment(deployment)
+            if deployment.input_mode is not invocation.input_mode:
+                raise ReachyProductionPttError
+            sdk = _require_sdk_adapter(self._sdk_factory(deployment))
+            await sdk.qualify_for_ptt(input_mode=deployment.input_mode)
+            media = sdk.media
+            if not isinstance(media, ReachyLocalMediaPort):
+                raise ReachyProductionPttError
+            capture_input, stop_input = self._input_ports_for(deployment)
+            transport = _require_transport(self._transport_factory())
+            session = _require_session(
+                self._session_factory(
+                    turn_id=invocation.turn_id,
+                    input_mode=deployment.input_mode,
+                    media=media,
+                    transport=transport,
+                    capture_input=capture_input,
+                    stop_input=stop_input,
+                    capture_buffer=self._buffer_factory(),
+                    playback_buffer=self._buffer_factory(),
+                    clock=self._clock_factory(),
+                    task_spawner=self._task_spawner_factory(),
+                )
+            )
+            session_started = True
+            outcome = await session.run()
+            if type(outcome) is not PttSessionOutcome:
+                raise ReachyProductionPttError
+        except BaseException as error:
+            primary = error
+        if transport is not None and not session_started:
+            cleanup_ok = await _close_transport_once(transport)
+        if sdk is not None:
+            cleanup_ok = (await _cleanup_adapter_once(sdk)) and cleanup_ok
+        if isinstance(primary, asyncio.CancelledError):
+            raise primary
+        if primary is not None or not cleanup_ok or outcome is None:
+            raise ReachyProductionPttError from None
+        return outcome
+
+    def _input_ports_for(
+        self,
+        deployment: ActiveReachyPttDeployment,
+    ) -> tuple[EdgeCaptureInputPort | None, EdgeStopInputPort | None]:
+        if deployment.input_mode is PttInputMode.CORE_TERMINAL_TOGGLE:
+            return None, None
+        if deployment.input_mode is PttInputMode.REACHY_LOCAL:
+            ports = self._input_factory(deployment)
+            return ports.capture_input, ports.stop_input
+        raise ReachyProductionPttError
+
+
+def parse_private_invocation(args: Sequence[str]) -> ReachyPttInvocation:
+    try:
+        if type(args) is not list:
+            args = list(args)
+        if len(args) != 4 or args[0] != "--turn-id" or args[2] != "--input-mode":
+            raise ReachyProductionPttError
+        return ReachyPttInvocation(turn_id=UUID(args[1]), input_mode=PttInputMode(args[3]))
+    except (ValueError, IndexError, TypeError):
+        raise ReachyProductionPttError from None
+
+
+def _unavailable_sdk_factory(_deployment: ActiveReachyPttDeployment) -> _SdkAdapterPort:
+    raise ReachyProductionPttError
+
+
+def _unavailable_input_factory(_deployment: ActiveReachyPttDeployment) -> ReachyInputPorts:
+    raise ReachyProductionPttError
+
+
+def _require_invocation(invocation: ReachyPttInvocation) -> None:
+    if type(invocation) is not ReachyPttInvocation:
+        raise ReachyProductionPttError
+
+
+def _require_active_deployment(deployment: ActiveReachyPttDeployment) -> None:
+    if type(deployment) is not ActiveReachyPttDeployment:
+        raise ReachyProductionPttError
+
+
+def _require_sdk_adapter(adapter: object) -> _SdkAdapterPort:
+    if not _has_async_methods(adapter, ("qualify_for_ptt", "cleanup_once")):
+        raise ReachyProductionPttError
+    if not hasattr(adapter, "media"):
+        raise ReachyProductionPttError
+    return cast(_SdkAdapterPort, adapter)
+
+
+def _require_transport(transport: object) -> EdgeTransportPort:
+    if not _has_async_methods(transport, ("receive", "send", "close")):
+        raise ReachyProductionPttError
+    return cast(EdgeTransportPort, transport)
+
+
+def _require_session(session: object) -> _PttSessionPort:
+    if not _has_async_methods(session, ("run",)):
+        raise ReachyProductionPttError
+    return cast(_PttSessionPort, session)
+
+
+async def _cleanup_adapter_once(sdk: _SdkAdapterPort) -> bool:
+    try:
+        await sdk.cleanup_once()
+    except BaseException:
+        return False
+    return True
+
+
+async def _close_transport_once(transport: EdgeTransportPort) -> bool:
+    try:
+        await transport.close()
+    except BaseException:
+        return False
+    return True
+
+
+def _runtime_values_match(left: object, right: object) -> bool:
+    return _has_runtime_projection(right) and all(
+        getattr(left, field) == getattr(right, field) for field in _RUNTIME_FIELDS
+    )
+
+
+_RUNTIME_FIELDS: Final = (
+    "python_executable",
+    "python_version",
+    "python_abi",
+    "selected_wheel_tag",
+    "target_tag_set_sha256",
+    "sdk_version",
+    "sdk_artifact_sha256",
+    "daemon_version",
+    "daemon_artifact_sha256",
+    "runtime_inventory_sha256",
+)
+
+
+def _has_runtime_projection(value: object) -> bool:
+    return all(hasattr(value, field) for field in _RUNTIME_FIELDS)
+
+
+def _has_async_methods(value: object, names: Sequence[str]) -> bool:
+    return all(inspect.iscoroutinefunction(getattr(value, name, None)) for name in names)
+
+
+def _fixed_remote_root() -> Path:
+    try:
+        account = pwd.getpwuid(os.geteuid())
+    except (KeyError, OSError):
+        raise ReachyProductionPttError from None
+    if type(account.pw_dir) is not str or not account.pw_dir:
+        raise ReachyProductionPttError
+    return _absolute_lexical_path(Path(account.pw_dir).joinpath(*REMOTE_ROOT_SUFFIX))
+
+
+def _absolute_lexical_path(path: Path) -> Path:
+    try:
+        raw = os.fspath(path)
+    except TypeError:
+        raise ReachyProductionPttError from None
+    if (
+        type(raw) is not str
+        or not raw
+        or "\x00" in raw
+        or raw.startswith(os.sep * 2)
+        or any(component in {"", ".", ".."} for component in raw.split(os.sep)[1:])
+    ):
+        raise ReachyProductionPttError
+    absolute = Path(os.path.abspath(raw))
+    if absolute == Path("/") or absolute.as_posix() != raw:
+        raise ReachyProductionPttError
+    return absolute
+
+
+def _require_canonical_absolute_posix_path(value: str) -> None:
+    parsed = PurePosixPath(value)
+    if (
+        not parsed.is_absolute()
+        or parsed == PurePosixPath("/")
+        or str(parsed) != value
+        or any(part in {".", ".."} for part in parsed.parts)
+        or "//" in value
+        or "\x00" in value
+        or "\n" in value
+        or "\r" in value
+    ):
+        raise ValueError("Reachy PTT path is not canonical absolute POSIX")
+
+
+def _read_owner_remote_state(root: Path) -> bytes:
+    directory_fd: int | None = None
+    descriptor: int | None = None
+    try:
+        directory_named = os.stat(root, follow_symlinks=False)
+        directory_fd = os.open(root, _DIRECTORY_FLAGS)
+        directory_opened = os.fstat(directory_fd)
+        _require_owner_directory(directory_opened, directory_named)
+        named = os.stat(REMOTE_STATE_NAME, dir_fd=directory_fd, follow_symlinks=False)
+        _require_owner_state_file(named, directory_device=directory_opened.st_dev)
+        descriptor = os.open(REMOTE_STATE_NAME, _READ_FLAGS, dir_fd=directory_fd)
+        opened = os.fstat(descriptor)
+        _require_owner_state_file(opened, directory_device=directory_opened.st_dev)
+        identity = _FileIdentity.from_stat(opened)
+        if _FileIdentity.from_stat(named) != identity:
+            raise ReachyProductionPttError
+        raw = _read_exact_file(descriptor, opened.st_size)
+        final = os.fstat(descriptor)
+        named_final = os.stat(REMOTE_STATE_NAME, dir_fd=directory_fd, follow_symlinks=False)
+        if (
+            _FileIdentity.from_stat(final) != identity
+            or _FileIdentity.from_stat(named_final) != identity
+        ):
+            raise ReachyProductionPttError
+        return raw
+    except ReachyProductionPttError:
+        raise
+    except OSError:
+        raise ReachyProductionPttError from None
+    finally:
+        if descriptor is not None:
+            with suppress(OSError):
+                os.close(descriptor)
+        if directory_fd is not None:
+            with suppress(OSError):
+                os.close(directory_fd)
+
+
+def _require_owner_directory(opened: os.stat_result, named: os.stat_result) -> None:
+    if (
+        not stat.S_ISDIR(opened.st_mode)
+        or not stat.S_ISDIR(named.st_mode)
+        or (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino)
+        or opened.st_uid != os.geteuid()
+        or named.st_uid != os.geteuid()
+        or stat.S_IMODE(opened.st_mode) != 0o700
+        or stat.S_IMODE(named.st_mode) != 0o700
+    ):
+        raise ReachyProductionPttError
+
+
+def _require_owner_state_file(value: os.stat_result, *, directory_device: int) -> None:
+    if (
+        not stat.S_ISREG(value.st_mode)
+        or value.st_uid != os.geteuid()
+        or stat.S_IMODE(value.st_mode) != 0o600
+        or value.st_nlink != 1
+        or value.st_dev != directory_device
+        or not 1 <= value.st_size <= MAX_REMOTE_STATE_BYTES
+    ):
+        raise ReachyProductionPttError
+
+
+def _read_exact_file(descriptor: int, size: int) -> bytes:
+    remaining = size
+    chunks: list[bytes] = []
+    while remaining:
+        try:
+            chunk = os.read(descriptor, min(_READ_CHUNK_BYTES, remaining))
+        except OSError:
+            raise ReachyProductionPttError from None
+        if not chunk:
+            raise ReachyProductionPttError
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    try:
+        if os.read(descriptor, 1):
+            raise ReachyProductionPttError
+    except OSError:
+        raise ReachyProductionPttError from None
+    return b"".join(chunks)
+
+
+def _make_nonblocking(fd: int) -> None:
+    try:
+        os.set_blocking(fd, False)
+    except (OSError, ValueError):
+        raise ReachyProductionPttError from None
+
+
+def _wake_waiter(waiter: asyncio.Future[None] | None) -> None:
+    if waiter is not None and not waiter.done():
+        waiter.set_result(None)
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _coerce_aware_utc(value: datetime) -> datetime:
+    if type(value) is not datetime or value.tzinfo is None:
+        raise ReachyProductionPttError
+    return value.astimezone(UTC)
+
+
+def _required_os_flag(name: str) -> int:
+    value = getattr(os, name, 0)
+    if type(value) is not int or value == 0:
+        raise ReachyProductionPttError
+    return value
+
+
+_READ_FLAGS: Final = os.O_RDONLY | _required_os_flag("O_CLOEXEC") | _required_os_flag("O_NOFOLLOW")
+_DIRECTORY_FLAGS: Final = (
+    os.O_RDONLY
+    | _required_os_flag("O_CLOEXEC")
+    | _required_os_flag("O_DIRECTORY")
+    | _required_os_flag("O_NOFOLLOW")
+)
+
+
+__all__ = [
+    "ActiveReachyPttDeployment",
+    "ActiveReachyPttStateReader",
+    "AsyncioCleanupTaskSpawner",
+    "GENERIC_PTT_ERROR",
+    "OwnedAudioBuffer",
+    "ProductionReachyPttEntrypoint",
+    "ProductionMonotonicClock",
+    "ProductionStdioPttTransport",
+    "ReachyInputPorts",
+    "ReachyProductionPttError",
+    "ReachyPttInvocation",
+    "ReachyPttRuntimeBinding",
+    "parse_private_invocation",
+]

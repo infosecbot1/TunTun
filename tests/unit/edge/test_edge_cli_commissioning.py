@@ -30,16 +30,16 @@ def test_edge_cli_keeps_importable_typer_app_and_single_dispatcher() -> None:
     assert reachy.commands["recommission"].params == []
 
 
-def test_edge_dispatcher_preserves_ptt_placeholder_behavior(
+def test_edge_dispatcher_preserves_parameter_free_ptt_fail_closed_behavior(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     from tuntun_edge.cli.main import main
 
-    assert main(["ptt"]) == 1
+    assert main(["ptt"]) == 70
 
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert captured.err == "reachy-ptt-unavailable\n"
+    assert captured.err == "reachy-ptt-rejected\n"
 
 
 @pytest.mark.parametrize(
