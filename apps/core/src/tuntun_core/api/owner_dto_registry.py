@@ -26,6 +26,9 @@ from tuntun_core.api.dtos import (
 )
 from tuntun_core.api.route_contract import OWNER_API_V1_ROUTES, OwnerApiMethod
 
+_EVENT_STREAM_SENTINEL_NAME: Final = "text/event-stream StatusEventView"
+_EVENT_STREAM_SENTINEL_MEDIA_TYPE: Final = "text/event-stream"
+
 type OwnerApiRouteSentinelKind = Literal[
     "empty_body",
     "no_content",
@@ -85,11 +88,18 @@ class OwnerApiRouteSentinel:
 
     def __post_init__(self) -> None:
         if self.kind == "event_stream":
-            if self.name != "text/event-stream StatusEventView":
+            if self.name != _EVENT_STREAM_SENTINEL_NAME:
                 raise ValueError("event stream sentinel must use the frozen wire name")
-            if self.media_type != "text/event-stream" or self.payload_model is None:
+            payload_model = self.payload_model
+            if self.media_type != _EVENT_STREAM_SENTINEL_MEDIA_TYPE or payload_model is None:
                 raise ValueError(
                     "event stream sentinel requires explicit media type and payload DTO"
+                )
+            _ensure_strict_owner_model(payload_model)
+            if payload_model is not profile_consent_dtos.StatusEventView:
+                raise ValueError(
+                    "event stream sentinel payload must be "
+                    "profile_consent_dtos.StatusEventView"
                 )
             return
         if self.payload_model is not None:
@@ -177,6 +187,41 @@ def _union_targets_by_name(
     return _frozen_mapping(by_name.items())
 
 
+def _format_name_list(names: Iterable[str]) -> str:
+    return ", ".join(sorted(names))
+
+
+def _ensure_disjoint_route_target_names(
+    concrete_models_by_name: Mapping[str, type[OwnerApiModel]],
+    union_targets_by_name: Mapping[str, OwnerApiRouteUnionTarget],
+    sentinels_by_name: Mapping[str, OwnerApiRouteSentinel],
+) -> None:
+    concrete_names = set(concrete_models_by_name)
+    union_names = set(union_targets_by_name)
+    sentinel_names = set(sentinels_by_name)
+
+    concrete_union_collisions = concrete_names & union_names
+    if concrete_union_collisions:
+        raise RuntimeError(
+            "owner API route target names collide between concrete DTOs and union targets: "
+            f"{_format_name_list(concrete_union_collisions)}"
+        )
+
+    concrete_sentinel_collisions = concrete_names & sentinel_names
+    if concrete_sentinel_collisions:
+        raise RuntimeError(
+            "owner API route target names collide between concrete DTOs and sentinels: "
+            f"{_format_name_list(concrete_sentinel_collisions)}"
+        )
+
+    union_sentinel_collisions = union_names & sentinel_names
+    if union_sentinel_collisions:
+        raise RuntimeError(
+            "owner API route target names collide between union targets and sentinels: "
+            f"{_format_name_list(union_sentinel_collisions)}"
+        )
+
+
 def _flatten_model_sources(
     sources: Iterable[tuple[type[OwnerApiModel], ...]],
 ) -> tuple[type[OwnerApiModel], ...]:
@@ -197,6 +242,11 @@ def _build_route_dto_registry(
     union_targets_by_name: Mapping[str, OwnerApiRouteUnionTarget],
     sentinels_by_name: Mapping[str, OwnerApiRouteSentinel],
 ) -> tuple[tuple[type[OwnerApiModel], ...], Mapping[str, type[OwnerApiModel]]]:
+    _ensure_disjoint_route_target_names(
+        concrete_models_by_name,
+        union_targets_by_name,
+        sentinels_by_name,
+    )
     models_by_name: dict[str, type[OwnerApiModel]] = {}
     for name in route_names:
         if name in sentinels_by_name or name in union_targets_by_name:

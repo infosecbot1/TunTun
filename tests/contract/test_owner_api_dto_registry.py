@@ -6,6 +6,7 @@ from types import ModuleType
 from typing import Annotated, Any, TypeAliasType, get_args, get_origin
 
 import pytest
+from pydantic import ConfigDict
 from tuntun_contracts.base import ContractModel
 from tuntun_core.api.auth_dtos import AuthCredentialRouteModel
 
@@ -174,6 +175,74 @@ def test_owner_api_aggregate_memory_view_is_explicit_closed_union_not_guessed_cl
         assert variant.model_config.get("strict") is True
         assert variant.model_config.get("extra") == "forbid"
         assert variant.model_config.get("frozen") is True
+
+
+def test_owner_api_aggregate_rejects_concrete_union_route_name_collision() -> None:
+    registry = _module("tuntun_core.api.owner_dto_registry")
+
+    class MemoryView(AuthCredentialRouteModel):
+        display_text: str
+
+    with pytest.raises(RuntimeError, match="concrete DTOs and union targets: MemoryView"):
+        registry._build_route_dto_registry(
+            ("MemoryView",),
+            {"MemoryView": MemoryView},
+            registry.OWNER_API_ROUTE_UNIONS_BY_NAME,
+            registry.OWNER_API_ROUTE_SENTINELS_BY_NAME,
+        )
+
+
+def test_owner_api_aggregate_rejects_concrete_sentinel_route_name_collision() -> None:
+    registry = _module("tuntun_core.api.owner_dto_registry")
+
+    class Empty(AuthCredentialRouteModel):
+        display_text: str
+
+    with pytest.raises(RuntimeError, match="concrete DTOs and sentinels: Empty"):
+        registry._build_route_dto_registry(
+            ("Empty",),
+            {"Empty": Empty},
+            registry.OWNER_API_ROUTE_UNIONS_BY_NAME,
+            registry.OWNER_API_ROUTE_SENTINELS_BY_NAME,
+        )
+
+
+def test_owner_api_aggregate_rejects_loose_event_stream_payload() -> None:
+    registry = _module("tuntun_core.api.owner_dto_registry")
+
+    class LooseStatusEventView(AuthCredentialRouteModel):
+        model_config = ConfigDict(strict=False, extra="allow", frozen=False)
+
+        display_text: str
+
+    with pytest.raises(RuntimeError, match="LooseStatusEventView must be a strict owner API DTO"):
+        registry.OwnerApiRouteSentinel(
+            name="text/event-stream StatusEventView",
+            kind="event_stream",
+            media_type="text/event-stream",
+            payload_model=LooseStatusEventView,
+        )
+
+
+def test_owner_api_aggregate_rejects_wrong_strict_event_stream_payload() -> None:
+    registry = _module("tuntun_core.api.owner_dto_registry")
+
+    StatusEventView = type(
+        "StatusEventView",
+        (AuthCredentialRouteModel,),
+        {"__annotations__": {"display_text": str}, "__module__": __name__},
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="event stream sentinel payload must be profile_consent_dtos.StatusEventView",
+    ):
+        registry.OwnerApiRouteSentinel(
+            name="text/event-stream StatusEventView",
+            kind="event_stream",
+            media_type="text/event-stream",
+            payload_model=StatusEventView,
+        )
 
 
 def test_owner_api_aggregate_mutation_registry_covers_all_slice_mutation_registries() -> None:
