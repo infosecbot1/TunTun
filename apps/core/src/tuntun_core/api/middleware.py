@@ -15,6 +15,10 @@ _MAX_JSON_BODY_BYTES: Final = 1024 * 1024
 _SAFE_METHODS: Final = frozenset({"GET", "HEAD"})
 _ALLOWED_METHODS: Final = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"})
 _FORBIDDEN_PROXY_HEADERS: Final = frozenset({b"forwarded", b"x-real-ip"})
+_WEBSOCKET_POLICY_CLOSE_CODE: Final = 1008
+_HTTP_RESPONSE_STATUS_MIN: Final = 100
+_HTTP_RESPONSE_STATUS_MAX: Final = 599
+_LAN_SESSION_COOKIE_NAME: Final = "tuntun_session"
 _RFC1918_NETWORKS: Final = (
     ip_network("10.0.0.0/8"),
     ip_network("172.16.0.0/12"),
@@ -38,7 +42,7 @@ _MANAGED_RESPONSE_HEADERS: Final = frozenset(
     {name for name, _ in _SECURITY_HEADERS} | {_NO_STORE_HEADER[0]}
 )
 _HEADER_NAME_OCTETS: Final = frozenset(b"!#$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyz")
-_RESPONSE_HEADER_VALUE_CONTROL_OCTETS: Final = frozenset(range(0x20)) | frozenset({0x7F})
+_HEADER_VALUE_CONTROL_OCTETS: Final = frozenset(range(0x20)) | frozenset({0x7F})
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +61,15 @@ class _BodyReadStatus(Enum):
     DISCONNECTED = "disconnected"
     INVALID = "invalid"
     TOO_LARGE = "too_large"
+
+
+class _UnsafeOwnerApiResponse(RuntimeError):
+    pass
+
+
+class _PublishedOwnerApiResponseProtocolError(RuntimeError):
+    def __init__(self) -> None:
+        super().__init__("owner_api_response_protocol_violation")
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,7 +138,13 @@ class OwnerApiSecurityMiddleware:
             await self._app(scope, receive, send)
             return
         if scope_type != "http":
-            await _send_json_error(send, status=403, body=b'{"status":"forbidden"}')
+            if scope_type == "websocket":
+                await send(
+                    {
+                        "type": "websocket.close",
+                        "code": _WEBSOCKET_POLICY_CLOSE_CODE,
+                    }
+                )
             return
 
         headers = _validated_headers(scope.get("headers"))
@@ -196,32 +215,104 @@ class OwnerApiSecurityMiddleware:
         )
 
         response_rejected = False
+        response_started = False
+        response_closed = False
 
         async def protected_send(message: Message) -> None:
-            nonlocal response_rejected
+            nonlocal response_closed, response_rejected, response_started
             if response_rejected:
                 return
-            if message["type"] != "http.response.start":
-                await send(message)
+            if type(message) is not dict:
+                response_rejected = True
+                raise _UnsafeOwnerApiResponse()
+            message_type = message.get("type")
+            if type(message_type) is not str:
+                response_rejected = True
+                raise _published_or_unpublished_protocol_error(response_started)
+            if message_type == "http.response.start":
+                if response_started:
+                    response_rejected = True
+                    raise _PublishedOwnerApiResponseProtocolError()
+                status = message.get("status")
+                if (
+                    type(status) is not int
+                    or not _HTTP_RESPONSE_STATUS_MIN <= status <= _HTTP_RESPONSE_STATUS_MAX
+                ):
+                    response_rejected = True
+                    raise _UnsafeOwnerApiResponse()
+                protected_headers = _protected_response_headers(
+                    message.get("headers", []),
+                    no_store=owner_api_response,
+                    access_mode=self._config.access_mode,
+                )
+                if protected_headers is None:
+                    response_rejected = True
+                    await _send_json_error(
+                        send,
+                        status=500,
+                        body=b'{"status":"unsafe_response"}',
+                    )
+                    return
+                response_started = True
+                await send(
+                    {
+                        "type": "http.response.start",
+                        "status": status,
+                        "headers": protected_headers,
+                    }
+                )
                 return
-            updated = dict(message)
-            protected_headers = _protected_response_headers(
-                message.get("headers", []),
-                no_store=owner_api_response,
-                access_mode=self._config.access_mode,
+            if message_type == "http.response.body":
+                if not response_started or response_closed:
+                    response_rejected = True
+                    raise _published_or_unpublished_protocol_error(response_started)
+                body = message.get("body", b"")
+                more_body = message.get("more_body", False)
+                if type(body) is not bytes or type(more_body) is not bool:
+                    response_rejected = True
+                    raise _PublishedOwnerApiResponseProtocolError()
+                await send(
+                    {
+                        "type": "http.response.body",
+                        "body": body,
+                        "more_body": more_body,
+                    }
+                )
+                if not more_body:
+                    response_closed = True
+                return
+            response_rejected = True
+            raise _published_or_unpublished_protocol_error(response_started)
+
+        try:
+            await self._app(scope, replay_receive, protected_send)
+        except _UnsafeOwnerApiResponse:
+            await _send_json_error(
+                send,
+                status=500,
+                body=b'{"status":"unsafe_response"}',
             )
-            if protected_headers is None:
+            return
+        except _PublishedOwnerApiResponseProtocolError:
+            raise
+        except Exception:
+            if response_started:
+                raise _PublishedOwnerApiResponseProtocolError from None
+            if not response_rejected:
                 response_rejected = True
                 await _send_json_error(
                     send,
                     status=500,
-                    body=b'{"status":"unsafe_response"}',
+                    body=b'{"status":"error"}',
                 )
-                return
-            updated["headers"] = protected_headers
-            await send(updated)
-
-        await self._app(scope, replay_receive, protected_send)
+            return
+        if not response_started and not response_rejected:
+            await _send_json_error(
+                send,
+                status=500,
+                body=b'{"status":"unsafe_response"}',
+            )
+            return
 
     def _transport_is_allowed(self, scope: Scope) -> bool:
         required_scheme = "http" if self._config.access_mode == "loopback" else "https"
@@ -242,6 +333,14 @@ class OwnerApiSecurityMiddleware:
         if self._config.access_mode == "loopback":
             return address.is_loopback
         return _is_private_lan_or_loopback(address)
+
+
+def _published_or_unpublished_protocol_error(
+    response_started: bool,
+) -> _PublishedOwnerApiResponseProtocolError | _UnsafeOwnerApiResponse:
+    if response_started:
+        return _PublishedOwnerApiResponseProtocolError()
+    return _UnsafeOwnerApiResponse()
 
 
 def _parse_canonical_host(value: object) -> tuple[str, int]:
@@ -299,7 +398,7 @@ def _validated_headers(value: object) -> list[tuple[bytes, bytes]] | None:
         normalized_name = _canonical_header_name(name)
         if normalized_name is None:
             return None
-        if b"\x00" in header_value or b"\r" in header_value or b"\n" in header_value:
+        if not _header_value_has_no_controls(header_value):
             return None
         validated.append((normalized_name, header_value))
     return validated
@@ -420,7 +519,7 @@ def _protected_response_headers(
             return None
         if normalized_name == b"set-cookie":
             if (
-                not _response_header_value_has_no_controls(header_value)
+                not _header_value_has_no_controls(header_value)
                 or access_mode == "loopback"
                 or not _lan_cookie_is_hardened(header_value)
             ):
@@ -431,7 +530,7 @@ def _protected_response_headers(
             b"access-control-"
         ):
             continue
-        if not _response_header_value_has_no_controls(header_value):
+        if not _header_value_has_no_controls(header_value):
             return None
         retained.append((normalized_name, header_value))
     retained.extend(_SECURITY_HEADERS)
@@ -440,8 +539,8 @@ def _protected_response_headers(
     return retained
 
 
-def _response_header_value_has_no_controls(value: bytes) -> bool:
-    return all(octet not in _RESPONSE_HEADER_VALUE_CONTROL_OCTETS for octet in value)
+def _header_value_has_no_controls(value: bytes) -> bool:
+    return all(octet not in _HEADER_VALUE_CONTROL_OCTETS for octet in value)
 
 
 def _lan_cookie_is_hardened(value: bytes) -> bool:
@@ -456,10 +555,9 @@ def _lan_cookie_is_hardened(value: bytes) -> bool:
         return False
     cookie_name, cookie_value = parts[0].split("=", 1)
     if (
-        not cookie_name
+        cookie_name != _LAN_SESSION_COOKIE_NAME
         or not cookie_value
-        or cookie_name != cookie_name.strip()
-        or any(ord(character) not in _HEADER_NAME_OCTETS for character in cookie_name.lower())
+        or any(ord(character) not in _HEADER_NAME_OCTETS for character in cookie_name)
     ):
         return False
 
