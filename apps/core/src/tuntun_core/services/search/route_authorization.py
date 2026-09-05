@@ -233,16 +233,12 @@ class SearchRouteRevocationOutbox:
             ).fetchall()
             return tuple(str(row[0]) for row in rows)
 
-        return tuple(
-            _parse_persisted_search_revocation(raw)
-            for raw in await uow.run_sync(pending)
-        )
+        return tuple(_parse_persisted_search_revocation(raw) for raw in await uow.run_sync(pending))
 
     async def pending_count_in_uow(self, uow: SearchRouteUnitOfWorkPort) -> int:
         def pending_count(db: UnitOfWorkProtocol) -> int:
             row = db.exec_driver_sql(
-                "SELECT count(*) FROM runtime_settings "
-                "WHERE key LIKE 'search.route.revocation.%'"
+                "SELECT count(*) FROM runtime_settings WHERE key LIKE 'search.route.revocation.%'"
             ).fetchone()
             return 0 if row is None else int(row[0])
 
@@ -672,14 +668,11 @@ def _release_proven_unsent_search_route_budget_in_transaction(
         "FROM provider_calls WHERE budget_reservation_id=? AND attempt_id=?",
         (str(route.budget_reservation_id), str(route.attempt_id)),
     ).fetchall()
-    proven = (
-        (phase == "not_claimed" and calls == [])
-        or (
-            phase == "claim_begun"
-            and len(calls) == 1
-            and tuple(calls[0][1:4]) == (1, "claim_begun", "started")
-            and all(value is None for value in calls[0][4:])
-        )
+    proven = (phase == "not_claimed" and calls == []) or (
+        phase == "claim_begun"
+        and len(calls) == 1
+        and tuple(calls[0][1:4]) == (1, "claim_begun", "started")
+        and all(value is None for value in calls[0][4:])
     )
     if not proven:
         raise PermissionError("search_route_budget_not_proven_unsent")
@@ -725,8 +718,7 @@ def release_and_delete_proven_unsent_search_routes_in_transaction(
     if purpose is not None and purpose != ConsentPurpose.WEB_SEARCH.value:
         raise ValueError("search route release requires web_search purpose")
     rows = db.exec_driver_sql(
-        "SELECT key,value_json FROM runtime_settings "
-        "WHERE key LIKE 'search.route.authorization.%'"
+        "SELECT key,value_json FROM runtime_settings WHERE key LIKE 'search.route.authorization.%'"
     ).fetchall()
     deleted_route_ids: list[UUID] = []
     for key, raw in rows:
@@ -1044,7 +1036,9 @@ class SqlSearchRouteAuthorizations:
         consumption_receipt_id = uuid4()
         provider_call_id = uuid4()
 
-        def consume(db: UnitOfWorkProtocol) -> tuple[
+        def consume(
+            db: UnitOfWorkProtocol,
+        ) -> tuple[
             SearchRouteAuthorization,
             SearchRouteConsumptionClaim,
         ]:

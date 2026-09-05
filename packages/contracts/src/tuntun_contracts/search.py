@@ -110,9 +110,8 @@ class SanitizedSearchRequest(ContractModel):
 
     @model_validator(mode="after")
     def controlled_pass_and_claim_are_closed(self) -> Self:
-        if (
-            self.mode == "controlled"
-            and (self.pass_number != 1 or self.experimental_parent_capability_id is not None)
+        if self.mode == "controlled" and (
+            self.pass_number != 1 or self.experimental_parent_capability_id is not None
         ):
             raise ValueError("controlled search request must use exactly one parentless pass")
         if (

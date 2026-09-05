@@ -194,7 +194,9 @@ def test_sanitized_search_request_requires_consumed_authorization_claim() -> Non
             route_consumption=route_consumption(route_authorization_id=UUID(int=9))
         )
     with pytest.raises(ValidationError, match="must bind route mode"):
-        sanitized_search_request(route_consumption=route_consumption(mode="experimental_multi_pass"))
+        sanitized_search_request(
+            route_consumption=route_consumption(mode="experimental_multi_pass")
+        )
     with pytest.raises(ValidationError, match="must bind route pass"):
         sanitized_search_request(route_consumption=route_consumption(pass_number=2))
     with pytest.raises(ValidationError, match="must bind route parent"):

@@ -190,10 +190,9 @@ class Db:
             reservation_id, attempt_id = params
             rows = []
             for call_id, call in self.provider_calls.items():
-                if (
-                    call["budget_reservation_id"] == str(reservation_id)
-                    and call["attempt_id"] == str(attempt_id)
-                ):
+                if call["budget_reservation_id"] == str(reservation_id) and call[
+                    "attempt_id"
+                ] == str(attempt_id):
                     rows.append(
                         (
                             call_id,
@@ -236,8 +235,7 @@ class Db:
             self.settings[key] = (value, 1, updated)
             return Result()
         if sql.startswith(
-            "SELECT value_json FROM runtime_settings "
-            "WHERE key LIKE 'search.route.revocation.%'"
+            "SELECT value_json FROM runtime_settings WHERE key LIKE 'search.route.revocation.%'"
         ):
             return Result(
                 rows=[
@@ -247,18 +245,11 @@ class Db:
                 ]
             )
         if sql.startswith(
-            "SELECT count(*) FROM runtime_settings "
-            "WHERE key LIKE 'search.route.revocation.%'"
+            "SELECT count(*) FROM runtime_settings WHERE key LIKE 'search.route.revocation.%'"
         ):
             return Result(
                 rows=[
-                    (
-                        sum(
-                            1
-                            for key in self.settings
-                            if key.startswith("search.route.revocation.")
-                        ),
-                    )
+                    (sum(1 for key in self.settings if key.startswith("search.route.revocation.")),)
                 ]
             )
         if sql.startswith("SELECT value_json FROM runtime_settings"):

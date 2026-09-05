@@ -134,8 +134,7 @@ def _insert_household_subject_and_consent(
     now: datetime,
 ) -> None:
     db.exec_driver_sql(
-        "INSERT INTO households(id,display_label_ciphertext,timezone,created_at) "
-        "VALUES(?,?,?,?)",
+        "INSERT INTO households(id,display_label_ciphertext,timezone,created_at) VALUES(?,?,?,?)",
         (
             str(route_authorization.household_id),
             b"household",
@@ -240,8 +239,7 @@ async def test_adapter_authorizer_revalidates_route_and_returns_consumed_claim_b
     assert uow_factory.uow.committed is True
     assert request.route_authorization_id == authorized_route.route_authorization_id
     assert (
-        request.route_consumption.route_authorization_id
-        == authorized_route.route_authorization_id
+        request.route_consumption.route_authorization_id == authorized_route.route_authorization_id
     )
     assert request.route_consumption.request_id == authorized_route.request_id
     assert request.route_consumption.attempt_id == authorized_route.attempt_id
@@ -534,8 +532,7 @@ async def test_sql_authorizer_provider_call_failure_rolls_back_consumption_and_b
                 == 0
             )
             assert (
-                connection.exec_driver_sql("SELECT count(*) FROM provider_calls").scalar_one()
-                == 0
+                connection.exec_driver_sql("SELECT count(*) FROM provider_calls").scalar_one() == 0
             )
             assert tuple(
                 connection.exec_driver_sql(
@@ -605,8 +602,7 @@ async def test_sql_authorizer_concurrent_consumers_create_exactly_one_claim(
                 == 1
             )
             assert (
-                connection.exec_driver_sql("SELECT count(*) FROM provider_calls").scalar_one()
-                == 1
+                connection.exec_driver_sql("SELECT count(*) FROM provider_calls").scalar_one() == 1
             )
             assert tuple(
                 connection.exec_driver_sql(
@@ -683,9 +679,7 @@ async def test_adapter_authorizer_derives_experimental_parent_and_child_modes() 
     assert parent_request.route_consumption.mode == "experimental_multi_pass"
     assert child_request.mode == "experimental_multi_pass"
     assert child_request.experimental_parent_capability_id == parent_capability
-    assert child_request.route_consumption.experimental_parent_capability_id == (
-        parent_capability
-    )
+    assert child_request.route_consumption.experimental_parent_capability_id == (parent_capability)
 
 
 @pytest.mark.asyncio
