@@ -24,6 +24,7 @@ from tuntun_core.services.auth.local import (
     LocalAuthenticationService,
     LocalCredentialBootstrapService,
 )
+from tuntun_core.services.data_lifecycle.export import profile_delete_parameters
 from tuntun_core.services.storage_time import utc_storage
 
 from tests.identity_support import task1_test_identity_keys
@@ -423,6 +424,172 @@ async def test_local_auth_grants_reject_invalid_persisted_generation(
                     await auth.consume_in_uow(uow, grant.grant_id, binding)
                 else:
                     await auth.require_consumed_context_in_uow(uow, grant.grant_id, binding)
+            await uow.rollback()
+    finally:
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_local_auth_recovers_consumed_self_delete_context_after_exact_revocation(
+    migrated_sqlcipher_engine,
+    clock,
+) -> None:
+    keys = task1_test_identity_keys()
+    household_id = uuid4()
+    owner_id = uuid4()
+    now = clock.now()
+    _seed_subject(
+        migrated_sqlcipher_engine.engine,
+        household_id=household_id,
+        subject_id=owner_id,
+        profile_class="owner",
+        now=now,
+    )
+    uow_factory = build_task1_sqlcipher_uow_factory(
+        migrated_sqlcipher_engine.engine,
+        clock,
+        keys,
+    )
+    try:
+        auth = build_task1_identity_container(
+            uow_factory,
+            clock,
+            keys,
+        ).identity_services.authentication
+        if not isinstance(auth, LocalAuthenticationService):
+            raise TypeError("local authentication service required")
+        await _bootstrap(auth).provision_credential(
+            household_id=household_id,
+            subject_id=owner_id,
+            factor="passkey",
+            capability="owner_admin",
+            secret=_OWNER_PASSKEY_SECRET,
+        )
+        binding = _binding(
+            keys,
+            household_id=household_id,
+            actor_id=owner_id,
+            action_name="profile.delete",
+            resource_type="profile",
+            resource_id=owner_id,
+            parameters=profile_delete_parameters(profile_id=owner_id, expected_version=1),
+        )
+        challenge = await auth.start(
+            AuthenticationRequest(
+                subject_id=owner_id,
+                binding=binding,
+                requested_assurance=AssuranceLevel.PASSKEY_VERIFIED,
+            )
+        )
+        grant = await auth.verify(
+            AuthenticationResponse(
+                challenge_id=challenge.challenge_id,
+                response=_OWNER_PASSKEY_SECRET,
+                occurred_at=now,
+            )
+        )
+        async with uow_factory() as uow:
+            consumed = await auth.consume_in_uow(uow, grant.grant_id, binding)
+            await uow.commit()
+        with migrated_sqlcipher_engine.engine.begin() as connection:
+            connection.exec_driver_sql(
+                "UPDATE subjects SET active=0,authority_generation=2,version=2,"
+                "revoked_at=?,updated_at=? WHERE id=?",
+                (utc_storage(now), utc_storage(now), str(owner_id)),
+            )
+
+        async with uow_factory() as uow:
+            with pytest.raises(PermissionError, match="current_subject_authority_required"):
+                await auth.require_consumed_context_in_uow(uow, grant.grant_id, binding)
+            recovered = await auth.require_consumed_self_delete_context_after_revocation_in_uow(
+                uow,
+                grant.grant_id,
+                binding,
+            )
+            await uow.rollback()
+    finally:
+        await uow_factory.aclose()
+
+    assert recovered == consumed
+
+
+@pytest.mark.asyncio
+async def test_local_auth_self_delete_recovery_rejects_different_profile_delete(
+    migrated_sqlcipher_engine,
+    clock,
+) -> None:
+    keys = task1_test_identity_keys()
+    household_id = uuid4()
+    owner_id = uuid4()
+    target_id = uuid4()
+    now = clock.now()
+    _seed_subject(
+        migrated_sqlcipher_engine.engine,
+        household_id=household_id,
+        subject_id=owner_id,
+        profile_class="owner",
+        now=now,
+    )
+    uow_factory = build_task1_sqlcipher_uow_factory(
+        migrated_sqlcipher_engine.engine,
+        clock,
+        keys,
+    )
+    try:
+        auth = build_task1_identity_container(
+            uow_factory,
+            clock,
+            keys,
+        ).identity_services.authentication
+        if not isinstance(auth, LocalAuthenticationService):
+            raise TypeError("local authentication service required")
+        await _bootstrap(auth).provision_credential(
+            household_id=household_id,
+            subject_id=owner_id,
+            factor="passkey",
+            capability="owner_admin",
+            secret=_OWNER_PASSKEY_SECRET,
+        )
+        binding = _binding(
+            keys,
+            household_id=household_id,
+            actor_id=owner_id,
+            action_name="profile.delete",
+            resource_type="profile",
+            resource_id=target_id,
+            parameters=profile_delete_parameters(profile_id=target_id, expected_version=1),
+        )
+        challenge = await auth.start(
+            AuthenticationRequest(
+                subject_id=owner_id,
+                binding=binding,
+                requested_assurance=AssuranceLevel.PASSKEY_VERIFIED,
+            )
+        )
+        grant = await auth.verify(
+            AuthenticationResponse(
+                challenge_id=challenge.challenge_id,
+                response=_OWNER_PASSKEY_SECRET,
+                occurred_at=now,
+            )
+        )
+        async with uow_factory() as uow:
+            await auth.consume_in_uow(uow, grant.grant_id, binding)
+            await uow.commit()
+        with migrated_sqlcipher_engine.engine.begin() as connection:
+            connection.exec_driver_sql(
+                "UPDATE subjects SET active=0,authority_generation=2,version=2,"
+                "revoked_at=?,updated_at=? WHERE id=?",
+                (utc_storage(now), utc_storage(now), str(owner_id)),
+            )
+
+        async with uow_factory() as uow:
+            with pytest.raises(PermissionError, match="current_subject_authority_required"):
+                await auth.require_consumed_self_delete_context_after_revocation_in_uow(
+                    uow,
+                    grant.grant_id,
+                    binding,
+                )
             await uow.rollback()
     finally:
         await uow_factory.aclose()

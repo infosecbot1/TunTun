@@ -7,7 +7,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import Enum
 from typing import Literal, Protocol
-from uuid import UUID, uuid4
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from pydantic import ValidationError
 from tuntun_contracts.actions import (
@@ -18,6 +18,7 @@ from tuntun_contracts.actions import (
     ValidatedActionProposal,
 )
 from tuntun_contracts.policy import AuthContext
+from tuntun_core.services.actions.claims import ActionExecutionClaim
 from tuntun_core.services.actions.parameter_binding import (
     ActionBindingVerifier,
     ActionParameterBindingVerifier,
@@ -31,6 +32,10 @@ from .deletion import (
 )
 
 ExportFormat = Literal["json"]
+_PROFILE_DELETION_ACTION_RECEIPT_NAMESPACE = uuid5(
+    NAMESPACE_URL,
+    "https://tuntun.local/action-receipt/profile-deletion/v1",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -831,10 +836,55 @@ class LifecycleExternalActionProvider:
                 raise PermissionError("profile_export_receipt_mismatch")
             return result.receipt
         elif type(command) is ProfileDeletionCommand:
-            await self._profile_deletions.delete_or_resume(command, auth)
+            outcome = await self._profile_deletions.delete_or_resume(command, auth)
+            if type(outcome) is not ProfileDeletionOutcome:
+                raise PermissionError("profile_deletion_completion_proof_required")
+            return self._profile_deletion_receipt(closed, command, outcome)
         else:
             raise PermissionError("action_provider_operation_mismatch")
-        return self._receipts.executed(closed, provider_name=self.provider_name)
+
+    async def recover_receipt_after_authority_loss_in_uow(
+        self,
+        uow: object,
+        proposal: ValidatedActionProposal,
+        auth: AuthContext,
+        claim: ActionExecutionClaim,
+    ) -> ActionReceipt:
+        closed = self._require_closed_operation(proposal)
+        command = self._command_mapper.lifecycle(closed.draft, closed.binding)
+        if type(command) is not ProfileDeletionCommand:
+            raise PermissionError("current_subject_authority_required")
+        if (
+            type(auth) is not AuthContext
+            or type(claim) is not ActionExecutionClaim
+            or claim.state not in {"sent", "ambiguous"}
+            or claim.grant_id != auth.grant_id
+            or auth.subject_id != command.profile_id
+        ):
+            raise PermissionError("current_subject_authority_required")
+        recovery = getattr(self._profile_deletions, "completed_self_delete_outcome_in_uow", None)
+        if not callable(recovery):
+            raise PermissionError("current_subject_authority_required")
+        outcome = await recovery(uow, command, auth)
+        if type(outcome) is not ProfileDeletionOutcome:
+            raise PermissionError("profile_deletion_completion_proof_required")
+        return self._profile_deletion_receipt(closed, command, outcome)
+
+    def _profile_deletion_receipt(
+        self,
+        proposal: ValidatedActionProposal,
+        command: ProfileDeletionCommand,
+        outcome: ProfileDeletionOutcome,
+    ) -> ActionReceipt:
+        receipt = self._receipts.executed(proposal, provider_name=self.provider_name)
+        return receipt.model_copy(
+            update={
+                "receipt_id": _profile_deletion_action_receipt_id(
+                    command,
+                    outcome,
+                )
+            }
+        )
 
     @staticmethod
     def _require_closed_operation(
@@ -863,6 +913,17 @@ class LifecycleExternalActionProvider:
         if closed.resource_scope != f"{draft.resource_type}:{resource_suffix}":
             raise PermissionError("action_provider_operation_mismatch")
         return closed
+
+
+def _profile_deletion_action_receipt_id(
+    command: ProfileDeletionCommand,
+    outcome: ProfileDeletionOutcome,
+) -> UUID:
+    return uuid5(
+        _PROFILE_DELETION_ACTION_RECEIPT_NAMESPACE,
+        f"{command.proposal_id}:{command.profile_id}:{command.idempotency_key}:"
+        f"{outcome.job_id}:{outcome.post_deletion_backup_id}",
+    )
 
 
 def memory_export_parameters(

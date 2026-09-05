@@ -48,6 +48,7 @@ from tuntun_core.adapters.sqlcipher.data_lifecycle import (
     SqlProfileDeletionJobRepository,
     SqlProfileSessionRevocations,
     _post_deletion_backup_id,
+    _profile_deletion_tombstone_id,
 )
 from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
 from tuntun_core.adapters.sqlcipher.local_memory import LocalMemoryQueryService
@@ -63,6 +64,7 @@ from tuntun_core.bootstrap.container import (
     build_task1_sqlcipher_uow_factory,
 )
 from tuntun_core.domain.profile import ConsentPurpose
+from tuntun_core.services.actions.executor import PreparedExternalExecution
 from tuntun_core.services.actions.parameter_binding import (
     ActionBindingVerifier,
     ActionParameterBindingVerifier,
@@ -387,6 +389,20 @@ class _DeletionJobs:
                 profile_id=command.profile_id,
                 idempotency_key=command.idempotency_key,
             )
+        return self.job
+
+    async def require_completed_in_uow(
+        self,
+        uow: object,
+        command: ProfileDeletionCommand,
+    ) -> ProfileDeletionJob:
+        del uow
+        if (
+            self.job.profile_id != command.profile_id
+            or self.job.idempotency_key != command.idempotency_key
+            or self.job.state != "complete"
+        ):
+            raise PermissionError("profile_deletion_completion_proof_required")
         return self.job
 
     async def mark_backup_reconciliation_pending(
@@ -2803,6 +2819,406 @@ async def test_self_profile_delete_finalizes_and_cancels_announcing_timer(
 
 
 @pytest.mark.asyncio
+async def test_self_profile_delete_replay_finalizes_after_post_provider_crash(
+    lifecycle_database: _LifecycleDatabase,
+) -> None:
+    household_id = uuid4()
+    profile_id = uuid4()
+    session_id = uuid4()
+    _seed_deletion_inventory(
+        lifecycle_database,
+        household_id=household_id,
+        profile_id=profile_id,
+        actor_id=profile_id,
+        session_id=session_id,
+        profile_class="owner",
+    )
+
+    keys = _task1_test_keys()
+    clock = _MutableClock(NOW)
+    factory = build_task1_sqlcipher_uow_factory(
+        lifecycle_database.engine,
+        clock,
+        keys,
+    )
+    try:
+        identity = build_task1_identity_container(
+            factory,
+            clock,
+            keys,
+            action_authorities_installed=True,
+        )
+        runtime = build_sqlcipher_action_memory_runtime(
+            factory,
+            clock,
+            keys,
+            identity_services=identity.identity_services,
+            budget_evidence=BudgetEvidenceService(
+                bytes(range(32)),
+                "budget-evidence-v1",
+                clock,
+            ),
+        )
+        provider = build_sqlcipher_lifecycle_external_action_provider(
+            factory,
+            clock,
+            keys,
+            receipts=runtime.action_receipts,
+            action_results=runtime.action_results,
+            memory_queries=runtime.memory_queries,
+            subject_revocations=identity.subject_revocation_cascade,
+            backups=_CompletingManagedBackupCatalog(),
+        )
+        install_lifecycle_external_action_provider(
+            runtime.action_provider_registry,
+            provider,
+        )
+        await LocalCredentialBootstrapService(
+            identity.identity_services.authentication
+        ).provision_credential(
+            household_id=household_id,
+            subject_id=profile_id,
+            factor="passkey",
+            capability="owner_admin",
+            secret=OWNER_PASSKEY_SECRET,
+        )
+        staged = await _stage_runtime_profile_delete(
+            runtime=runtime,
+            factory=factory,
+            keys=keys,
+            household_id=household_id,
+            profile_id=profile_id,
+            session_id=session_id,
+        )
+        grant_id = await _passkey_grant_for_action(
+            authentication=identity.identity_services.authentication,
+            staged=staged,
+            subject_id=profile_id,
+        )
+        async with factory() as uow:
+            prepared = await runtime.action_mutations.execute_in_uow(
+                uow,
+                staged.proposal_id,
+                grant_id,
+            )
+            await uow.commit()
+        assert type(prepared) is PreparedExternalExecution
+        auth = await _consumed_auth_for_action(
+            factory=factory,
+            authentication=identity.identity_services.authentication,
+            staged=staged,
+            grant_id=grant_id,
+        )
+        async with factory() as uow:
+            sent = await uow.action_execution_claims.mark_sent(prepared.claim_id, clock.now())
+            await uow.commit()
+        assert sent.state == "sent"
+
+        first_receipt = await provider.execute(staged.validated, auth)
+        assert first_receipt.action_name == "profile.delete"
+    finally:
+        await factory.aclose()
+
+    with lifecycle_database.engine.connect() as connection:
+        crash_window = (
+            connection.exec_driver_sql(
+                "SELECT proposal.status AS proposal_status,claim.state AS claim_state,"
+                "subjects.active AS active,subjects.revoked_at AS revoked_at,"
+                "job.state AS deletion_state,"
+                "(SELECT count(*) FROM action_receipts WHERE proposal_id=proposal.id) "
+                "AS receipt_count "
+                "FROM action_proposals AS proposal "
+                "JOIN action_execution_claims AS claim ON claim.proposal_id=proposal.id "
+                "JOIN subjects ON subjects.id=proposal.subject_id "
+                "JOIN idempotency_receipts AS job ON job.operation='profile.delete' "
+                "AND job.scope=proposal.resource_scope "
+                "AND job.idempotency_key=proposal.idempotency_key "
+                "WHERE proposal.id=?",
+                (str(staged.proposal_id),),
+            )
+            .mappings()
+            .one()
+        )
+    assert crash_window == {
+        "proposal_status": "pending",
+        "claim_state": "sent",
+        "active": 0,
+        "revoked_at": utc_storage(NOW),
+        "deletion_state": "complete",
+        "receipt_count": 0,
+    }
+
+    clock.current = staged.expires_at + timedelta(seconds=1)
+    assert clock.now() > staged.expires_at
+
+    restarted_factory = build_task1_sqlcipher_uow_factory(
+        lifecycle_database.engine,
+        clock,
+        keys,
+    )
+    try:
+        restarted_identity = build_task1_identity_container(
+            restarted_factory,
+            clock,
+            keys,
+            action_authorities_installed=True,
+        )
+        restarted_runtime = build_sqlcipher_action_memory_runtime(
+            restarted_factory,
+            clock,
+            keys,
+            identity_services=restarted_identity.identity_services,
+            budget_evidence=BudgetEvidenceService(
+                bytes(range(32)),
+                "budget-evidence-v1",
+                clock,
+            ),
+        )
+        restarted_provider = build_sqlcipher_lifecycle_external_action_provider(
+            restarted_factory,
+            clock,
+            keys,
+            receipts=restarted_runtime.action_receipts,
+            action_results=restarted_runtime.action_results,
+            memory_queries=restarted_runtime.memory_queries,
+            subject_revocations=restarted_identity.subject_revocation_cascade,
+            backups=_CompletingManagedBackupCatalog(),
+        )
+        install_lifecycle_external_action_provider(
+            restarted_runtime.action_provider_registry,
+            restarted_provider,
+        )
+
+        replay_receipt = await restarted_runtime.action_mutations.complete_post_commit(
+            prepared.claim_id
+        )
+        async with restarted_factory() as uow:
+            reloaded = await restarted_runtime.action_proposals.reload_validated_in_uow(
+                uow,
+                staged.proposal_id,
+            )
+            claim = await uow.action_execution_claims.get_by_proposal(staged.proposal_id)
+            await uow.rollback()
+    finally:
+        await restarted_factory.aclose()
+
+    assert replay_receipt.receipt_id == first_receipt.receipt_id
+    assert replay_receipt.proposal_id == first_receipt.proposal_id
+    assert replay_receipt.household_id == first_receipt.household_id
+    assert replay_receipt.action_name == first_receipt.action_name
+    assert replay_receipt.resource_scope == first_receipt.resource_scope
+    assert replay_receipt.resource_id == first_receipt.resource_id
+    assert replay_receipt.idempotency_key == first_receipt.idempotency_key
+    assert replay_receipt.outcome == first_receipt.outcome
+    assert replay_receipt.reason_code == first_receipt.reason_code
+    assert replay_receipt.occurred_at == clock.current
+    assert replay_receipt.occurred_at > staged.expires_at
+    assert reloaded.status == "executed"
+    assert reloaded.execution_receipt_id == replay_receipt.receipt_id
+    assert claim is not None
+    assert claim.state == "succeeded"
+    assert claim.receipt_id == replay_receipt.receipt_id
+
+
+@pytest.mark.asyncio
+async def test_expired_self_profile_delete_replay_without_completed_outcome_fails_closed(
+    lifecycle_database: _LifecycleDatabase,
+) -> None:
+    household_id = uuid4()
+    profile_id = uuid4()
+    session_id = uuid4()
+    _seed_deletion_inventory(
+        lifecycle_database,
+        household_id=household_id,
+        profile_id=profile_id,
+        actor_id=profile_id,
+        session_id=session_id,
+        profile_class="owner",
+    )
+
+    keys = _task1_test_keys()
+    clock = _MutableClock(NOW)
+    factory = build_task1_sqlcipher_uow_factory(
+        lifecycle_database.engine,
+        clock,
+        keys,
+    )
+    try:
+        identity = build_task1_identity_container(
+            factory,
+            clock,
+            keys,
+            action_authorities_installed=True,
+        )
+        runtime = build_sqlcipher_action_memory_runtime(
+            factory,
+            clock,
+            keys,
+            identity_services=identity.identity_services,
+            budget_evidence=BudgetEvidenceService(
+                bytes(range(32)),
+                "budget-evidence-v1",
+                clock,
+            ),
+        )
+        provider = build_sqlcipher_lifecycle_external_action_provider(
+            factory,
+            clock,
+            keys,
+            receipts=runtime.action_receipts,
+            action_results=runtime.action_results,
+            memory_queries=runtime.memory_queries,
+            subject_revocations=identity.subject_revocation_cascade,
+            backups=_CompletingManagedBackupCatalog(),
+        )
+        install_lifecycle_external_action_provider(
+            runtime.action_provider_registry,
+            provider,
+        )
+        await LocalCredentialBootstrapService(
+            identity.identity_services.authentication
+        ).provision_credential(
+            household_id=household_id,
+            subject_id=profile_id,
+            factor="passkey",
+            capability="owner_admin",
+            secret=OWNER_PASSKEY_SECRET,
+        )
+        staged = await _stage_runtime_profile_delete(
+            runtime=runtime,
+            factory=factory,
+            keys=keys,
+            household_id=household_id,
+            profile_id=profile_id,
+            session_id=session_id,
+        )
+        grant_id = await _passkey_grant_for_action(
+            authentication=identity.identity_services.authentication,
+            staged=staged,
+            subject_id=profile_id,
+        )
+        async with factory() as uow:
+            prepared = await runtime.action_mutations.execute_in_uow(
+                uow,
+                staged.proposal_id,
+                grant_id,
+            )
+            await uow.commit()
+        assert type(prepared) is PreparedExternalExecution
+        async with factory() as uow:
+            sent = await uow.action_execution_claims.mark_sent(prepared.claim_id, clock.now())
+            await uow.commit()
+        assert sent.state == "sent"
+    finally:
+        await factory.aclose()
+
+    with lifecycle_database.engine.begin() as connection:
+        connection.exec_driver_sql(
+            "UPDATE subjects SET active=0,authority_generation=2,version=4,"
+            "revoked_at=?,updated_at=? WHERE id=?",
+            (utc_storage(NOW), utc_storage(NOW), str(profile_id)),
+        )
+        crash_window = (
+            connection.exec_driver_sql(
+                "SELECT proposal.status AS proposal_status,claim.state AS claim_state,"
+                "subjects.active AS active,subjects.authority_generation AS generation,"
+                "(SELECT count(*) FROM action_receipts WHERE proposal_id=proposal.id) "
+                "AS receipt_count,"
+                "(SELECT count(*) FROM idempotency_receipts "
+                "WHERE operation='profile.delete' "
+                "AND scope=proposal.resource_scope "
+                "AND idempotency_key=proposal.idempotency_key) AS deletion_job_count "
+                "FROM action_proposals AS proposal "
+                "JOIN action_execution_claims AS claim ON claim.proposal_id=proposal.id "
+                "JOIN subjects ON subjects.id=proposal.subject_id "
+                "WHERE proposal.id=?",
+                (str(staged.proposal_id),),
+            )
+            .mappings()
+            .one()
+        )
+    assert crash_window == {
+        "proposal_status": "pending",
+        "claim_state": "sent",
+        "active": 0,
+        "generation": 2,
+        "receipt_count": 0,
+        "deletion_job_count": 0,
+    }
+
+    clock.current = staged.expires_at + timedelta(seconds=1)
+    assert clock.now() > staged.expires_at
+
+    restarted_factory = build_task1_sqlcipher_uow_factory(
+        lifecycle_database.engine,
+        clock,
+        keys,
+    )
+    try:
+        restarted_identity = build_task1_identity_container(
+            restarted_factory,
+            clock,
+            keys,
+            action_authorities_installed=True,
+        )
+        restarted_runtime = build_sqlcipher_action_memory_runtime(
+            restarted_factory,
+            clock,
+            keys,
+            identity_services=restarted_identity.identity_services,
+            budget_evidence=BudgetEvidenceService(
+                bytes(range(32)),
+                "budget-evidence-v1",
+                clock,
+            ),
+        )
+        restarted_provider = build_sqlcipher_lifecycle_external_action_provider(
+            restarted_factory,
+            clock,
+            keys,
+            receipts=restarted_runtime.action_receipts,
+            action_results=restarted_runtime.action_results,
+            memory_queries=restarted_runtime.memory_queries,
+            subject_revocations=restarted_identity.subject_revocation_cascade,
+            backups=_CompletingManagedBackupCatalog(),
+        )
+        install_lifecycle_external_action_provider(
+            restarted_runtime.action_provider_registry,
+            restarted_provider,
+        )
+
+        with pytest.raises(PermissionError, match="current_subject_authority_required"):
+            await restarted_runtime.action_mutations.complete_post_commit(prepared.claim_id)
+    finally:
+        await restarted_factory.aclose()
+
+    with lifecycle_database.engine.connect() as connection:
+        settled = (
+            connection.exec_driver_sql(
+                "SELECT proposal.status AS proposal_status,claim.state AS claim_state,"
+                "(SELECT count(*) FROM action_receipts WHERE proposal_id=proposal.id) "
+                "AS receipt_count,"
+                "(SELECT count(*) FROM idempotency_receipts "
+                "WHERE operation='profile.delete' "
+                "AND scope=proposal.resource_scope "
+                "AND idempotency_key=proposal.idempotency_key) AS deletion_job_count "
+                "FROM action_proposals AS proposal "
+                "JOIN action_execution_claims AS claim ON claim.proposal_id=proposal.id "
+                "WHERE proposal.id=?",
+                (str(staged.proposal_id),),
+            )
+            .mappings()
+            .one()
+        )
+    assert settled == {
+        "proposal_status": "pending",
+        "claim_state": "settled_subject_revoked",
+        "receipt_count": 0,
+        "deletion_job_count": 0,
+    }
+
+
+@pytest.mark.asyncio
 async def test_sql_managed_backup_catalog_keeps_deletion_pending_without_real_catalog(
     lifecycle_database: _LifecycleDatabase,
 ) -> None:
@@ -2842,6 +3258,75 @@ async def test_sql_managed_backup_catalog_keeps_deletion_pending_without_real_ca
             (f"profile:{profile_id}", str(command.idempotency_key)),
         ).scalar_one()
     assert state == "backup_reconciliation_pending"
+
+
+@pytest.mark.asyncio
+async def test_sql_profile_delete_completion_proof_requires_complete_job(
+    migrated_sqlcipher_engine,
+) -> None:
+    household_id = uuid4()
+    profile_id = uuid4()
+    now_text = utc_storage(NOW)
+    command, auth = _profile_delete_command_for(
+        profile_id=profile_id,
+        household_id=household_id,
+        actor_id=profile_id,
+    )
+    async_uow_factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
+    deletion_jobs = SqlProfileDeletionJobRepository(async_uow_factory, _MutableClock(NOW))
+    try:
+        with migrated_sqlcipher_engine.engine.begin() as connection:
+            connection.exec_driver_sql(
+                "INSERT INTO households(id,display_label_ciphertext,timezone,created_at) "
+                "VALUES(?,?,?,?)",
+                (str(household_id), b"household", "Asia/Singapore", now_text),
+            )
+            connection.exec_driver_sql(
+                "INSERT INTO subjects "
+                "(id,household_id,guardian_id,guardian_generation,profile_class,"
+                "encrypted_display_label,encrypted_persona_traits,current_consent_receipt_ids,"
+                "active,authority_generation,version,next_reenrollment_reminder_at,"
+                "created_at,updated_at,revoked_at) "
+                "VALUES(?,?,NULL,0,'owner',?,NULL,?,1,1,3,NULL,?,?,NULL)",
+                (
+                    str(profile_id),
+                    str(household_id),
+                    b"profile-label-ciphertext",
+                    b"[]",
+                    now_text,
+                    now_text,
+                ),
+            )
+        job = await deletion_jobs.begin_or_resume(command, auth)
+
+        async with async_uow_factory() as uow:
+            with pytest.raises(
+                PermissionError,
+                match="profile_deletion_completion_proof_required",
+            ):
+                await deletion_jobs.require_completed_in_uow(uow, command)
+            await uow.rollback()
+
+        await deletion_jobs.mark_backup_reconciliation_pending(
+            job.job_id,
+            _profile_deletion_tombstone_id(profile_id, command.idempotency_key),
+        )
+        complete = await deletion_jobs.complete_once(
+            job.job_id,
+            _post_deletion_backup_id(job.job_id, profile_id),
+        )
+        tampered = replace(command, idempotency_key=uuid4())
+        async with async_uow_factory() as uow:
+            proof = await deletion_jobs.require_completed_in_uow(uow, command)
+            with pytest.raises(
+                PermissionError,
+                match="profile_deletion_completion_proof_required",
+            ):
+                await deletion_jobs.require_completed_in_uow(uow, tampered)
+            await uow.rollback()
+        assert proof == complete
+    finally:
+        await async_uow_factory.aclose()
 
 
 def test_sql_database_maintenance_rejects_busy_or_incomplete_wal_checkpoint() -> None:

@@ -1430,6 +1430,40 @@ class SqlProfileDeletionJobRepository:
             await uow.commit()
         return _job_from_snapshot(snapshot)
 
+    async def require_completed_in_uow(
+        self,
+        uow: object,
+        command: ProfileDeletionCommand,
+    ) -> ProfileDeletionJob:
+        if type(command) is not ProfileDeletionCommand:
+            raise TypeError("profile deletion job requires exact command")
+        runner = getattr(uow, "run_sync", None)
+        if not callable(runner):
+            raise PermissionError("profile_deletion_completion_proof_required")
+        scope = _deletion_job_scope(command.profile_id)
+
+        def load_completed(tx: UnitOfWorkProtocol) -> _DeletionJobSnapshot:
+            row = _row_to_dict(
+                tx.exec_driver_sql(
+                    "SELECT scope,idempotency_key,state FROM idempotency_receipts "
+                    "WHERE operation=? AND scope=? AND idempotency_key=?",
+                    (
+                        _PROFILE_DELETION_OPERATION,
+                        scope,
+                        str(command.idempotency_key),
+                    ),
+                ).fetchone()
+            )
+            if row is None:
+                raise PermissionError("profile_deletion_completion_proof_required")
+            snapshot = _job_snapshot_from_row(row)
+            if snapshot[2] != "complete":
+                raise PermissionError("profile_deletion_completion_proof_required")
+            return snapshot
+
+        snapshot = await runner(load_completed)
+        return _job_from_snapshot(snapshot)
+
     async def mark_backup_reconciliation_pending(
         self,
         job_id: UUID,

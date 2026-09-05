@@ -71,6 +71,13 @@ class _AuthenticationPort(Protocol):
         binding: ActionBinding,
     ) -> AuthContext: ...
 
+    async def require_consumed_self_delete_context_after_revocation_in_uow(
+        self,
+        uow: object,
+        grant_id: UUID,
+        binding: ActionBinding,
+    ) -> AuthContext: ...
+
 
 class _ExecutorPort(Protocol):
     async def prepare_in_uow(
@@ -87,6 +94,14 @@ class _ExecutorPort(Protocol):
         auth: AuthContext,
         provider_name: str,
     ) -> ActionProviderRegistration: ...
+
+    async def recover_external_receipt_after_authority_loss_in_uow(
+        self,
+        uow: object,
+        proposal: ValidatedActionProposal,
+        auth: AuthContext,
+        claim: ActionExecutionClaim,
+    ) -> ActionReceipt: ...
 
     def require_exact_receipt(
         self,
@@ -378,6 +393,39 @@ class ActionExecutor:
             raise PermissionError("action_provider_registration_changed")
         return registration
 
+    async def recover_external_receipt_after_authority_loss_in_uow(
+        self,
+        uow: object,
+        proposal: ValidatedActionProposal,
+        auth: AuthContext,
+        claim: ActionExecutionClaim,
+    ) -> ActionReceipt:
+        if (
+            type(proposal) is not ValidatedActionProposal
+            or type(auth) is not AuthContext
+            or type(claim) is not ActionExecutionClaim
+            or auth.grant_id != claim.grant_id
+        ):
+            raise PermissionError("current_subject_authority_required")
+        registration = self._providers.get(proposal.draft.action_name)
+        self._require_exact_registration(registration, proposal)
+        recover = getattr(
+            registration.provider,
+            "recover_receipt_after_authority_loss_in_uow",
+            None,
+        )
+        if (
+            registration.effect_kind != "external_post_commit"
+            or registration.replay_policy != "idempotent_resume"
+            or registration.provider_name != claim.provider_name
+            or not callable(recover)
+        ):
+            raise PermissionError("current_subject_authority_required")
+        return self.require_exact_receipt(
+            proposal,
+            await recover(uow, proposal, auth, claim),
+        )
+
     def now(self) -> datetime:
         return self._clock.now()
 
@@ -535,6 +583,14 @@ class ActionMutationCoordinator:
                 except PermissionError as error:
                     if str(error) != "current_subject_authority_required":
                         raise
+                    recovered = await self._try_finalize_authority_lost_self_delete_in_uow(
+                        uow,
+                        claim,
+                        proposal,
+                    )
+                    if recovered is not None:
+                        await uow.commit()
+                        return recovered
                     disposed = self._require_exact_claim(
                         await uow.action_execution_claims.dispose_subject_revoked(
                             claim.claim_id,
@@ -634,6 +690,55 @@ class ActionMutationCoordinator:
                 )
                 self._raise_ambiguous(error)
         raise AssertionError("unreachable external execution state")
+
+    async def _try_finalize_authority_lost_self_delete_in_uow(
+        self,
+        uow: _ActionUnitOfWorkPort,
+        claim: ActionExecutionClaim,
+        proposal: StagedActionProposal,
+    ) -> ActionReceipt | None:
+        if claim.state not in {"sent", "ambiguous"}:
+            return None
+        if proposal.status != "pending" or proposal.execution_receipt_id is not None:
+            return None
+        recover_auth = getattr(
+            self._authentication,
+            "require_consumed_self_delete_context_after_revocation_in_uow",
+            None,
+        )
+        if not callable(recover_auth):
+            return None
+        try:
+            auth = _require_exact_auth_context(
+                await recover_auth(
+                    uow,
+                    claim.grant_id,
+                    proposal.validated.binding,
+                ),
+                grant_id=claim.grant_id,
+                binding=proposal.validated.binding,
+            )
+            receipt = await self._executor.recover_external_receipt_after_authority_loss_in_uow(
+                uow,
+                proposal.validated,
+                auth,
+                claim,
+            )
+        except PermissionError:
+            return None
+        prepared = PreparedExternalExecution(
+            claim_id=claim.claim_id,
+            proposal_id=claim.proposal_id,
+            provider_name=claim.provider_name,
+            claim_created=False,
+        )
+        return await self._finalize_external_in_uow(
+            uow,
+            prepared,
+            proposal,
+            auth,
+            receipt,
+        )
 
     async def execute_in_uow(
         self,

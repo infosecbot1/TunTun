@@ -83,6 +83,12 @@ class ProfileDeletionJobRepositoryPort(Protocol):
         auth: AuthContext,
     ) -> ProfileDeletionJob: ...
 
+    async def require_completed_in_uow(
+        self,
+        uow: object,
+        command: ProfileDeletionCommand,
+    ) -> ProfileDeletionJob: ...
+
     async def mark_backup_reconciliation_pending(
         self,
         job_id: UUID,
@@ -213,6 +219,25 @@ class ProfileDeletionService:
             post_deletion.backup_id,
         )
         return _complete_outcome(complete)
+
+    async def completed_self_delete_outcome_in_uow(
+        self,
+        uow: object,
+        command: ProfileDeletionCommand,
+        auth: AuthContext,
+    ) -> ProfileDeletionOutcome:
+        self._require_authorized(command, auth)
+        if (
+            auth.grant_id is None
+            or auth.subject_id != command.profile_id
+            or command.binding.subject_id != command.profile_id
+            or command.binding.resource_id != command.profile_id
+        ):
+            raise PermissionError("profile_deletion_completion_proof_required")
+        job = await self._deletion_jobs.require_completed_in_uow(uow, command)
+        if job.state != "complete":
+            raise PermissionError("profile_deletion_completion_proof_required")
+        return _complete_outcome(job)
 
     def _require_authorized(
         self,

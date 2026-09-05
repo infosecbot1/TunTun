@@ -416,6 +416,38 @@ class LocalAuthenticationService:
             consumed_at=grant.consumed_at,
         )
 
+    async def require_consumed_self_delete_context_after_revocation_in_uow(
+        self,
+        uow: IdentityUnitOfWork,
+        grant_id: UUID,
+        binding: object,
+    ) -> AuthContext:
+        if type(grant_id) is not UUID:
+            raise TypeError("auth grant id must be an exact UUID")
+        supplied = _require_action_binding(binding)
+        if not _is_self_profile_delete_binding(supplied):
+            raise PermissionError("current_subject_authority_required")
+        grant = await uow.run_sync(lambda tx: self._load_grant(tx, grant_id))
+        if grant is None:
+            raise PermissionError("auth_grant_required")
+        if grant.consumed_at is None:
+            raise PermissionError("auth_grant_not_consumed")
+        try:
+            self._bindings.require_exact(grant.binding, supplied)
+        except PermissionError as exc:
+            raise PermissionError("auth_grant_binding_mismatch") from exc
+        if grant.subject_id != supplied.subject_id or grant.household_id != supplied.household_id:
+            raise PermissionError("current_subject_authority_required")
+        await uow.run_sync(lambda tx: _require_revoked_self_delete_subject_generation(tx, grant))
+        return AuthContext(
+            grant_id=grant.grant_id,
+            subject_id=grant.subject_id,
+            binding=grant.binding,
+            assurance=grant.assurance,
+            assurance_source=grant.assurance_source,
+            consumed_at=grant.consumed_at,
+        )
+
     async def _verify_in_uow(
         self,
         uow: IdentityUnitOfWork,
@@ -1179,6 +1211,38 @@ def _require_grant_subject_current(tx: UnitOfWorkProtocol, grant: _GrantState) -
         subject_id=grant.subject_id,
     )
     if grant.subject_authority_generation != current_generation:
+        raise PermissionError("current_subject_authority_required")
+
+
+def _is_self_profile_delete_binding(binding: ActionBinding) -> bool:
+    return (
+        binding.action_name == "profile.delete"
+        and binding.resource_type == "profile"
+        and type(binding.resource_id) is UUID
+        and binding.subject_id == binding.resource_id
+    )
+
+
+def _require_revoked_self_delete_subject_generation(
+    tx: UnitOfWorkProtocol,
+    grant: _GrantState,
+) -> None:
+    row = (
+        tx.exec_driver_sql(
+            "SELECT active,revoked_at,authority_generation "
+            "FROM subjects WHERE household_id=? AND id=?",
+            (str(grant.household_id), str(grant.subject_id)),
+        )
+        .mappings()
+        .one_or_none()
+    )
+    if (
+        row is None
+        or int(str(row["active"])) != 0
+        or row["revoked_at"] is None
+        or _authority_generation(row["authority_generation"])
+        != grant.subject_authority_generation + 1
+    ):
         raise PermissionError("current_subject_authority_required")
 
 
