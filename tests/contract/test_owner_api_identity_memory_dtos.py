@@ -302,7 +302,10 @@ def _valid_payloads() -> Mapping[str, dict[str, object]]:
             "kind": "episodic",
             "event_summary": "visited the park",
             "occurred_at": _aware(-86_400),
-            "participant_handles": ("parth_0123456789abcdef", "parth_abcdef0123456789"),
+            "participant_handles": (
+                "parth_v1_0123456789abcdef",
+                "parth_v1_abcdef0123456789",
+            ),
         },
         "SemanticMemoryContentView": _semantic_content(),
         "PreferenceMemoryContentView": {
@@ -722,14 +725,61 @@ def test_identity_memory_dtos_bound_enums_strings_collections_and_aware_times() 
         dtos.EpisodicMemoryContentView,
         {
             **payloads["EpisodicMemoryContentView"],
-            "participant_handles": ("parth_0123456789abcdef", "parth_0123456789abcdef"),
+            "participant_handles": ("00000000-0000-0000-0000-00000000000a",),
         },
     )
     _assert_rejects_payload(
         dtos.EpisodicMemoryContentView,
         {
             **payloads["EpisodicMemoryContentView"],
-            "participant_handles": tuple(f"parth_{index:016x}" for index in range(17)),
+            "participant_handles": ("parth_0123456789abcdef",),
+        },
+    )
+    _assert_rejects_payload(
+        dtos.EpisodicMemoryContentView,
+        {
+            **payloads["EpisodicMemoryContentView"],
+            "participant_handles": ("parth_v2_0123456789abcdef",),
+        },
+    )
+    _assert_rejects_payload(
+        dtos.EpisodicMemoryContentView,
+        {
+            **payloads["EpisodicMemoryContentView"],
+            "participant_handles": (
+                "parth_v1_00000000-0000-0000-0000-00000000000a",
+            ),
+        },
+    )
+    _assert_rejects_payload(
+        dtos.EpisodicMemoryContentView,
+        {
+            **payloads["EpisodicMemoryContentView"],
+            "participant_handles": ("parth_v1_abcdef012345-6789",),
+        },
+    )
+    _assert_rejects_payload(
+        dtos.EpisodicMemoryContentView,
+        {
+            **payloads["EpisodicMemoryContentView"],
+            "participant_handles": ("parth_v1_abcdef012345\n6789",),
+        },
+    )
+    _assert_rejects_payload(
+        dtos.EpisodicMemoryContentView,
+        {
+            **payloads["EpisodicMemoryContentView"],
+            "participant_handles": (
+                "parth_v1_0123456789abcdef",
+                "parth_v1_0123456789abcdef",
+            ),
+        },
+    )
+    _assert_rejects_payload(
+        dtos.EpisodicMemoryContentView,
+        {
+            **payloads["EpisodicMemoryContentView"],
+            "participant_handles": tuple(f"parth_v1_{index:016x}" for index in range(17)),
         },
     )
     _assert_rejects_payload(

@@ -72,7 +72,7 @@ type OpaqueProfileHandle = Annotated[
 ]
 type OpaqueParticipantHandle = Annotated[
     str,
-    Field(min_length=16, max_length=128, pattern=r"^[A-Za-z0-9_-]+$"),
+    Field(min_length=16, max_length=128, pattern=r"^parth_v1_[A-Za-z0-9_]+$"),
 ]
 
 
