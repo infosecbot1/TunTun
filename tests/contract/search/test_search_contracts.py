@@ -75,6 +75,47 @@ def route(
     )
 
 
+def sanitized_search_request(**overrides: Any) -> SanitizedSearchRequest:
+    values: dict[str, Any] = {
+        "schema_version": "1.0",
+        "turn_id": UUID(int=1),
+        "query_fragment": "current weather",
+        "locale": "en",
+        "freshness_need": "current",
+        "result_cap": 8,
+        "mode": "controlled",
+        "pass_number": 1,
+        "route_authorization_id": UUID(int=2),
+    }
+    values.update(overrides)
+    return SanitizedSearchRequest(**values)
+
+
+def search_receipt(**overrides: Any) -> SearchReceipt:
+    values: dict[str, Any] = {
+        "schema_version": "1.0",
+        "receipt_id": UUID(int=201),
+        "route_authorization_ids": (UUID(int=202),),
+        "turn_id": UUID(int=203),
+        "mode": "controlled",
+        "provider_id": "openai",
+        "provider_review_version": "provider-review-v1",
+        "source_count": 8,
+        "citation_count": 8,
+        "pass_count": 1,
+        "request_commitment": commitment(),
+        "source_set_commitment": commitment(),
+        "result_commitment": commitment(),
+        "budget_reservation_ids": (UUID(int=204),),
+        "budget_settlement_ids": (UUID(int=205),),
+        "actual_cost_micro_sgd": 1,
+        "decision_code": "search_authorized",
+        "occurred_at": datetime(2026, 8, 27, 12, 0, 1, tzinfo=UTC),
+    }
+    values.update(overrides)
+    return SearchReceipt(**values)
+
+
 def test_sanitized_search_request_has_only_minimal_fields() -> None:
     assert set(SanitizedSearchRequest.model_fields) == {
         "schema_version",
@@ -99,30 +140,14 @@ def test_sanitized_search_request_has_only_minimal_fields() -> None:
     schema_text = canonical_json(SanitizedSearchRequest.model_json_schema())
     assert all(token not in schema_text for token in forbidden)
     with pytest.raises(ValidationError):
-        SanitizedSearchRequest(
-            schema_version="1.0",
-            turn_id=UUID(int=1),
-            query_fragment="x" * 513,
-            locale="en",
-            freshness_need="current",
-            result_cap=1,
-            mode="controlled",
-            pass_number=1,
-            route_authorization_id=UUID(int=2),
-        )
+        sanitized_search_request(query_fragment="x" * 513)
     with pytest.raises(ValidationError):
-        SanitizedSearchRequest(
-            schema_version="1.0",
-            turn_id=UUID(int=1),
-            query_fragment="current weather",
-            locale="en",
-            freshness_need="current",
-            result_cap=1,
-            mode="controlled",
-            pass_number=1,
-            route_authorization_id=UUID(int=2),
-            profile="adult",
-        )
+        sanitized_search_request(profile="adult")
+
+
+def test_controlled_search_request_rejects_extra_passes() -> None:
+    with pytest.raises(ValidationError, match="controlled search request"):
+        sanitized_search_request(pass_number=2)
 
 
 def test_search_route_authorization_is_exact_and_short_lived() -> None:
@@ -260,6 +285,57 @@ def test_mode_decision_and_console_models_have_exact_safe_fields() -> None:
         "answer_text",
     ):
         assert forbidden not in browser_schema
+
+
+def test_controlled_mode_decision_rejects_experimental_child_authorization() -> None:
+    with pytest.raises(ValidationError, match="controlled mode requires one parentless pass"):
+        WebModeDecision(
+            schema_version="1.0",
+            cloud_state="ONLINE_ALLOWED",
+            web_mode="controlled",
+            reason_code="search_authorized",
+            reasoning_route_allowed=True,
+            search_authorization=route(parent=UUID(int=301), pass_number=2, pass_cap=2),
+        )
+
+
+def test_experimental_mode_decision_rejects_parentless_controlled_authorization() -> None:
+    with pytest.raises(ValidationError, match="experimental mode requires parent capability"):
+        WebModeDecision(
+            schema_version="1.0",
+            cloud_state="ONLINE_ALLOWED",
+            web_mode="experimental_multi_pass",
+            reason_code="search_authorized",
+            reasoning_route_allowed=True,
+            search_authorization=route(),
+        )
+
+
+def test_controlled_search_receipt_rejects_extra_passes_or_sources() -> None:
+    with pytest.raises(ValidationError, match="controlled receipt requires one pass"):
+        search_receipt(
+            route_authorization_ids=(UUID(int=202), UUID(int=206)),
+            budget_reservation_ids=(UUID(int=204), UUID(int=207)),
+            budget_settlement_ids=(UUID(int=205), UUID(int=208)),
+            pass_count=2,
+        )
+    with pytest.raises(ValidationError, match="controlled receipt source cap"):
+        search_receipt(source_count=9, citation_count=9)
+
+
+def test_controlled_mode_invariants_are_published_in_schema_metadata() -> None:
+    constraints = set()
+    for model in (SanitizedSearchRequest, WebModeDecision, SearchReceipt):
+        metadata = model.model_json_schema()["x-tuntun-cross-field-invariants"]
+        constraints.update(item["constraint"] for item in metadata)
+
+    assert constraints >= {
+        "controlled-search-request-pass-number-is-one",
+        "controlled-mode-carries-one-parentless-pass",
+        "experimental-mode-carries-parent-capability",
+        "controlled-search-receipt-has-one-pass",
+        "controlled-search-receipt-source-count-at-most-eight",
+    }
 
 
 def test_contract_registry_and_search_port_are_public_contracts() -> None:

@@ -338,8 +338,8 @@ def test_every_registered_contract_model_is_strict_closed_and_frozen() -> None:
 def test_root_exports_registry_and_public_type_families_are_exact() -> None:
     exports = tuntun_contracts.__all__
     assert type(exports) is tuple
-    assert len(exports) == len(set(exports)) == 148
-    assert len(registered_contract_models()) == 104
+    assert len(exports) == len(set(exports)) == 160
+    assert len(registered_contract_models()) == 115
 
     enum_names = {
         name
@@ -379,6 +379,7 @@ def test_root_exports_registry_and_public_type_families_are_exact() -> None:
         "PolicyEnginePort",
         "ReachyPort",
         "RouteAuthorizerPort",
+        "SearchPort",
         "SpeechToTextPort",
         "StopInputPort",
         "TextToSpeechPort",
@@ -427,7 +428,7 @@ def test_root_exports_registry_and_public_type_families_are_exact() -> None:
     )
 
 
-def test_task08_reachy_registry_order_is_between_existing_reachy_and_speech() -> None:
+def test_reachy_and_search_registry_order_precedes_speech() -> None:
     names = tuple(
         f"{model.__module__}.{model.__qualname__}" for model in registered_contract_models()
     )
@@ -443,6 +444,17 @@ def test_task08_reachy_registry_order_is_between_existing_reachy_and_speech() ->
         "tuntun_contracts.reachy_operator.ReachyOperatorStateV1",
         "tuntun_contracts.reachy_time.CoreTimeProofV1",
         "tuntun_contracts.reachy_time.CoreTimeRequestV1",
+        "tuntun_contracts.search.CitationInspection",
+        "tuntun_contracts.search.NormalizedSearchExcerpt",
+        "tuntun_contracts.search.SanitizedSearchRequest",
+        "tuntun_contracts.search.SearchAnswer",
+        "tuntun_contracts.search.SearchFirstPassResult",
+        "tuntun_contracts.search.SearchModeSummaryV1",
+        "tuntun_contracts.search.SearchReceipt",
+        "tuntun_contracts.search.SearchRouteAuthorization",
+        "tuntun_contracts.search.SearchSourceCandidate",
+        "tuntun_contracts.search.SearchStatusV1",
+        "tuntun_contracts.search.WebModeDecision",
     )
 
 

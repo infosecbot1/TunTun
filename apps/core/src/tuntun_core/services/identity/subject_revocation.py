@@ -87,6 +87,16 @@ class ProviderRouteRevocationPort(Protocol):
     ) -> tuple[UUID, ...]: ...
 
 
+class SearchRouteRevocationPort(Protocol):
+    async def invalidate_subject_purpose_in_uow(
+        self,
+        uow: IdentityUnitOfWork,
+        subject_id: UUID,
+        purpose: str,
+        now: datetime,
+    ) -> tuple[UUID, ...]: ...
+
+
 class SearchCapabilityRevocationPort(Protocol):
     async def revoke_subject_authorities_in_uow(
         self,
@@ -338,9 +348,11 @@ class ProviderRouteSubjectAuthorityRevocationHandler(_SqlFamilyRevocationHandler
     def __init__(
         self,
         route_authorizations: ProviderRouteRevocationPort | None = None,
+        search_route_authorizations: SearchRouteRevocationPort | None = None,
     ) -> None:
         super().__init__("provider_routes")
         self._routes = route_authorizations or SqlProviderRouteAuthorityRevocation()
+        self._search_routes = search_route_authorizations
 
     async def revoke_in_uow(
         self,
@@ -362,6 +374,13 @@ class ProviderRouteSubjectAuthorityRevocationHandler(_SqlFamilyRevocationHandler
                 uow,
                 subject_id,
                 purpose.value,
+                now,
+            )
+        if self._search_routes is not None:
+            await self._search_routes.invalidate_subject_purpose_in_uow(
+                uow,
+                subject_id,
+                ConsentPurpose.WEB_SEARCH.value,
                 now,
             )
 

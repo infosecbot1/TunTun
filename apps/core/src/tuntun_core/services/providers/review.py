@@ -24,6 +24,7 @@ _OPENAI_ROUTES = frozenset(
         ("cloud_stt", "gpt-transcribe"),
         ("cloud_reasoning", "gpt-5.6-sol"),
         ("cloud_tts", "tts-1"),
+        ("web_search", "gpt-5.6-sol"),
     }
 )
 _OPENAI_MODELS = frozenset(model for _, model in _OPENAI_ROUTES)
@@ -146,8 +147,8 @@ class ProviderReviewV1(ContractModel):
     source_changed: Literal[False]
     dashboard_changed: Literal[False]
     purposes: Annotated[
-        tuple[Literal["cloud_stt", "cloud_reasoning", "cloud_tts"], ...],
-        Field(min_length=1, max_length=3),
+        tuple[Literal["cloud_stt", "cloud_reasoning", "cloud_tts", "web_search"], ...],
+        Field(min_length=1, max_length=4),
     ]
     models: Annotated[tuple[str, ...], Field(min_length=1, max_length=32)]
     endpoint: Literal["https://api.openai.com/v1"]

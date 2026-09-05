@@ -7,6 +7,7 @@ import pytest
 from tuntun_contracts.base import Commitment
 from tuntun_contracts.search import SearchRouteAuthorization
 from tuntun_core.services.search.route_authorization import SqlSearchRouteAuthorizations
+from tuntun_core.services.storage_time import utc_storage
 
 
 class Result:
@@ -77,9 +78,13 @@ class Db:
 class Uow:
     def __init__(self, db: Db) -> None:
         self.db = db
+        self.signals: list[str] = []
 
     async def run_sync(self, fn):
         return fn(self.db)
+
+    def signal_after_commit(self, name: str) -> None:
+        self.signals.append(name)
 
 
 def commitment() -> Commitment:
@@ -132,6 +137,7 @@ async def test_route_attempt_survives_restart_and_drives_consume_provider_and_se
     )
     repo = SqlSearchRouteAuthorizations()
     await repo.persist_issued_in_uow(Uow(db), authorized_route)
+    await repo.persist_issued_in_uow(Uow(db), authorized_route)
     restored = await repo.require_issued_in_uow(
         Uow(db),
         authorized_route.route_authorization_id,
@@ -140,7 +146,7 @@ async def test_route_attempt_survives_restart_and_drives_consume_provider_and_se
     assert db.exec_driver_sql(
         "SELECT version,updated_at FROM runtime_settings WHERE key=?",
         (repo._key(authorized_route.route_authorization_id),),
-    ).fetchone() == (1, authorized_route.issued_at.isoformat())
+    ).fetchone() == (1, utc_storage(authorized_route.issued_at))
     consumed = await repo.consume_once_in_uow(
         Uow(db),
         authorized_route.route_authorization_id,
@@ -152,7 +158,10 @@ async def test_route_attempt_survives_restart_and_drives_consume_provider_and_se
         str(authorized_route.route_authorization_id),
         str(authorized_route.attempt_id),
     ) in db.idempotency
-    with pytest.raises(PermissionError, match="unknown_search_route_authorization"):
+    assert await repo.require_issued_in_uow(Uow(db), authorized_route.route_authorization_id) == (
+        authorized_route
+    )
+    with pytest.raises(PermissionError, match="search_route_authorization_consumed"):
         await repo.consume_once_in_uow(
             Uow(db),
             authorized_route.route_authorization_id,
@@ -167,3 +176,47 @@ async def test_persist_rejects_route_budget_attempt_mismatch() -> None:
     db.budgets[str(authorized_route.budget_reservation_id)] = (str(uuid4()), "reserved")
     with pytest.raises(PermissionError, match="search_route_budget_attempt_mismatch"):
         await SqlSearchRouteAuthorizations().persist_issued_in_uow(Uow(db), authorized_route)
+
+
+@pytest.mark.asyncio
+async def test_consume_rejects_naive_now_before_mutation() -> None:
+    db = Db()
+    authorized_route = route()
+    db.budgets[str(authorized_route.budget_reservation_id)] = (
+        str(authorized_route.attempt_id),
+        "reserved",
+    )
+    repo = SqlSearchRouteAuthorizations()
+    await repo.persist_issued_in_uow(Uow(db), authorized_route)
+
+    with pytest.raises(TypeError, match="timezone-aware"):
+        await repo.consume_once_in_uow(
+            Uow(db),
+            authorized_route.route_authorization_id,
+            datetime(2026, 8, 27, 12, 0, 1),
+        )
+
+    assert repo._key(authorized_route.route_authorization_id) in db.settings
+    assert db.idempotency == set()
+
+
+@pytest.mark.asyncio
+async def test_consume_rejects_expired_route_before_mutation() -> None:
+    db = Db()
+    authorized_route = route()
+    db.budgets[str(authorized_route.budget_reservation_id)] = (
+        str(authorized_route.attempt_id),
+        "reserved",
+    )
+    repo = SqlSearchRouteAuthorizations()
+    await repo.persist_issued_in_uow(Uow(db), authorized_route)
+
+    with pytest.raises(PermissionError, match="expired_search_route_authorization"):
+        await repo.consume_once_in_uow(
+            Uow(db),
+            authorized_route.route_authorization_id,
+            authorized_route.expires_at,
+        )
+
+    assert repo._key(authorized_route.route_authorization_id) in db.settings
+    assert db.idempotency == set()

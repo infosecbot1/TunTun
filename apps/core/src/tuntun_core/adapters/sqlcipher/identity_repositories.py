@@ -36,6 +36,7 @@ from tuntun_core.services.identity.consent import ConsentDenied
 from tuntun_core.services.providers.route_authorization import (
     _parse_persisted_route_envelope,
 )
+from tuntun_core.services.search.route_authorization import _parse_persisted_search_route
 from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
 from tuntun_core.services.transactions.identity_uow import IdentityUnitOfWorkFactory
 from tuntun_core.services.transactions.protocols import AsyncUnitOfWorkProtocol, UnitOfWorkProtocol
@@ -2069,25 +2070,46 @@ def _close_revoked_subject_provider_calls(
 ) -> tuple[UUID, ...]:
     rows = tx.exec_driver_sql(
         "SELECT call.id,call.authorization_id,call.budget_reservation_id,"
-        "call.transport_phase,setting.key,setting.value_json "
+        "call.transport_phase,setting.key,setting.value_json,"
+        "search_setting.key,search_setting.value_json "
         "FROM provider_calls AS call "
         "LEFT JOIN runtime_settings AS setting "
         "ON setting.key=('route.authorization.' || call.authorization_id) "
+        "LEFT JOIN runtime_settings AS search_setting "
+        "ON search_setting.key=('search.route.authorization.' || call.authorization_id) "
         "WHERE call.outcome='started'",
     ).fetchall()
     network_started: list[UUID] = []
-    for call_id, authorization_id, reservation_id, phase, setting_key, raw in rows:
-        if setting_key is None:
+    for (
+        call_id,
+        authorization_id,
+        reservation_id,
+        phase,
+        setting_key,
+        raw,
+        search_setting_key,
+        search_raw,
+    ) in rows:
+        if (setting_key is None) == (search_setting_key is None):
             raise RuntimeError("provider_route_authority_metadata_corrupt")
-        if type(raw) is not str:
+        if setting_key is not None and type(raw) is not str:
+            raise RuntimeError("provider_route_authority_metadata_corrupt")
+        if search_setting_key is not None and type(search_raw) is not str:
             raise RuntimeError("provider_route_authority_metadata_corrupt")
         try:
-            envelope = _parse_persisted_route_envelope(raw)
+            if setting_key is not None:
+                envelope = _parse_persisted_route_envelope(raw)
+                route_subject_id = envelope.route.subject_id
+                route_authorization_id = envelope.route.authorization_id
+            else:
+                search_route = _parse_persisted_search_route(search_raw)
+                route_subject_id = search_route.subject_id
+                route_authorization_id = search_route.route_authorization_id
         except PermissionError:
             raise RuntimeError("provider_route_authority_metadata_corrupt") from None
-        if str(envelope.route.authorization_id) != str(authorization_id):
+        if str(route_authorization_id) != str(authorization_id):
             raise RuntimeError("provider_route_authority_metadata_corrupt")
-        if envelope.route.subject_id != subject_id:
+        if route_subject_id != subject_id:
             continue
         if phase == "claim_begun":
             outcome = "cancelled"

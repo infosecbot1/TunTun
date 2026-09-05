@@ -446,6 +446,12 @@ class PrivacyRouteReceiptRepository:
                 if result.rowcount != 1:
                     raise PermissionError("privacy_route_receipt_binding")
                 revoked.append(legacy.receipt_id)
+            transaction.exec_driver_sql(
+                "DELETE FROM runtime_settings WHERE key GLOB 'search.route.authorization.*' "
+                "AND json_type(value_json,'$.turn_id')='text' "
+                "AND json_extract(value_json,'$.turn_id')=?",
+                (str(turn_id),),
+            )
             return tuple(revoked)
 
         async with self._uow_factory() as uow:

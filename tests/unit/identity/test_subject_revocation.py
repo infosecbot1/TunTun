@@ -275,7 +275,8 @@ async def test_subject_revocation_transactional_handlers_delegate_exact_scope() 
     subject_id = uuid4()
     household_id = uuid4()
     routes = RecordingRoutes()
-    provider_handler = ProviderRouteSubjectAuthorityRevocationHandler(routes)
+    search_routes = RecordingRoutes()
+    provider_handler = ProviderRouteSubjectAuthorityRevocationHandler(routes, search_routes)
 
     await SessionSubjectAuthorityRevocationHandler().revoke_in_uow(
         uow,
@@ -333,6 +334,7 @@ async def test_subject_revocation_transactional_handlers_delegate_exact_scope() 
         ConsentPurpose.CLOUD_REASONING.value,
         ConsentPurpose.CLOUD_TTS.value,
     ]
+    assert search_routes.calls == [(uow, subject_id, ConsentPurpose.WEB_SEARCH.value, NOW)]
     assert any(
         "UPDATE enrollment_sessions" in statement for statement, _ in uow.transaction.statements
     )

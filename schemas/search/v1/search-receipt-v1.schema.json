@@ -168,6 +168,27 @@
       "occurred_at"
     ],
     "title": "SearchReceipt",
-    "type": "object"
+    "type": "object",
+    "x-tuntun-cross-field-invariants": [
+      {
+        "constraint": "controlled-search-receipt-has-one-pass",
+        "fields": [
+          "mode",
+          "pass_count",
+          "route_authorization_ids",
+          "budget_reservation_ids",
+          "budget_settlement_ids"
+        ],
+        "runtime_authoritative": true
+      },
+      {
+        "constraint": "controlled-search-receipt-source-count-at-most-eight",
+        "fields": [
+          "mode",
+          "source_count"
+        ],
+        "runtime_authoritative": true
+      }
+    ]
   }
 }

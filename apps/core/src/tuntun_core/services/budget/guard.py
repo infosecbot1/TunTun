@@ -95,6 +95,7 @@ class BudgetGuard:
             "stt": "cloud_stt",
             "llm": "cloud_reasoning",
             "tts": "cloud_tts",
+            "web_search": "web_search",
         }.get(request.category)
         if purpose is None:
             raise PermissionError("budget_category_not_activated")
@@ -272,11 +273,12 @@ class BudgetGuard:
                     .one_or_none()
                 )
                 expected_category = cast(
-                    Literal["stt", "llm", "tts"] | None,
+                    Literal["stt", "llm", "tts", "web_search"] | None,
                     {
                         "cloud_stt": "stt",
                         "cloud_reasoning": "llm",
                         "cloud_tts": "tts",
+                        "web_search": "web_search",
                     }.get(route.purpose),
                 )
                 if row is None or expected_category is None:

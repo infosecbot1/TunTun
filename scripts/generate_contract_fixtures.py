@@ -44,6 +44,7 @@ FIXTURE_FILENAMES: Final = (
     "privacy.json",
     "provider.json",
     "reachy.json",
+    "search.json",
     "speech.json",
 )
 

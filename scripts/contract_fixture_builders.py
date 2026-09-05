@@ -23,6 +23,7 @@ from tuntun_contracts import (
     reachy_assistant_qualification,
     reachy_operator,
     reachy_time,
+    search,
     speech,
 )
 from tuntun_contracts.base import (
@@ -84,6 +85,7 @@ FIXTURE_GROUP_MODULES: Mapping[str, tuple[ModuleType, ...]] = {
     "privacy": (privacy,),
     "provider": (provider,),
     "reachy": (reachy, reachy_assistant_qualification, reachy_operator, reachy_time),
+    "search": (search,),
     "speech": (speech,),
 }
 
@@ -669,6 +671,165 @@ def _search_values(factory: FixtureFactory) -> dict[str, JSONValue]:
         "no_authenticated_sites": None,
         "no_files": None,
         "no_tools": None,
+    }
+
+
+def _search_route_authorization(
+    factory: FixtureFactory,
+    *,
+    experimental_parent: bool = False,
+) -> search.SearchRouteAuthorization:
+    payload = factory.schema_payload(search.SearchRouteAuthorization)
+    payload.update(
+        {
+            "experimental_parent_capability_id": (
+                factory.uuid_json() if experimental_parent else None
+            ),
+            "pass_number": 1,
+            "pass_cap": 2 if experimental_parent else 1,
+            "source_cap": 8,
+            "subject_authority_generation": 1,
+            "consent_generation": 1,
+            "privacy_generation": 1,
+            "provider_review_version": "openai-web-search-2026-08-27",
+            "policy_version": "adult-web-search-v1",
+            "pricing_version": "openai-web-search-2026-08-27",
+            "citation_review_version": "citation-copy-only-v1",
+            "issued_at": factory.time_json(),
+            "expires_at": factory.time_json(offset_microseconds=30_000_000),
+        }
+    )
+    return factory.validate_payload(search.SearchRouteAuthorization, payload)
+
+
+def _sanitized_search_request_values(factory: FixtureFactory) -> dict[str, JSONValue]:
+    return {
+        "turn_id": factory.uuid_json(),
+        "query_fragment": "synthetic weather lookup",
+        "locale": "en",
+        "freshness_need": "current",
+        "result_cap": 8,
+        "mode": "controlled",
+        "pass_number": 1,
+        "route_authorization_id": factory.uuid_json(),
+    }
+
+
+def _search_route_authorization_values(factory: FixtureFactory) -> dict[str, JSONValue]:
+    return _model_json(_search_route_authorization(factory))
+
+
+def _search_source_candidate_values(factory: FixtureFactory) -> dict[str, JSONValue]:
+    return {
+        "source_url": "https://example.com/tuntun-search-fixture",
+        "observed_at": factory.time_json(),
+        "title": "Synthetic fixture source",
+        "cited_text": "Synthetic excerpt used only for contract fixtures.",
+    }
+
+
+def _search_first_pass_result_values(factory: FixtureFactory) -> dict[str, JSONValue]:
+    route = _search_route_authorization(factory)
+    source = factory.build(search.SearchSourceCandidate)
+    return {
+        "turn_id": str(route.turn_id),
+        "route_authorization_id": str(route.route_authorization_id),
+        "sources": [_model_json(source)],
+        "response_commitment": _model_json(factory.build(Commitment)),
+        "observed_at": factory.time_json(),
+    }
+
+
+def _normalized_search_excerpt_values(factory: FixtureFactory) -> dict[str, JSONValue]:
+    return {
+        "citation_id": "citation_fixture_001",
+        "source_commitment": _model_json(factory.build(Commitment)),
+        "domain_commitment": _model_json(factory.build(Commitment)),
+        "normalized_text": "Synthetic normalized excerpt.",
+        "observed_at": factory.time_json(),
+        "valid_until": factory.time_json(offset_microseconds=600_000_000),
+    }
+
+
+def _search_answer_values(_factory: FixtureFactory) -> dict[str, JSONValue]:
+    return {
+        "answer_text": "Synthetic fixture answer.",
+        "citation_ids": ["citation_fixture_001"],
+    }
+
+
+def _citation_inspection_values(factory: FixtureFactory) -> dict[str, JSONValue]:
+    return {
+        "citation_id": "citation_fixture_001",
+        "status": "validated_copy_only",
+        "display_url": "https://example.com/tuntun-search-fixture",
+        "inspected_at": factory.time_json(),
+        "expires_at": factory.time_json(offset_microseconds=600_000_000),
+    }
+
+
+def _web_mode_decision_values(factory: FixtureFactory) -> dict[str, JSONValue]:
+    route = _search_route_authorization(factory)
+    return {
+        "cloud_state": "ONLINE_ALLOWED",
+        "web_mode": "controlled",
+        "reason_code": "controlled_web_search_available",
+        "reasoning_route_allowed": True,
+        "search_authorization": _model_json(route),
+    }
+
+
+def _search_receipt_values(factory: FixtureFactory) -> dict[str, JSONValue]:
+    route = _search_route_authorization(factory)
+    settlement_id = factory.uuid_json()
+    return {
+        "receipt_id": factory.uuid_json(),
+        "route_authorization_ids": [str(route.route_authorization_id)],
+        "turn_id": str(route.turn_id),
+        "mode": "controlled",
+        "provider_id": "openai",
+        "provider_review_version": route.provider_review_version,
+        "source_count": 1,
+        "citation_count": 1,
+        "pass_count": 1,
+        "request_commitment": _model_json(route.request_commitment),
+        "source_set_commitment": _model_json(factory.build(Commitment)),
+        "result_commitment": _model_json(factory.build(Commitment)),
+        "budget_reservation_ids": [str(route.budget_reservation_id)],
+        "budget_settlement_ids": [settlement_id],
+        "actual_cost_micro_sgd": 1,
+        "decision_code": "answered_with_citations",
+        "occurred_at": factory.time_json(),
+    }
+
+
+def _search_mode_summary_values(_factory: FixtureFactory) -> dict[str, JSONValue]:
+    return {
+        "web_mode": "controlled",
+        "reason_code": "controlled_web_search_available",
+        "controlled_available": True,
+        "experimental_available": False,
+        "source_cap": 8,
+        "pass_cap": 1,
+        "experimental_expires_at": None,
+    }
+
+
+def _search_status_values(factory: FixtureFactory) -> dict[str, JSONValue]:
+    return {
+        "cloud_state": "ONLINE_ALLOWED",
+        "mode": _model_json(factory.build(search.SearchModeSummaryV1)),
+        "health": "healthy",
+        "provider_review_version": "openai-web-search-2026-08-27",
+        "provider_review_age_seconds": 1,
+        "pricing_version": "openai-web-search-2026-08-27",
+        "search_tool_version": "controlled-web-v1",
+        "reserved_cost_micro_sgd": 1,
+        "actual_cost_micro_sgd": 1,
+        "citation_status": "validated",
+        "latest_receipt_id": factory.uuid_json(),
+        "observed_at": factory.time_json(),
+        "valid_until": factory.time_json(offset_microseconds=600_000_000),
     }
 
 
@@ -1292,6 +1453,148 @@ def semantic_specs() -> dict[type[ContractModel], SemanticSpec]:
         reachy_operator.ReachyOperatorStateV1: SemanticSpec(
             frozenset({"ssh_username", "reachy_ipv4", "core_ipv4", "accepted_capability"}),
             _operator_state_values,
+        ),
+        search.SanitizedSearchRequest: SemanticSpec(
+            frozenset(
+                {
+                    "turn_id",
+                    "query_fragment",
+                    "locale",
+                    "freshness_need",
+                    "result_cap",
+                    "mode",
+                    "pass_number",
+                    "route_authorization_id",
+                }
+            ),
+            _sanitized_search_request_values,
+        ),
+        search.SearchRouteAuthorization: SemanticSpec(
+            frozenset(
+                {
+                    "experimental_parent_capability_id",
+                    "pass_number",
+                    "pass_cap",
+                    "source_cap",
+                    "subject_authority_generation",
+                    "consent_generation",
+                    "privacy_generation",
+                    "provider_review_version",
+                    "policy_version",
+                    "pricing_version",
+                    "citation_review_version",
+                    "issued_at",
+                    "expires_at",
+                }
+            ),
+            _search_route_authorization_values,
+        ),
+        search.SearchSourceCandidate: SemanticSpec(
+            frozenset({"source_url", "observed_at", "title", "cited_text"}),
+            _search_source_candidate_values,
+        ),
+        search.SearchFirstPassResult: SemanticSpec(
+            frozenset(
+                {
+                    "turn_id",
+                    "route_authorization_id",
+                    "sources",
+                    "response_commitment",
+                    "observed_at",
+                }
+            ),
+            _search_first_pass_result_values,
+        ),
+        search.NormalizedSearchExcerpt: SemanticSpec(
+            frozenset(
+                {
+                    "citation_id",
+                    "source_commitment",
+                    "domain_commitment",
+                    "normalized_text",
+                    "observed_at",
+                    "valid_until",
+                }
+            ),
+            _normalized_search_excerpt_values,
+        ),
+        search.SearchAnswer: SemanticSpec(
+            frozenset({"answer_text", "citation_ids"}),
+            _search_answer_values,
+        ),
+        search.CitationInspection: SemanticSpec(
+            frozenset({"citation_id", "status", "display_url", "inspected_at", "expires_at"}),
+            _citation_inspection_values,
+        ),
+        search.WebModeDecision: SemanticSpec(
+            frozenset(
+                {
+                    "cloud_state",
+                    "web_mode",
+                    "reason_code",
+                    "reasoning_route_allowed",
+                    "search_authorization",
+                }
+            ),
+            _web_mode_decision_values,
+        ),
+        search.SearchReceipt: SemanticSpec(
+            frozenset(
+                {
+                    "receipt_id",
+                    "route_authorization_ids",
+                    "turn_id",
+                    "mode",
+                    "provider_id",
+                    "provider_review_version",
+                    "source_count",
+                    "citation_count",
+                    "pass_count",
+                    "request_commitment",
+                    "source_set_commitment",
+                    "result_commitment",
+                    "budget_reservation_ids",
+                    "budget_settlement_ids",
+                    "actual_cost_micro_sgd",
+                    "decision_code",
+                    "occurred_at",
+                }
+            ),
+            _search_receipt_values,
+        ),
+        search.SearchModeSummaryV1: SemanticSpec(
+            frozenset(
+                {
+                    "web_mode",
+                    "reason_code",
+                    "controlled_available",
+                    "experimental_available",
+                    "source_cap",
+                    "pass_cap",
+                    "experimental_expires_at",
+                }
+            ),
+            _search_mode_summary_values,
+        ),
+        search.SearchStatusV1: SemanticSpec(
+            frozenset(
+                {
+                    "cloud_state",
+                    "mode",
+                    "health",
+                    "provider_review_version",
+                    "provider_review_age_seconds",
+                    "pricing_version",
+                    "search_tool_version",
+                    "reserved_cost_micro_sgd",
+                    "actual_cost_micro_sgd",
+                    "citation_status",
+                    "latest_receipt_id",
+                    "observed_at",
+                    "valid_until",
+                }
+            ),
+            _search_status_values,
         ),
     }
 
