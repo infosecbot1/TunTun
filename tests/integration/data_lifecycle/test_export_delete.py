@@ -999,6 +999,64 @@ def _search_route_authorization(
     )
 
 
+def _insert_lifecycle_search_budget_reservation(
+    tx: Any,
+    route: SearchRouteAuthorization,
+) -> None:
+    tx.exec_driver_sql(
+        "INSERT INTO budget_reservations "
+        "(id,request_id,attempt_id,month_key,category,provider,model,outcome,"
+        "reserved_micros_sgd,charged_micros_sgd,usage_ceiling_json,price_snapshot_json,"
+        "primary_accounting_basis,missing_evidence_policy,pricing_version,price_source_sha256,"
+        "fx_version,fx_source_sha256,pricing_commitment_key_id,pricing_commitment_hmac_b64,"
+        "estimate_overrun,state,gateway_ordering_version,transport_phase,created_at,expires_at,"
+        "settled_at,reconciled_at) VALUES "
+        "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL)",
+        (
+            str(route.budget_reservation_id),
+            str(route.request_id),
+            str(route.attempt_id),
+            "2026-09",
+            "web_search",
+            route.provider,
+            route.model,
+            "allow",
+            100,
+            None,
+            '{"category":"web_search","input_tokens":1,"output_tokens":1,"web_search_calls":1}',
+            "{}",
+            "provider_reported_exact",
+            "conservative_full_reservation",
+            route.pricing_version,
+            "a" * 64,
+            "test-fx-v1",
+            "b" * 64,
+            "pricing-test-key",
+            "A" * 43 + "=",
+            0,
+            "reserved",
+            1,
+            "not_claimed",
+            utc_storage(route.issued_at),
+            utc_storage(route.expires_at + timedelta(minutes=5)),
+        ),
+    )
+
+
+def _search_budget_state(
+    database: _LifecycleDatabase,
+    reservation_id: UUID,
+) -> tuple[str, str, int | None, str | None]:
+    with database.engine.connect() as connection:
+        row = connection.exec_driver_sql(
+            "SELECT state,transport_phase,charged_micros_sgd,reconciled_at "
+            "FROM budget_reservations WHERE id=?",
+            (str(reservation_id),),
+        ).one()
+    state, phase, charged, reconciled_at = tuple(row)
+    return str(state), str(phase), charged, reconciled_at
+
+
 def _seed_deletion_inventory(
     database: _LifecycleDatabase,
     *,
@@ -1008,7 +1066,7 @@ def _seed_deletion_inventory(
     session_id: UUID | None = None,
     profile_class: str = "adult",
     include_announcing_timer: bool = False,
-) -> None:
+) -> SearchRouteAuthorization:
     now_text = utc_storage(NOW)
     device_id = uuid4()
     actual_session_id = session_id or uuid4()
@@ -1324,6 +1382,7 @@ def _seed_deletion_inventory(
             turn_id=uuid4(),
             consent_id=consent_id,
         )
+        _insert_lifecycle_search_budget_reservation(connection, search_route)
         connection.exec_driver_sql(
             "INSERT INTO runtime_settings(key,value_json,version,updated_at) VALUES(?,?,1,?)",
             (
@@ -1332,6 +1391,7 @@ def _seed_deletion_inventory(
                 now_text,
             ),
         )
+    return search_route
 
 
 async def _seed_deleted_profile_memory(
@@ -2760,7 +2820,7 @@ async def test_sql_profile_deletion_cascade_closes_seeded_inventory_without_resu
 ) -> None:
     household_id = uuid4()
     profile_id = uuid4()
-    _seed_deletion_inventory(
+    search_route = _seed_deletion_inventory(
         lifecycle_database,
         household_id=household_id,
         profile_id=profile_id,
@@ -2773,6 +2833,10 @@ async def test_sql_profile_deletion_cascade_closes_seeded_inventory_without_resu
     )
     before = _usable_inventory_counts(lifecycle_database, profile_id=profile_id)
     assert all(count == 1 for count in before.values()), before
+    assert _search_budget_state(
+        lifecycle_database,
+        search_route.budget_reservation_id,
+    ) == ("reserved", "not_claimed", None, None)
 
     command, auth = _profile_delete_command_for(
         profile_id=profile_id,
@@ -2787,13 +2851,24 @@ async def test_sql_profile_deletion_cascade_closes_seeded_inventory_without_resu
     try:
         outcome = await service.delete_or_resume(command, auth)
         after = _usable_inventory_counts(lifecycle_database, profile_id=profile_id)
+        budget_after = _search_budget_state(
+            lifecycle_database,
+            search_route.budget_reservation_id,
+        )
         replay = await service.delete_or_resume(command, auth)
         replay_after = _usable_inventory_counts(lifecycle_database, profile_id=profile_id)
+        replay_budget_after = _search_budget_state(
+            lifecycle_database,
+            search_route.budget_reservation_id,
+        )
     finally:
         await factory.aclose()
 
     assert outcome.state == "complete"
     assert all(count == 0 for count in after.values()), after
+    assert budget_after[0:3] == ("released", "finished", None)
+    assert budget_after[3] is not None
+    assert replay_budget_after == budget_after
     assert replay == outcome
     assert replay_after == after
 

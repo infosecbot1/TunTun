@@ -15153,6 +15153,10 @@ components:
               format: uuid
               title: Consumption Receipt Id
               type: string
+            provider_call_id:
+              format: uuid
+              title: Provider Call Id
+              type: string
             request_id:
               format: uuid
               title: Request Id
@@ -15165,6 +15169,24 @@ components:
               format: uuid
               title: Budget Reservation Id
               type: string
+            mode:
+              enum:
+              - controlled
+              - experimental_multi_pass
+              title: Mode
+              type: string
+            experimental_parent_capability_id:
+              anyOf:
+              - format: uuid
+                type: string
+              - type: 'null'
+              default: null
+              title: Experimental Parent Capability Id
+            pass_number:
+              maximum: 4
+              minimum: 1
+              title: Pass Number
+              type: integer
             consumed_at:
               format: date-time
               title: Consumed At
@@ -15177,9 +15199,12 @@ components:
           - schema_version
           - route_authorization_id
           - consumption_receipt_id
+          - provider_call_id
           - request_id
           - attempt_id
           - budget_reservation_id
+          - mode
+          - pass_number
           - consumed_at
           - expires_at
           title: SearchRouteConsumptionClaim
@@ -15225,6 +15250,13 @@ components:
           - experimental_multi_pass
           title: Mode
           type: string
+        experimental_parent_capability_id:
+          anyOf:
+          - format: uuid
+            type: string
+          - type: 'null'
+          default: null
+          title: Experimental Parent Capability Id
         pass_number:
           maximum: 4
           minimum: 1
@@ -15258,6 +15290,13 @@ components:
       - constraint: controlled-search-request-carries-consumed-route-claim
         fields:
         - route_authorization_id
+        - route_consumption
+        runtime_authoritative: true
+      - constraint: controlled-search-request-binds-route-mode-parent-and-pass
+        fields:
+        - mode
+        - experimental_parent_capability_id
+        - pass_number
         - route_consumption
         runtime_authoritative: true
     tuntun_contracts.search.SearchAnswer:
@@ -15778,6 +15817,10 @@ components:
           format: uuid
           title: Consumption Receipt Id
           type: string
+        provider_call_id:
+          format: uuid
+          title: Provider Call Id
+          type: string
         request_id:
           format: uuid
           title: Request Id
@@ -15790,6 +15833,24 @@ components:
           format: uuid
           title: Budget Reservation Id
           type: string
+        mode:
+          enum:
+          - controlled
+          - experimental_multi_pass
+          title: Mode
+          type: string
+        experimental_parent_capability_id:
+          anyOf:
+          - format: uuid
+            type: string
+          - type: 'null'
+          default: null
+          title: Experimental Parent Capability Id
+        pass_number:
+          maximum: 4
+          minimum: 1
+          title: Pass Number
+          type: integer
         consumed_at:
           format: date-time
           title: Consumed At
@@ -15802,9 +15863,12 @@ components:
       - schema_version
       - route_authorization_id
       - consumption_receipt_id
+      - provider_call_id
       - request_id
       - attempt_id
       - budget_reservation_id
+      - mode
+      - pass_number
       - consumed_at
       - expires_at
       title: SearchRouteConsumptionClaim

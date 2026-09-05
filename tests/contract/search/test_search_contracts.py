@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 import pytest
@@ -25,6 +25,7 @@ from tuntun_contracts.search import (
 )
 
 _DEFAULT_ROUTE_CONSUMPTION_ROUTE_ID = UUID(int=2)
+_DEFAULT_PROVIDER_CALL_ID = UUID(int=124)
 
 
 def canonical_json(value: Any) -> str:
@@ -85,6 +86,10 @@ def route(
 def route_consumption(
     *,
     route_authorization_id: UUID = _DEFAULT_ROUTE_CONSUMPTION_ROUTE_ID,
+    provider_call_id: UUID = _DEFAULT_PROVIDER_CALL_ID,
+    mode: Literal["controlled", "experimental_multi_pass"] = "controlled",
+    parent: UUID | None = None,
+    pass_number: int = 1,
     consumed_at: datetime | None = None,
     expires_at: datetime | None = None,
 ) -> SearchRouteConsumptionClaim:
@@ -93,9 +98,13 @@ def route_consumption(
         schema_version="1.0",
         route_authorization_id=route_authorization_id,
         consumption_receipt_id=UUID(int=120),
+        provider_call_id=provider_call_id,
         request_id=UUID(int=121),
         attempt_id=UUID(int=122),
         budget_reservation_id=UUID(int=123),
+        mode=mode,
+        experimental_parent_capability_id=parent,
+        pass_number=pass_number,
         consumed_at=consumed,
         expires_at=expires_at or consumed + timedelta(seconds=29),
     )
@@ -110,6 +119,7 @@ def sanitized_search_request(**overrides: Any) -> SanitizedSearchRequest:
         "freshness_need": "current",
         "result_cap": 8,
         "mode": "controlled",
+        "experimental_parent_capability_id": None,
         "pass_number": 1,
         "route_authorization_id": UUID(int=2),
         "route_consumption": route_consumption(),
@@ -152,6 +162,7 @@ def test_sanitized_search_request_has_only_minimal_fields() -> None:
         "freshness_need",
         "result_cap",
         "mode",
+        "experimental_parent_capability_id",
         "pass_number",
         "route_authorization_id",
         "route_consumption",
@@ -182,6 +193,14 @@ def test_sanitized_search_request_requires_consumed_authorization_claim() -> Non
         sanitized_search_request(
             route_consumption=route_consumption(route_authorization_id=UUID(int=9))
         )
+    with pytest.raises(ValidationError, match="must bind route mode"):
+        sanitized_search_request(route_consumption=route_consumption(mode="experimental_multi_pass"))
+    with pytest.raises(ValidationError, match="must bind route pass"):
+        sanitized_search_request(route_consumption=route_consumption(pass_number=2))
+    with pytest.raises(ValidationError, match="must bind route parent"):
+        sanitized_search_request(
+            route_consumption=route_consumption(parent=UUID(int=9)),
+        )
     with pytest.raises(ValidationError, match="must expire after consumption"):
         route_consumption(
             consumed_at=datetime(2026, 8, 27, 12, 0, 1, tzinfo=UTC),
@@ -191,7 +210,15 @@ def test_sanitized_search_request_requires_consumed_authorization_claim() -> Non
 
 def test_controlled_search_request_rejects_extra_passes() -> None:
     with pytest.raises(ValidationError, match="controlled search request"):
-        sanitized_search_request(pass_number=2)
+        sanitized_search_request(
+            pass_number=2,
+            route_consumption=route_consumption(pass_number=2),
+        )
+    with pytest.raises(ValidationError, match="controlled search request"):
+        sanitized_search_request(
+            experimental_parent_capability_id=UUID(int=9),
+            route_consumption=route_consumption(parent=UUID(int=9)),
+        )
 
 
 def test_search_route_authorization_is_exact_and_short_lived() -> None:
@@ -372,7 +399,7 @@ def test_controlled_search_receipt_rejects_extra_passes_or_sources() -> None:
 
 
 def test_controlled_mode_invariants_are_published_in_schema_metadata() -> None:
-    constraints = set()
+    constraints: set[object] = set()
     for model in (SanitizedSearchRequest, WebModeDecision, SearchReceipt):
         metadata = model.model_json_schema()["x-tuntun-cross-field-invariants"]
         constraints.update(item["constraint"] for item in metadata)

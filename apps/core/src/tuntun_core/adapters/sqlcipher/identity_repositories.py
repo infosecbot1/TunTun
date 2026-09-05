@@ -2070,7 +2070,7 @@ def _close_revoked_subject_provider_calls(
 ) -> tuple[UUID, ...]:
     rows = tx.exec_driver_sql(
         "SELECT call.id,call.authorization_id,call.budget_reservation_id,"
-        "call.transport_phase,setting.key,setting.value_json,"
+        "call.attempt_id,call.transport_phase,setting.key,setting.value_json,"
         "search_setting.key,search_setting.value_json "
         "FROM provider_calls AS call "
         "LEFT JOIN runtime_settings AS setting "
@@ -2084,6 +2084,7 @@ def _close_revoked_subject_provider_calls(
         call_id,
         authorization_id,
         reservation_id,
+        attempt_id,
         phase,
         setting_key,
         raw,
@@ -2112,7 +2113,14 @@ def _close_revoked_subject_provider_calls(
         if route_subject_id != subject_id:
             continue
         if phase == "claim_begun":
-            outcome = "cancelled"
+            _release_revoked_unsent_provider_call_reservation(
+                tx,
+                call_id=call_id,
+                reservation_id=reservation_id,
+                attempt_id=attempt_id,
+                now=now,
+            )
+            continue
         elif phase in {"marked_sent", "network_invocation_starting"}:
             outcome = "ambiguous"
             if reservation_id is None:
@@ -2129,3 +2137,59 @@ def _close_revoked_subject_provider_calls(
             (outcome, utc_storage(now), str(call_id), str(phase)),
         )
     return tuple(network_started)
+
+
+def _release_revoked_unsent_provider_call_reservation(
+    tx: UnitOfWorkProtocol,
+    *,
+    call_id: object,
+    reservation_id: object,
+    attempt_id: object,
+    now: datetime,
+) -> None:
+    if reservation_id is None or attempt_id is None:
+        raise RuntimeError("provider_route_authority_metadata_corrupt")
+    reservation_id_text = str(reservation_id)
+    attempt_id_text = str(attempt_id)
+    call_id_text = str(call_id)
+    reservation = tx.exec_driver_sql(
+        "SELECT state,gateway_ordering_version,transport_phase,outcome "
+        "FROM budget_reservations WHERE id=? AND attempt_id=?",
+        (reservation_id_text, attempt_id_text),
+    ).fetchone()
+    calls = tx.exec_driver_sql(
+        "SELECT id,gateway_ordering_version,transport_phase,outcome,"
+        "provider_usage_json,provider_usage_receipt_key_id,"
+        "provider_usage_receipt_hmac_b64 "
+        "FROM provider_calls WHERE budget_reservation_id=? AND attempt_id=?",
+        (reservation_id_text, attempt_id_text),
+    ).fetchall()
+    proven = (
+        reservation is not None
+        and tuple(reservation[:3]) == ("reserved", 1, "claim_begun")
+        and reservation[3] in {"allow", "allow_soft_warning"}
+        and len(calls) == 1
+        and str(calls[0][0]) == call_id_text
+        and tuple(calls[0][1:4]) == (1, "claim_begun", "started")
+        and all(value is None for value in calls[0][4:])
+    )
+    if not proven:
+        raise RuntimeError("provider_budget_reservation_release_unproven")
+    closed = tx.exec_driver_sql(
+        "UPDATE provider_calls SET outcome='cancelled',"
+        "transport_phase='finished',finished_at=? "
+        "WHERE id=? AND outcome='started' AND gateway_ordering_version=1 "
+        "AND transport_phase='claim_begun'",
+        (utc_storage(now), call_id_text),
+    )
+    if closed.rowcount != 1:
+        raise RuntimeError("provider_budget_reservation_release_unproven")
+    released = tx.exec_driver_sql(
+        "UPDATE budget_reservations SET state='released',"
+        "transport_phase='finished',reconciled_at=? "
+        "WHERE id=? AND attempt_id=? AND state='reserved' "
+        "AND gateway_ordering_version=1 AND transport_phase='claim_begun'",
+        (utc_storage(now), reservation_id_text, attempt_id_text),
+    )
+    if released.rowcount != 1:
+        raise RuntimeError("provider_budget_reservation_release_unproven")

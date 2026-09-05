@@ -137,6 +137,57 @@ def _insert_search_route(database: SqlcipherDatabase, route: SearchRouteAuthoriz
         )
 
 
+def _insert_search_budget(database: SqlcipherDatabase, route: SearchRouteAuthorization) -> None:
+    with database.engine.begin() as connection:
+        connection.exec_driver_sql(
+            "INSERT INTO budget_reservations "
+            "(id,request_id,attempt_id,month_key,category,provider,model,outcome,"
+            "reserved_micros_sgd,charged_micros_sgd,usage_ceiling_json,price_snapshot_json,"
+            "primary_accounting_basis,missing_evidence_policy,pricing_version,price_source_sha256,"
+            "fx_version,fx_source_sha256,pricing_commitment_key_id,pricing_commitment_hmac_b64,"
+            "estimate_overrun,state,gateway_ordering_version,transport_phase,created_at,expires_at,"
+            "settled_at,reconciled_at) VALUES "
+            "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL)",
+            (
+                str(route.budget_reservation_id),
+                str(route.request_id),
+                str(route.attempt_id),
+                "2026-09",
+                "web_search",
+                route.provider,
+                route.model,
+                "allow",
+                100,
+                None,
+                '{"category":"web_search","input_tokens":1,"output_tokens":1,"web_search_calls":1}',
+                "{}",
+                "provider_reported_exact",
+                "conservative_full_reservation",
+                route.pricing_version,
+                "a" * 64,
+                "test-fx-v1",
+                "b" * 64,
+                "pricing-test-key",
+                "A" * 43 + "=",
+                0,
+                "reserved",
+                1,
+                "not_claimed",
+                route.issued_at.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                (route.issued_at + timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+            ),
+        )
+
+
+def _budget_state(database: SqlcipherDatabase, route: SearchRouteAuthorization) -> tuple[str, str]:
+    with database.engine.connect() as connection:
+        row = connection.exec_driver_sql(
+            "SELECT state,transport_phase FROM budget_reservations WHERE id=?",
+            (str(route.budget_reservation_id),),
+        ).one()
+    return tuple(row)
+
+
 def _search_route_exists(database: SqlcipherDatabase, route: SearchRouteAuthorization) -> bool:
     with database.engine.connect() as connection:
         return (
@@ -311,6 +362,8 @@ async def test_privacy_turn_revocation_removes_matching_search_route_authorizati
     first = await repository.record_once(_draft(8, turn_id=turn_id))
     target_route = _search_route(8, turn_id=turn_id)
     other_route = _search_route(9, turn_id=UUID(int=44_001))
+    _insert_search_budget(route_database, target_route)
+    _insert_search_budget(route_database, other_route)
     _insert_search_route(route_database, target_route)
     _insert_search_route(route_database, other_route)
 
@@ -318,3 +371,5 @@ async def test_privacy_turn_revocation_removes_matching_search_route_authorizati
 
     assert _search_route_exists(route_database, target_route) is False
     assert _search_route_exists(route_database, other_route) is True
+    assert _budget_state(route_database, target_route) == ("released", "finished")
+    assert _budget_state(route_database, other_route) == ("reserved", "not_claimed")

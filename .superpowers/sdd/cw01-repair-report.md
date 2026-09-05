@@ -171,3 +171,119 @@ implementation and then made green:
     being imported in the adjacent slice.
 - `pnpm install --frozen-lockfile` completed from cache before the TS generator,
   with pnpm's standard warning that the `esbuild` build script was ignored.
+
+## Second re-review repair at `1a34cd6`
+
+Fresh review findings were verified as valid against the current code before
+implementation:
+
+- Route consumption only inserted `search.route.consume`; it did not atomically
+  transition the budget reservation to `claim_begun` or insert `provider_calls`.
+- Consent/privacy/profile route deletion paths could remove route metadata while
+  leaving linked unsent web-search reservations open.
+- `SearchRouteAdapterAuthorizer.authorize()` accepted caller-supplied mode and
+  the sanitized request contract did not bind mode/parent/pass to the consumed
+  route claim.
+
+### Second-round repairs
+
+- `SearchRouteConsumptionClaim` now carries `provider_call_id`, route-derived
+  `mode`, `experimental_parent_capability_id`, and `pass_number`.
+- `SanitizedSearchRequest` now validates route id, mode, parent, and pass
+  consistency against the consumed claim.
+- `SearchRouteAdapterAuthorizer.authorize()` no longer accepts caller mode. It
+  derives controlled vs experimental mode from the persisted route shape and
+  rejects malformed parent/pass shapes before consumption.
+- `consume_for_adapter_in_uow()` now atomically inserts the consume receipt,
+  transitions the exact bound web-search budget reservation to `claim_begun`,
+  and inserts the matching `provider_calls` row in one transaction. Provider-call
+  insert failures roll back the consumption and budget claim.
+- Consent revocation, privacy-turn revoke, and profile deletion now release and
+  delete only routes whose linked reservation is proven unsent; terminal
+  released/settled routes are deleted idempotently, while sent/network-started
+  routes remain durable for conservative revocation reconciliation.
+- Provider-route revocation now releases consumed-but-unsent `claim_begun`
+  reservations instead of only cancelling the provider-call row.
+- Regenerated contract fixtures, JSON schema, OpenAPI, and the generated admin
+  TypeScript client so search request/claim schemas are present.
+
+### Second-round RED evidence
+
+- `uv run pytest tests/unit/search/test_route_adapter_authorization.py tests/contract/search/test_search_contracts.py tests/integration/search/test_search_revocation.py tests/unit/privacy/test_route_receipts.py tests/integration/data_lifecycle/test_export_delete.py -q`
+  - Initial RED result: `23 failed, 56 passed, 1 warning in 72.69s`.
+  - Representative failures: authorizer still required caller `mode`, claim had
+    no `provider_call_id`, provider calls were absent, and privacy/profile route
+    deletion left budgets `reserved/not_claimed`.
+- `uv run python scripts/generate_contract_fixtures.py --check`
+  - Initial RED result: exit `1` after schema field additions.
+- `uv run python scripts/generate_openapi.py --check`
+  - Initial RED result: exit `1` after schema field additions.
+- `uv run python scripts/generate_schemas.py --check`
+  - Initial RED result: exit `1` after schema field additions.
+
+### Second-round GREEN / validation evidence
+
+- `uv run pytest tests/contract/search/test_search_contracts.py tests/unit/search/test_route_adapter_authorization.py tests/unit/privacy/test_route_receipts.py -q`
+  - Result: `34 passed, 1 warning in 18.01s`.
+- `uv run pytest tests/integration/search/test_search_revocation.py tests/integration/data_lifecycle/test_export_delete.py -q`
+  - Result: `45 passed, 1 warning in 107.17s`.
+- `uv run pytest tests/unit/privacy/test_route_receipts.py tests/integration/data_lifecycle/test_export_delete.py tests/integration/search/test_search_revocation.py -q`
+  - Post-hardening rerun result: `51 passed, 1 warning in 63.43s`.
+- `uv run pytest tests/integration/search/test_search_route_persistence.py -q`
+  - Result: `4 passed, 1 warning in 0.66s`.
+- `uv run pytest tests/integration/identity/test_subject_revocation_handlers.py -q`
+  - Result: `41 passed, 1 warning in 44.81s`.
+- `uv run pytest tests/contract/search/test_search_contracts.py tests/unit/search/test_route_adapter_authorization.py tests/integration/search/test_search_route_persistence.py tests/integration/search/test_search_revocation.py tests/unit/privacy/test_route_receipts.py tests/integration/data_lifecycle/test_export_delete.py tests/integration/identity/test_subject_revocation_handlers.py -q`
+  - Result: `124 passed, 1 warning in 38.75s`.
+- `uv run pytest tests/security/search tests/security/test_provider_boundary.py tests/security/test_poc_cloud_boundary.py tests/integration/identity/test_production_container_wiring.py -q`
+  - Result: `52 passed, 2 warnings in 23.97s`.
+- `uv run pytest tests/unit/budget/test_boundaries.py tests/unit/budget/test_settlement.py tests/integration/budget/test_expiry_reconciliation.py tests/integration/budget/test_hard_stop.py tests/integration/providers/test_call_proof_repository.py tests/integration/providers/test_attempt_runner.py -q`
+  - First run result: `1 failed, 136 passed, 2 warnings in 152.61s`.
+  - The failure was a timeout in
+    `test_duplicate_reconcile_settles_sent_attempt_once_without_errors[network_invocation_starting]`.
+  - Isolated rerun:
+    `uv run pytest tests/unit/budget/test_settlement.py::test_duplicate_reconcile_settles_sent_attempt_once_without_errors -q`
+    produced `2 passed, 2 warnings in 5.52s`.
+- `uv run pytest tests/integration/providers/test_route_authorization_once.py tests/integration/providers/test_gateway_runtime_wiring.py tests/integration/providers/test_output_pipeline.py tests/integration/providers/test_usage_receipt_repository.py -q`
+  - Result: `114 passed, 2 warnings in 223.93s`.
+- `uv run pytest tests/contract/test_v1_types_and_ports.py tests/contract/test_v1_fixtures.py -q`
+  - Result: `112 passed, 1 warning in 21.89s`.
+- `uv run pytest tests/contract/test_v1_fixtures.py::test_fixture_registry_matches_the_independent_104_model_oracle 'tests/contract/test_v1_fixtures.py::test_fixture_file_is_closed_complete_and_byte_deterministic[search]' 'tests/contract/test_v1_fixtures.py::test_fixture_file_is_closed_complete_and_byte_deterministic[speech]' 'tests/contract/test_contract_generators.py::test_generator_process_cli_has_closed_error_codes_and_nonmutating_check[scripts/generate_schemas.py-output0]' 'tests/contract/test_contract_generators.py::test_generator_process_cli_has_closed_error_codes_and_nonmutating_check[scripts/generate_openapi.py-output1]' tests/contract/test_contract_generators.py::test_every_generated_local_reference_resolves -q`
+  - Result: `6 passed, 1 warning in 28.58s`.
+- `uv run pytest tests/contract/test_owner_api_openapi.py -q`
+  - Result: `7 passed, 1 warning in 31.12s`.
+- `uv run pytest tests/security/test_provider_review_freshness.py -q`
+  - Result: `59 passed, 2 warnings in 38.65s`.
+- `uv run pytest tests/unit/search/test_mode_policy.py -q`
+  - Result: `24 passed, 1 warning in 0.40s`.
+- Deterministic generators:
+  - `uv run python scripts/generate_contract_fixtures.py --write`: passed.
+  - `uv run python scripts/generate_contract_fixtures.py --check`: passed.
+  - `uv run python scripts/generate_openapi.py --write`: passed.
+  - `uv run python scripts/generate_openapi.py --check`: passed.
+  - `uv run python scripts/generate_schemas.py --write`: passed.
+  - `uv run python scripts/generate_schemas.py --check`: passed.
+  - `pnpm --filter @tuntun/admin generate:openapi`: passed.
+  - `pnpm --filter @tuntun/admin typecheck`: passed.
+- Ruff on changed Python:
+  - `uv run ruff check ...changed Python files...`
+  - Result: `All checks passed!`.
+- Strict mypy on changed production/source Python:
+  - `uv run mypy apps/core/src/tuntun_core/services/search/route_authorization.py apps/core/src/tuntun_core/services/privacy/route_receipts.py apps/core/src/tuntun_core/adapters/sqlcipher/data_lifecycle.py apps/core/src/tuntun_core/adapters/sqlcipher/identity_repositories.py packages/contracts/src/tuntun_contracts/search.py`
+  - Result: `Success: no issues found in 5 source files`.
+- Strict mypy probe on changed tests:
+  - `env MYPYPATH=apps/core/src:packages/contracts/src:packages/testing/src uv run mypy ...changed test files...`
+  - Result after local cleanup: `Found 112 errors in 6 files (checked 7 source files)`.
+  - Remaining errors are existing strict-test harness issues: protocol-shaped fake
+    UoWs, intentional negative constructor calls, untyped fixture helpers, and
+    broad integration helper type gaps. Changed source strict mypy is clean.
+- `git diff --check`
+  - Result: passed.
+
+### Second-round concerns
+
+- One budget concurrency test timed out once in the combined provider/budget
+  chunk but passed immediately in isolated rerun; treated as host-load/flaky
+  evidence, not a persistent failure.
+- Direct strict mypy over changed test files remains blocked by existing test
+  harness typing debt. Strict mypy on changed production/source files passes.

@@ -8496,6 +8496,11 @@ export interface components {
              * @enum {string}
              */
             mode: "controlled" | "experimental_multi_pass";
+            /**
+             * Experimental Parent Capability Id
+             * @default null
+             */
+            experimental_parent_capability_id: string | null;
             /** Pass Number */
             pass_number: number;
             /**
@@ -8523,6 +8528,11 @@ export interface components {
                      */
                     consumption_receipt_id: string;
                     /**
+                     * Provider Call Id
+                     * Format: uuid
+                     */
+                    provider_call_id: string;
+                    /**
                      * Request Id
                      * Format: uuid
                      */
@@ -8537,6 +8547,18 @@ export interface components {
                      * Format: uuid
                      */
                     budget_reservation_id: string;
+                    /**
+                     * Mode
+                     * @enum {string}
+                     */
+                    mode: "controlled" | "experimental_multi_pass";
+                    /**
+                     * Experimental Parent Capability Id
+                     * @default null
+                     */
+                    experimental_parent_capability_id: string | null;
+                    /** Pass Number */
+                    pass_number: number;
                     /**
                      * Consumed At
                      * Format: date-time
@@ -8855,6 +8877,11 @@ export interface components {
              */
             consumption_receipt_id: string;
             /**
+             * Provider Call Id
+             * Format: uuid
+             */
+            provider_call_id: string;
+            /**
              * Request Id
              * Format: uuid
              */
@@ -8869,6 +8896,18 @@ export interface components {
              * Format: uuid
              */
             budget_reservation_id: string;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "controlled" | "experimental_multi_pass";
+            /**
+             * Experimental Parent Capability Id
+             * @default null
+             */
+            experimental_parent_capability_id: string | null;
+            /** Pass Number */
+            pass_number: number;
             /**
              * Consumed At
              * Format: date-time
