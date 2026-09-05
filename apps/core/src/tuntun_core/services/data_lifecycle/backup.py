@@ -894,6 +894,41 @@ class BackupExternalActionProvider:
         return closed
 
 
+class FailClosedBackupOperations:
+    async def create_recovery_recipient(
+        self,
+        command: BackupRecoveryRecipientCommand,
+        auth: AuthContext,
+        presence_receipt: object,
+    ) -> OneTimePrivateRecoveryKeyView:
+        _ = (command, auth, presence_receipt)
+        raise RuntimeError("backup_runtime_unavailable")
+
+    async def create(
+        self,
+        command: BackupCreateCommand,
+        auth: AuthContext,
+    ) -> ManagedBackup:
+        _ = (command, auth)
+        raise RuntimeError("backup_runtime_unavailable")
+
+    async def verify(
+        self,
+        command: BackupVerifyCommand,
+        auth: AuthContext,
+    ) -> BackupVerificationResult:
+        _ = (command, auth)
+        raise RuntimeError("backup_runtime_unavailable")
+
+    async def restore(
+        self,
+        command: BackupRestoreCommand,
+        auth: AuthContext,
+    ) -> BackupRestoreReceipt:
+        _ = (command, auth)
+        raise RuntimeError("backup_runtime_unavailable")
+
+
 def backup_recovery_key_create_parameters(*, recipient_key_id: str) -> dict[str, object]:
     _require_token(recipient_key_id, "recovery recipient key id")
     return {"recipient_key_id": recipient_key_id}
@@ -1124,6 +1159,7 @@ __all__ = [
     "BackupSwitcherPort",
     "BackupVerificationResult",
     "BackupVerifyCommand",
+    "FailClosedBackupOperations",
     "InMemoryBackupRecipientRepository",
     "InMemoryManagedBackupCatalog",
     "LocalPresenceVerifierPort",

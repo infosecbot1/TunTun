@@ -46,6 +46,7 @@ from tuntun_core.services.actions.providers.timer import TimerLocalActionProvide
 from tuntun_core.services.auth.local import ActionAuthoritySubjectRevocationHandler
 from tuntun_core.services.budget.catalog import FxRecord, PriceCatalog, PriceRecord
 from tuntun_core.services.budget.evidence import BudgetEvidenceService
+from tuntun_core.services.data_lifecycle.backup import BackupExternalActionProvider
 from tuntun_core.services.data_lifecycle.export import (
     LifecycleExternalActionProvider,
 )
@@ -77,11 +78,23 @@ from tests.identity_support import StaticTask1IdentityKeyProvider, task1_test_id
 PROJECT_ROOT = Path(__file__).parents[3]
 PRODUCTION_ACTION_PROVIDER_NAMES = frozenset(
     {
+        "backup.create",
+        "backup.recovery_key.create",
+        "backup.restore",
+        "backup.verify",
         "memory.export",
         "profile.delete",
         "profile.export",
         "timer.cancel",
         "timer.create",
+    }
+)
+BACKUP_ACTION_NAMES = frozenset(
+    {
+        "backup.create",
+        "backup.recovery_key.create",
+        "backup.restore",
+        "backup.verify",
     }
 )
 LIFECYCLE_ACTION_NAMES = frozenset({"memory.export", "profile.delete", "profile.export"})
@@ -584,6 +597,9 @@ async def test_production_container_exposes_action_memory_runtime_and_facades(
             assert type(provider) is LifecycleExternalActionProvider
             assert not hasattr(provider._memory_exports, "_action_results")
             assert not hasattr(provider._profile_exports, "_action_results")
+        for action_name in BACKUP_ACTION_NAMES:
+            provider = production.action_memory.action_provider_registry.get(action_name).provider
+            assert type(provider) is BackupExternalActionProvider
         async with async_uow_factory() as uow:
             for facade_name in (
                 "action_proposals",
@@ -660,6 +676,12 @@ async def test_production_container_build_registers_timer_provider_once_on_actio
             assert registration.replay_policy == "idempotent_resume"
             assert registration.provider_name == "lifecycle"
             assert type(registration.provider) is LifecycleExternalActionProvider
+        for action_name in BACKUP_ACTION_NAMES:
+            registration = registry.get(action_name)
+            assert registration.effect_kind == "external_post_commit"
+            assert registration.replay_policy == "idempotent_resume"
+            assert registration.provider_name == "backup"
+            assert type(registration.provider) is BackupExternalActionProvider
     finally:
         production.core_process_lease.release_after_shutdown()
         await async_uow_factory.aclose()

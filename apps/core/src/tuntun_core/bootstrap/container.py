@@ -86,9 +86,12 @@ from tuntun_core.api.dependencies import (
 )
 from tuntun_core.bootstrap.action_memory import (
     ActionMemoryRuntime,
+    build_backup_external_action_provider,
     build_sqlcipher_action_memory_runtime,
     build_sqlcipher_lifecycle_external_action_provider,
+    install_backup_external_action_provider,
     install_lifecycle_external_action_provider,
+    require_backup_external_action_provider_ready,
     require_lifecycle_external_action_provider_ready,
 )
 from tuntun_core.bootstrap.lifecycle import (
@@ -2006,6 +2009,18 @@ class ProductionContainer:
                 lifecycle_provider,
             )
             require_lifecycle_external_action_provider_ready(
+                action_memory.action_provider_registry,
+            )
+            backup_provider = build_backup_external_action_provider(
+                task1_keys,
+                receipts=action_memory.action_receipts,
+                destination_root=configured_state_root / "backups",
+            )
+            install_backup_external_action_provider(
+                action_memory.action_provider_registry,
+                backup_provider,
+            )
+            require_backup_external_action_provider_ready(
                 action_memory.action_provider_registry,
             )
             return cls(

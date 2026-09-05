@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any, cast
 from uuid import UUID, uuid4
 
@@ -67,6 +68,12 @@ from tuntun_core.services.actions.source_receipts import AuditActionSourceReceip
 from tuntun_core.services.actions.validator import ActionValidator
 from tuntun_core.services.audit.ledger import AsyncAuditLedger, AuditLedger
 from tuntun_core.services.budget.evidence import BudgetEvidenceService
+from tuntun_core.services.data_lifecycle.backup import (
+    BackupExternalActionProvider,
+    BackupLifecycleActionCommandMapper,
+    BackupOperationsPort,
+    FailClosedBackupOperations,
+)
 from tuntun_core.services.data_lifecycle.deletion import (
     ManagedBackupCatalog,
     ProfileDeletionService,
@@ -267,6 +274,74 @@ def require_lifecycle_external_action_provider_ready(
             or registration.provider is None
         ):
             raise RuntimeError("lifecycle_external_provider_required")
+
+
+def install_backup_external_action_provider(
+    registry: ActionProviderRegistry,
+    provider: BackupExternalActionProvider,
+) -> BackupExternalActionProvider:
+    if type(registry) is not ActionProviderRegistry:
+        raise TypeError("backup action provider registry must be exact")
+    if type(provider) is not BackupExternalActionProvider:
+        raise TypeError("backup external action provider must be exact")
+    registry.register_external(provider, replay_policy="idempotent_resume")
+    return provider
+
+
+def require_backup_external_action_provider_ready(
+    registry: ActionProviderRegistry,
+) -> None:
+    if type(registry) is not ActionProviderRegistry:
+        raise TypeError("backup action provider registry must be exact")
+    for action_name in BackupExternalActionProvider.action_names:
+        try:
+            registration = registry.get(action_name)
+        except PermissionError as error:
+            raise RuntimeError("backup_external_provider_required") from error
+        if (
+            registration.effect_kind != "external_post_commit"
+            or registration.replay_policy != "idempotent_resume"
+            or registration.provider_name != BackupExternalActionProvider.provider_name
+            or registration.provider is None
+        ):
+            raise RuntimeError("backup_external_provider_required")
+
+
+def build_backup_external_action_provider(
+    keys: Task1IdentityKeyBundle,
+    *,
+    receipts: ProductionActionReceiptFactory,
+    destination_root: Path,
+    backups: BackupOperationsPort | None = None,
+) -> BackupExternalActionProvider:
+    if (
+        type(keys) is not Task1IdentityKeyBundle
+        or type(receipts) is not ProductionActionReceiptFactory
+    ):
+        raise TypeError("backup provider production composition incomplete")
+    if not isinstance(destination_root, Path) or not destination_root.is_absolute():
+        raise TypeError("backup destination root must be an absolute path")
+
+    def destination_resolver(backup_id: UUID) -> Path:
+        if type(backup_id) is not UUID:
+            raise TypeError("backup destination id must be exact UUID")
+        return destination_root / f"{backup_id}.ttbk"
+
+    def owner_presence_receipt_source(
+        proposal: ValidatedActionProposal,
+        auth: object,
+    ) -> object:
+        _ = (proposal, auth)
+        raise PermissionError("backup_owner_presence_receipt_unavailable")
+
+    return BackupExternalActionProvider(
+        backups=FailClosedBackupOperations() if backups is None else backups,
+        command_mapper=BackupLifecycleActionCommandMapper(
+            destination_resolver=destination_resolver
+        ),
+        receipts=receipts,
+        presence_receipt_source=owner_presence_receipt_source,
+    )
 
 
 def build_sqlcipher_lifecycle_external_action_provider(
@@ -493,8 +568,11 @@ __all__ = [
     "ActionReceiptCommitmentService",
     "ProductionActionReceiptFactory",
     "UuidFactory",
+    "build_backup_external_action_provider",
     "build_sqlcipher_action_memory_runtime",
     "build_sqlcipher_lifecycle_external_action_provider",
+    "install_backup_external_action_provider",
     "install_lifecycle_external_action_provider",
+    "require_backup_external_action_provider_ready",
     "require_lifecycle_external_action_provider_ready",
 ]
