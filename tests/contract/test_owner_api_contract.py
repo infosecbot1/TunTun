@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import importlib
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
@@ -639,21 +640,25 @@ def test_auth_credential_domain_mutation_dtos_require_nullable_step_up_grants() 
 
 def _valid_assertion_api() -> dict[str, object]:
     return {
-        "credential_id_b64": "credential",
-        "client_data_json_b64": "clientdata",
-        "authenticator_data_b64": "authdata",
-        "signature_b64": "signature",
+        "credential_id_b64": _b64(b"credential"),
+        "client_data_json_b64": _b64(b"clientdata"),
+        "authenticator_data_b64": _b64(b"authdata"),
+        "signature_b64": _b64(b"signature"),
         "user_handle_b64": None,
     }
 
 
 def _valid_registration_api() -> dict[str, object]:
     return {
-        "credential_id_b64": "credential",
-        "client_data_json_b64": "clientdata",
-        "attestation_object_b64": "attestation",
+        "credential_id_b64": _b64(b"credential"),
+        "client_data_json_b64": _b64(b"clientdata"),
+        "attestation_object_b64": _b64(b"attestation"),
         "transports": ("internal", "hybrid"),
     }
+
+
+def _b64(raw: bytes) -> str:
+    return base64.b64encode(raw).decode("ascii")
 
 
 def _auth_credential_valid_payloads() -> dict[str, dict[str, object]]:
@@ -661,12 +666,12 @@ def _auth_credential_valid_payloads() -> dict[str, dict[str, object]]:
     return {
         "PasskeyOptionsRequest": {},
         "PasskeyOptionsView": {
-            "public_key_options_json_b64": "x" * 32,
+            "public_key_options_json_b64": _b64(b'{"challenge":"abc"}'),
             "expires_at": now + timedelta(seconds=60),
         },
         "PasskeyAssertionRequest": {
             "assertion": _valid_assertion_api(),
-            "proof_public_key_p256_jwk_b64": "p" * 64,
+            "proof_public_key_p256_jwk_b64": _b64(b"p" * 32),
         },
         "LoopbackOrLanSessionView": {
             "access_mode": "loopback",
@@ -835,7 +840,77 @@ def _auth_credential_invalid_payloads(
             {"recovery_codes": ("x" * 129,)},
             {"recovery_codes": tuple("recovery-code-1234" for _ in range(33))},
         ),
+}
+
+
+def test_auth_webauthn_and_opaque_b64_fields_require_canonical_base64() -> None:
+    auth_dtos = _auth_dtos_module()
+    now = datetime(2026, 8, 27, 12, 0, tzinfo=UTC)
+    noncanonical_values = (
+        "!" * 32,
+        ("QUJD" * 8) + "\n",
+        "TWE" * 11,
+        ("A" * 28) + "====",
+        "_" * 32,
+    )
+
+    b64_cases = (
+        (
+            auth_dtos.PasskeyOptionsView,
+            {"public_key_options_json_b64": _b64(b"{}"), "expires_at": now},
+            "public_key_options_json_b64",
+        ),
+        (
+            auth_dtos.PasskeyAssertionRequest,
+            {
+                "assertion": _valid_assertion_api(),
+                "proof_public_key_p256_jwk_b64": _b64(b"p" * 32),
+            },
+            "proof_public_key_p256_jwk_b64",
+        ),
+        (auth_dtos.PasskeyAssertionApi, _valid_assertion_api(), "credential_id_b64"),
+        (auth_dtos.PasskeyAssertionApi, _valid_assertion_api(), "client_data_json_b64"),
+        (auth_dtos.PasskeyAssertionApi, _valid_assertion_api(), "authenticator_data_b64"),
+        (auth_dtos.PasskeyAssertionApi, _valid_assertion_api(), "signature_b64"),
+        (
+            auth_dtos.PasskeyAssertionApi,
+            _valid_assertion_api() | {"user_handle_b64": _b64(b"user")},
+            "user_handle_b64",
+        ),
+        (auth_dtos.PasskeyRegistrationApi, _valid_registration_api(), "credential_id_b64"),
+        (auth_dtos.PasskeyRegistrationApi, _valid_registration_api(), "client_data_json_b64"),
+        (
+            auth_dtos.PasskeyRegistrationApi,
+            _valid_registration_api(),
+            "attestation_object_b64",
+        ),
+    )
+
+    for model, valid_payload, field_name in b64_cases:
+        model.model_validate(valid_payload)
+        for noncanonical_value in noncanonical_values:
+            with pytest.raises(ValidationError, match="canonical base64"):
+                model.model_validate(valid_payload | {field_name: noncanonical_value})
+
+
+def test_auth_pin_dtos_match_domain_secret_text_byte_floor() -> None:
+    auth_dtos = _auth_dtos_module()
+    bound = {"prepared_mutation_id": UUID(int=70), "idempotency_key": UUID(int=71)}
+    mutation = {
+        "idempotency_key": UUID(int=72),
+        "step_up_grant_id": None,
     }
+
+    for model, base_payload in (
+        (auth_dtos.PinChallengeRequest, bound),
+        (auth_dtos.PinSetRequest, mutation),
+    ):
+        model.model_validate(base_payload | {"pin": "12345678"})
+        model.model_validate(base_payload | {"pin": "éééé"})
+
+        for rejected_pin in ("1234567", "ééé", " 12345678", "12345678 "):
+            with pytest.raises(ValidationError, match="bounded canonical text"):
+                model.model_validate(base_payload | {"pin": rejected_pin})
 
 
 def test_auth_credential_dtos_reject_extra_coerced_malformed_and_unbounded_input() -> None:

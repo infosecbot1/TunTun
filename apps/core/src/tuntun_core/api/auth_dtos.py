@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import base64
+import binascii
 from typing import Annotated, Final, Literal, Self
 from uuid import UUID
 
-from pydantic import AwareDatetime, Field, model_validator
+from pydantic import AwareDatetime, Field, field_validator, model_validator
 from tuntun_core.api.dtos import BoundMutationRequest as _BoundMutationRequest
 from tuntun_core.api.dtos import OwnerApiModel
 
@@ -15,7 +17,7 @@ type AuthenticatorDataB64 = Annotated[str, Field(min_length=1, max_length=4_096)
 type AttestationObjectB64 = Annotated[str, Field(min_length=1, max_length=16_384)]
 type ClientDataJsonB64 = Annotated[str, Field(min_length=1, max_length=8_192)]
 type CredentialIdB64 = Annotated[str, Field(min_length=1, max_length=2_048)]
-type CredentialPin = Annotated[str, Field(min_length=4, max_length=128)]
+type CredentialPin = Annotated[str, Field(min_length=1, max_length=128)]
 type LoopbackProofKeyB64 = Annotated[str, Field(min_length=32, max_length=2_048)]
 type OneTimeRecoveryCode = Annotated[str, Field(min_length=8, max_length=128)]
 type OpaqueCsrfToken = Annotated[str, Field(min_length=43, max_length=128)]
@@ -24,6 +26,23 @@ type OpaqueProofNonce = Annotated[str, Field(min_length=43, max_length=512)]
 type PasskeyOptionsJsonB64 = Annotated[str, Field(min_length=1, max_length=16_384)]
 type SignatureB64 = Annotated[str, Field(min_length=1, max_length=4_096)]
 type UserHandleB64 = Annotated[str, Field(min_length=1, max_length=2_048)]
+
+
+def _validate_canonical_base64(value: str, *, label: str) -> str:
+    try:
+        decoded = base64.b64decode(value, validate=True)
+    except (ValueError, binascii.Error) as error:
+        raise ValueError(f"{label} must be canonical base64") from error
+    if base64.b64encode(decoded).decode("ascii") != value:
+        raise ValueError(f"{label} must be canonical base64")
+    return value
+
+
+def _validate_credential_pin(value: str) -> str:
+    encoded = value.encode("utf-8")
+    if value != value.strip() or not 8 <= len(encoded) <= 128:
+        raise ValueError("local auth secret must be bounded canonical text")
+    return value
 
 
 class AuthCredentialRouteModel(OwnerApiModel):
@@ -41,12 +60,30 @@ class PasskeyAssertionApi(AuthCredentialRouteModel):
     signature_b64: SignatureB64
     user_handle_b64: UserHandleB64 | None = None
 
+    @field_validator(
+        "credential_id_b64",
+        "client_data_json_b64",
+        "authenticator_data_b64",
+        "signature_b64",
+        "user_handle_b64",
+    )
+    @classmethod
+    def canonical_assertion_b64(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _validate_canonical_base64(value, label="passkey assertion")
+
 
 class PasskeyRegistrationApi(AuthCredentialRouteModel):
     credential_id_b64: CredentialIdB64
     client_data_json_b64: ClientDataJsonB64
     attestation_object_b64: AttestationObjectB64
     transports: Annotated[tuple[PasskeyTransport, ...], Field(max_length=5)] = ()
+
+    @field_validator("credential_id_b64", "client_data_json_b64", "attestation_object_b64")
+    @classmethod
+    def canonical_registration_b64(cls, value: str) -> str:
+        return _validate_canonical_base64(value, label="passkey registration")
 
 
 class PasskeyOptionsRequest(AuthCredentialRouteModel):
@@ -57,10 +94,20 @@ class PasskeyOptionsView(AuthCredentialRouteModel):
     public_key_options_json_b64: PasskeyOptionsJsonB64
     expires_at: AwareDatetime
 
+    @field_validator("public_key_options_json_b64")
+    @classmethod
+    def canonical_options_b64(cls, value: str) -> str:
+        return _validate_canonical_base64(value, label="passkey options")
+
 
 class PasskeyAssertionRequest(AuthCredentialRouteModel):
     assertion: PasskeyAssertionApi
     proof_public_key_p256_jwk_b64: LoopbackProofKeyB64
+
+    @field_validator("proof_public_key_p256_jwk_b64")
+    @classmethod
+    def canonical_proof_key_b64(cls, value: str) -> str:
+        return _validate_canonical_base64(value, label="loopback proof key")
 
 
 class LoopbackOrLanSessionView(AuthCredentialRouteModel):
@@ -104,6 +151,11 @@ class PreparedMutationConfirmationRequest(BoundActionRequest):
 class PinChallengeRequest(BoundActionRequest):
     pin: CredentialPin
 
+    @field_validator("pin")
+    @classmethod
+    def pin_matches_domain_secret_shape(cls, value: str) -> str:
+        return _validate_credential_pin(value)
+
 
 class BoundPasskeyAssertionRequest(BoundActionRequest):
     assertion: PasskeyAssertionApi
@@ -131,6 +183,11 @@ class PasskeyListView(AuthCredentialRouteModel):
 
 class PinSetRequest(AuthCredentialDomainMutationRequest):
     pin: CredentialPin
+
+    @field_validator("pin")
+    @classmethod
+    def pin_matches_domain_secret_shape(cls, value: str) -> str:
+        return _validate_credential_pin(value)
 
 
 class CredentialStatusView(AuthCredentialRouteModel):
