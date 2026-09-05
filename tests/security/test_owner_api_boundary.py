@@ -245,6 +245,9 @@ async def test_loopback_boundary_accepts_exact_local_transport() -> None:
         ("http://localhost:8765/api/v1/probe", ("127.0.0.1", 42_000), 421),
         ("http://127.0.0.1:8766/api/v1/probe", ("127.0.0.1", 42_000), 421),
         ("https://127.0.0.1:8765/api/v1/probe", ("127.0.0.1", 42_000), 403),
+        ("http://127.0.0.1:8765/api/v1/probe", ("::1", 42_000), 403),
+        ("http://127.0.0.1:8765/api/v1/probe", ("127.0.0.2", 42_000), 403),
+        ("http://127.0.0.1:8765/api/v1/probe", ("127.1.2.3", 42_000), 403),
         ("http://127.0.0.1:8765/api/v1/probe", ("192.0.2.10", 42_000), 403),
     ),
 )
@@ -1404,6 +1407,14 @@ async def test_owner_api_responses_receive_fixed_security_headers(method: str) -
         {"access_mode": "public"},
         {"allowed_host": "*"},
         {"allowed_host": "tuntun.home.arpa"},
+        {
+            "allowed_host": "127.0.0.2:8765",
+            "allowed_origin": "http://127.0.0.2:8765",
+        },
+        {
+            "allowed_host": "[::1]:8765",
+            "allowed_origin": "http://[::1]:8765",
+        },
         {"allowed_host": "127.0.0.1:0", "allowed_origin": "http://127.0.0.1:0"},
         {"allowed_origin": "*"},
         {"allowed_origin": "http://127.0.0.1:8765/path"},

@@ -32,6 +32,7 @@ _STRIPPED_REQUEST_HEADERS: Final = frozenset({b"connection", b"transfer-encoding
 _WEBSOCKET_POLICY_CLOSE_CODE: Final = 1008
 _HTTP_RESPONSE_STATUS_MIN: Final = 200
 _HTTP_RESPONSE_STATUS_MAX: Final = 599
+_LOOPBACK_HOST: Final = "127.0.0.1"
 _LAN_SESSION_COOKIE_NAME: Final = "tuntun_session"
 _LAN_SESSION_COOKIE_PATH: Final = "/api/v1"
 _RFC1918_NETWORKS: Final = (
@@ -144,8 +145,8 @@ class OwnerApiBoundaryConfig:
 
         address = _ip_literal(host_name)
         if self.access_mode == "loopback":
-            if address is None or not address.is_loopback:
-                raise ValueError("loopback owner host must be a loopback IP literal")
+            if host_name != _LOOPBACK_HOST or address != IPv4Address(_LOOPBACK_HOST):
+                raise ValueError("loopback owner host must be exact IPv4 loopback")
         elif host_name != "tuntun.home.arpa":
             raise ValueError("LAN owner host must be tuntun.home.arpa")
 
@@ -386,7 +387,7 @@ class OwnerApiSecurityMiddleware:
         if address is None:
             return False
         if self._config.access_mode == "loopback":
-            return address.is_loopback
+            return client[0] == _LOOPBACK_HOST and address == IPv4Address(_LOOPBACK_HOST)
         return _is_rfc1918_ipv4_peer(address)
 
 
