@@ -1,0 +1,295 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Final, Literal, NoReturn, Protocol
+
+from fastapi import HTTPException, Request
+from tuntun_contracts.policy import AdminSessionPrincipal
+from tuntun_core.api.auth_dtos import (
+    LoopbackOrLanSessionView,
+    PasskeyAssertionRequest,
+    PasskeyOptionsRequest,
+    PasskeyOptionsView,
+)
+
+type OwnerAccessMode = Literal["loopback", "lan_https"]
+
+_AUTHORIZATION_SCHEME: Final = "Tuntun"
+_LOOPBACK_CLIENT_HOSTS: Final[frozenset[str]] = frozenset({"127.0.0.1", "::1", "localhost"})
+_MAX_BODY_BYTES: Final = 1_048_576
+_MAX_CANONICAL_URL_BYTES: Final = 8_192
+_MAX_DPOP_BYTES: Final = 16_384
+_MIN_LOOPBACK_TOKEN_BYTES: Final = 43
+_MAX_LOOPBACK_TOKEN_BYTES: Final = 512
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class LoopbackProofRequest:
+    token: str
+    proof: str
+    method: str
+    canonical_url: str
+    body: bytes
+
+    def __post_init__(self) -> None:
+        validate_loopback_token_text(self.token)
+        _validate_visible_ascii(
+            self.proof,
+            label="loopback proof",
+            min_bytes=1,
+            max_bytes=_MAX_DPOP_BYTES,
+        )
+        _validate_visible_ascii(
+            self.method,
+            label="http method",
+            min_bytes=1,
+            max_bytes=16,
+        )
+        _validate_visible_ascii(
+            self.canonical_url,
+            label="canonical url",
+            min_bytes=1,
+            max_bytes=_MAX_CANONICAL_URL_BYTES,
+        )
+        if type(self.body) is not bytes:
+            raise TypeError("loopback proof body must be exact bytes")
+        if len(self.body) > _MAX_BODY_BYTES:
+            raise ValueError("loopback proof body exceeds owner auth bound")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class LoopbackProofVerification:
+    principal: AdminSessionPrincipal
+
+    def __post_init__(self) -> None:
+        if type(self.principal) is not AdminSessionPrincipal:
+            raise TypeError("loopback proof verifier must return AdminSessionPrincipal")
+        if self.principal.access_mode != "loopback":
+            raise ValueError("loopback proof verifier returned non-loopback principal")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class OwnerRequestContext:
+    principal: AdminSessionPrincipal
+    lan_origin_generation: None = None
+
+    def __post_init__(self) -> None:
+        if type(self.principal) is not AdminSessionPrincipal:
+            raise TypeError("owner request context requires exact AdminSessionPrincipal")
+        if self.principal.access_mode != "loopback":
+            raise ValueError("LAN owner request context is not configured")
+        if self.lan_origin_generation is not None:
+            raise ValueError("LAN origin generation is not configured")
+
+
+class LoopbackProofVerifierPort(Protocol):
+    async def verify_once(self, request: LoopbackProofRequest) -> LoopbackProofVerification:
+        """Verify token-bound DPoP over the exact method, URL, and buffered body once."""
+
+
+class OwnerSessionAuthorityPort(Protocol):
+    async def require_current_loopback_principal(
+        self,
+        principal: AdminSessionPrincipal,
+    ) -> AdminSessionPrincipal:
+        """Revalidate current owner and loopback session authority in one UoW seam."""
+
+    async def revoke_loopback_token(self, token: str) -> None:
+        """Revoke exactly the authenticated loopback token."""
+
+
+class OwnerLoginPort(Protocol):
+    """Passkey login adapter; it owns challenge/session issuance outside this slice."""
+
+    async def create_passkey_options(self, request: PasskeyOptionsRequest) -> PasskeyOptionsView:
+        """Create passkey assertion options for loopback owner login."""
+
+    async def verify_passkey_assertion(
+        self,
+        request: PasskeyAssertionRequest,
+    ) -> LoopbackOrLanSessionView:
+        """Verify passkey assertion and issue a loopback owner session."""
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class OwnerAuthPorts:
+    login: OwnerLoginPort | None
+    loopback_proofs: LoopbackProofVerifierPort | None
+    sessions: OwnerSessionAuthorityPort | None
+
+
+def validate_loopback_token_text(value: str) -> None:
+    _validate_visible_ascii(
+        value,
+        label="loopback token",
+        min_bytes=_MIN_LOOPBACK_TOKEN_BYTES,
+        max_bytes=_MAX_LOOPBACK_TOKEN_BYTES,
+    )
+
+
+def validate_loopback_nonce_text(value: str) -> None:
+    _validate_visible_ascii(
+        value,
+        label="loopback proof nonce",
+        min_bytes=_MIN_LOOPBACK_TOKEN_BYTES,
+        max_bytes=_MAX_LOOPBACK_TOKEN_BYTES,
+    )
+
+
+def owner_auth_ports_from_request(request: Request) -> OwnerAuthPorts:
+    ports = getattr(request.app.state, "owner_auth_ports", None)
+    if type(ports) is not OwnerAuthPorts:
+        _fail_unavailable("owner_auth_ports_missing")
+    return ports
+
+
+def require_loopback_owner_access(request: Request) -> None:
+    access_mode = getattr(request.app.state, "owner_access_mode", "loopback")
+    if access_mode != "loopback":
+        _fail_unavailable("lan_owner_auth_not_configured")
+    client_host = request.client.host if request.client is not None else ""
+    if client_host not in _LOOPBACK_CLIENT_HOSTS:
+        _fail_forbidden("loopback_owner_auth_required")
+
+
+def reject_loopback_cookies(request: Request) -> None:
+    if request.headers.get("cookie") is not None:
+        _fail_unauthorized("owner_cookie_auth_rejected")
+
+
+def loopback_token_from_request(request: Request) -> str:
+    header = _single_header(request, "authorization")
+    if header is None:
+        _fail_unauthorized("owner_authorization_required")
+    prefix = f"{_AUTHORIZATION_SCHEME} "
+    if not header.startswith(prefix):
+        _fail_unauthorized("owner_authorization_scheme_required")
+    token = header.removeprefix(prefix)
+    try:
+        validate_loopback_token_text(token)
+    except (TypeError, ValueError):
+        _fail_unauthorized("owner_authorization_token_invalid")
+    return token
+
+
+async def owner_context(request: Request) -> OwnerRequestContext:
+    require_loopback_owner_access(request)
+    reject_loopback_cookies(request)
+    ports = owner_auth_ports_from_request(request)
+    if ports.loopback_proofs is None or ports.sessions is None:
+        _fail_unavailable("owner_auth_ports_missing")
+    token = loopback_token_from_request(request)
+    proof = dpop_proof_from_request(request)
+    body = await request.body()
+    if len(body) > _MAX_BODY_BYTES:
+        _fail_forbidden("owner_body_too_large_for_proof_binding")
+    proof_request = LoopbackProofRequest(
+        token=token,
+        proof=proof,
+        method=request.method,
+        canonical_url=str(request.url),
+        body=body,
+    )
+    try:
+        verification = await ports.loopback_proofs.verify_once(proof_request)
+    except PermissionError:
+        _fail_unauthorized("owner_dpop_proof_rejected")
+    if type(verification) is not LoopbackProofVerification:
+        _fail_unauthorized("owner_dpop_proof_rejected")
+    principal = verification.principal
+    if type(principal) is not AdminSessionPrincipal or principal.access_mode != "loopback":
+        _fail_unauthorized("owner_dpop_proof_rejected")
+    try:
+        current = await ports.sessions.require_current_loopback_principal(principal)
+    except PermissionError:
+        _fail_unauthorized("owner_session_rejected")
+    if type(current) is not AdminSessionPrincipal or current.access_mode != "loopback":
+        _fail_unauthorized("owner_session_rejected")
+    context = OwnerRequestContext(principal=current, lan_origin_generation=None)
+    request.state.owner_request_context = context
+    return context
+
+
+def dpop_proof_from_request(request: Request) -> str:
+    proof = _single_header(request, "dpop")
+    if proof is None:
+        _fail_unauthorized("owner_dpop_required")
+    try:
+        _validate_visible_ascii(
+            proof,
+            label="loopback proof",
+            min_bytes=1,
+            max_bytes=_MAX_DPOP_BYTES,
+        )
+    except (TypeError, ValueError):
+        _fail_unauthorized("owner_dpop_invalid")
+    return proof
+
+
+def _single_header(request: Request, name: str) -> str | None:
+    values = request.headers.getlist(name)
+    if len(values) > 1:
+        _fail_unauthorized(f"duplicate_{name}_rejected")
+    if not values:
+        return None
+    return values[0]
+
+
+def _validate_visible_ascii(
+    value: str,
+    *,
+    label: str,
+    min_bytes: int,
+    max_bytes: int,
+) -> None:
+    if type(value) is not str:
+        raise TypeError(f"{label} must be text")
+    encoded = value.encode("utf-8")
+    if not min_bytes <= len(encoded) <= max_bytes:
+        raise ValueError(f"{label} must be bounded")
+    if any(not 33 <= ord(character) <= 126 for character in value):
+        raise ValueError(f"{label} must be visible ASCII without whitespace")
+
+
+def _fail_unauthorized(code: str) -> NoReturn:
+    raise HTTPException(
+        status_code=401,
+        detail={"code": code},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+def _fail_forbidden(code: str) -> NoReturn:
+    raise HTTPException(
+        status_code=403,
+        detail={"code": code},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+def _fail_unavailable(code: str) -> NoReturn:
+    raise HTTPException(
+        status_code=503,
+        detail={"code": code},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+__all__ = (
+    "LoopbackProofRequest",
+    "LoopbackProofVerification",
+    "LoopbackProofVerifierPort",
+    "OwnerAccessMode",
+    "OwnerAuthPorts",
+    "OwnerLoginPort",
+    "OwnerRequestContext",
+    "OwnerSessionAuthorityPort",
+    "dpop_proof_from_request",
+    "loopback_token_from_request",
+    "owner_auth_ports_from_request",
+    "owner_context",
+    "reject_loopback_cookies",
+    "require_loopback_owner_access",
+    "validate_loopback_nonce_text",
+    "validate_loopback_token_text",
+)
