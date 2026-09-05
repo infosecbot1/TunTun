@@ -495,6 +495,12 @@ def test_step_up_and_shared_views_are_minimal_strict_public_dtos() -> None:
         expires_in_seconds=60,
     )
     assert download.expires_in_seconds == 60
+    for unsafe_token in ("x" * 31 + "/", "x" * 31 + "%", "x" * 31 + "é"):
+        with pytest.raises(ValidationError, match="one_time_token"):
+            dtos.OneTimeDownloadView(
+                one_time_token=unsafe_token,
+                expires_in_seconds=60,
+            )
     for unsafe_expiry_seconds in (1, 59, 61, 600, 3_600):
         with pytest.raises(ValidationError, match="expires_in_seconds"):
             dtos.OneTimeDownloadView(

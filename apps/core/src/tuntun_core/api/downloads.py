@@ -9,28 +9,23 @@ from typing import Annotated, Final, Literal, NoReturn
 
 from fastapi import Depends, FastAPI, HTTPException, Path, Request
 from starlette.responses import StreamingResponse
+from tuntun_core.api.dtos import ONE_TIME_DOWNLOAD_TOKEN_PATTERN
 from tuntun_core.api.owner_auth import (
     OwnerRequestContext,
     owner_context,
     revalidate_owner_request_context,
 )
+from tuntun_core.api.route_contract import OWNER_DOWNLOAD_MEDIA_TYPES
 
 _SAFE_DOWNLOAD_NAME: Final = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,126}\Z")
 MAX_DOWNLOAD_BYTES: Final = 512 << 20
 MAX_DOWNLOAD_SECONDS: Final = 600.0
-_DOWNLOAD_MEDIA_TYPES: Final = frozenset(
-    {
-        "application/json",
-        "application/octet-stream",
-        "application/x-tuntun-backup",
-    }
-)
+_DOWNLOAD_MEDIA_TYPES: Final = frozenset(OWNER_DOWNLOAD_MEDIA_TYPES)
 _OWNER_CONTEXT_DEPENDENCY = Depends(owner_context)
 
 type DownloadMediaType = Literal[
     "application/json",
     "application/octet-stream",
-    "application/x-tuntun-backup",
 ]
 type RevalidateDownloadAuthority = Callable[[], Awaitable[None]]
 type Monotonic = Callable[[], float]
@@ -40,7 +35,7 @@ type ConsumeDownloadOnce = Callable[
 ]
 type OneTimeDownloadTokenPath = Annotated[
     str,
-    Path(min_length=32, max_length=512, pattern=r"^[A-Za-z0-9_-]+$"),
+    Path(min_length=32, max_length=512, pattern=ONE_TIME_DOWNLOAD_TOKEN_PATTERN),
 ]
 
 
@@ -287,7 +282,8 @@ def register_owner_download_route(app: FastAPI) -> None:
         responses={
             200: {
                 "content": {
-                    "application/octet-stream": {"schema": {"type": "string", "format": "binary"}}
+                    media_type: {"schema": {"type": "string", "format": "binary"}}
+                    for media_type in OWNER_DOWNLOAD_MEDIA_TYPES
                 },
                 "description": "Bounded one-time attachment stream",
             }

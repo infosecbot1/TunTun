@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -226,3 +227,46 @@ def test_loader_rejects_group_or_world_writable_files(tmp_path: Path) -> None:
 
     with pytest.raises(PermissionError, match="static"):
         load_admin_static_bundle(root)
+
+
+def test_loader_stops_enumerating_immediately_at_the_entry_bound(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "dist"
+    root.mkdir(mode=0o700)
+    entry_limit = 2_048 * 2
+    consumed = 0
+
+    class _Entry:
+        def __init__(self, index: int) -> None:
+            self.name = f"asset-{index}.js"
+            self.path = str(root / self.name)
+
+        def is_dir(self, *, follow_symlinks: bool = True) -> bool:
+            del follow_symlinks
+            return False
+
+    class _Scandir:
+        def __enter__(self) -> _Scandir:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            del args
+
+        def __iter__(self) -> _Scandir:
+            return self
+
+        def __next__(self) -> _Entry:
+            nonlocal consumed
+            if consumed >= entry_limit + 17:
+                raise StopIteration
+            consumed += 1
+            return _Entry(consumed)
+
+    monkeypatch.setattr("tuntun_core.api.static.os.scandir", lambda _path: _Scandir())
+
+    with pytest.raises(PermissionError, match="static"):
+        load_admin_static_bundle(root)
+
+    assert consumed == entry_limit + 1

@@ -1596,8 +1596,23 @@ def test_owner_app_schema_identity_and_protected_read_inventory_are_exact() -> N
     download_response = schema["paths"]["/api/v1/downloads/{one_time_token}"]["get"]["responses"][
         "200"
     ]
-    assert set(download_response["content"]) == {"application/octet-stream"}
-    assert download_response["content"]["application/octet-stream"]["schema"] == {
+    assert set(download_response["content"]) == {
+        "application/json",
+        "application/octet-stream",
+    }
+    assert all(
+        media["schema"] == {"type": "string", "format": "binary"}
+        for media in download_response["content"].values()
+    )
+    token = next(
+        item
+        for item in schema["paths"]["/api/v1/downloads/{one_time_token}"]["get"]["parameters"]
+        if item["name"] == "one_time_token"
+    )
+    assert token["schema"] == {
+        "maxLength": 512,
+        "minLength": 32,
+        "pattern": "^[A-Za-z0-9_-]+$",
+        "title": "One Time Token",
         "type": "string",
-        "format": "binary",
     }

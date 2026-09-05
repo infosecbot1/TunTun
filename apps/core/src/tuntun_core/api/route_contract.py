@@ -6,6 +6,10 @@ from pydantic import Field, model_validator
 from tuntun_core.api.dtos import OwnerApiModel
 
 OWNER_API_V1_PREFIX: Final = "/api/v1"
+OWNER_DOWNLOAD_MEDIA_TYPES: Final[tuple[str, ...]] = (
+    "application/json",
+    "application/octet-stream",
+)
 
 type OwnerApiMethod = Literal["DELETE", "GET", "PATCH", "POST", "PUT"]
 
@@ -217,6 +221,7 @@ OWNER_API_V1_ROUTE_KEYS: Final[frozenset[tuple[OwnerApiMethod, str]]] = frozense
 )
 
 __all__ = (
+    "OWNER_DOWNLOAD_MEDIA_TYPES",
     "OWNER_API_V1_PREFIX",
     "OWNER_API_V1_ROUTES",
     "OWNER_API_V1_ROUTE_KEYS",

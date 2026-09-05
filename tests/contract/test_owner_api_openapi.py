@@ -170,8 +170,14 @@ def test_owner_openapi_models_request_body_query_path_and_response_kinds() -> No
             assert response["content"]["text/event-stream"]["schema"]["type"] == "string"
         elif binding.response.name == "bounded no-store attachment stream":
             response = operation["responses"]["200"]
-            schema = response["content"]["application/octet-stream"]["schema"]
-            assert schema == {"type": "string", "format": "binary"}
+            assert set(response["content"]) == {
+                "application/json",
+                "application/octet-stream",
+            }
+            assert all(
+                media["schema"] == {"type": "string", "format": "binary"}
+                for media in response["content"].values()
+            )
         else:
             assert "application/json" in operation["responses"]["200"]["content"]
 
@@ -183,6 +189,20 @@ def test_every_owner_openapi_reference_resolves() -> None:
     assert references
     for reference in references:
         assert _resolve(document, reference) is not None
+
+
+def test_download_token_path_schema_matches_runtime_canonical_alphabet() -> None:
+    document = _document()
+    operation = document["paths"]["/api/v1/downloads/{one_time_token}"]["get"]
+    token = next(item for item in operation["parameters"] if item["name"] == "one_time_token")
+
+    assert token["schema"] == {
+        "maxLength": 512,
+        "minLength": 32,
+        "pattern": "^[A-Za-z0-9_-]+$",
+        "title": "One Time Token",
+        "type": "string",
+    }
 
 
 def test_owner_openapi_output_is_deterministic_and_mapping_only() -> None:

@@ -114,9 +114,7 @@ def load_admin_static_bundle(root: Path) -> AdminStaticBundle:
             or stat.S_IMODE(root_before.st_mode) & 0o022
         ):
             raise PermissionError
-        entries = sorted(absolute.rglob("*"), key=lambda item: item.as_posix())
-        if len(entries) > _MAX_STATIC_FILES * 2:
-            raise PermissionError
+        entries = _bounded_static_entries(absolute)
         assets: dict[str, StaticAsset] = {}
         directories: dict[Path, tuple[int, int, int, int, int, int, int]] = {
             absolute: _file_identity(root_before)
@@ -147,6 +145,34 @@ def load_admin_static_bundle(root: Path) -> AdminStaticBundle:
         return AdminStaticBundle(assets)
     except (OSError, TypeError, ValueError, PermissionError):
         raise PermissionError("unsafe admin static bundle") from None
+
+
+def _bounded_static_entries(root: Path) -> list[Path]:
+    entries: list[Path] = []
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        before = os.lstat(directory)
+        if (
+            not stat.S_ISDIR(before.st_mode)
+            or stat.S_ISLNK(before.st_mode)
+            or before.st_uid != os.geteuid()
+            or stat.S_IMODE(before.st_mode) & 0o022
+        ):
+            raise PermissionError
+        with os.scandir(directory) as scanned:
+            for candidate in scanned:
+                path = directory / candidate.name
+                _validate_static_path(path.relative_to(root).as_posix())
+                entries.append(path)
+                if len(entries) > _MAX_STATIC_FILES * 2:
+                    raise PermissionError
+                if candidate.is_dir(follow_symlinks=False):
+                    pending.append(path)
+        if _file_identity(os.lstat(directory)) != _file_identity(before):
+            raise PermissionError
+    entries.sort(key=lambda item: item.as_posix())
+    return entries
 
 
 def register_owner_static_routes(app: FastAPI, bundle: AdminStaticBundle) -> None:

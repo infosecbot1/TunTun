@@ -1908,12 +1908,17 @@ paths:
         schema:
           maxLength: 512
           minLength: 32
+          pattern: ^[A-Za-z0-9_-]+$
           title: One Time Token
           type: string
       responses:
         '200':
           description: bounded no-store attachment stream
           content:
+            application/json:
+              schema:
+                type: string
+                format: binary
             application/octet-stream:
               schema:
                 type: string
@@ -16213,6 +16218,7 @@ components:
         one_time_token:
           maxLength: 512
           minLength: 32
+          pattern: ^[A-Za-z0-9_-]+$
           title: One Time Token
           type: string
         expires_in_seconds:

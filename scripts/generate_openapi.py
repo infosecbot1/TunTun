@@ -25,6 +25,7 @@ from tuntun_core.api.owner_dto_registry import (
     OwnerApiRouteTarget,
     OwnerApiRouteUnionTarget,
 )
+from tuntun_core.api.route_contract import OWNER_DOWNLOAD_MEDIA_TYPES
 
 if TYPE_CHECKING:
     from scripts.contract_generator_common import build_model_schemas, run_generator
@@ -193,7 +194,10 @@ def _response_content(target: OwnerApiRouteTarget) -> dict[str, object]:
             }
         }
     if target.kind == "attachment_stream":
-        return {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}
+        return {
+            media_type: {"schema": {"type": "string", "format": "binary"}}
+            for media_type in OWNER_DOWNLOAD_MEDIA_TYPES
+        }
     raise RuntimeError("owner response sentinel cannot carry content")
 
 

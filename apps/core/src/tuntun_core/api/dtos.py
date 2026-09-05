@@ -15,6 +15,7 @@ type StepUpRequiredAssurance = Literal[
 
 BUDGET_SOFT_LIMIT_MICROS_SGD: Final = 100_000_000
 BUDGET_HARD_LIMIT_MICROS_SGD: Final = 150_000_000
+ONE_TIME_DOWNLOAD_TOKEN_PATTERN: Final = r"^[A-Za-z0-9_-]+$"
 
 
 class OwnerApiModel(ContractModel):
@@ -69,7 +70,10 @@ class AcceptedOperationView(OwnerApiModel):
 
 
 class OneTimeDownloadView(OwnerApiModel):
-    one_time_token: Annotated[str, Field(min_length=32, max_length=512)]
+    one_time_token: Annotated[
+        str,
+        Field(min_length=32, max_length=512, pattern=ONE_TIME_DOWNLOAD_TOKEN_PATTERN),
+    ]
     expires_in_seconds: Literal[60]
 
 
@@ -92,6 +96,7 @@ __all__ = (
     "BoundMutationRequest",
     "BudgetPatchRequest",
     "DOMAIN_MUTATION_REQUEST_MODELS",
+    "ONE_TIME_DOWNLOAD_TOKEN_PATTERN",
     "OneTimeDownloadView",
     "OwnerApiModel",
     "PREEMPTIVE_PRIVACY_REQUEST_MODELS",

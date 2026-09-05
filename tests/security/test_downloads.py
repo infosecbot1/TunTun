@@ -310,6 +310,7 @@ async def test_bounded_download_stream_finishes_close_under_repeated_cancellatio
         {"content_length": -1},
         {"content_length": MAX_DOWNLOAD_BYTES + 1},
         {"media_type": "text/html"},
+        {"media_type": "application/x-tuntun-backup"},
         {"safe_ascii_name": "../escape"},
         {"chunks": object()},
     ),
