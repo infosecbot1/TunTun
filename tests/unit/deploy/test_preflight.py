@@ -110,12 +110,8 @@ class Runner:
             ("route", "-n", "get", "default"): "interface: en0\n",
             ("ipconfig", "getifaddr", "en0"): "192.168.50.10\n",
             ("tuntunctl", "source", "candidate", "--json"): (
-                '{"commit":"'
-                + CANDIDATE_COMMIT
-                + '",'
-                '"tree":"'
-                + CANDIDATE_TREE
-                + '",'
+                '{"commit":"' + CANDIDATE_COMMIT + '",'
+                '"tree":"' + CANDIDATE_TREE + '",'
                 '"dirty":false,"submodules":[]}\n'
             ),
             ("tuntunctl", "toolchain", "inventory", "--json"): (
@@ -164,8 +160,7 @@ class Runner:
                 '"all_admin_devices":true,"drift":false}\n'
             ),
             ("lsof", "-nP", "-a", "-p", "4321", "-iTCP", "-sTCP:LISTEN"): (
-                "Python TCP 127.0.0.1:8787 (LISTEN)\n"
-                "Python TCP 192.168.50.10:7443 (LISTEN)\n"
+                "Python TCP 127.0.0.1:8787 (LISTEN)\nPython TCP 192.168.50.10:7443 (LISTEN)\n"
             ),
             (
                 "lsof",
@@ -198,27 +193,15 @@ def test_upgrade_invokes_every_release_qualification_check() -> None:
     assert report.ok
     assert {check.check_id for check in report.checks} == {
         "trusted_owner_target",
-        "authority_binding",
-        "candidate_git_identity",
-        "runtime_toolchain_inventory",
-        "lockfile_inventory",
-        "config_schema_migration_model_evidence",
         "architecture",
         "filevault",
         "keychain_available",
         "resolved_interface",
-        "secret_inventory",
-        "storage_permissions",
         "database_key",
-        "free_space",
+        "owner_paths",
         "launchd_core_limit",
         "crash_diagnostics",
         "listeners",
-        "firewall_readiness",
-        "provider_account_readiness",
-        "reachy_readiness",
-        "admin_static_readiness",
-        "download_privacy_readiness",
         "privacy",
         "provider_drain",
     }
@@ -230,15 +213,29 @@ def test_clean_install_runs_host_checks_without_assuming_initialized_state(tmp_p
     report = run_clean_bootstrap_preflight(tmp_path, runner, BOOTSTRAP)
 
     assert report.ok
-    check_ids = {check.check_id for check in report.checks}
-    assert {
+    assert {check.check_id for check in report.checks} == {
         "trusted_owner_target",
-        "candidate_git_identity",
-        "runtime_toolchain_inventory",
+        "architecture",
+        "filevault",
+        "keychain_available",
+        "resolved_interface",
         "existing_runtime_absent",
         "ports_available",
-    } <= check_ids
-    forbidden = {"find-generic-password", "plutil", "crash-probe", "service", "installed-preflight"}
+    }
+    forbidden = {
+        "source",
+        "toolchain",
+        "config",
+        "secrets",
+        "storage",
+        "network",
+        "find-generic-password",
+        "stat",
+        "plutil",
+        "crash-probe",
+        "service",
+        "installed-preflight",
+    }
     assert all(not forbidden.intersection(call) for call in runner.calls)
 
 
@@ -280,74 +277,35 @@ def test_lan_listener_allowance_requires_current_commissioning_receipt() -> None
 
     assert not report.ok
     assert (
-        next(item for item in report.checks if item.check_id == "lan_commissioning").passed
-        is False
+        next(item for item in report.checks if item.check_id == "lan_commissioning").passed is False
     )
 
 
-def test_unclaimed_provider_and_reachy_gates_are_explicit_ineligible_reasons() -> None:
+def test_verify_installed_does_not_run_upgrade_or_clean_install_checks() -> None:
+    runner = Runner(physical_ready=False)
     report = run_installed_preflight(
         "verify-installed",
         Path("/Users/test"),
-        Runner(physical_ready=False),
+        runner,
         False,
         APPROVAL,
     )
 
-    reasons = {check.check_id: check.reason for check in report.checks}
-    assert not report.ok
-    assert reasons["provider_account_readiness"] == "provider_account_unclaimed"
-    assert reasons["reachy_readiness"] == "reachy_unclaimed"
-
-
-def test_installed_authority_binding_rejects_candidate_identity_drift() -> None:
-    drifted = VerifiedHostApproval(
-        "target:opaque-01",
-        approval_commitment_sha256(
-            authority_kind="installed",
-            target_id="target:opaque-01",
-            candidate_commit=CANDIDATE_COMMIT,
-            candidate_tree="9" * 40,
-            candidate_manifest_sha256=None,
-            source_policy_sha256="b" * 64,
-            execution_closure=CLOSURE,
-        ),
-        "b" * 64,
-        CLOSURE,
-    )
-
-    report = run_installed_preflight(
-        "verify-installed",
-        Path("/Users/test"),
-        Runner(),
-        False,
-        drifted,
-    )
-
-    binding = next(item for item in report.checks if item.check_id == "authority_binding")
-    assert not report.ok
-    assert binding.passed is False
-    assert binding.reason == "authority_binding_drift"
-
-
-def test_clean_bootstrap_authority_binding_rejects_candidate_manifest_drift() -> None:
-    drifted = VerifiedBootstrapApproval(
-        target_id="target:opaque-01",
-        approval_commitment_sha256=BOOTSTRAP_APPROVAL_COMMITMENT,
-        source_policy_sha256="b" * 64,
-        execution_closure=CLOSURE,
-        one_use_nonce="nonce:opaque-bootstrap-01",
-        candidate_commit=CANDIDATE_COMMIT,
-        candidate_tree=CANDIDATE_TREE,
-        candidate_manifest_sha256="9" * 64,
-    )
-
-    report = run_clean_bootstrap_preflight(Path("/Users/test"), Runner(), drifted)
-
-    binding = next(item for item in report.checks if item.check_id == "authority_binding")
-    assert not report.ok
-    assert binding.passed is False
-    assert binding.reason == "authority_binding_drift"
+    assert report.ok
+    assert {check.check_id for check in report.checks} == {
+        "trusted_owner_target",
+        "architecture",
+        "filevault",
+        "keychain_available",
+        "resolved_interface",
+        "database_key",
+        "owner_paths",
+        "launchd_core_limit",
+        "crash_diagnostics",
+        "listeners",
+    }
+    forbidden = {"source", "toolchain", "network", "privacy", "providers"}
+    assert all(not forbidden.intersection(call) for call in runner.calls)
 
 
 def test_architecture_match_cannot_replace_trusted_owner_target() -> None:

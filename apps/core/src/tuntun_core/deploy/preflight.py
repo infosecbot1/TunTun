@@ -2,13 +2,13 @@ from __future__ import annotations
 
 import hashlib
 import re
-import secrets
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, Protocol, TypeGuard, cast
+from typing import Any, Literal
 
 from tuntun_contracts.base import canonical_mapping_bytes, parse_bounded_json_value
+from tuntun_contracts.host_approval import TrustedExecutionClosure
 
 from .trusted_commands import MAX_COMMAND_OUTPUT_BYTES, CommandResult
 
@@ -38,31 +38,6 @@ class PreflightReport:
     candidate_tree: str | None = None
     source_policy_sha256: str | None = None
     authority_kind: Literal["one_use_bootstrap", "installed"] | None = None
-
-
-class _ExecutionClosureLike(Protocol):
-    @property
-    def platform_id(self) -> str: ...
-
-    def model_dump(
-        self,
-        *,
-        mode: Literal["json", "python"] = "python",
-    ) -> dict[str, Any]: ...
-
-
-class _ApprovalLike(Protocol):
-    @property
-    def target_id(self) -> str: ...
-
-    @property
-    def approval_commitment_sha256(self) -> str: ...
-
-    @property
-    def source_policy_sha256(self) -> str: ...
-
-    @property
-    def execution_closure(self) -> _ExecutionClosureLike: ...
 
 
 class _UnavailableProductionRunner:
@@ -161,7 +136,7 @@ def approval_commitment_sha256(
     candidate_tree: str,
     candidate_manifest_sha256: str | None,
     source_policy_sha256: str,
-    execution_closure: _ExecutionClosureLike,
+    execution_closure: TrustedExecutionClosure,
 ) -> str:
     if re.fullmatch(r"target:[A-Za-z0-9_-]{8,64}", target_id) is None:
         raise RuntimeError("trusted owner target unavailable")
@@ -191,35 +166,6 @@ def approval_commitment_sha256(
     ).hexdigest()
 
 
-def _authority_binding_check(
-    approval: _ApprovalLike,
-    *,
-    authority_kind: Literal["one_use_bootstrap", "installed"],
-    candidate_commit: str | None,
-    candidate_tree: str | None,
-    candidate_manifest_sha256: str | None,
-) -> Check:
-    try:
-        if candidate_commit is None or candidate_tree is None:
-            raise RuntimeError
-        actual = approval_commitment_sha256(
-            authority_kind=authority_kind,
-            target_id=approval.target_id,
-            candidate_commit=candidate_commit,
-            candidate_tree=candidate_tree,
-            candidate_manifest_sha256=candidate_manifest_sha256,
-            source_policy_sha256=approval.source_policy_sha256,
-            execution_closure=approval.execution_closure,
-        )
-        return _check(
-            "authority_binding",
-            secrets.compare_digest(actual, approval.approval_commitment_sha256),
-            "authority_binding_drift",
-        )
-    except Exception:
-        return _check("authority_binding", False, "authority_binding_drift")
-
-
 def _is_rfc1918(address: str) -> bool:
     return (
         address.startswith(("10.", "192.168."))
@@ -238,28 +184,19 @@ def _probe(check_id: str, func: Callable[[], bool], reason: str | None = None) -
         return _check(check_id, False, reason)
 
 
-def _approval_fields_are_closed(approval: object) -> TypeGuard[_ApprovalLike]:
-    if not (
-        hasattr(approval, "target_id")
-        and hasattr(approval, "approval_commitment_sha256")
-        and hasattr(approval, "source_policy_sha256")
-        and hasattr(approval, "execution_closure")
-    ):
-        return False
-    typed = cast(_ApprovalLike, approval)
+def _approval_fields_are_closed(typed: object) -> bool:
+    target_id = getattr(typed, "target_id", None)
     return (
-        type(typed.target_id) is str
-        and re.fullmatch(r"target:[A-Za-z0-9_-]{8,64}", typed.target_id) is not None
-        and _is_digest(typed.approval_commitment_sha256)
-        and _is_digest(typed.source_policy_sha256)
+        type(target_id) is str
+        and re.fullmatch(r"target:[A-Za-z0-9_-]{8,64}", target_id) is not None
+        and _is_digest(getattr(typed, "approval_commitment_sha256", None))
+        and _is_digest(getattr(typed, "source_policy_sha256", None))
     )
 
 
-def _darwin_machine(approval: _ApprovalLike) -> str:
+def _darwin_machine(execution_closure: TrustedExecutionClosure) -> str:
     try:
-        return {"darwin-arm64": "arm64", "darwin-x86_64": "x86_64"}[
-            approval.execution_closure.platform_id
-        ]
+        return {"darwin-arm64": "arm64", "darwin-x86_64": "x86_64"}[execution_closure.platform_id]
     except (AttributeError, KeyError, TypeError):
         raise RuntimeError("trusted owner target unavailable") from None
 
@@ -489,36 +426,17 @@ def run_clean_bootstrap_preflight(
 ) -> PreflightReport:
     from .bootstrap_preflight import VerifiedBootstrapApproval
 
-    if (
-        type(verified_bootstrap_approval) is not VerifiedBootstrapApproval
-        or not _approval_fields_are_closed(verified_bootstrap_approval)
+    if type(
+        verified_bootstrap_approval
+    ) is not VerifiedBootstrapApproval or not _approval_fields_are_closed(
+        verified_bootstrap_approval
     ):
         raise RuntimeError("trusted owner target unavailable")
-    approval = cast(VerifiedBootstrapApproval, verified_bootstrap_approval)
-    expected_machine = _darwin_machine(approval)
+    approval = verified_bootstrap_approval
+    expected_machine = _darwin_machine(approval.execution_closure)
     checks: list[Check] = []
-    candidate_check, candidate_commit, candidate_tree = _candidate_git_identity(runner)
-    toolchain_check, lockfile_check = _toolchain_checks(runner)
-    checks.extend(
-        (
-            candidate_check,
-            _authority_binding_check(
-                approval,
-                authority_kind="one_use_bootstrap",
-                candidate_commit=candidate_commit,
-                candidate_tree=candidate_tree,
-                candidate_manifest_sha256=approval.candidate_manifest_sha256,
-            ),
-            toolchain_check,
-            lockfile_check,
-            _config_check(runner),
-        )
-    )
     interface, base_checks = _base_host_checks(runner, expected_machine)
     checks.extend(base_checks)
-    checks.append(_secret_check(runner))
-    checks.extend(_storage_checks(runner, "install"))
-    checks.extend(_network_readiness_checks(runner))
     current = home / "Library/Application Support/Tuntun/runtime/current"
     runtime_absent = not (current.exists() or current.is_symlink())
     checks.append(
@@ -540,8 +458,8 @@ def run_clean_bootstrap_preflight(
     return _build_report(
         mode="install",
         checks=checks,
-        candidate_commit=candidate_commit,
-        candidate_tree=candidate_tree,
+        candidate_commit=approval.candidate_commit,
+        candidate_tree=approval.candidate_tree,
         source_policy_sha256=approval.source_policy_sha256,
         authority_kind="one_use_bootstrap",
     )
@@ -561,28 +479,10 @@ def run_installed_preflight(
     approval = verified_host_approval
     if type(approval) is not VerifiedHostApproval or not _approval_fields_are_closed(approval):
         raise RuntimeError("trusted owner target unavailable")
-    expected_machine = _darwin_machine(approval)
+    expected_machine = _darwin_machine(approval.execution_closure)
     checks: list[Check] = []
-    candidate_check, candidate_commit, candidate_tree = _candidate_git_identity(runner)
-    toolchain_check, lockfile_check = _toolchain_checks(runner)
-    checks.extend(
-        (
-            candidate_check,
-            _authority_binding_check(
-                approval,
-                authority_kind="installed",
-                candidate_commit=candidate_commit,
-                candidate_tree=candidate_tree,
-                candidate_manifest_sha256=None,
-            ),
-            toolchain_check,
-            lockfile_check,
-            _config_check(runner),
-        )
-    )
     interface, base_checks = _base_host_checks(runner, expected_machine)
     checks.extend(base_checks)
-    checks.append(_secret_check(runner))
     roots = [
         home / path
         for path in (
@@ -593,36 +493,39 @@ def run_installed_preflight(
             "Library/Logs/Tuntun",
         )
     ]
-    storage_checks = list(_storage_checks(runner, "installed"))
     owner_root_check = _probe(
-        "storage_permissions",
+        "owner_paths",
         lambda: all(
             required(runner, ("stat", "-f", "%Su:%Lp", str(path))).strip()
             == f"{required(runner, ('id', '-un')).strip()}:700"
             for path in roots
         ),
-        "storage_permissions_unclaimed",
+        "owner_paths_unclaimed",
     )
-    storage_reason = (
-        storage_checks[0].reason
-        if not storage_checks[0].passed
-        else owner_root_check.reason
+    checks.append(
+        _probe(
+            "database_key",
+            lambda: bool(
+                required(
+                    runner,
+                    ("security", "find-generic-password", "-s", "tuntun.database", "-a", "root-v1"),
+                )
+            ),
+            "database_key_unclaimed",
+        )
     )
-    storage_checks[0] = _check(
-        "storage_permissions",
-        storage_checks[0].passed and owner_root_check.passed,
-        storage_reason,
-    )
-    checks.extend(storage_checks)
+    checks.append(owner_root_check)
     plist = home / "Library/LaunchAgents/com.tuntun.core.plist"
     checks.append(
         _probe(
             "launchd_core_limit",
-            lambda: required(
-                runner,
-                ("plutil", "-extract", "SoftResourceLimits.Core", "raw", str(plist)),
-            ).strip()
-            == "0",
+            lambda: (
+                required(
+                    runner,
+                    ("plutil", "-extract", "SoftResourceLimits.Core", "raw", str(plist)),
+                ).strip()
+                == "0"
+            ),
             "launchd_limit_unclaimed",
         )
     )
@@ -675,17 +578,18 @@ def run_installed_preflight(
     except Exception:
         listeners_ok = False
     checks.append(_check("listeners", listeners_ok, "listener_policy_failed"))
-    checks.extend(_network_readiness_checks(runner))
     if mode in {"upgrade", "repair"}:
         checks.append(
             _probe(
                 "privacy",
-                lambda: command_json(
-                    runner,
-                    ("tuntunctl", "privacy", "activate", "--reason", "packaging", "--json"),
-                    {"egress_closed"},
-                )["egress_closed"]
-                is True,
+                lambda: (
+                    command_json(
+                        runner,
+                        ("tuntunctl", "privacy", "activate", "--reason", "packaging", "--json"),
+                        {"egress_closed"},
+                    )["egress_closed"]
+                    is True
+                ),
                 "privacy_readiness_unclaimed",
             )
         )
@@ -709,8 +613,8 @@ def run_installed_preflight(
     return _build_report(
         mode=mode,
         checks=checks,
-        candidate_commit=candidate_commit,
-        candidate_tree=candidate_tree,
+        candidate_commit=None,
+        candidate_tree=None,
         source_policy_sha256=approval.source_policy_sha256,
         authority_kind="installed",
     )

@@ -1,5 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tuntun.local/schemas/evidence/preflight-runtime-manifest.schema.json",
   "$defs": {
     "LinkedLibraryRecordV1": {
       "additionalProperties": false,

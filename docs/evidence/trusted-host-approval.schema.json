@@ -1,5 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tuntun.local/schemas/evidence/trusted-host-approval.schema.json",
   "$defs": {
     "DarwinTrustedExecutionClosure": {
       "additionalProperties": false,

@@ -1,16 +1,17 @@
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import os
-import shutil
+import selectors
+import signal
 import stat
-import subprocess
 import sys
-import tempfile
+import time
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Never, cast
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,15 +33,12 @@ class ExecutableHandle:
     _ctime_ns: int
     _sha256: str
 
-    def revalidate(self) -> None:
+    def revalidate(self, *, require_named_identity: bool = True) -> None:
         try:
             held = os.fstat(self._fd)
-            metadata = os.stat(self._path, follow_symlinks=False)
         except OSError:
             raise RuntimeError("trusted executable unavailable") from None
-        if not stat.S_ISREG(held.st_mode) or not stat.S_ISREG(metadata.st_mode):
-            raise RuntimeError("trusted executable unavailable")
-        if (held.st_dev, held.st_ino) != (metadata.st_dev, metadata.st_ino):
+        if not stat.S_ISREG(held.st_mode):
             raise RuntimeError("trusted executable unavailable")
         current = (
             held.st_dev,
@@ -60,18 +58,45 @@ class ExecutableHandle:
         )
         if current != expected or _sha256_fd(self._fd) != self._sha256:
             raise RuntimeError("trusted executable unavailable")
+        if not require_named_identity:
+            return
+        try:
+            metadata = os.stat(self._path, follow_symlinks=False)
+        except OSError:
+            raise RuntimeError("trusted executable unavailable") from None
+        if not stat.S_ISREG(metadata.st_mode) or (held.st_dev, held.st_ino) != (
+            metadata.st_dev,
+            metadata.st_ino,
+        ):
+            raise RuntimeError("trusted executable unavailable")
 
     def close(self) -> None:
         with suppress(OSError):
             os.close(self._fd)
 
 
-@dataclass(frozen=True, slots=True)
+_PREPARED_AUTHORITY = object()
+
+
 class PreparedCommand:
-    _executable: ExecutableHandle
-    _argv: tuple[str, ...]
-    _runtime: Any
-    _source_policy_sha256: str
+    __slots__ = ("_argv", "_executable", "_runtime", "_source_policy_sha256", "_token")
+
+    def __init__(
+        self,
+        *,
+        executable: ExecutableHandle,
+        argv: tuple[str, ...],
+        runtime: object,
+        source_policy_sha256: str,
+        _authority: object,
+    ) -> None:
+        if _authority is not _PREPARED_AUTHORITY:
+            raise TypeError("PreparedCommand is registry-created only")
+        self._executable = executable
+        self._argv = argv
+        self._runtime = runtime
+        self._source_policy_sha256 = source_policy_sha256
+        self._token = os.urandom(32)
 
 
 def _sha256_fd(fd: int) -> str:
@@ -95,16 +120,7 @@ def _sha256_fd(fd: int) -> str:
     return digest.hexdigest()
 
 
-def _descriptor_exec_path(fd: int) -> str:
-    if sys.platform.startswith("linux"):
-        candidate = f"/proc/self/fd/{fd}"
-        if Path(candidate).exists():
-            return candidate
-    raise RuntimeError("trusted executable unavailable")
-
-
 def _read_prefix(fd: int, size: int) -> bytes:
-    offset = 0
     try:
         offset = os.lseek(fd, 0, os.SEEK_CUR)
         os.lseek(fd, 0, os.SEEK_SET)
@@ -114,59 +130,6 @@ def _read_prefix(fd: int, size: int) -> bytes:
     finally:
         with suppress(OSError):
             os.lseek(fd, offset, os.SEEK_SET)
-
-
-@dataclass(frozen=True, slots=True)
-class _ExecutionTarget:
-    argv0: str
-    pass_fds: tuple[int, ...]
-    cleanup_root: Path | None
-
-
-def _sealed_copy_target(handle: ExecutableHandle) -> _ExecutionTarget:
-    base = Path("/private/tmp") if sys.platform == "darwin" else Path("/tmp")
-    root = Path(tempfile.mkdtemp(prefix="tuntun-preflight-exec-", dir=base))
-    try:
-        root.chmod(0o700)
-        copied = root / "exec"
-        try:
-            os.lseek(handle._fd, 0, os.SEEK_SET)
-            with copied.open("xb") as target:
-                while True:
-                    chunk = os.read(handle._fd, 1024 * 1024)
-                    if not chunk:
-                        break
-                    target.write(chunk)
-        finally:
-            with suppress(OSError):
-                os.lseek(handle._fd, 0, os.SEEK_SET)
-        copied.chmod(handle._mode)
-        copied_metadata = os.stat(copied, follow_symlinks=False)
-        copied_fd = os.open(copied, os.O_RDONLY | os.O_CLOEXEC)
-        try:
-            copied_sha256 = _sha256_fd(copied_fd)
-        finally:
-            os.close(copied_fd)
-        if (
-            not stat.S_ISREG(copied_metadata.st_mode)
-            or stat.S_IMODE(copied_metadata.st_mode) != handle._mode
-            or copied_metadata.st_size != handle._size
-            or copied_sha256 != handle._sha256
-        ):
-            raise RuntimeError("trusted executable unavailable")
-        return _ExecutionTarget(str(copied), (), root)
-    except BaseException:
-        shutil.rmtree(root, ignore_errors=True)
-        raise
-
-
-def _execution_target(handle: ExecutableHandle) -> _ExecutionTarget:
-    try:
-        return _ExecutionTarget(_descriptor_exec_path(handle._fd), (handle._fd,), None)
-    except RuntimeError:
-        if sys.platform == "darwin" and _read_prefix(handle._fd, 2) != b"#!":
-            return _ExecutionTarget(str(handle._path), (), None)
-        return _sealed_copy_target(handle)
 
 
 def open_executable_handle(path: Path) -> ExecutableHandle:
@@ -209,7 +172,7 @@ def prepare_verified_command(
     *,
     executable: ExecutableHandle,
     argv: tuple[str, ...],
-    runtime: Any,
+    runtime: object,
     source_policy_sha256: str,
 ) -> PreparedCommand:
     if type(executable) is not ExecutableHandle:
@@ -225,7 +188,197 @@ def prepare_verified_command(
     ):
         raise RuntimeError("trusted executable unavailable")
     executable.revalidate()
-    return PreparedCommand(executable, argv, runtime, source_policy_sha256)
+    return PreparedCommand(
+        executable=executable,
+        argv=argv,
+        runtime=runtime,
+        source_policy_sha256=source_policy_sha256,
+        _authority=_PREPARED_AUTHORITY,
+    )
+
+
+def _pipe() -> tuple[int, int]:
+    if hasattr(os, "pipe2"):
+        return cast(tuple[int, int], os.pipe2(os.O_CLOEXEC))
+    read_fd, write_fd = os.pipe()
+    os.set_inheritable(read_fd, False)
+    os.set_inheritable(write_fd, False)
+    return read_fd, write_fd
+
+
+def _returncode_from_status(status: int) -> int:
+    if os.WIFEXITED(status):
+        return os.WEXITSTATUS(status)
+    if os.WIFSIGNALED(status):
+        return -os.WTERMSIG(status)
+    return 70
+
+
+def _waitpid_deadline(pid: int, deadline: float) -> int | None:
+    if pid <= 0:
+        return None
+    while time.monotonic() < deadline:
+        waited, status = os.waitpid(pid, os.WNOHANG)
+        if waited == pid:
+            return _returncode_from_status(status)
+        time.sleep(0.01)
+    return None
+
+
+def _terminate_child_group(pid: int) -> None:
+    if pid <= 0:
+        return
+    for selected_signal, seconds in ((signal.SIGTERM, 1.0), (signal.SIGKILL, 1.0)):
+        with suppress(ProcessLookupError):
+            os.killpg(pid, selected_signal)
+        result = _waitpid_deadline(pid, time.monotonic() + seconds)
+        if result is not None:
+            return
+    with suppress(ProcessLookupError):
+        os.kill(pid, signal.SIGKILL)
+    with suppress(ChildProcessError):
+        os.waitpid(pid, 0)
+
+
+def _collect_child(
+    *,
+    pid: int,
+    stdout_fd: int,
+    stderr_fd: int,
+    output_limit: int,
+    timeout_seconds: int,
+) -> CommandResult:
+    captured = {"stdout": bytearray(), "stderr": bytearray()}
+    returncode: int | None = None
+    deadline = time.monotonic() + timeout_seconds
+    try:
+        with selectors.DefaultSelector() as selector:
+            for fd, name in ((stdout_fd, "stdout"), (stderr_fd, "stderr")):
+                os.set_blocking(fd, False)
+                selector.register(fd, selectors.EVENT_READ, name)
+            while selector.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    _terminate_child_group(pid)
+                    raise TimeoutError("preflight command timeout")
+                for key, _event in selector.select(min(remaining, 0.1)):
+                    try:
+                        chunk = os.read(key.fd, 16_384)
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        selector.unregister(key.fd)
+                        os.close(key.fd)
+                        continue
+                    captured[key.data].extend(chunk)
+                    if len(captured["stdout"]) + len(captured["stderr"]) > output_limit:
+                        _terminate_child_group(pid)
+                        raise RuntimeError("preflight command output too large")
+                if returncode is None:
+                    with suppress(ChildProcessError):
+                        waited, status = os.waitpid(pid, os.WNOHANG)
+                        if waited == pid:
+                            returncode = _returncode_from_status(status)
+            if returncode is None:
+                while time.monotonic() < deadline:
+                    with suppress(ChildProcessError):
+                        waited, status = os.waitpid(pid, os.WNOHANG)
+                        if waited == pid:
+                            returncode = _returncode_from_status(status)
+                            break
+                    time.sleep(0.01)
+                if returncode is None:
+                    _terminate_child_group(pid)
+                    raise TimeoutError("preflight command timeout")
+        return CommandResult(
+            returncode,
+            captured["stdout"].decode("utf-8", "strict"),
+            captured["stderr"].decode("utf-8", "strict"),
+        )
+    except UnicodeDecodeError as error:
+        _terminate_child_group(pid)
+        raise RuntimeError("preflight command output not utf-8") from error
+    finally:
+        for fd in (stdout_fd, stderr_fd):
+            with suppress(OSError):
+                os.close(fd)
+
+
+def _execveat_child(fd: int, argv: tuple[str, ...], environment: dict[str, str]) -> Never:
+    syscall_numbers = {"x86_64": 322, "aarch64": 281}
+    syscall_number = syscall_numbers.get(os.uname().machine)
+    if syscall_number is None:
+        os._exit(126)
+    if _read_prefix(fd, 2) == b"#!":
+        os.set_inheritable(fd, True)
+    argv_bytes = [item.encode("utf-8") for item in argv]
+    env_bytes = [f"{key}={value}".encode() for key, value in environment.items()]
+    argv_array = (ctypes.c_char_p * (len(argv_bytes) + 1))()
+    env_array = (ctypes.c_char_p * (len(env_bytes) + 1))()
+    for index, item in enumerate(argv_bytes):
+        argv_array[index] = item
+    for index, item in enumerate(env_bytes):
+        env_array[index] = item
+    libc = ctypes.CDLL(None, use_errno=True)
+    result = libc.syscall(
+        ctypes.c_long(syscall_number),
+        ctypes.c_int(fd),
+        ctypes.c_char_p(b""),
+        ctypes.byref(argv_array),
+        ctypes.byref(env_array),
+        ctypes.c_int(0x1000),
+    )
+    if result != 0:
+        os._exit(126)
+    os._exit(127)
+
+
+def _path_exec_child(path: Path, argv: tuple[str, ...], environment: dict[str, str]) -> Never:
+    try:
+        os.execve(path, argv, environment)
+    except OSError:
+        os._exit(126)
+
+
+def _spawn_child(
+    *,
+    prepared: PreparedCommand,
+    environment: dict[str, str],
+    output_limit: int,
+    timeout_seconds: int,
+    use_descriptor_exec: bool,
+) -> CommandResult:
+    stdout_read, stdout_write = _pipe()
+    stderr_read, stderr_write = _pipe()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            with suppress(OSError):
+                os.setpgid(0, 0)
+            os.dup2(stdout_write, 1)
+            os.dup2(stderr_write, 2)
+            for fd in (stdout_read, stdout_write, stderr_read, stderr_write):
+                with suppress(OSError):
+                    if fd not in {1, 2}:
+                        os.close(fd)
+            if use_descriptor_exec:
+                _execveat_child(prepared._executable._fd, prepared._argv, environment)
+            _path_exec_child(prepared._executable._path, prepared._argv, environment)
+        except BaseException:
+            os._exit(126)
+    os.close(stdout_write)
+    os.close(stderr_write)
+    try:
+        return _collect_child(
+            pid=pid,
+            stdout_fd=stdout_read,
+            stderr_fd=stderr_read,
+            output_limit=output_limit,
+            timeout_seconds=timeout_seconds,
+        )
+    except BaseException:
+        _terminate_child_group(pid)
+        raise
 
 
 def spawn_verified(
@@ -238,43 +391,28 @@ def spawn_verified(
     if type(prepared) is not PreparedCommand:
         raise RuntimeError("trusted executable unavailable")
     if type(environment) is not dict or any(
-        type(k) is not str or type(v) is not str for k, v in environment.items()
+        type(key) is not str or type(value) is not str or "\x00" in key + value
+        for key, value in environment.items()
     ):
         raise RuntimeError("trusted executable unavailable")
     if type(output_limit) is not int or not 1 <= output_limit <= 1_048_576:
         raise RuntimeError("trusted executable unavailable")
     if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 300:
         raise RuntimeError("trusted executable unavailable")
-    target: _ExecutionTarget | None = None
+    descriptor_exec = sys.platform.startswith("linux")
     try:
-        prepared._executable.revalidate()
-        target = _execution_target(prepared._executable)
-        try:
-            completed = subprocess.run(
-                [target.argv0, *prepared._argv[1:]],
-                check=False,
-                capture_output=True,
-                env=environment,
-                pass_fds=target.pass_fds,
-                close_fds=True,
-                timeout=timeout_seconds,
-            )
-        except subprocess.TimeoutExpired as error:
-            raise TimeoutError("preflight command timeout") from error
-        if len(completed.stdout) + len(completed.stderr) > output_limit:
-            raise RuntimeError("preflight command output too large")
-        try:
-            stdout = completed.stdout.decode("utf-8", "strict")
-            stderr = completed.stderr.decode("utf-8", "strict")
-        except UnicodeDecodeError as error:
-            raise RuntimeError("preflight command output not utf-8") from error
-        prepared._executable.revalidate()
-        return CommandResult(completed.returncode, stdout, stderr)
+        prepared._executable.revalidate(require_named_identity=not descriptor_exec)
+        result = _spawn_child(
+            prepared=prepared,
+            environment=environment,
+            output_limit=output_limit,
+            timeout_seconds=timeout_seconds,
+            use_descriptor_exec=descriptor_exec,
+        )
+        prepared._executable.revalidate(require_named_identity=not descriptor_exec)
+        return result
     finally:
-        if target is not None and target.cleanup_root is not None:
-            shutil.rmtree(target.cleanup_root, ignore_errors=True)
-        if type(prepared._executable) is ExecutableHandle:
-            prepared._executable.close()
+        prepared._executable.close()
 
 
 __all__ = (

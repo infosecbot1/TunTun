@@ -120,12 +120,15 @@ def test_preflight_runtime_manifest_is_closed_sorted_and_schema_valid() -> None:
     Draft202012Validator(schema, format_checker=Draft202012Validator.FORMAT_CHECKER).validate(
         manifest.model_dump(mode="json")
     )
-    assert parse_contract_json(
-        PreflightRuntimeManifestV1,
-        canonical_bytes(manifest),
-        max_bytes=262_144,
-        require_canonical=True,
-    ) == manifest
+    assert (
+        parse_contract_json(
+            PreflightRuntimeManifestV1,
+            canonical_bytes(manifest),
+            max_bytes=262_144,
+            require_canonical=True,
+        )
+        == manifest
+    )
 
 
 @pytest.mark.parametrize(
@@ -193,6 +196,9 @@ def test_source_policy_artifact_is_canonical_and_platform_exact() -> None:
         "darwin-x86_64": DARWIN_COMMANDS,
         "linux-x86_64": LINUX_COMMANDS,
     }
+    assert schema["$id"] == (
+        "https://tuntun.local/schemas/security/phase1-preflight-source-policy.schema.json"
+    )
 
 
 @pytest.mark.parametrize(
@@ -211,3 +217,30 @@ def test_source_policy_rejects_missing_extra_relative_or_wrong_entrypoint(mutati
         policy["entrypoint_module"] = "tuntun_core.debug"
     with pytest.raises(ValidationError):
         PreflightSourcePolicyV1(**policy)
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    ("extra_environment_key", "extra_command", "missing_platform", "wrong_command_path"),
+)
+def test_checked_in_source_policy_schema_rejects_non_exact_policy_json(
+    mutation: str,
+) -> None:
+    schema = json.loads(
+        Path("security/schemas/phase1-preflight-source-policy.schema.json").read_text()
+    )
+    policy = json.loads(Path("security/phase1-preflight-source-policy-v1.json").read_text())
+    if mutation == "extra_environment_key":
+        policy["environment"]["PYTHONPATH"] = "/tmp/attacker"
+    elif mutation == "extra_command":
+        policy["platform_fixed_system_executables"]["linux-x86_64"]["curl"] = "/usr/bin/curl"
+    elif mutation == "missing_platform":
+        policy["platform_fixed_system_executables"].pop("darwin-x86_64")
+    else:
+        policy["platform_fixed_system_executables"]["darwin-arm64"]["route"] = "/usr/bin/route"
+
+    validator = Draft202012Validator(
+        schema,
+        format_checker=Draft202012Validator.FORMAT_CHECKER,
+    )
+    assert list(validator.iter_errors(policy))

@@ -8,7 +8,6 @@ import stat
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Protocol
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
@@ -46,10 +45,6 @@ class VerifiedHostApproval:
     approval_commitment_sha256: str
     source_policy_sha256: str
     execution_closure: TrustedExecutionClosure
-
-
-class TargetKeySampler(Protocol):
-    def sample(self, challenge: bytes) -> TargetKeySample: ...
 
 
 def _read_fd(fd: int, expected_size: int, max_bytes: int) -> bytes:
@@ -95,8 +90,10 @@ def read_owner_only_nofollow_bounded(path: Path, max_bytes: int) -> bytes:
             after = os.fstat(fd)
             named_after = os.stat(absolute.name, dir_fd=parent.fd, follow_symlinks=False)
             parent.revalidate()
+
             def stable(row: os.stat_result) -> tuple[int, int, int, int, int]:
                 return (row.st_dev, row.st_ino, row.st_size, row.st_mtime_ns, row.st_ctime_ns)
+
             if stable(before) != stable(after) or stable(after) != stable(named_after):
                 raise PermissionError("unsafe trusted authority file")
             return raw
@@ -142,7 +139,7 @@ class SignedTrustedHostApprovalVerifier:
         pinned_owner_public_key: Ed25519PublicKey,
         expected_owner_key_id: str,
         expected_generation: int,
-        target_sampler: TargetKeySampler,
+        target_sampler: MacOSTargetKeySampler,
         now: object,
         random_bytes: object,
     ) -> None:
@@ -218,12 +215,11 @@ def production_installed_approval(
     *,
     mode: str,
     home: Path,
-    authority_path: Path | None = None,
     container: object | None = None,
 ) -> VerifiedHostApproval:
     if mode not in {"verify-installed", "upgrade", "repair"}:
         raise ValueError("invalid installed mode")
-    path = authority_path if authority_path is not None else home / AUTHORITY_RELATIVE_PATH
+    path = home / AUTHORITY_RELATIVE_PATH
     try:
         envelope = SignedTrustedHostApprovalVerifier.load_envelope(path)
         if container is None:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import platform
+from hashlib import sha256
 from importlib import resources
 from pathlib import Path
 
@@ -55,8 +56,25 @@ def test_two_builds_are_identical_and_materialized_runtime_is_descriptor_checked
         assert first.platform_id == platform_id
         assert registry.command_names == tuple(sorted(PLATFORM_FIXED_EXECUTABLES[platform_id]))
         assert CommandRunner(registry).run(("uname", "-m")).returncode == 0
+        imports = CommandRunner(registry).run(
+            ("tuntunctl", "diagnostics", "runtime-imports", "--json")
+        )
     finally:
         registry.close()
+    assert imports.returncode == 0
+    probe = json.loads(imports.stdout)
+    assert set(probe["imported"]) == {
+        "pydantic",
+        "pydantic_core._pydantic_core",
+        "cryptography",
+        "cryptography.hazmat.bindings._rust",
+    }
+    runtime_root = runtime.root.resolve()
+    assert all(Path(path).resolve().is_relative_to(runtime_root) for path in probe["module_paths"])
+    assert all(
+        Path(path).resolve().is_relative_to(runtime_root) for path in probe["native_module_paths"]
+    )
+    assert all(Path(path).resolve().is_relative_to(runtime_root) for path in probe["sys_path"])
 
 
 @pytest.mark.parametrize(
@@ -170,6 +188,26 @@ def test_preflight_package_resources_match_ceremony_sources() -> None:
     }
 
     for package_relative, source_relative in pairs.items():
-        assert package_root.joinpath(package_relative).read_bytes() == (
-            repository_root / source_relative
-        ).read_bytes()
+        assert (
+            package_root.joinpath(package_relative).read_bytes()
+            == (repository_root / source_relative).read_bytes()
+        )
+
+
+def test_runtime_builder_rejects_source_policy_digest_mismatch(
+    tmp_path: Path,
+) -> None:
+    source_policy = json.loads(Path("security/phase1-preflight-source-policy-v1.json").read_text())
+    source_policy["native_spawn_source_sha256"] = sha256(b"not current spawn source").hexdigest()
+    policy_path = tmp_path / "policy.json"
+    policy_path.write_text(json.dumps(source_policy, sort_keys=True, separators=(",", ":")))
+
+    with pytest.raises(RuntimeError, match="^trusted runtime unavailable$"):
+        build_preflight_runtime(
+            LockedRuntimeInput(
+                platform_id=CI_PLATFORM_IDS[(platform.system(), platform.machine())],
+                source_commit="1" * 40,
+                source_policy_path=policy_path,
+            ),
+            tmp_path / "out",
+        )

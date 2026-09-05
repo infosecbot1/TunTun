@@ -449,17 +449,10 @@ class TrustedCommandRegistry:
         else:
             raise RuntimeError("trusted executable unavailable")
         self._revalidate()
-        if type(executable) is not native_spawn.ExecutableHandle:
-            return PreparedCommand(
-                executable,
-                tuple(child_argv),
-                self._held.native_runtime_handle(),
-                self._held.policy_sha256,
-            )
         return native_spawn.prepare_verified_command(
             executable=executable,
             argv=tuple(child_argv),
-            runtime=self._held.native_runtime_handle(),
+            runtime=self._held,
             source_policy_sha256=self._held.policy_sha256,
         )
 

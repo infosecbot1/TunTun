@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import platform
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Literal
 
@@ -56,6 +57,7 @@ class Held:
     def __init__(
         self,
         expected: DarwinTrustedExecutionClosure | LinuxTrustedExecutionClosure,
+        executable_path: Path,
     ) -> None:
         self.expected = expected.model_dump()
         self.manifest = SimpleNamespace(
@@ -68,6 +70,7 @@ class Held:
         self.policy_sha256 = "b" * 64
         self.release_root = object()
         self.manifest_path = object()
+        self._executable_path = executable_path
         self.close_calls = 0
         self.revalidations = 0
 
@@ -78,11 +81,13 @@ class Held:
         self.revalidations += 1
         return True
 
-    def open_python_handle(self) -> str:
-        return "/retained/runtime/python"
+    def open_python_handle(self) -> trusted_commands.native_spawn.ExecutableHandle:
+        return trusted_commands.native_spawn.open_executable_handle(self._executable_path)
 
-    def open_system_handle(self, name: str) -> str:
-        return EXPECTED_PLATFORM_COMMANDS[self.manifest.platform_id][name]
+    def open_system_handle(self, name: str) -> trusted_commands.native_spawn.ExecutableHandle:
+        if name not in EXPECTED_PLATFORM_COMMANDS[self.manifest.platform_id]:
+            raise RuntimeError("trusted executable unavailable")
+        return trusted_commands.native_spawn.open_executable_handle(self._executable_path)
 
     def native_runtime_handle(self) -> object:
         return object()
@@ -131,6 +136,13 @@ def _closure(
     )
 
 
+def _test_executable(tmp_path: Path) -> Path:
+    executable = tmp_path / "trusted-command.sh"
+    executable.write_text("#!/bin/sh\nprintf ok\\n")
+    executable.chmod(0o755)
+    return executable
+
+
 def test_platform_command_inventory_is_fixed_and_platform_specific() -> None:
     assert {
         platform_id: {name: str(path) for name, path in commands.items()}
@@ -140,9 +152,10 @@ def test_platform_command_inventory_is_fixed_and_platform_specific() -> None:
 
 def test_path_env_pythonpath_and_shims_cannot_redirect_commands(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     expected = _closure()
-    held = Held(expected)
+    held = Held(expected, _test_executable(tmp_path))
     monkeypatch.setattr(trusted_commands, "open_runtime_closure", lambda *args, **kwargs: held)
     registry = TrustedCommandRegistry.open(
         expected,
@@ -183,9 +196,10 @@ def test_path_env_pythonpath_and_shims_cannot_redirect_commands(
 def test_registry_and_runner_fail_closed_before_spawn(
     failure: str,
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     expected = _closure()
-    held = Held(expected)
+    held = Held(expected, _test_executable(tmp_path))
     if failure == "post_open_swap":
         held.revalidate_every_identity_and_digest = lambda: False  # type: ignore[method-assign]
     monkeypatch.setattr(trusted_commands, "open_runtime_closure", lambda *args, **kwargs: held)
@@ -215,12 +229,15 @@ def test_registry_and_runner_fail_closed_before_spawn(
         assert held.close_calls == 1
 
 
-def test_unknown_command_never_reaches_spawn(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_unknown_command_never_reaches_spawn(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
     expected = _closure()
     monkeypatch.setattr(
         trusted_commands,
         "open_runtime_closure",
-        lambda *args, **kwargs: Held(expected),
+        lambda *args, **kwargs: Held(expected, _test_executable(tmp_path)),
     )
     registry = TrustedCommandRegistry.open(
         expected,

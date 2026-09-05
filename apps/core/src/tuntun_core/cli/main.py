@@ -5,6 +5,7 @@ from tuntun_core.cli.commands.reachy import reachy_app
 from tuntun_core.cli.commands.simulate import simulate
 from tuntun_core.cli.commands.storage_probe import storage_app
 from tuntun_core.cli.commands.talk import talk
+from tuntun_core.release_identity import RELEASE_CANDIDATE_VERSION
 
 app = typer.Typer(no_args_is_help=True)
 
@@ -17,7 +18,7 @@ def main() -> None:
 @app.command()
 def version() -> None:
     """Print the application version without reading configuration or secrets."""
-    typer.echo("0.1.0.dev0")
+    typer.echo(RELEASE_CANDIDATE_VERSION)
 
 
 app.command("simulate")(simulate)

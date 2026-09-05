@@ -1,83 +1,9 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tuntun.local/schemas/security/phase1-preflight-source-policy.schema.json",
+  "title": "PreflightSourcePolicyV1",
+  "type": "object",
   "additionalProperties": false,
-  "properties": {
-    "schema_version": {
-      "const": "1.0",
-      "title": "Schema Version",
-      "type": "string"
-    },
-    "policy_id": {
-      "const": "phase1-preflight-source-policy-v1",
-      "title": "Policy Id",
-      "type": "string"
-    },
-    "native_bootstrap_source_sha256": {
-      "pattern": "^[0-9a-f]{64}$",
-      "title": "Native Bootstrap Source Sha256",
-      "type": "string"
-    },
-    "native_spawn_source_sha256": {
-      "pattern": "^[0-9a-f]{64}$",
-      "title": "Native Spawn Source Sha256",
-      "type": "string"
-    },
-    "entrypoint_module": {
-      "const": "tuntun_core.cli",
-      "title": "Entrypoint Module",
-      "type": "string"
-    },
-    "isolation_flags": {
-      "maxItems": 2,
-      "minItems": 2,
-      "prefixItems": [
-        {
-          "const": "-I",
-          "type": "string"
-        },
-        {
-          "const": "-S",
-          "type": "string"
-        }
-      ],
-      "title": "Isolation Flags",
-      "type": "array"
-    },
-    "environment": {
-      "additionalProperties": {
-        "type": "string"
-      },
-      "title": "Environment",
-      "type": "object"
-    },
-    "output_limit_bytes": {
-      "maximum": 1048576,
-      "minimum": 1024,
-      "title": "Output Limit Bytes",
-      "type": "integer"
-    },
-    "timeout_seconds": {
-      "maximum": 300,
-      "minimum": 1,
-      "title": "Timeout Seconds",
-      "type": "integer"
-    },
-    "max_json_bytes": {
-      "maximum": 1048576,
-      "minimum": 1024,
-      "title": "Max Json Bytes",
-      "type": "integer"
-    },
-    "platform_fixed_system_executables": {
-      "additionalProperties": {
-        "additionalProperties": {
-          "type": "string"
-        },
-        "type": "object"
-      },
-      "title": "Platform Fixed System Executables",
-      "type": "object"
-    }
-  },
   "required": [
     "schema_version",
     "policy_id",
@@ -91,7 +17,81 @@
     "max_json_bytes",
     "platform_fixed_system_executables"
   ],
-  "title": "PreflightSourcePolicyV1",
-  "type": "object",
-  "$schema": "https://json-schema.org/draft/2020-12/schema"
+  "properties": {
+    "schema_version": {"const": "1.0", "type": "string"},
+    "policy_id": {"const": "phase1-preflight-source-policy-v1", "type": "string"},
+    "native_bootstrap_source_sha256": {"$ref": "#/$defs/digest"},
+    "native_spawn_source_sha256": {"$ref": "#/$defs/digest"},
+    "entrypoint_module": {"const": "tuntun_core.cli", "type": "string"},
+    "isolation_flags": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "prefixItems": [{"const": "-I"}, {"const": "-S"}]
+    },
+    "environment": {"$ref": "#/$defs/environment"},
+    "output_limit_bytes": {"const": 65536, "type": "integer"},
+    "timeout_seconds": {"const": 30, "type": "integer"},
+    "max_json_bytes": {"const": 65536, "type": "integer"},
+    "platform_fixed_system_executables": {"$ref": "#/$defs/platform_commands"}
+  },
+  "$defs": {
+    "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "environment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["LANG", "LC_ALL", "PATH"],
+      "properties": {
+        "LANG": {"const": "C", "type": "string"},
+        "LC_ALL": {"const": "C", "type": "string"},
+        "PATH": {"const": "/usr/bin:/bin:/usr/sbin:/sbin", "type": "string"}
+      }
+    },
+    "darwin_commands": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "fdesetup",
+        "id",
+        "ipconfig",
+        "lsof",
+        "plutil",
+        "route",
+        "security",
+        "stat",
+        "uname"
+      ],
+      "properties": {
+        "fdesetup": {"const": "/usr/bin/fdesetup", "type": "string"},
+        "id": {"const": "/usr/bin/id", "type": "string"},
+        "ipconfig": {"const": "/usr/sbin/ipconfig", "type": "string"},
+        "lsof": {"const": "/usr/sbin/lsof", "type": "string"},
+        "plutil": {"const": "/usr/bin/plutil", "type": "string"},
+        "route": {"const": "/sbin/route", "type": "string"},
+        "security": {"const": "/usr/bin/security", "type": "string"},
+        "stat": {"const": "/usr/bin/stat", "type": "string"},
+        "uname": {"const": "/usr/bin/uname", "type": "string"}
+      }
+    },
+    "linux_commands": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "stat", "uname"],
+      "properties": {
+        "id": {"const": "/usr/bin/id", "type": "string"},
+        "stat": {"const": "/usr/bin/stat", "type": "string"},
+        "uname": {"const": "/usr/bin/uname", "type": "string"}
+      }
+    },
+    "platform_commands": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["darwin-arm64", "darwin-x86_64", "linux-x86_64"],
+      "properties": {
+        "darwin-arm64": {"$ref": "#/$defs/darwin_commands"},
+        "darwin-x86_64": {"$ref": "#/$defs/darwin_commands"},
+        "linux-x86_64": {"$ref": "#/$defs/linux_commands"}
+      }
+    }
+  }
 }

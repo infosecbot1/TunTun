@@ -61,7 +61,7 @@ def materialize_verified_runtime(
         )
         if sha256_file(runtime_tar) != manifest.preflight_runtime_tar_sha256:
             raise RuntimeError("trusted runtime unavailable")
-        destination_parent.mkdir(parents=True, exist_ok=False)
+        destination_parent.mkdir(mode=0o700, parents=True, exist_ok=False)
         created_parent = True
         root = destination_parent / manifest.runtime_id
         root.mkdir(mode=0o755)
@@ -118,6 +118,8 @@ def materialize_verified_runtime(
         manifest_copy = root / "preflight-runtime-manifest.json"
         manifest_copy.write_bytes(manifest_raw)
         manifest_copy.chmod(0o444)
+        root.chmod(0o555)
+        destination_parent.chmod(0o555)
         return MaterializedRuntime(root=root, manifest=manifest_copy, manifest_model=manifest)
     except BaseException as error:
         if created_parent:

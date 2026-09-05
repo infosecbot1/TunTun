@@ -6,6 +6,8 @@ from hashlib import sha256
 from pathlib import Path
 
 import pytest
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from tuntun_contracts.base import canonical_bytes
 from tuntun_contracts.host_approval import (
@@ -15,34 +17,44 @@ from tuntun_contracts.host_approval import (
     TrustedHostAuthorityRecord,
 )
 from tuntun_core.deploy.host_approval import (
+    MacOSTargetKeySampler,
     SignedTrustedHostApprovalVerifier,
-    TargetKeySample,
 )
 
 NOW = datetime(2026, 9, 5, 12, 0, tzinfo=UTC)
 OWNER_PRIVATE = Ed25519PrivateKey.generate()
 OWNER_PUBLIC = OWNER_PRIVATE.public_key()
-TARGET_DER = b"sampled-target-public-key-der"
+TARGET_PRIVATE = ec.generate_private_key(ec.SECP256R1())
+TARGET_DER = TARGET_PRIVATE.public_key().public_bytes(
+    serialization.Encoding.DER,
+    serialization.PublicFormat.SubjectPublicKeyInfo,
+)
 
 
-class Sampler:
+class Signer:
     def __init__(
         self,
         *,
         present: bool = True,
-        public_key_der: bytes = TARGET_DER,
-        valid: bool = True,
+        private_key: ec.EllipticCurvePrivateKey = TARGET_PRIVATE,
     ) -> None:
         self.present = present
-        self.public_key_der = public_key_der
-        self.valid = valid
-        self.challenges: list[bytes] = []
+        self.private_key = private_key
 
-    def sample(self, challenge: bytes) -> TargetKeySample:
-        self.challenges.append(challenge)
+    def public_key_der(self, key_id: str) -> bytes:
+        assert key_id == MacOSTargetKeySampler.KEY_ID
         if not self.present:
             raise RuntimeError("trusted target key unavailable")
-        return TargetKeySample(self.public_key_der, challenge, b"signature", self.valid)
+        return self.private_key.public_key().public_bytes(
+            serialization.Encoding.DER,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+
+    def sign(self, key_id: str, payload: bytes) -> bytes:
+        assert key_id == MacOSTargetKeySampler.KEY_ID
+        if not self.present:
+            raise RuntimeError("trusted target key unavailable")
+        return self.private_key.sign(payload, ec.ECDSA(hashes.SHA256()))
 
 
 def signed_record(
@@ -82,9 +94,7 @@ def signed_record(
             native_spawn_bridge_sha256="f" * 64,
         ),
     )
-    signature = OWNER_PRIVATE.sign(
-        b"tuntun:trusted-host-authority:v1\0" + canonical_bytes(record)
-    )
+    signature = OWNER_PRIVATE.sign(b"tuntun:trusted-host-authority:v1\0" + canonical_bytes(record))
     return SignedTrustedHostAuthorityRecord(
         record=record,
         owner_key_id="owner:authority:v7",
@@ -94,14 +104,14 @@ def signed_record(
 
 def verifier(
     envelope: SignedTrustedHostAuthorityRecord,
-    sampler: Sampler | None = None,
+    signer: Signer | None = None,
 ) -> SignedTrustedHostApprovalVerifier:
     return SignedTrustedHostApprovalVerifier(
         envelope=envelope,
         pinned_owner_public_key=OWNER_PUBLIC,
         expected_owner_key_id="owner:authority:v7",
         expected_generation=7,
-        target_sampler=sampler or Sampler(),
+        target_sampler=MacOSTargetKeySampler(signer or Signer()),
         now=lambda: NOW,
         random_bytes=lambda size: b"r" * size,
     )
@@ -124,7 +134,7 @@ def test_signed_current_target_is_bound_to_sampled_target_key() -> None:
 )
 def test_forged_stale_mismatched_wrong_key_or_missing_target_is_rejected(case: str) -> None:
     envelope = signed_record()
-    sampler = Sampler()
+    signer = Signer()
     if case == "forged":
         envelope = envelope.model_copy(
             update={"signature_b64": base64.b64encode(b"x" * 64).decode("ascii")}
@@ -134,9 +144,9 @@ def test_forged_stale_mismatched_wrong_key_or_missing_target_is_rejected(case: s
     elif case == "target_mismatch":
         envelope = signed_record(target_id="target:opaque-02")
     elif case == "wrong_key":
-        sampler = Sampler(public_key_der=b"different-target-key")
+        signer = Signer(private_key=ec.generate_private_key(ec.SECP256R1()))
     elif case == "no_target":
-        sampler = Sampler(present=False)
+        signer = Signer(present=False)
     elif case == "purpose":
         record = envelope.record.model_copy(update={"purpose": "diagnostic.host-probe"})
         signature = OWNER_PRIVATE.sign(
@@ -149,7 +159,7 @@ def test_forged_stale_mismatched_wrong_key_or_missing_target_is_rejected(case: s
         envelope = signed_record(generation=6)
 
     with pytest.raises(RuntimeError, match="trusted owner target unavailable"):
-        verifier(envelope, sampler).verify_current_target(expected_target_id="target:opaque-01")
+        verifier(envelope, signer).verify_current_target(expected_target_id="target:opaque-01")
 
 
 def test_diagnostic_probe_receipt_is_rejected_before_authority_verification(tmp_path: Path) -> None:

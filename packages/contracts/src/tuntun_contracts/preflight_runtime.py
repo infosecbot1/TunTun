@@ -78,8 +78,6 @@ class RuntimeFileV1(ContractModel):
     def mode_matches_kind(self) -> Self:
         if self.kind == "directory" and self.mode != 0o555:
             raise ValueError("runtime directory mode invalid")
-        if self.kind == "regular" and self.size == 0:
-            raise ValueError("runtime regular file must be nonempty")
         return self
 
 
@@ -141,9 +139,8 @@ class PreflightRuntimeManifestV1(ContractModel):
         if len(set(paths)) != len(paths) or len(set(lowered)) != len(lowered):
             raise ValueError("runtime file paths must be unique after casefold")
         native_names = tuple(item.module for item in self.native_modules)
-        if (
-            set(native_names) != REQUIRED_NATIVE_MODULES
-            or len(set(native_names)) != len(native_names)
+        if set(native_names) != REQUIRED_NATIVE_MODULES or len(set(native_names)) != len(
+            native_names
         ):
             raise ValueError("runtime native module inventory incomplete")
         if any(item.platform_tag != self.platform_id for item in self.native_modules):

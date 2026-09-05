@@ -5,7 +5,7 @@ import json
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
-from typing import TypedDict
+from typing import Any, TypedDict, cast
 
 import pytest
 from cryptography.hazmat.primitives import hashes, serialization
@@ -22,10 +22,17 @@ from tuntun_contracts.host_approval import (
 )
 from tuntun_core.deploy.bootstrap_preflight import (
     ExternalHardwareBootstrapTargetKeySampler,
+    VerifiedBootstrapApproval,
     VerifiedBootstrapPreflight,
+    consume_verified_bootstrap_preflight,
     production_clean_bootstrap_preflight,
+    test_only_external_bootstrap_credentials,
 )
 from tuntun_core.deploy.host_approval import production_installed_approval
+from tuntun_core.deploy.native_bootstrap import (
+    BootstrapConsumptionClaim,
+    test_only_verified_candidate_context,
+)
 from tuntun_core.deploy.preflight import approval_commitment_sha256
 
 NOW = datetime(2026, 9, 5, 12, 0, tzinfo=UTC)
@@ -38,6 +45,10 @@ class BootstrapKit(TypedDict):
     presence: Path
     nonce: str
     target_sampler: ExternalHardwareBootstrapTargetKeySampler
+    owner_credential_id: str
+    owner_public_key_raw: bytes
+    target_public_key_der: bytes
+    target_signer: SyntheticTargetSigner
 
 
 class ProtocolApprovalFake:
@@ -218,6 +229,10 @@ def _kit(tmp_path: Path, *, mutation: str | None = None) -> BootstrapKit:
         "presence": presence_path,
         "nonce": "nonce:synthetic-bootstrap-01",
         "target_sampler": ExternalHardwareBootstrapTargetKeySampler(target_signer),
+        "owner_credential_id": "owner:external:v1",
+        "owner_public_key_raw": owner_public,
+        "target_public_key_der": target_public_der,
+        "target_signer": target_signer,
     }
 
 
@@ -230,24 +245,73 @@ def test_clean_home_uses_descriptor_verified_candidate_and_external_owner_kit(
     home.mkdir()
     monkeypatch.setattr("tuntun_core.deploy.bootstrap_preflight.secure_utc_now", lambda: NOW)
 
-    verified = production_clean_bootstrap_preflight(
-        candidate_dir=kit["candidate"],
-        authorization_path=kit["authorization"],
-        owner_trust_path=kit["owner_trust"],
-        owner_presence_receipt_path=kit["presence"],
-        target_sampler=kit["target_sampler"],
-        home=home,
-    )
+    with (
+        test_only_verified_candidate_context(kit["candidate"]),
+        test_only_external_bootstrap_credentials(
+            owner_credential_id=kit["owner_credential_id"],
+            owner_public_key_raw=kit["owner_public_key_raw"],
+            target_public_key_der=kit["target_public_key_der"],
+            target_signer=kit["target_signer"],
+        ),
+    ):
+        verified = production_clean_bootstrap_preflight(
+            candidate_dir=kit["candidate"],
+            authorization_path=kit["authorization"],
+            owner_trust_path=kit["owner_trust"],
+            owner_presence_receipt_path=kit["presence"],
+            home=home,
+        )
 
     assert type(verified) is VerifiedBootstrapPreflight
-    assert verified.report.ok is False
+    assert verified.report.ok is True
     assert verified.authority_kind == "one_use_bootstrap"
     assert verified.approval.one_use_nonce == kit["nonce"]
-    assert any(
-        check.reason
-        in {"physical_host_unclaimed", "provider_account_unclaimed", "reachy_unclaimed"}
-        for check in verified.report.checks
+
+
+def test_installer_consumes_exact_verified_preflight_once_without_claim_dir_authority(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FrozenSealClock:
+        @staticmethod
+        def now(tz: object = None) -> datetime:
+            return NOW if tz is not None else NOW.replace(tzinfo=None)
+
+    kit = _kit(tmp_path)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr("tuntun_core.deploy.bootstrap_preflight.secure_utc_now", lambda: NOW)
+    monkeypatch.setattr("tuntun_core.deploy.native_bootstrap.datetime", FrozenSealClock)
+
+    with (
+        test_only_verified_candidate_context(kit["candidate"]),
+        test_only_external_bootstrap_credentials(
+            owner_credential_id=kit["owner_credential_id"],
+            owner_public_key_raw=kit["owner_public_key_raw"],
+            target_public_key_der=kit["target_public_key_der"],
+            target_signer=kit["target_signer"],
+        ),
+    ):
+        verified = production_clean_bootstrap_preflight(
+            candidate_dir=kit["candidate"],
+            authorization_path=kit["authorization"],
+            owner_trust_path=kit["owner_trust"],
+            owner_presence_receipt_path=kit["presence"],
+            home=home,
+        )
+
+    claim = consume_verified_bootstrap_preflight(
+        verified,
+        installer_id="installer:phase1-task2",
     )
+
+    assert type(claim) is BootstrapConsumptionClaim
+    assert claim.claim_path.parent == kit["candidate"].parent / "bootstrap-claims"
+    with pytest.raises(RuntimeError, match="^trusted bootstrap unavailable$"):
+        consume_verified_bootstrap_preflight(
+            verified,
+            installer_id="installer:phase1-task2",
+        )
 
 
 @pytest.mark.parametrize(
@@ -273,13 +337,21 @@ def test_clean_bootstrap_rejects_every_unbound_or_changed_input_before_mutation(
     kit = _kit(tmp_path, mutation=mutation)
     monkeypatch.setattr("tuntun_core.deploy.bootstrap_preflight.secure_utc_now", lambda: NOW)
 
-    with pytest.raises(RuntimeError, match="^trusted bootstrap unavailable$"):
+    with (
+        pytest.raises(RuntimeError, match="^trusted bootstrap unavailable$"),
+        test_only_verified_candidate_context(kit["candidate"]),
+        test_only_external_bootstrap_credentials(
+            owner_credential_id=kit["owner_credential_id"],
+            owner_public_key_raw=kit["owner_public_key_raw"],
+            target_public_key_der=kit["target_public_key_der"],
+            target_signer=kit["target_signer"],
+        ),
+    ):
         production_clean_bootstrap_preflight(
             candidate_dir=kit["candidate"],
             authorization_path=kit["authorization"],
             owner_trust_path=kit["owner_trust"],
             owner_presence_receipt_path=kit["presence"],
-            target_sampler=kit["target_sampler"],
             home=tmp_path / "home",
         )
     assert not (tmp_path / "home/Library/Application Support/Tuntun").exists()
@@ -293,26 +365,63 @@ def test_production_bootstrap_does_not_accept_strings_objects_or_protocol_fakes(
     kit = _kit(tmp_path)
 
     with pytest.raises(TypeError):
-        production_clean_bootstrap_preflight(
+        cast(Any, production_clean_bootstrap_preflight)(
             candidate_dir=kit["candidate"],
             verified_approval=fake,
             home=tmp_path / "home",
         )
     with pytest.raises(TypeError):
-        production_clean_bootstrap_preflight(
+        cast(Any, production_clean_bootstrap_preflight)(
             candidate_dir=kit["candidate"],
             target_sampler=fake,
             home=tmp_path / "home",
         )
 
 
-def test_restart_upgrade_and_repair_reject_bootstrap_authority(tmp_path: Path) -> None:
+def test_production_bootstrap_does_not_accept_caller_created_verified_approval(
+    tmp_path: Path,
+) -> None:
     kit = _kit(tmp_path)
+    caller_created = VerifiedBootstrapApproval(
+        target_id="target:opaque-01",
+        approval_commitment_sha256="a" * 64,
+        source_policy_sha256="c" * 64,
+        execution_closure=DarwinTrustedExecutionClosure(
+            platform_id="darwin-arm64",
+            system_executable_sha256=DarwinTrustedSystemExecutableDigests(
+                uname="0" * 64,
+                id="0" * 64,
+                fdesetup="0" * 64,
+                security="0" * 64,
+                route="0" * 64,
+                ipconfig="0" * 64,
+                stat="0" * 64,
+                plutil="0" * 64,
+                lsof="0" * 64,
+            ),
+            python_sha256="1" * 64,
+            runtime_manifest_sha256="d" * 64,
+            preflight_runtime_tar_sha256="e" * 64,
+            native_spawn_bridge_sha256="2" * 64,
+        ),
+        one_use_nonce="nonce:synthetic-bootstrap-01",
+        candidate_commit="1" * 40,
+        candidate_tree="2" * 40,
+        candidate_manifest_sha256="3" * 64,
+    )
 
+    with pytest.raises(TypeError):
+        cast(Any, production_clean_bootstrap_preflight)(
+            candidate_dir=kit["candidate"],
+            verified_approval=caller_created,
+            home=tmp_path / "home",
+        )
+
+
+def test_restart_upgrade_and_repair_reject_bootstrap_authority(tmp_path: Path) -> None:
     for mode in ("verify-installed", "upgrade", "repair"):
         with pytest.raises(RuntimeError, match="^trusted owner target unavailable$"):
             production_installed_approval(
                 mode=mode,
                 home=tmp_path / "home",
-                authority_path=kit["authorization"],
             )

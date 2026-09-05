@@ -7,7 +7,14 @@ from typer.testing import CliRunner
 def test_version_command_exercises_the_bootstrap_cli() -> None:
     result = CliRunner().invoke(app, ["version"])
     assert result.exit_code == 0
-    assert result.stdout == "0.1.0.dev0\n"
+    assert result.stdout == "0.1.0-beta.1\n"
+
+
+def test_doctor_preflight_does_not_expose_authority_path_override() -> None:
+    result = CliRunner().invoke(app, ["doctor", "preflight", "--help"])
+
+    assert result.exit_code == 0
+    assert "--authority" not in result.stdout
 
 
 def test_talk_fake_simulated_cli_runs_content_free_loop() -> None:
