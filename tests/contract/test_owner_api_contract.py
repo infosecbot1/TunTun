@@ -805,9 +805,7 @@ def _auth_credential_invalid_payloads(
                 "assertion": {**_valid_assertion_api(), "user_handle_b64": "u" * 2049},
             },
         ),
-        "PasskeyListView": (
-            {"passkeys": too_many_passkeys},
-        ),
+        "PasskeyListView": ({"passkeys": too_many_passkeys},),
         "PasskeyRegistrationOptionsRequest": (
             {**valid_payloads["PasskeyRegistrationOptionsRequest"], "capability": "root"},
             {
@@ -845,7 +843,7 @@ def _auth_credential_invalid_payloads(
             {"recovery_codes": ("x" * 129,)},
             {"recovery_codes": tuple("recovery-code-1234" for _ in range(33))},
         ),
-}
+    }
 
 
 def test_auth_webauthn_and_opaque_b64_fields_require_canonical_base64() -> None:
