@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import importlib
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from types import ModuleType
+from typing import Any
 from uuid import UUID
 
 import pytest
@@ -261,6 +263,20 @@ def _dtos_module() -> ModuleType:
     return _import_contract_module("tuntun_core.api.dtos")
 
 
+def _auth_dtos_module() -> ModuleType:
+    return _import_contract_module("tuntun_core.api.auth_dtos")
+
+
+def _resolve_owner_api_model(name: str) -> type[ContractModel]:
+    matches: list[type[ContractModel]] = []
+    for module in (_dtos_module(), _auth_dtos_module()):
+        candidate = getattr(module, name, None)
+        if isinstance(candidate, type) and issubclass(candidate, ContractModel):
+            matches.append(candidate)
+    assert len(matches) == 1, f"{name} must resolve to exactly one concrete public DTO"
+    return matches[0]
+
+
 def _route_rows() -> tuple[tuple[str, str, str, str], ...]:
     route_contract = _route_contract_module()
     routes = route_contract.OWNER_API_V1_ROUTES
@@ -479,3 +495,389 @@ def test_step_up_and_shared_views_are_minimal_strict_public_dtos() -> None:
                 one_time_token="x" * 32,
                 expires_in_seconds=unsafe_expiry_seconds,
             )
+
+
+def test_auth_and_credential_route_dtos_resolve_to_concrete_public_models() -> None:
+    route_contract = _route_contract_module()
+    dtos = _dtos_module()
+    auth_dtos = _auth_dtos_module()
+    routes = route_contract.OWNER_API_V1_ROUTES[:13]
+    assert routes[-1].path == "/api/v1/credentials/recovery-codes"
+
+    names = tuple(
+        dict.fromkeys(
+            name
+            for route in routes
+            for name in (route.request, route.response)
+            if name not in {"Empty", "204"}
+        )
+    )
+    assert names == (
+        "PasskeyOptionsRequest",
+        "PasskeyOptionsView",
+        "PasskeyAssertionRequest",
+        "LoopbackOrLanSessionView",
+        "PreparedMutationConfirmationRequest",
+        "StepUpGrantView",
+        "PinChallengeRequest",
+        "BoundActionRequest",
+        "BoundPasskeyAssertionRequest",
+        "PasskeyListView",
+        "PasskeyRegistrationOptionsRequest",
+        "PasskeyRegistrationRequest",
+        "PasskeyView",
+        "BoundMutationRequest",
+        "PinSetRequest",
+        "CredentialStatusView",
+        "OneTimeRecoveryCodesView",
+    )
+
+    expected_fields = {
+        "PasskeyOptionsRequest": (),
+        "PasskeyOptionsView": ("public_key_options_json_b64", "expires_at"),
+        "PasskeyAssertionRequest": ("assertion", "proof_public_key_p256_jwk_b64"),
+        "LoopbackOrLanSessionView": (
+            "access_mode",
+            "loopback_token",
+            "proof_nonce",
+            "csrf_token",
+            "idle_expires_at",
+            "absolute_expires_at",
+        ),
+        "PreparedMutationConfirmationRequest": (
+            "prepared_mutation_id",
+            "idempotency_key",
+            "response",
+        ),
+        "StepUpGrantView": ("step_up_grant_id", "expires_at"),
+        "PinChallengeRequest": ("prepared_mutation_id", "idempotency_key", "pin"),
+        "BoundActionRequest": ("prepared_mutation_id", "idempotency_key"),
+        "BoundPasskeyAssertionRequest": ("prepared_mutation_id", "idempotency_key", "assertion"),
+        "PasskeyListView": ("passkeys",),
+        "PasskeyRegistrationOptionsRequest": (
+            "idempotency_key",
+            "step_up_grant_id",
+            "capability",
+        ),
+        "PasskeyRegistrationRequest": ("idempotency_key", "step_up_grant_id", "attestation"),
+        "PasskeyView": ("credential_id", "capability", "factor", "created_at", "last_used_at"),
+        "BoundMutationRequest": ("idempotency_key", "step_up_grant_id"),
+        "PinSetRequest": ("idempotency_key", "step_up_grant_id", "pin"),
+        "CredentialStatusView": (
+            "pin_configured",
+            "passkey_count",
+            "recovery_codes_remaining",
+        ),
+        "OneTimeRecoveryCodesView": ("recovery_codes",),
+    }
+
+    assert auth_dtos.AuthCredentialRouteModel not in auth_dtos.AUTH_CREDENTIAL_ROUTE_MODELS
+    assert auth_dtos.PasskeyAssertionApi not in auth_dtos.AUTH_CREDENTIAL_ROUTE_MODELS
+    assert auth_dtos.PasskeyRegistrationApi not in auth_dtos.AUTH_CREDENTIAL_ROUTE_MODELS
+    assert set(auth_dtos.AUTH_CREDENTIAL_ROUTE_MODELS) == {
+        _resolve_owner_api_model(name)
+        for name in names
+        if name not in {"BoundMutationRequest", "StepUpGrantView"}
+    }
+
+    for name in names:
+        model = _resolve_owner_api_model(name)
+        assert model is not dtos.OwnerApiModel
+        assert model is not auth_dtos.AuthCredentialRouteModel
+        assert issubclass(model, dtos.OwnerApiModel)
+        assert model.model_config.get("strict") is True
+        assert model.model_config.get("extra") == "forbid"
+        assert model.model_config.get("frozen") is True
+        assert tuple(model.model_fields) == expected_fields[name]
+        assert FORBIDDEN_CLIENT_AUTHORITY_FIELDS.isdisjoint(model.model_fields)
+
+
+def test_auth_credential_domain_mutation_dtos_require_nullable_step_up_grants() -> None:
+    auth_dtos = _auth_dtos_module()
+    dtos = _dtos_module()
+    idempotency_key = UUID(int=20)
+    step_up_grant_id = UUID(int=21)
+
+    assert auth_dtos.AuthCredentialDomainMutationRequest not in (
+        auth_dtos.AUTH_CREDENTIAL_DOMAIN_MUTATION_REQUEST_MODELS
+    )
+    assert tuple(auth_dtos.AUTH_CREDENTIAL_DOMAIN_MUTATION_REQUEST_MODELS) == (
+        auth_dtos.PasskeyRegistrationOptionsRequest,
+        auth_dtos.PasskeyRegistrationRequest,
+        auth_dtos.PinSetRequest,
+    )
+
+    for model in auth_dtos.AUTH_CREDENTIAL_DOMAIN_MUTATION_REQUEST_MODELS:
+        assert issubclass(model, dtos.BoundMutationRequest)
+        assert {"idempotency_key", "step_up_grant_id"} <= set(model.model_fields)
+        assert model.model_fields["idempotency_key"].is_required()
+        assert model.model_fields["step_up_grant_id"].is_required()
+        assert FORBIDDEN_CLIENT_AUTHORITY_FIELDS.isdisjoint(model.model_fields)
+
+    for grant in (None, step_up_grant_id):
+        auth_dtos.PasskeyRegistrationOptionsRequest(
+            idempotency_key=idempotency_key,
+            step_up_grant_id=grant,
+            capability="owner_admin",
+        )
+        auth_dtos.PasskeyRegistrationRequest(
+            idempotency_key=idempotency_key,
+            step_up_grant_id=grant,
+            attestation=_valid_registration_api(),
+        )
+        auth_dtos.PinSetRequest(
+            idempotency_key=idempotency_key,
+            step_up_grant_id=grant,
+            pin="12345678",
+        )
+
+    with pytest.raises(ValidationError, match="step_up_grant_id"):
+        auth_dtos.PinSetRequest.model_validate(
+            {"idempotency_key": idempotency_key, "pin": "12345678"}
+        )
+
+
+def _valid_assertion_api() -> dict[str, object]:
+    return {
+        "credential_id_b64": "credential",
+        "client_data_json_b64": "clientdata",
+        "authenticator_data_b64": "authdata",
+        "signature_b64": "signature",
+        "user_handle_b64": None,
+    }
+
+
+def _valid_registration_api() -> dict[str, object]:
+    return {
+        "credential_id_b64": "credential",
+        "client_data_json_b64": "clientdata",
+        "attestation_object_b64": "attestation",
+        "transports": ("internal", "hybrid"),
+    }
+
+
+def _auth_credential_valid_payloads() -> dict[str, dict[str, object]]:
+    now = datetime(2026, 8, 27, 12, 0, tzinfo=UTC)
+    return {
+        "PasskeyOptionsRequest": {},
+        "PasskeyOptionsView": {
+            "public_key_options_json_b64": "x" * 32,
+            "expires_at": now + timedelta(seconds=60),
+        },
+        "PasskeyAssertionRequest": {
+            "assertion": _valid_assertion_api(),
+            "proof_public_key_p256_jwk_b64": "p" * 64,
+        },
+        "LoopbackOrLanSessionView": {
+            "access_mode": "loopback",
+            "loopback_token": "t" * 43,
+            "proof_nonce": "n" * 43,
+            "csrf_token": None,
+            "idle_expires_at": now + timedelta(minutes=15),
+            "absolute_expires_at": now + timedelta(hours=8),
+        },
+        "PreparedMutationConfirmationRequest": {
+            "prepared_mutation_id": UUID(int=30),
+            "idempotency_key": UUID(int=31),
+            "response": "confirm",
+        },
+        "PinChallengeRequest": {
+            "prepared_mutation_id": UUID(int=32),
+            "idempotency_key": UUID(int=33),
+            "pin": "12345678",
+        },
+        "BoundActionRequest": {
+            "prepared_mutation_id": UUID(int=34),
+            "idempotency_key": UUID(int=35),
+        },
+        "BoundPasskeyAssertionRequest": {
+            "prepared_mutation_id": UUID(int=36),
+            "idempotency_key": UUID(int=37),
+            "assertion": _valid_assertion_api(),
+        },
+        "PasskeyListView": {
+            "passkeys": (
+                {
+                    "credential_id": UUID(int=38),
+                    "capability": "owner_admin",
+                    "factor": "passkey",
+                    "created_at": now,
+                    "last_used_at": None,
+                },
+            )
+        },
+        "PasskeyRegistrationOptionsRequest": {
+            "idempotency_key": UUID(int=39),
+            "step_up_grant_id": None,
+            "capability": "owner_admin",
+        },
+        "PasskeyRegistrationRequest": {
+            "idempotency_key": UUID(int=40),
+            "step_up_grant_id": UUID(int=41),
+            "attestation": _valid_registration_api(),
+        },
+        "PasskeyView": {
+            "credential_id": UUID(int=42),
+            "capability": "adult_self_consent",
+            "factor": "passkey",
+            "created_at": now,
+            "last_used_at": now + timedelta(minutes=1),
+        },
+        "BoundMutationRequest": {
+            "idempotency_key": UUID(int=44),
+            "step_up_grant_id": None,
+        },
+        "PinSetRequest": {
+            "idempotency_key": UUID(int=43),
+            "step_up_grant_id": None,
+            "pin": "12345678",
+        },
+        "CredentialStatusView": {
+            "pin_configured": True,
+            "passkey_count": 1,
+            "recovery_codes_remaining": 10,
+        },
+        "OneTimeRecoveryCodesView": {
+            "recovery_codes": ("code-alpha-1234", "code-bravo-5678"),
+        },
+    }
+
+
+def _auth_credential_invalid_payloads(
+    valid_payloads: Mapping[str, Mapping[str, object]],
+) -> dict[str, tuple[dict[str, object], ...]]:
+    passkeys_value = valid_payloads["PasskeyListView"]["passkeys"]
+    assert isinstance(passkeys_value, tuple)
+    assert passkeys_value
+    too_many_passkeys = tuple(passkeys_value[0] for _ in range(33))
+
+    return {
+        "PasskeyOptionsRequest": ({"unexpected": "field"},),
+        "PasskeyOptionsView": (
+            {**valid_payloads["PasskeyOptionsView"], "public_key_options_json_b64": ""},
+            {
+                **valid_payloads["PasskeyOptionsView"],
+                "public_key_options_json_b64": "x" * 16_385,
+            },
+        ),
+        "PasskeyAssertionRequest": (
+            {**valid_payloads["PasskeyAssertionRequest"], "proof_public_key_p256_jwk_b64": ""},
+            {
+                **valid_payloads["PasskeyAssertionRequest"],
+                "assertion": {**_valid_assertion_api(), "signature_b64": "s" * 4097},
+            },
+        ),
+        "LoopbackOrLanSessionView": (
+            {**valid_payloads["LoopbackOrLanSessionView"], "csrf_token": "c" * 43},
+            {**valid_payloads["LoopbackOrLanSessionView"], "access_mode": "remote"},
+            {
+                **valid_payloads["LoopbackOrLanSessionView"],
+                "idle_expires_at": datetime(2026, 8, 27, 21, 0, tzinfo=UTC),
+            },
+        ),
+        "PreparedMutationConfirmationRequest": (
+            {**valid_payloads["PreparedMutationConfirmationRequest"], "response": "approve"},
+            {
+                **valid_payloads["PreparedMutationConfirmationRequest"],
+                "prepared_mutation_id": str(UUID(int=30)),
+            },
+        ),
+        "PinChallengeRequest": (
+            {**valid_payloads["PinChallengeRequest"], "pin": ""},
+            {**valid_payloads["PinChallengeRequest"], "pin": "1" * 129},
+        ),
+        "BoundActionRequest": (
+            {**valid_payloads["BoundActionRequest"], "idempotency_key": str(UUID(int=35))},
+        ),
+        "BoundPasskeyAssertionRequest": (
+            {
+                **valid_payloads["BoundPasskeyAssertionRequest"],
+                "assertion": {**_valid_assertion_api(), "user_handle_b64": "u" * 2049},
+            },
+        ),
+        "PasskeyListView": (
+            {"passkeys": too_many_passkeys},
+        ),
+        "PasskeyRegistrationOptionsRequest": (
+            {**valid_payloads["PasskeyRegistrationOptionsRequest"], "capability": "root"},
+            {
+                **valid_payloads["PasskeyRegistrationOptionsRequest"],
+                "idempotency_key": str(UUID(int=39)),
+            },
+        ),
+        "PasskeyRegistrationRequest": (
+            {
+                **valid_payloads["PasskeyRegistrationRequest"],
+                "attestation": {
+                    **_valid_registration_api(),
+                    "transports": ("internal", "hybrid", "usb", "nfc", "ble", "cable"),
+                },
+            },
+        ),
+        "PasskeyView": (
+            {**valid_payloads["PasskeyView"], "factor": "pin"},
+            {**valid_payloads["PasskeyView"], "credential_id": str(UUID(int=42))},
+        ),
+        "BoundMutationRequest": (
+            {**valid_payloads["BoundMutationRequest"], "idempotency_key": str(UUID(int=44))},
+            {**valid_payloads["BoundMutationRequest"], "step_up_grant_id": str(UUID(int=45))},
+        ),
+        "PinSetRequest": (
+            {**valid_payloads["PinSetRequest"], "pin": "123"},
+            {**valid_payloads["PinSetRequest"], "pin": "1" * 129},
+        ),
+        "CredentialStatusView": (
+            {**valid_payloads["CredentialStatusView"], "pin_configured": 1},
+            {**valid_payloads["CredentialStatusView"], "passkey_count": -1},
+        ),
+        "OneTimeRecoveryCodesView": (
+            {"recovery_codes": ()},
+            {"recovery_codes": ("x" * 129,)},
+            {"recovery_codes": tuple("recovery-code-1234" for _ in range(33))},
+        ),
+    }
+
+
+def test_auth_credential_dtos_reject_extra_coerced_malformed_and_unbounded_input() -> None:
+    valid_payloads = _auth_credential_valid_payloads()
+    invalid_payloads = _auth_credential_invalid_payloads(valid_payloads)
+    assert set(valid_payloads) == set(invalid_payloads)
+
+    for name, payload in valid_payloads.items():
+        model = _resolve_owner_api_model(name)
+        instance = model.model_validate(payload)
+        with pytest.raises(ValidationError):
+            instance.__class__.model_validate({**payload, "unexpected": "field"})
+        with pytest.raises(ValidationError):
+            instance.__class__.model_validate(invalid_payloads[name][0])
+        for invalid_payload in invalid_payloads[name][1:]:
+            with pytest.raises(ValidationError):
+                instance.__class__.model_validate(invalid_payload)
+
+
+def test_auth_credential_dtos_reject_forbidden_authority_fields_recursively() -> None:
+    auth_dtos = _auth_dtos_module()
+    valid_payloads = _auth_credential_valid_payloads()
+    forbidden_value: Any = UUID(int=60)
+    route_models = (
+        *auth_dtos.AUTH_CREDENTIAL_ROUTE_MODELS,
+        auth_dtos.PasskeyAssertionApi,
+        auth_dtos.PasskeyRegistrationApi,
+    )
+
+    for model in route_models:
+        assert FORBIDDEN_CLIENT_AUTHORITY_FIELDS.isdisjoint(model.model_fields)
+
+    for name, payload in valid_payloads.items():
+        model = _resolve_owner_api_model(name)
+        for forbidden_field in FORBIDDEN_CLIENT_AUTHORITY_FIELDS:
+            with pytest.raises(ValidationError):
+                model.model_validate({**payload, forbidden_field: forbidden_value})
+
+    for nested_model, payload in (
+        (auth_dtos.PasskeyAssertionApi, _valid_assertion_api()),
+        (auth_dtos.PasskeyRegistrationApi, _valid_registration_api()),
+    ):
+        for forbidden_field in FORBIDDEN_CLIENT_AUTHORITY_FIELDS:
+            with pytest.raises(ValidationError):
+                nested_model.model_validate({**payload, forbidden_field: forbidden_value})
