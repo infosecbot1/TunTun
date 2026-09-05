@@ -1,0 +1,291 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "DarwinTrustedExecutionClosure": {
+      "additionalProperties": false,
+      "properties": {
+        "python_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Python Sha256",
+          "type": "string"
+        },
+        "runtime_manifest_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Runtime Manifest Sha256",
+          "type": "string"
+        },
+        "preflight_runtime_tar_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Preflight Runtime Tar Sha256",
+          "type": "string"
+        },
+        "native_spawn_bridge_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Native Spawn Bridge Sha256",
+          "type": "string"
+        },
+        "platform_id": {
+          "enum": [
+            "darwin-arm64",
+            "darwin-x86_64"
+          ],
+          "title": "Platform Id",
+          "type": "string"
+        },
+        "system_executable_sha256": {
+          "$ref": "#/$defs/DarwinTrustedSystemExecutableDigests"
+        }
+      },
+      "required": [
+        "python_sha256",
+        "runtime_manifest_sha256",
+        "preflight_runtime_tar_sha256",
+        "native_spawn_bridge_sha256",
+        "platform_id",
+        "system_executable_sha256"
+      ],
+      "title": "DarwinTrustedExecutionClosure",
+      "type": "object"
+    },
+    "DarwinTrustedSystemExecutableDigests": {
+      "additionalProperties": false,
+      "properties": {
+        "uname": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Uname",
+          "type": "string"
+        },
+        "id": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "fdesetup": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Fdesetup",
+          "type": "string"
+        },
+        "security": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Security",
+          "type": "string"
+        },
+        "route": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Route",
+          "type": "string"
+        },
+        "ipconfig": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Ipconfig",
+          "type": "string"
+        },
+        "stat": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Stat",
+          "type": "string"
+        },
+        "plutil": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Plutil",
+          "type": "string"
+        },
+        "lsof": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Lsof",
+          "type": "string"
+        }
+      },
+      "required": [
+        "uname",
+        "id",
+        "fdesetup",
+        "security",
+        "route",
+        "ipconfig",
+        "stat",
+        "plutil",
+        "lsof"
+      ],
+      "title": "DarwinTrustedSystemExecutableDigests",
+      "type": "object"
+    },
+    "LinuxTrustedExecutionClosure": {
+      "additionalProperties": false,
+      "properties": {
+        "python_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Python Sha256",
+          "type": "string"
+        },
+        "runtime_manifest_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Runtime Manifest Sha256",
+          "type": "string"
+        },
+        "preflight_runtime_tar_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Preflight Runtime Tar Sha256",
+          "type": "string"
+        },
+        "native_spawn_bridge_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Native Spawn Bridge Sha256",
+          "type": "string"
+        },
+        "platform_id": {
+          "const": "linux-x86_64",
+          "title": "Platform Id",
+          "type": "string"
+        },
+        "system_executable_sha256": {
+          "$ref": "#/$defs/LinuxTrustedSystemExecutableDigests"
+        }
+      },
+      "required": [
+        "python_sha256",
+        "runtime_manifest_sha256",
+        "preflight_runtime_tar_sha256",
+        "native_spawn_bridge_sha256",
+        "platform_id",
+        "system_executable_sha256"
+      ],
+      "title": "LinuxTrustedExecutionClosure",
+      "type": "object"
+    },
+    "LinuxTrustedSystemExecutableDigests": {
+      "additionalProperties": false,
+      "properties": {
+        "uname": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Uname",
+          "type": "string"
+        },
+        "id": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "stat": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Stat",
+          "type": "string"
+        }
+      },
+      "required": [
+        "uname",
+        "id",
+        "stat"
+      ],
+      "title": "LinuxTrustedSystemExecutableDigests",
+      "type": "object"
+    },
+    "TrustedHostAuthorityRecord": {
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": {
+          "const": "1.0",
+          "title": "Schema Version",
+          "type": "string"
+        },
+        "purpose": {
+          "const": "phase1.household-core.preflight.v1",
+          "title": "Purpose",
+          "type": "string"
+        },
+        "authority_generation": {
+          "maximum": 2147483647,
+          "minimum": 1,
+          "title": "Authority Generation",
+          "type": "integer"
+        },
+        "target_id": {
+          "pattern": "^target:[A-Za-z0-9_-]{8,64}$",
+          "title": "Target Id",
+          "type": "string"
+        },
+        "approval_commitment_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Approval Commitment Sha256",
+          "type": "string"
+        },
+        "target_public_key_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Target Public Key Sha256",
+          "type": "string"
+        },
+        "valid_from": {
+          "format": "date-time",
+          "title": "Valid From",
+          "type": "string"
+        },
+        "valid_until": {
+          "format": "date-time",
+          "title": "Valid Until",
+          "type": "string"
+        },
+        "source_policy_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Source Policy Sha256",
+          "type": "string"
+        },
+        "execution_closure": {
+          "discriminator": {
+            "mapping": {
+              "darwin-arm64": "#/$defs/DarwinTrustedExecutionClosure",
+              "darwin-x86_64": "#/$defs/DarwinTrustedExecutionClosure",
+              "linux-x86_64": "#/$defs/LinuxTrustedExecutionClosure"
+            },
+            "propertyName": "platform_id"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/DarwinTrustedExecutionClosure"
+            },
+            {
+              "$ref": "#/$defs/LinuxTrustedExecutionClosure"
+            }
+          ],
+          "title": "Execution Closure"
+        }
+      },
+      "required": [
+        "schema_version",
+        "purpose",
+        "authority_generation",
+        "target_id",
+        "approval_commitment_sha256",
+        "target_public_key_sha256",
+        "valid_from",
+        "valid_until",
+        "source_policy_sha256",
+        "execution_closure"
+      ],
+      "title": "TrustedHostAuthorityRecord",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "record": {
+      "$ref": "#/$defs/TrustedHostAuthorityRecord"
+    },
+    "owner_key_id": {
+      "pattern": "^owner:authority:v[1-9][0-9]{0,8}$",
+      "title": "Owner Key Id",
+      "type": "string"
+    },
+    "signature_b64": {
+      "pattern": "^[A-Za-z0-9+/]{86}==$",
+      "title": "Signature B64",
+      "type": "string"
+    }
+  },
+  "required": [
+    "record",
+    "owner_key_id",
+    "signature_b64"
+  ],
+  "title": "SignedTrustedHostAuthorityRecord",
+  "type": "object"
+}

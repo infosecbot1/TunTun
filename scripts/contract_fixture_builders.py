@@ -11,12 +11,15 @@ from uuid import UUID
 from tuntun_contracts import (
     actions,
     audit,
+    bootstrap_authorization,
     budget,
     events,
+    host_approval,
     identity,
     memory,
     policy,
     ports,
+    preflight_runtime,
     privacy,
     provider,
     reachy,
@@ -39,6 +42,8 @@ FixtureBuilder: TypeAlias = Callable[["FixtureFactory"], ContractModel]  # noqa:
 SemanticValues: TypeAlias = Callable[["FixtureFactory"], dict[str, JSONValue]]  # noqa: UP040
 MAX_SCHEMA_ITEMS = 32
 ALLOWED_LARGE_ARRAY_MAX_ITEMS: Final[Mapping[tuple[str, ...], int]] = {
+    ("PreflightRuntimeManifestV1", "properties", "files"): 50_000,
+    ("PreflightRuntimeManifestV1", "properties", "linked_libraries"): 1024,
     ("ReachyAssistantInventoryV1", "properties", "managed_app_ids"): 256,
     ("ReachyAssistantInventoryV1", "properties", "recovery_hook_ids"): 256,
 }
@@ -62,6 +67,7 @@ SUPPORTED_SCHEMA_KEYWORDS = frozenset(
         "minimum",
         "oneOf",
         "pattern",
+        "prefixItems",
         "properties",
         "required",
         "title",
@@ -84,6 +90,7 @@ FIXTURE_GROUP_MODULES: Mapping[str, tuple[ModuleType, ...]] = {
     "privacy": (privacy,),
     "provider": (provider,),
     "reachy": (reachy, reachy_assistant_qualification, reachy_operator, reachy_time),
+    "release_preflight": (bootstrap_authorization, host_approval, preflight_runtime),
     "speech": (speech,),
 }
 
@@ -96,6 +103,7 @@ class FixtureBuildError(RuntimeError):
 class SemanticSpec:
     fields: frozenset[str]
     values: SemanticValues
+    schema_seed: bool = True
 
 
 def _model_json(model: ContractModel) -> dict[str, JSONValue]:
@@ -114,6 +122,7 @@ def fixture_registry() -> dict[str, dict[str, type[ContractModel]]]:
                     and issubclass(value, ContractModel)
                     and value is not ContractModel
                     and value.__module__ == module.__name__
+                    and not name.startswith("_")
                 ):
                     model_type = value
                     if name in models or model_type in seen:
@@ -133,10 +142,18 @@ def fixture_registry() -> dict[str, dict[str, type[ContractModel]]]:
 
 _PATTERN_VALUES: Mapping[str, str] = {
     r"^[0-9]{4}-(?:0[1-9]|1[0-2])$": "2026-08",
+    r"^[0-9a-f]{40}$": "0" * 40,
     r"^[0-9a-f]{40,64}$": "0" * 40,
     r"^[0-9a-f]{64}$": "0" * 64,
     r"^[A-Za-z0-9+/]{43}=$": "A" * 43 + "=",
     r"^[A-Za-z0-9+/]{86}==$": "A" * 86 + "==",
+    r"^target:[A-Za-z0-9_-]{8,64}$": "target:opaque-01",
+    r"^owner:external:v[1-9][0-9]{0,8}$": "owner:external:v1",
+    r"^owner:authority:v[1-9][0-9]{0,8}$": "owner:authority:v7",
+    r"^nonce:[A-Za-z0-9_-]{16,86}$": "nonce:bootstrap-opaque-01",
+    r"^preflight-runtime-[a-z0-9_-]{8,64}$": "preflight-runtime-darwin-arm64",
+    r"^cp3(11|12)$": "cp312",
+    r"^cpython-3(11|12)-[A-Za-z0-9_.-]+$": "cpython-312-darwin-arm64",
     r"^(?:0|[1-9][0-9]*)[.](?:0|[1-9][0-9]*)[.](?:0|[1-9][0-9]*)$": "1.2.3",
     r"^[A-Za-z0-9_.:-]+$": "fixture-v1",
     r"^[a-z][a-z0-9_-]{0,63}$": "fixture",
@@ -510,12 +527,13 @@ class FixtureFactory:
     def validated_semantic(self, model_type: type[ContractT]) -> ContractT:
         spec = semantic_specs()[model_type]
         values = spec.values(self)
+        field_names = set(model_type.model_fields)
         if not spec.fields <= set(values):
             raise FixtureBuildError("semantic fixture omitted a correlated field")
-        unknown = set(values) - set(model_type.model_fields)
+        unknown = set(values) - field_names
         if unknown:
             raise FixtureBuildError("semantic fixture supplied an unknown field")
-        payload = self.schema_payload(model_type)
+        payload = self.schema_payload(model_type) if spec.schema_seed else {}
         payload.update(values)
         return self.validate_payload(model_type, payload)
 
@@ -809,6 +827,221 @@ def _operator_state_values(factory: FixtureFactory) -> dict[str, JSONValue]:
     }
 
 
+def _darwin_system_digest_values(_factory: FixtureFactory) -> dict[str, JSONValue]:
+    return {
+        "uname": "0" * 64,
+        "id": "0" * 64,
+        "fdesetup": "0" * 64,
+        "security": "0" * 64,
+        "route": "0" * 64,
+        "ipconfig": "0" * 64,
+        "stat": "0" * 64,
+        "plutil": "0" * 64,
+        "lsof": "0" * 64,
+    }
+
+
+def _linux_system_digest_values(_factory: FixtureFactory) -> dict[str, JSONValue]:
+    return {
+        "uname": "0" * 64,
+        "id": "0" * 64,
+        "stat": "0" * 64,
+    }
+
+
+def _darwin_execution_closure_values(factory: FixtureFactory) -> dict[str, JSONValue]:
+    return {
+        "platform_id": "darwin-arm64",
+        "system_executable_sha256": _model_json(
+            factory.build(host_approval.DarwinTrustedSystemExecutableDigests)
+        ),
+        "python_sha256": "1" * 64,
+        "runtime_manifest_sha256": "2" * 64,
+        "preflight_runtime_tar_sha256": "3" * 64,
+        "native_spawn_bridge_sha256": "4" * 64,
+    }
+
+
+def _linux_execution_closure_values(factory: FixtureFactory) -> dict[str, JSONValue]:
+    return {
+        "platform_id": "linux-x86_64",
+        "system_executable_sha256": _model_json(
+            factory.build(host_approval.LinuxTrustedSystemExecutableDigests)
+        ),
+        "python_sha256": "1" * 64,
+        "runtime_manifest_sha256": "2" * 64,
+        "preflight_runtime_tar_sha256": "3" * 64,
+        "native_spawn_bridge_sha256": "4" * 64,
+    }
+
+
+def _trusted_host_authority_values(factory: FixtureFactory) -> dict[str, JSONValue]:
+    return {
+        "schema_version": "1.0",
+        "purpose": "phase1.household-core.preflight.v1",
+        "authority_generation": 7,
+        "target_id": "target:opaque-01",
+        "approval_commitment_sha256": "5" * 64,
+        "target_public_key_sha256": "6" * 64,
+        "valid_from": factory.time_json(),
+        "valid_until": factory.time_json(offset_microseconds=1),
+        "source_policy_sha256": "7" * 64,
+        "execution_closure": _model_json(
+            factory.build(host_approval.DarwinTrustedExecutionClosure)
+        ),
+    }
+
+
+def _signed_host_authority_values(factory: FixtureFactory) -> dict[str, JSONValue]:
+    return {
+        "record": _model_json(factory.build(host_approval.TrustedHostAuthorityRecord)),
+        "owner_key_id": "owner:authority:v7",
+        "signature_b64": "A" * 86 + "==",
+    }
+
+
+def _bootstrap_authorization_values(factory: FixtureFactory) -> dict[str, JSONValue]:
+    return {
+        "schema_version": "1.0",
+        "purpose": "phase1.household-core.bootstrap.v1",
+        "authority_generation": 7,
+        "target_id": "target:opaque-01",
+        "target_public_key_sha256": "6" * 64,
+        "candidate_commit": "1" * 40,
+        "candidate_tree": "2" * 40,
+        "candidate_manifest_sha256": "8" * 64,
+        "source_policy_sha256": "7" * 64,
+        "preflight_runtime_manifest_sha256": "2" * 64,
+        "preflight_runtime_tar_sha256": "3" * 64,
+        "approval_commitment_sha256": "5" * 64,
+        "execution_closure": _model_json(
+            factory.build(host_approval.DarwinTrustedExecutionClosure)
+        ),
+        "one_use_nonce": "nonce:bootstrap-opaque-01",
+        "valid_from": factory.time_json(),
+        "valid_until": factory.time_json(offset_microseconds=1),
+    }
+
+
+def _signed_bootstrap_authorization_values(factory: FixtureFactory) -> dict[str, JSONValue]:
+    return {
+        "record": _model_json(factory.build(bootstrap_authorization.BootstrapAuthorizationRecord)),
+        "owner_credential_id": "owner:external:v1",
+        "owner_presence_receipt_sha256": "9" * 64,
+        "signature_b64": "A" * 86 + "==",
+    }
+
+
+def _runtime_file_values(_factory: FixtureFactory) -> dict[str, JSONValue]:
+    return {
+        "path": "bin/python3.12",
+        "kind": "regular",
+        "mode": 0o555,
+        "size": 1,
+        "sha256": "1" * 64,
+    }
+
+
+def _native_module_values(_factory: FixtureFactory) -> dict[str, JSONValue]:
+    return {
+        "module": "cryptography.hazmat.bindings._rust",
+        "path": "site-packages/cryptography/hazmat/bindings/_rust.abi3.so",
+        "sha256": "8" * 64,
+        "platform_tag": "darwin-arm64",
+    }
+
+
+def _linked_library_values(_factory: FixtureFactory) -> dict[str, JSONValue]:
+    return {
+        "path": "lib/libfixture.dylib",
+        "sha256": "9" * 64,
+        "install_name": "@rpath/libfixture.dylib",
+    }
+
+
+def _runtime_manifest_values(_factory: FixtureFactory) -> dict[str, JSONValue]:
+    return {
+        "schema_version": "1.0",
+        "runtime_id": "preflight-runtime-darwin-arm64",
+        "platform_id": "darwin-arm64",
+        "cpython_abi": "cp312",
+        "cpython_tag": "cpython-312-darwin-arm64",
+        "source_commit": "1" * 40,
+        "source_policy_sha256": "2" * 64,
+        "preflight_runtime_tar_sha256": "3" * 64,
+        "python_executable_path": "bin/python3.12",
+        "python_sha256": "4" * 64,
+        "native_spawn_bridge_path": "lib/preflight_spawn.so",
+        "native_spawn_bridge_sha256": "5" * 64,
+        "runtime_inventory_sha256": "6" * 64,
+        "native_modules": [
+            {
+                "module": "cryptography.hazmat.bindings._rust",
+                "path": "site-packages/cryptography/hazmat/bindings/_rust.abi3.so",
+                "sha256": "7" * 64,
+                "platform_tag": "darwin-arm64",
+            },
+            {
+                "module": "pydantic_core._pydantic_core",
+                "path": "site-packages/pydantic_core/_pydantic_core.cpython-312-darwin.so",
+                "sha256": "8" * 64,
+                "platform_tag": "darwin-arm64",
+            },
+        ],
+        "linked_libraries": [],
+        "files": [
+            {"path": "bin", "kind": "directory", "mode": 0o555, "size": 0, "sha256": "0" * 64},
+            {
+                "path": "bin/python3.12",
+                "kind": "regular",
+                "mode": 0o555,
+                "size": 12_345,
+                "sha256": "4" * 64,
+            },
+            {
+                "path": "lib/preflight_spawn.so",
+                "kind": "regular",
+                "mode": 0o555,
+                "size": 12_345,
+                "sha256": "5" * 64,
+            },
+            {
+                "path": "site-packages/cryptography/hazmat/bindings/_rust.abi3.so",
+                "kind": "regular",
+                "mode": 0o444,
+                "size": 12_345,
+                "sha256": "7" * 64,
+            },
+            {
+                "path": "site-packages/pydantic_core/_pydantic_core.cpython-312-darwin.so",
+                "kind": "regular",
+                "mode": 0o444,
+                "size": 12_345,
+                "sha256": "8" * 64,
+            },
+        ],
+    }
+
+
+def _source_policy_values(_factory: FixtureFactory) -> dict[str, JSONValue]:
+    return {
+        "schema_version": "1.0",
+        "policy_id": "phase1-preflight-source-policy-v1",
+        "native_bootstrap_source_sha256": "1" * 64,
+        "native_spawn_source_sha256": "2" * 64,
+        "entrypoint_module": "tuntun_core.cli",
+        "isolation_flags": ["-I", "-S"],
+        "environment": {"LANG": "C", "LC_ALL": "C", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"},
+        "output_limit_bytes": 65_536,
+        "timeout_seconds": 30,
+        "max_json_bytes": 65_536,
+        "platform_fixed_system_executables": cast(
+            JSONValue,
+            preflight_runtime.EXPECTED_PLATFORM_FIXED_SYSTEM_EXECUTABLES,
+        ),
+    }
+
+
 def semantic_specs() -> dict[type[ContractModel], SemanticSpec]:
     return {
         Commitment: SemanticSpec(
@@ -818,6 +1051,40 @@ def semantic_specs() -> dict[type[ContractModel], SemanticSpec]:
                 "key_id": "fixture-v1",
                 "value_b64": "A" * 43 + "=",
             },
+        ),
+        bootstrap_authorization.BootstrapAuthorizationRecord: SemanticSpec(
+            frozenset(
+                {
+                    "schema_version",
+                    "purpose",
+                    "authority_generation",
+                    "target_id",
+                    "target_public_key_sha256",
+                    "candidate_commit",
+                    "candidate_tree",
+                    "candidate_manifest_sha256",
+                    "source_policy_sha256",
+                    "preflight_runtime_manifest_sha256",
+                    "preflight_runtime_tar_sha256",
+                    "approval_commitment_sha256",
+                    "execution_closure",
+                    "one_use_nonce",
+                    "valid_from",
+                    "valid_until",
+                }
+            ),
+            _bootstrap_authorization_values,
+        ),
+        bootstrap_authorization.SignedBootstrapAuthorization: SemanticSpec(
+            frozenset(
+                {
+                    "record",
+                    "owner_credential_id",
+                    "owner_presence_receipt_sha256",
+                    "signature_b64",
+                }
+            ),
+            _signed_bootstrap_authorization_values,
         ),
         events.EventEnvelope: SemanticSpec(
             frozenset({"event_type", "payload"}),
@@ -1292,6 +1559,127 @@ def semantic_specs() -> dict[type[ContractModel], SemanticSpec]:
         reachy_operator.ReachyOperatorStateV1: SemanticSpec(
             frozenset({"ssh_username", "reachy_ipv4", "core_ipv4", "accepted_capability"}),
             _operator_state_values,
+        ),
+        host_approval.DarwinTrustedSystemExecutableDigests: SemanticSpec(
+            frozenset(
+                {
+                    "uname",
+                    "id",
+                    "fdesetup",
+                    "security",
+                    "route",
+                    "ipconfig",
+                    "stat",
+                    "plutil",
+                    "lsof",
+                }
+            ),
+            _darwin_system_digest_values,
+        ),
+        host_approval.LinuxTrustedSystemExecutableDigests: SemanticSpec(
+            frozenset({"uname", "id", "stat"}),
+            _linux_system_digest_values,
+        ),
+        host_approval.DarwinTrustedExecutionClosure: SemanticSpec(
+            frozenset(
+                {
+                    "platform_id",
+                    "system_executable_sha256",
+                    "python_sha256",
+                    "runtime_manifest_sha256",
+                    "preflight_runtime_tar_sha256",
+                    "native_spawn_bridge_sha256",
+                }
+            ),
+            _darwin_execution_closure_values,
+        ),
+        host_approval.LinuxTrustedExecutionClosure: SemanticSpec(
+            frozenset(
+                {
+                    "platform_id",
+                    "system_executable_sha256",
+                    "python_sha256",
+                    "runtime_manifest_sha256",
+                    "preflight_runtime_tar_sha256",
+                    "native_spawn_bridge_sha256",
+                }
+            ),
+            _linux_execution_closure_values,
+        ),
+        host_approval.TrustedHostAuthorityRecord: SemanticSpec(
+            frozenset(
+                {
+                    "schema_version",
+                    "purpose",
+                    "authority_generation",
+                    "target_id",
+                    "approval_commitment_sha256",
+                    "target_public_key_sha256",
+                    "valid_from",
+                    "valid_until",
+                    "source_policy_sha256",
+                    "execution_closure",
+                }
+            ),
+            _trusted_host_authority_values,
+        ),
+        host_approval.SignedTrustedHostAuthorityRecord: SemanticSpec(
+            frozenset({"record", "owner_key_id", "signature_b64"}),
+            _signed_host_authority_values,
+        ),
+        preflight_runtime.RuntimeFileV1: SemanticSpec(
+            frozenset({"path", "kind", "mode", "size", "sha256"}),
+            _runtime_file_values,
+        ),
+        preflight_runtime.NativeModuleRecordV1: SemanticSpec(
+            frozenset({"module", "path", "sha256", "platform_tag"}),
+            _native_module_values,
+        ),
+        preflight_runtime.LinkedLibraryRecordV1: SemanticSpec(
+            frozenset({"path", "sha256", "install_name"}),
+            _linked_library_values,
+        ),
+        preflight_runtime.PreflightRuntimeManifestV1: SemanticSpec(
+            frozenset(
+                {
+                    "schema_version",
+                    "runtime_id",
+                    "platform_id",
+                    "cpython_abi",
+                    "cpython_tag",
+                    "source_commit",
+                    "source_policy_sha256",
+                    "preflight_runtime_tar_sha256",
+                    "python_executable_path",
+                    "python_sha256",
+                    "native_spawn_bridge_path",
+                    "native_spawn_bridge_sha256",
+                    "runtime_inventory_sha256",
+                    "native_modules",
+                    "linked_libraries",
+                    "files",
+                }
+            ),
+            _runtime_manifest_values,
+        ),
+        preflight_runtime.PreflightSourcePolicyV1: SemanticSpec(
+            frozenset(
+                {
+                    "schema_version",
+                    "policy_id",
+                    "native_bootstrap_source_sha256",
+                    "native_spawn_source_sha256",
+                    "entrypoint_module",
+                    "isolation_flags",
+                    "environment",
+                    "output_limit_bytes",
+                    "timeout_seconds",
+                    "max_json_bytes",
+                    "platform_fixed_system_executables",
+                }
+            ),
+            _source_policy_values,
+            schema_seed=False,
         ),
     }
 

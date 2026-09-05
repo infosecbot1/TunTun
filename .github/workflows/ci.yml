@@ -109,3 +109,17 @@ jobs:
         run: >-
           PYTEST_ADDOPTS=--basetemp=/tmp/t7-${{ github.run_id }}-${{ github.run_attempt }}
           /usr/bin/make check
+      - shell: /bin/bash --noprofile --norc -p -euo pipefail {0}
+        run: >-
+          .venv/bin/pytest
+          tests/contract/test_bootstrap_authorization_contract.py
+          tests/contract/test_host_approval_contract.py
+          tests/contract/test_preflight_runtime_contract.py
+          tests/integration/deploy/test_clean_bootstrap_preflight.py
+          tests/integration/deploy/test_preflight_runtime_build.py
+          tests/integration/deploy/test_descriptor_stable_spawn.py
+          tests/unit/test_cli.py
+          tests/unit/deploy/test_host_approval.py
+          tests/unit/deploy/test_trusted_commands.py
+          tests/unit/deploy/test_preflight.py
+          tests/security/test_listener_allowlist.py -q

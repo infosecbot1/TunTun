@@ -1,0 +1,318 @@
+from __future__ import annotations
+
+import base64
+import json
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+from pathlib import Path
+from typing import TypedDict
+
+import pytest
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from tuntun_contracts.base import canonical_bytes, canonical_mapping_bytes
+from tuntun_contracts.bootstrap_authorization import (
+    BootstrapAuthorizationRecord,
+    SignedBootstrapAuthorization,
+)
+from tuntun_contracts.host_approval import (
+    DarwinTrustedExecutionClosure,
+    DarwinTrustedSystemExecutableDigests,
+)
+from tuntun_core.deploy.bootstrap_preflight import (
+    ExternalHardwareBootstrapTargetKeySampler,
+    VerifiedBootstrapPreflight,
+    production_clean_bootstrap_preflight,
+)
+from tuntun_core.deploy.host_approval import production_installed_approval
+from tuntun_core.deploy.preflight import approval_commitment_sha256
+
+NOW = datetime(2026, 9, 5, 12, 0, tzinfo=UTC)
+
+
+class BootstrapKit(TypedDict):
+    candidate: Path
+    authorization: Path
+    owner_trust: Path
+    presence: Path
+    nonce: str
+    target_sampler: ExternalHardwareBootstrapTargetKeySampler
+
+
+class ProtocolApprovalFake:
+    target_id = "target:opaque-01"
+    approval_commitment_sha256 = "a" * 64
+    source_policy_sha256 = "b" * 64
+
+
+class SyntheticTargetSigner:
+    def __init__(self, private_key: ec.EllipticCurvePrivateKey) -> None:
+        self._private_key = private_key
+
+    def public_key_der(self) -> bytes:
+        return self._private_key.public_key().public_bytes(
+            encoding=serialization.Encoding.DER,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+
+    def sign(self, payload: bytes) -> bytes:
+        return self._private_key.sign(payload, ec.ECDSA(hashes.SHA256()))
+
+
+def _write_json(path: Path, value: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if hasattr(value, "model_dump"):
+        path.write_bytes(canonical_bytes(value))  # type: ignore[arg-type]
+    else:
+        path.write_text(json.dumps(value, sort_keys=True) + "\n")
+    path.chmod(0o600)
+
+
+def _kit(tmp_path: Path, *, mutation: str | None = None) -> BootstrapKit:
+    owner_private = Ed25519PrivateKey.generate()
+    owner_public = owner_private.public_key().public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
+    )
+    target_private = ec.generate_private_key(ec.SECP256R1())
+    target_signer = SyntheticTargetSigner(target_private)
+    target_public_der = target_signer.public_key_der()
+    candidate = tmp_path / "candidate"
+    candidate.mkdir()
+    candidate_manifest_path = candidate / "release-manifest.json"
+    candidate_manifest = {
+        "schema_version": "tuntun.release-candidate.manifest.v1",
+        "candidate_commit": "1" * 40,
+        "candidate_tree": "2" * 40,
+        "source_policy_sha256": "c" * 64,
+        "preflight_runtime_manifest_sha256": "d" * 64,
+        "preflight_runtime_tar_sha256": "e" * 64,
+    }
+    candidate_manifest_bytes = canonical_mapping_bytes(candidate_manifest)
+    candidate_manifest_path.write_bytes(candidate_manifest_bytes)
+    execution_closure = DarwinTrustedExecutionClosure(
+        platform_id="darwin-arm64",
+        system_executable_sha256=DarwinTrustedSystemExecutableDigests(
+            uname="0" * 64,
+            id="0" * 64,
+            fdesetup="0" * 64,
+            security="0" * 64,
+            route="0" * 64,
+            ipconfig="0" * 64,
+            stat="0" * 64,
+            plutil="0" * 64,
+            lsof="0" * 64,
+        ),
+        python_sha256="1" * 64,
+        runtime_manifest_sha256="d" * 64,
+        preflight_runtime_tar_sha256="e" * 64,
+        native_spawn_bridge_sha256="2" * 64,
+    )
+    candidate_manifest_sha256 = sha256(candidate_manifest_bytes).hexdigest()
+    commitment = approval_commitment_sha256(
+        authority_kind="one_use_bootstrap",
+        target_id="target:opaque-01",
+        candidate_commit="1" * 40,
+        candidate_tree="2" * 40,
+        candidate_manifest_sha256=candidate_manifest_sha256,
+        source_policy_sha256="c" * 64,
+        execution_closure=execution_closure,
+    )
+    record = BootstrapAuthorizationRecord(
+        schema_version="1.0",
+        purpose="phase1.household-core.bootstrap.v1",
+        authority_generation=7,
+        target_id="target:opaque-02" if mutation == "wrong_target" else "target:opaque-01",
+        target_public_key_sha256=sha256(
+            b"other-target" if mutation == "wrong_target_key" else target_public_der
+        ).hexdigest(),
+        candidate_commit="0" * 40 if mutation == "wrong_candidate" else "1" * 40,
+        candidate_tree="2" * 40,
+        candidate_manifest_sha256=(
+            "0" * 64 if mutation == "wrong_candidate" else candidate_manifest_sha256
+        ),
+        source_policy_sha256="c" * 64,
+        preflight_runtime_manifest_sha256="d" * 64,
+        preflight_runtime_tar_sha256="e" * 64,
+        approval_commitment_sha256="0" * 64 if mutation == "wrong_candidate" else commitment,
+        execution_closure=execution_closure,
+        one_use_nonce="nonce:synthetic-bootstrap-01",
+        valid_from=NOW - timedelta(minutes=1),
+        valid_until=NOW if mutation == "stale" else NOW + timedelta(minutes=10),
+    )
+    signed_record_bytes = canonical_bytes(record)
+    if mutation == "wrong_purpose":
+        record_json = record.model_dump(mode="json")
+        record_json["purpose"] = "phase1.household-core.preflight.v1"
+        signed_record_bytes = canonical_mapping_bytes(record_json)
+    signature = owner_private.sign(b"tuntun:bootstrap-authorization:v1\0" + signed_record_bytes)
+    unsigned_presence = {
+        "schema_version": "1.0",
+        "owner_credential_id": "owner:external:v1",
+        "target_id": "target:opaque-01",
+        "authorization_record_sha256": sha256(signed_record_bytes).hexdigest(),
+        "owner_public_key_sha256": sha256(owner_public).hexdigest(),
+        "authorized": mutation != "bad_owner_presence",
+        "verified_at": NOW.isoformat().replace("+00:00", "Z"),
+    }
+    receipt_digest = sha256(canonical_mapping_bytes(unsigned_presence)).hexdigest()
+    authorization_path = tmp_path / "kit/authorization.json"
+    authorization_path.parent.mkdir(parents=True, exist_ok=True)
+    authorization_json = {
+        "record": record.model_dump(mode="json"),
+        "owner_credential_id": "owner:external:v1",
+        "owner_presence_receipt_sha256": receipt_digest,
+        "signature_b64": base64.b64encode(signature).decode("ascii"),
+    }
+    if mutation == "wrong_purpose":
+        authorization_json["record"]["purpose"] = "phase1.household-core.preflight.v1"  # type: ignore[index]
+        authorization_path.write_bytes(canonical_mapping_bytes(authorization_json))
+        authorization_path.chmod(0o600)
+    else:
+        _write_json(
+            authorization_path,
+            SignedBootstrapAuthorization(
+                record=record,
+                owner_credential_id="owner:external:v1",
+                owner_presence_receipt_sha256=receipt_digest,
+                signature_b64=base64.b64encode(signature).decode("ascii"),
+            ),
+        )
+    if mutation == "candidate_manifest_drift":
+        candidate_manifest_path.write_bytes(
+            canonical_mapping_bytes({**candidate_manifest, "candidate_tree": "3" * 40})
+        )
+    owner_trust_path = (
+        candidate / "owner-trust.json"
+        if mutation == "owner_trust_inside_candidate"
+        else tmp_path / "kit/owner-trust.json"
+    )
+    _write_json(
+        owner_trust_path,
+        {
+            "schema_version": "1.0",
+            **({} if mutation == "missing_owner_target" else {"target_id": "target:opaque-01"}),
+            "owner_credential_id": "owner:external:v1",
+            "owner_public_key_b64": base64.b64encode(owner_public).decode("ascii"),
+            "target_public_key_der_b64": base64.b64encode(target_public_der).decode("ascii"),
+        },
+    )
+    presence_signature = owner_private.sign(
+        b"tuntun:bootstrap-owner-presence:v1\0" + canonical_mapping_bytes(unsigned_presence)
+    )
+    presence_path = tmp_path / "kit/owner-presence.json"
+    _write_json(
+        presence_path,
+        {
+            **unsigned_presence,
+            "receipt_signature_b64": base64.b64encode(presence_signature).decode("ascii"),
+        },
+    )
+    if mutation == "bad_target_signature":
+        target_signer = SyntheticTargetSigner(ec.generate_private_key(ec.SECP256R1()))
+    return {
+        "candidate": candidate,
+        "authorization": authorization_path,
+        "owner_trust": owner_trust_path,
+        "presence": presence_path,
+        "nonce": "nonce:synthetic-bootstrap-01",
+        "target_sampler": ExternalHardwareBootstrapTargetKeySampler(target_signer),
+    }
+
+
+def test_clean_home_uses_descriptor_verified_candidate_and_external_owner_kit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    kit = _kit(tmp_path)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr("tuntun_core.deploy.bootstrap_preflight.secure_utc_now", lambda: NOW)
+
+    verified = production_clean_bootstrap_preflight(
+        candidate_dir=kit["candidate"],
+        authorization_path=kit["authorization"],
+        owner_trust_path=kit["owner_trust"],
+        owner_presence_receipt_path=kit["presence"],
+        target_sampler=kit["target_sampler"],
+        home=home,
+    )
+
+    assert type(verified) is VerifiedBootstrapPreflight
+    assert verified.report.ok is False
+    assert verified.authority_kind == "one_use_bootstrap"
+    assert verified.approval.one_use_nonce == kit["nonce"]
+    assert any(
+        check.reason
+        in {"physical_host_unclaimed", "provider_account_unclaimed", "reachy_unclaimed"}
+        for check in verified.report.checks
+    )
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    (
+        "stale",
+        "wrong_purpose",
+        "wrong_target",
+        "wrong_target_key",
+        "wrong_candidate",
+        "bad_owner_presence",
+        "missing_owner_target",
+        "candidate_manifest_drift",
+        "bad_target_signature",
+        "owner_trust_inside_candidate",
+    ),
+)
+def test_clean_bootstrap_rejects_every_unbound_or_changed_input_before_mutation(
+    tmp_path: Path,
+    mutation: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    kit = _kit(tmp_path, mutation=mutation)
+    monkeypatch.setattr("tuntun_core.deploy.bootstrap_preflight.secure_utc_now", lambda: NOW)
+
+    with pytest.raises(RuntimeError, match="^trusted bootstrap unavailable$"):
+        production_clean_bootstrap_preflight(
+            candidate_dir=kit["candidate"],
+            authorization_path=kit["authorization"],
+            owner_trust_path=kit["owner_trust"],
+            owner_presence_receipt_path=kit["presence"],
+            target_sampler=kit["target_sampler"],
+            home=tmp_path / "home",
+        )
+    assert not (tmp_path / "home/Library/Application Support/Tuntun").exists()
+
+
+@pytest.mark.parametrize("fake", ("target:opaque-01", object(), ProtocolApprovalFake()))
+def test_production_bootstrap_does_not_accept_strings_objects_or_protocol_fakes(
+    tmp_path: Path,
+    fake: object,
+) -> None:
+    kit = _kit(tmp_path)
+
+    with pytest.raises(TypeError):
+        production_clean_bootstrap_preflight(
+            candidate_dir=kit["candidate"],
+            verified_approval=fake,
+            home=tmp_path / "home",
+        )
+    with pytest.raises(TypeError):
+        production_clean_bootstrap_preflight(
+            candidate_dir=kit["candidate"],
+            target_sampler=fake,
+            home=tmp_path / "home",
+        )
+
+
+def test_restart_upgrade_and_repair_reject_bootstrap_authority(tmp_path: Path) -> None:
+    kit = _kit(tmp_path)
+
+    for mode in ("verify-installed", "upgrade", "repair"):
+        with pytest.raises(RuntimeError, match="^trusted owner target unavailable$"):
+            production_installed_approval(
+                mode=mode,
+                home=tmp_path / "home",
+                authority_path=kit["authorization"],
+            )

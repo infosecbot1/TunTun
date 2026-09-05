@@ -1,0 +1,97 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": "1.0",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "policy_id": {
+      "const": "phase1-preflight-source-policy-v1",
+      "title": "Policy Id",
+      "type": "string"
+    },
+    "native_bootstrap_source_sha256": {
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Native Bootstrap Source Sha256",
+      "type": "string"
+    },
+    "native_spawn_source_sha256": {
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Native Spawn Source Sha256",
+      "type": "string"
+    },
+    "entrypoint_module": {
+      "const": "tuntun_core.cli",
+      "title": "Entrypoint Module",
+      "type": "string"
+    },
+    "isolation_flags": {
+      "maxItems": 2,
+      "minItems": 2,
+      "prefixItems": [
+        {
+          "const": "-I",
+          "type": "string"
+        },
+        {
+          "const": "-S",
+          "type": "string"
+        }
+      ],
+      "title": "Isolation Flags",
+      "type": "array"
+    },
+    "environment": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "title": "Environment",
+      "type": "object"
+    },
+    "output_limit_bytes": {
+      "maximum": 1048576,
+      "minimum": 1024,
+      "title": "Output Limit Bytes",
+      "type": "integer"
+    },
+    "timeout_seconds": {
+      "maximum": 300,
+      "minimum": 1,
+      "title": "Timeout Seconds",
+      "type": "integer"
+    },
+    "max_json_bytes": {
+      "maximum": 1048576,
+      "minimum": 1024,
+      "title": "Max Json Bytes",
+      "type": "integer"
+    },
+    "platform_fixed_system_executables": {
+      "additionalProperties": {
+        "additionalProperties": {
+          "type": "string"
+        },
+        "type": "object"
+      },
+      "title": "Platform Fixed System Executables",
+      "type": "object"
+    }
+  },
+  "required": [
+    "schema_version",
+    "policy_id",
+    "native_bootstrap_source_sha256",
+    "native_spawn_source_sha256",
+    "entrypoint_module",
+    "isolation_flags",
+    "environment",
+    "output_limit_bytes",
+    "timeout_seconds",
+    "max_json_bytes",
+    "platform_fixed_system_executables"
+  ],
+  "title": "PreflightSourcePolicyV1",
+  "type": "object",
+  "$schema": "https://json-schema.org/draft/2020-12/schema"
+}

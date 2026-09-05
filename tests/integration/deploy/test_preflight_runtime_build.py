@@ -1,0 +1,175 @@
+from __future__ import annotations
+
+import json
+import platform
+from importlib import resources
+from pathlib import Path
+
+import pytest
+from tuntun_core.deploy import runtime_materialization
+from tuntun_core.deploy.runtime_materialization import materialize_verified_runtime
+from tuntun_core.deploy.trusted_commands import (
+    PLATFORM_FIXED_EXECUTABLES,
+    CommandRunner,
+    TrustedCommandRegistry,
+)
+
+from scripts.build_preflight_runtime import LockedRuntimeInput, build_preflight_runtime
+
+CI_PLATFORM_IDS = {
+    ("Linux", "x86_64"): "linux-x86_64",
+    ("Darwin", "arm64"): "darwin-arm64",
+    ("Darwin", "x86_64"): "darwin-x86_64",
+}
+
+
+def _input() -> LockedRuntimeInput:
+    return LockedRuntimeInput(
+        platform_id=CI_PLATFORM_IDS[(platform.system(), platform.machine())],
+        source_commit="1" * 40,
+        source_policy_path=Path("security/phase1-preflight-source-policy-v1.json"),
+    )
+
+
+def test_two_builds_are_identical_and_materialized_runtime_is_descriptor_checked(
+    tmp_path: Path,
+) -> None:
+    first = build_preflight_runtime(_input(), tmp_path / "first")
+    second = build_preflight_runtime(_input(), tmp_path / "second")
+
+    assert first.manifest_bytes == second.manifest_bytes
+    assert first.tar_bytes == second.tar_bytes
+    runtime = materialize_verified_runtime(
+        first.runtime_tar,
+        first.runtime_manifest,
+        destination_parent=tmp_path / "runtime-parent",
+    )
+    registry = TrustedCommandRegistry.open(
+        first.expected_closure,
+        runtime.root,
+        runtime.manifest,
+        expected_source_policy_sha256=first.source_policy_sha256,
+    )
+    try:
+        platform_id = CI_PLATFORM_IDS[(platform.system(), platform.machine())]
+        assert first.platform_id == platform_id
+        assert registry.command_names == tuple(sorted(PLATFORM_FIXED_EXECUTABLES[platform_id]))
+        assert CommandRunner(registry).run(("uname", "-m")).returncode == 0
+    finally:
+        registry.close()
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    ("wrong_platform", "manifest_tamper", "tar_tamper", "path_collision"),
+)
+def test_runtime_mutations_fail_before_spawn(tmp_path: Path, mutation: str) -> None:
+    built = build_preflight_runtime(_input(), tmp_path / "build")
+    manifest = json.loads(built.runtime_manifest.read_text())
+    if mutation == "wrong_platform":
+        manifest["platform_id"] = (
+            "linux-x86_64" if built.platform_id != "linux-x86_64" else "darwin-arm64"
+        )
+        built.runtime_manifest.write_text(json.dumps(manifest, sort_keys=True))
+    elif mutation == "manifest_tamper":
+        manifest["python_sha256"] = "0" * 64
+        built.runtime_manifest.write_text(json.dumps(manifest, sort_keys=True))
+    elif mutation == "tar_tamper":
+        built.runtime_tar.write_bytes(built.runtime_tar.read_bytes() + b"tamper")
+    else:
+        manifest["files"].append(
+            dict(manifest["files"][0], path=manifest["files"][0]["path"].upper())
+        )
+        built.runtime_manifest.write_text(json.dumps(manifest, sort_keys=True))
+
+    with pytest.raises(RuntimeError, match="^trusted runtime unavailable$"):
+        materialize_verified_runtime(
+            built.runtime_tar,
+            built.runtime_manifest,
+            destination_parent=tmp_path / "runtime-parent",
+        )
+
+
+@pytest.mark.parametrize(
+    "path_attr",
+    (
+        "python_executable_path",
+        "native_spawn_bridge_path",
+    ),
+)
+def test_runtime_file_drift_after_materialization_rejects_registry_open(
+    tmp_path: Path,
+    path_attr: str,
+) -> None:
+    built = build_preflight_runtime(_input(), tmp_path / "build")
+    runtime = materialize_verified_runtime(
+        built.runtime_tar,
+        built.runtime_manifest,
+        destination_parent=tmp_path / "runtime-parent",
+    )
+    manifest = runtime.manifest_model
+    selected = runtime.root / str(getattr(manifest, path_attr))
+    selected.chmod(0o755)
+    selected.write_bytes(b"x" * selected.stat().st_size)
+
+    with pytest.raises(RuntimeError, match="^trusted executable unavailable$"):
+        TrustedCommandRegistry.open(
+            built.expected_closure,
+            runtime.root,
+            runtime.manifest,
+            expected_source_policy_sha256=built.source_policy_sha256,
+        )
+
+
+def test_native_module_drift_after_materialization_rejects_registry_open(
+    tmp_path: Path,
+) -> None:
+    built = build_preflight_runtime(_input(), tmp_path / "build")
+    runtime = materialize_verified_runtime(
+        built.runtime_tar,
+        built.runtime_manifest,
+        destination_parent=tmp_path / "runtime-parent",
+    )
+    selected = runtime.root / runtime.manifest_model.native_modules[0].path
+    selected.chmod(0o644)
+    selected.write_bytes(b"x" * selected.stat().st_size)
+
+    with pytest.raises(RuntimeError, match="^trusted executable unavailable$"):
+        TrustedCommandRegistry.open(
+            built.expected_closure,
+            runtime.root,
+            runtime.manifest,
+            expected_source_policy_sha256=built.source_policy_sha256,
+        )
+
+
+def test_runtime_tar_size_is_bounded_before_tar_header_parsing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    built = build_preflight_runtime(_input(), tmp_path / "build")
+    monkeypatch.setattr(runtime_materialization, "MAX_RUNTIME_TAR_BYTES", 1)
+
+    with pytest.raises(RuntimeError, match="^trusted runtime unavailable$"):
+        materialize_verified_runtime(
+            built.runtime_tar,
+            built.runtime_manifest,
+            destination_parent=tmp_path / "runtime-parent",
+        )
+
+
+def test_preflight_package_resources_match_ceremony_sources() -> None:
+    package_root = resources.files("tuntun_core").joinpath("_preflight_artifacts")
+    repository_root = Path(__file__).resolve().parents[3]
+    pairs = {
+        "security/phase1-preflight-source-policy-v1.json": (
+            "security/phase1-preflight-source-policy-v1.json"
+        ),
+        "native/preflight-bootstrap/main.c": "native/preflight-bootstrap/main.c",
+        "native/preflight-spawn/preflight_spawn.c": "native/preflight-spawn/preflight_spawn.c",
+    }
+
+    for package_relative, source_relative in pairs.items():
+        assert package_root.joinpath(package_relative).read_bytes() == (
+            repository_root / source_relative
+        ).read_bytes()

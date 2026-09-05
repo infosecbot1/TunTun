@@ -1,0 +1,466 @@
+from __future__ import annotations
+
+import base64
+import hashlib
+import secrets
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import TYPE_CHECKING, Literal
+
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from tuntun_contracts.base import (
+    canonical_bytes,
+    canonical_mapping_bytes,
+    parse_bounded_json_value,
+    parse_contract_json,
+)
+from tuntun_contracts.bootstrap_authorization import SignedBootstrapAuthorization
+from tuntun_contracts.host_approval import TrustedExecutionClosure
+
+from tuntun_core.deploy.host_approval import TargetKeySample
+from tuntun_core.deploy.native_bootstrap import (
+    CandidateContext,
+    VerificationSeal,
+    read_bootstrap_kit_file,
+    read_candidate_manifest,
+    seal_verified_candidate_context,
+)
+
+if TYPE_CHECKING:
+    from tuntun_core.deploy.preflight import PreflightReport
+
+MAX_BOOTSTRAP_BYTES = 65_536
+TARGET_CHALLENGE_DOMAIN = b"tuntun:bootstrap-target-key:v1\0"
+OWNER_PRESENCE_DOMAIN = b"tuntun:bootstrap-owner-presence:v1\0"
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedBootstrapApproval:
+    target_id: str
+    approval_commitment_sha256: str
+    source_policy_sha256: str
+    execution_closure: TrustedExecutionClosure
+    one_use_nonce: str
+    candidate_commit: str
+    candidate_tree: str
+    candidate_manifest_sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class BootstrapOwnerTrust:
+    target_id: str
+    owner_credential_id: str
+    owner_public_key_raw: bytes
+    owner_public_key: Ed25519PublicKey
+    target_public_key_der: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class OwnerPresenceReceipt:
+    owner_credential_id: str
+    target_id: str
+    authorization_record_sha256: str
+    owner_public_key_sha256: str
+    authorized: bool
+    verified_at: datetime
+    receipt_body_sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedBootstrapPreflight:
+    report: PreflightReport
+    approval: VerifiedBootstrapApproval
+    candidate: CandidateContext
+    verification_seal: VerificationSeal
+    authority_kind: Literal["one_use_bootstrap"] = "one_use_bootstrap"
+
+
+class ExternalHardwareBootstrapTargetKeySampler:
+    def __init__(self, target_signer: object) -> None:
+        self._target_signer = target_signer
+
+    def sample(self, challenge: bytes) -> TargetKeySample:
+        if type(challenge) is not bytes or len(challenge) != 32:
+            raise RuntimeError("trusted bootstrap unavailable")
+        try:
+            public_key_der = self._target_signer.public_key_der()  # type: ignore[attr-defined]
+            signature = self._target_signer.sign(TARGET_CHALLENGE_DOMAIN + challenge)  # type: ignore[attr-defined]
+            public = serialization.load_der_public_key(public_key_der)
+            if not isinstance(public, ec.EllipticCurvePublicKey) or not isinstance(
+                public.curve,
+                ec.SECP256R1,
+            ):
+                raise RuntimeError
+            public.verify(signature, TARGET_CHALLENGE_DOMAIN + challenge, ec.ECDSA(hashes.SHA256()))
+        except Exception:
+            raise RuntimeError("trusted bootstrap unavailable") from None
+        return TargetKeySample(
+            public_key_der=public_key_der,
+            challenge=challenge,
+            signature=signature,
+            proof_verified=True,
+        )
+
+
+def secure_utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _is_digest(value: object) -> bool:
+    return (
+        type(value) is str
+        and len(value) == 64
+        and all(character in "0123456789abcdef" for character in value)
+    )
+
+
+def _is_target_id(value: object) -> bool:
+    if type(value) is not str or not value.startswith("target:"):
+        return False
+    opaque = value.removeprefix("target:")
+    allowed = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
+    return 8 <= len(opaque) <= 64 and all(
+        character in allowed for character in opaque
+    )
+
+
+def _load_owner_trust(path: Path, *, expected_target_id: str) -> BootstrapOwnerTrust:
+    raw = read_bootstrap_kit_file(path)
+    value = parse_bounded_json_value(
+        raw,
+        max_bytes=MAX_BOOTSTRAP_BYTES,
+        max_depth=4,
+        max_containers=16,
+        max_structure_tokens=128,
+    )
+    try:
+        if not isinstance(value, dict) or set(value) != {
+            "schema_version",
+            "target_id",
+            "owner_credential_id",
+            "owner_public_key_b64",
+            "target_public_key_der_b64",
+        }:
+            raise RuntimeError
+        if (
+            value["schema_version"] != "1.0"
+            or value["target_id"] != expected_target_id
+            or not _is_target_id(value["target_id"])
+        ):
+            raise RuntimeError
+        owner_public_raw = base64.b64decode(str(value["owner_public_key_b64"]), validate=True)
+        target_public_der = base64.b64decode(str(value["target_public_key_der_b64"]), validate=True)
+        if len(owner_public_raw) != 32 or not 16 <= len(target_public_der) <= 2048:
+            raise RuntimeError
+        public = serialization.load_der_public_key(target_public_der)
+        if not isinstance(public, ec.EllipticCurvePublicKey) or not isinstance(
+            public.curve,
+            ec.SECP256R1,
+        ):
+            raise RuntimeError
+        return BootstrapOwnerTrust(
+            target_id=str(value["target_id"]),
+            owner_credential_id=str(value["owner_credential_id"]),
+            owner_public_key_raw=owner_public_raw,
+            owner_public_key=Ed25519PublicKey.from_public_bytes(owner_public_raw),
+            target_public_key_der=target_public_der,
+        )
+    except Exception:
+        raise RuntimeError("trusted bootstrap unavailable") from None
+
+
+def _parse_presence_time(value: object) -> datetime:
+    if type(value) is not str or not value.endswith("Z"):
+        raise RuntimeError
+    parsed = datetime.fromisoformat(value.removesuffix("Z") + "+00:00")
+    if parsed.tzinfo is None:
+        raise RuntimeError
+    return parsed.astimezone(UTC)
+
+
+def _load_presence_receipt(
+    path: Path,
+    *,
+    owner_trust: BootstrapOwnerTrust,
+    authorization_record_sha256: str,
+    expected_receipt_sha256: str,
+    now: datetime,
+) -> OwnerPresenceReceipt:
+    raw = read_bootstrap_kit_file(path)
+    value = parse_bounded_json_value(
+        raw,
+        max_bytes=MAX_BOOTSTRAP_BYTES,
+        max_depth=4,
+        max_containers=16,
+        max_structure_tokens=128,
+    )
+    try:
+        if not isinstance(value, dict) or set(value) != {
+            "schema_version",
+            "owner_credential_id",
+            "target_id",
+            "authorization_record_sha256",
+            "owner_public_key_sha256",
+            "authorized",
+            "verified_at",
+            "receipt_signature_b64",
+        }:
+            raise RuntimeError
+        if (
+            value["schema_version"] != "1.0"
+            or value["owner_credential_id"] != owner_trust.owner_credential_id
+            or value["target_id"] != owner_trust.target_id
+            or value["authorization_record_sha256"] != authorization_record_sha256
+            or value["owner_public_key_sha256"]
+            != hashlib.sha256(owner_trust.owner_public_key_raw).hexdigest()
+            or type(value["authorized"]) is not bool
+        ):
+            raise RuntimeError
+        verified_at = _parse_presence_time(value["verified_at"])
+        if not verified_at <= now.astimezone(UTC) < verified_at + timedelta(minutes=15):
+            raise RuntimeError
+        unsigned = dict(value)
+        signature_b64 = str(unsigned.pop("receipt_signature_b64"))
+        unsigned_raw = canonical_mapping_bytes(unsigned)
+        receipt_body_sha256 = hashlib.sha256(unsigned_raw).hexdigest()
+        if receipt_body_sha256 != expected_receipt_sha256:
+            raise RuntimeError
+        signature = base64.b64decode(signature_b64, validate=True)
+        if len(signature) != 64:
+            raise RuntimeError
+        owner_trust.owner_public_key.verify(signature, OWNER_PRESENCE_DOMAIN + unsigned_raw)
+        return OwnerPresenceReceipt(
+            owner_credential_id=str(value["owner_credential_id"]),
+            target_id=str(value["target_id"]),
+            authorization_record_sha256=str(value["authorization_record_sha256"]),
+            owner_public_key_sha256=str(value["owner_public_key_sha256"]),
+            authorized=value["authorized"],
+            verified_at=verified_at,
+            receipt_body_sha256=receipt_body_sha256,
+        )
+    except Exception:
+        raise RuntimeError("trusted bootstrap unavailable") from None
+
+
+class BootstrapAuthorizationVerifier:
+    def __init__(
+        self,
+        *,
+        envelope: SignedBootstrapAuthorization,
+        owner_trust: BootstrapOwnerTrust,
+        owner_presence: OwnerPresenceReceipt,
+        target_sampler: ExternalHardwareBootstrapTargetKeySampler,
+        now: datetime,
+        random_bytes: object = secrets.token_bytes,
+    ) -> None:
+        self._envelope = envelope
+        self._owner_trust = owner_trust
+        self._owner_presence = owner_presence
+        self._target_sampler = target_sampler
+        self._now = now
+        self._random_bytes = random_bytes
+
+    @classmethod
+    def load_envelope(cls, path: Path) -> SignedBootstrapAuthorization:
+        try:
+            raw = read_bootstrap_kit_file(path)
+            value = parse_contract_json(
+                SignedBootstrapAuthorization,
+                raw,
+                max_bytes=MAX_BOOTSTRAP_BYTES,
+                require_canonical=True,
+            )
+            if value.record.purpose != "phase1.household-core.bootstrap.v1":
+                raise RuntimeError
+            return value
+        except Exception:
+            raise RuntimeError("trusted bootstrap unavailable") from None
+
+    def verify_candidate(self, candidate: CandidateContext) -> VerifiedBootstrapApproval:
+        try:
+            signed = self._envelope
+            record = signed.record
+            now = self._now.astimezone(UTC)
+            if signed.owner_credential_id != self._owner_trust.owner_credential_id:
+                raise RuntimeError
+            if self._owner_presence.owner_credential_id != signed.owner_credential_id:
+                raise RuntimeError
+            if self._owner_presence.authorized is not True:
+                raise RuntimeError
+            if (
+                self._owner_presence.receipt_body_sha256 != signed.owner_presence_receipt_sha256
+                or not _is_digest(self._owner_presence.receipt_body_sha256)
+                or self._owner_presence.target_id != record.target_id
+            ):
+                raise RuntimeError
+            if record.purpose != "phase1.household-core.bootstrap.v1":
+                raise RuntimeError
+            if record.target_id != self._owner_trust.target_id:
+                raise RuntimeError
+            if not record.valid_from <= now < record.valid_until:
+                raise RuntimeError
+            if record.valid_until - record.valid_from > timedelta(minutes=15):
+                raise RuntimeError
+            if record.candidate_commit != candidate.manifest.candidate_commit:
+                raise RuntimeError
+            if record.candidate_tree != candidate.manifest.candidate_tree:
+                raise RuntimeError
+            if record.candidate_manifest_sha256 != candidate.manifest_file_sha256:
+                raise RuntimeError
+            if record.source_policy_sha256 != candidate.manifest.source_policy_sha256:
+                raise RuntimeError
+            if (
+                record.preflight_runtime_manifest_sha256
+                != candidate.manifest.preflight_runtime_manifest_sha256
+            ):
+                raise RuntimeError
+            if (
+                record.preflight_runtime_tar_sha256
+                != candidate.manifest.preflight_runtime_tar_sha256
+            ):
+                raise RuntimeError
+            if (
+                record.execution_closure.runtime_manifest_sha256
+                != record.preflight_runtime_manifest_sha256
+            ):
+                raise RuntimeError
+            if (
+                record.execution_closure.preflight_runtime_tar_sha256
+                != record.preflight_runtime_tar_sha256
+            ):
+                raise RuntimeError
+            from tuntun_core.deploy.preflight import approval_commitment_sha256
+
+            if record.approval_commitment_sha256 != approval_commitment_sha256(
+                authority_kind="one_use_bootstrap",
+                target_id=record.target_id,
+                candidate_commit=record.candidate_commit,
+                candidate_tree=record.candidate_tree,
+                candidate_manifest_sha256=record.candidate_manifest_sha256,
+                source_policy_sha256=record.source_policy_sha256,
+                execution_closure=record.execution_closure,
+            ):
+                raise RuntimeError
+            self._owner_trust.owner_public_key.verify(
+                base64.b64decode(signed.signature_b64, validate=True),
+                signed.signing_bytes(),
+            )
+            challenge = self._random_bytes(32)  # type: ignore[operator]
+            if type(challenge) is not bytes or len(challenge) != 32:
+                raise RuntimeError
+            sample = self._target_sampler.sample(challenge)
+            if type(sample) is not TargetKeySample or sample.proof_verified is not True:
+                raise RuntimeError
+            if sample.challenge != challenge:
+                raise RuntimeError
+            if sample.public_key_der != self._owner_trust.target_public_key_der:
+                raise RuntimeError
+            if (
+                hashlib.sha256(sample.public_key_der).hexdigest()
+                != record.target_public_key_sha256
+            ):
+                raise RuntimeError
+            return VerifiedBootstrapApproval(
+                target_id=record.target_id,
+                approval_commitment_sha256=record.approval_commitment_sha256,
+                source_policy_sha256=record.source_policy_sha256,
+                execution_closure=record.execution_closure,
+                one_use_nonce=record.one_use_nonce,
+                candidate_commit=record.candidate_commit,
+                candidate_tree=record.candidate_tree,
+                candidate_manifest_sha256=record.candidate_manifest_sha256,
+            )
+        except Exception:
+            raise RuntimeError("trusted bootstrap unavailable") from None
+
+
+def _require_external_owner_trust_path(candidate_dir: Path, owner_trust_path: Path) -> None:
+    try:
+        candidate_root = Path(candidate_dir).resolve(strict=True)
+        trust = Path(owner_trust_path).resolve(strict=True)
+    except OSError:
+        raise RuntimeError("trusted bootstrap unavailable") from None
+    if trust == candidate_root or trust.is_relative_to(candidate_root):
+        raise RuntimeError("trusted bootstrap unavailable")
+
+
+def production_clean_bootstrap_preflight(
+    *,
+    candidate_dir: Path,
+    home: Path,
+    authorization_path: Path | None = None,
+    owner_trust_path: Path | None = None,
+    owner_presence_receipt_path: Path | None = None,
+    verified_approval: object | None = None,
+    target_sampler: object | None = None,
+) -> VerifiedBootstrapPreflight:
+    from tuntun_core.deploy.preflight import (
+        run_clean_bootstrap_preflight,
+        unavailable_production_runner,
+    )
+
+    if verified_approval is not None and type(verified_approval) is not VerifiedBootstrapApproval:
+        raise TypeError("verified_approval must be VerifiedBootstrapApproval")
+    if (
+        target_sampler is not None
+        and type(target_sampler) is not ExternalHardwareBootstrapTargetKeySampler
+    ):
+        raise TypeError("target_sampler must be ExternalHardwareBootstrapTargetKeySampler")
+    candidate = read_candidate_manifest(candidate_dir)
+    if verified_approval is None:
+        if (
+            authorization_path is None
+            or owner_trust_path is None
+            or owner_presence_receipt_path is None
+            or target_sampler is None
+        ):
+            raise RuntimeError("trusted bootstrap unavailable")
+        _require_external_owner_trust_path(candidate.root, owner_trust_path)
+        envelope = BootstrapAuthorizationVerifier.load_envelope(authorization_path)
+        now = secure_utc_now()
+        owner_trust = _load_owner_trust(
+            owner_trust_path,
+            expected_target_id=envelope.record.target_id,
+        )
+        verifier = BootstrapAuthorizationVerifier(
+            envelope=envelope,
+            owner_trust=owner_trust,
+            owner_presence=_load_presence_receipt(
+                owner_presence_receipt_path,
+                owner_trust=owner_trust,
+                authorization_record_sha256=hashlib.sha256(
+                    canonical_bytes(envelope.record)
+                ).hexdigest(),
+                expected_receipt_sha256=envelope.owner_presence_receipt_sha256,
+                now=now,
+            ),
+            target_sampler=target_sampler,
+            now=now,
+        )
+        approval = verifier.verify_candidate(candidate)
+    else:
+        approval = verified_approval
+    report = run_clean_bootstrap_preflight(home, unavailable_production_runner(), approval)
+    return VerifiedBootstrapPreflight(
+        report=report,
+        approval=approval,
+        candidate=candidate,
+        verification_seal=seal_verified_candidate_context(candidate),
+    )
+
+
+__all__ = (
+    "BootstrapAuthorizationVerifier",
+    "BootstrapOwnerTrust",
+    "ExternalHardwareBootstrapTargetKeySampler",
+    "OwnerPresenceReceipt",
+    "OWNER_PRESENCE_DOMAIN",
+    "TARGET_CHALLENGE_DOMAIN",
+    "VerifiedBootstrapApproval",
+    "VerifiedBootstrapPreflight",
+    "production_clean_bootstrap_preflight",
+    "secure_utc_now",
+)

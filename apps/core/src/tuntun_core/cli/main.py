@@ -1,4 +1,5 @@
 import typer
+from tuntun_core.cli.commands.doctor import doctor_app
 from tuntun_core.cli.commands.models import models_app
 from tuntun_core.cli.commands.reachy import reachy_app
 from tuntun_core.cli.commands.simulate import simulate
@@ -24,3 +25,4 @@ app.command("talk")(talk)
 app.add_typer(models_app, name="models")
 app.add_typer(reachy_app, name="reachy")
 app.add_typer(storage_app, name="storage")
+app.add_typer(doctor_app, name="doctor")

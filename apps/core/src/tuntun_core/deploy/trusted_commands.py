@@ -1,0 +1,511 @@
+from __future__ import annotations
+
+import hashlib
+import os
+import platform
+import signal
+import stat
+import subprocess
+import time
+from contextlib import suppress
+from dataclasses import dataclass
+from importlib import resources
+from pathlib import Path
+from types import MappingProxyType
+from typing import cast
+
+from tuntun_contracts.base import canonical_mapping_bytes, parse_contract_json
+from tuntun_contracts.host_approval import (
+    DarwinTrustedExecutionClosure,
+    LinuxTrustedExecutionClosure,
+)
+from tuntun_contracts.preflight_runtime import (
+    PreflightRuntimeManifestV1,
+    PreflightSourcePolicyV1,
+    RuntimeFileV1,
+)
+
+from tuntun_core.deploy import native_spawn
+from tuntun_core.deploy.native_spawn import CommandResult, PreparedCommand
+from tuntun_core.deploy.runtime_materialization import sha256_file
+
+DARWIN_FIXED_EXECUTABLES = MappingProxyType(
+    {
+        "uname": Path("/usr/bin/uname"),
+        "id": Path("/usr/bin/id"),
+        "fdesetup": Path("/usr/bin/fdesetup"),
+        "security": Path("/usr/bin/security"),
+        "route": Path("/sbin/route"),
+        "ipconfig": Path("/usr/sbin/ipconfig"),
+        "stat": Path("/usr/bin/stat"),
+        "plutil": Path("/usr/bin/plutil"),
+        "lsof": Path("/usr/sbin/lsof"),
+    }
+)
+LINUX_FIXED_EXECUTABLES = MappingProxyType(
+    {
+        "uname": Path("/usr/bin/uname"),
+        "id": Path("/usr/bin/id"),
+        "stat": Path("/usr/bin/stat"),
+    }
+)
+PLATFORM_FIXED_EXECUTABLES = MappingProxyType(
+    {
+        "darwin-arm64": DARWIN_FIXED_EXECUTABLES,
+        "darwin-x86_64": DARWIN_FIXED_EXECUTABLES,
+        "linux-x86_64": LINUX_FIXED_EXECUTABLES,
+    }
+)
+HOST_PLATFORM_IDS = MappingProxyType(
+    {
+        ("Darwin", "arm64"): "darwin-arm64",
+        ("Darwin", "x86_64"): "darwin-x86_64",
+        ("Linux", "x86_64"): "linux-x86_64",
+    }
+)
+CLOSED_COMMAND_ENV = {"LANG": "C", "LC_ALL": "C", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
+MAX_COMMAND_OUTPUT_BYTES = 65_536
+SOURCE_POLICY_RESOURCE = "_preflight_artifacts/security/phase1-preflight-source-policy-v1.json"
+
+ExpectedClosure = DarwinTrustedExecutionClosure | LinuxTrustedExecutionClosure
+
+
+@dataclass(frozen=True, slots=True)
+class _FrozenPath:
+    path: Path
+    kind: str
+    device: int
+    inode: int
+    mode: int
+    size: int
+    mtime_ns: int
+    ctime_ns: int
+    sha256: str
+
+    @classmethod
+    def capture(cls, path: Path, *, expected: RuntimeFileV1 | None = None) -> _FrozenPath:
+        metadata = os.stat(path, follow_symlinks=False)
+        is_regular = stat.S_ISREG(metadata.st_mode)
+        is_directory = stat.S_ISDIR(metadata.st_mode)
+        if not (is_regular or is_directory):
+            raise RuntimeError("trusted executable unavailable")
+        kind = "regular" if is_regular else "directory"
+        digest = "0" * 64 if is_directory else sha256_file(path)
+        mode = stat.S_IMODE(metadata.st_mode)
+        if expected is not None:
+            if kind != expected.kind or mode != expected.mode:
+                raise RuntimeError("trusted executable unavailable")
+            if is_regular and (metadata.st_size != expected.size or digest != expected.sha256):
+                raise RuntimeError("trusted executable unavailable")
+            if is_directory and (expected.size != 0 or expected.sha256 != "0" * 64):
+                raise RuntimeError("trusted executable unavailable")
+        return cls(
+            path=path,
+            kind=kind,
+            device=metadata.st_dev,
+            inode=metadata.st_ino,
+            mode=mode,
+            size=metadata.st_size,
+            mtime_ns=metadata.st_mtime_ns,
+            ctime_ns=metadata.st_ctime_ns,
+            sha256=digest,
+        )
+
+    def revalidate(self) -> bool:
+        try:
+            metadata = os.stat(self.path, follow_symlinks=False)
+        except OSError:
+            return False
+        if self.kind == "regular" and not stat.S_ISREG(metadata.st_mode):
+            return False
+        if self.kind == "directory" and not stat.S_ISDIR(metadata.st_mode):
+            return False
+        identity = (
+            metadata.st_dev,
+            metadata.st_ino,
+            stat.S_IMODE(metadata.st_mode),
+            metadata.st_size,
+            metadata.st_mtime_ns,
+            metadata.st_ctime_ns,
+        )
+        expected = (
+            self.device,
+            self.inode,
+            self.mode,
+            self.size,
+            self.mtime_ns,
+            self.ctime_ns,
+        )
+        if identity != expected:
+            return False
+        return not (self.kind == "regular" and sha256_file(self.path) != self.sha256)
+
+
+@dataclass(slots=True)
+class HeldRuntimeClosure:
+    release_root: Path
+    manifest_path: Path
+    manifest: PreflightRuntimeManifestV1
+    source_policy: PreflightSourcePolicyV1
+    policy_sha256: str
+    execution_closure: dict[str, object]
+    _runtime_paths: tuple[_FrozenPath, ...]
+    _system_paths: dict[str, _FrozenPath]
+
+    def close_all(self) -> None:
+        return None
+
+    def revalidate_every_identity_and_digest(self) -> bool:
+        if not all(item.revalidate() for item in self._runtime_paths):
+            return False
+        if not all(item.revalidate() for item in self._system_paths.values()):
+            return False
+        try:
+            policy_raw = _read_packaged_source_policy_bytes()
+            manifest_raw = self.manifest_path.read_bytes()
+        except OSError:
+            return False
+        return (
+            hashlib.sha256(policy_raw).hexdigest() == self.policy_sha256
+            and hashlib.sha256(manifest_raw).hexdigest()
+            == self.execution_closure["runtime_manifest_sha256"]
+        )
+
+    def open_python_handle(self) -> native_spawn.ExecutableHandle:
+        return native_spawn.open_executable_handle(
+            self.release_root / self.manifest.python_executable_path
+        )
+
+    def open_system_handle(self, name: str) -> native_spawn.ExecutableHandle:
+        try:
+            frozen = self._system_paths[name]
+        except KeyError:
+            raise RuntimeError("trusted executable unavailable") from None
+        return native_spawn.open_executable_handle(frozen.path)
+
+    def native_runtime_handle(self) -> Path:
+        return self.release_root
+
+
+def _read_policy() -> tuple[PreflightSourcePolicyV1, bytes, str]:
+    raw = _read_packaged_source_policy_bytes()
+    policy = parse_contract_json(
+        PreflightSourcePolicyV1,
+        raw,
+        max_bytes=262_144,
+        require_canonical=True,
+    )
+    return policy, raw, hashlib.sha256(raw).hexdigest()
+
+
+def _read_packaged_source_policy_bytes() -> bytes:
+    return resources.files("tuntun_core").joinpath(SOURCE_POLICY_RESOURCE).read_bytes()
+
+
+def _expected_policy_commands() -> dict[str, dict[str, str]]:
+    return {
+        platform_id: {name: str(path) for name, path in commands.items()}
+        for platform_id, commands in PLATFORM_FIXED_EXECUTABLES.items()
+    }
+
+
+def _runtime_inventory_sha256(files: tuple[RuntimeFileV1, ...]) -> str:
+    return hashlib.sha256(
+        canonical_mapping_bytes({"files": [item.model_dump(mode="python") for item in files]})
+    ).hexdigest()
+
+
+def _regular_record(manifest: PreflightRuntimeManifestV1, path: str) -> RuntimeFileV1:
+    for item in manifest.files:
+        if item.path == path and item.kind == "regular":
+            return item
+    raise RuntimeError("trusted executable unavailable")
+
+
+def _verify_runtime_manifest_bindings(manifest: PreflightRuntimeManifestV1) -> None:
+    if _runtime_inventory_sha256(manifest.files) != manifest.runtime_inventory_sha256:
+        raise RuntimeError("trusted executable unavailable")
+    python = _regular_record(manifest, manifest.python_executable_path)
+    if python.sha256 != manifest.python_sha256:
+        raise RuntimeError("trusted executable unavailable")
+    bridge = _regular_record(manifest, manifest.native_spawn_bridge_path)
+    if bridge.sha256 != manifest.native_spawn_bridge_sha256:
+        raise RuntimeError("trusted executable unavailable")
+    for module in manifest.native_modules:
+        record = _regular_record(manifest, module.path)
+        if record.sha256 != module.sha256:
+            raise RuntimeError("trusted executable unavailable")
+    for library in manifest.linked_libraries:
+        record = _regular_record(manifest, library.path)
+        if record.sha256 != library.sha256:
+            raise RuntimeError("trusted executable unavailable")
+
+
+def _as_path_for_closure(value: object) -> Path:
+    if isinstance(value, str | Path):
+        return Path(value)
+    return cast(Path, value)
+
+
+def open_runtime_closure(
+    release_root: Path,
+    manifest_path: Path,
+    fixed_executables: MappingProxyType[str, Path],
+    *,
+    expected_platform_id: str,
+) -> HeldRuntimeClosure:
+    try:
+        manifest_raw = Path(manifest_path).read_bytes()
+        manifest = parse_contract_json(
+            PreflightRuntimeManifestV1,
+            manifest_raw,
+            max_bytes=262_144,
+            require_canonical=True,
+        )
+        policy, _policy_raw, policy_sha256 = _read_policy()
+        if manifest.platform_id != expected_platform_id:
+            raise RuntimeError
+        if policy.platform_fixed_system_executables != _expected_policy_commands():
+            raise RuntimeError
+        _verify_runtime_manifest_bindings(manifest)
+        root = Path(release_root)
+        runtime_paths = tuple(
+            _FrozenPath.capture(root / item.path, expected=item)
+            for item in manifest.files
+            if (root / item.path).exists()
+        )
+        if len(runtime_paths) != len(manifest.files):
+            raise RuntimeError
+        system_paths = {name: _FrozenPath.capture(path) for name, path in fixed_executables.items()}
+        execution_closure: dict[str, object] = {
+            "platform_id": manifest.platform_id,
+            "system_executable_sha256": {
+                name: frozen.sha256 for name, frozen in system_paths.items()
+            },
+            "python_sha256": manifest.python_sha256,
+            "runtime_manifest_sha256": hashlib.sha256(manifest_raw).hexdigest(),
+            "preflight_runtime_tar_sha256": manifest.preflight_runtime_tar_sha256,
+            "native_spawn_bridge_sha256": manifest.native_spawn_bridge_sha256,
+        }
+        return HeldRuntimeClosure(
+            release_root=root,
+            manifest_path=Path(manifest_path),
+            manifest=manifest,
+            source_policy=policy,
+            policy_sha256=policy_sha256,
+            execution_closure=execution_closure,
+            _runtime_paths=runtime_paths,
+            _system_paths=system_paths,
+        )
+    except BaseException:
+        raise RuntimeError("trusted executable unavailable") from None
+
+
+def record_content_free_cleanup_failure() -> None:
+    return None
+
+
+def terminate_process_group_bounded(
+    process: subprocess.Popen[bytes],
+    *,
+    terminate_seconds: int,
+    kill_seconds: int,
+) -> bool:
+    cleanup_failed = False
+    for selected_signal, timeout in (
+        (signal.SIGTERM, terminate_seconds),
+        (signal.SIGKILL, kill_seconds),
+    ):
+        try:
+            os.killpg(process.pid, selected_signal)
+        except ProcessLookupError:
+            return cleanup_failed
+        except BaseException:
+            cleanup_failed = True
+        try:
+            process.wait(timeout=timeout)
+            return cleanup_failed
+        except subprocess.TimeoutExpired:
+            continue
+        except BaseException:
+            cleanup_failed = True
+    return True
+
+
+def bounded_wait(
+    process: subprocess.Popen[bytes],
+    limit: int,
+    seconds: int,
+    *,
+    terminate_seconds: int = 1,
+    kill_seconds: int = 1,
+) -> CommandResult:
+    deadline = time.monotonic() + seconds
+    try:
+        stdout, stderr = process.communicate(timeout=max(0.001, deadline - time.monotonic()))
+    except BaseException:
+        if terminate_process_group_bounded(
+            process,
+            terminate_seconds=terminate_seconds,
+            kill_seconds=kill_seconds,
+        ):
+            with suppress(BaseException):
+                record_content_free_cleanup_failure()
+        raise
+    if len(stdout) + len(stderr) > limit:
+        raise RuntimeError("preflight command output too large")
+    return CommandResult(
+        process.returncode,
+        stdout.decode("utf-8", "strict"),
+        stderr.decode("utf-8", "strict"),
+    )
+
+
+class TrustedCommandRegistry:
+    @classmethod
+    def open(
+        cls,
+        expected: ExpectedClosure,
+        release_root: object,
+        manifest_path: object,
+        *,
+        expected_source_policy_sha256: str,
+    ) -> TrustedCommandRegistry:
+        try:
+            platform_id = expected.platform_id
+            current_platform_id = HOST_PLATFORM_IDS[(platform.system(), platform.machine())]
+            if type(platform_id) is not str or platform_id != current_platform_id:
+                raise RuntimeError
+            fixed_executables = PLATFORM_FIXED_EXECUTABLES[platform_id]
+            if set(expected.system_executable_sha256.model_dump()) != set(fixed_executables):
+                raise RuntimeError
+        except BaseException:
+            raise RuntimeError("trusted executable unavailable") from None
+        held = open_runtime_closure(
+            _as_path_for_closure(release_root),
+            _as_path_for_closure(manifest_path),
+            fixed_executables,
+            expected_platform_id=platform_id,
+        )
+        try:
+            if held.manifest.platform_id != platform_id:
+                raise RuntimeError
+            if held.source_policy.platform_fixed_system_executables != _expected_policy_commands():
+                raise RuntimeError
+            if held.manifest.source_policy_sha256 != expected_source_policy_sha256:
+                raise RuntimeError
+            if held.policy_sha256 != expected_source_policy_sha256:
+                raise RuntimeError
+            closure = getattr(held, "execution_closure", getattr(held, "expected", None))
+            if closure != expected.model_dump():
+                raise RuntimeError
+            return cls(held, expected, fixed_executables)
+        except BaseException:
+            with suppress(BaseException):
+                held.close_all()
+            raise RuntimeError("trusted executable unavailable") from None
+
+    def __init__(
+        self,
+        held: HeldRuntimeClosure,
+        expected: ExpectedClosure,
+        fixed_executables: MappingProxyType[str, Path],
+    ) -> None:
+        self._held = held
+        self._expected = expected
+        self._fixed_executables = fixed_executables
+
+    @property
+    def release_root(self) -> object:
+        return self._held.release_root
+
+    @property
+    def expected_closure(self) -> ExpectedClosure:
+        return self._expected
+
+    @property
+    def command_names(self) -> tuple[str, ...]:
+        return tuple(sorted(self._fixed_executables))
+
+    def close(self) -> None:
+        self._held.close_all()
+
+    def _revalidate(self) -> None:
+        if not self._held.revalidate_every_identity_and_digest():
+            raise RuntimeError("trusted executable unavailable")
+
+    def prepare(self, argv: tuple[str, ...]) -> PreparedCommand:
+        self._revalidate()
+        if type(argv) is not tuple or not argv:
+            raise RuntimeError("trusted executable unavailable")
+        name, *tail = argv
+        executable: object
+        if name == "tuntunctl":
+            executable = self._held.open_python_handle()
+            child_argv = ("python", "-I", "-S", "-m", "tuntun_core.cli", *tail)
+        elif name in self._fixed_executables:
+            executable = self._held.open_system_handle(name)
+            child_argv = (name, *tail)
+        else:
+            raise RuntimeError("trusted executable unavailable")
+        self._revalidate()
+        if type(executable) is not native_spawn.ExecutableHandle:
+            return PreparedCommand(
+                executable,
+                tuple(child_argv),
+                self._held.native_runtime_handle(),
+                self._held.policy_sha256,
+            )
+        return native_spawn.prepare_verified_command(
+            executable=executable,
+            argv=tuple(child_argv),
+            runtime=self._held.native_runtime_handle(),
+            source_policy_sha256=self._held.policy_sha256,
+        )
+
+
+class CommandRunner:
+    def __init__(self, registry: TrustedCommandRegistry) -> None:
+        self._registry = registry
+
+    def run(self, argv: tuple[str, ...]) -> CommandResult:
+        try:
+            prepared = self._registry.prepare(argv)
+            return self.run_prepared(prepared)
+        except BaseException:
+            with suppress(BaseException):
+                self._registry.close()
+            raise
+
+    def run_prepared(self, prepared: PreparedCommand) -> CommandResult:
+        try:
+            self._registry._revalidate()
+            result = native_spawn.spawn_verified(
+                prepared,
+                environment=CLOSED_COMMAND_ENV,
+                output_limit=MAX_COMMAND_OUTPUT_BYTES,
+                timeout_seconds=30,
+            )
+            self._registry._revalidate()
+            return result
+        except BaseException:
+            with suppress(BaseException):
+                self._registry.close()
+            raise
+
+
+__all__ = (
+    "CLOSED_COMMAND_ENV",
+    "CommandResult",
+    "CommandRunner",
+    "DARWIN_FIXED_EXECUTABLES",
+    "HOST_PLATFORM_IDS",
+    "LINUX_FIXED_EXECUTABLES",
+    "MAX_COMMAND_OUTPUT_BYTES",
+    "PLATFORM_FIXED_EXECUTABLES",
+    "PreparedCommand",
+    "TrustedCommandRegistry",
+    "bounded_wait",
+    "native_spawn",
+    "open_runtime_closure",
+)
