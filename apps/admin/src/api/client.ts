@@ -1,6 +1,9 @@
 import type {components, paths} from "./generated/admin-v1";
 
 const MAX_RESPONSE_BYTES = 1024 * 1024;
+const MAX_PROOF_BODY_BYTES = 1024 * 1024;
+const MAX_DOWNLOAD_BYTES = 1024 * 1024;
+const MAX_PROOF_URL_BYTES = 8 * 1024;
 const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
 const MIN_REQUEST_TIMEOUT_MS = 100;
 const MAX_REQUEST_TIMEOUT_MS = 30_000;
@@ -46,8 +49,11 @@ const OWNER_JSON_GET_PATHS = [
 
 const OWNER_RAW_GET_PATHS = [
   "/api/v1/status/events",
-  "/api/v1/downloads/{one_time_token}",
 ] as const satisfies ReadonlyArray<OwnerRawGetPath>;
+
+const OWNER_DOWNLOAD_PATHS = [
+  "/api/v1/downloads/{one_time_token}",
+] as const satisfies ReadonlyArray<OwnerDownloadPath>;
 
 const OWNER_DIRECT_MUTATION_ROUTES = {
   DELETE: [],
@@ -101,36 +107,22 @@ const OWNER_STEP_UP_MUTATION_ROUTES = {
   readonly [M in OwnerMutationMethod]: ReadonlyArray<OwnerStepUpMutationPathFor<M>>;
 };
 
-const OWNER_READ_QUERY_KEYS = {
-  "/api/v1/profiles": ["active", "cursor", "limit", "profile_class"],
-  "/api/v1/memories": [
-    "consent_health",
-    "created_after",
-    "created_before",
-    "cursor",
-    "expires_before",
-    "kinds",
-    "limit",
-    "profile_id",
-    "review_before",
-    "sensitivity_bands",
-    "states",
+const OWNER_NO_CONTENT_MUTATION_ROUTES = {
+  DELETE: [
+    "/api/v1/credentials/passkeys/{credential_id}",
+    "/api/v1/identity/enrollments/{enrollment_id}",
+    "/api/v1/memories/{memory_id}",
   ],
-  "/api/v1/approvals": ["cursor", "kind", "limit", "risk", "state"],
-  "/api/v1/audit": [
-    "categories",
-    "cursor",
-    "limit",
-    "occurred_after",
-    "occurred_before",
-    "outcomes",
-  ],
-} as const satisfies Partial<{
-  readonly [P in OwnerJsonReadPath]: readonly QueryKeyFor<P>[];
-}>;
+  PATCH: [],
+  POST: [],
+  PUT: [],
+} as const satisfies {
+  readonly [M in OwnerMutationMethod]: ReadonlyArray<OwnerNoContentMutationPathFor<M>>;
+};
 
 const OWNER_JSON_GET_PATH_SET: ReadonlySet<string> = new Set(OWNER_JSON_GET_PATHS);
 const OWNER_RAW_GET_PATH_SET: ReadonlySet<string> = new Set(OWNER_RAW_GET_PATHS);
+const OWNER_DOWNLOAD_PATH_SET: ReadonlySet<string> = new Set(OWNER_DOWNLOAD_PATHS);
 const OWNER_STEP_UP_MUTATION_ROUTE_SETS: Readonly<Record<OwnerMutationMethod, ReadonlySet<string>>> = {
   DELETE: new Set(OWNER_STEP_UP_MUTATION_ROUTES.DELETE),
   PATCH: new Set(OWNER_STEP_UP_MUTATION_ROUTES.PATCH),
@@ -143,6 +135,304 @@ const OWNER_DIRECT_MUTATION_ROUTE_SETS: Readonly<Record<OwnerMutationMethod, Rea
   POST: new Set(OWNER_DIRECT_MUTATION_ROUTES.POST),
   PUT: new Set(OWNER_DIRECT_MUTATION_ROUTES.PUT),
 };
+const OWNER_NO_CONTENT_MUTATION_ROUTE_SETS: Readonly<Record<OwnerMutationMethod, ReadonlySet<string>>> = {
+  DELETE: new Set(OWNER_NO_CONTENT_MUTATION_ROUTES.DELETE),
+  PATCH: new Set(OWNER_NO_CONTENT_MUTATION_ROUTES.PATCH),
+  POST: new Set(OWNER_NO_CONTENT_MUTATION_ROUTES.POST),
+  PUT: new Set(OWNER_NO_CONTENT_MUTATION_ROUTES.PUT),
+};
+
+const OWNER_PATH_PARAMETER_RULES = {
+  "/api/v1/credentials/passkeys/{credential_id}": {credential_id: "uuid"},
+  "/api/v1/profiles/{profile_id}": {profile_id: "uuid"},
+  "/api/v1/profiles/{profile_id}/consents": {profile_id: "uuid"},
+  "/api/v1/profiles/{profile_id}/consents/{purpose}": {
+    profile_id: "uuid",
+    purpose: "slug",
+  },
+  "/api/v1/profiles/{profile_id}/exports": {profile_id: "uuid"},
+  "/api/v1/identity/enrollments/{enrollment_id}": {enrollment_id: "uuid"},
+  "/api/v1/memories/{memory_id}": {memory_id: "memory_handle"},
+  "/api/v1/memories/{memory_id}/expire": {memory_id: "memory_handle"},
+  "/api/v1/approvals/{approval_id}/approve": {approval_id: "approval_handle"},
+  "/api/v1/approvals/{approval_id}/edit-approve": {approval_id: "approval_handle"},
+  "/api/v1/approvals/{approval_id}/reject": {approval_id: "approval_handle"},
+  "/api/v1/providers/{provider}": {provider: "provider"},
+  "/api/v1/providers/{provider}/review": {provider: "provider"},
+  "/api/v1/reachy/gestures/{gesture}/test": {gesture: "gesture"},
+  "/api/v1/backups/{backup_id}/verify": {backup_id: "backup_handle"},
+  "/api/v1/backups/{backup_id}/restore": {backup_id: "backup_handle"},
+  "/api/v1/downloads/{one_time_token}": {one_time_token: "one_time_token"},
+} as const satisfies {
+  readonly [P in OwnerPathWithPathParameters]: PathParameterRuleMapFor<P>;
+};
+
+const OWNER_READ_QUERY_PARAMETERS = {
+  "/api/v1/profiles": {
+    active: {kind: "boolean"},
+    cursor: {kind: "cursor"},
+    limit: {kind: "limit", minimum: 1, maximum: 100},
+    profile_class: {kind: "token", maximumLength: 64},
+  },
+  "/api/v1/memories": {
+    consent_health: {kind: "list", maximumItems: 4, itemMaximumLength: 64},
+    created_after: {kind: "date_time"},
+    created_before: {kind: "date_time"},
+    cursor: {kind: "cursor"},
+    expires_before: {kind: "date_time"},
+    kinds: {kind: "list", maximumItems: 7, itemMaximumLength: 64},
+    limit: {kind: "limit", minimum: 1, maximum: 100},
+    profile_id: {kind: "uuid"},
+    review_before: {kind: "date_time"},
+    sensitivity_bands: {kind: "list", maximumItems: 3, itemMaximumLength: 64},
+    states: {kind: "list", maximumItems: 4, itemMaximumLength: 64},
+  },
+  "/api/v1/approvals": {
+    cursor: {kind: "cursor"},
+    kind: {kind: "token", maximumLength: 64},
+    limit: {kind: "limit", minimum: 1, maximum: 100},
+    risk: {kind: "token", maximumLength: 64},
+    state: {kind: "token", maximumLength: 64},
+  },
+  "/api/v1/audit": {
+    categories: {kind: "list", maximumItems: 11, itemMaximumLength: 64},
+    cursor: {kind: "cursor"},
+    limit: {kind: "limit", minimum: 1, maximum: 100},
+    occurred_after: {kind: "date_time"},
+    occurred_before: {kind: "date_time"},
+    outcomes: {kind: "list", maximumItems: 6, itemMaximumLength: 64},
+  },
+} as const satisfies Partial<Record<OwnerJsonReadPath, QueryParameterSpec>>;
+
+const STEP_UP_PROTOCOL_BODY_SPECS = {
+  "POST /api/v1/auth/step-up/confirmation": {
+    required: ["prepared_mutation_id", "idempotency_key", "response"],
+    optional: [],
+    fields: {
+      prepared_mutation_id: "uuid",
+      idempotency_key: "uuid",
+      response: "confirmation",
+    },
+  },
+  "POST /api/v1/auth/step-up/pin": {
+    required: ["prepared_mutation_id", "idempotency_key", "pin"],
+    optional: [],
+    fields: {
+      prepared_mutation_id: "uuid",
+      idempotency_key: "uuid",
+      pin: "pin",
+    },
+  },
+  "POST /api/v1/auth/step-up/passkey/options": {
+    required: ["prepared_mutation_id", "idempotency_key"],
+    optional: [],
+    fields: {
+      prepared_mutation_id: "uuid",
+      idempotency_key: "uuid",
+    },
+  },
+  "POST /api/v1/auth/step-up/passkey/verify": {
+    required: ["prepared_mutation_id", "idempotency_key", "assertion"],
+    optional: [],
+    fields: {
+      prepared_mutation_id: "uuid",
+      idempotency_key: "uuid",
+      assertion: "json_object",
+    },
+  },
+} as const satisfies Record<RegisteredStepUpRouteKey, BodySpec>;
+
+const MUTATION_PAYLOAD_SPECS = {
+  "POST /api/v1/credentials/passkeys/registration/options": {
+    required: ["capability"],
+    optional: [],
+    fields: {capability: "json_object"},
+  },
+  "POST /api/v1/credentials/passkeys/registration/verify": {
+    required: ["attestation"],
+    optional: [],
+    fields: {attestation: "json_object"},
+  },
+  "DELETE /api/v1/credentials/passkeys/{credential_id}": {
+    required: [],
+    optional: [],
+    fields: {},
+  },
+  "PUT /api/v1/credentials/pin": {
+    required: ["pin"],
+    optional: [],
+    fields: {pin: "pin"},
+  },
+  "POST /api/v1/credentials/recovery-codes": {
+    required: [],
+    optional: [],
+    fields: {},
+  },
+  "POST /api/v1/profiles": {
+    required: ["desired_profile"],
+    optional: [],
+    fields: {desired_profile: "json_object"},
+  },
+  "PATCH /api/v1/profiles/{profile_id}": {
+    required: ["desired_profile"],
+    optional: [],
+    fields: {desired_profile: "json_object"},
+  },
+  "DELETE /api/v1/profiles/{profile_id}": {
+    required: [],
+    optional: [],
+    fields: {},
+  },
+  "POST /api/v1/profiles/{profile_id}/consents": {
+    required: ["desired_consent"],
+    optional: [],
+    fields: {desired_consent: "json_object"},
+  },
+  "DELETE /api/v1/profiles/{profile_id}/consents/{purpose}": {
+    required: ["desired_consent"],
+    optional: [],
+    fields: {desired_consent: "json_object"},
+  },
+  "POST /api/v1/profiles/{profile_id}/exports": {
+    required: ["desired_export"],
+    optional: [],
+    fields: {desired_export: "json_object"},
+  },
+  "POST /api/v1/identity/enrollments": {
+    required: ["profile_id", "modality"],
+    optional: ["reenrollment_days"],
+    fields: {
+      profile_id: "uuid",
+      modality: "token",
+      reenrollment_days: "reenrollment_days",
+    },
+  },
+  "DELETE /api/v1/identity/enrollments/{enrollment_id}": {
+    required: [],
+    optional: [],
+    fields: {},
+  },
+  "PATCH /api/v1/memories/{memory_id}": {
+    required: [],
+    optional: ["expires_at", "review_at"],
+    fields: {
+      expires_at: "date_time",
+      review_at: "date_time",
+    },
+  },
+  "DELETE /api/v1/memories/{memory_id}": {
+    required: [],
+    optional: [],
+    fields: {},
+  },
+  "POST /api/v1/memories/{memory_id}/expire": {
+    required: [],
+    optional: [],
+    fields: {},
+  },
+  "POST /api/v1/memories/exports": {
+    required: ["memory_handle"],
+    optional: ["format"],
+    fields: {
+      memory_handle: "memory_handle",
+      format: "token",
+    },
+  },
+  "POST /api/v1/approvals/{approval_id}/approve": {
+    required: ["desired_decision"],
+    optional: [],
+    fields: {desired_decision: "json_object"},
+  },
+  "POST /api/v1/approvals/{approval_id}/edit-approve": {
+    required: ["desired_edit"],
+    optional: [],
+    fields: {desired_edit: "json_object"},
+  },
+  "POST /api/v1/approvals/{approval_id}/reject": {
+    required: ["desired_decision"],
+    optional: [],
+    fields: {desired_decision: "json_object"},
+  },
+  "PATCH /api/v1/providers/{provider}": {
+    required: ["desired_provider"],
+    optional: [],
+    fields: {desired_provider: "json_object"},
+  },
+  "POST /api/v1/providers/{provider}/review": {
+    required: ["desired_review"],
+    optional: [],
+    fields: {desired_review: "json_object"},
+  },
+  "PATCH /api/v1/budget": {
+    required: ["hard_limit_micros_sgd"],
+    optional: [],
+    fields: {hard_limit_micros_sgd: "budget_hard_limit"},
+  },
+  "POST /api/v1/reachy/gestures/{gesture}/test": {
+    required: [],
+    optional: [],
+    fields: {},
+  },
+  "POST /api/v1/offline/prompts/test": {
+    required: [],
+    optional: [],
+    fields: {},
+  },
+  "POST /api/v1/privacy/activate": {
+    required: ["reason_code"],
+    optional: [],
+    fields: {reason_code: "token"},
+  },
+  "POST /api/v1/privacy/deactivate": {
+    required: [],
+    optional: [],
+    fields: {},
+  },
+  "PATCH /api/v1/access": {
+    required: ["desired_access"],
+    optional: [],
+    fields: {desired_access: "json_object"},
+  },
+  "POST /api/v1/audit/verify": {
+    required: [],
+    optional: ["end_audit_handle", "start_audit_handle"],
+    fields: {
+      end_audit_handle: "audit_handle",
+      start_audit_handle: "audit_handle",
+    },
+  },
+  "POST /api/v1/audit/exports": {
+    required: ["format"],
+    optional: ["end_audit_handle", "start_audit_handle"],
+    fields: {
+      end_audit_handle: "audit_handle",
+      format: "token",
+      start_audit_handle: "audit_handle",
+    },
+  },
+  "POST /api/v1/backups": {
+    required: ["scope"],
+    optional: [],
+    fields: {scope: "token"},
+  },
+  "POST /api/v1/backups/{backup_id}/verify": {
+    required: [],
+    optional: [],
+    fields: {},
+  },
+  "POST /api/v1/backups/{backup_id}/restore": {
+    required: ["exact_label"],
+    optional: [],
+    fields: {exact_label: "bounded_text"},
+  },
+} as const satisfies Record<RegisteredDirectMutationRouteKey | RegisteredStepUpMutationRouteKey, BodySpec>;
+
+const OWNER_PATH_PARAMETER_RULE_LOOKUP: Partial<
+  Record<OwnerApiPath, Readonly<Record<string, PathParameterRule>>>
+> = OWNER_PATH_PARAMETER_RULES;
+const OWNER_READ_QUERY_PARAMETER_LOOKUP: Partial<
+  Record<OwnerJsonReadPath, QueryParameterSpec>
+> = OWNER_READ_QUERY_PARAMETERS;
 
 type StripGeneratedSchemaMetadata<T> =
   T extends readonly (infer Item)[]
@@ -177,6 +467,14 @@ type OperationFor<
 type OwnerRouteForMethod<M extends OwnerApiMethod> = {
   [P in OwnerApiPath]: [OperationFor<P, M>] extends [never] ? never : P;
 }[OwnerApiPath];
+type RouteParameterNames<P extends string> =
+  P extends `${string}{${infer Name}}${infer Tail}` ? Name | RouteParameterNames<Tail> : never;
+type OwnerPathWithPathParameters = {
+  [P in OwnerApiPath]: RouteParameterNames<P> extends never ? never : P;
+}[OwnerApiPath];
+type PathParameterRuleMapFor<P extends OwnerApiPath> = Readonly<
+  Record<RouteParameterNames<P>, PathParameterRule>
+>;
 type ResponseMap<Operation> = Operation extends {responses: infer Responses} ? Responses : never;
 type JsonSuccessResponse<Operation> =
   Operation extends {responses: infer Responses}
@@ -186,14 +484,20 @@ type JsonSuccessResponse<Operation> =
         : never
       : never
     : never;
-type StreamSuccessResponse<Operation> =
+type EventStreamSuccessResponse<Operation> =
+  Operation extends {responses: infer Responses}
+    ? 200 extends keyof Responses
+      ? Responses[200] extends {content: {"text/event-stream": infer Body}}
+          ? Body
+          : never
+      : never
+    : never;
+type DownloadSuccessResponse<Operation> =
   Operation extends {responses: infer Responses}
     ? 200 extends keyof Responses
       ? Responses[200] extends {content: {"application/octet-stream": infer Body}}
         ? Body
-        : Responses[200] extends {content: {"text/event-stream": infer Body}}
-          ? Body
-          : never
+        : never
       : never
     : never;
 type OwnerSuccessResponse<Operation> = [JsonSuccessResponse<Operation>] extends [never]
@@ -206,15 +510,29 @@ type JsonRequestBody<Operation> =
     ? StripGeneratedSchemaMetadata<Body>
     : never;
 type PathParameters<Operation> =
-  Operation extends {parameters: {path: infer Parameters}} ? Parameters : never;
+  Operation extends {parameters: infer Parameters}
+    ? Parameters extends {path?: unknown}
+      ? NonNullable<Parameters["path"]>
+      : never
+    : never;
 type QueryParameters<Operation> =
-  Operation extends {parameters: {query?: infer Parameters}} ? Parameters : never;
-type QueryKeyFor<P extends OwnerJsonReadPath> =
-  keyof QueryParameters<OperationFor<P, "GET">> & string;
+  Operation extends {parameters: infer Parameters}
+    ? Parameters extends {query?: unknown}
+      ? NonNullable<Parameters["query"]>
+      : never
+    : never;
 type HeaderParameters<Operation> =
-  Operation extends {parameters: {header: infer Parameters}} ? Parameters : never;
+  Operation extends {parameters: infer Parameters}
+    ? Parameters extends {header?: unknown}
+      ? NonNullable<Parameters["header"]>
+      : never
+    : never;
 type HasIdempotencyHeader<Operation> =
-  HeaderParameters<Operation> extends {"Idempotency-Key": string} ? true : false;
+  [HeaderParameters<Operation>] extends [never]
+    ? false
+    : HeaderParameters<Operation> extends {"Idempotency-Key": string}
+      ? true
+      : false;
 type HasStepUpResponse<Operation> = 428 extends keyof ResponseMap<Operation> ? true : false;
 type RequestOptions<Operation> =
   ([PathParameters<Operation>] extends [never]
@@ -246,7 +564,17 @@ type OwnerJsonReadPath = {
     : P;
 }[OwnerRouteForMethod<"GET">];
 type OwnerRawGetPath = {
-  [P in OwnerRouteForMethod<"GET">]: [StreamSuccessResponse<OperationFor<P, "GET">>] extends [never]
+  [P in OwnerRouteForMethod<"GET">]: [EventStreamSuccessResponse<OperationFor<P, "GET">>] extends [never]
+    ? never
+    : P;
+}[OwnerRouteForMethod<"GET">];
+type OwnerJsonReadPathWithQuery = {
+  [P in OwnerJsonReadPath]: [QueryParameters<OperationFor<P, "GET">>] extends [never]
+    ? never
+    : P;
+}[OwnerJsonReadPath];
+type OwnerDownloadPath = {
+  [P in OwnerRouteForMethod<"GET">]: [DownloadSuccessResponse<OperationFor<P, "GET">>] extends [never]
     ? never
     : P;
 }[OwnerRouteForMethod<"GET">];
@@ -260,11 +588,52 @@ type OwnerStepUpMutationPathFor<M extends OwnerMutationMethod> = {
     ? P
     : never;
 }[OwnerMutationPathFor<M>];
+type OwnerNoContentMutationPathFor<M extends OwnerMutationMethod> = {
+  [P in OwnerMutationPathFor<M>]: 204 extends keyof ResponseMap<OperationFor<P, M>>
+    ? P
+    : never;
+}[OwnerMutationPathFor<M>];
 type OwnerDirectMutationPathFor<M extends OwnerMutationMethod> = {
   [P in OwnerMutationPathFor<M>]: HasStepUpResponse<OperationFor<P, M>> extends true
     ? never
     : P;
 }[OwnerMutationPathFor<M>];
+type PathParameterRule =
+  | "approval_handle"
+  | "backup_handle"
+  | "gesture"
+  | "memory_handle"
+  | "one_time_token"
+  | "provider"
+  | "slug"
+  | "uuid";
+type QueryScalarKind = "boolean" | "cursor" | "date_time" | "limit" | "token" | "uuid";
+type QueryParameterSpec = Readonly<
+  Record<
+    string,
+    | Readonly<{kind: "list"; maximumItems: number; itemMaximumLength: number}>
+    | Readonly<{kind: "limit"; minimum: number; maximum: number}>
+    | Readonly<{kind: Exclude<QueryScalarKind, "limit">; maximumLength?: number}>
+  >
+>;
+type BodyFieldRule =
+  | "audit_handle"
+  | "backup_handle"
+  | "bounded_text"
+  | "budget_hard_limit"
+  | "confirmation"
+  | "date_time"
+  | "json_object"
+  | "memory_handle"
+  | "pin"
+  | "reenrollment_days"
+  | "token"
+  | "uuid";
+type BodySpec = Readonly<{
+  required: readonly string[];
+  optional: readonly string[];
+  fields: Readonly<Record<string, BodyFieldRule>>;
+}>;
 type RegisteredReadPath = (typeof OWNER_JSON_GET_PATHS)[number];
 type RegisteredRawPath = (typeof OWNER_RAW_GET_PATHS)[number];
 type RegisteredStepUpPath = (typeof STEP_UP_PROTOCOL_PATHS)[number];
@@ -278,6 +647,8 @@ type OwnerGeneratedRouteKey = {
 }[OwnerApiPath];
 type RegisteredReadRouteKey = `GET ${RegisteredReadPath}`;
 type RegisteredRawRouteKey = `GET ${RegisteredRawPath}`;
+type RegisteredDownloadPath = (typeof OWNER_DOWNLOAD_PATHS)[number];
+type RegisteredDownloadRouteKey = `GET ${RegisteredDownloadPath}`;
 type RegisteredStepUpRouteKey = `POST ${RegisteredStepUpPath}`;
 type RegisteredLoginRouteKey = `POST ${RegisteredLoginPath}`;
 type RegisteredLogoutRouteKey = `POST ${typeof LOGOUT_PROTOCOL_PATH}`;
@@ -287,15 +658,40 @@ type RegisteredDirectMutationRouteKey = {
 type RegisteredStepUpMutationRouteKey = {
   [M in OwnerMutationMethod]: `${M} ${(typeof OWNER_STEP_UP_MUTATION_ROUTES)[M][number]}`;
 }[OwnerMutationMethod];
+type OwnerNoContentMutationRouteKey = {
+  [M in OwnerMutationMethod]: `${M} ${OwnerNoContentMutationPathFor<M>}`;
+}[OwnerMutationMethod];
+type RegisteredNoContentMutationRouteKey = {
+  [M in OwnerMutationMethod]: `${M} ${(typeof OWNER_NO_CONTENT_MUTATION_ROUTES)[M][number]}`;
+}[OwnerMutationMethod];
 type HandledAuthenticatedRouteKey =
   | RegisteredReadRouteKey
   | RegisteredRawRouteKey
+  | RegisteredDownloadRouteKey
   | RegisteredStepUpRouteKey
   | RegisteredLogoutRouteKey
   | RegisteredDirectMutationRouteKey
   | RegisteredStepUpMutationRouteKey;
 type AssertNever<T extends never> = T;
 
+export type OwnerPathParameterRuleCoverageIsComplete = AssertNever<
+  Exclude<OwnerPathWithPathParameters, keyof typeof OWNER_PATH_PARAMETER_RULES>
+>;
+export type OwnerPathParameterRuleCoverageHasNoExtras = AssertNever<
+  Exclude<keyof typeof OWNER_PATH_PARAMETER_RULES, OwnerPathWithPathParameters>
+>;
+export type OwnerReadQueryCoverageIsComplete = AssertNever<
+  Exclude<OwnerJsonReadPathWithQuery, keyof typeof OWNER_READ_QUERY_PARAMETERS>
+>;
+export type OwnerReadQueryCoverageHasNoExtras = AssertNever<
+  Exclude<keyof typeof OWNER_READ_QUERY_PARAMETERS, OwnerJsonReadPathWithQuery>
+>;
+export type OwnerNoContentMutationCoverageIsComplete = AssertNever<
+  Exclude<OwnerNoContentMutationRouteKey, RegisteredNoContentMutationRouteKey>
+>;
+export type OwnerNoContentMutationCoverageHasNoExtras = AssertNever<
+  Exclude<RegisteredNoContentMutationRouteKey, OwnerNoContentMutationRouteKey>
+>;
 export type OwnerGeneratedRouteClassificationIsComplete = AssertNever<
   Exclude<OwnerGeneratedRouteKey, HandledAuthenticatedRouteKey | RegisteredLoginRouteKey>
 >;
@@ -317,7 +713,10 @@ export type OwnerMutationResponse<
   M extends OwnerMutationMethod,
   P extends OwnerApiPath,
 > = OwnerSuccessResponse<OperationFor<P, M>>;
-export type OwnerRawGetResponse<P extends OwnerRawGetPath> = StreamSuccessResponse<
+export type OwnerRawGetResponse<P extends OwnerRawGetPath> = EventStreamSuccessResponse<
+  OperationFor<P, "GET">
+>;
+export type OwnerDownloadResponse<P extends OwnerDownloadPath> = DownloadSuccessResponse<
   OperationFor<P, "GET">
 >;
 
@@ -498,8 +897,31 @@ export class TuntunClient {
       throw new TuntunClientProtocolError("raw requests are bodyless");
     }
     const path = materializeOwnerApiPath(routeTemplate, runtimeOptions);
-    return this.#send(method, path, undefined, {
+    return this.#sendParsed(method, path, undefined, {
       Accept: rawAcceptHeaderFor(routeTemplate),
+    }, async (response, signal) => {
+      await requireGeneratedSuccessResponse(response, signal, 200, "text/event-stream");
+      return response;
+    });
+  }
+
+  download<P extends OwnerDownloadPath>(
+    path: P,
+    options: RequestOptions<OperationFor<P, "GET">>,
+  ): Promise<Uint8Array> {
+    if (!OWNER_DOWNLOAD_PATH_SET.has(path)) {
+      throw new TuntunClientProtocolError("download route is not allowed");
+    }
+    const runtimeOptions = requireRuntimeOptions(options);
+    if (hasOwn(runtimeOptions, "body")) {
+      throw new TuntunClientProtocolError("download requests are bodyless");
+    }
+    const materializedPath = materializeOwnerApiPath(path, runtimeOptions);
+    return this.#sendParsed("GET", materializedPath, undefined, {
+      Accept: "application/octet-stream",
+    }, async (response, signal) => {
+      await requireGeneratedSuccessResponse(response, signal, 200, "application/octet-stream");
+      return readBoundedBytes(response, signal, MAX_DOWNLOAD_BYTES, "download");
     });
   }
 
@@ -531,7 +953,7 @@ export class TuntunClient {
       }
       const path = materializeOwnerApiPath(routeTemplate, runtimeOptions);
       return this.#sendParsed(method, path, undefined, {}, async (response, signal) => {
-        if (!response.ok) throw await httpError(response, signal);
+        await requireGeneratedSuccessResponse(response, signal, 200, "application/json");
         return parseSuccess<unknown>(response, signal);
       });
     }
@@ -547,9 +969,13 @@ export class TuntunClient {
         throw new TuntunClientProtocolError("protocol POST body must be a JSON object");
       }
       requireNoServerAuthority(body);
+      requireGeneratedBody(
+        STEP_UP_PROTOCOL_BODY_SPECS[`POST ${routeTemplate}` as RegisteredStepUpRouteKey],
+        body,
+      );
       const path = materializeOwnerApiPath(routeTemplate, runtimeOptions);
       return this.#sendParsed(method, path, body, {}, async (response, signal) => {
-        if (!response.ok) throw await httpError(response, signal);
+        await requireGeneratedSuccessResponse(response, signal, 200, "application/json");
         return parseSuccess<unknown>(response, signal);
       });
     }
@@ -573,27 +999,6 @@ export class TuntunClient {
     }
   }
 
-  #send(
-    method: OwnerApiMethod,
-    path: string,
-    body?: unknown,
-    additionalHeaders: Readonly<Record<string, string>> = {},
-  ): Promise<Response> {
-    const url = requireOwnerApiUrl(this.#baseOrigin, path);
-    const bodyBytes = body === undefined ? new Uint8Array() : encodeUtf8(canonicalJson(body));
-    const headers = requireAdditionalHeaders(additionalHeaders);
-    return this.#enqueueRequest((deadline) =>
-      this.#rawOnceWithinDeadline(
-        method,
-        url,
-        bodyBytes,
-        body !== undefined,
-        headers,
-        deadline.signal,
-      ),
-    );
-  }
-
   #sendParsed<T>(
     method: OwnerApiMethod,
     path: string,
@@ -603,6 +1008,7 @@ export class TuntunClient {
   ): Promise<T> {
     const url = requireOwnerApiUrl(this.#baseOrigin, path);
     const bodyBytes = body === undefined ? new Uint8Array() : encodeUtf8(canonicalJson(body));
+    requireProofMaterialBounds(url, bodyBytes);
     const headers = requireAdditionalHeaders(additionalHeaders);
     return this.#enqueueRequest(async (deadline) => {
       const response = await this.#rawOnceWithinDeadline(
@@ -690,6 +1096,8 @@ export class TuntunClient {
     if ("idempotency_key" in payload || "step_up_grant_id" in payload) {
       throw new TuntunClientProtocolError("mutation envelope fields are client-owned");
     }
+    const routeKey = `${method} ${routeTemplate}` as RegisteredDirectMutationRouteKey | RegisteredStepUpMutationRouteKey;
+    requireGeneratedBody(MUTATION_PAYLOAD_SPECS[routeKey], payload);
     const path = materializeOwnerApiPath(routeTemplate, runtimeOptions);
     const snapshot = parseCanonicalObject(canonicalJson(payload));
     const idempotencyKey = requireUuid(this.#idempotencyKey(), "idempotency key");
@@ -702,7 +1110,12 @@ export class TuntunClient {
 
     if (mutationKind === "direct") {
       return this.#sendParsed(method, path, firstBody, headers, async (response, signal) => {
-        if (!response.ok) throw await httpError(response, signal);
+        await requireGeneratedSuccessResponse(
+          response,
+          signal,
+          generatedMutationSuccessStatus(method, routeTemplate),
+          generatedMutationSuccessMedia(method, routeTemplate),
+        );
         return parseSuccess<unknown>(response, signal);
       });
     }
@@ -717,7 +1130,12 @@ export class TuntunClient {
       headers,
       async (response, signal) => {
         if (response.status !== 428) {
-          if (!response.ok) throw await httpError(response, signal);
+          await requireGeneratedSuccessResponse(
+            response,
+            signal,
+            generatedMutationSuccessStatus(method, routeTemplate),
+            generatedMutationSuccessMedia(method, routeTemplate),
+          );
           return {kind: "success", value: await parseSuccess<unknown>(response, signal)};
         }
         return {kind: "step_up", required: await parseStepUpRequired(response, signal)};
@@ -740,7 +1158,12 @@ export class TuntunClient {
         await readBoundedJson(response, signal);
         throw new TuntunClientProtocolError("prepared mutation changed or expired");
       }
-      if (!response.ok) throw await httpError(response, signal);
+      await requireGeneratedSuccessResponse(
+        response,
+        signal,
+        generatedMutationSuccessStatus(method, routeTemplate),
+        generatedMutationSuccessMedia(method, routeTemplate),
+      );
       return parseSuccess<unknown>(response, signal);
     });
   }
@@ -1084,11 +1507,8 @@ function ownerMutationKind(
   return null;
 }
 
-function rawAcceptHeaderFor(
-  routeTemplate: string,
-): "application/octet-stream" | "text/event-stream" {
+function rawAcceptHeaderFor(routeTemplate: string): "text/event-stream" {
   if (routeTemplate === "/api/v1/status/events") return "text/event-stream";
-  if (routeTemplate === "/api/v1/downloads/{one_time_token}") return "application/octet-stream";
   throw new TuntunClientProtocolError("raw GET route is not allowed");
 }
 
@@ -1112,7 +1532,7 @@ function materializeOwnerApiPath(
   options: RuntimeRequestOptions,
 ): string {
   const path = materializeRoutePath(routeTemplate, options.path);
-  return appendCanonicalQuery(path, options.query, queryKeysFor(routeTemplate));
+  return appendCanonicalQuery(path, options.query, querySpecFor(routeTemplate));
 }
 
 function materializeRoutePath(routeTemplate: string, pathParameters: unknown): string {
@@ -1132,10 +1552,11 @@ function materializeRoutePath(routeTemplate: string, pathParameters: unknown): s
     throw new TuntunClientProtocolError("path parameter set is not generated");
   }
   let materialized = routeTemplate;
+  const rules = pathRulesFor(routeTemplate);
   for (const name of parameterNames) {
     materialized = materialized.replace(
       `{${name}}`,
-      requirePathSegment(pathParameters[name], name),
+      requirePathSegment(pathParameters[name], name, rules[name]),
     );
   }
   return materialized;
@@ -1145,73 +1566,166 @@ function routeParameterNames(routeTemplate: string): string[] {
   return [...routeTemplate.matchAll(/\{([^{}]+)\}/g)].map((match) => match[1]);
 }
 
-function requirePathSegment(value: unknown, name: string): string {
-  if (
-    typeof value !== "string" ||
-    value === "." ||
-    value === ".." ||
-    !/^[A-Za-z0-9._~!$&'()*+,;=:@-]+$/.test(value)
-  ) {
+function pathRulesFor(routeTemplate: string): Readonly<Record<string, PathParameterRule>> {
+  const rules = OWNER_PATH_PARAMETER_RULE_LOOKUP[routeTemplate as OwnerApiPath];
+  return rules ?? {};
+}
+
+function requirePathSegment(
+  value: unknown,
+  name: string,
+  rule: PathParameterRule | undefined,
+): string {
+  if (typeof value !== "string" || value === "." || value === "..") {
+    throw new TuntunClientProtocolError(`path parameter is invalid: ${name}`);
+  }
+  if (!/^[A-Za-z0-9._~!$&'()*+,;=:@-]+$/.test(value)) {
+    throw new TuntunClientProtocolError(`path parameter is invalid: ${name}`);
+  }
+  if (!pathSegmentMatchesRule(value, rule)) {
     throw new TuntunClientProtocolError(`path parameter is invalid: ${name}`);
   }
   return value;
 }
 
-function queryKeysFor(routeTemplate: string): readonly string[] {
-  const keysByRoute: Partial<Record<string, readonly string[]>> = OWNER_READ_QUERY_KEYS;
-  return keysByRoute[routeTemplate] ?? [];
+function pathSegmentMatchesRule(value: string, rule: PathParameterRule | undefined): boolean {
+  if (rule === undefined || rule === "slug") return /^[a-z][a-z0-9_]{0,63}$/.test(value);
+  if (rule === "uuid") return UUID_VALUE.test(value);
+  if (rule === "provider") return /^[a-z][a-z0-9_]{0,63}$/.test(value);
+  if (rule === "gesture") return value === "nod";
+  if (rule === "memory_handle") return /^memh_v1_[A-Za-z0-9_]+$/.test(value) && value.length <= 128;
+  if (rule === "approval_handle") return /^appr_[A-Za-z0-9_-]{11,123}$/.test(value);
+  if (rule === "backup_handle") {
+    return /^backup-[A-Za-z0-9][A-Za-z0-9._-]{0,120}$/.test(value);
+  }
+  if (rule === "one_time_token") return value.length >= 32 && value.length <= 512;
+  return false;
+}
+
+function querySpecFor(routeTemplate: string): QueryParameterSpec | undefined {
+  return OWNER_READ_QUERY_PARAMETER_LOOKUP[routeTemplate as OwnerJsonReadPath];
 }
 
 function appendCanonicalQuery(
   path: string,
   query: unknown,
-  allowedKeys: readonly string[],
+  spec: QueryParameterSpec | undefined,
 ): string {
   if (query === undefined) return path;
-  if (allowedKeys.length === 0) {
+  if (spec === undefined) {
     throw new TuntunClientProtocolError("query parameters are not generated for this route");
   }
   if (!isPlainObject(query)) {
     throw new TuntunClientProtocolError("query parameters must be a plain object");
   }
-  const allowed = new Set(allowedKeys);
+  const allowed = new Set(Object.keys(spec));
   const parameters = new URLSearchParams();
   for (const key of Object.keys(query).sort()) {
     if (!allowed.has(key)) {
       throw new TuntunClientProtocolError(`query parameter is not registered: ${key}`);
     }
-    appendQueryValue(parameters, key, query[key]);
+    appendQueryValue(parameters, key, query[key], spec[key]);
   }
   const rendered = parameters.toString();
   return rendered === "" ? path : `${path}?${rendered}`;
 }
 
-function appendQueryValue(parameters: URLSearchParams, key: string, value: unknown): void {
+function appendQueryValue(
+  parameters: URLSearchParams,
+  key: string,
+  value: unknown,
+  spec: QueryParameterSpec[string],
+): void {
   if (value === null || value === undefined) return;
-  if (Array.isArray(value)) {
-    for (const item of value) appendQueryScalar(parameters, key, item);
+  if (spec.kind === "list") {
+    if (!Array.isArray(value)) {
+      throw new TuntunClientProtocolError(`query parameter is invalid: ${key}`);
+    }
+    if (value.length > spec.maximumItems) {
+      throw new TuntunClientProtocolError(`query parameter is invalid: ${key}`);
+    }
+    const normalized = value.map((item) =>
+      requireBoundedQueryString(item, key, spec.itemMaximumLength),
+    );
+    const unique = new Set(normalized);
+    if (unique.size !== normalized.length) {
+      throw new TuntunClientProtocolError(`query parameter has duplicate values: ${key}`);
+    }
+    const ordered = [...unique].sort();
+    if (ordered.length > 0) parameters.append(key, ordered.join(","));
     return;
   }
-  appendQueryScalar(parameters, key, value);
+  if (Array.isArray(value)) {
+    throw new TuntunClientProtocolError(`query parameter is invalid: ${key}`);
+  }
+  appendQueryScalar(parameters, key, value, spec);
 }
 
-function appendQueryScalar(parameters: URLSearchParams, key: string, value: unknown): void {
-  if (typeof value === "string") {
-    if (containsControlCharacter(value)) {
+function appendQueryScalar(
+  parameters: URLSearchParams,
+  key: string,
+  value: unknown,
+  spec: Exclude<QueryParameterSpec[string], {kind: "list"}>,
+): void {
+  if (spec.kind === "boolean") {
+    if (typeof value !== "boolean") {
+      throw new TuntunClientProtocolError(`query parameter is invalid: ${key}`);
+    }
+    parameters.append(key, value ? "true" : "false");
+    return;
+  }
+  if (spec.kind === "limit") {
+    if (
+      typeof value !== "number" ||
+      !Number.isSafeInteger(value) ||
+      value < spec.minimum ||
+      value > spec.maximum
+    ) {
+      throw new TuntunClientProtocolError(`query parameter is invalid: ${key}`);
+    }
+    parameters.append(key, String(value));
+    return;
+  }
+  if (spec.kind === "uuid") {
+    if (typeof value !== "string" || !UUID_VALUE.test(value)) {
       throw new TuntunClientProtocolError(`query parameter is invalid: ${key}`);
     }
     parameters.append(key, value);
     return;
   }
-  if (typeof value === "boolean") {
-    parameters.append(key, value ? "true" : "false");
+  if (spec.kind === "date_time") {
+    const rendered = requireBoundedQueryString(value, key, 64);
+    if (Number.isNaN(Date.parse(rendered))) {
+      throw new TuntunClientProtocolError(`query parameter is invalid: ${key}`);
+    }
+    parameters.append(key, rendered);
     return;
   }
-  if (typeof value === "number" && Number.isSafeInteger(value)) {
-    parameters.append(key, String(value));
+  if (spec.kind === "cursor") {
+    parameters.append(key, requireBoundedQueryString(value, key, 512));
+    return;
+  }
+  if (spec.kind === "token") {
+    parameters.append(key, requireBoundedQueryString(value, key, spec.maximumLength ?? 128));
     return;
   }
   throw new TuntunClientProtocolError(`query parameter is invalid: ${key}`);
+}
+
+function requireBoundedQueryString(
+  value: unknown,
+  key: string,
+  maximumLength: number,
+): string {
+  if (
+    typeof value !== "string" ||
+    value.length === 0 ||
+    value.length > maximumLength ||
+    containsControlCharacter(value)
+  ) {
+    throw new TuntunClientProtocolError(`query parameter is invalid: ${key}`);
+  }
+  return value;
 }
 
 function hasOwn(value: object, key: string): boolean {
@@ -1250,6 +1764,141 @@ function requireAdditionalHeaders(
     throw new TuntunClientProtocolError("caller-controlled header is forbidden");
   }
   return headers;
+}
+
+function requireGeneratedBody(spec: BodySpec, value: Record<string, unknown>): void {
+  const allowed = new Set([...spec.required, ...spec.optional]);
+  for (const key of Object.keys(value)) {
+    if (!allowed.has(key)) {
+      throw new TuntunClientProtocolError(`request body field is not generated: ${key}`);
+    }
+  }
+  for (const key of spec.required) {
+    if (!hasOwn(value, key)) {
+      throw new TuntunClientProtocolError(`request body field is missing: ${key}`);
+    }
+  }
+  for (const [key, rule] of Object.entries(spec.fields)) {
+    if (hasOwn(value, key)) requireBodyField(rule, key, value[key]);
+  }
+}
+
+function requireBodyField(rule: BodyFieldRule, key: string, value: unknown): void {
+  if (rule === "uuid") {
+    if (typeof value !== "string" || !UUID_VALUE.test(value)) {
+      throw new TuntunClientProtocolError(`request body field is invalid: ${key}`);
+    }
+    return;
+  }
+  if (rule === "json_object") {
+    if (!isPlainObject(value)) {
+      throw new TuntunClientProtocolError(`request body field is invalid: ${key}`);
+    }
+    return;
+  }
+  if (rule === "confirmation") {
+    if (value !== "confirm") {
+      throw new TuntunClientProtocolError(`request body field is invalid: ${key}`);
+    }
+    return;
+  }
+  if (rule === "pin") {
+    if (
+      typeof value !== "string" ||
+      value.length < 4 ||
+      value.length > 128 ||
+      containsControlCharacter(value)
+    ) {
+      throw new TuntunClientProtocolError(`request body field is invalid: ${key}`);
+    }
+    return;
+  }
+  if (rule === "budget_hard_limit") {
+    if (
+      typeof value !== "number" ||
+      !Number.isSafeInteger(value) ||
+      value < 100_000_000 ||
+      value > 150_000_000
+    ) {
+      throw new TuntunClientProtocolError(`request body field is invalid: ${key}`);
+    }
+    return;
+  }
+  if (rule === "reenrollment_days") {
+    if (
+      typeof value !== "number" ||
+      !Number.isSafeInteger(value) ||
+      value < 30 ||
+      value > 365
+    ) {
+      throw new TuntunClientProtocolError(`request body field is invalid: ${key}`);
+    }
+    return;
+  }
+  if (rule === "date_time") {
+    if (
+      typeof value !== "string" ||
+      value.length === 0 ||
+      value.length > 64 ||
+      containsControlCharacter(value) ||
+      Number.isNaN(Date.parse(value))
+    ) {
+      throw new TuntunClientProtocolError(`request body field is invalid: ${key}`);
+    }
+    return;
+  }
+  if (rule === "memory_handle") {
+    if (
+      typeof value !== "string" ||
+      !/^memh_v1_[A-Za-z0-9_]+$/.test(value) ||
+      value.length > 128
+    ) {
+      throw new TuntunClientProtocolError(`request body field is invalid: ${key}`);
+    }
+    return;
+  }
+  if (rule === "audit_handle") {
+    if (
+      typeof value !== "string" ||
+      !/^audh_v1_[A-Za-z0-9_]+$/.test(value) ||
+      value.length > 128
+    ) {
+      throw new TuntunClientProtocolError(`request body field is invalid: ${key}`);
+    }
+    return;
+  }
+  if (rule === "backup_handle") {
+    if (
+      typeof value !== "string" ||
+      !/^backup-[A-Za-z0-9][A-Za-z0-9._-]{0,120}$/.test(value)
+    ) {
+      throw new TuntunClientProtocolError(`request body field is invalid: ${key}`);
+    }
+    return;
+  }
+  if (rule === "bounded_text") {
+    if (
+      typeof value !== "string" ||
+      value.length === 0 ||
+      value.length > 512 ||
+      containsControlCharacter(value)
+    ) {
+      throw new TuntunClientProtocolError(`request body field is invalid: ${key}`);
+    }
+    return;
+  }
+  if (rule === "token") {
+    if (
+      typeof value !== "string" ||
+      value.length === 0 ||
+      value.length > 128 ||
+      containsControlCharacter(value)
+    ) {
+      throw new TuntunClientProtocolError(`request body field is invalid: ${key}`);
+    }
+    return;
+  }
+  throw new TuntunClientProtocolError(`request body field is invalid: ${key}`);
 }
 
 function requireNoServerAuthority(value: unknown, seen = new WeakSet<object>()): void {
@@ -1330,29 +1979,79 @@ function encodeUtf8(value: string): Uint8Array {
   return new TextEncoder().encode(value);
 }
 
-async function parseSuccess<T>(response: Response, signal: AbortSignal): Promise<T> {
-  if (response.status === 204) {
+function requireProofMaterialBounds(url: string, bodyBytes: Uint8Array): void {
+  if (encodeUtf8(url).byteLength > MAX_PROOF_URL_BYTES) {
+    throw new TuntunClientProtocolError("request URL exceeds proof bound");
+  }
+  if (bodyBytes.byteLength > MAX_PROOF_BODY_BYTES) {
+    throw new TuntunClientProtocolError("request body exceeds proof bound");
+  }
+}
+
+type ExpectedSuccessMedia = "application/json" | "application/octet-stream" | "text/event-stream" | "none";
+
+async function requireGeneratedSuccessResponse(
+  response: Response,
+  signal: AbortSignal,
+  expectedStatus: 200 | 204,
+  expectedMedia: ExpectedSuccessMedia,
+): Promise<void> {
+  if (response.status !== expectedStatus) {
+    if (response.status < 200 || response.status >= 300) {
+      throw await httpError(response, signal);
+    }
+    throw new TuntunClientProtocolError(
+      "response status does not match generated contract",
+    );
+  }
+  if (expectedMedia === "none") {
     const contentLength = response.headers.get("Content-Length");
     if (contentLength !== null && contentLength !== "0") {
-      throw new TuntunClientProtocolError("204 response declared a body");
+      throw new TuntunClientProtocolError("response declared a body");
     }
+    if (response.body !== null) {
+      throw new TuntunClientProtocolError("response included a body");
+    }
+    return;
+  }
+  requireResponseMedia(response, expectedMedia);
+}
+
+function requireResponseMedia(response: Response, expectedMedia: Exclude<ExpectedSuccessMedia, "none">): void {
+  const contentType = response.headers.get("Content-Type");
+  if (contentType === null || contentType.split(";", 1)[0].trim() !== expectedMedia) {
+    throw new TuntunClientProtocolError(
+      "response media does not match generated contract",
+    );
+  }
+}
+
+function generatedMutationSuccessStatus(
+  method: OwnerMutationMethod,
+  routeTemplate: string,
+): 200 | 204 {
+  if (OWNER_NO_CONTENT_MUTATION_ROUTE_SETS[method].has(routeTemplate)) return 204;
+  return 200;
+}
+
+function generatedMutationSuccessMedia(
+  method: OwnerMutationMethod,
+  routeTemplate: string,
+): ExpectedSuccessMedia {
+  return generatedMutationSuccessStatus(method, routeTemplate) === 204
+    ? "none"
+    : "application/json";
+}
+
+async function parseSuccess<T>(response: Response, signal: AbortSignal): Promise<T> {
+  if (response.status === 204) {
     return undefined as T;
   }
   return (await readBoundedJson(response, signal)) as T;
 }
 
 async function requireLogoutNoContent(response: Response, signal: AbortSignal): Promise<void> {
-  if (!response.ok) throw await httpError(response, signal);
-  if (response.status !== 204) {
-    throw new TuntunClientProtocolError("logout response must be 204 No Content");
-  }
-  const contentLength = response.headers.get("Content-Length");
-  if (contentLength !== null && contentLength !== "0") {
-    throw new TuntunClientProtocolError("logout response declared a body");
-  }
-  if (response.body !== null) {
-    throw new TuntunClientProtocolError("logout response included a body");
-  }
+  await requireGeneratedSuccessResponse(response, signal, 204, "none");
 }
 
 async function parseStepUpRequired(response: Response, signal: AbortSignal): Promise<StepUpRequired> {
@@ -1423,21 +2122,38 @@ async function httpError(response: Response, signal: AbortSignal): Promise<Tuntu
 }
 
 async function readBoundedJson(response: Response, signal: AbortSignal): Promise<unknown> {
-  const contentType = response.headers.get("Content-Type");
-  if (contentType === null || contentType.split(";", 1)[0].trim() !== "application/json") {
-    throw new TuntunClientProtocolError("response is not canonical JSON");
+  requireResponseMedia(response, "application/json");
+  const bytes = await readBoundedBytes(response, signal, MAX_RESPONSE_BYTES, "response");
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", {fatal: true}).decode(bytes);
+  } catch {
+    throw new TuntunClientProtocolError("response is not valid UTF-8");
   }
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    throw new TuntunClientProtocolError("response JSON is invalid");
+  }
+}
+
+async function readBoundedBytes(
+  response: Response,
+  signal: AbortSignal,
+  maximumBytes: number,
+  label: "download" | "response",
+): Promise<Uint8Array> {
   const declaredLength = response.headers.get("Content-Length");
   if (declaredLength !== null) {
     if (!/^(0|[1-9][0-9]*)$/.test(declaredLength)) {
       throw new TuntunClientProtocolError("response content length is invalid");
     }
-    if (Number(declaredLength) > MAX_RESPONSE_BYTES) {
-      throw new TuntunClientProtocolError("response exceeds the fixed byte limit");
+    if (Number(declaredLength) > maximumBytes) {
+      throw new TuntunClientProtocolError(`${label} exceeds the fixed byte limit`);
     }
   }
   if (response.body === null) {
-    throw new TuntunClientProtocolError("JSON response body is absent");
+    throw new TuntunClientProtocolError(`${label} body is absent`);
   }
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -1455,9 +2171,9 @@ async function readBoundedJson(response: Response, signal: AbortSignal): Promise
       const result = await readBodyChunk(reader, signal);
       if (result.done) break;
       total += result.value.byteLength;
-      if (total > MAX_RESPONSE_BYTES) {
+      if (total > maximumBytes) {
         await reader.cancel();
-        throw new TuntunClientProtocolError("response exceeds the fixed byte limit");
+        throw new TuntunClientProtocolError(`${label} exceeds the fixed byte limit`);
       }
       chunks.push(result.value);
     }
@@ -1473,17 +2189,7 @@ async function readBoundedJson(response: Response, signal: AbortSignal): Promise
     bytes.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  let text: string;
-  try {
-    text = new TextDecoder("utf-8", {fatal: true}).decode(bytes);
-  } catch {
-    throw new TuntunClientProtocolError("response is not valid UTF-8");
-  }
-  try {
-    return JSON.parse(text) as unknown;
-  } catch {
-    throw new TuntunClientProtocolError("response JSON is invalid");
-  }
+  return bytes;
 }
 
 async function readBodyChunk(

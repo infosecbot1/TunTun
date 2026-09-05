@@ -27,7 +27,7 @@ void client.mutate("POST", "/api/v1/privacy/activate", {
   body: {reason_code: "owner_console"},
 });
 void client.raw("GET", "/api/v1/status/events");
-void client.raw("GET", "/api/v1/downloads/{one_time_token}", {
+void client.download("/api/v1/downloads/{one_time_token}", {
   path: {one_time_token: "download-token-0000000000000000001"},
 });
 
@@ -74,3 +74,8 @@ void client.mutate(
 
 // @ts-expect-error Raw GET is only for generated streaming routes.
 void client.raw("GET", "/api/v1/overview");
+
+// @ts-expect-error One-time downloads use the bounded download API, not raw.
+void client.raw("GET", "/api/v1/downloads/{one_time_token}", {
+  path: {one_time_token: "download-token-0000000000000000001"},
+});

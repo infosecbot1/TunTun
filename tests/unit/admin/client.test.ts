@@ -69,6 +69,7 @@ type UnsafeMutate = (
   options: unknown,
   stepUp?: (required: StepUpRequired) => Promise<string>,
 ) => Promise<unknown>;
+type UnsafeDownload = (path: string, options?: unknown) => Promise<Uint8Array>;
 type RequestWithSignal = LoopbackTransportRequest & {signal: AbortSignal};
 
 function loopbackRequest(
@@ -125,6 +126,21 @@ function hangingJsonResponse(
       status,
       headers: {
         "Content-Type": "application/json",
+        "DPoP-Nonce": nextNonce,
+      },
+    },
+  );
+}
+
+function hangingDownloadResponse(nextNonce: string, onCancel: () => void): Response {
+  return new Response(
+    new ReadableStream<Uint8Array>({
+      cancel: onCancel,
+    }),
+    {
+      status: 200,
+      headers: {
+        "Content-Type": "application/octet-stream",
         "DPoP-Nonce": nextNonce,
       },
     },
@@ -663,13 +679,13 @@ describe("TuntunClient", () => {
     ).resolves.toEqual({profile_id: "p"});
     await expect(
       request("GET", "/api/v1/audit", {
-        query: {limit: 25, categories: ["auth", "download"], cursor: null},
+        query: {limit: 25, categories: ["download", "auth"], cursor: null},
       }),
     ).resolves.toEqual({items: []});
 
     expect(calls.map(({url}) => url)).toEqual([
       `${baseOrigin}/api/v1/profiles/018f6d41-7b0d-7bb7-8c2a-64e7cbf2588f`,
-      `${baseOrigin}/api/v1/audit?categories=auth&categories=download&limit=25`,
+      `${baseOrigin}/api/v1/audit?categories=auth%2Cdownload&limit=25`,
     ]);
     expect(proofs.map(({url}) => url)).toEqual(calls.map(({url}) => url));
   });
@@ -698,11 +714,70 @@ describe("TuntunClient", () => {
     await expect(
       request("GET", "/api/v1/audit", {query: {limit: 25, debug: true}}),
     ).rejects.toThrow("query parameter is not registered");
+    await expect(
+      request("GET", "/api/v1/audit", {query: {limit: 101}}),
+    ).rejects.toThrow("query parameter is invalid");
+    await expect(
+      request("GET", "/api/v1/audit", {query: {categories: ["auth", "auth"]}}),
+    ).rejects.toThrow("query parameter has duplicate values");
     expect(proofs).toEqual([]);
     expect(calls).toEqual([]);
   });
 
-  it("limits raw GET to generated SSE and one-time download streams", async () => {
+  it("rejects oversized URLs and request bodies before proof signing", async () => {
+    const calls: LoopbackTransportRequest[] = [];
+    const proofs: LoopbackProofInput[] = [];
+    const client = clientFor([], calls, proofs);
+    const request = client.request.bind(client) as unknown as UnsafeRequest;
+    const mutate = client.mutate.bind(client) as unknown as UnsafeMutate;
+
+    await expect(
+      request("GET", "/api/v1/audit", {query: {cursor: "x".repeat(9 * 1024)}}),
+    ).rejects.toBeInstanceOf(TuntunClientProtocolError);
+    await expect(
+      mutate(
+        "POST",
+        "/api/v1/profiles",
+        {body: {desired_profile: {display_name: "x".repeat(1024 * 1024)}}},
+        async () => stepUpGrantId,
+      ),
+    ).rejects.toThrow("request body exceeds proof bound");
+    expect(proofs).toEqual([]);
+    expect(calls).toEqual([]);
+  });
+
+  it("rejects generated DTO extra fields and generated bounds before signing", async () => {
+    const calls: LoopbackTransportRequest[] = [];
+    const proofs: LoopbackProofInput[] = [];
+    const client = clientFor([], calls, proofs);
+    const request = client.request.bind(client) as unknown as UnsafeRequest;
+    const mutate = client.mutate.bind(client) as unknown as UnsafeMutate;
+
+    await expect(
+      request("POST", "/api/v1/auth/step-up/pin", {
+        body: {
+          prepared_mutation_id: preparedMutationId,
+          idempotency_key: idempotencyKey,
+          pin: "12345678",
+          response: "confirm",
+        },
+      }),
+    ).rejects.toThrow("request body field is not generated");
+    await expect(
+      mutate("PATCH", "/api/v1/budget", {
+        body: {hard_limit_micros_sgd: 99_999_999},
+      }, async () => stepUpGrantId),
+    ).rejects.toThrow("request body field is invalid");
+    await expect(
+      mutate("POST", "/api/v1/privacy/activate", {
+        body: {reason_code: "owner_console", extra: "x"},
+      }),
+    ).rejects.toThrow("request body field is not generated");
+    expect(proofs).toEqual([]);
+    expect(calls).toEqual([]);
+  });
+
+  it("limits raw GET to generated SSE and consumes one-time downloads boundedly", async () => {
     const calls: LoopbackTransportRequest[] = [];
     const proofs: LoopbackProofInput[] = [];
     const client = clientFor(
@@ -726,12 +801,14 @@ describe("TuntunClient", () => {
       proofs,
     );
     const raw = client.raw.bind(client) as unknown as UnsafeRaw;
+    const download = (client as unknown as {download: UnsafeDownload}).download.bind(client);
 
     await client.raw("GET", "/api/v1/status/events");
-    await raw("GET", "/api/v1/downloads/{one_time_token}", {
+    const downloaded = await download("/api/v1/downloads/{one_time_token}", {
       path: {one_time_token: "download-token-0000000000000000001"},
     });
 
+    expect(decoder.decode(downloaded)).toBe("download");
     expect(calls.map(({url}) => url)).toEqual([
       `${baseOrigin}/api/v1/status/events`,
       `${baseOrigin}/api/v1/downloads/download-token-0000000000000000001`,
@@ -741,6 +818,105 @@ describe("TuntunClient", () => {
       "application/octet-stream",
     ]);
     expect(proofs.map(({url}) => url)).toEqual(calls.map(({url}) => url));
+    expect(() =>
+      raw("GET", "/api/v1/downloads/{one_time_token}", {
+        path: {one_time_token: "download-token-0000000000000000001"},
+      }),
+    ).toThrow("raw GET route is not allowed");
+  });
+
+  it("requires exact generated success status and media before returning results", async () => {
+    const read = clientFor([noContentResponse(secondNonce)], [], []);
+    await expect(read.request("GET", "/api/v1/overview")).rejects.toThrow(
+      "response status does not match generated contract",
+    );
+
+    const deleteMemory = clientFor(
+      [jsonResponse(200, {deleted: true}, secondNonce)],
+      [],
+      [],
+    );
+    await expect(
+      deleteMemory.mutate(
+        "DELETE",
+        "/api/v1/memories/{memory_id}",
+        {path: {memory_id: "memh_v1_alpha"}, body: {}},
+        async () => stepUpGrantId,
+      ),
+    ).rejects.toThrow("response status does not match generated contract");
+
+    const sse = clientFor(
+      [
+        new Response("{}", {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json",
+            "DPoP-Nonce": secondNonce,
+          },
+        }),
+      ],
+      [],
+      [],
+    );
+    await expect(sse.raw("GET", "/api/v1/status/events")).rejects.toThrow(
+      "response media does not match generated contract",
+    );
+
+    const downloadClient = clientFor(
+      [
+        new Response("data: {}\n\n", {
+          status: 200,
+          headers: {
+            "Content-Type": "text/event-stream",
+            "DPoP-Nonce": secondNonce,
+          },
+        }),
+      ],
+      [],
+      [],
+    ) as unknown as {download: UnsafeDownload};
+    const download = downloadClient.download.bind(downloadClient);
+    await expect(
+      download("/api/v1/downloads/{one_time_token}", {
+        path: {one_time_token: "download-token-0000000000000000001"},
+      }),
+    ).rejects.toThrow("response media does not match generated contract");
+  });
+
+  it("applies the nonrenewable request deadline to one-time download body consumption", async () => {
+    vi.useFakeTimers();
+    const calls: LoopbackTransportRequest[] = [];
+    const cancels = vi.fn<() => void>();
+    const client = clientFromOptions({
+      baseOrigin,
+      token,
+      proofNonce: initialNonce,
+      requestTimeoutMs: 100,
+      signProof: async () => "proof.download.timeout.signature",
+      transport: async (request) => {
+        calls.push(request);
+        return hangingDownloadResponse(secondNonce, cancels);
+      },
+    });
+    const download = (client as unknown as {download: UnsafeDownload}).download.bind(client);
+
+    const observed = download("/api/v1/downloads/{one_time_token}", {
+      path: {one_time_token: "download-token-0000000000000000001"},
+    }).catch((error: unknown) => error);
+
+    await flushMicrotasks();
+    expect(calls).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(101);
+    await expect(promiseState(observed)).resolves.toBe("fulfilled");
+    const error = await observed;
+
+    expect(error).toBeInstanceOf(TuntunClientProtocolError);
+    expect((error as Error).message).toContain("timed out");
+    expect(cancels).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+    await expect(client.request("GET", "/api/v1/privacy")).rejects.toThrow(
+      "session is cleared",
+    );
   });
 
   it("request rejects non-generated owner API paths before signing", async () => {
