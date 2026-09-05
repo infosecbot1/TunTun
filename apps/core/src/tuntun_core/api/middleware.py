@@ -38,6 +38,7 @@ _MANAGED_RESPONSE_HEADERS: Final = frozenset(
     {name for name, _ in _SECURITY_HEADERS} | {_NO_STORE_HEADER[0]}
 )
 _HEADER_NAME_OCTETS: Final = frozenset(b"!#$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyz")
+_RESPONSE_HEADER_VALUE_CONTROL_OCTETS: Final = frozenset(range(0x20)) | frozenset({0x7F})
 
 
 @dataclass(frozen=True, slots=True)
@@ -205,7 +206,7 @@ class OwnerApiSecurityMiddleware:
                 return
             updated = dict(message)
             protected_headers = _protected_response_headers(
-                message.get("headers"),
+                message.get("headers", []),
                 no_store=owner_api_response,
                 access_mode=self._config.access_mode,
             )
@@ -295,15 +296,8 @@ def _validated_headers(value: object) -> list[tuple[bytes, bytes]] | None:
         name, header_value = item
         if type(name) is not bytes or type(header_value) is not bytes:
             return None
-        try:
-            normalized_name = name.decode("ascii").lower().encode("ascii")
-        except UnicodeDecodeError:
-            return None
-        if (
-            not normalized_name
-            or normalized_name != name
-            or any(octet not in _HEADER_NAME_OCTETS for octet in normalized_name)
-        ):
+        normalized_name = _canonical_header_name(name)
+        if normalized_name is None:
             return None
         if b"\x00" in header_value or b"\r" in header_value or b"\n" in header_value:
             return None
@@ -321,6 +315,20 @@ def _constant_time_ascii_equal(value: bytes, expected: str) -> bool:
     except UnicodeEncodeError:
         return False
     return hmac.compare_digest(value, expected_bytes)
+
+
+def _canonical_header_name(value: bytes) -> bytes | None:
+    try:
+        normalized = value.decode("ascii").lower().encode("ascii")
+    except UnicodeDecodeError:
+        return None
+    if (
+        not normalized
+        or normalized != value
+        or any(octet not in _HEADER_NAME_OCTETS for octet in normalized)
+    ):
+        return None
+    return normalized
 
 
 def _content_length(headers: list[tuple[bytes, bytes]]) -> _DeclaredLength | None:
@@ -399,28 +407,41 @@ def _protected_response_headers(
     access_mode: OwnerAccessMode,
 ) -> list[tuple[bytes, bytes]] | None:
     retained: list[tuple[bytes, bytes]] = []
-    if type(value) is list:
-        for item in value:
-            if type(item) is not tuple or len(item) != 2:
-                continue
-            name, header_value = item
-            if type(name) is not bytes or type(header_value) is not bytes:
-                continue
-            normalized_name = name.lower()
-            if normalized_name == b"set-cookie":
-                if access_mode == "loopback" or not _lan_cookie_is_hardened(header_value):
-                    return None
-                retained.append((normalized_name, header_value))
-                continue
-            if normalized_name in _MANAGED_RESPONSE_HEADERS or normalized_name.startswith(
-                b"access-control-"
+    if type(value) is not list:
+        return None
+    for item in value:
+        if type(item) is not tuple or len(item) != 2:
+            return None
+        name, header_value = item
+        if type(name) is not bytes or type(header_value) is not bytes:
+            return None
+        normalized_name = _canonical_header_name(name)
+        if normalized_name is None:
+            return None
+        if normalized_name == b"set-cookie":
+            if (
+                not _response_header_value_has_no_controls(header_value)
+                or access_mode == "loopback"
+                or not _lan_cookie_is_hardened(header_value)
             ):
-                continue
+                return None
             retained.append((normalized_name, header_value))
+            continue
+        if normalized_name in _MANAGED_RESPONSE_HEADERS or normalized_name.startswith(
+            b"access-control-"
+        ):
+            continue
+        if not _response_header_value_has_no_controls(header_value):
+            return None
+        retained.append((normalized_name, header_value))
     retained.extend(_SECURITY_HEADERS)
     if no_store:
         retained.append(_NO_STORE_HEADER)
     return retained
+
+
+def _response_header_value_has_no_controls(value: bytes) -> bool:
+    return all(octet not in _RESPONSE_HEADER_VALUE_CONTROL_OCTETS for octet in value)
 
 
 def _lan_cookie_is_hardened(value: bytes) -> bool:

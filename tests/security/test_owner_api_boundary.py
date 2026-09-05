@@ -7,7 +7,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
-from starlette.types import Message, Scope
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from tuntun_core.api.middleware import OwnerApiBoundaryConfig, OwnerApiSecurityMiddleware
 
 
@@ -40,7 +40,7 @@ def _wrapped_app(
 
 
 def _wrapped_custom_app(
-    app: FastAPI,
+    app: ASGIApp,
     *,
     access_mode: Literal["loopback", "lan_https"] = "loopback",
     allowed_host: str = "127.0.0.1:8765",
@@ -54,6 +54,21 @@ def _wrapped_custom_app(
             allowed_origin=allowed_origin,
         ),
     )
+
+
+def _raw_response_app(response_headers: object) -> OwnerApiSecurityMiddleware:
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        _ = (scope, receive)
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 204,
+                "headers": response_headers,
+            }
+        )
+        await send({"type": "http.response.body", "body": b""})
+
+    return _wrapped_custom_app(app)
 
 
 async def _invoke_raw(
@@ -96,6 +111,30 @@ def _response_status(messages: list[Message]) -> int:
     status = starts[0]["status"]
     assert type(status) is int
     return status
+
+
+def _response_headers(messages: list[Message]) -> list[tuple[bytes, bytes]]:
+    starts = [message for message in messages if message["type"] == "http.response.start"]
+    assert len(starts) == 1
+    headers = starts[0]["headers"]
+    assert type(headers) is list
+    return headers
+
+
+def _response_body(messages: list[Message]) -> bytes:
+    body = b""
+    for message in messages:
+        if message["type"] == "http.response.body":
+            chunk = message.get("body", b"")
+            assert type(chunk) is bytes
+            body += chunk
+    return body
+
+
+def _assert_unsafe_response_without_attacker_headers(messages: list[Message]) -> None:
+    assert _response_status(messages) == 500
+    assert _response_body(messages) == b'{"status":"unsafe_response"}'
+    assert all(name != b"x-attacker" for name, _ in _response_headers(messages))
 
 
 async def _request(
@@ -384,6 +423,91 @@ async def test_lan_boundary_preserves_only_host_scoped_hardened_cookie() -> None
 
     assert response.status_code == 200
     assert response.headers.get_list("set-cookie") == [cookie]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "name",
+    (
+        b"X-Trace",
+        b"",
+        b"bad name",
+        b"bad:name",
+        b"bad/name",
+        b"bad\rname",
+        b"bad\nname",
+        b"bad\x00name",
+        b"bad\x1fname",
+    ),
+)
+async def test_retained_response_header_names_must_be_canonical_tokens(
+    name: bytes,
+) -> None:
+    sent = await _invoke_raw(
+        _raw_response_app([(b"x-attacker", b"leak"), (name, b"safe")]),
+        headers=[
+            (b"host", b"127.0.0.1:8765"),
+            (b"origin", b"http://127.0.0.1:8765"),
+            (b"content-length", b"2"),
+        ],
+        incoming=[{"type": "http.request", "body": b"{}", "more_body": False}],
+    )
+
+    _assert_unsafe_response_without_attacker_headers(sent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "value",
+    (
+        b"ok\rset-cookie: injected=1",
+        b"ok\nset-cookie: injected=1",
+        b"ok\x00bad",
+        b"ok\x1fbad",
+        b"ok\x7fbad",
+    ),
+)
+async def test_retained_response_header_values_must_not_contain_controls(
+    value: bytes,
+) -> None:
+    sent = await _invoke_raw(
+        _raw_response_app([(b"x-attacker", b"leak"), (b"x-owner-state", value)]),
+        headers=[
+            (b"host", b"127.0.0.1:8765"),
+            (b"origin", b"http://127.0.0.1:8765"),
+            (b"content-length", b"2"),
+        ],
+        incoming=[{"type": "http.request", "body": b"{}", "more_body": False}],
+    )
+
+    _assert_unsafe_response_without_attacker_headers(sent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "malformed_item",
+    (
+        "not-a-tuple",
+        (b"x-owner-state",),
+        (b"x-owner-state", b"ok", b"extra"),
+        ("x-owner-state", b"ok"),
+        (b"x-owner-state", "ok"),
+    ),
+)
+async def test_malformed_response_header_items_fail_closed(
+    malformed_item: object,
+) -> None:
+    sent = await _invoke_raw(
+        _raw_response_app([(b"x-attacker", b"leak"), malformed_item]),
+        headers=[
+            (b"host", b"127.0.0.1:8765"),
+            (b"origin", b"http://127.0.0.1:8765"),
+            (b"content-length", b"2"),
+        ],
+        incoming=[{"type": "http.request", "body": b"{}", "more_body": False}],
+    )
+
+    _assert_unsafe_response_without_attacker_headers(sent)
 
 
 @pytest.mark.asyncio
