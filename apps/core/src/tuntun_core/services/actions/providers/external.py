@@ -3,7 +3,6 @@ from __future__ import annotations
 import inspect
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
-from datetime import timedelta
 from types import MappingProxyType
 from typing import Literal, Protocol, cast, get_args
 from uuid import UUID
@@ -37,7 +36,7 @@ from tuntun_core.services.actions.provider_registry import (
     ActionProviderRegistry,
 )
 from tuntun_core.services.actions.receipts import ActionReceiptValidator
-from tuntun_core.services.data_lifecycle.export import ActionResult, LifecycleExternalActionProvider
+from tuntun_core.services.data_lifecycle.export import LifecycleExternalActionProvider
 
 LIFECYCLE_EXTERNAL_ACTIONS = LifecycleExternalActionProvider.action_names
 EXTERNAL_SERVICE_ACTIONS = PHASE1_EXTERNAL_POST_COMMIT_ACTIONS - LIFECYCLE_EXTERNAL_ACTIONS
@@ -72,10 +71,6 @@ _DRAFT_ADAPTERS = _closed_draft_adapters()
 EXTERNAL_SERVICE_DRAFT_BY_ACTION: Mapping[str, type[ActionDraftBase]] = MappingProxyType(
     {action_name: _DRAFT_ADAPTERS[action_name] for action_name in EXTERNAL_SERVICE_ACTIONS}
 )
-
-
-class _ActionResultStorePort(Protocol):
-    async def publish_once(self, result: ActionResult) -> ActionResult: ...
 
 
 class _ActionReceiptFactoryPort(Protocol):
@@ -180,7 +175,9 @@ class ExternalActionHandlerRegistry:
 
 
 class ExternalActionCommandMapper:
-    def __init__(self, parameter_verifier: ActionParameterBindingVerifier | None) -> None:
+    def __init__(self, parameter_verifier: ActionParameterBindingVerifier) -> None:
+        if type(parameter_verifier) is not ActionParameterBindingVerifier:
+            raise TypeError("external action parameter verifier required")
         self._binding_verifier = ActionBindingVerifier()
         self._parameter_verifier = parameter_verifier
 
@@ -221,15 +218,14 @@ class ExternalActionCommandMapper:
             session_id=binding.session_id,
             subject_id=binding.subject_id,
         )
-        if self._parameter_verifier is not None:
-            self._parameter_verifier.require(
-                binding,
-                action_name=action_name,
-                resource_type=closed.resource_type,
-                resource_id=closed.resource_id,
-                actor_id=binding.subject_id,
-                parameters=parameters,
-            )
+        self._parameter_verifier.require(
+            binding,
+            action_name=action_name,
+            resource_type=closed.resource_type,
+            resource_id=closed.resource_id,
+            actor_id=binding.subject_id,
+            parameters=parameters,
+        )
         return ExternalServiceActionCommand(
             action_name=action_name,
             household_id=binding.household_id,
@@ -251,7 +247,6 @@ class ExternalServiceActionProvider:
         self,
         handlers: ExternalActionHandlerRegistry,
         command_mapper: ExternalActionCommandMapper,
-        action_results: _ActionResultStorePort,
         receipts: _ActionReceiptFactoryPort,
     ) -> None:
         if type(handlers) is not ExternalActionHandlerRegistry:
@@ -262,7 +257,6 @@ class ExternalServiceActionProvider:
             raise RuntimeError("external_action_handler_registry_incomplete")
         self._handlers = handlers
         self._commands = command_mapper
-        self._results = action_results
         self._receipts = receipts
         self._binding_verifier = ActionBindingVerifier()
         self._receipt_validator = ActionReceiptValidator()
@@ -282,9 +276,9 @@ class ExternalServiceActionProvider:
         output = await handler.execute(command, auth)
         if type(output) is not ExternalActionOutput:
             raise PermissionError("external_action_output_mismatch")
-        receipt = self._receipt_for_output(closed, output)
         if output.result_document is not None:
-            await self._publish_result(closed, auth, receipt, output)
+            raise PermissionError("external_action_result_finalizer_required")
+        receipt = self._receipt_for_output(closed, output)
         return receipt
 
     def _receipt_for_output(
@@ -294,18 +288,7 @@ class ExternalServiceActionProvider:
     ) -> ActionReceipt:
         receipt = self._receipts.executed(proposal, provider_name=self.provider_name)
         if receipt.reason_code != output.reason_code:
-            receipt = ActionReceipt(
-                receipt_id=receipt.receipt_id,
-                proposal_id=receipt.proposal_id,
-                household_id=receipt.household_id,
-                action_name=receipt.action_name,
-                resource_scope=receipt.resource_scope,
-                resource_id=receipt.resource_id,
-                idempotency_key=receipt.idempotency_key,
-                outcome=receipt.outcome,
-                reason_code=output.reason_code,
-                occurred_at=receipt.occurred_at,
-            )
+            raise PermissionError("external_action_reason_mismatch")
         return self._receipt_validator.require_exact(
             receipt,
             proposal_id=proposal.draft.proposal_id,
@@ -315,32 +298,6 @@ class ExternalServiceActionProvider:
             resource_id=proposal.draft.resource_id,
             idempotency_key=proposal.draft.idempotency_key,
         )
-
-    async def _publish_result(
-        self,
-        proposal: ValidatedActionProposal,
-        auth: AuthContext,
-        receipt: ActionReceipt,
-        output: ExternalActionOutput,
-    ) -> None:
-        if type(auth.grant_id) is not UUID or type(auth.subject_id) is not UUID:
-            raise PermissionError("external_action_result_auth_required")
-        result = ActionResult(
-            proposal_id=proposal.draft.proposal_id,
-            idempotency_key=proposal.draft.idempotency_key,
-            subject_id=auth.subject_id,
-            media_type=output.result_media_type,
-            cache_control="no-store",
-            document=dict(output.result_document or {}),
-            expires_at=receipt.occurred_at + timedelta(minutes=10),
-            grant_id=auth.grant_id,
-            receipt_id=receipt.receipt_id,
-            receipt=receipt,
-            filename=output.result_filename,
-        )
-        published = await self._results.publish_once(result)
-        if type(published) is not ActionResult or published.proposal_id != result.proposal_id:
-            raise PermissionError("external_action_result_mismatch")
 
     def _require_exact_auth(
         self,

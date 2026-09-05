@@ -48,12 +48,13 @@ from tuntun_core.services.actions.providers.external import (
     external_service_action_parameters,
     register_phase1_external_action_providers,
 )
-from tuntun_core.services.data_lifecycle.export import ActionResult, LifecycleExternalActionProvider
+from tuntun_core.services.data_lifecycle.export import LifecycleExternalActionProvider
 from tuntun_core.services.policy.action_registry import ActionRegistry
 
 NOW = datetime(2026, 9, 5, 8, 0, tzinfo=UTC)
 KEY = b"x" * 32
 KEY_ID = "external-service-test-v1"
+CANONICAL_EXTERNAL_REASON = f"{ExternalServiceActionProvider.provider_name}.executed"
 HARD_LIMIT_MICROS_SGD = 150_000_000
 SHA256 = "a" * 64
 COMMIT = "b" * 40
@@ -112,17 +113,6 @@ class _ReceiptFactory:
         )
 
 
-class _ResultStore:
-    def __init__(self) -> None:
-        self.calls: list[ActionResult] = []
-
-    async def publish_once(self, result: ActionResult) -> ActionResult:
-        if type(result) is not ActionResult:
-            raise AssertionError("result store requires exact ActionResult")
-        self.calls.append(result)
-        return result
-
-
 class _HandlerSpy:
     def __init__(
         self,
@@ -132,7 +122,7 @@ class _HandlerSpy:
     ) -> None:
         self.action_name = action_name
         self.output = (
-            ExternalActionOutput(reason_code=f"{action_name}.executed")
+            ExternalActionOutput(reason_code=CANONICAL_EXTERNAL_REASON)
             if output is None
             else output
         )
@@ -324,9 +314,16 @@ def test_final_provider_composition_preserves_lifecycle_replay_and_requires_comp
         ExternalServiceActionProvider(
             ExternalActionHandlerRegistry(_registrations()[1:]),
             ExternalActionCommandMapper(ActionParameterBindingVerifier(KEY, key_id=KEY_ID)),
-            _ResultStore(),
             _ReceiptFactory(),
         )
+
+
+def test_external_action_command_mapper_requires_exact_parameter_verifier() -> None:
+    with pytest.raises(TypeError, match="external action parameter verifier required"):
+        ExternalActionCommandMapper(cast(ActionParameterBindingVerifier, None))
+
+    with pytest.raises(TypeError, match="external action parameter verifier required"):
+        ExternalActionCommandMapper(cast(ActionParameterBindingVerifier, object()))
 
 
 @pytest.mark.asyncio
@@ -343,7 +340,7 @@ async def test_provider_dispatches_exact_registered_action_after_parameter_verif
 
     assert receipt.proposal_id == proposal.draft.proposal_id
     assert receipt.action_name == action_name
-    assert receipt.reason_code == f"{action_name}.executed"
+    assert receipt.reason_code == CANONICAL_EXTERNAL_REASON
     for candidate_name, spy in spies.items():
         expected_calls = 1 if candidate_name == action_name else 0
         assert len(spy.calls) == expected_calls
@@ -360,36 +357,56 @@ async def test_provider_dispatches_exact_registered_action_after_parameter_verif
 
 
 @pytest.mark.asyncio
-async def test_provider_persists_result_as_exact_receipt_bound_action_result() -> None:
+async def test_provider_rejects_handler_reason_rewrite_without_result_or_receipt() -> None:
+    proposal = _proposal("budget.change")
+    receipts = _ReceiptFactory()
+    spies = _spies({"budget.change": ExternalActionOutput(reason_code="budget.change.executed")})
+    provider = _provider(
+        spies,
+        receipts=receipts,
+    )
+
+    with pytest.raises(PermissionError, match="external_action_reason_mismatch"):
+        await provider.execute(proposal, _auth(proposal))
+
+    assert len(spies["budget.change"].calls) == 1
+    assert len(receipts.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_provider_rejects_result_document_until_atomic_finalizer_exists() -> None:
     proposal = _proposal("audit.export")
-    auth = _auth(proposal)
-    result_store = _ResultStore()
+    receipts = _ReceiptFactory()
     spies = _spies(
         {
             "audit.export": ExternalActionOutput(
-                reason_code="audit.export.executed",
+                reason_code=CANONICAL_EXTERNAL_REASON,
                 result_document=MappingProxyType({"verified_from_ordinal": 7}),
                 result_media_type="application/json",
                 result_filename="audit-export.json",
             )
         }
     )
-    provider = _provider(spies, result_store=result_store)
+    provider = _provider(spies, receipts=receipts)
+
+    with pytest.raises(PermissionError, match="external_action_result_finalizer_required"):
+        await provider.execute(proposal, _auth(proposal))
+
+    assert len(spies["audit.export"].calls) == 1
+    assert receipts.calls == []
+
+
+@pytest.mark.asyncio
+async def test_provider_accepts_canonical_receipt_reason_without_result_document() -> None:
+    proposal = _proposal("audit.verify")
+    auth = _auth(proposal)
+    spies = _spies({"audit.verify": ExternalActionOutput(reason_code=CANONICAL_EXTERNAL_REASON)})
+    provider = _provider(spies)
 
     receipt = await provider.execute(proposal, auth)
 
-    assert len(result_store.calls) == 1
-    result = result_store.calls[0]
-    assert type(result) is ActionResult
-    assert result.proposal_id == proposal.draft.proposal_id
-    assert result.idempotency_key == proposal.draft.idempotency_key
-    assert result.subject_id == auth.subject_id
-    assert result.grant_id == auth.grant_id
-    assert result.receipt_id == receipt.receipt_id
-    assert result.receipt == receipt
-    assert result.cache_control == "no-store"
-    assert result.expires_at == receipt.occurred_at + timedelta(minutes=10)
-    assert result.document == {"verified_from_ordinal": 7}
+    assert receipt.action_name == "audit.verify"
+    assert receipt.reason_code == CANONICAL_EXTERNAL_REASON
 
 
 @pytest.mark.asyncio
@@ -415,8 +432,7 @@ async def test_provider_rejects_malformed_or_substituted_scope_before_service_ca
     invalid = mutate(proposal)
     spies = _spies()
     receipts = _ReceiptFactory()
-    results = _ResultStore()
-    provider = _provider(spies, receipts=receipts, result_store=results)
+    provider = _provider(spies, receipts=receipts)
 
     with pytest.raises(
         PermissionError,
@@ -427,7 +443,6 @@ async def test_provider_rejects_malformed_or_substituted_scope_before_service_ca
 
     assert all(spy.calls == [] for spy in spies.values())
     assert receipts.calls == []
-    assert results.calls == []
 
 
 @pytest.mark.asyncio
@@ -452,38 +467,31 @@ async def test_provider_rejects_corrupt_handler_output_without_result_or_receipt
     proposal = _proposal("provider.review")
     spies = _spies({"provider.review": {"reason_code": "provider.review.executed"}})
     receipts = _ReceiptFactory()
-    results = _ResultStore()
-    provider = _provider(spies, receipts=receipts, result_store=results)
+    provider = _provider(spies, receipts=receipts)
 
     with pytest.raises(PermissionError, match="external_action_output_mismatch"):
         await provider.execute(proposal, _auth(proposal))
 
     assert len(spies["provider.review"].calls) == 1
     assert receipts.calls == []
-    assert results.calls == []
 
 
 @pytest.mark.asyncio
 async def test_provider_rejects_corrupt_receipt_without_persisting_result() -> None:
     proposal = _proposal("audit.export")
-    result_store = _ResultStore()
     provider = _provider(
         _spies(
             {
                 "audit.export": ExternalActionOutput(
-                    reason_code="audit.export.executed",
-                    result_document=MappingProxyType({"ok": True}),
+                    reason_code=CANONICAL_EXTERNAL_REASON,
                 )
             }
         ),
         receipts=_ReceiptFactory(corrupt=True),
-        result_store=result_store,
     )
 
     with pytest.raises(PermissionError, match="action_receipt_mismatch"):
         await provider.execute(proposal, _auth(proposal))
-
-    assert result_store.calls == []
 
 
 def _service_bundle() -> dict[str, object]:
@@ -532,7 +540,6 @@ def _provider(
     spies: Mapping[str, _HandlerSpy],
     *,
     receipts: _ReceiptFactory | None = None,
-    result_store: _ResultStore | None = None,
 ) -> ExternalServiceActionProvider:
     registrations = tuple(
         ExternalActionHandler(
@@ -545,7 +552,6 @@ def _provider(
     return ExternalServiceActionProvider(
         ExternalActionHandlerRegistry(registrations),
         ExternalActionCommandMapper(ActionParameterBindingVerifier(KEY, key_id=KEY_ID)),
-        _ResultStore() if result_store is None else result_store,
         _ReceiptFactory() if receipts is None else receipts,
     )
 
