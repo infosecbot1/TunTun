@@ -57,6 +57,14 @@ def _cloud_evidence(**overrides) -> CloudRequestBoundTtsEvidence:
         "accounting_basis": "request_bound_exact",
         "binary_response_has_usage": False,
         "character_limit": 4_096,
+        "response_format": "pcm",
+        "pcm_evidence_kind": "owner_retained_binary_capture",
+        "pcm_sample_format": "s16le",
+        "pcm_sample_rate_hz": 24_000,
+        "pcm_channels": 1,
+        "pcm_interleaved": False,
+        "pcm_container": "raw",
+        "pcm_capture_sha256_b64": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
     }
     values.update(overrides)
     return CloudRequestBoundTtsEvidence(**values)
@@ -140,6 +148,35 @@ async def test_cloud_tts_evidence_requires_exact_contract_limit(
 @pytest.mark.parametrize(
     ("cloud_failure", "bad_value"),
     (
+        ("response_format", "wav"),
+        ("pcm_evidence_kind", "official_docs_only"),
+        ("pcm_sample_format", "float32_le"),
+        ("pcm_sample_rate_hz", 16_000),
+        ("pcm_channels", 2),
+        ("pcm_channels", True),
+        ("pcm_interleaved", True),
+        ("pcm_container", "wav"),
+        ("pcm_capture_sha256_b64", ""),
+        ("pcm_capture_sha256_b64", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+    ),
+)
+async def test_cloud_tts_evidence_requires_exact_raw_pcm_capture_binding(
+    cloud_failure: str,
+    bad_value,
+) -> None:
+    gate, readiness = _case(cloud=replace(_cloud_evidence(), **{cloud_failure: bad_value}))
+
+    with pytest.raises(RuntimeError, match="family_voice_unavailable"):
+        await gate.require_family_voice()
+
+    assert not readiness.family_private_beta_ready
+    assert readiness.withdrawn_reason == "family_voice_unavailable"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cloud_failure", "bad_value"),
+    (
         ("review_receipt_id", UUID(int=0)),
         ("provenance_receipt_id", UUID(int=0)),
         ("measured_at", datetime(2026, 8, 27)),
@@ -197,9 +234,7 @@ async def test_unproved_cloud_and_bad_offline_voice_block_stage_one(
     offline_failure: str,
     bad_value,
 ) -> None:
-    gate, readiness = _case(
-        offline=replace(_offline_evidence(), **{offline_failure: bad_value})
-    )
+    gate, readiness = _case(offline=replace(_offline_evidence(), **{offline_failure: bad_value}))
 
     with pytest.raises(RuntimeError, match="family_voice_unavailable"):
         await gate.require_family_voice()

@@ -20,6 +20,14 @@ class CloudRequestBoundTtsEvidence:
     accounting_basis: Literal["request_bound_exact"]
     binary_response_has_usage: bool
     character_limit: int
+    response_format: Literal["pcm"]
+    pcm_evidence_kind: Literal["owner_retained_binary_capture"]
+    pcm_sample_format: Literal["s16le"]
+    pcm_sample_rate_hz: int
+    pcm_channels: int
+    pcm_interleaved: bool
+    pcm_container: Literal["raw"]
+    pcm_capture_sha256_b64: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,6 +88,16 @@ def _cloud_ready(value: object) -> bool:
         and value.binary_response_has_usage is False
         and type(value.character_limit) is int
         and value.character_limit == 4_096
+        and value.response_format == "pcm"
+        and value.pcm_evidence_kind == "owner_retained_binary_capture"
+        and value.pcm_sample_format == "s16le"
+        and type(value.pcm_sample_rate_hz) is int
+        and value.pcm_sample_rate_hz == 24_000
+        and type(value.pcm_channels) is int
+        and value.pcm_channels == 1
+        and value.pcm_interleaved is False
+        and value.pcm_container == "raw"
+        and _nonzero_sha256_b64(value.pcm_capture_sha256_b64)
         and _reviewed_provenance(value)
         and _current_fresh(value)
     )
@@ -146,6 +164,16 @@ def _sha256_b64(value: str) -> bool:
     except ValueError:
         return False
     return len(decoded) == 32
+
+
+def _nonzero_sha256_b64(value: str) -> bool:
+    if type(value) is not str:
+        return False
+    try:
+        decoded = base64.b64decode(value, validate=True)
+    except ValueError:
+        return False
+    return len(decoded) == 32 and decoded != b"\x00" * 32
 
 
 def _voice_id(value: str) -> bool:
