@@ -26,6 +26,7 @@ from tuntun_contracts.base import (
 from tuntun_contracts.poc.framing import MAX_FEED_BYTES, PttInputMode, PttSessionOutcome
 from tuntun_contracts.python_runtime import CanonicalPythonVersion, parse_canonical_python_version
 
+from tuntun_edge.adapters.reachy.local_sdk import ReachyLocalCleanupReceipt
 from tuntun_edge.config import load_edge_config
 from tuntun_edge.poc.ports import (
     CleanupTaskSpawner,
@@ -171,7 +172,7 @@ class _SdkAdapterPort(Protocol):
 
     async def qualify_for_ptt(self, *, input_mode: PttInputMode) -> None: ...
 
-    async def cleanup_once(self) -> object: ...
+    async def cleanup_once(self) -> ReachyLocalCleanupReceipt: ...
 
 
 class _PttSessionPort(Protocol):
@@ -572,10 +573,10 @@ def _require_session(session: object) -> _PttSessionPort:
 
 async def _cleanup_adapter_once(sdk: _SdkAdapterPort) -> bool:
     try:
-        await sdk.cleanup_once()
+        receipt = await sdk.cleanup_once()
     except BaseException:
         return False
-    return True
+    return type(receipt) is ReachyLocalCleanupReceipt and receipt.complete is True
 
 
 async def _close_transport_once(transport: EdgeTransportPort) -> bool:

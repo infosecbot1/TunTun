@@ -32,8 +32,9 @@ class _ControllerObservation:
 
 
 class _SdkBackendDouble:
-    def __init__(self, events: list[str]) -> None:
+    def __init__(self, events: list[str], *, cleanup_complete: bool = True) -> None:
         self.events = events
+        self.cleanup_complete = cleanup_complete
         self.connection_mode = "localhost_only"
         self.runtime = valid_runtime()
 
@@ -51,7 +52,7 @@ class _SdkBackendDouble:
 
     async def reject_new_capture(self) -> bool:
         self.events.append("reject_new_capture")
-        return True
+        return self.cleanup_complete
 
     async def disable_audio_reactive(self) -> bool:
         self.events.append("disable_audio_reactive")
@@ -372,6 +373,48 @@ async def test_entrypoint_qualifies_sdk_media_transport_and_cleans_once_on_succe
         "reinventory_movements",
         "clear_owned_buffers",
     ]
+
+
+@pytest.mark.asyncio
+async def test_entrypoint_rejects_incomplete_sdk_cleanup_receipt() -> None:
+    from tuntun_edge.adapters.reachy.local_sdk import ReachyLocalSdkAdapter
+    from tuntun_edge.bootstrap.ptt import (
+        ActiveReachyPttDeployment,
+        ProductionReachyPttEntrypoint,
+        ReachyProductionPttError,
+        ReachyPttInvocation,
+    )
+
+    events: list[str] = []
+    deployment = ActiveReachyPttDeployment(
+        state_generation=3,
+        input_mode=PttInputMode.CORE_TERMINAL_TOGGLE,
+        runtime=valid_runtime(),
+    )
+    adapter = ReachyLocalSdkAdapter(
+        _SdkBackendDouble(events, cleanup_complete=False),
+        expected_runtime=deployment.runtime,
+        media=_MediaDouble(),
+    )
+    entrypoint = ProductionReachyPttEntrypoint(
+        environ={"TUNTUN_ALLOW_REACHY_HARDWARE": "1"},
+        state_reader=lambda: deployment,
+        sdk_factory=lambda _deployment: adapter,
+        transport_factory=lambda: _TransportDouble(events),
+        session_factory=lambda **_kwargs: _SessionDouble(events),
+    )
+
+    with pytest.raises(ReachyProductionPttError, match="^reachy-ptt-rejected$"):
+        await entrypoint.run(
+            ReachyPttInvocation(
+                turn_id=TURN_ID,
+                input_mode=PttInputMode.CORE_TERMINAL_TOGGLE,
+            )
+        )
+
+    receipt = await adapter.cleanup_once()
+    assert receipt.complete is False
+    assert events.count("reject_new_capture") == 1
 
 
 @pytest.mark.asyncio
