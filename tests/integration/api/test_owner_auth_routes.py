@@ -28,6 +28,7 @@ _TOKEN = "tkn_" + ("a" * 39)
 _OTHER_TOKEN = "tkn_" + ("b" * 39)
 _DPOP = "proof." + ("c" * 64)
 _NONCE = "nonce_" + ("d" * 43)
+_NEXT_NONCE = "next_" + ("e" * 43)
 
 
 def _b64(raw: bytes) -> str:
@@ -111,7 +112,10 @@ class TokenCheckingProofVerifier:
         self.requests.append(request)
         if request.token != self.accepted_token:
             raise PermissionError("unknown_loopback_token")
-        return LoopbackProofVerification(principal=_principal())
+        return LoopbackProofVerification(
+            principal=_principal(),
+            next_nonce=_NEXT_NONCE,
+        )
 
 
 class RecordingSessionAuthority:
@@ -294,7 +298,7 @@ async def test_logout_revokes_only_the_authenticated_loopback_token() -> None:
 
     assert ok.status_code == 204
     assert "set-cookie" not in ok.headers
-    assert "dpop-nonce" not in ok.headers
+    assert ok.headers["dpop-nonce"] == _NEXT_NONCE
     assert wrong_token.status_code == 401
     assert sessions.revoked_tokens == [_TOKEN]
     assert len(proof.requests) == 2

@@ -6,13 +6,14 @@ from uuid import UUID
 
 import httpx
 import pytest
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, HTTPException
 from tuntun_contracts.policy import AdminSessionPrincipal
 from tuntun_core.api.owner_auth import (
     LoopbackProofRequest,
     LoopbackProofVerification,
     LoopbackProofVerifierPort,
     OwnerAuthPorts,
+    OwnerProofNonceMiddleware,
     OwnerRequestContext,
     owner_context,
 )
@@ -23,6 +24,7 @@ _NOW = datetime(2026, 9, 5, 12, 0, tzinfo=UTC)
 _DEFAULT_SESSION_ID = UUID("00000000-0000-4000-8000-000000000001")
 _TOKEN = "tkn_" + ("a" * 39)
 _DPOP = "proof." + ("c" * 64)
+_NEXT_NONCE = "next_" + ("d" * 43)
 _OWNER_CONTEXT_DEPENDENCY = Depends(owner_context)
 
 
@@ -60,7 +62,10 @@ class RecordingProofVerifier:
         self.requests.append(request)
         if self.reject_reason is not None:
             raise PermissionError(self.reject_reason)
-        return LoopbackProofVerification(principal=self.principal)
+        return LoopbackProofVerification(
+            principal=self.principal,
+            next_nonce=_NEXT_NONCE,
+        )
 
 
 class ReplayRejectingProofVerifier:
@@ -72,7 +77,10 @@ class ReplayRejectingProofVerifier:
         self.requests.append(request)
         if len(self.requests) > 1:
             raise PermissionError("dpop_replay")
-        return LoopbackProofVerification(principal=self.principal)
+        return LoopbackProofVerification(
+            principal=self.principal,
+            next_nonce=_NEXT_NONCE,
+        )
 
 
 class WrongPrincipalProofVerifier:
@@ -119,15 +127,18 @@ def _protected_app(
     session_authority: RecordingSessionAuthority | None = None,
     access_mode: str = "loopback",
     install_ports: bool = True,
+    install_access_mode: bool = True,
 ) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    app.add_middleware(OwnerProofNonceMiddleware)
     if install_ports:
         app.state.owner_auth_ports = OwnerAuthPorts(
             login=None,
             loopback_proofs=proof_verifier or RecordingProofVerifier(),
             sessions=session_authority or RecordingSessionAuthority(),
         )
-    app.state.owner_access_mode = access_mode
+    if install_access_mode:
+        app.state.owner_access_mode = access_mode
     app.state.endpoint_calls = 0
 
     @app.api_route("/api/v1/protected", methods=["GET", "POST"])
@@ -141,6 +152,13 @@ def _protected_app(
             "session": str(context.principal.admin_session_id),
             "lan_origin_generation": context.lan_origin_generation,
         }
+
+    @app.post("/api/v1/prepared")
+    async def prepared(
+        context: OwnerRequestContext = _OWNER_CONTEXT_DEPENDENCY,
+    ) -> None:
+        del context
+        raise HTTPException(status_code=428, detail={"code": "step_up_required"})
 
     return app
 
@@ -201,7 +219,7 @@ async def test_loopback_owner_context_rejects_cookie_auth_before_proof_verificat
 
 async def test_loopback_owner_context_binds_exact_method_url_and_raw_body_once() -> None:
     verified = _principal()
-    current = _principal(UUID("00000000-0000-4000-8000-000000000002"))
+    current = verified
     proof = RecordingProofVerifier(verified)
     sessions = RecordingSessionAuthority(current=current)
     app = _protected_app(proof_verifier=proof, session_authority=sessions)
@@ -221,7 +239,7 @@ async def test_loopback_owner_context_binds_exact_method_url_and_raw_body_once()
         "lan_origin_generation": None,
     }
     assert "set-cookie" not in response.headers
-    assert "dpop-nonce" not in response.headers
+    assert response.headers["dpop-nonce"] == _NEXT_NONCE
     assert len(proof.requests) == 1
     captured = proof.requests[0]
     assert captured.token == _TOKEN
@@ -231,6 +249,34 @@ async def test_loopback_owner_context_binds_exact_method_url_and_raw_body_once()
     assert captured.body == body
     assert sessions.principals == [verified]
     assert app.state.endpoint_calls == 1
+
+
+async def test_loopback_owner_context_rejects_session_principal_substitution() -> None:
+    verified = _principal()
+    substituted = _principal(UUID("00000000-0000-4000-8000-000000000002"))
+    proof = RecordingProofVerifier(verified)
+    sessions = RecordingSessionAuthority(current=substituted)
+    app = _protected_app(proof_verifier=proof, session_authority=sessions)
+
+    response = await _request(app, headers=_auth_headers())
+
+    assert response.status_code == 401
+    assert "dpop-nonce" not in response.headers
+    assert app.state.endpoint_calls == 0
+
+
+async def test_verified_proof_rotates_nonce_on_exception_response() -> None:
+    app = _protected_app()
+
+    response = await _request(
+        app,
+        method="POST",
+        path="/api/v1/prepared",
+        headers=_auth_headers(),
+    )
+
+    assert response.status_code == 428
+    assert response.headers["dpop-nonce"] == _NEXT_NONCE
 
 
 async def test_loopback_owner_context_delegates_proof_mismatch_to_verifier() -> None:
@@ -321,6 +367,39 @@ async def test_loopback_owner_context_rejects_non_loopback_client_before_proof()
     response = await _request(app, headers=_auth_headers(), client_host="192.0.2.10")
 
     assert response.status_code == 403
+    assert proof.requests == []
+    assert sessions.principals == []
+    assert app.state.endpoint_calls == 0
+
+
+@pytest.mark.parametrize("client_host", ("::1", "localhost"))
+async def test_loopback_owner_context_requires_exact_ipv4_listener_peer(
+    client_host: str,
+) -> None:
+    proof = RecordingProofVerifier()
+    sessions = RecordingSessionAuthority()
+    app = _protected_app(proof_verifier=proof, session_authority=sessions)
+
+    response = await _request(app, headers=_auth_headers(), client_host=client_host)
+
+    assert response.status_code == 403
+    assert proof.requests == []
+    assert sessions.principals == []
+    assert app.state.endpoint_calls == 0
+
+
+async def test_loopback_owner_context_fails_closed_without_access_mode() -> None:
+    proof = RecordingProofVerifier()
+    sessions = RecordingSessionAuthority()
+    app = _protected_app(
+        proof_verifier=proof,
+        session_authority=sessions,
+        install_access_mode=False,
+    )
+
+    response = await _request(app, headers=_auth_headers())
+
+    assert response.status_code == 503
     assert proof.requests == []
     assert sessions.principals == []
     assert app.state.endpoint_calls == 0

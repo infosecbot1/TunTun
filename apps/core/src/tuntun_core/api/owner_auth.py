@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import Final, Literal, NoReturn, Protocol
 
 from fastapi import HTTPException, Request
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from tuntun_contracts.policy import AdminSessionPrincipal
 from tuntun_core.api.auth_dtos import (
     LoopbackOrLanSessionView,
@@ -15,7 +16,8 @@ from tuntun_core.api.auth_dtos import (
 type OwnerAccessMode = Literal["loopback", "lan_https"]
 
 _AUTHORIZATION_SCHEME: Final = "Tuntun"
-_LOOPBACK_CLIENT_HOSTS: Final[frozenset[str]] = frozenset({"127.0.0.1", "::1", "localhost"})
+_LOOPBACK_CLIENT_HOST: Final = "127.0.0.1"
+_NEXT_PROOF_NONCE_STATE_KEY: Final = "_tuntun_owner_next_proof_nonce"
 _MAX_BODY_BYTES: Final = 1_048_576
 _MAX_CANONICAL_URL_BYTES: Final = 8_192
 _MAX_DPOP_BYTES: Final = 16_384
@@ -60,12 +62,57 @@ class LoopbackProofRequest:
 @dataclass(frozen=True, slots=True, kw_only=True)
 class LoopbackProofVerification:
     principal: AdminSessionPrincipal
+    next_nonce: str
 
     def __post_init__(self) -> None:
         if type(self.principal) is not AdminSessionPrincipal:
             raise TypeError("loopback proof verifier must return AdminSessionPrincipal")
         if self.principal.access_mode != "loopback":
             raise ValueError("loopback proof verifier returned non-loopback principal")
+        validate_loopback_nonce_text(self.next_nonce)
+
+
+class OwnerProofNonceMiddleware:
+    """Publish the verifier-issued nonce on every post-verification response."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        if not callable(app):
+            raise TypeError("owner proof nonce middleware requires an ASGI app")
+        self._app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope.get("type") != "http":
+            await self._app(scope, receive, send)
+            return
+
+        async def nonce_send(message: Message) -> None:
+            if message.get("type") != "http.response.start":
+                await send(message)
+                return
+            state = scope.get("state")
+            nonce = state.pop(_NEXT_PROOF_NONCE_STATE_KEY, None) if type(state) is dict else None
+            if nonce is None:
+                await send(message)
+                return
+            validate_loopback_nonce_text(nonce)
+            raw_headers = message.get("headers", [])
+            if type(raw_headers) is not list:
+                raise RuntimeError("owner response headers must be an ASGI list")
+            retained: list[tuple[bytes, bytes]] = []
+            for item in raw_headers:
+                if type(item) is not tuple or len(item) != 2:
+                    raise RuntimeError("owner response header shape is invalid")
+                name, value = item
+                if type(name) is not bytes or type(value) is not bytes:
+                    raise RuntimeError("owner response header values must be bytes")
+                if name.lower() != b"dpop-nonce":
+                    retained.append((name, value))
+            retained.append((b"dpop-nonce", nonce.encode("ascii")))
+            updated = dict(message)
+            updated["headers"] = retained
+            await send(updated)
+
+        await self._app(scope, receive, nonce_send)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -144,11 +191,11 @@ def owner_auth_ports_from_request(request: Request) -> OwnerAuthPorts:
 
 
 def require_loopback_owner_access(request: Request) -> None:
-    access_mode = getattr(request.app.state, "owner_access_mode", "loopback")
-    if access_mode != "loopback":
+    access_mode = getattr(request.app.state, "owner_access_mode", None)
+    if type(access_mode) is not str or access_mode != "loopback":
         _fail_unavailable("lan_owner_auth_not_configured")
     client_host = request.client.host if request.client is not None else ""
-    if client_host not in _LOOPBACK_CLIENT_HOSTS:
+    if client_host != _LOOPBACK_CLIENT_HOST:
         _fail_forbidden("loopback_owner_auth_required")
 
 
@@ -196,6 +243,10 @@ async def owner_context(request: Request) -> OwnerRequestContext:
         _fail_unauthorized("owner_dpop_proof_rejected")
     if type(verification) is not LoopbackProofVerification:
         _fail_unauthorized("owner_dpop_proof_rejected")
+    try:
+        validate_loopback_nonce_text(verification.next_nonce)
+    except (AttributeError, TypeError, ValueError):
+        _fail_unauthorized("owner_dpop_proof_rejected")
     principal = verification.principal
     if type(principal) is not AdminSessionPrincipal or principal.access_mode != "loopback":
         _fail_unauthorized("owner_dpop_proof_rejected")
@@ -205,8 +256,11 @@ async def owner_context(request: Request) -> OwnerRequestContext:
         _fail_unauthorized("owner_session_rejected")
     if type(current) is not AdminSessionPrincipal or current.access_mode != "loopback":
         _fail_unauthorized("owner_session_rejected")
+    if current != principal:
+        _fail_unauthorized("owner_session_rejected")
     context = OwnerRequestContext(principal=current, lan_origin_generation=None)
     request.state.owner_request_context = context
+    setattr(request.state, _NEXT_PROOF_NONCE_STATE_KEY, verification.next_nonce)
     return context
 
 
@@ -282,6 +336,7 @@ __all__ = (
     "OwnerAccessMode",
     "OwnerAuthPorts",
     "OwnerLoginPort",
+    "OwnerProofNonceMiddleware",
     "OwnerRequestContext",
     "OwnerSessionAuthorityPort",
     "dpop_proof_from_request",

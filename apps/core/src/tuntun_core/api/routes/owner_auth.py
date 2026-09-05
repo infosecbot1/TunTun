@@ -8,6 +8,7 @@ from tuntun_core.api.auth_dtos import (
     PasskeyOptionsView,
 )
 from tuntun_core.api.owner_auth import (
+    OwnerProofNonceMiddleware,
     OwnerRequestContext,
     loopback_token_from_request,
     owner_auth_ports_from_request,
@@ -22,6 +23,8 @@ _OWNER_CONTEXT_DEPENDENCY = Depends(owner_context)
 
 
 def register_owner_auth_routes(app: FastAPI) -> None:
+    app.add_middleware(OwnerProofNonceMiddleware)
+
     async def login_passkey_options(
         payload: PasskeyOptionsRequest,
         request: Request,
