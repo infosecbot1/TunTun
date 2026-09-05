@@ -124,6 +124,14 @@ class _Clock:
         return _NOW
 
 
+class _FixedClock:
+    def __init__(self, now: datetime) -> None:
+        self._now = now
+
+    def now(self) -> datetime:
+        return self._now
+
+
 class _OffsetClock:
     def now(self) -> datetime:
         return _NOW.astimezone(timezone(timedelta(hours=8)))
@@ -146,6 +154,17 @@ class _Authority:
     ) -> OwnerRequestContext:
         self.calls.append((uow, context, now))
         return context
+
+
+class _RejectingAuthority(_Authority):
+    async def require_current_in_uow(
+        self,
+        uow: object,
+        context: OwnerRequestContext,
+        now: datetime,
+    ) -> OwnerRequestContext:
+        self.calls.append((uow, context, now))
+        raise PermissionError("owner_session_not_current")
 
 
 class _Locks:
@@ -251,6 +270,23 @@ class _PreparedStore:
         self.lock_calls.append((admin_session_id, idempotency_key, now))
         if self.existing is None:
             raise KeyError("missing")
+        return self.existing
+
+    async def lock_for_execution_by_scope(
+        self,
+        admin_session_id: UUID,
+        idempotency_key: UUID,
+        *,
+        now: datetime,
+    ) -> PreparedMutationRecord:
+        self.lock_calls.append((admin_session_id, idempotency_key, now))
+        if self.existing is None:
+            raise KeyError("missing")
+        if (
+            self.existing.state not in {"external_pending", "executed"}
+            and now >= self.existing.expires_at
+        ):
+            raise PermissionError("prepared_mutation_expired")
         return self.existing
 
     async def insert_once_in_uow(
@@ -424,6 +460,10 @@ class _Receipts:
         self.calls.append(proposal_id)
         if self.receipt is None:
             raise KeyError(proposal_id)
+        return self.receipt
+
+    async def get_optional_by_proposal(self, proposal_id: UUID) -> ActionReceipt | None:
+        self.calls.append(proposal_id)
         return self.receipt
 
 
@@ -761,7 +801,12 @@ async def test_execute_external_commits_claim_before_completion_then_finalizes_p
     prepared_store = _PreparedStore(existing)
     events: list[str] = []
     first_uow = _Uow(prepared_store, label="prepare", events=events)
-    finalize_uow = _Uow(prepared_store, label="finalize", events=events)
+    finalize_uow = _Uow(
+        prepared_store,
+        _Receipts(receipt),
+        label="finalize",
+        events=events,
+    )
     uow_factory = _UowFactory(first_uow, finalize_uow)
     authority = _Authority()
     actions = _Actions(
@@ -804,13 +849,51 @@ async def test_execute_external_commits_claim_before_completion_then_finalizes_p
         (first_uow, context, _NOW),
         (first_uow, context, _NOW),
         (first_uow, context, _NOW),
-        (finalize_uow, context, _NOW),
-        (finalize_uow, context, _NOW),
-        (finalize_uow, context, _NOW),
     ]
     assert first_uow.commit_count == 1
     assert finalize_uow.commit_count == 1
     assert uow_factory.open_count == 2
+
+
+@pytest.mark.asyncio
+async def test_execute_external_rejects_substituted_post_commit_receipt() -> None:
+    context = _context()
+    idempotency_key = _uuid(14)
+    grant_id = _uuid(21)
+    claim_id = _uuid(22)
+    staged = _staged(context, idempotency_key)
+    durable_receipt = _receipt(staged)
+    substituted_receipt = durable_receipt.model_copy(update={"reason_code": "substituted"})
+    prepared_store = _PreparedStore(_record(context, staged, idempotency_key))
+    first_uow = _Uow(prepared_store)
+    finalize_uow = _Uow(prepared_store, _Receipts(durable_receipt))
+    actions = _Actions(
+        PreparedExternalExecution(
+            claim_id=claim_id,
+            proposal_id=staged.proposal_id,
+            provider_name="phase1-external",
+            claim_created=True,
+        ),
+        complete_result=substituted_receipt,
+    )
+    coordinator = MutationCoordinator(
+        proposals=_Proposals(staged),
+        prepared_display=_DisplayCipher(),
+        mapper=_Mapper(_mapped(context, staged)),
+        authority=_Authority(),
+        clock=_Clock(),
+        ids=_Ids(),
+        uow_factory=_UowFactory(first_uow, finalize_uow),
+        actions=cast(object, actions),
+    )
+
+    with pytest.raises(PermissionError, match="receipt"):
+        await coordinator.execute(context, object(), idempotency_key, grant_id)
+
+    assert actions.complete_calls == [claim_id]
+    assert prepared_store.executed == []
+    assert first_uow.commit_count == 1
+    assert finalize_uow.commit_count == 0
 
 
 @pytest.mark.asyncio
@@ -831,7 +914,12 @@ async def test_execute_resumes_committed_external_pending_without_reexecuting_do
     prepared_store = _PreparedStore(existing)
     events: list[str] = []
     inspect_uow = _Uow(prepared_store, label="inspect", events=events)
-    finalize_uow = _Uow(prepared_store, label="finalize", events=events)
+    finalize_uow = _Uow(
+        prepared_store,
+        _Receipts(receipt),
+        label="finalize",
+        events=events,
+    )
     uow_factory = _UowFactory(inspect_uow, finalize_uow)
     authority = _Authority()
     actions = _Actions(complete_result=receipt, events=events)
@@ -862,12 +950,7 @@ async def test_execute_resumes_committed_external_pending_without_reexecuting_do
     assert finalize_uow.commit_count == 1
     assert prepared_store.external_pending == []
     assert len(prepared_store.executed) == 1
-    assert authority.calls == [
-        (inspect_uow, context, _NOW),
-        (finalize_uow, context, _NOW),
-        (finalize_uow, context, _NOW),
-        (finalize_uow, context, _NOW),
-    ]
+    assert authority.calls == [(inspect_uow, context, _NOW)]
 
 
 @pytest.mark.asyncio
@@ -912,7 +995,152 @@ async def test_execute_replays_exact_executed_receipt_without_reexecuting_domain
     assert actions.complete_calls == []
     assert receipts.calls == [staged.proposal_id]
     assert prepared_store.executed == []
-    assert authority.calls == [(uow, context, _NOW), (uow, context, _NOW)]
+    assert authority.calls == []
+    assert uow.commit_count == 0
+
+
+@pytest.mark.asyncio
+async def test_execute_replays_executed_after_expiry_without_live_authority() -> None:
+    context = _context()
+    idempotency_key = _uuid(14)
+    grant_id = _uuid(21)
+    staged = _staged(context, idempotency_key)
+    receipt = _receipt(staged)
+    existing = replace(
+        _record(context, staged, idempotency_key),
+        state="executed",
+        grant_id=grant_id,
+        receipt_id=receipt.receipt_id,
+        executed_at=receipt.occurred_at,
+    )
+    observed_at = existing.expires_at + timedelta(seconds=1)
+    prepared_store = _PreparedStore(existing)
+    receipts = _Receipts(receipt)
+    uow = _Uow(prepared_store, receipts)
+    authority = _RejectingAuthority()
+    actions = _Actions()
+    coordinator = MutationCoordinator(
+        proposals=_Proposals(staged),
+        prepared_display=_DisplayCipher(),
+        mapper=_Mapper(_mapped(context, staged)),
+        authority=authority,
+        clock=_FixedClock(observed_at),
+        ids=_Ids(),
+        uow_factory=_UowFactory(uow),
+        actions=cast(object, actions),
+    )
+
+    result = await coordinator.execute(
+        context,
+        object(),
+        idempotency_key,
+        grant_id,
+    )
+
+    assert result == receipt
+    assert actions.execute_calls == []
+    assert actions.complete_calls == []
+    assert authority.calls == []
+    assert prepared_store.lock_calls == [
+        (context.principal.admin_session_id, idempotency_key, observed_at)
+    ]
+    assert uow.commit_count == 0
+
+
+@pytest.mark.asyncio
+async def test_execute_finalizes_durable_external_receipt_after_expiry_and_authority_drift() -> (
+    None
+):
+    context = _context()
+    idempotency_key = _uuid(14)
+    grant_id = _uuid(21)
+    claim_id = _uuid(22)
+    staged = _staged(context, idempotency_key)
+    receipt = _receipt(staged)
+    existing = replace(
+        _record(context, staged, idempotency_key),
+        state="external_pending",
+        grant_id=grant_id,
+        claim_id=claim_id,
+        provider_name="phase1-external",
+    )
+    observed_at = existing.expires_at + timedelta(seconds=1)
+    prepared_store = _PreparedStore(existing)
+    receipts = _Receipts(receipt)
+    uow = _Uow(prepared_store, receipts)
+    authority = _RejectingAuthority()
+    actions = _Actions()
+    coordinator = MutationCoordinator(
+        proposals=_Proposals(staged),
+        prepared_display=_DisplayCipher(),
+        mapper=_Mapper(_mapped(context, staged)),
+        authority=authority,
+        clock=_FixedClock(observed_at),
+        ids=_Ids(),
+        uow_factory=_UowFactory(uow),
+        actions=cast(object, actions),
+    )
+
+    result = await coordinator.execute(
+        context,
+        object(),
+        idempotency_key,
+        grant_id,
+    )
+
+    assert result == receipt
+    assert actions.execute_calls == []
+    assert actions.complete_calls == []
+    assert authority.calls == []
+    assert prepared_store.executed == [
+        (existing.id, grant_id, receipt.receipt_id, receipt.occurred_at, observed_at)
+    ]
+    assert uow.commit_count == 1
+
+
+@pytest.mark.asyncio
+async def test_execute_requires_live_authority_before_resuming_unreceipted_external_effect() -> (
+    None
+):
+    context = _context()
+    idempotency_key = _uuid(14)
+    grant_id = _uuid(21)
+    claim_id = _uuid(22)
+    staged = _staged(context, idempotency_key)
+    existing = replace(
+        _record(context, staged, idempotency_key),
+        state="external_pending",
+        grant_id=grant_id,
+        claim_id=claim_id,
+        provider_name="phase1-external",
+    )
+    prepared_store = _PreparedStore(existing)
+    uow = _Uow(prepared_store)
+    authority = _RejectingAuthority()
+    actions = _Actions(complete_result=_receipt(staged))
+    coordinator = MutationCoordinator(
+        proposals=_Proposals(staged),
+        prepared_display=_DisplayCipher(),
+        mapper=_Mapper(_mapped(context, staged)),
+        authority=authority,
+        clock=_Clock(),
+        ids=_Ids(),
+        uow_factory=_UowFactory(uow),
+        actions=cast(object, actions),
+    )
+
+    with pytest.raises(PermissionError, match="owner_session_not_current"):
+        await coordinator.execute(
+            context,
+            object(),
+            idempotency_key,
+            grant_id,
+        )
+
+    assert authority.calls == [(uow, context, _NOW)]
+    assert actions.execute_calls == []
+    assert actions.complete_calls == []
+    assert prepared_store.executed == []
     assert uow.commit_count == 0
 
 

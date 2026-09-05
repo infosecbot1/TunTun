@@ -536,6 +536,23 @@ class SqlPreparedMutationRepository:
         _require_prepared_active(record, now)
         return record
 
+    async def lock_for_execution_by_scope(
+        self,
+        admin_session_id: UUID,
+        idempotency_key: UUID,
+        *,
+        now: datetime,
+    ) -> PreparedMutationRecord:
+        now = _require_datetime(now, "prepared mutation observation time")
+        record = await self._lock_by_scope_raw(admin_session_id, idempotency_key)
+        _require_prepared_started(record, now)
+        if record.state in {"external_pending", "executed"}:
+            return record
+        if record.state != "open":
+            raise PermissionError("prepared_mutation_not_open")
+        _require_prepared_active(record, now)
+        return record
+
     async def _lock_by_scope_raw(
         self,
         admin_session_id: UUID,
@@ -689,7 +706,10 @@ class SqlPreparedMutationRepository:
             _require_execution_order(current, executed_at=executed_at, now=now)
             await self._require_receipt_bound(current, grant_id, receipt_id)
             return current
-        _require_prepared_active(current, now)
+        if current.state == "external_pending":
+            _require_prepared_started(current, now)
+        else:
+            _require_prepared_active(current, now)
         _require_execution_order(current, executed_at=executed_at, now=now)
         if current.state not in {"open", "external_pending"}:
             raise PermissionError("prepared_mutation_not_open")

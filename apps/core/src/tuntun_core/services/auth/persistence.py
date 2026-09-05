@@ -68,6 +68,14 @@ class PreparedMutationRepositoryPort(Protocol):
         now: datetime,
     ) -> PreparedMutationRecord: ...
 
+    async def lock_for_execution_by_scope(
+        self,
+        admin_session_id: UUID,
+        idempotency_key: UUID,
+        *,
+        now: datetime,
+    ) -> PreparedMutationRecord: ...
+
     async def lock_by_proposal(
         self,
         proposal_id: UUID,

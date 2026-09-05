@@ -2630,6 +2630,87 @@ async def test_prepared_mutation_repository_replays_executed_after_expiry_exactl
         await factory.aclose()
 
 
+@pytest.mark.asyncio
+async def test_prepared_mutation_repository_execution_lookup_loads_executed_after_expiry(
+    migrated_database: Any,
+) -> None:
+    seed = _seed_owner_auth_rows(migrated_database.engine)
+    factory = AsyncUnitOfWorkFactory(
+        migrated_database.engine,
+        owner_auth_repository_facades(),
+    )
+    expires_at = _NOW + timedelta(seconds=2)
+    executed_at = _NOW + timedelta(seconds=1)
+    record = _prepared(seed, expires_at=expires_at)
+    try:
+        await _execute_external_pending_prepared(
+            factory,
+            migrated_database.engine,
+            seed,
+            record,
+            executed_at,
+        )
+
+        async with factory() as uow:
+            replayed = await _prepared_mutations(uow).lock_for_execution_by_scope(
+                record.admin_session_id,
+                record.idempotency_key,
+                now=expires_at + timedelta(seconds=1),
+            )
+            assert replayed.state == "executed"
+            assert replayed.receipt_id == seed.receipt_id
+            await uow.rollback()
+    finally:
+        await factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_prepared_mutation_repository_late_finalizes_receipted_external_pending(
+    migrated_database: Any,
+) -> None:
+    seed = _seed_owner_auth_rows(migrated_database.engine)
+    factory = AsyncUnitOfWorkFactory(
+        migrated_database.engine,
+        owner_auth_repository_facades(),
+    )
+    expires_at = _NOW + timedelta(seconds=2)
+    executed_at = _NOW + timedelta(seconds=1)
+    record = _prepared(seed, expires_at=expires_at)
+    try:
+        async with factory() as uow:
+            await _prepared_mutations(uow).insert_once_in_uow(record, now=_NOW)
+            await _prepared_mutations(uow).mark_external_pending_in_uow(
+                record.id,
+                seed.grant_id,
+                seed.claim_id,
+                "credential-recovery",
+                now=_NOW,
+            )
+            await uow.commit()
+
+        _mark_claim_succeeded(migrated_database.engine, seed, seed.receipt_id)
+
+        async with factory() as uow:
+            pending = await _prepared_mutations(uow).lock_for_execution_by_scope(
+                record.admin_session_id,
+                record.idempotency_key,
+                now=expires_at + timedelta(seconds=1),
+            )
+            assert pending.state == "external_pending"
+            executed = await _prepared_mutations(uow).mark_executed_in_uow(
+                record.id,
+                seed.grant_id,
+                seed.receipt_id,
+                executed_at,
+                now=expires_at + timedelta(seconds=1),
+            )
+            assert executed.state == "executed"
+            assert executed.receipt_id == seed.receipt_id
+            await uow.commit()
+    finally:
+        await factory.aclose()
+
+
 @pytest.mark.parametrize(
     ("case", "expected"),
     (

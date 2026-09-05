@@ -145,6 +145,8 @@ class _OwnerMutationUow(AsyncUnitOfWorkProtocol, Protocol):
 
 
 class _ActionReceiptRepositoryPort(Protocol):
+    async def get_optional_by_proposal(self, proposal_id: UUID) -> ActionReceipt | None: ...
+
     async def get_by_proposal(self, proposal_id: UUID) -> ActionReceipt: ...
 
 
@@ -359,11 +361,10 @@ class MutationCoordinator:
         now = _require_now(self._clock.now())
         external_to_complete: PreparedExternalExecution | None = None
         async with self._uow_factory.open() as uow:
-            await self._require_current(uow, context, now)
             supplied_commitment = _require_commitment(
                 self._mapper.intent_commitment(context, idempotency_key, intent)
             )
-            stored = await uow.prepared_mutations.lock_by_scope(
+            stored = await uow.prepared_mutations.lock_for_execution_by_scope(
                 context.principal.admin_session_id,
                 idempotency_key,
                 now=now,
@@ -385,10 +386,13 @@ class MutationCoordinator:
                     staged,
                     stored,
                     observed_at,
+                    require_active_observation=False,
                 )
-                if receipt.receipt_id != stored.receipt_id:
+                if (
+                    receipt.receipt_id != stored.receipt_id
+                    or receipt.occurred_at != stored.executed_at
+                ):
                     raise PermissionError("prepared_mutation_replay_mismatch")
-                await self._require_current(uow, context, observed_at)
                 return receipt
             if stored.state == "external_pending":
                 if (
@@ -398,6 +402,33 @@ class MutationCoordinator:
                     or not stored.provider_name
                 ):
                     raise PermissionError("prepared_mutation_external_mismatch")
+                durable_receipt = await uow.action_receipts.get_optional_by_proposal(
+                    stored.proposal_id
+                )
+                if durable_receipt is not None:
+                    staged = await self._proposals.reload_validated_in_uow(
+                        uow,
+                        stored.proposal_id,
+                    )
+                    self._require_persisted_proposal(staged, stored)
+                    observed_at = _require_now(self._clock.now())
+                    receipt = self._require_receipt(
+                        durable_receipt,
+                        staged,
+                        stored,
+                        observed_at,
+                        require_active_observation=False,
+                    )
+                    await self._mark_executed(
+                        uow,
+                        stored,
+                        step_up_grant_id,
+                        receipt,
+                        observed_at,
+                    )
+                    await uow.commit()
+                    return receipt
+                await self._require_current(uow, context, _require_now(self._clock.now()))
                 external_to_complete = PreparedExternalExecution(
                     claim_id=stored.claim_id,
                     proposal_id=stored.proposal_id,
@@ -407,6 +438,7 @@ class MutationCoordinator:
             elif stored.state != "open":
                 raise PermissionError("prepared_mutation_not_open")
             else:
+                await self._require_current(uow, context, _require_now(self._clock.now()))
                 staged = await self._proposals.reload_validated_in_uow(uow, stored.proposal_id)
                 self._require_persisted_proposal(staged, stored)
                 result = await self._actions.execute_in_uow(
@@ -416,7 +448,13 @@ class MutationCoordinator:
                 )
                 if type(result) is ActionReceipt:
                     observed_at = _require_now(self._clock.now())
-                    receipt = self._require_receipt(result, staged, stored, observed_at)
+                    receipt = self._require_receipt(
+                        result,
+                        staged,
+                        stored,
+                        observed_at,
+                        require_active_observation=True,
+                    )
                     await self._require_current(uow, context, observed_at)
                     await self._mark_executed(
                         uow,
@@ -479,8 +517,7 @@ class MutationCoordinator:
     ) -> ActionReceipt:
         now = _require_now(self._clock.now())
         async with self._uow_factory.open() as uow:
-            await self._require_current(uow, context, now)
-            stored = await uow.prepared_mutations.lock_by_scope(
+            stored = await uow.prepared_mutations.lock_for_execution_by_scope(
                 context.principal.admin_session_id,
                 idempotency_key,
                 now=now,
@@ -492,7 +529,7 @@ class MutationCoordinator:
                 reason="prepared_mutation_intent_mismatch",
             )
             if (
-                stored.state != "external_pending"
+                stored.state not in {"external_pending", "executed"}
                 or stored.proposal_id != external.proposal_id
                 or stored.grant_id != step_up_grant_id
                 or stored.claim_id != external.claim_id
@@ -502,8 +539,23 @@ class MutationCoordinator:
             staged = await self._proposals.reload_validated_in_uow(uow, stored.proposal_id)
             self._require_persisted_proposal(staged, stored)
             observed_at = _require_now(self._clock.now())
-            receipt = self._require_receipt(completed, staged, stored, observed_at)
-            await self._require_current(uow, context, observed_at)
+            durable_receipt = await uow.action_receipts.get_by_proposal(stored.proposal_id)
+            if type(completed) is not ActionReceipt or completed != durable_receipt:
+                raise PermissionError("owner_mutation_receipt_mismatch")
+            receipt = self._require_receipt(
+                durable_receipt,
+                staged,
+                stored,
+                observed_at,
+                require_active_observation=False,
+            )
+            if stored.state == "executed":
+                if (
+                    stored.receipt_id != receipt.receipt_id
+                    or stored.executed_at != receipt.occurred_at
+                ):
+                    raise PermissionError("prepared_mutation_replay_mismatch")
+                return receipt
             await self._mark_executed(
                 uow,
                 stored,
@@ -511,7 +563,6 @@ class MutationCoordinator:
                 receipt,
                 observed_at,
             )
-            await self._require_current(uow, context, _require_now(self._clock.now()))
             await uow.commit()
             return receipt
 
@@ -652,6 +703,8 @@ class MutationCoordinator:
         staged: StagedActionProposal,
         stored: PreparedMutationRecord,
         observed_at: datetime,
+        *,
+        require_active_observation: bool,
     ) -> ActionReceipt:
         validated = staged.validated
         if type(receipt) is not ActionReceipt or (
@@ -667,7 +720,7 @@ class MutationCoordinator:
             or not _is_utc_datetime(receipt.occurred_at)
             or not stored.created_at <= receipt.occurred_at <= observed_at
             or receipt.occurred_at >= stored.expires_at
-            or observed_at >= stored.expires_at
+            or (require_active_observation and observed_at >= stored.expires_at)
         ):
             raise PermissionError("owner_mutation_receipt_mismatch")
         return receipt
