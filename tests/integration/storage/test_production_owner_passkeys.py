@@ -670,6 +670,20 @@ class _RegistrationOptionsRace:
         return getattr(self._delegate, name)
 
 
+class _RegistrationVerificationClockAdvance:
+    def __init__(self, delegate: Any, clock: _MutableClock) -> None:
+        self._delegate = delegate
+        self._clock = clock
+
+    def verify_registration(self, *args: Any, **kwargs: Any) -> Any:
+        verified = self._delegate.verify_registration(*args, **kwargs)
+        self._clock.advance(timedelta(seconds=121))
+        return verified
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._delegate, name)
+
+
 def _seed_prepared_action(
     engine: sa.Engine,
     principal: AdminSessionPrincipal,
@@ -1716,6 +1730,96 @@ async def test_passkey_registration_uses_contract_reserved_credential_and_ceremo
         assert challenge_row[1] == str(_REGISTRATION_CREDENTIAL_ID)
         assert challenge_row[2] == canonical_bytes(binding)
         assert tuple(credential_row) == (str(_REGISTRATION_CREDENTIAL_ID), "owner_admin")
+    finally:
+        await factory.aclose()
+
+
+async def test_passkey_registration_rechecks_deadline_after_external_verification(
+    migrated_database: Any,
+) -> None:
+    current_private_key = ec.generate_private_key(ec.SECP256R1())
+    household_id, subject_id = _seed_owner_and_passkey(
+        migrated_database.engine,
+        current_private_key,
+    )
+    principal = _principal(household_id, subject_id)
+    idempotency_key = _uuid(9490)
+    grant_id = _uuid(9491)
+    _seed_admin_session_and_grant(
+        migrated_database.engine,
+        principal,
+        _credential_binding(
+            principal,
+            idempotency_key=idempotency_key,
+            resource_id=_REGISTRATION_CREDENTIAL_ID,
+            ceremony_id=_REGISTRATION_CEREMONY_ID,
+        ),
+        grant_id=grant_id,
+    )
+    factory = AsyncUnitOfWorkFactory(
+        migrated_database.engine,
+        owner_auth_repository_facades(),
+    )
+    clock = _MutableClock()
+    service = ProductionOwnerPasskeyAuthService(
+        uow_factory=factory,
+        clock=clock,
+        relying_party=WebAuthnRelyingParty(
+            rp_id=_RP_ID,
+            origin=_ORIGIN,
+            rp_name="Tuntun Owner Console",
+        ),
+        local_authentication=None,
+        binding_root=_BINDING_ROOT,
+        binding_key_id=_BINDING_KEY_ID,
+    )
+    context = OwnerRequestContext(principal=principal)
+    try:
+        options = await service.create_passkey_registration_options(
+            PasskeyRegistrationOptionsRequest(
+                idempotency_key=idempotency_key,
+                step_up_grant_id=grant_id,
+                capability="owner_admin",
+                ceremony_id=_REGISTRATION_CEREMONY_ID,
+            ),
+            context,
+        )
+        payload = json.loads(base64.b64decode(options.public_key_options_json_b64))
+        challenge = _unb64url(str(payload["challenge"]))
+        service._verifier = _RegistrationVerificationClockAdvance(  # noqa: SLF001
+            service._verifier,  # noqa: SLF001
+            clock,
+        )
+
+        with pytest.raises(PermissionError, match="webauthn_challenge_expired"):
+            await service.verify_passkey_registration(
+                PasskeyRegistrationRequest(
+                    idempotency_key=idempotency_key,
+                    step_up_grant_id=grant_id,
+                    attestation=_registration_attestation(
+                        private_key=ec.generate_private_key(ec.SECP256R1()),
+                        challenge=challenge,
+                        credential_id=b"expired-registration-credential",
+                    ),
+                ),
+                context,
+            )
+
+        with migrated_database.engine.connect() as connection:
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT count(*) FROM webauthn_credentials WHERE id=?",
+                    (str(_REGISTRATION_CREDENTIAL_ID),),
+                ).scalar_one()
+                == 0
+            )
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT consumed_at FROM webauthn_challenges WHERE id=?",
+                    (str(_REGISTRATION_CEREMONY_ID),),
+                ).scalar_one()
+                is None
+            )
     finally:
         await factory.aclose()
 

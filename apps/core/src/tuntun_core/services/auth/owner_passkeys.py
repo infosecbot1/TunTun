@@ -787,6 +787,7 @@ class ProductionOwnerPasskeyAuthService:
             expected_challenge=challenge_record.challenge_bytes,
             expected_user_handle=_user_handle(context.principal),
         )
+        now = _aware_now(self._clock)
         credential = WebAuthnCredentialRecord(
             id=reserved_credential_id,
             household_id=context.principal.household_id,
