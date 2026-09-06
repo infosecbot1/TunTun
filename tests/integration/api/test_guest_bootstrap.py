@@ -17,7 +17,11 @@ from tuntun_core.api.app import create_app
 from tuntun_core.api.dependencies import SimulatedGuestAppDependencies
 from tuntun_core.bootstrap.container import ControlledSearchProductionRuntime, ProductionContainer
 from tuntun_core.services.personalized_turn_context import ProviderTurnContext, TranscribedTurn
-from tuntun_core.services.search.route_authorization import SearchRouteTurnLifecycle
+from tuntun_core.services.search.active_tasks import SearchFirstPassTaskCanceller
+from tuntun_core.services.search.route_authorization import (
+    SearchActiveTaskRegistry,
+    SearchRouteTurnLifecycle,
+)
 from tuntun_core.services.search.workflow import (
     AttemptBackedSearchOrchestratorFactory,
     ControlledSearchWorkflow,
@@ -297,7 +301,7 @@ class _SearchTask1Identity:
         self.uow_factory = uow_factory
         self.identity_services = _SearchIdentityServices()
         self.search_route_revocation_outbox = object()
-        self.search_active_tasks = object()
+        self.search_active_tasks = SearchActiveTaskRegistry()
 
 
 class _IdentityLifecycle:
@@ -1193,6 +1197,10 @@ async def test_production_container_composes_controlled_search_runtime_and_insta
     assert container.controlled_search is runtime
     assert type(runtime.workflow) is ControlledSearchWorkflow
     assert type(runtime.citation_inspection) is InMemoryCitationRegistryManager
+    assert (
+        type(task1_identity.search_active_tasks._cancellers["controlled-openai-search"])  # noqa: SLF001
+        is SearchFirstPassTaskCanceller
+    )
     workflow = cast(ControlledSearchWorkflow, runtime.workflow)
     assert type(workflow._intent_builder) is ProviderContextSearchIntentBuilder  # noqa: SLF001
     assert type(workflow._orchestrator_factory) is AttemptBackedSearchOrchestratorFactory  # noqa: SLF001

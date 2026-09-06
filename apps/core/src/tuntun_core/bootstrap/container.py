@@ -17,7 +17,7 @@ from tuntun_contracts.base import Sensitivity
 from tuntun_contracts.budget import LlmUsageUnits
 from tuntun_contracts.identity import IdentityDecision, IdentityStatus, PersonaProjection
 from tuntun_contracts.ports import ClockPort
-from tuntun_contracts.search import SearchRouteAuthorization
+from tuntun_contracts.search import SanitizedSearchRequest, SearchRouteAuthorization
 from tuntun_core.adapters.reachy.authenticated_control import AuthenticatedControlClient
 from tuntun_core.adapters.reachy.current_session import (
     CoreDisconnectSafetyFacade,
@@ -699,6 +699,33 @@ class _SqlSearchRoutePersistence:
         async with self._uow_factory() as uow:
             await self._routes.persist_issued_in_uow(uow, route)
             await uow.commit()
+
+
+class _SqlSearchRouteLookup:
+    def __init__(
+        self,
+        *,
+        uow_factory: AsyncUnitOfWorkFactory,
+        routes: SqlSearchRouteAuthorizations,
+    ) -> None:
+        if type(routes) is not SqlSearchRouteAuthorizations:
+            raise TypeError("exact search route repository required")
+        self._uow_factory = uow_factory
+        self._routes = routes
+
+    async def require_route_for_request(
+        self,
+        request: SanitizedSearchRequest,
+    ) -> SearchRouteAuthorization:
+        if type(request) is not SanitizedSearchRequest:
+            raise TypeError("exact sanitized search request required")
+        async with self._uow_factory() as uow:
+            route = await self._routes.require_issued_in_uow(
+                uow,
+                request.route_authorization_id,
+            )
+            await uow.rollback()
+        return route
 
 
 class _PrivacyReceiptAuthorityPort(SearchPrivacyAuthorityPort, Protocol):
@@ -1460,6 +1487,10 @@ class ProductionContainer:
         from tuntun_core.services.providers.attempts import AttemptRunner
         from tuntun_core.services.providers.search_capability_probe import SearchAdapterRegistry
         from tuntun_core.services.providers.search_output_validator import SearchOutputValidator
+        from tuntun_core.services.search.active_tasks import (
+            ActiveTaskTrackedSearchAdapter,
+            SearchFirstPassTaskCanceller,
+        )
         from tuntun_core.services.search.citation_compliance import (
             CitationPresentationComplianceStore,
         )
@@ -1514,6 +1545,19 @@ class ProductionContainer:
                 commitment_key_id=commitment_key_id,
             ),
         )
+        active_search_tasks = SearchFirstPassTaskCanceller()
+        self.task1_identity.search_active_tasks.register(
+            "controlled-openai-search",
+            active_search_tasks,
+        )
+        tracked_openai_search = ActiveTaskTrackedSearchAdapter(
+            adapter=openai_search,
+            routes=_SqlSearchRouteLookup(
+                uow_factory=uow_factory,
+                routes=routes,
+            ),
+            active_tasks=active_search_tasks,
+        )
         search_adapters = SearchAdapterRegistry(
             runtime_identities=runtime_provider_identities,
             provider_reviews=_ProbeBoundSearchAdapterProviderReviews(search_capability_probe),
@@ -1523,7 +1567,7 @@ class ProductionContainer:
             attestation_key_id=commitment_key_id,
         )
         if search_capability_probe is not None:
-            search_adapters.register_openai(search_capability_probe, openai_search)
+            search_adapters.register_openai(search_capability_probe, tracked_openai_search)
         citation_registries = InMemoryCitationRegistryManager(
             source_gate=source_gate,
             head_transport=head_transport,

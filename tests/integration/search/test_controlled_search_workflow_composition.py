@@ -31,6 +31,7 @@ from tuntun_core.services.search.two_pass import TwoPassSearchOutcome
 from tuntun_core.workflows.conversation import (
     ControlledSearchAnswerBranch,
     ControlledSearchPlannedBranch,
+    OfflineOnlyBranch,
 )
 
 NOW = datetime(2026, 9, 6, 9, 30, tzinfo=UTC)
@@ -165,6 +166,17 @@ class _AuthorityProvider:
                 ),
             ),
         )
+
+
+class _ClosedAuthorityProvider:
+    def __init__(self, events: list[str]) -> None:
+        self._events = events
+
+    async def prepare(self, *, turn_id: UUID, provider_context: ProviderTurnContext) -> object:
+        assert turn_id == TURN_ID
+        assert provider_context == _provider_context()
+        self._events.append("authority.prepare")
+        raise PermissionError("privacy_closed")
 
 
 class _IntentBuilder:
@@ -450,6 +462,35 @@ async def test_answer_consumes_only_minimized_request_and_turn_private_citations
         "orchestrator.build",
         "orchestrator.run",
     ]
+
+
+@pytest.mark.asyncio
+async def test_privacy_closed_authority_fails_decision_closed_offline_before_any_egress() -> None:
+    from tuntun_core.services.search import workflow as search_workflow
+
+    events: list[str] = []
+    workflow = search_workflow.ControlledSearchWorkflow(
+        authority_provider=_ClosedAuthorityProvider(events),
+        intent_builder=_IntentBuilder(events, search_workflow),
+        mode_policy=_ModePolicy(events),
+        adapter_authorizer=_AdapterAuthorizer(events),
+        orchestrator_factory=_OrchestratorFactory(events),
+        citation_registries=_CitationRegistries(events),
+        route_lifecycle=_RouteLifecycle(events),
+        commitment_root=ROOT,
+        request_commitment_key_id=KEY_ID,
+    )
+
+    branch = await workflow.decide(TURN_ID, _provider_context())
+
+    assert type(branch) is OfflineOnlyBranch
+    assert branch.decision.cloud_state == "OFFLINE_ONLY"
+    assert branch.decision.web_mode == "no_web"
+    assert branch.decision.reason_code == "search_authority_unavailable"
+    assert branch.decision.reasoning_route_allowed is False
+    assert branch.decision.search_authorization is None
+    assert branch.local_outcome is None
+    assert events == ["authority.prepare"]
 
 
 @pytest.mark.asyncio

@@ -377,6 +377,19 @@ def _fail_closed_no_web(reason_code: str) -> BaselineNoWebBranch:
     )
 
 
+def _fail_closed_offline(reason_code: str) -> OfflineOnlyBranch:
+    return OfflineOnlyBranch(
+        decision=WebModeDecision(
+            schema_version="1.0",
+            cloud_state="OFFLINE_ONLY",
+            web_mode="no_web",
+            reason_code=reason_code,
+            reasoning_route_allowed=False,
+            search_authorization=None,
+        )
+    )
+
+
 class ProviderContextSearchIntentBuilder:
     """Build the minimized first-pass query from the current provider-visible utterance only."""
 
@@ -758,7 +771,9 @@ class ControlledSearchWorkflow:
                 turn_id=checked_turn_id,
                 provider_context=context,
             )
-        except (TypeError, ValueError, RuntimeError, PermissionError):
+        except PermissionError:
+            return _fail_closed_offline("search_authority_unavailable")
+        except (TypeError, ValueError, RuntimeError):
             return _fail_closed_no_web("search_authority_unavailable")
         if type(authority) is not SearchTurnAuthorityContext:
             raise TypeError("exact search turn authority context required")

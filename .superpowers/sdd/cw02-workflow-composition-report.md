@@ -498,3 +498,238 @@ Generator/drift checks: no schema generator or migration generator was touched; 
 
 - The verification commands still emit the existing LangGraph serializer pending-deprecation warning; the broad sweep also emits the existing pytest assert-rewrite warning for `tests.fixtures.provider_routes`.
 - The report-inclusive temp-copy private-data scan passed for the full 19-file repair set. The verification commands still print a harmless `pyenv` rehash warning because the sandbox cannot write to the user's pyenv shim directory.
+
+---
+
+# CW02 Review 59410c1 Repair Report
+
+Reviewed head preserved: `59410c1`
+Branch: `feat/cw02-secure-two-pass-search`
+Review: `.superpowers/sdd/cw02-review-59410c1.md`
+
+## Scope Completed
+
+- Fixed Critical generated contract drift: regenerated `packages/contracts/schema/v1/contracts.schema.json`, `packages/contracts/openapi/admin-v1.yaml`, and the generated admin OpenAPI TypeScript client so `TurnOutput` exposes `citation_ids` and `citation_marker_paths`.
+- Fixed Important privacy/offline authority boundary: `PermissionError` during controlled-search authority preparation now fails closed as an `OfflineOnlyBranch` with `cloud_state="OFFLINE_ONLY"` and `reasoning_route_allowed=False`, instead of becoming `ONLINE_ALLOWED` no-web baseline provider egress.
+- Fixed Important active first-pass cancellation gap: production controlled-search composition now wraps `OpenAISearch` with active-task tracking, installs a `controlled-openai-search` canceller in `SearchActiveTaskRegistry`, resolves the route subject/purpose from the persisted route by authorization id, and removes task ownership in `finally` on success, exception, or cancellation.
+- Added worker-level regression coverage proving post-commit search-route revocation cancels an in-flight controlled first-pass local task and still runs provider-route reconciliation.
+- Preserved forbidden files untouched:
+  - `apps/core/src/tuntun_core/services/search/receipts.py`
+  - `tests/integration/search/test_search_receipts.py`
+
+## TDD Evidence
+
+### RED: generated public contract artifacts stale
+
+```bash
+UV_CACHE_DIR=/private/tmp/cw02-review-uv-cache TMPDIR=/private/tmp uv run pytest tests/contract/test_contract_generators.py -q
+```
+
+Result: exit 1, expected RED. Exact summary: `2 failed, 107 passed, 3 skipped, 1 warning in 191.10s`. The two failures were `scripts/generate_schemas.py --check` and `scripts/generate_openapi.py --check`.
+
+### GREEN: generated public contract artifacts current
+
+```bash
+UV_CACHE_DIR=/private/tmp/cw02-review-uv-cache TMPDIR=/private/tmp uv run python scripts/generate_schemas.py --write
+UV_CACHE_DIR=/private/tmp/cw02-review-uv-cache TMPDIR=/private/tmp uv run python scripts/generate_openapi.py --write
+```
+
+Result: both exit 0.
+
+```bash
+UV_CACHE_DIR=/private/tmp/cw02-review-uv-cache TMPDIR=/private/tmp uv run pytest tests/contract/test_contract_generators.py -q
+```
+
+Result: exit 0, exact summary: `109 passed, 3 skipped, 1 warning in 207.64s`.
+
+Additional generated admin client repair:
+
+```bash
+pnpm --filter @tuntun/admin generate:openapi
+```
+
+Initial result before dependency install: exit 1, `sh: openapi-typescript: command not found`.
+
+```bash
+pnpm install --frozen-lockfile
+```
+
+Initial sandbox result: interrupted after repeated `ENOTFOUND registry.npmjs.org` retry warnings. Escalated rerun result: exit 0, `Done in 1m 9.9s using pnpm v10.15.0`, with pnpm's existing ignored-build-script warning for `esbuild`.
+
+```bash
+pnpm --filter @tuntun/admin generate:openapi
+```
+
+Final result: exit 0, `openapi-typescript 7.9.1` regenerated `apps/admin/src/api/generated/admin-v1.ts`.
+
+### RED/GREEN: privacy/offline authority failure stays fail-closed at decision point
+
+RED:
+
+```bash
+UV_CACHE_DIR=/private/tmp/cw02-review-uv-cache TMPDIR=/private/tmp uv run pytest tests/integration/search/test_controlled_search_workflow_composition.py::test_privacy_closed_authority_fails_decision_closed_offline_before_any_egress -q
+```
+
+Result: exit 1, expected RED. Exact failing assertion showed `type(branch)` was `BaselineNoWebBranch` carrying `WebModeDecision(cloud_state='ONLINE_ALLOWED', web_mode='no_web', reason_code='search_authority_unavailable', reasoning_route_allowed=True, search_authorization=None)`.
+
+GREEN:
+
+```bash
+UV_CACHE_DIR=/private/tmp/cw02-review-uv-cache TMPDIR=/private/tmp uv run pytest tests/integration/search/test_controlled_search_workflow_composition.py::test_privacy_closed_authority_fails_decision_closed_offline_before_any_egress -q
+```
+
+Result: exit 0, exact summary: `1 passed, 1 warning in 0.40s`.
+
+### RED/GREEN: production active first-pass search cancellation
+
+RED, missing active-task seam:
+
+```bash
+UV_CACHE_DIR=/private/tmp/cw02-review-uv-cache TMPDIR=/private/tmp uv run pytest tests/integration/search/test_search_active_tasks.py::test_revocation_cancels_in_flight_controlled_first_pass_and_cleans_registry -q
+```
+
+Result: exit 4, expected RED. Collection failed with `ModuleNotFoundError: No module named 'tuntun_core.services.search.active_tasks'`.
+
+GREEN, standalone cancellation/exception/worker coverage:
+
+```bash
+UV_CACHE_DIR=/private/tmp/cw02-review-uv-cache TMPDIR=/private/tmp uv run pytest tests/integration/search/test_search_active_tasks.py -q
+```
+
+Result: exit 0, exact summary: `3 passed, 1 warning in 0.56s`.
+
+RED, production composition did not install the canceller:
+
+```bash
+UV_CACHE_DIR=/private/tmp/cw02-review-uv-cache TMPDIR=/private/tmp uv run pytest tests/integration/api/test_guest_bootstrap.py::test_production_container_composes_controlled_search_runtime_and_installs_routes -q
+```
+
+Result: exit 1, expected RED. Failure was `KeyError: 'controlled-openai-search'` when asserting the production composition installed an active first-pass search canceller.
+
+GREEN, production composition installs the tracked adapter/canceller:
+
+```bash
+UV_CACHE_DIR=/private/tmp/cw02-review-uv-cache TMPDIR=/private/tmp uv run pytest tests/integration/api/test_guest_bootstrap.py::test_production_container_composes_controlled_search_runtime_and_installs_routes -q
+```
+
+Result: exit 0, exact summary: `1 passed, 1 warning in 0.82s`.
+
+## Final Verification Evidence
+
+Focused workflow/search/API set:
+
+```bash
+UV_CACHE_DIR=/private/tmp/cw02-review-uv-cache TMPDIR=/private/tmp uv run pytest tests/integration/search/test_controlled_search_workflow_composition.py tests/integration/search/test_search_active_tasks.py tests/integration/search/test_search_workflow_branching.py tests/integration/api/test_guest_bootstrap.py::test_production_container_composes_controlled_search_runtime_and_installs_routes tests/integration/api/test_guest_bootstrap.py::test_production_container_installs_owned_controlled_search_and_citation_routes -q
+```
+
+Result: exit 0, exact summary: `25 passed, 1 warning in 2.62s`.
+
+Broad affected search/workflow/contract/API/identity/security sweep:
+
+```bash
+UV_CACHE_DIR=/private/tmp/cw02-review-uv-cache TMPDIR=/private/tmp uv run pytest tests/integration/search tests/integration/api/test_guest_bootstrap.py tests/integration/identity/test_production_container_wiring.py tests/integration/identity/test_subject_revocation_handlers.py tests/security/test_langgraph_non_ownership.py tests/contract/search tests/contract/openai tests/contract/test_v1_types_and_ports.py tests/contract/test_contract_generators.py -q
+```
+
+Result: exit 0, exact summary: `664 passed, 3 skipped, 2 warnings in 455.73s`.
+
+Scoped Ruff format:
+
+```bash
+UV_CACHE_DIR=/private/tmp/cw02-review-uv-cache TMPDIR=/private/tmp uv run ruff format --check apps/core/src/tuntun_core/bootstrap/container.py apps/core/src/tuntun_core/services/search/workflow.py apps/core/src/tuntun_core/services/search/active_tasks.py tests/integration/api/test_guest_bootstrap.py tests/integration/search/test_controlled_search_workflow_composition.py tests/integration/search/test_search_active_tasks.py
+```
+
+Result: exit 0, `6 files already formatted`.
+
+Scoped Ruff check:
+
+```bash
+UV_CACHE_DIR=/private/tmp/cw02-review-uv-cache TMPDIR=/private/tmp uv run ruff check apps/core/src/tuntun_core/bootstrap/container.py apps/core/src/tuntun_core/services/search/workflow.py apps/core/src/tuntun_core/services/search/active_tasks.py tests/integration/api/test_guest_bootstrap.py tests/integration/search/test_controlled_search_workflow_composition.py tests/integration/search/test_search_active_tasks.py
+```
+
+Result: exit 0, `All checks passed!`.
+
+Strict mypy for touched production sources:
+
+```bash
+UV_CACHE_DIR=/private/tmp/cw02-review-uv-cache TMPDIR=/private/tmp uv run mypy --strict apps/core/src/tuntun_core/bootstrap/container.py apps/core/src/tuntun_core/services/search/workflow.py apps/core/src/tuntun_core/services/search/active_tasks.py
+```
+
+Result: exit 0, `Success: no issues found in 3 source files`.
+
+Generated admin TypeScript checks:
+
+```bash
+pnpm --filter @tuntun/admin typecheck
+pnpm --filter @tuntun/admin lint
+```
+
+Result: both exit 0. Typecheck printed `tsc --noEmit`; lint completed with no findings.
+
+Post-stage OpenAPI client drift script:
+
+```bash
+sh scripts/generate_openapi_client.sh
+```
+
+Result: exit 0. The script regenerated `apps/admin/src/api/generated/admin-v1.ts` from `packages/contracts/openapi/admin-v1.yaml` and left no additional unstaged generated diff.
+
+Lock check:
+
+```bash
+UV_CACHE_DIR=/private/tmp/cw02-review-uv-cache TMPDIR=/private/tmp uv lock --check
+```
+
+Result: exit 0, `Resolved 100 packages in 522ms`.
+
+Whitespace diff check:
+
+```bash
+git diff --check
+```
+
+Result: exit 0, no output.
+
+Report-inclusive exact temp-copy private-data scan over this 10-file repair set:
+
+```bash
+scan_root="$(mktemp -d /private/tmp/cw02-review-private-scan.XXXXXX)"
+for scan_path in \
+  apps/admin/src/api/generated/admin-v1.ts \
+  apps/core/src/tuntun_core/bootstrap/container.py \
+  apps/core/src/tuntun_core/services/search/active_tasks.py \
+  apps/core/src/tuntun_core/services/search/workflow.py \
+  packages/contracts/openapi/admin-v1.yaml \
+  packages/contracts/schema/v1/contracts.schema.json \
+  tests/integration/api/test_guest_bootstrap.py \
+  tests/integration/search/test_controlled_search_workflow_composition.py \
+  tests/integration/search/test_search_active_tasks.py \
+  .superpowers/sdd/cw02-workflow-composition-report.md
+do
+  mkdir -p "$scan_root/$(dirname "$scan_path")"
+  cp "$scan_path" "$scan_root/$scan_path"
+done
+find "$scan_root" -type f | sort | xargs shasum -a 256
+.venv/bin/python scripts/verify_private_data.py "$scan_root"
+```
+
+Result after this report append: exit 0; SHA-256s printed for the copied files and `private-data scan: PASS`.
+
+## Self-Review
+
+- Reviewed the full review file `.superpowers/sdd/cw02-review-59410c1.md` and re-read the CW02 workflow binding design before repair work.
+- Reviewed the exact diff and confirmed it is scoped to controlled-search contract generation, workflow fail-closed behavior, active first-pass search cancellation, production composition tests, generated admin client surface, and this report.
+- Confirmed the generated JSON schema, OpenAPI YAML, and admin TypeScript `TurnOutput` shape now include `citation_ids` and `citation_marker_paths`.
+- Confirmed authority-provider `PermissionError` no longer becomes `ONLINE_ALLOWED` baseline no-web; it becomes an offline no-web branch before mode policy, adapter authorization, provider egress, search, generation, TTS, or playback can run.
+- Confirmed ordinary policy no-web behavior is preserved: `SearchDenied` and intent/provider review no-web fallbacks still return the existing baseline branch path.
+- Confirmed production controlled-search composition registers `controlled-openai-search` with `SearchActiveTaskRegistry` and registers the tracked adapter in `SearchAdapterRegistry` when the existing capability probe gate is accepted.
+- Confirmed the active-task wrapper resolves subject/purpose from the existing persisted `SearchRouteAuthorization`, not by adding private fields to `SanitizedSearchRequest`.
+- Confirmed active first-pass task ownership is removed in `finally` on cancellation and ordinary exceptions; cancellation is not swallowed.
+- Confirmed the revocation worker still calls provider-route reconciliation after cancelling live local search tasks.
+- Confirmed `node_modules/` created for canonical admin generation is ignored and not included in the commit.
+- Confirmed `apps/core/src/tuntun_core/services/search/receipts.py` and `tests/integration/search/test_search_receipts.py` were not edited.
+
+## Concerns
+
+- Verification still prints the existing `pyenv` rehash warning because the sandbox cannot write to the user’s pyenv shim directory.
+- Python test runs still emit the existing LangGraph serializer pending-deprecation warning; the broad sweep also emits the existing pytest assert-rewrite warning for `tests.fixtures.provider_routes`.
+- `pnpm install --frozen-lockfile` required escalated network access after sandbox DNS failures. The lockfile remained unchanged.

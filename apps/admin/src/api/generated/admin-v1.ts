@@ -7452,6 +7452,16 @@ export interface components {
              * @enum {string}
              */
             outcome: "completed" | "cancelled" | "denied" | "failed";
+            /**
+             * Citation Ids
+             * @default []
+             */
+            citation_ids: string[];
+            /**
+             * Citation Marker Paths
+             * @default []
+             */
+            citation_marker_paths: string[];
         };
         /** PrivacyActivation */
         "tuntun_contracts.privacy.PrivacyActivation": {
