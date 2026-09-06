@@ -13,6 +13,12 @@ from pathlib import Path
 import pytest
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from tuntun_contracts.base import canonical_bytes, canonical_mapping_bytes
+from tuntun_contracts.bootstrap_authorization import (
+    BootstrapAuthorizationRecord,
+    SignedBootstrapAuthorization,
+)
 from tuntun_contracts.host_approval import (
     DarwinTrustedExecutionClosure,
     DarwinTrustedSystemExecutableDigests,
@@ -30,7 +36,7 @@ from tuntun_core.deploy.native_bootstrap import (
     consume_verified_preflight_seal,
     seal_verified_candidate_context,
 )
-from tuntun_core.deploy.preflight import Check, PreflightReport
+from tuntun_core.deploy.preflight import Check, PreflightReport, approval_commitment_sha256
 
 
 def _candidate(tmp_path: Path) -> CandidateContext:
@@ -102,6 +108,279 @@ def _report() -> PreflightReport:
         "3" * 64,
         "one_use_bootstrap",
     )
+
+
+def _compile_native_preflight_bootstrap(
+    tmp_path: Path,
+    *,
+    allow_unprivileged_materialization: bool = False,
+) -> Path:
+    output = tmp_path / "preflight-bootstrap"
+    cflags = (
+        ("-DTUNTUN_NATIVE_BOOTSTRAP_TEST_ALLOW_UNPRIVILEGED_MATERIALIZATION=1",)
+        if allow_unprivileged_materialization
+        else ()
+    )
+    subprocess.run(
+        (
+            "cc",
+            "-O2",
+            "-g0",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            *cflags,
+            "native/preflight-bootstrap/main.c",
+            "-o",
+            str(output),
+        ),
+        check=True,
+        capture_output=True,
+    )
+    return output
+
+
+def _native_runtime_tar_bytes(
+    runtime_payload: bytes,
+    *,
+    attack_member: str | None = None,
+    outside_marker: str = "native-bootstrap-outside-write",
+) -> bytes:
+    runtime_tar_buffer = io.BytesIO()
+    with tarfile.open(fileobj=runtime_tar_buffer, mode="w") as archive:
+        directory = tarfile.TarInfo("bin")
+        directory.type = tarfile.DIRTYPE
+        directory.mode = 0o555
+        archive.addfile(directory)
+        executable = tarfile.TarInfo("bin/python3.12")
+        executable.mode = 0o555
+        executable.size = len(runtime_payload)
+        archive.addfile(executable, io.BytesIO(runtime_payload))
+        if attack_member == "unexpected":
+            unexpected = tarfile.TarInfo("unexpected.txt")
+            unexpected.mode = 0o444
+            unexpected_payload = b"should-not-extract"
+            unexpected.size = len(unexpected_payload)
+            archive.addfile(unexpected, io.BytesIO(unexpected_payload))
+        elif attack_member == "traversal":
+            traversal = tarfile.TarInfo(f"../{outside_marker}")
+            traversal.mode = 0o444
+            traversal_payload = b"outside"
+            traversal.size = len(traversal_payload)
+            archive.addfile(traversal, io.BytesIO(traversal_payload))
+        elif attack_member == "symlink":
+            link = tarfile.TarInfo("bin/python-alias")
+            link.type = tarfile.SYMTYPE
+            link.mode = 0o777
+            link.linkname = "/tmp/native-bootstrap-symlink-target"
+            archive.addfile(link)
+        elif attack_member == "hardlink":
+            link = tarfile.TarInfo("bin/python-hardlink")
+            link.type = tarfile.LNKTYPE
+            link.mode = 0o555
+            link.linkname = "bin/python3.12"
+            archive.addfile(link)
+        elif attack_member == "device":
+            device = tarfile.TarInfo("bin/python-device")
+            device.type = tarfile.CHRTYPE
+            device.mode = 0o444
+            device.devmajor = 1
+            device.devminor = 3
+            archive.addfile(device)
+    return runtime_tar_buffer.getvalue()
+
+
+def _native_authorized_bootstrap_kit(
+    tmp_path: Path,
+    *,
+    runtime_payload: bytes,
+    candidate_runtime_payload: bytes | None = None,
+    forged_signature: bool = False,
+    unsigned_top_level_digest_bindings: bool = False,
+    attack_member: str | None = None,
+    outside_marker: str = "native-bootstrap-outside-write",
+) -> dict[str, Path]:
+    candidate = tmp_path / "candidate"
+    runtime_bin = candidate / "preflight-runtime/bin"
+    runtime_bin.mkdir(parents=True)
+    (candidate / "security").mkdir()
+    candidate_python = runtime_bin / "python3.12"
+    candidate_python.write_bytes(candidate_runtime_payload or runtime_payload)
+    candidate_python.chmod(0o755)
+
+    source_policy = canonical_mapping_bytes({"schema_version": "self-consistent-source-policy"})
+    runtime_tar = _native_runtime_tar_bytes(
+        runtime_payload,
+        attack_member=attack_member,
+        outside_marker=outside_marker,
+    )
+    runtime_manifest = canonical_mapping_bytes(
+        {
+            "files": (
+                {
+                    "kind": "directory",
+                    "mode": 0o555,
+                    "path": "bin",
+                    "sha256": "0" * 64,
+                    "size": 0,
+                },
+                {
+                    "kind": "regular",
+                    "mode": 0o555,
+                    "path": "bin/python3.12",
+                    "sha256": hashlib.sha256(runtime_payload).hexdigest(),
+                    "size": len(runtime_payload),
+                },
+            ),
+            "python_executable_path": "bin/python3.12",
+            "python_sha256": hashlib.sha256(runtime_payload).hexdigest(),
+            "runtime_id": "preflight-runtime-hostile",
+            "schema_version": "1.0",
+        }
+    )
+    (candidate / "security/phase1-preflight-source-policy-v1.json").write_bytes(source_policy)
+    (candidate / "preflight-runtime-manifest.json").write_bytes(runtime_manifest)
+    (candidate / "preflight-runtime.tar").write_bytes(runtime_tar)
+    release_manifest = canonical_mapping_bytes(
+        {
+            "candidate_commit": "1" * 40,
+            "candidate_tree": "2" * 40,
+            "candidate_version": "0.1.0-beta.1",
+            "preflight_runtime_manifest_sha256": hashlib.sha256(runtime_manifest).hexdigest(),
+            "preflight_runtime_tar_sha256": hashlib.sha256(runtime_tar).hexdigest(),
+            "release_tag": "v0.1.0-beta.1",
+            "schema_version": "tuntun.release-candidate.manifest.v1",
+            "source_policy_sha256": hashlib.sha256(source_policy).hexdigest(),
+        }
+    )
+    (candidate / "release-manifest.json").write_bytes(release_manifest)
+
+    owner_private = Ed25519PrivateKey.generate()
+    owner_public = owner_private.public_key().public_bytes(
+        serialization.Encoding.Raw,
+        serialization.PublicFormat.Raw,
+    )
+    target_private = ec.generate_private_key(ec.SECP256R1())
+    target_public_der = target_private.public_key().public_bytes(
+        serialization.Encoding.DER,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    execution_closure = DarwinTrustedExecutionClosure(
+        platform_id="darwin-x86_64",
+        system_executable_sha256=DarwinTrustedSystemExecutableDigests(
+            uname="0" * 64,
+            id="0" * 64,
+            fdesetup="0" * 64,
+            security="0" * 64,
+            route="0" * 64,
+            ipconfig="0" * 64,
+            stat="0" * 64,
+            plutil="0" * 64,
+            lsof="0" * 64,
+        ),
+        python_sha256=hashlib.sha256(runtime_payload).hexdigest(),
+        runtime_manifest_sha256=hashlib.sha256(runtime_manifest).hexdigest(),
+        preflight_runtime_tar_sha256=hashlib.sha256(runtime_tar).hexdigest(),
+        native_spawn_bridge_sha256="3" * 64,
+    )
+    candidate_manifest_sha256 = hashlib.sha256(release_manifest).hexdigest()
+    record_candidate_manifest_sha256 = (
+        "0" * 64 if unsigned_top_level_digest_bindings else candidate_manifest_sha256
+    )
+    record_source_policy_sha256 = (
+        "0" * 64
+        if unsigned_top_level_digest_bindings
+        else hashlib.sha256(source_policy).hexdigest()
+    )
+    commitment = approval_commitment_sha256(
+        authority_kind="one_use_bootstrap",
+        target_id="target:opaque-01",
+        candidate_commit="1" * 40,
+        candidate_tree="2" * 40,
+        candidate_manifest_sha256=record_candidate_manifest_sha256,
+        source_policy_sha256=record_source_policy_sha256,
+        execution_closure=execution_closure,
+    )
+    record = BootstrapAuthorizationRecord(
+        schema_version="1.0",
+        purpose="phase1.household-core.bootstrap.v1",
+        candidate_version="0.1.0-beta.1",
+        release_tag="v0.1.0-beta.1",
+        authority_generation=7,
+        target_id="target:opaque-01",
+        target_public_key_sha256=hashlib.sha256(target_public_der).hexdigest(),
+        candidate_commit="1" * 40,
+        candidate_tree="2" * 40,
+        candidate_manifest_sha256=record_candidate_manifest_sha256,
+        source_policy_sha256=record_source_policy_sha256,
+        preflight_runtime_manifest_sha256=hashlib.sha256(runtime_manifest).hexdigest(),
+        preflight_runtime_tar_sha256=hashlib.sha256(runtime_tar).hexdigest(),
+        approval_commitment_sha256=commitment,
+        execution_closure=execution_closure,
+        one_use_nonce="nonce:synthetic-bootstrap-01",
+        valid_from=datetime.now(UTC) - timedelta(minutes=1),
+        valid_until=datetime.now(UTC) + timedelta(minutes=10),
+    )
+    signature = (
+        b"x" * 64
+        if forged_signature
+        else owner_private.sign(b"tuntun:bootstrap-authorization:v1\0" + canonical_bytes(record))
+    )
+    kit = tmp_path / "kit"
+    kit.mkdir()
+    authorization = kit / "authorization.json"
+    if unsigned_top_level_digest_bindings:
+        authorization.write_bytes(
+            b'{"candidate_manifest_sha256":"'
+            + candidate_manifest_sha256.encode("ascii")
+            + b'","owner_credential_id":"owner:external:v1",'
+            b'"owner_presence_receipt_sha256":"'
+            + ("4" * 64).encode("ascii")
+            + b'","preflight_runtime_manifest_sha256":"'
+            + hashlib.sha256(runtime_manifest).hexdigest().encode("ascii")
+            + b'","preflight_runtime_tar_sha256":"'
+            + hashlib.sha256(runtime_tar).hexdigest().encode("ascii")
+            + b'","source_policy_sha256":"'
+            + hashlib.sha256(source_policy).hexdigest().encode("ascii")
+            + b'","record":'
+            + canonical_bytes(record)
+            + b',"signature_b64":"'
+            + base64.b64encode(signature)
+            + b'"}'
+        )
+    else:
+        authorization.write_bytes(
+            canonical_bytes(
+                SignedBootstrapAuthorization(
+                    record=record,
+                    owner_credential_id="owner:external:v1",
+                    owner_presence_receipt_sha256="4" * 64,
+                    signature_b64=base64.b64encode(signature).decode("ascii"),
+                )
+            )
+        )
+    owner_trust = kit / "owner-trust.json"
+    owner_trust.write_bytes(
+        canonical_mapping_bytes(
+            {
+                "schema_version": "1.0",
+                "owner_credential_id": "owner:external:v1",
+                "owner_public_key_b64": base64.b64encode(owner_public).decode("ascii"),
+                "target_id": "target:opaque-01",
+                "target_public_key_der_b64": base64.b64encode(target_public_der).decode("ascii"),
+            }
+        )
+    )
+    owner_presence = kit / "owner-presence.json"
+    owner_presence.write_bytes(b"{}")
+    for path in (authorization, owner_trust, owner_presence):
+        path.chmod(0o600)
+    return {
+        "authorization": authorization,
+        "candidate": candidate,
+        "owner_presence": owner_presence,
+        "owner_trust": owner_trust,
+    }
 
 
 def test_verified_preflight_seal_is_consumed_once_with_durable_claim(
@@ -558,6 +837,156 @@ def test_registered_native_bootstrap_rejects_self_consistent_unauthorized_candid
 
     assert result.returncode == 70
     assert not sentinel.exists()
+
+
+def test_registered_native_bootstrap_executes_only_authenticated_materialized_runtime(
+    tmp_path: Path,
+) -> None:
+    materialized_sentinel = tmp_path / "authenticated-materialized-python-ran"
+    candidate_sentinel = tmp_path / "candidate-python-ran"
+    kit = _native_authorized_bootstrap_kit(
+        tmp_path,
+        runtime_payload=f"#!/bin/sh\ntouch {materialized_sentinel}\nexit 0\n".encode(),
+        candidate_runtime_payload=f"#!/bin/sh\ntouch {candidate_sentinel}\nexit 0\n".encode(),
+    )
+    output = _compile_native_preflight_bootstrap(
+        tmp_path,
+        allow_unprivileged_materialization=True,
+    )
+
+    result = subprocess.run(
+        (
+            str(output),
+            str(kit["candidate"]),
+            str(kit["authorization"]),
+            str(kit["owner_trust"]),
+            str(kit["owner_presence"]),
+        ),
+        env={"LANG": "C", "LC_ALL": "C", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert materialized_sentinel.exists()
+    assert not candidate_sentinel.exists()
+
+
+def test_native_owner_authorization_rejects_forged_signature_with_matching_digests(
+    tmp_path: Path,
+) -> None:
+    materialized_sentinel = tmp_path / "forged-signature-materialized-python-ran"
+    candidate_sentinel = tmp_path / "forged-signature-candidate-python-ran"
+    kit = _native_authorized_bootstrap_kit(
+        tmp_path,
+        runtime_payload=f"#!/bin/sh\ntouch {materialized_sentinel}\nexit 0\n".encode(),
+        candidate_runtime_payload=f"#!/bin/sh\ntouch {candidate_sentinel}\nexit 0\n".encode(),
+        forged_signature=True,
+    )
+    output = _compile_native_preflight_bootstrap(
+        tmp_path,
+        allow_unprivileged_materialization=True,
+    )
+
+    result = subprocess.run(
+        (
+            str(output),
+            str(kit["candidate"]),
+            str(kit["authorization"]),
+            str(kit["owner_trust"]),
+            str(kit["owner_presence"]),
+        ),
+        env={"LANG": "C", "LC_ALL": "C", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 70
+    assert "trusted bootstrap unavailable" in result.stderr
+    assert not materialized_sentinel.exists()
+    assert not candidate_sentinel.exists()
+
+
+def test_native_owner_authorization_rejects_unsigned_digest_smuggling_before_exec(
+    tmp_path: Path,
+) -> None:
+    materialized_sentinel = tmp_path / "unsigned-digest-materialized-python-ran"
+    candidate_sentinel = tmp_path / "unsigned-digest-candidate-python-ran"
+    kit = _native_authorized_bootstrap_kit(
+        tmp_path,
+        runtime_payload=f"#!/bin/sh\ntouch {materialized_sentinel}\nexit 0\n".encode(),
+        candidate_runtime_payload=f"#!/bin/sh\ntouch {candidate_sentinel}\nexit 0\n".encode(),
+        unsigned_top_level_digest_bindings=True,
+    )
+    output = _compile_native_preflight_bootstrap(
+        tmp_path,
+        allow_unprivileged_materialization=True,
+    )
+
+    result = subprocess.run(
+        (
+            str(output),
+            str(kit["candidate"]),
+            str(kit["authorization"]),
+            str(kit["owner_trust"]),
+            str(kit["owner_presence"]),
+        ),
+        env={"LANG": "C", "LC_ALL": "C", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 70
+    assert "trusted bootstrap unavailable" in result.stderr
+    assert not materialized_sentinel.exists()
+    assert not candidate_sentinel.exists()
+
+
+@pytest.mark.parametrize(
+    "attack_member",
+    ("unexpected", "traversal", "symlink", "hardlink", "device"),
+)
+def test_native_runtime_materialization_rejects_unsafe_tar_members_before_exec(
+    tmp_path: Path,
+    attack_member: str,
+) -> None:
+    materialized_sentinel = tmp_path / f"{attack_member}-materialized-python-ran"
+    candidate_sentinel = tmp_path / f"{attack_member}-candidate-python-ran"
+    outside_marker = f"native-bootstrap-outside-write-{attack_member}-{tmp_path.name}"
+    kit = _native_authorized_bootstrap_kit(
+        tmp_path,
+        runtime_payload=f"#!/bin/sh\ntouch {materialized_sentinel}\nexit 0\n".encode(),
+        candidate_runtime_payload=f"#!/bin/sh\ntouch {candidate_sentinel}\nexit 0\n".encode(),
+        attack_member=attack_member,
+        outside_marker=outside_marker,
+    )
+    output = _compile_native_preflight_bootstrap(
+        tmp_path,
+        allow_unprivileged_materialization=True,
+    )
+
+    result = subprocess.run(
+        (
+            str(output),
+            str(kit["candidate"]),
+            str(kit["authorization"]),
+            str(kit["owner_trust"]),
+            str(kit["owner_presence"]),
+        ),
+        env={"LANG": "C", "LC_ALL": "C", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 70
+    assert "trusted bootstrap unavailable" in result.stderr
+    assert not materialized_sentinel.exists()
+    assert not candidate_sentinel.exists()
+    assert list(Path("/tmp").glob(f"tuntun-preflight-runtime.*/{outside_marker}")) == []
 
 
 def test_production_bootstrap_target_signer_uses_bound_keychain_private_key(
