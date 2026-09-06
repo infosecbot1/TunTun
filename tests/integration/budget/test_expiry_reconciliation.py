@@ -507,7 +507,7 @@ async def test_startup_recovery_waits_for_verified_global_stop_before_restart_dr
         assert await case.proof_rows() == before
 
         reachy.release.set()
-        await asyncio.wait_for(recovery_task, timeout=0.5)
+        await asyncio.wait_for(recovery_task, timeout=_EVENT_WAIT_TIMEOUT_SECONDS)
 
         assert events[:3] == ["safety_start", "safety_verified", "restart_drain_start"]
         recovery.require_ready()
