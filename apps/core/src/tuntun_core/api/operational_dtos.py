@@ -36,6 +36,21 @@ type PrivacyShieldState = Literal[
     "degraded_local_blocked",
     "failed_local_authority",
 ]
+type PrivacyEffectId = Literal[
+    "p1.conversation_capture",
+    "p2.tuntun_home_dispatch",
+    "p3.camera_outcomes",
+    "p4.room_media_display",
+    "p5.private_ai_desktop_robot",
+    "p6.remote_plugin",
+]
+type PrivacyEffectState = Literal[
+    "authority_revoked",
+    "stop_requested",
+    "acknowledged",
+    "physically_verified",
+    "unverified",
+]
 type ReachyGestureId = Literal["nod"]
 type ReachyState = Literal["not_configured", "ready", "privacy_blocked", "unavailable", "degraded"]
 
@@ -153,6 +168,37 @@ class OfflinePromptTestRequest(BoundMutationRequest):
     pass
 
 
+class PrivacyEffectStatusView(OperationalRouteModel):
+    effect_id: PrivacyEffectId
+    privacy_generation: Annotated[int, Field(ge=0, le=9_007_199_254_740_991)]
+    state: PrivacyEffectState
+    authority_revoked_at: AwareDatetime
+    stop_requested_at: AwareDatetime | None = None
+    acknowledged_at: AwareDatetime | None = None
+    physically_verified_at: AwareDatetime | None = None
+    deadline_at: AwareDatetime | None = None
+    controller: DisplayText
+    reason_code: DisplayText
+    safe_message_id: DisplayText
+
+    @field_validator("controller", "reason_code", "safe_message_id")
+    @classmethod
+    def effect_text_is_safe(cls, value: str) -> str:
+        return _validate_display_text(value)
+
+    @model_validator(mode="after")
+    def truthful_effect_progress(self) -> Self:
+        if self.state in {"stop_requested", "acknowledged", "physically_verified"}:
+            if self.stop_requested_at is None:
+                raise ValueError("requested privacy effects require request time")
+        if self.state in {"acknowledged", "physically_verified"}:
+            if self.acknowledged_at is None:
+                raise ValueError("acknowledged privacy effects require acknowledgement time")
+        if self.state == "physically_verified" and self.physically_verified_at is None:
+            raise ValueError("physically verified privacy effects require verification time")
+        return self
+
+
 class PrivacyView(OperationalRouteModel):
     state: PrivacyShieldState
     local_authority_closed: bool
@@ -160,6 +206,10 @@ class PrivacyView(OperationalRouteModel):
     missing_acknowledgements: Annotated[
         tuple[PrivacyAcknowledgementComponent, ...],
         Field(max_length=9),
+    ] = ()
+    privacy_effects: Annotated[
+        tuple[PrivacyEffectStatusView, ...],
+        Field(max_length=6),
     ] = ()
     updated_at: AwareDatetime
 
@@ -170,15 +220,30 @@ class PrivacyView(OperationalRouteModel):
         if canonical_missing != self.missing_acknowledgements:
             raise ValueError("privacy acknowledgement list must be unique and canonical")
         if self.state == "inactive":
-            if self.local_authority_closed or self.edge_acknowledged or canonical_missing:
+            if (
+                self.local_authority_closed
+                or self.edge_acknowledged
+                or canonical_missing
+                or self.privacy_effects
+            ):
                 raise ValueError("inactive privacy state cannot claim blocking acknowledgements")
             return self
         if self.state == "failed_local_authority":
-            if self.local_authority_closed or self.edge_acknowledged or canonical_missing:
+            if (
+                self.local_authority_closed
+                or self.edge_acknowledged
+                or canonical_missing
+                or self.privacy_effects
+            ):
                 raise ValueError("failed privacy authority cannot claim blocking acknowledgements")
             return self
         if not self.local_authority_closed:
             raise ValueError("active privacy state requires closed local authority")
+        effect_ids = tuple(effect.effect_id for effect in self.privacy_effects)
+        if not effect_ids:
+            raise ValueError("active privacy state requires independent effect statuses")
+        if len(effect_ids) != len(set(effect_ids)):
+            raise ValueError("privacy effect statuses must be unique")
         if self.state == "active":
             if not self.edge_acknowledged or canonical_missing:
                 raise ValueError("active privacy state requires every acknowledgement")
@@ -298,6 +363,7 @@ OPERATIONAL_SUPPORTING_DTO_MODELS: Final[tuple[type[OwnerApiModel], ...]] = (
     ReachyGestureOptionView,
     OfflinePromptOptionView,
     OfflinePromptSelection,
+    PrivacyEffectStatusView,
     LanHttpsAccessView,
     AccessConfigSelection,
 )
@@ -356,6 +422,9 @@ __all__ = (
     "PrivacyAcknowledgementComponent",
     "PrivacyActivateRequest",
     "PrivacyDeactivateRequest",
+    "PrivacyEffectId",
+    "PrivacyEffectState",
+    "PrivacyEffectStatusView",
     "PrivacyShieldState",
     "PrivacyView",
     "PromptLanguage",

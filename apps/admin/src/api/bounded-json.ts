@@ -173,15 +173,5 @@ export function parseCanonicalJson(
 
 export async function readBoundedJson(response: Response, maxBytes = 262_144): Promise<unknown> {
   const text = await response.text();
-  if (new TextEncoder().encode(text).length > maxBytes) {
-    throw new BoundedJsonError("json_size_invalid", "browser JSON size invalid");
-  }
-  try {
-    return JSON.parse(text);
-  } catch (error) {
-    if (error instanceof SyntaxError) {
-      throw new BoundedJsonError("json_syntax_invalid", "browser JSON syntax invalid");
-    }
-    throw error;
-  }
+  return parseCanonicalJson(text, {maxBytes});
 }

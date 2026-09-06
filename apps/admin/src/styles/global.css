@@ -200,6 +200,8 @@ h1 {
 .route-button:focus-visible,
 .privacy-control button:focus-visible,
 .privacy-panel button:focus-visible,
+.global-shell-context button:focus-visible,
+.context-search input:focus-visible,
 .toolbar-row button:focus-visible,
 .action-row button:focus-visible,
 .form-strip button:focus-visible,
@@ -254,6 +256,85 @@ input:focus-visible {
   gap: 22px;
   min-width: 0;
   padding: 24px clamp(18px, 4vw, 48px);
+}
+
+.global-shell-context {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+  padding: 16px;
+  background: rgba(255, 255, 255, 0.76);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.context-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.context-grid div {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  padding: 10px;
+  background: #fbfcfb;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.context-grid span,
+.context-search span {
+  font-size: 0.74rem;
+  font-weight: 800;
+  color: var(--unknown-slate);
+  text-transform: uppercase;
+}
+
+.context-grid strong {
+  overflow-wrap: anywhere;
+}
+
+.context-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: end;
+}
+
+.global-shell-context button {
+  min-height: 44px;
+  padding: 0 14px;
+  font-weight: 800;
+  color: #fff;
+  cursor: pointer;
+  background: var(--privacy-teal);
+  border: 0;
+  border-radius: 8px;
+}
+
+.context-search {
+  display: grid;
+  flex: 1 1 220px;
+  gap: 6px;
+  min-width: 0;
+}
+
+.context-search input {
+  width: 100%;
+  min-height: 44px;
+  padding: 0 12px;
+  color: var(--owner-ink);
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.context-help {
+  margin: 0;
+  font-weight: 800;
+  color: var(--unknown-slate);
 }
 
 .connection-status {
@@ -519,7 +600,8 @@ input:focus-visible {
 }
 
 .form-strip input,
-.modal-panel input {
+.modal-panel input,
+.pin-step-up input {
   width: min(100%, 220px);
   min-height: 44px;
   padding: 0 12px;
@@ -534,6 +616,11 @@ input:focus-visible {
   margin-top: 16px;
   border-color: color-mix(in srgb, var(--privacy-teal), var(--line) 64%);
   box-shadow: var(--shadow);
+}
+
+.pin-step-up {
+  display: grid;
+  gap: 8px;
 }
 
 .unavailable-state {
@@ -587,6 +674,7 @@ input:focus-visible {
 
 @media (width <= 720px) {
   .route-list,
+  .context-grid,
   .plane-ledger,
   .home-grid,
   .family-layout,
@@ -612,13 +700,15 @@ input:focus-visible {
   .action-row button,
   .form-strip button,
   .form-strip input,
-  .modal-panel input {
+  .modal-panel input,
+  .pin-step-up input {
     width: 100%;
   }
 }
 
 @media (prefers-reduced-motion: no-preference) {
   .route-button,
+    .global-shell-context button,
     .privacy-control button,
     .privacy-panel button,
     .login-panel button,
@@ -633,6 +723,7 @@ input:focus-visible {
   }
 
   .route-button:hover,
+    .global-shell-context button:hover:not(:disabled),
     .privacy-control button:hover:not(:disabled),
     .privacy-panel button:hover:not(:disabled),
     .login-panel button:hover:not(:disabled),
@@ -647,6 +738,7 @@ input:focus-visible {
 @media (forced-colors: active) {
   .brand-mark,
   .connection-status,
+  .global-shell-context,
   .login-panel,
   .management-card,
   .modal-panel,
@@ -659,6 +751,7 @@ input:focus-visible {
 
   .login-panel button,
   .logout-button,
+  .global-shell-context button,
   .privacy-control button,
   .privacy-panel button,
   .toolbar-row button,

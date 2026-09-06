@@ -19138,8 +19138,94 @@ components:
       - step_up_grant_id
       title: OfflinePromptTestRequest
       type: object
+    tuntun_core.api.operational_dtos.PrivacyEffectStatusView:
+      $defs:
+        DisplayText:
+          maxLength: 256
+          minLength: 1
+          type: string
+        PrivacyEffectId:
+          enum:
+          - p1.conversation_capture
+          - p2.tuntun_home_dispatch
+          - p3.camera_outcomes
+          - p4.room_media_display
+          - p5.private_ai_desktop_robot
+          - p6.remote_plugin
+          type: string
+        PrivacyEffectState:
+          enum:
+          - authority_revoked
+          - stop_requested
+          - acknowledged
+          - physically_verified
+          - unverified
+          type: string
+      additionalProperties: false
+      properties:
+        effect_id:
+          $ref: '#/components/schemas/tuntun_core.api.operational_dtos.PrivacyEffectStatusView/$defs/PrivacyEffectId'
+        privacy_generation:
+          maximum: 9007199254740991
+          minimum: 0
+          title: Privacy Generation
+          type: integer
+        state:
+          $ref: '#/components/schemas/tuntun_core.api.operational_dtos.PrivacyEffectStatusView/$defs/PrivacyEffectState'
+        authority_revoked_at:
+          format: date-time
+          title: Authority Revoked At
+          type: string
+        stop_requested_at:
+          anyOf:
+          - format: date-time
+            type: string
+          - type: 'null'
+          default: null
+          title: Stop Requested At
+        acknowledged_at:
+          anyOf:
+          - format: date-time
+            type: string
+          - type: 'null'
+          default: null
+          title: Acknowledged At
+        physically_verified_at:
+          anyOf:
+          - format: date-time
+            type: string
+          - type: 'null'
+          default: null
+          title: Physically Verified At
+        deadline_at:
+          anyOf:
+          - format: date-time
+            type: string
+          - type: 'null'
+          default: null
+          title: Deadline At
+        controller:
+          $ref: '#/components/schemas/tuntun_core.api.operational_dtos.PrivacyEffectStatusView/$defs/DisplayText'
+        reason_code:
+          $ref: '#/components/schemas/tuntun_core.api.operational_dtos.PrivacyEffectStatusView/$defs/DisplayText'
+        safe_message_id:
+          $ref: '#/components/schemas/tuntun_core.api.operational_dtos.PrivacyEffectStatusView/$defs/DisplayText'
+      required:
+      - effect_id
+      - privacy_generation
+      - state
+      - authority_revoked_at
+      - controller
+      - reason_code
+      - safe_message_id
+      title: PrivacyEffectStatusView
+      type: object
     tuntun_core.api.operational_dtos.PrivacyView:
       $defs:
+        DisplayText:
+          maxLength: 256
+          minLength: 1
+          type: string
         PrivacyAcknowledgementComponent:
           enum:
           - reachy
@@ -19152,6 +19238,83 @@ components:
           - identity_buffers
           - admin_cache
           type: string
+        PrivacyEffectId:
+          enum:
+          - p1.conversation_capture
+          - p2.tuntun_home_dispatch
+          - p3.camera_outcomes
+          - p4.room_media_display
+          - p5.private_ai_desktop_robot
+          - p6.remote_plugin
+          type: string
+        PrivacyEffectState:
+          enum:
+          - authority_revoked
+          - stop_requested
+          - acknowledged
+          - physically_verified
+          - unverified
+          type: string
+        PrivacyEffectStatusView:
+          additionalProperties: false
+          properties:
+            effect_id:
+              $ref: '#/components/schemas/tuntun_core.api.operational_dtos.PrivacyView/$defs/PrivacyEffectId'
+            privacy_generation:
+              maximum: 9007199254740991
+              minimum: 0
+              title: Privacy Generation
+              type: integer
+            state:
+              $ref: '#/components/schemas/tuntun_core.api.operational_dtos.PrivacyView/$defs/PrivacyEffectState'
+            authority_revoked_at:
+              format: date-time
+              title: Authority Revoked At
+              type: string
+            stop_requested_at:
+              anyOf:
+              - format: date-time
+                type: string
+              - type: 'null'
+              default: null
+              title: Stop Requested At
+            acknowledged_at:
+              anyOf:
+              - format: date-time
+                type: string
+              - type: 'null'
+              default: null
+              title: Acknowledged At
+            physically_verified_at:
+              anyOf:
+              - format: date-time
+                type: string
+              - type: 'null'
+              default: null
+              title: Physically Verified At
+            deadline_at:
+              anyOf:
+              - format: date-time
+                type: string
+              - type: 'null'
+              default: null
+              title: Deadline At
+            controller:
+              $ref: '#/components/schemas/tuntun_core.api.operational_dtos.PrivacyView/$defs/DisplayText'
+            reason_code:
+              $ref: '#/components/schemas/tuntun_core.api.operational_dtos.PrivacyView/$defs/DisplayText'
+            safe_message_id:
+              $ref: '#/components/schemas/tuntun_core.api.operational_dtos.PrivacyView/$defs/DisplayText'
+          required:
+          - effect_id
+          - privacy_generation
+          - state
+          - authority_revoked_at
+          - controller
+          - reason_code
+          - safe_message_id
+          title: PrivacyEffectStatusView
+          type: object
         PrivacyShieldState:
           enum:
           - inactive
@@ -19175,6 +19338,13 @@ components:
             $ref: '#/components/schemas/tuntun_core.api.operational_dtos.PrivacyView/$defs/PrivacyAcknowledgementComponent'
           maxItems: 9
           title: Missing Acknowledgements
+          type: array
+        privacy_effects:
+          default: []
+          items:
+            $ref: '#/components/schemas/tuntun_core.api.operational_dtos.PrivacyView/$defs/PrivacyEffectStatusView'
+          maxItems: 6
+          title: Privacy Effects
           type: array
         updated_at:
           format: date-time

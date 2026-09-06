@@ -1,6 +1,7 @@
 import {abortableDelay, parseBoundedEventStream} from "./bounded-event-stream";
 import {parseCanonicalJson, readBoundedJson} from "./bounded-json";
 import {
+  browserLanHttpsTransport,
   browserLoopbackTransport,
   TuntunClient,
   TuntunClientProtocolError,
@@ -216,7 +217,10 @@ export type AdminApiClient = {
   activatePrivacyShield: () => Promise<PrivacyView>;
   authorityFreshMs: () => number;
   clearSession: () => void;
-  completeStepUp: (required: StepUpRequired) => Promise<string>;
+  completeStepUp: (
+    required: StepUpRequired,
+    response?: {pin?: string},
+  ) => Promise<string>;
   downloadOneTime: (oneTimeToken: string) => Promise<Uint8Array>;
   isAuthenticated: () => boolean;
   loginWithPasskey: () => Promise<void>;
@@ -242,6 +246,7 @@ export type CreateAdminApiClientOptions = {
   idempotencyKey?: () => string;
   initialSession?: LoopbackSessionView;
   signProof?: (input: LoopbackProofInput) => Promise<string>;
+  stepUpPin?: () => Promise<string>;
 };
 
 type ProofKeyState = {
@@ -262,20 +267,37 @@ export function createAdminApiClient(
       : clientFromSession(options.initialSession);
 
   function clientFromSession(session: LoopbackSessionView): TuntunClient {
-    if (
-      session.access_mode !== "loopback" ||
-      typeof session.loopback_token !== "string" ||
-      typeof session.proof_nonce !== "string" ||
-      session.csrf_token !== null
-    ) {
-      throw new TuntunClientProtocolError("loopback session is invalid");
+    if (!isOwnerSessionView(session)) {
+      throw new TuntunClientProtocolError("owner session is invalid");
+    }
+    if (session.access_mode === "lan_https") {
+      const csrfToken = session.csrf_token;
+      if (typeof csrfToken !== "string") {
+        throw new TuntunClientProtocolError("owner session is invalid");
+      }
+      return new TuntunClient({
+        accessMode: "lan_https",
+        baseOrigin,
+        csrfToken,
+        idempotencyKey: options.idempotencyKey,
+        transport:
+          options.fetch === undefined
+            ? browserLanHttpsTransport(baseOrigin)
+            : injectedLoopbackTransport(baseOrigin, fetchImpl),
+      });
+    }
+    const proofNonce = session.proof_nonce;
+    const token = session.loopback_token;
+    if (typeof proofNonce !== "string" || typeof token !== "string") {
+      throw new TuntunClientProtocolError("owner session is invalid");
     }
     return new TuntunClient({
+      accessMode: "loopback",
       baseOrigin,
       idempotencyKey: options.idempotencyKey,
-      proofNonce: session.proof_nonce,
+      proofNonce,
       signProof: options.signProof ?? defaultSignProof,
-      token: session.loopback_token,
+      token,
       transport:
         options.fetch === undefined
           ? browserLoopbackTransport(baseOrigin)
@@ -285,7 +307,7 @@ export function createAdminApiClient(
 
   function requireClient(): TuntunClient {
     if (client === null) {
-      throw new TuntunClientProtocolError("loopback session is cleared");
+      throw new TuntunClientProtocolError("owner session is cleared");
     }
     return client;
   }
@@ -308,7 +330,7 @@ export function createAdminApiClient(
       const response = await fetchImpl(ownerApiUrl(baseOrigin, path), {
         body: JSON.stringify(body),
         cache: "no-store",
-        credentials: "omit",
+        credentials: isLanHttpsOrigin(baseOrigin) ? "include" : "omit",
         headers: {
           Accept: "application/json",
           "Content-Type": "application/json",
@@ -346,7 +368,7 @@ export function createAdminApiClient(
       client = null;
       proofKey = null;
     },
-    async completeStepUp(required) {
+    async completeStepUp(required, response = {}) {
       const authenticated = requireClient();
       if (required.required_assurance === "confirmed") {
         const grant = await authenticated.request(
@@ -357,6 +379,23 @@ export function createAdminApiClient(
               idempotency_key: required.idempotency_key,
               prepared_mutation_id: required.prepared_mutation_id,
               response: "confirm",
+            },
+          },
+        );
+        return requireStepUpGrant(grant).step_up_grant_id;
+      }
+      if (required.required_assurance === "pin_verified") {
+        const pin = requireStepUpPin(
+          response.pin ?? (options.stepUpPin === undefined ? undefined : await options.stepUpPin()),
+        );
+        const grant = await authenticated.request(
+          "POST",
+          "/api/v1/auth/step-up/pin",
+          {
+            body: {
+              idempotency_key: required.idempotency_key,
+              pin,
+              prepared_mutation_id: required.prepared_mutation_id,
             },
           },
         );
@@ -394,6 +433,11 @@ export function createAdminApiClient(
         );
         return requireStepUpGrant(grant).step_up_grant_id;
       }
+      if (required.required_assurance === "recovery_verified") {
+        throw new TuntunClientProtocolError(
+          "recovery step-up requires local presence ceremony",
+        );
+      }
       throw new TuntunClientProtocolError("step-up factor is unavailable");
     },
     downloadOneTime(oneTimeToken) {
@@ -421,7 +465,7 @@ export function createAdminApiClient(
           nextProofKey.publicKey,
         ),
       });
-      if (!isLoopbackSessionView(verified)) {
+      if (!isOwnerSessionView(verified)) {
         throw new TuntunClientProtocolError("owner session is invalid");
       }
       proofKey = nextProofKey;
@@ -440,57 +484,7 @@ export function createAdminApiClient(
       return runC15Mutation(requireClient(), request, stepUp);
     },
     read(key) {
-      const authenticated = requireClient();
-      switch (key) {
-        case "access":
-          return authenticated.read("/api/v1/access") as Promise<
-            AdminReadViews[typeof key]
-          >;
-        case "approvals":
-          return authenticated.read("/api/v1/approvals") as Promise<
-            AdminReadViews[typeof key]
-          >;
-        case "audit":
-          return authenticated.read("/api/v1/audit") as Promise<
-            AdminReadViews[typeof key]
-          >;
-        case "backups":
-          return authenticated.read("/api/v1/backups") as Promise<
-            AdminReadViews[typeof key]
-          >;
-        case "budget":
-          return authenticated.read("/api/v1/budget") as Promise<
-            AdminReadViews[typeof key]
-          >;
-        case "memories":
-          return authenticated.read("/api/v1/memories") as Promise<
-            AdminReadViews[typeof key]
-          >;
-        case "offline":
-          return authenticated.read("/api/v1/offline") as Promise<
-            AdminReadViews[typeof key]
-          >;
-        case "overview":
-          return authenticated.read("/api/v1/overview") as Promise<
-            AdminReadViews[typeof key]
-          >;
-        case "privacy":
-          return authenticated.read("/api/v1/privacy") as Promise<
-            AdminReadViews[typeof key]
-          >;
-        case "profiles":
-          return authenticated.read("/api/v1/profiles") as Promise<
-            AdminReadViews[typeof key]
-          >;
-        case "providers":
-          return authenticated.read("/api/v1/providers") as Promise<
-            AdminReadViews[typeof key]
-          >;
-        case "reachy":
-          return authenticated.read("/api/v1/reachy") as Promise<
-            AdminReadViews[typeof key]
-          >;
-      }
+      return readAdminView(requireClient(), key);
     },
     subscribeStatusEvents(onEvent, optionsForStream = {}) {
       const controller = new AbortController();
@@ -498,6 +492,9 @@ export function createAdminApiClient(
       const outerSignal = optionsForStream.signal;
       const stop = () => controller.abort();
       const maxReconnects = normalizeReconnects(optionsForStream.maxReconnects);
+      const seenEventIds: string[] = [];
+      const seenEventIdSet = new Set<string>();
+      let lastEventId: string | null = null;
       outerSignal?.addEventListener("abort", stop, {once: true});
 
       void (async () => {
@@ -508,13 +505,14 @@ export function createAdminApiClient(
             const response = await requireClient().raw(
               "GET",
               "/api/v1/status/events",
+              lastEventId === null ? undefined : {lastEventId},
             );
             if (response.body === null) {
               throw new TuntunClientProtocolError("status stream body is absent");
             }
             await parseBoundedEventStream(response.body, {
               maxEventBytes: 16_384,
-              onMessage(data) {
+              onMessage(data, eventId) {
                 const parsed = parseCanonicalJson(data, {
                   maxBytes: 16_384,
                   maxContainers: 64,
@@ -526,11 +524,23 @@ export function createAdminApiClient(
                     "status event response is invalid",
                   );
                 }
+                if (eventId !== null) {
+                  if (eventId !== parsed.event_id) {
+                    throw new TuntunClientProtocolError(
+                      "status event id does not match event payload",
+                    );
+                  }
+                  if (seenEventIdSet.has(eventId)) {
+                    return;
+                  }
+                }
                 if (!accumulator.accept(parsed)) {
                   optionsForStream.onStale?.("stale_sequence");
                   controller.abort();
                   return;
                 }
+                lastEventId = eventId ?? parsed.event_id;
+                rememberSeenEventId(seenEventIds, seenEventIdSet, lastEventId);
                 onEvent(parsed);
               },
               signal: controller.signal,
@@ -555,6 +565,52 @@ export function createAdminApiClient(
       return stop;
     },
   };
+}
+
+async function readAdminView<Key extends AdminReadKey>(
+  client: TuntunClient,
+  key: Key,
+): Promise<AdminReadViews[Key]> {
+  let value: unknown;
+  switch (key) {
+    case "access":
+      value = await client.read("/api/v1/access");
+      break;
+    case "approvals":
+      value = await client.read("/api/v1/approvals");
+      break;
+    case "audit":
+      value = await client.read("/api/v1/audit");
+      break;
+    case "backups":
+      value = await client.read("/api/v1/backups");
+      break;
+    case "budget":
+      value = await client.read("/api/v1/budget");
+      break;
+    case "memories":
+      value = await client.read("/api/v1/memories");
+      break;
+    case "offline":
+      value = await client.read("/api/v1/offline");
+      break;
+    case "overview":
+      value = await client.read("/api/v1/overview");
+      break;
+    case "privacy":
+      value = await client.read("/api/v1/privacy");
+      break;
+    case "profiles":
+      value = await client.read("/api/v1/profiles");
+      break;
+    case "providers":
+      value = await client.read("/api/v1/providers");
+      break;
+    case "reachy":
+      value = await client.read("/api/v1/reachy");
+      break;
+  }
+  return validateAdminRead(key, value);
 }
 
 function runC15Mutation<Result>(
@@ -708,6 +764,25 @@ function requireStepUpGrant(value: unknown): StepUpGrantView {
   return value;
 }
 
+function requireStepUpPin(value: unknown): string {
+  if (
+    typeof value !== "string" ||
+    value.length < 4 ||
+    value.length > 128 ||
+    hasControlCharacter(value)
+  ) {
+    throw new TuntunClientProtocolError("step-up PIN is invalid");
+  }
+  return value;
+}
+
+function hasControlCharacter(value: string): boolean {
+  return Array.from(value).some((character) => {
+    const codePoint = character.codePointAt(0);
+    return codePoint !== undefined && (codePoint <= 0x1f || codePoint === 0x7f);
+  });
+}
+
 async function withDeadline<T>(
   operation: (signal: AbortSignal) => Promise<T>,
 ): Promise<T> {
@@ -728,6 +803,15 @@ function currentLoopbackOrigin(): string {
     throw new TuntunClientProtocolError("loopback origin is unavailable");
   }
   return origin;
+}
+
+function isLanHttpsOrigin(value: string): boolean {
+  try {
+    const parsed = new URL(value);
+    return parsed.origin === value && parsed.protocol === "https:" && parsed.port !== "";
+  } catch {
+    return false;
+  }
 }
 
 function ownerApiUrl(baseOrigin: string, path: string): string {
@@ -773,6 +857,19 @@ function normalizeReconnects(value: number | undefined): number {
     throw new TuntunClientProtocolError("status reconnect limit is invalid");
   }
   return value;
+}
+
+function rememberSeenEventId(
+  ids: string[],
+  idSet: Set<string>,
+  eventId: string,
+): void {
+  idSet.add(eventId);
+  ids.push(eventId);
+  while (ids.length > 128) {
+    const removed = ids.shift();
+    if (removed !== undefined) idSet.delete(removed);
+  }
 }
 
 function requireResponseMedia(response: Response, expected: string): void {
@@ -905,16 +1002,203 @@ function base64UrlToBytes(value: string): Uint8Array {
   return Uint8Array.from(binary, (character) => character.charCodeAt(0));
 }
 
-function isLoopbackSessionView(value: unknown): value is LoopbackSessionView {
+const privacyEffectIds = new Set([
+  "p1.conversation_capture",
+  "p2.tuntun_home_dispatch",
+  "p3.camera_outcomes",
+  "p4.room_media_display",
+  "p5.private_ai_desktop_robot",
+  "p6.remote_plugin",
+]);
+const privacyEffectStates = new Set([
+  "acknowledged",
+  "authority_revoked",
+  "physically_verified",
+  "stop_requested",
+  "unverified",
+]);
+const privacyStates = new Set([
+  "active",
+  "degraded_local_blocked",
+  "failed_local_authority",
+  "inactive",
+]);
+
+function validateAdminRead<Key extends AdminReadKey>(
+  key: Key,
+  value: unknown,
+): AdminReadViews[Key] {
+  if (!isValidAdminRead(key, value)) {
+    throw new TuntunClientProtocolError(`${key} response is invalid`);
+  }
+  return value as AdminReadViews[Key];
+}
+
+function isValidAdminRead(key: AdminReadKey, value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  switch (key) {
+    case "access":
+      return (
+        hasExactKeys(value, ["access_mode", "lan_https", "updated_at"]) &&
+        (value.access_mode === "loopback" || value.access_mode === "lan_https") &&
+        (value.lan_https === null || isRecord(value.lan_https)) &&
+        typeof value.updated_at === "string"
+      );
+    case "approvals":
+    case "audit":
+    case "backups":
+    case "memories":
+    case "profiles":
+      return hasExactKeys(value, ["items", "next_cursor"]) &&
+        Array.isArray(value.items) &&
+        (value.next_cursor === null || typeof value.next_cursor === "string");
+    case "budget":
+      return (
+        hasExactKeys(value, [
+          "generated_at",
+          "hard_limit_micros_sgd",
+          "month_key",
+          "pricing_state",
+          "projected_micros_sgd",
+          "provider_review_state",
+          "reserved_micros_sgd",
+          "soft_limit_micros_sgd",
+          "spent_micros_sgd",
+          "state",
+          "timezone",
+          "updated_at",
+        ]) &&
+        typeof value.generated_at === "string" &&
+        typeof value.month_key === "string" &&
+        typeof value.pricing_state === "string" &&
+        typeof value.provider_review_state === "string" &&
+        typeof value.state === "string" &&
+        typeof value.timezone === "string" &&
+        typeof value.updated_at === "string" &&
+        Number.isSafeInteger(value.hard_limit_micros_sgd) &&
+        Number.isSafeInteger(value.projected_micros_sgd) &&
+        Number.isSafeInteger(value.reserved_micros_sgd) &&
+        Number.isSafeInteger(value.soft_limit_micros_sgd) &&
+        Number.isSafeInteger(value.spent_micros_sgd)
+      );
+    case "offline":
+      return (
+        hasExactKeys(value, [
+          "offline_asr_available",
+          "prompt_catalog_version",
+          "prompt_tests",
+          "state",
+          "updated_at",
+        ]) &&
+        typeof value.offline_asr_available === "boolean" &&
+        typeof value.prompt_catalog_version === "string" &&
+        Array.isArray(value.prompt_tests) &&
+        typeof value.state === "string" &&
+        typeof value.updated_at === "string"
+      );
+    case "overview":
+      return (
+        hasExactKeys(value, [
+          "active_profile_count",
+          "consent_health",
+          "generated_at",
+          "pending_operation_count",
+          "profile_count",
+        ]) &&
+        Number.isSafeInteger(value.active_profile_count) &&
+        typeof value.consent_health === "string" &&
+        typeof value.generated_at === "string" &&
+        Number.isSafeInteger(value.pending_operation_count) &&
+        Number.isSafeInteger(value.profile_count)
+      );
+    case "privacy":
+      return isPrivacyView(value);
+    case "providers":
+      return hasExactKeys(value, ["providers"]) && Array.isArray(value.providers);
+    case "reachy":
+      return (
+        hasExactKeys(value, [
+          "gesture_tests",
+          "privacy_blocked",
+          "ready",
+          "state",
+          "updated_at",
+        ]) &&
+        Array.isArray(value.gesture_tests) &&
+        typeof value.privacy_blocked === "boolean" &&
+        typeof value.ready === "boolean" &&
+        typeof value.state === "string" &&
+        typeof value.updated_at === "string"
+      );
+  }
+}
+
+function hasExactKeys(
+  value: Record<string, unknown>,
+  expected: readonly string[],
+): boolean {
+  const actual = Object.keys(value).sort();
+  const sortedExpected = [...expected].sort();
+  return (
+    actual.length === sortedExpected.length &&
+    actual.every((key, index) => key === sortedExpected[index])
+  );
+}
+
+function isPrivacyEffectStatusView(value: unknown): boolean {
   if (!isRecord(value)) return false;
   return (
-    value.access_mode === "loopback" &&
-    typeof value.loopback_token === "string" &&
-    typeof value.proof_nonce === "string" &&
-    value.csrf_token === null &&
-    typeof value.idle_expires_at === "string" &&
-    typeof value.absolute_expires_at === "string"
+    hasExactKeys(value, [
+      "acknowledged_at",
+      "authority_revoked_at",
+      "controller",
+      "deadline_at",
+      "effect_id",
+      "physically_verified_at",
+      "privacy_generation",
+      "reason_code",
+      "safe_message_id",
+      "state",
+      "stop_requested_at",
+    ]) &&
+    privacyEffectIds.has(String(value.effect_id)) &&
+    Number.isSafeInteger(value.privacy_generation) &&
+    Number(value.privacy_generation) >= 0 &&
+    privacyEffectStates.has(String(value.state)) &&
+    typeof value.authority_revoked_at === "string" &&
+    (value.stop_requested_at === null || typeof value.stop_requested_at === "string") &&
+    (value.acknowledged_at === null || typeof value.acknowledged_at === "string") &&
+    (value.physically_verified_at === null || typeof value.physically_verified_at === "string") &&
+    (value.deadline_at === null || typeof value.deadline_at === "string") &&
+    typeof value.controller === "string" &&
+    typeof value.reason_code === "string" &&
+    typeof value.safe_message_id === "string"
   );
+}
+
+function isOwnerSessionView(value: unknown): value is LoopbackSessionView {
+  if (!isRecord(value)) return false;
+  if (
+    typeof value.idle_expires_at !== "string" ||
+    typeof value.absolute_expires_at !== "string"
+  ) {
+    return false;
+  }
+  if (value.access_mode === "loopback") {
+    return (
+      typeof value.loopback_token === "string" &&
+      typeof value.proof_nonce === "string" &&
+      value.csrf_token === null
+    );
+  }
+  if (value.access_mode === "lan_https") {
+    return (
+      value.loopback_token === null &&
+      value.proof_nonce === null &&
+      typeof value.csrf_token === "string"
+    );
+  }
+  return false;
 }
 
 function isPasskeyOptionsView(value: unknown): value is PasskeyOptionsView {
@@ -932,10 +1216,23 @@ function isStepUpGrantView(value: unknown): value is StepUpGrantView {
 function isPrivacyView(value: unknown): value is PrivacyView {
   return (
     isRecord(value) &&
-    typeof value.state === "string" &&
+    hasExactKeys(value, [
+      "edge_acknowledged",
+      "local_authority_closed",
+      "missing_acknowledgements",
+      "privacy_effects",
+      "state",
+      "updated_at",
+    ]) &&
+    privacyStates.has(String(value.state)) &&
     typeof value.local_authority_closed === "boolean" &&
     typeof value.edge_acknowledged === "boolean" &&
     Array.isArray(value.missing_acknowledgements) &&
+    Array.isArray(value.privacy_effects) &&
+    value.privacy_effects.every(isPrivacyEffectStatusView) &&
+    (value.state === "active" || value.state === "degraded_local_blocked"
+      ? value.privacy_effects.length > 0
+      : value.privacy_effects.length === 0) &&
     typeof value.updated_at === "string"
   );
 }

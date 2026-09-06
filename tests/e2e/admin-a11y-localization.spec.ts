@@ -1,7 +1,7 @@
 import AxeBuilder from "@axe-core/playwright";
 import {expect, test, type Page} from "@playwright/test";
 
-import {installMockPasskeyLogin} from "./admin-api-fixtures";
+import {installMockPasskeyLogin, mockAdminGet} from "./admin-api-fixtures";
 
 const labels = {
   en: {
@@ -57,31 +57,74 @@ const routes = [
   "system",
 ] as const;
 
-const viewports = [
-  {height: 900, name: "desktop", width: 1280},
-  {height: 844, name: "mobile", width: 390},
+const environments = [
+  {
+    colorScheme: "light",
+    forcedColors: "none",
+    height: 900,
+    name: "desktop-light",
+    reducedMotion: "no-preference",
+    textZoomPercent: 100,
+    width: 1280,
+  },
+  {
+    colorScheme: "dark",
+    forcedColors: "none",
+    height: 900,
+    name: "desktop-dark-reduced-motion",
+    reducedMotion: "reduce",
+    textZoomPercent: 100,
+    width: 1280,
+  },
+  {
+    colorScheme: "light",
+    forcedColors: "active",
+    height: 844,
+    name: "mobile-high-contrast",
+    reducedMotion: "no-preference",
+    textZoomPercent: 100,
+    width: 390,
+  },
+  {
+    colorScheme: "dark",
+    forcedColors: "active",
+    height: 900,
+    name: "minimum-320-zoom200",
+    reducedMotion: "reduce",
+    textZoomPercent: 200,
+    width: 320,
+  },
 ] as const;
 
 for (const locale of ["en", "hi"] as const) {
-  for (const viewport of viewports) {
-    test(`owner console is accessible in ${locale} at ${viewport.name}`, async ({
+  for (const environment of environments) {
+    test(`owner console is accessible in ${locale} at ${environment.name}`, async ({
       page,
     }) => {
-      await page.setViewportSize(viewport);
+      await page.setViewportSize({height: environment.height, width: environment.width});
+      await page.emulateMedia({
+        colorScheme: environment.colorScheme,
+        forcedColors: environment.forcedColors,
+        reducedMotion: environment.reducedMotion,
+      });
       await setBrowserLanguage(page, locale === "hi" ? "hi-IN" : "en-US");
       await installMockPasskeyLogin(page);
       await page.goto("/");
+      await applyTextZoom(page, environment.textZoomPercent);
 
       await expect(page.locator("html")).toHaveAttribute("lang", locale);
       await expect(
         page.getByRole("button", {name: labels[locale].loginButton}),
       ).toBeVisible();
-      await expectNoCriticalAxeViolations(page);
+      await expectNoAxeViolations(page);
 
       await page.getByRole("button", {name: labels[locale].loginButton}).click();
       await expect(
         page.getByRole("heading", {name: labels[locale].ownerHeading}),
       ).toBeVisible();
+      await expect(page.getByRole("searchbox", {name: /Search owner console|मालिक कंसोल खोजें/u})).toBeVisible();
+      await expectNoHorizontalPageOverflow(page);
+      await expectKeyboardNavigationWorks(page, locale);
 
       for (const route of routes) {
         await page.locator(`a[href="#/${route}"]`).click();
@@ -92,11 +135,47 @@ for (const locale of ["en", "hi"] as const) {
             name: labels[locale].routeHeadings[route],
           }),
         ).toBeVisible();
-        await expectNoCriticalAxeViolations(page);
+        await expect(page.getByText(new RegExp(`Help:|सहायता:`, "u"))).toBeVisible();
+        await expectNoHorizontalPageOverflow(page);
+        await expectNoAxeViolations(page);
       }
     });
   }
 }
+
+test("prepared-action dialog traps focus and restores it after Escape", async ({page}) => {
+  await installMockPasskeyLogin(page);
+  await mockAdminGet(page, "/api/v1/backups", {
+    items: [
+      {
+        backup_handle: "backh_v1_backup_0001",
+        chunk_count_band: "few",
+        completed_at: "2026-08-27T09:03:00Z",
+        confirmation_label: "backup-2026-08-27",
+        created_at: "2026-08-27T09:00:00Z",
+        expires_at: "2026-09-26T09:00:00Z",
+        integrity_state: "verified",
+        manifest_hash_hex:
+          "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        size_band: "small",
+        state: "verified",
+      },
+    ],
+    next_cursor: null,
+  });
+  await page.goto("/");
+  await page.getByRole("button", {name: labels.en.loginButton}).click();
+  await page.getByRole("link", {name: "Backups"}).click();
+  await page.getByRole("button", {name: /Restore/u}).focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("dialog", {name: "Confirm restore"})).toBeVisible();
+  await expect(page.getByLabel(/Type/u)).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(page.getByRole("button", {name: "Verify passkey and restore"})).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog", {name: "Confirm restore"})).toHaveCount(0);
+  await expect(page.getByRole("button", {name: /Restore/u})).toBeFocused();
+});
 
 async function setBrowserLanguage(page: Page, language: string): Promise<void> {
   await page.addInitScript((value) => {
@@ -111,11 +190,30 @@ async function setBrowserLanguage(page: Page, language: string): Promise<void> {
   }, language);
 }
 
-async function expectNoCriticalAxeViolations(page: Page): Promise<void> {
+async function applyTextZoom(page: Page, zoomPercent: number): Promise<void> {
+  if (zoomPercent === 100) return;
+  await page.addStyleTag({
+    content: `html { font-size: ${zoomPercent}%; }`,
+  });
+}
+
+async function expectKeyboardNavigationWorks(page: Page, locale: keyof typeof labels): Promise<void> {
+  await page.keyboard.press("Tab");
+  await expect(page.locator(".skip-link")).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(page.getByRole("combobox", {name: /Language|भाषा/u})).toBeFocused();
+  await page.getByRole("searchbox", {name: /Search owner console|मालिक कंसोल खोजें/u}).fill(
+    labels[locale].routeHeadings.privacy,
+  );
+  await expect(page.getByRole("link", {name: labels[locale].routeHeadings.privacy})).toBeVisible();
+}
+
+async function expectNoHorizontalPageOverflow(page: Page): Promise<void> {
+  const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+  expect(overflow).toBeLessThanOrEqual(1);
+}
+
+async function expectNoAxeViolations(page: Page): Promise<void> {
   const result = await new AxeBuilder({page}).analyze();
-  expect(
-    result.violations.filter(
-      ({impact}) => impact === "serious" || impact === "critical",
-    ),
-  ).toHaveLength(0);
+  expect(result.violations).toHaveLength(0);
 }

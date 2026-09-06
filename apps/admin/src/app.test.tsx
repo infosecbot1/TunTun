@@ -340,6 +340,91 @@ describe("App", () => {
     });
   });
 
+  it("routes recovery step-up to a local-presence ceremony instead of a generic completion button", async () => {
+    let emitStatus: ((event: StatusEventView) => void) | null = null;
+    const mutate = vi.fn(async (_request, stepUp) => {
+      await stepUp({
+        code: "step_up_required",
+        display_text: "Restore backup backup-2026-08-27.",
+        idempotency_key: "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588b",
+        prepared_mutation_id: "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588c",
+        required_assurance: "recovery_verified",
+      });
+      return {state: "accepted"};
+    }) as unknown as AdminClient["mutate"];
+    const client: AdminClient = {
+      isAuthenticated: vi.fn(() => true),
+      mutate,
+      read: neverRead(),
+      subscribeStatusEvents: vi.fn((onEvent) => {
+        emitStatus = onEvent;
+        return () => {};
+      }),
+    };
+
+    render(
+      <App
+        adminClient={client}
+        initialManagementViews={pendingApprovalViews()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("link", {name: "Approvals"}));
+    act(() => {
+      emitStatus?.({
+        event_id: "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588b",
+        kind: "overview_changed",
+        occurred_at: "2026-08-27T09:00:00Z",
+        profile_class: null,
+        profile_id: null,
+        sequence: 1,
+        summary: "Authority fresh",
+      });
+    });
+    fireEvent.click(screen.getByRole("button", {name: "Approve"}));
+
+    expect(
+      await screen.findByRole("dialog", {name: "Local recovery required"}),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("button", {name: "Verify recovery and continue"}),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText("Recovery cannot be completed in this browser modal.")).toBeVisible();
+  });
+
+  it("renders the required authenticated global shell context and search affordance", () => {
+    const client: AdminClient = {
+      isAuthenticated: vi.fn(() => true),
+      read: neverRead(),
+    };
+
+    render(
+      <App
+        adminClient={client}
+        initialManagementViews={pendingApprovalViews()}
+      />,
+    );
+
+    const context = screen.getByLabelText("Global owner console context");
+    expect(within(context).getByText("Environment")).toBeVisible();
+    expect(within(context).getByText("Local beta")).toBeVisible();
+    expect(within(context).getByText("Route")).toBeVisible();
+    expect(within(context).getByText("Home")).toBeVisible();
+    expect(within(context).getByText("Session")).toBeVisible();
+    expect(within(context).getByText("active")).toBeVisible();
+    expect(within(context).getByText("Route origin")).toBeVisible();
+    expect(within(context).getByText("localhost")).toBeVisible();
+    expect(within(context).getByText("Attention")).toBeVisible();
+    expect(within(context).getByText("1")).toBeVisible();
+    expect(
+      within(context).getByRole("button", {name: "Feature manifest and freshness"}),
+    ).toBeVisible();
+    expect(
+      within(context).getByRole("searchbox", {name: "Search owner console"}),
+    ).toBeVisible();
+    expect(screen.getByText("Help: Home shows family-safe posture only.")).toBeVisible();
+  });
+
   it("wires provider review and enablement through prepared mutations", async () => {
     let emitStatus: ((event: StatusEventView) => void) | null = null;
     const mutate = vi.fn().mockResolvedValue({state: "accepted"});
@@ -497,6 +582,130 @@ describe("App", () => {
     expect(screen.queryByTestId("memory-content-commitment")).not.toBeInTheDocument();
     expect(screen.queryByTestId("memory-source-provenance")).not.toBeInTheDocument();
     expect(screen.queryByTestId("memory-audience-detail")).not.toBeInTheDocument();
+  });
+
+  it("renders independent privacy effect statuses and fails closed without them", () => {
+    const privacyWithEffects = {
+      edge_acknowledged: false,
+      local_authority_closed: true,
+      missing_acknowledgements: ["reachy"],
+      privacy_effects: [
+        {
+          acknowledged_at: "2026-08-27T09:00:02Z",
+          authority_revoked_at: "2026-08-27T09:00:00Z",
+          controller: "reachy_core",
+          deadline_at: "2026-08-27T09:00:01Z",
+          effect_id: "p1.conversation_capture",
+          physically_verified_at: "2026-08-27T09:00:03Z",
+          privacy_generation: 42,
+          reason_code: "privacy_shield",
+          safe_message_id: "privacy.effect.conversation_capture",
+          state: "physically_verified",
+          stop_requested_at: "2026-08-27T09:00:00Z",
+        },
+        {
+          acknowledged_at: null,
+          authority_revoked_at: "2026-08-27T09:00:00Z",
+          controller: "camera_outcomes",
+          deadline_at: "2026-08-27T09:00:05Z",
+          effect_id: "p3.camera_outcomes",
+          physically_verified_at: null,
+          privacy_generation: 42,
+          reason_code: "privacy_timeout",
+          safe_message_id: "privacy.effect.camera_outcomes",
+          state: "unverified",
+          stop_requested_at: "2026-08-27T09:00:00Z",
+        },
+      ],
+      state: "degraded_local_blocked",
+      updated_at: "2026-08-27T09:00:03Z",
+    } as unknown as ManagementViews["privacy"];
+    const access = {
+      access_mode: "loopback",
+      lan_https: null,
+      updated_at: "2026-08-27T09:00:00Z",
+    } satisfies ManagementViews["access"];
+
+    render(
+      <App
+        initialManagementViews={{
+          access,
+          privacy: privacyWithEffects,
+        }}
+      />,
+    );
+    fireEvent.click(screen.getByRole("link", {name: "Privacy & access"}));
+
+    expect(screen.getByText("Conversation capture")).toBeVisible();
+    expect(screen.getByText("physically verified")).toBeVisible();
+    expect(screen.getByText("Camera outcomes")).toBeVisible();
+    expect(screen.getByText("unverified")).toBeVisible();
+    expect(screen.queryByText("new cloud egress blocked by local authority")).not.toBeInTheDocument();
+
+    cleanup();
+    render(
+      <App
+        initialManagementViews={{
+          access,
+          privacy: {
+            edge_acknowledged: true,
+            local_authority_closed: true,
+            missing_acknowledgements: [],
+            state: "active",
+            updated_at: "2026-08-27T09:00:03Z",
+          } as unknown as ManagementViews["privacy"],
+        }}
+      />,
+    );
+    fireEvent.click(screen.getByRole("link", {name: "Privacy & access"}));
+    expect(
+      screen.getByText("Privacy effects unavailable - Core did not provide independent status."),
+    ).toBeVisible();
+    expect(screen.queryByText("new cloud egress blocked by local authority")).not.toBeInTheDocument();
+  });
+
+  it("moves focus into dialogs and restores the opener on Escape", async () => {
+    window.history.replaceState(null, "", "/#/backups");
+    render(
+      <App
+        initialManagementViews={{
+          backups: {
+            items: [
+              {
+                backup_handle: "backh_v1_backup_0001",
+                chunk_count_band: "few",
+                completed_at: "2026-08-27T09:03:00Z",
+                confirmation_label: "backup-2026-08-27",
+                created_at: "2026-08-27T09:00:00Z",
+                expires_at: "2026-09-26T09:00:00Z",
+                integrity_state: "verified",
+                manifest_hash_hex:
+                  "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                size_band: "small",
+                state: "verified",
+              },
+            ],
+            next_cursor: null,
+          },
+        }}
+      />,
+    );
+    await screen.findByRole("heading", {name: "Backups"});
+    const opener = screen.getByRole("button", {name: "Restore backup-2026-08-27"});
+    opener.focus();
+
+    fireEvent.click(opener);
+
+    const dialog = await screen.findByRole("dialog", {name: "Confirm restore"});
+    const restoreInput = within(dialog).getByLabelText("Type backup-2026-08-27");
+    await waitFor(() => {
+      expect(restoreInput).toHaveFocus();
+    });
+    fireEvent.keyDown(restoreInput, {key: "Escape"});
+    await waitFor(() => {
+      expect(dialog).not.toBeInTheDocument();
+      expect(opener).toHaveFocus();
+    });
   });
 
   it("does not render synthetic records when production has no API data", async () => {

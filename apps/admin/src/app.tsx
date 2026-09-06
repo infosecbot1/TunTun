@@ -1,4 +1,12 @@
-import {useEffect, useMemo, useRef, useState} from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+  type MutableRefObject,
+} from "react";
 
 import {
   adminReadPaths,
@@ -229,12 +237,25 @@ export function App({
   >(null);
   const [restoreConfirmation, setRestoreConfirmation] = useState("");
   const [pendingStepUp, setPendingStepUp] = useState<PendingStepUp | null>(null);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [stepUpPinDraft, setStepUpPinDraft] = useState("");
   const [authorityValidUntilMs, setAuthorityValidUntilMs] = useState<number | null>(null);
   const pendingStepUpRef = useRef<PendingStepUp | null>(null);
+  const restoreOpenerRef = useRef<HTMLElement | null>(null);
+  const stepUpOpenerRef = useRef<HTMLElement | null>(null);
   const authenticated = adminClient.isAuthenticated?.() ?? false;
   const connected = snapshot !== null || authenticated;
   const statusMessage =
     statusNotice.kind === "raw" ? statusNotice.text : t(statusNotice.key);
+  const routeLabel = t(routes.find((item) => item.id === route)?.labelKey ?? "route.home");
+  const filteredRoutes = useMemo(() => {
+    const normalized = searchQuery.trim().toLocaleLowerCase(locale);
+    if (normalized.length === 0) return routes;
+    const matched = routes.filter((item) =>
+      t(item.labelKey).toLocaleLowerCase(locale).includes(normalized),
+    );
+    return matched.length === 0 ? routes : matched;
+  }, [locale, searchQuery, t]);
   const apiPrivacy = management.privacy.data;
   const privacyShieldActive =
     (apiPrivacy !== null && privacyAuthorityRevoked(apiPrivacy)) ||
@@ -251,6 +272,8 @@ export function App({
     pendingStepUp === null &&
     authorityValidUntilMs !== null &&
     authorityValidUntilMs > Date.now();
+  const attentionCount = countAttentionItems(management);
+  const routeOrigin = classifyRouteOrigin();
 
   useEffect(() => {
     const abortController = new AbortController();
@@ -302,8 +325,8 @@ export function App({
         setAuthorityValidUntilMs(Date.now() + (adminClient.authorityFreshMs?.() ?? 60_000));
         setStatusNotice({kind: "raw", text: event.summary});
       },
-      {
-        maxReconnects: 0,
+        {
+        maxReconnects: 3,
         onStale: () => {
           setAuthorityValidUntilMs(null);
           setStatusNotice({kind: "message", key: "status.authorityUnavailable"});
@@ -408,6 +431,8 @@ export function App({
   ): Promise<string> {
     return new Promise((resolve, reject) => {
       const next = {action, reject, required, resolve};
+      stepUpOpenerRef.current = activeElementOrNull();
+      setStepUpPinDraft("");
       pendingStepUpRef.current = next;
       setPendingStepUp(next);
     });
@@ -418,6 +443,7 @@ export function App({
     pendingStepUpRef.current = null;
     setPendingStepUp(null);
     setStatusNotice({kind: "message", key: "status.preparedCancelled"});
+    restoreFocusLater(stepUpOpenerRef);
   }
 
   function completeStepUpDialog() {
@@ -425,18 +451,36 @@ export function App({
     if (current === null || adminClient.completeStepUp === undefined) return;
     setStatusNotice({kind: "message", key: "status.stepUpChecking"});
     void adminClient
-      .completeStepUp(current.required)
+      .completeStepUp(current.required, {pin: stepUpPinDraft})
       .then((grantId) => {
         current.resolve(grantId);
         pendingStepUpRef.current = null;
         setPendingStepUp(null);
+        setStepUpPinDraft("");
+        restoreFocusLater(stepUpOpenerRef);
       })
       .catch(() => {
         current.reject(new Error("step-up failed"));
         pendingStepUpRef.current = null;
         setPendingStepUp(null);
+        setStepUpPinDraft("");
+        restoreFocusLater(stepUpOpenerRef);
         setStatusNotice({kind: "message", key: "status.stepUpFailed"});
       });
+  }
+
+  function closeRestoreDialog() {
+    setRestoreTarget(null);
+    restoreFocusLater(restoreOpenerRef);
+  }
+
+  function selectRoute(
+    event: ReactMouseEvent<HTMLAnchorElement>,
+    nextRoute: RouteId,
+  ) {
+    event.preventDefault();
+    window.history.pushState(null, "", `#/${nextRoute}`);
+    setRoute(nextRoute);
   }
 
   return (
@@ -464,13 +508,13 @@ export function App({
         )}
 
         <nav className="route-list" aria-label={t("nav.label")}>
-          {routes.map((item) => (
+          {filteredRoutes.map((item) => (
             <a
               key={item.id}
               className="route-button"
               href={`#/${item.id}`}
               aria-current={route === item.id ? "page" : undefined}
-              onClick={() => setRoute(item.id)}
+              onClick={(event) => selectRoute(event, item.id)}
             >
               {t(item.labelKey)}
             </a>
@@ -487,6 +531,23 @@ export function App({
       </aside>
 
       <main className="owner-workspace" id="owner-workspace" tabIndex={-1}>
+        <GlobalShellContext
+          attentionCount={attentionCount}
+          helpText={t(routeHelpKey(route))}
+          routeLabel={routeLabel}
+          routeOrigin={routeOrigin}
+          searchQuery={searchQuery}
+          sessionActive={authenticated}
+          shieldActive={privacyShieldActive}
+          t={t}
+          onFeatureManifest={() =>
+            setStatusNotice({
+              kind: "message",
+              key: "status.featureManifestUnavailable",
+            })
+          }
+          onSearchChange={setSearchQuery}
+        />
         <p className="connection-status" role="status" aria-live="polite">
           {statusMessage}
         </p>
@@ -577,10 +638,11 @@ export function App({
             restoreTarget={restoreTarget}
             onConfirmationChange={setRestoreConfirmation}
             onOpenRestore={(backup) => {
+              restoreOpenerRef.current = activeElementOrNull();
               setRestoreTarget(backup);
               setRestoreConfirmation("");
             }}
-            onCloseRestore={() => setRestoreTarget(null)}
+            onCloseRestore={closeRestoreDialog}
             t={t}
           />
         )}
@@ -597,9 +659,11 @@ export function App({
         {pendingStepUp !== null && (
           <StepUpDialog
             pending={pendingStepUp}
+            pinValue={stepUpPinDraft}
             canComplete={adminClient.completeStepUp !== undefined}
             onCancel={() => closeStepUpDialog("step-up cancelled")}
             onComplete={completeStepUpDialog}
+            onPinChange={setStepUpPinDraft}
             t={t}
           />
         )}
@@ -611,6 +675,167 @@ export function App({
 function routeFromHash(): RouteId | null {
   const candidate = window.location.hash.replace(/^#\/?/, "");
   return routes.some(({id}) => id === candidate) ? (candidate as RouteId) : null;
+}
+
+function GlobalShellContext({
+  attentionCount,
+  helpText,
+  onFeatureManifest,
+  onSearchChange,
+  routeLabel,
+  routeOrigin,
+  searchQuery,
+  sessionActive,
+  shieldActive,
+  t,
+}: {
+  attentionCount: number;
+  helpText: string;
+  onFeatureManifest: () => void;
+  onSearchChange: (value: string) => void;
+  routeLabel: string;
+  routeOrigin: string;
+  searchQuery: string;
+  sessionActive: boolean;
+  shieldActive: boolean;
+  t: Translate;
+}) {
+  return (
+    <section className="global-shell-context" aria-label={t("shell.contextLabel")}>
+      <div className="context-grid">
+        <div>
+          <span>{t("shell.environment")}</span>
+          <strong>{t("brand.beta")}</strong>
+        </div>
+        <div>
+          <span>{t("shell.route")}</span>
+          <strong>{routeLabel}</strong>
+        </div>
+        <div>
+          <span>{t("shell.session")}</span>
+          <strong>{sessionActive ? t("shell.sessionActive") : t("shell.sessionInactive")}</strong>
+        </div>
+        <div>
+          <span>{t("shell.routeOrigin")}</span>
+          <strong>{routeOrigin}</strong>
+        </div>
+        <div>
+          <span>{t("shell.attention")}</span>
+          <strong>{attentionCount}</strong>
+        </div>
+        <div>
+          <span>{t("shell.shield")}</span>
+          <strong>{shieldActive ? t("privacy.shieldActive") : t("privacy.shieldInactive")}</strong>
+        </div>
+      </div>
+      <div className="context-actions">
+        <button type="button" onClick={onFeatureManifest}>
+          {t("shell.featureManifest")}
+        </button>
+        <label className="context-search">
+          <span>{t("shell.search")}</span>
+          <input
+            type="search"
+            value={searchQuery}
+            onChange={(event) => onSearchChange(event.currentTarget.value)}
+          />
+        </label>
+      </div>
+      <p className="context-help">{t("shell.help", {text: helpText})}</p>
+    </section>
+  );
+}
+
+function routeHelpKey(route: RouteId): MessageKey {
+  switch (route) {
+    case "home":
+      return "help.home";
+    case "family":
+      return "help.family";
+    case "approvals":
+      return "help.approvals";
+    case "people-identity":
+      return "help.peopleIdentity";
+    case "memory":
+      return "help.memory";
+    case "ai-budget":
+      return "help.aiBudget";
+    case "reachy-offline":
+      return "help.reachyOffline";
+    case "privacy":
+      return "help.privacy";
+    case "privacy-access":
+      return "help.privacyAccess";
+    case "backups":
+      return "help.backups";
+    case "audit":
+      return "help.audit";
+    case "system":
+      return "help.system";
+  }
+}
+
+function countAttentionItems(management: ManagementState): number {
+  const approvals = management.approvals;
+  if (approvals.status !== "ready" || approvals.data === null) return 0;
+  return approvals.data.items.filter((item) => item.state === "pending").length;
+}
+
+function classifyRouteOrigin(): string {
+  const hostname = window.location.hostname.toLocaleLowerCase();
+  if (hostname === "" || hostname === "localhost" || hostname === "127.0.0.1") {
+    return "localhost";
+  }
+  if (
+    hostname.endsWith(".local") ||
+    hostname.endsWith(".lan") ||
+    /^10\.|^192\.168\.|^172\.(1[6-9]|2\d|3[01])\./u.test(hostname)
+  ) {
+    return "paired LAN";
+  }
+  return "unverified origin";
+}
+
+function activeElementOrNull(): HTMLElement | null {
+  return document.activeElement instanceof HTMLElement ? document.activeElement : null;
+}
+
+function restoreFocusLater(ref: MutableRefObject<HTMLElement | null>): void {
+  const target = ref.current;
+  ref.current = null;
+  if (target === null) return;
+  window.setTimeout(() => target.focus(), 0);
+}
+
+function handleDialogKeyDown(
+  event: ReactKeyboardEvent<HTMLElement>,
+  onEscape: () => void,
+): void {
+  if (event.key === "Escape") {
+    event.preventDefault();
+    event.stopPropagation();
+    onEscape();
+    return;
+  }
+  if (event.key !== "Tab") return;
+  const focusable = Array.from(
+    event.currentTarget.querySelectorAll<HTMLElement>(
+      'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    ),
+  ).filter((element) => !element.hasAttribute("aria-hidden"));
+  if (focusable.length === 0) {
+    event.preventDefault();
+    return;
+  }
+  const first = focusable[0];
+  const last = focusable.at(-1) ?? first;
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    first.focus();
+  }
 }
 
 function buildPlaneFacts(
@@ -1488,6 +1713,26 @@ function BackupsView({
   onConfirmationChange: (value: string) => void;
   t: Translate;
 }) {
+  const restoreInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (restoreTarget !== null) {
+      restoreInputRef.current?.focus();
+    }
+  }, [restoreTarget]);
+
+  useEffect(() => {
+    if (restoreTarget === null) return undefined;
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onCloseRestore();
+      }
+    };
+    document.addEventListener("keydown", handleEscape, true);
+    return () => document.removeEventListener("keydown", handleEscape, true);
+  }, [onCloseRestore, restoreTarget]);
+
   return (
     <section className="owner-page">
       <div className="page-kicker">{t("backups.kicker")}</div>
@@ -1569,6 +1814,8 @@ function BackupsView({
           aria-labelledby="restore-dialog-title"
           aria-modal="true"
           className="modal-panel"
+          onKeyDownCapture={(event) => handleDialogKeyDown(event, onCloseRestore)}
+          onKeyDown={(event) => handleDialogKeyDown(event, onCloseRestore)}
           role="dialog"
         >
           <h3 id="restore-dialog-title">{t("backups.confirmRestore")}</h3>
@@ -1577,6 +1824,7 @@ function BackupsView({
           </label>
           <input
             id="restore-confirmation"
+            ref={restoreInputRef}
             value={restoreConfirmation}
             onChange={(event) => onConfirmationChange(event.currentTarget.value)}
           />
@@ -1714,26 +1962,51 @@ function StepUpDialog({
   canComplete,
   onCancel,
   onComplete,
+  onPinChange,
   pending,
+  pinValue,
   t,
 }: {
   canComplete: boolean;
   onCancel: () => void;
   onComplete: () => void;
+  onPinChange: (value: string) => void;
   pending: PendingStepUp;
+  pinValue: string;
   t: Translate;
 }) {
+  const primaryRef = useRef<HTMLButtonElement | null>(null);
+  const pinRef = useRef<HTMLInputElement | null>(null);
+  const recoveryOnly = pending.required.required_assurance === "recovery_verified";
+  const pinRequired = pending.required.required_assurance === "pin_verified";
+  const completeDisabled = !canComplete || (pinRequired && pinValue.length < 4);
+
+  useEffect(() => {
+    if (pinRequired) {
+      pinRef.current?.focus();
+      return;
+    }
+    primaryRef.current?.focus();
+  }, [pending, pinRequired]);
+
   return (
     <div
       aria-describedby="step-up-summary"
       aria-labelledby="step-up-title"
       aria-modal="true"
       className="modal-panel"
+      onKeyDownCapture={(event) => handleDialogKeyDown(event, onCancel)}
+      onKeyDown={(event) => handleDialogKeyDown(event, onCancel)}
       role="dialog"
     >
       <p className="eyebrow">{pending.action}</p>
-      <h3 id="step-up-title">{t("stepup.preparedAction")}</h3>
+      <h3 id="step-up-title">
+        {recoveryOnly ? t("stepup.localRecoveryTitle") : t("stepup.preparedAction")}
+      </h3>
       <p id="step-up-summary">{pending.required.display_text}</p>
+      {recoveryOnly && (
+        <p className="unavailable-state">{t("stepup.localRecoveryBody")}</p>
+      )}
       <dl className="detail-grid">
         <div>
           <dt>
@@ -1748,11 +2021,32 @@ function StepUpDialog({
           <dd>{pending.required.required_assurance}</dd>
         </div>
       </dl>
+      {pinRequired && (
+        <label className="pin-step-up" htmlFor="step-up-pin">
+          {t("stepup.pinLabel")}
+          <input
+            autoComplete="one-time-code"
+            id="step-up-pin"
+            inputMode="numeric"
+            ref={pinRef}
+            type="password"
+            value={pinValue}
+            onChange={(event) => onPinChange(event.currentTarget.value)}
+          />
+        </label>
+      )}
       <div className="action-row">
-        <button type="button" disabled={!canComplete} onClick={onComplete}>
-          {stepUpButtonLabel(pending.required, t)}
-        </button>
-        <button type="button" onClick={onCancel}>
+        {!recoveryOnly && (
+          <button
+            ref={primaryRef}
+            type="button"
+            disabled={completeDisabled}
+            onClick={onComplete}
+          >
+            {stepUpButtonLabel(pending.required, t)}
+          </button>
+        )}
+        <button ref={recoveryOnly ? primaryRef : undefined} type="button" onClick={onCancel}>
           {t("stepup.cancel")}
         </button>
       </div>
@@ -1799,43 +2093,25 @@ function privacyPlaneRows(
   locale: Locale,
   t: Translate,
 ): Array<{label: string; value: string}> {
-  const authorityRevoked = privacyAuthorityRevoked(privacy);
-  const missing = new Set(privacy.missing_acknowledgements);
+  const privacyWithOptionalEffects = privacy as ApiPrivacyView & {
+    privacy_effects?: unknown;
+  };
+  const effects = Array.isArray(privacyWithOptionalEffects.privacy_effects)
+    ? privacy.privacy_effects
+    : [];
+  if (effects.length === 0) {
+    return [
+      {
+        label: t("privacyAccess.effectsUnavailable"),
+        value: t("privacyAccess.failClosed"),
+      },
+    ];
+  }
   return [
-    {
-      label: t("privacyAccess.planeMicrophone"),
-      value: authorityRevoked
-        ? t("privacyAccess.valueMicrophoneBlocked")
-        : t("privacyAccess.valueNotBlocked"),
-    },
-    {
-      label: t("privacyAccess.planeCamera"),
-      value: missing.has("reachy")
-        ? t("privacyAccess.valueCameraUnverified")
-        : authorityRevoked
-          ? t("privacyAccess.valueCameraBlocked")
-          : t("privacyAccess.valueNotBlocked"),
-    },
-    {
-      label: t("privacyAccess.planeCloud"),
-      value: authorityRevoked
-        ? t("privacyAccess.valueCloudBlocked")
-        : t("privacyAccess.valueNotBlocked"),
-    },
-    {
-      label: t("privacyAccess.edge"),
-      value: privacy.edge_acknowledged
-        ? t("privacyAccess.edgeAcknowledged")
-        : t("privacyAccess.edgeUnacknowledged"),
-    },
-    {
-      label: t("privacyAccess.planeRetention"),
-      value: t("privacyAccess.valueRetention"),
-    },
-    {
-      label: t("privacyAccess.planeRecorder"),
-      value: t("privacyAccess.valueRecorder"),
-    },
+    ...effects.map((effect) => ({
+      label: privacyEffectLabel(effect.effect_id, t),
+      value: privacyEffectStateLabel(effect.state, t),
+    })),
     {
       label: t("privacyAccess.planeRemote"),
       value: access.access_mode,
@@ -1849,6 +2125,38 @@ function privacyPlaneRows(
       value: formatTimestamp(locale, privacy.updated_at),
     },
   ];
+}
+
+function privacyEffectLabel(effectId: ApiPrivacyView["privacy_effects"][number]["effect_id"], t: Translate): string {
+  switch (effectId) {
+    case "p1.conversation_capture":
+      return t("privacyEffect.p1");
+    case "p2.tuntun_home_dispatch":
+      return t("privacyEffect.p2");
+    case "p3.camera_outcomes":
+      return t("privacyEffect.p3");
+    case "p4.room_media_display":
+      return t("privacyEffect.p4");
+    case "p5.private_ai_desktop_robot":
+      return t("privacyEffect.p5");
+    case "p6.remote_plugin":
+      return t("privacyEffect.p6");
+  }
+}
+
+function privacyEffectStateLabel(effectState: ApiPrivacyView["privacy_effects"][number]["state"], t: Translate): string {
+  switch (effectState) {
+    case "authority_revoked":
+      return t("privacyEffect.stateAuthorityRevoked");
+    case "stop_requested":
+      return t("privacyEffect.stateStopRequested");
+    case "acknowledged":
+      return t("privacyEffect.stateAcknowledged");
+    case "physically_verified":
+      return t("privacyEffect.statePhysicallyVerified");
+    case "unverified":
+      return t("privacyEffect.stateUnverified");
+  }
 }
 
 function SystemView({connected, t}: {connected: boolean; t: Translate}) {

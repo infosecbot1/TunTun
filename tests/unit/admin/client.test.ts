@@ -108,13 +108,35 @@ function loopbackRequest(
 }
 
 function jsonResponse(status: number, value: unknown, nextNonce: string): Response {
-  return new Response(JSON.stringify(value), {
+  return new Response(canonicalJson(value), {
     status,
     headers: {
       "Content-Type": "application/json",
       "DPoP-Nonce": nextNonce,
     },
   });
+}
+
+function canonicalJson(value: unknown): string {
+  if (
+    value === null ||
+    typeof value === "boolean" ||
+    typeof value === "number" ||
+    typeof value === "string"
+  ) {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
+  }
+  if (typeof value === "object" && value !== null) {
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`)
+      .join(",")}}`;
+  }
+  throw new TypeError("test fixture must be JSON");
 }
 
 function noContentResponse(nextNonce: string): Response {
@@ -271,7 +293,7 @@ describe("TuntunClient", () => {
     const fetchMock = vi
       .spyOn(globalThis, "fetch")
       .mockResolvedValue(jsonResponse(200, {status: "ok"}, secondNonce));
-    const forgedRequest = loopbackRequest({
+    const forgedCredentialRequest = loopbackRequest({
       method: "GET",
       url: `${baseOrigin}/api/v1/overview`,
       headers: {
@@ -281,6 +303,26 @@ describe("TuntunClient", () => {
       },
       body: new Uint8Array(),
       credentials: "include",
+      redirect: "error",
+      cache: "no-store",
+      referrerPolicy: "no-referrer",
+    });
+
+    await expect(
+      browserLoopbackTransport(baseOrigin)(forgedCredentialRequest),
+    ).rejects.toThrow("transport credentials are invalid");
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    const forgedRequest = loopbackRequest({
+      method: "GET",
+      url: `${baseOrigin}/api/v1/overview`,
+      headers: {
+        Accept: "application/json",
+        Authorization: `Tuntun ${token}`,
+        DPoP: "proof.signature",
+      },
+      body: new Uint8Array(),
+      credentials: "omit",
       redirect: "follow",
       cache: "default",
       referrerPolicy: "unsafe-url",

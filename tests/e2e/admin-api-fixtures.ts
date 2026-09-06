@@ -21,7 +21,7 @@ export async function mockAdminGet(
       return;
     }
     await route.fulfill({
-      body: JSON.stringify(body),
+      body: canonicalJson(body),
       contentType: "application/json",
       headers: {"Cache-Control": "no-store", ...freshDpopNonceHeaders()},
       status: 200,
@@ -42,7 +42,7 @@ export async function mockAdminMutation(
       return;
     }
     await route.fulfill({
-      body: JSON.stringify(body),
+      body: canonicalJson(body),
       contentType: "application/json",
       headers: {"Cache-Control": "no-store", ...freshDpopNonceHeaders()},
       status,
@@ -74,7 +74,7 @@ export async function installMockPasskeyLogin(page: Page): Promise<void> {
   });
   await page.route("**/api/v1/auth/login/passkey/options", async (route) => {
     await route.fulfill({
-      body: JSON.stringify({
+      body: canonicalJson({
         expires_at: "2026-08-27T09:05:00Z",
         public_key_options_json_b64: base64Url(
           JSON.stringify({
@@ -98,7 +98,7 @@ export async function installMockPasskeyLogin(page: Page): Promise<void> {
     );
     expect(typeof body.proof_public_key_p256_jwk_b64).toBe("string");
     await route.fulfill({
-      body: JSON.stringify({
+      body: canonicalJson({
         absolute_expires_at: "2026-08-27T10:00:00Z",
         access_mode: "loopback",
         csrf_token: null,
@@ -123,7 +123,7 @@ export async function installMockPasskeyLogin(page: Page): Promise<void> {
     expect(headers.authorization).toBe(`Tuntun ${mockLoopbackToken}`);
     expect(headers.dpop).toBeTruthy();
     await route.fulfill({
-      body: `data: ${JSON.stringify({
+      body: `data: ${canonicalJson({
         event_id: "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588b",
         kind: "overview_changed",
         occurred_at: "2026-08-27T09:00:00Z",
@@ -154,4 +154,26 @@ function base64Url(value: string): string {
     .replaceAll("+", "-")
     .replaceAll("/", "_")
     .replace(/=+$/u, "");
+}
+
+function canonicalJson(value: unknown): string {
+  if (
+    value === null ||
+    typeof value === "boolean" ||
+    typeof value === "number" ||
+    typeof value === "string"
+  ) {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
+  }
+  if (typeof value === "object" && value !== null) {
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`)
+      .join(",")}}`;
+  }
+  throw new TypeError("test fixture must be JSON");
 }

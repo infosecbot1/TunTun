@@ -10386,6 +10386,48 @@ export interface components {
             /** Step Up Grant Id */
             step_up_grant_id: string | null;
         };
+        /** PrivacyEffectStatusView */
+        "tuntun_core.api.operational_dtos.PrivacyEffectStatusView": {
+            effect_id: components["schemas"]["tuntun_core.api.operational_dtos.PrivacyEffectStatusView"]["$defs"]["PrivacyEffectId"];
+            /** Privacy Generation */
+            privacy_generation: number;
+            state: components["schemas"]["tuntun_core.api.operational_dtos.PrivacyEffectStatusView"]["$defs"]["PrivacyEffectState"];
+            /**
+             * Authority Revoked At
+             * Format: date-time
+             */
+            authority_revoked_at: string;
+            /**
+             * Stop Requested At
+             * @default null
+             */
+            stop_requested_at: string | null;
+            /**
+             * Acknowledged At
+             * @default null
+             */
+            acknowledged_at: string | null;
+            /**
+             * Physically Verified At
+             * @default null
+             */
+            physically_verified_at: string | null;
+            /**
+             * Deadline At
+             * @default null
+             */
+            deadline_at: string | null;
+            controller: components["schemas"]["tuntun_core.api.operational_dtos.PrivacyEffectStatusView"]["$defs"]["DisplayText"];
+            reason_code: components["schemas"]["tuntun_core.api.operational_dtos.PrivacyEffectStatusView"]["$defs"]["DisplayText"];
+            safe_message_id: components["schemas"]["tuntun_core.api.operational_dtos.PrivacyEffectStatusView"]["$defs"]["DisplayText"];
+            $defs: {
+                DisplayText: string;
+                /** @enum {string} */
+                PrivacyEffectId: "p1.conversation_capture" | "p2.tuntun_home_dispatch" | "p3.camera_outcomes" | "p4.room_media_display" | "p5.private_ai_desktop_robot" | "p6.remote_plugin";
+                /** @enum {string} */
+                PrivacyEffectState: "authority_revoked" | "stop_requested" | "acknowledged" | "physically_verified" | "unverified";
+            };
+        };
         /** PrivacyView */
         "tuntun_core.api.operational_dtos.PrivacyView": {
             state: components["schemas"]["tuntun_core.api.operational_dtos.PrivacyView"]["$defs"]["PrivacyShieldState"];
@@ -10399,13 +10441,58 @@ export interface components {
              */
             missing_acknowledgements: components["schemas"]["tuntun_core.api.operational_dtos.PrivacyView"]["$defs"]["PrivacyAcknowledgementComponent"][];
             /**
+             * Privacy Effects
+             * @default []
+             */
+            privacy_effects: components["schemas"]["tuntun_core.api.operational_dtos.PrivacyView"]["$defs"]["PrivacyEffectStatusView"][];
+            /**
              * Updated At
              * Format: date-time
              */
             updated_at: string;
             $defs: {
+                DisplayText: string;
                 /** @enum {string} */
                 PrivacyAcknowledgementComponent: "reachy" | "stt" | "llm" | "tts" | "outputs" | "graph" | "ephemeral" | "identity_buffers" | "admin_cache";
+                /** @enum {string} */
+                PrivacyEffectId: "p1.conversation_capture" | "p2.tuntun_home_dispatch" | "p3.camera_outcomes" | "p4.room_media_display" | "p5.private_ai_desktop_robot" | "p6.remote_plugin";
+                /** @enum {string} */
+                PrivacyEffectState: "authority_revoked" | "stop_requested" | "acknowledged" | "physically_verified" | "unverified";
+                /** PrivacyEffectStatusView */
+                PrivacyEffectStatusView: {
+                    effect_id: components["schemas"]["tuntun_core.api.operational_dtos.PrivacyView"]["$defs"]["PrivacyEffectId"];
+                    /** Privacy Generation */
+                    privacy_generation: number;
+                    state: components["schemas"]["tuntun_core.api.operational_dtos.PrivacyView"]["$defs"]["PrivacyEffectState"];
+                    /**
+                     * Authority Revoked At
+                     * Format: date-time
+                     */
+                    authority_revoked_at: string;
+                    /**
+                     * Stop Requested At
+                     * @default null
+                     */
+                    stop_requested_at: string | null;
+                    /**
+                     * Acknowledged At
+                     * @default null
+                     */
+                    acknowledged_at: string | null;
+                    /**
+                     * Physically Verified At
+                     * @default null
+                     */
+                    physically_verified_at: string | null;
+                    /**
+                     * Deadline At
+                     * @default null
+                     */
+                    deadline_at: string | null;
+                    controller: components["schemas"]["tuntun_core.api.operational_dtos.PrivacyView"]["$defs"]["DisplayText"];
+                    reason_code: components["schemas"]["tuntun_core.api.operational_dtos.PrivacyView"]["$defs"]["DisplayText"];
+                    safe_message_id: components["schemas"]["tuntun_core.api.operational_dtos.PrivacyView"]["$defs"]["DisplayText"];
+                };
                 /** @enum {string} */
                 PrivacyShieldState: "inactive" | "active" | "degraded_local_blocked" | "failed_local_authority";
             };
