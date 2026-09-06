@@ -3,8 +3,8 @@ from __future__ import annotations
 import sqlalchemy as sa
 from alembic import op
 
-revision = "0010_managed_backups"
-down_revision = "0009_lifecycle_action_results"
+revision = "0011_managed_backups"
+down_revision = "0010_production_webauthn"
 branch_labels = None
 depends_on = None
 

@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 from alembic import command
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from sqlalchemy import Column, Integer, MetaData, Table, create_engine, event, inspect, text
 from sqlcipher3 import dbapi2 as sqlcipher3  # type: ignore[import-untyped]
 from tuntun_core.adapters.sqlcipher import connection as connection_module
@@ -260,6 +261,18 @@ def _config(path: Path, key: bytes = KEY) -> Config:
     config.attributes["sqlcipher_path"] = path
     config.attributes["sqlcipher_key"] = key
     return config
+
+
+def test_release_migration_graph_has_single_backup_head_after_webauthn(
+    tmp_path: Path,
+) -> None:
+    config = _config(_private_path(tmp_path, "single-head.db"))
+    script = ScriptDirectory.from_config(config)
+
+    assert script.get_heads() == ["0011_managed_backups"]
+    assert script.get_revision("0011_managed_backups").down_revision == (
+        "0010_production_webauthn"
+    )
 
 
 def _non_sqlite_tables(db: sqlcipher3.Connection) -> set[str]:
@@ -1187,7 +1200,7 @@ def test_downgrade_ddl_is_atomic_when_revision_fails(
     assert _non_sqlite_tables(db) == EXPECTED_HEAD_TABLES
     assert _triggers(db) == EXPECTED_TRIGGERS
     assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
-        ("0010_managed_backups",)
+        ("0011_managed_backups",)
     ]
     db.close()
 
@@ -1264,7 +1277,7 @@ def test_enrollment_template_binding_columns_are_migrated(
     assert "enrollment_session_id" in reupgraded_template_columns
     assert "synthetic_template_id" in reupgraded_enrollment_columns
     assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
-        ("0010_managed_backups",)
+        ("0011_managed_backups",)
     ]
     db.close()
 
@@ -1626,12 +1639,12 @@ def test_0009_adds_proposal_keyed_lifecycle_action_result_rows(
         db.close()
 
 
-def test_0010_adds_durable_managed_backup_state_and_restore_journals(
+def test_0011_adds_durable_managed_backup_state_and_restore_journals(
     tmp_path: Path,
 ) -> None:
     path = _private_path(tmp_path, "managed-backups.db")
     config = _config(path)
-    command.upgrade(config, "0010_managed_backups")
+    command.upgrade(config, "0011_managed_backups")
     db = open_sqlcipher(path, KEY)
     try:
         assert _non_sqlite_tables(db) >= BACKUP_TABLES
@@ -1667,19 +1680,19 @@ def test_0010_adds_durable_managed_backup_state_and_restore_journals(
             assert expected in managed_schema
         assert "length(journal_json) BETWEEN 2 AND 65536" in journal_schema
         assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
-            ("0010_managed_backups",)
+            ("0011_managed_backups",)
         ]
     finally:
         db.close()
 
-    command.downgrade(config, "0009_lifecycle_action_results")
+    command.downgrade(config, "0010_production_webauthn")
     db = open_sqlcipher(path, KEY)
     try:
         remaining = _non_sqlite_tables(db)
         assert not (remaining & BACKUP_TABLES)
-        assert "lifecycle_action_results" in remaining
+        assert "webauthn_credentials" in remaining
         assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
-            ("0009_lifecycle_action_results",)
+            ("0010_production_webauthn",)
         ]
     finally:
         db.close()

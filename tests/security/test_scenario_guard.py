@@ -1383,7 +1383,7 @@ with Path(os.environ["TUNTUN_UV_LOG"]).open("a", encoding="utf-8") as handle:
     assert ('"privacy_post_response_jobs", "privacy_post_response_component_jobs"') in makefile
     assert "0008_prepared_mutations" in makefile
     assert "0009_lifecycle_action_results" in makefile
-    assert "0010_managed_backups" in makefile
+    assert "0011_managed_backups" in makefile
     assert '"lifecycle_action_results" in lifecycle_tables' in makefile
     assert '"managed_backups" in lifecycle_tables' in makefile
     assert '"backup_restore_journals" in lifecycle_tables' in makefile
@@ -1423,8 +1423,8 @@ with Path(os.environ["TUNTUN_UV_LOG"]).open("a", encoding="utf-8") as handle:
     assert force_include["migrations/versions/0009_lifecycle_action_results.py"] == (
         "tuntun_core/_migration_assets/migrations/versions/0009_lifecycle_action_results.py"
     )
-    assert force_include["migrations/versions/0010_managed_backups.py"] == (
-        "tuntun_core/_migration_assets/migrations/versions/0010_managed_backups.py"
+    assert force_include["migrations/versions/0011_managed_backups.py"] == (
+        "tuntun_core/_migration_assets/migrations/versions/0011_managed_backups.py"
     )
     assert all("policies/default.yaml" not in source for source in force_include)
 

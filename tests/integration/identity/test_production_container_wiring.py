@@ -270,7 +270,7 @@ def _ensure_lifecycle_action_result_schema(
             migration_0009.op = Operations(context)  # type: ignore[attr-defined]
             migration_0009.upgrade()
         migration_0010 = importlib.import_module(
-            "apps.core.migrations.versions.0010_managed_backups"
+            "apps.core.migrations.versions.0011_managed_backups"
         )
         migration_0010.op = Operations(context)  # type: ignore[attr-defined]
         migration_0010.upgrade()

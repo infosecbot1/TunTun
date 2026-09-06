@@ -337,7 +337,7 @@ async def test_sql_managed_backup_catalog_persists_lifecycle_and_idempotency(
     migrated_sqlcipher_engine,
     tmp_path: Path,
 ) -> None:
-    migration = importlib.import_module("apps.core.migrations.versions.0010_managed_backups")
+    migration = importlib.import_module("apps.core.migrations.versions.0011_managed_backups")
     with migrated_sqlcipher_engine.engine.begin() as connection:
         migration.op = Operations(MigrationContext.configure(connection))  # type: ignore[attr-defined]
         migration.upgrade()
