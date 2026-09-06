@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import subprocess
 from contextlib import suppress
@@ -312,6 +313,185 @@ def test_native_bootstrap_cannot_execute_python_from_ambient_path(tmp_path: Path
 
     assert result.returncode != 0
     assert not sentinel.exists()
+
+
+def test_registered_native_bootstrap_rejects_unverified_runtime_before_python_exec(
+    tmp_path: Path,
+) -> None:
+    candidate = tmp_path / "candidate"
+    runtime_bin = candidate / "preflight-runtime/bin"
+    runtime_bin.mkdir(parents=True)
+    (candidate / "security").mkdir()
+    (candidate / "release-manifest.json").write_bytes(
+        b'{"candidate_commit":"1111111111111111111111111111111111111111",'
+        b'"candidate_tree":"2222222222222222222222222222222222222222",'
+        b'"candidate_version":"0.1.0-beta.1",'
+        b'"preflight_runtime_manifest_sha256":"4444444444444444444444444444444444444444444444444444444444444444",'
+        b'"preflight_runtime_tar_sha256":"5555555555555555555555555555555555555555555555555555555555555555",'
+        b'"release_tag":"v0.1.0-beta.1",'
+        b'"schema_version":"tuntun.release-candidate.manifest.v1",'
+        b'"source_policy_sha256":"3333333333333333333333333333333333333333333333333333333333333333"}'
+    )
+    (candidate / "security/phase1-preflight-source-policy-v1.json").write_text("untrusted")
+    (candidate / "preflight-runtime-manifest.json").write_text("untrusted")
+    (candidate / "preflight-runtime.tar").write_bytes(b"untrusted")
+    sentinel = tmp_path / "candidate-python-ran"
+    runtime_python = runtime_bin / "python3.12"
+    runtime_python.write_text(f"#!/bin/sh\ntouch {sentinel}\nexit 0\n")
+    runtime_python.chmod(0o755)
+    kit = tmp_path / "kit"
+    kit.mkdir()
+    owner_files = []
+    for name in ("authorization.json", "owner-trust.json", "owner-presence.json"):
+        path = kit / name
+        path.write_text("{}")
+        path.chmod(0o600)
+        owner_files.append(path)
+    output = tmp_path / "preflight-bootstrap"
+    subprocess.run(
+        (
+            "cc",
+            "-O2",
+            "-g0",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "native/preflight-bootstrap/main.c",
+            "-o",
+            str(output),
+        ),
+        check=True,
+        capture_output=True,
+    )
+
+    result = subprocess.run(
+        (str(output), str(candidate), *(str(path) for path in owner_files)),
+        env={"LANG": "C", "LC_ALL": "C", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 70
+    assert not sentinel.exists()
+
+
+def test_registered_native_bootstrap_rejects_runtime_python_digest_mismatch_before_exec(
+    tmp_path: Path,
+) -> None:
+    candidate = tmp_path / "candidate"
+    runtime_bin = candidate / "preflight-runtime/bin"
+    runtime_bin.mkdir(parents=True)
+    (candidate / "security").mkdir()
+    source_policy = b'{"schema_version":"source-policy-test"}'
+    runtime_tar = b"trusted runtime tar bytes"
+    expected_python_sha256 = hashlib.sha256(b"trusted python").hexdigest()
+    runtime_manifest = (
+        b'{"python_sha256":"'
+        + expected_python_sha256.encode("ascii")
+        + b'","schema_version":"1.0"}'
+    )
+    (candidate / "security/phase1-preflight-source-policy-v1.json").write_bytes(source_policy)
+    (candidate / "preflight-runtime-manifest.json").write_bytes(runtime_manifest)
+    (candidate / "preflight-runtime.tar").write_bytes(runtime_tar)
+    (candidate / "release-manifest.json").write_bytes(
+        b'{"candidate_commit":"1111111111111111111111111111111111111111",'
+        b'"candidate_tree":"2222222222222222222222222222222222222222",'
+        b'"candidate_version":"0.1.0-beta.1",'
+        b'"preflight_runtime_manifest_sha256":"'
+        + hashlib.sha256(runtime_manifest).hexdigest().encode("ascii")
+        + b'",'
+        b'"preflight_runtime_tar_sha256":"'
+        + hashlib.sha256(runtime_tar).hexdigest().encode("ascii")
+        + b'",'
+        b'"release_tag":"v0.1.0-beta.1",'
+        b'"schema_version":"tuntun.release-candidate.manifest.v1",'
+        b'"source_policy_sha256":"'
+        + hashlib.sha256(source_policy).hexdigest().encode("ascii")
+        + b'"}'
+    )
+    sentinel = tmp_path / "candidate-python-ran"
+    runtime_python = runtime_bin / "python3.12"
+    runtime_python.write_text(f"#!/bin/sh\ntouch {sentinel}\nexit 0\n")
+    runtime_python.chmod(0o755)
+    kit = tmp_path / "kit"
+    kit.mkdir()
+    owner_files = []
+    for name in ("authorization.json", "owner-trust.json", "owner-presence.json"):
+        path = kit / name
+        path.write_text("{}")
+        path.chmod(0o600)
+        owner_files.append(path)
+    output = tmp_path / "preflight-bootstrap"
+    subprocess.run(
+        (
+            "cc",
+            "-O2",
+            "-g0",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "native/preflight-bootstrap/main.c",
+            "-o",
+            str(output),
+        ),
+        check=True,
+        capture_output=True,
+    )
+
+    result = subprocess.run(
+        (str(output), str(candidate), *(str(path) for path in owner_files)),
+        env={"LANG": "C", "LC_ALL": "C", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 70
+    assert not sentinel.exists()
+
+
+def test_production_bootstrap_openers_are_concrete_boundary_objects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    observed: list[tuple[tuple[str, ...], dict[str, str]]] = []
+
+    class Completed:
+        returncode = 0
+        stdout = "arm64\n"
+        stderr = ""
+
+    def run(
+        argv: tuple[str, ...],
+        *,
+        capture_output: bool,
+        env: dict[str, str],
+        text: bool,
+        timeout: int,
+        check: bool,
+    ) -> Completed:
+        assert capture_output is True
+        assert text is True
+        assert timeout == 30
+        assert check is False
+        observed.append((argv, env))
+        return Completed()
+
+    monkeypatch.setattr(native_bootstrap.subprocess, "run", run)
+
+    runner = native_bootstrap.open_production_clean_bootstrap_runner()
+    result = runner.run(("uname", "-m"))
+    authority = native_bootstrap.open_production_external_owner_authority()
+
+    assert result.returncode == 0
+    assert observed == [
+        (
+            ("/usr/bin/uname", "-m"),
+            {"LANG": "C", "LC_ALL": "C", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"},
+        )
+    ]
+    assert runner.run(("tuntunctl", "system", "architecture", "--json")).returncode == 78
+    assert callable(authority.open_bound_credential)
 
 
 def test_descriptor_context_requires_real_runner_and_external_owner_authority(

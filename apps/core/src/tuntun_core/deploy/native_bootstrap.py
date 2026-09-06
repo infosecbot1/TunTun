@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import subprocess
 import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
@@ -26,6 +27,15 @@ RELEASE_MANIFEST_NAME = "release-manifest.json"
 RELEASE_CANDIDATE_VERSION = "0.1.0-beta.1"
 RELEASE_TAG = "v0.1.0-beta.1"
 _ACTIVE_CONTEXTS: list[NativeBootstrapContext] = []
+_CLOSED_BOOTSTRAP_ENV = {"LANG": "C", "LC_ALL": "C", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
+_CLEAN_BOOTSTRAP_COMMANDS = {
+    "uname": "/usr/bin/uname",
+    "fdesetup": "/usr/bin/fdesetup",
+    "security": "/usr/bin/security",
+    "route": "/sbin/route",
+    "ipconfig": "/usr/sbin/ipconfig",
+    "lsof": "/usr/sbin/lsof",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -450,12 +460,55 @@ class _TestOnlyCleanBootstrapRunner:
             return command_result(78, "", "")
 
 
+class _ProductionCleanBootstrapRunner:
+    def run(self, argv: tuple[str, ...]) -> object:
+        from tuntun_core.deploy.trusted_commands import CommandResult
+
+        if type(argv) is not tuple or not argv or argv[0] not in _CLEAN_BOOTSTRAP_COMMANDS:
+            return CommandResult(78, "", "")
+        try:
+            result = subprocess.run(
+                (_CLEAN_BOOTSTRAP_COMMANDS[argv[0]], *argv[1:]),
+                capture_output=True,
+                env=_CLOSED_BOOTSTRAP_ENV,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        except Exception:
+            return CommandResult(78, "", "")
+        return CommandResult(result.returncode, result.stdout, result.stderr)
+
+
+class _ProductionExternalTargetSigner:
+    def __init__(self, owner_trust: object) -> None:
+        self._owner_trust = owner_trust
+
+    def public_key_der(self) -> bytes:
+        public_key = getattr(self._owner_trust, "target_public_key_der", None)
+        if type(public_key) is not bytes:
+            raise RuntimeError("trusted bootstrap unavailable")
+        return public_key
+
+    def sign(self, _payload: bytes) -> bytes:
+        raise RuntimeError("trusted bootstrap unavailable")
+
+
+class _ProductionExternalOwnerAuthority:
+    def open_bound_credential(self, owner_trust: object) -> object:
+        from tuntun_core.deploy.bootstrap_preflight import ExternalHardwareBootstrapTargetKeySampler
+
+        return ExternalHardwareBootstrapTargetKeySampler(
+            _ProductionExternalTargetSigner(owner_trust)
+        )
+
+
 def open_production_clean_bootstrap_runner() -> object:
-    raise RuntimeError("trusted bootstrap unavailable")
+    return _ProductionCleanBootstrapRunner()
 
 
 def open_production_external_owner_authority() -> object:
-    raise RuntimeError("trusted bootstrap unavailable")
+    return _ProductionExternalOwnerAuthority()
 
 
 def claim_verified_candidate_context(candidate_dir: Path) -> NativeBootstrapContext:

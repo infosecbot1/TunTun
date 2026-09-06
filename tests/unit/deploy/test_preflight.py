@@ -197,6 +197,18 @@ def test_upgrade_invokes_every_release_qualification_check() -> None:
         "filevault",
         "keychain_available",
         "resolved_interface",
+        "candidate_git_identity",
+        "runtime_toolchain_inventory",
+        "lockfile_inventory",
+        "config_schema_migration_model_evidence",
+        "secret_inventory",
+        "storage_permissions",
+        "free_space",
+        "firewall_readiness",
+        "provider_account_readiness",
+        "reachy_readiness",
+        "admin_static_readiness",
+        "download_privacy_readiness",
         "database_key",
         "owner_paths",
         "launchd_core_limit",
@@ -206,6 +218,54 @@ def test_upgrade_invokes_every_release_qualification_check() -> None:
         "provider_drain",
     }
     assert ("tuntunctl", "providers", "drain", "--timeout-seconds", "30", "--json") in runner.calls
+
+
+@pytest.mark.parametrize("mode", ("verify-installed", "upgrade", "repair"))
+def test_installed_modes_require_complete_packaging_receipts(mode: str) -> None:
+    runner = Runner()
+    report = run_installed_preflight(mode, Path("/Users/test"), runner, False, APPROVAL)
+
+    required_checks = {
+        "candidate_git_identity",
+        "runtime_toolchain_inventory",
+        "lockfile_inventory",
+        "config_schema_migration_model_evidence",
+        "secret_inventory",
+        "storage_permissions",
+        "database_key",
+        "free_space",
+        "firewall_readiness",
+        "provider_account_readiness",
+        "reachy_readiness",
+        "admin_static_readiness",
+        "download_privacy_readiness",
+    }
+    assert report.ok
+    assert required_checks.issubset({check.check_id for check in report.checks})
+    assert report.candidate_commit == CANDIDATE_COMMIT
+    assert report.candidate_tree == CANDIDATE_TREE
+    assert ("tuntunctl", "storage", "installed-preflight", "--json") in runner.calls
+    assert ("tuntunctl", "storage", "clean-preflight", "--json") not in runner.calls
+
+
+def test_missing_candidate_source_receipt_blocks_installed_preflight() -> None:
+    class MissingSource(Runner):
+        def run(self, argv: tuple[str, ...]) -> CommandResult:
+            if argv == ("tuntunctl", "source", "candidate", "--json"):
+                return CommandResult(1, "", "")
+            return super().run(argv)
+
+    report = run_installed_preflight(
+        "verify-installed",
+        Path("/Users/test"),
+        MissingSource(),
+        False,
+        APPROVAL,
+    )
+
+    assert not report.ok
+    check = next(item for item in report.checks if item.check_id == "candidate_git_identity")
+    assert check.reason == "candidate_source_unclaimed"
 
 
 def test_clean_install_runs_host_checks_without_assuming_initialized_state(tmp_path: Path) -> None:
@@ -291,20 +351,39 @@ def test_verify_installed_does_not_run_upgrade_or_clean_install_checks() -> None
         APPROVAL,
     )
 
-    assert report.ok
+    assert not report.ok
     assert {check.check_id for check in report.checks} == {
         "trusted_owner_target",
         "architecture",
         "filevault",
         "keychain_available",
         "resolved_interface",
+        "candidate_git_identity",
+        "runtime_toolchain_inventory",
+        "lockfile_inventory",
+        "config_schema_migration_model_evidence",
+        "secret_inventory",
+        "storage_permissions",
         "database_key",
+        "free_space",
+        "firewall_readiness",
+        "provider_account_readiness",
+        "reachy_readiness",
+        "admin_static_readiness",
+        "download_privacy_readiness",
         "owner_paths",
         "launchd_core_limit",
         "crash_diagnostics",
         "listeners",
     }
-    forbidden = {"source", "toolchain", "network", "privacy", "providers"}
+    assert (
+        next(item for item in report.checks if item.check_id == "provider_account_readiness").passed
+        is False
+    )
+    assert (
+        next(item for item in report.checks if item.check_id == "reachy_readiness").passed is False
+    )
+    forbidden = {"clean-preflight", "privacy", "providers"}
     assert all(not forbidden.intersection(call) for call in runner.calls)
 
 

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
 import platform
+import stat
 import tarfile
 from hashlib import sha256
 from importlib import resources
@@ -49,6 +51,7 @@ def test_two_builds_are_identical_and_materialized_runtime_is_descriptor_checked
         first.runtime_tar,
         first.runtime_manifest,
         destination_parent=tmp_path / "runtime-parent",
+        _allow_unprivileged_for_tests=True,
     )
     registry = TrustedCommandRegistry.open(
         first.expected_closure,
@@ -91,6 +94,39 @@ def test_runtime_python_executable_is_not_a_host_shebang_launcher(tmp_path: Path
         python_bytes = extracted.read(2)
 
     assert python_bytes != b"#!"
+
+
+def test_production_materialization_requires_root_owned_non_writable_runtime(
+    tmp_path: Path,
+) -> None:
+    built = build_preflight_runtime(_input(), tmp_path / "build")
+
+    if os.geteuid() != 0:
+        with pytest.raises(RuntimeError, match="^trusted runtime unavailable$"):
+            materialize_verified_runtime(
+                built.runtime_tar,
+                built.runtime_manifest,
+                destination_parent=tmp_path / "runtime-parent",
+            )
+        return
+
+    runtime = materialize_verified_runtime(
+        built.runtime_tar,
+        built.runtime_manifest,
+        destination_parent=tmp_path / "runtime-parent",
+    )
+    runtime_root = os.stat(runtime.root, follow_symlinks=False)
+    manifest = os.stat(runtime.manifest, follow_symlinks=False)
+    python = os.stat(runtime.root / runtime.manifest_model.python_executable_path)
+
+    assert runtime_root.st_uid == 0
+    assert manifest.st_uid == 0
+    assert python.st_uid == 0
+    assert stat.S_IMODE(runtime_root.st_mode) == 0o555
+    assert stat.S_IMODE(manifest.st_mode) == 0o444
+    assert not os.access(runtime.root, os.W_OK, effective_ids=True)
+    with pytest.raises(OSError):
+        (runtime.root / "write-sentinel").write_bytes(b"blocked")
 
 
 def test_linked_library_walker_records_recursive_non_system_dependencies(
@@ -182,6 +218,7 @@ def test_runtime_mutations_fail_before_spawn(tmp_path: Path, mutation: str) -> N
             built.runtime_tar,
             built.runtime_manifest,
             destination_parent=tmp_path / "runtime-parent",
+            _allow_unprivileged_for_tests=True,
         )
 
 
@@ -201,6 +238,7 @@ def test_runtime_file_drift_after_materialization_rejects_registry_open(
         built.runtime_tar,
         built.runtime_manifest,
         destination_parent=tmp_path / "runtime-parent",
+        _allow_unprivileged_for_tests=True,
     )
     manifest = runtime.manifest_model
     selected = runtime.root / str(getattr(manifest, path_attr))
@@ -224,6 +262,7 @@ def test_native_module_drift_after_materialization_rejects_registry_open(
         built.runtime_tar,
         built.runtime_manifest,
         destination_parent=tmp_path / "runtime-parent",
+        _allow_unprivileged_for_tests=True,
     )
     selected = runtime.root / runtime.manifest_model.native_modules[0].path
     selected.chmod(0o644)
@@ -250,6 +289,7 @@ def test_runtime_tar_size_is_bounded_before_tar_header_parsing(
             built.runtime_tar,
             built.runtime_manifest,
             destination_parent=tmp_path / "runtime-parent",
+            _allow_unprivileged_for_tests=True,
         )
 
 

@@ -483,6 +483,13 @@ def run_installed_preflight(
     checks: list[Check] = []
     interface, base_checks = _base_host_checks(runner, expected_machine)
     checks.extend(base_checks)
+    candidate_check, candidate_commit, candidate_tree = _candidate_git_identity(runner)
+    checks.append(candidate_check)
+    checks.extend(_toolchain_checks(runner))
+    checks.append(_config_check(runner))
+    checks.append(_secret_check(runner))
+    checks.extend(_storage_checks(runner, "installed"))
+    checks.extend(_network_readiness_checks(runner))
     roots = [
         home / path
         for path in (
@@ -501,18 +508,6 @@ def run_installed_preflight(
             for path in roots
         ),
         "owner_paths_unclaimed",
-    )
-    checks.append(
-        _probe(
-            "database_key",
-            lambda: bool(
-                required(
-                    runner,
-                    ("security", "find-generic-password", "-s", "tuntun.database", "-a", "root-v1"),
-                )
-            ),
-            "database_key_unclaimed",
-        )
     )
     checks.append(owner_root_check)
     plist = home / "Library/LaunchAgents/com.tuntun.core.plist"
@@ -613,8 +608,8 @@ def run_installed_preflight(
     return _build_report(
         mode=mode,
         checks=checks,
-        candidate_commit=None,
-        candidate_tree=None,
+        candidate_commit=candidate_commit,
+        candidate_tree=candidate_tree,
         source_policy_sha256=approval.source_policy_sha256,
         authority_kind="installed",
     )
