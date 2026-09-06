@@ -3,7 +3,10 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from scripts.collect_release_evidence import REQUIRED_PREFIXES
+from scripts.release_command_specs import (
+    REQUIRED_RELEASE_COMMAND_SPECS,
+    release_command_spec_by_name,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -41,7 +44,38 @@ def test_checked_in_security_targets_execute_every_required_release_gate() -> No
         )
     )
 
-    for required in REQUIRED_PREFIXES:
-        assert required in security_targets
+    for spec in REQUIRED_RELEASE_COMMAND_SPECS:
+        assert f"scripts/release_command_specs.py run {spec.name}" in security_targets
     assert "scripts/scan_network_surface.py" in security_targets
     assert "uv run pytest tests/property" in security_targets
+
+
+def test_release_command_specs_pin_exact_argv_and_output_bindings() -> None:
+    specs = release_command_spec_by_name()
+
+    assert specs["bandit"].argv == (
+        "uv",
+        "run",
+        "bandit",
+        "-r",
+        "apps",
+        "packages",
+        "scripts",
+        "tests",
+    )
+    assert specs["semgrep"].argv == ("uv", "run", "semgrep", "scan", "--config", "auto", "--error")
+    assert specs["cyclonedx-py"].argv == (
+        "uv",
+        "run",
+        "cyclonedx-py",
+        "environment",
+        "--output-file",
+        "dist/release-candidate/security/python-sbom.cdx.json",
+    )
+    assert specs["cyclonedx-py"].output_paths == (
+        "dist/release-candidate/security/python-sbom.cdx.json",
+    )
+    assert specs["pnpm-licenses"].argv == ("pnpm", "licenses", "list", "--json")
+    assert specs["pnpm-licenses"].stdout_path == (
+        "dist/release-candidate/security/npm-licenses.json"
+    )

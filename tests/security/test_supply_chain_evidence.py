@@ -9,10 +9,10 @@ import pytest
 
 import scripts.evidence as evidence
 from scripts.collect_release_evidence import (
-    REQUIRED_PREFIXES,
     REQUIRED_REACHY_ARTIFACT_ROLES,
     collect,
 )
+from scripts.release_command_specs import REQUIRED_RELEASE_COMMAND_SPECS
 from scripts.verify_release_evidence import (
     check_license_policy,
     check_tool_versions,
@@ -48,8 +48,8 @@ def _collect_security_evidence(tmp_path: Path):
 def test_every_required_tool_consumes_qualified_bytes_without_rebuild(tmp_path) -> None:
     candidate, _keys, runner, _qualification, envelope = _collect_security_evidence(tmp_path)
 
-    calls = tuple(" ".join(call) for call in runner.calls)
-    assert all(any(call.startswith(prefix) for call in calls) for prefix in REQUIRED_PREFIXES)
+    calls = tuple(runner.calls)
+    assert all(spec.argv in calls for spec in REQUIRED_RELEASE_COMMAND_SPECS)
     assert envelope.payload["history_scan"]["scope"] == "all_reachable_history"
     assert envelope.payload["reproducibility"] == {
         "build_count": 2,
@@ -164,14 +164,14 @@ def test_verify_signed_payload_rejects_symlinked_envelope_input(tmp_path) -> Non
         )
 
 
-def test_ceremony_verify_cli_checks_signed_security_evidence_semantics(tmp_path) -> None:
+def test_ceremony_verify_cli_requires_complete_subordinate_security_bundle(tmp_path) -> None:
     from scripts.verify_release_evidence import main as verify_release_evidence
 
     candidate, _keys, _runner, qualification, envelope = _collect_security_evidence(tmp_path)
     envelope_path = tmp_path / "security-evidence.json"
     envelope_path.write_bytes(evidence.canonical(envelope.model_dump(mode="json")))
 
-    assert (
+    with pytest.raises(ValueError, match="complete subordinate release evidence bundle"):
         verify_release_evidence(
             (
                 str(envelope_path),
@@ -189,6 +189,74 @@ def test_ceremony_verify_cli_checks_signed_security_evidence_semantics(tmp_path)
                 candidate.commit,
                 "--qualification-manifest-sha256",
                 evidence.signed_envelope_sha256(qualification),
+            )
+        )
+
+
+def test_ceremony_verify_cli_accepts_complete_subordinate_security_bundle(tmp_path) -> None:
+    from scripts.verify_release_evidence import main as verify_release_evidence
+
+    receipts, qualification, security = _security_envelope_for_target_receipts(tmp_path)
+    paths: dict[str, Path] = {}
+    for name, envelope in {
+        "security": security,
+        "qualification": qualification,
+        "target_commissioning": receipts.commissioning,
+        "target_runtime": receipts.receipts["target_runtime"],
+        "lan_scan": receipts.receipts["lan_scan"],
+        "outer_scan": receipts.receipts["outer_scan"],
+        "request_target_runtime": receipts.requests["target_runtime"],
+        "request_lan_scan": receipts.requests["lan_scan"],
+        "request_outer_scan": receipts.requests["outer_scan"],
+    }.items():
+        path = tmp_path / f"{name}.json"
+        path.write_bytes(evidence.canonical(envelope.model_dump(mode="json")))
+        paths[name] = path
+    target_facts = tmp_path / "target-fact-hashes.json"
+    target_facts.write_bytes(evidence.canonical(dict(receipts.candidate.fact_hashes)))
+
+    assert (
+        verify_release_evidence(
+            (
+                str(paths["security"]),
+                "--schema",
+                "security/schemas/security-evidence-v1.schema.json",
+                "--signer-registry",
+                str(tmp_path / "evidence-signers-v1.json"),
+                "--signer-registry-schema",
+                "security/schemas/evidence-signers-v1.schema.json",
+                "--expected-purpose",
+                "security",
+                "--version",
+                receipts.candidate.version,
+                "--commit",
+                receipts.candidate.commit,
+                "--qualification-manifest-sha256",
+                evidence.signed_envelope_sha256(qualification),
+                "--qualification-envelope",
+                str(paths["qualification"]),
+                "--target-commissioning-envelope",
+                str(paths["target_commissioning"]),
+                "--target-runtime-envelope",
+                str(paths["target_runtime"]),
+                "--lan-scan-envelope",
+                str(paths["lan_scan"]),
+                "--outer-scan-envelope",
+                str(paths["outer_scan"]),
+                "--request-target-runtime-envelope",
+                str(paths["request_target_runtime"]),
+                "--request-lan-scan-envelope",
+                str(paths["request_lan_scan"]),
+                "--request-outer-scan-envelope",
+                str(paths["request_outer_scan"]),
+                "--target-fact-hashes",
+                str(target_facts),
+                "--expected-config-sha256",
+                receipts.runner.config_sha256(),
+                "--installed-artifact-sha256",
+                receipts.candidate.installed_artifact_sha256,
+                "--verification-monotonic-ns",
+                str(receipts.verification_monotonic_ns),
             )
         )
         == 0
@@ -306,7 +374,7 @@ def test_tool_version_policy_declares_every_required_release_gate() -> None:
     policy = json.loads(Path("security/tool-versions-v1.json").read_text(encoding="utf-8"))
     declared_commands = {record["command"] for record in policy["tools"].values()}
 
-    assert set(REQUIRED_PREFIXES) <= declared_commands
+    assert {spec.command for spec in REQUIRED_RELEASE_COMMAND_SPECS} <= declared_commands
 
 
 def test_tool_version_policy_rejects_missing_required_release_gate(tmp_path) -> None:
@@ -315,7 +383,7 @@ def test_tool_version_policy_rejects_missing_required_release_gate(tmp_path) -> 
     path = tmp_path / "tool-versions-v1.json"
     path.write_text(json.dumps(policy), encoding="utf-8")
 
-    with pytest.raises(ValueError, match="release tool command missing: uv run semgrep"):
+    with pytest.raises(ValueError, match="release tool command missing: uv run semgrep scan"):
         check_tool_versions(path)
 
 

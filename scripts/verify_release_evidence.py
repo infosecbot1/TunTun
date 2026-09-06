@@ -20,7 +20,6 @@ from scripts.collect_release_evidence import (  # noqa: E402
     COLLECTION_ROLES,
     MAX_OBSERVATION_NS,
     MAX_RTT_NS,
-    REQUIRED_PREFIXES,
     CollectionBracket,
     verify_target_receipts,
 )
@@ -36,6 +35,7 @@ from scripts.evidence import (  # noqa: E402
     signed_envelope_sha256,
 )
 from scripts.qualify_release_artifacts import QUALIFIED_DISTRIBUTABLE_ROLES  # noqa: E402
+from scripts.release_command_specs import REQUIRED_RELEASE_COMMAND_SPECS  # noqa: E402
 
 REQUIRED_SCHEMA_FILES = frozenset(
     {
@@ -186,9 +186,9 @@ def check_tool_versions(path: Path) -> None:
         if command in commands:
             raise ValueError(f"duplicate release tool command: {command}")
         commands[command] = name
-    for required in REQUIRED_PREFIXES:
-        if required not in commands:
-            raise ValueError(f"release tool command missing: {required}")
+    for spec in REQUIRED_RELEASE_COMMAND_SPECS:
+        if spec.command not in commands:
+            raise ValueError(f"release tool command missing: {spec.command}")
 
 
 def check_license_policy(path: Path) -> None:
@@ -697,9 +697,7 @@ def _add_bundle_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def _build_ceremony_verify_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="Verify a signed Tuntun release evidence envelope"
-    )
+    parser = argparse.ArgumentParser(description="Verify a signed Tuntun release evidence envelope")
     parser.add_argument("envelope", type=Path)
     parser.add_argument("--schema", type=Path, required=True)
     parser.add_argument("--signer-registry", type=Path, required=True)
@@ -718,9 +716,11 @@ def _verify_from_arguments(arguments: Any, *, command: str) -> None:
     registry_path = getattr(arguments, "registry", None) or arguments.signer_registry
     purpose = getattr(arguments, "purpose", None) or arguments.expected_purpose
     now = datetime.now(UTC)
-    if purpose == "security" and _has_complete_bundle_arguments(arguments):
+    if purpose == "security":
         if arguments.version is None or arguments.commit is None:
             raise ValueError("security evidence expected version and commit required")
+        if not _has_complete_bundle_arguments(arguments):
+            raise ValueError("complete subordinate release evidence bundle arguments required")
         envelope = _read_signed_envelope(arguments.envelope)
         registry_schema = (
             getattr(arguments, "signer_registry_schema", None)

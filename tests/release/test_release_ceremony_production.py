@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import shutil
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from tuntun_core.adapters.keychain.provider import InMemorySecretProvider
 
+import scripts.evidence as evidence
 from tests.security.task5_evidence_support import NOW, FixedClock
 
 
@@ -172,3 +175,304 @@ def test_production_tool_versions_match_signed_security_payload_shape() -> None:
     assert set(tools) == REQUIRED_SECURITY_TOOL_NAMES
     assert all(set(record) == {"version", "sha256", "source"} for record in tools.values())
     assert all(len(record["sha256"]) == 64 for record in tools.values())
+
+
+def test_release_ceremony_verify_rejects_unsigned_nonqualified_candidate_tree(
+    tmp_path,
+    capsys,
+) -> None:
+    from scripts.run_release_ceremony import main as release_ceremony
+
+    root = tmp_path / "repo"
+    candidate = root / "dist" / "release-candidate"
+    candidate.mkdir(parents=True)
+    (candidate / "unsigned.txt").write_text("not release evidence\n", encoding="utf-8")
+
+    result = release_ceremony(
+        (
+            "verify",
+            "--root",
+            str(root),
+            "--candidate-dir",
+            str(candidate),
+            "--schema-root",
+            str(root / "security" / "schemas"),
+            "--signer-registry",
+            str(root / "security" / "evidence-signers-v1.json"),
+        )
+    )
+
+    assert result == 2
+    assert "signed release evidence bundle missing" in capsys.readouterr().out
+
+
+def test_release_ceremony_verify_reopens_qualified_candidate_bytes(tmp_path, capsys) -> None:
+    from scripts.run_release_ceremony import main as release_ceremony
+    from tests.security.task5_evidence_support import SCHEMA_ROOT
+    from tests.security.test_supply_chain_evidence import _security_envelope_for_target_receipts
+
+    candidate_dir = tmp_path / "candidate"
+    candidate_dir.mkdir()
+    receipts, qualification, security = _security_envelope_for_target_receipts(candidate_dir)
+    expected_config_sha256 = receipts.runner.config_sha256()
+    shutil.rmtree(candidate_dir / "runtime")
+    shutil.rmtree(candidate_dir / "config")
+    shutil.copytree(SCHEMA_ROOT, candidate_dir / "security" / "schemas")
+    evidence_root = candidate_dir / "security" / "evidence"
+    for name, envelope in {
+        "security-evidence.json": security,
+        "qualification-manifest.json": qualification,
+        "target-commissioning.json": receipts.commissioning,
+    }.items():
+        (evidence_root / name).parent.mkdir(parents=True, exist_ok=True)
+        (evidence_root / name).write_bytes(evidence.canonical(envelope.model_dump(mode="json")))
+    for role, name in {
+        "target_runtime": "target-runtime.json",
+        "lan_scan": "lan-scan.json",
+        "outer_scan": "outer-scan.json",
+    }.items():
+        (evidence_root / "requests" / name).parent.mkdir(parents=True, exist_ok=True)
+        (evidence_root / "requests" / name).write_bytes(
+            evidence.canonical(receipts.requests[role].model_dump(mode="json"))
+        )
+        (evidence_root / "receipts" / name).parent.mkdir(parents=True, exist_ok=True)
+        (evidence_root / "receipts" / name).write_bytes(
+            evidence.canonical(receipts.receipts[role].model_dump(mode="json"))
+        )
+    (evidence_root / "target-fact-hashes.json").write_bytes(
+        evidence.canonical(dict(receipts.candidate.fact_hashes))
+    )
+    (evidence_root / "candidate-binding.json").write_bytes(
+        evidence.canonical(
+            {
+                "schema_version": "tuntun.release-candidate-binding.v1",
+                "candidate_version": receipts.candidate.version,
+                "commit": receipts.candidate.commit,
+                "source_date_epoch": receipts.candidate.source_date_epoch,
+                "installed_artifact_sha256": receipts.candidate.installed_artifact_sha256,
+                "config_sha256": expected_config_sha256,
+                "verification_monotonic_ns": receipts.verification_monotonic_ns,
+            }
+        )
+    )
+    artifact_path = candidate_dir / qualification.payload["artifacts"][0]["path"]
+    artifact_path.write_text("tampered\n", encoding="utf-8")
+
+    result = release_ceremony(
+        (
+            "verify",
+            "--root",
+            str(candidate_dir),
+            "--candidate-dir",
+            ".",
+            "--schema-root",
+            "security/schemas",
+            "--signer-registry",
+            "evidence-signers-v1.json",
+        )
+    )
+
+    assert result == 2
+    assert "qualified artifact mismatch" in capsys.readouterr().out
+
+
+def test_qualify_command_persists_full_signed_release_evidence_bundle(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import scripts.run_release_ceremony as ceremony
+    from tests.security.task5_evidence_support import Candidate, signer_specs
+
+    class FakeRunner:
+        def __init__(self, config) -> None:
+            self.config = config
+            self.calls: list[str] = []
+
+        def require_keychain_registry_binding(self) -> None:
+            self.calls.append("registry")
+
+        def evidence_signer(self, purpose: str):
+            return keys[purpose].signer
+
+        def _run_checked(self, argv: tuple[str, ...]) -> SimpleNamespace:
+            assert argv == ("git", "rev-parse", "HEAD")
+            return SimpleNamespace(stdout=f"{candidate.commit}\n")
+
+        def assert_clean_frozen_commit(self, commit: str) -> None:
+            assert commit == candidate.commit
+
+        def now(self):
+            return NOW
+
+        def build_qualification(self, _candidate, label: str):
+            snapshot = tmp_path / "repo" / "var" / "release" / label
+            (snapshot / "dist").mkdir(parents=True)
+            (snapshot / "dist" / "artifact.txt").write_text("candidate\n", encoding="utf-8")
+            body = (snapshot / "dist" / "artifact.txt").read_bytes()
+            artifact = {
+                "role": "source_archive",
+                "path": "dist/artifact.txt",
+                "sha256": sha256(body).hexdigest(),
+                "size": len(body),
+                "platform": "source",
+                "toolchain": "test",
+            }
+            return ceremony.QualificationSnapshot(
+                root=snapshot,
+                artifacts=(artifact,),
+                manifest=evidence.canonical({"artifacts": [artifact]}),
+                bytes_by_role={"source_archive": body},
+            )
+
+        def install_evidence_pending_exact_bytes(self, *_args, **_kwargs) -> None:
+            self.calls.append("install")
+
+        def verify_evidence_pending_install(self, *_args, **_kwargs) -> None:
+            self.calls.append("verify-install")
+
+    candidate = Candidate()
+    keys = signer_specs()
+    qualification = keys["qualification"].signer.sign({"schema_version": "qualification"})
+    commissioning = keys["target_commissioning"].signer.sign({"schema_version": "commissioning"})
+    security = keys["security"].signer.sign({"schema_version": "security"})
+    requests = {
+        role: keys["collection_request"].signer.sign({"schema_version": role})
+        for role in ("target_runtime", "lan_scan", "outer_scan")
+    }
+    receipts = {
+        "target_runtime": keys["target_runtime"].signer.sign({"schema_version": "target_runtime"}),
+        "lan_scan": keys["network_scan"].signer.sign({"schema_version": "lan_scan"}),
+        "outer_scan": keys["network_scan"].signer.sign({"schema_version": "outer_scan"}),
+    }
+    (tmp_path / "repo").mkdir()
+    runner = FakeRunner(tmp_path / "repo")
+
+    monkeypatch.setattr(ceremony, "_require_physical_gate", lambda: None)
+    monkeypatch.setattr(ceremony, "_macos_keychain_provider", lambda: object())
+    monkeypatch.setattr(ceremony, "ProductionReleaseRunner", lambda config, secret_provider: runner)
+    monkeypatch.setattr(ceremony, "qualify", lambda *_args: qualification, raising=False)
+    monkeypatch.setattr(ceremony, "commission_target", lambda *_args: commissioning, raising=False)
+    monkeypatch.setattr(ceremony, "collect", lambda *_args: security, raising=False)
+    monkeypatch.setattr(
+        ceremony, "extract_collection_evidence", lambda *_args: (requests, receipts), raising=False
+    )
+
+    ceremony.qualify_command(
+        SimpleNamespace(
+            root=tmp_path / "repo",
+            version=candidate.version,
+            source_date_epoch=candidate.source_date_epoch,
+            candidate_dir=Path("dist/release-candidate"),
+            schema_root=Path("security/schemas"),
+            signer_registry=Path("security/evidence-signers-v1.json"),
+            lan_scanner_identity="lan-scanner-v1",
+            outer_scanner_identity="outer-scanner-v1",
+            lan_scan_target="192.168.50.10",
+            outer_scan_target="203.0.113.10",
+        )
+    )
+
+    evidence_root = tmp_path / "repo" / "dist" / "release-candidate" / "security" / "evidence"
+    assert (evidence_root / "qualification-manifest.json").is_file()
+    assert (evidence_root / "target-commissioning.json").is_file()
+    assert (evidence_root / "security-evidence.json").is_file()
+    assert (evidence_root / "requests" / "target-runtime.json").is_file()
+    assert (evidence_root / "receipts" / "outer-scan.json").is_file()
+
+
+def test_target_evidence_identity_is_cryptographic_and_rechecked_against_commissioning(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    from scripts.run_release_ceremony import (
+        TARGET_EVIDENCE_KEY_ACCOUNT,
+        TARGET_EVIDENCE_KEY_SERVICE,
+        ProductionReleaseRunner,
+        ReleaseCeremonyConfig,
+    )
+
+    provider = InMemorySecretProvider()
+    runner = ProductionReleaseRunner(
+        ReleaseCeremonyConfig(
+            root=tmp_path,
+            candidate_version="0.1.0-beta.1",
+            source_date_epoch=1_777_777_777,
+            release_candidate_dir=tmp_path / "dist" / "release-candidate",
+            schema_root=Path("security/schemas"),
+            signer_registry_path=Path("security/evidence-signers-v1.json"),
+        ),
+        executor=RecordingExecutor(),
+        secret_provider=provider,
+        clock=FixedClock(NOW),
+    )
+    monkeypatch.setattr(runner, "require_keychain_registry_binding", lambda: None)
+    hardware_sha256 = "a" * 64
+    qualification_sha256 = "b" * 64
+
+    identity = runner.provision_target_evidence_identity(
+        namespace="tuntun.release.qualification-target.v1",
+        hardware_identity_sha256=hardware_sha256,
+        qualification_manifest_sha256=qualification_sha256,
+    )
+
+    assert identity.key_id != "target-runtime-v1"
+    assert identity.cert_fingerprint != hardware_sha256
+    runner.target_collector().require_target_evidence_identity(
+        namespace="tuntun.release.qualification-target.v1",
+        key_id=identity.key_id,
+        cert_fingerprint=identity.cert_fingerprint,
+        hardware_identity_sha256=hardware_sha256,
+        qualification_manifest_sha256=qualification_sha256,
+    )
+
+    provider.set(TARGET_EVIDENCE_KEY_SERVICE, TARGET_EVIDENCE_KEY_ACCOUNT, b"\x33" * 32)
+    with pytest.raises(RuntimeError, match="target evidence identity"):
+        runner.target_collector().require_target_evidence_identity(
+            namespace="tuntun.release.qualification-target.v1",
+            key_id=identity.key_id,
+            cert_fingerprint=identity.cert_fingerprint,
+            hardware_identity_sha256=hardware_sha256,
+            qualification_manifest_sha256=qualification_sha256,
+        )
+
+
+def test_network_scanner_verifies_target_evidence_peer_with_commissioning_bound_command(
+    tmp_path,
+) -> None:
+    from scripts.run_release_ceremony import ProductionReleaseRunner, ReleaseCeremonyConfig
+
+    executor = RecordingExecutor()
+    runner = ProductionReleaseRunner(
+        ReleaseCeremonyConfig(
+            root=tmp_path,
+            candidate_version="0.1.0-beta.1",
+            source_date_epoch=1_777_777_777,
+            release_candidate_dir=tmp_path / "dist" / "release-candidate",
+            schema_root=Path("security/schemas"),
+            signer_registry_path=Path("security/evidence-signers-v1.json"),
+        ),
+        executor=executor,
+        clock=FixedClock(NOW),
+    )
+    scanner = runner.network_scanner("lan")
+
+    scanner.require_target_evidence_peer(
+        namespace="tuntun.release.qualification-target.v1",
+        key_id="target-evidence-ed25519-v1:abcdef0123456789",
+        cert_fingerprint="c" * 64,
+        target="192.168.50.10",
+    )
+
+    assert (
+        "tuntunctl",
+        "qualification",
+        "verify-target-evidence-peer",
+        "--target",
+        "192.168.50.10",
+        "--namespace",
+        "tuntun.release.qualification-target.v1",
+        "--key-id",
+        "target-evidence-ed25519-v1:abcdef0123456789",
+        "--cert-fingerprint",
+        "c" * 64,
+    ) in executor.calls

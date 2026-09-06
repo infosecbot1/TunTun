@@ -94,7 +94,7 @@ class ToolResult:
 
 @dataclass(frozen=True, slots=True)
 class TargetEvidenceIdentity:
-    key_id: str = "target-runtime-v1"
+    key_id: str = "target-evidence-ed25519-v1:synthetic000000"
     cert_fingerprint: str = "e" * 64
 
 
@@ -403,6 +403,8 @@ class TargetRunner:
     def require_target_evidence_identity(self, **kwargs: Any) -> None:
         assert kwargs["namespace"] == "tuntun.release.qualification-target.v1"
         assert kwargs["hardware_identity_sha256"] == HARDWARE_SHA256
+        assert kwargs["key_id"] == self.parent.qualification.identity.key_id
+        assert kwargs["cert_fingerprint"] == self.parent.qualification.identity.cert_fingerprint
 
 
 class Scanner:
@@ -431,7 +433,8 @@ class Scanner:
 
     def require_target_evidence_peer(self, **kwargs: Any) -> None:
         assert kwargs["namespace"] == "tuntun.release.qualification-target.v1"
-        assert kwargs["key_id"] == "target-runtime-v1"
+        assert kwargs["key_id"] == self.parent.qualification.identity.key_id
+        assert kwargs["cert_fingerprint"] == self.parent.qualification.identity.cert_fingerprint
 
     def run_checked(self, command: tuple[str, ...]) -> SimpleNamespace:
         self.commands.append(command)

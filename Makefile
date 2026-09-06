@@ -27,26 +27,26 @@ web-e2e:
 verify-private-data:
 	uv run python scripts/verify_private_data.py .
 security-scan:
-	uv run pip-audit
-	pnpm audit --prod --json
-	gitleaks git --log-opts=--all
-	uv run bandit -r apps packages scripts tests
-	uv run semgrep scan --config auto --error
+	uv run python scripts/release_command_specs.py run pip-audit --root .
+	uv run python scripts/release_command_specs.py run pnpm-audit --root .
+	uv run python scripts/release_command_specs.py run gitleaks --root .
+	uv run python scripts/release_command_specs.py run bandit --root .
+	uv run python scripts/release_command_specs.py run semgrep --root .
 	uv run python scripts/verify_release_evidence.py check-schemas --schema-root security/schemas --registry security/evidence-signers-v1.json
 	uv run python scripts/verify_release_evidence.py check-tool-versions --tool-versions security/tool-versions-v1.json
 	mkdir -p dist var
-	uv run python scripts/verify_private_data.py . dist var
+	uv run python scripts/release_command_specs.py run verify-private-data --root .
 model-manifest-check:
-	uv run python scripts/check_model_manifest.py models/manifest.yaml
+	uv run python scripts/release_command_specs.py run check-model-manifest --root .
 sbom:
 	mkdir -p dist/release-candidate/security
-	uv run cyclonedx-py environment --output-file dist/release-candidate/security/python-sbom.cdx.json
-	pnpm exec cyclonedx-npm --output-file dist/release-candidate/security/npm-sbom.cdx.json
+	uv run python scripts/release_command_specs.py run cyclonedx-py --root .
+	uv run python scripts/release_command_specs.py run cyclonedx-npm --root .
 	uv run python scripts/verify_release_evidence.py check-tool-versions --tool-versions security/tool-versions-v1.json
 license-check:
 	mkdir -p dist/release-candidate/security
-	uv run pip-licenses --format=json --output-file dist/release-candidate/security/python-licenses.json
-	pnpm licenses list --json > dist/release-candidate/security/npm-licenses.json
+	uv run python scripts/release_command_specs.py run pip-licenses --root .
+	uv run python scripts/release_command_specs.py run pnpm-licenses --root .
 	uv run python scripts/verify_release_evidence.py check-license-policy --policy security/license-policy-v1.yaml
 listener-scan:
 	uv run python scripts/scan_network_surface.py --root . --require-listener 127.0.0.1:8787=core --forbid-wildcard --forbid-ipv6
@@ -55,7 +55,7 @@ egress-scan:
 fuzz:
 	uv run pytest tests/property -q
 qualify-release-artifacts:
-	uv run python scripts/run_release_ceremony.py qualify --root . --version 0.1.0-beta.1 --source-date-epoch 1777777777 --candidate-dir dist/release-candidate --schema-root security/schemas --signer-registry security/evidence-signers-v1.json
+	uv run python scripts/run_release_ceremony.py qualify --root . --version 0.1.0-beta.1 --source-date-epoch 1777777777 --candidate-dir dist/release-candidate --schema-root security/schemas --signer-registry security/evidence-signers-v1.json --lan-scanner-identity "$${TUNTUN_RELEASE_LAN_SCANNER_IDENTITY:?set TUNTUN_RELEASE_LAN_SCANNER_IDENTITY}" --outer-scanner-identity "$${TUNTUN_RELEASE_OUTER_SCANNER_IDENTITY:?set TUNTUN_RELEASE_OUTER_SCANNER_IDENTITY}" --lan-scan-target "$${TUNTUN_RELEASE_LAN_SCAN_TARGET:?set TUNTUN_RELEASE_LAN_SCAN_TARGET}" --outer-scan-target "$${TUNTUN_RELEASE_OUTER_SCAN_TARGET:?set TUNTUN_RELEASE_OUTER_SCAN_TARGET}"
 verify-release-evidence:
 	uv run python scripts/run_release_ceremony.py verify --root . --version 0.1.0-beta.1 --source-date-epoch 1777777777 --candidate-dir dist/release-candidate --schema-root security/schemas --signer-registry security/evidence-signers-v1.json
 scenario-typecheck:

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import base64
 import re
-import shlex
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
@@ -21,21 +20,9 @@ from scripts.evidence import (
     signed_envelope_sha256,
 )
 from scripts.qualify_release_artifacts import open_qualified_artifacts
+from scripts.release_command_specs import REQUIRED_RELEASE_COMMAND_SPECS
 from scripts.run_network_vantage_scan import scan_target
 
-REQUIRED_PREFIXES = (
-    "uv run pip-audit",
-    "pnpm audit --prod --json",
-    "gitleaks git --log-opts=--all",
-    "uv run bandit",
-    "uv run semgrep",
-    "uv run cyclonedx-py",
-    "pnpm exec cyclonedx-npm",
-    "uv run pip-licenses",
-    "pnpm licenses list --json",
-    "uv run python scripts/check_model_manifest.py",
-    "uv run python scripts/verify_private_data.py . dist var",
-)
 REQUIRED_RUNTIME_FACTS = frozenset({"process_tree", "dns", "listeners", "sockets", "packet_egress"})
 REQUIRED_REACHY_ARTIFACT_ROLES = frozenset(
     {"reachy_package", "reachy_package_sha256", "reachy_package_manifest"}
@@ -328,7 +315,11 @@ def verify_target_receipts(
 
 
 def _run_required_tools(runner: Any) -> Mapping[str, Any]:
-    results = {prefix: runner.run(tuple(shlex.split(prefix))) for prefix in REQUIRED_PREFIXES}
+    run_spec = getattr(runner, "run_release_command", None)
+    if run_spec is None:
+        results = {spec.command: runner.run(spec.argv) for spec in REQUIRED_RELEASE_COMMAND_SPECS}
+    else:
+        results = {spec.command: run_spec(spec) for spec in REQUIRED_RELEASE_COMMAND_SPECS}
     if any(item.returncode for item in results.values()):
         raise RuntimeError("release tool failed")
     return results
@@ -483,6 +474,13 @@ def collect(
             verification_now,
             verification_monotonic_ns,
         )
+        record_collection_evidence = getattr(runner, "record_collection_evidence", None)
+        if record_collection_evidence is not None:
+            record_collection_evidence(
+                requests,
+                envelopes,
+                verification_monotonic_ns=verification_monotonic_ns,
+            )
         artifacts = tuple(qualified.artifacts) + (
             runner.qualification_manifest_artifact(qualification_envelope),
         )

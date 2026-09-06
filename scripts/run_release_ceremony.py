@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import os
-import shlex
+import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -13,32 +15,56 @@ import xml.etree.ElementTree as ET
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Protocol
 
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.collect_release_evidence import REQUIRED_PREFIXES  # noqa: E402
+from scripts.collect_release_evidence import collect  # noqa: E402
 from scripts.collect_target_runtime import PACKET_FACT_COMMAND  # noqa: E402
+from scripts.commission_release_target import (  # noqa: E402
+    TARGET_EVIDENCE_NAMESPACE,
+    commission_target,
+)
 from scripts.evidence import (  # noqa: E402
+    MAX_SIGNED_EVIDENCE_BYTES,
     Clock,
     EvidenceSigningService,
     KeychainEvidenceSigner,
+    SignedEvidence,
     SignerRegistry,
     canonical,
     default_release_evidence_key_specs,
     parse_control_json,
+    parse_signed_evidence,
+    read_stable_bytes,
+    signed_envelope_sha256,
     verify_keychain_signer_registry_binding,
+)
+from scripts.qualify_release_artifacts import open_qualified_artifacts, qualify  # noqa: E402
+from scripts.release_command_specs import (  # noqa: E402
+    ReleaseCommandSpec,
+    run_release_command,
 )
 
 DEFAULT_CANDIDATE_VERSION = "0.1.0-beta.1"
 DEFAULT_SOURCE_DATE_EPOCH = 1_777_777_777
 PHYSICAL_GATE_ENV = "TUNTUN_RELEASE_PHYSICAL_CEREMONY"
+TARGET_EVIDENCE_KEY_SERVICE = "tuntun.release.target-evidence"
+TARGET_EVIDENCE_KEY_ACCOUNT = "ed25519-v1"
+TARGET_EVIDENCE_KEY_PREFIX = "target-evidence-ed25519-v1"
+TARGET_EVIDENCE_KEY_RE = re.compile(r"^target-evidence-ed25519-v1:[0-9a-f]{16}$")
+DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
+COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
 class CommandExecutor(Protocol):
@@ -87,12 +113,21 @@ class ReleaseCandidate:
     source_date_epoch: int
     installed_artifact_sha256: str
     target_fact_hashes: Mapping[str, str] = field(default_factory=dict)
+    target_fact_root: Path | None = None
 
     def target_fact_sha256(self, role: str) -> str:
-        try:
+        if role in self.target_fact_hashes:
             return self.target_fact_hashes[role]
-        except KeyError as error:
-            raise RuntimeError("target fact hash missing") from error
+        if self.target_fact_root is None:
+            raise RuntimeError("target fact hash missing")
+        if role in {"lan_scan", "outer_scan"}:
+            relative = f"{role.removesuffix('_scan')}-scan.json"
+        else:
+            relative = f"{role}.txt"
+        path = self.target_fact_root / relative
+        if path.is_symlink() or not path.is_file():
+            raise RuntimeError("target fact hash missing")
+        return sha256(path.read_bytes()).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,6 +229,89 @@ def _remove_specific_tree(path: Path) -> None:
         shutil.rmtree(path)
 
 
+def _require_digest(value: Any, label: str) -> str:
+    if type(value) is not str or DIGEST_RE.fullmatch(value) is None:
+        raise RuntimeError(label)
+    return value
+
+
+def _require_commit(value: Any, label: str) -> str:
+    if type(value) is not str or COMMIT_RE.fullmatch(value) is None:
+        raise RuntimeError(label)
+    return value
+
+
+def _target_evidence_payload(
+    *,
+    namespace: str,
+    hardware_identity_sha256: str,
+    qualification_manifest_sha256: str,
+    public_key_b64: str,
+) -> dict[str, str]:
+    if namespace != TARGET_EVIDENCE_NAMESPACE:
+        raise RuntimeError("target evidence namespace mismatch")
+    return {
+        "schema_version": "tuntun.target-evidence-identity.v1",
+        "namespace": namespace,
+        "hardware_identity_sha256": _require_digest(
+            hardware_identity_sha256, "target evidence hardware identity invalid"
+        ),
+        "qualification_manifest_sha256": _require_digest(
+            qualification_manifest_sha256, "target evidence qualification binding invalid"
+        ),
+        "public_key_b64": public_key_b64,
+    }
+
+
+def _load_target_evidence_identity(
+    secret_provider: Any,
+    *,
+    namespace: Any,
+    hardware_identity_sha256: Any,
+    qualification_manifest_sha256: Any,
+    create: bool,
+) -> SimpleNamespace:
+    exists = getattr(secret_provider, "exists", None)
+    if create and (
+        exists is None or not exists(TARGET_EVIDENCE_KEY_SERVICE, TARGET_EVIDENCE_KEY_ACCOUNT)
+    ):
+        secret_provider.set(
+            TARGET_EVIDENCE_KEY_SERVICE,
+            TARGET_EVIDENCE_KEY_ACCOUNT,
+            secrets.token_bytes(32),
+        )
+    try:
+        seed = secret_provider.get(TARGET_EVIDENCE_KEY_SERVICE, TARGET_EVIDENCE_KEY_ACCOUNT)
+        if type(seed) is not bytes or len(seed) != 32:
+            raise RuntimeError("target evidence identity seed invalid")
+        private_key = Ed25519PrivateKey.from_private_bytes(seed)
+    except Exception as error:
+        raise RuntimeError("target evidence identity unavailable") from error
+    public_key = private_key.public_key()
+    public_key_raw = public_key.public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
+    )
+    public_key_b64 = base64.b64encode(public_key_raw).decode("ascii")
+    payload = _target_evidence_payload(
+        namespace=namespace,
+        hardware_identity_sha256=hardware_identity_sha256,
+        qualification_manifest_sha256=qualification_manifest_sha256,
+        public_key_b64=public_key_b64,
+    )
+    challenge = canonical(payload)
+    signature = private_key.sign(b"tuntun.target-evidence-identity.v1\0" + challenge)
+    try:
+        public_key.verify(signature, b"tuntun.target-evidence-identity.v1\0" + challenge)
+    except InvalidSignature as error:
+        raise RuntimeError("target evidence identity proof invalid") from error
+    key_id = f"{TARGET_EVIDENCE_KEY_PREFIX}:{sha256(public_key_raw).hexdigest()[:16]}"
+    return SimpleNamespace(
+        key_id=key_id,
+        cert_fingerprint=sha256(challenge).hexdigest(),
+    )
+
+
 def promote_verified_release_candidate(
     first_snapshot: Path, second_snapshot: Path, output: Path
 ) -> TreeManifest:
@@ -214,11 +332,16 @@ def promote_verified_release_candidate(
 
 class ProductionTargetRuntimeCollector:
     def __init__(
-        self, config: ReleaseCeremonyConfig, executor: CommandExecutor, clock: Clock
+        self,
+        config: ReleaseCeremonyConfig,
+        executor: CommandExecutor,
+        clock: Clock,
+        secret_provider: Any | None,
     ) -> None:
         self._config = config
         self._executor = executor
         self._clock = clock
+        self._secret_provider = secret_provider
 
     def now(self) -> datetime:
         return self._clock.now()
@@ -269,9 +392,21 @@ class ProductionTargetRuntimeCollector:
     def collector_version(self) -> str:
         return "tuntun-production-target-runtime-v1"
 
-    def require_target_evidence_identity(self, **_kwargs: Any) -> None:
-        if os.environ.get(PHYSICAL_GATE_ENV) != "1":
-            raise RuntimeError("physical release ceremony gate is not enabled")
+    def require_target_evidence_identity(self, **kwargs: Any) -> None:
+        if self._secret_provider is None:
+            raise RuntimeError("target evidence identity provider missing")
+        expected = _load_target_evidence_identity(
+            self._secret_provider,
+            namespace=kwargs.get("namespace"),
+            hardware_identity_sha256=kwargs.get("hardware_identity_sha256"),
+            qualification_manifest_sha256=kwargs.get("qualification_manifest_sha256"),
+            create=False,
+        )
+        if (
+            kwargs.get("key_id") != expected.key_id
+            or kwargs.get("cert_fingerprint") != expected.cert_fingerprint
+        ):
+            raise RuntimeError("target evidence identity mismatch")
 
 
 class ProductionNetworkVantageScanner:
@@ -318,9 +453,38 @@ class ProductionNetworkVantageScanner:
         ):
             raise RuntimeError("clock attestation")
 
-    def require_target_evidence_peer(self, **_kwargs: Any) -> None:
-        if os.environ.get(PHYSICAL_GATE_ENV) != "1":
-            raise RuntimeError("physical release ceremony gate is not enabled")
+    def require_target_evidence_peer(self, **kwargs: Any) -> None:
+        namespace = kwargs.get("namespace")
+        key_id = kwargs.get("key_id")
+        cert_fingerprint = kwargs.get("cert_fingerprint")
+        target = kwargs.get("target")
+        if (
+            namespace != TARGET_EVIDENCE_NAMESPACE
+            or type(key_id) is not str
+            or TARGET_EVIDENCE_KEY_RE.fullmatch(key_id) is None
+            or type(target) is not str
+            or not target
+        ):
+            raise RuntimeError("target evidence peer identity invalid")
+        cert = _require_digest(cert_fingerprint, "target evidence peer identity invalid")
+        result = self._executor.run(
+            (
+                "tuntunctl",
+                "qualification",
+                "verify-target-evidence-peer",
+                "--target",
+                target,
+                "--namespace",
+                TARGET_EVIDENCE_NAMESPACE,
+                "--key-id",
+                key_id,
+                "--cert-fingerprint",
+                cert,
+            ),
+            cwd=self._config.root,
+        )
+        if result.returncode != 0:
+            raise RuntimeError("target evidence peer verification failed")
 
     def run_checked(self, command: tuple[str, ...]) -> Any:
         result = self._executor.run(command, cwd=self._config.root)
@@ -344,7 +508,6 @@ class ProductionNetworkVantageScanner:
                 raise RuntimeError("network scan open port is missing identity")
             open_ports.append(f"{protocol}/{portid}")
         return NmapResult(unexpected_open_ports=tuple(sorted(open_ports)))
-
 
     def write_minimized_scan_fact(self, vantage: str, result: Any) -> Any:
         payload = canonical(
@@ -380,9 +543,15 @@ class ProductionReleaseRunner:
         self.runtime_root = config.runtime_root
         self.config_root = config.config_root
         self._qualification_snapshots: dict[str, Path] = {}
+        self._collection_requests: dict[str, SignedEvidence] = {}
+        self._target_receipts: dict[str, SignedEvidence] = {}
+        self._collection_verification_monotonic_ns: int | None = None
 
     def run(self, argv: tuple[str, ...]) -> Any:
         return self.executor.run(argv, cwd=self.config.root)
+
+    def run_release_command(self, spec: ReleaseCommandSpec) -> Any:
+        return run_release_command(spec, root=self.config.root, executor=self.executor)
 
     def _run_checked(self, argv: tuple[str, ...]) -> Any:
         result = self.run(argv)
@@ -463,9 +632,7 @@ class ProductionReleaseRunner:
             source_date_epoch=candidate.source_date_epoch,
         )
         self._copy_required_env_file("TUNTUN_REACHY_PACKAGE", dist / "reachy_package.tar")
-        self._copy_required_env_file(
-            "TUNTUN_REACHY_PACKAGE_SHA256", dist / "reachy_package.sha256"
-        )
+        self._copy_required_env_file("TUNTUN_REACHY_PACKAGE_SHA256", dist / "reachy_package.sha256")
         self._copy_required_env_file(
             "TUNTUN_REACHY_PACKAGE_MANIFEST", dist / "reachy_package_manifest.json"
         )
@@ -527,9 +694,12 @@ class ProductionReleaseRunner:
         if kwargs.get("namespace") != "tuntun.release.qualification-target.v1":
             raise RuntimeError("target evidence namespace mismatch")
         self.require_keychain_registry_binding()
-        return SimpleNamespace(
-            key_id="target-runtime-v1",
-            cert_fingerprint=kwargs["hardware_identity_sha256"],
+        return _load_target_evidence_identity(
+            self.secret_provider,
+            namespace=kwargs.get("namespace"),
+            hardware_identity_sha256=kwargs.get("hardware_identity_sha256"),
+            qualification_manifest_sha256=kwargs.get("qualification_manifest_sha256"),
+            create=True,
         )
 
     def require_local_owner_passkey_review(self, _payload: Mapping[str, Any]) -> None:
@@ -555,7 +725,12 @@ class ProductionReleaseRunner:
                 raise RuntimeError("qualified artifact mismatch")
 
     def target_collector(self) -> ProductionTargetRuntimeCollector:
-        return ProductionTargetRuntimeCollector(self.config, self.executor, self.clock)
+        return ProductionTargetRuntimeCollector(
+            self.config,
+            self.executor,
+            self.clock,
+            self.secret_provider,
+        )
 
     def network_scanner(self, vantage: str) -> ProductionNetworkVantageScanner:
         if vantage not in {"lan", "outer"}:
@@ -740,6 +915,17 @@ class ProductionReleaseRunner:
         partial = self.config.release_candidate_dir / "security" / "evidence" / "partial"
         _remove_specific_tree(partial)
 
+    def record_collection_evidence(
+        self,
+        requests: Mapping[str, SignedEvidence],
+        receipts: Mapping[str, SignedEvidence],
+        *,
+        verification_monotonic_ns: int,
+    ) -> None:
+        self._collection_requests = dict(requests)
+        self._target_receipts = dict(receipts)
+        self._collection_verification_monotonic_ns = verification_monotonic_ns
+
 
 def _resolve_under_root(root: Path, path: Path, label: str) -> Path:
     candidate = path if path.is_absolute() else root / path
@@ -781,6 +967,146 @@ def _require_physical_gate() -> None:
         )
 
 
+def _write_canonical(path: Path, value: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(canonical(value))
+
+
+def _write_signed_envelope(path: Path, envelope: SignedEvidence) -> None:
+    _write_canonical(path, envelope.model_dump(mode="json"))
+
+
+def _receipt_target_fact_hashes(receipts: Mapping[str, SignedEvidence]) -> dict[str, str]:
+    result: dict[str, str] = {}
+    runtime = receipts.get("target_runtime")
+    if runtime is not None:
+        artifacts = runtime.payload.get("fact_artifacts")
+        if isinstance(artifacts, Mapping):
+            for role, record in artifacts.items():
+                if isinstance(role, str) and isinstance(record, Mapping):
+                    sha = record.get("sha256")
+                    if type(sha) is str and DIGEST_RE.fullmatch(sha):
+                        result[role] = sha
+    for role in ("lan_scan", "outer_scan"):
+        receipt = receipts.get(role)
+        if receipt is None:
+            continue
+        sha = receipt.payload.get("scan_artifact_sha256")
+        if type(sha) is str and DIGEST_RE.fullmatch(sha):
+            result[role] = sha
+    return result
+
+
+def extract_collection_evidence(
+    runner: Any,
+) -> tuple[Mapping[str, SignedEvidence], Mapping[str, SignedEvidence]]:
+    requests = getattr(runner, "_collection_requests", None)
+    receipts = getattr(runner, "_target_receipts", None)
+    if not isinstance(requests, Mapping) or not isinstance(receipts, Mapping):
+        raise RuntimeError("signed collection evidence missing")
+    return requests, receipts
+
+
+def _collection_verification_monotonic_ns(runner: Any) -> int:
+    value = getattr(runner, "_collection_verification_monotonic_ns", None)
+    if type(value) is int:
+        return value
+    monotonic = getattr(runner, "monotonic_ns", None)
+    if monotonic is not None:
+        return int(monotonic())
+    return 0
+
+
+def _scanner_commissioning_inputs(
+    arguments: Any,
+) -> tuple[dict[str, tuple[str, ...]], dict[str, str]]:
+    lan_scanner_identity = getattr(arguments, "lan_scanner_identity", None)
+    outer_scanner_identity = getattr(arguments, "outer_scanner_identity", None)
+    lan_scan_target = getattr(arguments, "lan_scan_target", None)
+    outer_scan_target = getattr(arguments, "outer_scan_target", None)
+    if (
+        type(lan_scanner_identity) is not str
+        or not lan_scanner_identity
+        or type(outer_scanner_identity) is not str
+        or not outer_scanner_identity
+        or type(lan_scan_target) is not str
+        or not lan_scan_target
+        or type(outer_scan_target) is not str
+        or not outer_scan_target
+    ):
+        raise RuntimeError("release scanner commissioning arguments missing")
+    return (
+        {
+            "lan": (lan_scanner_identity,),
+            "outer": (outer_scanner_identity,),
+        },
+        {
+            "lan": lan_scan_target,
+            "outer": outer_scan_target,
+        },
+    )
+
+
+def _qualification_snapshot_root(runner: Any, candidate: ReleaseCandidate, label: str) -> Path:
+    snapshots = getattr(runner, "_qualification_snapshots", None)
+    if isinstance(snapshots, Mapping) and label in snapshots:
+        return Path(snapshots[label])
+    return Path(runner.build_qualification(candidate, label).root)
+
+
+def _persist_release_evidence_bundle(
+    config: ReleaseCeremonyConfig,
+    *,
+    qualification: SignedEvidence,
+    commissioning: SignedEvidence,
+    security: SignedEvidence,
+    requests: Mapping[str, SignedEvidence],
+    receipts: Mapping[str, SignedEvidence],
+    candidate: ReleaseCandidate,
+    expected_config_sha256: str,
+    verification_monotonic_ns: int,
+) -> None:
+    evidence_root = config.release_candidate_dir / "security" / "evidence"
+    _write_signed_envelope(evidence_root / "qualification-manifest.json", qualification)
+    _write_signed_envelope(evidence_root / "target-commissioning.json", commissioning)
+    _write_signed_envelope(evidence_root / "security-evidence.json", security)
+    request_paths = {
+        "target_runtime": "target-runtime.json",
+        "lan_scan": "lan-scan.json",
+        "outer_scan": "outer-scan.json",
+    }
+    for role, name in request_paths.items():
+        _write_signed_envelope(evidence_root / "requests" / name, requests[role])
+        _write_signed_envelope(evidence_root / "receipts" / name, receipts[role])
+    _write_canonical(
+        evidence_root / "target-fact-hashes.json",
+        _receipt_target_fact_hashes(receipts),
+    )
+    _write_canonical(
+        evidence_root / "candidate-binding.json",
+        {
+            "schema_version": "tuntun.release-candidate-binding.v1",
+            "candidate_version": candidate.version,
+            "commit": candidate.commit,
+            "source_date_epoch": candidate.source_date_epoch,
+            "installed_artifact_sha256": candidate.installed_artifact_sha256,
+            "config_sha256": expected_config_sha256,
+            "verification_monotonic_ns": verification_monotonic_ns,
+        },
+    )
+
+
+def _require_bundle_file(path: Path) -> Path:
+    if path.is_symlink() or not path.is_file():
+        raise RuntimeError("signed release evidence bundle missing")
+    return path
+
+
+def _read_signed_bundle_file(path: Path) -> SignedEvidence:
+    _require_bundle_file(path)
+    return parse_signed_evidence(read_stable_bytes(path, max_bytes=MAX_SIGNED_EVIDENCE_BYTES))
+
+
 def qualify_command(arguments: Any) -> None:
     _require_physical_gate()
     config = _config_from_args(arguments)
@@ -793,25 +1119,158 @@ def qualify_command(arguments: Any) -> None:
         source_date_epoch=config.source_date_epoch,
         installed_artifact_sha256="0" * 64,
     )
-    runner.assert_clean_frozen_commit(commit)
-    first = runner.build_qualification(candidate, "qualification-a")
-    second = runner.build_qualification(candidate, "qualification-b")
-    promote_verified_release_candidate(first.root, second.root, config.release_candidate_dir)
-    for prefix in REQUIRED_PREFIXES:
-        result = runner.run(tuple(shlex.split(prefix)))
-        if result.returncode != 0:
-            raise RuntimeError(f"release gate failed: {prefix}")
+    qualification = qualify(candidate, runner, runner.evidence_signer("qualification"))
+    first_root = _qualification_snapshot_root(runner, candidate, "qualification-a")
+    second_root = _qualification_snapshot_root(runner, candidate, "qualification-b")
+    promoted = promote_verified_release_candidate(
+        first_root, second_root, config.release_candidate_dir
+    )
+    candidate = ReleaseCandidate(
+        version=config.candidate_version,
+        commit=commit,
+        source_date_epoch=config.source_date_epoch,
+        installed_artifact_sha256=promoted.root_sha256,
+        target_fact_root=config.release_candidate_dir / "security" / "evidence" / "facts",
+    )
+    scanner_identities, scan_targets = _scanner_commissioning_inputs(arguments)
+    valid_until = runner.now() + timedelta(days=7)
+    qualification_sha256 = signed_envelope_sha256(qualification)
+    commissioning = commission_target(
+        runner,
+        runner.evidence_signer("target_commissioning"),
+        scanner_identities,
+        scan_targets,
+        valid_until,
+        qualification_sha256,
+    )
+    runner.install_evidence_pending_exact_bytes(
+        qualification,
+        commissioning,
+        expected_manifest_sha256=qualification_sha256,
+    )
+    runner.verify_evidence_pending_install(
+        qualification,
+        commissioning,
+        expected_manifest_sha256=qualification_sha256,
+    )
+    security = collect(
+        candidate, qualification, commissioning, runner, runner.evidence_signer("security")
+    )
+    requests, receipts = extract_collection_evidence(runner)
+    config_sha256 = runner.config_sha256() if hasattr(runner, "config_sha256") else "0" * 64
+    _persist_release_evidence_bundle(
+        config,
+        qualification=qualification,
+        commissioning=commissioning,
+        security=security,
+        requests=requests,
+        receipts=receipts,
+        candidate=candidate,
+        expected_config_sha256=config_sha256,
+        verification_monotonic_ns=_collection_verification_monotonic_ns(runner),
+    )
     print("release ceremony qualify: physical gates passed")
 
 
 def verify_command(arguments: Any) -> None:
-    candidate_dir = arguments.candidate_dir
+    from scripts.verify_release_evidence import (
+        SignedReleaseEvidenceBundle,
+        VerificationCandidate,
+        verify_security_evidence_bundle,
+    )
+
+    config = _config_from_args(arguments)
+    candidate_dir = config.release_candidate_dir
     if not candidate_dir.exists() or candidate_dir.is_symlink() or not candidate_dir.is_dir():
         raise RuntimeError("release candidate directory missing")
-    manifest = _tree_manifest(candidate_dir)
-    if not manifest.files:
+    if not _tree_manifest(candidate_dir).files:
         raise RuntimeError("release candidate directory empty")
-    print(f"release ceremony verify: {manifest.root_sha256}")
+    evidence_root = candidate_dir / "security" / "evidence"
+    security = _read_signed_bundle_file(evidence_root / "security-evidence.json")
+    qualification = _read_signed_bundle_file(evidence_root / "qualification-manifest.json")
+    commissioning = _read_signed_bundle_file(evidence_root / "target-commissioning.json")
+    receipts = {
+        "target_runtime": _read_signed_bundle_file(
+            evidence_root / "receipts" / "target-runtime.json"
+        ),
+        "lan_scan": _read_signed_bundle_file(evidence_root / "receipts" / "lan-scan.json"),
+        "outer_scan": _read_signed_bundle_file(evidence_root / "receipts" / "outer-scan.json"),
+    }
+    requests = {
+        "target_runtime": _read_signed_bundle_file(
+            evidence_root / "requests" / "target-runtime.json"
+        ),
+        "lan_scan": _read_signed_bundle_file(evidence_root / "requests" / "lan-scan.json"),
+        "outer_scan": _read_signed_bundle_file(evidence_root / "requests" / "outer-scan.json"),
+    }
+    binding_path = _require_bundle_file(evidence_root / "candidate-binding.json")
+    facts_path = _require_bundle_file(evidence_root / "target-fact-hashes.json")
+    binding = parse_control_json(binding_path, max_bytes=65_536, require_canonical=True)
+    facts = parse_control_json(facts_path, max_bytes=65_536, require_canonical=True)
+    if not isinstance(binding, Mapping) or not isinstance(facts, Mapping):
+        raise RuntimeError("signed release evidence bundle missing")
+    if (
+        binding.get("schema_version") != "tuntun.release-candidate-binding.v1"
+        or binding.get("candidate_version") != config.candidate_version
+        or binding.get("source_date_epoch") != config.source_date_epoch
+        or type(binding.get("verification_monotonic_ns")) is not int
+    ):
+        raise RuntimeError("signed release evidence bundle binding invalid")
+    schema = parse_control_json(
+        config.schema_root / "security-evidence-v1.schema.json",
+        max_bytes=524_288,
+        require_canonical=False,
+    )
+    qualification_schema = parse_control_json(
+        config.schema_root / "qualification-artifact-manifest-v1.schema.json",
+        max_bytes=524_288,
+        require_canonical=False,
+    )
+    registry = SignerRegistry.load(
+        config.schema_root / "evidence-signers-v1.schema.json",
+        config.signer_registry_path,
+    )
+    now = datetime.now(UTC)
+    qualified = open_qualified_artifacts(
+        qualification,
+        qualification_schema,
+        registry,
+        now,
+        candidate_dir,
+    )
+    candidate = VerificationCandidate(
+        version=config.candidate_version,
+        commit=_require_commit(binding.get("commit"), "signed release commit binding invalid"),
+        source_date_epoch=config.source_date_epoch,
+        installed_artifact_sha256=_require_digest(
+            binding.get("installed_artifact_sha256"),
+            "signed release artifact binding invalid",
+        ),
+        target_fact_hashes={str(key): str(value) for key, value in facts.items()},
+    )
+    verify_security_evidence_bundle(
+        security,
+        schema,
+        registry,
+        subordinate=SignedReleaseEvidenceBundle(
+            qualification=qualification,
+            target_commissioning=commissioning,
+            collection_requests=requests,
+            target_receipts=receipts,
+        ),
+        candidate=candidate,
+        expected_config_sha256=_require_digest(
+            binding.get("config_sha256"),
+            "signed release config binding invalid",
+        ),
+        expected_version=config.candidate_version,
+        expected_commit=candidate.commit,
+        now=now,
+        verification_monotonic_ns=time.monotonic_ns(),
+        expected_qualification_manifest_sha256=qualified.sha256,
+        schema_root=config.schema_root,
+    )
+    print(f"release ceremony verify: {signed_envelope_sha256(security)}")
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -829,6 +1288,11 @@ def _build_parser() -> argparse.ArgumentParser:
         subcommand.add_argument(
             "--signer-registry", type=Path, default=Path("security/evidence-signers-v1.json")
         )
+        if name == "qualify":
+            subcommand.add_argument("--lan-scanner-identity", required=True)
+            subcommand.add_argument("--outer-scanner-identity", required=True)
+            subcommand.add_argument("--lan-scan-target", required=True)
+            subcommand.add_argument("--outer-scan-target", required=True)
     return parser
 
 
