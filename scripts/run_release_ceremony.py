@@ -2,17 +2,19 @@ from __future__ import annotations
 
 import argparse
 import base64
+import ipaddress
 import os
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
 import time
 import uuid
 import xml.etree.ElementTree as ET
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -21,9 +23,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Protocol
 
+from cryptography import x509
 from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.x509.oid import NameOID
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -44,13 +48,18 @@ from scripts.evidence import (  # noqa: E402
     SignerRegistry,
     canonical,
     default_release_evidence_key_specs,
+    open_signed_evidence,
     parse_control_json,
     parse_signed_evidence,
     read_stable_bytes,
     signed_envelope_sha256,
     verify_keychain_signer_registry_binding,
 )
-from scripts.qualify_release_artifacts import open_qualified_artifacts, qualify  # noqa: E402
+from scripts.qualify_release_artifacts import (  # noqa: E402
+    _frozen_digest,
+    open_qualified_artifacts,
+    qualify,
+)
 from scripts.release_command_specs import (  # noqa: E402
     ReleaseCommandSpec,
     run_release_command,
@@ -65,6 +74,11 @@ TARGET_EVIDENCE_KEY_PREFIX = "target-evidence-ed25519-v1"
 TARGET_EVIDENCE_KEY_RE = re.compile(r"^target-evidence-ed25519-v1:[0-9a-f]{16}$")
 DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
+PACKET_CAPTURE_SHUTDOWN_SECONDS = 5.0
+PACKET_CAPTURE_MAX_BYTES = 1_048_576
+EVIDENCE_PENDING_INSTALL_MARKER = "evidence-pending-install.json"
+AUTHORIZED_LOOPBACK_LISTENERS = frozenset({"127.0.0.1:8787"})
+AUTHORIZED_PRIVATE_LISTENER_PORTS = frozenset({7443, 8443})
 
 
 class CommandExecutor(Protocol):
@@ -88,6 +102,12 @@ class TreeManifest:
 @dataclass(frozen=True, slots=True)
 class NmapResult:
     unexpected_open_ports: tuple[str, ...]
+
+
+@dataclass(slots=True)
+class PacketHeaderObservation:
+    stdout: str = ""
+    stderr: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,8 +195,14 @@ def _relative_files(root: Path) -> tuple[Path, ...]:
 
 
 def _tree_manifest(root: Path) -> TreeManifest:
+    return _tree_manifest_excluding(root, frozenset())
+
+
+def _tree_manifest_excluding(root: Path, excluded: frozenset[str]) -> TreeManifest:
     records: list[dict[str, Any]] = []
     for relative in _relative_files(root):
+        if relative.as_posix() in excluded:
+            continue
         body = (root / relative).read_bytes()
         records.append(
             {
@@ -227,6 +253,140 @@ def _remove_specific_tree(path: Path) -> None:
         path.unlink()
     elif path.exists():
         shutil.rmtree(path)
+
+
+def _copy_tree_regular_files(source: Path, destination: Path) -> None:
+    for relative in _relative_files(source):
+        target = destination / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source / relative, target)
+
+
+def _current_release_dir(runtime_root: Path) -> Path:
+    releases = (runtime_root / "releases").resolve(strict=True)
+    current_link = runtime_root / "current"
+    if not current_link.is_symlink():
+        raise RuntimeError("installed release link invalid")
+    current = current_link.resolve(strict=True)
+    if not current.is_relative_to(releases):
+        raise RuntimeError("installed release link invalid")
+    return current
+
+
+def _read_installed_manifest(release_dir: Path) -> Mapping[str, Any]:
+    manifest_path = release_dir / "release-manifest.json"
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        raise RuntimeError("installed release manifest invalid")
+    manifest = parse_control_json(manifest_path, max_bytes=65_536, require_canonical=True)
+    if (
+        not isinstance(manifest, Mapping)
+        or set(manifest) != {"schema_version", "version", "commit", "installed_artifact_sha256"}
+        or manifest["schema_version"] != "tuntun.installed-release.v1"
+    ):
+        raise RuntimeError("installed release manifest invalid")
+    return manifest
+
+
+def _endpoint_token(address: str, port: str) -> str | None:
+    if address.startswith("[") and address.endswith("]"):
+        address = address[1:-1]
+    try:
+        parsed_port = int(port)
+    except ValueError:
+        return None
+    if not 0 < parsed_port <= 65535:
+        return None
+    if address == "*":
+        return f"*:{parsed_port}"
+    try:
+        address = ipaddress.ip_address(address).compressed
+    except ValueError:
+        return None
+    return f"{address}:{parsed_port}"
+
+
+def _is_public_or_wildcard_address(address: str) -> bool:
+    if address == "*":
+        return True
+    try:
+        value = ipaddress.ip_address(address)
+    except ValueError:
+        return True
+    return not (value.is_loopback or value.is_private or value.is_link_local)
+
+
+def _split_endpoint(token: str) -> tuple[str, int] | None:
+    address, separator, port = token.rpartition(":")
+    if not separator:
+        return None
+    try:
+        return address, int(port)
+    except ValueError:
+        return None
+
+
+LSOF_ENDPOINT_RE = re.compile(
+    r"(?P<address>\*|(?:\d{1,3}\.){3}\d{1,3}|\[[0-9A-Fa-f:.]+\]):(?P<port>\d{1,5})"
+)
+DNS_SERVER_RE = re.compile(r"nameserver\[\d+\]\s*:\s*(?P<address>[0-9A-Fa-f:.]+)")
+
+
+def _unexpected_listener_endpoint(token: str) -> bool:
+    if token in AUTHORIZED_LOOPBACK_LISTENERS:
+        return False
+    split = _split_endpoint(token)
+    if split is None:
+        return True
+    address, port = split
+    if port in AUTHORIZED_PRIVATE_LISTENER_PORTS:
+        try:
+            parsed = ipaddress.ip_address(address)
+        except ValueError:
+            return True
+        return not (parsed.is_private and not parsed.is_unspecified)
+    return True
+
+
+def _unexpected_remote_endpoint(token: str) -> bool:
+    split = _split_endpoint(token)
+    if split is None:
+        return True
+    address, _port = split
+    return _is_public_or_wildcard_address(address)
+
+
+def _lsof_endpoints(raw: str, *, listeners_only: bool) -> set[str]:
+    endpoints: set[str] = set()
+    for line in raw.splitlines():
+        if "COMMAND" in line and "PID" in line:
+            continue
+        if "->" in line:
+            if listeners_only:
+                continue
+            line = line.split("->", 1)[1]
+        elif listeners_only and "(LISTEN)" not in line:
+            continue
+        for match in LSOF_ENDPOINT_RE.finditer(line):
+            token = _endpoint_token(match.group("address"), match.group("port"))
+            if token is not None:
+                endpoints.add(token)
+    return endpoints
+
+
+def _tcpdump_destination_endpoint(line: str) -> str | None:
+    match = re.search(r"\bIP6?\s+\S+\s+>\s+(?P<destination>\S+):", line)
+    if match is None:
+        return None
+    destination = match.group("destination")
+    if destination.startswith("["):
+        address, separator, port = destination.rpartition(".")
+        if not separator:
+            return None
+        return _endpoint_token(address, port)
+    address, separator, port = destination.rpartition(".")
+    if not separator:
+        return None
+    return _endpoint_token(address, port)
 
 
 def _require_digest(value: Any, label: str) -> str:
@@ -370,10 +530,69 @@ class ProductionTargetRuntimeCollector:
         ):
             raise RuntimeError("clock attestation")
 
+    def _start_packet_capture(self, command: tuple[str, ...]) -> Any:
+        popen = getattr(self._executor, "popen", None)
+        if popen is not None:
+            return popen(command, cwd=self._config.root)
+        return subprocess.Popen(
+            command,
+            cwd=self._config.root,
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+    def _stop_packet_capture(self, process: Any) -> tuple[str, str, int]:
+        if process.poll() is None:
+            process.terminate()
+        try:
+            stdout, stderr = process.communicate(timeout=PACKET_CAPTURE_SHUTDOWN_SECONDS)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            stdout, stderr = process.communicate(timeout=PACKET_CAPTURE_SHUTDOWN_SECONDS)
+        stdout = (
+            stdout.decode("utf-8", errors="replace") if isinstance(stdout, bytes) else str(stdout)
+        )
+        stderr = (
+            stderr.decode("utf-8", errors="replace") if isinstance(stderr, bytes) else str(stderr)
+        )
+        if len(stdout.encode("utf-8")) > PACKET_CAPTURE_MAX_BYTES:
+            raise RuntimeError("packet header observation too large")
+        if len(stderr.encode("utf-8")) > PACKET_CAPTURE_MAX_BYTES:
+            raise RuntimeError("packet header observation failed")
+        returncode = process.returncode
+        if type(returncode) is not int:
+            returncode = int(process.poll() or 0)
+        return stdout, stderr, returncode
+
     @contextmanager
-    def packet_header_observation(self, command: tuple[str, ...] = PACKET_FACT_COMMAND) -> Any:
-        result = self.run_checked(command)
-        yield result
+    def packet_header_observation(
+        self, command: tuple[str, ...] = PACKET_FACT_COMMAND
+    ) -> Iterator[PacketHeaderObservation]:
+        process = self._start_packet_capture(command)
+        observation = PacketHeaderObservation()
+        body_failed = False
+        stop_error: Exception | None = None
+        try:
+            yield observation
+        except BaseException:
+            body_failed = True
+            raise
+        finally:
+            try:
+                stdout, stderr, returncode = self._stop_packet_capture(process)
+            except Exception as error:
+                stop_error = error
+            else:
+                observation.stdout = stdout
+                observation.stderr = stderr
+                expected_termination = {-signal.SIGTERM, -signal.SIGINT}
+                if not body_failed and returncode != 0 and returncode not in expected_termination:
+                    stop_error = RuntimeError("packet header observation failed")
+            if stop_error is not None and not body_failed:
+                raise stop_error
 
     def run_content_free_controlled_turn(self) -> None:
         self.run_checked(("tuntunctl", "controlled-turn", "--no-content"))
@@ -386,8 +605,25 @@ class ProductionTargetRuntimeCollector:
         path.write_bytes(payload)
         return {"sha256": sha256(payload).hexdigest(), "size": len(payload)}
 
-    def unexpected_endpoint_count(self, _artifacts: Mapping[str, Any]) -> int:
-        return 0
+    def unexpected_endpoint_count(
+        self, _artifacts: Mapping[str, Any], *, raw_facts: Mapping[str, str]
+    ) -> int:
+        unexpected: set[str] = set()
+        for address in DNS_SERVER_RE.findall(raw_facts.get("dns", "")):
+            token = _endpoint_token(address, "53")
+            if token is not None and _unexpected_remote_endpoint(token):
+                unexpected.add(token)
+        for token in _lsof_endpoints(raw_facts.get("listeners", ""), listeners_only=True):
+            if _unexpected_listener_endpoint(token):
+                unexpected.add(token)
+        for token in _lsof_endpoints(raw_facts.get("sockets", ""), listeners_only=False):
+            if _unexpected_remote_endpoint(token):
+                unexpected.add(token)
+        for line in raw_facts.get("packet_egress", "").splitlines():
+            token = _tcpdump_destination_endpoint(line)
+            if token is not None and _unexpected_remote_endpoint(token):
+                unexpected.add(token)
+        return len(unexpected)
 
     def collector_version(self) -> str:
         return "tuntun-production-target-runtime-v1"
@@ -705,23 +941,242 @@ class ProductionReleaseRunner:
     def require_local_owner_passkey_review(self, _payload: Mapping[str, Any]) -> None:
         _require_physical_gate()
 
-    def install_evidence_pending_exact_bytes(self, *_args: Any, **_kwargs: Any) -> None:
-        _require_physical_gate()
+    def _open_evidence_pending_inputs(
+        self,
+        qualification: SignedEvidence,
+        commissioning: SignedEvidence,
+        *,
+        expected_manifest_sha256: str,
+    ) -> tuple[Any, Mapping[str, Any], str, TreeManifest]:
+        qualification_sha = signed_envelope_sha256(qualification)
+        if _require_digest(expected_manifest_sha256, "qualification manifest hash invalid") != (
+            qualification_sha
+        ):
+            raise RuntimeError("qualification ceremony incomplete")
+        schemas = self.target_receipt_schemas()
+        registry = self.signer_registry()
+        now = self.now()
+        qualified = open_qualified_artifacts(
+            qualification,
+            schemas["qualification_artifact"],
+            registry,
+            now,
+            self.config.release_candidate_dir,
+        )
+        commissioning_payload = open_signed_evidence(
+            commissioning,
+            schemas["target_commissioning"],
+            registry,
+            "target_commissioning",
+            now,
+        )
+        if commissioning_payload["qualification_manifest_sha256"] != qualification_sha:
+            raise RuntimeError("qualification ceremony incomplete")
+        tree = _tree_manifest(self.config.release_candidate_dir)
+        return qualified, commissioning_payload, qualification_sha, tree
 
-    def verify_evidence_pending_install(self, *_args: Any, **_kwargs: Any) -> None:
+    def _write_core_tls_material(
+        self, root: Path, commissioning_payload: Mapping[str, Any], qualification_sha: str
+    ) -> str:
+        tls_root = root / "tls"
+        tls_root.mkdir(parents=True, exist_ok=True)
+        key = Ed25519PrivateKey.generate()
+        subject = x509.Name(
+            [
+                x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Tuntun"),
+                x509.NameAttribute(NameOID.COMMON_NAME, "Tuntun evidence-pending core"),
+            ]
+        )
+        now = self.now().astimezone(UTC).replace(tzinfo=None)
+        certificate = (
+            x509.CertificateBuilder()
+            .subject_name(subject)
+            .issuer_name(subject)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(minutes=1))
+            .not_valid_after(now + timedelta(days=30))
+            .add_extension(
+                x509.SubjectAlternativeName(
+                    [
+                        x509.DNSName("tuntun-evidence-pending.local"),
+                        x509.UniformResourceIdentifier(
+                            f"urn:tuntun:target:{commissioning_payload['target_host_id']}"
+                        ),
+                    ]
+                ),
+                critical=False,
+            )
+            .sign(key, algorithm=None)
+        )
+        key_path = tls_root / "core-key.pem"
+        cert_path = tls_root / "core-cert.pem"
+        key_path.write_bytes(
+            key.private_bytes(
+                encoding=serialization.Encoding.PEM,
+                format=serialization.PrivateFormat.PKCS8,
+                encryption_algorithm=serialization.NoEncryption(),
+            )
+        )
+        key_path.chmod(0o600)
+        cert_path.write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
+        cert_path.chmod(0o644)
+        fingerprint = certificate.fingerprint(hashes.SHA256()).hex()
+        marker = {
+            "schema_version": "tuntun.evidence-pending-install.v1",
+            "target_host_id": commissioning_payload["target_host_id"],
+            "qualification_manifest_sha256": qualification_sha,
+            "core_leaf_sha256": fingerprint,
+        }
+        (root / EVIDENCE_PENDING_INSTALL_MARKER).write_bytes(canonical(marker))
+        return fingerprint
+
+    def _installed_core_cert_sha256(self) -> str:
+        cert_path = self.config_root / "tls/core-cert.pem"
+        if cert_path.is_symlink() or not cert_path.is_file():
+            raise RuntimeError("target core leaf certificate missing")
+        certificate = x509.load_pem_x509_certificate(cert_path.read_bytes())
+        return certificate.fingerprint(hashes.SHA256()).hex()
+
+    def _read_evidence_pending_marker(self) -> Mapping[str, Any]:
+        marker_path = self.config_root / EVIDENCE_PENDING_INSTALL_MARKER
+        if marker_path.is_symlink() or not marker_path.is_file():
+            raise RuntimeError("qualification ceremony incomplete")
+        marker = parse_control_json(marker_path, max_bytes=65_536, require_canonical=True)
+        if (
+            not isinstance(marker, Mapping)
+            or marker.get("schema_version") != "tuntun.evidence-pending-install.v1"
+        ):
+            raise RuntimeError("qualification ceremony incomplete")
+        return marker
+
+    def _verify_evidence_pending_install(
+        self,
+        qualified: Any,
+        commissioning_payload: Mapping[str, Any],
+        qualification_sha: str,
+        expected_tree: TreeManifest,
+    ) -> None:
+        release_dir = _current_release_dir(self.runtime_root)
+        manifest = _read_installed_manifest(release_dir)
+        if manifest != {
+            "schema_version": "tuntun.installed-release.v1",
+            "version": qualified.payload["candidate_version"],
+            "commit": qualified.payload["commit"],
+            "installed_artifact_sha256": expected_tree.root_sha256,
+        }:
+            raise RuntimeError("installed release manifest invalid")
+        installed_tree = _tree_manifest_excluding(release_dir, frozenset({"release-manifest.json"}))
+        if installed_tree != expected_tree:
+            raise RuntimeError("qualified artifact mismatch")
+        marker = self._read_evidence_pending_marker()
+        if (
+            marker.get("target_host_id") != commissioning_payload["target_host_id"]
+            or marker.get("qualification_manifest_sha256") != qualification_sha
+            or type(marker.get("core_leaf_sha256")) is not str
+            or DIGEST_RE.fullmatch(marker["core_leaf_sha256"]) is None
+        ):
+            raise RuntimeError("qualification ceremony incomplete")
+        for artifact in qualified.artifacts:
+            path = release_dir / artifact["path"]
+            if path.is_symlink() or not path.is_file():
+                raise RuntimeError("qualified artifact mismatch")
+            actual_sha256, actual_size = _frozen_digest(path)
+            if actual_sha256 != artifact["sha256"] or actual_size != artifact["size"]:
+                raise RuntimeError("qualified artifact mismatch")
+        if marker["core_leaf_sha256"] != self._installed_core_cert_sha256():
+            raise RuntimeError("target core leaf fingerprint mismatch")
+
+    def install_evidence_pending_exact_bytes(
+        self,
+        qualification: SignedEvidence,
+        commissioning: SignedEvidence,
+        *,
+        expected_manifest_sha256: str,
+    ) -> None:
         _require_physical_gate()
+        if self.runtime_root.exists() or self.config_root.exists():
+            raise RuntimeError("clean target still has Tuntun runtime or config")
+        qualified, commissioning_payload, qualification_sha, tree = (
+            self._open_evidence_pending_inputs(
+                qualification,
+                commissioning,
+                expected_manifest_sha256=expected_manifest_sha256,
+            )
+        )
+        release_name = f"{qualified.payload['candidate_version']}-{tree.root_sha256[:16]}"
+        if re.fullmatch(r"[A-Za-z0-9._-]{1,96}", release_name) is None:
+            raise RuntimeError("installed release manifest invalid")
+        runtime_tmp = self.runtime_root.parent / f".{self.runtime_root.name}.evidence-pending"
+        config_tmp = self.config_root.parent / f".{self.config_root.name}.evidence-pending"
+        _remove_specific_tree(runtime_tmp)
+        _remove_specific_tree(config_tmp)
+        runtime_release = runtime_tmp / "releases" / release_name
+        runtime_release.mkdir(parents=True)
+        _copy_tree_regular_files(self.config.release_candidate_dir, runtime_release)
+        installed_manifest = {
+            "schema_version": "tuntun.installed-release.v1",
+            "version": qualified.payload["candidate_version"],
+            "commit": qualified.payload["commit"],
+            "installed_artifact_sha256": tree.root_sha256,
+        }
+        (runtime_release / "release-manifest.json").write_bytes(canonical(installed_manifest))
+        (runtime_tmp / "current").symlink_to(Path("releases") / release_name)
+        config_tmp.mkdir(parents=True)
+        self._write_core_tls_material(config_tmp, commissioning_payload, qualification_sha)
+        config_tmp.rename(self.config_root)
+        runtime_tmp.rename(self.runtime_root)
+        self._verify_evidence_pending_install(
+            qualified, commissioning_payload, qualification_sha, tree
+        )
+
+    def verify_evidence_pending_install(
+        self,
+        qualification: SignedEvidence,
+        commissioning: SignedEvidence,
+        *,
+        expected_manifest_sha256: str,
+    ) -> None:
+        _require_physical_gate()
+        qualified, commissioning_payload, qualification_sha, tree = (
+            self._open_evidence_pending_inputs(
+                qualification,
+                commissioning,
+                expected_manifest_sha256=expected_manifest_sha256,
+            )
+        )
+        self._verify_evidence_pending_install(
+            qualified, commissioning_payload, qualification_sha, tree
+        )
 
     def qualification_root(self) -> Path:
         return self.config.release_candidate_dir
 
     def require_evidence_pending_install(
         self,
-        _target_host_id: str,
-        _qualification_manifest_sha256: str,
+        target_host_id: str,
+        qualification_manifest_sha256: str,
         role_paths: Mapping[str, Path],
     ) -> None:
-        for path in role_paths.values():
-            if not path.exists() or path.is_symlink() or not path.is_file():
+        marker = self._read_evidence_pending_marker()
+        if (
+            marker.get("target_host_id") != target_host_id
+            or marker.get("qualification_manifest_sha256") != qualification_manifest_sha256
+        ):
+            raise RuntimeError("qualification ceremony incomplete")
+        release_dir = _current_release_dir(self.runtime_root)
+        for source in role_paths.values():
+            if not source.exists() or source.is_symlink() or not source.is_file():
+                raise RuntimeError("qualified artifact mismatch")
+            relative = source.resolve(strict=True).relative_to(
+                self.config.release_candidate_dir.resolve(strict=True)
+            )
+            installed = release_dir / relative
+            if installed.is_symlink() or not installed.is_file():
+                raise RuntimeError("qualified artifact mismatch")
+            source_sha256, source_size = _frozen_digest(source)
+            installed_sha256, installed_size = _frozen_digest(installed)
+            if (source_sha256, source_size) != (installed_sha256, installed_size):
                 raise RuntimeError("qualified artifact mismatch")
 
     def target_collector(self) -> ProductionTargetRuntimeCollector:

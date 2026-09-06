@@ -296,6 +296,6 @@ def collect_target_runtime(
             "clock_attestation": clock_attestation,
             "collector_version": runner.collector_version(),
             "fact_artifacts": artifacts,
-            "unexpected_endpoint_count": runner.unexpected_endpoint_count(artifacts),
+            "unexpected_endpoint_count": runner.unexpected_endpoint_count(artifacts, raw_facts=raw),
         }
     )

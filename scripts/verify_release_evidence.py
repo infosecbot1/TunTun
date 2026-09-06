@@ -6,6 +6,7 @@ import sys
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,7 @@ from scripts.evidence import (  # noqa: E402
     MAX_SIGNED_EVIDENCE_BYTES,
     SignedEvidence,
     SignerRegistry,
+    canonical,
     open_signed_evidence,
     parse_control_json,
     parse_control_json_bytes,
@@ -34,7 +36,10 @@ from scripts.evidence import (  # noqa: E402
     read_stable_bytes,
     signed_envelope_sha256,
 )
-from scripts.qualify_release_artifacts import QUALIFIED_DISTRIBUTABLE_ROLES  # noqa: E402
+from scripts.qualify_release_artifacts import (  # noqa: E402
+    QUALIFIED_DISTRIBUTABLE_ROLES,
+    _validate_artifacts,
+)
 from scripts.release_command_specs import REQUIRED_RELEASE_COMMAND_SPECS  # noqa: E402
 
 REQUIRED_SCHEMA_FILES = frozenset(
@@ -483,6 +488,47 @@ def _brackets_by_role(value: object) -> dict[str, CollectionBracket]:
     return result
 
 
+def _qualified_artifacts_from_payload(payload: Mapping[str, Any]) -> tuple[dict[str, Any], ...]:
+    raw_artifacts = payload.get("artifacts")
+    if not isinstance(raw_artifacts, Sequence) or isinstance(raw_artifacts, (str, bytes)):
+        raise ValueError("qualification artifact set invalid")
+    artifacts = tuple(dict(item) for item in raw_artifacts if isinstance(item, Mapping))
+    if len(artifacts) != len(raw_artifacts):
+        raise ValueError("qualification artifact set invalid")
+    try:
+        _validate_artifacts(artifacts)
+    except RuntimeError as error:
+        raise ValueError("qualification artifact set invalid") from error
+    reproducibility = payload.get("reproducibility")
+    if not isinstance(reproducibility, Mapping):
+        raise ValueError("qualification artifact set invalid")
+    if reproducibility.get("manifest_sha256") != sha256(canonical(artifacts)).hexdigest():
+        raise ValueError("qualification artifact set invalid")
+    return artifacts
+
+
+def _assert_security_payload_matches_qualification(
+    security_payload: Mapping[str, Any], qualification_payload: Mapping[str, Any]
+) -> None:
+    qualified = _qualified_artifacts_from_payload(qualification_payload)
+    security_artifacts = security_payload.get("artifacts")
+    if not isinstance(security_artifacts, Sequence) or isinstance(security_artifacts, (str, bytes)):
+        raise ValueError("security evidence binding")
+    security_by_role = {
+        item["role"]: dict(item)
+        for item in security_artifacts
+        if isinstance(item, Mapping) and item.get("role") != "qualification_manifest"
+    }
+    qualified_by_role = {item["role"]: item for item in qualified}
+    if set(security_by_role) != set(qualified_by_role):
+        raise ValueError("security evidence binding")
+    for role, artifact in qualified_by_role.items():
+        if security_by_role[role] != artifact:
+            raise ValueError("security evidence binding")
+    if security_payload.get("reproducibility") != qualification_payload.get("reproducibility"):
+        raise ValueError("security evidence binding")
+
+
 def verify_security_evidence_bundle(
     envelope: SignedEvidence | Mapping[str, Any],
     schema: Mapping[str, Any],
@@ -524,6 +570,7 @@ def verify_security_evidence_bundle(
         or qualification_payload["source_date_epoch"] != payload["source_date_epoch"]
     ):
         raise ValueError("security evidence binding")
+    _assert_security_payload_matches_qualification(payload, qualification_payload)
     verified = verify_target_receipts(
         candidate,
         subordinate.target_receipts,

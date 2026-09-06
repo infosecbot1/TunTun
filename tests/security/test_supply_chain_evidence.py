@@ -370,6 +370,76 @@ def test_standalone_verifier_reopens_every_subordinate_signed_envelope(tmp_path)
         )
 
 
+@pytest.mark.parametrize(
+    "mutation",
+    (
+        "empty_artifacts",
+        "missing_reachy_sidecar",
+        "duplicate_path",
+        "digest_mismatch",
+        "size_mismatch",
+    ),
+)
+def test_standalone_verifier_rejects_semantically_unqualified_subordinate_qualification(
+    tmp_path, mutation
+) -> None:
+    from scripts.verify_release_evidence import (
+        SignedReleaseEvidenceBundle,
+        verify_security_evidence_bundle,
+    )
+
+    receipts, qualification, security = _security_envelope_for_target_receipts(tmp_path)
+    artifacts = [dict(item) for item in qualification.payload["artifacts"]]
+    if mutation == "empty_artifacts":
+        artifacts = []
+    elif mutation == "missing_reachy_sidecar":
+        artifacts = [item for item in artifacts if item["role"] != "reachy_package_sha256"]
+    elif mutation == "duplicate_path":
+        artifacts[0]["path"] = artifacts[1]["path"]
+    elif mutation == "digest_mismatch":
+        artifacts[0]["sha256"] = "f" * 64
+    elif mutation == "size_mismatch":
+        artifacts[0]["size"] += 1
+    forged_qualification = receipts.keys["qualification"].signer.sign(
+        {**qualification.payload, "artifacts": artifacts}
+    )
+    forged_qualification_bytes = evidence.canonical(forged_qualification.model_dump(mode="json"))
+    forged_qualification_sha = evidence.signed_envelope_sha256(forged_qualification)
+    security_payload = dict(security.payload)
+    security_payload["qualification_manifest_sha256"] = forged_qualification_sha
+    security_payload["artifacts"] = tuple(
+        {
+            **item,
+            "sha256": sha256(forged_qualification_bytes).hexdigest(),
+            "size": len(forged_qualification_bytes),
+        }
+        if item["role"] == "qualification_manifest"
+        else item
+        for item in security.payload["artifacts"]
+    )
+    forged_security = receipts.keys["security"].signer.sign(security_payload)
+    bundle = SignedReleaseEvidenceBundle(
+        qualification=forged_qualification,
+        target_commissioning=receipts.commissioning,
+        collection_requests=receipts.requests,
+        target_receipts=receipts.receipts,
+    )
+
+    with pytest.raises(ValueError, match="qualification artifact set|security evidence binding"):
+        verify_security_evidence_bundle(
+            forged_security,
+            receipts.schemas["security"],
+            receipts.registry,
+            subordinate=bundle,
+            candidate=receipts.candidate,
+            expected_config_sha256=receipts.runner.config_sha256(),
+            expected_version=receipts.candidate.version,
+            expected_commit=receipts.candidate.commit,
+            now=receipts.verification_now,
+            verification_monotonic_ns=receipts.verification_monotonic_ns,
+        )
+
+
 def test_tool_version_policy_declares_every_required_release_gate() -> None:
     policy = json.loads(Path("security/tool-versions-v1.json").read_text(encoding="utf-8"))
     declared_commands = {record["command"] for record in policy["tools"].values()}

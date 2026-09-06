@@ -354,6 +354,7 @@ class TargetRunner:
         self.commands: list[tuple[str, ...]] = []
         self.packet_header_capture_started = False
         self.packet_payload_bytes_retained = 0
+        self.endpoint_count_raw_fact_roles: set[str] = set()
 
     def read_clock_attestation(self) -> dict[str, Any]:
         return {
@@ -394,7 +395,10 @@ class TargetRunner:
         assert raw_value
         return {"sha256": self.parent.candidate.target_fact_sha256(role), "size": len(raw_value)}
 
-    def unexpected_endpoint_count(self, _artifacts: Mapping[str, Any]) -> int:
+    def unexpected_endpoint_count(
+        self, _artifacts: Mapping[str, Any], *, raw_facts: Mapping[str, str]
+    ) -> int:
+        self.endpoint_count_raw_fact_roles = set(raw_facts)
         return 0
 
     def collector_version(self) -> str:

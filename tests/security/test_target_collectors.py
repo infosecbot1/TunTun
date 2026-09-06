@@ -26,6 +26,13 @@ def test_target_collector_executes_real_process_dns_socket_and_packet_sources(tm
     }
     assert any(call[:2] == ("openssl", "x509") for call in runner.commands)
     assert runner.packet_header_capture_started
+    assert runner.endpoint_count_raw_fact_roles == {
+        "process_tree",
+        "dns",
+        "listeners",
+        "sockets",
+        "packet_egress",
+    }
     assert runtime.payload["fact_artifacts"].keys() == {
         "process_tree",
         "dns",

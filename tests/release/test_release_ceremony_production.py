@@ -10,7 +10,15 @@ import pytest
 from tuntun_core.adapters.keychain.provider import InMemorySecretProvider
 
 import scripts.evidence as evidence
-from tests.security.task5_evidence_support import NOW, FixedClock
+from tests.security.task5_evidence_support import (
+    NOW,
+    Candidate,
+    FixedClock,
+    build_registry,
+    make_commissioning_envelope,
+    make_qualification_envelope,
+    signer_specs,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -476,3 +484,199 @@ def test_network_scanner_verifies_target_evidence_peer_with_commissioning_bound_
         "--cert-fingerprint",
         "c" * 64,
     ) in executor.calls
+
+
+def test_production_runner_installs_and_verifies_exact_bytes_on_clean_target(
+    tmp_path, monkeypatch
+) -> None:
+    from scripts.run_release_ceremony import (
+        PHYSICAL_GATE_ENV,
+        ProductionReleaseRunner,
+        ReleaseCeremonyConfig,
+        _tree_manifest,
+    )
+
+    candidate = Candidate()
+    keys = signer_specs()
+    candidate_dir = tmp_path / "candidate"
+    qualification_runner = __import__(
+        "tests.security.task5_evidence_support", fromlist=["QualificationRunner"]
+    ).QualificationRunner(candidate_dir, candidate)
+    qualification = make_qualification_envelope(
+        candidate, qualification_runner, keys["qualification"].signer
+    )
+    commissioning = make_commissioning_envelope(
+        qualification_runner,
+        keys["target_commissioning"].signer,
+        evidence.signed_envelope_sha256(qualification),
+    )
+    registry_dir = tmp_path / "registry"
+    build_registry(registry_dir, keys)
+    runner = ProductionReleaseRunner(
+        ReleaseCeremonyConfig(
+            root=tmp_path,
+            candidate_version=candidate.version,
+            source_date_epoch=candidate.source_date_epoch,
+            release_candidate_dir=candidate_dir,
+            schema_root=Path("security/schemas").resolve(),
+            signer_registry_path=registry_dir / "evidence-signers-v1.json",
+            runtime_root=tmp_path / "runtime",
+            config_root=tmp_path / "config",
+        ),
+        executor=RecordingExecutor(),
+        clock=FixedClock(NOW),
+    )
+    monkeypatch.setenv(PHYSICAL_GATE_ENV, "1")
+
+    runner.install_evidence_pending_exact_bytes(
+        qualification,
+        commissioning,
+        expected_manifest_sha256=evidence.signed_envelope_sha256(qualification),
+    )
+
+    current = runner.runtime_root / "current"
+    assert current.is_symlink()
+    installed_release = current.resolve(strict=True)
+    manifest = evidence.parse_control_json(
+        installed_release / "release-manifest.json",
+        max_bytes=65_536,
+        require_canonical=True,
+    )
+    installed_artifact_sha256 = _tree_manifest(candidate_dir).root_sha256
+    assert manifest == {
+        "schema_version": "tuntun.installed-release.v1",
+        "version": candidate.version,
+        "commit": candidate.commit,
+        "installed_artifact_sha256": installed_artifact_sha256,
+    }
+    for artifact in qualification.payload["artifacts"]:
+        assert (installed_release / artifact["path"]).read_bytes() == (
+            candidate_dir / artifact["path"]
+        ).read_bytes()
+    assert (runner.config_root / "tls" / "core-cert.pem").is_file()
+
+    runner.verify_evidence_pending_install(
+        qualification,
+        commissioning,
+        expected_manifest_sha256=evidence.signed_envelope_sha256(qualification),
+    )
+    (installed_release / qualification.payload["artifacts"][0]["path"]).write_text(
+        "tampered\n", encoding="utf-8"
+    )
+    with pytest.raises(RuntimeError, match="qualified artifact mismatch"):
+        runner.verify_evidence_pending_install(
+            qualification,
+            commissioning,
+            expected_manifest_sha256=evidence.signed_envelope_sha256(qualification),
+        )
+
+
+class FakePacketProcess:
+    def __init__(self, events: list[str]) -> None:
+        self.events = events
+        self.returncode: int | None = None
+        self.killed = False
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+    def terminate(self) -> None:
+        self.events.append("terminate")
+        self.returncode = -15
+
+    def kill(self) -> None:
+        self.events.append("kill")
+        self.killed = True
+        self.returncode = -9
+
+    def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+        self.events.append(f"communicate:{timeout}")
+        return (
+            "1693915200.1 IP 192.168.50.10.8787 > 192.168.50.20.50100: tcp 0\n",
+            "",
+        )
+
+
+class PacketExecutor(RecordingExecutor):
+    def __init__(self) -> None:
+        super().__init__()
+        self.events: list[str] = []
+        self.process = FakePacketProcess(self.events)
+
+    def popen(self, argv: tuple[str, ...], *, cwd: Path) -> FakePacketProcess:
+        self.events.append(f"start:{' '.join(argv)}")
+        return self.process
+
+
+def test_production_packet_capture_runs_around_controlled_turn_and_reaps(tmp_path) -> None:
+    from scripts.collect_target_runtime import PACKET_FACT_COMMAND
+    from scripts.run_release_ceremony import ProductionReleaseRunner, ReleaseCeremonyConfig
+
+    executor = PacketExecutor()
+    runner = ProductionReleaseRunner(
+        ReleaseCeremonyConfig(
+            root=tmp_path,
+            candidate_version="0.1.0-beta.1",
+            source_date_epoch=1_777_777_777,
+            release_candidate_dir=tmp_path / "candidate",
+            schema_root=Path("security/schemas"),
+            signer_registry_path=Path("security/evidence-signers-v1.json"),
+        ),
+        executor=executor,
+        clock=FixedClock(NOW),
+    )
+    collector = runner.target_collector()
+
+    with collector.packet_header_observation(PACKET_FACT_COMMAND) as observation:
+        executor.events.append("controlled-turn")
+        assert executor.process.returncode is None
+
+    assert observation.stdout.startswith("1693915200.1 IP ")
+    assert executor.calls == []
+    assert executor.events == [
+        "start:/usr/sbin/tcpdump -q -n -tt -l",
+        "controlled-turn",
+        "terminate",
+        "communicate:5.0",
+    ]
+
+
+def test_production_unexpected_endpoint_count_reconciles_raw_runtime_facts(tmp_path) -> None:
+    from scripts.run_release_ceremony import ProductionReleaseRunner, ReleaseCeremonyConfig
+
+    runner = ProductionReleaseRunner(
+        ReleaseCeremonyConfig(
+            root=tmp_path,
+            candidate_version="0.1.0-beta.1",
+            source_date_epoch=1_777_777_777,
+            release_candidate_dir=tmp_path / "candidate",
+            schema_root=Path("security/schemas"),
+            signer_registry_path=Path("security/evidence-signers-v1.json"),
+        ),
+        executor=RecordingExecutor(),
+        clock=FixedClock(NOW),
+    )
+    collector = runner.target_collector()
+
+    assert collector.unexpected_endpoint_count({}, raw_facts={}) == 0
+    assert (
+        collector.unexpected_endpoint_count(
+            {},
+            raw_facts={
+                "process_tree": "4101 1 501 /usr/local/bin/tuntun-core\n",
+                "dns": "nameserver[0] : 8.8.8.8\n",
+                "listeners": (
+                    "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\n"
+                    "Python 4101 owner 5u IPv4 0x0 0t0 TCP 127.0.0.1:8787 (LISTEN)\n"
+                    "Python 4102 owner 6u IPv4 0x0 0t0 TCP 0.0.0.0:9999 (LISTEN)\n"
+                ),
+                "sockets": (
+                    "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\n"
+                    "Python 4101 owner 7u IPv4 0x0 0t0 TCP "
+                    "192.168.50.10:50100->8.8.8.8:443 (ESTABLISHED)\n"
+                ),
+                "packet_egress": ("1693915200.1 IP 192.168.50.10.50100 > 8.8.8.8.443: tcp 0\n"),
+            },
+        )
+        == 3
+    )
