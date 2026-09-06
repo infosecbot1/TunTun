@@ -4,6 +4,7 @@ import base64
 import binascii
 import os
 import re
+import secrets
 import stat
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -17,6 +18,7 @@ from uuid import UUID
 import jsonschema  # type: ignore[import-untyped]
 import rfc8785
 from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
 from tuntun_contracts.base import ContractParseError, parse_bounded_json_value
@@ -68,6 +70,15 @@ AUTOMATION_PURPOSES = frozenset(
 DOMAIN = b"tuntun:release-evidence:v1\0"
 RELEASE_SIGNER_SERVICE = re.compile(r"^tuntun\.release\.[a-z0-9][a-z0-9._-]{0,96}$")
 RELEASE_SIGNER_ACCOUNT = re.compile(r"^ed25519-v[1-9][0-9]{0,8}$")
+
+
+@dataclass(frozen=True, slots=True)
+class ReleaseEvidenceKeySpec:
+    key_id: str
+    purpose: EvidencePurpose | str
+    key_role: Literal["automation", "owner"]
+    service: str
+    account: str
 
 
 class Clock(Protocol):
@@ -186,6 +197,149 @@ class SignerRecord:
     not_before: datetime
     not_after: datetime
     revoked_at: datetime | None
+    keychain_service: str | None = None
+    keychain_account: str | None = None
+
+
+def _purpose_matches_role(purpose: str, role: str) -> bool:
+    if role == "owner":
+        return purpose in OWNER_PURPOSES
+    if role == "automation":
+        return purpose in AUTOMATION_PURPOSES
+    return False
+
+
+def _validate_release_key_binding(service: str, account: str) -> tuple[str, str]:
+    try:
+        service, account = validate_secret_identifier(service, account)
+    except ValueError as error:
+        raise ValueError("release evidence signer service invalid") from error
+    if RELEASE_SIGNER_SERVICE.fullmatch(service) is None:
+        raise ValueError("release evidence signer service invalid")
+    if RELEASE_SIGNER_ACCOUNT.fullmatch(account) is None:
+        raise ValueError("release evidence signer account invalid")
+    return service, account
+
+
+def _public_key_bytes(private_key: Ed25519PrivateKey) -> bytes:
+    return private_key.public_key().public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
+    )
+
+
+def _seed_public_key_bytes(seed: bytes) -> bytes:
+    return _public_key_bytes(Ed25519PrivateKey.from_private_bytes(seed))
+
+
+def _public_key_b64(private_key: Ed25519PrivateKey) -> str:
+    return base64.b64encode(_public_key_bytes(private_key)).decode("ascii")
+
+
+def _is_placeholder_public_key(material: bytes) -> bool:
+    return len(set(material)) <= 1
+
+
+def default_release_evidence_key_specs() -> tuple[ReleaseEvidenceKeySpec, ...]:
+    return (
+        ReleaseEvidenceKeySpec(
+            "qualification-v1",
+            "qualification",
+            "automation",
+            "tuntun.release.qualification",
+            "ed25519-v1",
+        ),
+        ReleaseEvidenceKeySpec(
+            "security-v1", "security", "automation", "tuntun.release.security", "ed25519-v1"
+        ),
+        ReleaseEvidenceKeySpec(
+            "collection-request-v1",
+            "collection_request",
+            "automation",
+            "tuntun.release.collection-request",
+            "ed25519-v1",
+        ),
+        ReleaseEvidenceKeySpec(
+            "target-commissioning-owner-v1",
+            "target_commissioning",
+            "owner",
+            "tuntun.release.target-commissioning",
+            "ed25519-v1",
+        ),
+        ReleaseEvidenceKeySpec(
+            "target-runtime-v1",
+            "target_runtime",
+            "automation",
+            "tuntun.release.target-runtime",
+            "ed25519-v1",
+        ),
+        ReleaseEvidenceKeySpec(
+            "network-scan-v1",
+            "network_scan",
+            "automation",
+            "tuntun.release.network-scan",
+            "ed25519-v1",
+        ),
+        ReleaseEvidenceKeySpec(
+            "acceptance-v1",
+            "acceptance",
+            "automation",
+            "tuntun.release.acceptance",
+            "ed25519-v1",
+        ),
+        ReleaseEvidenceKeySpec(
+            "soak-run-v1", "soak_run", "automation", "tuntun.release.soak-run", "ed25519-v1"
+        ),
+        ReleaseEvidenceKeySpec(
+            "soak-bundle-v1",
+            "soak_bundle",
+            "automation",
+            "tuntun.release.soak-bundle",
+            "ed25519-v1",
+        ),
+        ReleaseEvidenceKeySpec(
+            "latency-deviation-owner-v1",
+            "latency_deviation",
+            "owner",
+            "tuntun.release.latency-deviation",
+            "ed25519-v1",
+        ),
+        ReleaseEvidenceKeySpec(
+            "family-stage-v1",
+            "family_stage",
+            "automation",
+            "tuntun.release.family-stage",
+            "ed25519-v1",
+        ),
+        ReleaseEvidenceKeySpec(
+            "family-review-owner-v1",
+            "family_review",
+            "owner",
+            "tuntun.release.family-review",
+            "ed25519-v1",
+        ),
+        ReleaseEvidenceKeySpec(
+            "family-trial-v1",
+            "family_trial",
+            "automation",
+            "tuntun.release.family-trial",
+            "ed25519-v1",
+        ),
+        ReleaseEvidenceKeySpec(
+            "p1r0-approval-owner-v1",
+            "p1r0_approval",
+            "owner",
+            "tuntun.release.p1r0-approval",
+            "ed25519-v1",
+        ),
+        ReleaseEvidenceKeySpec(
+            "publication-owner-v1",
+            "publication",
+            "owner",
+            "tuntun.release.publication",
+            "ed25519-v1",
+        ),
+    )
 
 
 def _read_stable_file(path: Path, *, max_bytes: int) -> bytes:
@@ -290,6 +444,8 @@ class SignerRegistry:
             material = base64.b64decode(item["public_key_b64"], validate=True)
             if len(material) != 32:
                 raise ValueError("evidence public key must be Ed25519 raw key bytes")
+            if _is_placeholder_public_key(material):
+                raise ValueError("placeholder evidence public key")
             if material in seen_material:
                 raise ValueError("duplicate evidence public-key alias")
             seen_material.add(material)
@@ -301,6 +457,14 @@ class SignerRegistry:
                 role == "automation" and not purposes <= AUTOMATION_PURPOSES
             ):
                 raise ValueError("evidence purpose/key-role mismatch")
+            keychain_service = item.get("keychain_service")
+            keychain_account = item.get("keychain_account")
+            if (keychain_service is None) != (keychain_account is None):
+                raise ValueError("release evidence signer keychain binding incomplete")
+            if keychain_service is not None and keychain_account is not None:
+                keychain_service, keychain_account = _validate_release_key_binding(
+                    keychain_service, keychain_account
+                )
             not_before = datetime.fromisoformat(item["not_before"])
             not_after = datetime.fromisoformat(item["not_after"])
             revoked = (
@@ -322,8 +486,110 @@ class SignerRegistry:
                 not_before=not_before,
                 not_after=not_after,
                 revoked_at=revoked,
+                keychain_service=keychain_service,
+                keychain_account=keychain_account,
             )
         return cls(records)
+
+
+def _validated_key_spec(spec: ReleaseEvidenceKeySpec) -> ReleaseEvidenceKeySpec:
+    service, account = _validate_release_key_binding(spec.service, spec.account)
+    if not isinstance(spec.key_id, str) or not 8 <= len(spec.key_id) <= 128:
+        raise ValueError("release evidence signer key id invalid")
+    if not _purpose_matches_role(str(spec.purpose), spec.key_role):
+        raise ValueError("evidence purpose/key-role mismatch")
+    return ReleaseEvidenceKeySpec(spec.key_id, spec.purpose, spec.key_role, service, account)
+
+
+def _load_seed(provider: SecretProvider, spec: ReleaseEvidenceKeySpec) -> bytes:
+    try:
+        seed = cast(bytes, validate_secret_value(provider.get(spec.service, spec.account)))
+    except Exception as error:
+        raise RuntimeError("missing release evidence signing key") from error
+    if len(seed) != 32:
+        raise RuntimeError("invalid release evidence signing key")
+    try:
+        _seed_public_key_bytes(seed)
+    except Exception as error:
+        raise RuntimeError("invalid release evidence signing key") from error
+    return seed
+
+
+def _new_seed() -> bytes:
+    seed = secrets.token_bytes(32)
+    if _is_placeholder_public_key(_seed_public_key_bytes(seed)):
+        return _new_seed()
+    return seed
+
+
+def provision_keychain_signer_registry(
+    provider: SecretProvider,
+    specs: tuple[ReleaseEvidenceKeySpec, ...],
+    *,
+    registry_path: Path,
+    now: datetime,
+    not_after: datetime,
+    rotate: bool = False,
+) -> None:
+    if now.tzinfo is None or not_after.tzinfo is None or not now < not_after:
+        raise ValueError("release evidence signer validity window invalid")
+    seen_ids: set[str] = set()
+    seen_keychains: set[tuple[str, str]] = set()
+    signers: list[dict[str, Any]] = []
+    for raw_spec in specs:
+        spec = _validated_key_spec(raw_spec)
+        if spec.key_id in seen_ids:
+            raise ValueError("duplicate evidence key id")
+        keychain_id = (spec.service, spec.account)
+        if keychain_id in seen_keychains:
+            raise ValueError("duplicate release evidence keychain binding")
+        seen_ids.add(spec.key_id)
+        seen_keychains.add(keychain_id)
+        if rotate or not provider.exists(spec.service, spec.account):
+            provider.set(spec.service, spec.account, _new_seed())
+        seed = _load_seed(provider, spec)
+        public_key_b64 = base64.b64encode(_seed_public_key_bytes(seed)).decode("ascii")
+        signers.append(
+            {
+                "key_id": spec.key_id,
+                "algorithm": "Ed25519",
+                "public_key_b64": public_key_b64,
+                "key_role": spec.key_role,
+                "purposes": [spec.purpose],
+                "not_before": now.astimezone(UTC).isoformat().replace("+00:00", "Z"),
+                "not_after": not_after.astimezone(UTC).isoformat().replace("+00:00", "Z"),
+                "revoked_at": None,
+                "keychain_service": spec.service,
+                "keychain_account": spec.account,
+            }
+        )
+    registry_value = {
+        "schema_version": "tuntun.evidence-signers.v1",
+        "signers": sorted(signers, key=lambda item: item["key_id"]),
+    }
+    registry_path.parent.mkdir(parents=True, exist_ok=True)
+    registry_path.write_bytes(canonical(registry_value))
+
+
+def verify_keychain_signer_registry_binding(
+    provider: SecretProvider,
+    registry: SignerRegistry,
+    specs: tuple[ReleaseEvidenceKeySpec, ...],
+) -> None:
+    for raw_spec in specs:
+        spec = _validated_key_spec(raw_spec)
+        record = registry.records.get(spec.key_id)
+        if (
+            record is None
+            or record.key_role != spec.key_role
+            or record.purposes != {str(spec.purpose)}
+            or record.keychain_service != spec.service
+            or record.keychain_account != spec.account
+        ):
+            raise RuntimeError("release evidence signer registry binding mismatch")
+        seed = _load_seed(provider, spec)
+        if _seed_public_key_bytes(seed) != record.public_key_bytes:
+            raise RuntimeError("release evidence signer registry binding mismatch")
 
 
 class EvidenceSigner:
@@ -377,15 +643,7 @@ class KeychainEvidenceSigner:
         account: str,
         clock: Clock,
     ) -> None:
-        try:
-            service, account = validate_secret_identifier(service, account)
-        except ValueError as error:
-            raise ValueError("release evidence signer service invalid") from error
-        if (
-            RELEASE_SIGNER_SERVICE.fullmatch(service) is None
-            or RELEASE_SIGNER_ACCOUNT.fullmatch(account) is None
-        ):
-            raise ValueError("release evidence signer service invalid")
+        service, account = _validate_release_key_binding(service, account)
         self.key_id = key_id
         self.purpose = purpose
         self._provider = provider

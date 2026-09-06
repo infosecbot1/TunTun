@@ -49,7 +49,8 @@ def test_target_collector_executes_real_process_dns_socket_and_packet_sources(tm
 
 def test_runtime_collector_has_no_candidate_or_caller_fact_payload_seam() -> None:
     assert tuple(inspect.signature(collect_target_runtime).parameters) == (
-        "commissioning",
+        "commissioning_envelope",
+        "commissioning_schema",
         "request_envelope",
         "request_schema",
         "registry",
@@ -59,7 +60,8 @@ def test_runtime_collector_has_no_candidate_or_caller_fact_payload_seam() -> Non
         "config_root",
     )
     assert tuple(inspect.signature(scan_target).parameters) == (
-        "commissioning",
+        "commissioning_envelope",
+        "commissioning_schema",
         "request_envelope",
         "request_schema",
         "runtime_envelope",

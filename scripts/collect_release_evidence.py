@@ -426,7 +426,8 @@ def collect(
             "target_runtime",
             0,
             lambda request: collect_target_runtime(
-                commissioning,
+                commissioning_envelope,
+                schemas["target_commissioning"],
                 request,
                 schemas["collection_request"],
                 registry,
@@ -440,7 +441,8 @@ def collect(
             "lan_scan",
             1,
             lambda request: scan_target(
-                commissioning,
+                commissioning_envelope,
+                schemas["target_commissioning"],
                 request,
                 schemas["collection_request"],
                 envelopes["target_runtime"],
@@ -455,7 +457,8 @@ def collect(
             "outer_scan",
             2,
             lambda request: scan_target(
-                commissioning,
+                commissioning_envelope,
+                schemas["target_commissioning"],
                 request,
                 schemas["collection_request"],
                 envelopes["target_runtime"],

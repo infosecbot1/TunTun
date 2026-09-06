@@ -27,6 +27,11 @@ web-e2e:
 verify-private-data:
 	uv run python scripts/verify_private_data.py .
 security-scan:
+	uv run pip-audit
+	pnpm audit --prod --json
+	gitleaks git --log-opts=--all
+	uv run bandit -r apps packages scripts tests
+	uv run semgrep scan --config auto --error
 	uv run python scripts/verify_release_evidence.py check-schemas --schema-root security/schemas --registry security/evidence-signers-v1.json
 	uv run python scripts/verify_release_evidence.py check-tool-versions --tool-versions security/tool-versions-v1.json
 	mkdir -p dist var
@@ -34,24 +39,25 @@ security-scan:
 model-manifest-check:
 	uv run python scripts/check_model_manifest.py models/manifest.yaml
 sbom:
+	mkdir -p dist/release-candidate/security
+	uv run cyclonedx-py environment --output-file dist/release-candidate/security/python-sbom.cdx.json
+	pnpm exec cyclonedx-npm --output-file dist/release-candidate/security/npm-sbom.cdx.json
 	uv run python scripts/verify_release_evidence.py check-tool-versions --tool-versions security/tool-versions-v1.json
 license-check:
+	mkdir -p dist/release-candidate/security
+	uv run pip-licenses --format=json --output-file dist/release-candidate/security/python-licenses.json
+	pnpm licenses list --json > dist/release-candidate/security/npm-licenses.json
 	uv run python scripts/verify_release_evidence.py check-license-policy --policy security/license-policy-v1.yaml
 listener-scan:
-	uv run pytest tests/security/test_private_data_scanner.py::test_release_private_data_command_scans_explicit_dist_and_var_roots -q
+	uv run python scripts/scan_network_surface.py --root . --require-listener 127.0.0.1:8787=core --forbid-wildcard --forbid-ipv6
 egress-scan:
-	uv run pytest tests/security/test_supply_chain_evidence.py::test_every_required_tool_consumes_qualified_bytes_without_rebuild -q
+	uv run python scripts/scan_network_surface.py --root . --forbid-core-tcp --forbid-media-proxy-tcp --forbid-camera-public
 fuzz:
-	uv run pytest tests/property/test_backup_parser_fuzz.py -q
+	uv run pytest tests/property -q
 qualify-release-artifacts:
-	uv run pytest tests/release/test_reproducible_build.py -q
+	uv run python scripts/run_release_ceremony.py qualify --root . --version 0.1.0-beta.1 --source-date-epoch 1777777777 --candidate-dir dist/release-candidate --schema-root security/schemas --signer-registry security/evidence-signers-v1.json
 verify-release-evidence:
-	uv run pytest tests/security/test_evidence_signature.py tests/security/test_release_qualification.py tests/security/test_supply_chain_evidence.py tests/security/test_target_host_evidence.py tests/security/test_target_collectors.py tests/release/test_reproducible_build.py -q
-	uv run python scripts/verify_release_evidence.py check-schemas --schema-root security/schemas --registry security/evidence-signers-v1.json
-	uv run python scripts/verify_release_evidence.py check-tool-versions --tool-versions security/tool-versions-v1.json
-	uv run python scripts/verify_release_evidence.py check-license-policy --policy security/license-policy-v1.yaml
-	mkdir -p dist var
-	uv run python scripts/verify_private_data.py . dist var
+	uv run python scripts/run_release_ceremony.py verify --root . --version 0.1.0-beta.1 --source-date-epoch 1777777777 --candidate-dir dist/release-candidate --schema-root security/schemas --signer-registry security/evidence-signers-v1.json
 scenario-typecheck:
 	uv run --offline --no-sync python -I -S scripts/run_isolated_module.py mypy
 scenario-check:

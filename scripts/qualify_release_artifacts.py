@@ -65,6 +65,80 @@ def _safe_artifact_relative(path: str) -> PurePosixPath:
     return relative
 
 
+def _open_dir_component(parent_fd: int, name: str) -> int:
+    try:
+        fd = os.open(
+            name,
+            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+            dir_fd=parent_fd,
+        )
+    except OSError as error:
+        raise RuntimeError("qualified artifact path invalid") from error
+    opened = os.fstat(fd)
+    if not stat.S_ISDIR(opened.st_mode):
+        os.close(fd)
+        raise RuntimeError("qualified artifact path invalid")
+    return fd
+
+
+def _frozen_digest_beneath(root_fd: int, relative: PurePosixPath) -> tuple[str, int]:
+    parent_fd = os.dup(root_fd)
+    leaf_fd: int | None = None
+    try:
+        for part in relative.parts[:-1]:
+            next_fd = _open_dir_component(parent_fd, part)
+            os.close(parent_fd)
+            parent_fd = next_fd
+        leaf = relative.parts[-1]
+        try:
+            named = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
+        except OSError as error:
+            raise RuntimeError("qualified artifact path invalid") from error
+        try:
+            leaf_fd = os.open(
+                leaf, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd
+            )
+        except OSError as error:
+            raise RuntimeError("qualified artifact path invalid") from error
+        if not stat.S_ISREG(named.st_mode) or named.st_size > MAX_ARTIFACT_SIZE:
+            raise RuntimeError("qualified artifact path invalid")
+        hasher = sha256()
+        opened = os.fstat(leaf_fd)
+        if (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino):
+            raise RuntimeError("qualified artifact changed")
+        identity = (
+            opened.st_dev,
+            opened.st_ino,
+            opened.st_size,
+            opened.st_mtime_ns,
+            opened.st_ctime_ns,
+        )
+        remaining = opened.st_size
+        while remaining:
+            chunk = os.read(leaf_fd, min(STREAM_BYTES, remaining))
+            if not chunk:
+                raise RuntimeError("qualified artifact changed")
+            hasher.update(chunk)
+            remaining -= len(chunk)
+        if os.read(leaf_fd, 1):
+            raise RuntimeError("qualified artifact changed")
+        final = os.fstat(leaf_fd)
+        renamed = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
+        if (
+            final.st_dev,
+            final.st_ino,
+            final.st_size,
+            final.st_mtime_ns,
+            final.st_ctime_ns,
+        ) != identity or (renamed.st_dev, renamed.st_ino) != (opened.st_dev, opened.st_ino):
+            raise RuntimeError("qualified artifact changed")
+        return hasher.hexdigest(), opened.st_size
+    finally:
+        if leaf_fd is not None:
+            os.close(leaf_fd)
+        os.close(parent_fd)
+
+
 def _frozen_digest(path: Path) -> tuple[str, int]:
     named = path.stat(follow_symlinks=False)
     if not stat.S_ISREG(named.st_mode) or named.st_size > MAX_ARTIFACT_SIZE:
@@ -170,16 +244,21 @@ def open_qualified_artifacts(
     artifacts = tuple(dict(item) for item in payload["artifacts"])
     _validate_artifacts(artifacts)
     resolved_root = Path(root).resolve(strict=True)
+    root_fd = os.open(
+        resolved_root,
+        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+    )
     role_paths: dict[str, Path] = {}
-    for item in artifacts:
-        relative = _safe_artifact_relative(item["path"])
-        path = resolved_root.joinpath(*relative.parts)
-        if not path.is_relative_to(resolved_root):
-            raise RuntimeError("qualified artifact path invalid")
-        actual_sha256, actual_size = _frozen_digest(path)
-        if actual_size != item["size"] or actual_sha256 != item["sha256"]:
-            raise RuntimeError("qualified artifact mismatch")
-        role_paths[item["role"]] = path
+    try:
+        for item in artifacts:
+            relative = _safe_artifact_relative(item["path"])
+            path = resolved_root.joinpath(*relative.parts)
+            actual_sha256, actual_size = _frozen_digest_beneath(root_fd, relative)
+            if actual_size != item["size"] or actual_sha256 != item["sha256"]:
+                raise RuntimeError("qualified artifact mismatch")
+            role_paths[item["role"]] = path
+    finally:
+        os.close(root_fd)
     return SimpleNamespace(
         payload=payload,
         artifacts=artifacts,

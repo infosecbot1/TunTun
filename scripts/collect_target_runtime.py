@@ -228,7 +228,8 @@ def _installed_binding(
 
 
 def collect_target_runtime(
-    commissioning: Mapping[str, Any],
+    commissioning_envelope: SignedEvidence,
+    commissioning_schema: dict[str, Any],
     request_envelope: SignedEvidence,
     request_schema: dict[str, Any],
     registry: SignerRegistry,
@@ -247,6 +248,13 @@ def collect_target_runtime(
     corrected_now = runner.now() - timedelta(microseconds=clock_attestation["offset_us"])
     request = open_signed_evidence(
         request_envelope, request_schema, registry, "collection_request", corrected_now
+    )
+    commissioning = open_signed_evidence(
+        commissioning_envelope,
+        commissioning_schema,
+        registry,
+        "target_commissioning",
+        corrected_now,
     )
     if (
         request["role"] != "target_runtime"

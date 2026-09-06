@@ -669,13 +669,6 @@ def make_target_receipts(tmp_path: Path) -> TargetReceiptSet:
         keys["target_commissioning"].signer,
         evidence.signed_envelope_sha256(qualification),
     )
-    commissioning_payload = evidence.open_signed_evidence(
-        commissioning,
-        runner.target_receipt_schemas()["target_commissioning"],
-        runner.registry,
-        "target_commissioning",
-        NOW,
-    )
     run_id = str(runner.new_uuid())
     requests: dict[str, evidence.SignedEvidence] = {}
     receipts: dict[str, evidence.SignedEvidence] = {}
@@ -721,7 +714,8 @@ def make_target_receipts(tmp_path: Path) -> TargetReceiptSet:
 
     runtime_request = request_for("target_runtime", 0)
     runtime = collect_target_runtime(
-        commissioning_payload,
+        commissioning,
+        runner.target_receipt_schemas()["target_commissioning"],
         runtime_request,
         runner.target_receipt_schemas()["collection_request"],
         runner.registry,
@@ -734,7 +728,8 @@ def make_target_receipts(tmp_path: Path) -> TargetReceiptSet:
 
     lan_request = request_for("lan_scan", 1)
     lan = scan_target(
-        commissioning_payload,
+        commissioning,
+        runner.target_receipt_schemas()["target_commissioning"],
         lan_request,
         runner.target_receipt_schemas()["collection_request"],
         runtime,
@@ -748,7 +743,8 @@ def make_target_receipts(tmp_path: Path) -> TargetReceiptSet:
 
     outer_request = request_for("outer_scan", 2)
     outer = scan_target(
-        commissioning_payload,
+        commissioning,
+        runner.target_receipt_schemas()["target_commissioning"],
         outer_request,
         runner.target_receipt_schemas()["collection_request"],
         runtime,

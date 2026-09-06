@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
 from datetime import timedelta
 from hashlib import sha256
 from typing import Any, Literal
@@ -18,7 +17,8 @@ MAX_OBSERVATION_DURATION = timedelta(minutes=15)
 
 
 def scan_target(
-    commissioning: Mapping[str, Any],
+    commissioning_envelope: SignedEvidence,
+    commissioning_schema: dict[str, Any],
     request_envelope: SignedEvidence,
     request_schema: dict[str, Any],
     runtime_envelope: SignedEvidence,
@@ -30,7 +30,6 @@ def scan_target(
 ) -> SignedEvidence:
     if signer.purpose != "network_scan":
         raise ValueError("network scan signer required")
-    scanner.require_identity_in(commissioning["scanner_identities"][vantage])
     clock_attestation = scanner.read_clock_attestation()
     scanner.verify_clock_attestation(
         clock_attestation, source="signed_ntp_v1", max_uncertainty_us=2_000_000
@@ -39,6 +38,14 @@ def scan_target(
     request = open_signed_evidence(
         request_envelope, request_schema, registry, "collection_request", corrected_now
     )
+    commissioning = open_signed_evidence(
+        commissioning_envelope,
+        commissioning_schema,
+        registry,
+        "target_commissioning",
+        corrected_now,
+    )
+    scanner.require_identity_in(commissioning["scanner_identities"][vantage])
     expected_role = "lan_scan" if vantage == "lan" else "outer_scan"
     expected_ordinal = 1 if vantage == "lan" else 2
     if (

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+from dataclasses import asdict
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
@@ -22,6 +24,7 @@ from tests.security.task5_evidence_support import (
     ReleaseEvidenceRunner,
     make_commissioning_envelope,
     make_qualification_envelope,
+    make_target_receipts,
     signer_specs,
 )
 
@@ -190,6 +193,113 @@ def test_ceremony_verify_cli_checks_signed_security_evidence_semantics(tmp_path)
         )
         == 0
     )
+
+
+def _security_envelope_for_target_receipts(tmp_path: Path):
+    receipts = make_target_receipts(tmp_path)
+    qualification = make_qualification_envelope(
+        receipts.candidate, receipts.runner.qualification, receipts.keys["qualification"].signer
+    )
+    target_hashes = {
+        "target_commissioning": evidence.signed_envelope_sha256(receipts.commissioning)
+    }
+    target_hashes.update(
+        {
+            role: evidence.signed_envelope_sha256(envelope)
+            for role, envelope in receipts.receipts.items()
+        }
+    )
+    target_hashes.update(
+        {
+            f"request_{role}": evidence.signed_envelope_sha256(envelope)
+            for role, envelope in receipts.requests.items()
+        }
+    )
+    payload = {
+        "schema_version": "tuntun.security-evidence.v1",
+        "candidate_version": receipts.candidate.version,
+        "commit": receipts.candidate.commit,
+        "source_date_epoch": receipts.candidate.source_date_epoch,
+        "tool_versions": receipts.runner.tool_versions(),
+        "scan_results": {
+            "vulnerabilities": {"critical": 0, "high": 0, "suppressed": 0},
+            "secrets": {"findings": 0, "scope": "all_reachable_history"},
+            "private_data": {"roots": [".", "dist", "var"], "findings": 0},
+        },
+        "history_scan": {"scope": "all_reachable_history", "clean": True},
+        "sboms": receipts.runner.sboms(),
+        "licenses": receipts.runner.licenses(),
+        "model_manifest_sha256": "c" * 64,
+        "reproducibility": qualification.payload["reproducibility"],
+        "qualification_manifest_sha256": evidence.signed_envelope_sha256(qualification),
+        "target_receipt_hashes": target_hashes,
+        "target_collection_brackets": [
+            asdict(receipts.brackets[role]) for role in receipts.brackets
+        ],
+        "artifacts": (
+            *receipts.runner.qualification.artifacts,
+            receipts.runner.qualification_manifest_artifact(qualification),
+        ),
+        "provenance": receipts.runner.provenance(),
+        "generated_at": receipts.verification_now.isoformat(),
+    }
+    return receipts, qualification, receipts.keys["security"].signer.sign(payload)
+
+
+def test_standalone_verifier_reopens_every_subordinate_signed_envelope(tmp_path) -> None:
+    from scripts.verify_release_evidence import (
+        SignedReleaseEvidenceBundle,
+        verify_security_evidence_bundle,
+    )
+
+    receipts, qualification, security = _security_envelope_for_target_receipts(tmp_path)
+    bundle = SignedReleaseEvidenceBundle(
+        qualification=qualification,
+        target_commissioning=receipts.commissioning,
+        collection_requests=receipts.requests,
+        target_receipts=receipts.receipts,
+    )
+
+    opened = verify_security_evidence_bundle(
+        security,
+        receipts.schemas["security"],
+        receipts.registry,
+        subordinate=bundle,
+        candidate=receipts.candidate,
+        expected_config_sha256=receipts.runner.config_sha256(),
+        expected_version=receipts.candidate.version,
+        expected_commit=receipts.candidate.commit,
+        now=receipts.verification_now,
+        verification_monotonic_ns=receipts.verification_monotonic_ns,
+    )
+
+    assert opened["qualification_manifest_sha256"] == evidence.signed_envelope_sha256(qualification)
+
+    forged_payload = dict(receipts.receipts["lan_scan"].payload)
+    forged_payload["scan_artifact_sha256"] = sha256(b"forged-lan-scan").hexdigest()
+    forged_lan = receipts.keys["network_scan"].signer.sign(forged_payload)
+    forged = SignedReleaseEvidenceBundle(
+        qualification=qualification,
+        target_commissioning=receipts.commissioning,
+        collection_requests=receipts.requests,
+        target_receipts={**receipts.receipts, "lan_scan": forged_lan},
+    )
+
+    with pytest.raises(
+        ValueError, match="security evidence binding|target receipt binding|collection bracket"
+    ):
+        verify_security_evidence_bundle(
+            security,
+            receipts.schemas["security"],
+            receipts.registry,
+            subordinate=forged,
+            candidate=receipts.candidate,
+            expected_config_sha256=receipts.runner.config_sha256(),
+            expected_version=receipts.candidate.version,
+            expected_commit=receipts.candidate.commit,
+            now=receipts.verification_now,
+            verification_monotonic_ns=receipts.verification_monotonic_ns,
+        )
 
 
 def test_tool_version_policy_declares_every_required_release_gate() -> None:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -173,6 +174,74 @@ def test_signer_registry_is_bounded_duplicate_safe_and_canonical(tmp_path, mutat
     signed = make_signer("security-v1", "security")
     with pytest.raises((PermissionError, TypeError, ValueError)):
         build_registry(tmp_path, {"security": signed}, mutation=mutation)
+
+
+def test_signer_registry_rejects_placeholder_public_key_material(tmp_path) -> None:
+    registry_path = tmp_path / "evidence-signers-v1.json"
+    registry_path.write_bytes(
+        evidence.canonical(
+            {
+                "schema_version": "tuntun.evidence-signers.v1",
+                "signers": [
+                    {
+                        "key_id": "security-v1",
+                        "algorithm": "Ed25519",
+                        "public_key_b64": base64.b64encode(b"\x01" * 32).decode("ascii"),
+                        "key_role": "automation",
+                        "purposes": ["security"],
+                        "not_before": (NOW - timedelta(days=1)).isoformat(),
+                        "not_after": (NOW + timedelta(days=30)).isoformat(),
+                        "revoked_at": None,
+                    }
+                ],
+            }
+        )
+    )
+
+    with pytest.raises(ValueError, match="placeholder evidence public key"):
+        evidence.SignerRegistry.load(
+            Path("security/schemas/evidence-signers-v1.schema.json"), registry_path
+        )
+
+
+def test_keychain_signer_provisioning_writes_bound_non_placeholder_registry(tmp_path) -> None:
+    provider = InMemorySecretProvider()
+    specs = (
+        evidence.ReleaseEvidenceKeySpec(
+            key_id="security-v1",
+            purpose="security",
+            key_role="automation",
+            service="tuntun.release.security",
+            account="ed25519-v1",
+        ),
+        evidence.ReleaseEvidenceKeySpec(
+            key_id="target-commissioning-owner-v1",
+            purpose="target_commissioning",
+            key_role="owner",
+            service="tuntun.release.target-commissioning",
+            account="ed25519-v1",
+        ),
+    )
+    registry_path = tmp_path / "evidence-signers-v1.json"
+
+    evidence.provision_keychain_signer_registry(
+        provider,
+        specs,
+        registry_path=registry_path,
+        now=NOW,
+        not_after=NOW + timedelta(days=30),
+    )
+
+    registry = evidence.SignerRegistry.load(
+        Path("security/schemas/evidence-signers-v1.schema.json"), registry_path
+    )
+    assert set(registry.records) == {"security-v1", "target-commissioning-owner-v1"}
+    assert all(len(set(record.public_key_bytes)) > 1 for record in registry.records.values())
+    evidence.verify_keychain_signer_registry_binding(provider, registry, specs)
+
+    provider.set("tuntun.release.security", "ed25519-v1", b"\x10" * 32)
+    with pytest.raises(RuntimeError, match="release evidence signer registry binding mismatch"):
+        evidence.verify_keychain_signer_registry_binding(provider, registry, specs)
 
 
 def test_payload_and_every_protected_header_field_are_signed(tmp_path) -> None:

@@ -4,6 +4,8 @@ import argparse
 import re
 import sys
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +21,8 @@ from scripts.collect_release_evidence import (  # noqa: E402
     MAX_OBSERVATION_NS,
     MAX_RTT_NS,
     REQUIRED_PREFIXES,
+    CollectionBracket,
+    verify_target_receipts,
 )
 from scripts.evidence import (  # noqa: E402
     MAX_SIGNED_EVIDENCE_BYTES,
@@ -29,6 +33,7 @@ from scripts.evidence import (  # noqa: E402
     parse_control_json_bytes,
     parse_signed_evidence,
     read_stable_bytes,
+    signed_envelope_sha256,
 )
 from scripts.qualify_release_artifacts import QUALIFIED_DISTRIBUTABLE_ROLES  # noqa: E402
 
@@ -100,6 +105,29 @@ MODEL_POLICY = {
     "public_artifacts_exclude_weights": True,
     "required_fields": ["model_id", "source", "license", "sha256", "provenance"],
 }
+
+
+@dataclass(frozen=True, slots=True)
+class SignedReleaseEvidenceBundle:
+    qualification: SignedEvidence
+    target_commissioning: SignedEvidence
+    collection_requests: Mapping[str, SignedEvidence]
+    target_receipts: Mapping[str, SignedEvidence]
+
+
+@dataclass(frozen=True, slots=True)
+class VerificationCandidate:
+    version: str
+    commit: str
+    source_date_epoch: int
+    installed_artifact_sha256: str
+    target_fact_hashes: Mapping[str, str]
+
+    def target_fact_sha256(self, role: str) -> str:
+        try:
+            return self.target_fact_hashes[role]
+        except KeyError as error:
+            raise ValueError("target fact hash missing") from error
 
 
 def _schema_paths(schema_root: Path) -> tuple[Path, ...]:
@@ -408,6 +436,193 @@ def verify_security_evidence(
     )
 
 
+def _target_bundle_schemas(schema_root: Path = ROOT / "security" / "schemas") -> dict[str, Any]:
+    return {
+        "qualification_artifact": parse_control_json(
+            schema_root / "qualification-artifact-manifest-v1.schema.json",
+            max_bytes=524_288,
+            require_canonical=False,
+        ),
+        "target_commissioning": parse_control_json(
+            schema_root / "target-commissioning-receipt-v1.schema.json",
+            max_bytes=524_288,
+            require_canonical=False,
+        ),
+        "collection_request": parse_control_json(
+            schema_root / "collection-request-v1.schema.json",
+            max_bytes=524_288,
+            require_canonical=False,
+        ),
+        "target_runtime": parse_control_json(
+            schema_root / "target-runtime-receipt-v1.schema.json",
+            max_bytes=524_288,
+            require_canonical=False,
+        ),
+        "lan_scan": parse_control_json(
+            schema_root / "target-network-scan-receipt-v1.schema.json",
+            max_bytes=524_288,
+            require_canonical=False,
+        ),
+        "outer_scan": parse_control_json(
+            schema_root / "target-network-scan-receipt-v1.schema.json",
+            max_bytes=524_288,
+            require_canonical=False,
+        ),
+    }
+
+
+def _brackets_by_role(value: object) -> dict[str, CollectionBracket]:
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
+        raise ValueError("security evidence incomplete")
+    result: dict[str, CollectionBracket] = {}
+    for item in value:
+        if not isinstance(item, Mapping):
+            raise ValueError("security evidence incomplete")
+        bracket = CollectionBracket(**dict(item))
+        result[bracket.role] = bracket
+    return result
+
+
+def verify_security_evidence_bundle(
+    envelope: SignedEvidence | Mapping[str, Any],
+    schema: Mapping[str, Any],
+    registry: SignerRegistry,
+    *,
+    subordinate: SignedReleaseEvidenceBundle,
+    candidate: Any,
+    expected_config_sha256: str,
+    expected_version: str,
+    expected_commit: str,
+    now: Any,
+    verification_monotonic_ns: int,
+    expected_qualification_manifest_sha256: str | None = None,
+    schema_root: Path = ROOT / "security" / "schemas",
+) -> Mapping[str, Any]:
+    payload = verify_security_evidence(
+        envelope,
+        schema,
+        registry,
+        expected_version=expected_version,
+        expected_commit=expected_commit,
+        expected_qualification_manifest_sha256=expected_qualification_manifest_sha256,
+        now=now,
+    )
+    schemas = _target_bundle_schemas(schema_root)
+    qualification_payload = open_signed_evidence(
+        subordinate.qualification,
+        schemas["qualification_artifact"],
+        registry,
+        "qualification",
+        now,
+    )
+    qualification_hash = signed_envelope_sha256(subordinate.qualification)
+    if payload["qualification_manifest_sha256"] != qualification_hash:
+        raise ValueError("security evidence binding")
+    if (
+        qualification_payload["candidate_version"] != expected_version
+        or qualification_payload["commit"] != expected_commit
+        or qualification_payload["source_date_epoch"] != payload["source_date_epoch"]
+    ):
+        raise ValueError("security evidence binding")
+    verified = verify_target_receipts(
+        candidate,
+        subordinate.target_receipts,
+        subordinate.collection_requests,
+        _brackets_by_role(payload["target_collection_brackets"]),
+        schemas,
+        registry,
+        subordinate.target_commissioning,
+        expected_config_sha256,
+        now,
+        verification_monotonic_ns,
+    )
+    if dict(payload["target_receipt_hashes"]) != verified.envelope_hashes:
+        raise ValueError("security evidence binding")
+    return payload
+
+
+def _read_signed_envelope(path: Path) -> SignedEvidence:
+    return parse_signed_evidence(read_stable_bytes(path, max_bytes=MAX_SIGNED_EVIDENCE_BYTES))
+
+
+def _bundle_argument_paths(arguments: Any) -> tuple[Path | None, ...]:
+    return (
+        getattr(arguments, "qualification_envelope", None),
+        getattr(arguments, "target_commissioning_envelope", None),
+        getattr(arguments, "target_runtime_envelope", None),
+        getattr(arguments, "lan_scan_envelope", None),
+        getattr(arguments, "outer_scan_envelope", None),
+        getattr(arguments, "request_target_runtime_envelope", None),
+        getattr(arguments, "request_lan_scan_envelope", None),
+        getattr(arguments, "request_outer_scan_envelope", None),
+        getattr(arguments, "target_fact_hashes", None),
+    )
+
+
+def _has_complete_bundle_arguments(arguments: Any) -> bool:
+    paths = _bundle_argument_paths(arguments)
+    has_any = any(path is not None for path in paths)
+    has_all = all(path is not None for path in paths)
+    scalar_names = (
+        "expected_config_sha256",
+        "installed_artifact_sha256",
+        "verification_monotonic_ns",
+    )
+    has_any = has_any or any(getattr(arguments, name, None) is not None for name in scalar_names)
+    has_all = has_all and all(getattr(arguments, name, None) is not None for name in scalar_names)
+    if has_any and not has_all:
+        raise ValueError("complete subordinate release evidence bundle arguments required")
+    return has_all
+
+
+def _verify_security_bundle_from_arguments(
+    *,
+    envelope: SignedEvidence,
+    schema: Mapping[str, Any],
+    registry: SignerRegistry,
+    arguments: Any,
+    now: datetime,
+) -> Mapping[str, Any]:
+    facts = parse_control_json(arguments.target_fact_hashes, max_bytes=65_536)
+    if not isinstance(facts, Mapping):
+        raise ValueError("target fact hashes must be an object")
+    candidate = VerificationCandidate(
+        version=arguments.version,
+        commit=arguments.commit,
+        source_date_epoch=0,
+        installed_artifact_sha256=arguments.installed_artifact_sha256,
+        target_fact_hashes={str(key): str(value) for key, value in facts.items()},
+    )
+    bundle = SignedReleaseEvidenceBundle(
+        qualification=_read_signed_envelope(arguments.qualification_envelope),
+        target_commissioning=_read_signed_envelope(arguments.target_commissioning_envelope),
+        collection_requests={
+            "target_runtime": _read_signed_envelope(arguments.request_target_runtime_envelope),
+            "lan_scan": _read_signed_envelope(arguments.request_lan_scan_envelope),
+            "outer_scan": _read_signed_envelope(arguments.request_outer_scan_envelope),
+        },
+        target_receipts={
+            "target_runtime": _read_signed_envelope(arguments.target_runtime_envelope),
+            "lan_scan": _read_signed_envelope(arguments.lan_scan_envelope),
+            "outer_scan": _read_signed_envelope(arguments.outer_scan_envelope),
+        },
+    )
+    return verify_security_evidence_bundle(
+        envelope,
+        schema,
+        registry,
+        subordinate=bundle,
+        candidate=candidate,
+        expected_config_sha256=arguments.expected_config_sha256,
+        expected_version=arguments.version,
+        expected_commit=arguments.commit,
+        now=now,
+        verification_monotonic_ns=arguments.verification_monotonic_ns,
+        expected_qualification_manifest_sha256=arguments.qualification_manifest_sha256,
+        schema_root=arguments.schema_root,
+    )
+
+
 def verify_signed_payload(
     *,
     envelope_path: Path,
@@ -461,7 +676,24 @@ def _build_parser() -> argparse.ArgumentParser:
     verify.add_argument("--version")
     verify.add_argument("--commit")
     verify.add_argument("--qualification-manifest-sha256")
+    _add_bundle_arguments(verify)
     return parser
+
+
+def _add_bundle_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--schema-root", type=Path, default=Path("security/schemas"))
+    parser.add_argument("--qualification-envelope", type=Path)
+    parser.add_argument("--target-commissioning-envelope", type=Path)
+    parser.add_argument("--target-runtime-envelope", type=Path)
+    parser.add_argument("--lan-scan-envelope", type=Path)
+    parser.add_argument("--outer-scan-envelope", type=Path)
+    parser.add_argument("--request-target-runtime-envelope", type=Path)
+    parser.add_argument("--request-lan-scan-envelope", type=Path)
+    parser.add_argument("--request-outer-scan-envelope", type=Path)
+    parser.add_argument("--target-fact-hashes", type=Path)
+    parser.add_argument("--expected-config-sha256")
+    parser.add_argument("--installed-artifact-sha256")
+    parser.add_argument("--verification-monotonic-ns", type=int)
 
 
 def _build_ceremony_verify_parser() -> argparse.ArgumentParser:
@@ -476,6 +708,7 @@ def _build_ceremony_verify_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version")
     parser.add_argument("--commit")
     parser.add_argument("--qualification-manifest-sha256")
+    _add_bundle_arguments(parser)
     return parser
 
 
@@ -484,17 +717,36 @@ def _verify_from_arguments(arguments: Any, *, command: str) -> None:
 
     registry_path = getattr(arguments, "registry", None) or arguments.signer_registry
     purpose = getattr(arguments, "purpose", None) or arguments.expected_purpose
-    verify_signed_payload(
-        envelope_path=arguments.envelope,
-        schema_path=arguments.schema,
-        registry_path=registry_path,
-        registry_schema_path=getattr(arguments, "signer_registry_schema", None),
-        purpose=purpose,
-        now=datetime.now(UTC),
-        expected_version=arguments.version,
-        expected_commit=arguments.commit,
-        expected_qualification_manifest_sha256=arguments.qualification_manifest_sha256,
-    )
+    now = datetime.now(UTC)
+    if purpose == "security" and _has_complete_bundle_arguments(arguments):
+        if arguments.version is None or arguments.commit is None:
+            raise ValueError("security evidence expected version and commit required")
+        envelope = _read_signed_envelope(arguments.envelope)
+        registry_schema = (
+            getattr(arguments, "signer_registry_schema", None)
+            or arguments.schema.parent / "evidence-signers-v1.schema.json"
+        )
+        registry = SignerRegistry.load(registry_schema, registry_path)
+        schema = parse_control_json(arguments.schema, max_bytes=524_288, require_canonical=False)
+        _verify_security_bundle_from_arguments(
+            envelope=envelope,
+            schema=schema,
+            registry=registry,
+            arguments=arguments,
+            now=now,
+        )
+    else:
+        verify_signed_payload(
+            envelope_path=arguments.envelope,
+            schema_path=arguments.schema,
+            registry_path=registry_path,
+            registry_schema_path=getattr(arguments, "signer_registry_schema", None),
+            purpose=purpose,
+            now=now,
+            expected_version=arguments.version,
+            expected_commit=arguments.commit,
+            expected_qualification_manifest_sha256=arguments.qualification_manifest_sha256,
+        )
     print(f"release evidence {command}: PASS")
 
 
