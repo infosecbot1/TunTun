@@ -22,7 +22,9 @@ from tuntun_core.adapters.sqlcipher.owner_auth_repositories import owner_auth_re
 from tuntun_core.api.auth_dtos import (
     BoundActionRequest,
     BoundPasskeyAssertionRequest,
+    CredentialStatusView,
     LoopbackOrLanSessionView,
+    OneTimeRecoveryCodesView,
     PasskeyAssertionApi,
     PasskeyAssertionRequest,
     PasskeyOptionsRequest,
@@ -30,6 +32,8 @@ from tuntun_core.api.auth_dtos import (
     PasskeyRegistrationApi,
     PasskeyRegistrationOptionsRequest,
     PasskeyRegistrationRequest,
+    PinChallengeRequest,
+    PinSetRequest,
 )
 from tuntun_core.api.dtos import BoundMutationRequest
 from tuntun_core.api.owner_auth import OwnerRequestContext
@@ -37,7 +41,10 @@ from tuntun_core.services.actions.parameter_binding import (
     ActionBindingVerifier,
     ActionParameterBindingVerifier,
 )
-from tuntun_core.services.auth.local import LocalAuthenticationService
+from tuntun_core.services.auth.local import (
+    LocalAuthenticationService,
+    LocalCredentialBootstrapService,
+)
 from tuntun_core.services.auth.owner_passkeys import ProductionOwnerPasskeyAuthService
 from tuntun_core.services.auth.webauthn import WebAuthnRelyingParty
 from tuntun_core.services.storage_time import utc_storage
@@ -68,6 +75,37 @@ class _MutableClock:
 
     def advance(self, delta: timedelta) -> None:
         self.current += delta
+
+
+def _local_auth(factory: AsyncUnitOfWorkFactory) -> LocalAuthenticationService:
+    return LocalAuthenticationService(
+        cast(Any, factory),
+        _Clock(),
+        ActionBindingVerifier(),
+        ActionParameterBindingVerifier(b"a" * 32, key_id="test-action-commitment"),
+        secret_root=b"s" * 32,
+        secret_key_id="test-local-auth-secret",
+        binding_root=_BINDING_ROOT,
+        binding_key_id=_BINDING_KEY_ID,
+    )
+
+
+def _owner_service(
+    factory: AsyncUnitOfWorkFactory,
+    local_authentication: LocalAuthenticationService | None,
+) -> ProductionOwnerPasskeyAuthService:
+    return ProductionOwnerPasskeyAuthService(
+        uow_factory=factory,
+        clock=_Clock(),
+        relying_party=WebAuthnRelyingParty(
+            rp_id=_RP_ID,
+            origin=_ORIGIN,
+            rp_name="Tuntun Owner Console",
+        ),
+        local_authentication=local_authentication,
+        binding_root=_BINDING_ROOT,
+        binding_key_id=_BINDING_KEY_ID,
+    )
 
 
 def _uuid(value: int) -> UUID:
@@ -1876,6 +1914,350 @@ async def test_passkey_revoke_rejects_mismatched_step_up_grant_binding(
                     (str(credential_id),),
                 ).scalar_one()
                 is None
+            )
+    finally:
+        await factory.aclose()
+
+
+async def test_owner_pin_step_up_uses_current_action_binding_and_memory_hard_pin(
+    migrated_database: Any,
+) -> None:
+    private_key = ec.generate_private_key(ec.SECP256R1())
+    household_id, subject_id = _seed_owner_and_passkey(migrated_database.engine, private_key)
+    principal = _principal(household_id, subject_id)
+    prepared_mutation_id = _uuid(9601)
+    binding = _prepared_action_binding(
+        principal,
+        session_id=_uuid(9602),
+        idempotency_key=_uuid(9603),
+    )
+    _seed_prepared_action(
+        migrated_database.engine,
+        principal,
+        binding,
+        prepared_mutation_id=prepared_mutation_id,
+    )
+    factory = AsyncUnitOfWorkFactory(
+        migrated_database.engine,
+        owner_auth_repository_facades(),
+    )
+    local_auth = _local_auth(factory)
+    await LocalCredentialBootstrapService(local_auth).provision_credential(
+        household_id=household_id,
+        subject_id=subject_id,
+        factor="pin",
+        capability="owner_admin",
+        secret="correct horse 9417",
+    )
+    service = _owner_service(factory, local_auth)
+    try:
+        result = await service.verify_pin(
+            PinChallengeRequest(
+                prepared_mutation_id=prepared_mutation_id,
+                idempotency_key=binding.idempotency_key,
+                pin="correct horse 9417",
+            ),
+            OwnerRequestContext(principal=principal),
+        )
+
+        with migrated_database.engine.connect() as connection:
+            row = (
+                connection.exec_driver_sql(
+                    "SELECT assurance,assurance_source,binding_json,consumed_at "
+                    "FROM authentication_grants WHERE id=?",
+                    (str(result.step_up_grant_id),),
+                )
+                .mappings()
+                .one()
+            )
+        assert row["assurance"] == "pin_verified"
+        assert row["assurance_source"] == "pin"
+        assert row["binding_json"] == canonical_bytes(binding)
+        assert row["consumed_at"] is None
+        assert result.expires_at == _NOW + timedelta(seconds=120)
+    finally:
+        await factory.aclose()
+
+
+async def test_owner_can_set_and_rotate_pin_only_with_exact_passkey_grant(
+    migrated_database: Any,
+) -> None:
+    private_key = ec.generate_private_key(ec.SECP256R1())
+    household_id, subject_id = _seed_owner_and_passkey(migrated_database.engine, private_key)
+    principal = _principal(household_id, subject_id)
+    idempotency_key = _uuid(9610)
+    grant_id = _uuid(9611)
+    binding = _credential_binding(
+        principal,
+        idempotency_key=idempotency_key,
+        action_name="credential.pin.change",
+    )
+    _seed_admin_session_and_grant(
+        migrated_database.engine,
+        principal,
+        binding,
+        grant_id=grant_id,
+    )
+    factory = AsyncUnitOfWorkFactory(
+        migrated_database.engine,
+        owner_auth_repository_facades(),
+    )
+    local_auth = _local_auth(factory)
+    service = _owner_service(factory, local_auth)
+    try:
+        status = await service.set_pin(
+            PinSetRequest(
+                idempotency_key=idempotency_key,
+                step_up_grant_id=grant_id,
+                pin="family pin 8642",
+            ),
+            OwnerRequestContext(principal=principal),
+        )
+
+        assert type(status) is CredentialStatusView
+        assert status == CredentialStatusView(
+            pin_configured=True,
+            passkey_count=1,
+            recovery_codes_remaining=0,
+        )
+        with migrated_database.engine.connect() as connection:
+            row = (
+                connection.exec_driver_sql(
+                    "SELECT verifier_scheme,verifier_salt,verifier_hmac,version,active "
+                    "FROM auth_credentials WHERE household_id=? AND subject_id=? "
+                    "AND factor='pin'",
+                    (str(household_id), str(subject_id)),
+                )
+                .mappings()
+                .one()
+            )
+            consumed_at = connection.exec_driver_sql(
+                "SELECT consumed_at FROM authentication_grants WHERE id=?",
+                (str(grant_id),),
+            ).scalar_one()
+        assert row["verifier_scheme"] == "scrypt-sha256-v1"
+        assert len(row["verifier_salt"]) == 16
+        assert len(row["verifier_hmac"]) == 32
+        assert row["verifier_hmac"] != b"family pin 8642"
+        assert (row["version"], row["active"]) == (1, 1)
+        assert consumed_at == utc_storage(_NOW)
+
+        with pytest.raises(PermissionError, match="auth_grant_already_consumed"):
+            await service.set_pin(
+                PinSetRequest(
+                    idempotency_key=idempotency_key,
+                    step_up_grant_id=grant_id,
+                    pin="replacement pin 1357",
+                ),
+                OwnerRequestContext(principal=principal),
+            )
+        with migrated_database.engine.connect() as connection:
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT count(*) FROM auth_credentials WHERE factor='pin' AND active=1"
+                ).scalar_one()
+                == 1
+            )
+    finally:
+        await factory.aclose()
+
+
+async def test_owner_pin_rotation_rechecks_authority_after_memory_hard_preparation(
+    migrated_database: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    private_key = ec.generate_private_key(ec.SECP256R1())
+    household_id, subject_id = _seed_owner_and_passkey(migrated_database.engine, private_key)
+    principal = _principal(household_id, subject_id)
+    idempotency_key = _uuid(9615)
+    grant_id = _uuid(9616)
+    binding = _credential_binding(
+        principal,
+        idempotency_key=idempotency_key,
+        action_name="credential.pin.change",
+    )
+    _seed_admin_session_and_grant(
+        migrated_database.engine,
+        principal,
+        binding,
+        grant_id=grant_id,
+    )
+    factory = AsyncUnitOfWorkFactory(
+        migrated_database.engine,
+        owner_auth_repository_facades(),
+    )
+    local_auth = _local_auth(factory)
+    prepare = local_auth._prepare_local_credentials  # noqa: SLF001
+
+    def prepare_after_profile_change(*args: Any) -> Any:
+        prepared = prepare(*args)
+        with migrated_database.engine.begin() as connection:
+            connection.exec_driver_sql(
+                "UPDATE subjects SET version=version+1,updated_at=? WHERE id=?",
+                (utc_storage(_NOW), str(subject_id)),
+            )
+        return prepared
+
+    monkeypatch.setattr(local_auth, "_prepare_local_credentials", prepare_after_profile_change)
+    service = _owner_service(factory, local_auth)
+    try:
+        with pytest.raises(PermissionError, match="current_owner_authority_required"):
+            await service.set_pin(
+                PinSetRequest(
+                    idempotency_key=idempotency_key,
+                    step_up_grant_id=grant_id,
+                    pin="never installed 2468",
+                ),
+                OwnerRequestContext(principal=principal),
+            )
+        with migrated_database.engine.connect() as connection:
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT consumed_at FROM authentication_grants WHERE id=?",
+                    (str(grant_id),),
+                ).scalar_one()
+                is None
+            )
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT count(*) FROM auth_credentials WHERE factor='pin'"
+                ).scalar_one()
+                == 0
+            )
+    finally:
+        await factory.aclose()
+
+
+async def test_owner_pin_rotation_rejects_other_credential_action_without_side_effects(
+    migrated_database: Any,
+) -> None:
+    private_key = ec.generate_private_key(ec.SECP256R1())
+    household_id, subject_id = _seed_owner_and_passkey(migrated_database.engine, private_key)
+    principal = _principal(household_id, subject_id)
+    idempotency_key = _uuid(9617)
+    grant_id = _uuid(9618)
+    _seed_admin_session_and_grant(
+        migrated_database.engine,
+        principal,
+        _credential_binding(
+            principal,
+            idempotency_key=idempotency_key,
+            action_name="credential.passkey.add",
+        ),
+        grant_id=grant_id,
+    )
+    factory = AsyncUnitOfWorkFactory(
+        migrated_database.engine,
+        owner_auth_repository_facades(),
+    )
+    service = _owner_service(factory, _local_auth(factory))
+    try:
+        with pytest.raises(PermissionError, match="auth_grant_binding_mismatch"):
+            await service.set_pin(
+                PinSetRequest(
+                    idempotency_key=idempotency_key,
+                    step_up_grant_id=grant_id,
+                    pin="never installed 9753",
+                ),
+                OwnerRequestContext(principal=principal),
+            )
+        with migrated_database.engine.connect() as connection:
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT consumed_at FROM authentication_grants WHERE id=?",
+                    (str(grant_id),),
+                ).scalar_one()
+                is None
+            )
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT count(*) FROM auth_credentials WHERE factor='pin'"
+                ).scalar_one()
+                == 0
+            )
+    finally:
+        await factory.aclose()
+
+
+async def test_owner_recovery_rotation_returns_once_and_persists_only_scrypt_verifiers(
+    migrated_database: Any,
+) -> None:
+    private_key = ec.generate_private_key(ec.SECP256R1())
+    household_id, subject_id = _seed_owner_and_passkey(migrated_database.engine, private_key)
+    principal = _principal(household_id, subject_id)
+    idempotency_key = _uuid(9620)
+    grant_id = _uuid(9621)
+    binding = _credential_binding(
+        principal,
+        idempotency_key=idempotency_key,
+        action_name="credential.recovery.rotate",
+    )
+    _seed_admin_session_and_grant(
+        migrated_database.engine,
+        principal,
+        binding,
+        grant_id=grant_id,
+    )
+    factory = AsyncUnitOfWorkFactory(
+        migrated_database.engine,
+        owner_auth_repository_facades(),
+    )
+    service = _owner_service(factory, _local_auth(factory))
+    try:
+        result = await service.rotate_recovery_codes(
+            BoundMutationRequest(
+                idempotency_key=idempotency_key,
+                step_up_grant_id=grant_id,
+            ),
+            OwnerRequestContext(principal=principal),
+        )
+
+        assert type(result) is OneTimeRecoveryCodesView
+        assert len(result.recovery_codes) == 10
+        assert len(set(result.recovery_codes)) == 10
+        assert all(len(code.encode("ascii")) >= 24 for code in result.recovery_codes)
+        with migrated_database.engine.connect() as connection:
+            rows = (
+                connection.exec_driver_sql(
+                    "SELECT verifier_scheme,verifier_salt,verifier_hmac,active,version "
+                    "FROM auth_credentials WHERE household_id=? AND subject_id=? "
+                    "AND factor='recovery' ORDER BY version",
+                    (str(household_id), str(subject_id)),
+                )
+                .mappings()
+                .all()
+            )
+            consumed_at = connection.exec_driver_sql(
+                "SELECT consumed_at FROM authentication_grants WHERE id=?",
+                (str(grant_id),),
+            ).scalar_one()
+        assert len(rows) == 10
+        assert all(row["verifier_scheme"] == "scrypt-sha256-v1" for row in rows)
+        assert all(len(row["verifier_salt"]) == 16 for row in rows)
+        assert all(len(row["verifier_hmac"]) == 32 for row in rows)
+        assert all(
+            (row["active"], row["version"]) == (1, index) for index, row in enumerate(rows, 1)
+        )
+        assert all(
+            row["verifier_hmac"] != code.encode("ascii")
+            for row, code in zip(rows, result.recovery_codes, strict=True)
+        )
+        assert consumed_at == utc_storage(_NOW)
+
+        with pytest.raises(PermissionError, match="auth_grant_already_consumed"):
+            await service.rotate_recovery_codes(
+                BoundMutationRequest(
+                    idempotency_key=idempotency_key,
+                    step_up_grant_id=grant_id,
+                ),
+                OwnerRequestContext(principal=principal),
+            )
+        with migrated_database.engine.connect() as connection:
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT count(*) FROM auth_credentials WHERE factor='recovery' AND active=1"
+                ).scalar_one()
+                == 10
             )
     finally:
         await factory.aclose()

@@ -71,6 +71,8 @@ _AUTH_RATE_ROW_RETENTION = timedelta(hours=24)
 _RATE_CLEANUP_BATCH = 64
 _MAX_OPEN_WEBAUTHN_CHALLENGES = 16
 _CHALLENGE_CLEANUP_BATCH = 64
+_RECOVERY_CODE_COUNT = 10
+_RECOVERY_CODE_BYTES = 18
 _LOOPBACK_RATE_SOURCE_BUCKET = hashlib.sha256(
     b"tuntun.webauthn.rate-source.v1\x00loopback\x00127.0.0.1"
 ).digest()
@@ -534,8 +536,39 @@ class ProductionOwnerPasskeyAuthService:
         request: PinChallengeRequest,
         context: OwnerRequestContext,
     ) -> StepUpGrantView:
-        del request, context
-        raise PermissionError("pin_step_up_unavailable")
+        if type(request) is not PinChallengeRequest:
+            raise TypeError("pin challenge request must be exact")
+        _require_context(context)
+        if self._local_authentication is None:
+            raise PermissionError("pin_step_up_unavailable")
+        now = _aware_now(self._clock)
+        async with self._uow_factory() as uow:
+            await uow.admin_sessions.require_principal_in_uow(context.principal, now)
+            binding = await uow.run_sync(
+                lambda tx: _binding_for_prepared(
+                    tx,
+                    request.prepared_mutation_id,
+                    context,
+                    request.idempotency_key,
+                )
+            )
+            await uow.rollback()
+        challenge = await self._local_authentication.start(
+            AuthenticationRequest(
+                subject_id=context.principal.subject_id,
+                binding=binding,
+                requested_assurance=AssuranceLevel.PIN_VERIFIED,
+            )
+        )
+        grant = await self._local_authentication.verify_owner_pin(
+            AuthenticationResponse(
+                challenge_id=challenge.challenge_id,
+                response=request.pin,
+                occurred_at=now,
+            ),
+            context.principal,
+        )
+        return StepUpGrantView(step_up_grant_id=grant.grant_id, expires_at=grant.expires_at)
 
     async def create_passkey_registration_options(
         self,
@@ -756,16 +789,64 @@ class ProductionOwnerPasskeyAuthService:
         request: PinSetRequest,
         context: OwnerRequestContext,
     ) -> CredentialStatusView:
-        del request, context
-        raise PermissionError("pin_setup_unavailable")
+        if type(request) is not PinSetRequest:
+            raise TypeError("pin set request must be exact")
+        _require_context(context)
+        if self._local_authentication is None:
+            raise PermissionError("pin_setup_unavailable")
+        if request.step_up_grant_id is None:
+            raise PermissionError("pin_setup_step_up_required")
+        now = _aware_now(self._clock)
+        binding = await self._preflight_credential_grant(
+            grant_id=request.step_up_grant_id,
+            context=context,
+            idempotency_key=request.idempotency_key,
+            action_name="credential.pin.change",
+            now=now,
+        )
+        previous_status = await self._credential_status(context)
+        await self._local_authentication.replace_owner_credentials(
+            context.principal,
+            request.step_up_grant_id,
+            binding,
+            factor="pin",
+            secrets_=(request.pin,),
+        )
+        return CredentialStatusView(
+            pin_configured=True,
+            passkey_count=previous_status.passkey_count,
+            recovery_codes_remaining=previous_status.recovery_codes_remaining,
+        )
 
     async def rotate_recovery_codes(
         self,
         request: BoundMutationRequest,
         context: OwnerRequestContext,
     ) -> OneTimeRecoveryCodesView:
-        del request, context
-        raise PermissionError("recovery_codes_unavailable")
+        if type(request) is not BoundMutationRequest:
+            raise TypeError("recovery rotation request must be exact")
+        _require_context(context)
+        if self._local_authentication is None:
+            raise PermissionError("recovery_codes_unavailable")
+        if request.step_up_grant_id is None:
+            raise PermissionError("recovery_rotation_step_up_required")
+        now = _aware_now(self._clock)
+        binding = await self._preflight_credential_grant(
+            grant_id=request.step_up_grant_id,
+            context=context,
+            idempotency_key=request.idempotency_key,
+            action_name="credential.recovery.rotate",
+            now=now,
+        )
+        recovery_codes = _new_recovery_codes()
+        await self._local_authentication.replace_owner_credentials(
+            context.principal,
+            request.step_up_grant_id,
+            binding,
+            factor="recovery",
+            secrets_=recovery_codes,
+        )
+        return OneTimeRecoveryCodesView(recovery_codes=recovery_codes)
 
     async def passkeys(self, context: OwnerRequestContext) -> PasskeyListView:
         _require_context(context)
@@ -906,6 +987,55 @@ class ProductionOwnerPasskeyAuthService:
                 )
             )
             await uow.commit()
+
+    async def _preflight_credential_grant(
+        self,
+        *,
+        grant_id: UUID,
+        context: OwnerRequestContext,
+        idempotency_key: UUID,
+        action_name: str,
+        now: datetime,
+    ) -> ActionBinding:
+        async with self._uow_factory() as uow:
+            await uow.admin_sessions.require_principal_in_uow(context.principal, now)
+            grant = cast(
+                _CredentialStepUpGrant,
+                await uow.run_sync(
+                    lambda tx: _require_credential_step_up_grant(
+                        tx,
+                        grant_id=grant_id,
+                        context=context,
+                        idempotency_key=idempotency_key,
+                        action_name=action_name,
+                        resource_id=None,
+                        binding_root=self._binding_root,
+                        binding_key_id=self._binding_key_id,
+                        now=now,
+                    )
+                ),
+            )
+            await uow.rollback()
+        return grant.binding
+
+    async def _credential_status(self, context: OwnerRequestContext) -> CredentialStatusView:
+        now = _aware_now(self._clock)
+        async with self._uow_factory() as uow:
+            await uow.admin_sessions.require_principal_in_uow(context.principal, now)
+            pin_count, passkey_count, recovery_count = await uow.run_sync(
+                lambda tx: _current_credential_counts(
+                    tx,
+                    context=context,
+                    relying_party=self._rp,
+                    now=now,
+                )
+            )
+            await uow.rollback()
+        return CredentialStatusView(
+            pin_configured=pin_count == 1,
+            passkey_count=passkey_count,
+            recovery_codes_remaining=recovery_count,
+        )
 
 
 def build_production_owner_auth_ports(
@@ -1051,6 +1181,69 @@ def _reserve_webauthn_challenge_slot(
         raise PermissionError("webauthn_challenge_quota_state_invalid")
     if len(expiries) >= _MAX_OPEN_WEBAUTHN_CHALLENGES:
         raise PermissionError("webauthn_challenge_quota_exceeded")
+
+
+def _current_credential_counts(
+    tx: UnitOfWorkProtocol,
+    *,
+    context: OwnerRequestContext,
+    relying_party: WebAuthnRelyingParty,
+    now: datetime,
+) -> tuple[int, int, int]:
+    principal = context.principal
+    passkey_count = tx.exec_driver_sql(
+        "SELECT count(*) FROM webauthn_credentials "
+        "WHERE household_id=? AND subject_id=? AND capability='owner_admin' "
+        "AND owner_generation=? AND profile_version=? AND rp_id=? AND origin=? "
+        "AND revoked_at IS NULL AND created_at<=?",
+        (
+            str(principal.household_id),
+            str(principal.subject_id),
+            principal.owner_generation,
+            principal.profile_version,
+            relying_party.rp_id,
+            relying_party.origin,
+            utc_storage(now),
+        ),
+    ).scalar_one()
+    rows = (
+        tx.exec_driver_sql(
+            "SELECT credential.factor,count(*) AS credential_count "
+            "FROM auth_credentials AS credential "
+            "JOIN subjects AS subject ON subject.id=credential.subject_id "
+            "AND subject.household_id=credential.household_id "
+            "WHERE credential.household_id=? AND credential.subject_id=? "
+            "AND credential.capability='owner_admin' AND credential.active=1 "
+            "AND credential.revoked_at IS NULL "
+            "AND credential.authority_generation=subject.authority_generation "
+            "AND subject.active=1 AND subject.revoked_at IS NULL "
+            "AND credential.created_at<=? AND credential.factor IN ('pin','recovery') "
+            "GROUP BY credential.factor",
+            (str(principal.household_id), str(principal.subject_id), utc_storage(now)),
+        )
+        .mappings()
+        .all()
+    )
+    local_counts = {str(row["factor"]): row["credential_count"] for row in rows}
+    pin_count = local_counts.get("pin", 0)
+    recovery_count = local_counts.get("recovery", 0)
+    if (
+        type(passkey_count) is not int
+        or not 0 <= passkey_count <= _MAX_PASSKEYS_PER_SUBJECT
+        or type(pin_count) is not int
+        or pin_count not in {0, 1}
+        or type(recovery_count) is not int
+        or not 0 <= recovery_count <= 32
+    ):
+        raise PermissionError("credential_status_state_invalid")
+    return pin_count, passkey_count, recovery_count
+
+
+def _new_recovery_codes() -> tuple[str, ...]:
+    codes: set[str] = set()
+    while len(codes) < _RECOVERY_CODE_COUNT:
+        codes.add(secrets.token_urlsafe(_RECOVERY_CODE_BYTES))
+    return tuple(sorted(codes))
 
 
 def _insert_loopback_proof(
@@ -1371,6 +1564,38 @@ def _consume_credential_step_up_grant(
     binding_key_id: str,
     now: datetime,
 ) -> None:
+    grant = _require_credential_step_up_grant(
+        tx,
+        grant_id=grant_id,
+        context=context,
+        idempotency_key=idempotency_key,
+        action_name=action_name,
+        resource_id=resource_id,
+        binding_root=binding_root,
+        binding_key_id=binding_key_id,
+        now=now,
+    )
+    changed = tx.exec_driver_sql(
+        "UPDATE authentication_grants SET consumed_at=? "
+        "WHERE id=? AND consumed_at IS NULL AND subject_authority_generation=?",
+        (utc_storage(now), str(grant.grant_id), grant.subject_authority_generation),
+    ).rowcount
+    if changed != 1:
+        raise PermissionError("auth_grant_already_consumed")
+
+
+def _require_credential_step_up_grant(
+    tx: UnitOfWorkProtocol,
+    *,
+    grant_id: UUID,
+    context: OwnerRequestContext,
+    idempotency_key: UUID,
+    action_name: str,
+    resource_id: UUID | None,
+    binding_root: bytes,
+    binding_key_id: str,
+    now: datetime,
+) -> _CredentialStepUpGrant:
     if type(grant_id) is not UUID:
         raise TypeError("auth grant id must be an exact UUID")
     row = (
@@ -1403,13 +1628,7 @@ def _consume_credential_step_up_grant(
         action_name=action_name,
         resource_id=resource_id,
     )
-    changed = tx.exec_driver_sql(
-        "UPDATE authentication_grants SET consumed_at=? "
-        "WHERE id=? AND consumed_at IS NULL AND subject_authority_generation=?",
-        (utc_storage(now), str(grant.grant_id), grant.subject_authority_generation),
-    ).rowcount
-    if changed != 1:
-        raise PermissionError("auth_grant_already_consumed")
+    return grant
 
 
 def _credential_step_up_grant_from_row(row: Mapping[str, object]) -> _CredentialStepUpGrant:
