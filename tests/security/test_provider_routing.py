@@ -392,10 +392,14 @@ def test_production_reasoning_template_factory_builds_provider_templates() -> No
     assert primary.consent_receipt_ids == fallback.consent_receipt_ids == draft.consent_receipt_ids
     assert primary.privacy_receipt_id == fallback.privacy_receipt_id == draft.redaction_receipt_id
     assert primary.maximum_sensitivity == fallback.maximum_sensitivity == Sensitivity.HOUSEHOLD
-    assert primary.usage_ceiling == fallback.usage_ceiling == LlmUsageUnits(
-        category="llm",
-        input_tokens=draft.max_input_units,
-        output_tokens=draft.max_output_tokens,
+    assert (
+        primary.usage_ceiling
+        == fallback.usage_ceiling
+        == LlmUsageUnits(
+            category="llm",
+            input_tokens=draft.max_input_units,
+            output_tokens=draft.max_output_tokens,
+        )
     )
     assert primary.sanitized_input_commitment == fallback.sanitized_input_commitment
     assert primary.request_commitment != fallback.request_commitment

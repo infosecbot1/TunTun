@@ -236,8 +236,7 @@ class ProductionReasoningTemplateFactory:
         if draft.allowed_tools:
             raise PermissionError("reasoning_tools_forbidden")
         messages = tuple(
-            SanitizedProviderMessage(role=role, content=content)
-            for role, content in draft.messages
+            SanitizedProviderMessage(role=role, content=content) for role, content in draft.messages
         )
         sanitized_input_commitment = commit_private(
             self._root,

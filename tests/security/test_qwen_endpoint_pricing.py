@@ -152,8 +152,7 @@ def _seed_owner_action_scope(
     device_id = uuid4()
     connection = transaction.exec_driver_sql
     connection(
-        "INSERT INTO households (id,display_label_ciphertext,timezone,created_at) "
-        "VALUES (?,?,?,?)",
+        "INSERT INTO households (id,display_label_ciphertext,timezone,created_at) VALUES (?,?,?,?)",
         (str(household_id), b"encrypted-household", "Asia/Singapore", utc_storage(_NOW)),
     )
     connection(
