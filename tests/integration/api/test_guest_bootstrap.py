@@ -17,6 +17,7 @@ from tuntun_core.api.app import create_app
 from tuntun_core.api.dependencies import SimulatedGuestAppDependencies
 from tuntun_core.bootstrap.container import ControlledSearchProductionRuntime, ProductionContainer
 from tuntun_core.services.personalized_turn_context import ProviderTurnContext, TranscribedTurn
+from tuntun_core.services.providers.search_capability_probe import SearchAdapterRegistry
 from tuntun_core.services.search.active_tasks import SearchFirstPassTaskCanceller
 from tuntun_core.services.search.route_authorization import (
     SearchActiveTaskRegistry,
@@ -1225,6 +1226,84 @@ async def test_production_container_composes_controlled_search_runtime_and_insta
         "session.simulated_turn",
         "citations.inspect_copy_only",
     }
+
+
+def test_controlled_search_composition_rolls_back_active_canceller_on_adapter_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reachy = _Reachy()
+    clock = FakeClock(datetime(2026, 8, 27, tzinfo=UTC))
+    coordinator = TurnCoordinator(
+        budget=_Budget(),
+        reachy=reachy,
+        clock=clock,
+    )
+    session_manager = RealSessionManager(coordinator)
+    process_lease = object()
+    startup = _Startup(process_lease)
+    reconciler = object()
+    lifecycle = _Lifecycle(reconciler, startup)
+    core = _SearchCore(clock)
+    task1_identity = _SearchTask1Identity(core.sqlcipher_uow_factory)
+    container = ProductionContainer(
+        core=core,  # type: ignore[arg-type]
+        core_process_lease=process_lease,  # type: ignore[arg-type]
+        budget_reconciler=reconciler,  # type: ignore[arg-type]
+        startup_turn_recovery=startup,  # type: ignore[arg-type]
+        budget_lifecycle=lifecycle,  # type: ignore[arg-type]
+        turn_coordinator=coordinator,
+        session_manager=session_manager,
+        task1_identity=task1_identity,  # type: ignore[arg-type]
+        identity_lifecycle=_IdentityLifecycle(task1_identity),  # type: ignore[arg-type]
+        privacy_post_response=_PrivacyRuntime(),  # type: ignore[arg-type]
+    )
+
+    def reject_adapter_registration(
+        self: SearchAdapterRegistry,
+        probe: object,
+        adapter: object,
+    ) -> object:
+        del self, probe, adapter
+        raise RuntimeError("synthetic-search-adapter-registration-failed")
+
+    monkeypatch.setattr(
+        SearchAdapterRegistry,
+        "register_openai",
+        reject_adapter_registration,
+    )
+    with pytest.raises(RuntimeError, match="synthetic-search-adapter-registration-failed"):
+        container.compose_controlled_search(
+            identity=_Identity(uuid4()),
+            profiles=_Profiles(),
+            runtime_provider_identities=_RuntimeProviderIdentities(),
+            openai_client=_OpenAIClient(),
+            citation_head_transport=_HeadTransport(),
+            search_capability_probe=object(),  # type: ignore[arg-type]
+            commitment_root=b"s" * 32,
+            commitment_key_id="search-wire-v1",
+        )
+
+    assert container.controlled_search is None
+    assert (
+        "controlled-openai-search" not in task1_identity.search_active_tasks._cancellers  # noqa: SLF001
+    )
+
+    monkeypatch.undo()
+    runtime = container.compose_controlled_search(
+        identity=_Identity(uuid4()),
+        profiles=_Profiles(),
+        runtime_provider_identities=_RuntimeProviderIdentities(),
+        openai_client=_OpenAIClient(),
+        citation_head_transport=_HeadTransport(),
+        commitment_root=b"s" * 32,
+        commitment_key_id="search-wire-v1",
+    )
+
+    assert container.controlled_search is runtime
+    assert (
+        type(task1_identity.search_active_tasks._cancellers["controlled-openai-search"])  # noqa: SLF001
+        is SearchFirstPassTaskCanceller
+    )
 
 
 @pytest.mark.asyncio

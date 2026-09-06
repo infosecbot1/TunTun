@@ -58,6 +58,7 @@ from tuntun_core.services.identity.subject_revocation_handlers import (
     _OnceHandler,
 )
 from tuntun_core.services.providers.route_authorization import RouteAuthorizationEnvelopeV1
+from tuntun_core.services.search.active_tasks import SearchFirstPassTaskCanceller
 from tuntun_core.services.search.route_authorization import SqlSearchRouteAuthorizations
 from tuntun_core.services.storage_time import utc_storage
 from tuntun_core.services.transactions.identity_uow import (
@@ -711,6 +712,49 @@ def _provider_revocation_rows(engine, call_id: UUID, reservation_id: UUID):
     return tuple(call), tuple(reservation)
 
 
+def _subject_revocation_profile(
+    *,
+    subject_id: UUID,
+    household_id: UUID,
+    authority_generation: int,
+    now: datetime,
+    active: bool = True,
+    revoked_at: datetime | None = None,
+) -> Profile:
+    return Profile(
+        id=subject_id,
+        household_id=household_id,
+        guardian_id=None,
+        guardian_generation=0,
+        profile_class=ProfileClass.ADULT,
+        encrypted_display_label=b"subject-revocation-test-label",
+        encrypted_persona_traits=None,
+        current_consent_receipt_ids=(),
+        active=active,
+        authority_generation=authority_generation,
+        version=authority_generation,
+        next_reenrollment_reminder_at=None,
+        created_at=now,
+        updated_at=now,
+        revoked_at=revoked_at,
+    )
+
+
+async def _tracked_controlled_first_pass(
+    active_tasks: SearchFirstPassTaskCanceller,
+    subject_id: UUID,
+    started: asyncio.Event,
+) -> None:
+    task = asyncio.current_task()
+    assert task is not None
+    tracked = active_tasks.track(subject_id=subject_id, purpose="web_search", task=task)
+    try:
+        started.set()
+        await asyncio.Future()
+    finally:
+        tracked.close()
+
+
 def test_task1_container_composes_exact_schema_stage_handlers(task1_identity_container) -> None:
     handlers = task1_identity_container.post_commit_revocation_handlers
 
@@ -756,6 +800,134 @@ def test_action_authority_placeholder_waits_for_task8_facades() -> None:
     )
     with pytest.raises(RuntimeError, match="not_installed_authority_handler_stale"):
         stale_handler.require_stage_match()
+
+
+@pytest.mark.asyncio
+async def test_subject_revocation_cancels_matching_live_controlled_search_after_commit(
+    migrated_sqlcipher_engine,
+    clock,
+) -> None:
+    engine = migrated_sqlcipher_engine.engine
+    uow_factory = build_task1_sqlcipher_uow_factory(engine, clock, _task1_test_keys())
+    container = build_task1_identity_container(
+        uow_factory,
+        clock,
+        _task1_test_keys(),
+    )
+    target_subject_id = UUID("00000000-0000-4000-8000-000000000761")
+    other_subject_id = UUID("00000000-0000-4000-8000-000000000762")
+    household_id = UUID("00000000-0000-4000-8000-000000000763")
+    session_id = UUID("00000000-0000-4000-8000-000000000764")
+    turn_id = UUID("00000000-0000-4000-8000-000000000765")
+    consent_id = UUID("00000000-0000-4000-8000-000000000766")
+    reservation_id = UUID("00000000-0000-4000-8000-000000000767")
+    request_id = UUID("00000000-0000-4000-8000-000000000768")
+    attempt_id = UUID("00000000-0000-4000-8000-000000000769")
+    route_authorization_id = UUID("00000000-0000-4000-8000-00000000076a")
+    now = clock.now()
+    route = _search_route_authorization(
+        route_authorization_id=route_authorization_id,
+        household_id=household_id,
+        subject_id=target_subject_id,
+        session_id=session_id,
+        turn_id=turn_id,
+        consent_id=consent_id,
+        request_id=request_id,
+        attempt_id=attempt_id,
+        reservation_id=reservation_id,
+        now=now,
+    )
+    routes = SqlSearchRouteAuthorizations()
+    with engine.begin() as connection:
+        _insert_search_budget_reservation(
+            connection,
+            reservation_id=reservation_id,
+            request_id=request_id,
+            attempt_id=attempt_id,
+            transport_phase="not_claimed",
+            now=now,
+        )
+    async with uow_factory() as uow:
+        await routes.persist_issued_in_uow(uow, route)
+        await uow.commit()
+    async with uow_factory() as uow:
+        consumed_route, consumption = await routes.consume_for_adapter_in_uow(
+            uow,
+            route_authorization_id,
+            clock.now(),
+        )
+        assert consumed_route == route
+        await uow.commit()
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "UPDATE budget_reservations SET state='sent',transport_phase='marked_sent' WHERE id=?",
+            (str(reservation_id),),
+        )
+        connection.exec_driver_sql(
+            "UPDATE provider_calls SET transport_phase='marked_sent' WHERE id=?",
+            (str(consumption.provider_call_id),),
+        )
+
+    active_tasks = SearchFirstPassTaskCanceller()
+    container.search_active_tasks.register("controlled-openai-search", active_tasks)
+    target_started = asyncio.Event()
+    other_started = asyncio.Event()
+    target_task = asyncio.create_task(
+        _tracked_controlled_first_pass(active_tasks, target_subject_id, target_started)
+    )
+    other_task = asyncio.create_task(
+        _tracked_controlled_first_pass(active_tasks, other_subject_id, other_started)
+    )
+    await asyncio.wait_for(target_started.wait(), timeout=1)
+    await asyncio.wait_for(other_started.wait(), timeout=1)
+
+    current = _subject_revocation_profile(
+        subject_id=target_subject_id,
+        household_id=household_id,
+        authority_generation=1,
+        now=now,
+    )
+    revoked = _subject_revocation_profile(
+        subject_id=target_subject_id,
+        household_id=household_id,
+        authority_generation=2,
+        now=now,
+        active=False,
+        revoked_at=now,
+    )
+    try:
+        async with uow_factory() as uow:
+            await container.subject_revocation_cascade.apply_in_uow(
+                uow,
+                current,
+                revoked,
+                cast(AuthContext, object()),
+                now,
+            )
+            assert not target_task.done()
+            assert not other_task.done()
+            await uow.commit()
+        assert not target_task.done()
+        assert not other_task.done()
+
+        assert await container.revocation_worker.run_one_periodic_drain() == 1
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(target_task, timeout=1)
+        assert not other_task.done()
+        assert active_tasks.cancel_subject(target_subject_id, "web_search") == 0
+        assert active_tasks.cancel_subject(other_subject_id, "web_search") == 1
+        assert _provider_revocation_rows(engine, consumption.provider_call_id, reservation_id) == (
+            ("ambiguous", "finished", utc_storage(clock.now())),
+            ("settled", "finished", 100, utc_storage(clock.now())),
+        )
+        assert await container.revocation_worker.run_one_periodic_drain() == 0
+        assert active_tasks.cancel_subject(target_subject_id, "web_search") == 0
+    finally:
+        for task in (target_task, other_task):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(target_task, other_task, return_exceptions=True)
+        await uow_factory.aclose()
 
 
 @pytest.mark.asyncio
@@ -1523,8 +1695,7 @@ async def test_sql_provider_revocation_uses_consumed_search_route_metadata_to_se
     call_id = claim.provider_call_id
     with engine.begin() as connection:
         connection.exec_driver_sql(
-            "UPDATE budget_reservations SET state='sent',transport_phase='marked_sent' "
-            "WHERE id=?",
+            "UPDATE budget_reservations SET state='sent',transport_phase='marked_sent' WHERE id=?",
             (str(reservation_id),),
         )
         connection.exec_driver_sql(

@@ -1545,122 +1545,127 @@ class ProductionContainer:
                 commitment_key_id=commitment_key_id,
             ),
         )
+        active_canceller_name = "controlled-openai-search"
         active_search_tasks = SearchFirstPassTaskCanceller()
         self.task1_identity.search_active_tasks.register(
-            "controlled-openai-search",
+            active_canceller_name,
             active_search_tasks,
         )
-        tracked_openai_search = ActiveTaskTrackedSearchAdapter(
-            adapter=openai_search,
-            routes=_SqlSearchRouteLookup(
-                uow_factory=uow_factory,
-                routes=routes,
-            ),
-            active_tasks=active_search_tasks,
-        )
-        search_adapters = SearchAdapterRegistry(
-            runtime_identities=runtime_provider_identities,
-            provider_reviews=_ProbeBoundSearchAdapterProviderReviews(search_capability_probe),
-            citation_reviews=citation_compliance,
-            clock=clock,
-            attestation_root=commitment_root,
-            attestation_key_id=commitment_key_id,
-        )
-        if search_capability_probe is not None:
-            search_adapters.register_openai(search_capability_probe, tracked_openai_search)
-        citation_registries = InMemoryCitationRegistryManager(
-            source_gate=source_gate,
-            head_transport=head_transport,
-            clock=clock,
-        )
-        workflow = ControlledSearchWorkflow(
-            authority_provider=_ProductionSearchTurnAuthorityProvider(
-                sessions=self.session_manager,
-                identity=identity,
-                profiles=profiles,
-                uow_factory=uow_factory,
-                privacy_authority=privacy_authority,
-                consent_evidence=cast(
-                    _SearchConsentEvidencePort,
-                    self.task1_identity.identity_services.consent_evidence,
+        try:
+            tracked_openai_search = ActiveTaskTrackedSearchAdapter(
+                adapter=openai_search,
+                routes=_SqlSearchRouteLookup(
+                    uow_factory=uow_factory,
+                    routes=routes,
                 ),
+                active_tasks=active_search_tasks,
+            )
+            search_adapters = SearchAdapterRegistry(
+                runtime_identities=runtime_provider_identities,
+                provider_reviews=_ProbeBoundSearchAdapterProviderReviews(search_capability_probe),
+                citation_reviews=citation_compliance,
                 clock=clock,
-            ),
-            intent_builder=ProviderContextSearchIntentBuilder(),
-            mode_policy=WebModePolicy(
-                clock=clock.now,
-                consents=_SearchConsentRepository(
-                    uow_factory=identity_uow_factory,
-                    consents=self.task1_identity.identity_services.consents,
-                ),
-                budget=SearchBudgetService(self.core.budget_guard),
-                routes=_SqlSearchRoutePersistence(
-                    uow_factory=uow_factory,
-                    routes=routes,
-                ),
-                citation_compliance=citation_compliance,
-                provider_reviews=_AsyncSqlcipherProviderReviewsForSearchPolicy(
-                    uow_factory=uow_factory,
-                    provider_reviews=provider_reviews,
-                ),
-                policy_versions=policy_versions,
-            ),
-            adapter_authorizer=SearchRouteAdapterAuthorizer(
-                uow_factory=uow_factory,
-                routes=routes,
-                prerequisites=prerequisites,
-                clock=clock.now,
-            ),
-            orchestrator_factory=AttemptBackedSearchOrchestratorFactory(
-                search=search_adapters,
+                attestation_root=commitment_root,
+                attestation_key_id=commitment_key_id,
+            )
+            if search_capability_probe is not None:
+                search_adapters.register_openai(search_capability_probe, tracked_openai_search)
+            citation_registries = InMemoryCitationRegistryManager(
                 source_gate=source_gate,
-                normalizer=SourceNormalizer(
-                    commitment_root=commitment_root,
-                    key_id=commitment_key_id,
+                head_transport=head_transport,
+                clock=clock,
+            )
+            workflow = ControlledSearchWorkflow(
+                authority_provider=_ProductionSearchTurnAuthorityProvider(
+                    sessions=self.session_manager,
+                    identity=identity,
+                    profiles=profiles,
+                    uow_factory=uow_factory,
+                    privacy_authority=privacy_authority,
+                    consent_evidence=cast(
+                        _SearchConsentEvidencePort,
+                        self.task1_identity.identity_services.consent_evidence,
+                    ),
+                    clock=clock,
                 ),
-                receipts=ControlledSearchReceiptStore(
+                intent_builder=ProviderContextSearchIntentBuilder(),
+                mode_policy=WebModePolicy(
+                    clock=clock.now,
+                    consents=_SearchConsentRepository(
+                        uow_factory=identity_uow_factory,
+                        consents=self.task1_identity.identity_services.consents,
+                    ),
+                    budget=SearchBudgetService(self.core.budget_guard),
+                    routes=_SqlSearchRoutePersistence(
+                        uow_factory=uow_factory,
+                        routes=routes,
+                    ),
+                    citation_compliance=citation_compliance,
+                    provider_reviews=_AsyncSqlcipherProviderReviewsForSearchPolicy(
+                        uow_factory=uow_factory,
+                        provider_reviews=provider_reviews,
+                    ),
+                    policy_versions=policy_versions,
+                ),
+                adapter_authorizer=SearchRouteAdapterAuthorizer(
                     uow_factory=uow_factory,
                     routes=routes,
-                    clock=clock,
-                    budget_evidence=self.core.budget_evidence,
+                    prerequisites=prerequisites,
+                    clock=clock.now,
+                ),
+                orchestrator_factory=AttemptBackedSearchOrchestratorFactory(
+                    search=search_adapters,
+                    source_gate=source_gate,
+                    normalizer=SourceNormalizer(
+                        commitment_root=commitment_root,
+                        key_id=commitment_key_id,
+                    ),
+                    receipts=ControlledSearchReceiptStore(
+                        uow_factory=uow_factory,
+                        routes=routes,
+                        clock=clock,
+                        budget_evidence=self.core.budget_evidence,
+                        commitment_root=commitment_root,
+                        commitment_key_id=commitment_key_id,
+                    ),
+                    client=openai_client,
+                    attempt_runner=AttemptRunner(
+                        self.core.route_authorizer,
+                        self.core.budget_guard,
+                        self.turn_coordinator,
+                        clock,
+                    ),
+                    gateway=self.core.provider_gateway,
                     commitment_root=commitment_root,
-                    commitment_key_id=commitment_key_id,
+                    request_commitment_key_id=commitment_key_id,
+                    redaction_receipts=ExactBodySearchReasoningRedactionReceipts(
+                        repository=self.core.redaction_receipt_repository,
+                        commitment_root=commitment_root,
+                        commitment_key_id=commitment_key_id,
+                        policy_version=redaction_policy_version,
+                        maximum_sensitivity=Sensitivity.HOUSEHOLD,
+                    ),
                 ),
-                client=openai_client,
-                attempt_runner=AttemptRunner(
-                    self.core.route_authorizer,
-                    self.core.budget_guard,
-                    self.turn_coordinator,
-                    clock,
+                citation_registries=citation_registries,
+                route_lifecycle=SearchRouteTurnLifecycle(
+                    uow_factory=cast(Any, uow_factory),
+                    revocation_effects=SearchRouteRevocationEffects(
+                        self.task1_identity.search_route_revocation_outbox,
+                    ),
+                    clock=clock.now,
                 ),
-                gateway=self.core.provider_gateway,
                 commitment_root=commitment_root,
                 request_commitment_key_id=commitment_key_id,
-                redaction_receipts=ExactBodySearchReasoningRedactionReceipts(
-                    repository=self.core.redaction_receipt_repository,
-                    commitment_root=commitment_root,
-                    commitment_key_id=commitment_key_id,
-                    policy_version=redaction_policy_version,
-                    maximum_sensitivity=Sensitivity.HOUSEHOLD,
-                ),
-            ),
-            citation_registries=citation_registries,
-            route_lifecycle=SearchRouteTurnLifecycle(
-                uow_factory=cast(Any, uow_factory),
-                revocation_effects=SearchRouteRevocationEffects(
-                    self.task1_identity.search_route_revocation_outbox,
-                ),
-                clock=clock.now,
-            ),
-            commitment_root=commitment_root,
-            request_commitment_key_id=commitment_key_id,
-        )
-        runtime = ControlledSearchProductionRuntime(
-            workflow=workflow,
-            citation_inspection=citation_registries,
-        )
-        self.controlled_search = runtime
-        return runtime
+            )
+            runtime = ControlledSearchProductionRuntime(
+                workflow=workflow,
+                citation_inspection=citation_registries,
+            )
+            self.controlled_search = runtime
+            return runtime
+        except BaseException:
+            self.task1_identity.search_active_tasks.unregister(active_canceller_name)
+            raise
 
     @staticmethod
     def _build_privacy_post_response_runtime(
@@ -2591,6 +2596,7 @@ def build_task1_identity_container(
                     clock.now,
                 ),
             ),
+            search_active_tasks=search_active_tasks,
         ),
         "search_capabilities": SearchAuthorityRevocationHandler(
             revocation_effects,

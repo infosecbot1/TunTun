@@ -733,3 +733,150 @@ Result after this report append: exit 0; SHA-256s printed for the copied files a
 - Verification still prints the existing `pyenv` rehash warning because the sandbox cannot write to the user’s pyenv shim directory.
 - Python test runs still emit the existing LangGraph serializer pending-deprecation warning; the broad sweep also emits the existing pytest assert-rewrite warning for `tests.fixtures.provider_routes`.
 - `pnpm install --frozen-lockfile` required escalated network access after sandbox DNS failures. The lockfile remained unchanged.
+
+# CW02 Repair Follow-up for Review 0e121d4
+
+Date: 2026-09-07
+
+## Review Inputs
+
+- Read `.superpowers/sdd/cw02-repair-review-0e121d4.md` completely.
+- Rechecked the actual subject-revocation composition: `ProviderRouteSubjectAuthorityRevocationHandler` performs the transactional route invalidation; `SubjectRevocationProcessor` then invokes `ProviderRouteRevocationHandler` for the post-commit `provider_routes` family.
+- Preserved the prior commit `0e121d4` and added only scoped repair changes.
+
+## Repair Summary
+
+- `ProviderRouteRevocationHandler` now accepts a `SearchActiveTaskRegistry`-shaped port and cancels matching `web_search` tasks for the revoked subject before provider-call/budget reconciliation.
+- `build_task1_identity_container()` wires the production `search_active_tasks` registry into the existing `ProviderRouteRevocationHandler` instead of relying on the separate direct search-route worker path.
+- `ProductionContainer.compose_controlled_search()` now unregisters the `controlled-openai-search` active canceller if any later composition step fails, so a same-process retry is not poisoned by partial registration state.
+
+## RED/GREEN Evidence
+
+### RED: subject revocation did not cancel live controlled first-pass search
+
+Initial test setup attempt failed before the behavior under test because `search_feature_state="present"` requires the separate experimental-search authority facade. I corrected the test setup before production edits and re-ran the behavior RED below.
+
+```bash
+UV_CACHE_DIR=/private/tmp/cw02-review-uv-cache TMPDIR=/private/tmp uv run pytest tests/integration/identity/test_subject_revocation_handlers.py::test_subject_revocation_cancels_matching_live_controlled_search_after_commit -q
+```
+
+Result before production fix: exit 1. Expected RED: the target controlled first-pass task timed out waiting for `CancelledError` after subject-revocation drain, proving the live task was not cancelled by the production subject-revocation path.
+
+### GREEN: subject revocation cancels exact live search scope after commit
+
+```bash
+UV_CACHE_DIR=/private/tmp/cw02-review-uv-cache TMPDIR=/private/tmp uv run pytest tests/integration/identity/test_subject_revocation_handlers.py::test_subject_revocation_cancels_matching_live_controlled_search_after_commit -q
+```
+
+Result after production fix: exit 0, exact summary: `1 passed, 1 warning in 3.85s`.
+
+The regression proves:
+
+- no active search cancellation occurs before transactional subject-revocation commit;
+- post-commit subject revocation cancels the matching subject’s live `web_search` task;
+- another live subject task is not cancelled by the target subject revocation;
+- the consumed search provider call/budget reservation are reconciled after cancellation;
+- replaying the drain is idempotent and does not create a second cancellation;
+- the target active-task entry is cleaned after cancellation.
+
+### RED: failed controlled-search composition left the active canceller registered
+
+```bash
+UV_CACHE_DIR=/private/tmp/cw02-review-uv-cache TMPDIR=/private/tmp uv run pytest tests/integration/api/test_guest_bootstrap.py::test_controlled_search_composition_rolls_back_active_canceller_on_adapter_failure -q
+```
+
+Result before production fix: exit 1. Expected RED: assertion failed because `controlled-openai-search` remained in `task1_identity.search_active_tasks._cancellers` after a synthetic `SearchAdapterRegistry.register_openai()` failure.
+
+### GREEN: failed composition unregisters the partial canceller and retry succeeds
+
+```bash
+UV_CACHE_DIR=/private/tmp/cw02-review-uv-cache TMPDIR=/private/tmp uv run pytest tests/integration/api/test_guest_bootstrap.py::test_controlled_search_composition_rolls_back_active_canceller_on_adapter_failure -q
+```
+
+Result after production fix: exit 0, exact summary: `1 passed, 1 warning in 0.88s`.
+
+## Verification Evidence
+
+Focused affected smoke:
+
+```bash
+UV_CACHE_DIR=/private/tmp/cw02-review-uv-cache TMPDIR=/private/tmp uv run pytest tests/integration/identity/test_subject_revocation_handlers.py::test_subject_revocation_cancels_matching_live_controlled_search_after_commit tests/integration/api/test_guest_bootstrap.py::test_controlled_search_composition_rolls_back_active_canceller_on_adapter_failure tests/integration/api/test_guest_bootstrap.py::test_production_container_composes_controlled_search_runtime_and_installs_routes tests/integration/identity/test_production_container_wiring.py::test_production_container_wires_search_revocation_outbox_registry_and_worker tests/integration/search/test_search_active_tasks.py -q
+```
+
+Result: exit 0, exact summary: `7 passed, 1 warning in 10.26s`.
+
+Broader affected identity/revocation/search/container slice:
+
+```bash
+UV_CACHE_DIR=/private/tmp/cw02-review-uv-cache TMPDIR=/private/tmp uv run pytest tests/integration/identity/test_subject_revocation_handlers.py tests/integration/identity/test_production_container_wiring.py tests/integration/search/test_search_active_tasks.py tests/integration/search/test_search_revocation.py tests/integration/api/test_guest_bootstrap.py::test_controlled_search_composition_rolls_back_active_canceller_on_adapter_failure tests/integration/api/test_guest_bootstrap.py::test_production_container_composes_controlled_search_runtime_and_installs_routes tests/integration/api/test_guest_bootstrap.py::test_production_container_installs_owned_controlled_search_and_citation_routes -q
+```
+
+Result after Ruff mechanical formatting: exit 0, exact summary: `79 passed, 1 warning in 128.19s (0:02:08)`.
+
+Nearby unit revocation coverage:
+
+```bash
+UV_CACHE_DIR=/private/tmp/cw02-review-uv-cache TMPDIR=/private/tmp uv run pytest tests/unit/identity/test_subject_revocation.py -q
+```
+
+Result: exit 0, exact summary: `15 passed, 1 warning in 2.77s`.
+
+Scoped Ruff format:
+
+```bash
+UV_CACHE_DIR=/private/tmp/cw02-review-uv-cache TMPDIR=/private/tmp uv run ruff format --check apps/core/src/tuntun_core/bootstrap/container.py apps/core/src/tuntun_core/services/identity/subject_revocation_handlers.py tests/integration/identity/test_subject_revocation_handlers.py tests/integration/api/test_guest_bootstrap.py
+```
+
+Result after mechanical formatting: exit 0, `4 files already formatted`.
+
+Scoped Ruff check:
+
+```bash
+UV_CACHE_DIR=/private/tmp/cw02-review-uv-cache TMPDIR=/private/tmp uv run ruff check apps/core/src/tuntun_core/bootstrap/container.py apps/core/src/tuntun_core/services/identity/subject_revocation_handlers.py tests/integration/identity/test_subject_revocation_handlers.py tests/integration/api/test_guest_bootstrap.py
+```
+
+Result after import fix: exit 0, `All checks passed!`.
+
+Strict mypy for touched production sources:
+
+```bash
+UV_CACHE_DIR=/private/tmp/cw02-review-uv-cache TMPDIR=/private/tmp uv run mypy --strict apps/core/src/tuntun_core/bootstrap/container.py apps/core/src/tuntun_core/services/identity/subject_revocation_handlers.py
+```
+
+Result: exit 0, `Success: no issues found in 2 source files`.
+
+Whitespace diff check:
+
+```bash
+git diff --check
+```
+
+Result before this final evidence note: exit 0, no output.
+
+Report-inclusive exact temp-copy private-data scan over this five-file repair set:
+
+```bash
+scan_root="$(mktemp -d /private/tmp/cw02-repair-0e121d4-private-scan.XXXXXX)"
+for scan_path in \
+  apps/core/src/tuntun_core/bootstrap/container.py \
+  apps/core/src/tuntun_core/services/identity/subject_revocation_handlers.py \
+  tests/integration/api/test_guest_bootstrap.py \
+  tests/integration/identity/test_subject_revocation_handlers.py \
+  .superpowers/sdd/cw02-workflow-composition-report.md
+do
+  mkdir -p "$scan_root/$(dirname "$scan_path")"
+  cp "$scan_path" "$scan_root/$scan_path"
+done
+find "$scan_root" -type f -print | sort
+.venv/bin/python scripts/verify_private_data.py "$scan_root"
+```
+
+Result before this final evidence note: exit 0, copied the five changed files and printed `private-data scan: PASS`.
+
+## Self-Review Notes
+
+- Confirmed the repair changes are scoped to four intended files before this report append: production container wiring, provider-route revocation handler, and two focused test files.
+- Confirmed `apps/core/src/tuntun_core/services/search/receipts.py` and `tests/integration/search/test_search_receipts.py` were not edited.
+- Confirmed the subject-revocation fix lives in the actual post-commit `ProviderRouteRevocationHandler` path used by `SubjectRevocationProcessor`, not in an uncalled helper.
+- Confirmed active search cancellation is still local/in-process only; durable provider-call and budget reconciliation remains owned by the existing provider revocation ports.
+- Confirmed rollback cleanup only unregisters the newly registered active canceller after later composition failures; duplicate pre-existing registration failures still propagate without deleting existing registry ownership.
