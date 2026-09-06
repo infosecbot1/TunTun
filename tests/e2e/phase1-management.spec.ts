@@ -96,8 +96,17 @@ test("remaining Phase 1 management routes are privacy-safe and storage-free", as
   await expect(page.getByText("No administrative configuration by voice")).toBeVisible();
 
   await page.goto("/#/privacy-access");
-  await expect(page.getByText("Microphone capture")).toBeVisible();
-  await expect(page.getByText("Cloud egress", {exact: true})).toBeVisible();
+  for (const label of [
+    "Conversation capture",
+    "Tuntun Home dispatch",
+    "Camera outcomes",
+    "Room media display",
+    "Private AI, desktop, robot",
+    "Remote plugin",
+    "Shared display projection",
+  ] as const) {
+    await expect(page.getByText(label, {exact: true})).toBeVisible();
+  }
   await expect(page.getByText("Remote sessions")).toBeVisible();
 
   expect(await page.evaluate(() => [localStorage.length, sessionStorage.length])).toEqual([

@@ -268,6 +268,7 @@ test("captures reference route states without private data", async ({page}) => {
   await page.goto("/");
   await page.getByRole("button", {name: labels.en.loginButton}).click();
   await expect(page.getByRole("heading", {name: labels.en.ownerHeading})).toBeVisible();
+  await expect(page.getByText("Core evidence loaded")).toBeVisible();
   referenceStates.push(await captureReferenceState(page, "default"));
 
   await page.goto("/#/backups");
@@ -304,7 +305,7 @@ test("captures reference route states without private data", async ({page}) => {
   releaseMemoryRead.current?.();
   await page.unroute("**/api/v1/memories");
 
-  expect(JSON.stringify(referenceStates, null, 2)).toMatchSnapshot(
+  expect(`${JSON.stringify(referenceStates, null, 2)}\n`).toMatchSnapshot(
     "reference-owner-route-states.txt",
   );
 });

@@ -40,6 +40,76 @@ describe("admin i18n catalog", () => {
     ).toBe("Prepared mutation prepared-123");
   });
 
+  it("uses Hindi privacy and access copy and rejects known Hinglish tokens", () => {
+    const expectedHindiCopy = {
+      "help.privacyAccess": "गोपनीयता प्रभाव Core से मिले स्वतंत्र तथ्य हैं।",
+      "help.backups":
+        "बैकअप के लिए सटीक लेबल पुष्टि और अतिरिक्त सत्यापन चाहिए।",
+      "approvals.stepUpRequired": "सर्वर-तैयार अतिरिक्त सत्यापन आवश्यक",
+      "privacy.activationExact":
+        "Privacy Shield अधिकार सक्रिय है; पंजीकृत स्वीकृतियां वर्तमान हैं।",
+      "privacy.activationFailed":
+        "Privacy Shield सुरक्षित बंद अवस्था में विफल हुआ; अधिकार अपुष्ट है।",
+      "privacy.activationPartial":
+        "Privacy Shield अधिकार सक्रिय है, लेकिन कुछ अनुवर्ती रोक अभी अपुष्ट हैं।",
+      "privacy.activeBody":
+        "नए ग्रहण और निर्गमन के लिए Tuntun अधिकार रद्द है; स्वतंत्र निरंतरताएं अलग से चिह्नित रहती हैं।",
+      "privacyAccess.edge": "एज स्वीकृति",
+      "privacyAccess.failClosed": "सुरक्षित बंद अवस्था",
+      "privacyAccess.planeCamera": "रीची कैमरा प्रसंस्करण",
+      "privacyAccess.planeCloud": "क्लाउड निर्गमन",
+      "privacyAccess.planeMicrophone": "माइक्रोफोन ग्रहण",
+      "privacyAccess.planeRecorder": "रिकॉर्डिंग उपकरण की निरंतरता",
+      "privacyAccess.planeRetention": "टिकाऊ संग्रहण",
+      "privacyAccess.planeShieldMode": "Privacy Shield स्थिति",
+      "privacyAccess.valueCameraBlocked":
+        "Tuntun कैमरा प्रसंस्करण अधिकार रद्द",
+      "privacyAccess.valueCameraUnverified": "रीची पर रोक अपुष्ट",
+      "privacyAccess.valueCloudBlocked":
+        "स्थानीय अधिकार से नया क्लाउड निर्गमन बंद",
+      "privacyAccess.valueMicrophoneBlocked":
+        "स्थानीय अधिकार से नया माइक्रोफोन ग्रहण बंद",
+      "privacyAccess.valueNotBlocked": "Privacy Shield द्वारा बंद नहीं",
+      "privacyAccess.valueRecorder": "स्वतंत्र रिकॉर्डिंग उपकरण चालू रह सकता है",
+      "privacyAccess.valueRetention":
+        "संग्रहण नीति के अंतर्गत जारी रहता है",
+      "privacyEffect.p1": "बातचीत ग्रहण",
+      "privacyEffect.p2": "Tuntun Home कार्रवाई प्रेषण",
+      "privacyEffect.p3": "कैमरा परिणाम",
+      "privacyEffect.p4": "कमरे का मीडिया प्रदर्शन",
+      "privacyEffect.p5": "निजी एआई, डेस्कटॉप और रोबोट",
+      "privacyEffect.p6": "दूरस्थ प्लगइन",
+      "privacyEffect.sharedDisplayProjection": "साझा स्क्रीन प्रक्षेपण",
+      "shell.writeUnavailable":
+        "मालिक API के लिखने वाले नियंत्रण उपलब्ध नहीं हैं।",
+      "status.preparedFailed": "तैयार कार्रवाई सुरक्षित बंद अवस्था में विफल हुई।",
+      "status.privacyActivationFailed":
+        "Privacy Shield सक्रियण विफल; सुरक्षा की पुष्टि नहीं हुई है।",
+      "status.privacyActivationFailedClosed":
+        "Privacy Shield सुरक्षित बंद अवस्था में विफल हुआ।",
+      "status.stepUpFailed":
+        "अतिरिक्त सत्यापन विफल; कार्रवाई दोबारा नहीं चलाई गई।",
+      "status.writeControlsUnavailable":
+        "मालिक API के लिखने वाले नियंत्रण उपलब्ध नहीं हैं।",
+      "stepup.localRecoveryBody":
+        "इस ब्राउजर संवाद में पुनर्प्राप्ति पूरी नहीं की जा सकती।",
+      "stepup.localRecoveryTitle": "स्थानीय पुनर्प्राप्ति आवश्यक",
+      "stepup.pinLabel": "अतिरिक्त सत्यापन PIN",
+      "stepup.preparedMutation": "तैयार परिवर्तन {mutation}",
+      "stepup.verifyRecovery": "पुनर्प्राप्ति सत्यापित कर जारी रखें",
+    } as const satisfies Partial<typeof messages.hi>;
+    const rejectedHinglishTokens =
+      /\b(?:capture|egress|continuations|retention|outcomes|dispatch|desktop|robot|Remote|plugin|Shared|display|projection|processing|modal|mutation|Step-up|step-up|write controls)\b/u;
+
+    for (const [key, expected] of Object.entries(expectedHindiCopy)) {
+      const actual = messages.hi[key as keyof typeof messages.hi];
+      expect(actual, key).toBe(expected);
+      expect(actual.replace(/\{[^}]+\}/gu, ""), key).not.toMatch(
+        rejectedHinglishTokens,
+      );
+    }
+  });
+
   it("uses Intl for locale-aware timestamps and Singapore-dollar values", () => {
     expect(formatTimestampForLocale("en", "2026-08-27T09:00:00Z")).toContain(
       "Aug",
