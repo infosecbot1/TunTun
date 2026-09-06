@@ -3,8 +3,8 @@ from __future__ import annotations
 import sqlalchemy as sa
 from alembic import op
 
-revision = "0011_managed_backups"
-down_revision = "0010_production_webauthn"
+revision = "0012_managed_backups"
+down_revision = "0011_local_presence_recovery"
 branch_labels = None
 depends_on = None
 
@@ -27,6 +27,7 @@ def upgrade() -> None:
         sa.Column("created_at", sa.String(27), nullable=False),
         sa.Column("completed_at", sa.String(27), nullable=True),
         sa.Column("verified_at", sa.String(27), nullable=True),
+        sa.Column("restore_run_id", sa.String(36), nullable=True),
         sa.Column("restore_started_at", sa.String(27), nullable=True),
         sa.Column("restored_at", sa.String(27), nullable=True),
         sa.Column("last_error", sa.String(128), nullable=True),
@@ -42,6 +43,7 @@ def upgrade() -> None:
         sa.CheckConstraint("manifest_json IS NULL OR length(manifest_json) BETWEEN 2 AND 65536"),
         sa.CheckConstraint("manifest_sha256 IS NULL OR length(manifest_sha256)=64"),
         sa.CheckConstraint("archive_id IS NULL OR length(archive_id)=32"),
+        sa.CheckConstraint("restore_run_id IS NULL OR length(restore_run_id)=36"),
         sa.CheckConstraint(
             "state IN ('creating','available','verified','restore_running','restored','failed')"
         ),
@@ -75,28 +77,8 @@ def upgrade() -> None:
         sa.CheckConstraint("state IN ('active','retired')"),
     )
 
-    op.create_table(
-        "backup_restore_journals",
-        sa.Column("restore_id", sa.String(36), primary_key=True),
-        sa.Column("backup_id", sa.String(36), nullable=False),
-        sa.Column("manifest_sha256", sa.String(64), nullable=False),
-        sa.Column("phase", sa.String(32), nullable=False),
-        sa.Column("journal_json", sa.Text(), nullable=False),
-        sa.Column("created_at", sa.String(27), nullable=False),
-        sa.Column("updated_at", sa.String(27), nullable=False),
-        sa.Column("rollback_error", sa.String(256), nullable=True),
-        sa.CheckConstraint("length(restore_id)=36"),
-        sa.CheckConstraint("length(backup_id)=36"),
-        sa.CheckConstraint("length(manifest_sha256)=64"),
-        sa.CheckConstraint("length(phase) BETWEEN 1 AND 32"),
-        sa.CheckConstraint("length(journal_json) BETWEEN 2 AND 65536"),
-    )
-    op.create_index("ix_backup_restore_journals_backup", "backup_restore_journals", ["backup_id"])
-
 
 def downgrade() -> None:
-    op.drop_index("ix_backup_restore_journals_backup", table_name="backup_restore_journals")
-    op.drop_table("backup_restore_journals")
     op.drop_table("backup_recovery_recipients")
     op.drop_index("ix_managed_backups_state", table_name="managed_backups")
     op.drop_index("ux_managed_backups_create_idempotency", table_name="managed_backups")

@@ -45,6 +45,9 @@ def bootstrap_restore(
     dry_run: Annotated[bool, typer.Option("--dry-run")] = False,
 ) -> None:
     """Stage a fresh-Mac restore through the owner-console recovery runtime."""
+    if recovery_private_key_fd == factor_fd:
+        typer.echo("unsafe-recovery-secret-fd", err=True)
+        raise typer.Exit(code=65)
     recovery_private_key = _recovery_key(
         _read_secret_descriptor(recovery_private_key_fd, "recovery-private-key")
     )
@@ -199,7 +202,7 @@ def _recovery_key(value: str) -> str:
     return value
 
 
-def _factor_from_descriptor(descriptor: int) -> dict[str, str] | None:
+def _factor_from_descriptor(descriptor: int) -> dict[str, object] | None:
     raw = _read_secret_descriptor(descriptor, "recovery-factor")
     try:
         parsed = json.loads(raw, object_pairs_hook=_unique_json_object)
@@ -218,23 +221,19 @@ def _factor_from_descriptor(descriptor: int) -> dict[str, str] | None:
             "pin": _bounded_text(parsed["pin"], "recovery-pin"),
             "recovery_code": _bounded_text(parsed["recovery_code"], "recovery-code"),
         }
-    if kind == "passkey" and set(parsed) == {
-        "kind",
-        "credential_id",
-        "challenge",
-        "signature_b64",
-    }:
+    if kind == "passkey" and set(parsed) == {"kind", "credential_id", "assertion"}:
+        assertion = _passkey_assertion_payload(parsed["assertion"])
+        credential_id = _bounded_text(
+            parsed["credential_id"],
+            "recovery-passkey-credential-id",
+        )
+        if credential_id != assertion["credential_id_b64"]:
+            typer.echo("recovery-factor-invalid", err=True)
+            raise typer.Exit(code=65)
         return {
-            "challenge": _bounded_text(parsed["challenge"], "recovery-passkey-challenge"),
-            "credential_id": _bounded_text(
-                parsed["credential_id"],
-                "recovery-passkey-credential-id",
-            ),
+            "assertion": assertion,
+            "credential_id": credential_id,
             "kind": "passkey",
-            "signature_b64": _bounded_text(
-                parsed["signature_b64"],
-                "recovery-passkey-signature",
-            ),
         }
     typer.echo("recovery-factor-invalid", err=True)
     raise typer.Exit(code=65)
@@ -249,12 +248,37 @@ def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
+def _passkey_assertion_payload(raw: object) -> dict[str, str | None]:
+    from tuntun_core.api.auth_dtos import PasskeyAssertionApi
+
+    if type(raw) is not dict:
+        typer.echo("recovery-factor-invalid", err=True)
+        raise typer.Exit(code=65)
+    required = {
+        "authenticator_data_b64",
+        "client_data_json_b64",
+        "credential_id_b64",
+        "signature_b64",
+    }
+    allowed = required | {"user_handle_b64"}
+    if not required.issubset(raw) or not set(raw).issubset(allowed):
+        typer.echo("recovery-factor-invalid", err=True)
+        raise typer.Exit(code=65)
+    try:
+        assertion = PasskeyAssertionApi(**raw)
+    except ValueError:
+        typer.echo("recovery-factor-invalid", err=True)
+        raise typer.Exit(code=65) from None
+    return assertion.model_dump()
+
+
 def _read_secret_descriptor(descriptor: int, reason: str) -> str:
     if type(descriptor) is not int or not 3 <= descriptor <= 1_048_576:
         typer.echo("unsafe-recovery-secret-fd", err=True)
         raise typer.Exit(code=65)
     try:
         metadata = os.fstat(descriptor)
+        os.set_inheritable(descriptor, False)
     except OSError:
         typer.echo("unsafe-recovery-secret-fd", err=True)
         raise typer.Exit(code=65) from None
@@ -338,6 +362,7 @@ def _payload_presence(payload: dict[str, object]) -> RecoveryPresenceReceipt:
 
 
 def _payload_factor(payload: dict[str, object]) -> object | None:
+    from tuntun_core.api.auth_dtos import PasskeyAssertionApi
     from tuntun_core.services.data_lifecycle.recovery import RestoredPasskey, RestoredPinAndCode
 
     raw = payload.get("factor")
@@ -352,10 +377,19 @@ def _payload_factor(payload: dict[str, object]) -> object | None:
             recovery_code=_payload_text(raw, "recovery_code"),
         )
     if kind == "passkey":
+        assertion_raw = raw.get("assertion")
+        if type(assertion_raw) is not dict:
+            raise PermissionError("recovery_cli_payload_mismatch")
+        try:
+            assertion = PasskeyAssertionApi(**assertion_raw)
+        except ValueError as error:
+            raise PermissionError("recovery_cli_payload_mismatch") from error
+        credential_id = _payload_text(raw, "credential_id")
+        if credential_id != assertion.credential_id_b64:
+            raise PermissionError("recovery_cli_payload_mismatch")
         return RestoredPasskey(
-            credential_id=_payload_text(raw, "credential_id"),
-            challenge=_payload_text(raw, "challenge"),
-            signature_b64=_payload_text(raw, "signature_b64"),
+            credential_id=credential_id,
+            assertion=assertion,
         )
     raise PermissionError("recovery_cli_payload_mismatch")
 

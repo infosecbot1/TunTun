@@ -255,29 +255,9 @@ class _ProductionBackupCliRuntime:
         return asyncio.run(self._service.restore(command, auth))
 
     def recovery_key_create(self, payload: dict[str, object]) -> object:
-        from tuntun_core.services.data_lifecycle.backup import (
-            BackupLocalPresenceReceipt,
-            BackupRecoveryRecipientCommand,
-        )
-
-        recipient_key_id = _payload_text(payload, "recipient_key_id")
-        auth = _auth_context()
-        command = BackupRecoveryRecipientCommand(
-            household_id=auth.binding.household_id,
-            proposal_id=auth.binding.proposal_id,
-            idempotency_key=auth.binding.idempotency_key,
-            recipient_key_id=recipient_key_id,
-            binding=auth.binding,
-        )
-        presence = BackupLocalPresenceReceipt(
-            nonce=command.idempotency_key,
-            binding=auth.binding,
-            purpose="backup_recovery_key_create",
-            issued_at=auth.consumed_at,
-            physical_non_ssh=True,
-            ssh=False,
-        )
-        return asyncio.run(self._service.create_recovery_recipient(command, auth, presence))
+        _payload_text(payload, "recipient_key_id")
+        _auth_context()
+        raise PermissionError("backup_owner_presence_receipt_unavailable")
 
 
 def _safe_backup_path(path: Path) -> Path:

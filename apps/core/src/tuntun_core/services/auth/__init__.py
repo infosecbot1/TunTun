@@ -1,7 +1,18 @@
 __all__ = (
     "ActionAuthoritySubjectRevocationHandler",
     "LocalAuthenticationService",
+    "LocalConsoleInspectorPort",
+    "LocalConsoleObservation",
+    "LocalPresenceKeychainAuthority",
+    "LocalPresenceReceipt",
+    "LocalPresenceSecretProvider",
+    "LocalPresenceService",
+    "LocalUserPresenceVerifierPort",
     "LoopbackDpopVerifier",
+    "MacOSGuiSession",
+    "MacOSLocalConsoleInspector",
+    "MacOSLocalUserPresenceVerifier",
+    "MacOSSecuritySession",
     "ProductionOwnerPasskeyAuthService",
     "WebAuthnCeremonyVerifier",
     "WebAuthnRelyingParty",
@@ -18,6 +29,22 @@ def __getattr__(name: str) -> object:
         from tuntun_core.services.auth import dpop
 
         return getattr(dpop, name)
+    if name in {
+        "LocalConsoleInspectorPort",
+        "LocalConsoleObservation",
+        "LocalPresenceKeychainAuthority",
+        "LocalPresenceReceipt",
+        "LocalPresenceSecretProvider",
+        "LocalPresenceService",
+        "LocalUserPresenceVerifierPort",
+        "MacOSGuiSession",
+        "MacOSLocalConsoleInspector",
+        "MacOSLocalUserPresenceVerifier",
+        "MacOSSecuritySession",
+    }:
+        from tuntun_core.services.auth import local_presence
+
+        return getattr(local_presence, name)
     if name in {"ProductionOwnerPasskeyAuthService", "build_production_owner_auth_ports"}:
         from tuntun_core.services.auth import owner_passkeys
 

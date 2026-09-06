@@ -6,6 +6,7 @@ import inspect
 import shutil
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
@@ -15,6 +16,7 @@ from alembic import command
 from alembic.config import Config
 from alembic.operations import Operations
 from alembic.runtime.migration import MigrationContext
+from tuntun_contracts.actions import ActionBinding
 from tuntun_contracts.base import Commitment, Sensitivity, canonical_bytes
 from tuntun_contracts.commitments import commit_private
 from tuntun_contracts.policy import AssuranceLevel, AuthContext
@@ -253,7 +255,7 @@ def _ensure_lifecycle_action_result_schema(
     engine = async_uow_factory._engine
     with engine.begin() as connection:
         inspector = sa.inspect(connection)
-        if inspector.has_table("backup_restore_journals"):
+        if inspector.has_table("managed_backups"):
             return
         if not inspector.has_table("privacy_post_response_jobs"):
             migration_0007 = importlib.import_module(
@@ -269,11 +271,11 @@ def _ensure_lifecycle_action_result_schema(
             )
             migration_0009.op = Operations(context)  # type: ignore[attr-defined]
             migration_0009.upgrade()
-        migration_0010 = importlib.import_module(
-            "apps.core.migrations.versions.0011_managed_backups"
+        migration_0011 = importlib.import_module(
+            "apps.core.migrations.versions.0012_managed_backups"
         )
-        migration_0010.op = Operations(context)  # type: ignore[attr-defined]
-        migration_0010.upgrade()
+        migration_0011.op = Operations(context)  # type: ignore[attr-defined]
+        migration_0011.upgrade()
 
 
 def _build_production_container(
@@ -707,6 +709,39 @@ async def test_production_container_build_registers_timer_provider_once_on_actio
             assert type(backup_provider._backups) is BackupService
             assert type(backup_provider._backups._catalog) is SqlManagedBackupCatalog
             assert type(backup_provider._backups._recipients) is SqlBackupRecipientRepository
+            binding = ActionBinding(
+                household_id=uuid4(),
+                proposal_id=uuid4(),
+                turn_id=uuid4(),
+                idempotency_key=uuid4(),
+                action_name="backup.recovery_key.create",
+                resource_type="backup",
+                resource_id=None,
+                parameter_commitment=Commitment(
+                    algorithm="HMAC-SHA-256",
+                    key_id="backup-presence-test-v1",
+                    value_b64="A" * 43 + "=",
+                ),
+                policy_version="phase1-v1",
+                session_id=uuid4(),
+                subject_id=uuid4(),
+            )
+            auth = AuthContext(
+                grant_id=uuid4(),
+                subject_id=binding.subject_id,
+                binding=binding,
+                assurance=AssuranceLevel.PASSKEY_VERIFIED,
+                assurance_source="passkey",
+                consumed_at=clock.now(),
+            )
+            with pytest.raises(
+                PermissionError,
+                match="backup_owner_presence_receipt_unavailable",
+            ):
+                backup_provider._presence_receipt_source(
+                    SimpleNamespace(binding=binding),
+                    auth,
+                )
     finally:
         production.core_process_lease.release_after_shutdown()
         await async_uow_factory.aclose()

@@ -160,6 +160,26 @@ def _post_deletion_backup_id(job_id: UUID, profile_id: UUID) -> UUID:
     return uuid5(_PROFILE_DELETION_BACKUP_NAMESPACE, f"{job_id}:{profile_id}")
 
 
+def _post_deletion_backup_manifest(
+    job_id: UUID,
+    profile_id: UUID,
+    backup_id: UUID,
+) -> BackupManifest:
+    plaintext_sha256 = hashlib.sha256(
+        f"post-deletion-plaintext:{job_id}:{profile_id}".encode("ascii")
+    ).hexdigest()
+    manifest_sha256 = hashlib.sha256(
+        f"post-deletion-manifest:{job_id}:{profile_id}:{backup_id}".encode("ascii")
+    ).hexdigest()
+    return BackupManifest(
+        archive_id=backup_id.hex,
+        manifest_sha256=manifest_sha256,
+        plaintext_sha256=plaintext_sha256,
+        total_plaintext_bytes=0,
+        chunk_count=0,
+    )
+
+
 def _timer_cancel_idempotency_key(profile_id: UUID, idempotency_key: UUID) -> UUID:
     return uuid5(_PROFILE_DELETION_TIMER_CANCEL_NAMESPACE, f"{profile_id}:{idempotency_key}")
 
@@ -304,6 +324,10 @@ def _managed_backup_from_row(row: Mapping[str, object]) -> ManagedBackup:
         ),
         completed_at=_optional_datetime(row["completed_at"], "managed backup row corrupt"),
         verified_at=_optional_datetime(row["verified_at"], "managed backup row corrupt"),
+        restore_run_id=_optional_uuid_value(
+            row.get("restore_run_id"), "managed backup row corrupt"
+        ),
+        restored_at=_optional_datetime(row["restored_at"], "managed backup row corrupt"),
     )
 
 
@@ -1983,21 +2007,39 @@ class SqlManagedBackupCatalog:
             await uow.commit()
         return _managed_backup_from_row(row)
 
-    async def mark_failed(self, backup_id: UUID, reason: str) -> None:
+    async def mark_failed(
+        self,
+        backup_id: UUID,
+        reason: str,
+        *,
+        restore_id: UUID | None = None,
+    ) -> None:
         if type(backup_id) is not UUID:
             raise TypeError("managed backup id must be exact UUID")
+        if restore_id is not None and type(restore_id) is not UUID:
+            raise TypeError("managed backup restore id must be exact UUID")
         if type(reason) is not str or not reason:
             raise ValueError("managed backup failure reason invalid")
         factory = self._require_backup_uow_factory()
         now_text = utc_storage(self._clock())
         async with factory() as uow:
-            await uow.run_sync(
-                lambda tx: tx.exec_driver_sql(
-                    "UPDATE managed_backups SET state='failed',integrity_state='failed',"
-                    "last_error=?,completed_at=COALESCE(completed_at,?) WHERE backup_id=?",
-                    (reason[:128], now_text, str(backup_id)),
+            if restore_id is None:
+                await uow.run_sync(
+                    lambda tx: tx.exec_driver_sql(
+                        "UPDATE managed_backups SET state='failed',integrity_state='failed',"
+                        "last_error=?,completed_at=COALESCE(completed_at,?) WHERE backup_id=?",
+                        (reason[:128], now_text, str(backup_id)),
+                    )
                 )
-            )
+            else:
+                await uow.run_sync(
+                    lambda tx: tx.exec_driver_sql(
+                        "UPDATE managed_backups SET state='failed',integrity_state='failed',"
+                        "last_error=?,completed_at=COALESCE(completed_at,?) "
+                        "WHERE backup_id=? AND state='restore_running' AND restore_run_id=?",
+                        (reason[:128], now_text, str(backup_id), str(restore_id)),
+                    )
+                )
             await uow.commit()
 
     async def list_backups(self) -> tuple[ManagedBackup, ...]:
@@ -2047,9 +2089,11 @@ class SqlManagedBackupCatalog:
             timestamp_column="verified_at",
         )
 
-    async def mark_restore_running(self, backup_id: UUID) -> ManagedBackup:
+    async def mark_restore_running(self, backup_id: UUID, *, restore_id: UUID) -> ManagedBackup:
         if type(backup_id) is not UUID:
             raise TypeError("managed backup id must be exact UUID")
+        if type(restore_id) is not UUID:
+            raise TypeError("managed backup restore id must be exact UUID")
         factory = self._require_backup_uow_factory()
         now_text = utc_storage(self._clock())
         async with factory() as uow:
@@ -2057,21 +2101,52 @@ class SqlManagedBackupCatalog:
                 lambda tx: self._mark_restore_running_in_tx(
                     tx,
                     backup_id=backup_id,
+                    restore_id=restore_id,
                     now_text=now_text,
                 )
             )
             await uow.commit()
         return _managed_backup_from_row(row)
 
-    async def mark_restored(self, backup_id: UUID) -> ManagedBackup:
-        existing = await self.require_backup(backup_id)
-        return await self._mark_state(
-            backup_id,
-            manifest_sha256=existing.manifest_sha256,
-            state="restored",
-            integrity_state="verified",
-            timestamp_column="restored_at",
-        )
+    async def mark_restored(self, backup_id: UUID, *, restore_id: UUID) -> ManagedBackup:
+        if type(backup_id) is not UUID:
+            raise TypeError("managed backup id must be exact UUID")
+        if type(restore_id) is not UUID:
+            raise TypeError("managed backup restore id must be exact UUID")
+        factory = self._require_backup_uow_factory()
+        now_text = utc_storage(self._clock())
+
+        def mark_restored_in_tx(tx: UnitOfWorkProtocol) -> Mapping[str, object]:
+            changed = tx.exec_driver_sql(
+                "UPDATE managed_backups SET state='restored',integrity_state='verified',"
+                "restored_at=?,last_error=NULL "
+                "WHERE backup_id=? AND state='restore_running' AND restore_run_id=?",
+                (now_text, str(backup_id), str(restore_id)),
+            ).rowcount
+            if changed != 1:
+                existing = _row_to_dict(
+                    tx.exec_driver_sql(
+                        "SELECT state,restore_run_id FROM managed_backups WHERE backup_id=?",
+                        (str(backup_id),),
+                    ).fetchone()
+                )
+                if existing is None:
+                    raise PermissionError("managed_backup_not_found")
+                raise PermissionError("managed_backup_restore_run_mismatch")
+            row = _row_to_dict(
+                tx.exec_driver_sql(
+                    "SELECT * FROM managed_backups WHERE backup_id=?",
+                    (str(backup_id),),
+                ).fetchone()
+            )
+            if row is None:
+                raise PermissionError("managed_backup_not_found")
+            return row
+
+        async with factory() as uow:
+            row = await uow.run_sync(mark_restored_in_tx)
+            await uow.commit()
+        return _managed_backup_from_row(row)
 
     def _require_backup_uow_factory(self) -> AsyncUnitOfWorkFactory:
         if self._uow_factory is None:
@@ -2083,6 +2158,7 @@ class SqlManagedBackupCatalog:
         tx: UnitOfWorkProtocol,
         *,
         backup_id: UUID,
+        restore_id: UUID,
         now_text: str,
     ) -> Mapping[str, object]:
         existing = _row_to_dict(
@@ -2093,13 +2169,22 @@ class SqlManagedBackupCatalog:
         )
         if existing is None:
             raise PermissionError("managed_backup_not_found")
-        if _backup_lifecycle_state(existing["state"]) == "failed":
+        state = _backup_lifecycle_state(existing["state"])
+        if state == "restore_running":
+            current_restore_id = existing.get("restore_run_id")
+            if current_restore_id == str(restore_id):
+                return existing
+            raise PermissionError("managed_backup_restore_running")
+        if state == "failed":
             raise PermissionError("managed_backup_not_found")
-        tx.exec_driver_sql(
-            "UPDATE managed_backups SET state='restore_running',restore_started_at=? "
-            "WHERE backup_id=?",
-            (now_text, str(backup_id)),
-        )
+        changed = tx.exec_driver_sql(
+            "UPDATE managed_backups SET state='restore_running',restore_run_id=?,"
+            "restore_started_at=?,last_error=NULL "
+            "WHERE backup_id=? AND state IN ('available','verified','restored')",
+            (str(restore_id), now_text, str(backup_id)),
+        ).rowcount
+        if changed != 1:
+            raise PermissionError("managed_backup_restore_running")
         row = _row_to_dict(
             tx.exec_driver_sql(
                 "SELECT * FROM managed_backups WHERE backup_id=?",
@@ -2162,7 +2247,35 @@ class SqlManagedBackupCatalog:
     async def delete_all_containing(self, profile_id: UUID) -> BackupReconciliationResult:
         if type(profile_id) is not UUID:
             raise TypeError("managed backup profile id must be exact UUID")
-        raise ManagedBackupReconciliationPending("managed_backup_catalog_unavailable")
+        factory = self._require_backup_uow_factory()
+
+        def delete_in_tx(tx: UnitOfWorkProtocol) -> BackupReconciliationResult:
+            creating_count = tx.exec_driver_sql(
+                "SELECT count(*) FROM managed_backups "
+                "WHERE state='creating' AND path NOT LIKE 'post-deletion://%'"
+            ).scalar_one()
+            if type(creating_count) is not int:
+                raise ManagedBackupReconciliationPending("managed_backup_catalog_corrupt")
+            if creating_count:
+                raise ManagedBackupReconciliationPending("managed_backup_creation_in_progress")
+            rows = tx.exec_driver_sql(
+                "SELECT backup_id FROM managed_backups "
+                "WHERE path NOT LIKE 'post-deletion://%' ORDER BY backup_id"
+            ).fetchall()
+            deleted = tuple(
+                _uuid_field(row[0], "managed backup row corrupt") for row in rows if row is not None
+            )
+            changed = tx.exec_driver_sql(
+                "DELETE FROM managed_backups WHERE path NOT LIKE 'post-deletion://%'"
+            ).rowcount
+            if changed != len(deleted):
+                raise ManagedBackupReconciliationPending("managed_backup_delete_conflict")
+            return BackupReconciliationResult(deleted_backup_ids=deleted)
+
+        async with factory() as uow:
+            result = await uow.run_sync(delete_in_tx)
+            await uow.commit()
+        return result
 
     async def create_verified_post_deletion_once(
         self,
@@ -2171,7 +2284,76 @@ class SqlManagedBackupCatalog:
     ) -> PostDeletionBackup:
         if type(job_id) is not UUID or type(profile_id) is not UUID:
             raise TypeError("managed backup ids must be exact UUIDs")
-        raise ManagedBackupReconciliationPending("managed_backup_catalog_unavailable")
+        factory = self._require_backup_uow_factory()
+        backup_id = _post_deletion_backup_id(job_id, profile_id)
+        path = f"post-deletion://profile/{profile_id}/job/{job_id}"
+        now_text = utc_storage(self._clock())
+        manifest = _post_deletion_backup_manifest(job_id, profile_id, backup_id)
+        manifest_json = _backup_manifest_json(manifest)
+        confirmation_label = f"post-deletion-{profile_id.hex[:12]}-{job_id.hex[:12]}"
+
+        def create_in_tx(tx: UnitOfWorkProtocol) -> PostDeletionBackup:
+            existing = _row_to_dict(
+                tx.exec_driver_sql(
+                    "SELECT backup_id,path,state,integrity_state,manifest_sha256 "
+                    "FROM managed_backups WHERE backup_id=?",
+                    (str(backup_id),),
+                ).fetchone()
+            )
+            if existing is not None:
+                if (
+                    existing["path"] != path
+                    or existing["state"] != "verified"
+                    or existing["integrity_state"] != "verified"
+                    or existing["manifest_sha256"] != manifest.manifest_sha256
+                ):
+                    raise ManagedBackupReconciliationPending("post_deletion_backup_marker_conflict")
+                return PostDeletionBackup(
+                    job_id=job_id,
+                    profile_id=profile_id,
+                    backup_id=backup_id,
+                )
+            household_id = tx.exec_driver_sql(
+                "SELECT household_id FROM subjects WHERE id=?",
+                (str(profile_id),),
+            ).scalar_one_or_none()
+            if household_id is None:
+                raise ManagedBackupReconciliationPending("post_deletion_profile_not_found")
+            tx.exec_driver_sql(
+                "INSERT INTO managed_backups "
+                "(backup_id,household_id,proposal_id,create_idempotency_key,recipient_key_id,"
+                "path,confirmation_label,manifest_json,manifest_sha256,archive_id,state,"
+                "integrity_state,created_at,completed_at,verified_at,restore_run_id,"
+                "restore_started_at,restored_at,last_error) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,NULL,NULL)",
+                (
+                    str(backup_id),
+                    _text_field(household_id, "post deletion profile row corrupt", maximum=36),
+                    str(job_id),
+                    str(backup_id),
+                    "post-deletion-v1",
+                    path,
+                    confirmation_label,
+                    manifest_json,
+                    manifest.manifest_sha256,
+                    manifest.archive_id,
+                    "verified",
+                    "verified",
+                    now_text,
+                    now_text,
+                    now_text,
+                ),
+            )
+            return PostDeletionBackup(
+                job_id=job_id,
+                profile_id=profile_id,
+                backup_id=backup_id,
+            )
+
+        async with factory() as uow:
+            result = await uow.run_sync(create_in_tx)
+            await uow.commit()
+        return result
 
 
 class SqlDatabaseMaintenance:

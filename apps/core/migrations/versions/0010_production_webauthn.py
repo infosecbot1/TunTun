@@ -116,7 +116,7 @@ def upgrade() -> None:
         sa.Column("expires_at", sa.String(27), nullable=False),
         sa.Column("consumed_at", sa.String(27)),
         sa.CheckConstraint("length(id)=36"),
-        sa.CheckConstraint("purpose IN ('login','registration','step_up')"),
+        sa.CheckConstraint("purpose IN ('login','registration','step_up','restore')"),
         sa.CheckConstraint("length(challenge_bytes)=32"),
         sa.CheckConstraint("length(challenge_sha256)=32"),
         sa.CheckConstraint("length(public_key_options_json) BETWEEN 2 AND 16384"),
@@ -129,7 +129,7 @@ def upgrade() -> None:
         sa.CheckConstraint("length(snapshot_hmac)=32"),
         sa.CheckConstraint(
             "(purpose='login' AND binding_json IS NULL AND binding_hmac_key_id IS NULL "
-            "AND binding_hmac IS NULL) OR (purpose IN ('registration','step_up') "
+            "AND binding_hmac IS NULL) OR (purpose IN ('registration','step_up','restore') "
             "AND binding_json IS NOT NULL AND binding_hmac_key_id IS NOT NULL "
             "AND binding_hmac IS NOT NULL)",
             name="ck_webauthn_challenge_action_snapshot",
@@ -164,7 +164,11 @@ def upgrade() -> None:
             "(purpose='step_up' AND subject_id IS NOT NULL AND credential_id IS NULL "
             "AND prepared_mutation_id IS NOT NULL AND auth_grant_id IS NULL "
             "AND admin_session_id IS NOT NULL AND idempotency_key IS NOT NULL "
-            "AND capability='owner_admin' AND session_version IS NOT NULL)",
+            "AND capability='owner_admin' AND session_version IS NOT NULL) OR "
+            "(purpose='restore' AND subject_id IS NOT NULL AND credential_id IS NULL "
+            "AND prepared_mutation_id IS NULL AND auth_grant_id IS NULL "
+            "AND admin_session_id IS NULL AND idempotency_key IS NOT NULL "
+            "AND capability='owner_admin' AND session_version IS NULL)",
             name="ck_webauthn_challenge_purpose_binding",
         ),
         sa.UniqueConstraint("purpose", "challenge_sha256", name="uq_webauthn_challenge_hash"),

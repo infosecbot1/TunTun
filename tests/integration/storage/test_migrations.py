@@ -91,10 +91,12 @@ WEBAUTHN_TABLES = {
     "loopback_session_proofs",
     "loopback_dpop_replays",
 }
+LOCAL_PRESENCE_TABLES = {
+    "local_presence_receipts",
+}
 BACKUP_TABLES = {
     "managed_backups",
     "backup_recovery_recipients",
-    "backup_restore_journals",
 }
 EXPECTED_HEAD_TABLES = (
     EXPECTED_TABLES
@@ -104,6 +106,7 @@ EXPECTED_HEAD_TABLES = (
     | OWNER_AUTH_TABLES
     | LIFECYCLE_TABLES
     | WEBAUTHN_TABLES
+    | LOCAL_PRESENCE_TABLES
     | BACKUP_TABLES
 )
 MAX_QUOTE_MICROS_SGD = 1_000_000_000_000
@@ -205,6 +208,7 @@ MANAGED_BACKUP_COLUMNS = {
     "created_at",
     "completed_at",
     "verified_at",
+    "restore_run_id",
     "restore_started_at",
     "restored_at",
     "last_error",
@@ -217,17 +221,6 @@ BACKUP_RECOVERY_RECIPIENT_COLUMNS = {
     "created_at",
     "last_used_at",
 }
-BACKUP_RESTORE_JOURNAL_COLUMNS = {
-    "restore_id",
-    "backup_id",
-    "manifest_sha256",
-    "phase",
-    "journal_json",
-    "created_at",
-    "updated_at",
-    "rollback_error",
-}
-
 PRIVACY_JOB_SQL = """INSERT INTO privacy_post_response_jobs
     (id,activation_receipt_id,authority_generation,source_code,turn_id,
      receipt_state,local_authority_closed,edge_acknowledged,missing_ack_codes,state,
@@ -263,16 +256,36 @@ def _config(path: Path, key: bytes = KEY) -> Config:
     return config
 
 
-def test_release_migration_graph_has_single_backup_head_after_webauthn(
+def test_release_migration_graph_has_single_backup_head_after_local_presence(
     tmp_path: Path,
 ) -> None:
     config = _config(_private_path(tmp_path, "single-head.db"))
     script = ScriptDirectory.from_config(config)
 
-    assert script.get_heads() == ["0011_managed_backups"]
-    assert script.get_revision("0011_managed_backups").down_revision == (
-        "0010_production_webauthn"
+    assert script.get_heads() == ["0012_managed_backups"]
+    assert script.get_revision("0012_managed_backups").down_revision == (
+        "0011_local_presence_recovery"
     )
+
+
+def test_0010_webauthn_challenges_allow_restore_only_with_bound_ceremony(
+    tmp_path: Path,
+) -> None:
+    path = _private_path(tmp_path, "webauthn-restore.db")
+    command.upgrade(_config(path), "0010_production_webauthn")
+
+    db = sqlcipher3.connect(path)
+    try:
+        db.execute(f"PRAGMA key = \"x'{KEY.hex()}'\"")
+        schema = _table_schema(db, "webauthn_challenges")
+    finally:
+        db.close()
+
+    assert "purpose IN ('login','registration','step_up','restore')" in schema
+    assert "purpose='restore'" in schema
+    assert "prepared_mutation_id IS NULL" in schema
+    assert "admin_session_id IS NULL" in schema
+    assert "idempotency_key IS NOT NULL" in schema
 
 
 def _non_sqlite_tables(db: sqlcipher3.Connection) -> set[str]:
@@ -1200,7 +1213,7 @@ def test_downgrade_ddl_is_atomic_when_revision_fails(
     assert _non_sqlite_tables(db) == EXPECTED_HEAD_TABLES
     assert _triggers(db) == EXPECTED_TRIGGERS
     assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
-        ("0011_managed_backups",)
+        ("0012_managed_backups",)
     ]
     db.close()
 
@@ -1277,7 +1290,7 @@ def test_enrollment_template_binding_columns_are_migrated(
     assert "enrollment_session_id" in reupgraded_template_columns
     assert "synthetic_template_id" in reupgraded_enrollment_columns
     assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
-        ("0011_managed_backups",)
+        ("0012_managed_backups",)
     ]
     db.close()
 
@@ -1639,48 +1652,61 @@ def test_0009_adds_proposal_keyed_lifecycle_action_result_rows(
         db.close()
 
 
-def test_0011_adds_durable_managed_backup_state_and_restore_journals(
+def test_0011_adds_signed_local_presence_receipts(
     tmp_path: Path,
 ) -> None:
-    path = _private_path(tmp_path, "managed-backups.db")
+    path = _private_path(tmp_path, "local-presence-receipts.db")
     config = _config(path)
-    command.upgrade(config, "0011_managed_backups")
+    command.upgrade(config, "0011_local_presence_recovery")
     db = open_sqlcipher(path, KEY)
     try:
-        assert _non_sqlite_tables(db) >= BACKUP_TABLES
-        assert set(_table_columns(db, "managed_backups")) == MANAGED_BACKUP_COLUMNS
-        assert set(_table_columns(db, "backup_recovery_recipients")) == (
-            BACKUP_RECOVERY_RECIPIENT_COLUMNS
-        )
-        assert set(_table_columns(db, "backup_restore_journals")) == (
-            BACKUP_RESTORE_JOURNAL_COLUMNS
-        )
-        assert _primary_key_columns(db, "managed_backups") == ("backup_id",)
-        assert _primary_key_columns(db, "backup_recovery_recipients") == ("recipient_key_id",)
-        assert _primary_key_columns(db, "backup_restore_journals") == ("restore_id",)
-        assert _unique_column_sets(db, "managed_backups") == {
-            ("backup_id",),
-            ("create_idempotency_key",),
+        assert "local_presence_receipts" in _non_sqlite_tables(db)
+        assert set(_table_columns(db, "local_presence_receipts")) == {
+            "id",
+            "household_id",
+            "subject_id",
+            "binding_json",
+            "payload_json",
+            "purpose_id",
+            "key_id",
+            "signature",
+            "nonce",
+            "issued_at",
+            "expires_at",
+            "consumed_at",
         }
-        assert "ix_managed_backups_state" in _index_names(db, "managed_backups")
-        assert _index_columns(db, "ix_managed_backups_state") == ("state", "created_at")
-        assert "ix_backup_restore_journals_backup" in _index_names(
-            db,
-            "backup_restore_journals",
+        assert _primary_key_columns(db, "local_presence_receipts") == ("id",)
+        assert _index_columns(db, "ix_local_presence_receipts_subject_open") == (
+            "household_id",
+            "subject_id",
+            "consumed_at",
+            "expires_at",
         )
-        assert _index_columns(db, "ix_backup_restore_journals_backup") == ("backup_id",)
-        managed_schema = _table_schema(db, "managed_backups")
-        journal_schema = _table_schema(db, "backup_restore_journals")
+        assert (
+            "household_id",
+            "households",
+            "id",
+            "NO ACTION",
+        ) in _foreign_key_edges(db, "local_presence_receipts")
+        assert (
+            "subject_id",
+            "subjects",
+            "id",
+            "NO ACTION",
+        ) in _foreign_key_edges(db, "local_presence_receipts")
+        schema = _table_schema(db, "local_presence_receipts")
         for expected in (
-            "state IN ('creating','available','verified','restore_running','restored','failed')",
-            "integrity_state IN ('not_verified','verified','failed','unavailable')",
-            "state='creating' AND manifest_json IS NULL",
-            "state<>'creating' AND manifest_json IS NOT NULL",
+            "typeof(binding_json)='blob' AND length(binding_json) BETWEEN 1 AND 8192",
+            "typeof(payload_json)='blob' AND length(payload_json) BETWEEN 1 AND 16384",
+            "purpose_id='tuntun.local-presence.v1'",
+            "typeof(signature)='blob' AND length(signature)=32",
+            "typeof(nonce)='blob' AND length(nonce)=32",
+            "issued_at < expires_at",
+            "consumed_at IS NULL OR consumed_at GLOB",
         ):
-            assert expected in managed_schema
-        assert "length(journal_json) BETWEEN 2 AND 65536" in journal_schema
+            assert expected in schema
         assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
-            ("0011_managed_backups",)
+            ("0011_local_presence_recovery",)
         ]
     finally:
         db.close()
@@ -1688,11 +1714,59 @@ def test_0011_adds_durable_managed_backup_state_and_restore_journals(
     command.downgrade(config, "0010_production_webauthn")
     db = open_sqlcipher(path, KEY)
     try:
-        remaining = _non_sqlite_tables(db)
-        assert not (remaining & BACKUP_TABLES)
-        assert "webauthn_credentials" in remaining
+        assert "local_presence_receipts" not in _non_sqlite_tables(db)
         assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
             ("0010_production_webauthn",)
+        ]
+    finally:
+        db.close()
+
+
+def test_0012_adds_durable_managed_backup_state_without_open_restore_journal_table(
+    tmp_path: Path,
+) -> None:
+    path = _private_path(tmp_path, "managed-backups.db")
+    config = _config(path)
+    command.upgrade(config, "0012_managed_backups")
+    db = open_sqlcipher(path, KEY)
+    try:
+        assert _non_sqlite_tables(db) >= BACKUP_TABLES
+        assert set(_table_columns(db, "managed_backups")) == MANAGED_BACKUP_COLUMNS
+        assert set(_table_columns(db, "backup_recovery_recipients")) == (
+            BACKUP_RECOVERY_RECIPIENT_COLUMNS
+        )
+        assert "backup_restore_journals" not in _non_sqlite_tables(db)
+        assert _primary_key_columns(db, "managed_backups") == ("backup_id",)
+        assert _primary_key_columns(db, "backup_recovery_recipients") == ("recipient_key_id",)
+        assert _unique_column_sets(db, "managed_backups") == {
+            ("backup_id",),
+            ("create_idempotency_key",),
+        }
+        assert "ix_managed_backups_state" in _index_names(db, "managed_backups")
+        assert _index_columns(db, "ix_managed_backups_state") == ("state", "created_at")
+        managed_schema = _table_schema(db, "managed_backups")
+        for expected in (
+            "state IN ('creating','available','verified','restore_running','restored','failed')",
+            "integrity_state IN ('not_verified','verified','failed','unavailable')",
+            "state='creating' AND manifest_json IS NULL",
+            "state<>'creating' AND manifest_json IS NOT NULL",
+        ):
+            assert expected in managed_schema
+        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+            ("0012_managed_backups",)
+        ]
+    finally:
+        db.close()
+
+    command.downgrade(config, "0011_local_presence_recovery")
+    db = open_sqlcipher(path, KEY)
+    try:
+        remaining = _non_sqlite_tables(db)
+        assert not (remaining & BACKUP_TABLES)
+        assert "local_presence_receipts" in remaining
+        assert "webauthn_credentials" in remaining
+        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+            ("0011_local_presence_recovery",)
         ]
     finally:
         db.close()

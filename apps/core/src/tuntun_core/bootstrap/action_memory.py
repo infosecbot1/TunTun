@@ -12,7 +12,6 @@ from rfc8785._impl import _Value as Rfc8785Value
 from tuntun_contracts.actions import ActionReceipt, ValidatedActionProposal
 from tuntun_contracts.audit import AuditDraft
 from tuntun_contracts.base import Commitment, canonical_bytes, canonical_mapping_bytes
-from tuntun_contracts.policy import AuthContext
 from tuntun_contracts.ports import ClockPort
 from tuntun_core.adapters.keychain.provider import SecretProvider
 from tuntun_core.adapters.sqlcipher.action_claim_repositories import (
@@ -75,7 +74,6 @@ from tuntun_core.services.budget.evidence import BudgetEvidenceService
 from tuntun_core.services.data_lifecycle.backup import (
     BackupExternalActionProvider,
     BackupLifecycleActionCommandMapper,
-    BackupLocalPresenceReceipt,
     BackupLocalPresenceVerifier,
     BackupOperationsPort,
     BackupService,
@@ -366,28 +364,12 @@ def build_backup_external_action_provider(
             quarantine_dir=destination_root / ".restore-quarantine",
         )
 
-    def owner_presence_receipt_source(
-        proposal: ValidatedActionProposal,
-        auth: object,
-    ) -> object:
-        if type(auth) is not AuthContext:
-            raise PermissionError("backup_owner_presence_receipt_unavailable")
-        return BackupLocalPresenceReceipt(
-            nonce=uuid4(),
-            binding=proposal.binding,
-            purpose="backup_recovery_key_create",
-            issued_at=_require_utc_now(auth.consumed_at),
-            physical_non_ssh=True,
-            ssh=False,
-        )
-
     return BackupExternalActionProvider(
         backups=backups,
         command_mapper=BackupLifecycleActionCommandMapper(
             destination_resolver=destination_resolver
         ),
         receipts=receipts,
-        presence_receipt_source=owner_presence_receipt_source,
     )
 
 

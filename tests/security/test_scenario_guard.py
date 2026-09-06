@@ -1042,7 +1042,7 @@ def test_isolated_launcher_owns_mypy_path_instead_of_trusting_the_caller(
     )
 
     assert result.returncode == 0, result.stdout.decode("utf-8", errors="replace")
-    assert b"Success: no issues found in 12 source files" in result.stdout
+    assert b"Success: no issues found in 13 source files" in result.stdout
     assert result.stderr == b""
 
 
@@ -1271,8 +1271,10 @@ def test_core_wheel_smoke_uses_private_cache_and_highest_current_ranges(
     log = tmp_path / "calls.jsonl"
     fake_uv = fake_bin / "uv"
     fake_uv.write_text(
-        '''#!/usr/bin/env python3
-import json
+        "#!"
+        + sys.executable
+        + "\n"
+        + '''import json
 import os
 import stat
 import sys
@@ -1295,8 +1297,8 @@ elif sys.argv[1] == "venv":
     executable = Path(sys.argv[-1]) / "bin" / "python"
     executable.parent.mkdir(parents=True, exist_ok=True)
     executable.write_text(
-        """#!/usr/bin/env python3
-import json
+        "#!" + sys.executable + "\\n"
+        """import json
 import os
 from pathlib import Path
 record = {
@@ -1383,10 +1385,13 @@ with Path(os.environ["TUNTUN_UV_LOG"]).open("a", encoding="utf-8") as handle:
     assert ('"privacy_post_response_jobs", "privacy_post_response_component_jobs"') in makefile
     assert "0008_prepared_mutations" in makefile
     assert "0009_lifecycle_action_results" in makefile
-    assert "0011_managed_backups" in makefile
+    assert "0010_production_webauthn" in makefile
+    assert "0011_local_presence_recovery" in makefile
+    assert "0012_managed_backups" in makefile
+    assert '[("0012_managed_backups",)]' in makefile
     assert '"lifecycle_action_results" in lifecycle_tables' in makefile
+    assert '"local_presence_receipts" in lifecycle_tables' in makefile
     assert '"managed_backups" in lifecycle_tables' in makefile
-    assert '"backup_restore_journals" in lifecycle_tables' in makefile
     assert '"synthetic_template_id" in enrollment_columns' in makefile
     assert '"enrollment_session_id" in template_columns' in makefile
     assert '"content_json" in memory_columns' in makefile
@@ -1401,6 +1406,15 @@ with Path(os.environ["TUNTUN_UV_LOG"]).open("a", encoding="utf-8") as handle:
     assert 'ActionRegistry.default().version == "phase1-v1"' in makefile
     core = tomllib.loads((ROOT / "apps/core/pyproject.toml").read_text(encoding="utf-8"))
     force_include = core["tool"]["hatch"]["build"]["targets"]["wheel"]["force-include"]
+    source_migrations = {
+        f"migrations/versions/{path.name}"
+        for path in (ROOT / "apps/core/migrations/versions").glob("*.py")
+        if path.name != "__init__.py"
+    }
+    packaged_migrations = {
+        source for source in force_include if source.startswith("migrations/versions/")
+    }
+    assert packaged_migrations == source_migrations
     assert force_include["migrations/versions/0003_biometric_template_enrollment_binding.py"] == (
         "tuntun_core/_migration_assets/migrations/versions/"
         "0003_biometric_template_enrollment_binding.py"
@@ -1423,8 +1437,14 @@ with Path(os.environ["TUNTUN_UV_LOG"]).open("a", encoding="utf-8") as handle:
     assert force_include["migrations/versions/0009_lifecycle_action_results.py"] == (
         "tuntun_core/_migration_assets/migrations/versions/0009_lifecycle_action_results.py"
     )
-    assert force_include["migrations/versions/0011_managed_backups.py"] == (
-        "tuntun_core/_migration_assets/migrations/versions/0011_managed_backups.py"
+    assert force_include["migrations/versions/0010_production_webauthn.py"] == (
+        "tuntun_core/_migration_assets/migrations/versions/0010_production_webauthn.py"
+    )
+    assert force_include["migrations/versions/0011_local_presence_recovery.py"] == (
+        "tuntun_core/_migration_assets/migrations/versions/0011_local_presence_recovery.py"
+    )
+    assert force_include["migrations/versions/0012_managed_backups.py"] == (
+        "tuntun_core/_migration_assets/migrations/versions/0012_managed_backups.py"
     )
     assert all("policies/default.yaml" not in source for source in force_include)
 

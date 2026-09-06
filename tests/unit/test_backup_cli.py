@@ -1,9 +1,18 @@
 from __future__ import annotations
 
+import json
+import os
+from datetime import UTC, datetime
 from pathlib import Path
-from uuid import UUID
+from uuid import UUID, uuid4
 
+import pytest
+import typer
+from tuntun_contracts.actions import ActionBinding
+from tuntun_contracts.base import Commitment
+from tuntun_contracts.policy import AssuranceLevel, AuthContext
 from tuntun_core.cli.commands import backup as backup_commands
+from tuntun_core.cli.commands import recovery as recovery_commands
 from tuntun_core.cli.main import app
 from typer.testing import CliRunner
 
@@ -171,3 +180,99 @@ def test_backup_cli_non_dry_run_routes_exact_payload_to_runtime(
     assert create_payload["backup_id"] == UUID(BACKUP_ID)
     assert create_payload["destination"] == destination
     assert create_payload["recipient_key_id"] == "owner-recovery-v1"
+
+
+def _read_recovery_factor_descriptor(tmp_path: Path, payload: dict[str, object]) -> object:
+    descriptor_path = tmp_path / "factor.json"
+    descriptor_path.write_text(json.dumps(payload), encoding="utf-8")
+    descriptor_path.chmod(0o600)
+    descriptor = os.open(descriptor_path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+    try:
+        return recovery_commands._factor_from_descriptor(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def test_recovery_cli_accepts_production_webauthn_passkey_factor_descriptor(
+    tmp_path: Path,
+) -> None:
+    payload = {
+        "kind": "passkey",
+        "credential_id": "Y3JlZGVudGlhbA==",
+        "assertion": {
+            "credential_id_b64": "Y3JlZGVudGlhbA==",
+            "client_data_json_b64": "Y2xpZW50",
+            "authenticator_data_b64": "YXV0aA==",
+            "signature_b64": "c2ln",
+            "user_handle_b64": "dXNlcg==",
+        },
+    }
+
+    factor = _read_recovery_factor_descriptor(tmp_path, payload)
+
+    assert factor == payload
+
+
+def test_recovery_cli_rejects_legacy_static_passkey_factor_descriptor(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(typer.Exit) as exc:
+        _read_recovery_factor_descriptor(
+            tmp_path,
+            {
+                "kind": "passkey",
+                "credential_id": "restored-passkey",
+                "challenge": "restore-challenge-v1",
+                "signature_b64": "c2ln",
+            },
+        )
+
+    assert exc.value.exit_code == 65
+
+
+def test_production_backup_cli_recovery_key_create_fails_closed_without_signed_presence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[object] = []
+
+    class Service:
+        async def create_recovery_recipient(self, *args: object) -> object:
+            calls.append(args)
+            return object()
+
+    binding = ActionBinding(
+        household_id=uuid4(),
+        proposal_id=uuid4(),
+        turn_id=uuid4(),
+        idempotency_key=uuid4(),
+        action_name="backup.recovery_key.create",
+        resource_type="backup",
+        resource_id=None,
+        parameter_commitment=Commitment(
+            algorithm="HMAC-SHA-256",
+            key_id="backup-cli-test-v1",
+            value_b64="A" * 43 + "=",
+        ),
+        policy_version="phase1-v1",
+        session_id=uuid4(),
+        subject_id=uuid4(),
+    )
+    auth = AuthContext(
+        grant_id=uuid4(),
+        subject_id=binding.subject_id,
+        binding=binding,
+        assurance=AssuranceLevel.PASSKEY_VERIFIED,
+        assurance_source="passkey",
+        consumed_at=datetime(2026, 9, 7, tzinfo=UTC),
+    )
+    monkeypatch.setattr(backup_commands, "_auth_context", lambda: auth)
+    runtime = backup_commands._ProductionBackupCliRuntime(
+        catalog=object(),
+        service=Service(),
+        secrets=object(),
+    )
+
+    with pytest.raises(PermissionError, match="backup_owner_presence_receipt_unavailable"):
+        runtime.recovery_key_create({"recipient_key_id": "owner-recovery-v1"})
+
+    assert calls == []

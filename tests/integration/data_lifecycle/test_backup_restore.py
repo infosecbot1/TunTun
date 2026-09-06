@@ -337,7 +337,7 @@ async def test_sql_managed_backup_catalog_persists_lifecycle_and_idempotency(
     migrated_sqlcipher_engine,
     tmp_path: Path,
 ) -> None:
-    migration = importlib.import_module("apps.core.migrations.versions.0011_managed_backups")
+    migration = importlib.import_module("apps.core.migrations.versions.0012_managed_backups")
     with migrated_sqlcipher_engine.engine.begin() as connection:
         migration.op = Operations(MigrationContext.configure(connection))  # type: ignore[attr-defined]
         migration.upgrade()
@@ -385,10 +385,18 @@ async def test_sql_managed_backup_catalog_persists_lifecycle_and_idempotency(
     verified = await restarted.mark_verified(backup_id, manifest_sha256=manifest.manifest_sha256)
     assert verified.integrity_state == "verified"
     assert verified.state == "verified"
-    running = await restarted.mark_restore_running(backup_id)
+    restore_id = uuid4()
+    competing_restore_id = uuid4()
+    running = await restarted.mark_restore_running(backup_id, restore_id=restore_id)
     assert running.state == "restore_running"
-    restored = await restarted.mark_restored(backup_id)
+    assert running.restore_run_id == restore_id
+    with pytest.raises(PermissionError, match="managed_backup_restore_running"):
+        await restarted.mark_restore_running(backup_id, restore_id=competing_restore_id)
+    with pytest.raises(PermissionError, match="managed_backup_restore_run_mismatch"):
+        await restarted.mark_restored(backup_id, restore_id=competing_restore_id)
+    restored = await restarted.mark_restored(backup_id, restore_id=restore_id)
     assert restored.state == "restored"
+    assert restored.restore_run_id == restore_id
 
 
 @pytest.mark.asyncio
@@ -759,3 +767,26 @@ async def test_backup_external_provider_registers_and_executes_through_finalizer
         "restore",
     ]
     assert all(provider_name == "backup" for _, provider_name in receipts.calls)
+
+
+@pytest.mark.asyncio
+async def test_backup_external_provider_fails_closed_without_signed_local_presence_source(
+    tmp_path: Path,
+) -> None:
+    operations = _BackupOperations()
+    provider = BackupExternalActionProvider(
+        backups=operations,
+        command_mapper=BackupLifecycleActionCommandMapper(
+            destination_resolver=lambda backup_id: tmp_path / f"{backup_id}.ttbk"
+        ),
+        receipts=_ReceiptFactory(),
+    )
+    proposal = _backup_proposal(
+        "backup.recovery_key.create",
+        recipient_key_id="owner-recovery-v1",
+    )
+
+    with pytest.raises(PermissionError, match="backup_owner_presence_receipt_unavailable"):
+        await provider.execute(proposal, _auth(proposal.binding))
+
+    assert operations.calls == []

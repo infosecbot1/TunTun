@@ -11,7 +11,7 @@ from tuntun_core.api.auth_dtos import OwnerCredentialCapability
 
 PreparedMutationState = Literal["open", "external_pending", "executed", "expired"]
 OwnerAccessMode = Literal["loopback", "lan_https"]
-WebAuthnChallengePurpose = Literal["login", "registration", "step_up"]
+WebAuthnChallengePurpose = Literal["login", "registration", "step_up", "restore"]
 PasskeyTransport = Literal["ble", "hybrid", "internal", "nfc", "usb"]
 
 

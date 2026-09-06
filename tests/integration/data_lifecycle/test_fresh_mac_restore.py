@@ -3,19 +3,24 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import json
 import os
 import sys
 import types
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
+import cbor2
 import pytest
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import ed25519, x25519
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, x25519
 from tuntun_core.adapters.keychain.provider import SECRET_IDS, InMemorySecretProvider
 from tuntun_core.adapters.sqlcipher.connection import open_sqlcipher
 from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
+from tuntun_core.api.auth_dtos import PasskeyAssertionApi
 from tuntun_core.services.data_lifecycle import recovery as recovery_module
 from tuntun_core.services.data_lifecycle.backup import age_secret_key_from_private_bytes
 from tuntun_core.services.data_lifecycle.backup_format import (
@@ -45,11 +50,16 @@ from tuntun_core.services.data_lifecycle.recovery import (
     RestoredPinAndCode,
     RestoreReceipt,
 )
+from tuntun_core.services.storage_time import utc_storage
 
 DB_KEY = bytes(range(1, 33))
 AUDIT_KEY = bytes(range(34, 66))
 RECORD_ROOT = bytes(range(67, 99))
 ARCHIVE_KEY = bytes(range(100, 132))
+WEBAUTHN_RP_ID = "localhost"
+WEBAUTHN_ORIGIN = "http://localhost:8787"
+WEBAUTHN_USER_HANDLE = bytes.fromhex("11" * 32)
+WEBAUTHN_CREDENTIAL_ID = bytes(range(1, 33))
 
 
 @dataclass(frozen=True, slots=True)
@@ -420,6 +430,34 @@ async def test_activate_rollback_failure_preserves_factor_error_and_records_inco
     assert latest.rollback_errors == ("rollback_temp_failed",)
 
 
+@pytest.mark.asyncio
+async def test_recovery_lock_spans_empty_check_stage_and_activation(
+    tmp_path: Path,
+) -> None:
+    fresh, archive = _fresh(tmp_path)
+    staged = await fresh.recovery.stage(
+        archive.request(local_console=True, filevault=True, os_auth=True)
+    )
+
+    with pytest.raises(PermissionError, match="recovery_already_running"):
+        await fresh.recovery.stage(
+            archive.request(local_console=True, filevault=True, os_auth=True)
+        )
+
+    assert fresh.install.require_empty_calls == 1
+    with pytest.raises(PermissionError, match="restored_owner_factor"):
+        await staged.activate(None)
+
+    staged_again = await fresh.recovery.stage(
+        archive.request(local_console=True, filevault=True, os_auth=True)
+    )
+    receipt = await staged_again.activate(
+        RestoredPinAndCode(pin="correct", recovery_code=archive.unused_code)
+    )
+
+    assert receipt.database_restored is True
+
+
 def _bundle() -> RecoveryKeyBundle:
     return RecoveryKeyBundle.single(
         sqlcipher_db_key=DB_KEY,
@@ -439,11 +477,143 @@ def _record_root_commitment() -> str:
     return base64.b64encode(hmac.new(RECORD_ROOT, payload, hashlib.sha256).digest()).decode("ascii")
 
 
+def _b64(raw: bytes) -> str:
+    return base64.b64encode(raw).decode("ascii")
+
+
+def _b64url(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _json_bytes(payload: dict[str, object]) -> bytes:
+    return json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+
+
+def _client_data(*, challenge: bytes, origin: str = WEBAUTHN_ORIGIN) -> bytes:
+    return _json_bytes(
+        {
+            "type": "webauthn.get",
+            "challenge": _b64url(challenge),
+            "origin": origin,
+            "crossOrigin": False,
+        }
+    )
+
+
+def _cose_p256_public_key(private_key: ec.EllipticCurvePrivateKey) -> bytes:
+    numbers = private_key.public_key().public_numbers()
+    return cbor2.dumps(
+        {
+            1: 2,
+            3: -7,
+            -1: 1,
+            -2: numbers.x.to_bytes(32, "big"),
+            -3: numbers.y.to_bytes(32, "big"),
+        }
+    )
+
+
+def _passkey_assertion(
+    *,
+    private_key: ec.EllipticCurvePrivateKey,
+    challenge: bytes,
+    origin: str = WEBAUTHN_ORIGIN,
+    user_handle: bytes | None = WEBAUTHN_USER_HANDLE,
+    sign_count: int = 2,
+) -> PasskeyAssertionApi:
+    client_data_json = _client_data(challenge=challenge, origin=origin)
+    authenticator_data = (
+        hashlib.sha256(WEBAUTHN_RP_ID.encode("ascii")).digest()
+        + bytes([0x05])
+        + sign_count.to_bytes(4, "big")
+    )
+    signature = private_key.sign(
+        authenticator_data + hashlib.sha256(client_data_json).digest(),
+        ec.ECDSA(hashes.SHA256()),
+    )
+    return PasskeyAssertionApi(
+        credential_id_b64=_b64(WEBAUTHN_CREDENTIAL_ID),
+        client_data_json_b64=_b64(client_data_json),
+        authenticator_data_b64=_b64(authenticator_data),
+        signature_b64=_b64(signature),
+        user_handle_b64=_b64(user_handle) if user_handle is not None else None,
+    )
+
+
+def _write_webauthn_credentials(
+    database: Any,
+    *,
+    private_key: ec.EllipticCurvePrivateKey,
+    current_sign_count: int = 0,
+) -> None:
+    database.execute(
+        "CREATE TABLE webauthn_credentials "
+        "(id TEXT PRIMARY KEY, household_id TEXT NOT NULL, subject_id TEXT NOT NULL, "
+        "capability TEXT NOT NULL, credential_id_bytes BLOB NOT NULL, "
+        "credential_id_sha256 BLOB NOT NULL, public_key_cose BLOB NOT NULL, "
+        "user_handle BLOB NOT NULL, sign_count INTEGER NOT NULL, transports_json TEXT NOT NULL, "
+        "rp_id TEXT NOT NULL, origin TEXT NOT NULL, owner_generation INTEGER NOT NULL, "
+        "profile_version INTEGER NOT NULL, credential_version INTEGER NOT NULL, "
+        "aaguid TEXT NOT NULL, "
+        "attestation_format TEXT NOT NULL, device_type TEXT NOT NULL, backed_up INTEGER NOT NULL, "
+        "created_at TEXT NOT NULL, last_used_at TEXT, revoked_at TEXT)"
+    )
+    database.execute(
+        "CREATE TABLE webauthn_challenges "
+        "(id TEXT PRIMARY KEY, purpose TEXT NOT NULL, challenge_bytes BLOB NOT NULL, "
+        "challenge_sha256 BLOB NOT NULL, public_key_options_json BLOB NOT NULL, "
+        "binding_json BLOB, binding_hmac_key_id TEXT, binding_hmac BLOB, "
+        "snapshot_hmac_key_id TEXT NOT NULL, snapshot_hmac BLOB NOT NULL, "
+        "household_id TEXT NOT NULL, subject_id TEXT, credential_id TEXT, "
+        "prepared_mutation_id TEXT, auth_grant_id TEXT, admin_session_id TEXT, "
+        "idempotency_key TEXT, access_mode TEXT NOT NULL, rp_id TEXT NOT NULL, "
+        "origin TEXT NOT NULL, "
+        "capability TEXT, owner_generation INTEGER NOT NULL, profile_version INTEGER NOT NULL, "
+        "session_version INTEGER, issued_at TEXT NOT NULL, expires_at TEXT NOT NULL, "
+        "consumed_at TEXT)"
+    )
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    database.execute(
+        "INSERT INTO webauthn_credentials "
+        "(id,household_id,subject_id,capability,credential_id_bytes,credential_id_sha256,"
+        "public_key_cose,user_handle,sign_count,transports_json,rp_id,origin,owner_generation,"
+        "profile_version,credential_version,aaguid,attestation_format,device_type,backed_up,"
+        "created_at,last_used_at,revoked_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            "00000000-0000-0000-0000-000000000003",
+            "00000000-0000-0000-0000-000000000001",
+            "00000000-0000-0000-0000-000000000002",
+            "owner_admin",
+            WEBAUTHN_CREDENTIAL_ID,
+            hashlib.sha256(WEBAUTHN_CREDENTIAL_ID).digest(),
+            _cose_p256_public_key(private_key),
+            WEBAUTHN_USER_HANDLE,
+            current_sign_count,
+            '["internal"]',
+            WEBAUTHN_RP_ID,
+            WEBAUTHN_ORIGIN,
+            1,
+            1,
+            1,
+            "00000000-0000-0000-0000-000000000000",
+            "none",
+            "single_device",
+            1,
+            utc_storage(now),
+            None,
+            None,
+        ),
+    )
+
+
 def _write_sqlcipher_fixture(
     path: Path,
     *,
     include_factor_commitments: bool = True,
     passkey_public_key: bytes | None = None,
+    passkey_private_key: ec.EllipticCurvePrivateKey | None = None,
+    webauthn_current_sign_count: int = 0,
 ) -> None:
     database = open_sqlcipher(path, DB_KEY)
     try:
@@ -483,6 +653,12 @@ def _write_sqlcipher_fixture(
                 "VALUES ('passkey','restored-passkey','restore-challenge-v1',?,0)",
                 (base64.b64encode(public_key).decode("ascii"),),
             )
+        if passkey_private_key is not None:
+            _write_webauthn_credentials(
+                database,
+                private_key=passkey_private_key,
+                current_sign_count=webauthn_current_sign_count,
+            )
         database.commit()
     finally:
         database.close()
@@ -504,6 +680,29 @@ def _verified_restore(path: Path, bundle: RecoveryKeyBundle) -> VerifiedBackup:
         plaintext_sha256="c" * 64,
         recovery_key_bundle=bundle,
     )
+
+
+async def _crashed_restore_with_signed_journal(
+    tmp_path: Path,
+) -> tuple[InMemorySecretProvider, Path, Path]:
+    source_db = tmp_path / "source.sqlcipher"
+    _write_sqlcipher_fixture(source_db)
+    provider = InMemorySecretProvider()
+    temp = await KeychainRecoveryStager(secret_provider=provider).decrypt_private(
+        _verified_restore(source_db, _bundle())
+    )
+    target_db = tmp_path / "fresh" / "database.sqlcipher"
+    journal = tmp_path / "fresh" / "restore-journal.json"
+    switcher = KeychainRestoreSwitcher(
+        secret_provider=provider,
+        database_path=target_db,
+        journal_path=journal,
+        crash_after_phase="secrets_imported",
+        local_backup_slot_key_source=lambda: b"L" * 32,
+    )
+    with pytest.raises(RuntimeError, match="injected_restore_crash"):
+        await switcher.atomic_import_without_provider_or_tls(temp)
+    return provider, target_db, journal
 
 
 def test_archive_label_verifier_binds_label_to_archive_manifest(tmp_path: Path) -> None:
@@ -625,7 +824,36 @@ async def test_restored_owner_factor_verifier_requires_restored_db_commitments(
 
 
 @pytest.mark.asyncio
-async def test_restored_owner_factor_verifier_accepts_signed_restored_passkey(
+async def test_restored_pin_recovery_code_is_single_use_and_atomically_consumed(
+    tmp_path: Path,
+) -> None:
+    source_db = tmp_path / "source.sqlcipher"
+    _write_sqlcipher_fixture(source_db)
+    provider = InMemorySecretProvider()
+    temp = await KeychainRecoveryStager(secret_provider=provider).decrypt_private(
+        _verified_restore(source_db, _bundle())
+    )
+    verifier = RestoredOwnerFactorVerifier(database_opener=open_sqlcipher)
+    factor = RestoredPinAndCode(pin="000000", recovery_code="unused-code-1")
+
+    verified = await verifier.verify_restored(factor, temp)
+    replayed = await verifier.verify_restored(factor, temp)
+
+    database = open_sqlcipher(source_db, DB_KEY)
+    try:
+        used = database.execute(
+            "SELECT recovery_code_used FROM owner_recovery_factors WHERE kind='pin_recovery_code'"
+        ).fetchone()[0]
+    finally:
+        database.close()
+
+    assert verified is True
+    assert replayed is False
+    assert used == 1
+
+
+@pytest.mark.asyncio
+async def test_restored_owner_factor_verifier_rejects_legacy_static_ed25519_passkey(
     tmp_path: Path,
 ) -> None:
     private = ed25519.Ed25519PrivateKey.generate()
@@ -660,8 +888,200 @@ async def test_restored_owner_factor_verifier_accepts_signed_restored_passkey(
         temp,
     )
 
-    assert verified is True
+    assert verified is False
     assert stale is False
+
+
+@pytest.mark.asyncio
+async def test_recovery_integrity_prepares_fresh_restore_bound_webauthn_challenge(
+    tmp_path: Path,
+) -> None:
+    private = ec.generate_private_key(ec.SECP256R1())
+    source_db = tmp_path / "source.sqlcipher"
+    _write_sqlcipher_fixture(source_db, passkey_private_key=private)
+    provider = InMemorySecretProvider()
+    temp = await KeychainRecoveryStager(secret_provider=provider).decrypt_private(
+        _verified_restore(source_db, _bundle())
+    )
+
+    await RecoveryIntegrityVerifier(
+        database_opener=open_sqlcipher,
+        engine_factory=create_sqlcipher_engine,
+    ).verify_database_keys_segments(temp)
+
+    database = open_sqlcipher(source_db, DB_KEY)
+    try:
+        row = database.execute(
+            "SELECT purpose,challenge_bytes,binding_json,binding_hmac,"
+            "snapshot_hmac,consumed_at FROM webauthn_challenges"
+        ).fetchone()
+    finally:
+        database.close()
+
+    assert row is not None
+    purpose, challenge, binding_json, binding_hmac, snapshot_hmac, consumed_at = row
+    binding = json.loads(binding_json)
+    assert purpose == "restore"
+    assert challenge == temp.restored_passkey_challenge
+    assert binding["action"] == "tuntun.owner-recovery.restore.v1"
+    assert binding["restore_id"] == temp.restore_id
+    assert binding["archive_id"] == temp.verified.manifest.archive_id
+    assert binding["manifest_sha256"] == temp.verified.manifest.manifest_sha256
+    assert binding["database_snapshot"]["device"] == temp.verified.device
+    assert binding["database_snapshot"]["inode"] == temp.verified.inode
+    assert len(binding_hmac) == 32
+    assert len(snapshot_hmac) == 32
+    assert consumed_at is None
+
+
+@pytest.mark.asyncio
+async def test_restored_passkey_uses_production_webauthn_once_and_updates_counter(
+    tmp_path: Path,
+) -> None:
+    private = ec.generate_private_key(ec.SECP256R1())
+    source_db = tmp_path / "source.sqlcipher"
+    _write_sqlcipher_fixture(source_db, passkey_private_key=private)
+    provider = InMemorySecretProvider()
+    temp = await KeychainRecoveryStager(secret_provider=provider).decrypt_private(
+        _verified_restore(source_db, _bundle())
+    )
+    await RecoveryIntegrityVerifier(
+        database_opener=open_sqlcipher,
+        engine_factory=create_sqlcipher_engine,
+    ).verify_database_keys_segments(temp)
+    assertion = _passkey_assertion(
+        private_key=private,
+        challenge=temp.restored_passkey_challenge,
+        sign_count=2,
+    )
+    factor = RestoredPasskey(credential_id=assertion.credential_id_b64, assertion=assertion)
+    verifier = RestoredOwnerFactorVerifier(database_opener=open_sqlcipher)
+
+    verified = await verifier.verify_restored(factor, temp)
+    replayed = await verifier.verify_restored(factor, temp)
+
+    database = open_sqlcipher(source_db, DB_KEY)
+    try:
+        consumed_at = database.execute(
+            "SELECT consumed_at FROM webauthn_challenges WHERE purpose='restore'"
+        ).fetchone()[0]
+        sign_count = database.execute(
+            "SELECT sign_count FROM webauthn_credentials WHERE credential_id_sha256=?",
+            (hashlib.sha256(WEBAUTHN_CREDENTIAL_ID).digest(),),
+        ).fetchone()[0]
+    finally:
+        database.close()
+
+    assert verified is True
+    assert replayed is False
+    assert type(consumed_at) is str and consumed_at
+    assert sign_count == 2
+
+
+@pytest.mark.asyncio
+async def test_restored_passkey_rejects_restore_binding_substitution_without_consuming(
+    tmp_path: Path,
+) -> None:
+    private = ec.generate_private_key(ec.SECP256R1())
+    source_db = tmp_path / "source.sqlcipher"
+    _write_sqlcipher_fixture(source_db, passkey_private_key=private)
+    provider = InMemorySecretProvider()
+    temp = await KeychainRecoveryStager(secret_provider=provider).decrypt_private(
+        _verified_restore(source_db, _bundle())
+    )
+    await RecoveryIntegrityVerifier(
+        database_opener=open_sqlcipher,
+        engine_factory=create_sqlcipher_engine,
+    ).verify_database_keys_segments(temp)
+    assertion = _passkey_assertion(
+        private_key=private,
+        challenge=temp.restored_passkey_challenge,
+        sign_count=2,
+    )
+    database = open_sqlcipher(source_db, DB_KEY)
+    try:
+        binding = json.loads(
+            database.execute(
+                "SELECT binding_json FROM webauthn_challenges WHERE purpose='restore'"
+            ).fetchone()[0]
+        )
+        binding["manifest_sha256"] = "0" * 64
+        database.execute(
+            "UPDATE webauthn_challenges SET binding_json=? WHERE purpose='restore'",
+            (_json_bytes(binding),),
+        )
+        database.commit()
+    finally:
+        database.close()
+
+    verified = await RestoredOwnerFactorVerifier(database_opener=open_sqlcipher).verify_restored(
+        RestoredPasskey(credential_id=assertion.credential_id_b64, assertion=assertion),
+        temp,
+    )
+
+    database = open_sqlcipher(source_db, DB_KEY)
+    try:
+        consumed_at = database.execute(
+            "SELECT consumed_at FROM webauthn_challenges WHERE purpose='restore'"
+        ).fetchone()[0]
+    finally:
+        database.close()
+
+    assert verified is False
+    assert consumed_at is None
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ("stale_challenge", "wrong_origin", "wrong_user_handle", "counter_replay"),
+)
+@pytest.mark.asyncio
+async def test_restored_passkey_rejects_invalid_production_webauthn_assertions_without_consuming(
+    tmp_path: Path,
+    scenario: str,
+) -> None:
+    private = ec.generate_private_key(ec.SECP256R1())
+    source_db = tmp_path / "source.sqlcipher"
+    _write_sqlcipher_fixture(
+        source_db,
+        passkey_private_key=private,
+        webauthn_current_sign_count=2 if scenario == "counter_replay" else 0,
+    )
+    provider = InMemorySecretProvider()
+    temp = await KeychainRecoveryStager(secret_provider=provider).decrypt_private(
+        _verified_restore(source_db, _bundle())
+    )
+    await RecoveryIntegrityVerifier(
+        database_opener=open_sqlcipher,
+        engine_factory=create_sqlcipher_engine,
+    ).verify_database_keys_segments(temp)
+    assertion = _passkey_assertion(
+        private_key=private,
+        challenge=b"wrong-restore-challenge-000001"
+        if scenario == "stale_challenge"
+        else temp.restored_passkey_challenge,
+        origin="https://evil.example" if scenario == "wrong_origin" else WEBAUTHN_ORIGIN,
+        user_handle=bytes.fromhex("22" * 32)
+        if scenario == "wrong_user_handle"
+        else WEBAUTHN_USER_HANDLE,
+        sign_count=2,
+    )
+
+    verified = await RestoredOwnerFactorVerifier(database_opener=open_sqlcipher).verify_restored(
+        RestoredPasskey(credential_id=assertion.credential_id_b64, assertion=assertion),
+        temp,
+    )
+
+    database = open_sqlcipher(source_db, DB_KEY)
+    try:
+        consumed_at = database.execute(
+            "SELECT consumed_at FROM webauthn_challenges WHERE purpose='restore'"
+        ).fetchone()[0]
+    finally:
+        database.close()
+
+    assert verified is False
+    assert consumed_at is None
 
 
 @pytest.mark.asyncio
@@ -704,6 +1124,145 @@ async def test_keychain_restore_switcher_replays_crash_journal_and_wipes_partial
     assert not provider.exists(*SECRET_IDS["database"])
     assert not provider.exists(*SECRET_IDS["audit"])
     assert not provider.exists(*SECRET_IDS["records"])
+
+
+@pytest.mark.asyncio
+async def test_rollback_temp_restore_preserves_foreign_target_without_verified_journal(
+    tmp_path: Path,
+) -> None:
+    source_db = tmp_path / "source.sqlcipher"
+    _write_sqlcipher_fixture(source_db)
+    provider = InMemorySecretProvider()
+    provider.set(*SECRET_IDS["database"], b"F" * 32)
+    temp = await KeychainRecoveryStager(secret_provider=provider).decrypt_private(
+        _verified_restore(source_db, _bundle())
+    )
+    target_db = tmp_path / "fresh" / "database.sqlcipher"
+    target_db.parent.mkdir(mode=0o700)
+    target_db.write_bytes(b"foreign database")
+    target_db.chmod(0o600)
+    switcher = KeychainRestoreSwitcher(
+        secret_provider=provider,
+        database_path=target_db,
+        journal_path=tmp_path / "fresh" / "restore-journal.json",
+    )
+
+    await switcher.rollback_temp_keys_and_data(temp)
+
+    assert target_db.read_bytes() == b"foreign database"
+    assert provider.get(*SECRET_IDS["database"]) == b"F" * 32
+    assert all(
+        not provider.exists(secret.staging_service, secret.staging_account)
+        for secret in temp.staged_secrets
+    )
+
+
+@pytest.mark.asyncio
+async def test_rollback_rejects_forged_open_journal_without_deleting_foreign_state(
+    tmp_path: Path,
+) -> None:
+    provider = InMemorySecretProvider()
+    provider.set(*SECRET_IDS["database"], b"F" * 32)
+    target_db = tmp_path / "fresh" / "database.sqlcipher"
+    journal = tmp_path / "fresh" / "restore-journal.json"
+    target_db.parent.mkdir(mode=0o700)
+    target_db.write_bytes(b"foreign database")
+    target_db.chmod(0o600)
+    journal.write_text(
+        json.dumps(
+            {
+                "database_path": str(target_db),
+                "imported_secrets": [list(SECRET_IDS["database"])],
+                "phase": "secrets_imported",
+                "staged_secrets": [],
+                "staging_database": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+    journal.chmod(0o600)
+    switcher = KeychainRestoreSwitcher(
+        secret_provider=provider,
+        database_path=target_db,
+        journal_path=journal,
+    )
+
+    with pytest.raises(PermissionError, match="restore_journal_invalid"):
+        await switcher.rollback_incomplete_restore()
+
+    assert target_db.read_bytes() == b"foreign database"
+    assert provider.get(*SECRET_IDS["database"]) == b"F" * 32
+    assert journal.exists()
+
+
+@pytest.mark.parametrize("tamper", ("invalid_phase", "path_substitution"))
+@pytest.mark.asyncio
+async def test_rollback_incomplete_restore_rejects_signed_journal_tampering_without_deleting(
+    tmp_path: Path,
+    tamper: str,
+) -> None:
+    provider, target_db, journal = await _crashed_restore_with_signed_journal(tmp_path)
+    original_database_secret = provider.get(*SECRET_IDS["database"])
+    payload = json.loads(journal.read_text(encoding="utf-8"))
+    if tamper == "invalid_phase":
+        payload["phase"] = "activated"
+    else:
+        foreign_db = tmp_path / "fresh" / "foreign.sqlcipher"
+        foreign_db.write_bytes(b"foreign database")
+        foreign_db.chmod(0o600)
+        payload["database_path"] = str(foreign_db)
+    journal.write_text(json.dumps(payload), encoding="utf-8")
+    journal.chmod(0o600)
+
+    switcher = KeychainRestoreSwitcher(
+        secret_provider=provider,
+        database_path=target_db,
+        journal_path=journal,
+    )
+    with pytest.raises(PermissionError, match="restore_journal_invalid"):
+        await switcher.rollback_incomplete_restore()
+
+    assert target_db.exists()
+    assert provider.get(*SECRET_IDS["database"]) == original_database_secret
+
+
+@pytest.mark.asyncio
+async def test_rollback_incomplete_restore_rejects_secret_substitution_before_db_unlink(
+    tmp_path: Path,
+) -> None:
+    provider, target_db, journal = await _crashed_restore_with_signed_journal(tmp_path)
+    provider.set(*SECRET_IDS["database"], b"F" * 32)
+    switcher = KeychainRestoreSwitcher(
+        secret_provider=provider,
+        database_path=target_db,
+        journal_path=journal,
+    )
+
+    with pytest.raises(PermissionError, match="restore_journal_invalid"):
+        await switcher.rollback_incomplete_restore()
+
+    assert target_db.exists()
+    assert provider.get(*SECRET_IDS["database"]) == b"F" * 32
+    assert journal.exists()
+
+
+@pytest.mark.asyncio
+async def test_rollback_incomplete_restore_replay_is_noop_after_owned_cleanup(
+    tmp_path: Path,
+) -> None:
+    provider, target_db, journal = await _crashed_restore_with_signed_journal(tmp_path)
+    switcher = KeychainRestoreSwitcher(
+        secret_provider=provider,
+        database_path=target_db,
+        journal_path=journal,
+    )
+
+    await switcher.rollback_incomplete_restore()
+    await switcher.rollback_incomplete_restore()
+
+    assert not journal.exists()
+    assert not target_db.exists()
+    assert not provider.exists(*SECRET_IDS["database"])
 
 
 @pytest.mark.asyncio

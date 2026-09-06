@@ -27,7 +27,7 @@
 ### Task 1: Linearize Managed Backup Migration
 
 **Files:**
-- Move: `apps/core/migrations/versions/0010_managed_backups.py` to `apps/core/migrations/versions/0011_managed_backups.py`
+- Move: `apps/core/migrations/versions/0010_managed_backups.py` to `apps/core/migrations/versions/0012_managed_backups.py`
 - Modify: `apps/core/pyproject.toml`
 - Modify: `Makefile`
 - Modify: `tests/integration/storage/test_migrations.py`
@@ -35,11 +35,11 @@
 
 **Interfaces:**
 - Consumes: approved `0010_production_webauthn`
-- Produces: single Alembic head `0011_managed_backups`
+- Produces: single Alembic head `0012_managed_backups`
 
-- [ ] Write a failing migration test that asserts `command.upgrade(..., "head")` has a single final version of `0011_managed_backups` and includes both WebAuthn and backup tables.
+- [ ] Write a failing migration test that asserts `command.upgrade(..., "head")` has a single final version of `0012_managed_backups` and includes both WebAuthn and backup tables.
 - [ ] Run `pytest tests/integration/storage/test_migrations.py -q` and confirm the current failure is multiple Alembic heads or old `0010_managed_backups` expectations.
-- [ ] Rename the migration, set `revision = "0011_managed_backups"` and `down_revision = "0010_production_webauthn"`.
+- [ ] Rename the migration, set `revision = "0012_managed_backups"` and `down_revision = "0010_production_webauthn"`.
 - [ ] Update package force-includes, Makefile wheel smoke, and scenario guard expectations.
 - [ ] Run the focused migration tests and confirm green.
 
@@ -97,7 +97,7 @@
 ### Task 5: Bind Managed Backup Restore State and Reconciliation
 
 **Files:**
-- Modify: `apps/core/migrations/versions/0011_managed_backups.py`
+- Modify: `apps/core/migrations/versions/0012_managed_backups.py`
 - Modify: `apps/core/src/tuntun_core/services/data_lifecycle/backup.py`
 - Modify: `apps/core/src/tuntun_core/adapters/sqlcipher/data_lifecycle.py`
 - Modify: `tests/integration/data_lifecycle/test_backup_restore.py`

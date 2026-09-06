@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -1523,11 +1524,14 @@ def _sql_profile_deletion_service(
     database: _LifecycleDatabase,
     *,
     clock: _Clock | _MutableClock,
-    backups: object,
+    backups: object | None,
 ) -> tuple[AsyncUnitOfWorkFactory, ProfileDeletionService]:
     keys = _task1_test_keys()
     factory = build_task1_sqlcipher_uow_factory(database.engine, clock, keys)
     identity = build_task1_identity_container(factory, clock, keys)
+    backup_catalog = (
+        SqlManagedBackupCatalog(factory, clock=clock.now) if backups is None else backups
+    )
     service = ProfileDeletionService(
         sessions=SqlProfileSessionRevocations(factory, clock),
         profile_data=SqlProfileDataDestroyer(
@@ -1536,7 +1540,7 @@ def _sql_profile_deletion_service(
             subject_revocations=identity.subject_revocation_cascade,
         ),
         deletion_jobs=SqlProfileDeletionJobRepository(factory, clock),
-        backups=backups,
+        backups=backup_catalog,
         database=SqlDatabaseMaintenance(factory),
         binding_verifier=ActionBindingVerifier(),
         parameter_verifier=ActionParameterBindingVerifier(PARAMETER_ROOT, key_id=PARAMETER_KEY_ID),
@@ -3401,11 +3405,14 @@ async def test_expired_self_profile_delete_replay_without_completed_outcome_fail
 
 
 @pytest.mark.asyncio
-async def test_sql_managed_backup_catalog_keeps_deletion_pending_without_real_catalog(
+async def test_sql_managed_backup_catalog_deletes_existing_snapshots_and_replay_does_not_resurrect(
     lifecycle_database: _LifecycleDatabase,
 ) -> None:
     household_id = uuid4()
     profile_id = uuid4()
+    old_backup_id = uuid4()
+    restoring_backup_id = uuid4()
+    now_text = utc_storage(NOW)
     with lifecycle_database.engine.begin() as connection:
         _insert_lifecycle_household(
             connection,
@@ -3417,6 +3424,50 @@ async def test_sql_managed_backup_catalog_keeps_deletion_pending_without_real_ca
             household_id=household_id,
             subject_id=profile_id,
         )
+        for backup_id, state, restore_run_id in (
+            (old_backup_id, "verified", None),
+            (restoring_backup_id, "restore_running", uuid4()),
+        ):
+            manifest_sha256 = (backup_id.hex * 2)[:64]
+            connection.exec_driver_sql(
+                "INSERT INTO managed_backups "
+                "(backup_id,household_id,proposal_id,create_idempotency_key,recipient_key_id,"
+                "path,confirmation_label,manifest_json,manifest_sha256,archive_id,state,"
+                "integrity_state,created_at,completed_at,verified_at,restore_run_id,"
+                "restore_started_at,restored_at,last_error) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
+                (
+                    str(backup_id),
+                    str(household_id),
+                    str(uuid4()),
+                    str(uuid4()),
+                    "owner-recovery-v1",
+                    str(lifecycle_database.path.parent / f"{backup_id}.ttbk"),
+                    f"backup-{backup_id.hex[:12]}",
+                    json.dumps(
+                        {
+                            "archive_id": backup_id.hex,
+                            "chunk_count": 1,
+                            "manifest_sha256": manifest_sha256,
+                            "plaintext_sha256": "a" * 64,
+                            "total_plaintext_bytes": 1,
+                        },
+                        ensure_ascii=False,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    ),
+                    manifest_sha256,
+                    backup_id.hex,
+                    state,
+                    "verified",
+                    now_text,
+                    now_text,
+                    now_text,
+                    None if restore_run_id is None else str(restore_run_id),
+                    None if restore_run_id is None else now_text,
+                    None,
+                ),
+            )
     command, auth = _profile_delete_command_for(
         profile_id=profile_id,
         household_id=household_id,
@@ -3425,21 +3476,40 @@ async def test_sql_managed_backup_catalog_keeps_deletion_pending_without_real_ca
     factory, service = _sql_profile_deletion_service(
         lifecycle_database,
         clock=_MutableClock(NOW),
-        backups=SqlManagedBackupCatalog(),
+        backups=None,
     )
     try:
-        with pytest.raises(ManagedBackupReconciliationPending, match="managed_backup_catalog"):
-            await service.delete_or_resume(command, auth)
+        outcome = await service.delete_or_resume(command, auth)
+        replay = await service.delete_or_resume(command, auth)
     finally:
         await factory.aclose()
 
+    assert replay == outcome
+    assert outcome.post_deletion_backup_id == _post_deletion_backup_id(
+        outcome.job_id,
+        profile_id,
+    )
+
     with lifecycle_database.engine.connect() as connection:
-        state = connection.exec_driver_sql(
+        job_state = connection.exec_driver_sql(
             "SELECT state FROM idempotency_receipts "
             "WHERE operation='profile.delete' AND scope=? AND idempotency_key=?",
             (f"profile:{profile_id}", str(command.idempotency_key)),
         ).scalar_one()
-    assert state == "backup_reconciliation_pending"
+        backup_rows = (
+            connection.exec_driver_sql(
+                "SELECT backup_id,path,state,integrity_state,restore_run_id "
+                "FROM managed_backups ORDER BY backup_id"
+            )
+            .mappings()
+            .all()
+        )
+    assert job_state == "complete"
+    assert [row["backup_id"] for row in backup_rows] == [str(outcome.post_deletion_backup_id)]
+    assert backup_rows[0]["path"] == (f"post-deletion://profile/{profile_id}/job/{outcome.job_id}")
+    assert backup_rows[0]["state"] == "verified"
+    assert backup_rows[0]["integrity_state"] == "verified"
+    assert backup_rows[0]["restore_run_id"] is None
 
 
 @pytest.mark.asyncio

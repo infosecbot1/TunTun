@@ -225,6 +225,60 @@ def test_recovery_cli_rejects_standard_streams_as_secret_descriptors(tmp_path: P
     assert "unsafe-recovery-secret-fd" in result.stderr
 
 
+def test_recovery_cli_rejects_reusing_the_same_secret_descriptor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    called = False
+
+    class Runtime:
+        def bootstrap_restore(self, payload: dict[str, object]) -> object:
+            nonlocal called
+            called = True
+            return payload
+
+    monkeypatch.setattr(recovery_commands, "build_recovery_cli_runtime", lambda: Runtime())
+    archive = tmp_path / "backup.ttbk"
+    archive.write_bytes(b"synthetic archive")
+    archive.chmod(0o600)
+    shared_fd = _secret_pipe("AGE-SECRET-KEY-1SYNTHETIC")
+    try:
+        result = CliRunner().invoke(
+            app,
+            [
+                "recovery",
+                "bootstrap-restore",
+                "--archive",
+                str(archive),
+                "--exact-label",
+                "backup-123456789abc-aaaaaaaaaaaa-bbbbbbbbbbbb",
+                "--recovery-private-key-fd",
+                str(shared_fd),
+                "--factor-fd",
+                str(shared_fd),
+                "--dry-run",
+            ],
+        )
+    finally:
+        os.close(shared_fd)
+
+    assert result.exit_code == 65
+    assert result.stderr == "unsafe-recovery-secret-fd\n"
+    assert called is False
+
+
+def test_recovery_secret_descriptor_marks_original_fd_close_on_exec() -> None:
+    fd = _secret_pipe("AGE-SECRET-KEY-1SYNTHETIC")
+    os.set_inheritable(fd, True)
+    try:
+        assert recovery_commands._read_secret_descriptor(fd, "recovery-private-key") == (
+            "AGE-SECRET-KEY-1SYNTHETIC"
+        )
+        assert os.get_inheritable(fd) is False
+    finally:
+        os.close(fd)
+
+
 def test_recovery_cli_never_leaves_a_non_dry_restore_staged_without_a_factor(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

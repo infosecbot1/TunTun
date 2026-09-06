@@ -170,7 +170,7 @@ def _optional_time(row: Mapping[str, object], key: str) -> datetime | None:
     return None if row.get(key) is None else _time(row, key)
 
 
-_WEBAUTHN_PURPOSES = frozenset({"login", "registration", "step_up"})
+_WEBAUTHN_PURPOSES = frozenset({"login", "registration", "step_up", "restore"})
 _WEBAUTHN_CAPABILITIES = frozenset({"owner_admin", "adult_self_consent", "profile_persona"})
 _WEBAUTHN_TRANSPORTS = frozenset({"ble", "hybrid", "internal", "nfc", "usb"})
 

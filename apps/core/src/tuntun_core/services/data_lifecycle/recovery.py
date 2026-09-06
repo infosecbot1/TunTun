@@ -13,17 +13,24 @@ import subprocess
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
 from uuid import uuid4
 
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric import ed25519
 from sqlalchemy import text
+from tuntun_core.api.auth_dtos import PasskeyAssertionApi
 from tuntun_core.config.secure_paths import ensure_private_directory
 from tuntun_core.services.audit.verifier import AuditVerifier
+from tuntun_core.services.auth.webauthn import (
+    StoredWebAuthnCredential,
+    WebAuthnCeremonyRejected,
+    WebAuthnCeremonyVerifier,
+    WebAuthnRelyingParty,
+)
 from tuntun_core.services.secrets import SECRET_IDS, SecretProvider
+from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
 
 from .backup import recovery_private_key_to_identity
 from .backup_format import (
@@ -49,6 +56,28 @@ _PROHIBITED_SECRET_IDS = (
 _TLS_PRIVATE_SECRET_IDS = (
     ("tuntun.household.tls", "private-v1"),
     ("tuntun.edge.tls", "private-v1"),
+)
+_RECOVERY_WEBAUTHN_ACTION = "tuntun.owner-recovery.restore.v1"
+_RECOVERY_WEBAUTHN_OPTIONS_RP_NAME = "Tuntun Owner Console"
+_RECOVERY_WEBAUTHN_RP_ID = "localhost"
+_RECOVERY_WEBAUTHN_ORIGIN = "http://localhost:8787"
+_RECOVERY_WEBAUTHN_CHALLENGE_BYTES = 32
+_RECOVERY_WEBAUTHN_CHALLENGE_TTL = timedelta(seconds=120)
+_RECOVERY_HMAC_BINDING_LABEL = b"tuntun.restore.webauthn.binding.v1:"
+_RECOVERY_HMAC_SNAPSHOT_LABEL = b"tuntun.restore.webauthn.snapshot.v1:"
+_RECOVERY_JOURNAL_SCHEMA = "tuntun.restore.journal.v2"
+_RECOVERY_JOURNAL_HMAC_LABEL = b"tuntun.restore.journal.v2:"
+_RECOVERY_JOURNAL_SECRET_LABEL = b"tuntun.restore.journal.secret.v2:"
+_RECOVERY_JOURNAL_PHASES = frozenset(
+    {
+        "prepared",
+        "database_staged",
+        "database_publishing",
+        "database_restored",
+        "target_secrets_importing",
+        "local_backup_slot_generated",
+        "secrets_imported",
+    }
 )
 _PROHIBITED_MATERIAL_TOKENS = (
     "openai",
@@ -120,14 +149,16 @@ class RecoveryRequest:
 @dataclass(frozen=True, slots=True)
 class RestoredPasskey:
     credential_id: str
-    assertion: str = ""
+    assertion: PasskeyAssertionApi | str = ""
     challenge: str = ""
     signature_b64: str = ""
 
     def __post_init__(self) -> None:
         _require_text(self.credential_id, "restored passkey credential id")
-        if type(self.assertion) is not str or len(self.assertion) > 16_384:
+        if type(self.assertion) is str and len(self.assertion) > 16_384:
             raise ValueError("restored passkey assertion must be bounded text")
+        if type(self.assertion) not in {str, PasskeyAssertionApi}:
+            raise TypeError("restored passkey assertion must be exact")
         if type(self.challenge) is not str or len(self.challenge) > 16_384:
             raise ValueError("restored passkey challenge must be bounded text")
         if type(self.signature_b64) is not str or len(self.signature_b64) > 16_384:
@@ -191,8 +222,16 @@ class KeychainStagedRestore:
     staged_secrets: tuple[StagedSecret, ...]
     database_snapshot: Path
     secret_provider: SecretProvider
+    restore_id: str = field(default_factory=lambda: str(uuid4()))
+    restored_passkey_challenge: bytes = field(
+        default_factory=lambda: os.urandom(_RECOVERY_WEBAUTHN_CHALLENGE_BYTES)
+    )
     restored_passkey_id: str = "restored-passkey"
     unused_recovery_code: str = "unused-code-1"
+
+    def __post_init__(self) -> None:
+        _require_text(self.restore_id, "restore id")
+        _require_key_material(self.restored_passkey_challenge, "restored_passkey_challenge")
 
 
 class EmptyInstallPort(Protocol):
@@ -238,6 +277,14 @@ class OwnerRecoveryStateRecorderPort(Protocol):
     async def record(self, state: OwnerRecoveryState) -> None: ...
 
 
+class RecoveryLockLeasePort(Protocol):
+    def release(self) -> None: ...
+
+
+class RecoveryLockPort(Protocol):
+    def acquire(self) -> RecoveryLockLeasePort: ...
+
+
 class InMemoryOwnerRecoveryStateRepository:
     def __init__(self) -> None:
         self.records: list[OwnerRecoveryState] = []
@@ -280,6 +327,28 @@ class _NoopOwnerRecoveryStateRecorder:
     async def record(self, state: OwnerRecoveryState) -> None:
         if type(state) is not OwnerRecoveryState:
             raise TypeError("owner recovery state must be exact")
+
+
+class _InProcessRecoveryLock:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+
+    def acquire(self) -> RecoveryLockLeasePort:
+        if not self._lock.acquire(blocking=False):
+            raise PermissionError("recovery_already_running")
+        return _InProcessRecoveryLease(self._lock)
+
+
+class _InProcessRecoveryLease:
+    def __init__(self, lock: threading.Lock) -> None:
+        self._lock = lock
+        self._released = False
+
+    def release(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        self._lock.release()
 
 
 class MacOSEmptyInstallDetector:
@@ -481,9 +550,13 @@ class RecoveryIntegrityVerifier:
         *,
         database_opener: Callable[[Path, bytes], Any],
         engine_factory: Callable[[Path, bytes], Any],
+        webauthn_verifier: WebAuthnCeremonyVerifier | None = None,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
         self._database_opener = database_opener
         self._engine_factory = engine_factory
+        self._webauthn_verifier = webauthn_verifier or _default_recovery_webauthn_verifier()
+        self._clock = clock or _utc_now
 
     async def verify_database_keys_segments(self, temp: object) -> None:
         if type(temp) is not KeychainStagedRestore:
@@ -506,6 +579,12 @@ class RecoveryIntegrityVerifier:
             if integrity:
                 raise PermissionError("restore_database_integrity")
             self._verify_record_root_commitments(database, bundle)
+            _prepare_restored_webauthn_challenge(
+                database,
+                temp,
+                verifier=self._webauthn_verifier,
+                now=self._clock(),
+            )
         finally:
             database.close()
         self._verify_audit_chain(temp.database_snapshot, bundle)
@@ -556,8 +635,12 @@ class RestoredOwnerFactorVerifier:
         self,
         *,
         database_opener: Callable[[Path, bytes], Any],
+        webauthn_verifier: WebAuthnCeremonyVerifier | None = None,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
         self._database_opener = database_opener
+        self._webauthn_verifier = webauthn_verifier or _default_recovery_webauthn_verifier()
+        self._clock = clock or _utc_now
 
     async def verify_restored(self, factor: object, temp: object) -> bool:
         if type(temp) is not KeychainStagedRestore:
@@ -568,7 +651,13 @@ class RestoredOwnerFactorVerifier:
         )
         try:
             if type(factor) is RestoredPasskey:
-                return _verify_restored_passkey(database, factor)
+                return _verify_restored_passkey(
+                    database,
+                    factor,
+                    temp,
+                    verifier=self._webauthn_verifier,
+                    now=self._clock(),
+                )
             if type(factor) is RestoredPinAndCode:
                 return _verify_restored_pin_code(
                     database,
@@ -618,6 +707,12 @@ class KeychainRestoreSwitcher:
             staging_database = self._copy_database_to_staging(temp.database_snapshot)
             self._write_journal(
                 phase="database_staged",
+                temp=temp,
+                staging_database=staging_database,
+                imported=imported,
+            )
+            self._write_journal(
+                phase="database_publishing",
                 temp=temp,
                 staging_database=staging_database,
                 imported=imported,
@@ -691,16 +786,10 @@ class KeychainRestoreSwitcher:
             return
         errors: list[BaseException] = []
         for secret in temp.staged_secrets:
-            for target in (
-                (secret.staging_service, secret.staging_account),
-                (secret.target_service, secret.target_account),
-            ):
-                try:
-                    self._secrets.delete(*target)
-                except BaseException as error:
-                    errors.append(error)
-        with suppress(OSError):
-            self._database_path.unlink()
+            try:
+                self._secrets.delete(secret.staging_service, secret.staging_account)
+            except BaseException as error:
+                errors.append(error)
         if errors:
             raise RuntimeError(_error_code(errors[0])) from errors[0]
 
@@ -708,14 +797,32 @@ class KeychainRestoreSwitcher:
         journal = self._read_journal()
         if journal is None:
             return
+        phase = _journal_phase(journal)
+        database_path = _journal_path(journal, "database_path")
+        if database_path != self._database_path:
+            raise PermissionError("restore_journal_invalid")
+        journal_hmac_key = _journal_hmac_key(journal, self._secrets)
+        owned_imports: list[tuple[str, str]] = []
+        for service, account, owner_hmac_b64 in _journal_imported_secrets(journal):
+            if _journal_secret_owned(
+                self._secrets,
+                service,
+                account,
+                owner_hmac_b64,
+                journal_hmac_key,
+            ):
+                owned_imports.append((service, account))
         errors: list[BaseException] = []
-        for service, account in _journal_imported_secrets(journal):
+        for service, account in owned_imports:
             try:
                 self._secrets.delete(service, account)
             except BaseException as error:
                 errors.append(error)
-        database_path = _journal_path(journal, "database_path")
-        if database_path == self._database_path:
+        if _journal_database_owned_for_phase(
+            phase=phase,
+            database_path=database_path,
+            journal=journal,
+        ):
             try:
                 database_path.unlink()
             except FileNotFoundError:
@@ -724,6 +831,7 @@ class KeychainRestoreSwitcher:
                 errors.append(error)
         staging_database = _journal_path(journal, "staging_database")
         if staging_database is not None:
+            _require_staging_database_path(staging_database, self._database_path.parent)
             try:
                 staging_database.unlink()
             except FileNotFoundError:
@@ -778,11 +886,32 @@ class KeychainRestoreSwitcher:
         imported: Sequence[tuple[str, str]],
     ) -> None:
         _require_text(phase, "owner recovery journal phase")
+        if phase not in _RECOVERY_JOURNAL_PHASES:
+            raise PermissionError("restore_journal_invalid")
         ensure_private_directory(self._journal_path.parent)
+        hmac_key_id, hmac_key = _restore_webauthn_hmac_material(temp)
         payload = {
+            "archive_id": temp.verified.manifest.archive_id,
             "database_path": str(self._database_path),
-            "imported_secrets": [[service, account] for service, account in imported],
+            "database_identity": _file_identity(self._database_path),
+            "imported_secrets": [
+                [
+                    service,
+                    account,
+                    _journal_secret_owner_hmac(
+                        service,
+                        account,
+                        _require_secret(self._secrets, service, account),
+                        hmac_key,
+                    ),
+                ]
+                for service, account in imported
+            ],
+            "journal_hmac_key_id": hmac_key_id,
+            "manifest_sha256": temp.verified.manifest.manifest_sha256,
             "phase": phase,
+            "restore_id": temp.restore_id,
+            "schema_version": _RECOVERY_JOURNAL_SCHEMA,
             "staged_secrets": [
                 [
                     secret.staging_service,
@@ -793,7 +922,11 @@ class KeychainRestoreSwitcher:
                 for secret in temp.staged_secrets
             ],
             "staging_database": None if staging_database is None else str(staging_database),
+            "staging_database_identity": None
+            if staging_database is None
+            else _file_identity(staging_database),
         }
+        payload["journal_hmac_b64"] = _journal_hmac_b64(payload, hmac_key)
         raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         temporary = self._journal_path.with_name(f".{self._journal_path.name}.{uuid4().hex}.tmp")
         descriptor = os.open(
@@ -822,6 +955,7 @@ class KeychainRestoreSwitcher:
             raise PermissionError("restore_journal_invalid") from error
         if type(parsed) is not dict:
             raise PermissionError("restore_journal_invalid")
+        _verify_journal_hmac(parsed, self._secrets)
         return parsed
 
     def _delete_journal(self) -> None:
@@ -863,6 +997,7 @@ class RecoveryBootstrap:
         factor_verifier: RestoredFactorVerifierPort,
         switcher: RestoreSwitcherPort,
         state_recorder: OwnerRecoveryStateRecorderPort | None = None,
+        recovery_lock: RecoveryLockPort | None = None,
     ) -> None:
         self._install = install
         self._requests = RecoveryRequestVerifier(presence_verifier, archive_labels)
@@ -872,17 +1007,26 @@ class RecoveryBootstrap:
         self._factor_verifier = factor_verifier
         self._switcher = switcher
         self._states = state_recorder or _NoopOwnerRecoveryStateRecorder()
+        self._recovery_lock = recovery_lock or _InProcessRecoveryLock()
 
     async def stage(self, request: RecoveryRequest) -> StagedRestore:
         temp: object | None = None
+        lease: RecoveryLockLeasePort | None = None
         try:
+            lease = self._recovery_lock.acquire()
             self._install.require_empty()
             await self._requests.require_exact(request)
             verified = self._reader.verify(request.archive, request.recovery_private_key)
             temp = await self._stager.decrypt_private(verified)
             await self._integrity.verify_database_keys_segments(temp)
             await self._states.record(OwnerRecoveryState(phase="staged"))
-            return StagedRestore(temp, self._factor_verifier, self._switcher, self._states)
+            return StagedRestore(
+                temp,
+                self._factor_verifier,
+                self._switcher,
+                self._states,
+                recovery_lock_lease=lease,
+            )
         except BaseException as error:
             if temp is not None:
                 await _rollback_preserving(
@@ -891,6 +1035,8 @@ class RecoveryBootstrap:
                     states=self._states,
                     primary=error,
                 )
+            if lease is not None:
+                lease.release()
             raise
 
 
@@ -901,42 +1047,48 @@ class StagedRestore:
         factor_verifier: RestoredFactorVerifierPort,
         switcher: RestoreSwitcherPort,
         states: OwnerRecoveryStateRecorderPort | None = None,
+        recovery_lock_lease: RecoveryLockLeasePort | None = None,
     ) -> None:
         self._temp = temp
         self._factor_verifier = factor_verifier
         self._switcher = switcher
         self._states = states or _NoopOwnerRecoveryStateRecorder()
+        self._recovery_lock_lease = recovery_lock_lease
 
     async def activate(self, factor: object) -> RestoreReceipt:
-        if not await self._factor_verifier.verify_restored(factor, self._temp):
-            error = PermissionError("restored_owner_factor")
-            await _rollback_preserving(
-                switcher=self._switcher,
-                temp=self._temp,
-                states=self._states,
-                primary=error,
-            )
-            raise error
         try:
-            receipt = await self._switcher.atomic_import_without_provider_or_tls(self._temp)
-            if type(receipt) is not RestoreReceipt:
-                raise TypeError("restore receipt must be exact")
-            if (
-                receipt.provider_credentials_restored
-                or receipt.tls_credentials_restored
-                or not receipt.database_restored
-            ):
-                raise PermissionError("restore_imported_prohibited_credentials")
-            await self._states.record(OwnerRecoveryState(phase="activated"))
-            return receipt
-        except BaseException as error:
-            await _rollback_preserving(
-                switcher=self._switcher,
-                temp=self._temp,
-                states=self._states,
-                primary=error,
-            )
-            raise
+            if not await self._factor_verifier.verify_restored(factor, self._temp):
+                error = PermissionError("restored_owner_factor")
+                await _rollback_preserving(
+                    switcher=self._switcher,
+                    temp=self._temp,
+                    states=self._states,
+                    primary=error,
+                )
+                raise error
+            try:
+                receipt = await self._switcher.atomic_import_without_provider_or_tls(self._temp)
+                if type(receipt) is not RestoreReceipt:
+                    raise TypeError("restore receipt must be exact")
+                if (
+                    receipt.provider_credentials_restored
+                    or receipt.tls_credentials_restored
+                    or not receipt.database_restored
+                ):
+                    raise PermissionError("restore_imported_prohibited_credentials")
+                await self._states.record(OwnerRecoveryState(phase="activated"))
+                return receipt
+            except BaseException as error:
+                await _rollback_preserving(
+                    switcher=self._switcher,
+                    temp=self._temp,
+                    states=self._states,
+                    primary=error,
+                )
+                raise
+        finally:
+            if self._recovery_lock_lease is not None:
+                self._recovery_lock_lease.release()
 
 
 async def _rollback_preserving(
@@ -1059,6 +1211,106 @@ def _record_root_commitment_hmac(name: str, key_id: str, key: bytes) -> str:
     return base64.b64encode(hmac.new(key, payload, hashlib.sha256).digest()).decode("ascii")
 
 
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _default_recovery_webauthn_verifier() -> WebAuthnCeremonyVerifier:
+    return WebAuthnCeremonyVerifier(
+        WebAuthnRelyingParty(
+            rp_id=_RECOVERY_WEBAUTHN_RP_ID,
+            origin=_RECOVERY_WEBAUTHN_ORIGIN,
+            rp_name=_RECOVERY_WEBAUTHN_OPTIONS_RP_NAME,
+        )
+    )
+
+
+def _prepare_restored_webauthn_challenge(
+    database: Any,
+    temp: KeychainStagedRestore,
+    *,
+    verifier: WebAuthnCeremonyVerifier,
+    now: datetime,
+) -> None:
+    if not (
+        _sqlite_table_exists(database, "webauthn_credentials")
+        and _sqlite_table_exists(database, "webauthn_challenges")
+    ):
+        return
+    existing = database.execute(
+        "SELECT 1 FROM webauthn_challenges WHERE id=?",
+        (temp.restore_id,),
+    ).fetchone()
+    if existing is not None:
+        return
+    credential_rows = database.execute(
+        "SELECT household_id,subject_id,credential_id_bytes,rp_id,origin,owner_generation,"
+        "profile_version FROM webauthn_credentials "
+        "WHERE capability='owner_admin' AND revoked_at IS NULL AND rp_id=? AND origin=? "
+        "ORDER BY created_at,id LIMIT 32",
+        (_RECOVERY_WEBAUTHN_RP_ID, _RECOVERY_WEBAUTHN_ORIGIN),
+    ).fetchall()
+    if not credential_rows:
+        return
+    household_id, subject_id, _, rp_id, origin, owner_generation, profile_version = credential_rows[
+        0
+    ]
+    allow_credentials = tuple(_db_blob(row[2], "webauthn credential id") for row in credential_rows)
+    options = verifier.authentication_options(
+        challenge=temp.restored_passkey_challenge,
+        allow_credential_ids=allow_credentials,
+    )
+    binding_json = _restore_webauthn_binding_json(temp)
+    hmac_key_id, hmac_key = _restore_webauthn_hmac_material(temp)
+    binding_hmac = _restore_webauthn_binding_hmac(binding_json, hmac_key)
+    challenge_sha256 = hashlib.sha256(temp.restored_passkey_challenge).digest()
+    snapshot_hmac = _restore_webauthn_snapshot_hmac(
+        challenge=temp.restored_passkey_challenge,
+        binding_json=binding_json,
+        binding_hmac=binding_hmac,
+        key=hmac_key,
+    )
+    database.execute(
+        "INSERT INTO webauthn_challenges "
+        "(id,purpose,challenge_bytes,challenge_sha256,public_key_options_json,binding_json,"
+        "binding_hmac_key_id,binding_hmac,snapshot_hmac_key_id,snapshot_hmac,household_id,"
+        "subject_id,credential_id,prepared_mutation_id,auth_grant_id,admin_session_id,"
+        "idempotency_key,access_mode,rp_id,origin,capability,owner_generation,profile_version,"
+        "session_version,issued_at,expires_at,consumed_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            temp.restore_id,
+            "restore",
+            temp.restored_passkey_challenge,
+            challenge_sha256,
+            options.public_key_options_json.encode("utf-8"),
+            binding_json,
+            hmac_key_id,
+            binding_hmac,
+            hmac_key_id,
+            snapshot_hmac,
+            _db_text(household_id, "webauthn household"),
+            _db_text(subject_id, "webauthn subject"),
+            None,
+            None,
+            None,
+            None,
+            temp.restore_id,
+            "loopback",
+            _db_text(rp_id, "webauthn rp"),
+            _db_text(origin, "webauthn origin"),
+            "owner_admin",
+            _db_int(owner_generation, "webauthn owner generation"),
+            _db_int(profile_version, "webauthn profile version"),
+            None,
+            utc_storage(now),
+            utc_storage(now + _RECOVERY_WEBAUTHN_CHALLENGE_TTL),
+            None,
+        ),
+    )
+    database.commit()
+
+
 def _verify_restored_pin_code(
     database: Any,
     factor: RestoredPinAndCode,
@@ -1066,54 +1318,343 @@ def _verify_restored_pin_code(
 ) -> bool:
     if not _sqlite_table_exists(database, "owner_recovery_factors"):
         return False
-    row = database.execute(
-        "SELECT salt_b64, pin_hmac_b64, recovery_code_hmac_b64 "
-        "FROM owner_recovery_factors "
-        "WHERE kind='pin_recovery_code' AND recovery_code_used=0 "
-        "ORDER BY credential_id LIMIT 1"
-    ).fetchone()
-    if row is None:
-        return False
-    salt_b64, pin_hmac_b64, recovery_code_hmac_b64 = row
+    database.execute("BEGIN IMMEDIATE")
     try:
+        row = database.execute(
+            "SELECT credential_id, salt_b64, pin_hmac_b64, recovery_code_hmac_b64 "
+            "FROM owner_recovery_factors "
+            "WHERE kind='pin_recovery_code' AND recovery_code_used=0 "
+            "ORDER BY credential_id LIMIT 1"
+        ).fetchone()
+        if row is None:
+            database.rollback()
+            return False
+        credential_id, salt_b64, pin_hmac_b64, recovery_code_hmac_b64 = row
         salt = base64.b64decode(_require_b64_text(salt_b64), validate=True)
         expected_pin = _pin_code_hmac(factor.pin, salt, hmac_key)
         expected_code = _pin_code_hmac(factor.recovery_code, salt, hmac_key)
-        return hmac.compare_digest(
+        verified = hmac.compare_digest(
             expected_pin,
             _require_b64_text(pin_hmac_b64),
         ) and hmac.compare_digest(
             expected_code,
             _require_b64_text(recovery_code_hmac_b64),
         )
+        if not verified:
+            database.rollback()
+            return False
+        changed = database.execute(
+            "UPDATE owner_recovery_factors SET recovery_code_used=1 "
+            "WHERE kind='pin_recovery_code' AND credential_id=? AND recovery_code_used=0",
+            (credential_id,),
+        ).rowcount
+        if changed != 1:
+            database.rollback()
+            return False
+        database.commit()
+        return True
     except (PermissionError, ValueError):
+        with suppress(BaseException):
+            database.rollback()
         return False
 
 
-def _verify_restored_passkey(database: Any, factor: RestoredPasskey) -> bool:
-    if not _sqlite_table_exists(database, "owner_recovery_factors"):
+def _verify_restored_passkey(
+    database: Any,
+    factor: RestoredPasskey,
+    temp: KeychainStagedRestore,
+    *,
+    verifier: WebAuthnCeremonyVerifier,
+    now: datetime,
+) -> bool:
+    if type(factor.assertion) is not PasskeyAssertionApi:
         return False
-    row = database.execute(
-        "SELECT challenge, public_key_b64 "
-        "FROM owner_recovery_factors "
-        "WHERE kind='passkey' AND credential_id=? AND recovery_code_used=0 "
-        "LIMIT 1",
-        (factor.credential_id,),
-    ).fetchone()
-    if row is None:
+    if factor.credential_id != factor.assertion.credential_id_b64:
         return False
-    challenge, public_key_b64 = row
-    if factor.challenge != challenge or not factor.signature_b64:
+    if factor.challenge or factor.signature_b64:
+        return False
+    if not (
+        _sqlite_table_exists(database, "webauthn_credentials")
+        and _sqlite_table_exists(database, "webauthn_challenges")
+    ):
         return False
     try:
-        public_key = ed25519.Ed25519PublicKey.from_public_bytes(
-            base64.b64decode(_require_b64_text(public_key_b64), validate=True)
+        credential_id = _decode_canonical_b64(factor.assertion.credential_id_b64, "credential id")
+        credential_hash = hashlib.sha256(credential_id).digest()
+        challenge_hash = hashlib.sha256(temp.restored_passkey_challenge).digest()
+        database.execute("BEGIN IMMEDIATE")
+        credential_row = database.execute(
+            "SELECT id,household_id,subject_id,credential_id_bytes,public_key_cose,user_handle,"
+            "sign_count,rp_id,origin,owner_generation,profile_version FROM webauthn_credentials "
+            "WHERE credential_id_sha256=? AND capability='owner_admin' AND revoked_at IS NULL "
+            "ORDER BY credential_version DESC LIMIT 1",
+            (credential_hash,),
+        ).fetchone()
+        if credential_row is None:
+            database.rollback()
+            return False
+        (
+            credential_uuid,
+            credential_household,
+            credential_subject,
+            stored_credential_id,
+            public_key_cose,
+            user_handle,
+            current_sign_count,
+            credential_rp_id,
+            credential_origin,
+            credential_owner_generation,
+            credential_profile_version,
+        ) = credential_row
+        stored_credential_id = _db_blob(stored_credential_id, "webauthn credential id")
+        if not hmac.compare_digest(stored_credential_id, credential_id):
+            database.rollback()
+            return False
+        challenge_row = database.execute(
+            "SELECT id,challenge_bytes,binding_json,binding_hmac_key_id,binding_hmac,"
+            "snapshot_hmac_key_id,snapshot_hmac,household_id,subject_id,rp_id,origin,capability,"
+            "owner_generation,profile_version,expires_at,consumed_at FROM webauthn_challenges "
+            "WHERE purpose='restore' AND challenge_sha256=? ORDER BY issued_at DESC LIMIT 1",
+            (challenge_hash,),
+        ).fetchone()
+        if challenge_row is None:
+            database.rollback()
+            return False
+        if not _restored_webauthn_challenge_matches(
+            challenge_row,
+            temp,
+            credential_household=_db_text(credential_household, "webauthn household"),
+            credential_subject=_db_text(credential_subject, "webauthn subject"),
+            credential_rp_id=_db_text(credential_rp_id, "webauthn rp"),
+            credential_origin=_db_text(credential_origin, "webauthn origin"),
+            credential_owner_generation=_db_int(
+                credential_owner_generation,
+                "webauthn owner generation",
+            ),
+            credential_profile_version=_db_int(
+                credential_profile_version,
+                "webauthn profile version",
+            ),
+            now=now,
+        ):
+            database.rollback()
+            return False
+        verified = verifier.verify_assertion(
+            assertion=factor.assertion,
+            expected_challenge=temp.restored_passkey_challenge,
+            credential=StoredWebAuthnCredential(
+                credential_id=stored_credential_id,
+                public_key_cose=_db_blob(public_key_cose, "webauthn public key"),
+                current_sign_count=_db_int(current_sign_count, "webauthn sign count"),
+                user_handle=_db_blob(user_handle, "webauthn user handle"),
+            ),
         )
-        signature = base64.b64decode(_require_b64_text(factor.signature_b64), validate=True)
-        public_key.verify(signature, _passkey_challenge_message(factor.challenge))
+        if not hmac.compare_digest(verified.credential_id, stored_credential_id):
+            database.rollback()
+            return False
+        if not hmac.compare_digest(
+            verified.user_handle or b"",
+            _db_blob(user_handle, "webauthn user handle"),
+        ):
+            database.rollback()
+            return False
+        now_text = utc_storage(now)
+        changed = database.execute(
+            "UPDATE webauthn_challenges SET consumed_at=? "
+            "WHERE id=? AND purpose='restore' AND consumed_at IS NULL AND expires_at>?",
+            (now_text, _db_text(challenge_row[0], "webauthn challenge"), now_text),
+        ).rowcount
+        if changed != 1:
+            database.rollback()
+            return False
+        changed = database.execute(
+            "UPDATE webauthn_credentials SET sign_count=?,last_used_at=? "
+            "WHERE id=? AND sign_count=? AND revoked_at IS NULL",
+            (
+                verified.new_sign_count,
+                now_text,
+                _db_text(credential_uuid, "webauthn credential"),
+                _db_int(current_sign_count, "webauthn sign count"),
+            ),
+        ).rowcount
+        if changed != 1:
+            database.rollback()
+            return False
+        database.commit()
         return True
-    except (InvalidSignature, PermissionError, ValueError):
+    except (
+        PermissionError,
+        ValueError,
+        TypeError,
+        WebAuthnCeremonyRejected,
+        binascii.Error,
+    ):
+        with suppress(BaseException):
+            database.rollback()
         return False
+
+
+def _restored_webauthn_challenge_matches(
+    row: Sequence[object],
+    temp: KeychainStagedRestore,
+    *,
+    credential_household: str,
+    credential_subject: str,
+    credential_rp_id: str,
+    credential_origin: str,
+    credential_owner_generation: int,
+    credential_profile_version: int,
+    now: datetime,
+) -> bool:
+    (
+        challenge_id,
+        challenge_bytes,
+        binding_json,
+        binding_hmac_key_id,
+        binding_hmac,
+        snapshot_hmac_key_id,
+        snapshot_hmac,
+        household_id,
+        subject_id,
+        rp_id,
+        origin,
+        capability,
+        owner_generation,
+        profile_version,
+        expires_at,
+        consumed_at,
+    ) = row
+    try:
+        if _db_text(challenge_id, "webauthn challenge") != temp.restore_id:
+            return False
+        if consumed_at is not None:
+            return False
+        if parse_utc_storage(_db_text(expires_at, "webauthn challenge expiry")) <= now:
+            return False
+        if not hmac.compare_digest(
+            _db_blob(challenge_bytes, "webauthn challenge"),
+            temp.restored_passkey_challenge,
+        ):
+            return False
+        if _db_text(household_id, "webauthn household") != credential_household:
+            return False
+        if _db_text(subject_id, "webauthn subject") != credential_subject:
+            return False
+        if _db_text(rp_id, "webauthn rp") != credential_rp_id:
+            return False
+        if _db_text(origin, "webauthn origin") != credential_origin:
+            return False
+        if _db_text(capability, "webauthn capability") != "owner_admin":
+            return False
+        if _db_int(owner_generation, "webauthn owner generation") != credential_owner_generation:
+            return False
+        if _db_int(profile_version, "webauthn profile version") != credential_profile_version:
+            return False
+        expected_binding = _restore_webauthn_binding_json(temp)
+        actual_binding = _db_blob(binding_json, "webauthn restore binding")
+        if not hmac.compare_digest(actual_binding, expected_binding):
+            return False
+        expected_hmac_key_id, hmac_key = _restore_webauthn_hmac_material(temp)
+        if _db_text(binding_hmac_key_id, "webauthn binding key") != expected_hmac_key_id:
+            return False
+        if _db_text(snapshot_hmac_key_id, "webauthn snapshot key") != expected_hmac_key_id:
+            return False
+        actual_binding_hmac = _db_blob(binding_hmac, "webauthn binding hmac")
+        expected_binding_hmac = _restore_webauthn_binding_hmac(expected_binding, hmac_key)
+        if not hmac.compare_digest(actual_binding_hmac, expected_binding_hmac):
+            return False
+        expected_snapshot_hmac = _restore_webauthn_snapshot_hmac(
+            challenge=temp.restored_passkey_challenge,
+            binding_json=expected_binding,
+            binding_hmac=expected_binding_hmac,
+            key=hmac_key,
+        )
+        return hmac.compare_digest(
+            _db_blob(snapshot_hmac, "webauthn snapshot hmac"),
+            expected_snapshot_hmac,
+        )
+    except (PermissionError, ValueError, TypeError):
+        return False
+
+
+def _restore_webauthn_binding_json(temp: KeychainStagedRestore) -> bytes:
+    payload = {
+        "action": _RECOVERY_WEBAUTHN_ACTION,
+        "archive_id": temp.verified.manifest.archive_id,
+        "database_snapshot": {
+            "bytes": temp.verified.plaintext_bytes,
+            "device": temp.verified.device,
+            "inode": temp.verified.inode,
+            "path": str(temp.database_snapshot),
+            "plaintext_sha256": temp.verified.plaintext_sha256,
+        },
+        "manifest_sha256": temp.verified.manifest.manifest_sha256,
+        "restore_id": temp.restore_id,
+    }
+    return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _restore_webauthn_hmac_material(temp: KeychainStagedRestore) -> tuple[str, bytes]:
+    if not temp.recovery_bundle.audit_hmac_keys:
+        raise PermissionError("restore_webauthn_hmac_key_missing")
+    material = temp.recovery_bundle.audit_hmac_keys[0]
+    _require_exact_material(material.name, material.key_id)
+    return f"{material.name}:{material.key_id}", _require_key_material(
+        material.root_key,
+        "webauthn_hmac",
+    )
+
+
+def _restore_webauthn_binding_hmac(binding_json: bytes, key: bytes) -> bytes:
+    return hmac.new(key, _RECOVERY_HMAC_BINDING_LABEL + binding_json, hashlib.sha256).digest()
+
+
+def _restore_webauthn_snapshot_hmac(
+    *,
+    challenge: bytes,
+    binding_json: bytes,
+    binding_hmac: bytes,
+    key: bytes,
+) -> bytes:
+    payload = (
+        _RECOVERY_HMAC_SNAPSHOT_LABEL
+        + challenge
+        + hashlib.sha256(binding_json).digest()
+        + binding_hmac
+    )
+    return hmac.new(key, payload, hashlib.sha256).digest()
+
+
+def _decode_canonical_b64(value: str, label: str) -> bytes:
+    try:
+        decoded = base64.b64decode(value, validate=True)
+    except (ValueError, binascii.Error) as error:
+        raise PermissionError(f"restore_webauthn_{label.replace(' ', '_')}_invalid") from error
+    if base64.b64encode(decoded).decode("ascii") != value:
+        raise PermissionError(f"restore_webauthn_{label.replace(' ', '_')}_invalid")
+    if not decoded:
+        raise PermissionError(f"restore_webauthn_{label.replace(' ', '_')}_invalid")
+    return decoded
+
+
+def _db_blob(value: object, label: str) -> bytes:
+    if type(value) is bytes and value:
+        return value
+    if type(value) is memoryview and len(value) > 0:
+        return bytes(value)
+    raise PermissionError(f"restore_{label.replace(' ', '_')}_invalid")
+
+
+def _db_text(value: object, label: str) -> str:
+    if type(value) is str and value:
+        return value
+    raise PermissionError(f"restore_{label.replace(' ', '_')}_invalid")
+
+
+def _db_int(value: object, label: str) -> int:
+    if type(value) is int and value >= 0:
+        return value
+    raise PermissionError(f"restore_{label.replace(' ', '_')}_invalid")
 
 
 def _pin_code_hmac(value: str, salt: bytes, hmac_key: bytes) -> str:
@@ -1121,24 +1662,161 @@ def _pin_code_hmac(value: str, salt: bytes, hmac_key: bytes) -> str:
     return base64.b64encode(hmac.new(hmac_key, payload, hashlib.sha256).digest()).decode("ascii")
 
 
-def _passkey_challenge_message(challenge: str) -> bytes:
-    return b"tuntun.restore.passkey.v1:" + challenge.encode("utf-8")
+def _file_identity(path: Path) -> dict[str, object] | None:
+    try:
+        stat_result = Path(path).stat()
+    except FileNotFoundError:
+        return None
+    return {
+        "bytes": stat_result.st_size,
+        "device": stat_result.st_dev,
+        "inode": stat_result.st_ino,
+        "sha256": _file_sha256(path),
+    }
 
 
-def _journal_imported_secrets(journal: Mapping[str, object]) -> tuple[tuple[str, str], ...]:
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        while chunk := handle.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _journal_secret_owner_hmac(
+    service: str,
+    account: str,
+    value: bytes,
+    key: bytes,
+) -> str:
+    payload = (
+        _RECOVERY_JOURNAL_SECRET_LABEL
+        + service.encode("utf-8")
+        + b"\x00"
+        + account.encode("utf-8")
+        + b"\x00"
+        + hashlib.sha256(value).digest()
+    )
+    return base64.b64encode(hmac.new(key, payload, hashlib.sha256).digest()).decode("ascii")
+
+
+def _journal_hmac_b64(payload: Mapping[str, object], key: bytes) -> str:
+    unsigned = dict(payload)
+    unsigned.pop("journal_hmac_b64", None)
+    raw = json.dumps(unsigned, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    digest = hmac.new(key, _RECOVERY_JOURNAL_HMAC_LABEL + raw, hashlib.sha256).digest()
+    return base64.b64encode(digest).decode("ascii")
+
+
+def _verify_journal_hmac(journal: Mapping[str, object], provider: SecretProvider) -> None:
+    if journal.get("schema_version") != _RECOVERY_JOURNAL_SCHEMA:
+        raise PermissionError("restore_journal_invalid")
+    _journal_phase(journal)
+    supplied_hmac = journal.get("journal_hmac_b64")
+    if type(supplied_hmac) is not str or not supplied_hmac:
+        raise PermissionError("restore_journal_invalid")
+    key_id = journal.get("journal_hmac_key_id")
+    if type(key_id) is not str or not key_id:
+        raise PermissionError("restore_journal_invalid")
+    key = _journal_hmac_key(journal, provider)
+    expected = _journal_hmac_b64(journal, key)
+    if not hmac.compare_digest(supplied_hmac, expected):
+        raise PermissionError("restore_journal_invalid")
+
+
+def _journal_hmac_key(journal: Mapping[str, object], provider: SecretProvider) -> bytes:
+    for secret in _journal_staged_secrets(journal):
+        if (secret.target_service, secret.target_account) == SECRET_IDS["audit"]:
+            with suppress(BaseException):
+                return _require_secret(provider, secret.staging_service, secret.staging_account)
+    with suppress(BaseException):
+        return _require_secret(provider, *SECRET_IDS["audit"])
+    raise PermissionError("restore_journal_invalid")
+
+
+def _journal_phase(journal: Mapping[str, object]) -> str:
+    phase = journal.get("phase")
+    if type(phase) is not str or phase not in _RECOVERY_JOURNAL_PHASES:
+        raise PermissionError("restore_journal_invalid")
+    return phase
+
+
+def _journal_secret_owned(
+    provider: SecretProvider,
+    service: str,
+    account: str,
+    owner_hmac_b64: str,
+    key: bytes,
+) -> bool:
+    if not provider.exists(service, account):
+        return False
+    value = _require_secret(provider, service, account)
+    expected = _journal_secret_owner_hmac(service, account, value, key)
+    if not hmac.compare_digest(owner_hmac_b64, expected):
+        raise PermissionError("restore_journal_invalid")
+    return True
+
+
+def _journal_database_owned_for_phase(
+    *,
+    phase: str,
+    database_path: Path | None,
+    journal: Mapping[str, object],
+) -> bool:
+    if database_path is None or not database_path.exists():
+        return False
+    if phase in {
+        "database_restored",
+        "target_secrets_importing",
+        "local_backup_slot_generated",
+        "secrets_imported",
+    }:
+        return _journal_identity_matches(database_path, journal.get("database_identity"))
+    if phase == "database_publishing":
+        return _journal_identity_matches(database_path, journal.get("staging_database_identity"))
+    return False
+
+
+def _journal_identity_matches(path: Path, expected: object) -> bool:
+    if expected is None:
+        return False
+    if type(expected) is not dict:
+        raise PermissionError("restore_journal_invalid")
+    current = _file_identity(path)
+    if current is None:
+        return False
+    required = {"bytes", "device", "inode", "sha256"}
+    if set(expected) != required:
+        raise PermissionError("restore_journal_invalid")
+    return all(current[key] == expected[key] for key in required)
+
+
+def _require_staging_database_path(path: Path, database_parent: Path) -> None:
+    if (
+        path.parent != database_parent
+        or not path.name.startswith(".")
+        or not path.name.endswith(".tmp")
+    ):
+        raise PermissionError("restore_journal_invalid")
+
+
+def _journal_imported_secrets(
+    journal: Mapping[str, object],
+) -> tuple[tuple[str, str, str], ...]:
     raw = journal.get("imported_secrets")
     if type(raw) is not list:
         raise PermissionError("restore_journal_invalid")
-    result: list[tuple[str, str]] = []
+    result: list[tuple[str, str, str]] = []
     for item in raw:
         if (
             type(item) is not list
-            or len(item) != 2
+            or len(item) != 3
             or type(item[0]) is not str
             or type(item[1]) is not str
+            or type(item[2]) is not str
         ):
             raise PermissionError("restore_journal_invalid")
-        result.append((item[0], item[1]))
+        result.append((item[0], item[1], item[2]))
     return tuple(result)
 
 
@@ -1230,7 +1908,7 @@ def _macos_filevault_status() -> str:
 
 def _macos_local_authentication() -> bool:
     try:
-        import LocalAuthentication  # type: ignore[import-not-found]
+        import LocalAuthentication
     except ImportError:
         return False
     context = LocalAuthentication.LAContext.alloc().init()

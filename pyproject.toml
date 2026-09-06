@@ -37,6 +37,10 @@ python_version = "3.12"
 strict = true
 warn_unused_configs = true
 
+[[tool.mypy.overrides]]
+module = ["LocalAuthentication", "Quartz", "Security"]
+ignore_missing_imports = true
+
 [tool.uv.workspace]
 members = [
   "apps/core",
