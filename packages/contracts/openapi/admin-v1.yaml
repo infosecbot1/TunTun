@@ -15971,10 +15971,15 @@ components:
           title: Step Up Grant Id
         capability:
           $ref: '#/components/schemas/tuntun_core.api.auth_dtos.PasskeyRegistrationOptionsRequest/$defs/OwnerCredentialCapability'
+        ceremony_id:
+          format: uuid
+          title: Ceremony Id
+          type: string
       required:
       - idempotency_key
       - step_up_grant_id
       - capability
+      - ceremony_id
       title: PasskeyRegistrationOptionsRequest
       type: object
     tuntun_core.api.auth_dtos.PasskeyRegistrationRequest:

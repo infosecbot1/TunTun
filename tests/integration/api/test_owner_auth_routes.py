@@ -518,7 +518,11 @@ async def test_credential_routes_delegate_after_loopback_dpop_revalidation() -> 
         "POST",
         "/api/v1/credentials/passkeys/registration/options",
         headers=_auth_headers(),
-        json=mutation | {"capability": "owner_admin"},
+        json=mutation
+        | {
+            "capability": "owner_admin",
+            "ceremony_id": "00000000-0000-4000-8000-000000000803",
+        },
     )
     registration_verify = await _client_request(
         app,

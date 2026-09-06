@@ -11,11 +11,13 @@ from uuid import UUID
 
 import cbor2
 import pytest
+import rfc8785
 import sqlalchemy as sa
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 from tuntun_contracts.actions import ActionBinding
 from tuntun_contracts.base import Commitment, canonical_bytes
+from tuntun_contracts.commitments import commit_private
 from tuntun_contracts.policy import AdminSessionPrincipal, AssuranceLevel
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
 from tuntun_core.adapters.sqlcipher.owner_auth_repositories import owner_auth_repository_facades
@@ -60,6 +62,9 @@ _CHANGED_ORIGIN = "https://tuntun.home.arpa:8443"
 _CREDENTIAL_ID = bytes(range(1, 33))
 _BINDING_ROOT = bytes(range(32))
 _BINDING_KEY_ID = "test-passkey-binding"
+_AUTH_CHALLENGE_ID = UUID("00000000-0000-4000-8000-000000009413")
+_REGISTRATION_CREDENTIAL_ID = UUID("00000000-0000-4000-8000-000000009480")
+_REGISTRATION_CEREMONY_ID = UUID("00000000-0000-4000-8000-000000009481")
 
 
 class _Clock:
@@ -252,7 +257,32 @@ def _credential_binding(
     action_name: str = "credential.passkey.add",
     resource_id: UUID | None = None,
     session_id: UUID | None = None,
+    capability: str = "owner_admin",
+    ceremony_id: UUID = _REGISTRATION_CEREMONY_ID,
+    committed_credential_id: UUID | None = None,
 ) -> ActionBinding:
+    if action_name == "credential.passkey.add":
+        resource_id = _REGISTRATION_CREDENTIAL_ID if resource_id is None else resource_id
+        parameter_commitment = commit_private(
+            _BINDING_ROOT,
+            _BINDING_KEY_ID,
+            "action.parameters",
+            rfc8785.dumps(
+                {
+                    "capability": capability,
+                    "ceremony_id": str(ceremony_id),
+                    "credential_id": str(
+                        resource_id if committed_credential_id is None else committed_credential_id
+                    ),
+                }
+            ),
+        )
+    else:
+        parameter_commitment = Commitment(
+            algorithm="HMAC-SHA-256",
+            key_id="test-credential-commitment",
+            value_b64=_b64(b"c" * 32),
+        )
     return ActionBinding(
         household_id=principal.household_id,
         proposal_id=_uuid(9411),
@@ -261,11 +291,7 @@ def _credential_binding(
         action_name=action_name,
         resource_type="credential",
         resource_id=resource_id,
-        parameter_commitment=Commitment(
-            algorithm="HMAC-SHA-256",
-            key_id="test-credential-commitment",
-            value_b64=_b64(b"c" * 32),
-        ),
+        parameter_commitment=parameter_commitment,
         policy_version="phase1-owner-admin",
         session_id=principal.admin_session_id if session_id is None else session_id,
         subject_id=principal.subject_id,
@@ -313,6 +339,7 @@ def _seed_admin_session_and_grant(
     grant_id: UUID,
     consumed: bool = False,
     expired: bool = False,
+    challenge_id: UUID = _AUTH_CHALLENGE_ID,
 ) -> None:
     now_text = utc_storage(_NOW)
     expires_at = _NOW - timedelta(seconds=1) if expired else _NOW + timedelta(seconds=120)
@@ -323,7 +350,7 @@ def _seed_admin_session_and_grant(
             "binding_hmac,requested_assurance,factor,state,issued_at,expires_at,verified_at) "
             "VALUES (?,?,?,NULL,?,?,?,?,?,?,?,?,?)",
             (
-                str(_uuid(9413)),
+                str(challenge_id),
                 str(principal.household_id),
                 str(principal.subject_id),
                 canonical_bytes(binding),
@@ -344,7 +371,7 @@ def _seed_admin_session_and_grant(
             "issued_at,expires_at,consumed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 str(grant_id),
-                str(_uuid(9413)),
+                str(challenge_id),
                 str(principal.household_id),
                 str(principal.subject_id),
                 canonical_bytes(binding),
@@ -437,7 +464,7 @@ async def test_subject_revocation_closes_webauthn_credentials_challenges_and_pro
             "credential_id,prepared_mutation_id,auth_grant_id,admin_session_id,"
             "idempotency_key,access_mode,rp_id,origin,capability,owner_generation,"
             "profile_version,session_version,issued_at,expires_at,consumed_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
             (
                 str(challenge_id),
                 "registration",
@@ -451,6 +478,7 @@ async def test_subject_revocation_closes_webauthn_credentials_challenges_and_pro
                 b"s" * 32,
                 str(household_id),
                 str(subject_id),
+                str(_uuid(9403)),
                 str(grant_id),
                 str(principal.admin_session_id),
                 str(binding.idempotency_key),
@@ -1568,6 +1596,7 @@ async def test_passkey_registration_options_consume_action_bound_step_up_grant_o
         idempotency_key=idempotency_key,
         step_up_grant_id=grant_id,
         capability="owner_admin",
+        ceremony_id=_REGISTRATION_CEREMONY_ID,
     )
     context = OwnerRequestContext(principal=principal)
     try:
@@ -1613,6 +1642,273 @@ async def test_passkey_registration_options_consume_action_bound_step_up_grant_o
                     ),
                 ),
                 context,
+            )
+    finally:
+        await factory.aclose()
+
+
+async def test_passkey_registration_uses_contract_reserved_credential_and_ceremony_ids(
+    migrated_database: Any,
+) -> None:
+    current_private_key = ec.generate_private_key(ec.SECP256R1())
+    household_id, subject_id = _seed_owner_and_passkey(
+        migrated_database.engine,
+        current_private_key,
+    )
+    principal = _principal(household_id, subject_id)
+    idempotency_key = _uuid(9483)
+    grant_id = _uuid(9484)
+    binding = _credential_binding(
+        principal,
+        idempotency_key=idempotency_key,
+        resource_id=_REGISTRATION_CREDENTIAL_ID,
+        ceremony_id=_REGISTRATION_CEREMONY_ID,
+    )
+    _seed_admin_session_and_grant(
+        migrated_database.engine,
+        principal,
+        binding,
+        grant_id=grant_id,
+    )
+    factory = AsyncUnitOfWorkFactory(
+        migrated_database.engine,
+        owner_auth_repository_facades(),
+    )
+    service = _owner_service(factory, None)
+    context = OwnerRequestContext(principal=principal)
+    try:
+        options = await service.create_passkey_registration_options(
+            PasskeyRegistrationOptionsRequest(
+                idempotency_key=idempotency_key,
+                step_up_grant_id=grant_id,
+                capability="owner_admin",
+                ceremony_id=_REGISTRATION_CEREMONY_ID,
+            ),
+            context,
+        )
+        payload = json.loads(base64.b64decode(options.public_key_options_json_b64))
+        challenge = _unb64url(str(payload["challenge"]))
+        new_private_key = ec.generate_private_key(ec.SECP256R1())
+        view = await service.verify_passkey_registration(
+            PasskeyRegistrationRequest(
+                idempotency_key=idempotency_key,
+                step_up_grant_id=grant_id,
+                attestation=_registration_attestation(
+                    private_key=new_private_key,
+                    challenge=challenge,
+                    credential_id=b"contract-reserved-registration",
+                ),
+            ),
+            context,
+        )
+
+        assert view.credential_id == _REGISTRATION_CREDENTIAL_ID
+        with migrated_database.engine.connect() as connection:
+            challenge_row = connection.exec_driver_sql(
+                "SELECT id,credential_id,binding_json FROM webauthn_challenges "
+                "WHERE purpose='registration'",
+            ).one()
+            credential_row = connection.exec_driver_sql(
+                "SELECT id,capability FROM webauthn_credentials WHERE id=?",
+                (str(_REGISTRATION_CREDENTIAL_ID),),
+            ).one()
+        assert challenge_row[0] == str(_REGISTRATION_CEREMONY_ID)
+        assert challenge_row[1] == str(_REGISTRATION_CREDENTIAL_ID)
+        assert challenge_row[2] == canonical_bytes(binding)
+        assert tuple(credential_row) == (str(_REGISTRATION_CREDENTIAL_ID), "owner_admin")
+    finally:
+        await factory.aclose()
+
+
+@pytest.mark.parametrize(
+    (
+        "binding_capability",
+        "binding_ceremony_id",
+        "committed_credential_id",
+        "request_capability",
+        "request_ceremony_id",
+    ),
+    (
+        (
+            "owner_admin",
+            _REGISTRATION_CEREMONY_ID,
+            _REGISTRATION_CREDENTIAL_ID,
+            "profile_persona",
+            _REGISTRATION_CEREMONY_ID,
+        ),
+        (
+            "owner_admin",
+            _REGISTRATION_CEREMONY_ID,
+            _uuid(9485),
+            "owner_admin",
+            _REGISTRATION_CEREMONY_ID,
+        ),
+        (
+            "owner_admin",
+            _REGISTRATION_CEREMONY_ID,
+            _REGISTRATION_CREDENTIAL_ID,
+            "owner_admin",
+            _uuid(9486),
+        ),
+    ),
+    ids=("capability-swap", "credential-id-swap", "ceremony-id-swap"),
+)
+async def test_passkey_registration_rejects_contract_parameter_swaps_without_consuming_grant(
+    migrated_database: Any,
+    binding_capability: str,
+    binding_ceremony_id: UUID,
+    committed_credential_id: UUID,
+    request_capability: str,
+    request_ceremony_id: UUID,
+) -> None:
+    current_private_key = ec.generate_private_key(ec.SECP256R1())
+    household_id, subject_id = _seed_owner_and_passkey(
+        migrated_database.engine,
+        current_private_key,
+    )
+    principal = _principal(household_id, subject_id)
+    idempotency_key = _uuid(9487)
+    grant_id = _uuid(9488)
+    binding = _credential_binding(
+        principal,
+        idempotency_key=idempotency_key,
+        resource_id=_REGISTRATION_CREDENTIAL_ID,
+        capability=binding_capability,
+        ceremony_id=binding_ceremony_id,
+        committed_credential_id=committed_credential_id,
+    )
+    _seed_admin_session_and_grant(
+        migrated_database.engine,
+        principal,
+        binding,
+        grant_id=grant_id,
+    )
+    factory = AsyncUnitOfWorkFactory(
+        migrated_database.engine,
+        owner_auth_repository_facades(),
+    )
+    service = _owner_service(factory, None)
+    try:
+        with pytest.raises(
+            PermissionError,
+            match="passkey_registration_action_binding_mismatch",
+        ):
+            await service.create_passkey_registration_options(
+                PasskeyRegistrationOptionsRequest(
+                    idempotency_key=idempotency_key,
+                    step_up_grant_id=grant_id,
+                    capability=cast(Any, request_capability),
+                    ceremony_id=request_ceremony_id,
+                ),
+                OwnerRequestContext(principal=principal),
+            )
+        with migrated_database.engine.connect() as connection:
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT consumed_at FROM authentication_grants WHERE id=?",
+                    (str(grant_id),),
+                ).scalar_one()
+                is None
+            )
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT count(*) FROM webauthn_challenges WHERE purpose='registration'",
+                ).scalar_one()
+                == 0
+            )
+    finally:
+        await factory.aclose()
+
+
+@pytest.mark.parametrize(
+    ("second_ceremony_id", "reason"),
+    (
+        (_REGISTRATION_CEREMONY_ID, "webauthn_registration_ceremony_replayed"),
+        (_uuid(9495), "webauthn_registration_credential_reserved"),
+    ),
+    ids=("ceremony-replay", "credential-reservation-swap"),
+)
+async def test_passkey_registration_rejects_reserved_ids_before_grant_consumption(
+    migrated_database: Any,
+    second_ceremony_id: UUID,
+    reason: str,
+) -> None:
+    current_private_key = ec.generate_private_key(ec.SECP256R1())
+    household_id, subject_id = _seed_owner_and_passkey(
+        migrated_database.engine,
+        current_private_key,
+    )
+    principal = _principal(household_id, subject_id)
+    first_idempotency_key = _uuid(9489)
+    second_idempotency_key = _uuid(9490)
+    first_grant_id = _uuid(9491)
+    second_grant_id = _uuid(9492)
+    for idempotency_key, grant_id, challenge_id, ceremony_id in (
+        (
+            first_idempotency_key,
+            first_grant_id,
+            _uuid(9493),
+            _REGISTRATION_CEREMONY_ID,
+        ),
+        (second_idempotency_key, second_grant_id, _uuid(9494), second_ceremony_id),
+    ):
+        _seed_admin_session_and_grant(
+            migrated_database.engine,
+            principal,
+            _credential_binding(
+                principal,
+                idempotency_key=idempotency_key,
+                resource_id=_REGISTRATION_CREDENTIAL_ID,
+                ceremony_id=ceremony_id,
+            ),
+            grant_id=grant_id,
+            challenge_id=challenge_id,
+        )
+    factory = AsyncUnitOfWorkFactory(
+        migrated_database.engine,
+        owner_auth_repository_facades(),
+    )
+    service = _owner_service(factory, None)
+    context = OwnerRequestContext(principal=principal)
+    try:
+        await service.create_passkey_registration_options(
+            PasskeyRegistrationOptionsRequest(
+                idempotency_key=first_idempotency_key,
+                step_up_grant_id=first_grant_id,
+                capability="owner_admin",
+                ceremony_id=_REGISTRATION_CEREMONY_ID,
+            ),
+            context,
+        )
+        with pytest.raises(
+            PermissionError,
+            match=reason,
+        ):
+            await service.create_passkey_registration_options(
+                PasskeyRegistrationOptionsRequest(
+                    idempotency_key=second_idempotency_key,
+                    step_up_grant_id=second_grant_id,
+                    capability="owner_admin",
+                    ceremony_id=second_ceremony_id,
+                ),
+                context,
+            )
+
+        with migrated_database.engine.connect() as connection:
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT consumed_at FROM authentication_grants WHERE id=?",
+                    (str(second_grant_id),),
+                ).scalar_one()
+                is None
+            )
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT count(*) FROM webauthn_challenges "
+                    "WHERE id=? AND purpose='registration'",
+                    (str(_REGISTRATION_CEREMONY_ID),),
+                ).scalar_one()
+                == 1
             )
     finally:
         await factory.aclose()
@@ -1666,6 +1962,7 @@ async def test_passkey_registration_verify_rejects_other_admin_session(
                 idempotency_key=idempotency_key,
                 step_up_grant_id=grant_id,
                 capability="owner_admin",
+                ceremony_id=_REGISTRATION_CEREMONY_ID,
             ),
             OwnerRequestContext(principal=principal),
         )
@@ -1734,6 +2031,7 @@ async def test_passkey_registration_options_reject_mismatched_step_up_grant_bind
                     idempotency_key=idempotency_key,
                     step_up_grant_id=grant_id,
                     capability="owner_admin",
+                    ceremony_id=_REGISTRATION_CEREMONY_ID,
                 ),
                 OwnerRequestContext(principal=principal),
             )
@@ -1806,6 +2104,7 @@ async def test_passkey_registration_options_rechecks_limit_before_consuming_gran
                     idempotency_key=idempotency_key,
                     step_up_grant_id=grant_id,
                     capability="owner_admin",
+                    ceremony_id=_REGISTRATION_CEREMONY_ID,
                 ),
                 OwnerRequestContext(principal=principal),
             )
@@ -1879,6 +2178,7 @@ async def test_passkey_registration_verify_rechecks_limit_before_final_insert(
                 idempotency_key=idempotency_key,
                 step_up_grant_id=grant_id,
                 capability="owner_admin",
+                ceremony_id=_REGISTRATION_CEREMONY_ID,
             ),
             context,
         )

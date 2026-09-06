@@ -100,7 +100,7 @@ def upgrade() -> None:
         sa.Column("snapshot_hmac", sa.LargeBinary(32), nullable=False),
         sa.Column("household_id", sa.String(36), sa.ForeignKey("households.id"), nullable=False),
         sa.Column("subject_id", sa.String(36), sa.ForeignKey("subjects.id")),
-        sa.Column("credential_id", sa.String(36), sa.ForeignKey("webauthn_credentials.id")),
+        sa.Column("credential_id", sa.String(36)),
         sa.Column("prepared_mutation_id", sa.String(36), sa.ForeignKey("prepared_mutations.id")),
         sa.Column("auth_grant_id", sa.String(36), sa.ForeignKey("authentication_grants.id")),
         sa.Column("admin_session_id", sa.String(36), sa.ForeignKey("admin_sessions.id")),
@@ -157,7 +157,7 @@ def upgrade() -> None:
             "AND prepared_mutation_id IS NULL AND auth_grant_id IS NULL "
             "AND admin_session_id IS NULL AND idempotency_key IS NULL "
             "AND capability='owner_admin' AND session_version IS NULL) OR "
-            "(purpose='registration' AND subject_id IS NOT NULL AND credential_id IS NULL "
+            "(purpose='registration' AND subject_id IS NOT NULL AND credential_id IS NOT NULL "
             "AND prepared_mutation_id IS NULL AND auth_grant_id IS NOT NULL "
             "AND admin_session_id IS NOT NULL AND idempotency_key IS NOT NULL "
             "AND capability IS NOT NULL AND session_version IS NOT NULL) OR "
@@ -168,6 +168,7 @@ def upgrade() -> None:
             name="ck_webauthn_challenge_purpose_binding",
         ),
         sa.UniqueConstraint("purpose", "challenge_sha256", name="uq_webauthn_challenge_hash"),
+        sa.UniqueConstraint("credential_id", name="uq_webauthn_challenge_credential_reservation"),
     )
     op.create_index(
         "ix_webauthn_challenges_expiry",

@@ -48,6 +48,7 @@ from tuntun_core.api.owner_auth import (
     LoopbackProofVerification,
     OwnerRequestContext,
 )
+from tuntun_core.services.actions.parameter_binding import ActionParameterBindingVerifier
 from tuntun_core.services.auth.dpop import LoopbackDpopRejected, LoopbackDpopVerifier
 from tuntun_core.services.auth.local import LocalAuthenticationService
 from tuntun_core.services.auth.persistence import (
@@ -144,6 +145,7 @@ class ProductionOwnerPasskeyAuthService:
         self._local_authentication = local_authentication
         self._binding_root = binding_root
         self._binding_key_id = binding_key_id
+        self._parameters = ActionParameterBindingVerifier(binding_root, key_id=binding_key_id)
 
     async def _create_login_passkey_options(
         self,
@@ -662,6 +664,12 @@ class ProductionOwnerPasskeyAuthService:
             action_name="credential.passkey.add",
             now=now,
         )
+        reserved_credential_id = self._require_passkey_add_binding(
+            binding,
+            context=context,
+            capability=request.capability,
+            ceremony_id=request.ceremony_id,
+        )
         user_handle = _user_handle(context.principal)
         challenge = secrets.token_bytes(32)
         options = self._verifier.registration_options(
@@ -672,7 +680,7 @@ class ProductionOwnerPasskeyAuthService:
             exclude_credential_ids=tuple(credential.credential_id_bytes for credential in existing),
         )
         record = WebAuthnChallengeRecord(
-            id=uuid4(),
+            id=request.ceremony_id,
             purpose="registration",
             challenge_bytes=challenge,
             challenge_sha256=hashlib.sha256(challenge).digest(),
@@ -684,7 +692,7 @@ class ProductionOwnerPasskeyAuthService:
             snapshot_hmac=b"\0" * 32,
             household_id=context.principal.household_id,
             subject_id=context.principal.subject_id,
-            credential_id=None,
+            credential_id=reserved_credential_id,
             prepared_mutation_id=None,
             auth_grant_id=request.step_up_grant_id,
             admin_session_id=context.principal.admin_session_id,
@@ -710,6 +718,13 @@ class ProductionOwnerPasskeyAuthService:
                     now=now,
                 )
             )
+            await uow.run_sync(
+                lambda tx: _require_passkey_registration_reservation_available(
+                    tx,
+                    ceremony_id=request.ceremony_id,
+                    credential_id=reserved_credential_id,
+                )
+            )
             current_count = await uow.webauthn_credentials.active_count_for_subject_in_uow(
                 context.principal.household_id,
                 context.principal.subject_id,
@@ -724,7 +739,7 @@ class ProductionOwnerPasskeyAuthService:
                     context=context,
                     idempotency_key=request.idempotency_key,
                     action_name="credential.passkey.add",
-                    resource_id=None,
+                    resource_id=reserved_credential_id,
                     binding_root=self._binding_root,
                     binding_key_id=self._binding_key_id,
                     now=now,
@@ -758,16 +773,22 @@ class ProductionOwnerPasskeyAuthService:
                 now=now,
             )
             await uow.rollback()
-        if self._require_challenge_integrity(challenge_record) is None:
+        binding = self._require_challenge_integrity(challenge_record)
+        if binding is None:
             raise PermissionError("webauthn_challenge_snapshot_invalid")
-        self._require_registration_binding(challenge_record, context, request)
+        reserved_credential_id = self._require_registration_binding(
+            challenge_record,
+            binding,
+            context,
+            request,
+        )
         verified = self._verifier.verify_registration(
             attestation=request.attestation,
             expected_challenge=challenge_record.challenge_bytes,
             expected_user_handle=_user_handle(context.principal),
         )
         credential = WebAuthnCredentialRecord(
-            id=uuid4(),
+            id=reserved_credential_id,
             household_id=context.principal.household_id,
             subject_id=context.principal.subject_id,
             capability=cast(Any, challenge_record.capability),
@@ -1070,9 +1091,10 @@ class ProductionOwnerPasskeyAuthService:
     def _require_registration_binding(
         self,
         challenge: WebAuthnChallengeRecord,
+        binding: ActionBinding,
         context: OwnerRequestContext,
         request: PasskeyRegistrationRequest,
-    ) -> None:
+    ) -> UUID:
         if (
             challenge.household_id != context.principal.household_id
             or challenge.subject_id != context.principal.subject_id
@@ -1081,12 +1103,50 @@ class ProductionOwnerPasskeyAuthService:
             or challenge.session_version != context.principal.session_version
             or challenge.admin_session_id != context.principal.admin_session_id
             or challenge.auth_grant_id != request.step_up_grant_id
+            or challenge.credential_id is None
             or request.idempotency_key != challenge.idempotency_key
             or challenge.access_mode != context.principal.access_mode
             or challenge.rp_id != self._rp.rp_id
             or challenge.origin != self._rp.origin
         ):
             raise PermissionError("webauthn_registration_binding_mismatch")
+        credential_id = self._require_passkey_add_binding(
+            binding,
+            context=context,
+            capability=challenge.capability,
+            ceremony_id=challenge.id,
+        )
+        if challenge.credential_id != credential_id:
+            raise PermissionError("webauthn_registration_binding_mismatch")
+        return credential_id
+
+    def _require_passkey_add_binding(
+        self,
+        binding: ActionBinding,
+        *,
+        context: OwnerRequestContext,
+        capability: object,
+        ceremony_id: UUID,
+    ) -> UUID:
+        credential_id = binding.resource_id
+        if capability != "owner_admin" or credential_id is None:
+            raise PermissionError("passkey_registration_action_binding_mismatch")
+        try:
+            self._parameters.require(
+                binding,
+                action_name="credential.passkey.add",
+                resource_type="credential",
+                resource_id=credential_id,
+                actor_id=context.principal.subject_id,
+                parameters={
+                    "capability": capability,
+                    "ceremony_id": str(ceremony_id),
+                    "credential_id": str(credential_id),
+                },
+            )
+        except PermissionError as error:
+            raise PermissionError("passkey_registration_action_binding_mismatch") from error
+        return credential_id
 
     def _require_same_challenge(
         self,
@@ -1146,6 +1206,7 @@ class ProductionOwnerPasskeyAuthService:
                         binding_root=self._binding_root,
                         binding_key_id=self._binding_key_id,
                         now=now,
+                        require_non_null_resource=action_name == "credential.passkey.add",
                     )
                 ),
             )
@@ -1315,6 +1376,35 @@ def _reserve_webauthn_challenge_slot(
         raise PermissionError("webauthn_challenge_quota_state_invalid")
     if len(expiries) >= _MAX_OPEN_WEBAUTHN_CHALLENGES:
         raise PermissionError("webauthn_challenge_quota_exceeded")
+
+
+def _require_passkey_registration_reservation_available(
+    tx: UnitOfWorkProtocol,
+    *,
+    ceremony_id: UUID,
+    credential_id: UUID,
+) -> None:
+    reserved = (
+        tx.exec_driver_sql(
+            "SELECT id,credential_id FROM webauthn_challenges "
+            "WHERE id=? OR credential_id=? LIMIT 1",
+            (str(ceremony_id), str(credential_id)),
+        )
+        .mappings()
+        .one_or_none()
+    )
+    if reserved is not None and str(reserved["id"]) == str(ceremony_id):
+        raise PermissionError("webauthn_registration_ceremony_replayed")
+    if reserved is not None:
+        raise PermissionError("webauthn_registration_credential_reserved")
+    if (
+        tx.exec_driver_sql(
+            "SELECT 1 FROM webauthn_credentials WHERE id=?",
+            (str(credential_id),),
+        ).scalar_one_or_none()
+        is not None
+    ):
+        raise PermissionError("webauthn_registration_credential_reserved")
 
 
 def _current_credential_counts(
@@ -1729,6 +1819,7 @@ def _require_credential_step_up_grant(
     binding_root: bytes,
     binding_key_id: str,
     now: datetime,
+    require_non_null_resource: bool = False,
 ) -> _CredentialStepUpGrant:
     if type(grant_id) is not UUID:
         raise TypeError("auth grant id must be an exact UUID")
@@ -1761,6 +1852,7 @@ def _require_credential_step_up_grant(
         idempotency_key=idempotency_key,
         action_name=action_name,
         resource_id=resource_id,
+        require_non_null_resource=require_non_null_resource,
     )
     return grant
 
@@ -1826,8 +1918,14 @@ def _require_credential_grant_binding(
     idempotency_key: UUID,
     action_name: str,
     resource_id: UUID | None,
+    require_non_null_resource: bool = False,
 ) -> None:
     binding = grant.binding
+    resource_matches = (
+        binding.resource_id is not None
+        if require_non_null_resource
+        else binding.resource_id == resource_id
+    )
     if (
         grant.assurance != "passkey_verified"
         or grant.assurance_source != "passkey"
@@ -1838,7 +1936,7 @@ def _require_credential_grant_binding(
         or binding.idempotency_key != idempotency_key
         or binding.action_name != action_name
         or binding.resource_type != "credential"
-        or binding.resource_id != resource_id
+        or not resource_matches
     ):
         raise PermissionError("auth_grant_binding_mismatch")
 

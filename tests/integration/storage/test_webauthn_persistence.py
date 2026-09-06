@@ -139,6 +139,10 @@ async def test_webauthn_challenge_schema_requires_signed_start_snapshot(
             str(check["name"]): str(check["sqltext"])
             for check in inspector.get_check_constraints("webauthn_challenges")
         }
+        unique_constraints = {
+            str(constraint["name"])
+            for constraint in inspector.get_unique_constraints("webauthn_challenges")
+        }
 
     assert {
         "challenge_bytes",
@@ -158,6 +162,8 @@ async def test_webauthn_challenge_schema_requires_signed_start_snapshot(
     assert (
         "purpose IN ('registration','step_up')" in checks["ck_webauthn_challenge_action_snapshot"]
     )
+    assert "credential_id IS NOT NULL" in checks["ck_webauthn_challenge_purpose_binding"]
+    assert "uq_webauthn_challenge_credential_reservation" in unique_constraints
 
 
 async def test_webauthn_challenges_are_bounded_and_consumed_once(

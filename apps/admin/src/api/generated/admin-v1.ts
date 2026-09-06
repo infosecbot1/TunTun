@@ -8912,6 +8912,11 @@ export interface components {
             /** Step Up Grant Id */
             step_up_grant_id: string | null;
             capability: components["schemas"]["tuntun_core.api.auth_dtos.PasskeyRegistrationOptionsRequest"]["$defs"]["OwnerCredentialCapability"];
+            /**
+             * Ceremony Id
+             * Format: uuid
+             */
+            ceremony_id: string;
             $defs: {
                 /** @enum {string} */
                 OwnerCredentialCapability: "owner_admin" | "adult_self_consent" | "profile_persona";
