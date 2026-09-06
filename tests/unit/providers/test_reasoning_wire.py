@@ -70,6 +70,7 @@ def test_reasoning_wire_body_is_the_exact_detached_openai_payload() -> None:
         ({"max_output_tokens": 0}, "tokens"),
         ({"store": True}, "store"),
         ({"output_schema": []}, "schema"),
+        ({"output_schema_name": "Search-Answer"}, "schema name"),
     ),
 )
 def test_reasoning_wire_rejects_unapproved_or_ambiguous_inputs(
