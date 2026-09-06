@@ -4,7 +4,7 @@ import base64
 import hashlib
 import secrets
 import weakref
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -88,39 +88,11 @@ class VerifiedBootstrapPreflight:
         raise TypeError("VerifiedBootstrapPreflight is native-created only")
 
 
-def _bootstrap_preflight_registry() -> tuple[
-    Callable[
-        [PreflightReport, VerifiedBootstrapApproval, CandidateContext, VerificationSeal],
-        VerifiedBootstrapPreflight,
-    ],
-    Callable[[object], bool],
-]:
-    issued: weakref.WeakSet[VerifiedBootstrapPreflight] = weakref.WeakSet()
-
-    def create(
-        report: PreflightReport,
-        approval: VerifiedBootstrapApproval,
-        candidate: CandidateContext,
-        verification_seal: VerificationSeal,
-    ) -> VerifiedBootstrapPreflight:
-        value = object.__new__(VerifiedBootstrapPreflight)
-        object.__setattr__(value, "report", report)
-        object.__setattr__(value, "approval", approval)
-        object.__setattr__(value, "candidate", candidate)
-        object.__setattr__(value, "verification_seal", verification_seal)
-        object.__setattr__(value, "authority_kind", "one_use_bootstrap")
-        issued.add(value)
-        return value
-
-    def contains(value: object) -> bool:
-        return type(value) is VerifiedBootstrapPreflight and value in issued
-
-    return create, contains
+_ISSUED_BOOTSTRAP_PREFLIGHTS: weakref.WeakSet[VerifiedBootstrapPreflight] = weakref.WeakSet()
 
 
-_create_verified_bootstrap_preflight, _is_issued_bootstrap_preflight = (
-    _bootstrap_preflight_registry()
-)
+def _is_issued_bootstrap_preflight(value: object) -> bool:
+    return type(value) is VerifiedBootstrapPreflight and value in _ISSUED_BOOTSTRAP_PREFLIGHTS
 
 
 class ExternalHardwareBootstrapTargetKeySampler:
@@ -555,12 +527,14 @@ def production_clean_bootstrap_preflight(
         report=report,
         expires_at=envelope.record.valid_until,
     )
-    return _create_verified_bootstrap_preflight(
-        report,
-        approval,
-        candidate,
-        seal,
-    )
+    value = object.__new__(VerifiedBootstrapPreflight)
+    object.__setattr__(value, "report", report)
+    object.__setattr__(value, "approval", approval)
+    object.__setattr__(value, "candidate", candidate)
+    object.__setattr__(value, "verification_seal", seal)
+    object.__setattr__(value, "authority_kind", "one_use_bootstrap")
+    _ISSUED_BOOTSTRAP_PREFLIGHTS.add(value)
+    return value
 
 
 def consume_verified_bootstrap_preflight(

@@ -11,6 +11,7 @@ from .host_approval import Digest
 
 PlatformId = Literal["darwin-arm64", "darwin-x86_64", "linux-x86_64"]
 RuntimePath = Annotated[str, Field(min_length=1, max_length=512)]
+CodeDirectoryHash = Annotated[str, Field(pattern=r"^[0-9a-f]{40}$")]
 CandidateVersion = Literal["0.1.0-beta.1"]
 ReleaseTag = Literal["v0.1.0-beta.1"]
 REQUIRED_NATIVE_MODULES = frozenset(
@@ -148,6 +149,7 @@ class RuntimeFileV1(ContractModel):
     mode: Literal[0o444, 0o555]
     size: Annotated[int, Field(ge=0, le=268_435_456)]
     sha256: Digest
+    darwin_cdhash: CodeDirectoryHash | None = None
 
     @field_validator("path")
     @classmethod
@@ -158,6 +160,8 @@ class RuntimeFileV1(ContractModel):
     def mode_matches_kind(self) -> Self:
         if self.kind == "directory" and self.mode != 0o555:
             raise ValueError("runtime directory mode invalid")
+        if self.kind == "directory" and self.darwin_cdhash is not None:
+            raise ValueError("runtime directory cannot carry a CodeDirectory hash")
         return self
 
 
@@ -231,6 +235,12 @@ class PreflightRuntimeManifestV1(ContractModel):
         for selected in (self.python_executable_path, self.native_spawn_bridge_path):
             if selected not in file_by_path or file_by_path[selected].kind != "regular":
                 raise ValueError("runtime executable path missing from inventory")
+        if self.platform_id.startswith("darwin-"):
+            for selected in (self.python_executable_path, self.native_spawn_bridge_path):
+                if file_by_path[selected].darwin_cdhash is None:
+                    raise ValueError("Darwin runtime executable CodeDirectory hash missing")
+        elif any(item.darwin_cdhash is not None for item in self.files):
+            raise ValueError("non-Darwin runtime cannot carry CodeDirectory hashes")
         for module in self.native_modules:
             if module.path not in file_by_path:
                 raise ValueError("runtime native module missing from files")
@@ -275,6 +285,7 @@ class PreflightSourcePolicyV1(ContractModel):
 
 __all__ = (
     "DARWIN_FIXED_SYSTEM_EXECUTABLES",
+    "CodeDirectoryHash",
     "EXPECTED_PLATFORM_FIXED_SYSTEM_EXECUTABLES",
     "LINUX_FIXED_SYSTEM_EXECUTABLES",
     "LinkedLibraryRecordV1",

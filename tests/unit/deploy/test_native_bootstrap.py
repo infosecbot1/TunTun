@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import os
+import subprocess
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -8,7 +11,7 @@ from tuntun_contracts.host_approval import (
     DarwinTrustedExecutionClosure,
     DarwinTrustedSystemExecutableDigests,
 )
-from tuntun_core.deploy import native_bootstrap
+from tuntun_core.deploy import bootstrap_preflight, native_bootstrap
 from tuntun_core.deploy.bootstrap_preflight import (
     VerifiedBootstrapApproval,
     VerifiedBootstrapPreflight,
@@ -48,6 +51,7 @@ def _context(tmp_path: Path) -> NativeBootstrapContext:
         candidate=_candidate(tmp_path),
         runner=object(),
         claim_dir=tmp_path / "claims",
+        external_owner_authority=object(),
     )
 
 
@@ -189,6 +193,42 @@ def test_caller_created_verified_preflight_wrapper_cannot_be_consumed(
         )
 
 
+def test_module_global_issuers_cannot_forge_consumable_bootstrap_preflight(
+    tmp_path: Path,
+) -> None:
+    seal_issuer = getattr(native_bootstrap, "_create_verification_seal", None)
+    preflight_issuer = getattr(bootstrap_preflight, "_create_verified_bootstrap_preflight", None)
+    if callable(seal_issuer) and callable(preflight_issuer):
+        seal = seal_issuer(
+            candidate_root=tmp_path / "candidate",
+            candidate_version="0.1.0-beta.1",
+            release_tag="v0.1.0-beta.1",
+            candidate_commit="1" * 40,
+            candidate_tree="2" * 40,
+            candidate_manifest_sha256="6" * 64,
+            claim_dir=tmp_path / "claims",
+            source_policy_sha256="3" * 64,
+            preflight_runtime_manifest_sha256="4" * 64,
+            preflight_runtime_tar_sha256="5" * 64,
+            target_id="target:opaque-01",
+            one_use_nonce="nonce:module-global-forged-01",
+            approval_commitment_sha256="7" * 64,
+            report_sha256="8" * 64,
+            expires_at=datetime.now(UTC) + timedelta(minutes=5),
+        )
+        forged = preflight_issuer(_report(), _approval(), _candidate(tmp_path), seal)
+
+        with pytest.raises(RuntimeError, match="^trusted bootstrap unavailable$"):
+            bootstrap_preflight.consume_verified_bootstrap_preflight(
+                forged,
+                installer_id="installer:phase1-task2",
+            )
+        return
+
+    assert not callable(seal_issuer)
+    assert not callable(preflight_issuer)
+
+
 def test_candidate_manifest_requires_beta_identity(tmp_path: Path) -> None:
     candidate = tmp_path / "candidate"
     candidate.mkdir()
@@ -213,9 +253,159 @@ def test_native_bootstrap_source_has_descriptor_handoff_path() -> None:
         "O_NOFOLLOW",
         "release-manifest.json",
         "--native-bootstrap-context-fd",
-        "execvp",
+        "preflight-runtime",
+        "execve",
         "-I",
         "-S",
     ):
         assert token in source
+    assert "execvp" not in source
     assert "return 78;" not in source
+
+
+def test_native_bootstrap_cannot_execute_python_from_ambient_path(tmp_path: Path) -> None:
+    candidate = tmp_path / "candidate"
+    candidate.mkdir()
+    (candidate / "release-manifest.json").write_text("{}")
+    kit = tmp_path / "kit"
+    kit.mkdir()
+    authorization = kit / "authorization.json"
+    owner_trust = kit / "owner-trust.json"
+    owner_presence = kit / "owner-presence.json"
+    for item in (authorization, owner_trust, owner_presence):
+        item.write_text("{}")
+        item.chmod(0o600)
+    fakebin = tmp_path / "fakebin"
+    fakebin.mkdir()
+    sentinel = tmp_path / "ambient-python-ran"
+    fake_python = fakebin / "python3.12"
+    fake_python.write_text(f"#!/bin/sh\ntouch {sentinel}\nexit 0\n")
+    fake_python.chmod(0o755)
+    output = tmp_path / "preflight-bootstrap"
+    subprocess.run(
+        (
+            "cc",
+            "-O2",
+            "-g0",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "native/preflight-bootstrap/main.c",
+            "-o",
+            str(output),
+        ),
+        check=True,
+        capture_output=True,
+    )
+
+    result = subprocess.run(
+        (str(output), str(candidate), str(authorization), str(owner_trust), str(owner_presence)),
+        env={
+            "LANG": "C",
+            "LC_ALL": "C",
+            "PATH": f"{fakebin}{os.pathsep}/usr/bin:/bin:/usr/sbin:/sbin",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode != 0
+    assert not sentinel.exists()
+
+
+def test_descriptor_context_requires_real_runner_and_external_owner_authority(
+    tmp_path: Path,
+) -> None:
+    candidate = tmp_path / "candidate"
+    candidate.mkdir()
+    (candidate / "release-manifest.json").write_bytes(
+        b'{"candidate_commit":"1111111111111111111111111111111111111111",'
+        b'"candidate_tree":"2222222222222222222222222222222222222222",'
+        b'"candidate_version":"0.1.0-beta.1",'
+        b'"preflight_runtime_manifest_sha256":"4444444444444444444444444444444444444444444444444444444444444444",'
+        b'"preflight_runtime_tar_sha256":"5555555555555555555555555555555555555555555555555555555555555555",'
+        b'"release_tag":"v0.1.0-beta.1",'
+        b'"schema_version":"tuntun.release-candidate.manifest.v1",'
+        b'"source_policy_sha256":"3333333333333333333333333333333333333333333333333333333333333333"}'
+    )
+    owner_files = []
+    for name in ("authorization.json", "owner-trust.json", "owner-presence.json"):
+        path = tmp_path / name
+        path.write_text("{}")
+        path.chmod(0o600)
+        owner_files.append(path)
+    opened = [
+        os.open(candidate / "release-manifest.json", os.O_RDONLY),
+        *(os.open(path, os.O_RDONLY) for path in owner_files),
+    ]
+
+    try:
+        with pytest.raises(
+            RuntimeError,
+            match="^trusted bootstrap unavailable$",
+        ), native_bootstrap.verified_candidate_context_from_native_descriptors(
+            candidate_dir=candidate,
+            manifest_fd=opened[0],
+            authorization_path=owner_files[0],
+            authorization_fd=opened[1],
+            owner_trust_path=owner_files[1],
+            owner_trust_fd=opened[2],
+            owner_presence_receipt_path=owner_files[2],
+            owner_presence_receipt_fd=opened[3],
+        ):
+            pass
+    finally:
+        for fd in opened:
+            with suppress(OSError):
+                os.close(fd)
+
+
+def test_native_owner_kit_descriptor_rejects_non_owner_only_mode(
+    tmp_path: Path,
+) -> None:
+    candidate = tmp_path / "candidate"
+    candidate.mkdir()
+    (candidate / "release-manifest.json").write_bytes(
+        b'{"candidate_commit":"1111111111111111111111111111111111111111",'
+        b'"candidate_tree":"2222222222222222222222222222222222222222",'
+        b'"candidate_version":"0.1.0-beta.1",'
+        b'"preflight_runtime_manifest_sha256":"4444444444444444444444444444444444444444444444444444444444444444",'
+        b'"preflight_runtime_tar_sha256":"5555555555555555555555555555555555555555555555555555555555555555",'
+        b'"release_tag":"v0.1.0-beta.1",'
+        b'"schema_version":"tuntun.release-candidate.manifest.v1",'
+        b'"source_policy_sha256":"3333333333333333333333333333333333333333333333333333333333333333"}'
+    )
+    authorization = tmp_path / "authorization.json"
+    authorization.write_text("{}")
+    authorization.chmod(0o644)
+    owner_trust = tmp_path / "owner-trust.json"
+    owner_presence = tmp_path / "owner-presence.json"
+    for path in (owner_trust, owner_presence):
+        path.write_text("{}")
+        path.chmod(0o600)
+    opened = [
+        os.open(candidate / "release-manifest.json", os.O_RDONLY),
+        os.open(authorization, os.O_RDONLY),
+        os.open(owner_trust, os.O_RDONLY),
+        os.open(owner_presence, os.O_RDONLY),
+    ]
+
+    try:
+        with native_bootstrap.verified_candidate_context_from_native_descriptors(
+            candidate_dir=candidate,
+            manifest_fd=opened[0],
+            authorization_path=authorization,
+            authorization_fd=opened[1],
+            owner_trust_path=owner_trust,
+            owner_trust_fd=opened[2],
+            owner_presence_receipt_path=owner_presence,
+            owner_presence_receipt_fd=opened[3],
+            runner=object(),
+            external_owner_authority=object(),
+        ) as context, pytest.raises(RuntimeError, match="^trusted bootstrap unavailable$"):
+            context.open_owner_kit_file(authorization)
+    finally:
+        for fd in opened:
+            with suppress(OSError):
+                os.close(fd)

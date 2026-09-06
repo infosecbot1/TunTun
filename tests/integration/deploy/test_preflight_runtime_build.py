@@ -16,6 +16,7 @@ from tuntun_core.deploy.trusted_commands import (
     TrustedCommandRegistry,
 )
 
+from scripts import build_preflight_runtime as runtime_builder
 from scripts.build_preflight_runtime import LockedRuntimeInput, build_preflight_runtime
 
 CI_PLATFORM_IDS = {
@@ -90,6 +91,67 @@ def test_runtime_python_executable_is_not_a_host_shebang_launcher(tmp_path: Path
         python_bytes = extracted.read(2)
 
     assert python_bytes != b"#!"
+
+
+def test_linked_library_walker_records_recursive_non_system_dependencies(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    executable = tmp_path / "python3.12"
+    first_library = tmp_path / "libfirst.dylib"
+    second_library = tmp_path / "libsecond.dylib"
+    executable.write_bytes(b"python")
+    first_library.write_bytes(b"first")
+    second_library.write_bytes(b"second")
+    dependencies = {
+        executable: (
+            runtime_builder._LinkedLibraryDependency(
+                install_name="/opt/tuntun/libfirst.dylib",
+                path=first_library,
+            ),
+        ),
+        first_library: (
+            runtime_builder._LinkedLibraryDependency(
+                install_name="/opt/tuntun/libsecond.dylib",
+                path=second_library,
+            ),
+        ),
+        second_library: (),
+    }
+    monkeypatch.setattr(
+        runtime_builder,
+        "_direct_linked_library_dependencies",
+        lambda path, platform_id: dependencies[Path(path)],
+    )
+    monkeypatch.setattr(runtime_builder, "_is_linkable_image", lambda path, platform_id: True)
+    monkeypatch.setattr(runtime_builder, "_darwin_cdhash_for_path", lambda path: "a" * 40)
+
+    entries, records = runtime_builder._linked_library_closure_entries(
+        platform_id="darwin-arm64",
+        roots=(
+            runtime_builder._RuntimeEntry(
+                "bin/python3.12",
+                "regular",
+                0o555,
+                executable.read_bytes(),
+                executable,
+            ),
+        ),
+        existing_paths={"bin/python3.12"},
+    )
+
+    assert tuple(entry.path for entry in entries) == (
+        "lib/linked/libfirst.dylib",
+        "lib/linked/libsecond.dylib",
+    )
+    assert tuple(record.path for record in records) == (
+        "lib/linked/libfirst.dylib",
+        "lib/linked/libsecond.dylib",
+    )
+    assert tuple(record.install_name for record in records) == (
+        "/opt/tuntun/libfirst.dylib",
+        "/opt/tuntun/libsecond.dylib",
+    )
 
 
 @pytest.mark.parametrize(

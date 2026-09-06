@@ -152,6 +152,12 @@ def _test_executable(tmp_path: Path) -> Path:
     return executable
 
 
+def _prepared_command_test_executable(tmp_path: Path) -> Path:
+    if platform.system() == "Darwin":
+        return Path("/usr/bin/uname")
+    return _test_executable(tmp_path)
+
+
 def test_platform_command_inventory_is_fixed_and_platform_specific() -> None:
     assert {
         platform_id: {name: str(path) for name, path in commands.items()}
@@ -164,7 +170,7 @@ def test_path_env_pythonpath_and_shims_cannot_redirect_commands(
     tmp_path: Path,
 ) -> None:
     expected = _closure()
-    held = Held(expected, _test_executable(tmp_path))
+    held = Held(expected, _prepared_command_test_executable(tmp_path))
     monkeypatch.setattr(trusted_commands, "open_runtime_closure", lambda *args, **kwargs: held)
     registry = TrustedCommandRegistry.open(
         expected,

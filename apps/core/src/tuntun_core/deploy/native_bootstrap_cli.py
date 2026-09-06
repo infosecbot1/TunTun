@@ -6,7 +6,11 @@ import os
 from pathlib import Path
 
 from tuntun_core.deploy.bootstrap_preflight import production_clean_bootstrap_preflight
-from tuntun_core.deploy.native_bootstrap import verified_candidate_context_from_native_descriptors
+from tuntun_core.deploy.native_bootstrap import (
+    open_production_clean_bootstrap_runner,
+    open_production_external_owner_authority,
+    verified_candidate_context_from_native_descriptors,
+)
 from tuntun_core.deploy.preflight import (
     Check,
     PreflightReport,
@@ -42,6 +46,8 @@ def main() -> None:
     args = parser.parse_args()
     try:
         os.fstat(args.native_bootstrap_context_fd)
+        runner = open_production_clean_bootstrap_runner()
+        external_owner_authority = open_production_external_owner_authority()
         with verified_candidate_context_from_native_descriptors(
             candidate_dir=args.candidate_dir,
             manifest_fd=args.manifest_fd,
@@ -51,6 +57,8 @@ def main() -> None:
             owner_trust_fd=args.owner_trust_fd,
             owner_presence_receipt_path=args.owner_presence,
             owner_presence_receipt_fd=args.owner_presence_fd,
+            runner=runner,
+            external_owner_authority=external_owner_authority,
         ):
             verified = production_clean_bootstrap_preflight(
                 candidate_dir=args.candidate_dir,

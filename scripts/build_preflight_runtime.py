@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import io
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -62,6 +63,20 @@ class _RuntimeEntry:
     kind: Literal["regular", "directory"]
     mode: RuntimeMode
     raw: bytes
+    source_path: Path | None = None
+    darwin_cdhash: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _CompiledBridge:
+    raw: bytes
+    darwin_cdhash: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class _LinkedLibraryDependency:
+    install_name: str
+    path: Path
 
 
 _PACKAGE_MODULES = (
@@ -101,8 +116,12 @@ def _platform_cpython_tag(platform_id: str) -> str:
     return f"cpython-312-{platform_id}"
 
 
+def _runtime_python_source() -> Path:
+    return Path(os.path.realpath(sys.executable))
+
+
 def _runtime_python_executable() -> bytes:
-    return Path(os.path.realpath(sys.executable)).read_bytes()
+    return _runtime_python_source().read_bytes()
 
 
 def _runtime_python_path_config() -> bytes:
@@ -113,7 +132,25 @@ def _runtime_python_path_config() -> bytes:
     )
 
 
-def _compiled_bridge_bytes(platform_id: str) -> bytes:
+def _darwin_cdhash_for_path(path: Path) -> str:
+    try:
+        result = subprocess.run(
+            ("codesign", "-d", "-vvvv", str(path)),
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        raise RuntimeError("trusted runtime unavailable") from None
+    for line in (result.stdout + "\n" + result.stderr).splitlines():
+        if line.startswith("CDHash="):
+            value = line.removeprefix("CDHash=").strip()
+            if len(value) == 40 and all(item in "0123456789abcdef" for item in value):
+                return value
+    raise RuntimeError("trusted runtime unavailable")
+
+
+def _compiled_bridge(platform_id: str) -> _CompiledBridge:
     source = REPO_ROOT / "native/preflight-spawn/preflight_spawn.c"
 
     def normalize_macho_uuid(path: Path) -> None:
@@ -173,7 +210,8 @@ def _compiled_bridge_bytes(platform_id: str) -> bytes:
         if platform_id.startswith("darwin-"):
             normalize_macho_uuid(output)
             ad_hoc_sign_macho(output)
-        return output.read_bytes()
+            return _CompiledBridge(output.read_bytes(), _darwin_cdhash_for_path(output))
+        return _CompiledBridge(output.read_bytes(), None)
 
 
 def _skip_runtime_path(path: Path) -> bool:
@@ -199,6 +237,7 @@ def _tree_entries(source: Path, prefix: str) -> tuple[_RuntimeEntry, ...]:
                 "regular",
                 RUNTIME_FILE_MODE,
                 source.read_bytes(),
+                source,
             ),
         )
     for root, dirnames, filenames in os.walk(source):
@@ -231,6 +270,7 @@ def _tree_entries(source: Path, prefix: str) -> tuple[_RuntimeEntry, ...]:
                     "regular",
                     mode,
                     path.read_bytes(),
+                    path,
                 )
             )
     return tuple(entries)
@@ -262,10 +302,232 @@ def _stdlib_entries() -> tuple[_RuntimeEntry, ...]:
     return tuple(entries)
 
 
+def _is_system_library(install_name: str) -> bool:
+    return install_name.startswith(
+        (
+            "/usr/lib/",
+            "/System/",
+            "/lib/",
+            "/lib64/",
+            "/usr/lib64/",
+            "/usr/lib/x86_64-linux-gnu/",
+            "/lib/x86_64-linux-gnu/",
+            "linux-vdso",
+        )
+    )
+
+
+def _darwin_rpath_roots(path: Path) -> tuple[Path, ...]:
+    roots: list[Path] = []
+    for candidate in (
+        path.parent,
+        Path(sys.base_prefix).resolve() / "lib",
+        Path(sys.prefix).resolve() / "lib",
+    ):
+        resolved = candidate.resolve()
+        if resolved not in roots:
+            roots.append(resolved)
+    return tuple(roots)
+
+
+def _resolve_darwin_dependency(path: Path, install_name: str) -> _LinkedLibraryDependency | None:
+    if _is_system_library(install_name):
+        return None
+    if install_name.startswith("@rpath/") and Path(install_name).name == path.name:
+        return None
+    if install_name.startswith("@loader_path/"):
+        resolved_path = (path.parent / install_name.removeprefix("@loader_path/")).resolve()
+    elif install_name.startswith("@executable_path/"):
+        resolved_path = (path.parent / install_name.removeprefix("@executable_path/")).resolve()
+    elif install_name.startswith("@rpath/"):
+        suffix = install_name.removeprefix("@rpath/")
+        resolved = None
+        for root in _darwin_rpath_roots(path):
+            candidate = (root / suffix).resolve()
+            if candidate.is_file():
+                resolved = candidate
+                break
+        if resolved is None:
+            raise RuntimeError("trusted runtime unavailable")
+        resolved_path = resolved
+    elif install_name.startswith("/"):
+        resolved_path = Path(install_name).resolve()
+    else:
+        raise RuntimeError("trusted runtime unavailable")
+    if not resolved_path.is_file():
+        raise RuntimeError("trusted runtime unavailable")
+    return _LinkedLibraryDependency(install_name, resolved_path)
+
+
+def _direct_linked_library_dependencies(
+    path: Path,
+    platform_id: str,
+) -> tuple[_LinkedLibraryDependency, ...]:
+    if platform_id.startswith("darwin-"):
+        try:
+            result = subprocess.run(
+                ("otool", "-L", str(path)),
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        except (OSError, subprocess.CalledProcessError):
+            raise RuntimeError("trusted runtime unavailable") from None
+        dependencies: list[_LinkedLibraryDependency] = []
+        identity_line_seen = False
+        for line in result.stdout.splitlines()[1:]:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if stripped.endswith(":"):
+                identity_line_seen = False
+                continue
+            install_name = stripped.split(" (", 1)[0]
+            if not identity_line_seen and install_name.startswith("@rpath/"):
+                identity_line_seen = True
+                continue
+            identity_line_seen = True
+            resolved = _resolve_darwin_dependency(path, install_name)
+            if resolved is not None:
+                dependencies.append(resolved)
+        return tuple(
+            sorted(set(dependencies), key=lambda item: (str(item.path), item.install_name))
+        )
+    if platform_id == "linux-x86_64":
+        try:
+            result = subprocess.run(
+                ("ldd", str(path)),
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        except (OSError, subprocess.CalledProcessError):
+            raise RuntimeError("trusted runtime unavailable") from None
+        linux_dependencies: list[_LinkedLibraryDependency] = []
+        for line in result.stdout.splitlines():
+            candidates = re.findall(r"=>\s+(/[^\s]+)|^\s*(/[^\s]+)", line)
+            for first, second in candidates:
+                install_name = first or second
+                if install_name and not _is_system_library(install_name):
+                    resolved_path = Path(install_name).resolve()
+                    if not resolved_path.is_file():
+                        raise RuntimeError("trusted runtime unavailable")
+                    linux_dependencies.append(_LinkedLibraryDependency(install_name, resolved_path))
+        return tuple(
+            sorted(set(linux_dependencies), key=lambda item: (str(item.path), item.install_name))
+        )
+    raise RuntimeError("trusted runtime unavailable")
+
+
+def _is_linkable_image(path: Path, platform_id: str) -> bool:
+    try:
+        prefix = path.read_bytes()[:4]
+    except OSError:
+        raise RuntimeError("trusted runtime unavailable") from None
+    if platform_id.startswith("darwin-"):
+        return prefix in {
+            b"\xfe\xed\xfa\xce",
+            b"\xce\xfa\xed\xfe",
+            b"\xfe\xed\xfa\xcf",
+            b"\xcf\xfa\xed\xfe",
+            b"\xca\xfe\xba\xbe",
+            b"\xbe\xba\xfe\xca",
+            b"\xca\xfe\xba\xbf",
+            b"\xbf\xba\xfe\xca",
+        }
+    if platform_id == "linux-x86_64":
+        return prefix == b"\x7fELF"
+    raise RuntimeError("trusted runtime unavailable")
+
+
+def _linked_library_runtime_path(
+    source: Path,
+    used_paths: set[str],
+) -> str:
+    basename = source.name
+    candidate = f"lib/linked/{basename}"
+    if candidate not in used_paths:
+        used_paths.add(candidate)
+        return candidate
+    stem = source.stem
+    suffix = "".join(source.suffixes)
+    digest = _sha256_file(source)[:16]
+    candidate = f"lib/linked/{stem}-{digest}{suffix}"
+    if candidate in used_paths:
+        raise RuntimeError("trusted runtime unavailable")
+    used_paths.add(candidate)
+    return candidate
+
+
+def _linked_library_closure_entries(
+    *,
+    platform_id: str,
+    roots: tuple[_RuntimeEntry, ...],
+    existing_paths: set[str],
+) -> tuple[tuple[_RuntimeEntry, ...], tuple[LinkedLibraryRecordV1, ...]]:
+    queued = [
+        entry.source_path
+        for entry in roots
+        if entry.source_path is not None and _is_linkable_image(entry.source_path, platform_id)
+    ]
+    seen_sources: set[Path] = set()
+    added_by_source: dict[Path, str] = {}
+    entries: list[_RuntimeEntry] = []
+    records: list[LinkedLibraryRecordV1] = []
+    while queued:
+        source = queued.pop(0).resolve()
+        if source in seen_sources:
+            continue
+        seen_sources.add(source)
+        for dependency in _direct_linked_library_dependencies(source, platform_id):
+            dependency_path = dependency.path.resolve()
+            if dependency_path not in added_by_source:
+                runtime_path = _linked_library_runtime_path(dependency_path, existing_paths)
+                raw = dependency_path.read_bytes()
+                cdhash = (
+                    _darwin_cdhash_for_path(dependency_path)
+                    if platform_id.startswith("darwin-")
+                    else None
+                )
+                entries.append(
+                    _RuntimeEntry(
+                        runtime_path,
+                        "regular",
+                        RUNTIME_EXEC_MODE,
+                        raw,
+                        dependency_path,
+                        cdhash,
+                    )
+                )
+                added_by_source[dependency_path] = runtime_path
+                records.append(
+                    LinkedLibraryRecordV1(
+                        path=runtime_path,
+                        sha256=_sha256_bytes(raw),
+                        install_name=dependency.install_name,
+                    )
+                )
+                if _is_linkable_image(dependency_path, platform_id):
+                    queued.append(dependency_path)
+    return (
+        tuple(sorted(entries, key=lambda item: item.path)),
+        tuple(sorted(records, key=lambda item: item.path)),
+    )
+
+
 def _base_entries(platform_id: str) -> tuple[_RuntimeEntry, ...]:
+    python_source = _runtime_python_source()
+    bridge = _compiled_bridge(platform_id)
     entries: list[_RuntimeEntry] = [
         _RuntimeEntry("bin", "directory", RUNTIME_DIR_MODE, b""),
-        _RuntimeEntry("bin/python3.12", "regular", RUNTIME_EXEC_MODE, _runtime_python_executable()),
+        _RuntimeEntry(
+            "bin/python3.12",
+            "regular",
+            RUNTIME_EXEC_MODE,
+            python_source.read_bytes(),
+            python_source,
+            _darwin_cdhash_for_path(python_source) if platform_id.startswith("darwin-") else None,
+        ),
         _RuntimeEntry(
             "bin/python3.12._pth",
             "regular",
@@ -273,11 +535,14 @@ def _base_entries(platform_id: str) -> tuple[_RuntimeEntry, ...]:
             _runtime_python_path_config(),
         ),
         _RuntimeEntry("lib", "directory", RUNTIME_DIR_MODE, b""),
+        _RuntimeEntry("lib/linked", "directory", RUNTIME_DIR_MODE, b""),
         _RuntimeEntry(
             "lib/preflight_spawn.so",
             "regular",
             RUNTIME_EXEC_MODE,
-            _compiled_bridge_bytes(platform_id),
+            bridge.raw,
+            None,
+            bridge.darwin_cdhash,
         ),
         _RuntimeEntry("site-packages", "directory", RUNTIME_DIR_MODE, b""),
     ]
@@ -320,6 +585,7 @@ def _file_record(entry: _RuntimeEntry) -> RuntimeFileV1:
             mode=entry.mode,
             size=0,
             sha256="0" * 64,
+            darwin_cdhash=None,
         )
     return RuntimeFileV1(
         path=entry.path,
@@ -327,6 +593,7 @@ def _file_record(entry: _RuntimeEntry) -> RuntimeFileV1:
         mode=entry.mode,
         size=len(entry.raw),
         sha256=_sha256_bytes(entry.raw),
+        darwin_cdhash=entry.darwin_cdhash,
     )
 
 
@@ -411,7 +678,17 @@ def build_preflight_runtime(
         != EXPECTED_PLATFORM_FIXED_SYSTEM_EXECUTABLES
     ):
         raise RuntimeError("trusted runtime unavailable")
-    entries = _base_entries(platform_id)
+    base_entries = _base_entries(platform_id)
+    linked_entries, linked_libraries = _linked_library_closure_entries(
+        platform_id=platform_id,
+        roots=tuple(
+            entry
+            for entry in base_entries
+            if entry.kind == "regular" and entry.source_path is not None
+        ),
+        existing_paths={entry.path for entry in base_entries},
+    )
+    entries = tuple(sorted((*base_entries, *linked_entries), key=lambda item: item.path))
     tar_bytes = _deterministic_tar(entries)
     files = tuple(_file_record(entry) for entry in entries)
     file_by_path = {item.path: item for item in files}
@@ -443,7 +720,7 @@ def build_preflight_runtime(
             canonical_mapping_bytes({"files": [item.model_dump(mode="python") for item in files]})
         ),
         native_modules=native_modules,
-        linked_libraries=tuple[LinkedLibraryRecordV1, ...](),
+        linked_libraries=linked_libraries,
         files=files,
     )
     manifest_bytes = canonical_bytes(manifest)

@@ -5,6 +5,7 @@ import hashlib
 import os
 import secrets
 import stat
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -99,6 +100,40 @@ def read_owner_only_nofollow_bounded(path: Path, max_bytes: int) -> bytes:
             return raw
         finally:
             os.close(fd)
+
+
+def read_owner_only_fd_bounded(fd: int, max_bytes: int) -> bytes:
+    try:
+        before = os.fstat(fd)
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or before.st_nlink != 1
+            or before.st_uid != os.geteuid()
+            or stat.S_IMODE(before.st_mode) != 0o600
+            or before.st_size > max_bytes
+        ):
+            raise PermissionError("unsafe trusted authority file")
+        _require_no_unsafe_acl(fd, "unsafe trusted authority file")
+        try:
+            offset = os.lseek(fd, 0, os.SEEK_CUR)
+        except OSError:
+            offset = 0
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            raw = _read_fd(fd, before.st_size, max_bytes)
+        finally:
+            with suppress(OSError):
+                os.lseek(fd, offset, os.SEEK_SET)
+        after = os.fstat(fd)
+
+        def stable(row: os.stat_result) -> tuple[int, int, int, int, int]:
+            return (row.st_dev, row.st_ino, row.st_size, row.st_mtime_ns, row.st_ctime_ns)
+
+        if stable(before) != stable(after):
+            raise PermissionError("unsafe trusted authority file")
+        return raw
+    except Exception:
+        raise PermissionError("unsafe trusted authority file") from None
 
 
 class MacOSTargetKeySampler:
@@ -252,5 +287,6 @@ __all__ = (
     "TargetKeySample",
     "VerifiedHostApproval",
     "production_installed_approval",
+    "read_owner_only_fd_bounded",
     "read_owner_only_nofollow_bounded",
 )

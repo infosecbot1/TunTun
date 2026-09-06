@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import os
 import weakref
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -12,7 +12,10 @@ from typing import TYPE_CHECKING, Literal
 
 from tuntun_contracts.base import canonical_mapping_bytes, parse_bounded_json_value
 
-from tuntun_core.deploy.host_approval import read_owner_only_nofollow_bounded
+from tuntun_core.deploy.host_approval import (
+    read_owner_only_fd_bounded,
+    read_owner_only_nofollow_bounded,
+)
 
 if TYPE_CHECKING:
     from tuntun_core.deploy.bootstrap_preflight import VerifiedBootstrapApproval
@@ -88,28 +91,11 @@ class VerificationSeal:
         raise TypeError("VerificationSeal is native-created only")
 
 
-def _verification_seal_registry() -> tuple[
-    Callable[..., VerificationSeal],
-    Callable[[object], bool],
-]:
-    issued: weakref.WeakSet[VerificationSeal] = weakref.WeakSet()
-
-    def create(**fields: object) -> VerificationSeal:
-        seal = object.__new__(VerificationSeal)
-        for name, value in fields.items():
-            object.__setattr__(seal, name, value)
-        object.__setattr__(seal, "_consumed", False)
-        object.__setattr__(seal, "_native_token", os.urandom(32))
-        issued.add(seal)
-        return seal
-
-    def contains(value: object) -> bool:
-        return type(value) is VerificationSeal and value in issued
-
-    return create, contains
+_ISSUED_VERIFICATION_SEALS: weakref.WeakSet[VerificationSeal] = weakref.WeakSet()
 
 
-_create_verification_seal, _is_issued_verification_seal = _verification_seal_registry()
+def _is_issued_verification_seal(value: object) -> bool:
+    return type(value) is VerificationSeal and value in _ISSUED_VERIFICATION_SEALS
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,7 +135,7 @@ class NativeBootstrapContext:
     def open_owner_kit_file(self, path: Path) -> bytes:
         if self.owner_kit_fds is not None:
             try:
-                return _read_fd_bounded(
+                return read_owner_only_fd_bounded(
                     self.owner_kit_fds[os.fspath(path)],
                     MAX_BOOTSTRAP_JSON_BYTES,
                 )
@@ -316,6 +302,8 @@ def seal_verified_candidate_context(
     report: PreflightReport,
     expires_at: datetime,
 ) -> VerificationSeal:
+    if context.external_owner_authority is None:
+        raise RuntimeError("trusted bootstrap unavailable")
     if getattr(report, "ok", None) is not True:
         raise RuntimeError("trusted bootstrap unavailable")
     candidate = context.candidate
@@ -334,23 +322,31 @@ def seal_verified_candidate_context(
             raise RuntimeError
     except Exception:
         raise RuntimeError("trusted bootstrap unavailable") from None
-    return _create_verification_seal(
-        candidate_root=candidate.root,
-        candidate_version=candidate.manifest.candidate_version,
-        release_tag=candidate.manifest.release_tag,
-        candidate_commit=candidate.manifest.candidate_commit,
-        candidate_tree=candidate.manifest.candidate_tree,
-        candidate_manifest_sha256=candidate.manifest_file_sha256,
-        claim_dir=context.claim_dir,
-        source_policy_sha256=candidate.manifest.source_policy_sha256,
-        preflight_runtime_manifest_sha256=candidate.manifest.preflight_runtime_manifest_sha256,
-        preflight_runtime_tar_sha256=candidate.manifest.preflight_runtime_tar_sha256,
-        target_id=approval.target_id,
-        one_use_nonce=approval.one_use_nonce,
-        approval_commitment_sha256=approval.approval_commitment_sha256,
-        report_sha256=_report_sha256(report),
-        expires_at=expires_at.astimezone(UTC),
-    )
+    seal = object.__new__(VerificationSeal)
+    for name, value in {
+        "candidate_root": candidate.root,
+        "candidate_version": candidate.manifest.candidate_version,
+        "release_tag": candidate.manifest.release_tag,
+        "candidate_commit": candidate.manifest.candidate_commit,
+        "candidate_tree": candidate.manifest.candidate_tree,
+        "candidate_manifest_sha256": candidate.manifest_file_sha256,
+        "claim_dir": context.claim_dir,
+        "source_policy_sha256": candidate.manifest.source_policy_sha256,
+        "preflight_runtime_manifest_sha256": (
+            candidate.manifest.preflight_runtime_manifest_sha256
+        ),
+        "preflight_runtime_tar_sha256": candidate.manifest.preflight_runtime_tar_sha256,
+        "target_id": approval.target_id,
+        "one_use_nonce": approval.one_use_nonce,
+        "approval_commitment_sha256": approval.approval_commitment_sha256,
+        "report_sha256": _report_sha256(report),
+        "expires_at": expires_at.astimezone(UTC),
+    }.items():
+        object.__setattr__(seal, name, value)
+    object.__setattr__(seal, "_consumed", False)
+    object.__setattr__(seal, "_native_token", os.urandom(32))
+    _ISSUED_VERIFICATION_SEALS.add(seal)
+    return seal
 
 
 def _claim_filename(one_use_nonce: str) -> str:
@@ -454,6 +450,14 @@ class _TestOnlyCleanBootstrapRunner:
             return command_result(78, "", "")
 
 
+def open_production_clean_bootstrap_runner() -> object:
+    raise RuntimeError("trusted bootstrap unavailable")
+
+
+def open_production_external_owner_authority() -> object:
+    raise RuntimeError("trusted bootstrap unavailable")
+
+
 def claim_verified_candidate_context(candidate_dir: Path) -> NativeBootstrapContext:
     try:
         candidate_root = Path(candidate_dir).resolve(strict=True)
@@ -481,7 +485,10 @@ def verified_candidate_context_from_native_descriptors(
     owner_presence_receipt_fd: int,
     runner: object | None = None,
     claim_dir: Path | None = None,
+    external_owner_authority: object | None = None,
 ) -> Iterator[NativeBootstrapContext]:
+    if runner is None or external_owner_authority is None:
+        raise RuntimeError("trusted bootstrap unavailable")
     candidate_root = Path(candidate_dir).resolve(strict=True)
     manifest_raw = _read_fd_bounded(manifest_fd, MAX_BOOTSTRAP_JSON_BYTES)
     context = NativeBootstrapContext(
@@ -490,8 +497,9 @@ def verified_candidate_context_from_native_descriptors(
             manifest_path=candidate_root / RELEASE_MANIFEST_NAME,
             raw=manifest_raw,
         ),
-        runner=runner or _TestOnlyCleanBootstrapRunner(),
+        runner=runner,
         claim_dir=claim_dir or candidate_root.parent / "bootstrap-claims",
+        external_owner_authority=external_owner_authority,
         owner_kit_fds={
             os.fspath(authorization_path): authorization_fd,
             os.fspath(owner_trust_path): owner_trust_fd,
@@ -549,6 +557,8 @@ __all__ = (
     "read_bootstrap_kit_file",
     "read_candidate_manifest",
     "seal_verified_candidate_context",
+    "open_production_clean_bootstrap_runner",
+    "open_production_external_owner_authority",
     "test_only_verified_candidate_context",
     "verified_candidate_context_from_native_descriptors",
 )

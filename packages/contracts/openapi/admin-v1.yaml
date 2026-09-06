@@ -14616,6 +14616,13 @@ components:
               pattern: ^[0-9a-f]{64}$
               title: Sha256
               type: string
+            darwin_cdhash:
+              anyOf:
+              - pattern: ^[0-9a-f]{40}$
+                type: string
+              - type: 'null'
+              default: null
+              title: Darwin Cdhash
           required:
           - path
           - kind
@@ -14936,6 +14943,13 @@ components:
           pattern: ^[0-9a-f]{64}$
           title: Sha256
           type: string
+        darwin_cdhash:
+          anyOf:
+          - pattern: ^[0-9a-f]{40}$
+            type: string
+          - type: 'null'
+          default: null
+          title: Darwin Cdhash
       required:
       - path
       - kind

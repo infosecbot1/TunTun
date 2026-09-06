@@ -941,6 +941,7 @@ def _runtime_file_values(_factory: FixtureFactory) -> dict[str, JSONValue]:
         "mode": 0o555,
         "size": 1,
         "sha256": "1" * 64,
+        "darwin_cdhash": "1" * 40,
     }
 
 
@@ -1001,6 +1002,7 @@ def _runtime_manifest_values(_factory: FixtureFactory) -> dict[str, JSONValue]:
                 "mode": 0o555,
                 "size": 12_345,
                 "sha256": "4" * 64,
+                "darwin_cdhash": "1" * 40,
             },
             {
                 "path": "lib/preflight_spawn.so",
@@ -1008,6 +1010,7 @@ def _runtime_manifest_values(_factory: FixtureFactory) -> dict[str, JSONValue]:
                 "mode": 0o555,
                 "size": 12_345,
                 "sha256": "5" * 64,
+                "darwin_cdhash": "2" * 40,
             },
             {
                 "path": "site-packages/cryptography/hazmat/bindings/_rust.abi3.so",
@@ -1015,6 +1018,7 @@ def _runtime_manifest_values(_factory: FixtureFactory) -> dict[str, JSONValue]:
                 "mode": 0o444,
                 "size": 12_345,
                 "sha256": "7" * 64,
+                "darwin_cdhash": None,
             },
             {
                 "path": "site-packages/pydantic_core/_pydantic_core.cpython-312-darwin.so",
@@ -1022,6 +1026,7 @@ def _runtime_manifest_values(_factory: FixtureFactory) -> dict[str, JSONValue]:
                 "mode": 0o444,
                 "size": 12_345,
                 "sha256": "8" * 64,
+                "darwin_cdhash": None,
             },
         ],
     }
@@ -1634,7 +1639,7 @@ def semantic_specs() -> dict[type[ContractModel], SemanticSpec]:
             _signed_host_authority_values,
         ),
         preflight_runtime.RuntimeFileV1: SemanticSpec(
-            frozenset({"path", "kind", "mode", "size", "sha256"}),
+            frozenset({"path", "kind", "mode", "size", "sha256", "darwin_cdhash"}),
             _runtime_file_values,
         ),
         preflight_runtime.NativeModuleRecordV1: SemanticSpec(

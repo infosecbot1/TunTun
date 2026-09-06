@@ -73,6 +73,7 @@ def _manifest(**updates: Any) -> PreflightRuntimeManifestV1:
                 "mode": 0o555,
                 "size": 0,
                 "sha256": "0" * 64,
+                "darwin_cdhash": None,
             },
             {
                 "path": "bin/python3.12",
@@ -80,6 +81,7 @@ def _manifest(**updates: Any) -> PreflightRuntimeManifestV1:
                 "mode": 0o555,
                 "size": 12_345,
                 "sha256": "4" * 64,
+                "darwin_cdhash": "1" * 40,
             },
             {
                 "path": "lib/preflight_spawn.so",
@@ -87,6 +89,7 @@ def _manifest(**updates: Any) -> PreflightRuntimeManifestV1:
                 "mode": 0o555,
                 "size": 12_345,
                 "sha256": "5" * 64,
+                "darwin_cdhash": "2" * 40,
             },
             {
                 "path": "site-packages/cryptography/hazmat/bindings/_rust.abi3.so",
@@ -94,6 +97,7 @@ def _manifest(**updates: Any) -> PreflightRuntimeManifestV1:
                 "mode": 0o444,
                 "size": 12_345,
                 "sha256": "7" * 64,
+                "darwin_cdhash": None,
             },
             {
                 "path": "site-packages/pydantic_core/_pydantic_core.cpython-312-darwin.so",
@@ -101,6 +105,7 @@ def _manifest(**updates: Any) -> PreflightRuntimeManifestV1:
                 "mode": 0o444,
                 "size": 12_345,
                 "sha256": "8" * 64,
+                "darwin_cdhash": None,
             },
         ),
     }
@@ -158,6 +163,19 @@ def test_runtime_paths_reject_escape_control_and_casefold_collisions(path: str) 
         return
     with pytest.raises(ValidationError):
         RuntimeFileV1(path=path, kind="regular", mode=0o444, size=1, sha256=DIGEST)
+
+
+def test_darwin_runtime_executables_require_manifest_bound_cdhash() -> None:
+    manifest = _manifest()
+    files = tuple(
+        item.model_copy(update={"darwin_cdhash": None})
+        if item.path == "bin/python3.12"
+        else item
+        for item in manifest.files
+    )
+
+    with pytest.raises(ValidationError):
+        _manifest(files=files)
 
 
 def test_runtime_manifest_rejects_unsorted_duplicate_or_missing_native_modules() -> None:

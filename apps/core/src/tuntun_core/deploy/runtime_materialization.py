@@ -12,6 +12,9 @@ from tuntun_contracts.base import parse_contract_json
 from tuntun_contracts.preflight_runtime import PreflightRuntimeManifestV1
 
 MAX_RUNTIME_TAR_BYTES = 512 * 1024 * 1024
+MAX_RUNTIME_MANIFEST_BYTES = 512 * 1024
+MAX_RUNTIME_MANIFEST_CONTAINERS = 8_192
+MAX_RUNTIME_MANIFEST_STRUCTURE_TOKENS = 32_768
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,7 +59,9 @@ def materialize_verified_runtime(
         manifest = parse_contract_json(
             PreflightRuntimeManifestV1,
             manifest_raw,
-            max_bytes=262_144,
+            max_bytes=MAX_RUNTIME_MANIFEST_BYTES,
+            max_containers=MAX_RUNTIME_MANIFEST_CONTAINERS,
+            max_structure_tokens=MAX_RUNTIME_MANIFEST_STRUCTURE_TOKENS,
             require_canonical=True,
         )
         if sha256_file(runtime_tar) != manifest.preflight_runtime_tar_sha256:

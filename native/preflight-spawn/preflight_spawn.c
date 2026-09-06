@@ -143,10 +143,7 @@ static int tuntun_child_codedirectory_matches(
     uint8_t cdhash[CS_CDHASH_LEN];
     memset(cdhash, 0, sizeof(cdhash));
     if (csops(pid, CS_OPS_CDHASH, cdhash, sizeof(cdhash)) != 0) {
-        return expected_cdhash_len == 0;
-    }
-    if (expected_cdhash_len == 0) {
-        return 1;
+        return 0;
     }
     if (expected_cdhash == NULL || expected_cdhash_len != sizeof(cdhash)) {
         return 0;

@@ -6,12 +6,24 @@ import os
 import selectors
 import signal
 import stat
+import subprocess
 import sys
 import time
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Never, cast
+
+_MACHO_MAGICS = {
+    b"\xfe\xed\xfa\xce",
+    b"\xce\xfa\xed\xfe",
+    b"\xfe\xed\xfa\xcf",
+    b"\xcf\xfa\xed\xfe",
+    b"\xca\xfe\xba\xbe",
+    b"\xbe\xba\xfe\xca",
+    b"\xca\xfe\xba\xbf",
+    b"\xbf\xba\xfe\xca",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,6 +150,30 @@ def _read_prefix(fd: int, size: int) -> bytes:
             os.lseek(fd, offset, os.SEEK_SET)
 
 
+def _darwin_cdhash_for_path(path: Path, fd: int) -> bytes:
+    if not sys.platform.startswith("darwin") or _read_prefix(fd, 4) not in _MACHO_MAGICS:
+        return b""
+    try:
+        process = subprocess.Popen(
+            ("codesign", "-d", "-vvvv", os.fspath(path)),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env={"LANG": "C", "LC_ALL": "C", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"},
+            text=True,
+        )
+        stdout, stderr = process.communicate(timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        raise RuntimeError("trusted executable unavailable") from None
+    if process.returncode != 0:
+        raise RuntimeError("trusted executable unavailable")
+    for line in (stdout + "\n" + stderr).splitlines():
+        if line.startswith("CDHash="):
+            value = line.removeprefix("CDHash=").strip()
+            if len(value) == 40 and all(item in "0123456789abcdef" for item in value):
+                return bytes.fromhex(value)
+    raise RuntimeError("trusted executable unavailable")
+
+
 def open_executable_handle(path: Path) -> ExecutableHandle:
     absolute = Path(os.path.abspath(os.fspath(path)))
     flags = os.O_RDONLY | os.O_CLOEXEC
@@ -167,6 +203,7 @@ def open_executable_handle(path: Path) -> ExecutableHandle:
             _mtime_ns=metadata.st_mtime_ns,
             _ctime_ns=metadata.st_ctime_ns,
             _sha256=_sha256_fd(fd),
+            _darwin_cdhash=_darwin_cdhash_for_path(absolute, fd),
         )
     except BaseException:
         with suppress(OSError):
@@ -174,7 +211,12 @@ def open_executable_handle(path: Path) -> ExecutableHandle:
         raise
 
 
-def open_executable_handle_from_fd(path: Path, fd: int) -> ExecutableHandle:
+def open_executable_handle_from_fd(
+    path: Path,
+    fd: int,
+    *,
+    darwin_cdhash: bytes | None = None,
+) -> ExecutableHandle:
     absolute = Path(os.path.abspath(os.fspath(path)))
     try:
         duplicated = os.dup(fd)
@@ -195,6 +237,11 @@ def open_executable_handle_from_fd(path: Path, fd: int) -> ExecutableHandle:
             _mtime_ns=metadata.st_mtime_ns,
             _ctime_ns=metadata.st_ctime_ns,
             _sha256=_sha256_fd(duplicated),
+            _darwin_cdhash=(
+                _darwin_cdhash_for_path(absolute, duplicated)
+                if darwin_cdhash is None
+                else darwin_cdhash
+            ),
         )
     except BaseException:
         with suppress(OSError):
@@ -227,6 +274,11 @@ def prepare_verified_command(
     executable.revalidate(require_named_identity=False)
     if native_spawn_bridge is not None:
         native_spawn_bridge.revalidate(require_named_identity=False)
+        if sys.platform.startswith("darwin") and (
+            len(executable._darwin_cdhash) != 20
+            or len(native_spawn_bridge._darwin_cdhash) != 20
+        ):
+            raise RuntimeError("trusted executable unavailable")
     return PreparedCommand(
         executable=executable,
         argv=argv,

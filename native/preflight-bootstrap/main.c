@@ -22,6 +22,8 @@
 #endif
 
 #define TUNTUN_MAX_BOOTSTRAP_FILE_BYTES 65536
+#define TUNTUN_MAX_RUNTIME_EXECUTABLE_BYTES 268435456
+#define TUNTUN_RUNTIME_PYTHON_PATH "preflight-runtime/bin/python3.12"
 
 static int tuntun_clear_cloexec(int fd) {
     int flags = fcntl(fd, F_GETFD);
@@ -31,7 +33,7 @@ static int tuntun_clear_cloexec(int fd) {
     return fcntl(fd, F_SETFD, flags & ~FD_CLOEXEC);
 }
 
-static int tuntun_regular_file_fd_valid(int fd) {
+static int tuntun_regular_file_fd_valid(int fd, off_t max_bytes, int require_executable) {
     struct stat metadata;
     if (fstat(fd, &metadata) == -1) {
         return 0;
@@ -39,22 +41,60 @@ static int tuntun_regular_file_fd_valid(int fd) {
     if (!S_ISREG(metadata.st_mode)) {
         return 0;
     }
-    if (metadata.st_size < 0 || metadata.st_size > TUNTUN_MAX_BOOTSTRAP_FILE_BYTES) {
+    if (metadata.st_size < 0 || metadata.st_size > max_bytes) {
+        return 0;
+    }
+    if (require_executable && (metadata.st_mode & 0111) == 0) {
         return 0;
     }
     return 1;
 }
 
-static int tuntun_open_regular_file(const char *path) {
+static int tuntun_open_regular_file(const char *path, off_t max_bytes, int require_executable) {
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd == -1) {
         return -1;
     }
-    if (!tuntun_regular_file_fd_valid(fd) || tuntun_clear_cloexec(fd) == -1) {
+    if (
+        !tuntun_regular_file_fd_valid(fd, max_bytes, require_executable) ||
+        tuntun_clear_cloexec(fd) == -1
+    ) {
         close(fd);
         return -1;
     }
     return fd;
+}
+
+static int tuntun_open_regular_file_at(
+    int parent_fd,
+    const char *relative_path,
+    off_t max_bytes,
+    int require_executable
+) {
+    int fd = openat(parent_fd, relative_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd == -1) {
+        return -1;
+    }
+    if (
+        !tuntun_regular_file_fd_valid(fd, max_bytes, require_executable) ||
+        tuntun_clear_cloexec(fd) == -1
+    ) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int tuntun_path_matches_fd(int fd, const char *path) {
+    struct stat retained;
+    struct stat named;
+    if (fstat(fd, &retained) == -1) {
+        return 0;
+    }
+    if (lstat(path, &named) == -1) {
+        return 0;
+    }
+    return retained.st_dev == named.st_dev && retained.st_ino == named.st_ino;
 }
 
 static int tuntun_open_candidate_dir(const char *path) {
@@ -79,7 +119,10 @@ static int tuntun_open_manifest_at(int candidate_fd) {
     if (fd == -1) {
         return -1;
     }
-    if (!tuntun_regular_file_fd_valid(fd) || tuntun_clear_cloexec(fd) == -1) {
+    if (
+        !tuntun_regular_file_fd_valid(fd, TUNTUN_MAX_BOOTSTRAP_FILE_BYTES, 0) ||
+        tuntun_clear_cloexec(fd) == -1
+    ) {
         close(fd);
         return -1;
     }
@@ -97,12 +140,20 @@ int main(int argc, char **argv) {
     int authorization_fd = -1;
     int owner_trust_fd = -1;
     int owner_presence_fd = -1;
+    int runtime_python_fd = -1;
     char candidate_fd_arg[32];
     char manifest_fd_arg[32];
     char authorization_fd_arg[32];
     char owner_trust_fd_arg[32];
     char owner_presence_fd_arg[32];
+    char runtime_python_path[4096];
     char *python_argv[28];
+    char *const closed_env[] = {
+        "LANG=C",
+        "LC_ALL=C",
+        "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
+        NULL,
+    };
     int index = 0;
 
     if (argc != 5) {
@@ -118,12 +169,19 @@ int main(int argc, char **argv) {
 
     candidate_fd = tuntun_open_candidate_dir(argv[1]);
     manifest_fd = candidate_fd < 0 ? -1 : tuntun_open_manifest_at(candidate_fd);
-    authorization_fd = tuntun_open_regular_file(argv[2]);
-    owner_trust_fd = tuntun_open_regular_file(argv[3]);
-    owner_presence_fd = tuntun_open_regular_file(argv[4]);
+    runtime_python_fd = candidate_fd < 0 ? -1 : tuntun_open_regular_file_at(
+        candidate_fd,
+        TUNTUN_RUNTIME_PYTHON_PATH,
+        TUNTUN_MAX_RUNTIME_EXECUTABLE_BYTES,
+        1
+    );
+    authorization_fd = tuntun_open_regular_file(argv[2], TUNTUN_MAX_BOOTSTRAP_FILE_BYTES, 0);
+    owner_trust_fd = tuntun_open_regular_file(argv[3], TUNTUN_MAX_BOOTSTRAP_FILE_BYTES, 0);
+    owner_presence_fd = tuntun_open_regular_file(argv[4], TUNTUN_MAX_BOOTSTRAP_FILE_BYTES, 0);
     if (
         candidate_fd < 0 ||
         manifest_fd < 0 ||
+        runtime_python_fd < 0 ||
         authorization_fd < 0 ||
         owner_trust_fd < 0 ||
         owner_presence_fd < 0
@@ -141,8 +199,23 @@ int main(int argc, char **argv) {
         fputs("trusted bootstrap unavailable\n", stderr);
         return 70;
     }
+    int runtime_path_length = snprintf(
+        runtime_python_path,
+        sizeof(runtime_python_path),
+        "%s/%s",
+        argv[1],
+        TUNTUN_RUNTIME_PYTHON_PATH
+    );
+    if (runtime_path_length <= 0 || (size_t)runtime_path_length >= sizeof(runtime_python_path)) {
+        fputs("trusted bootstrap unavailable\n", stderr);
+        return 70;
+    }
+    if (!tuntun_path_matches_fd(runtime_python_fd, runtime_python_path)) {
+        fputs("trusted bootstrap unavailable\n", stderr);
+        return 70;
+    }
 
-    python_argv[index++] = "python3.12";
+    python_argv[index++] = runtime_python_path;
     python_argv[index++] = "-I";
     python_argv[index++] = "-S";
     python_argv[index++] = "-m";
@@ -167,7 +240,7 @@ int main(int argc, char **argv) {
     python_argv[index++] = owner_presence_fd_arg;
     python_argv[index] = NULL;
 
-    execvp("python3.12", python_argv);
+    execve(runtime_python_path, python_argv, closed_env);
     fprintf(stderr, "native bootstrap exec failed: %s\n", strerror(errno));
     return 70;
 }

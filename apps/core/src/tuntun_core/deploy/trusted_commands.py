@@ -64,6 +64,9 @@ HOST_PLATFORM_IDS = MappingProxyType(
 )
 CLOSED_COMMAND_ENV = {"LANG": "C", "LC_ALL": "C", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
 MAX_COMMAND_OUTPUT_BYTES = 65_536
+MAX_RUNTIME_MANIFEST_BYTES = 512 * 1024
+MAX_RUNTIME_MANIFEST_CONTAINERS = 8_192
+MAX_RUNTIME_MANIFEST_STRUCTURE_TOKENS = 32_768
 SOURCE_POLICY_RESOURCE = "_preflight_artifacts/security/phase1-preflight-source-policy-v1.json"
 
 ExpectedClosure = DarwinTrustedExecutionClosure | LinuxTrustedExecutionClosure
@@ -129,6 +132,7 @@ class _FrozenPath:
     mtime_ns: int
     ctime_ns: int
     sha256: str
+    darwin_cdhash: bytes | None
 
     @classmethod
     def capture(cls, path: Path, *, expected: RuntimeFileV1 | None = None) -> _FrozenPath:
@@ -151,6 +155,11 @@ class _FrozenPath:
                 raise RuntimeError("trusted executable unavailable")
             kind = "regular" if is_regular else "directory"
             digest = "0" * 64 if is_directory else _sha256_fd(fd)
+            darwin_cdhash = (
+                bytes.fromhex(expected.darwin_cdhash)
+                if expected is not None and expected.darwin_cdhash is not None
+                else None
+            )
             mode = stat.S_IMODE(metadata.st_mode)
             if expected is not None:
                 if kind != expected.kind or mode != expected.mode:
@@ -172,6 +181,7 @@ class _FrozenPath:
                 mtime_ns=metadata.st_mtime_ns,
                 ctime_ns=metadata.st_ctime_ns,
                 sha256=digest,
+                darwin_cdhash=darwin_cdhash,
             )
             fd = -1
             return value
@@ -212,7 +222,11 @@ class _FrozenPath:
     def open_executable_handle(self) -> native_spawn.ExecutableHandle:
         if self.kind != "regular" or self.fd < 0:
             raise RuntimeError("trusted executable unavailable")
-        return native_spawn.open_executable_handle_from_fd(self.path, self.fd)
+        return native_spawn.open_executable_handle_from_fd(
+            self.path,
+            self.fd,
+            darwin_cdhash=self.darwin_cdhash,
+        )
 
     def close(self) -> None:
         if self.fd >= 0:
@@ -355,11 +369,17 @@ def open_runtime_closure(
         manifest_file = _FrozenPath.capture(Path(manifest_path))
         if manifest_file.kind != "regular":
             raise RuntimeError
-        manifest_raw = _read_fd_exact(manifest_file.fd, manifest_file.size, 262_144)
+        manifest_raw = _read_fd_exact(
+            manifest_file.fd,
+            manifest_file.size,
+            MAX_RUNTIME_MANIFEST_BYTES,
+        )
         manifest = parse_contract_json(
             PreflightRuntimeManifestV1,
             manifest_raw,
-            max_bytes=262_144,
+            max_bytes=MAX_RUNTIME_MANIFEST_BYTES,
+            max_containers=MAX_RUNTIME_MANIFEST_CONTAINERS,
+            max_structure_tokens=MAX_RUNTIME_MANIFEST_STRUCTURE_TOKENS,
             require_canonical=True,
         )
         policy, _policy_raw, policy_sha256 = _read_policy()
