@@ -692,6 +692,14 @@ class ProductionOwnerPasskeyAuthService:
                     now=now,
                 )
             )
+            await uow.run_sync(
+                lambda tx: _require_recoverable_passkey_revocation(
+                    tx,
+                    credential_id=credential_id,
+                    context=context,
+                    relying_party=self._rp,
+                )
+            )
             await uow.webauthn_credentials.revoke_in_uow(
                 credential_id,
                 context.principal.household_id,
@@ -1095,6 +1103,53 @@ def _revoke_webauthn_credential_sessions(
         f"WHERE revoked_at IS NULL AND id IN ({session_selector})",
         (now_text, str(credential_id), str(household_id)),
     )
+
+
+def _require_recoverable_passkey_revocation(
+    tx: UnitOfWorkProtocol,
+    *,
+    credential_id: UUID,
+    context: OwnerRequestContext,
+    relying_party: WebAuthnRelyingParty,
+) -> None:
+    target = (
+        tx.exec_driver_sql(
+            "SELECT subject_id,capability,owner_generation,profile_version,rp_id,origin "
+            "FROM webauthn_credentials "
+            "WHERE id=? AND household_id=? AND revoked_at IS NULL",
+            (str(credential_id), str(context.principal.household_id)),
+        )
+        .mappings()
+        .one_or_none()
+    )
+    if target is None:
+        raise PermissionError("webauthn_credential_not_active")
+    is_current_owner_passkey = (
+        target["capability"] == "owner_admin"
+        and target["subject_id"] == str(context.principal.subject_id)
+        and target["owner_generation"] == context.principal.owner_generation
+        and target["profile_version"] == context.principal.profile_version
+        and target["rp_id"] == relying_party.rp_id
+        and target["origin"] == relying_party.origin
+    )
+    if not is_current_owner_passkey:
+        return
+    remaining = tx.exec_driver_sql(
+        "SELECT count(*) FROM webauthn_credentials "
+        "WHERE household_id=? AND subject_id=? AND capability='owner_admin' "
+        "AND owner_generation=? AND profile_version=? AND rp_id=? AND origin=? "
+        "AND revoked_at IS NULL",
+        (
+            str(context.principal.household_id),
+            str(context.principal.subject_id),
+            context.principal.owner_generation,
+            context.principal.profile_version,
+            relying_party.rp_id,
+            relying_party.origin,
+        ),
+    ).scalar_one()
+    if type(remaining) is not int or remaining <= 1:
+        raise PermissionError("last_owner_passkey_required")
 
 
 def _single_current_owner(tx: UnitOfWorkProtocol, now: datetime) -> _CurrentOwner:

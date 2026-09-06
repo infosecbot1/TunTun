@@ -1419,6 +1419,14 @@ async def test_passkey_revoke_consumes_action_bound_step_up_grant_once(
         migrated_database.engine,
         passkey_private_key,
     )
+    _insert_extra_passkeys(
+        migrated_database.engine,
+        passkey_private_key,
+        household_id=household_id,
+        subject_id=subject_id,
+        count=1,
+        start=9550,
+    )
     principal = _principal(household_id, subject_id)
     credential_id = _uuid(9403)
     idempotency_key = _uuid(9440)
@@ -1511,6 +1519,75 @@ async def test_passkey_revoke_consumes_action_bound_step_up_grant_once(
                 credential_id,
                 request,
                 OwnerRequestContext(principal=principal),
+            )
+    finally:
+        await factory.aclose()
+
+
+async def test_passkey_revoke_rejects_last_current_owner_passkey_without_consuming_grant(
+    migrated_database: Any,
+) -> None:
+    passkey_private_key = ec.generate_private_key(ec.SECP256R1())
+    household_id, subject_id = _seed_owner_and_passkey(
+        migrated_database.engine,
+        passkey_private_key,
+    )
+    principal = _principal(household_id, subject_id)
+    credential_id = _uuid(9403)
+    idempotency_key = _uuid(9560)
+    grant_id = _uuid(9561)
+    _seed_admin_session_and_grant(
+        migrated_database.engine,
+        principal,
+        _credential_binding(
+            principal,
+            idempotency_key=idempotency_key,
+            action_name="credential.passkey.revoke",
+            resource_id=credential_id,
+            session_id=_uuid(9562),
+        ),
+        grant_id=grant_id,
+    )
+    factory = AsyncUnitOfWorkFactory(
+        migrated_database.engine,
+        owner_auth_repository_facades(),
+    )
+    service = ProductionOwnerPasskeyAuthService(
+        uow_factory=factory,
+        clock=_Clock(),
+        relying_party=WebAuthnRelyingParty(
+            rp_id=_RP_ID,
+            origin=_ORIGIN,
+            rp_name="Tuntun Owner Console",
+        ),
+        local_authentication=None,
+        binding_root=_BINDING_ROOT,
+        binding_key_id=_BINDING_KEY_ID,
+    )
+    try:
+        with pytest.raises(PermissionError, match="last_owner_passkey_required"):
+            await service.revoke_passkey(
+                credential_id,
+                BoundMutationRequest(
+                    idempotency_key=idempotency_key,
+                    step_up_grant_id=grant_id,
+                ),
+                OwnerRequestContext(principal=principal),
+            )
+        with migrated_database.engine.connect() as connection:
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT consumed_at FROM authentication_grants WHERE id=?",
+                    (str(grant_id),),
+                ).scalar_one()
+                is None
+            )
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT revoked_at FROM webauthn_credentials WHERE id=?",
+                    (str(credential_id),),
+                ).scalar_one()
+                is None
             )
     finally:
         await factory.aclose()
