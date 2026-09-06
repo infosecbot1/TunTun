@@ -54,6 +54,7 @@ MAX_SOURCE_POLICY_BYTES = 256 * 1024
 MAX_RUNTIME_EXECUTABLE_BYTES = 256 * 1024 * 1024
 MAX_EXTERNAL_CREDENTIAL_FRAME_BYTES = 7609
 EXTERNAL_CREDENTIAL_IO_TIMEOUT_SECONDS = 5.0
+EXTERNAL_CREDENTIAL_TRANSACTION_TIMEOUT_SECONDS = 45.0
 BOOTSTRAP_TARGET_CHALLENGE_DOMAIN = b"tuntun:bootstrap-target-key:v1\0"
 BOOTSTRAP_CTAP2_RP_ID = "tuntun.bootstrap.local"
 BOOTSTRAP_CTAP2_ORIGIN = "tuntun://bootstrap"
@@ -260,10 +261,22 @@ def _cbor_decode(raw: bytes) -> object:
 class _CTAP2HIDTransport:
     fd: int
     _cid: bytes = CTAP2_HID_BROADCAST_CID
+    _monotonic: Callable[[], float] = time.monotonic
 
-    def initialize(self) -> None:
+    def _transaction_deadline(self, deadline_monotonic: float | None) -> float:
+        if deadline_monotonic is not None:
+            return deadline_monotonic
+        return self._monotonic() + EXTERNAL_CREDENTIAL_TRANSACTION_TIMEOUT_SECONDS
+
+    def initialize(self, *, deadline_monotonic: float | None = None) -> None:
+        deadline_monotonic = self._transaction_deadline(deadline_monotonic)
         nonce = secrets.token_bytes(8)
-        response = self._call(CTAP2_HID_COMMAND_INIT, nonce, cid=CTAP2_HID_BROADCAST_CID)
+        response = self._call(
+            CTAP2_HID_COMMAND_INIT,
+            nonce,
+            cid=CTAP2_HID_BROADCAST_CID,
+            deadline_monotonic=deadline_monotonic,
+        )
         if len(response) < 17 or response[:8] != nonce:
             raise RuntimeError("trusted bootstrap unavailable")
         assigned_cid = response[8:12]
@@ -276,30 +289,57 @@ class _CTAP2HIDTransport:
         self._cid = assigned_cid
 
     def cbor(self, payload: bytes) -> bytes:
+        deadline_monotonic = self._transaction_deadline(None)
         if self._cid == CTAP2_HID_BROADCAST_CID:
-            self.initialize()
-        response = self._call(CTAP2_HID_COMMAND_CBOR, payload, cid=self._cid)
+            self.initialize(deadline_monotonic=deadline_monotonic)
+        response = self._call(
+            CTAP2_HID_COMMAND_CBOR,
+            payload,
+            cid=self._cid,
+            deadline_monotonic=deadline_monotonic,
+        )
         if not response or response[0] != CTAP2_STATUS_SUCCESS:
             raise RuntimeError("trusted bootstrap unavailable")
         return response[1:]
 
-    def _call(self, command: int, payload: bytes, *, cid: bytes) -> bytes:
+    def _call(
+        self,
+        command: int,
+        payload: bytes,
+        *,
+        cid: bytes,
+        deadline_monotonic: float | None = None,
+    ) -> bytes:
         if (
             len(cid) != 4
             or not 0 <= command <= 0x3F
             or len(payload) > MAX_EXTERNAL_CREDENTIAL_FRAME_BYTES
         ):
             raise RuntimeError("trusted bootstrap unavailable")
-        self._send(command, payload, cid=cid)
-        return self._receive(command, cid=cid)
+        deadline_monotonic = self._transaction_deadline(deadline_monotonic)
+        self._send(command, payload, cid=cid, deadline_monotonic=deadline_monotonic)
+        return self._receive(command, cid=cid, deadline_monotonic=deadline_monotonic)
 
-    def _send(self, command: int, payload: bytes, *, cid: bytes) -> None:
+    def _send(
+        self,
+        command: int,
+        payload: bytes,
+        *,
+        cid: bytes,
+        deadline_monotonic: float | None = None,
+    ) -> None:
+        deadline_monotonic = self._transaction_deadline(deadline_monotonic)
         body = bytearray(cid)
         body.append(0x80 | command)
         body.extend(len(payload).to_bytes(2, "big"))
         body.extend(payload[:57])
         body.extend(b"\x00" * (CTAP2_HID_PACKET_BYTES - len(body)))
-        _write_fd_exact(self.fd, bytes(body))
+        _write_fd_exact(
+            self.fd,
+            bytes(body),
+            deadline_monotonic=deadline_monotonic,
+            monotonic=self._monotonic,
+        )
         offset = 57
         sequence = 0
         while offset < len(payload):
@@ -309,13 +349,30 @@ class _CTAP2HIDTransport:
             frame.append(sequence)
             frame.extend(payload[offset : offset + 59])
             frame.extend(b"\x00" * (CTAP2_HID_PACKET_BYTES - len(frame)))
-            _write_fd_exact(self.fd, bytes(frame))
+            _write_fd_exact(
+                self.fd,
+                bytes(frame),
+                deadline_monotonic=deadline_monotonic,
+                monotonic=self._monotonic,
+            )
             offset += 59
             sequence += 1
 
-    def _receive(self, expected_command: int, *, cid: bytes) -> bytes:
+    def _receive(
+        self,
+        expected_command: int,
+        *,
+        cid: bytes,
+        deadline_monotonic: float | None = None,
+    ) -> bytes:
+        deadline_monotonic = self._transaction_deadline(deadline_monotonic)
         while True:
-            packet = _read_fd_exact(self.fd, CTAP2_HID_PACKET_BYTES)
+            packet = _read_fd_exact(
+                self.fd,
+                CTAP2_HID_PACKET_BYTES,
+                deadline_monotonic=deadline_monotonic,
+                monotonic=self._monotonic,
+            )
             if packet[:4] != cid:
                 continue
             command = packet[4]
@@ -333,7 +390,12 @@ class _CTAP2HIDTransport:
             while len(body) < length:
                 if sequence > 0x7F:
                     raise RuntimeError("trusted bootstrap unavailable")
-                continuation = _read_fd_exact(self.fd, CTAP2_HID_PACKET_BYTES)
+                continuation = _read_fd_exact(
+                    self.fd,
+                    CTAP2_HID_PACKET_BYTES,
+                    deadline_monotonic=deadline_monotonic,
+                    monotonic=self._monotonic,
+                )
                 if continuation[:4] != cid or continuation[4] != sequence:
                     raise RuntimeError("trusted bootstrap unavailable")
                 remaining = length - len(body)
@@ -596,13 +658,25 @@ def _read_fd_bounded(fd: int, max_bytes: int) -> bytes:
             os.lseek(fd, offset, os.SEEK_SET)
 
 
-def _wait_for_fd(fd: int, *, write: bool) -> None:
+def _wait_for_fd(
+    fd: int,
+    *,
+    write: bool,
+    deadline_monotonic: float | None = None,
+    monotonic: Callable[[], float] = time.monotonic,
+) -> None:
+    timeout_seconds = EXTERNAL_CREDENTIAL_IO_TIMEOUT_SECONDS
+    if deadline_monotonic is not None:
+        remaining_seconds = deadline_monotonic - monotonic()
+        if remaining_seconds <= 0:
+            raise RuntimeError("trusted bootstrap unavailable")
+        timeout_seconds = min(timeout_seconds, remaining_seconds)
     if write:
         _readable, writable, _errored = select.select(
             [],
             [fd],
             [],
-            EXTERNAL_CREDENTIAL_IO_TIMEOUT_SECONDS,
+            timeout_seconds,
         )
         ready = writable
     else:
@@ -610,31 +684,53 @@ def _wait_for_fd(fd: int, *, write: bool) -> None:
             [fd],
             [],
             [],
-            EXTERNAL_CREDENTIAL_IO_TIMEOUT_SECONDS,
+            timeout_seconds,
         )
         ready = readable
     if not ready:
         raise RuntimeError("trusted bootstrap unavailable")
 
 
-def _write_fd_exact(fd: int, raw: bytes) -> None:
+def _write_fd_exact(
+    fd: int,
+    raw: bytes,
+    *,
+    deadline_monotonic: float | None = None,
+    monotonic: Callable[[], float] = time.monotonic,
+) -> None:
     view = memoryview(raw)
     sent = 0
     while sent < len(view):
-        _wait_for_fd(fd, write=True)
+        _wait_for_fd(
+            fd,
+            write=True,
+            deadline_monotonic=deadline_monotonic,
+            monotonic=monotonic,
+        )
         written = os.write(fd, view[sent:])
         if written <= 0:
             raise RuntimeError("trusted bootstrap unavailable")
         sent += written
 
 
-def _read_fd_exact(fd: int, size: int) -> bytes:
+def _read_fd_exact(
+    fd: int,
+    size: int,
+    *,
+    deadline_monotonic: float | None = None,
+    monotonic: Callable[[], float] = time.monotonic,
+) -> bytes:
     if size <= 0 or size > MAX_EXTERNAL_CREDENTIAL_FRAME_BYTES:
         raise RuntimeError("trusted bootstrap unavailable")
     chunks: list[bytes] = []
     remaining = size
     while remaining:
-        _wait_for_fd(fd, write=False)
+        _wait_for_fd(
+            fd,
+            write=False,
+            deadline_monotonic=deadline_monotonic,
+            monotonic=monotonic,
+        )
         chunk = os.read(fd, remaining)
         if not chunk:
             raise RuntimeError("trusted bootstrap unavailable")

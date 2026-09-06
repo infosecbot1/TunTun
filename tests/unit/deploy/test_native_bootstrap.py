@@ -535,6 +535,33 @@ def test_ctap2_hid_transport_rejects_bad_continuation_sequence() -> None:
         server.close()
 
 
+def test_ctap2_hid_transport_bounds_keepalive_transaction() -> None:
+    client, server = socket.socketpair()
+    cid = b"\x01\x02\x03\x04"
+    clock_values = iter((100.0, 100.0, 146.0))
+    transport = native_bootstrap._CTAP2HIDTransport(  # noqa: SLF001
+        client.fileno(),
+        cid,
+        lambda: next(clock_values),
+    )
+    try:
+        keepalive = bytearray(cid)
+        keepalive.append(0x80 | native_bootstrap.CTAP2_HID_COMMAND_KEEPALIVE)
+        keepalive.extend((1).to_bytes(2, "big"))
+        keepalive.append(1)
+        keepalive.extend(b"\x00" * (native_bootstrap.CTAP2_HID_PACKET_BYTES - len(keepalive)))
+        server.sendall(keepalive)
+
+        with pytest.raises(RuntimeError, match="^trusted bootstrap unavailable$"):
+            transport._receive(  # noqa: SLF001
+                native_bootstrap.CTAP2_HID_COMMAND_CBOR,
+                cid=cid,
+            )
+    finally:
+        client.close()
+        server.close()
+
+
 @pytest.mark.parametrize(
     "mutation",
     (
