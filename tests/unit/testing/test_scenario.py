@@ -25,10 +25,12 @@ from tuntun_contracts.ports import (
     PolicyEnginePort,
     ReachyPort,
     RouteAuthorizerPort,
+    SearchPort,
     SpeechToTextPort,
     TextToSpeechPort,
 )
 from tuntun_contracts.provider import RouteAuthorization, RouteConsumption
+from tuntun_contracts.search import SanitizedSearchRequest, SearchFirstPassResult
 from tuntun_contracts.speech import AuthorizedSynthesisRequest, SpeechChunk
 from tuntun_testing.fake_clock import FakeClock
 from tuntun_testing.fake_providers import (
@@ -53,6 +55,7 @@ from tuntun_testing.fake_providers import (
     UnexpectedCallError,
 )
 from tuntun_testing.fake_reachy import FakeReachy
+from tuntun_testing.fake_search import FakeSearch
 from tuntun_testing.scenario import B2Evidence, guest_hinglish_scenario, parse_scenario
 from tuntun_testing.scenario_io import ScenarioInput
 
@@ -128,6 +131,18 @@ def test_all_fakes_satisfy_the_frozen_task_5_ports() -> None:
         FakeRouteAuthorizer(()),
         FakeReachy(()),
     )
+
+
+@pytest.mark.asyncio
+async def test_fake_search_scripts_the_provider_independent_search_port() -> None:
+    request = cast(SanitizedSearchRequest, object())
+    result = cast(SearchFirstPassResult, object())
+    fake = FakeSearch((ExpectedCall("search.search", (request,), ReturnValue(result)),))
+
+    assert isinstance(fake, SearchPort)
+    assert await fake.search(request) is result
+    fake.assert_exhausted()
+    assert fake.calls == (ObservedCall("search.search", (request,)),)
 
 
 def test_fake_clock_orders_callbacks_and_returns_immutable_calls() -> None:
