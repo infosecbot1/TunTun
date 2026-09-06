@@ -21,6 +21,7 @@ from tuntun_core.workflows.conversation import (
     ProviderEgressBoundary,
     WorkflowPorts,
     _require_controlled_search,
+    _require_search_answer,
     _require_search_branch,
     authorize_provider_egress,
 )
@@ -164,10 +165,11 @@ def build_nodes(
             branch = context.get(_SEARCH_BRANCH_KEY)
             if type(branch) is ControlledSearchPlannedBranch:
                 assert checked_controlled_search is not None
-                answer = await _content_free_await(
+                search_answer = await _content_free_await(
                     context,
                     lambda: checked_controlled_search.answer(state.turn_id, branch),
                 )
+                answer = _require_search_answer(search_answer).answer_text
             else:
                 answer = await _content_free_await(
                     context,

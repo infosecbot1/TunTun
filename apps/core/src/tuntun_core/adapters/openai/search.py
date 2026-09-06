@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import unicodedata
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import Any, Literal, Protocol, cast
 from uuid import UUID
 
@@ -10,7 +11,12 @@ import httpx
 from tuntun_contracts.base import ContractParseError, canonical_mapping_bytes, parse_contract_json
 from tuntun_contracts.budget import LlmUsageUnits, WebSearchUsageUnits
 from tuntun_contracts.provider import SanitizedProviderMessage
-from tuntun_contracts.search import SanitizedSearchRequest, SearchAnswer, SearchFirstPassResult
+from tuntun_contracts.search import (
+    FreshnessNeed,
+    SanitizedSearchRequest,
+    SearchAnswer,
+    SearchFirstPassResult,
+)
 from tuntun_core.adapters.openai.errors import translate_openai_error
 from tuntun_core.services.providers.gateway import GatewayResult, ProviderUsageObservation
 from tuntun_core.services.providers.reasoning_wire import build_openai_reasoning_wire_request
@@ -65,6 +71,26 @@ class SearchReasoningExecutionPort(Protocol):
         invoke: Callable[[], Awaitable[dict[str, Any]]],
         observe: Callable[[dict[str, Any]], ProviderUsageObservation],
     ) -> GatewayResult[dict[str, Any]]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class OpenAISearchWireIntent:
+    """Provider-visible first-pass search material before route consumption."""
+
+    query_fragment: str
+    locale: Literal["en", "hi", "hinglish"]
+    freshness_need: FreshnessNeed
+    result_cap: int
+
+    def __post_init__(self) -> None:
+        if type(self.query_fragment) is not str or not 1 <= len(self.query_fragment) <= 512:
+            raise ValueError("search query fragment must be 1..512 characters")
+        if self.locale not in {"en", "hi", "hinglish"}:
+            raise ValueError("search locale invalid")
+        if self.freshness_need not in {"none", "recent", "current", "source_attribution"}:
+            raise ValueError("search freshness need invalid")
+        if type(self.result_cap) is not int or not 1 <= self.result_cap <= 8:
+            raise ValueError("search result cap must be 1..8")
 
 
 def _valid_identifier(value: object) -> bool:
@@ -129,6 +155,21 @@ def _build_openai_search_wire_payload(
     }
 
 
+def build_openai_search_wire_body_for_intent(intent: OpenAISearchWireIntent) -> bytes:
+    """Commit to the exact first-pass provider body before route persistence."""
+
+    if type(intent) is not OpenAISearchWireIntent:
+        raise TypeError("exact OpenAI search wire intent required")
+    return canonical_mapping_bytes(
+        _build_openai_search_wire_payload(
+            query_fragment=intent.query_fragment,
+            locale=intent.locale,
+            freshness_need=intent.freshness_need,
+            result_cap=intent.result_cap,
+        )
+    )
+
+
 def build_openai_search_wire_request(
     request: SanitizedSearchRequest,
 ) -> tuple[dict[str, object], bytes]:
@@ -140,7 +181,13 @@ def build_openai_search_wire_request(
         freshness_need=request.freshness_need,
         result_cap=request.result_cap,
     )
-    return payload, canonical_mapping_bytes(payload)
+    intent = OpenAISearchWireIntent(
+        query_fragment=request.query_fragment,
+        locale=request.locale,
+        freshness_need=request.freshness_need,
+        result_cap=request.result_cap,
+    )
+    return payload, build_openai_search_wire_body_for_intent(intent)
 
 
 def build_openai_search_capability_probe_wire_request() -> dict[str, object]:
@@ -515,6 +562,7 @@ class OpenAISearchReasoner:
 
 
 __all__ = (
+    "OpenAISearchWireIntent",
     "OpenAISearch",
     "OpenAISearchReasoner",
     "OPENAI_SEARCH_REASONING_TIMEOUT_SECONDS",
@@ -524,6 +572,7 @@ __all__ = (
     "SearchReasoningRejected",
     "build_openai_search_capability_probe_wire_request",
     "build_openai_search_reasoning_wire_request",
+    "build_openai_search_wire_body_for_intent",
     "build_openai_search_wire_request",
     "observe_search_accounting",
     "observe_search_reasoning_accounting",

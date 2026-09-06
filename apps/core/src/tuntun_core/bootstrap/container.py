@@ -242,6 +242,7 @@ from tuntun_core.workflows.contract_workflow import (
 )
 from tuntun_core.workflows.conversation import (
     ContextWorkflowPorts,
+    ControlledSearchWorkflowPort,
     LinearConversationEngine,
     ProviderEgressAuthorizer,
     ProviderEgressBoundary,
@@ -341,6 +342,8 @@ def _offline_model_manifest_path() -> Path:
 
 def _default_offline_model_registry() -> ModelRegistry:
     return ModelRegistry.load(_offline_model_manifest_path(), model_root=_DEFAULT_MODEL_ROOT)
+
+
 _PRECREATED_CAPABILITY_SCHEMA_FAMILIES = frozenset({"action_authorities"})
 
 
@@ -1035,8 +1038,7 @@ class ProductionContainer:
             missing.append("privacy_audit_appender")
         if missing:
             raise RuntimeError(
-                "privacy_post_response_production_adapters_missing:"
-                + ",".join(missing)
+                "privacy_post_response_production_adapters_missing:" + ",".join(missing)
             )
         if component_ports is None:
             raise AssertionError("unreachable")
@@ -1291,6 +1293,7 @@ class ProductionContainer:
         prompt_root: Path = Path("prompts"),
         context_provider: PersonalizedTurnContextProvider | None = None,
         provider_egress: ProviderEgressBoundary | None = None,
+        controlled_search: ControlledSearchWorkflowPort | None = None,
         offline_recognizer: OfflineRecognizerPort | None = None,
         offline_actions: OfflineActionRouterPort | None = None,
         turn_context_factory: TurnRequestContextFactory | None = None,
@@ -1358,6 +1361,7 @@ class ProductionContainer:
                 ports,
                 context_provider=context_provider,
                 provider_egress=provider_egress,
+                controlled_search=controlled_search,
                 offline_recognizer=offline_recognizer,
                 offline_actions=offline_actions,
                 accepts_results=self.session_manager.accepts_results,
@@ -1368,6 +1372,7 @@ class ProductionContainer:
                 cast(WorkflowPorts, ports),
                 context_provider=context_provider,
                 provider_egress=provider_egress,
+                controlled_search=controlled_search,
                 offline_recognizer=offline_recognizer,
                 offline_actions=offline_actions,
                 accepts_results=self.session_manager.accepts_results,
@@ -1381,6 +1386,7 @@ class ProductionContainer:
             self.turn_coordinator,
             context_provider=context_provider,
             provider_egress=provider_egress,
+            controlled_search=controlled_search,
             offline_recognizer=offline_recognizer,
             offline_actions=offline_actions,
             turn_context_factory=turn_context_factory,
@@ -1434,6 +1440,7 @@ def build_workflow(
     *,
     context_provider: PersonalizedTurnContextProvider | None = None,
     provider_egress: ProviderEgressBoundary | None = None,
+    controlled_search: ControlledSearchWorkflowPort | None = None,
     offline_recognizer: OfflineRecognizerPort | None = None,
     offline_actions: OfflineActionRouterPort | None = None,
     turn_context_factory: TurnRequestContextFactory | None = None,
@@ -1450,6 +1457,7 @@ def build_workflow(
                 ports,
                 context_provider=context_provider,
                 provider_egress=provider_egress,
+                controlled_search=controlled_search,
                 offline_recognizer=offline_recognizer,
                 offline_actions=offline_actions,
                 accepts_results=cleanup.accepts_results,
@@ -1459,6 +1467,7 @@ def build_workflow(
                 cast(WorkflowPorts, ports),
                 context_provider=context_provider,
                 provider_egress=provider_egress,
+                controlled_search=controlled_search,
                 offline_recognizer=offline_recognizer,
                 offline_actions=offline_actions,
                 accepts_results=cleanup.accepts_results,
@@ -1639,11 +1648,7 @@ class _PrivacyRuntimeClock:
     def __init__(self, clock: ClockPort) -> None:
         self._clock = _require_task1_clock(clock)
         sleep = getattr(clock, "sleep", None)
-        self._sleep = (
-            cast(Callable[[float], Awaitable[None]], sleep)
-            if callable(sleep)
-            else None
-        )
+        self._sleep = cast(Callable[[float], Awaitable[None]], sleep) if callable(sleep) else None
 
     def now(self) -> datetime:
         return self._clock.now()

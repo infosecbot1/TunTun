@@ -7,6 +7,8 @@ from datetime import datetime
 from typing import Any, Final, Literal, Protocol, cast
 from uuid import UUID
 
+from tuntun_contracts.base import Commitment
+from tuntun_contracts.search import SearchRouteAuthorization, WebModeDecision
 from tuntun_core.domain.offline import ConsentChallenge
 from tuntun_core.services.personalized_turn_context import ProviderTurnContext, TranscribedTurn
 from tuntun_core.services.providers.route_authorization import (
@@ -147,26 +149,78 @@ SearchCloseReason = Literal["cancel", "privacy_shield", "restart", "session_end"
 class BaselineNoWebBranch:
     """Content-free branch marker for the existing reasoning path."""
 
+    decision: WebModeDecision
+
+    def __post_init__(self) -> None:
+        if type(self.decision) is not WebModeDecision:
+            raise TypeError("exact web-mode decision required")
+        if self.decision.web_mode != "no_web" or self.decision.search_authorization is not None:
+            raise ValueError("baseline branch must carry a no-web decision only")
+
 
 @dataclass(frozen=True, slots=True)
 class OfflineOnlyBranch:
     """Content-free decision plus an optional local result."""
 
+    decision: WebModeDecision
     local_outcome: object | None = None
+
+    def __post_init__(self) -> None:
+        if type(self.decision) is not WebModeDecision:
+            raise TypeError("exact web-mode decision required")
+        if (
+            self.decision.cloud_state != "OFFLINE_ONLY"
+            or self.decision.web_mode != "no_web"
+            or self.decision.search_authorization is not None
+        ):
+            raise ValueError("offline branch must carry an offline no-web decision")
 
 
 @dataclass(frozen=True, slots=True)
 class ControlledSearchPlannedBranch:
     """Opaque turn-scoped capability for one controlled search answer."""
 
-    plan_id: UUID
+    decision: WebModeDecision
+    route: SearchRouteAuthorization
+    request_intent: object
 
     def __post_init__(self) -> None:
-        if type(self.plan_id) is not UUID or self.plan_id.int == 0:
-            raise ValueError("controlled search plan id must be a non-zero UUID")
+        if type(self.decision) is not WebModeDecision:
+            raise TypeError("exact web-mode decision required")
+        if type(self.route) is not SearchRouteAuthorization:
+            raise TypeError("exact search route authorization required")
+        if (
+            self.decision.web_mode != "controlled"
+            or self.decision.search_authorization != self.route
+        ):
+            raise ValueError("controlled search plan must carry its controlled route")
 
 
-SearchBranchResult = BaselineNoWebBranch | OfflineOnlyBranch | ControlledSearchPlannedBranch
+@dataclass(frozen=True, slots=True)
+class ControlledSearchAnswerBranch:
+    """Content-free controlled-search answer ready for synthesis."""
+
+    decision: WebModeDecision
+    answer_text: str
+    decision_code: Literal["answered_with_citations", "no_accepted_public_sources"]
+    accepted_source_count: int
+    first_pass_response_commitment: Commitment
+
+    def __post_init__(self) -> None:
+        if type(self.decision) is not WebModeDecision:
+            raise TypeError("exact web-mode decision required")
+        if type(self.answer_text) is not str:
+            raise TypeError("controlled search answer text must be exact str")
+        if self.decision_code not in {"answered_with_citations", "no_accepted_public_sources"}:
+            raise ValueError("controlled search answer decision code invalid")
+        if type(self.accepted_source_count) is not int or not 0 <= self.accepted_source_count <= 8:
+            raise ValueError("controlled search accepted source count invalid")
+        if type(self.first_pass_response_commitment) is not Commitment:
+            raise TypeError("exact first-pass response commitment required")
+
+
+SearchBranchDecision = BaselineNoWebBranch | OfflineOnlyBranch | ControlledSearchPlannedBranch
+SearchBranchResult = BaselineNoWebBranch | OfflineOnlyBranch | ControlledSearchAnswerBranch
 
 
 class ControlledSearchWorkflowPort(Protocol):
@@ -174,21 +228,27 @@ class ControlledSearchWorkflowPort(Protocol):
         self,
         turn_id: UUID,
         context: ProviderTurnContext,
-    ) -> SearchBranchResult: ...
+    ) -> SearchBranchDecision: ...
 
     async def answer(
         self,
         turn_id: UUID,
         plan: ControlledSearchPlannedBranch,
-    ) -> str: ...
+    ) -> ControlledSearchAnswerBranch: ...
 
     async def close_turn(self, turn_id: UUID, reason: SearchCloseReason) -> None: ...
 
 
-def _require_search_branch(value: object) -> SearchBranchResult:
+def _require_search_branch(value: object) -> SearchBranchDecision:
     if type(value) in {BaselineNoWebBranch, OfflineOnlyBranch, ControlledSearchPlannedBranch}:
-        return cast(SearchBranchResult, value)
+        return cast(SearchBranchDecision, value)
     raise TypeError("controlled search branch result required")
+
+
+def _require_search_answer(value: object) -> ControlledSearchAnswerBranch:
+    if type(value) is ControlledSearchAnswerBranch:
+        return value
+    raise TypeError("controlled search answer branch required")
 
 
 def _require_controlled_search(
@@ -320,7 +380,7 @@ class LinearConversationEngine:
         start_attempted = False
         primary_error: BaseException | None = None
         search_decision_started = False
-        search_branch: SearchBranchResult | None = None
+        search_branch: SearchBranchDecision | None = None
         controlled_answer_presented = False
         controlled_search = self._controlled_search
         self.ephemeral.put(turn.turn_id, {"wav": turn.wav_bytes})
@@ -371,7 +431,10 @@ class LinearConversationEngine:
                         )
                 if type(search_branch) is ControlledSearchPlannedBranch:
                     assert controlled_search is not None
-                    answer = await controlled_search.answer(turn.turn_id, search_branch)
+                    search_answer = _require_search_answer(
+                        await controlled_search.answer(turn.turn_id, search_branch)
+                    )
+                    answer = search_answer.answer_text
                 else:
                     context = await authorize_provider_egress(self._provider_egress, context)
                     if not self._accepts_turn_results(turn.turn_id):

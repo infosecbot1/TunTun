@@ -87,6 +87,16 @@ class RecordingCloudRouteAuthorizer:
         return route
 
 
+class OrderingCloudRouteAuthorizer(RecordingCloudRouteAuthorizer):
+    def __init__(self, clock: FakeClock, events: list[str]) -> None:
+        super().__init__(clock)
+        self._events = events
+
+    async def authorize(self, request: RouteAuthorizationRequest) -> RouteAuthorization:
+        self._events.append("route.authorize")
+        return await super().authorize(request)
+
+
 class RecordingReasoningGateway:
     def __init__(
         self,
@@ -131,6 +141,23 @@ class RecordingReasoningGateway:
             raise ProviderUsageUnknownError("provider_usage_invalid_unknown_overage")
         self.budget.record_exact_usage(route.attempt_id)
         return GatewayResult(value=value, provider_usage_receipt_id=self.receipt_id)
+
+
+class OrderingReasoningGateway(RecordingReasoningGateway):
+    def __init__(self, budget: RecordingBudget, events: list[str]) -> None:
+        super().__init__(budget)
+        self._events = events
+
+    async def send(
+        self,
+        route: RouteAuthorization,
+        consumption: RouteConsumption,
+        redaction_receipt_id: UUID | None,
+        invoke: Callable[[], Awaitable[dict[str, Any]]],
+        observe: Callable[[dict[str, Any]], Awaitable[ProviderUsageObservation]],
+    ) -> GatewayResult[dict[str, Any]]:
+        self._events.append("gateway.send")
+        return await super().send(route, consumption, redaction_receipt_id, invoke, observe)
 
 
 @dataclass(frozen=True, slots=True)
@@ -210,6 +237,64 @@ def _observe(_: dict[str, Any]) -> ProviderUsageObservation:
     )
 
 
+class RecordingReasoningContextFactory:
+    def __init__(self, events: list[str]) -> None:
+        self._events = events
+        self.calls: list[SearchReasoningAttemptContext] = []
+
+    def build(
+        self,
+        request: SearchReasoningInput,
+        *,
+        request_id: UUID,
+        request_commitment: Commitment,
+        input_bytes: int,
+        input_units: int,
+    ) -> SearchReasoningAttemptContext:
+        self._events.append("context.build")
+        context = SearchReasoningAttemptContext(
+            request_id=request_id,
+            household_id=UUID(int=204),
+            subject_id=UUID(int=205),
+            session_id=request.session_id,
+            turn_id=request.turn_id,
+            request_commitment=request_commitment,
+            max_input_bytes=65_536,
+            max_input_units=8_000,
+            input_units=input_units,
+            privacy_receipt_id=UUID(int=206),
+            consent_receipt_ids=(UUID(int=207),),
+            redaction_receipt_id=UUID(int=208),
+            maximum_sensitivity=Sensitivity.HOUSEHOLD,
+            month_key="2026-09",
+            usage_ceiling=LlmUsageUnits(category="llm", input_tokens=8_000, output_tokens=4_096),
+        )
+        assert input_bytes <= context.max_input_bytes
+        self.calls.append(context)
+        return context
+
+
+class RecordingResponsesClient:
+    def __init__(self, events: list[str]) -> None:
+        self._events = events
+        self.payloads: list[dict[str, Any]] = []
+
+    async def create(self, **payload: Any) -> dict[str, Any]:
+        self._events.append("client.create")
+        self.payloads.append(dict(payload))
+        return _response()
+
+
+class RecordingOpenAIClient:
+    def __init__(self, events: list[str]) -> None:
+        self.responses = RecordingResponsesClient(events)
+        self.options: list[dict[str, Any]] = []
+
+    def with_options(self, **options: Any) -> RecordingOpenAIClient:
+        self.options.append(dict(options))
+        return self
+
+
 def _case(
     *,
     request: SearchReasoningInput | None = None,
@@ -259,6 +344,48 @@ def _case(
         attempts=attempts,
         gateway=gateway,
     )
+
+
+@pytest.mark.asyncio
+async def test_attempt_backed_reasoner_commits_second_pass_body_before_attempt_preparation() -> (
+    None
+):
+    from tuntun_core.services.search.workflow import AttemptBackedSearchReasoner
+
+    events: list[str] = []
+    request = _request()
+    _payload, body = build_openai_search_reasoning_wire_request(request)
+    expected_commitment = commit_private(
+        ROOT,
+        KEY_ID,
+        "provider.request.cloud_reasoning",
+        body,
+    )
+    clock = FakeClock(NOW)
+    budget = RecordingBudget(clock)
+    attempts = RecordingTurnAttempts(budget)
+    route_authorizer = OrderingCloudRouteAuthorizer(clock, events)
+    runner = AttemptRunner(route_authorizer, budget, attempts, clock)
+    gateway = OrderingReasoningGateway(budget, events)
+    context_factory = RecordingReasoningContextFactory(events)
+    client = RecordingOpenAIClient(events)
+
+    answer = await AttemptBackedSearchReasoner(
+        client=client,
+        attempt_runner=runner,
+        gateway=gateway,
+        context_factory=context_factory,
+        commitment_root=ROOT,
+        request_commitment_key_id=KEY_ID,
+        id_factory=lambda: UUID(int=203),
+        input_unit_counter=lambda _: 512,
+    ).answer(request)
+
+    assert answer.answer_text == "Bounded answer."
+    assert context_factory.calls[0].request_commitment == expected_commitment
+    assert route_authorizer.requests[0].request_commitment == expected_commitment
+    assert events == ["context.build", "route.authorize", "gateway.send", "client.create"]
+    assert client.options == [{"max_retries": 0}]
 
 
 @pytest.mark.asyncio

@@ -210,12 +210,12 @@ class LangGraphConversationEngine:
     def cancellation_count(self) -> int:
         return len(self._cancelled)
 
-    def _search_decision_started(self, turn_id: UUID) -> bool:
+    def _owns_controlled_search_turn(self, turn_id: UUID) -> bool:
         try:
             context = self.ephemeral.get(turn_id)
         except BaseException:
             return False
-        return context.get(_SEARCH_DECISION_STARTED_KEY) is True
+        return type(context.get(_SEARCH_BRANCH_KEY)) is ControlledSearchPlannedBranch
 
     async def _close_controlled_search_once(
         self,
@@ -401,7 +401,7 @@ class LangGraphConversationEngine:
         if checked_turn_id not in self._active:
             return
         self._cancelled.add(checked_turn_id)
-        if self._search_decision_started(checked_turn_id):
+        if self._owns_controlled_search_turn(checked_turn_id):
             close_error, cancelled_during_close = await self._close_controlled_search_once(
                 checked_turn_id, "cancel"
             )

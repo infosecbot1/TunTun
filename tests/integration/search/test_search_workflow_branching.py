@@ -7,12 +7,15 @@ from typing import Literal
 from uuid import UUID, uuid4
 
 import pytest
+from tuntun_contracts.base import Commitment
+from tuntun_contracts.search import SearchRouteAuthorization, WebModeDecision
 from tuntun_core.services.personalized_turn_context import (
     ProviderTurnContext,
     provider_messages_sha256,
 )
 from tuntun_core.workflows.conversation import (
     BaselineNoWebBranch,
+    ControlledSearchAnswerBranch,
     ControlledSearchPlannedBranch,
     LinearConversationEngine,
     OfflineOnlyBranch,
@@ -27,6 +30,11 @@ _HOUSEHOLD_ID = UUID(int=701)
 _SUBJECT_ID = UUID(int=702)
 _SESSION_ID = UUID(int=703)
 _CONSENT_RECEIPT_ID = UUID(int=704)
+_SEARCH_ROUTE_AUTHORIZATION_ID = UUID(int=705)
+_SEARCH_REQUEST_ID = UUID(int=706)
+_SEARCH_ATTEMPT_ID = UUID(int=707)
+_SEARCH_BUDGET_RESERVATION_ID = UUID(int=708)
+_SEARCH_IDEMPOTENCY_KEY = UUID(int=709)
 
 
 def _provider_context() -> ProviderTurnContext:
@@ -39,6 +47,62 @@ def _provider_context() -> ProviderTurnContext:
         reply_mode="en",
         prompt_bundle_sha256="a" * 64,
         provider_messages_sha256=provider_messages_sha256(messages),
+    )
+
+
+def _commitment() -> Commitment:
+    return Commitment(
+        algorithm="HMAC-SHA-256",
+        key_id="test-search-wire",
+        value_b64="A" * 43 + "=",
+    )
+
+
+def _controlled_route(turn_id: UUID) -> SearchRouteAuthorization:
+    return SearchRouteAuthorization(
+        schema_version="1.0",
+        route_authorization_id=_SEARCH_ROUTE_AUTHORIZATION_ID,
+        request_id=_SEARCH_REQUEST_ID,
+        attempt_id=_SEARCH_ATTEMPT_ID,
+        household_id=_HOUSEHOLD_ID,
+        subject_id=_SUBJECT_ID,
+        subject_authority_generation=1,
+        session_id=_SESSION_ID,
+        turn_id=turn_id,
+        experimental_parent_capability_id=None,
+        pass_number=1,
+        consent_receipt_id=_CONSENT_RECEIPT_ID,
+        consent_generation=1,
+        privacy_generation=1,
+        purpose="web_search",
+        provider="openai",
+        model="gpt-5.6-sol",
+        provider_review_version="provider-review-v1",
+        policy_version="policy-v1",
+        pricing_version="pricing-v1",
+        citation_review_version="citation-review-v1",
+        source_cap=8,
+        pass_cap=1,
+        budget_reservation_id=_SEARCH_BUDGET_RESERVATION_ID,
+        idempotency_key=_SEARCH_IDEMPOTENCY_KEY,
+        request_commitment=_commitment(),
+        issued_at=_Clock().now(),
+        expires_at=_Clock().now().replace(second=20),
+    )
+
+
+def _decision(
+    *,
+    route: SearchRouteAuthorization | None = None,
+    offline: bool = False,
+) -> WebModeDecision:
+    return WebModeDecision(
+        schema_version="1.0",
+        cloud_state="OFFLINE_ONLY" if offline else "ONLINE_ALLOWED",
+        web_mode="controlled" if route is not None else "no_web",
+        reason_code="offline_only" if offline else "test_search_decision",
+        reasoning_route_allowed=not offline,
+        search_authorization=route,
     )
 
 
@@ -188,6 +252,21 @@ class _FailingBaselinePorts(_Ports):
         raise RuntimeError("baseline-generation-failed")
 
 
+class _BlockingBaselinePorts(_Ports):
+    def __init__(self, events: list[str]) -> None:
+        super().__init__(events, "unreachable")
+        self.generate_started = asyncio.Event()
+        self.release_generate = asyncio.Event()
+
+    async def generate(self, context: ProviderTurnContext) -> str:
+        assert context == _provider_context()
+        self._events.append("baseline.generate.start")
+        self.generate_started.set()
+        await self.release_generate.wait()
+        self._events.append("baseline.generate.finish")
+        return "baseline-answer"
+
+
 class _SearchBranch:
     def __init__(
         self,
@@ -210,23 +289,37 @@ class _SearchBranch:
         assert context == _provider_context()
         self._events.append("search.decide")
         if self._mode == "baseline":
-            return BaselineNoWebBranch()
+            return BaselineNoWebBranch(decision=_decision())
         if self._mode == "offline":
-            return OfflineOnlyBranch(local_outcome="offline-only-answer")
-        return ControlledSearchPlannedBranch(plan_id=UUID(int=705))
+            return OfflineOnlyBranch(
+                decision=_decision(offline=True),
+                local_outcome="offline-only-answer",
+            )
+        route = _controlled_route(turn_id)
+        return ControlledSearchPlannedBranch(
+            decision=_decision(route=route),
+            route=route,
+            request_intent=object(),
+        )
 
     async def answer(
         self,
         turn_id: UUID,
         plan: ControlledSearchPlannedBranch,
-    ) -> str:
+    ) -> ControlledSearchAnswerBranch:
         assert type(turn_id) is UUID
-        assert plan.plan_id == UUID(int=705)
+        assert plan.route.route_authorization_id == _SEARCH_ROUTE_AUTHORIZATION_ID
         self._events.append("search.answer")
         self.answer_started.set()
         if self._block_answer:
             await self.release_answer.wait()
-        return "controlled-answer"
+        return ControlledSearchAnswerBranch(
+            decision=plan.decision,
+            answer_text="controlled-answer",
+            decision_code="answered_with_citations",
+            accepted_source_count=1,
+            first_pass_response_commitment=_commitment(),
+        )
 
     async def close_turn(self, turn_id: UUID, reason: str) -> None:
         self._events.append(f"search.close.{reason}")
@@ -437,6 +530,42 @@ async def test_linear_controlled_search_close_turn_survives_repeated_task_cancel
         "search.answer",
         "search.close.cancel.start",
         "search.close.cancel.finish",
+        "finish",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_langgraph_explicit_cancel_after_baseline_branch_does_not_close_search() -> None:
+    events: list[str] = []
+    search = _SearchBranch(events, "baseline")
+    ports = _BlockingBaselinePorts(events)
+    engine = LangGraphConversationEngine(
+        ports,
+        context_provider=_ContextProvider(events),
+        provider_egress=_provider_egress(events),
+        controlled_search=search,
+    )
+    turn_id = uuid4()
+    running = asyncio.create_task(engine.run(TurnRequest(turn_id, b"private-audio")))
+    await asyncio.wait_for(ports.generate_started.wait(), timeout=1)
+
+    await engine.cancel(turn_id)
+    ports.release_generate.set()
+    outcome = await asyncio.wait_for(running, timeout=1)
+
+    assert outcome == TurnOutcome(spoken=False)
+    assert search.close_calls == []
+    assert events == [
+        "start",
+        "transcribe",
+        "context.prepare",
+        "search.decide",
+        "baseline.draft",
+        "baseline.consent",
+        "baseline.authorize",
+        "baseline.bind",
+        "baseline.generate.start",
+        "baseline.generate.finish",
         "finish",
     ]
 

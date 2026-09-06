@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import inspect
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, cast
 from uuid import UUID, uuid4
 
 import pytest
-from tuntun_core.bootstrap.container import build_workflow
+from tuntun_core.bootstrap.container import ProductionContainer, build_workflow
 from tuntun_core.workflows.conversation import (
     SYNTHETIC_NO_PROVIDER_TRANSPORT,
     LinearConversationEngine,
@@ -76,6 +77,19 @@ class _WorkflowCoordinator:
         del turn_id
         return True
 
+    async def finish(self, turn_id: UUID) -> bool:
+        del turn_id
+        return True
+
+    async def cancel(self, turn_id: UUID, reason: str) -> None:
+        del turn_id, reason
+
+    def track_task(self, turn_id: UUID, task: object) -> None:
+        del turn_id, task
+
+    def untrack_task(self, turn_id: UUID, task: object) -> None:
+        del turn_id, task
+
 
 def test_provider_capable_workflow_construction_requires_egress_boundary() -> None:
     with pytest.raises(TypeError, match="provider egress boundary required"):
@@ -85,6 +99,55 @@ def test_provider_capable_workflow_construction_requires_egress_boundary() -> No
             cast(Any, _WorkflowCoordinator()),
             context_provider=_LateClosingContextProvider({"value": False}, "never"),
         )
+
+
+class _CompletedAudio:
+    async def consume_once(self, turn: object) -> bytes:
+        del turn
+        return b"private-audio"
+
+
+class _ControlledSearchPassThrough:
+    async def decide(self, turn_id: UUID, context: object) -> object:
+        del turn_id, context
+        raise AssertionError("not exercised by construction test")
+
+    async def answer(self, turn_id: UUID, plan: object) -> str:
+        del turn_id, plan
+        raise AssertionError("not exercised by construction test")
+
+    async def close_turn(self, turn_id: UUID, reason: str) -> None:
+        del turn_id, reason
+
+
+def test_workflow_builders_thread_controlled_search_as_safe_default() -> None:
+    assert inspect.signature(build_workflow).parameters["controlled_search"].default is None
+    install_param = inspect.signature(ProductionContainer.install_simulated_guest_app).parameters[
+        "controlled_search"
+    ]
+    assert install_param.default is None
+
+    context_provider = _LateClosingContextProvider({"value": False}, "never")
+    default_workflow = build_workflow(
+        _LinearProviderPorts(),
+        _CompletedAudio(),
+        cast(Any, _WorkflowCoordinator()),
+        context_provider=cast(Any, context_provider),
+        provider_egress=SYNTHETIC_NO_PROVIDER_TRANSPORT,
+    )
+    assert default_workflow._engine._controlled_search is None
+
+    controlled_search = _ControlledSearchPassThrough()
+    wired_workflow = build_workflow(
+        _LinearProviderPorts(),
+        _CompletedAudio(),
+        cast(Any, _WorkflowCoordinator()),
+        context_provider=cast(Any, context_provider),
+        provider_egress=SYNTHETIC_NO_PROVIDER_TRANSPORT,
+        controlled_search=controlled_search,
+    )
+
+    assert wired_workflow._engine._controlled_search is controlled_search
 
 
 class _LateClosingPorts:

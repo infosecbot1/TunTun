@@ -7,6 +7,7 @@ import pytest
 from tuntun_contracts.base import canonical_mapping_bytes
 from tuntun_contracts.budget import WebSearchUsageUnits
 from tuntun_contracts.search import SanitizedSearchRequest, SearchRouteConsumptionClaim
+from tuntun_core.adapters.openai import search as openai_search
 from tuntun_core.adapters.openai.search import (
     build_openai_search_wire_request,
     observe_search_accounting,
@@ -116,6 +117,22 @@ def test_first_pass_wire_exposes_only_one_search_tool_and_minimized_question() -
             b"memory_proposal",
         )
     )
+
+
+def test_first_pass_intent_body_matches_consumed_request_body_without_route_fields() -> None:
+    assert hasattr(openai_search, "OpenAISearchWireIntent")
+    assert hasattr(openai_search, "build_openai_search_wire_body_for_intent")
+    intent = openai_search.OpenAISearchWireIntent(
+        query_fragment=request().query_fragment,
+        locale=request().locale,
+        freshness_need=request().freshness_need,
+        result_cap=request().result_cap,
+    )
+    _payload, consumed_body = build_openai_search_wire_request(request())
+
+    assert openai_search.build_openai_search_wire_body_for_intent(intent) == consumed_body
+    assert str(request().route_authorization_id).encode("ascii") not in consumed_body
+    assert str(request().route_consumption.attempt_id).encode("ascii") not in consumed_body
 
 
 @pytest.mark.parametrize(
