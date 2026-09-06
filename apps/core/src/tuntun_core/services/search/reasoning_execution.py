@@ -268,11 +268,16 @@ class SearchReasoningAttemptExecutionAuthority:
                 raise RuntimeError("search_reasoning_provider_usage_receipt_required")
             return result
 
-        result = await self._runner.run(
-            template,
-            RetryPolicy(max_attempts=1, base_delay_ms=0),
-            send,
-        )
+        try:
+            result = await self._runner.run(
+                template,
+                RetryPolicy(max_attempts=1, base_delay_ms=0),
+                send,
+            )
+        except PermissionError as error:
+            if str(error) == "route_authorization_mismatch":
+                raise PermissionError("search_reasoning_route_binding_mismatch") from None
+            raise
         if type(result) is not GatewayResult:
             raise RuntimeError("search_reasoning_gateway_result_invalid")
         return result
