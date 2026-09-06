@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import secrets
 import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -71,6 +70,10 @@ class OwnerPresenceReceipt:
     target_id: str
     authorization_record_sha256: str
     owner_public_key_sha256: str
+    target_public_key_der: bytes
+    target_proof_challenge: bytes
+    target_proof_signature: bytes
+    target_proof_verified: bool
     authorized: bool
     verified_at: datetime
     receipt_body_sha256: str
@@ -230,6 +233,69 @@ def _parse_presence_time(value: object) -> datetime:
     return parsed.astimezone(UTC)
 
 
+def _target_proof_signing_bytes(
+    *,
+    owner_credential_id: str,
+    target_id: str,
+    authorization_record_sha256: str,
+    target_public_key_der: bytes,
+    challenge: bytes,
+) -> bytes:
+    if (
+        not _is_owner_credential_id(owner_credential_id)
+        or not _is_target_id(target_id)
+        or not _is_digest(authorization_record_sha256)
+        or type(target_public_key_der) is not bytes
+        or type(challenge) is not bytes
+        or len(challenge) != 32
+    ):
+        raise RuntimeError("trusted bootstrap unavailable")
+    return TARGET_CHALLENGE_DOMAIN + canonical_mapping_bytes(
+        {
+            "authorization_record_sha256": authorization_record_sha256,
+            "challenge_b64": base64.b64encode(challenge).decode("ascii"),
+            "owner_credential_id": owner_credential_id,
+            "schema_version": "tuntun.bootstrap-target-proof.v1",
+            "target_id": target_id,
+            "target_public_key_sha256": hashlib.sha256(target_public_key_der).hexdigest(),
+        }
+    )
+
+
+def _verify_authorization_bound_target_proof(
+    *,
+    owner_trust: BootstrapOwnerTrust,
+    authorization_record_sha256: str,
+    challenge_b64: object,
+    signature_b64: object,
+) -> tuple[bytes, bytes]:
+    try:
+        challenge = base64.b64decode(str(challenge_b64), validate=True)
+        signature = base64.b64decode(str(signature_b64), validate=True)
+        if len(challenge) != 32 or not 64 <= len(signature) <= 256:
+            raise RuntimeError
+        public = serialization.load_der_public_key(owner_trust.target_public_key_der)
+        if not isinstance(public, ec.EllipticCurvePublicKey) or not isinstance(
+            public.curve,
+            ec.SECP256R1,
+        ):
+            raise RuntimeError
+        public.verify(
+            signature,
+            _target_proof_signing_bytes(
+                owner_credential_id=owner_trust.owner_credential_id,
+                target_id=owner_trust.target_id,
+                authorization_record_sha256=authorization_record_sha256,
+                target_public_key_der=owner_trust.target_public_key_der,
+                challenge=challenge,
+            ),
+            ec.ECDSA(hashes.SHA256()),
+        )
+        return challenge, signature
+    except Exception:
+        raise RuntimeError("trusted bootstrap unavailable") from None
+
+
 def _load_presence_receipt(
     path: Path,
     *,
@@ -269,6 +335,8 @@ def _load_presence_receipt_bytes(
             "target_id",
             "authorization_record_sha256",
             "owner_public_key_sha256",
+            "target_proof_challenge_b64",
+            "target_proof_signature_b64",
             "authorized",
             "verified_at",
             "receipt_signature_b64",
@@ -287,6 +355,12 @@ def _load_presence_receipt_bytes(
         verified_at = _parse_presence_time(value["verified_at"])
         if not verified_at <= now.astimezone(UTC) < verified_at + timedelta(minutes=15):
             raise RuntimeError
+        target_proof_challenge, target_proof_signature = _verify_authorization_bound_target_proof(
+            owner_trust=owner_trust,
+            authorization_record_sha256=authorization_record_sha256,
+            challenge_b64=value["target_proof_challenge_b64"],
+            signature_b64=value["target_proof_signature_b64"],
+        )
         unsigned = dict(value)
         signature_b64 = str(unsigned.pop("receipt_signature_b64"))
         unsigned_raw = canonical_mapping_bytes(unsigned)
@@ -302,6 +376,10 @@ def _load_presence_receipt_bytes(
             target_id=str(value["target_id"]),
             authorization_record_sha256=str(value["authorization_record_sha256"]),
             owner_public_key_sha256=str(value["owner_public_key_sha256"]),
+            target_public_key_der=owner_trust.target_public_key_der,
+            target_proof_challenge=target_proof_challenge,
+            target_proof_signature=target_proof_signature,
+            target_proof_verified=True,
             authorized=value["authorized"],
             verified_at=verified_at,
             receipt_body_sha256=receipt_body_sha256,
@@ -336,16 +414,12 @@ class BootstrapAuthorizationVerifier:
         envelope: SignedBootstrapAuthorization,
         owner_trust: BootstrapOwnerTrust,
         owner_presence: OwnerPresenceReceipt,
-        target_sampler: ExternalHardwareBootstrapTargetKeySampler,
         now: datetime,
-        random_bytes: object = secrets.token_bytes,
     ) -> None:
         self._envelope = envelope
         self._owner_trust = owner_trust
         self._owner_presence = owner_presence
-        self._target_sampler = target_sampler
         self._now = now
-        self._random_bytes = random_bytes
 
     @classmethod
     def load_envelope(cls, path: Path) -> SignedBootstrapAuthorization:
@@ -443,17 +517,17 @@ class BootstrapAuthorizationVerifier:
                 base64.b64decode(signed.signature_b64, validate=True),
                 signed.signing_bytes(),
             )
-            challenge = self._random_bytes(32)  # type: ignore[operator]
-            if type(challenge) is not bytes or len(challenge) != 32:
+            if self._owner_presence.target_proof_verified is not True:
                 raise RuntimeError
-            sample = self._target_sampler.sample(challenge)
-            if type(sample) is not TargetKeySample or sample.proof_verified is not True:
+            if (
+                self._owner_presence.target_public_key_der
+                != self._owner_trust.target_public_key_der
+            ):
                 raise RuntimeError
-            if sample.challenge != challenge:
-                raise RuntimeError
-            if sample.public_key_der != self._owner_trust.target_public_key_der:
-                raise RuntimeError
-            if hashlib.sha256(sample.public_key_der).hexdigest() != record.target_public_key_sha256:
+            if (
+                hashlib.sha256(self._owner_presence.target_public_key_der).hexdigest()
+                != record.target_public_key_sha256
+            ):
                 raise RuntimeError
             return VerifiedBootstrapApproval(
                 target_id=record.target_id,
@@ -501,7 +575,8 @@ def production_clean_bootstrap_preflight(
         expected_target_id=envelope.record.target_id,
     )
     external_authority = native_context.owner_authority()
-    target_sampler = external_authority.open_bound_credential(owner_trust)  # type: ignore[attr-defined]
+    if getattr(external_authority, "allows_owner_kit_target_proof", None) is not True:
+        raise RuntimeError("trusted bootstrap unavailable")
     verifier = BootstrapAuthorizationVerifier(
         envelope=envelope,
         owner_trust=owner_trust,
@@ -514,11 +589,10 @@ def production_clean_bootstrap_preflight(
             expected_receipt_sha256=envelope.owner_presence_receipt_sha256,
             now=now,
         ),
-        target_sampler=target_sampler,
         now=now,
     )
     approval = verifier.verify_candidate(candidate)
-    report = run_clean_bootstrap_preflight(home, native_context.command_runner(), approval)
+    report = run_clean_bootstrap_preflight(home, native_context.command_runner(approval), approval)
     if report.ok is not True:
         raise RuntimeError("clean bootstrap preflight failed")
     seal = seal_verified_candidate_context(

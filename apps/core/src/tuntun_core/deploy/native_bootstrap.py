@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import os
-import subprocess
 import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
@@ -11,11 +10,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
 from tuntun_contracts.base import canonical_mapping_bytes, parse_bounded_json_value
 
-from tuntun_core.adapters.keychain.macos import MacOSKeychainSecretProvider
 from tuntun_core.deploy.host_approval import (
     read_owner_only_fd_bounded,
     read_owner_only_nofollow_bounded,
@@ -30,17 +26,7 @@ RELEASE_MANIFEST_NAME = "release-manifest.json"
 RELEASE_CANDIDATE_VERSION = "0.1.0-beta.1"
 RELEASE_TAG = "v0.1.0-beta.1"
 _ACTIVE_CONTEXTS: list[NativeBootstrapContext] = []
-_CLOSED_BOOTSTRAP_ENV = {"LANG": "C", "LC_ALL": "C", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
-_TARGET_KEY_PRIVATE_SERVICE = "tuntun.local-presence.target-private-key"
-_TARGET_KEY_ID = "tuntun.local-presence.target-signing.v1"
-_CLEAN_BOOTSTRAP_COMMANDS = {
-    "uname": "/usr/bin/uname",
-    "fdesetup": "/usr/bin/fdesetup",
-    "security": "/usr/bin/security",
-    "route": "/sbin/route",
-    "ipconfig": "/usr/sbin/ipconfig",
-    "lsof": "/usr/sbin/lsof",
-}
+PREFLIGHT_RUNTIME_MANIFEST_NAME = "preflight-runtime-manifest.json"
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,11 +111,14 @@ class BootstrapConsumptionClaim:
 @dataclass(frozen=True, slots=True)
 class NativeBootstrapContext:
     candidate: CandidateContext
-    runner: object
     claim_dir: Path
+    runner: object | None = None
     external_owner_authority: object | None = None
     owner_kit_fds: dict[str, int] | None = None
     native_descriptor_fds: tuple[int, ...] = ()
+    materialized_runtime_root: Path | None = None
+    materialized_runtime_manifest_path: Path | None = None
+    allow_test_runner: bool = False
 
     @property
     def root(self) -> Path:
@@ -158,8 +147,23 @@ class NativeBootstrapContext:
                 raise RuntimeError("trusted bootstrap unavailable") from None
         return read_bootstrap_kit_file(path)
 
-    def command_runner(self) -> object:
-        return self.runner
+    def command_runner(self, approval: object | None = None) -> object:
+        if (
+            self.materialized_runtime_root is not None
+            and self.materialized_runtime_manifest_path is not None
+        ):
+            from tuntun_core.deploy.bootstrap_preflight import VerifiedBootstrapApproval
+
+            if type(approval) is not VerifiedBootstrapApproval:
+                raise RuntimeError("trusted bootstrap unavailable")
+            return _open_trusted_clean_command_runner(
+                approval=approval,
+                runtime_root=self.materialized_runtime_root,
+                runtime_manifest_path=self.materialized_runtime_manifest_path,
+            )
+        if self.allow_test_runner and self.runner is not None:
+            return self.runner
+        raise RuntimeError("trusted bootstrap unavailable")
 
     def owner_authority(self) -> object:
         if self.external_owner_authority is None:
@@ -465,93 +469,33 @@ class _TestOnlyCleanBootstrapRunner:
             return command_result(78, "", "")
 
 
-class _ProductionCleanBootstrapRunner:
-    def run(self, argv: tuple[str, ...]) -> object:
-        from tuntun_core.deploy.trusted_commands import CommandResult
-
-        if type(argv) is not tuple or not argv or argv[0] not in _CLEAN_BOOTSTRAP_COMMANDS:
-            return CommandResult(78, "", "")
-        try:
-            result = subprocess.run(
-                (_CLEAN_BOOTSTRAP_COMMANDS[argv[0]], *argv[1:]),
-                capture_output=True,
-                env=_CLOSED_BOOTSTRAP_ENV,
-                text=True,
-                timeout=30,
-                check=False,
-            )
-        except Exception:
-            return CommandResult(78, "", "")
-        return CommandResult(result.returncode, result.stdout, result.stderr)
-
-
-class _ProductionExternalTargetSigner:
-    def __init__(self, owner_trust: object, provider: object | None = None) -> None:
-        self._owner_trust = owner_trust
-        self._provider = provider
-
-    def public_key_der(self) -> bytes:
-        public_key = getattr(self._owner_trust, "target_public_key_der", None)
-        if type(public_key) is not bytes:
-            raise RuntimeError("trusted bootstrap unavailable")
-        return public_key
-
-    def _provider_get(self, service: str, account: str) -> bytes:
-        provider = self._provider if self._provider is not None else MacOSKeychainSecretProvider()
-        getter = getattr(provider, "get", None)
-        if not callable(getter):
-            raise RuntimeError("trusted bootstrap unavailable")
-        value = getter(service, account)
-        if type(value) is not bytes:
-            raise RuntimeError("trusted bootstrap unavailable")
-        return value
-
-    @staticmethod
-    def _load_private_key(raw: bytes) -> ec.EllipticCurvePrivateKey:
-        try:
-            private = serialization.load_pem_private_key(raw, password=None)
-        except ValueError:
-            private = serialization.load_der_private_key(raw, password=None)
-        if not isinstance(private, ec.EllipticCurvePrivateKey) or not isinstance(
-            private.curve,
-            ec.SECP256R1,
-        ):
-            raise RuntimeError("trusted bootstrap unavailable")
-        return private
-
-    def sign(self, payload: bytes) -> bytes:
-        if type(payload) is not bytes:
-            raise RuntimeError("trusted bootstrap unavailable")
-        try:
-            private = self._load_private_key(
-                self._provider_get(_TARGET_KEY_PRIVATE_SERVICE, _TARGET_KEY_ID)
-            )
-            public_der = private.public_key().public_bytes(
-                serialization.Encoding.DER,
-                serialization.PublicFormat.SubjectPublicKeyInfo,
-            )
-            if public_der != self.public_key_der():
-                raise RuntimeError
-            return private.sign(payload, ec.ECDSA(hashes.SHA256()))
-        except Exception:
-            raise RuntimeError("trusted bootstrap unavailable") from None
-
-
 class _ProductionExternalOwnerAuthority:
-    def open_bound_credential(self, owner_trust: object) -> object:
-        from tuntun_core.deploy.bootstrap_preflight import ExternalHardwareBootstrapTargetKeySampler
-
-        return ExternalHardwareBootstrapTargetKeySampler(
-            _ProductionExternalTargetSigner(owner_trust)
-        )
+    allows_owner_kit_target_proof = True
 
 
 def open_production_clean_bootstrap_runner() -> object:
-    return _ProductionCleanBootstrapRunner()
+    raise RuntimeError("trusted bootstrap unavailable")
 
 
 def open_production_external_owner_authority() -> object:
     return _ProductionExternalOwnerAuthority()
+
+
+def _open_trusted_clean_command_runner(
+    *,
+    approval: VerifiedBootstrapApproval,
+    runtime_root: Path,
+    runtime_manifest_path: Path,
+) -> object:
+    from tuntun_core.deploy.trusted_commands import CommandRunner, TrustedCommandRegistry
+
+    registry = TrustedCommandRegistry.open(
+        approval.execution_closure,
+        runtime_root,
+        runtime_manifest_path,
+        expected_source_policy_sha256=approval.source_policy_sha256,
+    )
+    return CommandRunner(registry)
 
 
 def claim_verified_candidate_context(candidate_dir: Path) -> NativeBootstrapContext:
@@ -582,8 +526,10 @@ def verified_candidate_context_from_native_descriptors(
     runner: object | None = None,
     claim_dir: Path | None = None,
     external_owner_authority: object | None = None,
+    materialized_runtime_root: Path | None = None,
+    materialized_runtime_manifest_path: Path | None = None,
 ) -> Iterator[NativeBootstrapContext]:
-    if runner is None or external_owner_authority is None:
+    if external_owner_authority is None:
         raise RuntimeError("trusted bootstrap unavailable")
     candidate_root = Path(candidate_dir).resolve(strict=True)
     manifest_raw = _read_fd_bounded(manifest_fd, MAX_BOOTSTRAP_JSON_BYTES)
@@ -593,8 +539,8 @@ def verified_candidate_context_from_native_descriptors(
             manifest_path=candidate_root / RELEASE_MANIFEST_NAME,
             raw=manifest_raw,
         ),
-        runner=runner,
         claim_dir=claim_dir or candidate_root.parent / "bootstrap-claims",
+        runner=runner,
         external_owner_authority=external_owner_authority,
         owner_kit_fds={
             os.fspath(authorization_path): authorization_fd,
@@ -607,6 +553,17 @@ def verified_candidate_context_from_native_descriptors(
             owner_trust_fd,
             owner_presence_receipt_fd,
         ),
+        materialized_runtime_root=(
+            Path(materialized_runtime_root).resolve(strict=True)
+            if materialized_runtime_root is not None
+            else None
+        ),
+        materialized_runtime_manifest_path=(
+            Path(materialized_runtime_manifest_path).resolve(strict=True)
+            if materialized_runtime_manifest_path is not None
+            else None
+        ),
+        allow_test_runner=False,
     )
     _ACTIVE_CONTEXTS.append(context)
     try:
@@ -626,9 +583,10 @@ def test_only_verified_candidate_context(
 ) -> Iterator[NativeBootstrapContext]:
     context = NativeBootstrapContext(
         candidate=read_candidate_manifest(candidate_dir),
-        runner=runner or _TestOnlyCleanBootstrapRunner(),
         claim_dir=claim_dir or Path(candidate_dir).parent / "bootstrap-claims",
+        runner=runner or _TestOnlyCleanBootstrapRunner(),
         external_owner_authority=external_owner_authority,
+        allow_test_runner=True,
     )
     _ACTIVE_CONTEXTS.append(context)
     try:

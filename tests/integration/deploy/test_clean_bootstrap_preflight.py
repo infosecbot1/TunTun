@@ -20,13 +20,13 @@ from tuntun_contracts.host_approval import (
     DarwinTrustedExecutionClosure,
     DarwinTrustedSystemExecutableDigests,
 )
+from tuntun_core.deploy import native_bootstrap
 from tuntun_core.deploy.bootstrap_preflight import (
-    ExternalHardwareBootstrapTargetKeySampler,
+    TARGET_CHALLENGE_DOMAIN,
     VerifiedBootstrapApproval,
     VerifiedBootstrapPreflight,
     consume_verified_bootstrap_preflight,
     production_clean_bootstrap_preflight,
-    test_only_external_bootstrap_credentials,
 )
 from tuntun_core.deploy.host_approval import production_installed_approval
 from tuntun_core.deploy.native_bootstrap import (
@@ -44,7 +44,6 @@ class BootstrapKit(TypedDict):
     owner_trust: Path
     presence: Path
     nonce: str
-    target_sampler: ExternalHardwareBootstrapTargetKeySampler
     owner_credential_id: str
     owner_public_key_raw: bytes
     target_public_key_der: bytes
@@ -80,6 +79,26 @@ def _write_json(path: Path, value: object) -> None:
     path.chmod(0o600)
 
 
+def _target_proof_signing_bytes(
+    *,
+    owner_credential_id: str,
+    target_id: str,
+    authorization_record_sha256: str,
+    target_public_key_der: bytes,
+    challenge: bytes,
+) -> bytes:
+    return TARGET_CHALLENGE_DOMAIN + canonical_mapping_bytes(
+        {
+            "authorization_record_sha256": authorization_record_sha256,
+            "challenge_b64": base64.b64encode(challenge).decode("ascii"),
+            "owner_credential_id": owner_credential_id,
+            "schema_version": "tuntun.bootstrap-target-proof.v1",
+            "target_id": target_id,
+            "target_public_key_sha256": sha256(target_public_key_der).hexdigest(),
+        }
+    )
+
+
 def _kit(tmp_path: Path, *, mutation: str | None = None) -> BootstrapKit:
     owner_private = Ed25519PrivateKey.generate()
     owner_public = owner_private.public_key().public_bytes(
@@ -89,6 +108,8 @@ def _kit(tmp_path: Path, *, mutation: str | None = None) -> BootstrapKit:
     target_private = ec.generate_private_key(ec.SECP256R1())
     target_signer = SyntheticTargetSigner(target_private)
     target_public_der = target_signer.public_key_der()
+    runtime_manifest_sha256 = "0" * 64 if mutation == "fabricated_zero_closure" else "d" * 64
+    runtime_tar_sha256 = "0" * 64 if mutation == "fabricated_zero_closure" else "e" * 64
     candidate = tmp_path / "candidate"
     candidate.mkdir()
     candidate_manifest_path = candidate / "release-manifest.json"
@@ -99,8 +120,8 @@ def _kit(tmp_path: Path, *, mutation: str | None = None) -> BootstrapKit:
         "candidate_commit": "1" * 40,
         "candidate_tree": "2" * 40,
         "source_policy_sha256": "c" * 64,
-        "preflight_runtime_manifest_sha256": "d" * 64,
-        "preflight_runtime_tar_sha256": "e" * 64,
+        "preflight_runtime_manifest_sha256": runtime_manifest_sha256,
+        "preflight_runtime_tar_sha256": runtime_tar_sha256,
     }
     candidate_manifest_bytes = canonical_mapping_bytes(candidate_manifest)
     candidate_manifest_path.write_bytes(candidate_manifest_bytes)
@@ -117,10 +138,10 @@ def _kit(tmp_path: Path, *, mutation: str | None = None) -> BootstrapKit:
             plutil="0" * 64,
             lsof="0" * 64,
         ),
-        python_sha256="1" * 64,
-        runtime_manifest_sha256="d" * 64,
-        preflight_runtime_tar_sha256="e" * 64,
-        native_spawn_bridge_sha256="2" * 64,
+        python_sha256="0" * 64 if mutation == "fabricated_zero_closure" else "1" * 64,
+        runtime_manifest_sha256=runtime_manifest_sha256,
+        preflight_runtime_tar_sha256=runtime_tar_sha256,
+        native_spawn_bridge_sha256="0" * 64 if mutation == "fabricated_zero_closure" else "2" * 64,
     )
     candidate_manifest_sha256 = sha256(candidate_manifest_bytes).hexdigest()
     commitment = approval_commitment_sha256(
@@ -148,8 +169,8 @@ def _kit(tmp_path: Path, *, mutation: str | None = None) -> BootstrapKit:
             "0" * 64 if mutation == "wrong_candidate" else candidate_manifest_sha256
         ),
         source_policy_sha256="c" * 64,
-        preflight_runtime_manifest_sha256="d" * 64,
-        preflight_runtime_tar_sha256="e" * 64,
+        preflight_runtime_manifest_sha256=runtime_manifest_sha256,
+        preflight_runtime_tar_sha256=runtime_tar_sha256,
         approval_commitment_sha256="0" * 64 if mutation == "wrong_candidate" else commitment,
         execution_closure=execution_closure,
         one_use_nonce="nonce:synthetic-bootstrap-01",
@@ -162,12 +183,43 @@ def _kit(tmp_path: Path, *, mutation: str | None = None) -> BootstrapKit:
         record_json["purpose"] = "phase1.household-core.preflight.v1"
         signed_record_bytes = canonical_mapping_bytes(record_json)
     signature = owner_private.sign(b"tuntun:bootstrap-authorization:v1\0" + signed_record_bytes)
+    authorization_record_sha256 = sha256(signed_record_bytes).hexdigest()
+    target_proof_challenge = b"target-proof-challenge-000000001"
+    target_proof_authorization_sha256 = (
+        "0" * 64 if mutation == "replayed_target_proof" else authorization_record_sha256
+    )
+    target_proof_signer = (
+        SyntheticTargetSigner(ec.generate_private_key(ec.SECP256R1()))
+        if mutation == "bad_target_signature"
+        else target_signer
+    )
+    target_proof_signature = target_proof_signer.sign(
+        _target_proof_signing_bytes(
+            owner_credential_id="owner:external:v1",
+            target_id="target:opaque-01",
+            authorization_record_sha256=target_proof_authorization_sha256,
+            target_public_key_der=target_public_der,
+            challenge=target_proof_challenge,
+        )
+    )
     unsigned_presence = {
         "schema_version": "1.0",
         "owner_credential_id": "owner:external:v1",
         "target_id": "target:opaque-01",
-        "authorization_record_sha256": sha256(signed_record_bytes).hexdigest(),
+        "authorization_record_sha256": authorization_record_sha256,
         "owner_public_key_sha256": sha256(owner_public).hexdigest(),
+        **(
+            {}
+            if mutation == "missing_target_proof"
+            else {
+                "target_proof_challenge_b64": base64.b64encode(target_proof_challenge).decode(
+                    "ascii"
+                ),
+                "target_proof_signature_b64": base64.b64encode(target_proof_signature).decode(
+                    "ascii"
+                ),
+            }
+        ),
         "authorized": mutation != "bad_owner_presence",
         "verified_at": NOW.isoformat().replace("+00:00", "Z"),
     }
@@ -224,15 +276,12 @@ def _kit(tmp_path: Path, *, mutation: str | None = None) -> BootstrapKit:
             "receipt_signature_b64": base64.b64encode(presence_signature).decode("ascii"),
         },
     )
-    if mutation == "bad_target_signature":
-        target_signer = SyntheticTargetSigner(ec.generate_private_key(ec.SECP256R1()))
     return {
         "candidate": candidate,
         "authorization": authorization_path,
         "owner_trust": owner_trust_path,
         "presence": presence_path,
         "nonce": "nonce:synthetic-bootstrap-01",
-        "target_sampler": ExternalHardwareBootstrapTargetKeySampler(target_signer),
         "owner_credential_id": "owner:external:v1",
         "owner_public_key_raw": owner_public,
         "target_public_key_der": target_public_der,
@@ -249,14 +298,9 @@ def test_clean_home_uses_descriptor_verified_candidate_and_external_owner_kit(
     home.mkdir()
     monkeypatch.setattr("tuntun_core.deploy.bootstrap_preflight.secure_utc_now", lambda: NOW)
 
-    with test_only_external_bootstrap_credentials(
-        owner_credential_id=kit["owner_credential_id"],
-        owner_public_key_raw=kit["owner_public_key_raw"],
-        target_public_key_der=kit["target_public_key_der"],
-        target_signer=kit["target_signer"],
-    ) as external_authority, test_only_verified_candidate_context(
+    with test_only_verified_candidate_context(
         kit["candidate"],
-        external_owner_authority=external_authority,
+        external_owner_authority=native_bootstrap.open_production_external_owner_authority(),
     ):
         verified = production_clean_bootstrap_preflight(
             candidate_dir=kit["candidate"],
@@ -287,14 +331,9 @@ def test_installer_consumes_exact_verified_preflight_once_without_claim_dir_auth
     monkeypatch.setattr("tuntun_core.deploy.bootstrap_preflight.secure_utc_now", lambda: NOW)
     monkeypatch.setattr("tuntun_core.deploy.native_bootstrap.datetime", FrozenSealClock)
 
-    with test_only_external_bootstrap_credentials(
-        owner_credential_id=kit["owner_credential_id"],
-        owner_public_key_raw=kit["owner_public_key_raw"],
-        target_public_key_der=kit["target_public_key_der"],
-        target_signer=kit["target_signer"],
-    ) as external_authority, test_only_verified_candidate_context(
+    with test_only_verified_candidate_context(
         kit["candidate"],
-        external_owner_authority=external_authority,
+        external_owner_authority=native_bootstrap.open_production_external_owner_authority(),
     ):
         verified = production_clean_bootstrap_preflight(
             candidate_dir=kit["candidate"],
@@ -327,6 +366,8 @@ def test_installer_consumes_exact_verified_preflight_once_without_claim_dir_auth
         "wrong_target_key",
         "wrong_candidate",
         "bad_owner_presence",
+        "missing_target_proof",
+        "replayed_target_proof",
         "missing_owner_target",
         "candidate_manifest_drift",
         "bad_target_signature",
@@ -343,15 +384,9 @@ def test_clean_bootstrap_rejects_every_unbound_or_changed_input_before_mutation(
 
     with (
         pytest.raises(RuntimeError, match="^trusted bootstrap unavailable$"),
-        test_only_external_bootstrap_credentials(
-            owner_credential_id=kit["owner_credential_id"],
-            owner_public_key_raw=kit["owner_public_key_raw"],
-            target_public_key_der=kit["target_public_key_der"],
-            target_signer=kit["target_signer"],
-        ) as external_authority,
         test_only_verified_candidate_context(
             kit["candidate"],
-            external_owner_authority=external_authority,
+            external_owner_authority=native_bootstrap.open_production_external_owner_authority(),
         ),
     ):
         production_clean_bootstrap_preflight(
@@ -443,12 +478,9 @@ def test_process_local_external_owner_registry_is_not_production_authority(
 
     with (
         pytest.raises(RuntimeError, match="^trusted bootstrap unavailable$"),
-        test_only_verified_candidate_context(kit["candidate"]),
-        test_only_external_bootstrap_credentials(
-            owner_credential_id=kit["owner_credential_id"],
-            owner_public_key_raw=kit["owner_public_key_raw"],
-            target_public_key_der=kit["target_public_key_der"],
-            target_signer=kit["target_signer"],
+        test_only_verified_candidate_context(
+            kit["candidate"],
+            external_owner_authority=object(),
         ),
     ):
         production_clean_bootstrap_preflight(

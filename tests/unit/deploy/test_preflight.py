@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
 import pytest
 from tuntun_contracts.host_approval import (
@@ -90,6 +91,37 @@ LINUX_CLOSURE = LinuxTrustedExecutionClosure(
     preflight_runtime_tar_sha256="e" * 64,
     native_spawn_bridge_sha256="f" * 64,
 )
+
+
+def _zero_bootstrap_approval() -> VerifiedBootstrapApproval:
+    closure = DarwinTrustedExecutionClosure(
+        platform_id="darwin-arm64",
+        system_executable_sha256=DarwinTrustedSystemExecutableDigests(
+            uname="0" * 64,
+            id="0" * 64,
+            fdesetup="0" * 64,
+            security="0" * 64,
+            route="0" * 64,
+            ipconfig="0" * 64,
+            stat="0" * 64,
+            plutil="0" * 64,
+            lsof="0" * 64,
+        ),
+        python_sha256="0" * 64,
+        runtime_manifest_sha256="0" * 64,
+        preflight_runtime_tar_sha256="0" * 64,
+        native_spawn_bridge_sha256="0" * 64,
+    )
+    return VerifiedBootstrapApproval(
+        target_id="target:opaque-01",
+        approval_commitment_sha256="a" * 64,
+        source_policy_sha256="b" * 64,
+        execution_closure=closure,
+        one_use_nonce="nonce:opaque-bootstrap-01",
+        candidate_commit=CANDIDATE_COMMIT,
+        candidate_tree=CANDIDATE_TREE,
+        candidate_manifest_sha256=BOOTSTRAP_MANIFEST_SHA256,
+    )
 
 
 class Runner:
@@ -221,7 +253,9 @@ def test_upgrade_invokes_every_release_qualification_check() -> None:
 
 
 @pytest.mark.parametrize("mode", ("verify-installed", "upgrade", "repair"))
-def test_installed_modes_require_complete_packaging_receipts(mode: str) -> None:
+def test_installed_modes_require_complete_packaging_receipts(
+    mode: Literal["verify-installed", "upgrade", "repair"],
+) -> None:
     runner = Runner()
     report = run_installed_preflight(mode, Path("/Users/test"), runner, False, APPROVAL)
 
@@ -297,6 +331,17 @@ def test_clean_install_runs_host_checks_without_assuming_initialized_state(tmp_p
         "installed-preflight",
     }
     assert all(not forbidden.intersection(call) for call in runner.calls)
+
+
+def test_clean_install_rejects_fabricated_zero_closure_before_host_commands(
+    tmp_path: Path,
+) -> None:
+    runner = Runner()
+
+    with pytest.raises(RuntimeError, match="^trusted owner target unavailable$"):
+        run_clean_bootstrap_preflight(tmp_path, runner, _zero_bootstrap_approval())
+
+    assert runner.calls == []
 
 
 def test_clean_install_preflight_rejects_existing_or_broken_current_link(tmp_path: Path) -> None:

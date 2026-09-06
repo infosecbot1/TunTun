@@ -194,6 +194,26 @@ def _approval_fields_are_closed(typed: object) -> bool:
     )
 
 
+def _closure_digest_values(value: Any) -> tuple[str, ...]:
+    digests: list[str] = []
+    if isinstance(value, dict):
+        for item in value.values():
+            digests.extend(_closure_digest_values(item))
+    elif isinstance(value, str) and _is_digest(value):
+        digests.append(value)
+    return tuple(digests)
+
+
+def _execution_closure_has_real_digest_material(
+    execution_closure: TrustedExecutionClosure,
+) -> bool:
+    try:
+        digests = _closure_digest_values(execution_closure.model_dump(mode="python"))
+    except Exception:
+        raise RuntimeError("trusted owner target unavailable") from None
+    return bool(digests) and not all(digest == "0" * 64 for digest in digests)
+
+
 def _darwin_machine(execution_closure: TrustedExecutionClosure) -> str:
     try:
         return {"darwin-arm64": "arm64", "darwin-x86_64": "x86_64"}[execution_closure.platform_id]
@@ -433,6 +453,8 @@ def run_clean_bootstrap_preflight(
     ):
         raise RuntimeError("trusted owner target unavailable")
     approval = verified_bootstrap_approval
+    if not _execution_closure_has_real_digest_material(approval.execution_closure):
+        raise RuntimeError("trusted owner target unavailable")
     expected_machine = _darwin_machine(approval.execution_closure)
     checks: list[Check] = []
     interface, base_checks = _base_host_checks(runner, expected_machine)

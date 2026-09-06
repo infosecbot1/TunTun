@@ -1152,6 +1152,33 @@ static int tuntun_verify_owner_authorization_bindings(
            );
 }
 
+static int tuntun_owner_presence_has_target_proof_material(int owner_presence_fd) {
+    char owner_presence_json[TUNTUN_MAX_BOOTSTRAP_FILE_BYTES + 1];
+    char challenge_b64[45];
+    char signature_b64[257];
+    return tuntun_read_fd_bounded(
+               owner_presence_fd,
+               owner_presence_json,
+               sizeof(owner_presence_json),
+               TUNTUN_MAX_BOOTSTRAP_FILE_BYTES
+           ) &&
+           tuntun_extract_json_string(
+               owner_presence_json,
+               "target_proof_challenge_b64",
+               challenge_b64,
+               sizeof(challenge_b64)
+           ) &&
+           strlen(challenge_b64) == 44 &&
+           challenge_b64[43] == '=' &&
+           tuntun_extract_json_string(
+               owner_presence_json,
+               "target_proof_signature_b64",
+               signature_b64,
+               sizeof(signature_b64)
+           ) &&
+           strlen(signature_b64) >= 86;
+}
+
 static int tuntun_path_matches_fd(int fd, const char *path) {
     struct stat retained;
     struct stat named;
@@ -1713,7 +1740,8 @@ static int tuntun_materialize_runtime_tar(
     const char *runtime_python_digest,
     tuntun_runtime_manifest_entry *runtime_entries,
     size_t runtime_entry_count,
-    char runtime_python_path[4096]
+    char runtime_python_path[4096],
+    char runtime_root_path[4096]
 ) {
     char parent_template[] = "/tmp/tuntun-preflight-runtime.XXXXXX";
     char root_path[4096];
@@ -1772,6 +1800,10 @@ static int tuntun_materialize_runtime_tar(
         chmod(parent_path, 0555) == -1) {
         return 0;
     }
+    if (snprintf(runtime_root_path, 4096, "%s", root_path) <= 0 ||
+        snprintf(runtime_root_path, 4096, "%s", root_path) >= 4096) {
+        return 0;
+    }
     return tuntun_verify_root_owned_nonwritable_path(bin_path, 1, 0, "0") &&
            tuntun_verify_root_owned_nonwritable_path(
                runtime_python_path,
@@ -1803,9 +1835,11 @@ int main(int argc, char **argv) {
     char runtime_python_digest[65];
     char runtime_id[TUNTUN_MAX_RUNTIME_ID_BYTES];
     char runtime_python_path[4096];
+    char runtime_root_path[4096];
+    char runtime_manifest_path[4096];
     tuntun_runtime_manifest_entry *runtime_entries = NULL;
     size_t runtime_entry_count = 0;
-    char *python_argv[28];
+    char *python_argv[32];
     char *const closed_env[] = {
         "LANG=C",
         "LC_ALL=C",
@@ -1862,15 +1896,34 @@ int main(int argc, char **argv) {
             runtime_manifest_digest,
             runtime_tar_digest
         ) ||
+        !tuntun_owner_presence_has_target_proof_material(owner_presence_fd) ||
         !tuntun_materialize_runtime_tar(
             runtime_tar_fd,
             runtime_id,
             runtime_python_digest,
             runtime_entries,
             runtime_entry_count,
-            runtime_python_path
+            runtime_python_path,
+            runtime_root_path
         )
     ) {
+        fputs("trusted bootstrap unavailable\n", stderr);
+        return 70;
+    }
+    if (snprintf(
+            runtime_manifest_path,
+            sizeof(runtime_manifest_path),
+            "%s/%s",
+            argv[1],
+            TUNTUN_RUNTIME_MANIFEST_PATH
+        ) <= 0 ||
+        snprintf(
+            runtime_manifest_path,
+            sizeof(runtime_manifest_path),
+            "%s/%s",
+            argv[1],
+            TUNTUN_RUNTIME_MANIFEST_PATH
+        ) >= (int)sizeof(runtime_manifest_path)) {
         fputs("trusted bootstrap unavailable\n", stderr);
         return 70;
     }
@@ -1925,6 +1978,10 @@ int main(int argc, char **argv) {
     python_argv[index++] = argv[4];
     python_argv[index++] = "--owner-presence-fd";
     python_argv[index++] = owner_presence_fd_arg;
+    python_argv[index++] = "--runtime-root";
+    python_argv[index++] = runtime_root_path;
+    python_argv[index++] = "--runtime-manifest";
+    python_argv[index++] = runtime_manifest_path;
     python_argv[index] = NULL;
 
     execve(runtime_python_path, python_argv, closed_env);

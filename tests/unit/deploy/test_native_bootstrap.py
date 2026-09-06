@@ -11,7 +11,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from tuntun_contracts.base import canonical_bytes, canonical_mapping_bytes
@@ -199,6 +199,7 @@ def _native_authorized_bootstrap_kit(
     unsigned_top_level_digest_bindings: bool = False,
     attack_member: str | None = None,
     outside_marker: str = "native-bootstrap-outside-write",
+    missing_target_proof: bool = False,
 ) -> dict[str, Path]:
     candidate = tmp_path / "candidate"
     runtime_bin = candidate / "preflight-runtime/bin"
@@ -372,7 +373,16 @@ def _native_authorized_bootstrap_kit(
         )
     )
     owner_presence = kit / "owner-presence.json"
-    owner_presence.write_bytes(b"{}")
+    owner_presence.write_bytes(
+        b"{}"
+        if missing_target_proof
+        else canonical_mapping_bytes(
+            {
+                "target_proof_challenge_b64": base64.b64encode(b"r" * 32).decode("ascii"),
+                "target_proof_signature_b64": base64.b64encode(b"x" * 64).decode("ascii"),
+            }
+        )
+    )
     for path in (authorization, owner_trust, owner_presence):
         path.chmod(0o600)
     return {
@@ -909,6 +919,42 @@ def test_native_owner_authorization_rejects_forged_signature_with_matching_diges
     assert not candidate_sentinel.exists()
 
 
+def test_native_owner_presence_requires_target_proof_material_before_exec(
+    tmp_path: Path,
+) -> None:
+    materialized_sentinel = tmp_path / "missing-target-proof-materialized-python-ran"
+    candidate_sentinel = tmp_path / "missing-target-proof-candidate-python-ran"
+    kit = _native_authorized_bootstrap_kit(
+        tmp_path,
+        runtime_payload=f"#!/bin/sh\ntouch {materialized_sentinel}\nexit 0\n".encode(),
+        candidate_runtime_payload=f"#!/bin/sh\ntouch {candidate_sentinel}\nexit 0\n".encode(),
+        missing_target_proof=True,
+    )
+    output = _compile_native_preflight_bootstrap(
+        tmp_path,
+        allow_unprivileged_materialization=True,
+    )
+
+    result = subprocess.run(
+        (
+            str(output),
+            str(kit["candidate"]),
+            str(kit["authorization"]),
+            str(kit["owner_trust"]),
+            str(kit["owner_presence"]),
+        ),
+        env={"LANG": "C", "LC_ALL": "C", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 70
+    assert "trusted bootstrap unavailable" in result.stderr
+    assert not materialized_sentinel.exists()
+    assert not candidate_sentinel.exists()
+
+
 def test_native_owner_authorization_rejects_unsigned_digest_smuggling_before_exec(
     tmp_path: Path,
 ) -> None:
@@ -989,100 +1035,15 @@ def test_native_runtime_materialization_rejects_unsafe_tar_members_before_exec(
     assert list(Path("/tmp").glob(f"tuntun-preflight-runtime.*/{outside_marker}")) == []
 
 
-def test_production_bootstrap_target_signer_uses_bound_keychain_private_key(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    private_key = ec.generate_private_key(ec.SECP256R1())
-    public_der = private_key.public_key().public_bytes(
-        serialization.Encoding.DER,
-        serialization.PublicFormat.SubjectPublicKeyInfo,
-    )
-    private_pem = private_key.private_bytes(
-        serialization.Encoding.PEM,
-        serialization.PrivateFormat.PKCS8,
-        serialization.NoEncryption(),
-    )
-    reads: list[tuple[str, str]] = []
-
-    class Provider:
-        def get(self, service: str, account: str) -> bytes:
-            reads.append((service, account))
-            if (
-                service,
-                account,
-            ) != (
-                "tuntun.local-presence.target-private-key",
-                "tuntun.local-presence.target-signing.v1",
-            ):
-                raise RuntimeError("unexpected keychain read")
-            return private_pem
-
-    class OwnerTrust:
-        target_public_key_der = public_der
-
-    monkeypatch.setattr(native_bootstrap, "MacOSKeychainSecretProvider", Provider, raising=False)
-
-    authority = native_bootstrap.open_production_external_owner_authority()
-    sampler = authority.open_bound_credential(OwnerTrust())
-    sample = sampler.sample(b"r" * 32)
-    verifier = serialization.load_der_public_key(sample.public_key_der)
-
-    assert sample.proof_verified is True
-    assert sample.public_key_der == public_der
-    assert reads == [
-        (
-            "tuntun.local-presence.target-private-key",
-            "tuntun.local-presence.target-signing.v1",
-        )
-    ]
-    verifier.verify(
-        sample.signature,
-        bootstrap_preflight.TARGET_CHALLENGE_DOMAIN + sample.challenge,
-        ec.ECDSA(hashes.SHA256()),
-    )
-
-
-def test_production_bootstrap_openers_are_concrete_boundary_objects(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    observed: list[tuple[tuple[str, ...], dict[str, str]]] = []
-
-    class Completed:
-        returncode = 0
-        stdout = "arm64\n"
-        stderr = ""
-
-    def run(
-        argv: tuple[str, ...],
-        *,
-        capture_output: bool,
-        env: dict[str, str],
-        text: bool,
-        timeout: int,
-        check: bool,
-    ) -> Completed:
-        assert capture_output is True
-        assert text is True
-        assert timeout == 30
-        assert check is False
-        observed.append((argv, env))
-        return Completed()
-
-    monkeypatch.setattr(native_bootstrap.subprocess, "run", run)
-
-    runner = native_bootstrap.open_production_clean_bootstrap_runner()
-    result = runner.run(("uname", "-m"))
+def test_production_bootstrap_openers_do_not_use_subprocess_or_keychain_boundaries() -> None:
+    source = Path(native_bootstrap.__file__).read_text()
     authority = native_bootstrap.open_production_external_owner_authority()
 
-    assert result.returncode == 0
-    assert observed == [
-        (
-            ("/usr/bin/uname", "-m"),
-            {"LANG": "C", "LC_ALL": "C", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"},
-        )
-    ]
-    assert runner.run(("tuntunctl", "system", "architecture", "--json")).returncode == 78
-    assert callable(authority.open_bound_credential)
+    assert "MacOSKeychainSecretProvider" not in source
+    assert "subprocess.run" not in source
+    with pytest.raises(RuntimeError, match="^trusted bootstrap unavailable$"):
+        native_bootstrap.open_production_clean_bootstrap_runner()
+    assert getattr(authority, "allows_owner_kit_target_proof", None) is True
 
 
 def test_descriptor_context_requires_real_runner_and_external_owner_authority(
@@ -1130,6 +1091,142 @@ def test_descriptor_context_requires_real_runner_and_external_owner_authority(
         for fd in opened:
             with suppress(OSError):
                 os.close(fd)
+
+
+def test_descriptor_context_uses_materialized_runtime_registry_instead_of_runner(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    candidate = tmp_path / "candidate"
+    candidate.mkdir()
+    (candidate / "release-manifest.json").write_bytes(
+        b'{"candidate_commit":"1111111111111111111111111111111111111111",'
+        b'"candidate_tree":"2222222222222222222222222222222222222222",'
+        b'"candidate_version":"0.1.0-beta.1",'
+        b'"preflight_runtime_manifest_sha256":"4444444444444444444444444444444444444444444444444444444444444444",'
+        b'"preflight_runtime_tar_sha256":"5555555555555555555555555555555555555555555555555555555555555555",'
+        b'"release_tag":"v0.1.0-beta.1",'
+        b'"schema_version":"tuntun.release-candidate.manifest.v1",'
+        b'"source_policy_sha256":"3333333333333333333333333333333333333333333333333333333333333333"}'
+    )
+    owner_files = []
+    for name in ("authorization.json", "owner-trust.json", "owner-presence.json"):
+        path = tmp_path / name
+        path.write_text("{}")
+        path.chmod(0o600)
+        owner_files.append(path)
+    runtime_root = tmp_path / "runtime"
+    runtime_root.mkdir()
+    runtime_manifest = tmp_path / "runtime-manifest.json"
+    runtime_manifest.write_text("{}")
+    opened = [
+        os.open(candidate / "release-manifest.json", os.O_RDONLY),
+        *(os.open(path, os.O_RDONLY) for path in owner_files),
+    ]
+    observed: dict[str, object] = {}
+
+    class InjectedRunner:
+        def run(self, _argv: tuple[str, ...]) -> object:
+            raise AssertionError("descriptor context must not run injected commands")
+
+    trusted_runner = object()
+
+    def open_trusted(
+        *,
+        approval: VerifiedBootstrapApproval,
+        runtime_root: Path,
+        runtime_manifest_path: Path,
+    ) -> object:
+        observed["approval"] = approval
+        observed["runtime_root"] = runtime_root
+        observed["runtime_manifest_path"] = runtime_manifest_path
+        return trusted_runner
+
+    monkeypatch.setattr(native_bootstrap, "_open_trusted_clean_command_runner", open_trusted)
+
+    try:
+        with native_bootstrap.verified_candidate_context_from_native_descriptors(
+            candidate_dir=candidate,
+            manifest_fd=opened[0],
+            authorization_path=owner_files[0],
+            authorization_fd=opened[1],
+            owner_trust_path=owner_files[1],
+            owner_trust_fd=opened[2],
+            owner_presence_receipt_path=owner_files[2],
+            owner_presence_receipt_fd=opened[3],
+            runner=InjectedRunner(),
+            external_owner_authority=native_bootstrap.open_production_external_owner_authority(),
+            materialized_runtime_root=runtime_root,
+            materialized_runtime_manifest_path=runtime_manifest,
+        ) as context:
+            assert context.command_runner(_approval()) is trusted_runner
+    finally:
+        for fd in opened:
+            with suppress(OSError):
+                os.close(fd)
+
+    assert observed == {
+        "approval": _approval(),
+        "runtime_root": runtime_root,
+        "runtime_manifest_path": runtime_manifest,
+    }
+
+
+def test_descriptor_context_without_materialized_runtime_rejects_injected_runner(
+    tmp_path: Path,
+) -> None:
+    candidate = tmp_path / "candidate"
+    candidate.mkdir()
+    (candidate / "release-manifest.json").write_bytes(
+        b'{"candidate_commit":"1111111111111111111111111111111111111111",'
+        b'"candidate_tree":"2222222222222222222222222222222222222222",'
+        b'"candidate_version":"0.1.0-beta.1",'
+        b'"preflight_runtime_manifest_sha256":"4444444444444444444444444444444444444444444444444444444444444444",'
+        b'"preflight_runtime_tar_sha256":"5555555555555555555555555555555555555555555555555555555555555555",'
+        b'"release_tag":"v0.1.0-beta.1",'
+        b'"schema_version":"tuntun.release-candidate.manifest.v1",'
+        b'"source_policy_sha256":"3333333333333333333333333333333333333333333333333333333333333333"}'
+    )
+    owner_files = []
+    for name in ("authorization.json", "owner-trust.json", "owner-presence.json"):
+        path = tmp_path / name
+        path.write_text("{}")
+        path.chmod(0o600)
+        owner_files.append(path)
+    opened = [
+        os.open(candidate / "release-manifest.json", os.O_RDONLY),
+        *(os.open(path, os.O_RDONLY) for path in owner_files),
+    ]
+
+    class InjectedRunner:
+        calls = 0
+
+        def run(self, _argv: tuple[str, ...]) -> object:
+            self.calls += 1
+            raise AssertionError("descriptor context must fail before host commands")
+
+    runner = InjectedRunner()
+
+    try:
+        with native_bootstrap.verified_candidate_context_from_native_descriptors(
+            candidate_dir=candidate,
+            manifest_fd=opened[0],
+            authorization_path=owner_files[0],
+            authorization_fd=opened[1],
+            owner_trust_path=owner_files[1],
+            owner_trust_fd=opened[2],
+            owner_presence_receipt_path=owner_files[2],
+            owner_presence_receipt_fd=opened[3],
+            runner=runner,
+            external_owner_authority=native_bootstrap.open_production_external_owner_authority(),
+        ) as context, pytest.raises(RuntimeError, match="^trusted bootstrap unavailable$"):
+            context.command_runner(_approval())
+    finally:
+        for fd in opened:
+            with suppress(OSError):
+                os.close(fd)
+
+    assert runner.calls == 0
 
 
 def test_native_owner_kit_descriptor_rejects_non_owner_only_mode(

@@ -7,7 +7,6 @@ from pathlib import Path
 
 from tuntun_core.deploy.bootstrap_preflight import production_clean_bootstrap_preflight
 from tuntun_core.deploy.native_bootstrap import (
-    open_production_clean_bootstrap_runner,
     open_production_external_owner_authority,
     verified_candidate_context_from_native_descriptors,
 )
@@ -42,11 +41,12 @@ def main() -> None:
     parser.add_argument("--owner-trust-fd", type=int, required=True)
     parser.add_argument("--owner-presence", type=Path, required=True)
     parser.add_argument("--owner-presence-fd", type=int, required=True)
+    parser.add_argument("--runtime-root", type=Path, required=True)
+    parser.add_argument("--runtime-manifest", type=Path, required=True)
     parser.add_argument("--home", type=Path, default=Path.home())
     args = parser.parse_args()
     try:
         os.fstat(args.native_bootstrap_context_fd)
-        runner = open_production_clean_bootstrap_runner()
         external_owner_authority = open_production_external_owner_authority()
         with verified_candidate_context_from_native_descriptors(
             candidate_dir=args.candidate_dir,
@@ -57,8 +57,9 @@ def main() -> None:
             owner_trust_fd=args.owner_trust_fd,
             owner_presence_receipt_path=args.owner_presence,
             owner_presence_receipt_fd=args.owner_presence_fd,
-            runner=runner,
             external_owner_authority=external_owner_authority,
+            materialized_runtime_root=args.runtime_root,
+            materialized_runtime_manifest_path=args.runtime_manifest,
         ):
             verified = production_clean_bootstrap_preflight(
                 candidate_dir=args.candidate_dir,
