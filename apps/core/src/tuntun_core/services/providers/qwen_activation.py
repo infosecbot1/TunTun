@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import base64
 import hmac
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Annotated, Literal, Protocol, Self, cast
@@ -9,6 +11,7 @@ from uuid import UUID
 import rfc8785
 from pydantic import AwareDatetime, Field, model_validator
 from rfc8785._impl import _Value as Rfc8785Value
+from tuntun_contracts.actions import ActionBinding, ActionReceipt
 from tuntun_contracts.base import (
     Commitment,
     ContractModel,
@@ -25,9 +28,10 @@ from tuntun_contracts.qwen import (
     QwenEndpointAuthorityV1,
     QwenWorkspaceProbeReceiptV1,
 )
+from tuntun_core.services.actions.receipts import ActionReceiptAuthenticator, PersistedActionReceipt
 from tuntun_core.services.budget.catalog import FxRecord, PriceCatalog, PriceRecord
 from tuntun_core.services.providers.route_authorization import QwenRouteActivationBindingV1
-from tuntun_core.services.storage_time import utc_storage
+from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
 from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
 
 from evals.scorers.provider_comparison import QwenEvaluationReportV1
@@ -39,6 +43,8 @@ _EXPECTED_PRICE_ROWS = (
 )
 _MATERIAL_MAX_BYTES = 65_536
 _OWNER_PASSKEY_PURPOSE = "qwen.owner-passkey-activation.v1"
+_PROVIDER_CONFIGURE_SCOPE = "provider:singleton"
+_ACTION_BINDING_MAX_BYTES = 8_192
 
 
 class QwenEvaluationReportReceiptV1(ContractModel):
@@ -69,6 +75,9 @@ class QwenOwnerPasskeyActivationReceiptV1(ContractModel):
     action_name: Literal["provider.configure"]
     provider: Literal["qwen"]
     purpose: Literal["cloud_reasoning"]
+    provider_review_record_id: UUID
+    expected_provider_version: Annotated[int, Field(ge=1)]
+    action_parameters_commitment: Commitment
     household_id: UUID
     owner_subject_id: UUID
     session_id: UUID
@@ -112,6 +121,13 @@ class QwenOwnerPasskeyActivationStore(Protocol):
         authority: QwenEndpointAuthorityV1,
         now: datetime,
     ) -> QwenOwnerPasskeyActivationReceiptV1: ...
+
+    def require_authenticated_action_receipt(
+        self,
+        receipt: QwenOwnerPasskeyActivationReceiptV1,
+        authority: QwenEndpointAuthorityV1,
+        now: datetime,
+    ) -> None: ...
 
 
 class QwenEvaluationReportStore(Protocol):
@@ -164,6 +180,81 @@ def _commitment_equal(left: Commitment, right: Commitment) -> bool:
         and left.key_id == right.key_id
         and hmac.compare_digest(left.value_b64, right.value_b64)
     )
+
+
+def _row_text(row: Mapping[str, object], key: str, *, maximum: int = 256) -> str:
+    value = row.get(key)
+    if type(value) is not str or not 1 <= len(value) <= maximum:
+        raise ValueError("qwen action receipt row text is invalid")
+    return value
+
+
+def _row_uuid(row: Mapping[str, object], key: str) -> UUID:
+    value = _row_text(row, key, maximum=36)
+    if len(value) != 36:
+        raise ValueError("qwen action receipt row uuid is invalid")
+    try:
+        parsed = UUID(value)
+    except ValueError:
+        raise ValueError("qwen action receipt row uuid is invalid") from None
+    if str(parsed) != value:
+        raise ValueError("qwen action receipt row uuid is invalid")
+    return parsed
+
+
+def _optional_uuid(row: Mapping[str, object], key: str) -> UUID | None:
+    return None if row.get(key) is None else _row_uuid(row, key)
+
+
+def _blob(row: Mapping[str, object], key: str, *, size: int) -> bytes:
+    value = row.get(key)
+    if isinstance(value, bytes):
+        result = value
+    elif isinstance(value, bytearray):
+        result = bytes(value)
+    elif isinstance(value, memoryview):
+        result = value.tobytes()
+    else:
+        raise ValueError("qwen action receipt row blob is invalid")
+    if len(result) != size:
+        raise ValueError("qwen action receipt row blob is invalid")
+    return result
+
+
+def _commitment_from_row(row: Mapping[str, object], prefix: str) -> Commitment:
+    return Commitment(
+        algorithm="HMAC-SHA-256",
+        key_id=_row_text(row, f"{prefix}_key_id", maximum=128),
+        value_b64=base64.b64encode(_blob(row, f"{prefix}_hmac", size=32)).decode("ascii"),
+    )
+
+
+def _provider_configure_action_parameters(
+    receipt: QwenOwnerPasskeyActivationReceiptV1,
+) -> dict[str, object]:
+    return {
+        "enabled": True,
+        "expected_provider_version": receipt.expected_provider_version,
+        "provider": "qwen",
+        "review_record_id": str(receipt.provider_review_record_id),
+    }
+
+
+def _action_parameters_commitment(
+    *,
+    root: bytes,
+    receipt: QwenOwnerPasskeyActivationReceiptV1,
+) -> Commitment:
+    return commit_private(
+        root,
+        receipt.action_parameters_commitment.key_id,
+        "action.parameters",
+        rfc8785.dumps(cast(Rfc8785Value, _provider_configure_action_parameters(receipt))),
+    )
+
+
+def _binding_hmac(root: bytes, binding: ActionBinding) -> bytes:
+    return hmac.new(root, b"auth.binding\0" + canonical_bytes(binding), "sha256").digest()
 
 
 def _jsonable_price_rows(rows: tuple[PriceRecord, ...]) -> tuple[dict[str, object], ...]:
@@ -384,11 +475,22 @@ class SqlQwenEvaluationReportStore:
 
 
 class SqlQwenOwnerPasskeyActivationReceiptStore:
-    def __init__(self, transaction: UnitOfWorkProtocol, commitment_root: bytes) -> None:
+    def __init__(
+        self,
+        transaction: UnitOfWorkProtocol,
+        commitment_root: bytes,
+        *,
+        action_parameter_root: bytes | None = None,
+    ) -> None:
         if type(commitment_root) is not bytes or len(commitment_root) != 32:
             raise ValueError("qwen owner passkey commitment root must be 32 bytes")
+        if action_parameter_root is not None and (
+            type(action_parameter_root) is not bytes or len(action_parameter_root) != 32
+        ):
+            raise ValueError("qwen action parameter commitment root must be 32 bytes")
         self._transaction = transaction
         self._root = commitment_root
+        self._action_parameter_root = action_parameter_root or commitment_root
 
     def put_current_exact(
         self,
@@ -439,6 +541,29 @@ class SqlQwenOwnerPasskeyActivationReceiptStore:
         self._require_exact_authority_binding(receipt, authority)
         return receipt
 
+    def require_authenticated_action_receipt(
+        self,
+        receipt: QwenOwnerPasskeyActivationReceiptV1,
+        authority: QwenEndpointAuthorityV1,
+        now: datetime,
+    ) -> None:
+        try:
+            if type(receipt) is not QwenOwnerPasskeyActivationReceiptV1:
+                raise TypeError("receipt must be an exact QwenOwnerPasskeyActivationReceiptV1")
+            if type(authority) is not QwenEndpointAuthorityV1:
+                raise TypeError("authority must be an exact QwenEndpointAuthorityV1")
+            current = _now_utc(now)
+            self._require_current_receipt(receipt, current)
+            self._require_exact_authority_binding(receipt, authority)
+            self._require_action_parameter_commitment(receipt)
+            row = self._load_action_receipt_authority(receipt.action_receipt_id)
+            if row is None:
+                raise PermissionError("qwen_owner_passkey_action_receipt_missing")
+            action_receipt = self._authenticated_action_receipt(row)
+            self._require_action_receipt_chain(row, receipt, action_receipt)
+        except Exception as error:
+            raise PermissionError("qwen_owner_passkey_action_receipt_not_current") from error
+
     @staticmethod
     def _require_current_receipt(
         receipt: QwenOwnerPasskeyActivationReceiptV1,
@@ -459,6 +584,190 @@ class SqlQwenOwnerPasskeyActivationReceiptStore:
             purpose=_OWNER_PASSKEY_PURPOSE,
             body=body,
         )
+
+    def _require_action_parameter_commitment(
+        self,
+        receipt: QwenOwnerPasskeyActivationReceiptV1,
+    ) -> None:
+        expected = _action_parameters_commitment(
+            root=self._action_parameter_root,
+            receipt=receipt,
+        )
+        if not _commitment_equal(expected, receipt.action_parameters_commitment):
+            raise PermissionError("qwen_owner_passkey_action_receipt_material_mismatch")
+
+    def _load_action_receipt_authority(
+        self,
+        action_receipt_id: UUID,
+    ) -> Mapping[str, object] | None:
+        row = (
+            self._transaction.exec_driver_sql(
+                "SELECT "
+                "r.id AS receipt_id,r.proposal_id AS receipt_proposal_id,"
+                "r.household_id AS receipt_household_id,r.action_name AS receipt_action_name,"
+                "r.resource_scope AS receipt_resource_scope,r.resource_id AS receipt_resource_id,"
+                "r.idempotency_key AS receipt_idempotency_key,r.outcome AS receipt_outcome,"
+                "r.reason_code AS receipt_reason_code,"
+                "r.receipt_hmac_key_id AS receipt_key_id,"
+                "r.receipt_hmac AS receipt_hmac,r.occurred_at AS receipt_occurred_at,"
+                "p.id AS proposal_id,p.household_id AS proposal_household_id,"
+                "p.subject_id AS proposal_subject_id,p.subject_authority_generation AS "
+                "proposal_subject_authority_generation,p.session_id AS proposal_session_id,"
+                "p.turn_id AS proposal_turn_id,p.action_name AS proposal_action_name,"
+                "p.resource_type AS proposal_resource_type,p.resource_id AS proposal_resource_id,"
+                "p.resource_scope AS proposal_resource_scope,"
+                "p.parameter_commitment_key_id AS proposal_parameter_commitment_key_id,"
+                "p.parameter_commitment_hmac AS proposal_parameter_commitment_hmac,"
+                "p.idempotency_key AS proposal_idempotency_key,"
+                "p.policy_version AS proposal_policy_version,"
+                "p.required_assurance AS proposal_required_assurance,"
+                "p.status AS proposal_status,"
+                "p.execution_receipt_id AS proposal_execution_receipt_id,"
+                "p.created_at AS proposal_created_at,p.expires_at AS proposal_expires_at,"
+                "c.grant_id AS claim_grant_id,c.provider_name AS claim_provider_name,"
+                "c.state AS claim_state,c.receipt_id AS claim_receipt_id,"
+                "g.household_id AS grant_household_id,g.subject_id AS grant_subject_id,"
+                "g.binding_json AS grant_binding_json,"
+                "g.binding_hmac_key_id AS grant_binding_hmac_key_id,"
+                "g.binding_hmac AS grant_binding_hmac,g.assurance AS grant_assurance,"
+                "g.assurance_source AS grant_assurance_source,"
+                "g.subject_authority_generation AS grant_subject_authority_generation,"
+                "g.issued_at AS grant_issued_at,g.expires_at AS grant_expires_at,"
+                "g.consumed_at AS grant_consumed_at,"
+                "s.profile_class AS subject_profile_class,s.active AS subject_active,"
+                "s.authority_generation AS subject_authority_generation,"
+                "s.revoked_at AS subject_revoked_at "
+                "FROM action_receipts r "
+                "JOIN action_proposals p ON p.id=r.proposal_id "
+                "JOIN action_execution_claims c ON c.proposal_id=p.id "
+                "JOIN authentication_grants g ON g.id=c.grant_id "
+                "JOIN subjects s ON s.id=p.subject_id "
+                "WHERE r.id=?",
+                (str(action_receipt_id),),
+            )
+            .mappings()
+            .one_or_none()
+        )
+        return None if row is None else cast(Mapping[str, object], row)
+
+    def _authenticated_action_receipt(self, row: Mapping[str, object]) -> ActionReceipt:
+        receipt = ActionReceipt(
+            receipt_id=_row_uuid(row, "receipt_id"),
+            proposal_id=_row_uuid(row, "receipt_proposal_id"),
+            household_id=_row_uuid(row, "receipt_household_id"),
+            action_name=_row_text(row, "receipt_action_name", maximum=128),
+            resource_scope=_row_text(row, "receipt_resource_scope", maximum=256),
+            resource_id=_optional_uuid(row, "receipt_resource_id"),
+            idempotency_key=_row_uuid(row, "receipt_idempotency_key"),
+            outcome=cast(
+                Literal["executed", "denied", "duplicate", "failed"],
+                _row_text(row, "receipt_outcome", maximum=16),
+            ),
+            reason_code=_row_text(row, "receipt_reason_code", maximum=128),
+            occurred_at=parse_utc_storage(_row_text(row, "receipt_occurred_at", maximum=27)),
+        )
+        return ActionReceiptAuthenticator(
+            self._root,
+            key_id=_row_text(row, "receipt_key_id", maximum=128),
+        ).require_valid(
+            PersistedActionReceipt(
+                receipt=receipt,
+                commitment=_commitment_from_row(row, "receipt"),
+            )
+        )
+
+    def _require_action_receipt_chain(
+        self,
+        row: Mapping[str, object],
+        receipt: QwenOwnerPasskeyActivationReceiptV1,
+        action_receipt: ActionReceipt,
+    ) -> None:
+        proposal_id = _row_uuid(row, "proposal_id")
+        household_id = _row_uuid(row, "proposal_household_id")
+        subject_id = _row_uuid(row, "proposal_subject_id")
+        session_id = _row_uuid(row, "proposal_session_id")
+        idempotency_key = _row_uuid(row, "proposal_idempotency_key")
+        proposal_created_at = parse_utc_storage(_row_text(row, "proposal_created_at", maximum=27))
+        proposal_expires_at = parse_utc_storage(_row_text(row, "proposal_expires_at", maximum=27))
+        grant_issued_at = parse_utc_storage(_row_text(row, "grant_issued_at", maximum=27))
+        grant_expires_at = parse_utc_storage(_row_text(row, "grant_expires_at", maximum=27))
+        grant_consumed_raw = row.get("grant_consumed_at")
+        grant_consumed_at = (
+            None
+            if grant_consumed_raw is None
+            else parse_utc_storage(_row_text(row, "grant_consumed_at", maximum=27))
+        )
+        proposal_commitment = _commitment_from_row(row, "proposal_parameter_commitment")
+        binding = self._authenticated_grant_binding(row)
+        if (
+            action_receipt.receipt_id != receipt.action_receipt_id
+            or action_receipt.proposal_id != proposal_id
+            or action_receipt.household_id != receipt.household_id
+            or action_receipt.household_id != household_id
+            or action_receipt.action_name != "provider.configure"
+            or action_receipt.resource_scope != _PROVIDER_CONFIGURE_SCOPE
+            or action_receipt.resource_id is not None
+            or action_receipt.idempotency_key != idempotency_key
+            or action_receipt.outcome not in {"executed", "duplicate"}
+            or not proposal_created_at <= action_receipt.occurred_at <= proposal_expires_at
+            or subject_id != receipt.owner_subject_id
+            or session_id != receipt.session_id
+            or _row_text(row, "proposal_action_name", maximum=128) != "provider.configure"
+            or _row_text(row, "proposal_resource_type", maximum=64) != "provider"
+            or _optional_uuid(row, "proposal_resource_id") is not None
+            or _row_text(row, "proposal_resource_scope", maximum=256) != _PROVIDER_CONFIGURE_SCOPE
+            or not _commitment_equal(proposal_commitment, receipt.action_parameters_commitment)
+            or _row_text(row, "proposal_required_assurance", maximum=32) != "passkey_verified"
+            or _row_text(row, "proposal_status", maximum=16) != "executed"
+            or _row_uuid(row, "proposal_execution_receipt_id") != receipt.action_receipt_id
+            or _row_uuid(row, "claim_receipt_id") != receipt.action_receipt_id
+            or _row_text(row, "claim_provider_name", maximum=128) != "phase1_external_services"
+            or _row_text(row, "claim_state", maximum=32) != "succeeded"
+            or _row_uuid(row, "grant_household_id") != receipt.household_id
+            or _row_uuid(row, "grant_subject_id") != receipt.owner_subject_id
+            or _row_text(row, "grant_assurance", maximum=32) != "passkey_verified"
+            or _row_text(row, "grant_assurance_source", maximum=32) != "passkey"
+            or grant_consumed_at is None
+            or not grant_issued_at <= grant_consumed_at < grant_expires_at
+            or _row_text(row, "subject_profile_class", maximum=16) != "owner"
+            or row.get("subject_active") != 1
+            or row.get("subject_revoked_at") is not None
+            or row.get("subject_authority_generation")
+            != row.get("grant_subject_authority_generation")
+            or row.get("proposal_subject_authority_generation")
+            != row.get("grant_subject_authority_generation")
+            or binding.household_id != receipt.household_id
+            or binding.proposal_id != proposal_id
+            or binding.idempotency_key != idempotency_key
+            or binding.action_name != "provider.configure"
+            or binding.resource_type != "provider"
+            or binding.resource_id is not None
+            or binding.parameter_commitment != receipt.action_parameters_commitment
+            or binding.policy_version != _row_text(row, "proposal_policy_version", maximum=128)
+            or binding.session_id != receipt.session_id
+            or binding.subject_id != receipt.owner_subject_id
+        ):
+            raise PermissionError("qwen_owner_passkey_action_receipt_not_owner_scope")
+
+    def _authenticated_grant_binding(self, row: Mapping[str, object]) -> ActionBinding:
+        binding_json = row.get("grant_binding_json")
+        if not isinstance(binding_json, (bytes, bytearray, memoryview)):
+            raise ValueError("qwen action grant binding is invalid")
+        binding = parse_contract_json(
+            ActionBinding,
+            bytes(binding_json),
+            max_bytes=_ACTION_BINDING_MAX_BYTES,
+            require_canonical=True,
+        )
+        if _row_text(row, "grant_binding_hmac_key_id", maximum=128) != (
+            binding.parameter_commitment.key_id
+        ):
+            raise PermissionError("qwen_owner_passkey_action_receipt_stale_or_replayed")
+        expected = _binding_hmac(self._action_parameter_root, binding)
+        actual = _blob(row, "grant_binding_hmac", size=32)
+        if not hmac.compare_digest(expected, actual):
+            raise PermissionError("qwen_owner_passkey_action_receipt_stale_or_replayed")
+        return binding
 
     @staticmethod
     def _require_exact_authority_binding(
@@ -664,6 +973,11 @@ class QwenActivationMaterialVerifier:
                 receipt,
                 authority,
             )
+            self._owner_passkey_activations.require_authenticated_action_receipt(
+                receipt,
+                authority,
+                now,
+            )
         except Exception as error:
             raise PermissionError("qwen_activation_material_not_current") from error
 
@@ -754,14 +1068,20 @@ class SqlQwenActivationStore:
         commitment_root: bytes,
         key_id: str,
         catalog: PriceCatalog,
+        action_parameter_root: bytes | None = None,
     ) -> None:
         if type(commitment_root) is not bytes or len(commitment_root) != 32:
             raise ValueError("qwen activation commitment root must be 32 bytes")
+        if action_parameter_root is not None and (
+            type(action_parameter_root) is not bytes or len(action_parameter_root) != 32
+        ):
+            raise ValueError("qwen action parameter commitment root must be 32 bytes")
         if type(key_id) is not str or not key_id:
             raise ValueError("qwen activation key id required")
         self._root = commitment_root
         self._key_id = key_id
         self._catalog = catalog
+        self._action_parameter_root = action_parameter_root
 
     def put_current_authority_in_transaction(
         self,
@@ -778,6 +1098,7 @@ class SqlQwenActivationStore:
             owner_passkey_activations=SqlQwenOwnerPasskeyActivationReceiptStore(
                 transaction,
                 self._root,
+                action_parameter_root=self._action_parameter_root,
             ),
             workspace_probes=SqlQwenWorkspaceProbeStore(transaction, self._root),
             evaluation_reports=SqlQwenEvaluationReportStore(transaction, self._root),
@@ -848,6 +1169,7 @@ class SqlQwenActivationStore:
             owner_passkey_activations=SqlQwenOwnerPasskeyActivationReceiptStore(
                 transaction,
                 self._root,
+                action_parameter_root=self._action_parameter_root,
             ),
             workspace_probes=SqlQwenWorkspaceProbeStore(transaction, self._root),
             evaluation_reports=SqlQwenEvaluationReportStore(transaction, self._root),
@@ -879,10 +1201,14 @@ class SqlQwenActivationStore:
             )
         except (ContractParseError, UnicodeError, ValueError):
             raise PermissionError("qwen_owner_passkey_activation_not_current") from None
-        return SqlQwenOwnerPasskeyActivationReceiptStore(
+        store = SqlQwenOwnerPasskeyActivationReceiptStore(
             transaction,
             self._root,
-        ).require_current_exact(authority, now)
+            action_parameter_root=self._action_parameter_root,
+        )
+        receipt = store.require_current_exact(authority, now)
+        store.require_authenticated_action_receipt(receipt, authority, now)
+        return receipt
 
 
 def parse_qwen_authority(raw: bytes) -> QwenEndpointAuthorityV1:

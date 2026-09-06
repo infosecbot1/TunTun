@@ -921,6 +921,7 @@ class CoreContainer:
         provider_secret_provider: SecretProvider | None = None,
         qwen_commitment_root: bytes | None = None,
         qwen_commitment_key_id: str | None = None,
+        qwen_action_parameter_root: bytes | None = None,
         allow_test_provider_secret_provider: bool = False,
     ) -> None:
         if type(route_authorizer) is not RouteAuthorizationService:
@@ -975,6 +976,7 @@ class CoreContainer:
                 commitment_root=commitment_root,
                 key_id=commitment_key_id,
                 catalog=price_catalog,
+                action_parameter_root=qwen_action_parameter_root,
             )
         )
         self.qwen_fallback = _build_production_qwen_fallback_runtime(
@@ -1428,6 +1430,7 @@ class ProductionContainer:
                 commitment_root=task1_keys.receipt.root_key,
                 key_id=task1_keys.receipt.key_id,
                 catalog=price_catalog,
+                action_parameter_root=task1_keys.action_parameters.root_key,
             )
             route_authorizer = _build_production_route_authorizer(
                 sqlcipher_uow_factory=sqlcipher_uow_factory,
@@ -1449,6 +1452,7 @@ class ProductionContainer:
                 provider_secret_provider=provider_secret_provider,
                 qwen_commitment_root=task1_keys.receipt.root_key,
                 qwen_commitment_key_id=task1_keys.receipt.key_id,
+                qwen_action_parameter_root=task1_keys.action_parameters.root_key,
                 allow_test_provider_secret_provider=allow_test_provider_secret_provider,
             )
             turn_coordinator: TurnCoordinator | None = None

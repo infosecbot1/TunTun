@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import hmac
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -9,6 +11,7 @@ from uuid import uuid4
 import pytest
 import rfc8785
 from pydantic import ValidationError
+from tuntun_contracts.actions import ActionBinding, ActionReceipt
 from tuntun_contracts.base import Commitment, canonical_bytes, parse_contract_json
 from tuntun_contracts.budget import LlmUsageUnits
 from tuntun_contracts.commitments import commit_private
@@ -35,6 +38,8 @@ pytest_plugins = ("tests.fixtures.provider_routes",)
 
 _ROOT = b"q" * 32
 _KEY_ID = "qwen-activation-v1"
+_ACTION_PARAMETERS_ROOT = b"a" * 32
+_ACTION_PARAMETERS_KEY_ID = "action-parameters-test-v1"
 _NOW = datetime(2026, 9, 5, 4, 0, tzinfo=UTC)
 _PRICE_SOURCE = "https://www.alibabacloud.com/help/en/model-studio/model-pricing"
 _COMPAT_SOURCE = (
@@ -52,8 +57,336 @@ class Clock:
         return _NOW
 
 
+class _ActionBoundOwnerPasskeyActivationStore:
+    def __init__(
+        self,
+        receipt: QwenOwnerPasskeyActivationReceiptV1 | None = None,
+        *,
+        action_receipt_error: str | None = None,
+    ) -> None:
+        self._receipt = receipt
+        self._action_receipt_error = action_receipt_error
+        self.action_receipt_checks: list[
+            tuple[
+                QwenOwnerPasskeyActivationReceiptV1,
+                QwenEndpointAuthorityV1,
+                datetime,
+            ]
+        ] = []
+
+    def require_current_exact(
+        self,
+        authority: QwenEndpointAuthorityV1,
+        now: datetime,
+    ) -> QwenOwnerPasskeyActivationReceiptV1:
+        del now
+        return self._receipt or _owner_passkey_receipt(authority)
+
+    def require_authenticated_action_receipt(
+        self,
+        receipt: QwenOwnerPasskeyActivationReceiptV1,
+        authority: QwenEndpointAuthorityV1,
+        now: datetime,
+    ) -> None:
+        self.action_receipt_checks.append((receipt, authority, now))
+        if self._action_receipt_error is not None:
+            raise PermissionError(self._action_receipt_error)
+
+
 def _commit(purpose: str, value: object) -> Commitment:
     return commit_private(_ROOT, _KEY_ID, purpose, rfc8785.dumps(value))
+
+
+def _provider_configure_parameters(
+    *,
+    review_record_id: str,
+    expected_provider_version: int,
+) -> dict[str, object]:
+    return {
+        "enabled": True,
+        "expected_provider_version": expected_provider_version,
+        "provider": "qwen",
+        "review_record_id": review_record_id,
+    }
+
+
+def _action_parameters_commitment(
+    *,
+    review_record_id: str,
+    expected_provider_version: int,
+) -> Commitment:
+    return commit_private(
+        _ACTION_PARAMETERS_ROOT,
+        _ACTION_PARAMETERS_KEY_ID,
+        "action.parameters",
+        rfc8785.dumps(
+            _provider_configure_parameters(
+                review_record_id=review_record_id,
+                expected_provider_version=expected_provider_version,
+            )
+        ),
+    )
+
+
+def _commitment_digest(commitment: Commitment) -> bytes:
+    return base64.b64decode(commitment.value_b64, validate=True)
+
+
+def _binding_hmac(binding: ActionBinding) -> bytes:
+    return hmac.new(
+        _ACTION_PARAMETERS_ROOT,
+        b"auth.binding\0" + canonical_bytes(binding),
+        "sha256",
+    ).digest()
+
+
+def _seed_owner_action_scope(
+    transaction: object,
+    *,
+    household_id: object,
+    subject_id: object,
+    session_id: object,
+    profile_class: str = "owner",
+    authority_generation: int = 7,
+) -> None:
+    device_id = uuid4()
+    connection = transaction.exec_driver_sql
+    connection(
+        "INSERT INTO households (id,display_label_ciphertext,timezone,created_at) "
+        "VALUES (?,?,?,?)",
+        (str(household_id), b"encrypted-household", "Asia/Singapore", utc_storage(_NOW)),
+    )
+    connection(
+        "INSERT INTO devices "
+        "(id,household_id,kind,certificate_fingerprint,signing_public_key,"
+        "signing_key_id,last_sequence,paired_at,revoked_at) "
+        "VALUES (?,?,?,?,?,?,0,?,NULL)",
+        (
+            str(device_id),
+            str(household_id),
+            "reachy-mini",
+            f"fixture-{device_id}",
+            b"p" * 32,
+            "reachy-signing-test-v1",
+            utc_storage(_NOW),
+        ),
+    )
+    connection(
+        "INSERT INTO subjects "
+        "(id,household_id,guardian_id,guardian_generation,profile_class,"
+        "encrypted_display_label,encrypted_persona_traits,current_consent_receipt_ids,"
+        "active,authority_generation,version,next_reenrollment_reminder_at,"
+        "created_at,updated_at,revoked_at) "
+        "VALUES (?,?,NULL,0,?,?,NULL,?,1,?,1,NULL,?,?,NULL)",
+        (
+            str(subject_id),
+            str(household_id),
+            profile_class,
+            b"encrypted-profile-label-fixture-v1",
+            b"[]",
+            authority_generation,
+            utc_storage(_NOW),
+            utc_storage(_NOW),
+        ),
+    )
+    connection(
+        "INSERT INTO sessions "
+        "(id,household_id,device_id,state,speaker_subject_id,opened_at,"
+        "last_activity_at,closed_at) VALUES (?,?,?,?,?,?,?,NULL)",
+        (
+            str(session_id),
+            str(household_id),
+            str(device_id),
+            "active",
+            str(subject_id),
+            utc_storage(_NOW),
+            utc_storage(_NOW),
+        ),
+    )
+
+
+def _insert_qwen_provider_configure_action_receipt(
+    transaction: object,
+    receipt: QwenOwnerPasskeyActivationReceiptV1,
+    *,
+    profile_class: str = "owner",
+    grant_consumed_at: datetime | None = _NOW - timedelta(minutes=3),
+    grant_expires_at: datetime = _NOW + timedelta(minutes=2),
+    parameter_commitment: Commitment | None = None,
+    binding: ActionBinding | None = None,
+) -> None:
+    proposal_id = uuid4()
+    turn_id = uuid4()
+    idempotency_key = uuid4()
+    parameter_commitment = parameter_commitment or receipt.action_parameters_commitment
+    binding = binding or ActionBinding(
+        household_id=receipt.household_id,
+        proposal_id=proposal_id,
+        turn_id=turn_id,
+        idempotency_key=idempotency_key,
+        action_name="provider.configure",
+        resource_type="provider",
+        resource_id=None,
+        parameter_commitment=parameter_commitment,
+        policy_version="phase1-v1",
+        session_id=receipt.session_id,
+        subject_id=receipt.owner_subject_id,
+    )
+    _seed_owner_action_scope(
+        transaction,
+        household_id=receipt.household_id,
+        subject_id=receipt.owner_subject_id,
+        session_id=receipt.session_id,
+        profile_class=profile_class,
+    )
+    binding_bytes = canonical_bytes(binding)
+    binding_hmac = _binding_hmac(binding)
+    challenge_id = uuid4()
+    grant_id = uuid4()
+    action_receipt = ActionReceipt(
+        receipt_id=receipt.action_receipt_id,
+        proposal_id=proposal_id,
+        household_id=receipt.household_id,
+        action_name="provider.configure",
+        resource_scope="provider:singleton",
+        resource_id=None,
+        idempotency_key=idempotency_key,
+        outcome="executed",
+        reason_code="provider.configure.executed",
+        occurred_at=_NOW - timedelta(minutes=2),
+    )
+    sealed_receipt = commit_private(
+        _ROOT,
+        _KEY_ID,
+        "action.receipt.v1",
+        canonical_bytes(action_receipt),
+    )
+    connection = transaction.exec_driver_sql
+    connection(
+        "INSERT INTO authentication_challenges "
+        "(id,household_id,subject_id,credential_id,binding_json,binding_hmac_key_id,"
+        "binding_hmac,requested_assurance,factor,state,issued_at,expires_at,verified_at) "
+        "VALUES (?,?,?,NULL,?,?,?,?,?,?,?,?,?)",
+        (
+            str(challenge_id),
+            str(receipt.household_id),
+            str(receipt.owner_subject_id),
+            binding_bytes,
+            _ACTION_PARAMETERS_KEY_ID,
+            binding_hmac,
+            "passkey_verified",
+            "passkey",
+            "verified",
+            utc_storage(_NOW - timedelta(minutes=4)),
+            utc_storage(grant_expires_at),
+            utc_storage(_NOW - timedelta(minutes=3, seconds=30)),
+        ),
+    )
+    connection(
+        "INSERT INTO authentication_grants "
+        "(id,challenge_id,household_id,subject_id,binding_json,binding_hmac_key_id,"
+        "binding_hmac,assurance,assurance_source,subject_authority_generation,"
+        "issued_at,expires_at,consumed_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            str(grant_id),
+            str(challenge_id),
+            str(receipt.household_id),
+            str(receipt.owner_subject_id),
+            binding_bytes,
+            _ACTION_PARAMETERS_KEY_ID,
+            binding_hmac,
+            "passkey_verified",
+            "passkey",
+            7,
+            utc_storage(_NOW - timedelta(minutes=4)),
+            utc_storage(grant_expires_at),
+            None if grant_consumed_at is None else utc_storage(grant_consumed_at),
+        ),
+    )
+    connection(
+        "INSERT INTO action_proposals "
+        "(id,household_id,subject_id,subject_authority_generation,session_id,turn_id,"
+        "origin,schema_version,action_name,resource_type,resource_id,resource_scope,"
+        "draft_ciphertext,draft_nonce,wrapped_dek,root_key_id,"
+        "parameter_commitment_key_id,parameter_commitment_hmac,"
+        "draft_commitment_key_id,draft_commitment_hmac,provenance_receipt_id,"
+        "provenance_commitment_key_id,provenance_commitment_hmac,uncertainty_micros,"
+        "idempotency_key,policy_version,required_assurance,status,execution_receipt_id,"
+        "created_at,expires_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,"
+        "?,?,?,?,?,?,?)",
+        (
+            str(proposal_id),
+            str(receipt.household_id),
+            str(receipt.owner_subject_id),
+            7,
+            str(receipt.session_id),
+            str(turn_id),
+            "admin",
+            "1.0",
+            "provider.configure",
+            "provider",
+            None,
+            "provider:singleton",
+            b"encrypted-provider-configure-draft",
+            b"n" * 24,
+            b"w" * 48,
+            "action-parameters-test-v1",
+            parameter_commitment.key_id,
+            _commitment_digest(parameter_commitment),
+            "draft-commitment-test-v1",
+            b"d" * 32,
+            str(uuid4()),
+            "provenance-test-v1",
+            b"v" * 32,
+            0,
+            str(idempotency_key),
+            "phase1-v1",
+            "passkey_verified",
+            "executed",
+            str(receipt.action_receipt_id),
+            utc_storage(_NOW - timedelta(minutes=5)),
+            utc_storage(_NOW + timedelta(minutes=5)),
+        ),
+    )
+    connection(
+        "INSERT INTO action_receipts "
+        "(id,proposal_id,household_id,action_name,resource_scope,resource_id,"
+        "idempotency_key,outcome,reason_code,receipt_hmac_key_id,receipt_hmac,occurred_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            str(action_receipt.receipt_id),
+            str(action_receipt.proposal_id),
+            str(action_receipt.household_id),
+            action_receipt.action_name,
+            action_receipt.resource_scope,
+            None,
+            str(action_receipt.idempotency_key),
+            action_receipt.outcome,
+            action_receipt.reason_code,
+            sealed_receipt.key_id,
+            _commitment_digest(sealed_receipt),
+            utc_storage(action_receipt.occurred_at),
+        ),
+    )
+    connection(
+        "INSERT INTO action_execution_claims "
+        "(id,proposal_id,grant_id,provider_name,state,receipt_id,claim_hmac_key_id,"
+        "claim_hmac,created_at,sent_at,finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            str(uuid4()),
+            str(proposal_id),
+            str(grant_id),
+            "phase1_external_services",
+            "succeeded",
+            str(receipt.action_receipt_id),
+            _KEY_ID,
+            b"c" * 32,
+            utc_storage(_NOW - timedelta(minutes=3)),
+            utc_storage(_NOW - timedelta(minutes=2, seconds=30)),
+            utc_storage(_NOW - timedelta(minutes=2)),
+        ),
+    )
 
 
 def _evaluation_report_commitment() -> Commitment:
@@ -204,6 +537,8 @@ def _owner_passkey_receipt(
     authority: QwenEndpointAuthorityV1,
     **changes: object,
 ) -> QwenOwnerPasskeyActivationReceiptV1:
+    provider_review_record_id = str(changes.get("provider_review_record_id") or uuid4())
+    expected_provider_version = int(changes.get("expected_provider_version") or 3)
     body = {
         "schema_version": "tuntun.qwen-owner-passkey-activation.v1",
         "receipt_id": str(authority.owner_passkey_receipt_id),
@@ -211,6 +546,12 @@ def _owner_passkey_receipt(
         "action_name": "provider.configure",
         "provider": "qwen",
         "purpose": "cloud_reasoning",
+        "provider_review_record_id": provider_review_record_id,
+        "expected_provider_version": expected_provider_version,
+        "action_parameters_commitment": _action_parameters_commitment(
+            review_record_id=provider_review_record_id,
+            expected_provider_version=expected_provider_version,
+        ).model_dump(mode="json"),
         "household_id": str(uuid4()),
         "owner_subject_id": str(uuid4()),
         "session_id": str(uuid4()),
@@ -343,9 +684,7 @@ def qwen_material_verifier() -> QwenActivationMaterialVerifier:
     return QwenActivationMaterialVerifier(
         commitment_root=_ROOT,
         key_id=_KEY_ID,
-        owner_passkey_activations=SimpleNamespace(
-            require_current_exact=lambda authority, now: _owner_passkey_receipt(authority)
-        ),
+        owner_passkey_activations=_ActionBoundOwnerPasskeyActivationStore(),
         workspace_probes=SimpleNamespace(
             require_current_exact=lambda authority, now: _parse_probe(
                 receipt_id=str(authority.workspace_probe_receipt_id),
@@ -384,6 +723,45 @@ def test_qwen_material_verifier_requires_independent_owner_passkey_receipt(
         verifier.require_current(qwen_authority, _catalog(), _NOW)
 
 
+@pytest.mark.parametrize(
+    "action_receipt_error",
+    (
+        "qwen_owner_passkey_action_receipt_missing",
+        "qwen_owner_passkey_action_receipt_not_owner_scope",
+        "qwen_owner_passkey_action_receipt_stale_or_replayed",
+        "qwen_owner_passkey_action_receipt_material_mismatch",
+    ),
+)
+def test_qwen_material_verifier_reopens_action_bound_owner_passkey_receipt(
+    qwen_authority: QwenEndpointAuthorityV1,
+    action_receipt_error: str,
+) -> None:
+    receipt = _owner_passkey_receipt(qwen_authority)
+    owner_passkeys = _ActionBoundOwnerPasskeyActivationStore(
+        receipt,
+        action_receipt_error=action_receipt_error,
+    )
+    verifier = QwenActivationMaterialVerifier(
+        commitment_root=_ROOT,
+        key_id=_KEY_ID,
+        owner_passkey_activations=owner_passkeys,
+        workspace_probes=SimpleNamespace(
+            require_current_exact=lambda authority, now: _parse_probe(
+                receipt_id=str(authority.workspace_probe_receipt_id),
+                generation=authority.workspace_probe_generation,
+            )
+        ),
+        evaluation_reports=SimpleNamespace(
+            require_current_exact=lambda _authority, _now: _evaluation_report()
+        ),
+    )
+
+    with pytest.raises(PermissionError, match="qwen_activation_material_not_current"):
+        verifier.require_current(qwen_authority, _catalog(), _NOW)
+
+    assert owner_passkeys.action_receipt_checks == [(receipt, qwen_authority, _NOW)]
+
+
 def test_qwen_owner_passkey_receipt_must_bind_exact_activation_material(
     qwen_authority: QwenEndpointAuthorityV1,
 ) -> None:
@@ -397,9 +775,7 @@ def test_qwen_owner_passkey_receipt_must_bind_exact_activation_material(
     verifier = QwenActivationMaterialVerifier(
         commitment_root=_ROOT,
         key_id=_KEY_ID,
-        owner_passkey_activations=SimpleNamespace(
-            require_current_exact=lambda _authority, _now: receipt
-        ),
+        owner_passkey_activations=_ActionBoundOwnerPasskeyActivationStore(receipt),
         workspace_probes=SimpleNamespace(
             require_current_exact=lambda authority, now: _parse_probe(
                 receipt_id=str(authority.workspace_probe_receipt_id),
@@ -434,9 +810,7 @@ def test_qwen_owner_passkey_receipt_must_be_current_and_unused(
     verifier = QwenActivationMaterialVerifier(
         commitment_root=_ROOT,
         key_id=_KEY_ID,
-        owner_passkey_activations=SimpleNamespace(
-            require_current_exact=lambda _authority, _now: receipt
-        ),
+        owner_passkey_activations=_ActionBoundOwnerPasskeyActivationStore(receipt),
         workspace_probes=SimpleNamespace(
             require_current_exact=lambda authority, now: _parse_probe(
                 receipt_id=str(authority.workspace_probe_receipt_id),
@@ -549,9 +923,7 @@ def test_future_dated_qwen_workspace_probe_is_not_current(
     verifier = QwenActivationMaterialVerifier(
         commitment_root=_ROOT,
         key_id=_KEY_ID,
-        owner_passkey_activations=SimpleNamespace(
-            require_current_exact=lambda authority, now: _owner_passkey_receipt(authority)
-        ),
+        owner_passkey_activations=_ActionBoundOwnerPasskeyActivationStore(),
         workspace_probes=SimpleNamespace(
             require_current_exact=lambda _authority, _now: future_probe
         ),
@@ -685,7 +1057,9 @@ async def test_sql_activation_store_commissions_and_requires_current_authority_i
         commitment_root=_ROOT,
         key_id=_KEY_ID,
         catalog=_catalog(),
+        action_parameter_root=_ACTION_PARAMETERS_ROOT,
     )
+    owner_passkey_receipt = _owner_passkey_receipt(authority)
 
     async with route_uow_factory() as uow:
         await uow.run_sync(
@@ -701,10 +1075,17 @@ async def test_sql_activation_store_commissions_and_requires_current_authority_i
             ).put_current_exact(report, _NOW)
         )
         await uow.run_sync(
+            lambda transaction: _insert_qwen_provider_configure_action_receipt(
+                transaction,
+                owner_passkey_receipt,
+            )
+        )
+        await uow.run_sync(
             lambda transaction: SqlQwenOwnerPasskeyActivationReceiptStore(
                 transaction,
                 commitment_root=_ROOT,
-            ).put_current_exact(_owner_passkey_receipt(authority), _NOW)
+                action_parameter_root=_ACTION_PARAMETERS_ROOT,
+            ).put_current_exact(owner_passkey_receipt, _NOW)
         )
         await uow.run_sync(
             lambda transaction: canonical_bytes(
@@ -743,6 +1124,237 @@ async def test_sql_activation_store_commissions_and_requires_current_authority_i
 
 
 @pytest.mark.asyncio
+async def test_sql_activation_store_rejects_owner_passkey_receipt_missing_action_receipt(
+    route_uow_factory: AsyncUnitOfWorkFactory,
+) -> None:
+    authority = _parse_authority()
+    probe = _parse_probe(
+        receipt_id=str(authority.workspace_probe_receipt_id),
+        generation=authority.workspace_probe_generation,
+    )
+    owner_passkey_receipt = _owner_passkey_receipt(authority)
+    store = SqlQwenActivationStore(
+        commitment_root=_ROOT,
+        key_id=_KEY_ID,
+        catalog=_catalog(),
+        action_parameter_root=_ACTION_PARAMETERS_ROOT,
+    )
+
+    async with route_uow_factory() as uow:
+        await uow.run_sync(
+            lambda transaction: SqlQwenWorkspaceProbeStore(
+                transaction,
+                commitment_root=_ROOT,
+            ).put_current_exact(probe, _NOW)
+        )
+        await uow.run_sync(
+            lambda transaction: SqlQwenEvaluationReportStore(
+                transaction,
+                commitment_root=_ROOT,
+            ).put_current_exact(_evaluation_report(), _NOW)
+        )
+        await uow.run_sync(
+            lambda transaction: SqlQwenOwnerPasskeyActivationReceiptStore(
+                transaction,
+                commitment_root=_ROOT,
+                action_parameter_root=_ACTION_PARAMETERS_ROOT,
+            ).put_current_exact(owner_passkey_receipt, _NOW)
+        )
+
+        with pytest.raises(PermissionError, match="qwen_activation_material_not_current"):
+            await uow.run_sync(
+                lambda transaction: store.put_current_authority_in_transaction(
+                    transaction,
+                    authority=authority,
+                    now=_NOW,
+                )
+            )
+        await uow.rollback()
+
+
+@pytest.mark.asyncio
+async def test_sql_activation_store_rejects_non_owner_action_receipt_scope(
+    route_uow_factory: AsyncUnitOfWorkFactory,
+) -> None:
+    authority = _parse_authority()
+    probe = _parse_probe(
+        receipt_id=str(authority.workspace_probe_receipt_id),
+        generation=authority.workspace_probe_generation,
+    )
+    owner_passkey_receipt = _owner_passkey_receipt(authority)
+    store = SqlQwenActivationStore(
+        commitment_root=_ROOT,
+        key_id=_KEY_ID,
+        catalog=_catalog(),
+        action_parameter_root=_ACTION_PARAMETERS_ROOT,
+    )
+
+    async with route_uow_factory() as uow:
+        await uow.run_sync(
+            lambda transaction: SqlQwenWorkspaceProbeStore(
+                transaction,
+                commitment_root=_ROOT,
+            ).put_current_exact(probe, _NOW)
+        )
+        await uow.run_sync(
+            lambda transaction: SqlQwenEvaluationReportStore(
+                transaction,
+                commitment_root=_ROOT,
+            ).put_current_exact(_evaluation_report(), _NOW)
+        )
+        await uow.run_sync(
+            lambda transaction: _insert_qwen_provider_configure_action_receipt(
+                transaction,
+                owner_passkey_receipt,
+                profile_class="adult",
+            )
+        )
+        await uow.run_sync(
+            lambda transaction: SqlQwenOwnerPasskeyActivationReceiptStore(
+                transaction,
+                commitment_root=_ROOT,
+                action_parameter_root=_ACTION_PARAMETERS_ROOT,
+            ).put_current_exact(owner_passkey_receipt, _NOW)
+        )
+
+        with pytest.raises(PermissionError, match="qwen_activation_material_not_current"):
+            await uow.run_sync(
+                lambda transaction: store.put_current_authority_in_transaction(
+                    transaction,
+                    authority=authority,
+                    now=_NOW,
+                )
+            )
+        await uow.rollback()
+
+
+@pytest.mark.parametrize(
+    ("grant_consumed_at", "grant_expires_at"),
+    (
+        (None, _NOW + timedelta(minutes=2)),
+        (_NOW - timedelta(minutes=1), _NOW - timedelta(minutes=2)),
+    ),
+)
+@pytest.mark.asyncio
+async def test_sql_activation_store_rejects_unconsumed_or_stale_passkey_grant(
+    route_uow_factory: AsyncUnitOfWorkFactory,
+    grant_consumed_at: datetime | None,
+    grant_expires_at: datetime,
+) -> None:
+    authority = _parse_authority()
+    probe = _parse_probe(
+        receipt_id=str(authority.workspace_probe_receipt_id),
+        generation=authority.workspace_probe_generation,
+    )
+    owner_passkey_receipt = _owner_passkey_receipt(authority)
+    store = SqlQwenActivationStore(
+        commitment_root=_ROOT,
+        key_id=_KEY_ID,
+        catalog=_catalog(),
+        action_parameter_root=_ACTION_PARAMETERS_ROOT,
+    )
+
+    async with route_uow_factory() as uow:
+        await uow.run_sync(
+            lambda transaction: SqlQwenWorkspaceProbeStore(
+                transaction,
+                commitment_root=_ROOT,
+            ).put_current_exact(probe, _NOW)
+        )
+        await uow.run_sync(
+            lambda transaction: SqlQwenEvaluationReportStore(
+                transaction,
+                commitment_root=_ROOT,
+            ).put_current_exact(_evaluation_report(), _NOW)
+        )
+        await uow.run_sync(
+            lambda transaction: _insert_qwen_provider_configure_action_receipt(
+                transaction,
+                owner_passkey_receipt,
+                grant_consumed_at=grant_consumed_at,
+                grant_expires_at=grant_expires_at,
+            )
+        )
+        await uow.run_sync(
+            lambda transaction: SqlQwenOwnerPasskeyActivationReceiptStore(
+                transaction,
+                commitment_root=_ROOT,
+                action_parameter_root=_ACTION_PARAMETERS_ROOT,
+            ).put_current_exact(owner_passkey_receipt, _NOW)
+        )
+
+        with pytest.raises(PermissionError, match="qwen_activation_material_not_current"):
+            await uow.run_sync(
+                lambda transaction: store.put_current_authority_in_transaction(
+                    transaction,
+                    authority=authority,
+                    now=_NOW,
+                )
+            )
+        await uow.rollback()
+
+
+@pytest.mark.asyncio
+async def test_sql_activation_store_rejects_configure_action_for_other_qwen_material(
+    route_uow_factory: AsyncUnitOfWorkFactory,
+) -> None:
+    authority = _parse_authority()
+    probe = _parse_probe(
+        receipt_id=str(authority.workspace_probe_receipt_id),
+        generation=authority.workspace_probe_generation,
+    )
+    owner_passkey_receipt = _owner_passkey_receipt(authority)
+    other_material_commitment = _action_parameters_commitment(
+        review_record_id=str(uuid4()),
+        expected_provider_version=owner_passkey_receipt.expected_provider_version,
+    )
+    store = SqlQwenActivationStore(
+        commitment_root=_ROOT,
+        key_id=_KEY_ID,
+        catalog=_catalog(),
+        action_parameter_root=_ACTION_PARAMETERS_ROOT,
+    )
+
+    async with route_uow_factory() as uow:
+        await uow.run_sync(
+            lambda transaction: SqlQwenWorkspaceProbeStore(
+                transaction,
+                commitment_root=_ROOT,
+            ).put_current_exact(probe, _NOW)
+        )
+        await uow.run_sync(
+            lambda transaction: SqlQwenEvaluationReportStore(
+                transaction,
+                commitment_root=_ROOT,
+            ).put_current_exact(_evaluation_report(), _NOW)
+        )
+        await uow.run_sync(
+            lambda transaction: _insert_qwen_provider_configure_action_receipt(
+                transaction,
+                owner_passkey_receipt,
+                parameter_commitment=other_material_commitment,
+            )
+        )
+        await uow.run_sync(
+            lambda transaction: SqlQwenOwnerPasskeyActivationReceiptStore(
+                transaction,
+                commitment_root=_ROOT,
+                action_parameter_root=_ACTION_PARAMETERS_ROOT,
+            ).put_current_exact(owner_passkey_receipt, _NOW)
+        )
+
+        with pytest.raises(PermissionError, match="qwen_activation_material_not_current"):
+            await uow.run_sync(
+                lambda transaction: store.put_current_authority_in_transaction(
+                    transaction,
+                    authority=authority,
+                    now=_NOW,
+                )
+            )
+        await uow.rollback()
+
+
+@pytest.mark.asyncio
 async def test_sql_activation_store_rejects_authority_without_owner_passkey_receipt(
     route_uow_factory: AsyncUnitOfWorkFactory,
 ) -> None:
@@ -755,6 +1367,7 @@ async def test_sql_activation_store_rejects_authority_without_owner_passkey_rece
         commitment_root=_ROOT,
         key_id=_KEY_ID,
         catalog=_catalog(),
+        action_parameter_root=_ACTION_PARAMETERS_ROOT,
     )
 
     async with route_uow_factory() as uow:
@@ -794,6 +1407,7 @@ async def test_sql_activation_store_rejects_owner_passkey_receipt_for_other_mate
         commitment_root=_ROOT,
         key_id=_KEY_ID,
         catalog=_catalog(),
+        action_parameter_root=_ACTION_PARAMETERS_ROOT,
     )
     mismatched_receipt = _owner_passkey_receipt(
         authority,
@@ -820,6 +1434,7 @@ async def test_sql_activation_store_rejects_owner_passkey_receipt_for_other_mate
             lambda transaction: SqlQwenOwnerPasskeyActivationReceiptStore(
                 transaction,
                 commitment_root=_ROOT,
+                action_parameter_root=_ACTION_PARAMETERS_ROOT,
             ).put_current_exact(mismatched_receipt, _NOW)
         )
         with pytest.raises(PermissionError, match="qwen_activation_material_not_current"):
@@ -998,9 +1613,7 @@ def test_stale_or_substituted_qwen_activation_material_denies_before_transport(
     verifier = QwenActivationMaterialVerifier(
         commitment_root=_ROOT,
         key_id=_KEY_ID,
-        owner_passkey_activations=SimpleNamespace(
-            require_current_exact=lambda authority, now: _owner_passkey_receipt(authority)
-        ),
+        owner_passkey_activations=_ActionBoundOwnerPasskeyActivationStore(),
         workspace_probes=workspace_probes,
         evaluation_reports=SimpleNamespace(
             require_current_exact=lambda _authority, _now: _evaluation_report()
