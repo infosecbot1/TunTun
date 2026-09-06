@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import hmac
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from types import TracebackType
-from typing import Literal, Protocol, Self
+from typing import Literal, Protocol, Self, cast
 from uuid import UUID, uuid5
 
 from tuntun_contracts.base import (
@@ -14,6 +15,7 @@ from tuntun_contracts.base import (
     canonical_mapping_bytes,
     parse_contract_json,
 )
+from tuntun_contracts.budget import ProviderUsageReceiptV1, UsageUnits
 from tuntun_contracts.commitments import commit_private
 from tuntun_contracts.search import (
     NormalizedSearchExcerpt,
@@ -21,6 +23,8 @@ from tuntun_contracts.search import (
     SearchReceipt,
     SearchRouteAuthorization,
 )
+from tuntun_core.services.budget.evidence import BudgetEvidenceQuarantined
+from tuntun_core.services.budget.pricing import PriceQuote, Pricing
 from tuntun_core.services.storage_time import parse_utc_storage, utc_storage
 from tuntun_core.services.transactions.protocols import (
     AsyncUnitOfWorkProtocol,
@@ -59,6 +63,21 @@ class _SearchRoutes(Protocol):
         uow: AsyncUnitOfWorkProtocol,
         route_authorization_id: UUID,
     ) -> SearchRouteAuthorization: ...
+
+
+class _BudgetEvidence(Protocol):
+    def require_provider_usage_receipt(
+        self,
+        call: Mapping[str, object],
+        reservation: Mapping[str, object],
+        now: datetime,
+    ) -> ProviderUsageReceiptV1: ...
+
+    def require_pricing_snapshot(self, reservation: Mapping[str, object]) -> PriceQuote: ...
+
+    def canonical_receipt(self, receipt: ProviderUsageReceiptV1) -> str: ...
+
+    def canonical_usage(self, billable_usage: UsageUnits) -> str: ...
 
 
 class SearchReceiptConflict(RuntimeError):
@@ -109,6 +128,7 @@ class ControlledSearchReceiptStore:
         uow_factory: _AsyncUnitOfWorkFactory,
         routes: _SearchRoutes,
         clock: _Clock,
+        budget_evidence: _BudgetEvidence,
         commitment_root: bytes,
         commitment_key_id: str,
     ) -> None:
@@ -124,6 +144,7 @@ class ControlledSearchReceiptStore:
         self._uow_factory = uow_factory
         self._routes = routes
         self._clock = clock
+        self._budget_evidence = budget_evidence
         self._commitment_root = commitment_root
         self._commitment_key_id = commitment_key_id
 
@@ -156,7 +177,12 @@ class ControlledSearchReceiptStore:
                 raise PermissionError("search_receipt_route_binding")
             _require_controlled_result_shape(draft, now)
             settlement = await uow.run_sync(
-                lambda db: _require_terminal_settlement(db, persisted_route)
+                lambda db: _require_terminal_settlement(
+                    db,
+                    persisted_route,
+                    self._budget_evidence,
+                    now,
+                )
             )
             if now < settlement.settled_at:
                 raise RuntimeError("search receipt clock moved backwards")
@@ -275,91 +301,167 @@ def _require_controlled_result_shape(draft: SearchReceiptDraft, now: datetime) -
 def _require_terminal_settlement(
     db: UnitOfWorkProtocol,
     route: SearchRouteAuthorization,
+    budget_evidence: _BudgetEvidence,
+    now: datetime,
 ) -> _TerminalSettlement:
-    budget = db.exec_driver_sql(
-        "SELECT request_id,attempt_id,category,provider,model,outcome,state,"
-        "gateway_ordering_version,transport_phase,charged_micros_sgd,pricing_version,"
-        "settled_at FROM budget_reservations WHERE id=?",
-        (str(route.budget_reservation_id),),
-    ).fetchone()
-    expected_budget = (
-        str(route.request_id),
-        str(route.attempt_id),
-        "web_search",
-        route.provider,
-        route.model,
+    budget_row = (
+        db.exec_driver_sql(
+            "SELECT * FROM budget_reservations WHERE id=?",
+            (str(route.budget_reservation_id),),
+        )
+        .mappings()
+        .one_or_none()
     )
+    if budget_row is None:
+        raise PermissionError("search_receipt_terminal_settlement")
+    budget = cast(Mapping[str, object], budget_row)
+    charged = _terminal_int(budget, "charged_micros_sgd")
+    settled_at_raw = _terminal_str(budget, "settled_at")
     if (
-        budget is None
-        or tuple(budget[:5]) != expected_budget
-        or budget[5] not in {"allow", "allow_soft_warning"}
-        or tuple(budget[6:9]) != ("settled", 1, "finished")
-        or type(budget[9]) is not int
-        or budget[9] < 0
-        or budget[10] != route.pricing_version
-        or type(budget[11]) is not str
+        _terminal_str(budget, "request_id") != str(route.request_id)
+        or _terminal_str(budget, "attempt_id") != str(route.attempt_id)
+        or _terminal_str(budget, "category") != "web_search"
+        or _terminal_str(budget, "provider") != route.provider
+        or _terminal_str(budget, "model") != route.model
+        or _terminal_str(budget, "outcome") not in {"allow", "allow_soft_warning"}
+        or _terminal_str(budget, "state") != "settled"
+        or _terminal_int(budget, "gateway_ordering_version") != 1
+        or _terminal_str(budget, "transport_phase") != "finished"
+        or charged < 0
+        or _terminal_str(budget, "pricing_version") != route.pricing_version
     ):
         raise PermissionError("search_receipt_terminal_settlement")
 
-    calls = db.exec_driver_sql(
-        "SELECT request_id,attempt_id,authorization_id,budget_reservation_id,purpose,"
-        "provider,model,category,outcome,gateway_ordering_version,transport_phase,"
-        "request_hmac_key_id,request_hmac_b64,finished_at,provider_usage_json,"
-        "provider_usage_receipt_key_id,provider_usage_receipt_hmac_b64 FROM provider_calls "
-        "WHERE budget_reservation_id=?",
-        (str(route.budget_reservation_id),),
-    ).fetchall()
-    expected_call = (
-        str(route.request_id),
-        str(route.attempt_id),
-        str(route.route_authorization_id),
-        str(route.budget_reservation_id),
-        "web_search",
-        route.provider,
-        route.model,
-        "web_search",
-        "succeeded",
-        1,
-        "finished",
-        route.request_commitment.key_id,
-        route.request_commitment.value_b64,
+    calls = (
+        db.exec_driver_sql(
+            "SELECT * FROM provider_calls WHERE budget_reservation_id=?",
+            (str(route.budget_reservation_id),),
+        )
+        .mappings()
+        .all()
     )
+    if len(calls) != 1:
+        raise PermissionError("search_receipt_terminal_settlement")
+    call = cast(Mapping[str, object], calls[0])
     if (
-        len(calls) != 1
-        or tuple(calls[0][:13]) != expected_call
-        or type(calls[0][13]) is not str
-        or any(type(value) is not str for value in calls[0][14:17])
+        _terminal_str(call, "request_id") != str(route.request_id)
+        or _terminal_str(call, "attempt_id") != str(route.attempt_id)
+        or _terminal_str(call, "authorization_id") != str(route.route_authorization_id)
+        or _terminal_str(call, "budget_reservation_id") != str(route.budget_reservation_id)
+        or _terminal_str(call, "purpose") != "web_search"
+        or _terminal_str(call, "provider") != route.provider
+        or _terminal_str(call, "model") != route.model
+        or _terminal_str(call, "category") != "web_search"
+        or _terminal_str(call, "outcome") != "succeeded"
+        or _terminal_int(call, "gateway_ordering_version") != 1
+        or _terminal_str(call, "transport_phase") != "finished"
+        or _terminal_str(call, "request_hmac_key_id") != route.request_commitment.key_id
+        or _terminal_str(call, "request_hmac_b64") != route.request_commitment.value_b64
     ):
         raise PermissionError("search_receipt_terminal_settlement")
+    _terminal_str(call, "finished_at")
 
-    ledger = db.exec_driver_sql(
-        "SELECT id,reservation_id,charged_micros_sgd,pricing_version,settled_at,"
-        "provider_usage_receipt_json,provider_usage_receipt_key_id,"
-        "provider_usage_receipt_hmac_b64,accounting_basis "
-        "FROM cost_ledger WHERE reservation_id=?",
-        (str(route.budget_reservation_id),),
-    ).fetchall()
+    ledger_rows = (
+        db.exec_driver_sql(
+            "SELECT * FROM cost_ledger WHERE reservation_id=?",
+            (str(route.budget_reservation_id),),
+        )
+        .mappings()
+        .all()
+    )
+    if len(ledger_rows) != 1:
+        raise PermissionError("search_receipt_terminal_settlement")
+    ledger = cast(Mapping[str, object], ledger_rows[0])
+    try:
+        receipt = budget_evidence.require_provider_usage_receipt(call, budget, now)
+        snapshot = budget_evidence.require_pricing_snapshot(budget)
+        canonical_receipt = budget_evidence.canonical_receipt(receipt)
+        canonical_usage = budget_evidence.canonical_usage(receipt.billable_usage)
+        expected_charge = _expected_charge_from_verified_receipt(snapshot, receipt, budget)
+    except (
+        BudgetEvidenceQuarantined,
+        PermissionError,
+        TypeError,
+        ValueError,
+        OverflowError,
+    ):
+        raise PermissionError("search_receipt_terminal_settlement") from None
+
     if (
-        len(ledger) != 1
-        or ledger[0][1] != str(route.budget_reservation_id)
-        or type(ledger[0][2]) is not int
-        or ledger[0][2] != budget[9]
-        or ledger[0][3] != route.pricing_version
-        or ledger[0][4] != budget[11]
-        or tuple(ledger[0][5:8]) != tuple(calls[0][14:17])
-        or ledger[0][8] not in {"provider_reported_exact", "conservative_full_reservation"}
+        _terminal_str(ledger, "reservation_id") != str(route.budget_reservation_id)
+        or _terminal_int(ledger, "charged_micros_sgd") != charged
+        or _terminal_str(ledger, "pricing_version") != route.pricing_version
+        or _terminal_str(ledger, "price_source_sha256")
+        != _terminal_str(budget, "price_source_sha256")
+        or _terminal_str(ledger, "fx_version") != _terminal_str(budget, "fx_version")
+        or _terminal_str(ledger, "fx_source_sha256") != _terminal_str(budget, "fx_source_sha256")
+        or _terminal_str(ledger, "settled_at") != settled_at_raw
+        or _terminal_str(ledger, "usage_json") != canonical_usage
+        or _terminal_str(call, "provider_usage_json") != canonical_receipt
+        or _terminal_str(ledger, "provider_usage_receipt_json") != canonical_receipt
+        or _terminal_str(call, "provider_usage_receipt_key_id") != receipt.receipt_commitment.key_id
+        or _terminal_str(ledger, "provider_usage_receipt_key_id")
+        != receipt.receipt_commitment.key_id
+        or not hmac.compare_digest(
+            _terminal_str(call, "provider_usage_receipt_hmac_b64"),
+            receipt.receipt_commitment.value_b64,
+        )
+        or not hmac.compare_digest(
+            _terminal_str(ledger, "provider_usage_receipt_hmac_b64"),
+            receipt.receipt_commitment.value_b64,
+        )
+        or _terminal_str(ledger, "accounting_basis") != receipt.accounting_basis
+        or _terminal_str(ledger, "reservation_primary_accounting_basis")
+        != _terminal_str(budget, "primary_accounting_basis")
+        or _terminal_str(ledger, "reservation_missing_evidence_policy")
+        != _terminal_str(budget, "missing_evidence_policy")
+        or _terminal_int(ledger, "conservative_estimate_used")
+        != int(receipt.accounting_basis == "conservative_full_reservation")
+        or _terminal_int(ledger, "estimate_overrun")
+        != int(expected_charge > _terminal_int(budget, "reserved_micros_sgd"))
+        or expected_charge != charged
     ):
         raise PermissionError("search_receipt_terminal_settlement")
     try:
-        ledger_id = UUID(str(ledger[0][0]))
-        settled_at = parse_utc_storage(budget[11])
+        ledger_id = UUID(_terminal_str(ledger, "id"))
+        settled_at = parse_utc_storage(settled_at_raw)
     except (TypeError, ValueError):
         raise PermissionError("search_receipt_terminal_settlement") from None
     return _TerminalSettlement(
         ledger_id=ledger_id,
-        charged_micros_sgd=budget[9],
+        charged_micros_sgd=charged,
         settled_at=settled_at,
     )
+
+
+def _expected_charge_from_verified_receipt(
+    snapshot: PriceQuote,
+    receipt: ProviderUsageReceiptV1,
+    reservation: Mapping[str, object],
+) -> int:
+    if receipt.accounting_basis == "conservative_full_reservation":
+        return _terminal_int(reservation, "reserved_micros_sgd")
+    return Pricing.amount_from_snapshot(snapshot, receipt.billable_usage)
+
+
+def _terminal_int(row: Mapping[str, object], name: str) -> int:
+    try:
+        value = row[name]
+    except KeyError:
+        raise PermissionError("search_receipt_terminal_settlement") from None
+    if type(value) is not int:
+        raise PermissionError("search_receipt_terminal_settlement")
+    return value
+
+
+def _terminal_str(row: Mapping[str, object], name: str) -> str:
+    try:
+        value = row[name]
+    except KeyError:
+        raise PermissionError("search_receipt_terminal_settlement") from None
+    if type(value) is not str:
+        raise PermissionError("search_receipt_terminal_settlement")
+    return value
 
 
 def _insert_or_require_same_receipt(

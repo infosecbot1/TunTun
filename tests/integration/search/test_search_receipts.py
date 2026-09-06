@@ -207,11 +207,12 @@ async def _settled_route(
     return route, SimpleNamespace(id=UUID(str(row[0])), charged_micros_sgd=int(row[1]))
 
 
-def _store(async_uow_factory, route_clock) -> ControlledSearchReceiptStore:
+def _store(async_uow_factory, route_clock, budget_evidence) -> ControlledSearchReceiptStore:
     return ControlledSearchReceiptStore(
         uow_factory=async_uow_factory,
         routes=SqlSearchRouteAuthorizations(),
         clock=route_clock,
+        budget_evidence=budget_evidence,
         commitment_root=_RECEIPT_ROOT,
         commitment_key_id=_RECEIPT_KEY,
     )
@@ -233,7 +234,7 @@ async def test_receipt_reopens_real_settlement_and_persists_only_commitments(
         budget_evidence=budget_evidence,
     )
     assert ledger is not None
-    store = _store(async_uow_factory, route_clock)
+    store = _store(async_uow_factory, route_clock, budget_evidence)
 
     receipt = await store.record(_draft(route))
 
@@ -276,7 +277,7 @@ async def test_receipt_retry_is_idempotent_but_changed_result_conflicts(
         provider_reviews=provider_reviews,
         budget_evidence=budget_evidence,
     )
-    store = _store(async_uow_factory, route_clock)
+    store = _store(async_uow_factory, route_clock, budget_evidence)
     original = _draft(route)
 
     first = await store.record(original)
@@ -317,7 +318,7 @@ async def test_receipt_rejects_forged_unknown_and_unsettled_routes(
         provider_reviews=provider_reviews,
         budget_evidence=budget_evidence,
     )
-    store = _store(async_uow_factory, route_clock)
+    store = _store(async_uow_factory, route_clock, budget_evidence)
     forged = route.model_copy(update={"provider_review_version": "forged-review-v9"})
     with pytest.raises(PermissionError, match="search_receipt_route_binding"):
         await store.record(_draft(forged))
@@ -367,7 +368,7 @@ async def test_receipt_rejects_expired_transient_excerpts(
     route_clock.advance(timedelta(minutes=11))
 
     with pytest.raises(PermissionError, match="search_receipt_excerpt_expired"):
-        await _store(async_uow_factory, route_clock).record(_draft(route))
+        await _store(async_uow_factory, route_clock, budget_evidence).record(_draft(route))
 
 
 @pytest.mark.asyncio
@@ -385,7 +386,7 @@ async def test_receipt_enforces_decision_source_and_usage_evidence_bindings(
         provider_reviews=provider_reviews,
         budget_evidence=budget_evidence,
     )
-    store = _store(async_uow_factory, route_clock)
+    store = _store(async_uow_factory, route_clock, budget_evidence)
     draft = _draft(route)
 
     with pytest.raises(PermissionError, match="search_receipt_decision_binding"):
@@ -409,6 +410,48 @@ async def test_receipt_enforces_decision_source_and_usage_evidence_bindings(
         await uow.commit()
     with pytest.raises(PermissionError, match="search_receipt_terminal_settlement"):
         await store.record(draft)
+
+
+@pytest.mark.asyncio
+async def test_receipt_rejects_matching_forged_terminal_usage_evidence(
+    async_uow_factory,
+    route_clock,
+    catalog,
+    provider_reviews,
+    budget_evidence,
+) -> None:
+    route, _ = await _settled_route(
+        async_uow_factory=async_uow_factory,
+        route_clock=route_clock,
+        catalog=catalog,
+        provider_reviews=provider_reviews,
+        budget_evidence=budget_evidence,
+    )
+    store = _store(async_uow_factory, route_clock, budget_evidence)
+    bogus_receipt = ("{}", "bogus-key", "bogus-hmac")
+
+    async with async_uow_factory() as uow:
+        rowcounts = await uow.run_sync(
+            lambda db: (
+                db.exec_driver_sql(
+                    "UPDATE provider_calls SET provider_usage_json=?,"
+                    "provider_usage_receipt_key_id=?,provider_usage_receipt_hmac_b64=? "
+                    "WHERE budget_reservation_id=?",
+                    (*bogus_receipt, str(route.budget_reservation_id)),
+                ).rowcount,
+                db.exec_driver_sql(
+                    "UPDATE cost_ledger SET provider_usage_receipt_json=?,"
+                    "provider_usage_receipt_key_id=?,provider_usage_receipt_hmac_b64=? "
+                    "WHERE reservation_id=?",
+                    (*bogus_receipt, str(route.budget_reservation_id)),
+                ).rowcount,
+            )
+        )
+        await uow.commit()
+    assert rowcounts == (1, 1)
+
+    with pytest.raises(PermissionError, match="search_receipt_terminal_settlement"):
+        await store.record(_draft(route))
 
 
 @pytest.mark.asyncio
@@ -437,7 +480,7 @@ async def test_receipt_records_zero_source_limitation_without_private_bodies(
         decision_code="no_accepted_public_sources",
     )
 
-    receipt = await _store(async_uow_factory, route_clock).record(draft)
+    receipt = await _store(async_uow_factory, route_clock, budget_evidence).record(draft)
 
     assert receipt.source_count == receipt.citation_count == 0
     assert receipt.decision_code == "no_accepted_public_sources"
