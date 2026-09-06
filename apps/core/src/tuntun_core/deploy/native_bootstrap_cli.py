@@ -33,6 +33,8 @@ def _report(reason: str) -> PreflightReport:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Native bootstrap descriptor handoff.")
     parser.add_argument("--native-bootstrap-context-fd", type=int, required=True)
+    parser.add_argument("--native-launcher", type=Path, required=True)
+    parser.add_argument("--native-launcher-fd", type=int, required=True)
     parser.add_argument("--candidate-dir", type=Path, required=True)
     parser.add_argument("--manifest-fd", type=int, required=True)
     parser.add_argument("--authorization", type=Path, required=True)
@@ -68,6 +70,8 @@ def main() -> None:
             materialized_runtime_manifest_fd=args.runtime_manifest_fd,
             source_policy_fd=args.source_policy_fd,
             runtime_python_fd=args.runtime_python_fd,
+            native_launcher_path=args.native_launcher,
+            native_launcher_fd=args.native_launcher_fd,
         ):
             verified = production_clean_bootstrap_preflight(
                 candidate_dir=args.candidate_dir,

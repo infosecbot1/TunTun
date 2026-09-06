@@ -44,9 +44,10 @@ def test_two_builds_are_identical_and_materialized_runtime_is_descriptor_checked
 
     assert first.manifest_bytes == second.manifest_bytes
     assert first.tar_bytes == second.tar_bytes
-    assert first.expected_closure.model_dump()["runtime_manifest_sha256"] == sha256(
-        first.manifest_bytes
-    ).hexdigest()
+    assert (
+        first.expected_closure.model_dump()["runtime_manifest_sha256"]
+        == sha256(first.manifest_bytes).hexdigest()
+    )
     runtime = materialize_verified_runtime(
         first.runtime_tar,
         first.runtime_manifest,
@@ -188,6 +189,27 @@ def test_linked_library_walker_records_recursive_non_system_dependencies(
         "/opt/tuntun/libfirst.dylib",
         "/opt/tuntun/libsecond.dylib",
     )
+    assert tuple(record.darwin_cdhash for record in records) == ("a" * 40, "a" * 40)
+
+
+def test_darwin_runtime_manifest_binds_cdhash_for_all_native_images(
+    tmp_path: Path,
+) -> None:
+    built = build_preflight_runtime(_input(), tmp_path / "build")
+    manifest = json.loads(built.runtime_manifest.read_text())
+    file_by_path = {item["path"]: item for item in manifest["files"]}
+
+    if not built.platform_id.startswith("darwin-"):
+        assert all(
+            "darwin_cdhash" not in item or item["darwin_cdhash"] is None
+            for item in manifest["files"]
+        )
+        return
+
+    for module in manifest["native_modules"]:
+        assert module["darwin_cdhash"] == file_by_path[module["path"]]["darwin_cdhash"]
+    for library in manifest["linked_libraries"]:
+        assert library["darwin_cdhash"] == file_by_path[library["path"]]["darwin_cdhash"]
 
 
 @pytest.mark.parametrize(

@@ -9,6 +9,7 @@ from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
 from pydantic import ValidationError
 from tuntun_contracts.base import canonical_bytes, parse_contract_json
 from tuntun_contracts.preflight_runtime import (
+    LinkedLibraryRecordV1,
     NativeModuleRecordV1,
     PreflightRuntimeManifestV1,
     PreflightSourcePolicyV1,
@@ -57,15 +58,24 @@ def _manifest(**updates: Any) -> PreflightRuntimeManifestV1:
                 "path": "site-packages/cryptography/hazmat/bindings/_rust.abi3.so",
                 "sha256": "7" * 64,
                 "platform_tag": "darwin-arm64",
+                "darwin_cdhash": "3" * 40,
             },
             {
                 "module": "pydantic_core._pydantic_core",
                 "path": "site-packages/pydantic_core/_pydantic_core.cpython-312-darwin.so",
                 "sha256": "8" * 64,
                 "platform_tag": "darwin-arm64",
+                "darwin_cdhash": "4" * 40,
             },
         ),
-        "linked_libraries": (),
+        "linked_libraries": (
+            {
+                "path": "lib/linked/libcrypto.dylib",
+                "sha256": "9" * 64,
+                "install_name": "/opt/tuntun/libcrypto.dylib",
+                "darwin_cdhash": "9" * 40,
+            },
+        ),
         "files": (
             {
                 "path": "bin",
@@ -84,6 +94,14 @@ def _manifest(**updates: Any) -> PreflightRuntimeManifestV1:
                 "darwin_cdhash": "1" * 40,
             },
             {
+                "path": "lib/linked/libcrypto.dylib",
+                "kind": "regular",
+                "mode": 0o555,
+                "size": 12_345,
+                "sha256": "9" * 64,
+                "darwin_cdhash": "9" * 40,
+            },
+            {
                 "path": "lib/preflight_spawn.so",
                 "kind": "regular",
                 "mode": 0o555,
@@ -97,7 +115,7 @@ def _manifest(**updates: Any) -> PreflightRuntimeManifestV1:
                 "mode": 0o444,
                 "size": 12_345,
                 "sha256": "7" * 64,
-                "darwin_cdhash": None,
+                "darwin_cdhash": "3" * 40,
             },
             {
                 "path": "site-packages/pydantic_core/_pydantic_core.cpython-312-darwin.so",
@@ -105,7 +123,7 @@ def _manifest(**updates: Any) -> PreflightRuntimeManifestV1:
                 "mode": 0o444,
                 "size": 12_345,
                 "sha256": "8" * 64,
-                "darwin_cdhash": None,
+                "darwin_cdhash": "4" * 40,
             },
         ),
     }
@@ -168,14 +186,52 @@ def test_runtime_paths_reject_escape_control_and_casefold_collisions(path: str) 
 def test_darwin_runtime_executables_require_manifest_bound_cdhash() -> None:
     manifest = _manifest()
     files = tuple(
-        item.model_copy(update={"darwin_cdhash": None})
-        if item.path == "bin/python3.12"
-        else item
+        item.model_copy(update={"darwin_cdhash": None}) if item.path == "bin/python3.12" else item
         for item in manifest.files
     )
 
     with pytest.raises(ValidationError):
         _manifest(files=files)
+
+
+def test_darwin_native_images_require_record_cdhash_bound_to_inventory() -> None:
+    manifest = _manifest()
+    file_by_path = {item.path: item for item in manifest.files}
+
+    assert tuple(module.darwin_cdhash for module in manifest.native_modules) == (
+        "3" * 40,
+        "4" * 40,
+    )
+    assert tuple(library.darwin_cdhash for library in manifest.linked_libraries) == ("9" * 40,)
+    for module in manifest.native_modules:
+        assert module.darwin_cdhash == file_by_path[module.path].darwin_cdhash
+    for library in manifest.linked_libraries:
+        assert library.darwin_cdhash == file_by_path[library.path].darwin_cdhash
+
+    with pytest.raises(ValidationError):
+        _manifest(
+            native_modules=tuple(
+                module.model_copy(update={"darwin_cdhash": None})
+                if module.module == "cryptography.hazmat.bindings._rust"
+                else module
+                for module in manifest.native_modules
+            )
+        )
+    with pytest.raises(ValidationError):
+        _manifest(
+            native_modules=tuple(
+                module.model_copy(update={"darwin_cdhash": "5" * 40})
+                if module.module == "cryptography.hazmat.bindings._rust"
+                else module
+                for module in manifest.native_modules
+            )
+        )
+    with pytest.raises(ValidationError):
+        _manifest(
+            linked_libraries=(
+                manifest.linked_libraries[0].model_copy(update={"darwin_cdhash": None}),
+            )
+        )
 
 
 def test_runtime_manifest_rejects_unsorted_duplicate_or_missing_native_modules() -> None:
@@ -192,6 +248,13 @@ def test_runtime_manifest_rejects_unsorted_duplicate_or_missing_native_modules()
             path="site-packages/pydantic_core/_pydantic_core.py",
             sha256=DIGEST,
             platform_tag="linux-x86_64",
+        )
+    with pytest.raises(ValidationError):
+        LinkedLibraryRecordV1(
+            path="/absolute/libcrypto.dylib",
+            sha256=DIGEST,
+            install_name="/opt/tuntun/libcrypto.dylib",
+            darwin_cdhash=None,
         )
 
 

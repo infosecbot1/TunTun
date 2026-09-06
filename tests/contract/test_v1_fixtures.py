@@ -535,7 +535,7 @@ def test_semantic_misclassification_fails_before_output_creation(
     assert not output.exists()
 
 
-def test_all_117_schemas_use_the_exact_supported_keyword_and_format_matrix() -> None:
+def test_all_131_schemas_use_the_exact_supported_keyword_and_format_matrix() -> None:
     keywords: set[str] = set()
     schema_types: set[str] = set()
     formats: set[str] = set()

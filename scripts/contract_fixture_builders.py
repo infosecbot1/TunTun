@@ -951,6 +951,7 @@ def _native_module_values(_factory: FixtureFactory) -> dict[str, JSONValue]:
         "path": "site-packages/cryptography/hazmat/bindings/_rust.abi3.so",
         "sha256": "8" * 64,
         "platform_tag": "darwin-arm64",
+        "darwin_cdhash": "3" * 40,
     }
 
 
@@ -959,6 +960,7 @@ def _linked_library_values(_factory: FixtureFactory) -> dict[str, JSONValue]:
         "path": "lib/libfixture.dylib",
         "sha256": "9" * 64,
         "install_name": "@rpath/libfixture.dylib",
+        "darwin_cdhash": "9" * 40,
     }
 
 
@@ -985,15 +987,24 @@ def _runtime_manifest_values(_factory: FixtureFactory) -> dict[str, JSONValue]:
                 "path": "site-packages/cryptography/hazmat/bindings/_rust.abi3.so",
                 "sha256": "7" * 64,
                 "platform_tag": "darwin-arm64",
+                "darwin_cdhash": "3" * 40,
             },
             {
                 "module": "pydantic_core._pydantic_core",
                 "path": "site-packages/pydantic_core/_pydantic_core.cpython-312-darwin.so",
                 "sha256": "8" * 64,
                 "platform_tag": "darwin-arm64",
+                "darwin_cdhash": "4" * 40,
             },
         ],
-        "linked_libraries": [],
+        "linked_libraries": [
+            {
+                "path": "lib/linked/libfixture.dylib",
+                "sha256": "9" * 64,
+                "install_name": "@rpath/libfixture.dylib",
+                "darwin_cdhash": "9" * 40,
+            }
+        ],
         "files": [
             {"path": "bin", "kind": "directory", "mode": 0o555, "size": 0, "sha256": "0" * 64},
             {
@@ -1003,6 +1014,14 @@ def _runtime_manifest_values(_factory: FixtureFactory) -> dict[str, JSONValue]:
                 "size": 12_345,
                 "sha256": "4" * 64,
                 "darwin_cdhash": "1" * 40,
+            },
+            {
+                "path": "lib/linked/libfixture.dylib",
+                "kind": "regular",
+                "mode": 0o555,
+                "size": 12_345,
+                "sha256": "9" * 64,
+                "darwin_cdhash": "9" * 40,
             },
             {
                 "path": "lib/preflight_spawn.so",
@@ -1018,7 +1037,7 @@ def _runtime_manifest_values(_factory: FixtureFactory) -> dict[str, JSONValue]:
                 "mode": 0o444,
                 "size": 12_345,
                 "sha256": "7" * 64,
-                "darwin_cdhash": None,
+                "darwin_cdhash": "3" * 40,
             },
             {
                 "path": "site-packages/pydantic_core/_pydantic_core.cpython-312-darwin.so",
@@ -1026,7 +1045,7 @@ def _runtime_manifest_values(_factory: FixtureFactory) -> dict[str, JSONValue]:
                 "mode": 0o444,
                 "size": 12_345,
                 "sha256": "8" * 64,
-                "darwin_cdhash": None,
+                "darwin_cdhash": "4" * 40,
             },
         ],
     }
@@ -1052,7 +1071,7 @@ def _source_policy_values(_factory: FixtureFactory) -> dict[str, JSONValue]:
 
 
 def semantic_specs() -> dict[type[ContractModel], SemanticSpec]:
-    return {
+    base_specs: dict[type[ContractModel], SemanticSpec] = {
         Commitment: SemanticSpec(
             frozenset({"algorithm", "key_id", "value_b64"}),
             lambda _factory: {
@@ -1571,6 +1590,12 @@ def semantic_specs() -> dict[type[ContractModel], SemanticSpec]:
             frozenset({"ssh_username", "reachy_ipv4", "core_ipv4", "accepted_capability"}),
             _operator_state_values,
         ),
+    }
+    return base_specs | _host_runtime_preflight_semantic_specs()
+
+
+def _host_runtime_preflight_semantic_specs() -> dict[type[ContractModel], SemanticSpec]:
+    return {
         host_approval.DarwinTrustedSystemExecutableDigests: SemanticSpec(
             frozenset(
                 {
@@ -1643,11 +1668,11 @@ def semantic_specs() -> dict[type[ContractModel], SemanticSpec]:
             _runtime_file_values,
         ),
         preflight_runtime.NativeModuleRecordV1: SemanticSpec(
-            frozenset({"module", "path", "sha256", "platform_tag"}),
+            frozenset({"module", "path", "sha256", "platform_tag", "darwin_cdhash"}),
             _native_module_values,
         ),
         preflight_runtime.LinkedLibraryRecordV1: SemanticSpec(
-            frozenset({"path", "sha256", "install_name"}),
+            frozenset({"path", "sha256", "install_name", "darwin_cdhash"}),
             _linked_library_values,
         ),
         preflight_runtime.PreflightRuntimeManifestV1: SemanticSpec(

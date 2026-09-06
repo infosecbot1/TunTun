@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import os
 import stat
+import sys
 import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
@@ -42,6 +43,8 @@ class ReleaseCandidateManifest:
     release_tag: Literal["v0.1.0-beta.1"]
     candidate_commit: str
     candidate_tree: str
+    native_bootstrap_launcher_path: str
+    native_bootstrap_launcher_sha256: str
     source_policy_sha256: str
     preflight_runtime_manifest_sha256: str
     preflight_runtime_tar_sha256: str
@@ -261,10 +264,80 @@ def _path_fd_identity_matches(
             return False
     elif not stat.S_ISREG(fd_metadata.st_mode) or not stat.S_ISREG(path_metadata.st_mode):
         return False
+    return fd_metadata.st_dev == path_metadata.st_dev and fd_metadata.st_ino == path_metadata.st_ino
+
+
+def _is_relative_posix_path(value: object) -> bool:
+    if (
+        type(value) is not str
+        or not value
+        or value.startswith("/")
+        or "\\" in value
+        or "\x00" in value
+    ):
+        return False
+    parts = value.split("/")
+    if any(part in {"", ".", ".."} for part in parts):
+        return False
+    return all(not any(ord(character) < 32 for character in part) for part in parts)
+
+
+def _process_executable_path(pid: int) -> Path | None:
+    if sys.platform.startswith("linux"):
+        return Path(f"/proc/{pid}/exe")
+    if sys.platform == "darwin":
+        try:
+            import ctypes
+
+            buffer = ctypes.create_string_buffer(4096)
+            result = ctypes.CDLL(None).proc_pidpath(pid, buffer, len(buffer))
+        except Exception:
+            return None
+        if result <= 0 or result >= len(buffer):
+            return None
+        return Path(os.fsdecode(buffer.value))
+    return None
+
+
+def _process_executable_fd_identity_matches(pid: int, fd: int) -> bool:
+    path = _process_executable_path(pid)
+    if path is None:
+        return False
+    try:
+        fd_metadata = os.fstat(fd)
+        path_metadata = path.stat()
+    except OSError:
+        return False
     return (
-        fd_metadata.st_dev == path_metadata.st_dev
+        stat.S_ISREG(fd_metadata.st_mode)
+        and stat.S_ISREG(path_metadata.st_mode)
+        and fd_metadata.st_dev == path_metadata.st_dev
         and fd_metadata.st_ino == path_metadata.st_ino
     )
+
+
+def _verify_native_launcher_descriptor_authority(
+    *,
+    candidate: CandidateContext,
+    native_launcher_path: Path,
+    native_launcher_fd: int,
+) -> None:
+    try:
+        manifest = candidate.manifest
+        expected_path = candidate.root / manifest.native_bootstrap_launcher_path
+        if Path(native_launcher_path).resolve(strict=True) != expected_path.resolve(strict=True):
+            raise RuntimeError
+        if not _path_fd_identity_matches(expected_path, native_launcher_fd, kind="regular"):
+            raise RuntimeError
+        if (
+            _fd_sha256_hex(native_launcher_fd, MAX_RUNTIME_EXECUTABLE_BYTES)
+            != manifest.native_bootstrap_launcher_sha256
+        ):
+            raise RuntimeError
+        if not _process_executable_fd_identity_matches(os.getppid(), native_launcher_fd):
+            raise RuntimeError
+    except Exception:
+        raise RuntimeError("trusted bootstrap unavailable") from None
 
 
 def _verify_materialized_runtime_descriptor_authority(
@@ -332,6 +405,8 @@ def _candidate_manifest_from_bytes(
             "release_tag",
             "candidate_commit",
             "candidate_tree",
+            "native_bootstrap_launcher_path",
+            "native_bootstrap_launcher_sha256",
             "source_policy_sha256",
             "preflight_runtime_manifest_sha256",
             "preflight_runtime_tar_sha256",
@@ -343,6 +418,8 @@ def _candidate_manifest_from_bytes(
             release_tag=value["release_tag"],  # type: ignore[arg-type]
             candidate_commit=value["candidate_commit"],  # type: ignore[arg-type]
             candidate_tree=value["candidate_tree"],  # type: ignore[arg-type]
+            native_bootstrap_launcher_path=value["native_bootstrap_launcher_path"],  # type: ignore[arg-type]
+            native_bootstrap_launcher_sha256=value["native_bootstrap_launcher_sha256"],  # type: ignore[arg-type]
             source_policy_sha256=value["source_policy_sha256"],  # type: ignore[arg-type]
             preflight_runtime_manifest_sha256=value["preflight_runtime_manifest_sha256"],  # type: ignore[arg-type]
             preflight_runtime_tar_sha256=value["preflight_runtime_tar_sha256"],  # type: ignore[arg-type]
@@ -353,6 +430,8 @@ def _candidate_manifest_from_bytes(
             or manifest.release_tag != RELEASE_TAG
             or not _is_git_object_id(manifest.candidate_commit)
             or not _is_git_object_id(manifest.candidate_tree)
+            or not _is_relative_posix_path(manifest.native_bootstrap_launcher_path)
+            or not _is_digest(manifest.native_bootstrap_launcher_sha256)
             or not _is_digest(manifest.source_policy_sha256)
             or not _is_digest(manifest.preflight_runtime_manifest_sha256)
             or not _is_digest(manifest.preflight_runtime_tar_sha256)
@@ -442,9 +521,7 @@ def seal_verified_candidate_context(
         "candidate_manifest_sha256": candidate.manifest_file_sha256,
         "claim_dir": context.claim_dir,
         "source_policy_sha256": candidate.manifest.source_policy_sha256,
-        "preflight_runtime_manifest_sha256": (
-            candidate.manifest.preflight_runtime_manifest_sha256
-        ),
+        "preflight_runtime_manifest_sha256": (candidate.manifest.preflight_runtime_manifest_sha256),
         "preflight_runtime_tar_sha256": candidate.manifest.preflight_runtime_tar_sha256,
         "target_id": approval.target_id,
         "one_use_nonce": approval.one_use_nonce,
@@ -493,7 +570,7 @@ def consume_verified_preflight_seal(
             "preflight_runtime_manifest_sha256": seal.preflight_runtime_manifest_sha256,
             "preflight_runtime_tar_sha256": seal.preflight_runtime_tar_sha256,
             "report_sha256": seal.report_sha256,
-            "expires_at": seal.expires_at.isoformat().replace("+00:00", "Z"),
+            "expires_at": seal.expires_at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
         }
         raw = canonical_mapping_bytes(body)
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC
@@ -636,14 +713,29 @@ def verified_candidate_context_from_native_descriptors(
     materialized_runtime_manifest_fd: int | None = None,
     source_policy_fd: int | None = None,
     runtime_python_fd: int | None = None,
+    native_launcher_path: Path | None = None,
+    native_launcher_fd: int | None = None,
 ) -> Iterator[NativeBootstrapContext]:
     if external_owner_authority is None:
         raise RuntimeError("trusted bootstrap unavailable")
+    if native_launcher_path is None or native_launcher_fd is None:
+        raise RuntimeError("trusted bootstrap unavailable")
     candidate_root = Path(candidate_dir).resolve(strict=True)
     manifest_raw = _read_fd_bounded(manifest_fd, MAX_BOOTSTRAP_JSON_BYTES)
+    candidate = _candidate_manifest_from_bytes(
+        root=candidate_root,
+        manifest_path=candidate_root / RELEASE_MANIFEST_NAME,
+        raw=manifest_raw,
+    )
+    _verify_native_launcher_descriptor_authority(
+        candidate=candidate,
+        native_launcher_path=native_launcher_path,
+        native_launcher_fd=native_launcher_fd,
+    )
     descriptor_fds = tuple(
         fd
         for fd in (
+            native_launcher_fd,
             manifest_fd,
             authorization_fd,
             owner_trust_fd,
@@ -656,11 +748,7 @@ def verified_candidate_context_from_native_descriptors(
         if fd is not None
     )
     context = NativeBootstrapContext(
-        candidate=_candidate_manifest_from_bytes(
-            root=candidate_root,
-            manifest_path=candidate_root / RELEASE_MANIFEST_NAME,
-            raw=manifest_raw,
-        ),
+        candidate=candidate,
         claim_dir=claim_dir or candidate_root.parent / "bootstrap-claims",
         runner=runner,
         external_owner_authority=external_owner_authority,

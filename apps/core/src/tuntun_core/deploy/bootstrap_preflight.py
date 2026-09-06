@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import re
 import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -37,6 +38,9 @@ if TYPE_CHECKING:
     from tuntun_core.deploy.preflight import PreflightReport
 
 MAX_BOOTSTRAP_BYTES = 65_536
+_UTC_MICROSECOND_TIMESTAMP = re.compile(
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z$"
+)
 TARGET_CHALLENGE_DOMAIN = b"tuntun:bootstrap-target-key:v1\0"
 OWNER_PRESENCE_DOMAIN = b"tuntun:bootstrap-owner-presence:v1\0"
 RELEASE_CANDIDATE_VERSION = "0.1.0-beta.1"
@@ -225,7 +229,7 @@ def _load_owner_trust(path: Path, *, expected_target_id: str) -> BootstrapOwnerT
 
 
 def _parse_presence_time(value: object) -> datetime:
-    if type(value) is not str or not value.endswith("Z"):
+    if type(value) is not str or _UTC_MICROSECOND_TIMESTAMP.fullmatch(value) is None:
         raise RuntimeError
     parsed = datetime.fromisoformat(value.removesuffix("Z") + "+00:00")
     if parsed.tzinfo is None:

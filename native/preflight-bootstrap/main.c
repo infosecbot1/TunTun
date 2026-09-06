@@ -13,7 +13,6 @@
  * native-bootstrap Python module.
  */
 #include <errno.h>
-#include <dlfcn.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdint.h>
@@ -48,6 +47,11 @@ int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 
 #ifndef O_NOFOLLOW
 #define O_NOFOLLOW 0
+#endif
+
+#if !defined(TUNTUN_NATIVE_BOOTSTRAP_CLOSED_STATIC_CRYPTO) || \
+    TUNTUN_NATIVE_BOOTSTRAP_CLOSED_STATIC_CRYPTO != 1
+#error "Tuntun native bootstrap must be built with closed static crypto linkage"
 #endif
 
 #ifdef TUNTUN_NATIVE_BOOTSTRAP_TEST_ALLOW_UNPRIVILEGED_MATERIALIZATION
@@ -86,6 +90,35 @@ int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 typedef struct evp_pkey_st TUNTUN_EVP_PKEY;
 typedef struct evp_md_ctx_st TUNTUN_EVP_MD_CTX;
 typedef struct evp_pkey_ctx_st TUNTUN_EVP_PKEY_CTX;
+extern TUNTUN_EVP_PKEY *EVP_PKEY_new_raw_public_key(
+    int type,
+    void *engine,
+    const unsigned char *key,
+    size_t keylen
+);
+extern void EVP_PKEY_free(TUNTUN_EVP_PKEY *pkey);
+extern TUNTUN_EVP_MD_CTX *EVP_MD_CTX_new(void);
+extern void EVP_MD_CTX_free(TUNTUN_EVP_MD_CTX *ctx);
+extern int EVP_DigestVerifyInit(
+    TUNTUN_EVP_MD_CTX *ctx,
+    TUNTUN_EVP_PKEY_CTX **pctx,
+    const void *type,
+    void *engine,
+    TUNTUN_EVP_PKEY *pkey
+);
+extern const void *EVP_sha256(void);
+extern int EVP_DigestVerify(
+    TUNTUN_EVP_MD_CTX *ctx,
+    const unsigned char *sigret,
+    size_t siglen,
+    const unsigned char *tbs,
+    size_t tbslen
+);
+extern TUNTUN_EVP_PKEY *d2i_PUBKEY(
+    TUNTUN_EVP_PKEY **a,
+    const unsigned char **pp,
+    long length
+);
 
 typedef TUNTUN_EVP_PKEY *(*tuntun_EVP_PKEY_new_raw_public_key_fn)(
     int type,
@@ -118,7 +151,6 @@ typedef TUNTUN_EVP_PKEY *(*tuntun_d2i_PUBKEY_fn)(
 );
 
 typedef struct {
-    void *handle;
     tuntun_EVP_PKEY_new_raw_public_key_fn EVP_PKEY_new_raw_public_key;
     tuntun_EVP_PKEY_free_fn EVP_PKEY_free;
     tuntun_EVP_MD_CTX_new_fn EVP_MD_CTX_new;
@@ -879,56 +911,23 @@ static int tuntun_base64_decode_bounded(
 }
 
 static int tuntun_load_crypto_api(tuntun_crypto_api *api) {
-    const char *library_paths[] = {
-        "/usr/local/opt/openssl@3/lib/libcrypto.3.dylib",
-        "/usr/local/lib/libcrypto.3.dylib",
-        "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib",
-        "/opt/homebrew/lib/libcrypto.3.dylib",
-        "/usr/lib/x86_64-linux-gnu/libcrypto.so.3",
-        "/usr/lib/aarch64-linux-gnu/libcrypto.so.3",
-        "/lib/x86_64-linux-gnu/libcrypto.so.3",
-        "/lib/aarch64-linux-gnu/libcrypto.so.3",
-        NULL,
-    };
     memset(api, 0, sizeof(*api));
-    for (size_t index = 0; library_paths[index] != NULL; index++) {
-        api->handle = dlopen(library_paths[index], RTLD_NOW | RTLD_LOCAL);
-        if (api->handle != NULL) {
-            break;
-        }
-    }
-    if (api->handle == NULL) {
-        return 0;
-    }
-    api->EVP_PKEY_new_raw_public_key =
-        (tuntun_EVP_PKEY_new_raw_public_key_fn)dlsym(
-            api->handle,
-            "EVP_PKEY_new_raw_public_key"
-        );
-    api->EVP_PKEY_free = (tuntun_EVP_PKEY_free_fn)dlsym(api->handle, "EVP_PKEY_free");
-    api->EVP_MD_CTX_new = (tuntun_EVP_MD_CTX_new_fn)dlsym(api->handle, "EVP_MD_CTX_new");
-    api->EVP_MD_CTX_free = (tuntun_EVP_MD_CTX_free_fn)dlsym(api->handle, "EVP_MD_CTX_free");
-    api->EVP_DigestVerifyInit =
-        (tuntun_EVP_DigestVerifyInit_fn)dlsym(api->handle, "EVP_DigestVerifyInit");
-    api->EVP_sha256 = (tuntun_EVP_sha256_fn)dlsym(api->handle, "EVP_sha256");
-    api->EVP_DigestVerify =
-        (tuntun_EVP_DigestVerify_fn)dlsym(api->handle, "EVP_DigestVerify");
-    api->d2i_PUBKEY = (tuntun_d2i_PUBKEY_fn)dlsym(api->handle, "d2i_PUBKEY");
-    if (
-        api->EVP_PKEY_new_raw_public_key == NULL ||
-        api->EVP_PKEY_free == NULL ||
-        api->EVP_MD_CTX_new == NULL ||
-        api->EVP_MD_CTX_free == NULL ||
-        api->EVP_DigestVerifyInit == NULL ||
-        api->EVP_sha256 == NULL ||
-        api->EVP_DigestVerify == NULL ||
-        api->d2i_PUBKEY == NULL
-    ) {
-        dlclose(api->handle);
-        memset(api, 0, sizeof(*api));
-        return 0;
-    }
-    return 1;
+    api->EVP_PKEY_new_raw_public_key = EVP_PKEY_new_raw_public_key;
+    api->EVP_PKEY_free = EVP_PKEY_free;
+    api->EVP_MD_CTX_new = EVP_MD_CTX_new;
+    api->EVP_MD_CTX_free = EVP_MD_CTX_free;
+    api->EVP_DigestVerifyInit = EVP_DigestVerifyInit;
+    api->EVP_sha256 = EVP_sha256;
+    api->EVP_DigestVerify = EVP_DigestVerify;
+    api->d2i_PUBKEY = d2i_PUBKEY;
+    return api->EVP_PKEY_new_raw_public_key != NULL &&
+           api->EVP_PKEY_free != NULL &&
+           api->EVP_MD_CTX_new != NULL &&
+           api->EVP_MD_CTX_free != NULL &&
+           api->EVP_DigestVerifyInit != NULL &&
+           api->EVP_sha256 != NULL &&
+           api->EVP_DigestVerify != NULL &&
+           api->d2i_PUBKEY != NULL;
 }
 
 static int tuntun_verify_ed25519_signature(
@@ -962,7 +961,6 @@ static int tuntun_verify_ed25519_signature(
     if (pkey != NULL) {
         api.EVP_PKEY_free(pkey);
     }
-    dlclose(api.handle);
     return ok;
 }
 
@@ -1037,7 +1035,6 @@ static int tuntun_verify_p256_der_signature(
     if (pkey != NULL) {
         api.EVP_PKEY_free(pkey);
     }
-    dlclose(api.handle);
     return ok;
 }
 
@@ -1068,22 +1065,62 @@ static int64_t tuntun_days_from_civil(int year, unsigned month, unsigned day) {
     return (int64_t)era * 146097 + (int64_t)day_of_era - 719468;
 }
 
-static int tuntun_timestamp_is_fresh(const char *value) {
-    int year;
-    int month;
-    int day;
-    int hour;
-    int minute;
-    int second;
+static int tuntun_is_leap_year(int year) {
+    return (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+}
+
+static int tuntun_days_in_month(int year, int month) {
+    switch (month) {
+        case 1:
+        case 3:
+        case 5:
+        case 7:
+        case 8:
+        case 10:
+        case 12:
+            return 31;
+        case 4:
+        case 6:
+        case 9:
+        case 11:
+            return 30;
+        case 2:
+            return tuntun_is_leap_year(year) ? 29 : 28;
+        default:
+            return 0;
+    }
+}
+
+static int tuntun_parse_utc_microsecond_timestamp(
+    const char *value,
+    int *year,
+    int *month,
+    int *day,
+    int *hour,
+    int *minute,
+    int *second
+) {
+    int parsed_year;
+    int parsed_month;
+    int parsed_day;
+    int parsed_hour;
+    int parsed_minute;
+    int parsed_second;
+    int fraction;
     size_t length;
-    size_t cursor;
-    int64_t epoch;
-    time_t now;
-    if (value == NULL) {
+    if (
+        value == NULL ||
+        year == NULL ||
+        month == NULL ||
+        day == NULL ||
+        hour == NULL ||
+        minute == NULL ||
+        second == NULL
+    ) {
         return 0;
     }
     length = strlen(value);
-    if (length < 20 || length >= TUNTUN_MAX_TIMESTAMP_BYTES) {
+    if (length != 27) {
         return 0;
     }
     if (
@@ -1092,39 +1129,59 @@ static int tuntun_timestamp_is_fresh(const char *value) {
         value[10] != 'T' ||
         value[13] != ':' ||
         value[16] != ':' ||
-        !tuntun_parse_decimal_slice(value, 0, 4, &year) ||
-        !tuntun_parse_decimal_slice(value, 5, 2, &month) ||
-        !tuntun_parse_decimal_slice(value, 8, 2, &day) ||
-        !tuntun_parse_decimal_slice(value, 11, 2, &hour) ||
-        !tuntun_parse_decimal_slice(value, 14, 2, &minute) ||
-        !tuntun_parse_decimal_slice(value, 17, 2, &second) ||
-        year < 2020 ||
-        month < 1 ||
-        month > 12 ||
-        day < 1 ||
-        day > 31 ||
-        hour < 0 ||
-        hour > 23 ||
-        minute < 0 ||
-        minute > 59 ||
-        second < 0 ||
-        second > 60
+        value[19] != '.' ||
+        value[26] != 'Z' ||
+        !tuntun_parse_decimal_slice(value, 0, 4, &parsed_year) ||
+        !tuntun_parse_decimal_slice(value, 5, 2, &parsed_month) ||
+        !tuntun_parse_decimal_slice(value, 8, 2, &parsed_day) ||
+        !tuntun_parse_decimal_slice(value, 11, 2, &parsed_hour) ||
+        !tuntun_parse_decimal_slice(value, 14, 2, &parsed_minute) ||
+        !tuntun_parse_decimal_slice(value, 17, 2, &parsed_second) ||
+        !tuntun_parse_decimal_slice(value, 20, 6, &fraction) ||
+        parsed_year < 2020 ||
+        parsed_month < 1 ||
+        parsed_month > 12 ||
+        parsed_day < 1 ||
+        parsed_day > tuntun_days_in_month(parsed_year, parsed_month) ||
+        parsed_hour < 0 ||
+        parsed_hour > 23 ||
+        parsed_minute < 0 ||
+        parsed_minute > 59 ||
+        parsed_second < 0 ||
+        parsed_second > 59
     ) {
         return 0;
     }
-    cursor = 19;
-    if (value[cursor] == '.') {
-        size_t digits = 0;
-        cursor++;
-        while (value[cursor] >= '0' && value[cursor] <= '9') {
-            digits++;
-            cursor++;
-        }
-        if (digits == 0 || digits > 6) {
-            return 0;
-        }
-    }
-    if (value[cursor] != 'Z' || value[cursor + 1] != '\0') {
+    (void)fraction;
+    *year = parsed_year;
+    *month = parsed_month;
+    *day = parsed_day;
+    *hour = parsed_hour;
+    *minute = parsed_minute;
+    *second = parsed_second;
+    return 1;
+}
+
+static int tuntun_timestamp_is_fresh(const char *value) {
+    int year;
+    int month;
+    int day;
+    int hour;
+    int minute;
+    int second;
+    int64_t epoch;
+    time_t now;
+    if (
+        !tuntun_parse_utc_microsecond_timestamp(
+            value,
+            &year,
+            &month,
+            &day,
+            &hour,
+            &minute,
+            &second
+        )
+    ) {
         return 0;
     }
     epoch = tuntun_days_from_civil(year, (unsigned)month, (unsigned)day) * 86400 +
@@ -1807,6 +1864,36 @@ static int tuntun_path_matches_fd(int fd, const char *path) {
     return retained.st_dev == named.st_dev && retained.st_ino == named.st_ino;
 }
 
+static int tuntun_current_process_matches_fd(int fd) {
+    struct stat retained;
+    struct stat current;
+    if (fstat(fd, &retained) == -1 || !S_ISREG(retained.st_mode)) {
+        return 0;
+    }
+#if defined(__linux__)
+    if (stat("/proc/self/exe", &current) == -1) {
+        return 0;
+    }
+#elif defined(__APPLE__)
+    {
+        char current_path[PROC_PIDPATHINFO_MAXSIZE];
+        int path_length = proc_pidpath(getpid(), current_path, sizeof(current_path));
+        if (path_length <= 0 || (size_t)path_length >= sizeof(current_path)) {
+            return 0;
+        }
+        current_path[path_length] = '\0';
+        if (stat(current_path, &current) == -1) {
+            return 0;
+        }
+    }
+#else
+    return 0;
+#endif
+    return S_ISREG(current.st_mode) &&
+           retained.st_dev == current.st_dev &&
+           retained.st_ino == current.st_ino;
+}
+
 static int tuntun_reap_child(pid_t pid) {
     int status = 0;
     while (waitpid(pid, &status, 0) == -1) {
@@ -1992,6 +2079,8 @@ static int tuntun_verify_candidate_artifacts(
     int candidate_fd,
     int manifest_fd,
     char candidate_manifest_digest[65],
+    char native_launcher_relative_path[TUNTUN_MAX_RUNTIME_PATH_BYTES + 1],
+    char native_launcher_digest[65],
     char source_policy_digest[65],
     char runtime_manifest_digest[65],
     char runtime_tar_digest[65],
@@ -1999,10 +2088,12 @@ static int tuntun_verify_candidate_artifacts(
     char runtime_id[TUNTUN_MAX_RUNTIME_ID_BYTES],
     tuntun_runtime_manifest_entry **runtime_entries_out,
     size_t *runtime_entry_count_out,
+    int *native_launcher_fd_out,
     int *runtime_tar_fd_out
 ) {
     char manifest_json[TUNTUN_MAX_BOOTSTRAP_FILE_BYTES + 1];
     char runtime_manifest_json[TUNTUN_MAX_RUNTIME_MANIFEST_BYTES + 1];
+    int native_launcher_fd = -1;
     int source_policy_fd = -1;
     int runtime_manifest_fd = -1;
     int runtime_tar_fd = -1;
@@ -2019,6 +2110,18 @@ static int tuntun_verify_candidate_artifacts(
         !strstr(manifest_json, "\"schema_version\":\"tuntun.release-candidate.manifest.v1\"") ||
         !strstr(manifest_json, "\"candidate_version\":\"0.1.0-beta.1\"") ||
         !strstr(manifest_json, "\"release_tag\":\"v0.1.0-beta.1\"") ||
+        !tuntun_extract_json_string(
+            manifest_json,
+            "native_bootstrap_launcher_path",
+            native_launcher_relative_path,
+            TUNTUN_MAX_RUNTIME_PATH_BYTES + 1
+        ) ||
+        !tuntun_runtime_path_valid(native_launcher_relative_path) ||
+        !tuntun_extract_digest(
+            manifest_json,
+            "native_bootstrap_launcher_sha256",
+            native_launcher_digest
+        ) ||
         !tuntun_extract_digest(manifest_json, "source_policy_sha256", source_policy_digest) ||
         !tuntun_extract_digest(
             manifest_json,
@@ -2030,6 +2133,12 @@ static int tuntun_verify_candidate_artifacts(
         return 0;
     }
 
+    native_launcher_fd = tuntun_open_regular_file_at(
+        candidate_fd,
+        native_launcher_relative_path,
+        TUNTUN_MAX_RUNTIME_EXECUTABLE_BYTES,
+        1
+    );
     source_policy_fd = tuntun_open_regular_file_at(
         candidate_fd,
         TUNTUN_SOURCE_POLICY_PATH,
@@ -2048,9 +2157,11 @@ static int tuntun_verify_candidate_artifacts(
         TUNTUN_MAX_RUNTIME_TAR_BYTES,
         0
     );
-    ok = source_policy_fd >= 0 &&
+    ok = native_launcher_fd >= 0 &&
+         source_policy_fd >= 0 &&
          runtime_manifest_fd >= 0 &&
          runtime_tar_fd >= 0 &&
+         tuntun_fd_digest_matches(native_launcher_fd, native_launcher_digest) &&
          tuntun_fd_digest_matches(source_policy_fd, source_policy_digest) &&
          tuntun_fd_digest_matches(runtime_manifest_fd, runtime_manifest_digest) &&
          tuntun_fd_digest_matches(runtime_tar_fd, runtime_tar_digest) &&
@@ -2072,9 +2183,12 @@ static int tuntun_verify_candidate_artifacts(
              runtime_entry_count_out
          );
     if (ok) {
+        *native_launcher_fd_out = native_launcher_fd;
+        native_launcher_fd = -1;
         *runtime_tar_fd_out = runtime_tar_fd;
         runtime_tar_fd = -1;
     }
+    tuntun_close_if_open(&native_launcher_fd);
     tuntun_close_if_open(&source_policy_fd);
     tuntun_close_if_open(&runtime_manifest_fd);
     tuntun_close_if_open(&runtime_tar_fd);
@@ -2586,6 +2700,7 @@ int main(int argc, char **argv) {
     int authorization_fd = -1;
     int owner_trust_fd = -1;
     int owner_presence_fd = -1;
+    int native_launcher_fd = -1;
     int runtime_tar_fd = -1;
     int runtime_root_fd = -1;
     int runtime_manifest_descriptor_fd = -1;
@@ -2596,16 +2711,20 @@ int main(int argc, char **argv) {
     char authorization_fd_arg[32];
     char owner_trust_fd_arg[32];
     char owner_presence_fd_arg[32];
+    char native_launcher_fd_arg[32];
     char runtime_root_fd_arg[32];
     char runtime_manifest_descriptor_fd_arg[32];
     char source_policy_descriptor_fd_arg[32];
     char runtime_python_fd_arg[32];
     char candidate_manifest_digest[65];
+    char native_launcher_digest[65];
     char source_policy_digest[65];
     char runtime_manifest_digest[65];
     char runtime_tar_digest[65];
     char runtime_python_digest[65];
     char runtime_id[TUNTUN_MAX_RUNTIME_ID_BYTES];
+    char native_launcher_relative_path[TUNTUN_MAX_RUNTIME_PATH_BYTES + 1];
+    char native_launcher_path[4096];
     char runtime_python_path[4096];
     char runtime_root_path[4096];
     char runtime_manifest_path[4096];
@@ -2652,6 +2771,8 @@ int main(int argc, char **argv) {
             candidate_fd,
             manifest_fd,
             candidate_manifest_digest,
+            native_launcher_relative_path,
+            native_launcher_digest,
             source_policy_digest,
             runtime_manifest_digest,
             runtime_tar_digest,
@@ -2659,8 +2780,12 @@ int main(int argc, char **argv) {
             runtime_id,
             &runtime_entries,
             &runtime_entry_count,
+            &native_launcher_fd,
             &runtime_tar_fd
         ) ||
+        !tuntun_runtime_path_join(argv[1], native_launcher_relative_path, native_launcher_path) ||
+        !tuntun_path_matches_fd(native_launcher_fd, native_launcher_path) ||
+        !tuntun_current_process_matches_fd(native_launcher_fd) ||
         !tuntun_verify_owner_authorization_bindings(
             authorization_fd,
             owner_trust_fd,
@@ -2746,6 +2871,7 @@ int main(int argc, char **argv) {
         !tuntun_fd_string(authorization_fd, authorization_fd_arg, sizeof(authorization_fd_arg)) ||
         !tuntun_fd_string(owner_trust_fd, owner_trust_fd_arg, sizeof(owner_trust_fd_arg)) ||
         !tuntun_fd_string(owner_presence_fd, owner_presence_fd_arg, sizeof(owner_presence_fd_arg)) ||
+        !tuntun_fd_string(native_launcher_fd, native_launcher_fd_arg, sizeof(native_launcher_fd_arg)) ||
         !tuntun_fd_string(runtime_root_fd, runtime_root_fd_arg, sizeof(runtime_root_fd_arg)) ||
         !tuntun_fd_string(
             runtime_manifest_descriptor_fd,
@@ -2776,7 +2902,11 @@ int main(int argc, char **argv) {
     python_argv[index++] = "-m";
     python_argv[index++] = "tuntun_core.deploy.native_bootstrap_cli";
     python_argv[index++] = "--native-bootstrap-context-fd";
-    python_argv[index++] = candidate_fd_arg;
+    python_argv[index++] = native_launcher_fd_arg;
+    python_argv[index++] = "--native-launcher";
+    python_argv[index++] = native_launcher_path;
+    python_argv[index++] = "--native-launcher-fd";
+    python_argv[index++] = native_launcher_fd_arg;
     python_argv[index++] = "--candidate-dir";
     python_argv[index++] = argv[1];
     python_argv[index++] = "--manifest-fd";

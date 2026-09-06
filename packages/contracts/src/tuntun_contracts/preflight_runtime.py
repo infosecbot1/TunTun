@@ -170,6 +170,7 @@ class NativeModuleRecordV1(ContractModel):
     path: RuntimePath
     sha256: Digest
     platform_tag: PlatformId
+    darwin_cdhash: CodeDirectoryHash | None = None
 
     @field_validator("path")
     @classmethod
@@ -184,6 +185,7 @@ class LinkedLibraryRecordV1(ContractModel):
     path: RuntimePath
     sha256: Digest
     install_name: Annotated[str, Field(min_length=1, max_length=512)]
+    darwin_cdhash: CodeDirectoryHash | None = None
 
     @field_validator("path")
     @classmethod
@@ -244,6 +246,33 @@ class PreflightRuntimeManifestV1(ContractModel):
         for module in self.native_modules:
             if module.path not in file_by_path:
                 raise ValueError("runtime native module missing from files")
+            module_file = file_by_path[module.path]
+            if module_file.kind != "regular" or module_file.sha256 != module.sha256:
+                raise ValueError("runtime native module inventory mismatch")
+            if self.platform_id.startswith("darwin-"):
+                if (
+                    module.darwin_cdhash is None
+                    or module_file.darwin_cdhash is None
+                    or module.darwin_cdhash != module_file.darwin_cdhash
+                ):
+                    raise ValueError("Darwin native module CodeDirectory hash mismatch")
+            elif module.darwin_cdhash is not None:
+                raise ValueError("non-Darwin native module cannot carry a CodeDirectory hash")
+        for library in self.linked_libraries:
+            if library.path not in file_by_path:
+                raise ValueError("runtime linked library missing from files")
+            library_file = file_by_path[library.path]
+            if library_file.kind != "regular" or library_file.sha256 != library.sha256:
+                raise ValueError("runtime linked library inventory mismatch")
+            if self.platform_id.startswith("darwin-"):
+                if (
+                    library.darwin_cdhash is None
+                    or library_file.darwin_cdhash is None
+                    or library.darwin_cdhash != library_file.darwin_cdhash
+                ):
+                    raise ValueError("Darwin linked library CodeDirectory hash mismatch")
+            elif library.darwin_cdhash is not None:
+                raise ValueError("non-Darwin linked library cannot carry a CodeDirectory hash")
         return self
 
     @property

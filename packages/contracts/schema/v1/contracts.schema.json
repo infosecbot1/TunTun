@@ -17320,6 +17320,19 @@
           "minLength": 1,
           "title": "Install Name",
           "type": "string"
+        },
+        "darwin_cdhash": {
+          "anyOf": [
+            {
+              "pattern": "^[0-9a-f]{40}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Darwin Cdhash"
         }
       },
       "required": [
@@ -17360,6 +17373,19 @@
           ],
           "title": "Platform Tag",
           "type": "string"
+        },
+        "darwin_cdhash": {
+          "anyOf": [
+            {
+              "pattern": "^[0-9a-f]{40}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Darwin Cdhash"
         }
       },
       "required": [
@@ -17392,6 +17418,19 @@
               "minLength": 1,
               "title": "Install Name",
               "type": "string"
+            },
+            "darwin_cdhash": {
+              "anyOf": [
+                {
+                  "pattern": "^[0-9a-f]{40}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Darwin Cdhash"
             }
           },
           "required": [
@@ -17432,6 +17471,19 @@
               ],
               "title": "Platform Tag",
               "type": "string"
+            },
+            "darwin_cdhash": {
+              "anyOf": [
+                {
+                  "pattern": "^[0-9a-f]{40}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Darwin Cdhash"
             }
           },
           "required": [

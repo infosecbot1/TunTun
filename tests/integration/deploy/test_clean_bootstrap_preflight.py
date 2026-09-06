@@ -38,6 +38,12 @@ from tuntun_core.deploy.preflight import approval_commitment_sha256
 NOW = datetime(2026, 9, 5, 12, 0, tzinfo=UTC)
 
 
+def _presence_timestamp(mutation: str | None) -> str:
+    if mutation == "owner_presence_timestamp_without_fraction":
+        return NOW.strftime("%Y-%m-%dT%H:%M:%SZ")
+    return NOW.isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
 class BootstrapKit(TypedDict):
     candidate: Path
     authorization: Path
@@ -112,6 +118,10 @@ def _kit(tmp_path: Path, *, mutation: str | None = None) -> BootstrapKit:
     runtime_tar_sha256 = "0" * 64 if mutation == "fabricated_zero_closure" else "e" * 64
     candidate = tmp_path / "candidate"
     candidate.mkdir()
+    native_launcher = candidate / "native/preflight-bootstrap/preflight-bootstrap"
+    native_launcher.parent.mkdir(parents=True)
+    native_launcher.write_bytes(b"native launcher\n")
+    native_launcher.chmod(0o755)
     candidate_manifest_path = candidate / "release-manifest.json"
     candidate_manifest = {
         "schema_version": "tuntun.release-candidate.manifest.v1",
@@ -119,6 +129,8 @@ def _kit(tmp_path: Path, *, mutation: str | None = None) -> BootstrapKit:
         "release_tag": "v0.1.0-beta.1",
         "candidate_commit": "1" * 40,
         "candidate_tree": "2" * 40,
+        "native_bootstrap_launcher_path": "native/preflight-bootstrap/preflight-bootstrap",
+        "native_bootstrap_launcher_sha256": sha256(native_launcher.read_bytes()).hexdigest(),
         "source_policy_sha256": "c" * 64,
         "preflight_runtime_manifest_sha256": runtime_manifest_sha256,
         "preflight_runtime_tar_sha256": runtime_tar_sha256,
@@ -221,7 +233,7 @@ def _kit(tmp_path: Path, *, mutation: str | None = None) -> BootstrapKit:
             }
         ),
         "authorized": mutation != "bad_owner_presence",
-        "verified_at": NOW.isoformat().replace("+00:00", "Z"),
+        "verified_at": _presence_timestamp(mutation),
     }
     receipt_digest = sha256(canonical_mapping_bytes(unsigned_presence)).hexdigest()
     authorization_path = tmp_path / "kit/authorization.json"
@@ -380,6 +392,29 @@ def test_clean_bootstrap_rejects_every_unbound_or_changed_input_before_mutation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     kit = _kit(tmp_path, mutation=mutation)
+    monkeypatch.setattr("tuntun_core.deploy.bootstrap_preflight.secure_utc_now", lambda: NOW)
+
+    with (
+        pytest.raises(RuntimeError, match="^trusted bootstrap unavailable$"),
+        test_only_verified_candidate_context(
+            kit["candidate"],
+            external_owner_authority=native_bootstrap.open_production_external_owner_authority(),
+        ),
+    ):
+        production_clean_bootstrap_preflight(
+            candidate_dir=kit["candidate"],
+            authorization_path=kit["authorization"],
+            owner_trust_path=kit["owner_trust"],
+            owner_presence_receipt_path=kit["presence"],
+            home=tmp_path / "home",
+        )
+
+
+def test_clean_bootstrap_rejects_owner_presence_timestamp_without_six_fraction_digits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    kit = _kit(tmp_path, mutation="owner_presence_timestamp_without_fraction")
     monkeypatch.setattr("tuntun_core.deploy.bootstrap_preflight.secure_utc_now", lambda: NOW)
 
     with (

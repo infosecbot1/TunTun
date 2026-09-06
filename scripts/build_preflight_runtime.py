@@ -125,11 +125,7 @@ def _runtime_python_executable() -> bytes:
 
 
 def _runtime_python_path_config() -> bytes:
-    return (
-        b"../lib/python3.12\n"
-        b"../lib/python3.12/lib-dynload\n"
-        b"../site-packages\n"
-    )
+    return b"../lib/python3.12\n../lib/python3.12/lib-dynload\n../site-packages\n"
 
 
 def _darwin_cdhash_for_path(path: Path) -> str:
@@ -226,7 +222,13 @@ def _entry_path(prefix: str, relative: Path) -> str:
     return value
 
 
-def _tree_entries(source: Path, prefix: str) -> tuple[_RuntimeEntry, ...]:
+def _darwin_entry_cdhash(path: Path, platform_id: str) -> str | None:
+    if not platform_id.startswith("darwin-") or not _is_linkable_image(path, platform_id):
+        return None
+    return _darwin_cdhash_for_path(path)
+
+
+def _tree_entries(source: Path, prefix: str, *, platform_id: str) -> tuple[_RuntimeEntry, ...]:
     if not source.exists():
         raise RuntimeError("trusted runtime unavailable")
     entries: list[_RuntimeEntry] = [_RuntimeEntry(prefix, "directory", RUNTIME_DIR_MODE, b"")]
@@ -238,6 +240,7 @@ def _tree_entries(source: Path, prefix: str) -> tuple[_RuntimeEntry, ...]:
                 RUNTIME_FILE_MODE,
                 source.read_bytes(),
                 source,
+                _darwin_entry_cdhash(source, platform_id),
             ),
         )
     for root, dirnames, filenames in os.walk(source):
@@ -271,6 +274,7 @@ def _tree_entries(source: Path, prefix: str) -> tuple[_RuntimeEntry, ...]:
                     mode,
                     path.read_bytes(),
                     path,
+                    _darwin_entry_cdhash(path, platform_id),
                 )
             )
     return tuple(entries)
@@ -293,10 +297,10 @@ def _module_root(module_name: str) -> tuple[Path, str]:
     return origin_path, f"site-packages/{origin_path.name}"
 
 
-def _stdlib_entries() -> tuple[_RuntimeEntry, ...]:
+def _stdlib_entries(platform_id: str) -> tuple[_RuntimeEntry, ...]:
     stdlib = Path(sysconfig.get_paths()["stdlib"]).resolve()
     entries = []
-    for entry in _tree_entries(stdlib, "lib/python3.12"):
+    for entry in _tree_entries(stdlib, "lib/python3.12", platform_id=platform_id):
         if "/site-packages/" not in entry.path and "/test/" not in entry.path:
             entries.append(entry)
     return tuple(entries)
@@ -505,6 +509,7 @@ def _linked_library_closure_entries(
                         path=runtime_path,
                         sha256=_sha256_bytes(raw),
                         install_name=dependency.install_name,
+                        darwin_cdhash=cdhash,
                     )
                 )
                 if _is_linkable_image(dependency_path, platform_id):
@@ -546,12 +551,12 @@ def _base_entries(platform_id: str) -> tuple[_RuntimeEntry, ...]:
         ),
         _RuntimeEntry("site-packages", "directory", RUNTIME_DIR_MODE, b""),
     ]
-    entries.extend(_stdlib_entries())
+    entries.extend(_stdlib_entries(platform_id))
     for source, prefix in _PROJECT_PACKAGES:
-        entries.extend(_tree_entries(source, prefix))
+        entries.extend(_tree_entries(source, prefix, platform_id=platform_id))
     for module_name in _PACKAGE_MODULES:
         source, prefix = _module_root(module_name)
-        entries.extend(_tree_entries(source, prefix))
+        entries.extend(_tree_entries(source, prefix, platform_id=platform_id))
     by_path: dict[str, _RuntimeEntry] = {}
     for entry in entries:
         if entry.path in by_path:
@@ -698,6 +703,7 @@ def build_preflight_runtime(
             path=path,
             sha256=file_by_path[path].sha256,
             platform_tag=platform_id,  # type: ignore[arg-type]
+            darwin_cdhash=file_by_path[path].darwin_cdhash,
         )
         for module, path in _native_module_paths()
     )
