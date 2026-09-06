@@ -1,6 +1,6 @@
 [project]
 name = "tuntun-contracts"
-version = "0.1.0.dev0"
+version = "0.1.0-beta.1"
 requires-python = ">=3.11,<3.13"
 dependencies = ["cryptography>=49,<50", "pydantic>=2.11,<3", "rfc8785>=0.1.4,<0.2"]
 

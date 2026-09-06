@@ -42,6 +42,7 @@ from .base import (
     parse_contract_json,
     registered_contract_models,
 )
+from .bootstrap_authorization import BootstrapAuthorizationRecord, SignedBootstrapAuthorization
 from .budget import (
     BudgetAccountingContext,
     BudgetReconciliationRequest,
@@ -64,6 +65,14 @@ from .events import (
     SignedEventEnvelope,
     StopRequestedPayload,
     WakeDetectedPayload,
+)
+from .host_approval import (
+    DarwinTrustedExecutionClosure,
+    DarwinTrustedSystemExecutableDigests,
+    LinuxTrustedExecutionClosure,
+    LinuxTrustedSystemExecutableDigests,
+    SignedTrustedHostAuthorityRecord,
+    TrustedHostAuthorityRecord,
 )
 from .identity import (
     IdentityDecision,
@@ -132,6 +141,13 @@ from .ports import (
     TurnInput,
     TurnOutput,
 )
+from .preflight_runtime import (
+    LinkedLibraryRecordV1,
+    NativeModuleRecordV1,
+    PreflightRuntimeManifestV1,
+    PreflightSourcePolicyV1,
+    RuntimeFileV1,
+)
 from .privacy import PrivacyActivation
 from .provider import (
     ProviderName,
@@ -196,7 +212,7 @@ from .speech import (
     TranscriptResult,
 )
 
-__version__: str = "0.1.0.dev0"
+__version__: str = "0.1.0-beta.1"
 
 _REGISTERED_CONTRACT_MODELS: Final[tuple[type[ContractModel], ...]] = (
     ActionBinding,
@@ -225,6 +241,8 @@ _REGISTERED_CONTRACT_MODELS: Final[tuple[type[ContractModel], ...]] = (
     AuditDraft,
     AuditReceipt,
     Commitment,
+    BootstrapAuthorizationRecord,
+    SignedBootstrapAuthorization,
     BudgetAccountingContext,
     BudgetReconciliationRequest,
     BudgetReservation,
@@ -241,6 +259,12 @@ _REGISTERED_CONTRACT_MODELS: Final[tuple[type[ContractModel], ...]] = (
     SignedEventEnvelope,
     StopRequestedPayload,
     WakeDetectedPayload,
+    DarwinTrustedExecutionClosure,
+    DarwinTrustedSystemExecutableDigests,
+    LinuxTrustedExecutionClosure,
+    LinuxTrustedSystemExecutableDigests,
+    SignedTrustedHostAuthorityRecord,
+    TrustedHostAuthorityRecord,
     IdentityDecision,
     IdentityEvidence,
     IdentityRequest,
@@ -273,6 +297,11 @@ _REGISTERED_CONTRACT_MODELS: Final[tuple[type[ContractModel], ...]] = (
     TimerIntent,
     TurnInput,
     TurnOutput,
+    LinkedLibraryRecordV1,
+    NativeModuleRecordV1,
+    PreflightRuntimeManifestV1,
+    PreflightSourcePolicyV1,
+    RuntimeFileV1,
     PrivacyActivation,
     ProviderResponse,
     ProviderResponseReceipt,
@@ -333,12 +362,20 @@ __all__ = (
     "parse_bounded_json_value",
     "parse_contract_json",
     "registered_contract_models",
+    "BootstrapAuthorizationRecord",
+    "SignedBootstrapAuthorization",
     "EventEnvelope",
     "EventPayload",
     "EventType",
     "SignedEventEnvelope",
     "StopRequestedPayload",
     "WakeDetectedPayload",
+    "DarwinTrustedExecutionClosure",
+    "DarwinTrustedSystemExecutableDigests",
+    "LinuxTrustedExecutionClosure",
+    "LinuxTrustedSystemExecutableDigests",
+    "SignedTrustedHostAuthorityRecord",
+    "TrustedHostAuthorityRecord",
     "ActionBinding",
     "ActionDraftBase",
     "ActionProposalDraft",
@@ -450,6 +487,11 @@ __all__ = (
     "TextToSpeechPort",
     "TurnInput",
     "TurnOutput",
+    "LinkedLibraryRecordV1",
+    "NativeModuleRecordV1",
+    "PreflightRuntimeManifestV1",
+    "PreflightSourcePolicyV1",
+    "RuntimeFileV1",
     "ProviderName",
     "ProviderResponse",
     "ProviderResponseReceipt",

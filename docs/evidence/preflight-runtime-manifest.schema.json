@@ -1,0 +1,294 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tuntun.local/schemas/evidence/preflight-runtime-manifest.schema.json",
+  "$defs": {
+    "LinkedLibraryRecordV1": {
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "maxLength": 512,
+          "minLength": 1,
+          "title": "Path",
+          "type": "string"
+        },
+        "sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Sha256",
+          "type": "string"
+        },
+        "install_name": {
+          "maxLength": 512,
+          "minLength": 1,
+          "title": "Install Name",
+          "type": "string"
+        },
+        "darwin_cdhash": {
+          "anyOf": [
+            {
+              "pattern": "^[0-9a-f]{40}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Darwin Cdhash"
+        }
+      },
+      "required": [
+        "path",
+        "sha256",
+        "install_name"
+      ],
+      "title": "LinkedLibraryRecordV1",
+      "type": "object"
+    },
+    "NativeModuleRecordV1": {
+      "additionalProperties": false,
+      "properties": {
+        "module": {
+          "enum": [
+            "cryptography.hazmat.bindings._rust",
+            "pydantic_core._pydantic_core"
+          ],
+          "title": "Module",
+          "type": "string"
+        },
+        "path": {
+          "maxLength": 512,
+          "minLength": 1,
+          "title": "Path",
+          "type": "string"
+        },
+        "sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Sha256",
+          "type": "string"
+        },
+        "platform_tag": {
+          "enum": [
+            "darwin-arm64",
+            "darwin-x86_64",
+            "linux-x86_64"
+          ],
+          "title": "Platform Tag",
+          "type": "string"
+        },
+        "darwin_cdhash": {
+          "anyOf": [
+            {
+              "pattern": "^[0-9a-f]{40}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Darwin Cdhash"
+        }
+      },
+      "required": [
+        "module",
+        "path",
+        "sha256",
+        "platform_tag"
+      ],
+      "title": "NativeModuleRecordV1",
+      "type": "object"
+    },
+    "RuntimeFileV1": {
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "maxLength": 512,
+          "minLength": 1,
+          "title": "Path",
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "regular",
+            "directory"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "mode": {
+          "enum": [
+            292,
+            365
+          ],
+          "title": "Mode",
+          "type": "integer"
+        },
+        "size": {
+          "maximum": 268435456,
+          "minimum": 0,
+          "title": "Size",
+          "type": "integer"
+        },
+        "sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Sha256",
+          "type": "string"
+        },
+        "darwin_cdhash": {
+          "anyOf": [
+            {
+              "pattern": "^[0-9a-f]{40}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Darwin Cdhash"
+        }
+      },
+      "required": [
+        "path",
+        "kind",
+        "mode",
+        "size",
+        "sha256"
+      ],
+      "title": "RuntimeFileV1",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": "1.0",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "runtime_id": {
+      "pattern": "^preflight-runtime-[a-z0-9_-]{8,64}$",
+      "title": "Runtime Id",
+      "type": "string"
+    },
+    "candidate_version": {
+      "const": "0.1.0-beta.1",
+      "title": "Candidate Version",
+      "type": "string"
+    },
+    "release_tag": {
+      "const": "v0.1.0-beta.1",
+      "title": "Release Tag",
+      "type": "string"
+    },
+    "platform_id": {
+      "enum": [
+        "darwin-arm64",
+        "darwin-x86_64",
+        "linux-x86_64"
+      ],
+      "title": "Platform Id",
+      "type": "string"
+    },
+    "cpython_abi": {
+      "pattern": "^cp3(11|12)$",
+      "title": "Cpython Abi",
+      "type": "string"
+    },
+    "cpython_tag": {
+      "pattern": "^cpython-3(11|12)-[A-Za-z0-9_.-]+$",
+      "title": "Cpython Tag",
+      "type": "string"
+    },
+    "source_commit": {
+      "pattern": "^[0-9a-f]{40}$",
+      "title": "Source Commit",
+      "type": "string"
+    },
+    "source_policy_sha256": {
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Source Policy Sha256",
+      "type": "string"
+    },
+    "preflight_runtime_tar_sha256": {
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Preflight Runtime Tar Sha256",
+      "type": "string"
+    },
+    "python_executable_path": {
+      "maxLength": 512,
+      "minLength": 1,
+      "title": "Python Executable Path",
+      "type": "string"
+    },
+    "python_sha256": {
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Python Sha256",
+      "type": "string"
+    },
+    "native_spawn_bridge_path": {
+      "maxLength": 512,
+      "minLength": 1,
+      "title": "Native Spawn Bridge Path",
+      "type": "string"
+    },
+    "native_spawn_bridge_sha256": {
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Native Spawn Bridge Sha256",
+      "type": "string"
+    },
+    "runtime_inventory_sha256": {
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Runtime Inventory Sha256",
+      "type": "string"
+    },
+    "native_modules": {
+      "items": {
+        "$ref": "#/$defs/NativeModuleRecordV1"
+      },
+      "maxItems": 16,
+      "minItems": 2,
+      "title": "Native Modules",
+      "type": "array"
+    },
+    "linked_libraries": {
+      "items": {
+        "$ref": "#/$defs/LinkedLibraryRecordV1"
+      },
+      "maxItems": 1024,
+      "title": "Linked Libraries",
+      "type": "array"
+    },
+    "files": {
+      "items": {
+        "$ref": "#/$defs/RuntimeFileV1"
+      },
+      "maxItems": 50000,
+      "minItems": 1,
+      "title": "Files",
+      "type": "array"
+    }
+  },
+  "required": [
+    "schema_version",
+    "runtime_id",
+    "candidate_version",
+    "release_tag",
+    "platform_id",
+    "cpython_abi",
+    "cpython_tag",
+    "source_commit",
+    "source_policy_sha256",
+    "preflight_runtime_tar_sha256",
+    "python_executable_path",
+    "python_sha256",
+    "native_spawn_bridge_path",
+    "native_spawn_bridge_sha256",
+    "runtime_inventory_sha256",
+    "native_modules",
+    "linked_libraries",
+    "files"
+  ],
+  "title": "PreflightRuntimeManifestV1",
+  "type": "object"
+}
