@@ -330,6 +330,18 @@ def _external_bootstrap_owner_fixture(
         external_bootstrap_owner_credential_store = Store()
         bootstrap_target_keychain_signer = Signer()
 
+    class ExternalTargetCredentialOpener:
+        def __init__(self) -> None:
+            self.calls: list[tuple[object, object]] = []
+
+        def open_bound_credential(self, *, owner_trust: object, credential: object) -> object:
+            self.calls.append((owner_trust, credential))
+            return bootstrap_preflight.ExternalHardwareBootstrapTargetKeySampler(Signer())
+
+    class ExternalTargetContainer:
+        external_bootstrap_owner_credential_store = Store()
+        external_bootstrap_target_credential_opener = ExternalTargetCredentialOpener()
+
     owner_trust = bootstrap_preflight.BootstrapOwnerTrust(
         target_id="target:opaque-01",
         owner_credential_id="owner:external:v1",
@@ -337,7 +349,9 @@ def _external_bootstrap_owner_fixture(
         owner_public_key=owner_private.public_key(),
         target_public_key_der=target_public_der,
     )
-    return owner_trust, Container(), target_private
+    if mutation == "legacy_keychain_target_signer":
+        return owner_trust, Container(), target_private
+    return owner_trust, ExternalTargetContainer(), target_private
 
 
 def test_production_external_owner_authority_opens_enrolled_bound_target_sampler() -> None:
@@ -359,6 +373,27 @@ def test_production_external_owner_authority_opens_enrolled_bound_target_sampler
             native_bootstrap.BOOTSTRAP_OWNER_CREDENTIAL_ACCOUNT,
         )
     ]
+    assert len(container.external_bootstrap_target_credential_opener.calls) == 1
+    opened_owner_trust, opened_credential = (
+        container.external_bootstrap_target_credential_opener.calls[0]
+    )
+    assert opened_owner_trust is owner_trust
+    assert opened_credential.owner_credential_id == owner_trust.owner_credential_id
+    assert opened_credential.target_id == owner_trust.target_id
+    assert opened_credential.target_public_key_der == owner_trust.target_public_key_der
+
+
+def test_production_external_owner_authority_rejects_keychain_target_private_key_seam() -> None:
+    owner_trust, container, _target_private = _external_bootstrap_owner_fixture(
+        mutation="legacy_keychain_target_signer",
+    )
+    now = datetime(2026, 9, 5, 12, 0, tzinfo=UTC)
+
+    with pytest.raises(RuntimeError, match="^trusted bootstrap unavailable$"):
+        native_bootstrap.open_production_external_owner_authority(
+            container=container,
+            now=lambda: now,
+        )
 
 
 @pytest.mark.parametrize(
