@@ -49,6 +49,7 @@ MAX_SOURCE_SNAPSHOT_BYTES = 32 * 1024 * 1024
 MAX_SOURCE_ENTRIES = 100_000
 MAX_SOURCE_REPOSITORIES = 128
 SOURCE_COMMAND_TIMEOUT_SECONDS = 10.0
+SOURCE_SNAPSHOT_TIMEOUT_SECONDS = 120.0
 MAX_EVIDENCE_ARTIFACT_BYTES = 256 * 1024
 MAX_EVIDENCE_PAIR_BYTES = 512 * 1024
 EVIDENCE_READ_TIMEOUT_SECONDS = 2.0
@@ -1297,7 +1298,7 @@ def _read_bounded_stable_regular_file(path: Path, *, max_bytes: int) -> bytes:
 def _capture_source_snapshot() -> SourceSnapshot:
     source_root: DirectoryIdentity | None = None
     try:
-        deadline = time.monotonic() + SOURCE_COMMAND_TIMEOUT_SECONDS
+        deadline = time.monotonic() + SOURCE_SNAPSHOT_TIMEOUT_SECONDS
         source_root = _open_directory_identity(REPOSITORY_ROOT)
         state = hashlib.sha256()
         total_bytes = 0
