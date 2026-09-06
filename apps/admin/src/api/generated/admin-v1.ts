@@ -7452,6 +7452,16 @@ export interface components {
              * @enum {string}
              */
             outcome: "completed" | "cancelled" | "denied" | "failed";
+            /**
+             * Citation Ids
+             * @default []
+             */
+            citation_ids: string[];
+            /**
+             * Citation Marker Paths
+             * @default []
+             */
+            citation_marker_paths: string[];
         };
         /** PrivacyActivation */
         "tuntun_contracts.privacy.PrivacyActivation": {
@@ -7666,6 +7676,13 @@ export interface components {
              * Format: date-time
              */
             expires_at: string;
+            /** @default null */
+            sanitized_input_commitment: components["schemas"]["tuntun_contracts.provider.RouteAuthorization"]["$defs"]["Commitment"] | null;
+            /**
+             * Qwen Fallback Claim Id
+             * @default null
+             */
+            qwen_fallback_claim_id: string | null;
             $defs: {
                 /** Commitment */
                 Commitment: {
@@ -7745,6 +7762,13 @@ export interface components {
              */
             budget_reservation_id: string;
             maximum_sensitivity: components["schemas"]["tuntun_contracts.provider.RouteAuthorizationRequest"]["$defs"]["Sensitivity"];
+            /** @default null */
+            sanitized_input_commitment: components["schemas"]["tuntun_contracts.provider.RouteAuthorizationRequest"]["$defs"]["Commitment"] | null;
+            /**
+             * Qwen Fallback Claim Id
+             * @default null
+             */
+            qwen_fallback_claim_id: string | null;
             $defs: {
                 /** Commitment */
                 Commitment: {
@@ -7816,6 +7840,13 @@ export interface components {
              * Format: date-time
              */
             consumed_at: string;
+            /** @default null */
+            sanitized_input_commitment: components["schemas"]["tuntun_contracts.provider.RouteConsumption"]["$defs"]["Commitment"] | null;
+            /**
+             * Qwen Fallback Claim Id
+             * @default null
+             */
+            qwen_fallback_claim_id: string | null;
             $defs: {
                 /** Commitment */
                 Commitment: {
@@ -7958,6 +7989,13 @@ export interface components {
                      * Format: date-time
                      */
                     expires_at: string;
+                    /** @default null */
+                    sanitized_input_commitment: components["schemas"]["tuntun_contracts.provider.SanitizedProviderRequest"]["$defs"]["Commitment"] | null;
+                    /**
+                     * Qwen Fallback Claim Id
+                     * @default null
+                     */
+                    qwen_fallback_claim_id: string | null;
                 };
                 /** SanitizedProviderMessage */
                 SanitizedProviderMessage: {
@@ -7997,6 +8035,202 @@ export interface components {
              */
             schema_version: "1.0";
             schema_commitment: components["schemas"]["tuntun_contracts.provider.SanitizedToolReference"]["$defs"]["Commitment"];
+            $defs: {
+                /** Commitment */
+                Commitment: {
+                    /**
+                     * Algorithm
+                     * @constant
+                     */
+                    algorithm: "HMAC-SHA-256";
+                    /** Key Id */
+                    key_id: string;
+                    /** Value B64 */
+                    value_b64: string;
+                };
+            };
+        };
+        /** QwenEndpointAuthorityV1 */
+        "tuntun_contracts.qwen.QwenEndpointAuthorityV1": {
+            /**
+             * Schema Version
+             * @constant
+             */
+            schema_version: "tuntun.qwen-endpoint-authority.v1";
+            /** Workspace Id */
+            workspace_id: string;
+            /** Base Url */
+            base_url: string;
+            /**
+             * Region
+             * @constant
+             */
+            region: "ap-southeast-1";
+            /**
+             * Model
+             * @constant
+             */
+            model: "qwen3.7-plus";
+            /**
+             * Resolved Model Snapshot
+             * @constant
+             */
+            resolved_model_snapshot: "qwen3.7-plus-2026-05-26";
+            /**
+             * Workspace Probe Receipt Id
+             * Format: uuid
+             */
+            workspace_probe_receipt_id: string;
+            /** Workspace Probe Generation */
+            workspace_probe_generation: number;
+            workspace_probe_commitment: components["schemas"]["tuntun_contracts.qwen.QwenEndpointAuthorityV1"]["$defs"]["Commitment"];
+            /**
+             * Workspace Probe Expires At
+             * Format: date-time
+             */
+            workspace_probe_expires_at: string;
+            /**
+             * Owner Passkey Receipt Id
+             * Format: uuid
+             */
+            owner_passkey_receipt_id: string;
+            /** Endpoint Review Version */
+            endpoint_review_version: number;
+            /**
+             * Endpoint Source Url
+             * @constant
+             */
+            endpoint_source_url: "https://www.alibabacloud.com/help/en/model-studio/compatibility-of-openai-with-dashscope";
+            /** Endpoint Source Sha256 */
+            endpoint_source_sha256: string;
+            /** Terms Review Version */
+            terms_review_version: number;
+            /**
+             * Terms Reviewed At
+             * Format: date-time
+             */
+            terms_reviewed_at: string;
+            /**
+             * Terms Source Url
+             * @constant
+             */
+            terms_source_url: "https://www.alibabacloud.com/help/en/model-studio/faq-about-alibaba-cloud-model-studio";
+            /** Terms Source Sha256 */
+            terms_source_sha256: string;
+            evaluation_report_commitment: components["schemas"]["tuntun_contracts.qwen.QwenEndpointAuthorityV1"]["$defs"]["Commitment"];
+            /**
+             * Evaluation Report Expires At
+             * Format: date-time
+             */
+            evaluation_report_expires_at: string;
+            /** Evaluation Prompt Version */
+            evaluation_prompt_version: string;
+            /** Evaluation Prompt Sha256 */
+            evaluation_prompt_sha256: string;
+            /** Pricing Version */
+            pricing_version: string;
+            /**
+             * Price Source Url
+             * @constant
+             */
+            price_source_url: "https://www.alibabacloud.com/help/en/model-studio/model-pricing";
+            /** Price Source Sha256 */
+            price_source_sha256: string;
+            pricing_schedule_commitment: components["schemas"]["tuntun_contracts.qwen.QwenEndpointAuthorityV1"]["$defs"]["Commitment"];
+            /** Fx Micros Sgd Per Usd */
+            fx_micros_sgd_per_usd: number;
+            /** Fx Version */
+            fx_version: string;
+            /** Fx Source */
+            fx_source: string;
+            /** Fx Source Sha256 */
+            fx_source_sha256: string;
+            /**
+             * Fx Effective At
+             * Format: date-time
+             */
+            fx_effective_at: string;
+            /**
+             * Fx Expires At
+             * Format: date-time
+             */
+            fx_expires_at: string;
+            fx_record_commitment: components["schemas"]["tuntun_contracts.qwen.QwenEndpointAuthorityV1"]["$defs"]["Commitment"];
+            /**
+             * Reviewed At
+             * Format: date-time
+             */
+            reviewed_at: string;
+            /**
+             * Expires At
+             * Format: date-time
+             */
+            expires_at: string;
+            authority_commitment: components["schemas"]["tuntun_contracts.qwen.QwenEndpointAuthorityV1"]["$defs"]["Commitment"];
+            $defs: {
+                /** Commitment */
+                Commitment: {
+                    /**
+                     * Algorithm
+                     * @constant
+                     */
+                    algorithm: "HMAC-SHA-256";
+                    /** Key Id */
+                    key_id: string;
+                    /** Value B64 */
+                    value_b64: string;
+                };
+            };
+        };
+        /** QwenWorkspaceProbeReceiptV1 */
+        "tuntun_contracts.qwen.QwenWorkspaceProbeReceiptV1": {
+            /**
+             * Schema Version
+             * @constant
+             */
+            schema_version: "tuntun.qwen-workspace-probe-receipt.v1";
+            /**
+             * Receipt Id
+             * Format: uuid
+             */
+            receipt_id: string;
+            /** Generation */
+            generation: number;
+            /** Workspace Id */
+            workspace_id: string;
+            /** Base Url */
+            base_url: string;
+            /**
+             * Region
+             * @constant
+             */
+            region: "ap-southeast-1";
+            /**
+             * Model
+             * @constant
+             */
+            model: "qwen3.7-plus";
+            /**
+             * Resolved Model Snapshot
+             * @constant
+             */
+            resolved_model_snapshot: "qwen3.7-plus-2026-05-26";
+            /**
+             * Probe Kind
+             * @constant
+             */
+            probe_kind: "authenticated_content_free_models_check";
+            /**
+             * Probed At
+             * Format: date-time
+             */
+            probed_at: string;
+            /**
+             * Expires At
+             * Format: date-time
+             */
+            expires_at: string;
+            receipt_commitment: components["schemas"]["tuntun_contracts.qwen.QwenWorkspaceProbeReceiptV1"]["$defs"]["Commitment"];
             $defs: {
                 /** Commitment */
                 Commitment: {
@@ -9293,6 +9527,13 @@ export interface components {
                      * Format: date-time
                      */
                     expires_at: string;
+                    /** @default null */
+                    sanitized_input_commitment: components["schemas"]["tuntun_contracts.speech.AuthorizedSynthesisRequest"]["$defs"]["Commitment"] | null;
+                    /**
+                     * Qwen Fallback Claim Id
+                     * @default null
+                     */
+                    qwen_fallback_claim_id: string | null;
                 };
                 /**
                  * Sensitivity
@@ -9423,6 +9664,13 @@ export interface components {
                      * Format: date-time
                      */
                     expires_at: string;
+                    /** @default null */
+                    sanitized_input_commitment: components["schemas"]["tuntun_contracts.speech.AuthorizedTranscriptionRequest"]["$defs"]["Commitment"] | null;
+                    /**
+                     * Qwen Fallback Claim Id
+                     * @default null
+                     */
+                    qwen_fallback_claim_id: string | null;
                 };
                 /**
                  * Sensitivity

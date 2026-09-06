@@ -1,11 +1,14 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Final, Literal, Protocol, cast
 from uuid import UUID
 
+from tuntun_contracts.base import Commitment
+from tuntun_contracts.search import SearchRouteAuthorization, WebModeDecision
 from tuntun_core.domain.offline import ConsentChallenge
 from tuntun_core.services.personalized_turn_context import ProviderTurnContext, TranscribedTurn
 from tuntun_core.services.providers.route_authorization import (
@@ -59,6 +62,7 @@ class TurnOutcome:
     spoken: bool
     route: Literal["cloud", "offline"] = "cloud"
     local_outcome: object | None = None
+    citation_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if type(self.spoken) is not bool:
@@ -67,6 +71,14 @@ class TurnOutcome:
             raise ValueError("turn outcome route is invalid")
         if self.route == "cloud" and self.local_outcome is not None:
             raise ValueError("cloud turn outcome cannot carry a local result")
+        if (
+            type(self.citation_ids) is not tuple
+            or any(type(citation_id) is not str for citation_id in self.citation_ids)
+            or len(set(self.citation_ids)) != len(self.citation_ids)
+        ):
+            raise TypeError("turn outcome citation ids must be a unique exact tuple")
+        if self.route == "offline" and self.citation_ids:
+            raise ValueError("offline turn outcome cannot carry citation ids")
 
 
 class WorkflowPorts(Protocol):
@@ -139,6 +151,140 @@ class ProviderEgressClock(Protocol):
     def now(self) -> datetime: ...
 
 
+SearchCloseReason = Literal["cancel", "privacy_shield", "restart", "session_end", "stop", "error"]
+
+
+@dataclass(frozen=True, slots=True)
+class BaselineNoWebBranch:
+    """Content-free branch marker for the existing reasoning path."""
+
+    decision: WebModeDecision
+
+    def __post_init__(self) -> None:
+        if type(self.decision) is not WebModeDecision:
+            raise TypeError("exact web-mode decision required")
+        if self.decision.web_mode != "no_web" or self.decision.search_authorization is not None:
+            raise ValueError("baseline branch must carry a no-web decision only")
+
+
+@dataclass(frozen=True, slots=True)
+class OfflineOnlyBranch:
+    """Content-free decision plus an optional local result."""
+
+    decision: WebModeDecision
+    local_outcome: object | None = None
+
+    def __post_init__(self) -> None:
+        if type(self.decision) is not WebModeDecision:
+            raise TypeError("exact web-mode decision required")
+        if (
+            self.decision.cloud_state != "OFFLINE_ONLY"
+            or self.decision.web_mode != "no_web"
+            or self.decision.search_authorization is not None
+        ):
+            raise ValueError("offline branch must carry an offline no-web decision")
+
+
+@dataclass(frozen=True, slots=True)
+class ControlledSearchPlannedBranch:
+    """Opaque turn-scoped capability for one controlled search answer."""
+
+    decision: WebModeDecision
+    route: SearchRouteAuthorization
+    request_intent: object
+    authority_context: object | None = None
+
+    def __post_init__(self) -> None:
+        if type(self.decision) is not WebModeDecision:
+            raise TypeError("exact web-mode decision required")
+        if type(self.route) is not SearchRouteAuthorization:
+            raise TypeError("exact search route authorization required")
+        if (
+            self.decision.web_mode != "controlled"
+            or self.decision.search_authorization != self.route
+        ):
+            raise ValueError("controlled search plan must carry its controlled route")
+
+
+@dataclass(frozen=True, slots=True)
+class ControlledSearchAnswerBranch:
+    """Content-free controlled-search answer ready for synthesis."""
+
+    decision: WebModeDecision
+    answer_text: str
+    citation_ids: tuple[str, ...]
+    decision_code: Literal["answered_with_citations", "no_accepted_public_sources"]
+    accepted_source_count: int
+    first_pass_response_commitment: Commitment
+
+    def __post_init__(self) -> None:
+        if type(self.decision) is not WebModeDecision:
+            raise TypeError("exact web-mode decision required")
+        if type(self.answer_text) is not str:
+            raise TypeError("controlled search answer text must be exact str")
+        if (
+            type(self.citation_ids) is not tuple
+            or any(
+                type(citation_id) is not str or not 16 <= len(citation_id) <= 128
+                for citation_id in self.citation_ids
+            )
+            or len(set(self.citation_ids)) != len(self.citation_ids)
+        ):
+            raise TypeError("controlled search citation ids must be a unique exact tuple")
+        if self.decision_code == "answered_with_citations" and not self.citation_ids:
+            raise ValueError("answered controlled search requires citation ids")
+        if self.decision_code == "no_accepted_public_sources" and self.citation_ids:
+            raise ValueError("limitation controlled search cannot carry citation ids")
+        if self.decision_code not in {"answered_with_citations", "no_accepted_public_sources"}:
+            raise ValueError("controlled search answer decision code invalid")
+        if type(self.accepted_source_count) is not int or not 0 <= self.accepted_source_count <= 8:
+            raise ValueError("controlled search accepted source count invalid")
+        if type(self.first_pass_response_commitment) is not Commitment:
+            raise TypeError("exact first-pass response commitment required")
+
+
+SearchBranchDecision = BaselineNoWebBranch | OfflineOnlyBranch | ControlledSearchPlannedBranch
+SearchBranchResult = BaselineNoWebBranch | OfflineOnlyBranch | ControlledSearchAnswerBranch
+
+
+class ControlledSearchWorkflowPort(Protocol):
+    async def decide(
+        self,
+        turn_id: UUID,
+        context: ProviderTurnContext,
+    ) -> SearchBranchDecision: ...
+
+    async def answer(
+        self,
+        turn_id: UUID,
+        plan: ControlledSearchPlannedBranch,
+    ) -> ControlledSearchAnswerBranch: ...
+
+    async def close_turn(self, turn_id: UUID, reason: SearchCloseReason) -> None: ...
+
+
+def _require_search_branch(value: object) -> SearchBranchDecision:
+    if type(value) in {BaselineNoWebBranch, OfflineOnlyBranch, ControlledSearchPlannedBranch}:
+        return cast(SearchBranchDecision, value)
+    raise TypeError("controlled search branch result required")
+
+
+def _require_search_answer(value: object) -> ControlledSearchAnswerBranch:
+    if type(value) is ControlledSearchAnswerBranch:
+        return value
+    raise TypeError("controlled search answer branch required")
+
+
+def _require_controlled_search(
+    value: ControlledSearchWorkflowPort | None,
+) -> ControlledSearchWorkflowPort | None:
+    if value is None:
+        return None
+    if all(callable(getattr(value, name, None)) for name in ("decide", "answer", "close_turn")):
+        return value
+    raise TypeError("controlled search workflow port required")
+
+
 @dataclass(frozen=True, slots=True)
 class SyntheticNoProviderTransport:
     mode: Literal["synthetic_no_provider_transport"] = "synthetic_no_provider_transport"
@@ -196,6 +342,25 @@ def _always_accepts_results(turn_id: UUID) -> bool:
     return True
 
 
+async def _await_owned_cleanup(
+    operation: Awaitable[None],
+) -> tuple[BaseException | None, bool]:
+    task = asyncio.ensure_future(operation)
+    cancellation_observed = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancellation_observed = True
+        except BaseException as error:
+            return error, cancellation_observed
+    try:
+        await asyncio.shield(task)
+    except BaseException as error:
+        return error, cancellation_observed
+    return None, cancellation_observed
+
+
 class LinearConversationEngine:
     """Private deterministic orchestrator for the simulated Guest slice."""
 
@@ -207,6 +372,7 @@ class LinearConversationEngine:
         provider_egress: ProviderEgressBoundary | None = None,
         offline_recognizer: OfflineRecognizerPort | None = None,
         offline_actions: OfflineActionRouterPort | None = None,
+        controlled_search: ControlledSearchWorkflowPort | None = None,
         allow_legacy_guest_identity: bool = False,
         accepts_results: Callable[[UUID], bool] = _always_accepts_results,
     ) -> None:
@@ -219,6 +385,7 @@ class LinearConversationEngine:
         self._provider_egress = _require_provider_egress(provider_egress)
         self._offline_recognizer = offline_recognizer
         self._offline_actions = offline_actions
+        self._controlled_search = _require_controlled_search(controlled_search)
         self._allow_legacy_guest_identity = allow_legacy_guest_identity
         self._accepts_results = accepts_results
         self.ephemeral: EphemeralTurnContext[dict[str, object]] = EphemeralTurnContext()
@@ -236,6 +403,11 @@ class LinearConversationEngine:
             raise TypeError("turn must be an exact TurnRequest")
         start_attempted = False
         primary_error: BaseException | None = None
+        search_decision_started = False
+        search_branch: SearchBranchDecision | None = None
+        controlled_answer_presented = False
+        citation_ids: tuple[str, ...] = ()
+        controlled_search = self._controlled_search
         self.ephemeral.put(turn.turn_id, {"wav": turn.wav_bytes})
         try:
             start_attempted = True
@@ -269,10 +441,31 @@ class LinearConversationEngine:
                 context = await self._context_provider.prepare(turn.turn_id, transcript)
                 if not self._accepts_turn_results(turn.turn_id):
                     return TurnOutcome(spoken=False)
-                context = await authorize_provider_egress(self._provider_egress, context)
-                if not self._accepts_turn_results(turn.turn_id):
-                    return TurnOutcome(spoken=False)
-                answer = await self._ports.generate(context)
+                if controlled_search is not None:
+                    search_decision_started = True
+                    search_branch = _require_search_branch(
+                        await controlled_search.decide(turn.turn_id, context)
+                    )
+                    if not self._accepts_turn_results(turn.turn_id):
+                        return TurnOutcome(spoken=False)
+                    if type(search_branch) is OfflineOnlyBranch:
+                        return TurnOutcome(
+                            spoken=False,
+                            route="offline",
+                            local_outcome=search_branch.local_outcome,
+                        )
+                if type(search_branch) is ControlledSearchPlannedBranch:
+                    assert controlled_search is not None
+                    search_answer = _require_search_answer(
+                        await controlled_search.answer(turn.turn_id, search_branch)
+                    )
+                    answer = search_answer.answer_text
+                    citation_ids = search_answer.citation_ids
+                else:
+                    context = await authorize_provider_egress(self._provider_egress, context)
+                    if not self._accepts_turn_results(turn.turn_id):
+                        return TurnOutcome(spoken=False)
+                    answer = await self._ports.generate(context)
             if not self._accepts_turn_results(turn.turn_id):
                 return TurnOutcome(spoken=False)
             self.ephemeral.put(turn.turn_id, {"answer": answer})
@@ -280,16 +473,43 @@ class LinearConversationEngine:
             if not self._accepts_turn_results(turn.turn_id):
                 return TurnOutcome(spoken=False)
             await self._ports.play(turn.turn_id, pcm)
-            return TurnOutcome(spoken=True)
+            controlled_answer_presented = type(search_branch) is ControlledSearchPlannedBranch
+            return TurnOutcome(spoken=True, citation_ids=citation_ids)
         except BaseException as error:
             primary_error = error
             raise
         finally:
             cleanup_error: BaseException | None = None
+            decision_failed_before_branch = (
+                primary_error is not None and search_decision_started and search_branch is None
+            )
+            should_close_search = controlled_search is not None and (
+                decision_failed_before_branch
+                or (
+                    type(search_branch) is ControlledSearchPlannedBranch
+                    and not controlled_answer_presented
+                )
+            )
+            if should_close_search:
+                assert controlled_search is not None
+                reason: SearchCloseReason = (
+                    "cancel"
+                    if isinstance(primary_error, asyncio.CancelledError)
+                    or not self._accepts_turn_results(turn.turn_id)
+                    else "error"
+                )
+                close_error, cancellation_observed = await _await_owned_cleanup(
+                    controlled_search.close_turn(turn.turn_id, reason)
+                )
+                if close_error is not None:
+                    cleanup_error = close_error
+                elif cancellation_observed and primary_error is None:
+                    cleanup_error = asyncio.CancelledError()
             try:
                 self.ephemeral.clear(turn.turn_id)
             except BaseException as error:
-                cleanup_error = error
+                if cleanup_error is None:
+                    cleanup_error = error
             if start_attempted:
                 try:
                     await self._ports.finish(turn.turn_id)

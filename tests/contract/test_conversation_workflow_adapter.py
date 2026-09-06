@@ -118,6 +118,29 @@ async def test_non_cancellation_terminals_attempt_finish_once(
 
 
 @pytest.mark.asyncio
+async def test_public_output_preserves_local_citation_markers_without_urls() -> None:
+    turn = _turn()
+    citation_ids = (
+        "cit_000000000000000000000001",
+        "cit_000000000000000000000002",
+    )
+    workflow = ContractConversationWorkflow(
+        _Audio(),
+        _Engine(TurnOutcome(spoken=True, citation_ids=citation_ids)),
+        _Coordinator(),
+    )
+
+    output = await workflow.run(turn)
+
+    assert output.outcome == "completed"
+    assert output.citation_ids == citation_ids
+    assert output.citation_marker_paths == tuple(
+        f"/citations/{citation_id}/inspect?turn_id={turn.turn_id}" for citation_id in citation_ids
+    )
+    assert "http" not in output.model_dump_json()
+
+
+@pytest.mark.asyncio
 async def test_finished_child_result_is_rejected_when_turn_no_longer_accepts_results() -> None:
     turn = _turn()
     coordinator = _Coordinator(finish_result=False)

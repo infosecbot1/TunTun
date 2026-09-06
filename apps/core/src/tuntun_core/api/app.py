@@ -7,6 +7,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.types import Message, Receive, Scope, Send
 from tuntun_core.api.dependencies import SimulatedGuestAppDependencies
+from tuntun_core.api.routes.citations import register_citation_routes
 from tuntun_core.api.routes.health import register_health_route
 from tuntun_core.api.routes.session import register_session_route
 
@@ -192,4 +193,6 @@ def create_app(dependencies: SimulatedGuestAppDependencies) -> FastAPI:
     app.add_exception_handler(RequestValidationError, _validation_error_handler)
     register_health_route(app, dependencies)
     register_session_route(app, dependencies)
+    if dependencies.citation_inspection is not None:
+        register_citation_routes(app, dependencies)
     return app

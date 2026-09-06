@@ -2,10 +2,10 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
-from typing import Literal, Protocol, TypeVar, runtime_checkable
+from typing import Annotated, Literal, Protocol, Self, TypeVar, runtime_checkable
 from uuid import UUID
 
-from pydantic import AwareDatetime
+from pydantic import AwareDatetime, Field, model_validator
 
 from .actions import ActionBinding, ActionReceipt, ValidatedActionProposal
 from .audit import AuditDraft, AuditReceipt
@@ -72,6 +72,37 @@ class TurnInput(ContractModel):
 class TurnOutput(ContractModel):
     turn_id: UUID
     outcome: Literal["completed", "cancelled", "denied", "failed"]
+    citation_ids: tuple[
+        Annotated[str, Field(min_length=16, max_length=128, pattern=r"^[A-Za-z0-9_-]+$")],
+        ...,
+    ] = ()
+    citation_marker_paths: tuple[
+        Annotated[
+            str,
+            Field(
+                min_length=1,
+                max_length=256,
+                pattern=(
+                    r"^/citations/[A-Za-z0-9_-]{16,128}/inspect"
+                    r"\?turn_id=[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-"
+                    r"[0-9a-f]{4}-[0-9a-f]{12}$"
+                ),
+            ),
+        ],
+        ...,
+    ] = ()
+
+    @model_validator(mode="after")
+    def citation_markers_match_ids(self) -> Self:
+        expected_paths = tuple(
+            f"/citations/{citation_id}/inspect?turn_id={self.turn_id}"
+            for citation_id in self.citation_ids
+        )
+        if self.citation_marker_paths != expected_paths:
+            raise ValueError("citation marker paths must match citation ids")
+        if self.outcome != "completed" and (self.citation_ids or self.citation_marker_paths):
+            raise ValueError("non-completed turn output cannot carry citations")
+        return self
 
 
 @runtime_checkable

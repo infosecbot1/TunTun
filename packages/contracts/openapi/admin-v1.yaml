@@ -13323,6 +13323,24 @@ components:
           - failed
           title: Outcome
           type: string
+        citation_ids:
+          default: []
+          items:
+            maxLength: 128
+            minLength: 16
+            pattern: ^[A-Za-z0-9_-]+$
+            type: string
+          title: Citation Ids
+          type: array
+        citation_marker_paths:
+          default: []
+          items:
+            maxLength: 256
+            minLength: 1
+            pattern: ^/citations/[A-Za-z0-9_-]{16,128}/inspect\?turn_id=[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
+            type: string
+          title: Citation Marker Paths
+          type: array
       required:
       - turn_id
       - outcome

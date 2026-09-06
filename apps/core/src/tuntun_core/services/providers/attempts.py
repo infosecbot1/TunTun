@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from dataclasses import dataclass
+from datetime import datetime
 from inspect import isawaitable
 from typing import Any, Literal, TypeVar, cast
 from uuid import UUID, uuid4
@@ -23,6 +24,10 @@ from tuntun_contracts.speech import SpeechChunk
 from tuntun_core.services.providers.gateway import (
     ProviderNotSentCancellation,
     ProviderNotSentError,
+)
+from tuntun_core.services.providers.route_verifier import (
+    authorization_from_request,
+    verify_route_consumption,
 )
 
 ResultT = TypeVar("ResultT")
@@ -109,6 +114,9 @@ class AttemptTemplate:
 class _AttemptState:
     route: RouteAuthorization
     consumption: RouteConsumption
+    turn_id: UUID
+    reservation_id: UUID
+    attempt_id: UUID
     tracked: bool
     terminalized: bool = False
 
@@ -303,27 +311,31 @@ class AttemptRunner:
                 attempt_id,
             )
             tracked = True
-            route = await self._authority.authorize(
-                RouteAuthorizationRequest(
-                    request_id=template.request_id,
-                    attempt_id=attempt_id,
-                    purpose=template.purpose,
-                    household_id=template.household_id,
-                    subject_id=template.subject_id,
-                    session_id=template.session_id,
-                    turn_id=template.turn_id,
-                    provider=template.provider,
-                    model=template.model,
-                    request_commitment=template.request_commitment,
-                    max_input_bytes=template.max_input_bytes,
-                    max_input_units=template.max_input_units,
-                    privacy_receipt_id=template.privacy_receipt_id,
-                    consent_receipt_ids=template.consent_receipt_ids,
-                    budget_reservation_id=reservation.reservation_id,
-                    maximum_sensitivity=template.maximum_sensitivity,
-                    sanitized_input_commitment=template.sanitized_input_commitment,
-                    qwen_fallback_claim_id=template.qwen_fallback_claim_id,
-                )
+            authorization_request = RouteAuthorizationRequest(
+                request_id=template.request_id,
+                attempt_id=attempt_id,
+                purpose=template.purpose,
+                household_id=template.household_id,
+                subject_id=template.subject_id,
+                session_id=template.session_id,
+                turn_id=template.turn_id,
+                provider=template.provider,
+                model=template.model,
+                request_commitment=template.request_commitment,
+                max_input_bytes=template.max_input_bytes,
+                max_input_units=template.max_input_units,
+                privacy_receipt_id=template.privacy_receipt_id,
+                consent_receipt_ids=template.consent_receipt_ids,
+                budget_reservation_id=reservation.reservation_id,
+                maximum_sensitivity=template.maximum_sensitivity,
+                sanitized_input_commitment=template.sanitized_input_commitment,
+                qwen_fallback_claim_id=template.qwen_fallback_claim_id,
+            )
+            route = await self._authority.authorize(authorization_request)
+            self._require_authorization_binding(
+                authorization_request,
+                route,
+                reservation_expires_at=reservation.expires_at,
             )
             consumption = RouteConsumption(
                 request_id=template.request_id,
@@ -342,7 +354,15 @@ class AttemptRunner:
                 sanitized_input_commitment=template.sanitized_input_commitment,
                 qwen_fallback_claim_id=template.qwen_fallback_claim_id,
             )
-            return _AttemptState(route, consumption, tracked=True)
+            verify_route_consumption(route, consumption, now=self._clock.now())
+            return _AttemptState(
+                route=route,
+                consumption=consumption,
+                turn_id=template.turn_id,
+                reservation_id=reservation.reservation_id,
+                attempt_id=attempt_id,
+                tracked=True,
+            )
         except BaseException:
             fallback = _AttemptState(
                 route=RouteAuthorization(
@@ -384,6 +404,9 @@ class AttemptRunner:
                     sanitized_input_commitment=template.sanitized_input_commitment,
                     qwen_fallback_claim_id=template.qwen_fallback_claim_id,
                 ),
+                turn_id=template.turn_id,
+                reservation_id=reservation.reservation_id,
+                attempt_id=attempt_id,
                 tracked=tracked,
             )
             await self._release_or_settle(fallback, "attempt_prepare_failed")
@@ -396,8 +419,8 @@ class AttemptRunner:
         async def terminal() -> None:
             await self._budget.settle(
                 BudgetSettlementRequest(
-                    reservation_id=state.route.budget_reservation_id,
-                    attempt_id=state.route.attempt_id,
+                    reservation_id=state.reservation_id,
+                    attempt_id=state.attempt_id,
                 )
             )
             self._complete(state)
@@ -411,11 +434,11 @@ class AttemptRunner:
 
         async def release() -> None:
             await self._budget.release_unsent(
-                state.route.budget_reservation_id,
-                state.route.attempt_id,
+                state.reservation_id,
+                state.attempt_id,
                 TransportProof(
-                    reservation_id=state.route.budget_reservation_id,
-                    attempt_id=state.route.attempt_id,
+                    reservation_id=state.reservation_id,
+                    attempt_id=state.attempt_id,
                     disposition="never_sent",
                     evidence_code=evidence_code,
                     observed_at=self._clock.now(),
@@ -436,10 +459,7 @@ class AttemptRunner:
         state: _AttemptState,
         error: ProviderNotSentCancellation | ProviderNotSentError,
     ) -> None:
-        if (
-            error.reservation_id != state.route.budget_reservation_id
-            or error.attempt_id != state.route.attempt_id
-        ):
+        if error.reservation_id != state.reservation_id or error.attempt_id != state.attempt_id:
             await self._settle(state)
             raise PermissionError("provider_unsent_scope_mismatch") from None
         await self._release_or_settle(state, error.evidence_code)
@@ -458,10 +478,30 @@ class AttemptRunner:
         if not state.tracked:
             return
         self._turn_attempts.complete_reservation(
-            state.route.turn_id,
-            state.route.budget_reservation_id,
-            state.route.attempt_id,
+            state.turn_id,
+            state.reservation_id,
+            state.attempt_id,
         )
+
+    @staticmethod
+    def _require_authorization_binding(
+        request: RouteAuthorizationRequest,
+        route: RouteAuthorization,
+        *,
+        reservation_expires_at: datetime,
+    ) -> None:
+        if type(route) is not RouteAuthorization:
+            raise PermissionError("route_authorization_mismatch")
+        try:
+            expected = authorization_from_request(
+                request,
+                authorization_id=route.authorization_id,
+                expires_at=route.expires_at,
+            )
+        except (TypeError, ValueError):
+            raise PermissionError("route_authorization_mismatch") from None
+        if route != expected or route.expires_at > reservation_expires_at:
+            raise PermissionError("route_authorization_mismatch")
 
     @staticmethod
     def _retryable(error: TransientProviderError) -> bool:

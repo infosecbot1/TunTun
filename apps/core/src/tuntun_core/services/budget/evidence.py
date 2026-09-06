@@ -242,6 +242,13 @@ class BudgetEvidenceService:
                 "billable_usage": billable_usage.model_dump(mode="json"),
             },
         )
+        authorization_id = (
+            getattr(route, "route_authorization_id", None)
+            if getattr(route, "purpose", None) == "web_search"
+            else getattr(route, "authorization_id", None)
+        )
+        if type(authorization_id) is not UUID:
+            raise BudgetEvidenceQuarantined("provider_usage_invalid_unknown_overage")
         values = {
             "schema_version": "tuntun.provider-usage-receipt.v1",
             "receipt_id": uuid4(),
@@ -249,7 +256,7 @@ class BudgetEvidenceService:
             "reservation_id": route.budget_reservation_id,
             "request_id": route.request_id,
             "attempt_id": route.attempt_id,
-            "authorization_id": route.authorization_id,
+            "authorization_id": authorization_id,
             "provider": route.provider,
             "model": route.model,
             "category": category,

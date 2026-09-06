@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from inspect import isawaitable
 from types import SimpleNamespace
 from typing import Literal, Protocol
 from uuid import UUID, uuid4
@@ -13,6 +14,7 @@ from tuntun_core.domain.profile import ProfileClass
 from tuntun_core.services.budget.month import singapore_month_key
 
 from .citation_compliance import CitationPresentationComplianceRequired
+from .consent_budget import SearchBudgetContext
 from .route_authorization import SearchConsentAuthorizer, SearchConsentRepositoryPort
 
 
@@ -49,7 +51,7 @@ class SearchBudgetPort(Protocol):
     async def reserve_one_call(
         self,
         *,
-        context: object,
+        context: SearchBudgetContext,
         input_token_ceiling: int,
         output_token_ceiling: int,
     ) -> object: ...
@@ -78,7 +80,7 @@ class ProviderReviewPort(Protocol):
         model: str,
         purpose: str,
         now: datetime,
-    ) -> ProviderReviewRecordPort: ...
+    ) -> ProviderReviewRecordPort | Awaitable[ProviderReviewRecordPort]: ...
 
 
 class PolicyVersionPort(Protocol):
@@ -151,11 +153,16 @@ class WebModePolicy:
                 raise SearchDenied("actor_ineligible") from exc
             return self._no_web("web_search_adult_self_consent_required")
         try:
-            provider_review = self._provider_reviews.require_current(
+            provider_review_result = self._provider_reviews.require_current(
                 context.provider,
                 context.model,
                 "web_search",
                 now,
+            )
+            provider_review = (
+                await provider_review_result
+                if isawaitable(provider_review_result)
+                else provider_review_result
             )
             provider_review_version = str(provider_review.review_version)
         except (PermissionError, TypeError, ValueError, AttributeError):

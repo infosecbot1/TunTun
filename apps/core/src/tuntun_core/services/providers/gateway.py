@@ -255,6 +255,32 @@ class ProviderGateway:
         observe: Callable[[T], Awaitable[ProviderUsageObservation]],
     ) -> GatewayResult[T]:
         call_id, accounting = await self._claim(route, consumption, redaction_receipt_id)
+        return await self._send_claimed(route, call_id, accounting, invoke, observe)
+
+    async def send_preclaimed[T](
+        self,
+        route: Any,
+        call_id: UUID,
+        accounting: Any,
+        invoke: Callable[[], Awaitable[T]],
+        observe: Callable[[T], Awaitable[ProviderUsageObservation]],
+    ) -> GatewayResult[T]:
+        if getattr(route, "purpose", None) != "web_search":
+            raise PermissionError("preclaimed_gateway_requires_web_search")
+        if type(call_id) is not UUID:
+            raise TypeError("preclaimed provider call id must be an exact UUID")
+        if getattr(accounting, "category", None) != "web_search":
+            raise PermissionError("preclaimed_search_accounting_required")
+        return await self._send_claimed(route, call_id, accounting, invoke, observe)
+
+    async def _send_claimed[T](
+        self,
+        route: Any,
+        call_id: UUID,
+        accounting: Any,
+        invoke: Callable[[], Awaitable[T]],
+        observe: Callable[[T], Awaitable[ProviderUsageObservation]],
+    ) -> GatewayResult[T]:
         terminal = _TerminalState()
         try:
             await self._calls.mark_network_invocation_starting(call_id)
