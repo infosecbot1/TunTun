@@ -5,7 +5,7 @@ import contextlib
 import os
 import sys
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Final, TextIO
+from typing import TYPE_CHECKING, Final, TextIO, TypeAlias
 
 if TYPE_CHECKING:
     from tuntun_edge.bootstrap.ptt import ProductionReachyPttEntrypoint
@@ -14,7 +14,9 @@ GENERIC_PTT_ERROR: Final = "reachy-ptt-rejected"
 PTT_LAUNCH_ACK_FD_ENV: Final = "TUNTUN_REACHY_PTT_LAUNCH_ACK_FD"
 PTT_LAUNCH_ACK_BYTE: Final = b"\x00"
 
-type EntrypointFactory = Callable[[], "ProductionReachyPttEntrypoint"]
+EntrypointFactory: TypeAlias = Callable[  # noqa: UP040 -- edge supports Python 3.11.
+    [], "ProductionReachyPttEntrypoint"
+]
 
 
 def _acknowledge_private_dispatcher_launch() -> None:
