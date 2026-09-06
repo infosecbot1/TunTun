@@ -991,9 +991,20 @@ def _provider_evidence(
     request_id = request_id or UUID("00000000-0000-0000-0000-000000000101")
     if mutation == "foreign_request_id":
         request_id = UUID("00000000-0000-0000-0000-000000000119")
-    provider = "qwen" if mutation == "self_consistent_provider" else "openai"
+    is_qwen_provider_substitution = mutation == "self_consistent_provider"
+    provider = "qwen" if is_qwen_provider_substitution else "openai"
     request_provider = ProviderName.QWEN if provider == "qwen" else ProviderName.OPENAI
-    model = "other-model" if mutation == "self_consistent_model" else _EXPECTED_MODEL
+    model = (
+        "qwen3.7-plus"
+        if is_qwen_provider_substitution
+        else "other-model"
+        if mutation == "self_consistent_model"
+        else _EXPECTED_MODEL
+    )
+    sanitized_input_commitment = _commitment() if is_qwen_provider_substitution else None
+    qwen_fallback_claim_id = (
+        UUID("00000000-0000-0000-0000-000000000120") if is_qwen_provider_substitution else None
+    )
     session_id = session_id or UUID("00000000-0000-0000-0000-000000000106")
     turn_id = turn_id or UUID("00000000-0000-0000-0000-000000000107")
     subject_id = None if resolved_role == "guest" else UUID("00000000-0000-0000-0000-000000000105")
@@ -1032,6 +1043,8 @@ def _provider_evidence(
         budget_reservation_id=UUID("00000000-0000-0000-0000-000000000110"),
         maximum_sensitivity=Sensitivity.PUBLIC,
         expires_at=route_expires_at,
+        sanitized_input_commitment=sanitized_input_commitment,
+        qwen_fallback_claim_id=qwen_fallback_claim_id,
     )
     redaction_receipt_id = UUID("00000000-0000-0000-0000-000000000111")
     context = _provider_context(language)
