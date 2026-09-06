@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from tuntun_contracts.budget import LlmUsageUnits
+from tuntun_contracts.budget import LlmUsageUnits, WebSearchUsageUnits
 from tuntun_core.services.providers.gateway import (
     ProviderGateway,
     ProviderNotSentError,
@@ -241,3 +241,94 @@ async def test_unfinalized_stream_closes_once_as_unknown_overage(
     await case.restart_and_reconcile()
     assert case.provider_terminal_count == case.ledger_rows_for_attempt == 1
     assert case.usage_receipt_count == 0
+
+
+@pytest.mark.asyncio
+async def test_preclaimed_search_starts_network_without_a_second_claim(
+    route_clock,
+) -> None:
+    events: list[object] = []
+    call_id = uuid4()
+    route = SimpleNamespace(
+        purpose="web_search",
+        provider="openai",
+        model="gpt-5.6-sol",
+        route_authorization_id=uuid4(),
+        budget_reservation_id=uuid4(),
+        request_id=uuid4(),
+        attempt_id=uuid4(),
+    )
+    accounting = SimpleNamespace(
+        category="web_search",
+        usage_ceiling=WebSearchUsageUnits(
+            category="web_search",
+            input_tokens=20,
+            output_tokens=10,
+            web_search_calls=1,
+        ),
+        primary_accounting_basis="provider_reported_exact",
+        missing_evidence_policy="conservative_full_reservation",
+    )
+
+    class ForbiddenAuthorizer:
+        async def consume(self, *_args) -> None:
+            raise AssertionError("preclaimed search must not consume twice")
+
+    class ForbiddenBudget:
+        async def mark_sent(self, *_args) -> None:
+            raise AssertionError("preclaimed search was already marked sent")
+
+    class Calls:
+        async def begin(self, *_args):
+            raise AssertionError("preclaimed search must not begin a second call")
+
+        async def mark_network_invocation_starting(self, supplied_call_id) -> None:
+            assert supplied_call_id == call_id
+            events.append("network_starting")
+
+        async def finish(self, supplied_call_id, outcome, supplied_route, receipt) -> None:
+            assert supplied_call_id == call_id
+            assert supplied_route is route
+            events.append((outcome, receipt is not None))
+
+    class Evidence:
+        def attest_provider_usage(self, **values):
+            assert values["call_id"] == call_id
+            assert values["route"] is route
+            events.append("attest")
+            return SimpleNamespace(receipt_id=uuid4())
+
+    async def network() -> str:
+        events.append("network")
+        return "mapped"
+
+    async def observe(value: str) -> ProviderUsageObservation:
+        assert value == "mapped"
+        events.append("observe")
+        return ProviderUsageObservation(
+            WebSearchUsageUnits(
+                category="web_search",
+                input_tokens=11,
+                output_tokens=7,
+                web_search_calls=1,
+            ),
+            "resp_search_1",
+        )
+
+    result = await ProviderGateway(
+        ForbiddenAuthorizer(),
+        ForbiddenBudget(),
+        Calls(),
+        Evidence(),
+        route_clock,
+    ).send_preclaimed(route, call_id, accounting, network, observe)
+
+    assert result.value == "mapped"
+    assert result.provider_usage_receipt_id is not None
+    assert events == [
+        "network_starting",
+        "network",
+        "observe",
+        "attest",
+        ("succeeded", True),
+    ]

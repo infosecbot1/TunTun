@@ -6,7 +6,12 @@ from uuid import UUID, uuid4
 import pytest
 from tuntun_contracts.base import Commitment
 from tuntun_contracts.search import SearchRouteAuthorization
-from tuntun_core.services.search.route_authorization import SqlSearchRouteAuthorizations
+from tuntun_core.services.search.route_authorization import (
+    SearchRouteRevocationEffects,
+    SearchRouteRevocationOutbox,
+    SearchRouteTurnLifecycle,
+    SqlSearchRouteAuthorizations,
+)
 from tuntun_core.services.storage_time import utc_storage
 
 
@@ -299,6 +304,36 @@ class Uow:
         self.signals.append(name)
 
 
+class AsyncUow(Uow):
+    def __init__(self, db: Db) -> None:
+        super().__init__(db)
+        self.committed = False
+        self.rolled_back = False
+
+    async def __aenter__(self) -> AsyncUow:
+        return self
+
+    async def __aexit__(self, *args) -> bool:
+        return False
+
+    async def commit(self) -> None:
+        self.committed = True
+
+    async def rollback(self) -> None:
+        self.rolled_back = True
+
+
+class AsyncUowFactory:
+    def __init__(self, db: Db) -> None:
+        self.db = db
+        self.opened: list[AsyncUow] = []
+
+    def __call__(self) -> AsyncUow:
+        uow = AsyncUow(self.db)
+        self.opened.append(uow)
+        return uow
+
+
 def commitment() -> Commitment:
     return Commitment(
         algorithm="HMAC-SHA-256",
@@ -388,6 +423,89 @@ async def test_route_attempt_survives_restart_and_drives_consume_provider_and_se
             authorized_route.route_authorization_id,
             datetime(2026, 8, 27, 12, 0, 1, tzinfo=UTC),
         )
+
+
+@pytest.mark.asyncio
+async def test_turn_lifecycle_releases_unsent_route_and_enqueues_revocation() -> None:
+    db = Db()
+    factory = AsyncUowFactory(db)
+    authorized_route = route()
+    db.budgets[str(authorized_route.budget_reservation_id)] = (
+        str(authorized_route.request_id),
+        str(authorized_route.attempt_id),
+        authorized_route.provider,
+        authorized_route.model,
+        authorized_route.purpose,
+        authorized_route.pricing_version,
+        "reserved",
+    )
+    routes = SqlSearchRouteAuthorizations()
+    await routes.persist_issued_in_uow(Uow(db), authorized_route)
+    lifecycle = SearchRouteTurnLifecycle(
+        uow_factory=factory,
+        revocation_effects=SearchRouteRevocationEffects(SearchRouteRevocationOutbox()),
+        clock=lambda: datetime(2026, 8, 27, 12, 0, 1, tzinfo=UTC),
+        event_id_factory=lambda: UUID(int=2222),
+    )
+
+    await lifecycle.close_turn(turn_id=authorized_route.turn_id, reason="cancel")
+
+    assert routes._key(authorized_route.route_authorization_id) not in db.settings
+    assert db.budget_states[str(authorized_route.budget_reservation_id)] == "released"
+    assert db.budget_phases[str(authorized_route.budget_reservation_id)] == "finished"
+    event = await SearchRouteRevocationOutbox().pending_in_uow(Uow(db))
+    assert len(event) == 1
+    assert event[0].subject_id == authorized_route.subject_id
+    assert event[0].purpose == "web_search"
+    assert event[0].revoked_route_authorization_ids == (authorized_route.route_authorization_id,)
+    assert factory.opened[0].signals == ["search_route_revocation"]
+    assert factory.opened[0].committed is True
+
+
+@pytest.mark.asyncio
+async def test_turn_lifecycle_reconciles_in_flight_route_without_unsent_release() -> None:
+    db = Db()
+    factory = AsyncUowFactory(db)
+    authorized_route = route()
+    db.budgets[str(authorized_route.budget_reservation_id)] = (
+        str(authorized_route.request_id),
+        str(authorized_route.attempt_id),
+        authorized_route.provider,
+        authorized_route.model,
+        authorized_route.purpose,
+        authorized_route.pricing_version,
+        "reserved",
+    )
+    routes = SqlSearchRouteAuthorizations()
+    await routes.persist_issued_in_uow(Uow(db), authorized_route)
+    await routes.consume_once_in_uow(
+        Uow(db),
+        authorized_route.route_authorization_id,
+        datetime(2026, 8, 27, 12, 0, 1, tzinfo=UTC),
+    )
+    provider_call = next(iter(db.provider_calls.values()))
+    provider_call["provider_usage_json"] = '{"category":"web_search"}'
+    provider_call["provider_usage_receipt_key_id"] = "usage-receipt-v1"
+    provider_call["provider_usage_receipt_hmac_b64"] = "A" * 43 + "="
+    lifecycle = SearchRouteTurnLifecycle(
+        uow_factory=factory,
+        revocation_effects=SearchRouteRevocationEffects(SearchRouteRevocationOutbox()),
+        clock=lambda: datetime(2026, 8, 27, 12, 0, 2, tzinfo=UTC),
+        event_id_factory=lambda: UUID(int=2223),
+    )
+
+    await lifecycle.close_turn(turn_id=authorized_route.turn_id, reason="cancel")
+
+    assert routes._key(authorized_route.route_authorization_id) in db.settings
+    assert db.budget_states.get(str(authorized_route.budget_reservation_id)) is None
+    assert db.budget_phases[str(authorized_route.budget_reservation_id)] == "claim_begun"
+    event = await SearchRouteRevocationOutbox().pending_in_uow(Uow(db))
+    assert len(event) == 1
+    assert event[0].subject_id == authorized_route.subject_id
+    assert event[0].purpose == "web_search"
+    assert event[0].revoked_route_authorization_ids == ()
+    assert factory.opened[0].signals == ["search_route_revocation"]
+    assert factory.opened[0].committed is True
 
 
 @pytest.mark.asyncio

@@ -249,6 +249,7 @@ class Pricing:
             tier_schedule=schedule,
         )
 
-    def amount_from_snapshot(self, snapshot: PriceQuote, usage: UsageUnits) -> int:
-        tier = self._tier_for(snapshot.tier_schedule, usage)
-        return self._amount(tier, snapshot, usage)
+    @staticmethod
+    def amount_from_snapshot(snapshot: PriceQuote, usage: UsageUnits) -> int:
+        tier = Pricing._tier_for(snapshot.tier_schedule, usage)
+        return Pricing._amount(tier, snapshot, usage)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping
 from typing import Any, cast
 
@@ -22,6 +23,7 @@ _OPENAI_ROLES = {
     # boundary; the private internal role is never sent as an unsupported role.
     "memory_data": "developer",
 }
+_OUTPUT_SCHEMA_NAME = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 
 
 def build_openai_reasoning_wire_request(
@@ -32,6 +34,7 @@ def build_openai_reasoning_wire_request(
     max_output_tokens: int,
     store: bool,
     output_schema: Mapping[str, Any],
+    output_schema_name: str = "assistant_turn",
 ) -> tuple[dict[str, Any], bytes]:
     """Return one detached payload plus its exact canonical semantic body."""
 
@@ -51,6 +54,11 @@ def build_openai_reasoning_wire_request(
         raise ValueError("reasoning store must be false")
     if not isinstance(output_schema, Mapping):
         raise TypeError("reasoning output schema must be a mapping")
+    if (
+        type(output_schema_name) is not str
+        or _OUTPUT_SCHEMA_NAME.fullmatch(output_schema_name) is None
+    ):
+        raise ValueError("reasoning output schema name invalid")
 
     schema_body = canonical_mapping_bytes(output_schema)
     if len(schema_body) > 1_048_576:
@@ -77,7 +85,7 @@ def build_openai_reasoning_wire_request(
         "text": {
             "format": {
                 "type": "json_schema",
-                "name": "assistant_turn",
+                "name": output_schema_name,
                 "schema": schema_snapshot,
                 "strict": True,
             }

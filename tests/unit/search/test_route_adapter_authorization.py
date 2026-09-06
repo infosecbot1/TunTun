@@ -76,6 +76,14 @@ class Prerequisites(SearchRouteAuthoritativePrerequisitesPort):
         if self.fail_reason is not None:
             raise PermissionError(self.fail_reason)
 
+    async def require_current_for_dispatch_in_uow(
+        self,
+        uow: Uow,
+        route_authorization: SearchRouteAuthorization,
+        now: datetime,
+    ) -> None:
+        await self.require_current_in_uow(uow, route_authorization, now)
+
 
 class ProviderReviews:
     def __init__(self, version: str = "provider-review-v1") -> None:
@@ -438,6 +446,13 @@ async def test_sql_authorizer_revalidates_current_subject_consent_budget_reviews
         assert request.route_consumption.request_id == authorized_route.request_id
         assert request.mode == "controlled"
         assert request.route_consumption.mode == "controlled"
+        async with uow_factory() as uow:
+            await _real_prerequisites().require_current_for_dispatch_in_uow(
+                uow,
+                authorized_route,
+                now,
+            )
+            await uow.rollback()
         with engine.connect() as connection:
             assert (
                 connection.exec_driver_sql(

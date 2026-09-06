@@ -14,15 +14,23 @@ from tuntun_core.services.sessions.turn_coordinator import (
     OfflineRecognizerPort,
 )
 from tuntun_core.workflows.conversation import (
+    ControlledSearchPlannedBranch,
+    ControlledSearchWorkflowPort,
     ProviderEgressBoundary,
+    SearchCloseReason,
     TurnOutcome,
     TurnRequest,
     WorkflowPorts,
+    _require_controlled_search,
     _require_provider_egress,
 )
 from tuntun_core.workflows.ephemeral_turn_context import EphemeralTurnContext
 from tuntun_core.workflows.nodes import (
+    _CITATION_IDS_KEY,
+    _CONTROLLED_SEARCH_PRESENTED_KEY,
     _OFFLINE_OUTCOME_KEY,
+    _SEARCH_BRANCH_KEY,
+    _SEARCH_DECISION_STARTED_KEY,
     GraphNodeFailure,
     build_nodes,
     recover_node_error,
@@ -37,6 +45,7 @@ NODE_ORDER: Final = (
     "authorize_recall",
     "retrieve_context",
     "sanitize_and_reserve",
+    "decide_web_mode",
     "authorize_provider_egress",
     "generate",
     "validate",
@@ -80,6 +89,7 @@ def build_graph(
     provider_egress: ProviderEgressBoundary | None,
     offline_recognizer: OfflineRecognizerPort | None = None,
     offline_actions: OfflineActionRouterPort | None = None,
+    controlled_search: ControlledSearchWorkflowPort | None = None,
     checkpointer: InMemorySaver | None = None,
 ) -> Any:
     checked_provider_egress = _require_provider_egress(provider_egress)
@@ -94,6 +104,7 @@ def build_graph(
         provider_egress=checked_provider_egress,
         offline_recognizer=offline_recognizer,
         offline_actions=offline_actions,
+        controlled_search=controlled_search,
     )
     for name in NODE_ORDER:
         builder.add_node(name, cast(Any, nodes[name]))
@@ -110,6 +121,14 @@ async def _await_owned(
     """Finish one cleanup awaitable despite repeated cancellation of its caller."""
 
     task: asyncio.Task[None] = asyncio.create_task(operation)
+    return await _await_task_owned(task)
+
+
+async def _await_task_owned(
+    task: asyncio.Task[None],
+) -> tuple[BaseException | None, bool]:
+    """Await one shared cleanup task without transferring caller cancellation."""
+
     cancellation_observed = False
     while not task.done():
         try:
@@ -139,6 +158,7 @@ class LangGraphConversationEngine:
         provider_egress: ProviderEgressBoundary | None = None,
         offline_recognizer: OfflineRecognizerPort | None = None,
         offline_actions: OfflineActionRouterPort | None = None,
+        controlled_search: ControlledSearchWorkflowPort | None = None,
         accepts_results: Callable[[UUID], bool] | None = None,
     ) -> None:
         if context_provider is None:
@@ -146,16 +166,19 @@ class LangGraphConversationEngine:
         if (offline_recognizer is None) != (offline_actions is None):
             raise TypeError("offline router requires recognizer and actions")
         checked_provider_egress = _require_provider_egress(provider_egress)
+        checked_controlled_search = _require_controlled_search(controlled_search)
         self._ports = ports
         self._context_provider = context_provider
         self._provider_egress = checked_provider_egress
         self._offline_recognizer = offline_recognizer
         self._offline_actions = offline_actions
+        self._controlled_search = checked_controlled_search
         self._accepts_results = accepts_results or (lambda _: True)
         self.ephemeral: EphemeralTurnContext[dict[str, object]] = EphemeralTurnContext()
         self.lifecycle = TurnLifecycleRegistry()
         self._cancelled: set[UUID] = set()
         self._active: set[UUID] = set()
+        self._search_close_tasks: dict[UUID, asyncio.Task[None]] = {}
         self.cleanup_reason_codes: list[str] = []
         self._checkpointer = InMemorySaver()
         self._graph = build_graph(
@@ -167,6 +190,7 @@ class LangGraphConversationEngine:
             provider_egress=checked_provider_egress,
             offline_recognizer=offline_recognizer,
             offline_actions=offline_actions,
+            controlled_search=checked_controlled_search,
             checkpointer=self._checkpointer,
         )
 
@@ -186,6 +210,26 @@ class LangGraphConversationEngine:
 
     def cancellation_count(self) -> int:
         return len(self._cancelled)
+
+    def _owns_controlled_search_turn(self, turn_id: UUID) -> bool:
+        try:
+            context = self.ephemeral.get(turn_id)
+        except BaseException:
+            return False
+        return type(context.get(_SEARCH_BRANCH_KEY)) is ControlledSearchPlannedBranch
+
+    async def _close_controlled_search_once(
+        self,
+        turn_id: UUID,
+        reason: SearchCloseReason,
+    ) -> tuple[BaseException | None, bool]:
+        if self._controlled_search is None:
+            return None, False
+        task = self._search_close_tasks.get(turn_id)
+        if task is None:
+            task = asyncio.create_task(self._controlled_search.close_turn(turn_id, reason))
+            self._search_close_tasks[turn_id] = task
+        return await _await_task_owned(task)
 
     async def run(self, turn: TurnRequest) -> TurnOutcome:
         if type(turn) is not TurnRequest:
@@ -234,7 +278,13 @@ class LangGraphConversationEngine:
                     route="offline",
                     local_outcome=context[_OFFLINE_OUTCOME_KEY],
                 )
-            return TurnOutcome(spoken=not state.cancelled and played)
+            spoken = not state.cancelled and played
+            citation_ids = ()
+            if spoken:
+                raw_citation_ids = context.get(_CITATION_IDS_KEY, ())
+                if type(raw_citation_ids) is tuple:
+                    citation_ids = raw_citation_ids
+            return TurnOutcome(spoken=spoken, citation_ids=citation_ids)
         except BaseException as error:
             primary_error = error
             if isinstance(error, GraphNodeFailure):
@@ -253,6 +303,37 @@ class LangGraphConversationEngine:
             cleanup_errors: list[BaseException] = []
             cancellation_observed = False
             if ephemeral_written:
+                cleanup_context: dict[str, object] | None = None
+                try:
+                    cleanup_context = self.ephemeral.get(turn_id)
+                except BaseException as error:
+                    cleanup_errors.append(error)
+                    self.cleanup_reason_codes.append("ephemeral_read_failed")
+                if cleanup_context is not None and self._controlled_search is not None:
+                    decision_started = cleanup_context.get(_SEARCH_DECISION_STARTED_KEY) is True
+                    branch = cleanup_context.get(_SEARCH_BRANCH_KEY)
+                    controlled_not_presented = (
+                        type(branch) is ControlledSearchPlannedBranch
+                        and cleanup_context.get(_CONTROLLED_SEARCH_PRESENTED_KEY) is not True
+                    )
+                    decision_failed_before_branch = (
+                        primary_error is not None and decision_started and branch is None
+                    )
+                    if decision_failed_before_branch or controlled_not_presented:
+                        reason: SearchCloseReason = (
+                            "cancel"
+                            if isinstance(primary_error, asyncio.CancelledError)
+                            or self._is_cancelled(turn_id)
+                            else "error"
+                        )
+                        (
+                            close_error,
+                            cancelled_during_close,
+                        ) = await self._close_controlled_search_once(turn_id, reason)
+                        cancellation_observed = cancellation_observed or cancelled_during_close
+                        if close_error is not None:
+                            cleanup_errors.append(close_error)
+                            self.cleanup_reason_codes.append("controlled_search_close_failed")
                 try:
                     self.ephemeral.clear(turn_id)
                 except BaseException as error:
@@ -293,6 +374,7 @@ class LangGraphConversationEngine:
 
             self._cancelled.discard(turn_id)
             self._active.discard(turn_id)
+            self._search_close_tasks.pop(turn_id, None)
             if lifecycle_begun:
                 try:
                     self.lifecycle.clear(turn_id)
@@ -326,6 +408,14 @@ class LangGraphConversationEngine:
         if checked_turn_id not in self._active:
             return
         self._cancelled.add(checked_turn_id)
+        if self._owns_controlled_search_turn(checked_turn_id):
+            close_error, cancelled_during_close = await self._close_controlled_search_once(
+                checked_turn_id, "cancel"
+            )
+            if close_error is not None:
+                self.cleanup_reason_codes.append("controlled_search_close_failed")
+            if cancelled_during_close:
+                raise asyncio.CancelledError
         error, cancellation_observed = await _await_owned(
             self._checkpointer.adelete_thread(str(checked_turn_id))
         )

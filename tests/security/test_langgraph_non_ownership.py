@@ -1,15 +1,23 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
+from tuntun_contracts.base import Commitment
+from tuntun_contracts.search import SearchRouteAuthorization, WebModeDecision
 from tuntun_core.services.personalized_turn_context import TranscribedTurn
 from tuntun_core.workflows import langgraph_adapter
 from tuntun_core.workflows.contract_workflow import ContractConversationWorkflow
-from tuntun_core.workflows.conversation import SYNTHETIC_NO_PROVIDER_TRANSPORT, TurnRequest
+from tuntun_core.workflows.conversation import (
+    SYNTHETIC_NO_PROVIDER_TRANSPORT,
+    ControlledSearchAnswerBranch,
+    ControlledSearchPlannedBranch,
+    TurnRequest,
+)
 from tuntun_core.workflows.ephemeral_turn_context import EphemeralTurnContext
 from tuntun_core.workflows.langgraph_adapter import (
     NODE_ORDER,
@@ -73,6 +81,93 @@ class _ContextProvider:
     async def prepare(self, turn_id: UUID, transcript: object) -> object:
         del turn_id, transcript
         return object()
+
+
+_CONTROLLED_PLAN_ID = UUID("db2e2963-183a-4a92-9395-b179f670a326")
+_CONTROLLED_CITATION_ID = "cit_private_controlled_search_marker"
+
+
+def _commitment() -> Commitment:
+    return Commitment(
+        algorithm="HMAC-SHA-256",
+        key_id="test-search-wire",
+        value_b64="A" * 43 + "=",
+    )
+
+
+def _controlled_route(turn_id: UUID) -> SearchRouteAuthorization:
+    return SearchRouteAuthorization(
+        schema_version="1.0",
+        route_authorization_id=_CONTROLLED_PLAN_ID,
+        request_id=UUID("e93f3d14-8801-4316-a52d-c30380977a70"),
+        attempt_id=UUID("fb165d8e-5c18-4258-a16f-79a3d5d1f826"),
+        household_id=UUID("04d1f995-f111-4334-b6c2-51db2b93460d"),
+        subject_id=UUID("3b7cab70-17d4-4fbc-9ba5-d01819995aa8"),
+        subject_authority_generation=1,
+        session_id=UUID("d2a73369-2c96-4927-94e7-deb81e0f9022"),
+        turn_id=turn_id,
+        experimental_parent_capability_id=None,
+        pass_number=1,
+        consent_receipt_id=UUID("72cb6a86-fc03-4647-b909-304647e6e872"),
+        consent_generation=1,
+        privacy_generation=1,
+        purpose="web_search",
+        provider="openai",
+        model="gpt-5.6-sol",
+        provider_review_version="provider-review-v1",
+        policy_version="policy-v1",
+        pricing_version="pricing-v1",
+        citation_review_version="citation-review-v1",
+        source_cap=8,
+        pass_cap=1,
+        budget_reservation_id=UUID("a2460c7c-e11f-40fd-ab41-d28668d83038"),
+        idempotency_key=UUID("6f77fbec-0cc3-4624-9765-0a7640f53546"),
+        request_commitment=_commitment(),
+        issued_at=datetime(2026, 9, 6, tzinfo=UTC),
+        expires_at=datetime(2026, 9, 6, tzinfo=UTC) + timedelta(seconds=30),
+    )
+
+
+def _controlled_decision(route: SearchRouteAuthorization) -> WebModeDecision:
+    return WebModeDecision(
+        schema_version="1.0",
+        cloud_state="ONLINE_ALLOWED",
+        web_mode="controlled",
+        reason_code="test_controlled_search",
+        reasoning_route_allowed=True,
+        search_authorization=route,
+    )
+
+
+class _ControlledSearch:
+    async def decide(self, turn_id: UUID, context: object) -> object:
+        del context
+        route = _controlled_route(turn_id)
+        return ControlledSearchPlannedBranch(
+            decision=_controlled_decision(route),
+            route=route,
+            request_intent=object(),
+        )
+
+    async def answer(
+        self,
+        turn_id: UUID,
+        plan: ControlledSearchPlannedBranch,
+    ) -> ControlledSearchAnswerBranch:
+        del turn_id
+        assert plan.route.route_authorization_id == _CONTROLLED_PLAN_ID
+        return ControlledSearchAnswerBranch(
+            decision=plan.decision,
+            answer_text="private-controlled-search-answer",
+            citation_ids=(_CONTROLLED_CITATION_ID,),
+            decision_code="answered_with_citations",
+            accepted_source_count=1,
+            first_pass_response_commitment=_commitment(),
+        )
+
+    async def close_turn(self, turn_id: UUID, reason: str) -> None:
+        del turn_id, reason
+        raise AssertionError("successful presentation must not invoke failure cleanup")
 
 
 class _RecordingSaver(InMemorySaver):
@@ -150,6 +245,54 @@ async def test_every_serialized_checkpoint_is_content_free() -> None:
             b"synthetic-guest-context",
             b"synthetic-namaste-welcome",
             UUID("00000000-0000-0000-0000-000000000902").bytes,
+        ):
+            assert sentinel not in payload
+
+    await saver.adelete_thread(str(turn_id))
+    ephemeral.clear(turn_id)
+    lifecycle.clear(turn_id)
+
+
+@pytest.mark.asyncio
+async def test_controlled_search_branch_never_enters_graph_checkpoints() -> None:
+    turn_id = uuid4()
+    ephemeral: EphemeralTurnContext[dict[str, object]] = EphemeralTurnContext()
+    lifecycle = TurnLifecycleRegistry()
+    saver = _RecordingSaver()
+    ephemeral.put(turn_id, {"wav": b"private-controlled-search-audio"})
+    lifecycle.begin(turn_id)
+    graph = build_graph(
+        _FailingPorts("never"),
+        _ContextProvider(),
+        ephemeral,
+        lifecycle,
+        lambda _: False,
+        provider_egress=SYNTHETIC_NO_PROVIDER_TRANSPORT,
+        controlled_search=_ControlledSearch(),
+        checkpointer=saver,
+    )
+
+    await graph.ainvoke(
+        GraphState(
+            turn_id=turn_id,
+            phase="new",
+            cancelled=False,
+            content_commitments=(),
+        ),
+        config={"configurable": {"thread_id": str(turn_id)}, "callbacks": []},
+    )
+
+    serialized = tuple(saver.serialized_checkpoints + saver.serialized_writes)
+    assert serialized
+    for payload in serialized:
+        for sentinel in (
+            b"private-controlled-search-audio",
+            b"private-controlled-search-answer",
+            _CONTROLLED_CITATION_ID.encode("ascii"),
+            str(_CONTROLLED_PLAN_ID).encode("ascii"),
+            _CONTROLLED_PLAN_ID.bytes,
+            b"ControlledSearchPlannedBranch",
+            b"_search_branch",
         ):
             assert sentinel not in payload
 

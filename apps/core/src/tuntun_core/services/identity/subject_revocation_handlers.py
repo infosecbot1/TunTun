@@ -132,6 +132,10 @@ class BudgetReservationsRevocationPort(Protocol):
     ) -> None: ...
 
 
+class SearchActiveTaskRegistryPort(Protocol):
+    def cancel_subject_after_commit(self, subject_id: UUID, purpose: str) -> int: ...
+
+
 class SearchAttemptsRevocationPort(Protocol):
     async def reconcile_revocation_once(
         self,
@@ -323,11 +327,13 @@ class ProviderRouteRevocationHandler(_OnceHandler):
         uow_factory: IdentityUnitOfWorkFactory,
         provider_calls: ProviderCallsRevocationPort | None = None,
         budget_reservations: BudgetReservationsRevocationPort | None = None,
+        search_active_tasks: SearchActiveTaskRegistryPort | None = None,
     ) -> None:
         super().__init__(effects, heartbeats)
         self._uow = uow_factory
         self._provider_calls = provider_calls
         self._budget_reservations = budget_reservations
+        self._search_active_tasks = search_active_tasks
 
     async def _apply(
         self,
@@ -336,6 +342,13 @@ class ProviderRouteRevocationHandler(_OnceHandler):
         through_generation: int,
         key: UUID,
     ) -> DownstreamEffectReceipt:
+        if self._search_active_tasks is not None:
+            cancelled = self._search_active_tasks.cancel_subject_after_commit(
+                subject_id,
+                "web_search",
+            )
+            if type(cancelled) is not int or cancelled < 0:
+                raise RuntimeError("search_active_task_canceller_returned_invalid_count")
         if self._provider_calls is not None:
             summary = await self._provider_calls.reconcile_revoked_subject_once(
                 event_id=event_id,

@@ -6,6 +6,7 @@ from uuid import UUID, uuid4
 from sqlalchemy.exc import IntegrityError
 from tuntun_contracts.ports import ClockPort
 from tuntun_contracts.provider import RouteAuthorization, RouteConsumption
+from tuntun_contracts.search import SearchRouteAuthorization
 from tuntun_core.services.providers.redaction_repository import (
     AsyncUnitOfWorkFactory,
     RedactionReceiptRepository,
@@ -18,7 +19,22 @@ _CATEGORY = {
     "cloud_stt": "stt",
     "cloud_reasoning": "llm",
     "cloud_tts": "tts",
+    "web_search": "web_search",
 }
+
+
+def _route_authorization_id(
+    route: RouteAuthorization | SearchRouteAuthorization,
+) -> UUID:
+    if type(route) is SearchRouteAuthorization:
+        authorization_id = route.route_authorization_id
+    elif type(route) is RouteAuthorization:
+        authorization_id = route.authorization_id
+    else:
+        raise TypeError("exact provider route authorization required")
+    if type(authorization_id) is not UUID:
+        raise PermissionError("provider_finish_route_authorization_invalid")
+    return authorization_id
 
 
 class ProviderCallRepository:
@@ -155,7 +171,7 @@ class ProviderCallRepository:
         self,
         call_id: UUID,
         outcome: str,
-        route: RouteAuthorization,
+        route: RouteAuthorization | SearchRouteAuthorization,
         receipt: Any | None = None,
     ) -> None:
         if outcome not in {"succeeded", "failed", "cancelled", "ambiguous"}:
@@ -197,7 +213,7 @@ class ProviderCallRepository:
                 str(route.budget_reservation_id),
                 str(route.request_id),
                 str(route.attempt_id),
-                str(route.authorization_id),
+                str(_route_authorization_id(route)),
                 route.provider,
                 route.model,
                 _CATEGORY[route.purpose],

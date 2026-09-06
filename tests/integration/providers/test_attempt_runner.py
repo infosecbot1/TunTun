@@ -4,7 +4,7 @@ import asyncio
 import unicodedata
 from collections.abc import AsyncGenerator, AsyncIterator
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Literal, cast
 from uuid import uuid4
 
@@ -160,6 +160,17 @@ class _BlockingReleaseBudget(RecordingBudget):
         return await super().release_unsent(reservation_id, attempt_id, proof)
 
 
+class _MutatingRouteAuthorizer(RecordingRouteAuthorizer):
+    def __init__(self, clock: FakeClock, field: str) -> None:
+        super().__init__(clock)
+        self._field = field
+
+    async def authorize(self, request):
+        route = await super().authorize(request)
+        value = self.clock.now() + timedelta(minutes=1) if self._field == "expires_at" else uuid4()
+        return route.model_copy(update={self._field: value})
+
+
 def test_retry_policy_rejects_global_attempt_counts_above_two() -> None:
     with pytest.raises(ValueError, match="invalid retry policy"):
         RetryPolicy(max_attempts=3, base_delay_ms=1)
@@ -208,6 +219,65 @@ async def test_qwen_pre_reservation_authorizer_runs_before_budget_reserve() -> N
     assert prechecks == [template]
     assert budget.reservation_ids == []
     assert attempts.tracked == []
+
+
+@pytest.mark.parametrize(
+    "field",
+    ("budget_reservation_id", "turn_id", "attempt_id", "expires_at"),
+)
+@pytest.mark.parametrize("mode", ("run", "stream"))
+@pytest.mark.asyncio
+async def test_mutated_route_authorization_is_rejected_before_provider_io_and_releases_exact_scope(
+    field: str,
+    mode: Literal["run", "stream"],
+) -> None:
+    clock = FakeClock(datetime(2026, 8, 27, tzinfo=UTC))
+    budget = RecordingBudget(clock)
+    attempts = RecordingTurnAttempts(budget)
+    runner = AttemptRunner(
+        authority=_MutatingRouteAuthorizer(clock, field),
+        budget=budget,
+        turn_attempts=attempts,
+        clock=clock,
+    )
+    invoked = False
+
+    async def invoke_run(_route, _consumption) -> str:
+        nonlocal invoked
+        invoked = True
+        return "unreachable"
+
+    def invoke_stream(_route, _consumption) -> AsyncIterator[SpeechChunk]:
+        nonlocal invoked
+        invoked = True
+
+        async def source() -> AsyncIterator[SpeechChunk]:
+            yield SpeechChunk(request_id=uuid4(), sequence=0, pcm=b"pcm", final=False)
+
+        return source()
+
+    with pytest.raises(PermissionError, match="route_authorization_mismatch"):
+        if mode == "run":
+            await runner.run(
+                _reasoning_template(),
+                RetryPolicy(max_attempts=1, base_delay_ms=0),
+                invoke_run,
+            )
+        else:
+            await _collect_speech(
+                runner.stream(
+                    _tts_template(),
+                    RetryPolicy(max_attempts=1, base_delay_ms=0),
+                    invoke_stream,
+                )
+            )
+
+    assert invoked is False
+    assert len(attempts.tracked) == 1
+    tracked_turn_id, tracked_reservation_id, tracked_attempt_id = attempts.tracked[0]
+    assert budget.released_pairs == {(tracked_reservation_id, tracked_attempt_id)}
+    assert budget.terminal_pairs == {(tracked_reservation_id, tracked_attempt_id)}
+    assert attempts.completed == [(tracked_turn_id, tracked_reservation_id, tracked_attempt_id)]
 
 
 @pytest.mark.asyncio

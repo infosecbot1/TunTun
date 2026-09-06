@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from typing import cast
 from uuid import UUID, uuid4
 
 import httpx
@@ -11,10 +12,23 @@ from tuntun_contracts.budget import BudgetReconciliationRequest
 from tuntun_contracts.identity import IdentityDecision, IdentityStatus, PersonaProjection
 from tuntun_contracts.ports import TurnInput, TurnOutput
 from tuntun_contracts.reachy import SafetyReceipt
+from tuntun_contracts.search import CitationInspection
 from tuntun_core.api.app import create_app
 from tuntun_core.api.dependencies import SimulatedGuestAppDependencies
-from tuntun_core.bootstrap.container import ProductionContainer
+from tuntun_core.bootstrap.container import ControlledSearchProductionRuntime, ProductionContainer
 from tuntun_core.services.personalized_turn_context import ProviderTurnContext, TranscribedTurn
+from tuntun_core.services.providers.search_capability_probe import SearchAdapterRegistry
+from tuntun_core.services.search.active_tasks import SearchFirstPassTaskCanceller
+from tuntun_core.services.search.route_authorization import (
+    SearchActiveTaskRegistry,
+    SearchRouteTurnLifecycle,
+)
+from tuntun_core.services.search.workflow import (
+    AttemptBackedSearchOrchestratorFactory,
+    ControlledSearchWorkflow,
+    InMemoryCitationRegistryManager,
+    ProviderContextSearchIntentBuilder,
+)
 from tuntun_core.services.sessions.manager import SessionAdmission, SessionRejected
 from tuntun_core.services.sessions.manager import SessionManager as RealSessionManager
 from tuntun_core.services.sessions.turn_coordinator import TurnCoordinator
@@ -186,6 +200,163 @@ class _Core:
         self.clock = clock
 
 
+class _AsyncUow:
+    async def __aenter__(self) -> _AsyncUow:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: object | None,
+    ) -> bool:
+        del exc_type, exc, traceback
+        return False
+
+    async def run_sync(self, fn):
+        raise AssertionError("production composition test must not open SQLCipher")
+
+    async def commit(self) -> None:
+        raise AssertionError("production composition test must not commit SQLCipher")
+
+    async def rollback(self) -> None:
+        raise AssertionError("production composition test must not rollback SQLCipher")
+
+    def signal_after_commit(self, name: str) -> None:
+        del name
+        raise AssertionError("production composition test must not signal SQLCipher")
+
+
+class _AsyncUowFactory:
+    def __call__(self) -> _AsyncUow:
+        return _AsyncUow()
+
+
+class _SearchBudgetGuard:
+    async def reserve(self, request: object) -> object:
+        del request
+        raise AssertionError("production composition test must not reserve budget")
+
+    async def release_unsent(self, *args: object, **kwargs: object) -> None:
+        del args, kwargs
+        raise AssertionError("production composition test must not release budget")
+
+    async def settle(self, request: object) -> object:
+        del request
+        raise AssertionError("production composition test must not settle budget")
+
+
+class _SearchBudgetEvidence:
+    def require_pricing_snapshot(self, *args: object, **kwargs: object) -> object:
+        del args, kwargs
+        raise AssertionError("production composition test must not inspect pricing")
+
+
+class _SearchRouteAuthorizer:
+    async def authorize(self, request: object) -> object:
+        del request
+        raise AssertionError("production composition test must not authorize cloud route")
+
+
+class _SearchProviderGateway:
+    async def send(self, *args: object, **kwargs: object) -> object:
+        del args, kwargs
+        raise AssertionError("production composition test must not send provider call")
+
+    async def send_preclaimed(self, *args: object, **kwargs: object) -> object:
+        del args, kwargs
+        raise AssertionError("production composition test must not send search call")
+
+
+class _SearchRedactionReceiptRepository:
+    async def record(self, receipt: object) -> None:
+        del receipt
+        raise AssertionError("production composition test must not record redaction")
+
+
+class _SearchConsentEvidence:
+    async def require(self, *args: object, **kwargs: object) -> object:
+        del args, kwargs
+        raise AssertionError("production composition test must not inspect consent")
+
+
+class _SearchCore(_Core):
+    def __init__(self, clock: FakeClock) -> None:
+        super().__init__(clock)
+        self.sqlcipher_uow_factory = _AsyncUowFactory()
+        self.budget_guard = _SearchBudgetGuard()
+        self.budget_evidence = _SearchBudgetEvidence()
+        self.route_authorizer = _SearchRouteAuthorizer()
+        self.provider_gateway = _SearchProviderGateway()
+        self.redaction_receipt_repository = _SearchRedactionReceiptRepository()
+
+
+class _SearchIdentityServices:
+    def __init__(self) -> None:
+        self.consents = object()
+        self.consent_evidence = _SearchConsentEvidence()
+
+
+class _SearchTask1Identity:
+    def __init__(self, uow_factory: _AsyncUowFactory) -> None:
+        self.uow_factory = uow_factory
+        self.identity_services = _SearchIdentityServices()
+        self.search_route_revocation_outbox = object()
+        self.search_active_tasks = SearchActiveTaskRegistry()
+
+
+class _IdentityLifecycle:
+    def __init__(self, identity: _SearchTask1Identity) -> None:
+        self.identity = identity
+
+    def require_ready(self) -> None:
+        return None
+
+
+class _PrivacyAuthority:
+    current_generation = 7
+
+    def require_open(self) -> None:
+        return None
+
+    def receipt_id_for(self, generation: int) -> UUID:
+        assert generation == self.current_generation
+        return UUID(int=80_007)
+
+
+class _PrivacyRuntime:
+    def __init__(self) -> None:
+        self.authority = _PrivacyAuthority()
+        self.lifecycle = _Readiness()
+
+
+class _RuntimeProviderIdentities:
+    def require_current(self, provider: str) -> object:
+        del provider
+        raise AssertionError("production composition test must not inspect provider identity")
+
+
+class _OpenAIResponses:
+    async def create(self, **kwargs: object) -> object:
+        del kwargs
+        raise AssertionError("production composition test must not call OpenAI")
+
+
+class _OpenAIClient:
+    def __init__(self) -> None:
+        self.responses = _OpenAIResponses()
+
+    def with_options(self, **options: object) -> _OpenAIClient:
+        assert options == {"max_retries": 0}
+        return self
+
+
+class _HeadTransport:
+    async def head(self, **kwargs: object) -> object:
+        del kwargs
+        raise AssertionError("production composition test must not inspect citation link")
+
+
 class _Identity:
     def __init__(self, subject_id: UUID) -> None:
         self.subject_id = subject_id
@@ -324,6 +495,41 @@ class _Lifecycle:
         self.calls += 1
         if not self.ready:
             raise RuntimeError("private lifecycle detail")
+
+
+class _ControlledSearch:
+    async def decide(self, turn_id: UUID, context: ProviderTurnContext) -> object:
+        del turn_id, context
+        raise AssertionError("not exercised in production citation-route wiring test")
+
+    async def answer(self, turn_id: UUID, plan: object) -> object:
+        del turn_id, plan
+        raise AssertionError("not exercised in production citation-route wiring test")
+
+    async def close_turn(self, turn_id: UUID, reason: str) -> None:
+        del turn_id, reason
+        raise AssertionError("not exercised in production citation-route wiring test")
+
+
+class _CitationInspection:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, UUID, UUID]] = []
+
+    async def inspect(
+        self,
+        citation_id: str,
+        turn_id: UUID,
+        session_id: UUID,
+    ) -> CitationInspection:
+        self.calls.append((citation_id, turn_id, session_id))
+        return CitationInspection(
+            schema_version="1.0",
+            citation_id=citation_id,
+            status="validated_copy_only",
+            display_url="https://public.example.test/source",
+            inspected_at=datetime(2026, 8, 27, tzinfo=UTC),
+            expires_at=datetime(2026, 8, 27, 0, 1, tzinfo=UTC),
+        )
 
 
 def _dependencies() -> tuple[SimulatedGuestAppDependencies, _SessionManager, _Workflow, _Readiness]:
@@ -946,6 +1152,239 @@ async def test_production_container_installs_single_guest_app_with_existing_root
             profiles=_Profiles(),
             provider_egress=_provider_egress(),
         )
+
+
+@pytest.mark.asyncio
+async def test_production_container_composes_controlled_search_runtime_and_installs_routes() -> (
+    None
+):
+    reachy = _Reachy()
+    clock = FakeClock(datetime(2026, 8, 27, tzinfo=UTC))
+    coordinator = TurnCoordinator(
+        budget=_Budget(),
+        reachy=reachy,
+        clock=clock,
+    )
+    session_manager = RealSessionManager(coordinator)
+    process_lease = object()
+    startup = _Startup(process_lease)
+    reconciler = object()
+    lifecycle = _Lifecycle(reconciler, startup)
+    core = _SearchCore(clock)
+    task1_identity = _SearchTask1Identity(core.sqlcipher_uow_factory)
+    container = ProductionContainer(
+        core=core,  # type: ignore[arg-type]
+        core_process_lease=process_lease,  # type: ignore[arg-type]
+        budget_reconciler=reconciler,  # type: ignore[arg-type]
+        startup_turn_recovery=startup,  # type: ignore[arg-type]
+        budget_lifecycle=lifecycle,  # type: ignore[arg-type]
+        turn_coordinator=coordinator,
+        session_manager=session_manager,
+        task1_identity=task1_identity,  # type: ignore[arg-type]
+        identity_lifecycle=_IdentityLifecycle(task1_identity),  # type: ignore[arg-type]
+        privacy_post_response=_PrivacyRuntime(),  # type: ignore[arg-type]
+    )
+
+    runtime = container.compose_controlled_search(
+        identity=_Identity(uuid4()),
+        profiles=_Profiles(),
+        runtime_provider_identities=_RuntimeProviderIdentities(),
+        openai_client=_OpenAIClient(),
+        citation_head_transport=_HeadTransport(),
+        commitment_root=b"s" * 32,
+        commitment_key_id="search-wire-v1",
+    )
+
+    assert container.controlled_search is runtime
+    assert type(runtime.workflow) is ControlledSearchWorkflow
+    assert type(runtime.citation_inspection) is InMemoryCitationRegistryManager
+    assert (
+        type(task1_identity.search_active_tasks._cancellers["controlled-openai-search"])  # noqa: SLF001
+        is SearchFirstPassTaskCanceller
+    )
+    workflow = cast(ControlledSearchWorkflow, runtime.workflow)
+    assert type(workflow._intent_builder) is ProviderContextSearchIntentBuilder  # noqa: SLF001
+    assert type(workflow._orchestrator_factory) is AttemptBackedSearchOrchestratorFactory  # noqa: SLF001
+    assert type(workflow._route_lifecycle) is SearchRouteTurnLifecycle  # noqa: SLF001
+
+    installed = container.install_simulated_guest_app(
+        ports=_Ports(),
+        completed_audio=_CompletedAudio(),
+        household_id=uuid4(),
+        device_id=uuid4(),
+        loopback_host="127.0.0.1",
+        identity=_Identity(uuid4()),
+        profiles=_Profiles(),
+        provider_egress=_provider_egress(),
+        turn_context_factory=object(),  # type: ignore[arg-type]
+    )
+
+    assert installed.composition.dependencies.citation_inspection is runtime.citation_inspection
+    assert installed.route_ids == {
+        "health.ready",
+        "session.simulated_end",
+        "session.simulated_turn",
+        "citations.inspect_copy_only",
+    }
+
+
+def test_controlled_search_composition_rolls_back_active_canceller_on_adapter_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reachy = _Reachy()
+    clock = FakeClock(datetime(2026, 8, 27, tzinfo=UTC))
+    coordinator = TurnCoordinator(
+        budget=_Budget(),
+        reachy=reachy,
+        clock=clock,
+    )
+    session_manager = RealSessionManager(coordinator)
+    process_lease = object()
+    startup = _Startup(process_lease)
+    reconciler = object()
+    lifecycle = _Lifecycle(reconciler, startup)
+    core = _SearchCore(clock)
+    task1_identity = _SearchTask1Identity(core.sqlcipher_uow_factory)
+    container = ProductionContainer(
+        core=core,  # type: ignore[arg-type]
+        core_process_lease=process_lease,  # type: ignore[arg-type]
+        budget_reconciler=reconciler,  # type: ignore[arg-type]
+        startup_turn_recovery=startup,  # type: ignore[arg-type]
+        budget_lifecycle=lifecycle,  # type: ignore[arg-type]
+        turn_coordinator=coordinator,
+        session_manager=session_manager,
+        task1_identity=task1_identity,  # type: ignore[arg-type]
+        identity_lifecycle=_IdentityLifecycle(task1_identity),  # type: ignore[arg-type]
+        privacy_post_response=_PrivacyRuntime(),  # type: ignore[arg-type]
+    )
+
+    def reject_adapter_registration(
+        self: SearchAdapterRegistry,
+        probe: object,
+        adapter: object,
+    ) -> object:
+        del self, probe, adapter
+        raise RuntimeError("synthetic-search-adapter-registration-failed")
+
+    monkeypatch.setattr(
+        SearchAdapterRegistry,
+        "register_openai",
+        reject_adapter_registration,
+    )
+    with pytest.raises(RuntimeError, match="synthetic-search-adapter-registration-failed"):
+        container.compose_controlled_search(
+            identity=_Identity(uuid4()),
+            profiles=_Profiles(),
+            runtime_provider_identities=_RuntimeProviderIdentities(),
+            openai_client=_OpenAIClient(),
+            citation_head_transport=_HeadTransport(),
+            search_capability_probe=object(),  # type: ignore[arg-type]
+            commitment_root=b"s" * 32,
+            commitment_key_id="search-wire-v1",
+        )
+
+    assert container.controlled_search is None
+    assert (
+        "controlled-openai-search" not in task1_identity.search_active_tasks._cancellers  # noqa: SLF001
+    )
+
+    monkeypatch.undo()
+    runtime = container.compose_controlled_search(
+        identity=_Identity(uuid4()),
+        profiles=_Profiles(),
+        runtime_provider_identities=_RuntimeProviderIdentities(),
+        openai_client=_OpenAIClient(),
+        citation_head_transport=_HeadTransport(),
+        commitment_root=b"s" * 32,
+        commitment_key_id="search-wire-v1",
+    )
+
+    assert container.controlled_search is runtime
+    assert (
+        type(task1_identity.search_active_tasks._cancellers["controlled-openai-search"])  # noqa: SLF001
+        is SearchFirstPassTaskCanceller
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workflow_name", ("linear", "langgraph"))
+async def test_production_container_installs_owned_controlled_search_and_citation_routes(
+    workflow_name: str,
+) -> None:
+    reachy = _Reachy()
+    clock = FakeClock(datetime(2026, 8, 27, tzinfo=UTC))
+    coordinator = TurnCoordinator(
+        budget=_Budget(),
+        reachy=reachy,
+        clock=clock,
+    )
+    session_manager = RealSessionManager(coordinator)
+    process_lease = object()
+    startup = _Startup(process_lease)
+    reconciler = object()
+    lifecycle = _Lifecycle(reconciler, startup)
+    citation_inspection = _CitationInspection()
+    controlled_search = _ControlledSearch()
+    runtime = ControlledSearchProductionRuntime(
+        workflow=controlled_search,
+        citation_inspection=citation_inspection,
+    )
+    container = ProductionContainer(
+        core=_Core(clock),  # type: ignore[arg-type]
+        core_process_lease=process_lease,  # type: ignore[arg-type]
+        budget_reconciler=reconciler,  # type: ignore[arg-type]
+        startup_turn_recovery=startup,  # type: ignore[arg-type]
+        budget_lifecycle=lifecycle,  # type: ignore[arg-type]
+        turn_coordinator=coordinator,
+        session_manager=session_manager,
+        controlled_search=runtime,
+    )
+
+    installed = container.install_simulated_guest_app(
+        ports=_Ports(),
+        completed_audio=_CompletedAudio(),
+        household_id=uuid4(),
+        device_id=uuid4(),
+        loopback_host="127.0.0.1",
+        identity=_Identity(uuid4()),
+        profiles=_Profiles(),
+        provider_egress=_provider_egress(),
+        workflow_name=workflow_name,  # type: ignore[arg-type]
+    )
+
+    selected_engine = (
+        installed.composition.linear_engine
+        if workflow_name == "linear"
+        else installed.composition.langgraph_engine
+    )
+    assert selected_engine is not None
+    assert selected_engine._controlled_search is controlled_search  # noqa: SLF001
+    assert installed.composition.dependencies.citation_inspection is citation_inspection
+    assert installed.route_ids == {
+        "health.ready",
+        "session.simulated_end",
+        "session.simulated_turn",
+        "citations.inspect_copy_only",
+    }
+
+    turn_id = uuid4()
+    transport = httpx.ASGITransport(
+        app=installed.composition.app,
+        client=("127.0.0.1", 42_000),
+    )
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        response = await client.get(
+            f"/citations/cit_000000000000000000000001/inspect?turn_id={turn_id}"
+        )
+
+    assert response.status_code == 200
+    assert citation_inspection.calls == [
+        (
+            "cit_000000000000000000000001",
+            turn_id,
+            installed.composition.dependencies.context_session_id,
+        )
+    ]
 
 
 @pytest.mark.parametrize("provider_egress", (None, SYNTHETIC_NO_PROVIDER_TRANSPORT))
