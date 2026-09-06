@@ -4,7 +4,9 @@ import base64
 import hashlib
 import re
 import secrets
+import threading
 import weakref
+from collections import deque
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -49,7 +51,12 @@ RELEASE_TAG = "v0.1.0-beta.1"
 BOOTSTRAP_CTAP2_RP_ID = "tuntun.bootstrap.local"
 BOOTSTRAP_CTAP2_ORIGIN = "tuntun://bootstrap"
 WEBAUTHN_USER_PRESENT_FLAG = 0x01
+WEBAUTHN_USER_VERIFIED_FLAG = 0x04
+WEBAUTHN_RFU_FLAGS = 0x22
 WEBAUTHN_ATTESTED_CREDENTIAL_DATA_FLAG = 0x40
+WEBAUTHN_EXTENSION_DATA_FLAG = 0x80
+TARGET_LIVE_CHALLENGE_TTL = timedelta(seconds=60)
+MAX_CONSUMED_TARGET_CHALLENGES = 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,10 +108,23 @@ class VerifiedBootstrapPreflight:
 
 
 _ISSUED_BOOTSTRAP_PREFLIGHTS: weakref.WeakSet[VerifiedBootstrapPreflight] = weakref.WeakSet()
+_TARGET_CHALLENGE_LOCK = threading.Lock()
+_ACTIVE_TARGET_CHALLENGES: dict[str, datetime] = {}
+_CONSUMED_TARGET_CHALLENGES: set[str] = set()
+_CONSUMED_TARGET_CHALLENGE_ORDER: deque[str] = deque()
 
 
 def _is_issued_bootstrap_preflight(value: object) -> bool:
     return type(value) is VerifiedBootstrapPreflight and value in _ISSUED_BOOTSTRAP_PREFLIGHTS
+
+
+@dataclass(frozen=True, slots=True)
+class _FreshTargetProofChallenge:
+    challenge: bytes
+    challenge_id: str
+    issued_at: datetime
+    expires_at: datetime
+    binding_sha256: str
 
 
 class ExternalHardwareBootstrapTargetKeySampler:
@@ -113,10 +133,16 @@ class ExternalHardwareBootstrapTargetKeySampler:
         target_signer: object | None = None,
         *,
         target_public_key_der: bytes | None = None,
+        target_credential_id: bytes | None = None,
+        minimum_sign_count: int = 0,
+        require_user_verification: bool = False,
         ctap2_assertion_provider: object | None = None,
     ) -> None:
         self._target_signer = target_signer
         self._target_public_key_der = target_public_key_der
+        self._target_credential_id = target_credential_id
+        self._minimum_sign_count = minimum_sign_count
+        self._require_user_verification = require_user_verification
         self._ctap2_assertion_provider = ctap2_assertion_provider
 
     def sample(self, challenge: bytes) -> TargetKeySample:
@@ -148,7 +174,15 @@ class ExternalHardwareBootstrapTargetKeySampler:
     def _sample_ctap2(self, challenge: bytes) -> TargetKeySample:
         try:
             target_public_key_der = self._target_public_key_der
-            if type(target_public_key_der) is not bytes:
+            target_credential_id = self._target_credential_id
+            if (
+                type(target_public_key_der) is not bytes
+                or type(target_credential_id) is not bytes
+                or not 16 <= len(target_credential_id) <= 1024
+                or type(self._require_user_verification) is not bool
+                or type(self._minimum_sign_count) is not int
+                or not 0 <= self._minimum_sign_count <= 0xFFFFFFFF
+            ):
                 raise RuntimeError
             payload = TARGET_CHALLENGE_DOMAIN + challenge
             expected_client_data_json = _webauthn_client_data_json(payload)
@@ -156,6 +190,8 @@ class ExternalHardwareBootstrapTargetKeySampler:
             assertion = provider.get_assertion(  # type: ignore[union-attr]
                 rp_id=BOOTSTRAP_CTAP2_RP_ID,
                 payload=payload,
+                credential_id=target_credential_id,
+                require_user_verification=self._require_user_verification,
             )
             authenticator_data = getattr(assertion, "authenticator_data", None)
             client_data_json = getattr(assertion, "client_data_json", None)
@@ -165,7 +201,7 @@ class ExternalHardwareBootstrapTargetKeySampler:
                 or type(client_data_json) is not bytes
                 or type(signature) is not bytes
                 or client_data_json != expected_client_data_json
-                or len(authenticator_data) < 37
+                or len(authenticator_data) != 37
                 or not 64 <= len(signature) <= 256
             ):
                 raise RuntimeError
@@ -188,8 +224,14 @@ class ExternalHardwareBootstrapTargetKeySampler:
             flags = authenticator_data[32]
             if (
                 flags & WEBAUTHN_USER_PRESENT_FLAG == 0
+                or flags & WEBAUTHN_RFU_FLAGS != 0
                 or flags & WEBAUTHN_ATTESTED_CREDENTIAL_DATA_FLAG != 0
+                or flags & WEBAUTHN_EXTENSION_DATA_FLAG != 0
+                or (self._require_user_verification and flags & WEBAUTHN_USER_VERIFIED_FLAG == 0)
             ):
+                raise RuntimeError
+            sign_count = int.from_bytes(authenticator_data[33:37], "big")
+            if sign_count <= self._minimum_sign_count:
                 raise RuntimeError
             public = serialization.load_der_public_key(target_public_key_der)
             if not isinstance(public, ec.EllipticCurvePublicKey) or not isinstance(
@@ -250,6 +292,120 @@ def _webauthn_client_data_json(payload: bytes) -> bytes:
             "type": "webauthn.get",
         }
     )
+
+
+def _utc_microsecond_timestamp(value: datetime) -> str:
+    if value.tzinfo is None:
+        raise RuntimeError("trusted bootstrap unavailable")
+    return value.astimezone(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def _remember_consumed_target_challenge(challenge_id: str) -> None:
+    _CONSUMED_TARGET_CHALLENGES.add(challenge_id)
+    _CONSUMED_TARGET_CHALLENGE_ORDER.append(challenge_id)
+    while len(_CONSUMED_TARGET_CHALLENGE_ORDER) > MAX_CONSUMED_TARGET_CHALLENGES:
+        expired = _CONSUMED_TARGET_CHALLENGE_ORDER.popleft()
+        if expired not in _CONSUMED_TARGET_CHALLENGE_ORDER:
+            _CONSUMED_TARGET_CHALLENGES.discard(expired)
+
+
+def _issue_fresh_target_proof_challenge(
+    *,
+    envelope: SignedBootstrapAuthorization,
+    candidate: CandidateContext,
+    owner_trust: BootstrapOwnerTrust,
+    owner_presence: OwnerPresenceReceipt,
+    now: datetime,
+) -> _FreshTargetProofChallenge:
+    try:
+        if now.tzinfo is None:
+            raise RuntimeError
+        issued_at = now.astimezone(UTC)
+        expires_at = issued_at + TARGET_LIVE_CHALLENGE_TTL
+        random_nonce = secrets.token_bytes(32)
+        if len(random_nonce) != 32:
+            raise RuntimeError
+        record = envelope.record
+        target_public_key_sha256 = hashlib.sha256(owner_trust.target_public_key_der).hexdigest()
+        if (
+            record.target_id != owner_trust.target_id
+            or record.target_public_key_sha256 != target_public_key_sha256
+            or envelope.owner_credential_id != owner_trust.owner_credential_id
+            or owner_presence.owner_credential_id != owner_trust.owner_credential_id
+            or owner_presence.target_id != owner_trust.target_id
+            or owner_presence.authorization_record_sha256
+            != hashlib.sha256(canonical_bytes(record)).hexdigest()
+        ):
+            raise RuntimeError
+        binding = canonical_mapping_bytes(
+            {
+                "approval_commitment_sha256": record.approval_commitment_sha256,
+                "authorization_record_sha256": owner_presence.authorization_record_sha256,
+                "candidate_commit": record.candidate_commit,
+                "candidate_manifest_file_sha256": candidate.manifest_file_sha256,
+                "candidate_manifest_sha256": record.candidate_manifest_sha256,
+                "candidate_tree": record.candidate_tree,
+                "issued_at": _utc_microsecond_timestamp(issued_at),
+                "one_use_nonce": record.one_use_nonce,
+                "owner_credential_id": owner_trust.owner_credential_id,
+                "owner_presence_receipt_sha256": owner_presence.receipt_body_sha256,
+                "preflight_runtime_manifest_sha256": record.preflight_runtime_manifest_sha256,
+                "preflight_runtime_tar_sha256": record.preflight_runtime_tar_sha256,
+                "purpose": "phase1.household-core.bootstrap.target-live-proof.v1",
+                "random_nonce_b64": base64.b64encode(random_nonce).decode("ascii"),
+                "schema_version": "tuntun.bootstrap-target-live-challenge.v1",
+                "source_policy_sha256": record.source_policy_sha256,
+                "target_id": owner_trust.target_id,
+                "target_public_key_sha256": target_public_key_sha256,
+                "valid_until": _utc_microsecond_timestamp(expires_at),
+            }
+        )
+        challenge = hashlib.sha256(TARGET_CHALLENGE_DOMAIN + binding).digest()
+        challenge_id = hashlib.sha256(challenge).hexdigest()
+        with _TARGET_CHALLENGE_LOCK:
+            if (
+                challenge_id in _ACTIVE_TARGET_CHALLENGES
+                or challenge_id in _CONSUMED_TARGET_CHALLENGES
+            ):
+                raise RuntimeError
+            _ACTIVE_TARGET_CHALLENGES[challenge_id] = expires_at
+        return _FreshTargetProofChallenge(
+            challenge=challenge,
+            challenge_id=challenge_id,
+            issued_at=issued_at,
+            expires_at=expires_at,
+            binding_sha256=hashlib.sha256(binding).hexdigest(),
+        )
+    except Exception:
+        raise RuntimeError("trusted bootstrap unavailable") from None
+
+
+def _discard_fresh_target_proof_challenge(challenge: _FreshTargetProofChallenge) -> None:
+    with _TARGET_CHALLENGE_LOCK:
+        _ACTIVE_TARGET_CHALLENGES.pop(challenge.challenge_id, None)
+
+
+def _consume_fresh_target_proof_challenge(
+    challenge: _FreshTargetProofChallenge,
+    *,
+    now: datetime,
+) -> None:
+    try:
+        if now.tzinfo is None:
+            raise RuntimeError
+        observed_at = now.astimezone(UTC)
+        with _TARGET_CHALLENGE_LOCK:
+            expires_at = _ACTIVE_TARGET_CHALLENGES.get(challenge.challenge_id)
+            if expires_at is None or challenge.challenge_id in _CONSUMED_TARGET_CHALLENGES:
+                raise RuntimeError
+            if observed_at >= expires_at:
+                _ACTIVE_TARGET_CHALLENGES.pop(challenge.challenge_id, None)
+                _remember_consumed_target_challenge(challenge.challenge_id)
+                raise RuntimeError
+            _ACTIVE_TARGET_CHALLENGES.pop(challenge.challenge_id, None)
+            _remember_consumed_target_challenge(challenge.challenge_id)
+    except Exception:
+        raise RuntimeError("trusted bootstrap unavailable") from None
 
 
 def _is_digest(value: object) -> bool:
@@ -512,21 +668,31 @@ def _verify_external_target_key_sample(
     *,
     sampler: ExternalHardwareBootstrapTargetKeySampler,
     owner_presence: OwnerPresenceReceipt,
+    fresh_challenge: _FreshTargetProofChallenge,
+    now: datetime,
 ) -> None:
+    consumed = False
     try:
-        sample = sampler.sample(owner_presence.target_proof_challenge)
+        if owner_presence.target_proof_verified is not True:
+            raise RuntimeError
+        sample = sampler.sample(fresh_challenge.challenge)
         if (
             type(sample) is not TargetKeySample
             or sample.proof_verified is not True
-            or sample.challenge != owner_presence.target_proof_challenge
+            or sample.challenge != fresh_challenge.challenge
             or not secrets.compare_digest(
                 sample.public_key_der,
                 owner_presence.target_public_key_der,
             )
         ):
             raise RuntimeError
+        _consume_fresh_target_proof_challenge(fresh_challenge, now=now)
+        consumed = True
     except Exception:
         raise RuntimeError("trusted bootstrap unavailable") from None
+    finally:
+        if not consumed:
+            _discard_fresh_target_proof_challenge(fresh_challenge)
 
 
 @contextmanager
@@ -726,9 +892,18 @@ def production_clean_bootstrap_preflight(
         expected_receipt_sha256=envelope.owner_presence_receipt_sha256,
         now=now,
     )
+    fresh_target_challenge = _issue_fresh_target_proof_challenge(
+        envelope=envelope,
+        candidate=candidate,
+        owner_trust=owner_trust,
+        owner_presence=owner_presence,
+        now=now,
+    )
     _verify_external_target_key_sample(
         sampler=bound_target_sampler,
         owner_presence=owner_presence,
+        fresh_challenge=fresh_target_challenge,
+        now=secure_utc_now(),
     )
     verifier = BootstrapAuthorizationVerifier(
         envelope=envelope,

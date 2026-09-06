@@ -338,8 +338,8 @@ def test_every_registered_contract_model_is_strict_closed_and_frozen() -> None:
 def test_root_exports_registry_and_public_type_families_are_exact() -> None:
     exports = tuntun_contracts.__all__
     assert type(exports) is tuple
-    assert len(exports) == len(set(exports)) == 148
-    assert len(registered_contract_models()) == 104
+    assert len(exports) == len(set(exports)) == 161
+    assert len(registered_contract_models()) == 117
 
     enum_names = {
         name
@@ -424,6 +424,28 @@ def test_root_exports_registry_and_public_type_families_are_exact() -> None:
         isinstance(getattr(tuntun_contracts, name), type)
         and issubclass(getattr(tuntun_contracts, name), ContractModel)
         for name in expected_task12_exports
+    )
+
+    expected_release_preflight_exports = {
+        "BootstrapAuthorizationRecord",
+        "DarwinTrustedExecutionClosure",
+        "DarwinTrustedSystemExecutableDigests",
+        "LinkedLibraryRecordV1",
+        "LinuxTrustedExecutionClosure",
+        "LinuxTrustedSystemExecutableDigests",
+        "NativeModuleRecordV1",
+        "PreflightRuntimeManifestV1",
+        "PreflightSourcePolicyV1",
+        "RuntimeFileV1",
+        "SignedBootstrapAuthorization",
+        "SignedTrustedHostAuthorityRecord",
+        "TrustedHostAuthorityRecord",
+    }
+    assert expected_release_preflight_exports <= set(exports)
+    assert all(
+        isinstance(getattr(tuntun_contracts, name), type)
+        and issubclass(getattr(tuntun_contracts, name), ContractModel)
+        for name in expected_release_preflight_exports
     )
 
 

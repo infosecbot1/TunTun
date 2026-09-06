@@ -5,9 +5,12 @@ import hashlib
 import io
 import json
 import os
+import signal
+import socket
 import subprocess
 import sys
 import tarfile
+import time
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -182,8 +185,7 @@ def _mutate_signed_release_manifest(raw: bytes, mutation: str) -> bytes:
         value["release_public_key_b64"] = base64.b64encode(wrong_public).decode("ascii")
         value["signature_b64"] = base64.b64encode(
             wrong_private.sign(
-                RELEASE_MANIFEST_SIGNATURE_DOMAIN
-                + canonical_mapping_bytes(value["payload"])
+                RELEASE_MANIFEST_SIGNATURE_DOMAIN + canonical_mapping_bytes(value["payload"])
             )
         ).decode("ascii")
     else:
@@ -305,6 +307,9 @@ def _external_bootstrap_owner_fixture(
             if mutation == "wrong_target_key"
             else target_public_der
         ),
+        target_credential_id=b"synthetic-ctap2-credential",
+        minimum_sign_count=0,
+        require_user_verification=False,
         valid_from=now - timedelta(days=2) if mutation == "stale" else now - timedelta(minutes=1),
         valid_until=now - timedelta(days=1) if mutation == "stale" else now + timedelta(minutes=10),
     )
@@ -354,6 +359,53 @@ def _external_bootstrap_owner_fixture(
     return owner_trust, ExternalTargetContainer(), target_private
 
 
+def _write_external_owner_credential(
+    path: Path,
+    owner_trust: bootstrap_preflight.BootstrapOwnerTrust,
+    *,
+    now: datetime,
+    mutation: str | None = None,
+) -> None:
+    target_public_der = owner_trust.target_public_key_der
+    if mutation == "wrong_target_key":
+        target_public_der = (
+            ec.generate_private_key(ec.SECP256R1())
+            .public_key()
+            .public_bytes(
+                serialization.Encoding.DER,
+                serialization.PublicFormat.SubjectPublicKeyInfo,
+            )
+        )
+    value = {
+        "schema_version": "tuntun.bootstrap.external-owner-credential.v1",
+        "owner_credential_id": (
+            "owner:external:v2"
+            if mutation == "wrong_owner_credential"
+            else owner_trust.owner_credential_id
+        ),
+        "target_id": owner_trust.target_id,
+        "owner_public_key_b64": base64.b64encode(
+            b"x" * 32 if mutation == "wrong_owner_key" else owner_trust.owner_public_key_raw
+        ).decode("ascii"),
+        "target_public_key_der_b64": base64.b64encode(target_public_der).decode("ascii"),
+        "target_credential_id_b64": base64.b64encode(b"synthetic-ctap2-credential").decode("ascii"),
+        "minimum_sign_count": 0,
+        "require_user_verification": False,
+        "valid_from": (
+            now - timedelta(days=2) if mutation == "stale" else now - timedelta(minutes=1)
+        )
+        .isoformat(timespec="microseconds")
+        .replace("+00:00", "Z"),
+        "valid_until": (
+            now - timedelta(days=1) if mutation == "stale" else now + timedelta(minutes=10)
+        )
+        .isoformat(timespec="microseconds")
+        .replace("+00:00", "Z"),
+    }
+    path.write_bytes(canonical_mapping_bytes(value))
+    path.chmod(0o600)
+
+
 def test_production_external_owner_authority_rejects_injected_target_sampler_container() -> None:
     _owner_trust, container, _target_private = _external_bootstrap_owner_fixture()
     now = datetime(2026, 9, 5, 12, 0, tzinfo=UTC)
@@ -378,6 +430,111 @@ def test_production_external_owner_authority_rejects_keychain_target_private_key
         )
 
 
+def test_native_ctap2_external_owner_authority_rejects_unenrolled_owner_trust() -> None:
+    owner_trust, _container, _target_private = _external_bootstrap_owner_fixture()
+    read_fd, write_fd = os.pipe()
+    os.close(write_fd)
+    try:
+        authority = native_bootstrap.open_production_external_owner_authority(
+            native_bootstrap_context_fd=read_fd,
+        )
+        with pytest.raises(RuntimeError, match="^trusted bootstrap unavailable$"):
+            authority.open_bound_credential(owner_trust)  # type: ignore[attr-defined]
+    finally:
+        os.close(read_fd)
+
+
+def test_native_ctap2_external_owner_authority_accepts_enrolled_owner_trust(
+    tmp_path: Path,
+) -> None:
+    owner_trust, _container, _target_private = _external_bootstrap_owner_fixture()
+    now = datetime(2026, 9, 5, 12, 0, tzinfo=UTC)
+    credential_path = tmp_path / "bootstrap-owner-credential-v1.json"
+    _write_external_owner_credential(credential_path, owner_trust, now=now)
+    read_fd, write_fd = os.pipe()
+    os.close(write_fd)
+    credential_fd = os.open(credential_path, os.O_RDONLY)
+    try:
+        authority = native_bootstrap.open_production_external_owner_authority(
+            native_bootstrap_context_fd=read_fd,
+            enrolled_owner_credential_fd=credential_fd,
+            now=lambda: now,
+        )
+        sampler = authority.open_bound_credential(owner_trust)  # type: ignore[attr-defined]
+    finally:
+        os.close(read_fd)
+        os.close(credential_fd)
+
+    assert type(sampler) is bootstrap_preflight.ExternalHardwareBootstrapTargetKeySampler
+
+
+def test_reap_native_ctap2_proxy_reaps_crashed_child() -> None:
+    child = os.fork()
+    if child == 0:
+        os._exit(42)
+
+    time.sleep(0.05)
+    native_bootstrap.reap_native_ctap2_proxy(child)
+
+    with pytest.raises(ChildProcessError):
+        os.waitpid(child, os.WNOHANG)
+
+
+def test_reap_native_ctap2_proxy_kills_hung_child() -> None:
+    child = os.fork()
+    if child == 0:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        time.sleep(30)
+        os._exit(0)
+
+    try:
+        native_bootstrap.reap_native_ctap2_proxy(child)
+        with pytest.raises(ChildProcessError):
+            os.waitpid(child, os.WNOHANG)
+        with pytest.raises(ProcessLookupError):
+            os.kill(child, 0)
+    finally:
+        with suppress(ProcessLookupError):
+            os.kill(child, signal.SIGKILL)
+        with suppress(ChildProcessError):
+            os.waitpid(child, 0)
+
+
+def test_ctap2_hid_transport_rejects_payload_above_physical_frame_limit() -> None:
+    transport = native_bootstrap._CTAP2HIDTransport(-1)  # noqa: SLF001
+
+    with pytest.raises(RuntimeError, match="^trusted bootstrap unavailable$"):
+        transport._call(  # noqa: SLF001
+            native_bootstrap.CTAP2_HID_COMMAND_CBOR,
+            b"x" * (native_bootstrap.MAX_EXTERNAL_CREDENTIAL_FRAME_BYTES + 1),
+            cid=b"\x01\x02\x03\x04",
+        )
+
+
+def test_ctap2_hid_transport_rejects_bad_continuation_sequence() -> None:
+    client, server = socket.socketpair()
+    cid = b"\x01\x02\x03\x04"
+    transport = native_bootstrap._CTAP2HIDTransport(client.fileno(), cid)  # noqa: SLF001
+    try:
+        first = bytearray(cid)
+        first.append(0x80 | native_bootstrap.CTAP2_HID_COMMAND_CBOR)
+        first.extend((58).to_bytes(2, "big"))
+        first.extend(b"a" * 57)
+        first.extend(b"\x00" * (native_bootstrap.CTAP2_HID_PACKET_BYTES - len(first)))
+        continuation = bytearray(cid)
+        continuation.append(1)
+        continuation.extend(b"b")
+        continuation.extend(b"\x00" * (native_bootstrap.CTAP2_HID_PACKET_BYTES - len(continuation)))
+        server.sendall(bytes(first))
+        server.sendall(bytes(continuation))
+
+        with pytest.raises(RuntimeError, match="^trusted bootstrap unavailable$"):
+            transport._receive(native_bootstrap.CTAP2_HID_COMMAND_CBOR, cid=cid)  # noqa: SLF001
+    finally:
+        client.close()
+        server.close()
+
+
 @pytest.mark.parametrize(
     "mutation",
     (
@@ -389,18 +546,35 @@ def test_production_external_owner_authority_rejects_keychain_target_private_key
     ),
 )
 def test_production_external_owner_authority_rejects_absent_stale_or_substituted_record(
+    tmp_path: Path,
     mutation: str,
 ) -> None:
-    _owner_trust, container, _target_private = _external_bootstrap_owner_fixture(
-        mutation=mutation,
-    )
+    owner_trust, _container, _target_private = _external_bootstrap_owner_fixture()
     now = datetime(2026, 9, 5, 12, 0, tzinfo=UTC)
-
-    with pytest.raises(RuntimeError, match="^trusted bootstrap unavailable$"):
-        native_bootstrap.open_production_external_owner_authority(
-            container=container,
+    read_fd, write_fd = os.pipe()
+    os.close(write_fd)
+    credential_fd: int | None = None
+    try:
+        if mutation != "missing_credential":
+            credential_path = tmp_path / "bootstrap-owner-credential-v1.json"
+            _write_external_owner_credential(
+                credential_path,
+                owner_trust,
+                now=now,
+                mutation=mutation,
+            )
+            credential_fd = os.open(credential_path, os.O_RDONLY)
+        authority = native_bootstrap.open_production_external_owner_authority(
+            native_bootstrap_context_fd=read_fd,
+            enrolled_owner_credential_fd=credential_fd,
             now=lambda: now,
         )
+        with pytest.raises(RuntimeError, match="^trusted bootstrap unavailable$"):
+            authority.open_bound_credential(owner_trust)  # type: ignore[attr-defined]
+    finally:
+        os.close(read_fd)
+        if credential_fd is not None:
+            os.close(credential_fd)
 
 
 def _compile_native_preflight_bootstrap(
@@ -413,9 +587,7 @@ def _compile_native_preflight_bootstrap(
     output.parent.mkdir(parents=True, exist_ok=True)
     static_libcrypto = _static_libcrypto_path()
     darwin_frameworks = (
-        ("-framework", "CoreFoundation", "-framework", "IOKit")
-        if sys.platform == "darwin"
-        else ()
+        ("-framework", "CoreFoundation", "-framework", "IOKit") if sys.platform == "darwin" else ()
     )
     cflags = (
         ("-DTUNTUN_NATIVE_BOOTSTRAP_TEST_ALLOW_UNPRIVILEGED_MATERIALIZATION=1",)
@@ -501,9 +673,7 @@ def _compile_native_timestamp_harness(tmp_path: Path) -> Path:
     )
     output = tmp_path / "timestamp-harness"
     darwin_frameworks = (
-        ("-framework", "CoreFoundation", "-framework", "IOKit")
-        if sys.platform == "darwin"
-        else ()
+        ("-framework", "CoreFoundation", "-framework", "IOKit") if sys.platform == "darwin" else ()
     )
     subprocess.run(
         (
@@ -1096,9 +1266,10 @@ def test_candidate_manifest_rejects_release_signature_or_key_substitution(
 def test_release_manifest_test_signer_is_not_the_production_pin() -> None:
     python_source = Path(native_bootstrap.__file__).read_text()
     assert RELEASE_MANIFEST_TEST_PUBLIC_KEY_SHA256 not in python_source
-    assert RELEASE_MANIFEST_TEST_PUBLIC_KEY_SHA256 not in Path(
-        "native/preflight-bootstrap/main.c"
-    ).read_text()
+    assert (
+        RELEASE_MANIFEST_TEST_PUBLIC_KEY_SHA256
+        not in Path("native/preflight-bootstrap/main.c").read_text()
+    )
 
 
 def test_native_bootstrap_source_has_descriptor_handoff_path() -> None:
@@ -1109,9 +1280,12 @@ def test_native_bootstrap_source_has_descriptor_handoff_path() -> None:
         "O_NOFOLLOW",
         "release-manifest.json",
         "--native-bootstrap-context-fd",
+        "--native-bootstrap-ctap2-proxy-pid",
+        "--enrolled-owner-credential-fd",
         "--native-launcher",
         "--native-launcher-fd",
         "preflight-runtime",
+        "TUNTUN_OWNER_CREDENTIAL_RELATIVE_PATH",
         "execve",
         "-I",
         "-S",
@@ -1758,9 +1932,18 @@ def test_native_bootstrap_source_contains_darwin_ctap2_handoff_boundary() -> Non
 
     assert "IOHIDManagerCreate" in source
     assert "IOHIDDeviceSetReport" in source
-    assert "IOHIDDeviceGetReport" in source
+    assert "IOHIDDeviceRegisterInputReportCallback" in source
+    assert "IOHIDDeviceScheduleWithRunLoop" in source
+    assert "CFRunLoopRunInMode" in source
+    assert "CFRetain" in source
+    assert "IOHIDDeviceGetReport" not in source
+    assert "report_length == TUNTUN_CTAP2_HID_PACKET_BYTES + 1" in source
+    assert "report[0] == 0" in source
     assert "TUNTUN_FIDO_USAGE_PAGE 0xF1D0" in source
     assert "socketpair(AF_UNIX, SOCK_STREAM" in source
+    assert "tuntun_close_all_except(endpoints[1])" in source
+    assert "tuntun_terminate_ctap2_proxy_bounded(child)" in source
+    assert "waitpid(child, NULL, 0)" not in source
     assert "TUNTUN_EXTERNAL_TARGET_CREDENTIAL_SOCKET_PATH" not in source
 
 

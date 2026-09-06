@@ -26,7 +26,7 @@ from tuntun_contracts.host_approval import (
     DarwinTrustedExecutionClosure,
     DarwinTrustedSystemExecutableDigests,
 )
-from tuntun_core.deploy import native_bootstrap, native_bootstrap_cli
+from tuntun_core.deploy import bootstrap_preflight, native_bootstrap, native_bootstrap_cli
 from tuntun_core.deploy.bootstrap_preflight import (
     TARGET_CHALLENGE_DOMAIN,
     VerifiedBootstrapApproval,
@@ -48,9 +48,7 @@ RELEASE_MANIFEST_TEST_PUBLIC_KEY_RAW = RELEASE_MANIFEST_TEST_PRIVATE_KEY.public_
     encoding=serialization.Encoding.Raw,
     format=serialization.PublicFormat.Raw,
 )
-RELEASE_MANIFEST_TEST_PUBLIC_KEY_SHA256 = sha256(
-    RELEASE_MANIFEST_TEST_PUBLIC_KEY_RAW
-).hexdigest()
+RELEASE_MANIFEST_TEST_PUBLIC_KEY_SHA256 = sha256(RELEASE_MANIFEST_TEST_PUBLIC_KEY_RAW).hexdigest()
 RELEASE_MANIFEST_SIGNATURE_DOMAIN = b"tuntun:release-candidate-manifest:v1\0"
 RELEASE_MANIFEST_KEY_ID = "tuntun.release-manifest.signer.v1"
 
@@ -74,10 +72,12 @@ class BootstrapKit(TypedDict):
     authorization: Path
     owner_trust: Path
     presence: Path
+    enrolled_owner_credential: Path
     nonce: str
     owner_credential_id: str
     owner_public_key_raw: bytes
     target_public_key_der: bytes
+    target_credential_id: bytes
     target_signer: SyntheticTargetSigner
 
 
@@ -106,10 +106,22 @@ class SyntheticCTAP2HIDAuthenticator:
         self,
         *,
         target_signer: SyntheticTargetSigner,
+        target_credential_id: bytes = b"synthetic-ctap2-credential",
         user_present: bool = True,
+        user_verified: bool = False,
+        sign_count: int = 1,
+        extra_authenticator_flags: int = 0,
+        ctap2_capabilities: int = native_bootstrap.CTAP2_HID_CAPABILITY_CBOR,
+        replay_client_data_hash: bytes | None = None,
     ) -> None:
         self._target_signer = target_signer
+        self._target_credential_id = target_credential_id
         self._user_present = user_present
+        self._user_verified = user_verified
+        self._sign_count = sign_count
+        self._extra_authenticator_flags = extra_authenticator_flags
+        self._ctap2_capabilities = ctap2_capabilities
+        self._replay_client_data_hash = replay_client_data_hash
         self._client: socket.socket | None = None
         self._server: socket.socket | None = None
         self._cid = b"\x12\x34\x56\x78"
@@ -209,18 +221,24 @@ class SyntheticCTAP2HIDAuthenticator:
             request.get(1) != native_bootstrap.BOOTSTRAP_CTAP2_RP_ID
             or type(client_data_hash) is not bytes
             or len(client_data_hash) != 32
+            or request.get(3) != ({"id": self._target_credential_id, "type": "public-key"},)
         ):
             raise RuntimeError("unexpected CTAP2 assertion request")
-        flags = native_bootstrap.WEBAUTHN_USER_PRESENT_FLAG if self._user_present else 0
+        flags = self._extra_authenticator_flags
+        if self._user_present:
+            flags |= native_bootstrap.WEBAUTHN_USER_PRESENT_FLAG
+        if self._user_verified:
+            flags |= native_bootstrap.WEBAUTHN_USER_VERIFIED_FLAG
         authenticator_data = (
             sha256(native_bootstrap.BOOTSTRAP_CTAP2_RP_ID.encode()).digest()
             + bytes((flags,))
-            + (1).to_bytes(4, "big")
+            + self._sign_count.to_bytes(4, "big")
         )
-        signature = self._target_signer.sign(authenticator_data + client_data_hash)
+        signed_client_data_hash = self._replay_client_data_hash or client_data_hash
+        signature = self._target_signer.sign(authenticator_data + signed_client_data_hash)
         return bytes((native_bootstrap.CTAP2_STATUS_SUCCESS,)) + native_bootstrap._cbor_encode(
             {
-                1: {"id": b"synthetic-ctap2-credential", "type": "public-key"},
+                1: {"id": self._target_credential_id, "type": "public-key"},
                 2: authenticator_data,
                 3: signature,
             }
@@ -243,7 +261,10 @@ class SyntheticCTAP2HIDAuthenticator:
                     self._write_hid_message(
                         cid=cid,
                         command=native_bootstrap.CTAP2_HID_COMMAND_INIT,
-                        payload=payload + self._cid + b"\x02\x00\x00\x00\x04",
+                        payload=payload
+                        + self._cid
+                        + b"\x02\x00\x00\x00"
+                        + bytes((self._ctap2_capabilities,)),
                     )
                 elif command == native_bootstrap.CTAP2_HID_COMMAND_CBOR:
                     self._write_hid_message(
@@ -271,9 +292,9 @@ def _signed_release_manifest_bytes(payload: dict[str, object]) -> bytes:
         {
             "payload": payload,
             "release_key_id": RELEASE_MANIFEST_KEY_ID,
-            "release_public_key_b64": base64.b64encode(
-                RELEASE_MANIFEST_TEST_PUBLIC_KEY_RAW
-            ).decode("ascii"),
+            "release_public_key_b64": base64.b64encode(RELEASE_MANIFEST_TEST_PUBLIC_KEY_RAW).decode(
+                "ascii"
+            ),
             "signature_b64": base64.b64encode(signature).decode("ascii"),
         }
     )
@@ -295,6 +316,39 @@ def _write_json(path: Path, value: object) -> None:
     else:
         path.write_text(json.dumps(value, sort_keys=True) + "\n")
     path.chmod(0o600)
+
+
+def _write_enrolled_owner_credential(
+    path: Path,
+    kit: BootstrapKit,
+    *,
+    minimum_sign_count: int = 0,
+    require_user_verification: bool = False,
+) -> None:
+    enrolled_now = datetime.now(UTC)
+    _write_json(
+        path,
+        {
+            "schema_version": "tuntun.bootstrap.external-owner-credential.v1",
+            "owner_credential_id": kit["owner_credential_id"],
+            "target_id": "target:opaque-01",
+            "owner_public_key_b64": base64.b64encode(kit["owner_public_key_raw"]).decode("ascii"),
+            "target_public_key_der_b64": base64.b64encode(kit["target_public_key_der"]).decode(
+                "ascii"
+            ),
+            "target_credential_id_b64": base64.b64encode(kit["target_credential_id"]).decode(
+                "ascii"
+            ),
+            "minimum_sign_count": minimum_sign_count,
+            "require_user_verification": require_user_verification,
+            "valid_from": (enrolled_now - timedelta(minutes=1))
+            .isoformat(timespec="microseconds")
+            .replace("+00:00", "Z"),
+            "valid_until": (enrolled_now + timedelta(days=30))
+            .isoformat(timespec="microseconds")
+            .replace("+00:00", "Z"),
+        },
+    )
 
 
 def _target_proof_signing_bytes(
@@ -326,10 +380,11 @@ def _kit(tmp_path: Path, *, mutation: str | None = None) -> BootstrapKit:
     target_private = ec.generate_private_key(ec.SECP256R1())
     target_signer = SyntheticTargetSigner(target_private)
     target_public_der = target_signer.public_key_der()
+    target_credential_id = b"synthetic-ctap2-credential"
     runtime_manifest_sha256 = "0" * 64 if mutation == "fabricated_zero_closure" else "d" * 64
     runtime_tar_sha256 = "0" * 64 if mutation == "fabricated_zero_closure" else "e" * 64
     candidate = tmp_path / "candidate"
-    candidate.mkdir()
+    candidate.mkdir(parents=True)
     native_launcher = candidate / "native/preflight-bootstrap/preflight-bootstrap"
     native_launcher.parent.mkdir(parents=True)
     native_launcher.write_bytes(b"native launcher\n")
@@ -489,6 +544,27 @@ def _kit(tmp_path: Path, *, mutation: str | None = None) -> BootstrapKit:
             "target_public_key_der_b64": base64.b64encode(target_public_der).decode("ascii"),
         },
     )
+    enrolled_owner_credential = tmp_path / "enrolled/bootstrap-owner-credential-v1.json"
+    enrolled_now = datetime.now(UTC)
+    _write_json(
+        enrolled_owner_credential,
+        {
+            "schema_version": "tuntun.bootstrap.external-owner-credential.v1",
+            "owner_credential_id": "owner:external:v1",
+            "target_id": "target:opaque-01",
+            "owner_public_key_b64": base64.b64encode(owner_public).decode("ascii"),
+            "target_public_key_der_b64": base64.b64encode(target_public_der).decode("ascii"),
+            "target_credential_id_b64": base64.b64encode(target_credential_id).decode("ascii"),
+            "minimum_sign_count": 0,
+            "require_user_verification": False,
+            "valid_from": (enrolled_now - timedelta(minutes=1))
+            .isoformat(timespec="microseconds")
+            .replace("+00:00", "Z"),
+            "valid_until": (enrolled_now + timedelta(days=30))
+            .isoformat(timespec="microseconds")
+            .replace("+00:00", "Z"),
+        },
+    )
     presence_signature = owner_private.sign(
         b"tuntun:bootstrap-owner-presence:v1\0" + canonical_mapping_bytes(unsigned_presence)
     )
@@ -505,10 +581,12 @@ def _kit(tmp_path: Path, *, mutation: str | None = None) -> BootstrapKit:
         "authorization": authorization_path,
         "owner_trust": owner_trust_path,
         "presence": presence_path,
+        "enrolled_owner_credential": enrolled_owner_credential,
         "nonce": "nonce:synthetic-bootstrap-01",
         "owner_credential_id": "owner:external:v1",
         "owner_public_key_raw": owner_public,
         "target_public_key_der": target_public_der,
+        "target_credential_id": target_credential_id,
         "target_signer": target_signer,
     }
 
@@ -550,6 +628,7 @@ def _run_registered_native_handoff(
     context_fd: int,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    enrolled_owner_credential: Path | None = None,
 ) -> tuple[int | str | None, dict[str, object]]:
     native_launcher = kit["candidate"] / "native/preflight-bootstrap/preflight-bootstrap"
     runtime_root = home.parent / "runtime"
@@ -567,6 +646,7 @@ def _run_registered_native_handoff(
         os.open(kit["authorization"], os.O_RDONLY),
         os.open(kit["owner_trust"], os.O_RDONLY),
         os.open(kit["presence"], os.O_RDONLY),
+        os.open(enrolled_owner_credential or kit["enrolled_owner_credential"], os.O_RDONLY),
         os.open(runtime_root, os.O_RDONLY),
         os.open(runtime_manifest, os.O_RDONLY),
         os.open(source_policy, os.O_RDONLY),
@@ -613,18 +693,20 @@ def _run_registered_native_handoff(
                 os.fspath(kit["presence"]),
                 "--owner-presence-fd",
                 str(opened[4]),
+                "--enrolled-owner-credential-fd",
+                str(opened[5]),
                 "--runtime-root",
                 os.fspath(runtime_root),
                 "--runtime-root-fd",
-                str(opened[5]),
+                str(opened[6]),
                 "--runtime-manifest",
                 os.fspath(runtime_manifest),
                 "--runtime-manifest-fd",
-                str(opened[6]),
-                "--source-policy-fd",
                 str(opened[7]),
-                "--runtime-python-fd",
+                "--source-policy-fd",
                 str(opened[8]),
+                "--runtime-python-fd",
+                str(opened[9]),
                 "--home",
                 os.fspath(home),
             ],
@@ -668,10 +750,258 @@ def test_registered_native_handoff_opens_default_external_target_credential(
     request = authenticator.requests[0]
     assert request[1] == native_bootstrap.BOOTSTRAP_CTAP2_RP_ID
     assert request[5] == {"up": True}
+    reused_receipt_challenge_hash = sha256(
+        native_bootstrap._webauthn_client_data_json(
+            TARGET_CHALLENGE_DOMAIN + b"target-proof-challenge-000000001"
+        )
+    ).digest()
+    assert request[2] != reused_receipt_challenge_hash
     for request in authenticator.requests:
         raw_request = repr(request)
         assert "private" not in raw_request.lower()
         assert "keychain" not in raw_request.lower()
+
+
+def test_registered_native_handoff_rejects_forged_kit_not_enrolled_owner_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    enrolled = _kit(tmp_path / "enrolled")
+    forged = _kit(tmp_path / "forged")
+    home = tmp_path / "home"
+    home.mkdir()
+
+    with SyntheticCTAP2HIDAuthenticator(target_signer=forged["target_signer"]) as authenticator:
+        exit_code, report = _run_registered_native_handoff(
+            kit=forged,
+            home=home,
+            context_fd=authenticator.client_fd,
+            enrolled_owner_credential=enrolled["enrolled_owner_credential"],
+            monkeypatch=monkeypatch,
+            capsys=capsys,
+        )
+
+    assert exit_code == 78
+    assert report["ok"] is False
+    assert report["checks"][0]["reason"] == "trusted_bootstrap_unavailable"
+    assert authenticator.requests == []
+
+
+def test_registered_native_handoff_rejects_replayed_target_assertion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    kit = _kit(tmp_path)
+    home = tmp_path / "home"
+    home.mkdir()
+    stale_client_data_hash = sha256(
+        native_bootstrap._webauthn_client_data_json(
+            TARGET_CHALLENGE_DOMAIN + b"target-proof-challenge-000000001"
+        )
+    ).digest()
+
+    with SyntheticCTAP2HIDAuthenticator(
+        target_signer=kit["target_signer"],
+        replay_client_data_hash=stale_client_data_hash,
+    ) as authenticator:
+        exit_code, report = _run_registered_native_handoff(
+            kit=kit,
+            home=home,
+            context_fd=authenticator.client_fd,
+            monkeypatch=monkeypatch,
+            capsys=capsys,
+        )
+
+    assert exit_code == 78
+    assert report["ok"] is False
+    assert report["checks"][0]["reason"] == "trusted_bootstrap_unavailable"
+    assert len(authenticator.requests) == 1
+    assert authenticator.requests[0][2] != stale_client_data_hash
+
+
+def test_fresh_target_challenge_is_one_use_and_replay_denied(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    kit = _kit(tmp_path)
+    envelope = bootstrap_preflight.BootstrapAuthorizationVerifier.load_envelope_bytes(
+        kit["authorization"].read_bytes()
+    )
+    owner_trust = bootstrap_preflight._load_owner_trust_bytes(  # noqa: SLF001
+        kit["owner_trust"].read_bytes(),
+        expected_target_id=envelope.record.target_id,
+    )
+    owner_presence = bootstrap_preflight._load_presence_receipt_bytes(  # noqa: SLF001
+        kit["presence"].read_bytes(),
+        owner_trust=owner_trust,
+        authorization_record_sha256=sha256(canonical_bytes(envelope.record)).hexdigest(),
+        expected_receipt_sha256=envelope.owner_presence_receipt_sha256,
+        now=NOW,
+    )
+    candidate = native_bootstrap.read_candidate_manifest(kit["candidate"])
+    monkeypatch.setattr(bootstrap_preflight.secrets, "token_bytes", lambda size: b"\x42" * size)
+
+    challenge = bootstrap_preflight._issue_fresh_target_proof_challenge(  # noqa: SLF001
+        envelope=envelope,
+        candidate=candidate,
+        owner_trust=owner_trust,
+        owner_presence=owner_presence,
+        now=NOW,
+    )
+    bootstrap_preflight._consume_fresh_target_proof_challenge(challenge, now=NOW)  # noqa: SLF001
+
+    with pytest.raises(RuntimeError, match="^trusted bootstrap unavailable$"):
+        bootstrap_preflight._consume_fresh_target_proof_challenge(challenge, now=NOW)  # noqa: SLF001
+
+    with pytest.raises(RuntimeError, match="^trusted bootstrap unavailable$"):
+        bootstrap_preflight._issue_fresh_target_proof_challenge(  # noqa: SLF001
+            envelope=envelope,
+            candidate=candidate,
+            owner_trust=owner_trust,
+            owner_presence=owner_presence,
+            now=NOW,
+        )
+    monkeypatch.setattr(bootstrap_preflight.secrets, "token_bytes", lambda size: b"\x43" * size)
+    expired_challenge = bootstrap_preflight._issue_fresh_target_proof_challenge(  # noqa: SLF001
+        envelope=envelope,
+        candidate=candidate,
+        owner_trust=owner_trust,
+        owner_presence=owner_presence,
+        now=NOW,
+    )
+
+    with pytest.raises(RuntimeError, match="^trusted bootstrap unavailable$"):
+        bootstrap_preflight._consume_fresh_target_proof_challenge(  # noqa: SLF001
+            expired_challenge,
+            now=NOW + bootstrap_preflight.TARGET_LIVE_CHALLENGE_TTL,
+        )
+
+
+def test_registered_native_handoff_requires_enrolled_uv_policy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    kit = _kit(tmp_path)
+    _write_enrolled_owner_credential(
+        kit["enrolled_owner_credential"],
+        kit,
+        require_user_verification=True,
+    )
+    home = tmp_path / "home"
+    home.mkdir()
+
+    with SyntheticCTAP2HIDAuthenticator(target_signer=kit["target_signer"]) as authenticator:
+        exit_code, report = _run_registered_native_handoff(
+            kit=kit,
+            home=home,
+            context_fd=authenticator.client_fd,
+            monkeypatch=monkeypatch,
+            capsys=capsys,
+        )
+
+    assert exit_code == 78
+    assert report["ok"] is False
+    assert report["checks"][0]["reason"] == "trusted_bootstrap_unavailable"
+    assert len(authenticator.requests) == 1
+    assert authenticator.requests[0][5] == {"up": True, "uv": True}
+
+
+def test_registered_native_handoff_rejects_stale_webauthn_sign_count(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    kit = _kit(tmp_path)
+    _write_enrolled_owner_credential(
+        kit["enrolled_owner_credential"],
+        kit,
+        minimum_sign_count=1,
+    )
+    home = tmp_path / "home"
+    home.mkdir()
+
+    with SyntheticCTAP2HIDAuthenticator(
+        target_signer=kit["target_signer"],
+        sign_count=1,
+    ) as authenticator:
+        exit_code, report = _run_registered_native_handoff(
+            kit=kit,
+            home=home,
+            context_fd=authenticator.client_fd,
+            monkeypatch=monkeypatch,
+            capsys=capsys,
+        )
+
+    assert exit_code == 78
+    assert report["ok"] is False
+    assert report["checks"][0]["reason"] == "trusted_bootstrap_unavailable"
+    assert len(authenticator.requests) == 1
+
+
+@pytest.mark.parametrize(
+    "extra_flags",
+    (
+        native_bootstrap.WEBAUTHN_RFU_FLAGS,
+        native_bootstrap.WEBAUTHN_ATTESTED_CREDENTIAL_DATA_FLAG,
+        native_bootstrap.WEBAUTHN_EXTENSION_DATA_FLAG,
+    ),
+)
+def test_registered_native_handoff_rejects_webauthn_hardening_flags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    extra_flags: int,
+) -> None:
+    kit = _kit(tmp_path)
+    home = tmp_path / "home"
+    home.mkdir()
+
+    with SyntheticCTAP2HIDAuthenticator(
+        target_signer=kit["target_signer"],
+        extra_authenticator_flags=extra_flags,
+    ) as authenticator:
+        exit_code, report = _run_registered_native_handoff(
+            kit=kit,
+            home=home,
+            context_fd=authenticator.client_fd,
+            monkeypatch=monkeypatch,
+            capsys=capsys,
+        )
+
+    assert exit_code == 78
+    assert report["ok"] is False
+    assert report["checks"][0]["reason"] == "trusted_bootstrap_unavailable"
+    assert len(authenticator.requests) == 1
+
+
+def test_registered_native_handoff_requires_ctap2_hid_cbor_capability(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    kit = _kit(tmp_path)
+    home = tmp_path / "home"
+    home.mkdir()
+
+    with SyntheticCTAP2HIDAuthenticator(
+        target_signer=kit["target_signer"],
+        ctap2_capabilities=0x00,
+    ) as authenticator:
+        exit_code, report = _run_registered_native_handoff(
+            kit=kit,
+            home=home,
+            context_fd=authenticator.client_fd,
+            monkeypatch=monkeypatch,
+            capsys=capsys,
+        )
+
+    assert exit_code == 78
+    assert report["ok"] is False
+    assert report["checks"][0]["reason"] == "trusted_bootstrap_unavailable"
+    assert authenticator.requests == []
 
 
 def test_registered_native_handoff_rejects_self_asserted_software_broker_claim(
