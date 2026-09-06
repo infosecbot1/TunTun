@@ -4,6 +4,7 @@ import hmac
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Annotated, Literal, Protocol, Self, cast
+from uuid import UUID
 
 import rfc8785
 from pydantic import AwareDatetime, Field, model_validator
@@ -37,6 +38,7 @@ _EXPECTED_PRICE_ROWS = (
     (256_001, 1_000_000, 1_200_000, 4_800_000),
 )
 _MATERIAL_MAX_BYTES = 65_536
+_OWNER_PASSKEY_PURPOSE = "qwen.owner-passkey-activation.v1"
 
 
 class QwenEvaluationReportReceiptV1(ContractModel):
@@ -60,12 +62,56 @@ class QwenEvaluationReportReceiptV1(ContractModel):
         return self
 
 
+class QwenOwnerPasskeyActivationReceiptV1(ContractModel):
+    schema_version: Literal["tuntun.qwen-owner-passkey-activation.v1"]
+    receipt_id: UUID
+    action_receipt_id: UUID
+    action_name: Literal["provider.configure"]
+    provider: Literal["qwen"]
+    purpose: Literal["cloud_reasoning"]
+    household_id: UUID
+    owner_subject_id: UUID
+    session_id: UUID
+    owner_activation_commitment: Commitment
+    endpoint_authority_commitment: Commitment
+    evaluation_report_commitment: Commitment
+    pricing_schedule_commitment: Commitment
+    workspace_probe_commitment: Commitment
+    fx_record_commitment: Commitment
+    terms_review_version: Annotated[int, Field(ge=1)]
+    terms_reviewed_at: AwareDatetime
+    terms_source_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    issued_at: AwareDatetime
+    expires_at: AwareDatetime
+    consumed_at: AwareDatetime | None
+    receipt_commitment: Commitment
+
+    @model_validator(mode="after")
+    def current_window_is_bounded(self) -> Self:
+        if not self.issued_at < self.expires_at:
+            raise ValueError("qwen_owner_passkey_activation_receipt_invalid")
+        if (
+            self.consumed_at is not None
+            and not self.issued_at <= self.consumed_at < self.expires_at
+        ):
+            raise ValueError("qwen_owner_passkey_activation_receipt_invalid")
+        return self
+
+
 class QwenWorkspaceProbeStore(Protocol):
     def require_current_exact(
         self,
         authority: QwenEndpointAuthorityV1,
         now: datetime,
     ) -> QwenWorkspaceProbeReceiptV1: ...
+
+
+class QwenOwnerPasskeyActivationStore(Protocol):
+    def require_current_exact(
+        self,
+        authority: QwenEndpointAuthorityV1,
+        now: datetime,
+    ) -> QwenOwnerPasskeyActivationReceiptV1: ...
 
 
 class QwenEvaluationReportStore(Protocol):
@@ -337,12 +383,117 @@ class SqlQwenEvaluationReportStore:
         )
 
 
+class SqlQwenOwnerPasskeyActivationReceiptStore:
+    def __init__(self, transaction: UnitOfWorkProtocol, commitment_root: bytes) -> None:
+        if type(commitment_root) is not bytes or len(commitment_root) != 32:
+            raise ValueError("qwen owner passkey commitment root must be 32 bytes")
+        self._transaction = transaction
+        self._root = commitment_root
+
+    def put_current_exact(
+        self,
+        receipt: QwenOwnerPasskeyActivationReceiptV1,
+        now: datetime,
+    ) -> None:
+        if type(receipt) is not QwenOwnerPasskeyActivationReceiptV1:
+            raise TypeError("receipt must be an exact QwenOwnerPasskeyActivationReceiptV1")
+        current = _now_utc(now)
+        self._require_current_receipt(receipt, current)
+        self._require_receipt_commitment(receipt)
+        result = self._transaction.exec_driver_sql(
+            "INSERT INTO runtime_settings(key,value_json,version,updated_at) VALUES(?,?,1,?) "
+            "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,"
+            "version=runtime_settings.version+1,updated_at=excluded.updated_at",
+            (
+                f"provider.qwen.owner-passkey-activation.{receipt.receipt_id}",
+                canonical_bytes(receipt).decode("utf-8"),
+                utc_storage(current),
+            ),
+        )
+        if result.rowcount != 1:
+            raise PermissionError("qwen_owner_passkey_activation_not_current")
+
+    def require_current_exact(
+        self,
+        authority: QwenEndpointAuthorityV1,
+        now: datetime,
+    ) -> QwenOwnerPasskeyActivationReceiptV1:
+        row = self._transaction.exec_driver_sql(
+            "SELECT value_json FROM runtime_settings WHERE key = ?",
+            (f"provider.qwen.owner-passkey-activation.{authority.owner_passkey_receipt_id}",),
+        ).fetchone()
+        if row is None or type(row[0]) is not str:
+            raise PermissionError("qwen_owner_passkey_activation_not_current")
+        try:
+            receipt = parse_contract_json(
+                QwenOwnerPasskeyActivationReceiptV1,
+                row[0].encode("utf-8", errors="strict"),
+                max_bytes=_MATERIAL_MAX_BYTES,
+                require_canonical=True,
+            )
+        except (ContractParseError, UnicodeError, ValueError):
+            raise PermissionError("qwen_owner_passkey_activation_not_current") from None
+        current = _now_utc(now)
+        self._require_current_receipt(receipt, current)
+        self._require_receipt_commitment(receipt)
+        self._require_exact_authority_binding(receipt, authority)
+        return receipt
+
+    @staticmethod
+    def _require_current_receipt(
+        receipt: QwenOwnerPasskeyActivationReceiptV1,
+        now: datetime,
+    ) -> None:
+        if (
+            now < receipt.issued_at.astimezone(UTC)
+            or now >= receipt.expires_at.astimezone(UTC)
+            or receipt.consumed_at is not None
+        ):
+            raise PermissionError("qwen_owner_passkey_activation_not_current")
+
+    def _require_receipt_commitment(self, receipt: QwenOwnerPasskeyActivationReceiptV1) -> None:
+        body = receipt.model_dump(mode="json", exclude={"receipt_commitment"})
+        _verify_mapping_commitment(
+            root=self._root,
+            expected=receipt.receipt_commitment,
+            purpose=_OWNER_PASSKEY_PURPOSE,
+            body=body,
+        )
+
+    @staticmethod
+    def _require_exact_authority_binding(
+        receipt: QwenOwnerPasskeyActivationReceiptV1,
+        authority: QwenEndpointAuthorityV1,
+    ) -> None:
+        pairs = (
+            (receipt.owner_activation_commitment, authority.authority_commitment),
+            (receipt.endpoint_authority_commitment, authority.authority_commitment),
+            (receipt.evaluation_report_commitment, authority.evaluation_report_commitment),
+            (receipt.pricing_schedule_commitment, authority.pricing_schedule_commitment),
+            (receipt.workspace_probe_commitment, authority.workspace_probe_commitment),
+            (receipt.fx_record_commitment, authority.fx_record_commitment),
+        )
+        if (
+            receipt.receipt_id != authority.owner_passkey_receipt_id
+            or receipt.action_name != "provider.configure"
+            or receipt.provider != "qwen"
+            or receipt.purpose != "cloud_reasoning"
+            or receipt.terms_review_version != authority.terms_review_version
+            or receipt.terms_reviewed_at != authority.terms_reviewed_at
+            or receipt.terms_source_sha256 != authority.terms_source_sha256
+            or receipt.expires_at < authority.expires_at
+            or any(not _commitment_equal(left, right) for left, right in pairs)
+        ):
+            raise PermissionError("qwen_owner_passkey_activation_not_current")
+
+
 class QwenActivationMaterialVerifier:
     def __init__(
         self,
         *,
         commitment_root: bytes,
         key_id: str,
+        owner_passkey_activations: QwenOwnerPasskeyActivationStore,
         workspace_probes: QwenWorkspaceProbeStore,
         evaluation_reports: QwenEvaluationReportStore,
     ) -> None:
@@ -352,6 +503,7 @@ class QwenActivationMaterialVerifier:
             raise ValueError("qwen activation key id required")
         self._root = commitment_root
         self._key_id = key_id
+        self._owner_passkey_activations = owner_passkey_activations
         self._workspace_probes = workspace_probes
         self._evaluation_reports = evaluation_reports
 
@@ -372,6 +524,11 @@ class QwenActivationMaterialVerifier:
                 or current >= authority.expires_at.astimezone(UTC)
             ):
                 raise ValueError("authority expired")
+            self._require_exact_owner_passkey_receipt(
+                self._owner_passkey_activations.require_current_exact(authority, current),
+                authority,
+                current,
+            )
             prices = catalog.current_prices("qwen", QWEN_MODEL, "llm", current)
             fx = catalog.current_fx(current)
             self._require_exact_schedule(authority, prices)
@@ -486,6 +643,30 @@ class QwenActivationMaterialVerifier:
         if not _commitment_equal(current.report_commitment, authority.evaluation_report_commitment):
             raise PermissionError("qwen_activation_material_not_current")
 
+    def _require_exact_owner_passkey_receipt(
+        self,
+        receipt: QwenOwnerPasskeyActivationReceiptV1,
+        authority: QwenEndpointAuthorityV1,
+        now: datetime,
+    ) -> None:
+        try:
+            if type(receipt) is not QwenOwnerPasskeyActivationReceiptV1:
+                raise TypeError("wrong owner passkey receipt type")
+            SqlQwenOwnerPasskeyActivationReceiptStore._require_current_receipt(receipt, now)
+            body = receipt.model_dump(mode="json", exclude={"receipt_commitment"})
+            _verify_mapping_commitment(
+                root=self._root,
+                expected=receipt.receipt_commitment,
+                purpose=_OWNER_PASSKEY_PURPOSE,
+                body=body,
+            )
+            SqlQwenOwnerPasskeyActivationReceiptStore._require_exact_authority_binding(
+                receipt,
+                authority,
+            )
+        except Exception as error:
+            raise PermissionError("qwen_activation_material_not_current") from error
+
 
 def _route_binding_from_material(
     material: VerifiedQwenActivationMaterial,
@@ -594,6 +775,10 @@ class SqlQwenActivationStore:
         verifier = QwenActivationMaterialVerifier(
             commitment_root=self._root,
             key_id=self._key_id,
+            owner_passkey_activations=SqlQwenOwnerPasskeyActivationReceiptStore(
+                transaction,
+                self._root,
+            ),
             workspace_probes=SqlQwenWorkspaceProbeStore(transaction, self._root),
             evaluation_reports=SqlQwenEvaluationReportStore(transaction, self._root),
         )
@@ -660,10 +845,44 @@ class SqlQwenActivationStore:
         verifier = QwenActivationMaterialVerifier(
             commitment_root=self._root,
             key_id=self._key_id,
+            owner_passkey_activations=SqlQwenOwnerPasskeyActivationReceiptStore(
+                transaction,
+                self._root,
+            ),
             workspace_probes=SqlQwenWorkspaceProbeStore(transaction, self._root),
             evaluation_reports=SqlQwenEvaluationReportStore(transaction, self._root),
         )
         return verifier.require_current(authority, self._catalog, now)
+
+    def require_current_owner_passkey_activation_in_transaction(
+        self,
+        transaction: UnitOfWorkProtocol,
+        *,
+        model: str,
+        purpose: str,
+        now: datetime,
+    ) -> QwenOwnerPasskeyActivationReceiptV1:
+        if model != QWEN_MODEL or purpose != "cloud_reasoning":
+            raise PermissionError("qwen_owner_passkey_activation_not_current")
+        row = transaction.exec_driver_sql(
+            "SELECT value_json FROM runtime_settings WHERE key = ?",
+            ("provider.qwen.activation.current",),
+        ).fetchone()
+        if row is None or type(row[0]) is not str:
+            raise PermissionError("qwen_owner_passkey_activation_not_current")
+        try:
+            authority = parse_contract_json(
+                QwenEndpointAuthorityV1,
+                row[0].encode("utf-8", errors="strict"),
+                max_bytes=_MATERIAL_MAX_BYTES,
+                require_canonical=True,
+            )
+        except (ContractParseError, UnicodeError, ValueError):
+            raise PermissionError("qwen_owner_passkey_activation_not_current") from None
+        return SqlQwenOwnerPasskeyActivationReceiptStore(
+            transaction,
+            self._root,
+        ).require_current_exact(authority, now)
 
 
 def parse_qwen_authority(raw: bytes) -> QwenEndpointAuthorityV1:

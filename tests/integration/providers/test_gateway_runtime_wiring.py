@@ -11,6 +11,7 @@ import pytest
 from tuntun_contracts.base import Commitment, Sensitivity, canonical_bytes
 from tuntun_contracts.budget import BudgetReservationRequest, LlmUsageUnits
 from tuntun_contracts.provider import (
+    ProviderResponse,
     RouteAuthorization,
     RouteAuthorizationRequest,
     RouteConsumption,
@@ -21,14 +22,18 @@ from tuntun_core.services.privacy.route_receipts import (
     PrivacyRouteReceiptRepository,
 )
 from tuntun_core.services.providers.gateway import ProviderNotSentError, ProviderUsageObservation
+from tuntun_core.services.providers.output_validator import AssistantTurn
 from tuntun_core.services.providers.review import SqlcipherCurrentProviderReviews
 from tuntun_core.services.providers.route_authorization import (
+    QwenRouteActivationBindingV1,
     RouteAuthorizationEnvelopeV1,
     RouteAuthorizationService,
     SqlRoutePrerequisites,
+    _consume_qwen_fallback_claim_in_transaction,
 )
 from tuntun_core.services.providers.route_verifier import authorization_from_request
 from tuntun_core.services.storage_time import utc_storage
+from tuntun_testing.fake_providers import RecordingBudget, RecordingRouteAuthorizer
 
 from tests.fixtures.provider_routes import PrerequisitesFake
 from tests.identity_support import StaticTask1IdentityKeyProvider, task1_test_identity_keys
@@ -120,11 +125,20 @@ def _reasoning_draft(template):
 
     return ReasoningRequestDraft(
         request_id=template.request_id,
+        household_id=template.household_id,
+        subject_id=template.subject_id,
+        session_id=template.session_id,
+        turn_id=template.turn_id,
         messages=(("user", "Synthetic public fallback question."),),
         allowed_tools=(),
         max_output_tokens=256,
         store=False,
         redaction_receipt_id=uuid4(),
+        consent_receipt_ids=template.consent_receipt_ids,
+        maximum_sensitivity=template.maximum_sensitivity,
+        month_key=template.month_key,
+        max_input_bytes=template.max_input_bytes,
+        max_input_units=template.max_input_units,
         timeout_ms=10_000,
     )
 
@@ -147,6 +161,149 @@ def _qwen_eligibility(template, route_clock):
         policy_version="phase1-qwen-fallback-v1",
         expires_at=route_clock.now() + timedelta(minutes=5),
     )
+
+
+def _qwen_activation_binding(route_clock) -> QwenRouteActivationBindingV1:
+    expires_at = route_clock.now() + timedelta(minutes=5)
+    return QwenRouteActivationBindingV1(
+        schema_version="tuntun.qwen-route-activation.v1",
+        owner_activation_commitment=_commitment(),
+        evaluation_report_commitment=_commitment(),
+        endpoint_authority_commitment=_commitment(),
+        pricing_schedule_commitment=_commitment(),
+        workspace_probe_receipt_id=uuid4(),
+        workspace_probe_generation=1,
+        workspace_probe_commitment=_commitment(),
+        workspace_probe_expires_at=expires_at,
+        owner_passkey_receipt_id=uuid4(),
+        workspace_id="llm-owner",
+        region="ap-southeast-1",
+        base_url="https://llm-owner.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+        resolved_model_snapshot="qwen3.7-plus-2026-05-26",
+        endpoint_review_version=1,
+        endpoint_source_sha256="a" * 64,
+        terms_review_version=1,
+        terms_reviewed_at=route_clock.now() - timedelta(hours=1),
+        evaluation_prompt_version="qwen-eval-prompt-v1",
+        evaluation_prompt_sha256="b" * 64,
+        pricing_version="qwen3.7-plus-sg-2026-09-05",
+        price_source_url="https://www.alibabacloud.com/help/en/model-studio/model-pricing",
+        price_source_sha256="c" * 64,
+        fx_version="owner-signed-current-fx-2026-09-05",
+        fx_micros_sgd_per_usd=1_500_000,
+        fx_source="owner_signed_bank_rate",
+        fx_source_sha256="d" * 64,
+        fx_record_commitment=_commitment(),
+        terms_source_sha256="e" * 64,
+        expires_at=expires_at,
+    )
+
+
+class _RuntimeActivationStore:
+    def __init__(self, binding: QwenRouteActivationBindingV1, *, fail_after: int | None = None):
+        self.binding = binding
+        self.fail_after = fail_after
+        self.binding_checks = 0
+        self.owner_passkey_checks = 0
+
+    def require_current_owner_passkey_activation_in_transaction(
+        self,
+        transaction,
+        *,
+        model: str,
+        purpose: str,
+        now,
+    ):
+        del transaction, now
+        if model != "qwen3.7-plus" or purpose != "cloud_reasoning":
+            raise PermissionError("qwen_owner_passkey_activation_not_current")
+        self.owner_passkey_checks += 1
+        return type("_OwnerPasskeyEvidence", (), {"expires_at": self.binding.expires_at})()
+
+    def require_current_in_transaction(
+        self,
+        transaction,
+        *,
+        model: str,
+        purpose: str,
+        expected: QwenRouteActivationBindingV1 | None,
+        now,
+    ) -> QwenRouteActivationBindingV1:
+        del transaction, now
+        if model != "qwen3.7-plus" or purpose != "cloud_reasoning":
+            raise PermissionError("qwen_activation_material_not_current")
+        self.binding_checks += 1
+        if self.fail_after is not None and self.binding_checks > self.fail_after:
+            raise PermissionError("qwen_activation_material_not_current")
+        if expected is not None and expected != self.binding:
+            raise PermissionError("qwen_activation_material_not_current")
+        return self.binding
+
+
+class _NeverSentOpenAIClient:
+    gateway_boundary = "ProviderGateway"
+
+    def __init__(self, *_args, **_kwargs) -> None:
+        self.requests = []
+
+    async def complete(self, request):
+        from tuntun_core.services.providers.attempts import TransientProviderError
+
+        self.requests.append(request)
+        raise TransientProviderError(503, "never_sent", "openai_synthetic_never_sent")
+
+
+class _SuccessfulQwenClient:
+    gateway_boundary = "ProviderGateway"
+
+    def __init__(self, *_args, **_kwargs) -> None:
+        self.requests = []
+
+    async def complete(self, request):
+        self.requests.append(request)
+        return ProviderResponse(
+            request_id=request.request_id,
+            text=AssistantTurn(
+                answer_text="Qwen fallback executed through the production router.",
+                answer_language="en",
+                memory_proposals=(),
+                action_proposals=(),
+                uncertainty_micros=0,
+            ).model_dump_json(),
+            language="en",
+            provider_usage_receipt_id=uuid4(),
+        )
+
+
+class _RecordingBudget(RecordingBudget):
+    def __init__(self, clock) -> None:
+        super().__init__(clock)
+        self.reservation_requests: list[BudgetReservationRequest] = []
+
+    async def reserve(self, request: BudgetReservationRequest):
+        self.reservation_requests.append(request)
+        return await super().reserve(request)
+
+
+class _ClaimConsumingRouteAuthorizer(RecordingRouteAuthorizer):
+    def __init__(self, clock, uow_factory) -> None:
+        super().__init__(clock)
+        self._uow_factory = uow_factory
+
+    async def authorize(self, request: RouteAuthorizationRequest) -> RouteAuthorization:
+        route = await super().authorize(request)
+        if route.provider != "qwen":
+            return route
+        async with self._uow_factory() as uow:
+            await uow.run_sync(
+                lambda transaction: _consume_qwen_fallback_claim_in_transaction(
+                    transaction,
+                    route,
+                    self.clock.now(),
+                )
+            )
+            await uow.commit()
+        return route
 
 
 async def _qwen_reservation_count(async_uow_factory) -> int:
@@ -753,6 +910,7 @@ def test_enabled_production_composes_executable_gateway_backed_qwen_router(
         budget_evidence=budget_evidence,
         provider_defaults_path=defaults_path,
         provider_secret_provider=secrets,
+        allow_test_provider_secret_provider=True,
     )
     try:
         runtime = production.core.qwen_fallback
@@ -770,6 +928,173 @@ def test_enabled_production_composes_executable_gateway_backed_qwen_router(
         assert prerequisites._qwen_activation_store is runtime.activation_store
     finally:
         production.core_process_lease.release_after_shutdown()
+
+
+def test_enabled_production_rejects_in_memory_secret_provider_without_test_attestation(
+    monkeypatch: pytest.MonkeyPatch,
+    async_uow_factory,
+    route_clock,
+    catalog,
+    runtime_provider_identities,
+    budget_evidence,
+    tmp_path,
+) -> None:
+    from tuntun_core.adapters.keychain.provider import SECRET_IDS, InMemorySecretProvider
+    from tuntun_core.bootstrap import container as container_module
+
+    enabled_defaults = _provider_defaults_document(
+        soft_limit=5,
+        hard_limit=10,
+        expiry_seconds=45,
+        qwen_enabled=True,
+    )
+    secrets = InMemorySecretProvider()
+    service, account = SECRET_IDS["openai"]
+    secrets.set(service, account, b"sk-proj-a")
+    service, account = SECRET_IDS["qwen"]
+    secrets.set(service, account, b"sk-qwen-fixture")
+    monkeypatch.setattr(
+        container_module,
+        "load_provider_defaults",
+        lambda path: enabled_defaults,
+    )
+    state_root = tmp_path / "production-state-enabled-reject"
+    state_root.mkdir(mode=0o700)
+    state_root.chmod(0o700)
+    production = None
+    try:
+        with pytest.raises(RuntimeError, match="production_provider_secret_backend_keychain"):
+            production = container_module.ProductionContainer.build(
+                configured_state_root=state_root,
+                reachy=object(),
+                sqlcipher_uow_factory=async_uow_factory,
+                timer_prompt_player=_UnusedTimerPromptPlayer(),
+                task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
+                clock=route_clock,
+                price_catalog=catalog,
+                runtime_provider_identities=runtime_provider_identities,
+                budget_evidence=budget_evidence,
+                provider_defaults_path=tmp_path / "provider-defaults.yaml",
+                provider_secret_provider=secrets,
+            )
+    finally:
+        if production is not None:
+            production.core_process_lease.release_after_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_enabled_runtime_router_executes_qwen_fallback_after_primary_never_sent(
+    monkeypatch: pytest.MonkeyPatch,
+    route_uow_factory,
+    route_clock,
+    budget_evidence,
+) -> None:
+    from tuntun_core.adapters.keychain.provider import SECRET_IDS, InMemorySecretProvider
+    from tuntun_core.bootstrap import container as container_module
+
+    primary = _NeverSentOpenAIClient()
+    fallback = _SuccessfulQwenClient()
+    monkeypatch.setattr(container_module, "OpenAISol", lambda *_args, **_kwargs: primary)
+    monkeypatch.setattr(
+        container_module,
+        "_ProductionQwenReasoningClient",
+        lambda *_args, **_kwargs: fallback,
+    )
+    secrets = InMemorySecretProvider()
+    for name, value in {"openai": b"sk-proj-a", "qwen": b"sk-qwen-fixture"}.items():
+        service, account = SECRET_IDS[name]
+        secrets.set(service, account, value)
+    template = _reasoning_template()
+    draft = _reasoning_draft(template)
+    activation_store = _RuntimeActivationStore(_qwen_activation_binding(route_clock))
+    budget = _RecordingBudget(route_clock)
+    runtime = container_module._build_production_qwen_fallback_runtime(
+        sqlcipher_uow_factory=route_uow_factory,
+        clock=route_clock,
+        route_authorizer=_ClaimConsumingRouteAuthorizer(route_clock, route_uow_factory),
+        budget_guard=budget,
+        budget_evidence=budget_evidence,
+        provider_gateway=object(),
+        provider_defaults=_provider_defaults_document(
+            soft_limit=5,
+            hard_limit=10,
+            expiry_seconds=45,
+            qwen_enabled=True,
+        ),
+        activation_store=activation_store,
+        provider_secret_provider=secrets,
+        commitment_root=b"r" * 32,
+        commitment_key_id="route-hmac-v1",
+        allow_test_provider_secret_provider=True,
+    )
+    await runtime.eligibility_store.put_current_signed(_qwen_eligibility(template, route_clock))
+
+    turn = await runtime.router.route(draft)
+
+    assert turn.answer_text == "Qwen fallback executed through the production router."
+    assert [request.provider for request in budget.reservation_requests] == [
+        "openai",
+        "openai",
+        "qwen",
+    ]
+    assert len(primary.requests) == 2
+    assert len(fallback.requests) == 1
+    assert fallback.requests[0].provider.value == "qwen"
+    assert activation_store.owner_passkey_checks == 1
+    assert activation_store.binding_checks >= 8
+
+
+@pytest.mark.asyncio
+async def test_enabled_runtime_router_rechecks_qwen_activation_before_reservation(
+    monkeypatch: pytest.MonkeyPatch,
+    route_uow_factory,
+    route_clock,
+    budget_evidence,
+) -> None:
+    from tuntun_core.adapters.keychain.provider import SECRET_IDS, InMemorySecretProvider
+    from tuntun_core.bootstrap import container as container_module
+
+    primary = _NeverSentOpenAIClient()
+    fallback = _SuccessfulQwenClient()
+    monkeypatch.setattr(container_module, "OpenAISol", lambda *_args, **_kwargs: primary)
+    monkeypatch.setattr(
+        container_module,
+        "_ProductionQwenReasoningClient",
+        lambda *_args, **_kwargs: fallback,
+    )
+    secrets = InMemorySecretProvider()
+    for name, value in {"openai": b"sk-proj-a", "qwen": b"sk-qwen-fixture"}.items():
+        service, account = SECRET_IDS[name]
+        secrets.set(service, account, value)
+    template = _reasoning_template()
+    activation_store = _RuntimeActivationStore(_qwen_activation_binding(route_clock), fail_after=7)
+    budget = _RecordingBudget(route_clock)
+    runtime = container_module._build_production_qwen_fallback_runtime(
+        sqlcipher_uow_factory=route_uow_factory,
+        clock=route_clock,
+        route_authorizer=_ClaimConsumingRouteAuthorizer(route_clock, route_uow_factory),
+        budget_guard=budget,
+        budget_evidence=budget_evidence,
+        provider_gateway=object(),
+        provider_defaults=_provider_defaults_document(
+            soft_limit=5,
+            hard_limit=10,
+            expiry_seconds=45,
+            qwen_enabled=True,
+        ),
+        activation_store=activation_store,
+        provider_secret_provider=secrets,
+        commitment_root=b"r" * 32,
+        commitment_key_id="route-hmac-v1",
+        allow_test_provider_secret_provider=True,
+    )
+    await runtime.eligibility_store.put_current_signed(_qwen_eligibility(template, route_clock))
+
+    with pytest.raises(PermissionError, match="qwen_activation_material_not_current"):
+        await runtime.router.route(_reasoning_draft(template))
+
+    assert [request.provider for request in budget.reservation_requests] == ["openai", "openai"]
+    assert len(fallback.requests) == 0
 
 
 @pytest.mark.asyncio

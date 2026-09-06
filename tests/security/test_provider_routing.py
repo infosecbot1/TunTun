@@ -11,7 +11,6 @@ from tuntun_contracts.base import Commitment, Sensitivity, canonical_bytes, cano
 from tuntun_contracts.budget import LlmUsageUnits
 from tuntun_contracts.commitments import commit_private
 from tuntun_contracts.provider import SanitizedProviderMessage
-from tuntun_core.adapters.qwen.client import build_qwen_reasoning_wire_request
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
 from tuntun_core.services.providers.attempts import AttemptTemplate
 from tuntun_core.services.providers.evaluation_gate import (
@@ -28,7 +27,10 @@ from tuntun_core.services.providers.fallback import (
     ReasoningRequestDraft,
     SqlProviderRouteClaimStore,
 )
-from tuntun_core.services.providers.reasoning_wire import build_openai_reasoning_wire_request
+from tuntun_core.services.providers.reasoning_wire import (
+    build_openai_reasoning_wire_request,
+    build_qwen_reasoning_wire_request,
+)
 from tuntun_core.services.providers.router import ProviderRouter
 from tuntun_testing.fake_clock import FakeClock
 
@@ -165,11 +167,20 @@ def _template() -> AttemptTemplate:
 def _draft(template: AttemptTemplate, *, allowed_tools=()) -> ReasoningRequestDraft:
     return ReasoningRequestDraft(
         request_id=template.request_id,
+        household_id=template.household_id,
+        subject_id=template.subject_id,
+        session_id=template.session_id,
+        turn_id=template.turn_id,
         messages=(("user", "Synthetic public fallback question."),),
         allowed_tools=allowed_tools,
         max_output_tokens=256,
         store=False,
         redaction_receipt_id=uuid4(),
+        consent_receipt_ids=template.consent_receipt_ids,
+        maximum_sensitivity=template.maximum_sensitivity,
+        month_key=template.month_key,
+        max_input_bytes=template.max_input_bytes,
+        max_input_units=template.max_input_units,
         timeout_ms=10_000,
     )
 
@@ -359,6 +370,39 @@ def test_qwen_fallback_gate_uses_shared_sanitized_input_not_provider_wire_commit
     assert openai_body != qwen_body
     assert primary.request_commitment != qwen.request_commitment
     assert primary.sanitized_input_commitment == qwen.sanitized_input_commitment
+
+
+def test_production_reasoning_template_factory_builds_provider_templates() -> None:
+    from tuntun_core.services.providers.fallback import ProductionReasoningTemplateFactory
+
+    template = _template()
+    draft = _draft(template)
+    factory = ProductionReasoningTemplateFactory(
+        commitment_root=_ROOT,
+        key_id=_KEY_ID,
+    )
+
+    primary = factory.reasoning(draft, provider="openai", model="gpt-5.6-sol")
+    fallback = factory.reasoning(draft, provider="qwen", model="qwen3.7-plus")
+
+    assert primary.provider == "openai"
+    assert fallback.provider == "qwen"
+    assert primary.request_id == fallback.request_id == draft.request_id
+    assert primary.household_id == fallback.household_id == draft.household_id
+    assert primary.consent_receipt_ids == fallback.consent_receipt_ids == draft.consent_receipt_ids
+    assert primary.privacy_receipt_id == fallback.privacy_receipt_id == draft.redaction_receipt_id
+    assert primary.maximum_sensitivity == fallback.maximum_sensitivity == Sensitivity.HOUSEHOLD
+    assert primary.usage_ceiling == fallback.usage_ceiling == LlmUsageUnits(
+        category="llm",
+        input_tokens=draft.max_input_units,
+        output_tokens=draft.max_output_tokens,
+    )
+    assert primary.sanitized_input_commitment == fallback.sanitized_input_commitment
+    assert primary.request_commitment != fallback.request_commitment
+    assert 0 < primary.input_bytes <= primary.max_input_bytes
+    assert 0 < fallback.input_bytes <= fallback.max_input_bytes
+    assert 0 < primary.input_units <= primary.max_input_units
+    assert 0 < fallback.input_units <= fallback.max_input_units
 
 
 def test_provider_router_route_surface_omits_forgeable_gate_inputs() -> None:

@@ -15,9 +15,11 @@ from fastapi import FastAPI
 from fastapi.routing import APIRoute
 from platformdirs import user_data_path
 from sqlalchemy import Engine
+from tuntun_contracts.base import Commitment
 from tuntun_contracts.ports import ClockPort
 from tuntun_contracts.provider import ProviderResponse, SanitizedProviderRequest
 from tuntun_contracts.qwen import QWEN_MODEL
+from tuntun_core.adapters.keychain.macos import MacOSKeychainSecretProvider
 from tuntun_core.adapters.keychain.provider import SecretProvider
 from tuntun_core.adapters.openai.client import build_openai_client_from_secret_provider
 from tuntun_core.adapters.openai.sol import OpenAISol
@@ -211,7 +213,7 @@ from tuntun_core.services.providers.evaluation_gate import (
 )
 from tuntun_core.services.providers.fallback import (
     GatewayBackedReasoningClient,
-    ReasoningRequestDraft,
+    ProductionReasoningTemplateFactory,
     SqlProviderRouteClaimStore,
 )
 from tuntun_core.services.providers.gateway import ProviderGateway
@@ -436,18 +438,6 @@ class _DetachedProviderTurnAttempts:
         del turn_id, reservation_id, attempt_id
 
 
-class _UnavailableReasoningTemplateFactory:
-    def reasoning(
-        self,
-        draft: ReasoningRequestDraft,
-        *,
-        provider: Literal["openai", "qwen"],
-        model: str,
-    ) -> AttemptTemplate:
-        del draft, provider, model
-        raise PermissionError("provider_reasoning_template_unavailable")
-
-
 class _ProductionQwenReasoningClient:
     gateway_boundary: Literal["ProviderGateway"] = "ProviderGateway"
 
@@ -508,6 +498,33 @@ class _ProductionQwenReasoningClient:
         return material
 
 
+@dataclass(frozen=True, slots=True)
+class _QwenRouteActivationBindingEvidence:
+    evaluation_report_commitment: Commitment
+    endpoint_authority_commitment: Commitment
+    workspace_probe_commitment: Commitment
+    pricing_schedule_commitment: Commitment
+    fx_record_commitment: Commitment
+    resolved_model_snapshot: str
+    expires_at: datetime
+
+
+def _qwen_route_activation_binding_evidence(
+    binding: QwenRouteActivationBindingV1,
+) -> _QwenRouteActivationBindingEvidence:
+    if type(binding) is not QwenRouteActivationBindingV1:
+        raise TypeError("binding must be an exact QwenRouteActivationBindingV1")
+    return _QwenRouteActivationBindingEvidence(
+        evaluation_report_commitment=binding.evaluation_report_commitment,
+        endpoint_authority_commitment=binding.endpoint_authority_commitment,
+        workspace_probe_commitment=binding.workspace_probe_commitment,
+        pricing_schedule_commitment=binding.pricing_schedule_commitment,
+        fx_record_commitment=binding.fx_record_commitment,
+        resolved_model_snapshot=binding.resolved_model_snapshot,
+        expires_at=binding.expires_at,
+    )
+
+
 class _ProductionQwenFallbackGateSources:
     def __init__(
         self,
@@ -526,16 +543,18 @@ class _ProductionQwenFallbackGateSources:
         if self._enabled is not True:
             raise PermissionError("qwen_fallback_disabled")
 
-    async def _binding(self, now: datetime) -> QwenRouteActivationBindingV1:
+    async def _binding(self, now: datetime) -> _QwenRouteActivationBindingEvidence:
         self._require_enabled()
         async with self._uow_factory() as uow:
             binding = await uow.run_sync(
-                lambda transaction: self._activation_store.require_current_in_transaction(
-                    transaction,
-                    model=QWEN_MODEL,
-                    purpose="cloud_reasoning",
-                    expected=None,
-                    now=now,
+                lambda transaction: _qwen_route_activation_binding_evidence(
+                    self._activation_store.require_current_in_transaction(
+                        transaction,
+                        model=QWEN_MODEL,
+                        purpose="cloud_reasoning",
+                        expected=None,
+                        now=now,
+                    )
                 )
             )
             await uow.rollback()
@@ -547,8 +566,23 @@ class _ProductionQwenFallbackGateSources:
         now: datetime,
     ) -> object:
         del request_id
-        binding = await self._binding(now)
-        return SimpleNamespace(expires_at=binding.expires_at)
+        self._require_enabled()
+
+        def require_receipt_expires_at(transaction: UnitOfWorkProtocol) -> datetime:
+            receipt = (
+                self._activation_store.require_current_owner_passkey_activation_in_transaction(
+                    transaction,
+                    model=QWEN_MODEL,
+                    purpose="cloud_reasoning",
+                    now=now,
+                )
+            )
+            return receipt.expires_at
+
+        async with self._uow_factory() as uow:
+            expires_at = await uow.run_sync(require_receipt_expires_at)
+            await uow.rollback()
+        return SimpleNamespace(expires_at=expires_at)
 
     async def require_current_owner_qwen_activation(
         self,
@@ -650,13 +684,13 @@ class _ProductionQwenFallbackGateSources:
                 lambda transaction: transaction.exec_driver_sql(
                     "SELECT value_json FROM runtime_settings WHERE key=?",
                     (f"provider.route-generation.{request_id}",),
-                ).fetchone()
+                ).scalar_one_or_none()
             )
             await uow.rollback()
-        if raw is None or type(raw[0]) is not str:
+        if type(raw) is not str:
             raise PermissionError("qwen_primary_health_not_current")
         try:
-            value = json.loads(raw[0])
+            value = json.loads(raw)
         except json.JSONDecodeError:
             raise PermissionError("qwen_primary_health_not_current") from None
         if (
@@ -671,6 +705,48 @@ class _ProductionQwenFallbackGateSources:
             primary_unavailable=True,
             expires_at=_production_now_from_datetime(now) + timedelta(seconds=30),
         )
+
+
+class _ProductionQwenPreReservationAuthorizer:
+    def __init__(
+        self,
+        *,
+        enabled: bool,
+        uow_factory: AsyncUnitOfWorkFactory,
+        activation_store: SqlQwenActivationStore,
+        clock: ClockPort,
+    ) -> None:
+        self._enabled = enabled
+        self._uow_factory = uow_factory
+        self._activation_store = activation_store
+        self._clock = clock
+
+    async def __call__(self, template: AttemptTemplate) -> None:
+        if type(template) is not AttemptTemplate:
+            raise TypeError("template must be an exact AttemptTemplate")
+        if template.provider != "qwen":
+            return
+        if self._enabled is not True:
+            raise PermissionError("qwen_fallback_disabled")
+        now = _production_now(self._clock)
+        async with self._uow_factory() as uow:
+            await uow.run_sync(
+                lambda transaction: _discard_qwen_activation_binding(
+                    self._activation_store.require_current_in_transaction(
+                        transaction,
+                        model=template.model,
+                        purpose=template.purpose,
+                        expected=None,
+                        now=now,
+                    )
+                )
+            )
+            await uow.rollback()
+
+
+def _discard_qwen_activation_binding(binding: QwenRouteActivationBindingV1) -> None:
+    if type(binding) is not QwenRouteActivationBindingV1:
+        raise TypeError("binding must be an exact QwenRouteActivationBindingV1")
 
 
 def _production_now(clock: ClockPort) -> datetime:
@@ -688,6 +764,23 @@ def _qwen_runtime_enabled(provider_defaults: ProviderDefaultsDocumentV1) -> bool
     return qwen is not None and qwen.enabled is True
 
 
+def _production_provider_secret_provider(
+    provider_secret_provider: SecretProvider | None,
+    *,
+    enabled: bool,
+    allow_test_provider_secret_provider: bool,
+) -> SecretProvider | None:
+    if provider_secret_provider is None:
+        if enabled:
+            return MacOSKeychainSecretProvider()
+        return None
+    if allow_test_provider_secret_provider:
+        return provider_secret_provider
+    if type(provider_secret_provider) is not MacOSKeychainSecretProvider:
+        raise RuntimeError("production_provider_secret_backend_keychain")
+    return provider_secret_provider
+
+
 def _build_production_qwen_fallback_runtime(
     *,
     sqlcipher_uow_factory: AsyncUnitOfWorkFactory,
@@ -701,10 +794,14 @@ def _build_production_qwen_fallback_runtime(
     provider_secret_provider: SecretProvider | None,
     commitment_root: bytes,
     commitment_key_id: str,
+    allow_test_provider_secret_provider: bool = False,
 ) -> ProductionQwenFallbackRuntime:
     enabled = _qwen_runtime_enabled(provider_defaults)
-    if enabled and provider_secret_provider is None:
-        raise RuntimeError("qwen_provider_credentials_required")
+    provider_secret_provider = _production_provider_secret_provider(
+        provider_secret_provider,
+        enabled=enabled,
+        allow_test_provider_secret_provider=allow_test_provider_secret_provider,
+    )
     route_claims = SqlProviderRouteClaimStore(sqlcipher_uow_factory, clock)
     eligibility_store = SqlQwenFallbackEligibilityStore(
         sqlcipher_uow_factory,
@@ -763,12 +860,21 @@ def _build_production_qwen_fallback_runtime(
             budget_guard,
             _DetachedProviderTurnAttempts(),
             clock,
+            pre_reservation_authorizer=_ProductionQwenPreReservationAuthorizer(
+                enabled=enabled,
+                uow_factory=sqlcipher_uow_factory,
+                activation_store=activation_store,
+                clock=clock,
+            ),
         ),
         primary_client=primary_client,
         fallback_client=fallback_client,
         gate=gate,
         route_claims=route_claims,
-        templates=_UnavailableReasoningTemplateFactory(),
+        templates=ProductionReasoningTemplateFactory(
+            commitment_root=commitment_root,
+            key_id=commitment_key_id,
+        ),
         clock=clock,
     )
     return ProductionQwenFallbackRuntime(
@@ -815,6 +921,7 @@ class CoreContainer:
         provider_secret_provider: SecretProvider | None = None,
         qwen_commitment_root: bytes | None = None,
         qwen_commitment_key_id: str | None = None,
+        allow_test_provider_secret_provider: bool = False,
     ) -> None:
         if type(route_authorizer) is not RouteAuthorizationService:
             raise TypeError("production route authorization service required")
@@ -882,6 +989,7 @@ class CoreContainer:
             provider_secret_provider=provider_secret_provider,
             commitment_root=commitment_root,
             commitment_key_id=commitment_key_id,
+            allow_test_provider_secret_provider=allow_test_provider_secret_provider,
         )
 
 
@@ -1255,6 +1363,7 @@ class ProductionContainer:
         privacy_budget_reconciler: object | None = None,
         privacy_audit_appender: object | None = None,
         provider_secret_provider: SecretProvider | None = None,
+        allow_test_provider_secret_provider: bool = False,
     ) -> ProductionContainer:
         if not configured_state_root.is_absolute():
             raise ValueError("production_state_root_requires_absolute_path")
@@ -1340,6 +1449,7 @@ class ProductionContainer:
                 provider_secret_provider=provider_secret_provider,
                 qwen_commitment_root=task1_keys.receipt.root_key,
                 qwen_commitment_key_id=task1_keys.receipt.key_id,
+                allow_test_provider_secret_provider=allow_test_provider_secret_provider,
             )
             turn_coordinator: TurnCoordinator | None = None
             if owns_reachy_transport:

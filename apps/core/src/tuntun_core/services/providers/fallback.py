@@ -7,6 +7,9 @@ from types import TracebackType
 from typing import Literal, Protocol, Self, cast
 from uuid import UUID, uuid4
 
+from tuntun_contracts.base import Sensitivity, canonical_mapping_bytes
+from tuntun_contracts.budget import LlmUsageUnits
+from tuntun_contracts.commitments import commit_private
 from tuntun_contracts.provider import (
     ProviderName,
     ProviderResponse,
@@ -15,6 +18,11 @@ from tuntun_contracts.provider import (
     SanitizedProviderRequest,
 )
 from tuntun_core.services.providers.attempts import AttemptTemplate
+from tuntun_core.services.providers.output_validator import AssistantTurn
+from tuntun_core.services.providers.reasoning_wire import (
+    build_openai_reasoning_wire_request,
+    build_qwen_reasoning_wire_request,
+)
 from tuntun_core.services.storage_time import utc_storage
 from tuntun_core.services.transactions.protocols import AsyncUnitOfWorkProtocol, UnitOfWorkProtocol
 
@@ -120,16 +128,29 @@ class ProviderRouteClaim:
 @dataclass(frozen=True, slots=True)
 class ReasoningRequestDraft:
     request_id: UUID
+    household_id: UUID
+    subject_id: UUID | None
+    session_id: UUID
+    turn_id: UUID
     messages: tuple[tuple[Literal["system", "user", "assistant"], str], ...]
     allowed_tools: tuple[str, ...]
     max_output_tokens: int
     store: Literal[False]
     redaction_receipt_id: UUID
+    consent_receipt_ids: tuple[UUID, ...]
+    maximum_sensitivity: Sensitivity
+    month_key: str
+    max_input_bytes: int
+    max_input_units: int
     timeout_ms: int
 
     def __post_init__(self) -> None:
         if (
             type(self.request_id) is not UUID
+            or type(self.household_id) is not UUID
+            or (self.subject_id is not None and type(self.subject_id) is not UUID)
+            or type(self.session_id) is not UUID
+            or type(self.turn_id) is not UUID
             or type(self.messages) is not tuple
             or not 1 <= len(self.messages) <= 32
             or type(self.allowed_tools) is not tuple
@@ -138,6 +159,16 @@ class ReasoningRequestDraft:
             or not 1 <= self.max_output_tokens <= 16_384
             or self.store is not False
             or type(self.redaction_receipt_id) is not UUID
+            or type(self.consent_receipt_ids) is not tuple
+            or any(type(receipt_id) is not UUID for receipt_id in self.consent_receipt_ids)
+            or len(set(self.consent_receipt_ids)) != len(self.consent_receipt_ids)
+            or type(self.maximum_sensitivity) is not Sensitivity
+            or type(self.month_key) is not str
+            or not self.month_key
+            or type(self.max_input_bytes) is not int
+            or not 1 <= self.max_input_bytes <= 8_388_608
+            or type(self.max_input_units) is not int
+            or self.max_input_units < 1
             or type(self.timeout_ms) is not int
             or not 1_000 <= self.timeout_ms <= 120_000
         ):
@@ -182,6 +213,95 @@ def build_qwen_fallback_template(primary_template: AttemptTemplate) -> AttemptTe
         provider="qwen",
         model="qwen3.7-plus",
     )
+
+
+class ProductionReasoningTemplateFactory:
+    def __init__(self, *, commitment_root: bytes, key_id: str) -> None:
+        if type(commitment_root) is not bytes or len(commitment_root) != 32:
+            raise ValueError("reasoning template commitment root must be 32 bytes")
+        if type(key_id) is not str or not key_id:
+            raise ValueError("reasoning template key id required")
+        self._root = commitment_root
+        self._key_id = key_id
+
+    def reasoning(
+        self,
+        draft: ReasoningRequestDraft,
+        *,
+        provider: Literal["openai", "qwen"],
+        model: str,
+    ) -> AttemptTemplate:
+        if type(draft) is not ReasoningRequestDraft:
+            raise TypeError("draft must be an exact ReasoningRequestDraft")
+        if draft.allowed_tools:
+            raise PermissionError("reasoning_tools_forbidden")
+        messages = tuple(
+            SanitizedProviderMessage(role=role, content=content)
+            for role, content in draft.messages
+        )
+        sanitized_input_commitment = commit_private(
+            self._root,
+            self._key_id,
+            "provider.sanitized-input.v1",
+            canonical_mapping_bytes(
+                {
+                    "allowed_tools": list(draft.allowed_tools),
+                    "messages": [message.model_dump(mode="json") for message in messages],
+                    "store": False,
+                }
+            ),
+        )
+        if provider == "openai":
+            _, body = build_openai_reasoning_wire_request(
+                model=model,
+                messages=messages,
+                allowed_tools=(),
+                max_output_tokens=draft.max_output_tokens,
+                store=draft.store,
+                output_schema=AssistantTurn.model_json_schema(),
+            )
+        elif provider == "qwen":
+            _, body = build_qwen_reasoning_wire_request(
+                model=model,
+                messages=messages,
+                allowed_tools=(),
+                max_output_tokens=draft.max_output_tokens,
+                store=draft.store,
+            )
+        else:
+            raise PermissionError("reasoning_provider_not_allowed")
+        input_bytes = len(body)
+        return AttemptTemplate(
+            request_id=draft.request_id,
+            purpose="cloud_reasoning",
+            household_id=draft.household_id,
+            subject_id=draft.subject_id,
+            session_id=draft.session_id,
+            turn_id=draft.turn_id,
+            provider=provider,
+            model=model,
+            request_commitment=commit_private(
+                self._root,
+                self._key_id,
+                "provider.request.cloud_reasoning",
+                body,
+            ),
+            max_input_bytes=draft.max_input_bytes,
+            max_input_units=draft.max_input_units,
+            input_bytes=input_bytes,
+            input_units=min(draft.max_input_units, input_bytes),
+            privacy_receipt_id=draft.redaction_receipt_id,
+            consent_receipt_ids=draft.consent_receipt_ids,
+            maximum_sensitivity=draft.maximum_sensitivity,
+            month_key=draft.month_key,
+            category="llm",
+            usage_ceiling=LlmUsageUnits(
+                category="llm",
+                input_tokens=draft.max_input_units,
+                output_tokens=draft.max_output_tokens,
+            ),
+            sanitized_input_commitment=sanitized_input_commitment,
+        )
 
 
 class StaticReasoningTemplateFactory:

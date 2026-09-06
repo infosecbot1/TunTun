@@ -114,11 +114,20 @@ class _AttemptState:
 
 
 class AttemptRunner:
-    def __init__(self, authority: Any, budget: Any, turn_attempts: Any, clock: Any) -> None:
+    def __init__(
+        self,
+        authority: Any,
+        budget: Any,
+        turn_attempts: Any,
+        clock: Any,
+        *,
+        pre_reservation_authorizer: Callable[[AttemptTemplate], Awaitable[None]] | None = None,
+    ) -> None:
         self._authority = authority
         self._budget = budget
         self._turn_attempts = turn_attempts
         self._clock = clock
+        self._pre_reservation_authorizer = pre_reservation_authorizer
 
     async def run(
         self,
@@ -268,6 +277,8 @@ class AttemptRunner:
         raise RuntimeError("retry policy exhausted")
 
     async def _prepare_attempt(self, template: AttemptTemplate) -> _AttemptState:
+        if self._pre_reservation_authorizer is not None:
+            await self._pre_reservation_authorizer(template)
         attempt_id = uuid4()
         reservation = await self._budget.reserve(
             BudgetReservationRequest(

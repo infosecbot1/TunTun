@@ -24,12 +24,12 @@ from tuntun_core.adapters.qwen.client import (
     BoundedQwenHttpTransport,
     KeychainQwenCredentialProvider,
     QwenClient,
-    build_qwen_reasoning_wire_request,
     build_qwen_transport,
 )
 from tuntun_core.services.providers.gateway import ProviderUsageObservation
 from tuntun_core.services.providers.output_validator import AssistantTurn
 from tuntun_core.services.providers.qwen_activation import VerifiedQwenActivationMaterial
+from tuntun_core.services.providers.reasoning_wire import build_qwen_reasoning_wire_request
 
 _ROOT = b"q" * 32
 _KEY_ID = "route-hmac-v1"

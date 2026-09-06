@@ -23,9 +23,7 @@ from tuntun_contracts.provider import (
     ProviderResponse,
     RouteAuthorization,
     RouteConsumption,
-    SanitizedProviderMessage,
     SanitizedProviderRequest,
-    SanitizedToolReference,
 )
 from tuntun_contracts.qwen import QWEN_MODEL
 from tuntun_core.adapters.keychain.provider import SECRET_IDS, SecretProvider
@@ -35,6 +33,7 @@ from tuntun_core.services.providers.qwen_activation import (
     VerifiedQwenActivationMaterial,
     ensure_verified_qwen_material,
 )
+from tuntun_core.services.providers.reasoning_wire import build_qwen_reasoning_wire_request
 
 MAX_QWEN_RESPONSE_BYTES = 131_072
 MAX_QWEN_CONTENT_BYTES = 32_000
@@ -224,44 +223,6 @@ def build_qwen_client(
         clock,
         verified_material,
     )
-
-
-def _messages(messages: tuple[SanitizedProviderMessage, ...]) -> list[dict[str, str]]:
-    return [{"role": message.role, "content": message.content} for message in messages]
-
-
-def build_qwen_reasoning_wire_request(
-    *,
-    model: str,
-    messages: tuple[SanitizedProviderMessage, ...],
-    allowed_tools: tuple[SanitizedToolReference, ...],
-    max_output_tokens: int,
-    store: bool,
-) -> tuple[dict[str, object], bytes]:
-    if model != QWEN_MODEL:
-        raise ValueError("qwen_model_not_allowed")
-    if (
-        type(messages) is not tuple
-        or not 1 <= len(messages) <= 32
-        or any(type(message) is not SanitizedProviderMessage for message in messages)
-    ):
-        raise TypeError("qwen messages must be an exact non-empty sanitized tuple")
-    if any(message.role == "memory_data" for message in messages):
-        raise PermissionError("qwen_memory_data_forbidden")
-    if type(allowed_tools) is not tuple or allowed_tools:
-        raise ValueError("qwen tools are disabled in Phase 1")
-    if type(max_output_tokens) is not int or not 1 <= max_output_tokens <= 16_384:
-        raise ValueError("qwen max output tokens outside bounds")
-    if store is not False:
-        raise ValueError("qwen store must be false")
-    payload: dict[str, object] = {
-        "max_tokens": max_output_tokens,
-        "messages": _messages(messages),
-        "model": model,
-        "response_format": {"type": "json_object"},
-        "stream": False,
-    }
-    return payload, rfc8785.dumps(cast(Rfc8785Value, payload))
 
 
 def _wire_payload(request: SanitizedProviderRequest) -> tuple[dict[str, object], bytes]:

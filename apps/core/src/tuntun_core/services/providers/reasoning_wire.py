@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, cast
 
+import rfc8785
+from rfc8785._impl import _Value as Rfc8785Value
 from tuntun_contracts.base import canonical_mapping_bytes, parse_bounded_json_value
 from tuntun_contracts.provider import (
     SanitizedProviderMessage,
     SanitizedToolReference,
 )
+from tuntun_contracts.qwen import QWEN_MODEL
 from tuntun_core.services.providers.allowlist import ALLOWED_OPENAI_MODELS
 
 _OPENAI_ROLES = {
@@ -86,3 +89,41 @@ def build_openai_reasoning_wire_request(
         raise AssertionError("reasoning wire payload must be an object")
     detached = json.loads(canonical_body)
     return detached, canonical_body
+
+
+def _qwen_messages(messages: tuple[SanitizedProviderMessage, ...]) -> list[dict[str, str]]:
+    return [{"role": message.role, "content": message.content} for message in messages]
+
+
+def build_qwen_reasoning_wire_request(
+    *,
+    model: str,
+    messages: tuple[SanitizedProviderMessage, ...],
+    allowed_tools: tuple[SanitizedToolReference, ...],
+    max_output_tokens: int,
+    store: bool,
+) -> tuple[dict[str, object], bytes]:
+    if model != QWEN_MODEL:
+        raise ValueError("qwen_model_not_allowed")
+    if (
+        type(messages) is not tuple
+        or not 1 <= len(messages) <= 32
+        or any(type(message) is not SanitizedProviderMessage for message in messages)
+    ):
+        raise TypeError("qwen messages must be an exact non-empty sanitized tuple")
+    if any(message.role == "memory_data" for message in messages):
+        raise PermissionError("qwen_memory_data_forbidden")
+    if type(allowed_tools) is not tuple or allowed_tools:
+        raise ValueError("qwen tools are disabled in Phase 1")
+    if type(max_output_tokens) is not int or not 1 <= max_output_tokens <= 16_384:
+        raise ValueError("qwen max output tokens outside bounds")
+    if store is not False:
+        raise ValueError("qwen store must be false")
+    payload: dict[str, object] = {
+        "max_tokens": max_output_tokens,
+        "messages": _qwen_messages(messages),
+        "model": model,
+        "response_format": {"type": "json_object"},
+        "stream": False,
+    }
+    return payload, rfc8785.dumps(cast(Rfc8785Value, payload))

@@ -166,6 +166,51 @@ def test_retry_policy_rejects_global_attempt_counts_above_two() -> None:
 
 
 @pytest.mark.asyncio
+async def test_qwen_pre_reservation_authorizer_runs_before_budget_reserve() -> None:
+    clock = FakeClock(datetime(2026, 8, 27, tzinfo=UTC))
+    budget = RecordingBudget(clock)
+    attempts = RecordingTurnAttempts(budget)
+    template = replace(
+        _reasoning_template(),
+        provider="qwen",
+        model="qwen3.7-plus",
+        sanitized_input_commitment=Commitment(
+            algorithm="HMAC-SHA-256",
+            key_id="route-hmac-v1",
+            value_b64="A" * 43 + "=",
+        ),
+        qwen_fallback_claim_id=uuid4(),
+    )
+    prechecks: list[AttemptTemplate] = []
+
+    async def require_current_qwen_activation(candidate: AttemptTemplate) -> None:
+        prechecks.append(candidate)
+        raise PermissionError("qwen_activation_material_not_current")
+
+    runner = AttemptRunner(
+        RecordingRouteAuthorizer(clock),
+        budget,
+        attempts,
+        clock,
+        pre_reservation_authorizer=require_current_qwen_activation,
+    )
+
+    async def invoke(_route, _consumption) -> str:
+        raise AssertionError("provider transport must not run")
+
+    with pytest.raises(PermissionError, match="qwen_activation_material_not_current"):
+        await runner.run(
+            template,
+            RetryPolicy(max_attempts=1, base_delay_ms=0),
+            invoke,
+        )
+
+    assert prechecks == [template]
+    assert budget.reservation_ids == []
+    assert attempts.tracked == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ("run", "stream"))
 async def test_stt_attempt_policy_above_one_fails_before_reservation(
     mode: Literal["run", "stream"],

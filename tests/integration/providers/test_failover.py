@@ -334,11 +334,20 @@ def _qwen_template(template: AttemptTemplate) -> AttemptTemplate:
 def _draft(template: AttemptTemplate) -> ReasoningRequestDraft:
     return ReasoningRequestDraft(
         request_id=template.request_id,
+        household_id=template.household_id,
+        subject_id=template.subject_id,
+        session_id=template.session_id,
+        turn_id=template.turn_id,
         messages=(("user", "Synthetic public fallback question."),),
         allowed_tools=(),
         max_output_tokens=256,
         store=False,
         redaction_receipt_id=uuid4(),
+        consent_receipt_ids=template.consent_receipt_ids,
+        maximum_sensitivity=template.maximum_sensitivity,
+        month_key=template.month_key,
+        max_input_bytes=template.max_input_bytes,
+        max_input_units=template.max_input_units,
         timeout_ms=10_000,
     )
 
