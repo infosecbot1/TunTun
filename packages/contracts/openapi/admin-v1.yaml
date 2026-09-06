@@ -7168,6 +7168,14 @@ components:
           const: phase1.household-core.bootstrap.v1
           title: Purpose
           type: string
+        candidate_version:
+          const: 0.1.0-beta.1
+          title: Candidate Version
+          type: string
+        release_tag:
+          const: v0.1.0-beta.1
+          title: Release Tag
+          type: string
         authority_generation:
           maximum: 2147483647
           minimum: 1
@@ -7235,6 +7243,8 @@ components:
       required:
       - schema_version
       - purpose
+      - candidate_version
+      - release_tag
       - authority_generation
       - target_id
       - target_public_key_sha256
@@ -7263,6 +7273,14 @@ components:
             purpose:
               const: phase1.household-core.bootstrap.v1
               title: Purpose
+              type: string
+            candidate_version:
+              const: 0.1.0-beta.1
+              title: Candidate Version
+              type: string
+            release_tag:
+              const: v0.1.0-beta.1
+              title: Release Tag
               type: string
             authority_generation:
               maximum: 2147483647
@@ -7331,6 +7349,8 @@ components:
           required:
           - schema_version
           - purpose
+          - candidate_version
+          - release_tag
           - authority_generation
           - target_id
           - target_public_key_sha256
@@ -14614,6 +14634,14 @@ components:
           pattern: ^preflight-runtime-[a-z0-9_-]{8,64}$
           title: Runtime Id
           type: string
+        candidate_version:
+          const: 0.1.0-beta.1
+          title: Candidate Version
+          type: string
+        release_tag:
+          const: v0.1.0-beta.1
+          title: Release Tag
+          type: string
         platform_id:
           enum:
           - darwin-arm64
@@ -14686,6 +14714,8 @@ components:
       required:
       - schema_version
       - runtime_id
+      - candidate_version
+      - release_tag
       - platform_id
       - cpython_abi
       - cpython_tag

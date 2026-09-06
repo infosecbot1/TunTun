@@ -904,6 +904,8 @@ def _bootstrap_authorization_values(factory: FixtureFactory) -> dict[str, JSONVa
     return {
         "schema_version": "1.0",
         "purpose": "phase1.household-core.bootstrap.v1",
+        "candidate_version": "0.1.0-beta.1",
+        "release_tag": "v0.1.0-beta.1",
         "authority_generation": 7,
         "target_id": "target:opaque-01",
         "target_public_key_sha256": "6" * 64,
@@ -963,6 +965,8 @@ def _runtime_manifest_values(_factory: FixtureFactory) -> dict[str, JSONValue]:
     return {
         "schema_version": "1.0",
         "runtime_id": "preflight-runtime-darwin-arm64",
+        "candidate_version": "0.1.0-beta.1",
+        "release_tag": "v0.1.0-beta.1",
         "platform_id": "darwin-arm64",
         "cpython_abi": "cp312",
         "cpython_tag": "cpython-312-darwin-arm64",
@@ -1057,6 +1061,8 @@ def semantic_specs() -> dict[type[ContractModel], SemanticSpec]:
                 {
                     "schema_version",
                     "purpose",
+                    "candidate_version",
+                    "release_tag",
                     "authority_generation",
                     "target_id",
                     "target_public_key_sha256",
@@ -1644,6 +1650,8 @@ def semantic_specs() -> dict[type[ContractModel], SemanticSpec]:
                 {
                     "schema_version",
                     "runtime_id",
+                    "candidate_version",
+                    "release_tag",
                     "platform_id",
                     "cpython_abi",
                     "cpython_tag",

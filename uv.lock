@@ -1240,7 +1240,7 @@ wheels = [
 
 [[package]]
 name = "tuntun-contracts"
-version = "0.1.0.dev0"
+version = "0.1.0b1"
 source = { editable = "packages/contracts" }
 dependencies = [
     { name = "cryptography" },
@@ -1257,7 +1257,7 @@ requires-dist = [
 
 [[package]]
 name = "tuntun-core"
-version = "0.1.0.dev0"
+version = "0.1.0b1"
 source = { editable = "apps/core" }
 dependencies = [
     { name = "alembic" },

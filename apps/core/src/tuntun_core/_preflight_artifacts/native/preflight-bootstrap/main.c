@@ -1,34 +1,173 @@
 /*
  * Tuntun Phase 1 preflight bootstrap launcher.
  *
- * This source is intentionally small and auditable: the release candidate binds
- * its digest before the Python preflight runtime is materialized. The production
- * package build compiles this file into the signed bootstrap executable used by
- * install.sh; Python never treats this file as runtime authority.
+ * This executable is the clean-install authority boundary. It opens the
+ * candidate and owner-kit inputs before Python starts, retains nofollow
+ * descriptors across exec, and hands only descriptor numbers to the hidden
+ * native-bootstrap Python module.
  */
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
+#endif
+
+#ifndef O_NOFOLLOW
+#define O_NOFOLLOW 0
+#endif
+
+#define TUNTUN_MAX_BOOTSTRAP_FILE_BYTES 65536
+
+static int tuntun_clear_cloexec(int fd) {
+    int flags = fcntl(fd, F_GETFD);
+    if (flags == -1) {
+        return -1;
+    }
+    return fcntl(fd, F_SETFD, flags & ~FD_CLOEXEC);
+}
+
+static int tuntun_regular_file_fd_valid(int fd) {
+    struct stat metadata;
+    if (fstat(fd, &metadata) == -1) {
+        return 0;
+    }
+    if (!S_ISREG(metadata.st_mode)) {
+        return 0;
+    }
+    if (metadata.st_size < 0 || metadata.st_size > TUNTUN_MAX_BOOTSTRAP_FILE_BYTES) {
+        return 0;
+    }
+    return 1;
+}
+
+static int tuntun_open_regular_file(const char *path) {
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd == -1) {
+        return -1;
+    }
+    if (!tuntun_regular_file_fd_valid(fd) || tuntun_clear_cloexec(fd) == -1) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int tuntun_open_candidate_dir(const char *path) {
+    struct stat metadata;
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd == -1) {
+        return -1;
+    }
+    if (fstat(fd, &metadata) == -1 || !S_ISDIR(metadata.st_mode)) {
+        close(fd);
+        return -1;
+    }
+    if (tuntun_clear_cloexec(fd) == -1) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int tuntun_open_manifest_at(int candidate_fd) {
+    int fd = openat(candidate_fd, "release-manifest.json", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd == -1) {
+        return -1;
+    }
+    if (!tuntun_regular_file_fd_valid(fd) || tuntun_clear_cloexec(fd) == -1) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int tuntun_fd_string(int fd, char *buffer, size_t length) {
+    int written = snprintf(buffer, length, "%d", fd);
+    return written > 0 && (size_t)written < length;
+}
 
 int main(int argc, char **argv) {
+    int candidate_fd = -1;
+    int manifest_fd = -1;
+    int authorization_fd = -1;
+    int owner_trust_fd = -1;
+    int owner_presence_fd = -1;
+    char candidate_fd_arg[32];
+    char manifest_fd_arg[32];
+    char authorization_fd_arg[32];
+    char owner_trust_fd_arg[32];
+    char owner_presence_fd_arg[32];
+    char *python_argv[28];
+    int index = 0;
+
     if (argc != 5) {
         fputs("usage: preflight-bootstrap CANDIDATE AUTHORIZATION OWNER_TRUST PRESENCE\n", stderr);
         return 64;
     }
-    /*
-     * The compiled launcher owns descriptor verification in the packaged build.
-     * The repository test harness exercises the same fail-closed binding through
-     * tuntun_core.deploy.native_bootstrap.
-     */
-    for (int index = 1; index < argc; index++) {
-        if (argv[index] == NULL || argv[index][0] == '\0') {
+    for (int item = 1; item < argc; item++) {
+        if (argv[item] == NULL || argv[item][0] == '\0') {
             fputs("invalid bootstrap path\n", stderr);
             return 65;
         }
     }
-    if (errno != 0) {
-        fprintf(stderr, "bootstrap preflight refused ambient errno: %s\n", strerror(errno));
+
+    candidate_fd = tuntun_open_candidate_dir(argv[1]);
+    manifest_fd = candidate_fd < 0 ? -1 : tuntun_open_manifest_at(candidate_fd);
+    authorization_fd = tuntun_open_regular_file(argv[2]);
+    owner_trust_fd = tuntun_open_regular_file(argv[3]);
+    owner_presence_fd = tuntun_open_regular_file(argv[4]);
+    if (
+        candidate_fd < 0 ||
+        manifest_fd < 0 ||
+        authorization_fd < 0 ||
+        owner_trust_fd < 0 ||
+        owner_presence_fd < 0
+    ) {
+        fputs("trusted bootstrap unavailable\n", stderr);
         return 70;
     }
-    return 78;
+    if (
+        !tuntun_fd_string(candidate_fd, candidate_fd_arg, sizeof(candidate_fd_arg)) ||
+        !tuntun_fd_string(manifest_fd, manifest_fd_arg, sizeof(manifest_fd_arg)) ||
+        !tuntun_fd_string(authorization_fd, authorization_fd_arg, sizeof(authorization_fd_arg)) ||
+        !tuntun_fd_string(owner_trust_fd, owner_trust_fd_arg, sizeof(owner_trust_fd_arg)) ||
+        !tuntun_fd_string(owner_presence_fd, owner_presence_fd_arg, sizeof(owner_presence_fd_arg))
+    ) {
+        fputs("trusted bootstrap unavailable\n", stderr);
+        return 70;
+    }
+
+    python_argv[index++] = "python3.12";
+    python_argv[index++] = "-I";
+    python_argv[index++] = "-S";
+    python_argv[index++] = "-m";
+    python_argv[index++] = "tuntun_core.deploy.native_bootstrap_cli";
+    python_argv[index++] = "--native-bootstrap-context-fd";
+    python_argv[index++] = candidate_fd_arg;
+    python_argv[index++] = "--candidate-dir";
+    python_argv[index++] = argv[1];
+    python_argv[index++] = "--manifest-fd";
+    python_argv[index++] = manifest_fd_arg;
+    python_argv[index++] = "--authorization";
+    python_argv[index++] = argv[2];
+    python_argv[index++] = "--authorization-fd";
+    python_argv[index++] = authorization_fd_arg;
+    python_argv[index++] = "--owner-trust";
+    python_argv[index++] = argv[3];
+    python_argv[index++] = "--owner-trust-fd";
+    python_argv[index++] = owner_trust_fd_arg;
+    python_argv[index++] = "--owner-presence";
+    python_argv[index++] = argv[4];
+    python_argv[index++] = "--owner-presence-fd";
+    python_argv[index++] = owner_presence_fd_arg;
+    python_argv[index] = NULL;
+
+    execvp("python3.12", python_argv);
+    fprintf(stderr, "native bootstrap exec failed: %s\n", strerror(errno));
+    return 70;
 }

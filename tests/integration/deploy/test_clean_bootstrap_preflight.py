@@ -94,6 +94,8 @@ def _kit(tmp_path: Path, *, mutation: str | None = None) -> BootstrapKit:
     candidate_manifest_path = candidate / "release-manifest.json"
     candidate_manifest = {
         "schema_version": "tuntun.release-candidate.manifest.v1",
+        "candidate_version": "0.1.0-beta.1",
+        "release_tag": "v0.1.0-beta.1",
         "candidate_commit": "1" * 40,
         "candidate_tree": "2" * 40,
         "source_policy_sha256": "c" * 64,
@@ -133,6 +135,8 @@ def _kit(tmp_path: Path, *, mutation: str | None = None) -> BootstrapKit:
     record = BootstrapAuthorizationRecord(
         schema_version="1.0",
         purpose="phase1.household-core.bootstrap.v1",
+        candidate_version="0.1.0-beta.1",
+        release_tag="v0.1.0-beta.1",
         authority_generation=7,
         target_id="target:opaque-02" if mutation == "wrong_target" else "target:opaque-01",
         target_public_key_sha256=sha256(
@@ -245,14 +249,14 @@ def test_clean_home_uses_descriptor_verified_candidate_and_external_owner_kit(
     home.mkdir()
     monkeypatch.setattr("tuntun_core.deploy.bootstrap_preflight.secure_utc_now", lambda: NOW)
 
-    with (
-        test_only_verified_candidate_context(kit["candidate"]),
-        test_only_external_bootstrap_credentials(
-            owner_credential_id=kit["owner_credential_id"],
-            owner_public_key_raw=kit["owner_public_key_raw"],
-            target_public_key_der=kit["target_public_key_der"],
-            target_signer=kit["target_signer"],
-        ),
+    with test_only_external_bootstrap_credentials(
+        owner_credential_id=kit["owner_credential_id"],
+        owner_public_key_raw=kit["owner_public_key_raw"],
+        target_public_key_der=kit["target_public_key_der"],
+        target_signer=kit["target_signer"],
+    ) as external_authority, test_only_verified_candidate_context(
+        kit["candidate"],
+        external_owner_authority=external_authority,
     ):
         verified = production_clean_bootstrap_preflight(
             candidate_dir=kit["candidate"],
@@ -283,14 +287,14 @@ def test_installer_consumes_exact_verified_preflight_once_without_claim_dir_auth
     monkeypatch.setattr("tuntun_core.deploy.bootstrap_preflight.secure_utc_now", lambda: NOW)
     monkeypatch.setattr("tuntun_core.deploy.native_bootstrap.datetime", FrozenSealClock)
 
-    with (
-        test_only_verified_candidate_context(kit["candidate"]),
-        test_only_external_bootstrap_credentials(
-            owner_credential_id=kit["owner_credential_id"],
-            owner_public_key_raw=kit["owner_public_key_raw"],
-            target_public_key_der=kit["target_public_key_der"],
-            target_signer=kit["target_signer"],
-        ),
+    with test_only_external_bootstrap_credentials(
+        owner_credential_id=kit["owner_credential_id"],
+        owner_public_key_raw=kit["owner_public_key_raw"],
+        target_public_key_der=kit["target_public_key_der"],
+        target_signer=kit["target_signer"],
+    ) as external_authority, test_only_verified_candidate_context(
+        kit["candidate"],
+        external_owner_authority=external_authority,
     ):
         verified = production_clean_bootstrap_preflight(
             candidate_dir=kit["candidate"],
@@ -339,12 +343,15 @@ def test_clean_bootstrap_rejects_every_unbound_or_changed_input_before_mutation(
 
     with (
         pytest.raises(RuntimeError, match="^trusted bootstrap unavailable$"),
-        test_only_verified_candidate_context(kit["candidate"]),
         test_only_external_bootstrap_credentials(
             owner_credential_id=kit["owner_credential_id"],
             owner_public_key_raw=kit["owner_public_key_raw"],
             target_public_key_der=kit["target_public_key_der"],
             target_signer=kit["target_signer"],
+        ) as external_authority,
+        test_only_verified_candidate_context(
+            kit["candidate"],
+            external_owner_authority=external_authority,
         ),
     ):
         production_clean_bootstrap_preflight(
@@ -425,3 +432,29 @@ def test_restart_upgrade_and_repair_reject_bootstrap_authority(tmp_path: Path) -
                 mode=mode,
                 home=tmp_path / "home",
             )
+
+
+def test_process_local_external_owner_registry_is_not_production_authority(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    kit = _kit(tmp_path)
+    monkeypatch.setattr("tuntun_core.deploy.bootstrap_preflight.secure_utc_now", lambda: NOW)
+
+    with (
+        pytest.raises(RuntimeError, match="^trusted bootstrap unavailable$"),
+        test_only_verified_candidate_context(kit["candidate"]),
+        test_only_external_bootstrap_credentials(
+            owner_credential_id=kit["owner_credential_id"],
+            owner_public_key_raw=kit["owner_public_key_raw"],
+            target_public_key_der=kit["target_public_key_der"],
+            target_signer=kit["target_signer"],
+        ),
+    ):
+        production_clean_bootstrap_preflight(
+            candidate_dir=kit["candidate"],
+            authorization_path=kit["authorization"],
+            owner_trust_path=kit["owner_trust"],
+            owner_presence_receipt_path=kit["presence"],
+            home=tmp_path / "home",
+        )

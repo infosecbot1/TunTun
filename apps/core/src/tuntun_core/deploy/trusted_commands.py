@@ -27,7 +27,6 @@ from tuntun_contracts.preflight_runtime import (
 
 from tuntun_core.deploy import native_spawn
 from tuntun_core.deploy.native_spawn import CommandResult, PreparedCommand
-from tuntun_core.deploy.runtime_materialization import sha256_file
 
 DARWIN_FIXED_EXECUTABLES = MappingProxyType(
     {
@@ -70,9 +69,58 @@ SOURCE_POLICY_RESOURCE = "_preflight_artifacts/security/phase1-preflight-source-
 ExpectedClosure = DarwinTrustedExecutionClosure | LinuxTrustedExecutionClosure
 
 
-@dataclass(frozen=True, slots=True)
+def _sha256_fd(fd: int) -> str:
+    digest = hashlib.sha256()
+    try:
+        offset = os.lseek(fd, 0, os.SEEK_CUR)
+    except OSError:
+        raise RuntimeError("trusted executable unavailable") from None
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        while True:
+            chunk = os.read(fd, 1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    except OSError:
+        raise RuntimeError("trusted executable unavailable") from None
+    finally:
+        with suppress(OSError):
+            os.lseek(fd, offset, os.SEEK_SET)
+    return digest.hexdigest()
+
+
+def _read_fd_exact(fd: int, size: int, max_bytes: int) -> bytes:
+    if size > max_bytes:
+        raise RuntimeError("trusted executable unavailable")
+    chunks: list[bytes] = []
+    remaining = size
+    try:
+        offset = os.lseek(fd, 0, os.SEEK_CUR)
+    except OSError:
+        raise RuntimeError("trusted executable unavailable") from None
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        while remaining:
+            chunk = os.read(fd, min(remaining, 65_536))
+            if not chunk:
+                raise RuntimeError("trusted executable unavailable")
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        if os.read(fd, 1):
+            raise RuntimeError("trusted executable unavailable")
+        return b"".join(chunks)
+    except OSError:
+        raise RuntimeError("trusted executable unavailable") from None
+    finally:
+        with suppress(OSError):
+            os.lseek(fd, offset, os.SEEK_SET)
+
+
+@dataclass(slots=True)
 class _FrozenPath:
     path: Path
+    fd: int
     kind: str
     device: int
     inode: int
@@ -84,36 +132,61 @@ class _FrozenPath:
 
     @classmethod
     def capture(cls, path: Path, *, expected: RuntimeFileV1 | None = None) -> _FrozenPath:
-        metadata = os.stat(path, follow_symlinks=False)
-        is_regular = stat.S_ISREG(metadata.st_mode)
-        is_directory = stat.S_ISDIR(metadata.st_mode)
-        if not (is_regular or is_directory):
-            raise RuntimeError("trusted executable unavailable")
-        kind = "regular" if is_regular else "directory"
-        digest = "0" * 64 if is_directory else sha256_file(path)
-        mode = stat.S_IMODE(metadata.st_mode)
-        if expected is not None:
-            if kind != expected.kind or mode != expected.mode:
+        absolute = Path(os.path.abspath(os.fspath(path)))
+        flags = os.O_RDONLY | os.O_CLOEXEC
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = -1
+        try:
+            fd = os.open(absolute, flags)
+            metadata = os.fstat(fd)
+            named = os.stat(absolute, follow_symlinks=False)
+            is_regular = stat.S_ISREG(metadata.st_mode)
+            is_directory = stat.S_ISDIR(metadata.st_mode)
+            if (
+                not (is_regular or is_directory)
+                or not (stat.S_ISREG(named.st_mode) or stat.S_ISDIR(named.st_mode))
+                or (metadata.st_dev, metadata.st_ino) != (named.st_dev, named.st_ino)
+            ):
                 raise RuntimeError("trusted executable unavailable")
-            if is_regular and (metadata.st_size != expected.size or digest != expected.sha256):
-                raise RuntimeError("trusted executable unavailable")
-            if is_directory and (expected.size != 0 or expected.sha256 != "0" * 64):
-                raise RuntimeError("trusted executable unavailable")
-        return cls(
-            path=path,
-            kind=kind,
-            device=metadata.st_dev,
-            inode=metadata.st_ino,
-            mode=mode,
-            size=metadata.st_size,
-            mtime_ns=metadata.st_mtime_ns,
-            ctime_ns=metadata.st_ctime_ns,
-            sha256=digest,
-        )
+            kind = "regular" if is_regular else "directory"
+            digest = "0" * 64 if is_directory else _sha256_fd(fd)
+            mode = stat.S_IMODE(metadata.st_mode)
+            if expected is not None:
+                if kind != expected.kind or mode != expected.mode:
+                    raise RuntimeError("trusted executable unavailable")
+                if is_regular and (
+                    metadata.st_size != expected.size or digest != expected.sha256
+                ):
+                    raise RuntimeError("trusted executable unavailable")
+                if is_directory and (expected.size != 0 or expected.sha256 != "0" * 64):
+                    raise RuntimeError("trusted executable unavailable")
+            value = cls(
+                path=absolute,
+                fd=fd,
+                kind=kind,
+                device=metadata.st_dev,
+                inode=metadata.st_ino,
+                mode=mode,
+                size=metadata.st_size,
+                mtime_ns=metadata.st_mtime_ns,
+                ctime_ns=metadata.st_ctime_ns,
+                sha256=digest,
+            )
+            fd = -1
+            return value
+        except OSError:
+            raise RuntimeError("trusted executable unavailable") from None
+        finally:
+            if fd >= 0:
+                with suppress(OSError):
+                    os.close(fd)
 
     def revalidate(self) -> bool:
+        if self.fd < 0:
+            return False
         try:
-            metadata = os.stat(self.path, follow_symlinks=False)
+            metadata = os.fstat(self.fd)
         except OSError:
             return False
         if self.kind == "regular" and not stat.S_ISREG(metadata.st_mode):
@@ -125,20 +198,28 @@ class _FrozenPath:
             metadata.st_ino,
             stat.S_IMODE(metadata.st_mode),
             metadata.st_size,
-            metadata.st_mtime_ns,
-            metadata.st_ctime_ns,
         )
         expected = (
             self.device,
             self.inode,
             self.mode,
             self.size,
-            self.mtime_ns,
-            self.ctime_ns,
         )
         if identity != expected:
             return False
-        return not (self.kind == "regular" and sha256_file(self.path) != self.sha256)
+        return not (self.kind == "regular" and _sha256_fd(self.fd) != self.sha256)
+
+    def open_executable_handle(self) -> native_spawn.ExecutableHandle:
+        if self.kind != "regular" or self.fd < 0:
+            raise RuntimeError("trusted executable unavailable")
+        return native_spawn.open_executable_handle_from_fd(self.path, self.fd)
+
+    def close(self) -> None:
+        if self.fd >= 0:
+            fd = self.fd
+            self.fd = -1
+            with suppress(OSError):
+                os.close(fd)
 
 
 @dataclass(slots=True)
@@ -149,47 +230,55 @@ class HeldRuntimeClosure:
     source_policy: PreflightSourcePolicyV1
     policy_sha256: str
     execution_closure: dict[str, object]
+    _manifest_file: _FrozenPath
     _runtime_paths: tuple[_FrozenPath, ...]
     _system_paths: dict[str, _FrozenPath]
 
     def close_all(self) -> None:
-        return None
+        self._manifest_file.close()
+        for item in self._runtime_paths:
+            item.close()
+        for item in self._system_paths.values():
+            item.close()
 
     def revalidate_every_identity_and_digest(self) -> bool:
+        if not self._manifest_file.revalidate():
+            return False
         if not all(item.revalidate() for item in self._runtime_paths):
             return False
         if not all(item.revalidate() for item in self._system_paths.values()):
             return False
         try:
             policy_raw = _read_packaged_source_policy_bytes()
-            manifest_raw = self.manifest_path.read_bytes()
         except OSError:
             return False
         return (
             hashlib.sha256(policy_raw).hexdigest() == self.policy_sha256
-            and hashlib.sha256(manifest_raw).hexdigest()
-            == self.execution_closure["runtime_manifest_sha256"]
+            and self._manifest_file.sha256 == self.execution_closure["runtime_manifest_sha256"]
         )
 
     def open_python_handle(self) -> native_spawn.ExecutableHandle:
-        return native_spawn.open_executable_handle(
-            self.release_root / self.manifest.python_executable_path
-        )
+        return self._runtime_entry(self.manifest.python_executable_path).open_executable_handle()
 
     def open_system_handle(self, name: str) -> native_spawn.ExecutableHandle:
         try:
             frozen = self._system_paths[name]
         except KeyError:
             raise RuntimeError("trusted executable unavailable") from None
-        return native_spawn.open_executable_handle(frozen.path)
+        return frozen.open_executable_handle()
 
     def open_native_spawn_bridge_handle(self) -> native_spawn.ExecutableHandle:
-        return native_spawn.open_executable_handle(
-            self.release_root / self.manifest.native_spawn_bridge_path
-        )
+        return self._runtime_entry(self.manifest.native_spawn_bridge_path).open_executable_handle()
 
     def native_runtime_handle(self) -> Path:
         return self.release_root
+
+    def _runtime_entry(self, relative: str) -> _FrozenPath:
+        absolute = self.release_root / relative
+        for item in self._runtime_paths:
+            if item.path == absolute:
+                return item
+        raise RuntimeError("trusted executable unavailable")
 
 
 def _read_policy() -> tuple[PreflightSourcePolicyV1, bytes, str]:
@@ -259,8 +348,14 @@ def open_runtime_closure(
     *,
     expected_platform_id: str,
 ) -> HeldRuntimeClosure:
+    manifest_file: _FrozenPath | None = None
+    runtime_paths_list: list[_FrozenPath] = []
+    system_paths: dict[str, _FrozenPath] = {}
     try:
-        manifest_raw = Path(manifest_path).read_bytes()
+        manifest_file = _FrozenPath.capture(Path(manifest_path))
+        if manifest_file.kind != "regular":
+            raise RuntimeError
+        manifest_raw = _read_fd_exact(manifest_file.fd, manifest_file.size, 262_144)
         manifest = parse_contract_json(
             PreflightRuntimeManifestV1,
             manifest_raw,
@@ -277,14 +372,14 @@ def open_runtime_closure(
             raise RuntimeError
         _verify_runtime_manifest_bindings(manifest)
         root = Path(release_root)
-        runtime_paths = tuple(
-            _FrozenPath.capture(root / item.path, expected=item)
-            for item in manifest.files
-            if (root / item.path).exists()
-        )
-        if len(runtime_paths) != len(manifest.files):
-            raise RuntimeError
-        system_paths = {name: _FrozenPath.capture(path) for name, path in fixed_executables.items()}
+        for manifest_entry in manifest.files:
+            runtime_paths_list.append(
+                _FrozenPath.capture(root / manifest_entry.path, expected=manifest_entry)
+            )
+        runtime_paths = tuple(runtime_paths_list)
+        system_paths = {
+            name: _FrozenPath.capture(path) for name, path in fixed_executables.items()
+        }
         execution_closure: dict[str, object] = {
             "platform_id": manifest.platform_id,
             "system_executable_sha256": {
@@ -295,17 +390,27 @@ def open_runtime_closure(
             "preflight_runtime_tar_sha256": manifest.preflight_runtime_tar_sha256,
             "native_spawn_bridge_sha256": manifest.native_spawn_bridge_sha256,
         }
-        return HeldRuntimeClosure(
+        held = HeldRuntimeClosure(
             release_root=root,
             manifest_path=Path(manifest_path),
             manifest=manifest,
             source_policy=policy,
             policy_sha256=policy_sha256,
             execution_closure=execution_closure,
+            _manifest_file=manifest_file,
             _runtime_paths=runtime_paths,
             _system_paths=system_paths,
         )
+        if not held.revalidate_every_identity_and_digest():
+            raise RuntimeError
+        return held
     except BaseException:
+        if manifest_file is not None:
+            manifest_file.close()
+        for frozen in runtime_paths_list:
+            frozen.close()
+        for frozen in system_paths.values():
+            frozen.close()
         raise RuntimeError("trusted executable unavailable") from None
 
 

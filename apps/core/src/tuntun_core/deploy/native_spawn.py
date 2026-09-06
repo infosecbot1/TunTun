@@ -32,6 +32,7 @@ class ExecutableHandle:
     _mtime_ns: int
     _ctime_ns: int
     _sha256: str
+    _darwin_cdhash: bytes = b""
 
     def revalidate(self, *, require_named_identity: bool = True) -> None:
         try:
@@ -45,16 +46,12 @@ class ExecutableHandle:
             held.st_ino,
             stat.S_IMODE(held.st_mode),
             held.st_size,
-            held.st_mtime_ns,
-            held.st_ctime_ns,
         )
         expected = (
             self._device,
             self._inode,
             self._mode,
             self._size,
-            self._mtime_ns,
-            self._ctime_ns,
         )
         if current != expected or _sha256_fd(self._fd) != self._sha256:
             raise RuntimeError("trusted executable unavailable")
@@ -177,6 +174,34 @@ def open_executable_handle(path: Path) -> ExecutableHandle:
         raise
 
 
+def open_executable_handle_from_fd(path: Path, fd: int) -> ExecutableHandle:
+    absolute = Path(os.path.abspath(os.fspath(path)))
+    try:
+        duplicated = os.dup(fd)
+        os.set_inheritable(duplicated, False)
+        metadata = os.fstat(duplicated)
+    except OSError:
+        raise RuntimeError("trusted executable unavailable") from None
+    try:
+        if not stat.S_ISREG(metadata.st_mode) or stat.S_IMODE(metadata.st_mode) & 0o111 == 0:
+            raise RuntimeError("trusted executable unavailable")
+        return ExecutableHandle(
+            _path=absolute,
+            _fd=duplicated,
+            _device=metadata.st_dev,
+            _inode=metadata.st_ino,
+            _mode=stat.S_IMODE(metadata.st_mode),
+            _size=metadata.st_size,
+            _mtime_ns=metadata.st_mtime_ns,
+            _ctime_ns=metadata.st_ctime_ns,
+            _sha256=_sha256_fd(duplicated),
+        )
+    except BaseException:
+        with suppress(OSError):
+            os.close(duplicated)
+        raise
+
+
 def prepare_verified_command(
     *,
     executable: ExecutableHandle,
@@ -199,9 +224,9 @@ def prepare_verified_command(
         item not in "0123456789abcdef" for item in source_policy_sha256
     ):
         raise RuntimeError("trusted executable unavailable")
-    executable.revalidate()
+    executable.revalidate(require_named_identity=False)
     if native_spawn_bridge is not None:
-        native_spawn_bridge.revalidate()
+        native_spawn_bridge.revalidate(require_named_identity=False)
     return PreparedCommand(
         executable=executable,
         argv=argv,
@@ -394,12 +419,12 @@ def _char_pointer_array(items: tuple[bytes, ...]) -> ctypes.Array[ctypes.c_char_
 
 
 def _load_native_bridge(bridge: ExecutableHandle) -> ctypes.CDLL:
-    bridge.revalidate()
+    bridge.revalidate(require_named_identity=False)
     try:
-        library = ctypes.CDLL(os.fsdecode(bridge._path))
+        library = ctypes.CDLL(f"/dev/fd/{bridge._fd}")
     except OSError:
         raise RuntimeError("trusted executable unavailable") from None
-    bridge.revalidate()
+    bridge.revalidate(require_named_identity=False)
     present = cast(Any, library.tuntun_preflight_spawn_bridge_present)
     present.argtypes = ()
     present.restype = ctypes.c_int
@@ -427,6 +452,8 @@ def _spawn_darwin_suspended_verified(
         ctypes.c_char_p,
         ctypes.POINTER(ctypes.c_char_p),
         ctypes.POINTER(ctypes.c_char_p),
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.c_size_t,
         ctypes.c_int,
         ctypes.c_int,
         ctypes.POINTER(ctypes.c_int),
@@ -440,6 +467,8 @@ def _spawn_darwin_suspended_verified(
     env_array = _char_pointer_array(
         tuple(f"{key}={value}".encode() for key, value in environment.items())
     )
+    cdhash = prepared._executable._darwin_cdhash
+    cdhash_array = (ctypes.c_uint8 * max(1, len(cdhash))).from_buffer_copy(cdhash or b"\x00")
     try:
         status = int(
             start(
@@ -447,6 +476,8 @@ def _spawn_darwin_suspended_verified(
                 ctypes.c_char_p(os.fsencode(prepared._executable._path)),
                 argv_array,
                 env_array,
+                cdhash_array,
+                ctypes.c_size_t(len(cdhash)),
                 ctypes.c_int(stdout_write),
                 ctypes.c_int(stderr_write),
                 ctypes.byref(pid_out),
@@ -526,6 +557,7 @@ __all__ = (
     "ExecutableHandle",
     "PreparedCommand",
     "open_executable_handle",
+    "open_executable_handle_from_fd",
     "prepare_verified_command",
     "spawn_verified",
 )

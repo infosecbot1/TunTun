@@ -11,6 +11,8 @@ from .host_approval import Digest
 
 PlatformId = Literal["darwin-arm64", "darwin-x86_64", "linux-x86_64"]
 RuntimePath = Annotated[str, Field(min_length=1, max_length=512)]
+CandidateVersion = Literal["0.1.0-beta.1"]
+ReleaseTag = Literal["v0.1.0-beta.1"]
 REQUIRED_NATIVE_MODULES = frozenset(
     {
         "cryptography.hazmat.bindings._rust",
@@ -188,6 +190,8 @@ class LinkedLibraryRecordV1(ContractModel):
 class PreflightRuntimeManifestV1(ContractModel):
     schema_version: Literal["1.0"]
     runtime_id: Annotated[str, Field(pattern=r"^preflight-runtime-[a-z0-9_-]{8,64}$")]
+    candidate_version: CandidateVersion
+    release_tag: ReleaseTag
     platform_id: PlatformId
     cpython_abi: Annotated[str, Field(pattern=r"^cp3(11|12)$")]
     cpython_tag: Annotated[str, Field(pattern=r"^cpython-3(11|12)-[A-Za-z0-9_.-]+$")]

@@ -132,6 +132,16 @@
       "title": "Runtime Id",
       "type": "string"
     },
+    "candidate_version": {
+      "const": "0.1.0-beta.1",
+      "title": "Candidate Version",
+      "type": "string"
+    },
+    "release_tag": {
+      "const": "v0.1.0-beta.1",
+      "title": "Release Tag",
+      "type": "string"
+    },
     "platform_id": {
       "enum": [
         "darwin-arm64",
@@ -223,6 +233,8 @@
   "required": [
     "schema_version",
     "runtime_id",
+    "candidate_version",
+    "release_tag",
     "platform_id",
     "cpython_abi",
     "cpython_tag",

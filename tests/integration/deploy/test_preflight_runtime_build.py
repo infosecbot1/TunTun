@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import platform
+import tarfile
 from hashlib import sha256
 from importlib import resources
 from pathlib import Path
@@ -40,6 +41,9 @@ def test_two_builds_are_identical_and_materialized_runtime_is_descriptor_checked
 
     assert first.manifest_bytes == second.manifest_bytes
     assert first.tar_bytes == second.tar_bytes
+    assert first.expected_closure.model_dump()["runtime_manifest_sha256"] == sha256(
+        first.manifest_bytes
+    ).hexdigest()
     runtime = materialize_verified_runtime(
         first.runtime_tar,
         first.runtime_manifest,
@@ -75,6 +79,17 @@ def test_two_builds_are_identical_and_materialized_runtime_is_descriptor_checked
         Path(path).resolve().is_relative_to(runtime_root) for path in probe["native_module_paths"]
     )
     assert all(Path(path).resolve().is_relative_to(runtime_root) for path in probe["sys_path"])
+
+
+def test_runtime_python_executable_is_not_a_host_shebang_launcher(tmp_path: Path) -> None:
+    built = build_preflight_runtime(_input(), tmp_path / "build")
+    manifest = json.loads(built.runtime_manifest.read_text())
+    with tarfile.open(built.runtime_tar, mode="r:") as archive:
+        extracted = archive.extractfile(manifest["python_executable_path"])
+        assert extracted is not None
+        python_bytes = extracted.read(2)
+
+    assert python_bytes != b"#!"
 
 
 @pytest.mark.parametrize(

@@ -6,9 +6,10 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 import typer
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 from tuntun_contracts.base import parse_bounded_json_value
 from tuntun_core.adapters.keychain.macos import MacOSKeychainSecretProvider
-from tuntun_core.deploy.bootstrap_preflight import production_clean_bootstrap_preflight
 from tuntun_core.deploy.host_approval import production_installed_approval
 from tuntun_core.deploy.preflight import (
     Check,
@@ -21,6 +22,8 @@ from tuntun_core.deploy.trusted_commands import CommandRunner, TrustedCommandReg
 doctor_app = typer.Typer(no_args_is_help=True)
 OWNER_PIN_SERVICE = "tuntun.trust.owner-authority"
 OWNER_PIN_ACCOUNT = "current-v1"
+TARGET_KEY_PRIVATE_SERVICE = "tuntun.local-presence.target-private-key"
+TARGET_KEY_PUBLIC_SERVICE = "tuntun.local-presence.target-public-key"
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,14 +35,17 @@ class _CommissioningTrustPin:
 
 
 class _MacOSCommissioningTrustStore:
-    def __init__(self, provider: MacOSKeychainSecretProvider) -> None:
+    def __init__(self, provider: object) -> None:
         self._provider = provider
 
     def open_current(self, *, service: str, account: str) -> _CommissioningTrustPin:
         if service != OWNER_PIN_SERVICE or account != OWNER_PIN_ACCOUNT:
             raise RuntimeError("trusted owner target unavailable")
+        getter = getattr(self._provider, "get", None)
+        if not callable(getter):
+            raise RuntimeError("trusted owner target unavailable")
         value = parse_bounded_json_value(
-            self._provider.get(service, account),
+            getter(service, account),
             max_bytes=4096,
             max_depth=4,
             max_containers=16,
@@ -64,11 +70,49 @@ class _MacOSCommissioningTrustStore:
 
 
 class _MacOSLocalPresenceSigner:
+    KEY_ID = "tuntun.local-presence.target-signing.v1"
+
+    def __init__(self, provider: object) -> None:
+        self._provider = provider
+
+    def _get_bytes(self, service: str, account: str) -> bytes:
+        getter = getattr(self._provider, "get", None)
+        if not callable(getter):
+            raise RuntimeError("trusted target key unavailable")
+        value = getter(service, account)
+        if type(value) is not bytes:
+            raise RuntimeError("trusted target key unavailable")
+        return value
+
     def public_key_der(self, key_id: str) -> bytes:
-        raise RuntimeError("trusted target key unavailable")
+        if key_id != self.KEY_ID:
+            raise RuntimeError("trusted target key unavailable")
+        try:
+            raw = self._get_bytes(TARGET_KEY_PUBLIC_SERVICE, key_id)
+            public = serialization.load_der_public_key(raw)
+            if not isinstance(public, ec.EllipticCurvePublicKey) or not isinstance(
+                public.curve,
+                ec.SECP256R1,
+            ):
+                raise RuntimeError
+            return raw
+        except Exception:
+            raise RuntimeError("trusted target key unavailable") from None
 
     def sign(self, key_id: str, payload: bytes) -> bytes:
-        raise RuntimeError("trusted target key unavailable")
+        if key_id != self.KEY_ID or type(payload) is not bytes:
+            raise RuntimeError("trusted target key unavailable")
+        try:
+            raw = self._get_bytes(TARGET_KEY_PRIVATE_SERVICE, key_id)
+            private = serialization.load_pem_private_key(raw, password=None)
+            if not isinstance(private, ec.EllipticCurvePrivateKey) or not isinstance(
+                private.curve,
+                ec.SECP256R1,
+            ):
+                raise RuntimeError
+            return private.sign(payload, ec.ECDSA(hashes.SHA256()))
+        except Exception:
+            raise RuntimeError("trusted target key unavailable") from None
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,7 +142,7 @@ def _production_container(home: Path) -> _PreflightProductionContainer:
     provider = MacOSKeychainSecretProvider()
     return _PreflightProductionContainer(
         commissioning_trust_store=_MacOSCommissioningTrustStore(provider),
-        local_presence_keychain_signer=_MacOSLocalPresenceSigner(),
+        local_presence_keychain_signer=_MacOSLocalPresenceSigner(provider),
         installed_release_manifest=_InstalledReleaseManifestStore(home),
     )
 
@@ -116,7 +160,7 @@ def _emit(report: PreflightReport) -> None:
 
 def _unavailable_report(
     *,
-    mode: Literal["install", "verify-installed", "upgrade", "repair"],
+    mode: Literal["verify-installed", "upgrade", "repair"],
     check_id: str,
     reason: str,
 ) -> PreflightReport:
@@ -135,62 +179,16 @@ def _unavailable_report(
 @doctor_app.command("preflight")
 def preflight(
     mode: Annotated[
-        Literal["install", "verify-installed", "upgrade", "repair"],
+        Literal["verify-installed", "upgrade", "repair"],
         typer.Option("--mode"),
     ] = "verify-installed",
     home: Annotated[Path | None, typer.Option("--home", exists=False, file_okay=False)] = None,
     lan_console: Annotated[bool, typer.Option("--lan-console/--no-lan-console")] = False,
-    candidate_dir: Annotated[Path | None, typer.Option("--candidate-dir", exists=False)] = None,
-    authorization_path: Annotated[
-        Path | None,
-        typer.Option("--authorization", exists=False),
-    ] = None,
-    owner_trust_path: Annotated[Path | None, typer.Option("--owner-trust", exists=False)] = None,
-    owner_presence_receipt_path: Annotated[
-        Path | None,
-        typer.Option("--owner-presence", exists=False),
-    ] = None,
 ) -> None:
     """Run the Phase 1 production qualification preflight."""
 
     selected_home = home or Path.home()
     try:
-        if mode == "install":
-            if candidate_dir is None:
-                _emit(
-                    _unavailable_report(
-                        mode=mode,
-                        check_id="trusted_owner_target",
-                        reason="bootstrap_candidate_unclaimed",
-                    )
-                )
-                return
-            assert candidate_dir is not None
-            if (
-                authorization_path is None
-                or owner_trust_path is None
-                or owner_presence_receipt_path is None
-            ):
-                _emit(
-                    _unavailable_report(
-                        mode=mode,
-                        check_id="trusted_owner_target",
-                        reason="bootstrap_authority_paths_missing",
-                    )
-                )
-                return
-            assert authorization_path is not None
-            assert owner_trust_path is not None
-            assert owner_presence_receipt_path is not None
-            verified = production_clean_bootstrap_preflight(
-                candidate_dir=candidate_dir,
-                authorization_path=authorization_path,
-                owner_trust_path=owner_trust_path,
-                owner_presence_receipt_path=owner_presence_receipt_path,
-                home=selected_home,
-            )
-            _emit(verified.report)
-            return
         container = _production_container(selected_home)
         approval = production_installed_approval(mode=mode, home=selected_home, container=container)
         manifest = container.installed_release_manifest.current_descriptor_verified_path()
@@ -214,16 +212,11 @@ def preflight(
     except typer.Exit:
         raise
     except Exception:
-        reason = (
-            "trusted_bootstrap_unavailable"
-            if mode == "install"
-            else "trusted_owner_target_unavailable"
-        )
         _emit(
             _unavailable_report(
                 mode=mode,
                 check_id="trusted_owner_target",
-                reason=reason,
+                reason="trusted_owner_target_unavailable",
             )
         )
 

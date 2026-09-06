@@ -101,58 +101,16 @@ def _platform_cpython_tag(platform_id: str) -> str:
     return f"cpython-312-{platform_id}"
 
 
-def _runtime_launcher() -> bytes:
-    return f"""#!{sys.executable}
-from __future__ import annotations
+def _runtime_python_executable() -> bytes:
+    return Path(os.path.realpath(sys.executable)).read_bytes()
 
-import importlib
-import json
-import runpy
-import sys
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-STDLIB = ROOT / "lib" / "python3.12"
-SITE = ROOT / "site-packages"
-sys.path[:] = [str(STDLIB), str(SITE)]
-args = sys.argv[1:]
-if "-m" not in args:
-    raise SystemExit(64)
-module_index = args.index("-m")
-module = args[module_index + 1]
-tail = args[module_index + 2:]
-if module == "tuntun_core.cli" and tail[:2] == ["diagnostics", "runtime-imports"]:
-    names = [
-        "pydantic",
-        "pydantic_core._pydantic_core",
-        "cryptography",
-        "cryptography.hazmat.bindings._rust",
-    ]
-    imported = []
-    module_paths = []
-    native_paths = []
-    for name in names:
-        loaded = importlib.import_module(name)
-        imported.append(name)
-        origin = getattr(loaded, "__file__", None)
-        if origin:
-            resolved = str(Path(origin).resolve())
-            module_paths.append(resolved)
-            if resolved.endswith((".so", ".dylib", ".pyd")):
-                native_paths.append(resolved)
-    print(json.dumps({{
-        "imported": imported,
-        "module_paths": module_paths,
-        "native_module_paths": native_paths,
-        "sys_path": [str(Path(item).resolve()) for item in sys.path],
-    }}, sort_keys=True, separators=(",", ":")))
-    raise SystemExit(0)
-if module == "tuntun_core.cli" and tail == ["diagnostics", "spawn-identity"]:
-    print("original")
-    raise SystemExit(0)
-sys.argv = [module, *tail]
-runpy.run_module(module, run_name="__main__")
-""".encode()
+def _runtime_python_path_config() -> bytes:
+    return (
+        b"../lib/python3.12\n"
+        b"../lib/python3.12/lib-dynload\n"
+        b"../site-packages\n"
+    )
 
 
 def _compiled_bridge_bytes(platform_id: str) -> bytes:
@@ -307,7 +265,13 @@ def _stdlib_entries() -> tuple[_RuntimeEntry, ...]:
 def _base_entries(platform_id: str) -> tuple[_RuntimeEntry, ...]:
     entries: list[_RuntimeEntry] = [
         _RuntimeEntry("bin", "directory", RUNTIME_DIR_MODE, b""),
-        _RuntimeEntry("bin/python3.12", "regular", RUNTIME_EXEC_MODE, _runtime_launcher()),
+        _RuntimeEntry("bin/python3.12", "regular", RUNTIME_EXEC_MODE, _runtime_python_executable()),
+        _RuntimeEntry(
+            "bin/python3.12._pth",
+            "regular",
+            RUNTIME_FILE_MODE,
+            _runtime_python_path_config(),
+        ),
         _RuntimeEntry("lib", "directory", RUNTIME_DIR_MODE, b""),
         _RuntimeEntry(
             "lib/preflight_spawn.so",
@@ -463,6 +427,8 @@ def build_preflight_runtime(
     manifest = PreflightRuntimeManifestV1(
         schema_version="1.0",
         runtime_id=f"preflight-runtime-{platform_id}",
+        candidate_version="0.1.0-beta.1",
+        release_tag="v0.1.0-beta.1",
         platform_id=platform_id,  # type: ignore[arg-type]
         cpython_abi="cp312",
         cpython_tag=_platform_cpython_tag(platform_id),

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import platform
 from pathlib import Path
 from types import SimpleNamespace
@@ -255,3 +256,18 @@ def test_unknown_command_never_reaches_spawn(
     )
     with pytest.raises(RuntimeError, match="trusted executable unavailable"):
         CommandRunner(registry).run(("curl", "https://example.invalid"))
+
+
+def test_frozen_runtime_entry_retains_descriptor_after_path_unlink(tmp_path: Path) -> None:
+    executable = _test_executable(tmp_path)
+    frozen = trusted_commands._FrozenPath.capture(executable)  # noqa: SLF001
+
+    executable.unlink()
+
+    assert frozen.revalidate()
+    handle = frozen.open_executable_handle()
+    try:
+        assert os.fstat(handle._fd).st_nlink == 0  # noqa: SLF001
+    finally:
+        handle.close()
+        frozen.close()

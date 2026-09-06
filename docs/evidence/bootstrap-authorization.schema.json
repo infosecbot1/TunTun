@@ -15,6 +15,16 @@
           "title": "Purpose",
           "type": "string"
         },
+        "candidate_version": {
+          "const": "0.1.0-beta.1",
+          "title": "Candidate Version",
+          "type": "string"
+        },
+        "release_tag": {
+          "const": "v0.1.0-beta.1",
+          "title": "Release Tag",
+          "type": "string"
+        },
         "authority_generation": {
           "maximum": 2147483647,
           "minimum": 1,
@@ -104,6 +114,8 @@
       "required": [
         "schema_version",
         "purpose",
+        "candidate_version",
+        "release_tag",
         "authority_generation",
         "target_id",
         "target_public_key_sha256",

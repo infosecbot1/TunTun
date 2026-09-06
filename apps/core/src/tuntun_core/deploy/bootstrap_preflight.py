@@ -3,7 +3,8 @@ from __future__ import annotations
 import base64
 import hashlib
 import secrets
-from collections.abc import Iterator
+import weakref
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -39,8 +40,8 @@ if TYPE_CHECKING:
 MAX_BOOTSTRAP_BYTES = 65_536
 TARGET_CHALLENGE_DOMAIN = b"tuntun:bootstrap-target-key:v1\0"
 OWNER_PRESENCE_DOMAIN = b"tuntun:bootstrap-owner-presence:v1\0"
-_TEST_ONLY_EXTERNAL_OWNER_CREDENTIALS: list[tuple[str, bytes]] = []
-_TEST_ONLY_TARGET_SIGNERS: list[tuple[str, bytes, object]] = []
+RELEASE_CANDIDATE_VERSION = "0.1.0-beta.1"
+RELEASE_TAG = "v0.1.0-beta.1"
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,7 +76,7 @@ class OwnerPresenceReceipt:
     receipt_body_sha256: str
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, init=False, weakref_slot=True)
 class VerifiedBootstrapPreflight:
     report: PreflightReport
     approval: VerifiedBootstrapApproval
@@ -83,25 +84,48 @@ class VerifiedBootstrapPreflight:
     verification_seal: VerificationSeal
     authority_kind: Literal["one_use_bootstrap"] = "one_use_bootstrap"
 
+    def __init__(self, *_args: object, **_kwargs: object) -> None:
+        raise TypeError("VerifiedBootstrapPreflight is native-created only")
+
+
+def _bootstrap_preflight_registry() -> tuple[
+    Callable[
+        [PreflightReport, VerifiedBootstrapApproval, CandidateContext, VerificationSeal],
+        VerifiedBootstrapPreflight,
+    ],
+    Callable[[object], bool],
+]:
+    issued: weakref.WeakSet[VerifiedBootstrapPreflight] = weakref.WeakSet()
+
+    def create(
+        report: PreflightReport,
+        approval: VerifiedBootstrapApproval,
+        candidate: CandidateContext,
+        verification_seal: VerificationSeal,
+    ) -> VerifiedBootstrapPreflight:
+        value = object.__new__(VerifiedBootstrapPreflight)
+        object.__setattr__(value, "report", report)
+        object.__setattr__(value, "approval", approval)
+        object.__setattr__(value, "candidate", candidate)
+        object.__setattr__(value, "verification_seal", verification_seal)
+        object.__setattr__(value, "authority_kind", "one_use_bootstrap")
+        issued.add(value)
+        return value
+
+    def contains(value: object) -> bool:
+        return type(value) is VerifiedBootstrapPreflight and value in issued
+
+    return create, contains
+
+
+_create_verified_bootstrap_preflight, _is_issued_bootstrap_preflight = (
+    _bootstrap_preflight_registry()
+)
+
 
 class ExternalHardwareBootstrapTargetKeySampler:
     def __init__(self, target_signer: object) -> None:
         self._target_signer = target_signer
-
-    @classmethod
-    def open_bound_credential(
-        cls,
-        owner_trust: BootstrapOwnerTrust,
-    ) -> ExternalHardwareBootstrapTargetKeySampler:
-        for owner_credential_id, target_public_key_der, signer in reversed(
-            _TEST_ONLY_TARGET_SIGNERS,
-        ):
-            if (
-                owner_credential_id == owner_trust.owner_credential_id
-                and target_public_key_der == owner_trust.target_public_key_der
-            ):
-                return cls(signer)
-        raise RuntimeError("trusted bootstrap unavailable")
 
     def sample(self, challenge: bytes) -> TargetKeySample:
         if type(challenge) is not bytes or len(challenge) != 32:
@@ -124,6 +148,26 @@ class ExternalHardwareBootstrapTargetKeySampler:
             signature=signature,
             proof_verified=True,
         )
+
+
+@dataclass(frozen=True, slots=True)
+class _TestOnlyExternalBootstrapAuthority:
+    owner_credential_id: str
+    owner_public_key_raw: bytes
+    target_public_key_der: bytes
+    target_signer: object
+
+    def open_bound_credential(
+        self,
+        owner_trust: BootstrapOwnerTrust,
+    ) -> ExternalHardwareBootstrapTargetKeySampler:
+        if (
+            owner_trust.owner_credential_id != self.owner_credential_id
+            or owner_trust.owner_public_key_raw != self.owner_public_key_raw
+            or owner_trust.target_public_key_der != self.target_public_key_der
+        ):
+            raise RuntimeError("trusted bootstrap unavailable")
+        return ExternalHardwareBootstrapTargetKeySampler(self.target_signer)
 
 
 def secure_utc_now() -> datetime:
@@ -153,20 +197,7 @@ def _is_owner_credential_id(value: object) -> bool:
     return generation.isdecimal() and 1 <= int(generation) <= 999_999_999
 
 
-def _verify_external_owner_credential(owner_trust: BootstrapOwnerTrust) -> None:
-    for owner_credential_id, owner_public_key_raw in reversed(
-        _TEST_ONLY_EXTERNAL_OWNER_CREDENTIALS,
-    ):
-        if (
-            owner_credential_id == owner_trust.owner_credential_id
-            and owner_public_key_raw == owner_trust.owner_public_key_raw
-        ):
-            return
-    raise RuntimeError("trusted bootstrap unavailable")
-
-
-def _load_owner_trust(path: Path, *, expected_target_id: str) -> BootstrapOwnerTrust:
-    raw = read_bootstrap_kit_file(path)
+def _load_owner_trust_bytes(raw: bytes, *, expected_target_id: str) -> BootstrapOwnerTrust:
     value = parse_bounded_json_value(
         raw,
         max_bytes=MAX_BOOTSTRAP_BYTES,
@@ -211,6 +242,13 @@ def _load_owner_trust(path: Path, *, expected_target_id: str) -> BootstrapOwnerT
         raise RuntimeError("trusted bootstrap unavailable") from None
 
 
+def _load_owner_trust(path: Path, *, expected_target_id: str) -> BootstrapOwnerTrust:
+    return _load_owner_trust_bytes(
+        read_bootstrap_kit_file(path),
+        expected_target_id=expected_target_id,
+    )
+
+
 def _parse_presence_time(value: object) -> datetime:
     if type(value) is not str or not value.endswith("Z"):
         raise RuntimeError
@@ -228,7 +266,23 @@ def _load_presence_receipt(
     expected_receipt_sha256: str,
     now: datetime,
 ) -> OwnerPresenceReceipt:
-    raw = read_bootstrap_kit_file(path)
+    return _load_presence_receipt_bytes(
+        read_bootstrap_kit_file(path),
+        owner_trust=owner_trust,
+        authorization_record_sha256=authorization_record_sha256,
+        expected_receipt_sha256=expected_receipt_sha256,
+        now=now,
+    )
+
+
+def _load_presence_receipt_bytes(
+    raw: bytes,
+    *,
+    owner_trust: BootstrapOwnerTrust,
+    authorization_record_sha256: str,
+    expected_receipt_sha256: str,
+    now: datetime,
+) -> OwnerPresenceReceipt:
     value = parse_bounded_json_value(
         raw,
         max_bytes=MAX_BOOTSTRAP_BYTES,
@@ -291,14 +345,13 @@ def test_only_external_bootstrap_credentials(
     owner_public_key_raw: bytes,
     target_public_key_der: bytes,
     target_signer: object,
-) -> Iterator[None]:
-    _TEST_ONLY_EXTERNAL_OWNER_CREDENTIALS.append((owner_credential_id, owner_public_key_raw))
-    _TEST_ONLY_TARGET_SIGNERS.append((owner_credential_id, target_public_key_der, target_signer))
-    try:
-        yield
-    finally:
-        _TEST_ONLY_TARGET_SIGNERS.pop()
-        _TEST_ONLY_EXTERNAL_OWNER_CREDENTIALS.pop()
+) -> Iterator[_TestOnlyExternalBootstrapAuthority]:
+    yield _TestOnlyExternalBootstrapAuthority(
+        owner_credential_id=owner_credential_id,
+        owner_public_key_raw=owner_public_key_raw,
+        target_public_key_der=target_public_key_der,
+        target_signer=target_signer,
+    )
 
 
 test_only_external_bootstrap_credentials.__test__ = False  # type: ignore[attr-defined]
@@ -324,8 +377,11 @@ class BootstrapAuthorizationVerifier:
 
     @classmethod
     def load_envelope(cls, path: Path) -> SignedBootstrapAuthorization:
+        return cls.load_envelope_bytes(read_bootstrap_kit_file(path))
+
+    @classmethod
+    def load_envelope_bytes(cls, raw: bytes) -> SignedBootstrapAuthorization:
         try:
-            raw = read_bootstrap_kit_file(path)
             value = parse_contract_json(
                 SignedBootstrapAuthorization,
                 raw,
@@ -357,6 +413,10 @@ class BootstrapAuthorizationVerifier:
                 raise RuntimeError
             if record.purpose != "phase1.household-core.bootstrap.v1":
                 raise RuntimeError
+            if record.candidate_version != RELEASE_CANDIDATE_VERSION:
+                raise RuntimeError
+            if record.release_tag != RELEASE_TAG:
+                raise RuntimeError
             if record.target_id != self._owner_trust.target_id:
                 raise RuntimeError
             if not record.valid_from <= now < record.valid_until:
@@ -364,6 +424,10 @@ class BootstrapAuthorizationVerifier:
             if record.valid_until - record.valid_from > timedelta(minutes=15):
                 raise RuntimeError
             if record.candidate_commit != candidate.manifest.candidate_commit:
+                raise RuntimeError
+            if record.candidate_version != candidate.manifest.candidate_version:
+                raise RuntimeError
+            if record.release_tag != candidate.manifest.release_tag:
                 raise RuntimeError
             if record.candidate_tree != candidate.manifest.candidate_tree:
                 raise RuntimeError
@@ -456,18 +520,21 @@ def production_clean_bootstrap_preflight(
     native_context = claim_verified_candidate_context(candidate_dir)
     candidate = native_context.candidate
     _require_external_owner_trust_path(candidate.root, owner_trust_path)
-    envelope = BootstrapAuthorizationVerifier.load_envelope(authorization_path)
+    envelope = BootstrapAuthorizationVerifier.load_envelope_bytes(
+        native_context.open_owner_kit_file(authorization_path)
+    )
     now = secure_utc_now()
-    owner_trust = _load_owner_trust(
-        owner_trust_path,
+    owner_trust = _load_owner_trust_bytes(
+        native_context.open_owner_kit_file(owner_trust_path),
         expected_target_id=envelope.record.target_id,
     )
-    _verify_external_owner_credential(owner_trust)
+    external_authority = native_context.owner_authority()
+    target_sampler = external_authority.open_bound_credential(owner_trust)  # type: ignore[attr-defined]
     verifier = BootstrapAuthorizationVerifier(
         envelope=envelope,
         owner_trust=owner_trust,
-        owner_presence=_load_presence_receipt(
-            owner_presence_receipt_path,
+        owner_presence=_load_presence_receipt_bytes(
+            native_context.open_owner_kit_file(owner_presence_receipt_path),
             owner_trust=owner_trust,
             authorization_record_sha256=hashlib.sha256(
                 canonical_bytes(envelope.record)
@@ -475,7 +542,7 @@ def production_clean_bootstrap_preflight(
             expected_receipt_sha256=envelope.owner_presence_receipt_sha256,
             now=now,
         ),
-        target_sampler=ExternalHardwareBootstrapTargetKeySampler.open_bound_credential(owner_trust),
+        target_sampler=target_sampler,
         now=now,
     )
     approval = verifier.verify_candidate(candidate)
@@ -488,11 +555,11 @@ def production_clean_bootstrap_preflight(
         report=report,
         expires_at=envelope.record.valid_until,
     )
-    return VerifiedBootstrapPreflight(
-        report=report,
-        approval=approval,
-        candidate=candidate,
-        verification_seal=seal,
+    return _create_verified_bootstrap_preflight(
+        report,
+        approval,
+        candidate,
+        seal,
     )
 
 
@@ -501,7 +568,11 @@ def consume_verified_bootstrap_preflight(
     *,
     installer_id: str,
 ) -> BootstrapConsumptionClaim:
-    if type(preflight) is not VerifiedBootstrapPreflight or preflight.report.ok is not True:
+    if (
+        type(preflight) is not VerifiedBootstrapPreflight
+        or not _is_issued_bootstrap_preflight(preflight)
+        or preflight.report.ok is not True
+    ):
         raise RuntimeError("trusted bootstrap unavailable")
     return consume_verified_preflight_seal(
         preflight.verification_seal,

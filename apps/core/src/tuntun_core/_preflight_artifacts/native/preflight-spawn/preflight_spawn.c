@@ -24,6 +24,7 @@
 #endif
 
 #if defined(__APPLE__)
+#include <libproc.h>
 #include <spawn.h>
 #define CS_OPS_STATUS 0
 #define CS_OPS_CDHASH 5
@@ -102,17 +103,55 @@ static int tuntun_same_vnode(int retained_fd, const char *path) {
     return retained.st_dev == named.st_dev && retained.st_ino == named.st_ino;
 }
 
-static int tuntun_child_codedirectory_verified(pid_t pid) {
+static int tuntun_retained_is_script(int retained_fd) {
+    char prefix[2];
+    ssize_t read_count = pread(retained_fd, prefix, sizeof(prefix), 0);
+    return read_count == (ssize_t)sizeof(prefix) && prefix[0] == '#' && prefix[1] == '!';
+}
+
+static int tuntun_child_executable_matches_retained(
+    pid_t pid,
+    int retained_fd,
+    const char *path
+) {
+    struct stat retained;
+    struct stat child;
+    char child_path[PROC_PIDPATHINFO_MAXSIZE];
+    int path_length = 0;
+    if (tuntun_retained_is_script(retained_fd)) {
+        return tuntun_same_vnode(retained_fd, path);
+    }
+    if (fstat(retained_fd, &retained) == -1) {
+        return 0;
+    }
+    path_length = proc_pidpath(pid, child_path, sizeof(child_path));
+    if (path_length <= 0 || (size_t)path_length >= sizeof(child_path)) {
+        return 0;
+    }
+    child_path[path_length] = '\0';
+    if (stat(child_path, &child) == -1) {
+        return 0;
+    }
+    return retained.st_dev == child.st_dev && retained.st_ino == child.st_ino;
+}
+
+static int tuntun_child_codedirectory_matches(
+    pid_t pid,
+    const uint8_t *expected_cdhash,
+    size_t expected_cdhash_len
+) {
     uint8_t cdhash[CS_CDHASH_LEN];
-    uint32_t status = 0;
     memset(cdhash, 0, sizeof(cdhash));
-    if (csops(pid, CS_OPS_CDHASH, cdhash, sizeof(cdhash)) == 0) {
+    if (csops(pid, CS_OPS_CDHASH, cdhash, sizeof(cdhash)) != 0) {
+        return expected_cdhash_len == 0;
+    }
+    if (expected_cdhash_len == 0) {
         return 1;
     }
-    if (csops(pid, CS_OPS_STATUS, &status, sizeof(status)) == 0) {
-        return (status & CS_VALID) == CS_VALID;
+    if (expected_cdhash == NULL || expected_cdhash_len != sizeof(cdhash)) {
+        return 0;
     }
-    return 0;
+    return memcmp(cdhash, expected_cdhash, sizeof(cdhash)) == 0;
 }
 
 static int tuntun_add_dup2_action(
@@ -145,6 +184,8 @@ int tuntun_spawn_suspended_verified_start(
     const char *path,
     char *const argv[],
     char *const envp[],
+    const uint8_t *expected_cdhash,
+    size_t expected_cdhash_len,
     int stdout_fd,
     int stderr_fd,
     pid_t *pid_out
@@ -196,7 +237,10 @@ int tuntun_spawn_suspended_verified_start(
     if (pid <= 0 || pid == getpid() || pid == getppid()) {
         return 70;
     }
-    if (!tuntun_same_vnode(executable_fd, path) || !tuntun_child_codedirectory_verified(pid)) {
+    if (
+        !tuntun_child_executable_matches_retained(pid, executable_fd, path) ||
+        !tuntun_child_codedirectory_matches(pid, expected_cdhash, expected_cdhash_len)
+    ) {
         tuntun_kill_and_reap(pid);
         return 78;
     }
@@ -220,6 +264,8 @@ int tuntun_spawn_suspended_verified(
         path,
         argv,
         envp,
+        NULL,
+        0,
         -1,
         -1,
         &pid
@@ -235,6 +281,8 @@ int tuntun_spawn_suspended_verified_start(
     const char *path,
     char *const argv[],
     char *const envp[],
+    const uint8_t *expected_cdhash,
+    size_t expected_cdhash_len,
     int stdout_fd,
     int stderr_fd,
     pid_t *pid_out
@@ -243,6 +291,8 @@ int tuntun_spawn_suspended_verified_start(
     (void)path;
     (void)argv;
     (void)envp;
+    (void)expected_cdhash;
+    (void)expected_cdhash_len;
     (void)stdout_fd;
     (void)stderr_fd;
     (void)pid_out;

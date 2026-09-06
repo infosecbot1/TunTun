@@ -38,6 +38,8 @@ def _manifest(**updates: Any) -> PreflightRuntimeManifestV1:
     data: dict[str, Any] = {
         "schema_version": "1.0",
         "runtime_id": "preflight-runtime-darwin-arm64",
+        "candidate_version": "0.1.0-beta.1",
+        "release_tag": "v0.1.0-beta.1",
         "platform_id": "darwin-arm64",
         "cpython_abi": "cp312",
         "cpython_tag": "cpython-312-darwin-arm64",
@@ -111,6 +113,8 @@ def test_preflight_runtime_manifest_is_closed_sorted_and_schema_valid() -> None:
     schema = json.loads(Path("docs/evidence/preflight-runtime-manifest.schema.json").read_text())
 
     assert manifest.files == tuple(sorted(manifest.files, key=lambda item: item.path))
+    assert manifest.candidate_version == "0.1.0-beta.1"
+    assert manifest.release_tag == "v0.1.0-beta.1"
     assert set(manifest.required_native_module_names) == {
         "cryptography.hazmat.bindings._rust",
         "pydantic_core._pydantic_core",
@@ -171,6 +175,18 @@ def test_runtime_manifest_rejects_unsorted_duplicate_or_missing_native_modules()
             sha256=DIGEST,
             platform_tag="linux-x86_64",
         )
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    (
+        ("candidate_version", "0.1.0.dev0"),
+        ("release_tag", "v0.1.0-dev0"),
+    ),
+)
+def test_runtime_manifest_rejects_wrong_candidate_identity(field: str, value: str) -> None:
+    with pytest.raises(ValidationError):
+        _manifest(**{field: value})
 
 
 def test_source_policy_artifact_is_canonical_and_platform_exact() -> None:

@@ -10,11 +10,15 @@ from .base import ContractModel, canonical_bytes, validate_canonical_base64
 from .host_approval import Digest, TargetId, TrustedExecutionClosure
 
 GitObjectId = Annotated[str, Field(pattern=r"^[0-9a-f]{40}$")]
+CandidateVersion = Literal["0.1.0-beta.1"]
+ReleaseTag = Literal["v0.1.0-beta.1"]
 
 
 class BootstrapAuthorizationRecord(ContractModel):
     schema_version: Literal["1.0"]
     purpose: Literal["phase1.household-core.bootstrap.v1"]
+    candidate_version: CandidateVersion
+    release_tag: ReleaseTag
     authority_generation: Annotated[int, Field(ge=1, le=2**31 - 1)]
     target_id: TargetId
     target_public_key_sha256: Digest
