@@ -6,6 +6,7 @@ from typing import Protocol
 from uuid import UUID, uuid4
 
 from tuntun_contracts.ports import ConversationWorkflow
+from tuntun_contracts.search import CitationInspection
 from tuntun_core.services.sessions.manager import SessionAdmission
 
 
@@ -23,6 +24,15 @@ class SessionManagerPort(Protocol):
     ) -> SessionAdmission: ...
 
     async def end_context_session(self, context_session_id: UUID) -> bool: ...
+
+
+class CitationInspectionPort(Protocol):
+    async def inspect(
+        self,
+        citation_id: str,
+        turn_id: UUID,
+        session_id: UUID,
+    ) -> CitationInspection: ...
 
 
 class SimulatedContextSession:
@@ -52,6 +62,7 @@ class SimulatedGuestAppDependencies:
     loopback_host: str
     readiness_dependencies: tuple[ReadinessDependency, ...]
     context_session: SimulatedContextSession | None = None
+    citation_inspection: CitationInspectionPort | None = None
 
     def __post_init__(self) -> None:
         if type(self.household_id) is not UUID:
@@ -72,6 +83,10 @@ class SimulatedGuestAppDependencies:
             object.__setattr__(self, "context_session", SimulatedContextSession())
         elif type(self.context_session) is not SimulatedContextSession:
             raise TypeError("context_session must be an exact SimulatedContextSession")
+        if self.citation_inspection is not None and not callable(
+            getattr(self.citation_inspection, "inspect", None)
+        ):
+            raise TypeError("citation inspection capability must be callable")
 
     @property
     def context_session_id(self) -> UUID:

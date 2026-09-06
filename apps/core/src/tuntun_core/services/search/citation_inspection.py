@@ -292,7 +292,42 @@ class CitationLinkSafety:
             raise CitationInspectionRejected("connection_address_mismatch")
 
 
+class CitationInspectionPresenter:
+    """Convert an authorized failed inspection into a copy-only result."""
+
+    def __init__(self, *, safety: CitationLinkSafety) -> None:
+        if type(safety) is not CitationLinkSafety:
+            raise TypeError("exact citation link safety required")
+        self._safety = safety
+
+    async def inspect(
+        self,
+        citation_id: str,
+        turn_id: UUID,
+        session_id: UUID,
+    ) -> CitationInspection:
+        record = self._safety._resolve(citation_id, turn_id, session_id)
+        try:
+            return await self._safety.inspect(citation_id, turn_id, session_id)
+        except CitationInspectionRejected as error:
+            current = self._safety._resolve(citation_id, turn_id, session_id)
+            inspected_at = _trusted_wall(self._safety.clock)
+            if current != record or current.generation != record.generation:
+                raise CitationInspectionRejected("citation_generation_changed") from error
+            if current.excerpt.valid_until <= inspected_at:
+                raise CitationInspectionRejected("citation_expired") from error
+            return CitationInspection(
+                schema_version="1.0",
+                citation_id=current.citation_id,
+                status="rejected_copy_only",
+                display_url=current.source.canonical_url,
+                inspected_at=inspected_at,
+                expires_at=current.excerpt.valid_until,
+            )
+
+
 __all__ = (
+    "CitationInspectionPresenter",
     "CitationInspectionRejected",
     "CitationLinkSafety",
     "HeadInspectionResult",

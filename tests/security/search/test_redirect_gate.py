@@ -7,6 +7,7 @@ from uuid import UUID
 import pytest
 from tuntun_contracts.search import SearchSourceCandidate
 from tuntun_core.services.search.citation_inspection import (
+    CitationInspectionPresenter,
     CitationInspectionRejected,
     CitationLinkSafety,
     HeadInspectionResult,
@@ -146,6 +147,44 @@ async def test_private_redirect_is_rejected_before_follow() -> None:
     assert transport.requests == [("HEAD", "https://public.example.test/c")]
     assert transport.connections == [(PUBLIC_IP, "public.example.test")]
     assert transport.response_body_bytes_read == 0
+
+
+@pytest.mark.asyncio
+async def test_presenter_turns_a_safe_authority_failure_into_rejected_copy_only() -> None:
+    safety, _, resolver, transport, citation_id = case()
+    resolver.route("public.example.test", (PUBLIC_IP,))
+    resolver.route("192.168.1.1", ("192.168.1.1",))
+    transport.route(
+        "https://public.example.test/c",
+        status=302,
+        location="https://192.168.1.1/admin",
+    )
+    presenter = CitationInspectionPresenter(safety=safety)
+
+    result = await presenter.inspect(citation_id, TURN_ID, SESSION_ID)
+
+    assert result.status == "rejected_copy_only"
+    assert result.citation_id == citation_id
+    assert result.display_url == "https://public.example.test/c"
+    assert result.inspected_at == NOW
+    assert result.expires_at > result.inspected_at
+    assert transport.requests == [("HEAD", "https://public.example.test/c")]
+    assert transport.response_body_bytes_read == 0
+
+
+@pytest.mark.asyncio
+async def test_presenter_does_not_disclose_a_citation_outside_its_session() -> None:
+    safety, _, _, transport, citation_id = case()
+    presenter = CitationInspectionPresenter(safety=safety)
+
+    with pytest.raises(CitationInspectionRejected, match="wrong_session"):
+        await presenter.inspect(
+            citation_id,
+            TURN_ID,
+            UUID("30000000-0000-4000-8000-000000000001"),
+        )
+
+    assert transport.requests == []
 
 
 @pytest.mark.asyncio
