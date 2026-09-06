@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 import inspect
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from uuid import uuid4
 
 import pytest
-from tuntun_contracts.budget import LlmUsageUnits
+from tuntun_contracts.budget import LlmUsageUnits, WebSearchUsageUnits
 from tuntun_core.services.budget.evidence import BudgetEvidenceQuarantined, BudgetEvidenceService
 from tuntun_core.services.providers.gateway import ProviderUsageUnknownError
 from tuntun_testing.fake_clock import FakeClock
+
+from tests.integration.search.test_search_route_persistence import route as search_route
 
 pytest_plugins = ("tests.fixtures.provider_egress",)
 
@@ -178,3 +180,29 @@ def test_non_utc_clock_attestation_verifies_and_serializes_as_canonical_utc(rout
     canonical = evidence.require_attested_receipt(receipt)
     assert '"observed_at":"2026-08-26T16:00:00.000000Z"' in canonical
     assert evidence.canonical_receipt(receipt) == canonical
+
+
+def test_search_usage_attestation_binds_the_search_route_authorization_id() -> None:
+    evidence = BudgetEvidenceService(
+        b"e" * 32,
+        "budget-evidence-v1",
+        FakeClock(datetime(2026, 8, 27, 12, 0, tzinfo=UTC)),
+    )
+    route = search_route()
+
+    receipt = evidence.attest_provider_usage(
+        call_id=uuid4(),
+        route=route,
+        category="web_search",
+        accounting_basis="provider_reported_exact",
+        billable_usage=WebSearchUsageUnits(
+            category="web_search",
+            input_tokens=11,
+            output_tokens=7,
+            web_search_calls=1,
+        ),
+        provider_response_identifier="resp_search_1",
+    )
+
+    assert receipt.authorization_id == route.route_authorization_id
+    assert evidence.require_attested_receipt(receipt) == evidence.canonical_receipt(receipt)

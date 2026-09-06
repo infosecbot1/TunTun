@@ -1,16 +1,35 @@
 from __future__ import annotations
 
+import asyncio
 import unicodedata
-from typing import Any, Literal, cast
+from collections.abc import Awaitable, Callable
+from typing import Any, Literal, Protocol, cast
 
+import httpx
 from tuntun_contracts.base import canonical_mapping_bytes
 from tuntun_contracts.budget import WebSearchUsageUnits
-from tuntun_contracts.search import SanitizedSearchRequest
-from tuntun_core.services.providers.gateway import ProviderUsageObservation
+from tuntun_contracts.search import SanitizedSearchRequest, SearchFirstPassResult
+from tuntun_core.adapters.openai.errors import translate_openai_error
+from tuntun_core.services.providers.gateway import GatewayResult, ProviderUsageObservation
+from tuntun_core.services.providers.search_output_validator import SearchOutputValidator
+
+from openai import OpenAIError
 
 _SEARCH_MODEL = "gpt-5.6-sol"
 _MAX_OUTPUT_TOKENS = 2_048
 _MAX_ACCOUNTING_OUTPUT_ITEMS = 16
+_SEARCH_TIMEOUT_SECONDS = 20.0
+
+
+class SearchExecutionPort(Protocol):
+    async def execute(
+        self,
+        request: SanitizedSearchRequest,
+        *,
+        request_body: bytes,
+        invoke: Callable[[], Awaitable[dict[str, Any]]],
+        observe: Callable[[dict[str, Any]], ProviderUsageObservation],
+    ) -> GatewayResult[dict[str, Any]]: ...
 
 
 def _valid_identifier(value: object) -> bool:
@@ -151,4 +170,81 @@ def observe_search_accounting(response: dict[str, Any]) -> ProviderUsageObservat
     )
 
 
-__all__ = ("build_openai_search_wire_request", "observe_search_accounting")
+def _provider_mapping(response: object) -> dict[str, Any]:
+    if type(response) is dict:
+        return cast(dict[str, Any], response)
+    dump = getattr(response, "model_dump", None)
+    if not callable(dump):
+        raise ValueError("provider search response mapping unavailable")
+    try:
+        mapped = dump(mode="python")
+    except Exception as error:
+        raise ValueError("provider search response mapping unavailable") from error
+    if type(mapped) is not dict:
+        raise ValueError("provider search response mapping unavailable")
+    return cast(dict[str, Any], mapped)
+
+
+class OpenAISearch:
+    """One-call OpenAI search adapter behind a durable execution authority."""
+
+    def __init__(
+        self,
+        *,
+        client: Any,
+        execution: SearchExecutionPort,
+        validator: SearchOutputValidator,
+    ) -> None:
+        with_options = getattr(client, "with_options", None)
+        if not callable(with_options):
+            raise TypeError("OpenAI client with retry controls required")
+        if not callable(getattr(execution, "execute", None)):
+            raise TypeError("search execution authority required")
+        if type(validator) is not SearchOutputValidator:
+            raise TypeError("exact search output validator required")
+        configured = with_options(max_retries=0)
+        responses = getattr(configured, "responses", None)
+        if not callable(getattr(responses, "create", None)):
+            raise TypeError("OpenAI Responses client required")
+        self._client = configured
+        self._execution = execution
+        self._validator = validator
+
+    async def search(self, request: SanitizedSearchRequest) -> SearchFirstPassResult:
+        if type(request) is not SanitizedSearchRequest:
+            raise TypeError("exact sanitized search request required")
+        payload, body = build_openai_search_wire_request(request)
+
+        async def invoke() -> dict[str, Any]:
+            async with asyncio.timeout(_SEARCH_TIMEOUT_SECONDS):
+                response = await self._client.responses.create(
+                    **payload,
+                    timeout=_SEARCH_TIMEOUT_SECONDS,
+                )
+            return _provider_mapping(response)
+
+        try:
+            gateway_result = await self._execution.execute(
+                request,
+                request_body=body,
+                invoke=invoke,
+                observe=observe_search_accounting,
+            )
+        except (httpx.TransportError, OpenAIError) as error:
+            raise translate_openai_error(error, after_claim=True) from None
+        if type(gateway_result) is not GatewayResult or type(gateway_result.value) is not dict:
+            raise RuntimeError("search execution result invalid")
+        return self._validator.validate(
+            gateway_result.value,
+            turn_id=request.turn_id,
+            route_authorization_id=request.route_authorization_id,
+            result_cap=request.result_cap,
+        )
+
+
+__all__ = (
+    "OpenAISearch",
+    "SearchExecutionPort",
+    "build_openai_search_wire_request",
+    "observe_search_accounting",
+)

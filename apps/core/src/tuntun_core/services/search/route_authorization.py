@@ -105,6 +105,13 @@ class SearchRouteAuthoritativePrerequisitesPort(Protocol):
         now: datetime,
     ) -> None: ...
 
+    async def require_current_for_dispatch_in_uow(
+        self,
+        uow: SearchRouteUnitOfWorkPort,
+        route_authorization: SearchRouteAuthorization,
+        now: datetime,
+    ) -> None: ...
+
 
 class SearchCurrentProviderReviewsPort(Protocol):
     def require_current(
@@ -233,16 +240,12 @@ class SearchRouteRevocationOutbox:
             ).fetchall()
             return tuple(str(row[0]) for row in rows)
 
-        return tuple(
-            _parse_persisted_search_revocation(raw)
-            for raw in await uow.run_sync(pending)
-        )
+        return tuple(_parse_persisted_search_revocation(raw) for raw in await uow.run_sync(pending))
 
     async def pending_count_in_uow(self, uow: SearchRouteUnitOfWorkPort) -> int:
         def pending_count(db: UnitOfWorkProtocol) -> int:
             row = db.exec_driver_sql(
-                "SELECT count(*) FROM runtime_settings "
-                "WHERE key LIKE 'search.route.revocation.%'"
+                "SELECT count(*) FROM runtime_settings WHERE key LIKE 'search.route.revocation.%'"
             ).fetchone()
             return 0 if row is None else int(row[0])
 
@@ -672,14 +675,11 @@ def _release_proven_unsent_search_route_budget_in_transaction(
         "FROM provider_calls WHERE budget_reservation_id=? AND attempt_id=?",
         (str(route.budget_reservation_id), str(route.attempt_id)),
     ).fetchall()
-    proven = (
-        (phase == "not_claimed" and calls == [])
-        or (
-            phase == "claim_begun"
-            and len(calls) == 1
-            and tuple(calls[0][1:4]) == (1, "claim_begun", "started")
-            and all(value is None for value in calls[0][4:])
-        )
+    proven = (phase == "not_claimed" and calls == []) or (
+        phase == "claim_begun"
+        and len(calls) == 1
+        and tuple(calls[0][1:4]) == (1, "claim_begun", "started")
+        and all(value is None for value in calls[0][4:])
     )
     if not proven:
         raise PermissionError("search_route_budget_not_proven_unsent")
@@ -725,8 +725,7 @@ def release_and_delete_proven_unsent_search_routes_in_transaction(
     if purpose is not None and purpose != ConsentPurpose.WEB_SEARCH.value:
         raise ValueError("search route release requires web_search purpose")
     rows = db.exec_driver_sql(
-        "SELECT key,value_json FROM runtime_settings "
-        "WHERE key LIKE 'search.route.authorization.%'"
+        "SELECT key,value_json FROM runtime_settings WHERE key LIKE 'search.route.authorization.%'"
     ).fetchall()
     deleted_route_ids: list[UUID] = []
     for key, raw in rows:
@@ -784,6 +783,34 @@ class SqlSearchRouteAuthoritativePrerequisites:
         route_authorization: SearchRouteAuthorization,
         now: datetime,
     ) -> None:
+        await self._require_current_in_uow(
+            uow,
+            route_authorization,
+            now,
+            budget_transport_phases=("not_claimed",),
+        )
+
+    async def require_current_for_dispatch_in_uow(
+        self,
+        uow: SearchRouteUnitOfWorkPort,
+        route_authorization: SearchRouteAuthorization,
+        now: datetime,
+    ) -> None:
+        await self._require_current_in_uow(
+            uow,
+            route_authorization,
+            now,
+            budget_transport_phases=("claim_begun",),
+        )
+
+    async def _require_current_in_uow(
+        self,
+        uow: SearchRouteUnitOfWorkPort,
+        route_authorization: SearchRouteAuthorization,
+        now: datetime,
+        *,
+        budget_transport_phases: tuple[str, ...],
+    ) -> None:
         route = route_authorization
         boundary_now = _trusted_route_boundary_now(now)
         self._privacy_authority.require_open()
@@ -797,7 +824,12 @@ class SqlSearchRouteAuthoritativePrerequisites:
             self._require_subject_authority(db, route)
             self._require_consent_receipt(db, route, boundary_now)
             self._require_provider_review(db, route, boundary_now)
-            self._require_budget_reservation(db, route, boundary_now)
+            self._require_budget_reservation(
+                db,
+                route,
+                boundary_now,
+                transport_phases=budget_transport_phases,
+            )
 
         await uow.run_sync(require_sql)
         citation = self._citation_compliance.require_current(
@@ -914,6 +946,8 @@ class SqlSearchRouteAuthoritativePrerequisites:
         db: UnitOfWorkProtocol,
         route: SearchRouteAuthorization,
         now: datetime,
+        *,
+        transport_phases: tuple[str, ...] = ("not_claimed",),
     ) -> None:
         row = db.exec_driver_sql(
             "SELECT request_id,attempt_id,provider,model,category,pricing_version,"
@@ -922,7 +956,11 @@ class SqlSearchRouteAuthoritativePrerequisites:
             "FROM budget_reservations WHERE id=?",
             (str(route.budget_reservation_id),),
         ).fetchone()
-        if row is None or not _budget_row_matches_route(row, route):
+        if row is None or not _budget_row_matches_route(
+            row,
+            route,
+            transport_phases=transport_phases,
+        ):
             raise PermissionError("search_route_budget_binding_mismatch")
         values: tuple[Any, ...] = tuple(cast(Any, row))
         try:
@@ -1044,7 +1082,9 @@ class SqlSearchRouteAuthorizations:
         consumption_receipt_id = uuid4()
         provider_call_id = uuid4()
 
-        def consume(db: UnitOfWorkProtocol) -> tuple[
+        def consume(
+            db: UnitOfWorkProtocol,
+        ) -> tuple[
             SearchRouteAuthorization,
             SearchRouteConsumptionClaim,
         ]:
