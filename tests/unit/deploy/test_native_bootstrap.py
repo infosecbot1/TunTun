@@ -354,37 +354,19 @@ def _external_bootstrap_owner_fixture(
     return owner_trust, ExternalTargetContainer(), target_private
 
 
-def test_production_external_owner_authority_opens_enrolled_bound_target_sampler() -> None:
-    owner_trust, container, _target_private = _external_bootstrap_owner_fixture()
+def test_production_external_owner_authority_rejects_injected_target_sampler_container() -> None:
+    _owner_trust, container, _target_private = _external_bootstrap_owner_fixture()
     now = datetime(2026, 9, 5, 12, 0, tzinfo=UTC)
-    authority = native_bootstrap.open_production_external_owner_authority(
-        container=container,
-        now=lambda: now,
-    )
 
-    sampler = authority.open_bound_credential(owner_trust)  # type: ignore[attr-defined]
-    sample = sampler.sample(b"x" * 32)  # type: ignore[attr-defined]
-
-    assert sample.proof_verified is True
-    assert sample.public_key_der == owner_trust.target_public_key_der
-    assert container.external_bootstrap_owner_credential_store.calls == [
-        (
-            native_bootstrap.BOOTSTRAP_OWNER_CREDENTIAL_SERVICE,
-            native_bootstrap.BOOTSTRAP_OWNER_CREDENTIAL_ACCOUNT,
+    with pytest.raises(RuntimeError, match="^trusted bootstrap unavailable$"):
+        native_bootstrap.open_production_external_owner_authority(
+            container=container,
+            now=lambda: now,
         )
-    ]
-    assert len(container.external_bootstrap_target_credential_opener.calls) == 1
-    opened_owner_trust, opened_credential = (
-        container.external_bootstrap_target_credential_opener.calls[0]
-    )
-    assert opened_owner_trust is owner_trust
-    assert opened_credential.owner_credential_id == owner_trust.owner_credential_id
-    assert opened_credential.target_id == owner_trust.target_id
-    assert opened_credential.target_public_key_der == owner_trust.target_public_key_der
 
 
 def test_production_external_owner_authority_rejects_keychain_target_private_key_seam() -> None:
-    owner_trust, container, _target_private = _external_bootstrap_owner_fixture(
+    _owner_trust, container, _target_private = _external_bootstrap_owner_fixture(
         mutation="legacy_keychain_target_signer",
     )
     now = datetime(2026, 9, 5, 12, 0, tzinfo=UTC)
@@ -409,17 +391,16 @@ def test_production_external_owner_authority_rejects_keychain_target_private_key
 def test_production_external_owner_authority_rejects_absent_stale_or_substituted_record(
     mutation: str,
 ) -> None:
-    owner_trust, container, _target_private = _external_bootstrap_owner_fixture(
+    _owner_trust, container, _target_private = _external_bootstrap_owner_fixture(
         mutation=mutation,
     )
     now = datetime(2026, 9, 5, 12, 0, tzinfo=UTC)
-    authority = native_bootstrap.open_production_external_owner_authority(
-        container=container,
-        now=lambda: now,
-    )
 
     with pytest.raises(RuntimeError, match="^trusted bootstrap unavailable$"):
-        authority.open_bound_credential(owner_trust)  # type: ignore[attr-defined]
+        native_bootstrap.open_production_external_owner_authority(
+            container=container,
+            now=lambda: now,
+        )
 
 
 def _compile_native_preflight_bootstrap(
@@ -431,6 +412,11 @@ def _compile_native_preflight_bootstrap(
     output = output or tmp_path / "preflight-bootstrap"
     output.parent.mkdir(parents=True, exist_ok=True)
     static_libcrypto = _static_libcrypto_path()
+    darwin_frameworks = (
+        ("-framework", "CoreFoundation", "-framework", "IOKit")
+        if sys.platform == "darwin"
+        else ()
+    )
     cflags = (
         ("-DTUNTUN_NATIVE_BOOTSTRAP_TEST_ALLOW_UNPRIVILEGED_MATERIALIZATION=1",)
         if allow_unprivileged_materialization
@@ -452,6 +438,7 @@ def _compile_native_preflight_bootstrap(
             *cflags,
             "native/preflight-bootstrap/main.c",
             str(static_libcrypto),
+            *darwin_frameworks,
             "-o",
             str(output),
         ),
@@ -513,6 +500,11 @@ def _compile_native_timestamp_harness(tmp_path: Path) -> Path:
         )
     )
     output = tmp_path / "timestamp-harness"
+    darwin_frameworks = (
+        ("-framework", "CoreFoundation", "-framework", "IOKit")
+        if sys.platform == "darwin"
+        else ()
+    )
     subprocess.run(
         (
             "cc",
@@ -529,6 +521,7 @@ def _compile_native_timestamp_harness(tmp_path: Path) -> Path:
             "-I.",
             str(source),
             str(_static_libcrypto_path()),
+            *darwin_frameworks,
             "-o",
             str(output),
         ),
@@ -1747,19 +1740,46 @@ def test_native_runtime_materialization_rejects_unsafe_tar_members_before_exec(
 
 def test_production_bootstrap_openers_require_bound_external_owner_authority() -> None:
     source = Path(native_bootstrap.__file__).read_text()
-    owner_trust, container, _target_private = _external_bootstrap_owner_fixture()
-    authority = native_bootstrap.open_production_external_owner_authority(
-        container=container,
-        now=lambda: datetime(2026, 9, 5, 12, 0, tzinfo=UTC),
-    )
+    _owner_trust, container, _target_private = _external_bootstrap_owner_fixture()
 
     assert "subprocess.run" not in source
     assert "allows_owner_kit_target_proof" not in source
-    assert getattr(authority, "allows_owner_kit_target_proof", None) is None
-    assert callable(getattr(authority, "open_bound_credential", None))
-    assert authority.open_bound_credential(owner_trust) is not None  # type: ignore[attr-defined]
+    with pytest.raises(RuntimeError, match="^trusted bootstrap unavailable$"):
+        native_bootstrap.open_production_external_owner_authority(
+            container=container,
+            now=lambda: datetime(2026, 9, 5, 12, 0, tzinfo=UTC),
+        )
     with pytest.raises(RuntimeError, match="^trusted bootstrap unavailable$"):
         native_bootstrap.open_production_clean_bootstrap_runner()
+
+
+def test_native_bootstrap_source_contains_darwin_ctap2_handoff_boundary() -> None:
+    source = Path("native/preflight-bootstrap/main.c").read_text()
+
+    assert "IOHIDManagerCreate" in source
+    assert "IOHIDDeviceSetReport" in source
+    assert "IOHIDDeviceGetReport" in source
+    assert "TUNTUN_FIDO_USAGE_PAGE 0xF1D0" in source
+    assert "socketpair(AF_UNIX, SOCK_STREAM" in source
+    assert "TUNTUN_EXTERNAL_TARGET_CREDENTIAL_SOCKET_PATH" not in source
+
+
+def test_external_target_sampler_rejects_generic_self_asserted_delegate() -> None:
+    class RogueDelegate:
+        called = False
+
+        def sample_target_key(self, challenge: bytes) -> object:
+            self.called = True
+            self.challenge = challenge
+            return object()
+
+    delegate = RogueDelegate()
+    sampler = bootstrap_preflight.ExternalHardwareBootstrapTargetKeySampler(delegate)
+
+    with pytest.raises(RuntimeError, match="^trusted bootstrap unavailable$"):
+        sampler.sample(b"\x00" * 32)
+
+    assert delegate.called is False
 
 
 def test_native_python_handoff_uses_descriptor_spawn_bridge_not_path_execve() -> None:

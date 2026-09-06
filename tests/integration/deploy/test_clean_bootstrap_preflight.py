@@ -2,9 +2,15 @@ from __future__ import annotations
 
 import base64
 import json
+import os
+import socket
+import sys
+import threading
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
+from types import TracebackType
 from typing import Any, TypedDict, cast
 
 import pytest
@@ -20,6 +26,7 @@ from tuntun_contracts.host_approval import (
     DarwinTrustedExecutionClosure,
     DarwinTrustedSystemExecutableDigests,
 )
+from tuntun_core.deploy import native_bootstrap, native_bootstrap_cli
 from tuntun_core.deploy.bootstrap_preflight import (
     TARGET_CHALLENGE_DOMAIN,
     VerifiedBootstrapApproval,
@@ -92,6 +99,167 @@ class SyntheticTargetSigner:
 
     def sign(self, payload: bytes) -> bytes:
         return self._private_key.sign(payload, ec.ECDSA(hashes.SHA256()))
+
+
+class SyntheticCTAP2HIDAuthenticator:
+    def __init__(
+        self,
+        *,
+        target_signer: SyntheticTargetSigner,
+        user_present: bool = True,
+    ) -> None:
+        self._target_signer = target_signer
+        self._user_present = user_present
+        self._client: socket.socket | None = None
+        self._server: socket.socket | None = None
+        self._cid = b"\x12\x34\x56\x78"
+        self._ready = threading.Event()
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self.requests: list[dict[object, object]] = []
+
+    def __enter__(self) -> SyntheticCTAP2HIDAuthenticator:
+        self._client, self._server = socket.socketpair()
+        self._thread.start()
+        if not self._ready.wait(timeout=5):
+            raise RuntimeError("synthetic CTAP2 authenticator did not start")
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        del exc_type, exc, traceback
+        self._stop.set()
+        for endpoint in (self._client, self._server):
+            if endpoint is not None:
+                with suppress(OSError):
+                    endpoint.shutdown(socket.SHUT_RDWR)
+                endpoint.close()
+        self._thread.join(timeout=5)
+
+    @property
+    def client_fd(self) -> int:
+        if self._client is None:
+            raise RuntimeError("synthetic CTAP2 authenticator not started")
+        return self._client.fileno()
+
+    def _read_exact(self, size: int) -> bytes | None:
+        if self._server is None:
+            return None
+        body = bytearray()
+        while len(body) < size:
+            chunk = self._server.recv(size - len(body))
+            if not chunk:
+                return None
+            body.extend(chunk)
+        return bytes(body)
+
+    def _read_hid_message(self) -> tuple[bytes, int, bytes] | None:
+        first = self._read_exact(native_bootstrap.CTAP2_HID_PACKET_BYTES)
+        if first is None:
+            return None
+        cid = first[:4]
+        command = first[4] & 0x7F
+        length = int.from_bytes(first[5:7], "big")
+        body = bytearray(first[7 : 7 + min(length, 57)])
+        sequence = 0
+        while len(body) < length:
+            packet = self._read_exact(native_bootstrap.CTAP2_HID_PACKET_BYTES)
+            if packet is None or packet[:4] != cid or packet[4] != sequence:
+                return None
+            remaining = length - len(body)
+            body.extend(packet[5 : 5 + min(remaining, 59)])
+            sequence += 1
+        return cid, command, bytes(body)
+
+    def _write_hid_message(self, *, cid: bytes, command: int, payload: bytes) -> None:
+        if self._server is None:
+            return
+        packet = bytearray(cid)
+        packet.append(0x80 | command)
+        packet.extend(len(payload).to_bytes(2, "big"))
+        packet.extend(payload[:57])
+        packet.extend(b"\x00" * (native_bootstrap.CTAP2_HID_PACKET_BYTES - len(packet)))
+        self._server.sendall(bytes(packet))
+        offset = 57
+        sequence = 0
+        while offset < len(payload):
+            continuation = bytearray(cid)
+            continuation.append(sequence)
+            continuation.extend(payload[offset : offset + 59])
+            continuation.extend(
+                b"\x00" * (native_bootstrap.CTAP2_HID_PACKET_BYTES - len(continuation))
+            )
+            self._server.sendall(bytes(continuation))
+            offset += 59
+            sequence += 1
+
+    def _assertion_response(self, payload: bytes) -> bytes:
+        if not payload or payload[0] != native_bootstrap.CTAP2_GET_ASSERTION:
+            raise RuntimeError("unexpected CTAP2 command")
+        request = native_bootstrap._cbor_decode(payload[1:])
+        if not isinstance(request, dict):
+            raise RuntimeError("unexpected CTAP2 request")
+        self.requests.append(request)
+        client_data_hash = request.get(2)
+        if (
+            request.get(1) != native_bootstrap.BOOTSTRAP_CTAP2_RP_ID
+            or type(client_data_hash) is not bytes
+            or len(client_data_hash) != 32
+        ):
+            raise RuntimeError("unexpected CTAP2 assertion request")
+        flags = native_bootstrap.WEBAUTHN_USER_PRESENT_FLAG if self._user_present else 0
+        authenticator_data = (
+            sha256(native_bootstrap.BOOTSTRAP_CTAP2_RP_ID.encode()).digest()
+            + bytes((flags,))
+            + (1).to_bytes(4, "big")
+        )
+        signature = self._target_signer.sign(authenticator_data + client_data_hash)
+        return bytes((native_bootstrap.CTAP2_STATUS_SUCCESS,)) + native_bootstrap._cbor_encode(
+            {
+                1: {"id": b"synthetic-ctap2-credential", "type": "public-key"},
+                2: authenticator_data,
+                3: signature,
+            }
+        )
+
+    def _serve(self) -> None:
+        self._ready.set()
+        while not self._stop.is_set():
+            try:
+                message = self._read_hid_message()
+            except OSError:
+                break
+            if message is None:
+                break
+            cid, command, payload = message
+            try:
+                if command == native_bootstrap.CTAP2_HID_COMMAND_INIT:
+                    if cid != native_bootstrap.CTAP2_HID_BROADCAST_CID or len(payload) != 8:
+                        raise RuntimeError("unexpected CTAP2 init")
+                    self._write_hid_message(
+                        cid=cid,
+                        command=native_bootstrap.CTAP2_HID_COMMAND_INIT,
+                        payload=payload + self._cid + b"\x02\x00\x00\x00\x04",
+                    )
+                elif command == native_bootstrap.CTAP2_HID_COMMAND_CBOR:
+                    self._write_hid_message(
+                        cid=cid,
+                        command=native_bootstrap.CTAP2_HID_COMMAND_CBOR,
+                        payload=self._assertion_response(payload),
+                    )
+                else:
+                    raise RuntimeError("unexpected CTAP2 HID command")
+            except RuntimeError:
+                self._write_hid_message(
+                    cid=cid,
+                    command=native_bootstrap.CTAP2_HID_COMMAND_ERROR,
+                    payload=b"\x01",
+                )
+                break
 
 
 def _signed_release_manifest_bytes(payload: dict[str, object]) -> bytes:
@@ -373,6 +541,199 @@ def test_clean_home_uses_descriptor_verified_candidate_and_external_owner_kit(
     assert verified.report.ok is True
     assert verified.authority_kind == "one_use_bootstrap"
     assert verified.approval.one_use_nonce == kit["nonce"]
+
+
+def _run_registered_native_handoff(
+    *,
+    kit: BootstrapKit,
+    home: Path,
+    context_fd: int,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> tuple[int | str | None, dict[str, object]]:
+    native_launcher = kit["candidate"] / "native/preflight-bootstrap/preflight-bootstrap"
+    runtime_root = home.parent / "runtime"
+    runtime_root.mkdir()
+    runtime_manifest = home.parent / "runtime-manifest.json"
+    runtime_manifest.write_text("{}")
+    source_policy = home.parent / "source-policy.json"
+    source_policy.write_text("{}")
+    runtime_python = runtime_root / "bin/python3.12"
+    runtime_python.parent.mkdir()
+    runtime_python.write_text("#!/bin/sh\nexit 0\n")
+    opened = [
+        os.open(native_launcher, os.O_RDONLY),
+        os.open(kit["candidate"] / "release-manifest.json", os.O_RDONLY),
+        os.open(kit["authorization"], os.O_RDONLY),
+        os.open(kit["owner_trust"], os.O_RDONLY),
+        os.open(kit["presence"], os.O_RDONLY),
+        os.open(runtime_root, os.O_RDONLY),
+        os.open(runtime_manifest, os.O_RDONLY),
+        os.open(source_policy, os.O_RDONLY),
+        os.open(runtime_python, os.O_RDONLY),
+    ]
+    native_launcher_fd = opened[0]
+    monkeypatch.setattr("tuntun_core.deploy.bootstrap_preflight.secure_utc_now", lambda: NOW)
+    monkeypatch.setattr(
+        native_bootstrap,
+        "_process_executable_fd_identity_matches",
+        lambda _pid, fd: fd == native_launcher_fd,
+    )
+    monkeypatch.setattr(
+        native_bootstrap,
+        "_open_trusted_clean_command_runner",
+        lambda **_kwargs: native_bootstrap._TestOnlyCleanBootstrapRunner(),
+    )
+
+    try:
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "native-bootstrap-cli",
+                "--native-bootstrap-context-fd",
+                str(context_fd),
+                "--native-launcher",
+                os.fspath(native_launcher),
+                "--native-launcher-fd",
+                str(native_launcher_fd),
+                "--candidate-dir",
+                os.fspath(kit["candidate"]),
+                "--manifest-fd",
+                str(opened[1]),
+                "--authorization",
+                os.fspath(kit["authorization"]),
+                "--authorization-fd",
+                str(opened[2]),
+                "--owner-trust",
+                os.fspath(kit["owner_trust"]),
+                "--owner-trust-fd",
+                str(opened[3]),
+                "--owner-presence",
+                os.fspath(kit["presence"]),
+                "--owner-presence-fd",
+                str(opened[4]),
+                "--runtime-root",
+                os.fspath(runtime_root),
+                "--runtime-root-fd",
+                str(opened[5]),
+                "--runtime-manifest",
+                os.fspath(runtime_manifest),
+                "--runtime-manifest-fd",
+                str(opened[6]),
+                "--source-policy-fd",
+                str(opened[7]),
+                "--runtime-python-fd",
+                str(opened[8]),
+                "--home",
+                os.fspath(home),
+            ],
+        )
+        with pytest.raises(SystemExit) as exited:
+            native_bootstrap_cli.main()
+    finally:
+        for fd in opened:
+            with suppress(OSError):
+                os.close(fd)
+
+    captured = capsys.readouterr()
+    return (
+        cast(int | str | None, exited.value.code),
+        cast(dict[str, object], json.loads(captured.out)),
+    )
+
+
+def test_registered_native_handoff_opens_default_external_target_credential(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    kit = _kit(tmp_path)
+    home = tmp_path / "home"
+    home.mkdir()
+
+    with SyntheticCTAP2HIDAuthenticator(target_signer=kit["target_signer"]) as authenticator:
+        exit_code, report = _run_registered_native_handoff(
+            kit=kit,
+            home=home,
+            context_fd=authenticator.client_fd,
+            monkeypatch=monkeypatch,
+            capsys=capsys,
+        )
+
+    assert exit_code == 0
+    assert report["ok"] is True
+    assert report["authority_kind"] == "one_use_bootstrap"
+    assert len(authenticator.requests) == 1
+    request = authenticator.requests[0]
+    assert request[1] == native_bootstrap.BOOTSTRAP_CTAP2_RP_ID
+    assert request[5] == {"up": True}
+    for request in authenticator.requests:
+        raw_request = repr(request)
+        assert "private" not in raw_request.lower()
+        assert "keychain" not in raw_request.lower()
+
+
+def test_registered_native_handoff_rejects_self_asserted_software_broker_claim(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    kit = _kit(tmp_path)
+    home = tmp_path / "home"
+    home.mkdir()
+    software_claim = tmp_path / "software-broker-claim.json"
+    software_claim.write_bytes(
+        canonical_mapping_bytes(
+            {
+                "key_storage": "external_hardware",
+                "operation": "sign_p256",
+                "proof_type": "p256_ecdsa_sha256",
+                "schema_version": "tuntun.external-target-credential-signature.v1",
+            }
+        )
+    )
+    software_fd = os.open(software_claim, os.O_RDONLY)
+    try:
+        exit_code, report = _run_registered_native_handoff(
+            kit=kit,
+            home=home,
+            context_fd=software_fd,
+            monkeypatch=monkeypatch,
+            capsys=capsys,
+        )
+    finally:
+        os.close(software_fd)
+
+    assert exit_code == 78
+    assert report["ok"] is False
+    assert report["checks"][0]["reason"] == "trusted_bootstrap_unavailable"
+
+
+def test_registered_native_handoff_rejects_ctap2_assertion_without_user_presence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    kit = _kit(tmp_path)
+    home = tmp_path / "home"
+    home.mkdir()
+
+    with SyntheticCTAP2HIDAuthenticator(
+        target_signer=kit["target_signer"],
+        user_present=False,
+    ) as authenticator:
+        exit_code, report = _run_registered_native_handoff(
+            kit=kit,
+            home=home,
+            context_fd=authenticator.client_fd,
+            monkeypatch=monkeypatch,
+            capsys=capsys,
+        )
+
+    assert exit_code == 78
+    assert report["ok"] is False
+    assert report["checks"][0]["reason"] == "trusted_bootstrap_unavailable"
 
 
 def test_installer_consumes_exact_verified_preflight_once_without_claim_dir_authority(

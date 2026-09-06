@@ -46,6 +46,10 @@ TARGET_CHALLENGE_DOMAIN = b"tuntun:bootstrap-target-key:v1\0"
 OWNER_PRESENCE_DOMAIN = b"tuntun:bootstrap-owner-presence:v1\0"
 RELEASE_CANDIDATE_VERSION = "0.1.0-beta.1"
 RELEASE_TAG = "v0.1.0-beta.1"
+BOOTSTRAP_CTAP2_RP_ID = "tuntun.bootstrap.local"
+BOOTSTRAP_CTAP2_ORIGIN = "tuntun://bootstrap"
+WEBAUTHN_USER_PRESENT_FLAG = 0x01
+WEBAUTHN_ATTESTED_CREDENTIAL_DATA_FLAG = 0x40
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,13 +108,25 @@ def _is_issued_bootstrap_preflight(value: object) -> bool:
 
 
 class ExternalHardwareBootstrapTargetKeySampler:
-    def __init__(self, target_signer: object) -> None:
+    def __init__(
+        self,
+        target_signer: object | None = None,
+        *,
+        target_public_key_der: bytes | None = None,
+        ctap2_assertion_provider: object | None = None,
+    ) -> None:
         self._target_signer = target_signer
+        self._target_public_key_der = target_public_key_der
+        self._ctap2_assertion_provider = ctap2_assertion_provider
 
     def sample(self, challenge: bytes) -> TargetKeySample:
         if type(challenge) is not bytes or len(challenge) != 32:
             raise RuntimeError("trusted bootstrap unavailable")
+        if self._ctap2_assertion_provider is not None:
+            return self._sample_ctap2(challenge)
         try:
+            if self._target_signer is None:
+                raise RuntimeError
             public_key_der = self._target_signer.public_key_der()  # type: ignore[attr-defined]
             signature = self._target_signer.sign(TARGET_CHALLENGE_DOMAIN + challenge)  # type: ignore[attr-defined]
             public = serialization.load_der_public_key(public_key_der)
@@ -128,6 +144,72 @@ class ExternalHardwareBootstrapTargetKeySampler:
             signature=signature,
             proof_verified=True,
         )
+
+    def _sample_ctap2(self, challenge: bytes) -> TargetKeySample:
+        try:
+            target_public_key_der = self._target_public_key_der
+            if type(target_public_key_der) is not bytes:
+                raise RuntimeError
+            payload = TARGET_CHALLENGE_DOMAIN + challenge
+            expected_client_data_json = _webauthn_client_data_json(payload)
+            provider = self._ctap2_assertion_provider
+            assertion = provider.get_assertion(  # type: ignore[union-attr]
+                rp_id=BOOTSTRAP_CTAP2_RP_ID,
+                payload=payload,
+            )
+            authenticator_data = getattr(assertion, "authenticator_data", None)
+            client_data_json = getattr(assertion, "client_data_json", None)
+            signature = getattr(assertion, "signature", None)
+            if (
+                type(authenticator_data) is not bytes
+                or type(client_data_json) is not bytes
+                or type(signature) is not bytes
+                or client_data_json != expected_client_data_json
+                or len(authenticator_data) < 37
+                or not 64 <= len(signature) <= 256
+            ):
+                raise RuntimeError
+            client_data = parse_bounded_json_value(
+                client_data_json,
+                max_bytes=1024,
+                max_depth=3,
+                max_containers=8,
+                max_structure_tokens=64,
+            )
+            if (
+                not isinstance(client_data, dict)
+                or client_data.get("type") != "webauthn.get"
+                or client_data.get("origin") != BOOTSTRAP_CTAP2_ORIGIN
+                or client_data.get("challenge") != _b64url_no_padding(payload)
+                or authenticator_data[:32]
+                != hashlib.sha256(BOOTSTRAP_CTAP2_RP_ID.encode()).digest()
+            ):
+                raise RuntimeError
+            flags = authenticator_data[32]
+            if (
+                flags & WEBAUTHN_USER_PRESENT_FLAG == 0
+                or flags & WEBAUTHN_ATTESTED_CREDENTIAL_DATA_FLAG != 0
+            ):
+                raise RuntimeError
+            public = serialization.load_der_public_key(target_public_key_der)
+            if not isinstance(public, ec.EllipticCurvePublicKey) or not isinstance(
+                public.curve,
+                ec.SECP256R1,
+            ):
+                raise RuntimeError
+            public.verify(
+                signature,
+                authenticator_data + hashlib.sha256(client_data_json).digest(),
+                ec.ECDSA(hashes.SHA256()),
+            )
+            return TargetKeySample(
+                public_key_der=target_public_key_der,
+                challenge=challenge,
+                signature=signature,
+                proof_verified=True,
+            )
+        except Exception:
+            raise RuntimeError("trusted bootstrap unavailable") from None
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,6 +234,22 @@ class _TestOnlyExternalBootstrapAuthority:
 
 def secure_utc_now() -> datetime:
     return datetime.now(UTC)
+
+
+def _b64url_no_padding(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _webauthn_client_data_json(payload: bytes) -> bytes:
+    if type(payload) is not bytes or not payload or len(payload) > 4096:
+        raise RuntimeError("trusted bootstrap unavailable")
+    return canonical_mapping_bytes(
+        {
+            "challenge": _b64url_no_padding(payload),
+            "origin": BOOTSTRAP_CTAP2_ORIGIN,
+            "type": "webauthn.get",
+        }
+    )
 
 
 def _is_digest(value: object) -> bool:

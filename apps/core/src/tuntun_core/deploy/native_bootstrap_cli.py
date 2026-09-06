@@ -53,7 +53,9 @@ def main() -> None:
     args = parser.parse_args()
     try:
         os.fstat(args.native_bootstrap_context_fd)
-        external_owner_authority = open_production_external_owner_authority()
+        external_owner_authority = open_production_external_owner_authority(
+            native_bootstrap_context_fd=args.native_bootstrap_context_fd,
+        )
         with verified_candidate_context_from_native_descriptors(
             candidate_dir=args.candidate_dir,
             manifest_fd=args.manifest_fd,

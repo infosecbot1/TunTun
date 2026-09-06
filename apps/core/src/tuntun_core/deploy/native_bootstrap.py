@@ -4,16 +4,19 @@ import base64
 import hashlib
 import os
 import secrets
+import select
 import stat
 import sys
 import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from tuntun_contracts.base import canonical_mapping_bytes, parse_bounded_json_value
 
@@ -24,7 +27,6 @@ from tuntun_core.deploy.host_approval import (
 
 if TYPE_CHECKING:
     from tuntun_core.deploy.bootstrap_preflight import (
-        ExternalHardwareBootstrapTargetKeySampler,
         VerifiedBootstrapApproval,
     )
     from tuntun_core.deploy.preflight import PreflightReport
@@ -48,6 +50,21 @@ PREFLIGHT_RUNTIME_PYTHON_RELATIVE_PATH = Path("bin/python3.12")
 MAX_RUNTIME_MANIFEST_BYTES = 512 * 1024
 MAX_SOURCE_POLICY_BYTES = 256 * 1024
 MAX_RUNTIME_EXECUTABLE_BYTES = 256 * 1024 * 1024
+MAX_EXTERNAL_CREDENTIAL_FRAME_BYTES = 65_536
+EXTERNAL_CREDENTIAL_IO_TIMEOUT_SECONDS = 5.0
+BOOTSTRAP_TARGET_CHALLENGE_DOMAIN = b"tuntun:bootstrap-target-key:v1\0"
+BOOTSTRAP_CTAP2_RP_ID = "tuntun.bootstrap.local"
+BOOTSTRAP_CTAP2_ORIGIN = "tuntun://bootstrap"
+CTAP2_HID_PACKET_BYTES = 64
+CTAP2_HID_BROADCAST_CID = b"\xff\xff\xff\xff"
+CTAP2_HID_COMMAND_INIT = 0x06
+CTAP2_HID_COMMAND_CBOR = 0x10
+CTAP2_HID_COMMAND_ERROR = 0x3F
+CTAP2_HID_COMMAND_KEEPALIVE = 0x3B
+CTAP2_GET_ASSERTION = 0x02
+CTAP2_STATUS_SUCCESS = 0x00
+WEBAUTHN_USER_PRESENT_FLAG = 0x01
+WEBAUTHN_ATTESTED_CREDENTIAL_DATA_FLAG = 0x40
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +98,269 @@ class ExternalBootstrapOwnerCredential:
     target_public_key_der: bytes
     valid_from: datetime
     valid_until: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class _WebAuthnAssertion:
+    authenticator_data: bytes
+    client_data_json: bytes
+    signature: bytes
+
+
+def _b64url_no_padding(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _webauthn_client_data_json(payload: bytes) -> bytes:
+    if type(payload) is not bytes or not payload or len(payload) > 4096:
+        raise RuntimeError("trusted bootstrap unavailable")
+    return canonical_mapping_bytes(
+        {
+            "challenge": _b64url_no_padding(payload),
+            "origin": BOOTSTRAP_CTAP2_ORIGIN,
+            "type": "webauthn.get",
+        }
+    )
+
+
+def _cbor_head(major_type: int, value: int) -> bytes:
+    if not 0 <= major_type <= 7 or value < 0:
+        raise RuntimeError("trusted bootstrap unavailable")
+    prefix = major_type << 5
+    if value < 24:
+        return bytes((prefix | value,))
+    if value <= 0xFF:
+        return bytes((prefix | 24, value))
+    if value <= 0xFFFF:
+        return bytes((prefix | 25, (value >> 8) & 0xFF, value & 0xFF))
+    if value <= 0xFFFFFFFF:
+        return bytes(
+            (
+                prefix | 26,
+                (value >> 24) & 0xFF,
+                (value >> 16) & 0xFF,
+                (value >> 8) & 0xFF,
+                value & 0xFF,
+            )
+        )
+    raise RuntimeError("trusted bootstrap unavailable")
+
+
+def _cbor_encode(value: object) -> bytes:
+    if type(value) is bool:
+        return b"\xf5" if value else b"\xf4"
+    if type(value) is int:
+        if value < 0:
+            raise RuntimeError("trusted bootstrap unavailable")
+        return _cbor_head(0, value)
+    if type(value) is bytes:
+        return _cbor_head(2, len(value)) + value
+    if type(value) is str:
+        raw = value.encode("utf-8")
+        return _cbor_head(3, len(raw)) + raw
+    if type(value) in {tuple, list}:
+        sequence = cast(tuple[object, ...], tuple(value))  # type: ignore[arg-type]
+        return _cbor_head(4, len(sequence)) + b"".join(
+            _cbor_encode(item) for item in sequence
+        )
+    if type(value) is dict:
+        items = tuple(cast(dict[object, object], value).items())
+        encoded_items = tuple(
+            (_cbor_encode(key), _cbor_encode(item_value)) for key, item_value in items
+        )
+        return _cbor_head(5, len(encoded_items)) + b"".join(
+            key + item_value for key, item_value in sorted(encoded_items, key=lambda item: item[0])
+        )
+    raise RuntimeError("trusted bootstrap unavailable")
+
+
+def _cbor_read_length(raw: bytes, offset: int, additional: int) -> tuple[int, int]:
+    if additional < 24:
+        return additional, offset
+    if additional == 24:
+        if offset + 1 > len(raw):
+            raise RuntimeError("trusted bootstrap unavailable")
+        return raw[offset], offset + 1
+    if additional == 25:
+        if offset + 2 > len(raw):
+            raise RuntimeError("trusted bootstrap unavailable")
+        return int.from_bytes(raw[offset : offset + 2], "big"), offset + 2
+    if additional == 26:
+        if offset + 4 > len(raw):
+            raise RuntimeError("trusted bootstrap unavailable")
+        return int.from_bytes(raw[offset : offset + 4], "big"), offset + 4
+    raise RuntimeError("trusted bootstrap unavailable")
+
+
+def _cbor_decode_item(raw: bytes, offset: int, depth: int) -> tuple[object, int]:
+    if depth <= 0 or offset >= len(raw):
+        raise RuntimeError("trusted bootstrap unavailable")
+    initial = raw[offset]
+    offset += 1
+    major_type = initial >> 5
+    additional = initial & 0x1F
+    value, offset = _cbor_read_length(raw, offset, additional)
+    if value > MAX_EXTERNAL_CREDENTIAL_FRAME_BYTES:
+        raise RuntimeError("trusted bootstrap unavailable")
+    if major_type == 0:
+        return value, offset
+    if major_type == 2:
+        end = offset + value
+        if end > len(raw):
+            raise RuntimeError("trusted bootstrap unavailable")
+        return raw[offset:end], end
+    if major_type == 3:
+        end = offset + value
+        if end > len(raw):
+            raise RuntimeError("trusted bootstrap unavailable")
+        try:
+            return raw[offset:end].decode("utf-8"), end
+        except UnicodeDecodeError:
+            raise RuntimeError("trusted bootstrap unavailable") from None
+    if major_type == 4:
+        items: list[object] = []
+        for _index in range(value):
+            item, offset = _cbor_decode_item(raw, offset, depth - 1)
+            items.append(item)
+        return tuple(items), offset
+    if major_type == 5:
+        result: dict[object, object] = {}
+        for _index in range(value):
+            key, offset = _cbor_decode_item(raw, offset, depth - 1)
+            item_value, offset = _cbor_decode_item(raw, offset, depth - 1)
+            if type(key) not in {int, str} or key in result:
+                raise RuntimeError("trusted bootstrap unavailable")
+            result[key] = item_value
+        return result, offset
+    if major_type == 7:
+        if initial == 0xF4:
+            return False, offset
+        if initial == 0xF5:
+            return True, offset
+    raise RuntimeError("trusted bootstrap unavailable")
+
+
+def _cbor_decode(raw: bytes) -> object:
+    if not raw or len(raw) > MAX_EXTERNAL_CREDENTIAL_FRAME_BYTES:
+        raise RuntimeError("trusted bootstrap unavailable")
+    value, offset = _cbor_decode_item(raw, 0, 8)
+    if offset != len(raw):
+        raise RuntimeError("trusted bootstrap unavailable")
+    return value
+
+
+@dataclass(slots=True)
+class _CTAP2HIDTransport:
+    fd: int
+    _cid: bytes = CTAP2_HID_BROADCAST_CID
+
+    def initialize(self) -> None:
+        nonce = secrets.token_bytes(8)
+        response = self._call(CTAP2_HID_COMMAND_INIT, nonce, cid=CTAP2_HID_BROADCAST_CID)
+        if len(response) < 17 or response[:8] != nonce:
+            raise RuntimeError("trusted bootstrap unavailable")
+        assigned_cid = response[8:12]
+        if assigned_cid in {b"\x00\x00\x00\x00", CTAP2_HID_BROADCAST_CID}:
+            raise RuntimeError("trusted bootstrap unavailable")
+        self._cid = assigned_cid
+
+    def cbor(self, payload: bytes) -> bytes:
+        if self._cid == CTAP2_HID_BROADCAST_CID:
+            self.initialize()
+        response = self._call(CTAP2_HID_COMMAND_CBOR, payload, cid=self._cid)
+        if not response or response[0] != CTAP2_STATUS_SUCCESS:
+            raise RuntimeError("trusted bootstrap unavailable")
+        return response[1:]
+
+    def _call(self, command: int, payload: bytes, *, cid: bytes) -> bytes:
+        if (
+            len(cid) != 4
+            or not 0 <= command <= 0x3F
+            or len(payload) > MAX_EXTERNAL_CREDENTIAL_FRAME_BYTES
+        ):
+            raise RuntimeError("trusted bootstrap unavailable")
+        self._send(command, payload, cid=cid)
+        return self._receive(command, cid=cid)
+
+    def _send(self, command: int, payload: bytes, *, cid: bytes) -> None:
+        body = bytearray(cid)
+        body.append(0x80 | command)
+        body.extend(len(payload).to_bytes(2, "big"))
+        body.extend(payload[:57])
+        body.extend(b"\x00" * (CTAP2_HID_PACKET_BYTES - len(body)))
+        _write_fd_exact(self.fd, bytes(body))
+        offset = 57
+        sequence = 0
+        while offset < len(payload):
+            frame = bytearray(cid)
+            frame.append(sequence)
+            frame.extend(payload[offset : offset + 59])
+            frame.extend(b"\x00" * (CTAP2_HID_PACKET_BYTES - len(frame)))
+            _write_fd_exact(self.fd, bytes(frame))
+            offset += 59
+            sequence += 1
+
+    def _receive(self, expected_command: int, *, cid: bytes) -> bytes:
+        while True:
+            packet = _read_fd_exact(self.fd, CTAP2_HID_PACKET_BYTES)
+            if packet[:4] != cid:
+                continue
+            command = packet[4]
+            if command == (0x80 | CTAP2_HID_COMMAND_KEEPALIVE):
+                continue
+            if command == (0x80 | CTAP2_HID_COMMAND_ERROR):
+                raise RuntimeError("trusted bootstrap unavailable")
+            if command != (0x80 | expected_command):
+                raise RuntimeError("trusted bootstrap unavailable")
+            length = int.from_bytes(packet[5:7], "big")
+            if length > MAX_EXTERNAL_CREDENTIAL_FRAME_BYTES:
+                raise RuntimeError("trusted bootstrap unavailable")
+            body = bytearray(packet[7 : 7 + min(length, 57)])
+            sequence = 0
+            while len(body) < length:
+                continuation = _read_fd_exact(self.fd, CTAP2_HID_PACKET_BYTES)
+                if continuation[:4] != cid or continuation[4] != sequence:
+                    raise RuntimeError("trusted bootstrap unavailable")
+                remaining = length - len(body)
+                body.extend(continuation[5 : 5 + min(remaining, 59)])
+                sequence += 1
+            return bytes(body)
+
+
+@dataclass(frozen=True, slots=True)
+class _CTAP2AssertionProvider:
+    transport: _CTAP2HIDTransport
+
+    def get_assertion(self, *, rp_id: str, payload: bytes) -> _WebAuthnAssertion:
+        try:
+            client_data_json = _webauthn_client_data_json(payload)
+            client_data_sha256 = hashlib.sha256(client_data_json).digest()
+            response = self.transport.cbor(
+                bytes((CTAP2_GET_ASSERTION,))
+                + _cbor_encode(
+                    {
+                        1: rp_id,
+                        2: client_data_sha256,
+                        5: {"up": True},
+                    }
+                )
+            )
+            decoded = _cbor_decode(response)
+            if not isinstance(decoded, dict):
+                raise RuntimeError
+            authenticator_data = decoded.get(2)
+            signature = decoded.get(3)
+            if type(authenticator_data) is not bytes or type(signature) is not bytes:
+                raise RuntimeError
+            if len(authenticator_data) < 37 or not 64 <= len(signature) <= 256:
+                raise RuntimeError
+            return _WebAuthnAssertion(
+                authenticator_data=authenticator_data,
+                client_data_json=client_data_json,
+                signature=signature,
+            )
+        except Exception:
+            raise RuntimeError("trusted bootstrap unavailable") from None
 
 
 class VerificationSeal:
@@ -233,6 +513,21 @@ def _is_digest(value: object) -> bool:
     )
 
 
+def _is_target_id(value: object) -> bool:
+    if type(value) is not str or not value.startswith("target:"):
+        return False
+    opaque = value.removeprefix("target:")
+    allowed = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
+    return 8 <= len(opaque) <= 64 and all(character in allowed for character in opaque)
+
+
+def _is_owner_credential_id(value: object) -> bool:
+    if type(value) is not str or not value.startswith("owner:external:v"):
+        return False
+    generation = value.removeprefix("owner:external:v")
+    return generation.isdecimal() and 1 <= int(generation) <= 999_999_999
+
+
 def _is_git_object_id(value: object) -> bool:
     return (
         type(value) is str
@@ -267,6 +562,53 @@ def _read_fd_bounded(fd: int, max_bytes: int) -> bytes:
     finally:
         with suppress(OSError):
             os.lseek(fd, offset, os.SEEK_SET)
+
+
+def _wait_for_fd(fd: int, *, write: bool) -> None:
+    if write:
+        _readable, writable, _errored = select.select(
+            [],
+            [fd],
+            [],
+            EXTERNAL_CREDENTIAL_IO_TIMEOUT_SECONDS,
+        )
+        ready = writable
+    else:
+        readable, _writable, _errored = select.select(
+            [fd],
+            [],
+            [],
+            EXTERNAL_CREDENTIAL_IO_TIMEOUT_SECONDS,
+        )
+        ready = readable
+    if not ready:
+        raise RuntimeError("trusted bootstrap unavailable")
+
+
+def _write_fd_exact(fd: int, raw: bytes) -> None:
+    view = memoryview(raw)
+    sent = 0
+    while sent < len(view):
+        _wait_for_fd(fd, write=True)
+        written = os.write(fd, view[sent:])
+        if written <= 0:
+            raise RuntimeError("trusted bootstrap unavailable")
+        sent += written
+
+
+def _read_fd_exact(fd: int, size: int) -> bytes:
+    if size <= 0 or size > MAX_EXTERNAL_CREDENTIAL_FRAME_BYTES:
+        raise RuntimeError("trusted bootstrap unavailable")
+    chunks: list[bytes] = []
+    remaining = size
+    while remaining:
+        _wait_for_fd(fd, write=False)
+        chunk = os.read(fd, remaining)
+        if not chunk:
+            raise RuntimeError("trusted bootstrap unavailable")
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
 
 
 def _fd_sha256_hex(fd: int, max_bytes: int) -> str:
@@ -720,100 +1062,76 @@ class _TestOnlyCleanBootstrapRunner:
             return command_result(78, "", "")
 
 
-class _UnavailableExternalBootstrapCredentialStore:
-    def open_current(self, *, service: str, account: str) -> object:
+class _UnavailableExternalOwnerAuthority:
+    def open_bound_credential(self, owner_trust: object) -> object:
         raise RuntimeError("trusted bootstrap unavailable")
 
 
-class _UnavailableExternalBootstrapTargetCredentialOpener:
-    def open_bound_credential(self, *, owner_trust: object, credential: object) -> object:
-        raise RuntimeError("trusted bootstrap unavailable")
-
-
-def _open_bound_external_target_sampler(
-    target_credential_opener: object,
-    *,
-    owner_trust: object,
-    credential: object,
-) -> ExternalHardwareBootstrapTargetKeySampler:
-    from tuntun_core.deploy.bootstrap_preflight import ExternalHardwareBootstrapTargetKeySampler
-
-    opener = getattr(target_credential_opener, "open_bound_credential", None)
-    if not callable(opener):
-        raise RuntimeError("trusted bootstrap unavailable")
+def _load_external_bootstrap_owner_credential(
+    value: dict[str, object],
+) -> ExternalBootstrapOwnerCredential:
     try:
-        sampler = opener(owner_trust=owner_trust, credential=credential)
+        if set(value) != {
+            "schema_version",
+            "owner_credential_id",
+            "target_id",
+            "owner_public_key_b64",
+            "target_public_key_der_b64",
+            "valid_from",
+            "valid_until",
+        }:
+            raise RuntimeError
+        if (
+            value["schema_version"] != "tuntun.bootstrap.external-owner-credential.v1"
+            or not _is_owner_credential_id(value["owner_credential_id"])
+            or not _is_target_id(value["target_id"])
+        ):
+            raise RuntimeError
+        owner_public_key_raw = base64.b64decode(
+            str(value["owner_public_key_b64"]),
+            validate=True,
+        )
+        target_public_key_der = base64.b64decode(
+            str(value["target_public_key_der_b64"]),
+            validate=True,
+        )
+        if len(owner_public_key_raw) != 32 or not 16 <= len(target_public_key_der) <= 2048:
+            raise RuntimeError
+        public = serialization.load_der_public_key(target_public_key_der)
+        if not isinstance(public, ec.EllipticCurvePublicKey) or not isinstance(
+            public.curve,
+            ec.SECP256R1,
+        ):
+            raise RuntimeError
+        return ExternalBootstrapOwnerCredential(
+            schema_version="tuntun.bootstrap.external-owner-credential.v1",
+            owner_credential_id=str(value["owner_credential_id"]),
+            target_id=str(value["target_id"]),
+            owner_public_key_raw=owner_public_key_raw,
+            target_public_key_der=target_public_key_der,
+            valid_from=_parse_utc_microsecond_timestamp(value["valid_from"]),
+            valid_until=_parse_utc_microsecond_timestamp(value["valid_until"]),
+        )
     except Exception:
         raise RuntimeError("trusted bootstrap unavailable") from None
-    if type(sampler) is not ExternalHardwareBootstrapTargetKeySampler:
-        raise RuntimeError("trusted bootstrap unavailable")
-    return sampler
 
 
 @dataclass(frozen=True, slots=True)
-class _ProductionExternalOwnerAuthority:
-    credential_store: object
-    target_credential_opener: object
-    now: object
+class _NativeCTAP2ExternalOwnerAuthority:
+    provider: _CTAP2AssertionProvider
 
     def open_bound_credential(self, owner_trust: object) -> object:
-        from tuntun_core.deploy.bootstrap_preflight import BootstrapOwnerTrust
+        from tuntun_core.deploy.bootstrap_preflight import (
+            BootstrapOwnerTrust,
+            ExternalHardwareBootstrapTargetKeySampler,
+        )
 
-        try:
-            if type(owner_trust) is not BootstrapOwnerTrust:
-                raise RuntimeError
-            opener = getattr(self.credential_store, "open_current", None)
-            if not callable(opener):
-                raise RuntimeError
-            credential = opener(
-                service=BOOTSTRAP_OWNER_CREDENTIAL_SERVICE,
-                account=BOOTSTRAP_OWNER_CREDENTIAL_ACCOUNT,
-            )
-            if type(credential) is not ExternalBootstrapOwnerCredential:
-                raise RuntimeError
-            clock = self.now
-            if not callable(clock):
-                raise RuntimeError
-            now = clock()
-            if not isinstance(now, datetime):
-                raise RuntimeError
-            now = now.astimezone(UTC)
-            if not credential.valid_from <= now < credential.valid_until:
-                raise RuntimeError
-            if credential.valid_until - credential.valid_from > timedelta(days=90):
-                raise RuntimeError
-            if (
-                credential.owner_credential_id != owner_trust.owner_credential_id
-                or credential.target_id != owner_trust.target_id
-                or not secrets.compare_digest(
-                    credential.owner_public_key_raw,
-                    owner_trust.owner_public_key_raw,
-                )
-                or not secrets.compare_digest(
-                    credential.target_public_key_der,
-                    owner_trust.target_public_key_der,
-                )
-            ):
-                raise RuntimeError
-            sampler = _open_bound_external_target_sampler(
-                self.target_credential_opener,
-                owner_trust=owner_trust,
-                credential=credential,
-            )
-            sample_challenge = secrets.token_bytes(32)
-            sample = sampler.sample(sample_challenge)
-            if (
-                sample.proof_verified is not True
-                or sample.challenge != sample_challenge
-                or not secrets.compare_digest(
-                    sample.public_key_der,
-                    credential.target_public_key_der,
-                )
-            ):
-                raise RuntimeError
-            return sampler
-        except Exception:
-            raise RuntimeError("trusted bootstrap unavailable") from None
+        if type(owner_trust) is not BootstrapOwnerTrust:
+            raise RuntimeError("trusted bootstrap unavailable")
+        return ExternalHardwareBootstrapTargetKeySampler(
+            target_public_key_der=owner_trust.target_public_key_der,
+            ctap2_assertion_provider=self.provider,
+        )
 
 
 def open_production_clean_bootstrap_runner() -> object:
@@ -824,26 +1142,24 @@ def open_production_external_owner_authority(
     *,
     container: object | None = None,
     now: object | None = None,
+    native_bootstrap_context_fd: int | None = None,
 ) -> object:
-    clock = now or (lambda: datetime.now(UTC))
-    if container is None:
-        return _ProductionExternalOwnerAuthority(
-            credential_store=_UnavailableExternalBootstrapCredentialStore(),
-            target_credential_opener=_UnavailableExternalBootstrapTargetCredentialOpener(),
-            now=clock,
-        )
-    if getattr(container, "bootstrap_target_keychain_signer", None) is not None:
+    _ = now
+    if container is not None:
         raise RuntimeError("trusted bootstrap unavailable")
-    try:
-        credential_store = container.external_bootstrap_owner_credential_store  # type: ignore[attr-defined]
-        target_credential_opener = container.external_bootstrap_target_credential_opener  # type: ignore[attr-defined]
-    except Exception:
-        raise RuntimeError("trusted bootstrap unavailable") from None
-    return _ProductionExternalOwnerAuthority(
-        credential_store=credential_store,
-        target_credential_opener=target_credential_opener,
-        now=clock,
-    )
+    if container is None:
+        if native_bootstrap_context_fd is not None:
+            try:
+                if native_bootstrap_context_fd < 0:
+                    raise RuntimeError
+                os.fstat(native_bootstrap_context_fd)
+            except Exception:
+                raise RuntimeError("trusted bootstrap unavailable") from None
+            return _NativeCTAP2ExternalOwnerAuthority(
+                _CTAP2AssertionProvider(_CTAP2HIDTransport(native_bootstrap_context_fd))
+            )
+        return _UnavailableExternalOwnerAuthority()
+    raise RuntimeError("trusted bootstrap unavailable")
 
 
 def _open_trusted_clean_command_runner(

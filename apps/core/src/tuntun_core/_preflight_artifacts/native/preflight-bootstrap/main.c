@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -39,6 +40,81 @@
 #define POSIX_SPAWN_START_SUSPENDED 0x0080
 #endif
 int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
+typedef const void *CFAllocatorRef;
+typedef const void *CFDictionaryRef;
+typedef void *CFMutableDictionaryRef;
+typedef long CFIndex;
+typedef int32_t CFNumberType;
+typedef uint32_t CFStringEncoding;
+typedef const void *CFNumberRef;
+typedef const void *CFSetRef;
+typedef const void *CFStringRef;
+typedef const void *CFTypeRef;
+typedef uint32_t IOHIDReportType;
+typedef const void *IOHIDDeviceRef;
+typedef const void *IOHIDManagerRef;
+typedef uint32_t IOOptionBits;
+typedef int32_t IOReturn;
+extern CFMutableDictionaryRef CFDictionaryCreateMutable(
+    CFAllocatorRef allocator,
+    CFIndex capacity,
+    const void *keyCallBacks,
+    const void *valueCallBacks
+) __attribute__((weak_import));
+extern void CFDictionarySetValue(
+    CFMutableDictionaryRef theDict,
+    const void *key,
+    const void *value
+) __attribute__((weak_import));
+extern CFNumberRef CFNumberCreate(
+    CFAllocatorRef allocator,
+    CFNumberType theType,
+    const void *valuePtr
+) __attribute__((weak_import));
+extern CFStringRef CFStringCreateWithCString(
+    CFAllocatorRef alloc,
+    const char *cStr,
+    CFStringEncoding encoding
+) __attribute__((weak_import));
+extern void CFRelease(CFTypeRef cf) __attribute__((weak_import));
+extern CFIndex CFSetGetCount(CFSetRef theSet) __attribute__((weak_import));
+extern void CFSetGetValues(CFSetRef theSet, const void **values) __attribute__((weak_import));
+extern IOHIDManagerRef IOHIDManagerCreate(
+    CFAllocatorRef allocator,
+    IOOptionBits options
+) __attribute__((weak_import));
+extern void IOHIDManagerSetDeviceMatching(
+    IOHIDManagerRef manager,
+    CFDictionaryRef matching
+) __attribute__((weak_import));
+extern IOReturn IOHIDManagerOpen(
+    IOHIDManagerRef manager,
+    IOOptionBits options
+) __attribute__((weak_import));
+extern CFSetRef IOHIDManagerCopyDevices(IOHIDManagerRef manager)
+    __attribute__((weak_import));
+extern IOReturn IOHIDDeviceOpen(
+    IOHIDDeviceRef device,
+    IOOptionBits options
+) __attribute__((weak_import));
+extern void IOHIDDeviceClose(
+    IOHIDDeviceRef device,
+    IOOptionBits options
+) __attribute__((weak_import));
+extern IOReturn IOHIDDeviceSetReport(
+    IOHIDDeviceRef device,
+    IOHIDReportType reportType,
+    CFIndex reportID,
+    const uint8_t *report,
+    CFIndex reportLength
+) __attribute__((weak_import));
+extern IOReturn IOHIDDeviceGetReport(
+    IOHIDDeviceRef device,
+    IOHIDReportType reportType,
+    CFIndex reportID,
+    uint8_t *report,
+    CFIndex *reportLength
+) __attribute__((weak_import));
 #endif
 
 #ifndef O_CLOEXEC
@@ -65,6 +141,12 @@ int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 #define TUNTUN_MAX_RUNTIME_MANIFEST_BYTES 524288
 #define TUNTUN_MAX_SOURCE_POLICY_BYTES 262144
 #define TUNTUN_MAX_RUNTIME_TAR_BYTES 536870912
+#define TUNTUN_CTAP2_HID_PACKET_BYTES 64
+#define TUNTUN_CTAP2_HID_INIT_FRAME_PAYLOAD_BYTES 57
+#define TUNTUN_CTAP2_HID_CONTINUATION_PAYLOAD_BYTES 59
+#define TUNTUN_CTAP2_HID_COMMAND_KEEPALIVE 0xBB
+#define TUNTUN_FIDO_USAGE_PAGE 0xF1D0
+#define TUNTUN_FIDO_USAGE 0x01
 #define TUNTUN_RUNTIME_PYTHON_PATH "preflight-runtime/bin/python3.12"
 #define TUNTUN_SOURCE_POLICY_PATH "security/phase1-preflight-source-policy-v1.json"
 #define TUNTUN_RUNTIME_MANIFEST_PATH "preflight-runtime-manifest.json"
@@ -1522,6 +1604,278 @@ static int tuntun_open_owner_kit_file(const char *path) {
     return fd;
 }
 
+static int tuntun_read_exact(int fd, uint8_t *buffer, size_t length);
+static int tuntun_write_exact(int fd, const uint8_t *buffer, size_t length);
+
+static size_t tuntun_ctap2_hid_continuation_count(size_t payload_length) {
+    if (payload_length <= TUNTUN_CTAP2_HID_INIT_FRAME_PAYLOAD_BYTES) {
+        return 0;
+    }
+    return (
+        payload_length -
+        TUNTUN_CTAP2_HID_INIT_FRAME_PAYLOAD_BYTES +
+        TUNTUN_CTAP2_HID_CONTINUATION_PAYLOAD_BYTES -
+        1
+    ) / TUNTUN_CTAP2_HID_CONTINUATION_PAYLOAD_BYTES;
+}
+
+#if defined(__APPLE__)
+static IOHIDDeviceRef tuntun_darwin_open_ctap2_hid_device(void) {
+    enum { tuntun_kCFNumberIntType = 9 };
+    enum { tuntun_kCFStringEncodingUTF8 = 0x08000100 };
+    int usage_page = TUNTUN_FIDO_USAGE_PAGE;
+    int usage = TUNTUN_FIDO_USAGE;
+    CFMutableDictionaryRef matching = NULL;
+    CFNumberRef usage_page_number = NULL;
+    CFNumberRef usage_number = NULL;
+    CFStringRef usage_page_key = NULL;
+    CFStringRef usage_key = NULL;
+    IOHIDManagerRef manager = NULL;
+    CFSetRef device_set = NULL;
+    const void *devices[64];
+    CFIndex device_count;
+
+    if (
+        CFDictionaryCreateMutable == NULL ||
+        CFDictionarySetValue == NULL ||
+        CFNumberCreate == NULL ||
+        CFStringCreateWithCString == NULL ||
+        CFRelease == NULL ||
+        CFSetGetCount == NULL ||
+        CFSetGetValues == NULL ||
+        IOHIDManagerCreate == NULL ||
+        IOHIDManagerSetDeviceMatching == NULL ||
+        IOHIDManagerOpen == NULL ||
+        IOHIDManagerCopyDevices == NULL ||
+        IOHIDDeviceOpen == NULL
+    ) {
+        return NULL;
+    }
+    matching = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+    usage_page_number = CFNumberCreate(
+        NULL,
+        tuntun_kCFNumberIntType,
+        &usage_page
+    );
+    usage_number = CFNumberCreate(NULL, tuntun_kCFNumberIntType, &usage);
+    usage_page_key = CFStringCreateWithCString(
+        NULL,
+        "DeviceUsagePage",
+        tuntun_kCFStringEncodingUTF8
+    );
+    usage_key = CFStringCreateWithCString(
+        NULL,
+        "DeviceUsage",
+        tuntun_kCFStringEncodingUTF8
+    );
+    manager = IOHIDManagerCreate(NULL, 0);
+    if (
+        matching == NULL ||
+        usage_page_number == NULL ||
+        usage_number == NULL ||
+        usage_page_key == NULL ||
+        usage_key == NULL ||
+        manager == NULL
+    ) {
+        if (matching != NULL) {
+            CFRelease((CFTypeRef)matching);
+        }
+        if (usage_page_number != NULL) {
+            CFRelease((CFTypeRef)usage_page_number);
+        }
+        if (usage_number != NULL) {
+            CFRelease((CFTypeRef)usage_number);
+        }
+        if (usage_page_key != NULL) {
+            CFRelease((CFTypeRef)usage_page_key);
+        }
+        if (usage_key != NULL) {
+            CFRelease((CFTypeRef)usage_key);
+        }
+        if (manager != NULL) {
+            CFRelease((CFTypeRef)manager);
+        }
+        return NULL;
+    }
+    CFDictionarySetValue(matching, usage_page_key, usage_page_number);
+    CFDictionarySetValue(matching, usage_key, usage_number);
+    IOHIDManagerSetDeviceMatching(manager, (CFDictionaryRef)matching);
+    if (IOHIDManagerOpen(manager, 0) != 0) {
+        CFRelease((CFTypeRef)matching);
+        CFRelease((CFTypeRef)usage_page_number);
+        CFRelease((CFTypeRef)usage_number);
+        CFRelease((CFTypeRef)usage_page_key);
+        CFRelease((CFTypeRef)usage_key);
+        CFRelease((CFTypeRef)manager);
+        return NULL;
+    }
+    device_set = IOHIDManagerCopyDevices(manager);
+    if (device_set == NULL) {
+        CFRelease((CFTypeRef)matching);
+        CFRelease((CFTypeRef)usage_page_number);
+        CFRelease((CFTypeRef)usage_number);
+        CFRelease((CFTypeRef)usage_page_key);
+        CFRelease((CFTypeRef)usage_key);
+        CFRelease((CFTypeRef)manager);
+        return NULL;
+    }
+    device_count = CFSetGetCount(device_set);
+    if (device_count <= 0 || device_count > (CFIndex)(sizeof(devices) / sizeof(devices[0]))) {
+        CFRelease((CFTypeRef)device_set);
+        CFRelease((CFTypeRef)matching);
+        CFRelease((CFTypeRef)usage_page_number);
+        CFRelease((CFTypeRef)usage_number);
+        CFRelease((CFTypeRef)usage_page_key);
+        CFRelease((CFTypeRef)usage_key);
+        CFRelease((CFTypeRef)manager);
+        return NULL;
+    }
+    CFSetGetValues(device_set, devices);
+    for (CFIndex index = 0; index < device_count; index++) {
+        IOHIDDeviceRef device = (IOHIDDeviceRef)devices[index];
+        if (device != NULL && IOHIDDeviceOpen(device, 0) == 0) {
+            CFRelease((CFTypeRef)device_set);
+            CFRelease((CFTypeRef)matching);
+            CFRelease((CFTypeRef)usage_page_number);
+            CFRelease((CFTypeRef)usage_number);
+            CFRelease((CFTypeRef)usage_page_key);
+            CFRelease((CFTypeRef)usage_key);
+            CFRelease((CFTypeRef)manager);
+            return device;
+        }
+    }
+    CFRelease((CFTypeRef)device_set);
+    CFRelease((CFTypeRef)matching);
+    CFRelease((CFTypeRef)usage_page_number);
+    CFRelease((CFTypeRef)usage_number);
+    CFRelease((CFTypeRef)usage_page_key);
+    CFRelease((CFTypeRef)usage_key);
+    CFRelease((CFTypeRef)manager);
+    return NULL;
+}
+
+static int tuntun_darwin_ctap2_write_report(IOHIDDeviceRef device, const uint8_t packet[64]) {
+    if (IOHIDDeviceSetReport == NULL) {
+        return 0;
+    }
+    return IOHIDDeviceSetReport(device, 1, 0, packet, TUNTUN_CTAP2_HID_PACKET_BYTES) == 0;
+}
+
+static int tuntun_darwin_ctap2_read_report(IOHIDDeviceRef device, uint8_t packet[64]) {
+    CFIndex length = TUNTUN_CTAP2_HID_PACKET_BYTES;
+    if (IOHIDDeviceGetReport == NULL) {
+        return 0;
+    }
+    memset(packet, 0, TUNTUN_CTAP2_HID_PACKET_BYTES);
+    return IOHIDDeviceGetReport(device, 0, 0, packet, &length) == 0 &&
+           length == TUNTUN_CTAP2_HID_PACKET_BYTES;
+}
+
+static int tuntun_darwin_ctap2_proxy_request(int socket_fd, IOHIDDeviceRef device) {
+    uint8_t packet[TUNTUN_CTAP2_HID_PACKET_BYTES];
+    size_t payload_length;
+    size_t continuation_count;
+    if (!tuntun_read_exact(socket_fd, packet, sizeof(packet)) || (packet[4] & 0x80) == 0) {
+        return 0;
+    }
+    payload_length = ((size_t)packet[5] << 8) | (size_t)packet[6];
+    continuation_count = tuntun_ctap2_hid_continuation_count(payload_length);
+    if (!tuntun_darwin_ctap2_write_report(device, packet)) {
+        return 0;
+    }
+    for (size_t index = 0; index < continuation_count; index++) {
+        if (!tuntun_read_exact(socket_fd, packet, sizeof(packet)) ||
+            !tuntun_darwin_ctap2_write_report(device, packet)) {
+            return 0;
+        }
+    }
+    while (1) {
+        if (!tuntun_darwin_ctap2_read_report(device, packet) ||
+            !tuntun_write_exact(socket_fd, packet, sizeof(packet))) {
+            return 0;
+        }
+        if (packet[4] == TUNTUN_CTAP2_HID_COMMAND_KEEPALIVE) {
+            continue;
+        }
+        if ((packet[4] & 0x80) == 0) {
+            return 0;
+        }
+        payload_length = ((size_t)packet[5] << 8) | (size_t)packet[6];
+        continuation_count = tuntun_ctap2_hid_continuation_count(payload_length);
+        for (size_t index = 0; index < continuation_count; index++) {
+            if (!tuntun_darwin_ctap2_read_report(device, packet) ||
+                !tuntun_write_exact(socket_fd, packet, sizeof(packet))) {
+                return 0;
+            }
+        }
+        return 1;
+    }
+}
+
+static void tuntun_darwin_ctap2_hid_proxy(int socket_fd) {
+    IOHIDDeviceRef device = tuntun_darwin_open_ctap2_hid_device();
+    if (device == NULL) {
+        _exit(70);
+    }
+    while (tuntun_darwin_ctap2_proxy_request(socket_fd, device)) {
+    }
+    if (IOHIDDeviceClose != NULL) {
+        IOHIDDeviceClose(device, 0);
+    }
+    _exit(0);
+}
+#endif
+
+static int tuntun_open_ctap2_hid_transport(void) {
+#if defined(__APPLE__)
+    int endpoints[2];
+    pid_t child;
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, endpoints) == -1) {
+        return -1;
+    }
+    child = fork();
+    if (child == -1) {
+        close(endpoints[0]);
+        close(endpoints[1]);
+        return -1;
+    }
+    if (child == 0) {
+        close(endpoints[0]);
+        tuntun_darwin_ctap2_hid_proxy(endpoints[1]);
+    }
+    close(endpoints[1]);
+    if (tuntun_clear_cloexec(endpoints[0]) == -1) {
+        close(endpoints[0]);
+        return -1;
+    }
+    return endpoints[0];
+#endif
+#if defined(__linux__)
+    char path[32];
+    for (unsigned int index = 0; index < 64; index++) {
+        int written = snprintf(path, sizeof(path), "/dev/hidraw%u", index);
+        int fd;
+        struct stat metadata;
+        if (written <= 0 || written >= (int)sizeof(path)) {
+            return -1;
+        }
+        fd = open(path, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+        if (fd == -1) {
+            continue;
+        }
+        if (
+            fstat(fd, &metadata) == 0 &&
+            S_ISCHR(metadata.st_mode) &&
+            tuntun_clear_cloexec(fd) != -1
+        ) {
+            return fd;
+        }
+        close(fd);
+    }
+#endif
+    return -1;
+}
+
 static void tuntun_close_if_open(int *fd) {
     if (*fd >= 0) {
         close(*fd);
@@ -2932,6 +3286,7 @@ int main(int argc, char **argv) {
     int runtime_manifest_descriptor_fd = -1;
     int source_policy_descriptor_fd = -1;
     int runtime_python_fd = -1;
+    int external_credential_fd = -1;
     char candidate_fd_arg[32];
     char manifest_fd_arg[32];
     char authorization_fd_arg[32];
@@ -2942,6 +3297,7 @@ int main(int argc, char **argv) {
     char runtime_manifest_descriptor_fd_arg[32];
     char source_policy_descriptor_fd_arg[32];
     char runtime_python_fd_arg[32];
+    char external_credential_fd_arg[32];
     char candidate_manifest_digest[65];
     char native_launcher_digest[65];
     char source_policy_digest[65];
@@ -3123,6 +3479,27 @@ int main(int argc, char **argv) {
         fputs("trusted bootstrap unavailable\n", stderr);
         return 70;
     }
+    if (TUNTUN_TEST_ALLOW_UNPRIVILEGED_MATERIALIZATION) {
+        external_credential_fd = open("/dev/null", O_RDWR | O_CLOEXEC);
+        if (external_credential_fd >= 0 && tuntun_clear_cloexec(external_credential_fd) == -1) {
+            close(external_credential_fd);
+            external_credential_fd = -1;
+        }
+    } else {
+        external_credential_fd = tuntun_open_ctap2_hid_transport();
+    }
+    if (external_credential_fd < 0) {
+        fputs("trusted bootstrap unavailable\n", stderr);
+        return 70;
+    }
+    if (!tuntun_fd_string(
+            external_credential_fd,
+            external_credential_fd_arg,
+            sizeof(external_credential_fd_arg)
+        )) {
+        fputs("trusted bootstrap unavailable\n", stderr);
+        return 70;
+    }
 
     python_argv[index++] = runtime_python_path;
     python_argv[index++] = "-I";
@@ -3130,7 +3507,7 @@ int main(int argc, char **argv) {
     python_argv[index++] = "-m";
     python_argv[index++] = "tuntun_core.deploy.native_bootstrap_cli";
     python_argv[index++] = "--native-bootstrap-context-fd";
-    python_argv[index++] = native_launcher_fd_arg;
+    python_argv[index++] = external_credential_fd_arg;
     python_argv[index++] = "--native-launcher";
     python_argv[index++] = native_launcher_path;
     python_argv[index++] = "--native-launcher-fd";
