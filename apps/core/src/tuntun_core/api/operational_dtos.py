@@ -56,6 +56,15 @@ type ReachyGestureId = Literal["nod"]
 type ReachyState = Literal["not_configured", "ready", "privacy_blocked", "unavailable", "degraded"]
 
 _PROMPT_CATALOG_VERSION: Final[PromptVersion] = "guest-1"
+PRIVACY_EFFECT_IDS: Final[tuple[PrivacyEffectId, ...]] = (
+    "p1.conversation_capture",
+    "p2.tuntun_home_dispatch",
+    "p3.camera_outcomes",
+    "p4.room_media_display",
+    "p5.private_ai_desktop_robot",
+    "p6.remote_plugin",
+    "shared_display_projection",
+)
 
 if PROMPT_CATALOG_VERSION != _PROMPT_CATALOG_VERSION:
     raise RuntimeError("offline_prompt_catalog_version_mismatch")
@@ -189,12 +198,13 @@ class PrivacyEffectStatusView(OperationalRouteModel):
 
     @model_validator(mode="after")
     def truthful_effect_progress(self) -> Self:
-        if self.state in {"stop_requested", "acknowledged", "physically_verified"}:
-            if self.stop_requested_at is None:
-                raise ValueError("requested privacy effects require request time")
-        if self.state in {"acknowledged", "physically_verified"}:
-            if self.acknowledged_at is None:
-                raise ValueError("acknowledged privacy effects require acknowledgement time")
+        if (
+            self.state in {"stop_requested", "acknowledged", "physically_verified"}
+            and self.stop_requested_at is None
+        ):
+            raise ValueError("requested privacy effects require request time")
+        if self.state in {"acknowledged", "physically_verified"} and self.acknowledged_at is None:
+            raise ValueError("acknowledged privacy effects require acknowledgement time")
         if self.state == "physically_verified" and self.physically_verified_at is None:
             raise ValueError("physically verified privacy effects require verification time")
         return self
@@ -241,10 +251,8 @@ class PrivacyView(OperationalRouteModel):
         if not self.local_authority_closed:
             raise ValueError("active privacy state requires closed local authority")
         effect_ids = tuple(effect.effect_id for effect in self.privacy_effects)
-        if not effect_ids:
-            raise ValueError("active privacy state requires independent effect statuses")
-        if len(effect_ids) != len(set(effect_ids)):
-            raise ValueError("privacy effect statuses must be unique")
+        if effect_ids != PRIVACY_EFFECT_IDS:
+            raise ValueError("active privacy state requires the complete canonical effect registry")
         if self.state == "active":
             if not self.edge_acknowledged or canonical_missing:
                 raise ValueError("active privacy state requires every acknowledgement")
@@ -420,6 +428,7 @@ __all__ = (
     "OperationalRouteModel",
     "OwnerApiModel",
     "PreemptivePrivacyMutationRequest",
+    "PRIVACY_EFFECT_IDS",
     "PrivacyAcknowledgementComponent",
     "PrivacyActivateRequest",
     "PrivacyDeactivateRequest",

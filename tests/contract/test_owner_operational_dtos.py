@@ -217,9 +217,9 @@ def _valid_payloads(operational_dtos: ModuleType) -> dict[str, dict[str, object]
             "local_authority_closed": True,
             "edge_acknowledged": True,
             "missing_acknowledgements": (),
-            "privacy_effects": (
+            "privacy_effects": tuple(
                 {
-                    "effect_id": "p1.conversation_capture",
+                    "effect_id": effect_id,
                     "privacy_generation": 42,
                     "state": "physically_verified",
                     "authority_revoked_at": now,
@@ -227,10 +227,11 @@ def _valid_payloads(operational_dtos: ModuleType) -> dict[str, dict[str, object]
                     "acknowledged_at": now,
                     "physically_verified_at": now,
                     "deadline_at": now,
-                    "controller": "reachy_core",
+                    "controller": "privacy_controller",
                     "reason_code": "privacy_shield",
-                    "safe_message_id": "privacy.effect.conversation_capture",
-                },
+                    "safe_message_id": f"privacy.effect.{effect_id}",
+                }
+                for effect_id in operational_dtos.PRIVACY_EFFECT_IDS
             ),
             "updated_at": now,
         },
@@ -514,6 +515,20 @@ def test_offline_prompt_registry_is_closed_and_request_cannot_carry_transcripts_
 def test_privacy_view_matches_runtime_acknowledgement_vocabulary_and_truthful_states() -> None:
     operational_dtos = _operational_dtos()
     now = datetime(2026, 8, 27, 12, 0, tzinfo=UTC)
+    active_effects = cast(
+        tuple[dict[str, object], ...],
+        _valid_payloads(operational_dtos)["PrivacyView"]["privacy_effects"],
+    )
+    degraded_effects = tuple(
+        effect
+        | {
+            "state": "unverified",
+            "acknowledged_at": None,
+            "physically_verified_at": None,
+            "reason_code": "privacy_timeout",
+        }
+        for effect in active_effects
+    )
     all_missing = (
         "reachy",
         "stt",
@@ -530,21 +545,7 @@ def test_privacy_view_matches_runtime_acknowledgement_vocabulary_and_truthful_st
         local_authority_closed=True,
         edge_acknowledged=False,
         missing_acknowledgements=all_missing,
-        privacy_effects=(
-            {
-                "effect_id": "p1.conversation_capture",
-                "privacy_generation": 42,
-                "state": "unverified",
-                "authority_revoked_at": now,
-                "stop_requested_at": now,
-                "acknowledged_at": None,
-                "physically_verified_at": None,
-                "deadline_at": now,
-                "controller": "reachy_core",
-                "reason_code": "privacy_timeout",
-                "safe_message_id": "privacy.effect.conversation_capture",
-            },
-        ),
+        privacy_effects=degraded_effects,
         updated_at=now,
     )
     assert degraded.missing_acknowledgements == all_missing
@@ -555,21 +556,7 @@ def test_privacy_view_matches_runtime_acknowledgement_vocabulary_and_truthful_st
             "local_authority_closed": True,
             "edge_acknowledged": False,
             "missing_acknowledgements": (),
-            "privacy_effects": (
-                {
-                    "effect_id": "p1.conversation_capture",
-                    "privacy_generation": 42,
-                    "state": "physically_verified",
-                    "authority_revoked_at": now,
-                    "stop_requested_at": now,
-                    "acknowledged_at": now,
-                    "physically_verified_at": now,
-                    "deadline_at": now,
-                    "controller": "reachy_core",
-                    "reason_code": "privacy_shield",
-                    "safe_message_id": "privacy.effect.conversation_capture",
-                },
-            ),
+            "privacy_effects": active_effects,
             "updated_at": now,
         },
         {
@@ -577,21 +564,7 @@ def test_privacy_view_matches_runtime_acknowledgement_vocabulary_and_truthful_st
             "local_authority_closed": True,
             "edge_acknowledged": True,
             "missing_acknowledgements": ("reachy",),
-            "privacy_effects": (
-                {
-                    "effect_id": "p1.conversation_capture",
-                    "privacy_generation": 42,
-                    "state": "unverified",
-                    "authority_revoked_at": now,
-                    "stop_requested_at": now,
-                    "acknowledged_at": None,
-                    "physically_verified_at": None,
-                    "deadline_at": now,
-                    "controller": "reachy_core",
-                    "reason_code": "privacy_timeout",
-                    "safe_message_id": "privacy.effect.conversation_capture",
-                },
-            ),
+            "privacy_effects": degraded_effects,
             "updated_at": now,
         },
         {
@@ -599,21 +572,7 @@ def test_privacy_view_matches_runtime_acknowledgement_vocabulary_and_truthful_st
             "local_authority_closed": True,
             "edge_acknowledged": True,
             "missing_acknowledgements": ("stt", "stt"),
-            "privacy_effects": (
-                {
-                    "effect_id": "p1.conversation_capture",
-                    "privacy_generation": 42,
-                    "state": "unverified",
-                    "authority_revoked_at": now,
-                    "stop_requested_at": now,
-                    "acknowledged_at": None,
-                    "physically_verified_at": None,
-                    "deadline_at": now,
-                    "controller": "reachy_core",
-                    "reason_code": "privacy_timeout",
-                    "safe_message_id": "privacy.effect.conversation_capture",
-                },
-            ),
+            "privacy_effects": degraded_effects,
             "updated_at": now,
         },
         {
@@ -621,21 +580,7 @@ def test_privacy_view_matches_runtime_acknowledgement_vocabulary_and_truthful_st
             "local_authority_closed": True,
             "edge_acknowledged": True,
             "missing_acknowledgements": ("llm", "stt"),
-            "privacy_effects": (
-                {
-                    "effect_id": "p1.conversation_capture",
-                    "privacy_generation": 42,
-                    "state": "unverified",
-                    "authority_revoked_at": now,
-                    "stop_requested_at": now,
-                    "acknowledged_at": None,
-                    "physically_verified_at": None,
-                    "deadline_at": now,
-                    "controller": "reachy_core",
-                    "reason_code": "privacy_timeout",
-                    "safe_message_id": "privacy.effect.conversation_capture",
-                },
-            ),
+            "privacy_effects": degraded_effects,
             "updated_at": now,
         },
     ):
@@ -646,26 +591,18 @@ def test_privacy_view_matches_runtime_acknowledgement_vocabulary_and_truthful_st
 def test_privacy_view_requires_independent_effect_statuses() -> None:
     operational_dtos = _operational_dtos()
     now = datetime(2026, 8, 27, 12, 0, tzinfo=UTC)
-    effect = {
-        "effect_id": "p1.conversation_capture",
-        "privacy_generation": 42,
-        "state": "physically_verified",
-        "authority_revoked_at": now,
-        "stop_requested_at": now,
-        "acknowledged_at": now,
-        "physically_verified_at": now,
-        "deadline_at": now,
-        "controller": "reachy_core",
-        "reason_code": "privacy_shield",
-        "safe_message_id": "privacy.effect.conversation_capture",
-    }
+    effects = cast(
+        tuple[dict[str, object], ...],
+        _valid_payloads(operational_dtos)["PrivacyView"]["privacy_effects"],
+    )
+    effect = effects[0]
 
     view = operational_dtos.PrivacyView(
         state="active",
         local_authority_closed=True,
         edge_acknowledged=True,
         missing_acknowledgements=(),
-        privacy_effects=(effect,),
+        privacy_effects=effects,
         updated_at=now,
     )
 
@@ -686,7 +623,10 @@ def test_privacy_view_requires_independent_effect_statuses() -> None:
             "local_authority_closed": True,
             "edge_acknowledged": True,
             "missing_acknowledgements": (),
-            "privacy_effects": (effect | {"state": "acknowledged", "acknowledged_at": None},),
+            "privacy_effects": (
+                effect | {"state": "acknowledged", "acknowledged_at": None},
+                *effects[1:],
+            ),
             "updated_at": now,
         },
         {
@@ -694,12 +634,26 @@ def test_privacy_view_requires_independent_effect_statuses() -> None:
             "local_authority_closed": False,
             "edge_acknowledged": False,
             "missing_acknowledgements": (),
-            "privacy_effects": (effect,),
+            "privacy_effects": effects,
             "updated_at": now,
         },
     ):
         with pytest.raises(ValidationError):
             operational_dtos.PrivacyView.model_validate(invalid)
+
+
+def test_privacy_view_rejects_an_incomplete_effect_registry() -> None:
+    operational_dtos = _operational_dtos()
+    payload = _valid_payloads(operational_dtos)["PrivacyView"]
+    effects = cast(tuple[object, ...], payload["privacy_effects"])
+    payload["privacy_effects"] = effects[:1]
+
+    with pytest.raises(ValidationError, match="complete canonical effect registry"):
+        operational_dtos.PrivacyView.model_validate(payload)
+
+    payload["privacy_effects"] = tuple(reversed(effects))
+    with pytest.raises(ValidationError, match="complete canonical effect registry"):
+        operational_dtos.PrivacyView.model_validate(payload)
 
 
 def test_privacy_view_accepts_every_spec_registered_independent_effect_status() -> None:

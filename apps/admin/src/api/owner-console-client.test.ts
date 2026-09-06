@@ -486,6 +486,57 @@ describe("owner console browser client", () => {
     await expect(client.read("profiles")).resolves.toEqual(profileList);
   });
 
+  it("reads and validates the composed passkey inventory route", async () => {
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      value: new URL("http://127.0.0.1:4173/"),
+    });
+    const passkeyList = {
+      passkeys: [
+        {
+          capability: "owner_admin",
+          created_at: "2026-08-27T09:00:00Z",
+          credential_id: "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588f",
+          factor: "passkey",
+          last_used_at: "2026-08-27T09:15:00Z",
+        },
+      ],
+    };
+    const fetchImpl: FetchLike = vi
+      .fn()
+      .mockImplementationOnce(async (input) => {
+        expect(String(input)).toBe(
+          "http://127.0.0.1:4173/api/v1/credentials/passkeys",
+        );
+        return jsonResponse(200, passkeyList, secondNonce);
+      })
+      .mockImplementationOnce(async () =>
+        jsonResponse(
+          200,
+          {
+            passkeys: [
+              {
+                ...passkeyList.passkeys[0],
+                unexpected: true,
+              },
+            ],
+          },
+          thirdNonce,
+        ),
+      );
+    const client = createAdminApiClient({
+      baseOrigin: "http://127.0.0.1:4173",
+      fetch: fetchImpl,
+      initialSession: session(),
+      signProof: async () => "proof.signature",
+    });
+
+    await expect(client.read("passkeys")).resolves.toEqual(passkeyList);
+    await expect(client.read("passkeys")).rejects.toThrow(
+      "passkeys response is invalid",
+    );
+  });
+
   it("reads authoritative owner console capabilities from the generated route", async () => {
     Object.defineProperty(window, "location", {
       configurable: true,
@@ -616,6 +667,51 @@ describe("owner console browser client", () => {
     );
     await expect(client.read("providers")).rejects.toThrow(
       "providers response is invalid",
+    );
+  });
+
+  it("rejects active privacy state without the complete canonical effect registry", async () => {
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      value: new URL("http://127.0.0.1:4173/"),
+    });
+    const fetchImpl: FetchLike = vi.fn(async () =>
+      jsonResponse(
+        200,
+        {
+          edge_acknowledged: true,
+          local_authority_closed: true,
+          missing_acknowledgements: [],
+          privacy_effects: [
+            {
+              acknowledged_at: "2026-08-27T09:00:02Z",
+              authority_revoked_at: "2026-08-27T09:00:00Z",
+              controller: "reachy_core",
+              deadline_at: "2026-08-27T09:00:05Z",
+              effect_id: "p1.conversation_capture",
+              physically_verified_at: "2026-08-27T09:00:03Z",
+              privacy_generation: 42,
+              reason_code: "privacy_shield",
+              safe_message_id: "privacy.effect.conversation_capture",
+              state: "physically_verified",
+              stop_requested_at: "2026-08-27T09:00:01Z",
+            },
+          ],
+          state: "active",
+          updated_at: "2026-08-27T09:00:03Z",
+        },
+        secondNonce,
+      ),
+    );
+    const client = createAdminApiClient({
+      baseOrigin: "http://127.0.0.1:4173",
+      fetch: fetchImpl,
+      initialSession: session(),
+      signProof: async () => "proof.signature",
+    });
+
+    await expect(client.read("privacy")).rejects.toThrow(
+      "privacy response is invalid",
     );
   });
 

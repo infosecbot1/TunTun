@@ -8,7 +8,13 @@ import {
   within,
 } from "@testing-library/react";
 import {afterEach, describe, expect, it, vi} from "vitest";
-import {App, type AdminClient, type ManagementViews, type OwnerConsoleSnapshot} from "./app";
+import {
+  App,
+  classifyRouteOrigin,
+  type AdminClient,
+  type ManagementViews,
+  type OwnerConsoleSnapshot,
+} from "./app";
 import type {
   OwnerConsoleCapabilitiesView,
   OwnerSearchView,
@@ -131,6 +137,15 @@ function privacyAccessViews(): Partial<ManagementViews> {
 }
 
 describe("App", () => {
+  it("labels only numeric RFC1918 addresses as paired LAN origins", () => {
+    expect(classifyRouteOrigin("192.168.1.8")).toBe("paired LAN");
+    expect(classifyRouteOrigin("10.20.30.40")).toBe("paired LAN");
+    expect(classifyRouteOrigin("172.31.255.254")).toBe("paired LAN");
+    expect(classifyRouteOrigin("reachy.local")).toBe("unverified origin");
+    expect(classifyRouteOrigin("tuntun.lan")).toBe("unverified origin");
+    expect(classifyRouteOrigin("172.32.0.1")).toBe("unverified origin");
+  });
+
   it("renders a fail-closed preview when Core has not supplied evidence", () => {
     render(<App />);
     const ledger = screen.getByLabelText("Phase 1 status ledger");
@@ -754,6 +769,19 @@ describe("App", () => {
         {
           acknowledged_at: null,
           authority_revoked_at: "2026-08-27T09:00:00Z",
+          controller: "home_dispatch",
+          deadline_at: "2026-08-27T09:00:05Z",
+          effect_id: "p2.tuntun_home_dispatch",
+          physically_verified_at: null,
+          privacy_generation: 42,
+          reason_code: "privacy_shield",
+          safe_message_id: "privacy.effect.tuntun_home_dispatch",
+          state: "authority_revoked",
+          stop_requested_at: null,
+        },
+        {
+          acknowledged_at: null,
+          authority_revoked_at: "2026-08-27T09:00:00Z",
           controller: "camera_outcomes",
           deadline_at: "2026-08-27T09:00:05Z",
           effect_id: "p3.camera_outcomes",
@@ -763,6 +791,58 @@ describe("App", () => {
           safe_message_id: "privacy.effect.camera_outcomes",
           state: "unverified",
           stop_requested_at: "2026-08-27T09:00:00Z",
+        },
+        {
+          acknowledged_at: null,
+          authority_revoked_at: "2026-08-27T09:00:00Z",
+          controller: "room_media",
+          deadline_at: "2026-08-27T09:00:05Z",
+          effect_id: "p4.room_media_display",
+          physically_verified_at: null,
+          privacy_generation: 42,
+          reason_code: "privacy_shield",
+          safe_message_id: "privacy.effect.room_media_display",
+          state: "authority_revoked",
+          stop_requested_at: null,
+        },
+        {
+          acknowledged_at: null,
+          authority_revoked_at: "2026-08-27T09:00:00Z",
+          controller: "desktop_robot",
+          deadline_at: "2026-08-27T09:00:05Z",
+          effect_id: "p5.private_ai_desktop_robot",
+          physically_verified_at: null,
+          privacy_generation: 42,
+          reason_code: "privacy_shield",
+          safe_message_id: "privacy.effect.private_ai_desktop_robot",
+          state: "authority_revoked",
+          stop_requested_at: null,
+        },
+        {
+          acknowledged_at: null,
+          authority_revoked_at: "2026-08-27T09:00:00Z",
+          controller: "remote_plugin",
+          deadline_at: "2026-08-27T09:00:05Z",
+          effect_id: "p6.remote_plugin",
+          physically_verified_at: null,
+          privacy_generation: 42,
+          reason_code: "privacy_shield",
+          safe_message_id: "privacy.effect.remote_plugin",
+          state: "authority_revoked",
+          stop_requested_at: null,
+        },
+        {
+          acknowledged_at: null,
+          authority_revoked_at: "2026-08-27T09:00:00Z",
+          controller: "shared_display",
+          deadline_at: "2026-08-27T09:00:05Z",
+          effect_id: "shared_display_projection",
+          physically_verified_at: null,
+          privacy_generation: 42,
+          reason_code: "privacy_shield",
+          safe_message_id: "privacy.effect.shared_display_projection",
+          state: "authority_revoked",
+          stop_requested_at: null,
         },
       ],
       state: "degraded_local_blocked",
@@ -810,6 +890,44 @@ describe("App", () => {
       screen.getByText("Privacy effects unavailable - Core did not provide independent status."),
     ).toBeVisible();
     expect(screen.queryByText("new cloud egress blocked by local authority")).not.toBeInTheDocument();
+  });
+
+  it("renders the composed passkey inventory with safe empty and capability states", () => {
+    window.history.replaceState(null, "", "/#/privacy-access");
+    render(
+      <App
+        initialManagementViews={{
+          ...privacyAccessViews(),
+          passkeys: {
+            passkeys: [
+              {
+                capability: "owner_admin",
+                created_at: "2026-08-27T09:00:00Z",
+                credential_id: "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588f",
+                factor: "passkey",
+                last_used_at: null,
+              },
+            ],
+          },
+        }}
+      />,
+    );
+
+    expect(screen.getByRole("heading", {name: "Owner passkeys"})).toBeVisible();
+    expect(screen.getByText("Owner administration")).toBeVisible();
+    expect(screen.getByText("Never used")).toBeVisible();
+    expect(screen.getByText("…cbf2588f")).toBeVisible();
+
+    cleanup();
+    render(
+      <App
+        initialManagementViews={{
+          ...privacyAccessViews(),
+          passkeys: {passkeys: []},
+        }}
+      />,
+    );
+    expect(screen.getByText("No passkeys returned by Core.")).toBeVisible();
   });
 
   it("moves focus into dialogs and restores the opener on Escape", async () => {

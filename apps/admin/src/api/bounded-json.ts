@@ -69,7 +69,7 @@ function canonicalize(value: unknown): string {
   if (value === null || typeof value === "boolean") return encodeScalar(value);
   if (typeof value === "string") return encodeScalar(validateScalarUnicode(value));
   if (typeof value === "number") {
-    if (!Number.isFinite(value) || Math.abs(value) > Number.MAX_SAFE_INTEGER) {
+    if (!Number.isSafeInteger(value)) {
       throw new BoundedJsonError("json_number_invalid", "browser JSON number invalid");
     }
     return encodeScalar(value);

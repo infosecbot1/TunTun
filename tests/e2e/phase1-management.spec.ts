@@ -1,7 +1,11 @@
 import {expect, test} from "@playwright/test";
 
 import type {ManagementViews} from "../../apps/admin/src/app";
-import {loginWithMockPasskey, mockAdminGet} from "./admin-api-fixtures";
+import {
+  completePrivacyEffects,
+  loginWithMockPasskey,
+  mockAdminGet,
+} from "./admin-api-fixtures";
 
 type AccessConfigView = ManagementViews["access"];
 type ApprovalListView = ManagementViews["approvals"];
@@ -43,21 +47,7 @@ test("remaining Phase 1 management routes are privacy-safe and storage-free", as
     edge_acknowledged: true,
     local_authority_closed: true,
     missing_acknowledgements: [],
-    privacy_effects: [
-      {
-        acknowledged_at: "2026-08-27T09:00:02Z",
-        authority_revoked_at: "2026-08-27T09:00:00Z",
-        controller: "reachy_core",
-        deadline_at: "2026-08-27T09:00:05Z",
-        effect_id: "p1.conversation_capture",
-        physically_verified_at: "2026-08-27T09:00:03Z",
-        privacy_generation: 1,
-        reason_code: "privacy_shield",
-        safe_message_id: "privacy.effect.conversation_capture",
-        state: "physically_verified",
-        stop_requested_at: "2026-08-27T09:00:01Z",
-      },
-    ],
+    privacy_effects: completePrivacyEffects(),
     state: "active",
     updated_at: "2026-08-27T09:00:00Z",
   } satisfies PrivacyApiView);

@@ -46,8 +46,8 @@ from tuntun_core.api.owner_admin_dtos import (
     ApprovalSummaryView,
     BudgetView,
     OwnerSearchFilter,
-    OwnerSearchView,
     OwnerSearchResultView,
+    OwnerSearchView,
     ProviderListView,
 )
 from tuntun_core.api.owner_app import OwnerApiApplication, OwnerAppDependencies, create_owner_app
@@ -474,9 +474,7 @@ def _read_ports_with_override(
         profile_list_reader=reads.profiles,
         memory_list_reader=reads.memories,
         approval_list_reader=reads.approvals,
-        owner_search_reader=cast(OwnerSearchReader, reader)
-        if name == "search"
-        else reads.search,
+        owner_search_reader=cast(OwnerSearchReader, reader) if name == "search" else reads.search,
         audit_list_reader=reads.audit,
     )
 

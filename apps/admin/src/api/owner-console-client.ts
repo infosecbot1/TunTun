@@ -74,6 +74,8 @@ export type StepUpGrantView = Schema<"tuntun_core.api.dtos.StepUpGrantView">;
 export type {StepUpRequired};
 export type PrivacyView =
   Schema<"tuntun_core.api.operational_dtos.PrivacyView">;
+export type PasskeyListView =
+  Schema<"tuntun_core.api.auth_dtos.PasskeyListView">;
 export type OwnerConsoleCapabilitiesView =
   Schema<"tuntun_core.api.owner_admin_dtos.OwnerConsoleCapabilitiesView">;
 export type OwnerSearchView =
@@ -88,6 +90,7 @@ export const adminReadPaths = {
   memories: "/api/v1/memories",
   offline: "/api/v1/offline",
   overview: "/api/v1/overview",
+  passkeys: "/api/v1/credentials/passkeys",
   privacy: "/api/v1/privacy",
   profiles: "/api/v1/profiles",
   providers: "/api/v1/providers",
@@ -621,6 +624,9 @@ async function readAdminView<Key extends AdminReadKey>(
     case "overview":
       value = await client.read("/api/v1/overview");
       break;
+    case "passkeys":
+      value = await client.read("/api/v1/credentials/passkeys");
+      break;
     case "privacy":
       value = await client.read("/api/v1/privacy");
       break;
@@ -1017,7 +1023,7 @@ function base64UrlToBytes(value: string): Uint8Array {
   return Uint8Array.from(binary, (character) => character.charCodeAt(0));
 }
 
-const privacyEffectIds = new Set([
+const canonicalPrivacyEffectIds = [
   "p1.conversation_capture",
   "p2.tuntun_home_dispatch",
   "p3.camera_outcomes",
@@ -1025,7 +1031,8 @@ const privacyEffectIds = new Set([
   "p5.private_ai_desktop_robot",
   "p6.remote_plugin",
   "shared_display_projection",
-]);
+] as const;
+const privacyEffectIds = new Set<string>(canonicalPrivacyEffectIds);
 const privacyEffectStates = new Set([
   "acknowledged",
   "authority_revoked",
@@ -1039,6 +1046,13 @@ const privacyStates = new Set([
   "failed_local_authority",
   "inactive",
 ]);
+const ownerCredentialCapabilities = new Set([
+  "adult_self_consent",
+  "owner_admin",
+  "profile_persona",
+]);
+const canonicalUuidPattern =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 const consentHealthStates = new Set(["ok", "needs_attention", "unavailable"]);
 const approvalKinds = new Set([
   "budget",
@@ -1269,6 +1283,13 @@ function isValidAdminRead(key: AdminReadKey, value: unknown): boolean {
         Number.isSafeInteger(value.pending_operation_count) &&
         Number.isSafeInteger(value.profile_count)
       );
+    case "passkeys":
+      return (
+        hasExactKeys(value, ["passkeys"]) &&
+        Array.isArray(value.passkeys) &&
+        value.passkeys.length <= 32 &&
+        value.passkeys.every(isPasskeyView)
+      );
     case "privacy":
       return isPrivacyView(value);
     case "providers":
@@ -1290,6 +1311,25 @@ function isValidAdminRead(key: AdminReadKey, value: unknown): boolean {
         typeof value.updated_at === "string"
       );
   }
+}
+
+function isPasskeyView(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  return (
+    hasExactKeys(value, [
+      "capability",
+      "created_at",
+      "credential_id",
+      "factor",
+      "last_used_at",
+    ]) &&
+    typeof value.credential_id === "string" &&
+    canonicalUuidPattern.test(value.credential_id) &&
+    enumHas(ownerCredentialCapabilities, value.capability) &&
+    value.factor === "passkey" &&
+    typeof value.created_at === "string" &&
+    isNullableString(value.last_used_at)
+  );
 }
 
 function hasExactKeys(
@@ -1831,6 +1871,21 @@ function isPrivacyEffectStatusView(value: unknown): boolean {
   );
 }
 
+export function isCanonicalPrivacyEffectRegistry(
+  value: unknown,
+): value is PrivacyView["privacy_effects"] {
+  return (
+    Array.isArray(value) &&
+    value.length === canonicalPrivacyEffectIds.length &&
+    value.every(
+      (effect, index) =>
+        isPrivacyEffectStatusView(effect) &&
+        isRecord(effect) &&
+        effect.effect_id === canonicalPrivacyEffectIds[index],
+    )
+  );
+}
+
 function isOwnerSessionView(value: unknown): value is LoopbackSessionView {
   if (!isRecord(value)) return false;
   if (
@@ -1883,11 +1938,9 @@ function isPrivacyView(value: unknown): value is PrivacyView {
     typeof value.local_authority_closed === "boolean" &&
     typeof value.edge_acknowledged === "boolean" &&
     Array.isArray(value.missing_acknowledgements) &&
-    Array.isArray(value.privacy_effects) &&
-    value.privacy_effects.every(isPrivacyEffectStatusView) &&
     (value.state === "active" || value.state === "degraded_local_blocked"
-      ? value.privacy_effects.length > 0
-      : value.privacy_effects.length === 0) &&
+      ? isCanonicalPrivacyEffectRegistry(value.privacy_effects)
+      : Array.isArray(value.privacy_effects) && value.privacy_effects.length === 0) &&
     typeof value.updated_at === "string"
   );
 }

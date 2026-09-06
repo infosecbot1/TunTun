@@ -92,6 +92,19 @@ test("privacy planes render independent Core effect statuses", async ({
         state: "authority_revoked",
         stop_requested_at: null,
       },
+      {
+        acknowledged_at: null,
+        authority_revoked_at: "2026-08-27T09:00:00Z",
+        controller: "shared_display",
+        deadline_at: "2026-08-27T09:00:05Z",
+        effect_id: "shared_display_projection",
+        physically_verified_at: null,
+        privacy_generation: 42,
+        reason_code: "privacy_shield",
+        safe_message_id: "privacy.effect.shared_display_projection",
+        state: "authority_revoked",
+        stop_requested_at: null,
+      },
     ],
     state: "degraded_local_blocked",
     updated_at: "2026-08-27T09:00:00Z",
@@ -102,7 +115,19 @@ test("privacy planes render independent Core effect statuses", async ({
     updated_at: "2026-08-27T09:00:00Z",
   } satisfies AccessConfigView);
 
-  await loginWithMockPasskey(page);
+  await loginWithMockPasskey(page, {
+    passkeys: {
+      passkeys: [
+        {
+          capability: "owner_admin",
+          created_at: "2026-08-27T08:00:00Z",
+          credential_id: "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588f",
+          factor: "passkey",
+          last_used_at: null,
+        },
+      ],
+    },
+  });
   await page.goto("/#/privacy-access");
 
   await expect(page.getByText("Conversation capture")).toBeVisible();
@@ -113,9 +138,13 @@ test("privacy planes render independent Core effect statuses", async ({
   await expect(page.getByText("unverified")).toBeVisible();
   await expect(page.getByText("Room media display")).toBeVisible();
   await expect(page.getByText("acknowledged")).toBeVisible();
-  await expect(page.getByText("Private AI desktop robot")).toBeVisible();
+  await expect(page.getByText("Private AI, desktop, robot")).toBeVisible();
   await expect(page.getByText("Remote plugin")).toBeVisible();
-  await expect(page.getByText("authority revoked")).toHaveCount(2);
+  await expect(page.getByText("Shared display projection")).toBeVisible();
+  await expect(page.getByText("authority revoked")).toHaveCount(3);
+  await expect(page.getByRole("heading", {name: "Owner passkeys"})).toBeVisible();
+  await expect(page.getByText("Owner administration")).toBeVisible();
+  await expect(page.getByText("…cbf2588f")).toBeVisible();
   await expect(
     page.getByText("new cloud egress blocked by local authority"),
   ).toHaveCount(0);

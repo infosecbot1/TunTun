@@ -121,6 +121,15 @@ describe("bounded SSE and canonical browser JSON", () => {
     expect(() => parseCanonicalJson("{\"n\":9007199254740992}")).toThrow(
       "browser JSON number invalid",
     );
+    expect(() => parseCanonicalJson("{\"n\":1.5}")).toThrow(
+      "browser JSON number invalid",
+    );
+    expect(() => parseCanonicalJson("{\"n\":[1,{\"m\":-0.25}]}")).toThrow(
+      "browser JSON number invalid",
+    );
+    expect(() => parseCanonicalJson("{\"n\":1.0}")).toThrow(
+      "browser JSON is not canonical",
+    );
     expect(() => parseCanonicalJson("{\"s\":\"\\ud800\"}")).toThrow(
       "browser JSON Unicode invalid",
     );

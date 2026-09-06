@@ -3,6 +3,8 @@ import {expect, type Page, type Route} from "@playwright/test";
 import type {
   OwnerConsoleCapabilitiesView,
   OwnerSearchView,
+  PasskeyListView,
+  PrivacyView,
 } from "../../apps/admin/src/api/owner-console-client";
 
 export const mockLoopbackToken = `loopback-token-e2e-${"t".repeat(24)}`;
@@ -17,6 +19,7 @@ const readPaths = [
   "/api/v1/backups",
   "/api/v1/budget",
   "/api/v1/capabilities",
+  "/api/v1/credentials/passkeys",
   "/api/v1/memories",
   "/api/v1/offline",
   "/api/v1/overview",
@@ -47,8 +50,40 @@ const mutationPaths = [
   "/api/v1/reachy/gestures/{gesture}/test",
 ] as const;
 
+const privacyEffectIds = [
+  "p1.conversation_capture",
+  "p2.tuntun_home_dispatch",
+  "p3.camera_outcomes",
+  "p4.room_media_display",
+  "p5.private_ai_desktop_robot",
+  "p6.remote_plugin",
+  "shared_display_projection",
+] as const;
+
+type PrivacyEffect = PrivacyView["privacy_effects"][number];
+
+export function completePrivacyEffects(
+  overrides: Partial<Record<PrivacyEffect["effect_id"], Partial<PrivacyEffect>>> = {},
+): PrivacyView["privacy_effects"] {
+  return privacyEffectIds.map((effectId) => ({
+    acknowledged_at: "2026-08-27T09:00:02Z",
+    authority_revoked_at: "2026-08-27T09:00:00Z",
+    controller: "privacy_controller",
+    deadline_at: "2026-08-27T09:00:05Z",
+    physically_verified_at: "2026-08-27T09:00:03Z",
+    privacy_generation: 42,
+    reason_code: "privacy_shield",
+    safe_message_id: `privacy.effect.${effectId}`,
+    state: "physically_verified",
+    stop_requested_at: "2026-08-27T09:00:01Z",
+    ...overrides[effectId],
+    effect_id: effectId,
+  }));
+}
+
 type MockPasskeyLoginOptions = {
   capabilities?: Partial<OwnerConsoleCapabilitiesView>;
+  passkeys?: PasskeyListView;
   searchResults?: (query: string) => OwnerSearchView;
 };
 
@@ -206,6 +241,11 @@ export async function installMockPasskeyLogin(
   await mockAdminGet(page, "/api/v1/capabilities", {
     ...defaultOwnerCapabilities(options.capabilities),
   });
+  await mockAdminGet(
+    page,
+    "/api/v1/credentials/passkeys",
+    options.passkeys ?? {passkeys: []},
+  );
   await page.route("**/api/v1/search?*", async (route) => {
     if (route.request().method() !== "GET") {
       await route.fallback();
@@ -251,8 +291,11 @@ export async function installMockPasskeyLogin(
   });
 }
 
-export async function loginWithMockPasskey(page: Page): Promise<void> {
-  await installMockPasskeyLogin(page);
+export async function loginWithMockPasskey(
+  page: Page,
+  options: MockPasskeyLoginOptions = {},
+): Promise<void> {
+  await installMockPasskeyLogin(page, options);
   await page.goto("/");
   await page.getByRole("button", {name: "Use owner passkey"}).click();
   await expect(page.getByRole("heading", {name: "Tuntun owner console"})).toBeVisible();

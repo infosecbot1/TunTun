@@ -1561,7 +1561,7 @@ function requireLanHttpsOrigin(value: string): string {
   return parsed.origin;
 }
 
-function isPrivateLanHost(hostname: string): boolean {
+export function isPrivateLanHost(hostname: string): boolean {
   const host = hostname.toLowerCase();
   const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/u);
   if (ipv4 !== null) {

@@ -4,6 +4,7 @@ import {expect, test, type Page} from "@playwright/test";
 import type {ManagementViews} from "../../apps/admin/src/app";
 import type {OwnerSearchView} from "../../apps/admin/src/api/owner-console-client";
 import {
+  completePrivacyEffects,
   defaultOwnerCapabilities,
   installMockPasskeyLogin,
   mockAdminGet,
@@ -380,34 +381,15 @@ function degradedPrivacyView(): ManagementViews["privacy"] {
     edge_acknowledged: true,
     local_authority_closed: true,
     missing_acknowledgements: ["outputs"],
-    privacy_effects: [
-      {
-        acknowledged_at: "2026-08-27T09:00:02Z",
-        authority_revoked_at: "2026-08-27T09:00:00Z",
-        controller: "reachy_core",
-        deadline_at: "2026-08-27T09:00:05Z",
-        effect_id: "p1.conversation_capture",
-        physically_verified_at: "2026-08-27T09:00:03Z",
-        privacy_generation: 42,
-        reason_code: "privacy_shield",
-        safe_message_id: "privacy.effect.conversation_capture",
-        state: "physically_verified",
-        stop_requested_at: "2026-08-27T09:00:01Z",
-      },
-      {
+    privacy_effects: completePrivacyEffects({
+      shared_display_projection: {
         acknowledged_at: null,
-        authority_revoked_at: "2026-08-27T09:00:00Z",
         controller: "outputs",
-        deadline_at: "2026-08-27T09:00:05Z",
-        effect_id: "shared_display_projection",
         physically_verified_at: null,
-        privacy_generation: 42,
         reason_code: "privacy_timeout",
-        safe_message_id: "privacy.effect.shared_display_projection",
         state: "unverified",
-        stop_requested_at: "2026-08-27T09:00:01Z",
       },
-    ],
+    }),
     state: "degraded_local_blocked",
     updated_at: "2026-08-27T09:00:03Z",
   };

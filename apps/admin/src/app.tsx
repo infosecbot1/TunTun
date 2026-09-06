@@ -10,6 +10,7 @@ import {
 
 import {
   adminReadPaths,
+  isCanonicalPrivacyEffectRegistry,
   type AdminApiClient,
   type AdminMutationRequest,
   type ManagementKey,
@@ -19,6 +20,7 @@ import {
   type PrivacyView as ApiPrivacyView,
   type StepUpRequired,
 } from "./api/owner-console-client";
+import {isPrivateLanHost} from "./api/client";
 import {
   formatMessage,
   formatSgdMicrosForLocale,
@@ -81,6 +83,7 @@ const managementResourcePaths = {
   budget: adminReadPaths.budget,
   memories: adminReadPaths.memories,
   offline: adminReadPaths.offline,
+  passkeys: adminReadPaths.passkeys,
   privacy: adminReadPaths.privacy,
   profiles: adminReadPaths.profiles,
   providers: adminReadPaths.providers,
@@ -186,7 +189,7 @@ const routeManagementResourceKeys = {
   memory: ["memories"],
   "people-identity": ["profiles"],
   privacy: ["privacy"],
-  "privacy-access": ["privacy", "access"],
+  "privacy-access": ["privacy", "access", "passkeys"],
   "reachy-offline": ["reachy", "offline"],
   system: [],
 } as const satisfies Record<RouteId, readonly ManagementKey[]>;
@@ -744,6 +747,7 @@ export function App({
             locale={locale}
             mutationAvailable={mutationAvailable}
             onRunMutation={runPreparedMutation}
+            passkeys={management.passkeys}
             privacy={management.privacy}
             access={management.access}
             t={t}
@@ -1003,16 +1007,14 @@ function countAttentionItems(management: ManagementState): number {
   return approvals.data.items.filter((item) => item.state === "pending").length;
 }
 
-function classifyRouteOrigin(): string {
-  const hostname = window.location.hostname.toLocaleLowerCase();
+export function classifyRouteOrigin(
+  hostname = window.location.hostname,
+): string {
+  hostname = hostname.toLocaleLowerCase();
   if (hostname === "" || hostname === "localhost" || hostname === "127.0.0.1") {
     return "localhost";
   }
-  if (
-    hostname.endsWith(".local") ||
-    hostname.endsWith(".lan") ||
-    /^10\.|^192\.168\.|^172\.(1[6-9]|2\d|3[01])\./u.test(hostname)
-  ) {
+  if (isPrivateLanHost(hostname)) {
     return "paired LAN";
   }
   return "unverified origin";
@@ -1941,6 +1943,7 @@ function PrivacyAccessView({
   locale,
   mutationAvailable,
   onRunMutation,
+  passkeys,
   t,
 }: {
   actionAuthorityFresh: boolean;
@@ -1950,6 +1953,7 @@ function PrivacyAccessView({
   locale: Locale;
   mutationAvailable: (path: AdminMutationRequest["path"]) => boolean;
   onRunMutation: RunPreparedMutation;
+  passkeys: ManagementResource<"passkeys">;
   t: Translate;
 }) {
   const ready = privacy.status === "ready" && access.status === "ready";
@@ -2023,6 +2027,45 @@ function PrivacyAccessView({
               )}
             </div>
           )}
+          <section aria-labelledby="owner-passkeys-heading">
+            <h3 id="owner-passkeys-heading">{t("privacyAccess.passkeys")}</h3>
+            <ResourceMessage resources={[passkeys]} t={t} />
+            {passkeys.status === "ready" && passkeys.data !== null && (
+              passkeys.data.passkeys.length === 0 ? (
+                <p className="muted-copy">{t("privacyAccess.passkeysEmpty")}</p>
+              ) : (
+                <div className="management-grid">
+                  {passkeys.data.passkeys.map((passkey, index) => (
+                    <article className="management-card" key={passkey.credential_id}>
+                      <h4>{t("privacyAccess.passkeyIndex", {index: index + 1})}</h4>
+                      <dl className="detail-grid">
+                        <div>
+                          <dt>{t("privacyAccess.passkeyCapability")}</dt>
+                          <dd>{passkeyCapabilityLabel(passkey.capability, t)}</dd>
+                        </div>
+                        <div>
+                          <dt>{t("privacyAccess.passkeyIdentifier")}</dt>
+                          <dd>{`…${passkey.credential_id.slice(-8)}`}</dd>
+                        </div>
+                        <div>
+                          <dt>{t("common.created")}</dt>
+                          <dd>{formatTimestamp(locale, passkey.created_at)}</dd>
+                        </div>
+                        <div>
+                          <dt>{t("privacyAccess.passkeyLastUsed")}</dt>
+                          <dd>
+                            {passkey.last_used_at === null
+                              ? t("privacyAccess.passkeyNeverUsed")
+                              : formatTimestamp(locale, passkey.last_used_at)}
+                          </dd>
+                        </div>
+                      </dl>
+                    </article>
+                  ))}
+                </div>
+              )
+            )}
+          </section>
         </div>
       )}
     </section>
@@ -2461,7 +2504,9 @@ function privacyPlaneRows(
   const privacyWithOptionalEffects = privacy as ApiPrivacyView & {
     privacy_effects?: unknown;
   };
-  const effects = Array.isArray(privacyWithOptionalEffects.privacy_effects)
+  const effects = isCanonicalPrivacyEffectRegistry(
+    privacyWithOptionalEffects.privacy_effects,
+  )
     ? privacy.privacy_effects
     : [];
   if (effects.length === 0) {
@@ -2523,6 +2568,20 @@ function privacyEffectStateLabel(effectState: ApiPrivacyView["privacy_effects"][
       return t("privacyEffect.statePhysicallyVerified");
     case "unverified":
       return t("privacyEffect.stateUnverified");
+  }
+}
+
+function passkeyCapabilityLabel(
+  capability: ManagementViews["passkeys"]["passkeys"][number]["capability"],
+  t: Translate,
+): string {
+  switch (capability) {
+    case "adult_self_consent":
+      return t("privacyAccess.passkeyAdultSelfConsent");
+    case "owner_admin":
+      return t("privacyAccess.passkeyOwnerAdmin");
+    case "profile_persona":
+      return t("privacyAccess.passkeyProfilePersona");
   }
 }
 
