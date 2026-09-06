@@ -23,6 +23,7 @@ pytestmark = pytest.mark.asyncio
 
 _NOW = datetime(2026, 9, 5, 12, 0, tzinfo=UTC)
 _LATER = _NOW + timedelta(minutes=2)
+_CHALLENGE_BYTES = bytes(range(32))
 _CREDENTIAL_ID_BYTES = bytes(range(1, 33))
 _PUBLIC_KEY_COSE_BYTES = bytes(range(33, 97))
 _USER_HANDLE_BYTES = bytes(range(97, 129))
@@ -71,8 +72,14 @@ def _challenge(household_id: UUID, subject_id: UUID) -> WebAuthnChallengeRecord:
     return WebAuthnChallengeRecord(
         id=_uuid(9101),
         purpose="login",
-        challenge_sha256=hashlib.sha256(b"challenge").digest(),
+        challenge_bytes=_CHALLENGE_BYTES,
+        challenge_sha256=hashlib.sha256(_CHALLENGE_BYTES).digest(),
         public_key_options_json=b'{"challenge":"red"}',
+        binding_json=None,
+        binding_hmac_key_id=None,
+        binding_hmac=None,
+        snapshot_hmac_key_id="test-snapshot-v1",
+        snapshot_hmac=b"s" * 32,
         household_id=household_id,
         subject_id=None,
         credential_id=None,
@@ -120,6 +127,39 @@ def _credential(household_id: UUID, subject_id: UUID) -> WebAuthnCredentialRecor
     )
 
 
+async def test_webauthn_challenge_schema_requires_signed_start_snapshot(
+    migrated_database: Any,
+) -> None:
+    with migrated_database.engine.connect() as connection:
+        inspector = sa.inspect(connection)
+        columns = {
+            str(column["name"]): column for column in inspector.get_columns("webauthn_challenges")
+        }
+        checks = {
+            str(check["name"]): str(check["sqltext"])
+            for check in inspector.get_check_constraints("webauthn_challenges")
+        }
+
+    assert {
+        "challenge_bytes",
+        "binding_json",
+        "binding_hmac_key_id",
+        "binding_hmac",
+        "snapshot_hmac_key_id",
+        "snapshot_hmac",
+    } <= columns.keys()
+    for required in (
+        "challenge_bytes",
+        "snapshot_hmac_key_id",
+        "snapshot_hmac",
+    ):
+        assert columns[required]["nullable"] is False
+    assert "purpose='login'" in checks["ck_webauthn_challenge_action_snapshot"]
+    assert (
+        "purpose IN ('registration','step_up')" in checks["ck_webauthn_challenge_action_snapshot"]
+    )
+
+
 async def test_webauthn_challenges_are_bounded_and_consumed_once(
     migrated_database: Any,
 ) -> None:
@@ -135,13 +175,13 @@ async def test_webauthn_challenges_are_bounded_and_consumed_once(
             await repository.insert_in_uow(_challenge(household_id, subject_id))
             consumed = await repository.consume_by_challenge_hash_in_uow(
                 "login",
-                hashlib.sha256(b"challenge").digest(),
+                hashlib.sha256(_CHALLENGE_BYTES).digest(),
                 now=_NOW + timedelta(seconds=1),
             )
             with pytest.raises(PermissionError, match="webauthn_challenge_consumed"):
                 await repository.consume_by_challenge_hash_in_uow(
                     "login",
-                    hashlib.sha256(b"challenge").digest(),
+                    hashlib.sha256(_CHALLENGE_BYTES).digest(),
                     now=_NOW + timedelta(seconds=2),
                 )
             await uow.commit()

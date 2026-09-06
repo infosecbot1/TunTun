@@ -122,6 +122,18 @@ def _blob(
     return result
 
 
+def _optional_blob(
+    row: Mapping[str, object],
+    key: str,
+    *,
+    minimum: int,
+    maximum: int,
+) -> bytes | None:
+    if row.get(key) is None:
+        return None
+    return _blob(row, key, minimum=minimum, maximum=maximum)
+
+
 def _commitment(row: Mapping[str, object], prefix: str) -> Commitment:
     return Commitment(
         algorithm="HMAC-SHA-256",
@@ -208,12 +220,28 @@ def _webauthn_challenge_from_row(row: Mapping[str, object]) -> WebAuthnChallenge
             WebAuthnChallengePurpose,
             _literal(row.get("purpose"), _WEBAUTHN_PURPOSES, "webauthn purpose is invalid"),
         ),
+        challenge_bytes=_blob(row, "challenge_bytes", minimum=32, maximum=32),
         challenge_sha256=_blob(row, "challenge_sha256", minimum=_HMAC_BYTES, maximum=_HMAC_BYTES),
         public_key_options_json=_blob(
             row,
             "public_key_options_json",
             minimum=2,
             maximum=16_384,
+        ),
+        binding_json=_optional_blob(row, "binding_json", minimum=2, maximum=65_536),
+        binding_hmac_key_id=_optional_text(row, "binding_hmac_key_id", maximum=128),
+        binding_hmac=_optional_blob(
+            row,
+            "binding_hmac",
+            minimum=_HMAC_BYTES,
+            maximum=_HMAC_BYTES,
+        ),
+        snapshot_hmac_key_id=_row_text(row, "snapshot_hmac_key_id", maximum=128),
+        snapshot_hmac=_blob(
+            row,
+            "snapshot_hmac",
+            minimum=_HMAC_BYTES,
+            maximum=_HMAC_BYTES,
         ),
         household_id=_row_uuid(row, "household_id"),
         subject_id=_optional_uuid(row, "subject_id"),
@@ -290,15 +318,24 @@ def _insert_webauthn_challenge(
 ) -> WebAuthnChallengeRecord:
     tx.exec_driver_sql(
         "INSERT INTO webauthn_challenges "
-        "(id,purpose,challenge_sha256,public_key_options_json,household_id,subject_id,"
+        "(id,purpose,challenge_bytes,challenge_sha256,public_key_options_json,"
+        "binding_json,binding_hmac_key_id,binding_hmac,snapshot_hmac_key_id,snapshot_hmac,"
+        "household_id,subject_id,"
         "credential_id,prepared_mutation_id,auth_grant_id,admin_session_id,idempotency_key,"
         "access_mode,rp_id,origin,capability,owner_generation,profile_version,session_version,"
-        "issued_at,expires_at,consumed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "issued_at,expires_at,consumed_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (
             str(record.id),
             record.purpose,
+            record.challenge_bytes,
             record.challenge_sha256,
             record.public_key_options_json,
+            record.binding_json,
+            record.binding_hmac_key_id,
+            record.binding_hmac,
+            record.snapshot_hmac_key_id,
+            record.snapshot_hmac,
             str(record.household_id),
             None if record.subject_id is None else str(record.subject_id),
             None if record.credential_id is None else str(record.credential_id),
@@ -370,7 +407,12 @@ class SqlWebAuthnChallengeRepository:
     ) -> WebAuthnChallengeRecord:
         if type(record) is not WebAuthnChallengeRecord:
             raise TypeError("webauthn challenge record must be exact")
+        if type(record.challenge_bytes) is not bytes or len(record.challenge_bytes) != 32:
+            raise ValueError("webauthn challenge bytes must be 32 bytes")
         _digest_bytes(record.challenge_sha256, "webauthn challenge hash")
+        _digest_bytes(record.snapshot_hmac, "webauthn challenge snapshot hmac")
+        if record.binding_hmac is not None:
+            _digest_bytes(record.binding_hmac, "webauthn challenge binding hmac")
         return await self._uow.run_sync(lambda tx: _insert_webauthn_challenge(tx, record))
 
     async def find_open_by_challenge_hash_in_uow(

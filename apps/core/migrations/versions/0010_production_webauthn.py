@@ -90,8 +90,14 @@ def upgrade() -> None:
         "webauthn_challenges",
         sa.Column("id", sa.String(36), primary_key=True),
         sa.Column("purpose", sa.String(16), nullable=False),
+        sa.Column("challenge_bytes", sa.LargeBinary(32), nullable=False),
         sa.Column("challenge_sha256", sa.LargeBinary(32), nullable=False),
         sa.Column("public_key_options_json", sa.LargeBinary(), nullable=False),
+        sa.Column("binding_json", sa.LargeBinary()),
+        sa.Column("binding_hmac_key_id", sa.String(128)),
+        sa.Column("binding_hmac", sa.LargeBinary(32)),
+        sa.Column("snapshot_hmac_key_id", sa.String(128), nullable=False),
+        sa.Column("snapshot_hmac", sa.LargeBinary(32), nullable=False),
         sa.Column("household_id", sa.String(36), sa.ForeignKey("households.id"), nullable=False),
         sa.Column("subject_id", sa.String(36), sa.ForeignKey("subjects.id")),
         sa.Column("credential_id", sa.String(36), sa.ForeignKey("webauthn_credentials.id")),
@@ -111,8 +117,23 @@ def upgrade() -> None:
         sa.Column("consumed_at", sa.String(27)),
         sa.CheckConstraint("length(id)=36"),
         sa.CheckConstraint("purpose IN ('login','registration','step_up')"),
+        sa.CheckConstraint("length(challenge_bytes)=32"),
         sa.CheckConstraint("length(challenge_sha256)=32"),
         sa.CheckConstraint("length(public_key_options_json) BETWEEN 2 AND 16384"),
+        sa.CheckConstraint("binding_json IS NULL OR length(binding_json) BETWEEN 2 AND 65536"),
+        sa.CheckConstraint(
+            "binding_hmac_key_id IS NULL OR length(binding_hmac_key_id) BETWEEN 1 AND 128"
+        ),
+        sa.CheckConstraint("binding_hmac IS NULL OR length(binding_hmac)=32"),
+        sa.CheckConstraint("length(snapshot_hmac_key_id) BETWEEN 1 AND 128"),
+        sa.CheckConstraint("length(snapshot_hmac)=32"),
+        sa.CheckConstraint(
+            "(purpose='login' AND binding_json IS NULL AND binding_hmac_key_id IS NULL "
+            "AND binding_hmac IS NULL) OR (purpose IN ('registration','step_up') "
+            "AND binding_json IS NOT NULL AND binding_hmac_key_id IS NOT NULL "
+            "AND binding_hmac IS NOT NULL)",
+            name="ck_webauthn_challenge_action_snapshot",
+        ),
         sa.CheckConstraint("length(household_id)=36"),
         sa.CheckConstraint("subject_id IS NULL OR length(subject_id)=36"),
         sa.CheckConstraint("credential_id IS NULL OR length(credential_id)=36"),

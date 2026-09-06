@@ -431,16 +431,24 @@ async def test_subject_revocation_closes_webauthn_credentials_challenges_and_pro
     with migrated_database.engine.begin() as connection:
         connection.exec_driver_sql(
             "INSERT INTO webauthn_challenges "
-            "(id,purpose,challenge_sha256,public_key_options_json,household_id,subject_id,"
+            "(id,purpose,challenge_bytes,challenge_sha256,public_key_options_json,"
+            "binding_json,binding_hmac_key_id,binding_hmac,snapshot_hmac_key_id,snapshot_hmac,"
+            "household_id,subject_id,"
             "credential_id,prepared_mutation_id,auth_grant_id,admin_session_id,"
             "idempotency_key,access_mode,rp_id,origin,capability,owner_generation,"
             "profile_version,session_version,issued_at,expires_at,consumed_at) "
-            "VALUES (?,?,?,?,?,?,NULL,NULL,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
             (
                 str(challenge_id),
                 "registration",
                 b"h" * 32,
+                hashlib.sha256(b"h" * 32).digest(),
                 b"{}",
+                canonical_bytes(binding),
+                _BINDING_KEY_ID,
+                _binding_hmac(binding),
+                _BINDING_KEY_ID,
+                b"s" * 32,
                 str(household_id),
                 str(subject_id),
                 str(grant_id),
@@ -464,16 +472,22 @@ async def test_subject_revocation_closes_webauthn_credentials_challenges_and_pro
         )
         connection.exec_driver_sql(
             "INSERT INTO webauthn_challenges "
-            "(id,purpose,challenge_sha256,public_key_options_json,household_id,subject_id,"
+            "(id,purpose,challenge_bytes,challenge_sha256,public_key_options_json,"
+            "binding_json,binding_hmac_key_id,binding_hmac,snapshot_hmac_key_id,snapshot_hmac,"
+            "household_id,subject_id,"
             "credential_id,prepared_mutation_id,auth_grant_id,admin_session_id,"
             "idempotency_key,access_mode,rp_id,origin,capability,owner_generation,"
             "profile_version,session_version,issued_at,expires_at,consumed_at) "
-            "VALUES (?,?,?,?,?,NULL,NULL,NULL,NULL,NULL,NULL,?,?,?,?,?,?,NULL,?,?,NULL)",
+            "VALUES (?,?,?,?,?,NULL,NULL,NULL,?,?,?,NULL,NULL,NULL,NULL,NULL,NULL,"
+            "?,?,?,?,?,?,NULL,?,?,NULL)",
             (
                 str(login_challenge_id),
                 "login",
                 b"l" * 32,
+                hashlib.sha256(b"l" * 32).digest(),
                 b"{}",
+                _BINDING_KEY_ID,
+                b"s" * 32,
                 str(household_id),
                 "loopback",
                 _RP_ID,
@@ -1320,6 +1334,23 @@ async def test_passkey_step_up_assertion_creates_locally_consumable_action_grant
         )
         payload = json.loads(base64.b64decode(options.public_key_options_json_b64))
         challenge = _unb64url(str(payload["challenge"]))
+        with migrated_database.engine.connect() as connection:
+            snapshot = (
+                connection.exec_driver_sql(
+                    "SELECT challenge_bytes,binding_json,binding_hmac_key_id,binding_hmac,"
+                    "snapshot_hmac_key_id,snapshot_hmac FROM webauthn_challenges "
+                    "WHERE purpose='step_up' AND challenge_sha256=?",
+                    (hashlib.sha256(challenge).digest(),),
+                )
+                .mappings()
+                .one()
+            )
+        assert snapshot["challenge_bytes"] == challenge
+        assert snapshot["binding_json"] == canonical_bytes(binding)
+        assert snapshot["binding_hmac_key_id"] == _BINDING_KEY_ID
+        assert snapshot["binding_hmac"] == _binding_hmac(binding)
+        assert snapshot["snapshot_hmac_key_id"] == _BINDING_KEY_ID
+        assert len(snapshot["snapshot_hmac"]) == 32
         step_up = await service.verify_passkey_assertion(
             BoundPasskeyAssertionRequest(
                 prepared_mutation_id=prepared_mutation_id,
@@ -1345,6 +1376,83 @@ async def test_passkey_step_up_assertion_creates_locally_consumable_action_grant
         assert auth.binding == binding
         assert auth.assurance is AssuranceLevel.PASSKEY_VERIFIED
         assert auth.assurance_source == "passkey"
+    finally:
+        await factory.aclose()
+
+
+async def test_passkey_step_up_rejects_tampered_start_snapshot_without_consuming(
+    migrated_database: Any,
+) -> None:
+    passkey_private_key = ec.generate_private_key(ec.SECP256R1())
+    household_id, subject_id = _seed_owner_and_passkey(
+        migrated_database.engine,
+        passkey_private_key,
+    )
+    principal = _principal(household_id, subject_id)
+    prepared_mutation_id = _uuid(9466)
+    binding = _prepared_action_binding(
+        principal,
+        session_id=_uuid(9467),
+        idempotency_key=_uuid(9468),
+    )
+    _seed_prepared_action(
+        migrated_database.engine,
+        principal,
+        binding,
+        prepared_mutation_id=prepared_mutation_id,
+    )
+    factory = AsyncUnitOfWorkFactory(
+        migrated_database.engine,
+        owner_auth_repository_facades(),
+    )
+    service = _owner_service(factory, None)
+    context = OwnerRequestContext(principal=principal)
+    try:
+        options = await service.create_passkey_options(
+            BoundActionRequest(
+                prepared_mutation_id=prepared_mutation_id,
+                idempotency_key=binding.idempotency_key,
+            ),
+            context,
+        )
+        payload = json.loads(base64.b64decode(options.public_key_options_json_b64))
+        challenge = _unb64url(str(payload["challenge"]))
+        tampered = binding.model_copy(update={"policy_version": "tampered-policy"})
+        with migrated_database.engine.begin() as connection:
+            connection.exec_driver_sql(
+                "UPDATE webauthn_challenges SET binding_json=? "
+                "WHERE purpose='step_up' AND challenge_sha256=?",
+                (canonical_bytes(tampered), hashlib.sha256(challenge).digest()),
+            )
+
+        with pytest.raises(PermissionError, match="webauthn_challenge_snapshot_invalid"):
+            await service.verify_passkey_assertion(
+                BoundPasskeyAssertionRequest(
+                    prepared_mutation_id=prepared_mutation_id,
+                    idempotency_key=binding.idempotency_key,
+                    assertion=_assertion(
+                        private_key=passkey_private_key,
+                        challenge=challenge,
+                        user_handle=_user_handle(household_id, subject_id),
+                    ),
+                ),
+                context,
+            )
+        with migrated_database.engine.connect() as connection:
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT consumed_at FROM webauthn_challenges "
+                    "WHERE purpose='step_up' AND challenge_sha256=?",
+                    (hashlib.sha256(challenge).digest(),),
+                ).scalar_one()
+                is None
+            )
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT count(*) FROM authentication_grants WHERE assurance_source='passkey'"
+                ).scalar_one()
+                == 0
+            )
     finally:
         await factory.aclose()
 

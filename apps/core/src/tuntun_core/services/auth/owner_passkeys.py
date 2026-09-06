@@ -7,14 +7,19 @@ import hmac
 import json
 import secrets
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Any, Protocol, cast
 from uuid import UUID, uuid4
 
 from sqlalchemy.exc import IntegrityError
 from tuntun_contracts.actions import ActionBinding
-from tuntun_contracts.base import Commitment, canonical_bytes, parse_contract_json
+from tuntun_contracts.base import (
+    Commitment,
+    canonical_bytes,
+    canonical_mapping_bytes,
+    parse_contract_json,
+)
 from tuntun_contracts.policy import (
     AdminSessionPrincipal,
     AssuranceLevel,
@@ -154,8 +159,14 @@ class ProductionOwnerPasskeyAuthService:
         record = WebAuthnChallengeRecord(
             id=uuid4(),
             purpose="login",
+            challenge_bytes=challenge,
             challenge_sha256=hashlib.sha256(challenge).digest(),
             public_key_options_json=options.public_key_options_json.encode("utf-8"),
+            binding_json=None,
+            binding_hmac_key_id=None,
+            binding_hmac=None,
+            snapshot_hmac_key_id=self._binding_key_id,
+            snapshot_hmac=b"\0" * 32,
             household_id=owner.household_id,
             subject_id=None,
             credential_id=None,
@@ -174,6 +185,7 @@ class ProductionOwnerPasskeyAuthService:
             expires_at=now + timedelta(seconds=_CEREMONY_SECONDS),
             consumed_at=None,
         )
+        record = _seal_webauthn_challenge(self._binding_root, record)
         async with self._uow_factory() as uow:
             await uow.run_sync(
                 lambda tx: _reserve_webauthn_challenge_slot(
@@ -212,8 +224,14 @@ class ProductionOwnerPasskeyAuthService:
                 now=now,
             )
             await uow.rollback()
+        if self._require_challenge_integrity(challenge_record) is not None:
+            raise PermissionError("webauthn_challenge_snapshot_invalid")
         self._require_login_binding(challenge_record, credential)
-        verified = self._verify_assertion(request.assertion, challenge, credential)
+        verified = self._verify_assertion(
+            request.assertion,
+            challenge_record.challenge_bytes,
+            credential,
+        )
         now = _aware_now(self._clock)
         async with self._uow_factory() as uow:
             await uow.run_sync(lambda tx: _require_current_owner_credential(tx, credential, now))
@@ -362,11 +380,22 @@ class ProductionOwnerPasskeyAuthService:
         await self._admit_loopback_auth_request(now)
         async with self._uow_factory() as uow:
             await uow.admin_sessions.require_principal_in_uow(context.principal, now)
-            prepared = await uow.prepared_mutations.require_for_session(
-                request.prepared_mutation_id,
-                context.principal.admin_session_id,
-                request.idempotency_key,
-                now=now,
+            try:
+                prepared = await uow.prepared_mutations.require_for_session(
+                    request.prepared_mutation_id,
+                    context.principal.admin_session_id,
+                    request.idempotency_key,
+                    now=now,
+                )
+            except (KeyError, PermissionError) as error:
+                raise PermissionError("webauthn_step_up_binding_mismatch") from error
+            binding = await uow.run_sync(
+                lambda tx: _binding_for_prepared(
+                    tx,
+                    prepared.id,
+                    context,
+                    request.idempotency_key,
+                )
             )
             credentials = await uow.webauthn_credentials.list_active_for_subject_in_uow(
                 context.principal.household_id,
@@ -385,8 +414,14 @@ class ProductionOwnerPasskeyAuthService:
         record = WebAuthnChallengeRecord(
             id=uuid4(),
             purpose="step_up",
+            challenge_bytes=challenge,
             challenge_sha256=hashlib.sha256(challenge).digest(),
             public_key_options_json=options.public_key_options_json.encode("utf-8"),
+            binding_json=canonical_bytes(binding),
+            binding_hmac_key_id=self._binding_key_id,
+            binding_hmac=_binding_hmac(self._binding_root, binding),
+            snapshot_hmac_key_id=self._binding_key_id,
+            snapshot_hmac=b"\0" * 32,
             household_id=context.principal.household_id,
             subject_id=context.principal.subject_id,
             credential_id=None,
@@ -405,6 +440,7 @@ class ProductionOwnerPasskeyAuthService:
             expires_at=now + timedelta(seconds=_CEREMONY_SECONDS),
             consumed_at=None,
         )
+        record = _seal_webauthn_challenge(self._binding_root, record)
         async with self._uow_factory() as uow:
             await uow.run_sync(
                 lambda tx: _reserve_webauthn_challenge_slot(
@@ -447,23 +483,50 @@ class ProductionOwnerPasskeyAuthService:
                 credential_hash,
                 now=now,
             )
-            binding = await uow.run_sync(
-                lambda tx: _binding_for_prepared(
-                    tx,
-                    challenge_record.prepared_mutation_id,
-                    context,
+            binding = self._require_challenge_integrity(challenge_record)
+            if binding is None:
+                raise PermissionError("webauthn_challenge_snapshot_invalid")
+            try:
+                prepared = await uow.prepared_mutations.require_for_session(
+                    request.prepared_mutation_id,
+                    context.principal.admin_session_id,
                     request.idempotency_key,
+                    now=now,
                 )
-            )
+            except (KeyError, PermissionError) as error:
+                raise PermissionError("webauthn_step_up_binding_mismatch") from error
+            if (
+                prepared.id != challenge_record.prepared_mutation_id
+                or prepared.proposal_id != binding.proposal_id
+            ):
+                raise PermissionError("webauthn_step_up_binding_mismatch")
             await uow.rollback()
         self._require_step_up_binding(challenge_record, credential, context, request)
-        verified = self._verify_assertion(request.assertion, challenge, credential)
+        verified = self._verify_assertion(
+            request.assertion,
+            challenge_record.challenge_bytes,
+            credential,
+        )
         now = _aware_now(self._clock)
         grant_id = uuid4()
         auth_challenge_id = uuid4()
         async with self._uow_factory() as uow:
             await uow.admin_sessions.require_principal_in_uow(context.principal, now)
             await uow.run_sync(lambda tx: _require_current_owner_credential(tx, credential, now))
+            try:
+                current_prepared = await uow.prepared_mutations.require_for_session(
+                    request.prepared_mutation_id,
+                    context.principal.admin_session_id,
+                    request.idempotency_key,
+                    now=now,
+                )
+            except (KeyError, PermissionError) as error:
+                raise PermissionError("webauthn_step_up_binding_mismatch") from error
+            if (
+                current_prepared.id != challenge_record.prepared_mutation_id
+                or current_prepared.proposal_id != binding.proposal_id
+            ):
+                raise PermissionError("webauthn_step_up_binding_mismatch")
             consumed = await uow.webauthn_challenges.consume_by_challenge_hash_in_uow(
                 "step_up",
                 challenge_hash,
@@ -592,6 +655,13 @@ class ProductionOwnerPasskeyAuthService:
             if len(existing) >= _MAX_PASSKEYS_PER_SUBJECT:
                 raise PermissionError("passkey_limit_reached")
             await uow.rollback()
+        binding = await self._preflight_credential_grant(
+            grant_id=request.step_up_grant_id,
+            context=context,
+            idempotency_key=request.idempotency_key,
+            action_name="credential.passkey.add",
+            now=now,
+        )
         user_handle = _user_handle(context.principal)
         challenge = secrets.token_bytes(32)
         options = self._verifier.registration_options(
@@ -604,8 +674,14 @@ class ProductionOwnerPasskeyAuthService:
         record = WebAuthnChallengeRecord(
             id=uuid4(),
             purpose="registration",
+            challenge_bytes=challenge,
             challenge_sha256=hashlib.sha256(challenge).digest(),
             public_key_options_json=options.public_key_options_json.encode("utf-8"),
+            binding_json=canonical_bytes(binding),
+            binding_hmac_key_id=self._binding_key_id,
+            binding_hmac=_binding_hmac(self._binding_root, binding),
+            snapshot_hmac_key_id=self._binding_key_id,
+            snapshot_hmac=b"\0" * 32,
             household_id=context.principal.household_id,
             subject_id=context.principal.subject_id,
             credential_id=None,
@@ -624,6 +700,7 @@ class ProductionOwnerPasskeyAuthService:
             expires_at=now + timedelta(seconds=_CEREMONY_SECONDS),
             consumed_at=None,
         )
+        record = _seal_webauthn_challenge(self._binding_root, record)
         async with self._uow_factory() as uow:
             await uow.admin_sessions.require_principal_in_uow(context.principal, now)
             await uow.run_sync(
@@ -681,10 +758,12 @@ class ProductionOwnerPasskeyAuthService:
                 now=now,
             )
             await uow.rollback()
+        if self._require_challenge_integrity(challenge_record) is None:
+            raise PermissionError("webauthn_challenge_snapshot_invalid")
         self._require_registration_binding(challenge_record, context, request)
         verified = self._verifier.verify_registration(
             attestation=request.attestation,
-            expected_challenge=challenge,
+            expected_challenge=challenge_record.challenge_bytes,
             expected_user_handle=_user_handle(context.principal),
         )
         credential = WebAuthnCredentialRecord(
@@ -892,6 +971,55 @@ class ProductionOwnerPasskeyAuthService:
         except WebAuthnCeremonyRejected as error:
             raise PermissionError("webauthn_assertion_rejected") from error
 
+    def _require_challenge_integrity(
+        self,
+        challenge: WebAuthnChallengeRecord,
+    ) -> ActionBinding | None:
+        try:
+            options = json.loads(challenge.public_key_options_json.decode("utf-8"))
+            option_challenge = (
+                None
+                if type(options) is not dict or type(options.get("challenge")) is not str
+                else _decode_b64url(str(options["challenge"]))
+            )
+            binding_fields = (
+                challenge.binding_json,
+                challenge.binding_hmac_key_id,
+                challenge.binding_hmac,
+            )
+            binding_absent = all(value is None for value in binding_fields)
+            binding_complete = all(value is not None for value in binding_fields)
+            if (
+                option_challenge != challenge.challenge_bytes
+                or not hmac.compare_digest(
+                    challenge.challenge_sha256,
+                    hashlib.sha256(challenge.challenge_bytes).digest(),
+                )
+                or challenge.snapshot_hmac_key_id != self._binding_key_id
+                or not hmac.compare_digest(
+                    challenge.snapshot_hmac,
+                    _challenge_snapshot_hmac(self._binding_root, challenge),
+                )
+                or (challenge.purpose == "login" and not binding_absent)
+                or (challenge.purpose != "login" and not binding_complete)
+            ):
+                raise PermissionError("webauthn_challenge_snapshot_invalid")
+            if binding_absent:
+                return None
+            binding = _binding_from_blob(challenge.binding_json)
+            if (
+                challenge.binding_hmac_key_id != self._binding_key_id
+                or challenge.binding_hmac is None
+                or not hmac.compare_digest(
+                    challenge.binding_hmac,
+                    _binding_hmac(self._binding_root, binding),
+                )
+            ):
+                raise PermissionError("webauthn_challenge_snapshot_invalid")
+            return binding
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
+            raise PermissionError("webauthn_challenge_snapshot_invalid") from error
+
     def _require_login_binding(
         self,
         challenge: WebAuthnChallengeRecord,
@@ -965,7 +1093,13 @@ class ProductionOwnerPasskeyAuthService:
         current: WebAuthnChallengeRecord,
         snapshot: WebAuthnChallengeRecord,
     ) -> None:
-        if current.id != snapshot.id or current.challenge_sha256 != snapshot.challenge_sha256:
+        self._require_challenge_integrity(current)
+        if (
+            current.id != snapshot.id
+            or not hmac.compare_digest(current.challenge_bytes, snapshot.challenge_bytes)
+            or not hmac.compare_digest(current.challenge_sha256, snapshot.challenge_sha256)
+            or not hmac.compare_digest(current.snapshot_hmac, snapshot.snapshot_hmac)
+        ):
             raise PermissionError("webauthn_challenge_replay")
 
     async def _load_single_current_owner(self, now: datetime) -> _CurrentOwner:
@@ -1854,6 +1988,61 @@ def _decode_b64url(value: str) -> bytes:
         return base64.urlsafe_b64decode(value + ("=" * ((4 - (len(value) % 4)) % 4)))
     except (ValueError, binascii.Error) as error:
         raise PermissionError("webauthn_challenge_invalid") from error
+
+
+def _seal_webauthn_challenge(
+    root: bytes,
+    challenge: WebAuthnChallengeRecord,
+) -> WebAuthnChallengeRecord:
+    return replace(
+        challenge,
+        snapshot_hmac=_challenge_snapshot_hmac(root, challenge),
+    )
+
+
+def _challenge_snapshot_hmac(root: bytes, challenge: WebAuthnChallengeRecord) -> bytes:
+    def optional_uuid(value: UUID | None) -> str | None:
+        return None if value is None else str(value)
+
+    def optional_b64(value: bytes | None) -> str | None:
+        return None if value is None else base64.b64encode(value).decode("ascii")
+
+    snapshot = canonical_mapping_bytes(
+        {
+            "access_mode": challenge.access_mode,
+            "admin_session_id": optional_uuid(challenge.admin_session_id),
+            "auth_grant_id": optional_uuid(challenge.auth_grant_id),
+            "binding_hmac_b64": optional_b64(challenge.binding_hmac),
+            "binding_hmac_key_id": challenge.binding_hmac_key_id,
+            "binding_json_b64": optional_b64(challenge.binding_json),
+            "capability": challenge.capability,
+            "challenge_bytes_b64": base64.b64encode(challenge.challenge_bytes).decode("ascii"),
+            "challenge_sha256_b64": base64.b64encode(challenge.challenge_sha256).decode("ascii"),
+            "credential_id": optional_uuid(challenge.credential_id),
+            "expires_at": utc_storage(challenge.expires_at),
+            "household_id": str(challenge.household_id),
+            "id": str(challenge.id),
+            "idempotency_key": optional_uuid(challenge.idempotency_key),
+            "issued_at": utc_storage(challenge.issued_at),
+            "origin": challenge.origin,
+            "owner_generation": challenge.owner_generation,
+            "prepared_mutation_id": optional_uuid(challenge.prepared_mutation_id),
+            "profile_version": challenge.profile_version,
+            "public_key_options_json_b64": base64.b64encode(
+                challenge.public_key_options_json
+            ).decode("ascii"),
+            "purpose": challenge.purpose,
+            "rp_id": challenge.rp_id,
+            "session_version": challenge.session_version,
+            "snapshot_hmac_key_id": challenge.snapshot_hmac_key_id,
+            "subject_id": optional_uuid(challenge.subject_id),
+        }
+    )
+    return hmac.new(
+        root,
+        b"auth.webauthn.challenge-snapshot.v1\0" + snapshot,
+        hashlib.sha256,
+    ).digest()
 
 
 def _binding_hmac(root: bytes, binding: ActionBinding) -> bytes:

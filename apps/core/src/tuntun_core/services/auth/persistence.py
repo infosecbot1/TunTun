@@ -59,8 +59,14 @@ class LanAdminSessionRecord:
 class WebAuthnChallengeRecord:
     id: UUID
     purpose: WebAuthnChallengePurpose
+    challenge_bytes: bytes
     challenge_sha256: bytes
     public_key_options_json: bytes
+    binding_json: bytes | None
+    binding_hmac_key_id: str | None
+    binding_hmac: bytes | None
+    snapshot_hmac_key_id: str
+    snapshot_hmac: bytes
     household_id: UUID
     subject_id: UUID | None
     credential_id: UUID | None
