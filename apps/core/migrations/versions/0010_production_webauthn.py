@@ -160,6 +160,24 @@ def upgrade() -> None:
     )
 
     op.create_table(
+        "webauthn_rate_limits",
+        sa.Column("source_bucket_sha256", sa.LargeBinary(32), primary_key=True),
+        sa.Column("window_started_at", sa.String(27), nullable=False),
+        sa.Column("last_request_at", sa.String(27), nullable=False),
+        sa.Column("request_count", sa.Integer(), nullable=False),
+        sa.CheckConstraint("length(source_bucket_sha256)=32"),
+        sa.CheckConstraint("length(window_started_at)=27"),
+        sa.CheckConstraint("length(last_request_at)=27"),
+        sa.CheckConstraint("window_started_at<=last_request_at"),
+        sa.CheckConstraint("request_count BETWEEN 1 AND 10"),
+    )
+    op.create_index(
+        "ix_webauthn_rate_limits_last_request",
+        "webauthn_rate_limits",
+        ["last_request_at"],
+    )
+
+    op.create_table(
         "loopback_session_proofs",
         sa.Column("token_sha256", sa.LargeBinary(32), primary_key=True),
         sa.Column(
@@ -211,6 +229,11 @@ def downgrade() -> None:
     op.drop_table("loopback_dpop_replays")
     op.drop_index("ix_loopback_session_proofs_session", table_name="loopback_session_proofs")
     op.drop_table("loopback_session_proofs")
+    op.drop_index(
+        "ix_webauthn_rate_limits_last_request",
+        table_name="webauthn_rate_limits",
+    )
+    op.drop_table("webauthn_rate_limits")
     op.drop_index("ix_webauthn_challenges_subject", table_name="webauthn_challenges")
     op.drop_index("ix_webauthn_challenges_expiry", table_name="webauthn_challenges")
     op.drop_table("webauthn_challenges")

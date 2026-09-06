@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -25,6 +26,7 @@ from tuntun_core.api.auth_dtos import (
     PasskeyAssertionApi,
     PasskeyAssertionRequest,
     PasskeyOptionsRequest,
+    PasskeyOptionsView,
     PasskeyRegistrationApi,
     PasskeyRegistrationOptionsRequest,
     PasskeyRegistrationRequest,
@@ -55,6 +57,17 @@ _BINDING_KEY_ID = "test-passkey-binding"
 class _Clock:
     def now(self) -> datetime:
         return _NOW
+
+
+class _MutableClock:
+    def __init__(self, now: datetime = _NOW) -> None:
+        self.current = now
+
+    def now(self) -> datetime:
+        return self.current
+
+    def advance(self, delta: timedelta) -> None:
+        self.current += delta
 
 
 def _uuid(value: int) -> UUID:
@@ -849,6 +862,218 @@ async def test_passkey_login_rejects_credential_from_previous_exact_origin(
                     "SELECT count(*) FROM webauthn_challenges WHERE consumed_at IS NULL"
                 ).scalar_one()
                 == 1
+            )
+    finally:
+        await factory.aclose()
+
+
+async def test_webauthn_auth_rate_limit_persists_and_counts_failed_assertions(
+    migrated_database: Any,
+) -> None:
+    passkey_private_key = ec.generate_private_key(ec.SECP256R1())
+    wrong_private_key = ec.generate_private_key(ec.SECP256R1())
+    proof_private_key = ec.generate_private_key(ec.SECP256R1())
+    household_id, subject_id = _seed_owner_and_passkey(
+        migrated_database.engine,
+        passkey_private_key,
+    )
+    clock = _MutableClock()
+
+    def service_for(factory: AsyncUnitOfWorkFactory) -> ProductionOwnerPasskeyAuthService:
+        return ProductionOwnerPasskeyAuthService(
+            uow_factory=factory,
+            clock=clock,
+            relying_party=WebAuthnRelyingParty(
+                rp_id=_RP_ID,
+                origin=_ORIGIN,
+                rp_name="Tuntun Owner Console",
+            ),
+            local_authentication=None,
+            binding_root=_BINDING_ROOT,
+            binding_key_id=_BINDING_KEY_ID,
+        )
+
+    first_factory = AsyncUnitOfWorkFactory(
+        migrated_database.engine,
+        owner_auth_repository_facades(),
+    )
+    try:
+        first_service = service_for(first_factory)
+        options = await first_service.create_passkey_options(PasskeyOptionsRequest())
+        payload = json.loads(base64.b64decode(options.public_key_options_json_b64))
+        challenge = _unb64url(str(payload["challenge"]))
+        invalid_assertion = PasskeyAssertionRequest(
+            assertion=_assertion(
+                private_key=wrong_private_key,
+                challenge=challenge,
+                user_handle=_user_handle(household_id, subject_id),
+            ),
+            proof_public_key_p256_jwk_b64=_proof_public_key_b64(proof_private_key),
+        )
+        for _ in range(9):
+            with pytest.raises(PermissionError, match="webauthn_assertion_rejected"):
+                await first_service.verify_passkey_assertion(invalid_assertion)
+    finally:
+        await first_factory.aclose()
+
+    restarted_factory = AsyncUnitOfWorkFactory(
+        migrated_database.engine,
+        owner_auth_repository_facades(),
+    )
+    try:
+        restarted_service = service_for(restarted_factory)
+        with pytest.raises(PermissionError, match="webauthn_rate_limited"):
+            await restarted_service.verify_passkey_assertion(invalid_assertion)
+        with migrated_database.engine.connect() as connection:
+            row = connection.exec_driver_sql("SELECT request_count FROM webauthn_rate_limits").one()
+            assert tuple(row) == (10,)
+
+        clock.advance(timedelta(seconds=60))
+        with pytest.raises(PermissionError, match="webauthn_assertion_rejected"):
+            await restarted_service.verify_passkey_assertion(invalid_assertion)
+        with migrated_database.engine.connect() as connection:
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT request_count FROM webauthn_rate_limits"
+                ).scalar_one()
+                == 1
+            )
+    finally:
+        await restarted_factory.aclose()
+
+
+async def test_webauthn_auth_rate_limit_is_atomic_under_parallel_options(
+    migrated_database: Any,
+) -> None:
+    passkey_private_key = ec.generate_private_key(ec.SECP256R1())
+    _seed_owner_and_passkey(migrated_database.engine, passkey_private_key)
+    factory = AsyncUnitOfWorkFactory(
+        migrated_database.engine,
+        owner_auth_repository_facades(),
+    )
+    service = ProductionOwnerPasskeyAuthService(
+        uow_factory=factory,
+        clock=_Clock(),
+        relying_party=WebAuthnRelyingParty(
+            rp_id=_RP_ID,
+            origin=_ORIGIN,
+            rp_name="Tuntun Owner Console",
+        ),
+        local_authentication=None,
+        binding_root=_BINDING_ROOT,
+        binding_key_id=_BINDING_KEY_ID,
+    )
+    try:
+        results = await asyncio.gather(
+            *(service.create_passkey_options(PasskeyOptionsRequest()) for _ in range(12)),
+            return_exceptions=True,
+        )
+        assert sum(type(result) is PasskeyOptionsView for result in results) == 10
+        denied = [result for result in results if isinstance(result, PermissionError)]
+        assert len(denied) == 2
+        assert all(str(error) == "webauthn_rate_limited" for error in denied)
+        with migrated_database.engine.connect() as connection:
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT request_count FROM webauthn_rate_limits"
+                ).scalar_one()
+                == 10
+            )
+            assert (
+                connection.exec_driver_sql("SELECT count(*) FROM webauthn_challenges").scalar_one()
+                == 10
+            )
+    finally:
+        await factory.aclose()
+
+
+async def test_webauthn_auth_rate_limit_fails_closed_on_clock_rollback(
+    migrated_database: Any,
+) -> None:
+    passkey_private_key = ec.generate_private_key(ec.SECP256R1())
+    _seed_owner_and_passkey(migrated_database.engine, passkey_private_key)
+    clock = _MutableClock()
+    factory = AsyncUnitOfWorkFactory(
+        migrated_database.engine,
+        owner_auth_repository_facades(),
+    )
+    service = ProductionOwnerPasskeyAuthService(
+        uow_factory=factory,
+        clock=clock,
+        relying_party=WebAuthnRelyingParty(
+            rp_id=_RP_ID,
+            origin=_ORIGIN,
+            rp_name="Tuntun Owner Console",
+        ),
+        local_authentication=None,
+        binding_root=_BINDING_ROOT,
+        binding_key_id=_BINDING_KEY_ID,
+    )
+    try:
+        await service.create_passkey_options(PasskeyOptionsRequest())
+        clock.current -= timedelta(microseconds=1)
+        with pytest.raises(PermissionError, match="webauthn_rate_limit_clock_rollback"):
+            await service.create_passkey_options(PasskeyOptionsRequest())
+        with migrated_database.engine.connect() as connection:
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT request_count FROM webauthn_rate_limits"
+                ).scalar_one()
+                == 1
+            )
+            assert (
+                connection.exec_driver_sql("SELECT count(*) FROM webauthn_challenges").scalar_one()
+                == 1
+            )
+    finally:
+        await factory.aclose()
+
+
+async def test_webauthn_open_challenge_quota_cleans_expired_rows(
+    migrated_database: Any,
+) -> None:
+    passkey_private_key = ec.generate_private_key(ec.SECP256R1())
+    _seed_owner_and_passkey(migrated_database.engine, passkey_private_key)
+    clock = _MutableClock()
+    factory = AsyncUnitOfWorkFactory(
+        migrated_database.engine,
+        owner_auth_repository_facades(),
+    )
+    service = ProductionOwnerPasskeyAuthService(
+        uow_factory=factory,
+        clock=clock,
+        relying_party=WebAuthnRelyingParty(
+            rp_id=_RP_ID,
+            origin=_ORIGIN,
+            rp_name="Tuntun Owner Console",
+        ),
+        local_authentication=None,
+        binding_root=_BINDING_ROOT,
+        binding_key_id=_BINDING_KEY_ID,
+    )
+    try:
+        for _ in range(10):
+            await service.create_passkey_options(PasskeyOptionsRequest())
+        clock.advance(timedelta(seconds=60))
+        for _ in range(6):
+            await service.create_passkey_options(PasskeyOptionsRequest())
+        with pytest.raises(PermissionError, match="webauthn_challenge_quota_exceeded"):
+            await service.create_passkey_options(PasskeyOptionsRequest())
+
+        clock.advance(timedelta(seconds=60))
+        await service.create_passkey_options(PasskeyOptionsRequest())
+        with migrated_database.engine.connect() as connection:
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT count(*) FROM webauthn_challenges "
+                    "WHERE consumed_at IS NULL AND expires_at>?",
+                    (utc_storage(clock.now()),),
+                ).scalar_one()
+                == 7
+            )
+            assert (
+                connection.exec_driver_sql("SELECT count(*) FROM webauthn_challenges").scalar_one()
+                == 7
             )
     finally:
         await factory.aclose()

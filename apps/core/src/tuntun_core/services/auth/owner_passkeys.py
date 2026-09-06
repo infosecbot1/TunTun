@@ -65,6 +65,15 @@ _TOKEN_BYTES = 48
 _NONCE_BYTES = 48
 _USER_HANDLE_BYTES = 32
 _MAX_PASSKEYS_PER_SUBJECT = 32
+_AUTH_RATE_LIMIT = 10
+_AUTH_RATE_WINDOW = timedelta(seconds=60)
+_AUTH_RATE_ROW_RETENTION = timedelta(hours=24)
+_RATE_CLEANUP_BATCH = 64
+_MAX_OPEN_WEBAUTHN_CHALLENGES = 16
+_CHALLENGE_CLEANUP_BATCH = 64
+_LOOPBACK_RATE_SOURCE_BUCKET = hashlib.sha256(
+    b"tuntun.webauthn.rate-source.v1\x00loopback\x00127.0.0.1"
+).digest()
 
 
 class _Clock(Protocol):
@@ -136,6 +145,7 @@ class ProductionOwnerPasskeyAuthService:
         if type(request) is not PasskeyOptionsRequest:
             raise TypeError("passkey options request must be exact")
         now = _aware_now(self._clock)
+        await self._admit_loopback_auth_request(now)
         owner = await self._load_single_current_owner(now)
         challenge = secrets.token_bytes(32)
         options = self._verifier.authentication_options(challenge=challenge)
@@ -163,6 +173,13 @@ class ProductionOwnerPasskeyAuthService:
             consumed_at=None,
         )
         async with self._uow_factory() as uow:
+            await uow.run_sync(
+                lambda tx: _reserve_webauthn_challenge_slot(
+                    tx,
+                    household_id=record.household_id,
+                    now=now,
+                )
+            )
             await uow.webauthn_challenges.insert_in_uow(record)
             await uow.commit()
         return PasskeyOptionsView(
@@ -176,11 +193,12 @@ class ProductionOwnerPasskeyAuthService:
     ) -> LoopbackOrLanSessionView:
         if type(request) is not PasskeyAssertionRequest:
             raise TypeError("passkey assertion request must be exact")
+        now = _aware_now(self._clock)
+        await self._admit_loopback_auth_request(now)
         proof_key = _decode_proof_key(request.proof_public_key_p256_jwk_b64)
         challenge = _challenge_from_client_data_b64(request.assertion.client_data_json_b64)
         challenge_hash = hashlib.sha256(challenge).digest()
         credential_hash = _credential_hash(request.assertion.credential_id_b64)
-        now = _aware_now(self._clock)
         async with self._uow_factory() as uow:
             challenge_record = await uow.webauthn_challenges.find_open_by_challenge_hash_in_uow(
                 "login",
@@ -339,6 +357,7 @@ class ProductionOwnerPasskeyAuthService:
             raise TypeError("owner request context is required")
         _require_context(context)
         now = _aware_now(self._clock)
+        await self._admit_loopback_auth_request(now)
         async with self._uow_factory() as uow:
             await uow.admin_sessions.require_principal_in_uow(context.principal, now)
             prepared = await uow.prepared_mutations.require_for_session(
@@ -385,6 +404,13 @@ class ProductionOwnerPasskeyAuthService:
             consumed_at=None,
         )
         async with self._uow_factory() as uow:
+            await uow.run_sync(
+                lambda tx: _reserve_webauthn_challenge_slot(
+                    tx,
+                    household_id=record.household_id,
+                    now=now,
+                )
+            )
             await uow.webauthn_challenges.insert_in_uow(record)
             await uow.commit()
         return PasskeyOptionsView(
@@ -404,10 +430,11 @@ class ProductionOwnerPasskeyAuthService:
         if context is None:
             raise TypeError("owner request context is required")
         _require_context(context)
+        now = _aware_now(self._clock)
+        await self._admit_loopback_auth_request(now)
         challenge = _challenge_from_client_data_b64(request.assertion.client_data_json_b64)
         challenge_hash = hashlib.sha256(challenge).digest()
         credential_hash = _credential_hash(request.assertion.credential_id_b64)
-        now = _aware_now(self._clock)
         async with self._uow_factory() as uow:
             challenge_record = await uow.webauthn_challenges.find_open_by_challenge_hash_in_uow(
                 "step_up",
@@ -521,6 +548,7 @@ class ProductionOwnerPasskeyAuthService:
         if request.step_up_grant_id is None:
             raise PermissionError("passkey_registration_step_up_required")
         now = _aware_now(self._clock)
+        await self._admit_loopback_auth_request(now)
         async with self._uow_factory() as uow:
             await uow.admin_sessions.require_principal_in_uow(context.principal, now)
             existing = await uow.webauthn_credentials.list_active_for_subject_in_uow(
@@ -565,6 +593,13 @@ class ProductionOwnerPasskeyAuthService:
         )
         async with self._uow_factory() as uow:
             await uow.admin_sessions.require_principal_in_uow(context.principal, now)
+            await uow.run_sync(
+                lambda tx: _reserve_webauthn_challenge_slot(
+                    tx,
+                    household_id=record.household_id,
+                    now=now,
+                )
+            )
             current_count = await uow.webauthn_credentials.active_count_for_subject_in_uow(
                 context.principal.household_id,
                 context.principal.subject_id,
@@ -602,9 +637,10 @@ class ProductionOwnerPasskeyAuthService:
         _require_context(context)
         if request.step_up_grant_id is None:
             raise PermissionError("passkey_registration_step_up_required")
+        now = _aware_now(self._clock)
+        await self._admit_loopback_auth_request(now)
         challenge = _challenge_from_client_data_b64(request.attestation.client_data_json_b64)
         challenge_hash = hashlib.sha256(challenge).digest()
-        now = _aware_now(self._clock)
         async with self._uow_factory() as uow:
             challenge_record = await uow.webauthn_challenges.find_open_by_challenge_hash_in_uow(
                 "registration",
@@ -860,6 +896,17 @@ class ProductionOwnerPasskeyAuthService:
             await uow.commit()
             return owner
 
+    async def _admit_loopback_auth_request(self, now: datetime) -> None:
+        async with self._uow_factory() as uow:
+            await uow.run_sync(
+                lambda tx: _admit_webauthn_request(
+                    tx,
+                    source_bucket_sha256=_LOOPBACK_RATE_SOURCE_BUCKET,
+                    now=now,
+                )
+            )
+            await uow.commit()
+
 
 def build_production_owner_auth_ports(
     *,
@@ -894,6 +941,116 @@ def build_production_owner_auth_ports(
         step_up=cast(OwnerStepUpPort, service),
         credentials=cast(OwnerCredentialPort, service),
     )
+
+
+def _admit_webauthn_request(
+    tx: UnitOfWorkProtocol,
+    *,
+    source_bucket_sha256: bytes,
+    now: datetime,
+) -> None:
+    if type(source_bucket_sha256) is not bytes or len(source_bucket_sha256) != 32:
+        raise ValueError("webauthn rate source bucket must be a SHA-256 digest")
+    now_text = utc_storage(now)
+    retention_cutoff = utc_storage(now - _AUTH_RATE_ROW_RETENTION)
+    tx.exec_driver_sql(
+        "DELETE FROM webauthn_rate_limits WHERE source_bucket_sha256 IN "
+        "(SELECT source_bucket_sha256 FROM webauthn_rate_limits "
+        "WHERE last_request_at<? ORDER BY last_request_at LIMIT ?)",
+        (retention_cutoff, _RATE_CLEANUP_BATCH),
+    )
+    row = (
+        tx.exec_driver_sql(
+            "SELECT window_started_at,last_request_at,request_count "
+            "FROM webauthn_rate_limits WHERE source_bucket_sha256=?",
+            (source_bucket_sha256,),
+        )
+        .mappings()
+        .one_or_none()
+    )
+    if row is None:
+        tx.exec_driver_sql(
+            "INSERT INTO webauthn_rate_limits "
+            "(source_bucket_sha256,window_started_at,last_request_at,request_count) "
+            "VALUES (?,?,?,1)",
+            (source_bucket_sha256, now_text, now_text),
+        )
+        return
+    try:
+        window_started_at = parse_utc_storage(str(row["window_started_at"]))
+        last_request_at = parse_utc_storage(str(row["last_request_at"]))
+    except (TypeError, ValueError) as error:
+        raise PermissionError("webauthn_rate_limit_state_invalid") from error
+    request_count = row["request_count"]
+    if (
+        type(request_count) is not int
+        or not 1 <= request_count <= _AUTH_RATE_LIMIT
+        or last_request_at < window_started_at
+    ):
+        raise PermissionError("webauthn_rate_limit_state_invalid")
+    if now < last_request_at:
+        raise PermissionError("webauthn_rate_limit_clock_rollback")
+    if now >= window_started_at + _AUTH_RATE_WINDOW:
+        next_window = now_text
+        next_count = 1
+    else:
+        if request_count >= _AUTH_RATE_LIMIT:
+            raise PermissionError("webauthn_rate_limited")
+        next_window = utc_storage(window_started_at)
+        next_count = request_count + 1
+    changed = tx.exec_driver_sql(
+        "UPDATE webauthn_rate_limits SET window_started_at=?,last_request_at=?,request_count=? "
+        "WHERE source_bucket_sha256=? AND window_started_at=? AND last_request_at=? "
+        "AND request_count=?",
+        (
+            next_window,
+            now_text,
+            next_count,
+            source_bucket_sha256,
+            utc_storage(window_started_at),
+            utc_storage(last_request_at),
+            request_count,
+        ),
+    ).rowcount
+    if changed != 1:
+        raise PermissionError("webauthn_rate_limit_race")
+
+
+def _reserve_webauthn_challenge_slot(
+    tx: UnitOfWorkProtocol,
+    *,
+    household_id: UUID,
+    now: datetime,
+) -> None:
+    now_text = utc_storage(now)
+    tx.exec_driver_sql(
+        "DELETE FROM webauthn_challenges WHERE id IN "
+        "(SELECT id FROM webauthn_challenges WHERE expires_at<=? "
+        "ORDER BY expires_at LIMIT ?)",
+        (now_text, _CHALLENGE_CLEANUP_BATCH),
+    )
+    rows = (
+        tx.exec_driver_sql(
+            "SELECT expires_at FROM webauthn_challenges "
+            "WHERE household_id=? AND consumed_at IS NULL AND expires_at>? "
+            "ORDER BY expires_at LIMIT ?",
+            (
+                str(household_id),
+                now_text,
+                _MAX_OPEN_WEBAUTHN_CHALLENGES + 1,
+            ),
+        )
+        .mappings()
+        .all()
+    )
+    try:
+        expiries = tuple(parse_utc_storage(str(row["expires_at"])) for row in rows)
+    except (TypeError, ValueError) as error:
+        raise PermissionError("webauthn_challenge_quota_state_invalid") from error
+    if any(expires_at <= now for expires_at in expiries):
+        raise PermissionError("webauthn_challenge_quota_state_invalid")
+    if len(expiries) >= _MAX_OPEN_WEBAUTHN_CHALLENGES:
+        raise PermissionError("webauthn_challenge_quota_exceeded")
 
 
 def _insert_loopback_proof(
