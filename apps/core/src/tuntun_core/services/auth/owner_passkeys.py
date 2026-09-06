@@ -626,6 +626,13 @@ class ProductionOwnerPasskeyAuthService:
                 now=now,
             )
             self._require_same_challenge(consumed, challenge_record)
+            current_count = await uow.webauthn_credentials.active_count_for_subject_in_uow(
+                context.principal.household_id,
+                context.principal.subject_id,
+                now=now,
+            )
+            if current_count >= _MAX_PASSKEYS_PER_SUBJECT:
+                raise PermissionError("passkey_limit_reached")
             await uow.webauthn_credentials.insert_in_uow(credential)
             await uow.commit()
         return PasskeyView(
@@ -737,6 +744,11 @@ class ProductionOwnerPasskeyAuthService:
             challenge.household_id != credential.household_id
             or challenge.capability != "owner_admin"
             or credential.capability != "owner_admin"
+            or challenge.access_mode != "loopback"
+            or challenge.rp_id != self._rp.rp_id
+            or challenge.origin != self._rp.origin
+            or credential.rp_id != self._rp.rp_id
+            or credential.origin != self._rp.origin
             or challenge.owner_generation != credential.owner_generation
             or challenge.profile_version != credential.profile_version
         ):
@@ -757,6 +769,12 @@ class ProductionOwnerPasskeyAuthService:
             or credential.household_id != context.principal.household_id
             or credential.subject_id != context.principal.subject_id
             or credential.capability != "owner_admin"
+            or challenge.capability != "owner_admin"
+            or challenge.access_mode != context.principal.access_mode
+            or challenge.rp_id != self._rp.rp_id
+            or challenge.origin != self._rp.origin
+            or credential.rp_id != self._rp.rp_id
+            or credential.origin != self._rp.origin
             or challenge.owner_generation != context.principal.owner_generation
             or challenge.profile_version != context.principal.profile_version
             or challenge.session_version != context.principal.session_version
@@ -779,6 +797,9 @@ class ProductionOwnerPasskeyAuthService:
             or challenge.admin_session_id != context.principal.admin_session_id
             or challenge.auth_grant_id != request.step_up_grant_id
             or request.idempotency_key != challenge.idempotency_key
+            or challenge.access_mode != context.principal.access_mode
+            or challenge.rp_id != self._rp.rp_id
+            or challenge.origin != self._rp.origin
         ):
             raise PermissionError("webauthn_registration_binding_mismatch")
 

@@ -572,7 +572,8 @@ class SqlWebAuthnCredentialRepository:
         changed = await self._uow.run_sync(
             lambda tx: (
                 tx.exec_driver_sql(
-                    "UPDATE webauthn_credentials SET revoked_at=? "
+                    "UPDATE webauthn_credentials "
+                    "SET revoked_at=?,credential_version=credential_version+1 "
                     "WHERE id=? AND household_id=? AND revoked_at IS NULL",
                     (revoked_text, str(credential_id), str(household_id)),
                 ).rowcount

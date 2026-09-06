@@ -141,6 +141,52 @@ def _verifier() -> WebAuthnCeremonyVerifier:
     )
 
 
+@pytest.mark.parametrize(
+    ("rp_id", "origin"),
+    (
+        ("10.evil.example", "https://10.evil.example:8443"),
+        ("console.local", "https://console.local:8443"),
+        ("192.168.1.20", "https://192.168.1.20:8443"),
+        ("tuntun.home.arpa", "https://tuntun.home.arpa:443"),
+        ("other.home.arpa", "https://other.home.arpa:8443"),
+        ("wrong-rp", "http://localhost:8787"),
+    ),
+)
+def test_relying_party_rejects_noncanonical_or_uncommissionable_phase1_origins(
+    rp_id: str,
+    origin: str,
+) -> None:
+    with pytest.raises(ValueError, match="WebAuthn|webauthn"):
+        WebAuthnRelyingParty(rp_id=rp_id, origin=origin, rp_name="Tuntun Owner Console")
+
+
+def test_relying_party_accepts_exact_phase1_loopback_and_lan_origins() -> None:
+    assert (
+        WebAuthnRelyingParty(
+            rp_id="127.0.0.1",
+            origin="http://127.0.0.1:8787",
+            rp_name="Tuntun Owner Console",
+        ).origin
+        == "http://127.0.0.1:8787"
+    )
+    assert (
+        WebAuthnRelyingParty(
+            rp_id="localhost",
+            origin="http://localhost:8787",
+            rp_name="Tuntun Owner Console",
+        ).origin
+        == "http://localhost:8787"
+    )
+    assert (
+        WebAuthnRelyingParty(
+            rp_id="tuntun.home.arpa",
+            origin="https://tuntun.home.arpa:8443",
+            rp_name="Tuntun Owner Console",
+        ).origin
+        == "https://tuntun.home.arpa:8443"
+    )
+
+
 def test_registration_options_request_platform_resident_passkeys_without_attestation() -> None:
     options = _verifier().registration_options(
         challenge=REGISTER_CHALLENGE,

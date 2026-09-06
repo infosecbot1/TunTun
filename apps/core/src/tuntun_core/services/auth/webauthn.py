@@ -6,7 +6,6 @@ import hashlib
 import json
 from dataclasses import dataclass
 from typing import Literal
-from urllib.parse import urlparse
 
 import cbor2
 from tuntun_core.api.auth_dtos import PasskeyAssertionApi, PasskeyRegistrationApi
@@ -36,6 +35,11 @@ _ASSERTION_AUTH_DATA_BYTES = 37
 _FLAG_USER_PRESENT = 0x01
 _FLAG_USER_VERIFIED = 0x04
 _FLAG_ATTESTED_CREDENTIAL_DATA = 0x40
+_PHASE1_WEBAUTHN_ORIGINS = {
+    "http://127.0.0.1:8787": "127.0.0.1",
+    "http://localhost:8787": "localhost",
+    "https://tuntun.home.arpa:8443": "tuntun.home.arpa",
+}
 
 
 class WebAuthnCeremonyRejected(PermissionError):
@@ -51,25 +55,9 @@ class WebAuthnRelyingParty:
     def __post_init__(self) -> None:
         _require_visible_text(self.rp_id, "rp_id", maximum=253)
         _require_visible_text(self.rp_name, "rp_name", maximum=128)
-        parsed = urlparse(self.origin)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            raise ValueError("webauthn origin must be an absolute http(s) origin")
-        if parsed.username is not None or parsed.password is not None:
-            raise ValueError("webauthn origin must not carry credentials")
-        host = parsed.hostname
-        if host is None:
-            raise ValueError("webauthn origin host is required")
-        if parsed.query or parsed.fragment or parsed.path not in {"", "/"}:
-            raise ValueError("webauthn origin must not carry path, query, or fragment")
-        if parsed.scheme == "http" and host not in {"localhost", "127.0.0.1", "::1"}:
-            raise ValueError("plain-http WebAuthn origins are restricted to loopback")
-        if parsed.scheme == "https" and (
-            host.endswith(".local") or host.endswith(".home.arpa") or _is_private_host(host)
-        ):
-            return
-        if parsed.scheme == "http":
-            return
-        raise ValueError("WebAuthn LAN origins must be commissioned HTTPS private origins")
+        expected_rp_id = _PHASE1_WEBAUTHN_ORIGINS.get(self.origin)
+        if expected_rp_id is None or self.rp_id != expected_rp_id:
+            raise ValueError("webauthn origin and RP ID must match an exact Phase 1 origin")
 
 
 @dataclass(frozen=True, slots=True)
@@ -510,15 +498,6 @@ def _require_visible_text(value: str, label: str, *, maximum: int) -> None:
     encoded = value.encode("utf-8")
     if len(encoded) > maximum or any(ord(character) < 32 for character in value):
         raise ValueError(f"{label} must be bounded visible text")
-
-
-def _is_private_host(host: str) -> bool:
-    return (
-        host.startswith("10.")
-        or host.startswith("192.168.")
-        or any(host.startswith(f"172.{second}.") for second in range(16, 32))
-        or host == "::1"
-    )
 
 
 __all__ = (

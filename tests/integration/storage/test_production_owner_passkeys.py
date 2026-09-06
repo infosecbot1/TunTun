@@ -45,6 +45,8 @@ pytestmark = pytest.mark.asyncio
 _NOW = datetime(2026, 9, 5, 12, 0, tzinfo=UTC)
 _RP_ID = "localhost"
 _ORIGIN = "http://localhost:8787"
+_CHANGED_RP_ID = "tuntun.home.arpa"
+_CHANGED_ORIGIN = "https://tuntun.home.arpa:8443"
 _CREDENTIAL_ID = bytes(range(1, 33))
 _BINDING_ROOT = bytes(range(32))
 _BINDING_KEY_ID = "test-passkey-binding"
@@ -566,17 +568,19 @@ def _assertion(
     challenge: bytes,
     user_handle: bytes,
     sign_count: int = 2,
+    origin: str = _ORIGIN,
+    rp_id: str = _RP_ID,
 ) -> PasskeyAssertionApi:
     client_data_json = _json_bytes(
         {
             "type": "webauthn.get",
             "challenge": _b64url(challenge),
-            "origin": _ORIGIN,
+            "origin": origin,
             "crossOrigin": False,
         }
     )
     authenticator_data = (
-        hashlib.sha256(_RP_ID.encode("ascii")).digest()
+        hashlib.sha256(rp_id.encode("ascii")).digest()
         + bytes([0x05])
         + sign_count.to_bytes(4, "big")
     )
@@ -703,6 +707,63 @@ async def test_production_passkey_login_issues_dpop_bound_session_and_rejects_re
 
         with pytest.raises(PermissionError, match="webauthn_challenge_not_open"):
             await service.verify_passkey_assertion(request)
+    finally:
+        await factory.aclose()
+
+
+async def test_passkey_login_rejects_credential_from_previous_exact_origin(
+    migrated_database: Any,
+) -> None:
+    passkey_private_key = ec.generate_private_key(ec.SECP256R1())
+    proof_private_key = ec.generate_private_key(ec.SECP256R1())
+    household_id, subject_id = _seed_owner_and_passkey(
+        migrated_database.engine,
+        passkey_private_key,
+    )
+    factory = AsyncUnitOfWorkFactory(
+        migrated_database.engine,
+        owner_auth_repository_facades(),
+    )
+    service = ProductionOwnerPasskeyAuthService(
+        uow_factory=factory,
+        clock=_Clock(),
+        relying_party=WebAuthnRelyingParty(
+            rp_id=_CHANGED_RP_ID,
+            origin=_CHANGED_ORIGIN,
+            rp_name="Tuntun Owner Console",
+        ),
+        local_authentication=None,
+        binding_root=_BINDING_ROOT,
+        binding_key_id=_BINDING_KEY_ID,
+    )
+    try:
+        options = await service.create_passkey_options(PasskeyOptionsRequest())
+        payload = json.loads(base64.b64decode(options.public_key_options_json_b64))
+        challenge = _unb64url(str(payload["challenge"]))
+        request = PasskeyAssertionRequest(
+            assertion=_assertion(
+                private_key=passkey_private_key,
+                challenge=challenge,
+                user_handle=_user_handle(household_id, subject_id),
+                origin=_CHANGED_ORIGIN,
+                rp_id=_CHANGED_RP_ID,
+            ),
+            proof_public_key_p256_jwk_b64=_proof_public_key_b64(proof_private_key),
+        )
+
+        with pytest.raises(PermissionError, match="webauthn_login_binding_mismatch"):
+            await service.verify_passkey_assertion(request)
+
+        with migrated_database.engine.connect() as connection:
+            assert (
+                connection.exec_driver_sql("SELECT count(*) FROM admin_sessions").scalar_one() == 0
+            )
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT count(*) FROM webauthn_challenges WHERE consumed_at IS NULL"
+                ).scalar_one()
+                == 1
+            )
     finally:
         await factory.aclose()
 
@@ -1172,6 +1233,98 @@ async def test_passkey_registration_options_rechecks_limit_before_consuming_gran
         await factory.aclose()
 
 
+async def test_passkey_registration_verify_rechecks_limit_before_final_insert(
+    migrated_database: Any,
+) -> None:
+    passkey_private_key = ec.generate_private_key(ec.SECP256R1())
+    household_id, subject_id = _seed_owner_and_passkey(
+        migrated_database.engine,
+        passkey_private_key,
+    )
+    principal = _principal(household_id, subject_id)
+    idempotency_key = _uuid(9520)
+    grant_id = _uuid(9521)
+    _seed_admin_session_and_grant(
+        migrated_database.engine,
+        principal,
+        _credential_binding(
+            principal,
+            idempotency_key=idempotency_key,
+            session_id=_uuid(9522),
+        ),
+        grant_id=grant_id,
+    )
+    factory = AsyncUnitOfWorkFactory(
+        migrated_database.engine,
+        owner_auth_repository_facades(),
+    )
+    service = ProductionOwnerPasskeyAuthService(
+        uow_factory=factory,
+        clock=_Clock(),
+        relying_party=WebAuthnRelyingParty(
+            rp_id=_RP_ID,
+            origin=_ORIGIN,
+            rp_name="Tuntun Owner Console",
+        ),
+        local_authentication=None,
+        binding_root=_BINDING_ROOT,
+        binding_key_id=_BINDING_KEY_ID,
+    )
+    context = OwnerRequestContext(principal=principal)
+    try:
+        options = await service.create_passkey_registration_options(
+            PasskeyRegistrationOptionsRequest(
+                idempotency_key=idempotency_key,
+                step_up_grant_id=grant_id,
+                capability="owner_admin",
+            ),
+            context,
+        )
+        payload = json.loads(base64.b64decode(options.public_key_options_json_b64))
+        challenge = _unb64url(str(payload["challenge"]))
+        _insert_extra_passkeys(
+            migrated_database.engine,
+            passkey_private_key,
+            household_id=household_id,
+            subject_id=subject_id,
+            count=31,
+            start=9530,
+        )
+
+        with pytest.raises(PermissionError, match="passkey_limit_reached"):
+            await service.verify_passkey_registration(
+                PasskeyRegistrationRequest(
+                    idempotency_key=idempotency_key,
+                    step_up_grant_id=grant_id,
+                    attestation=_registration_attestation(
+                        private_key=ec.generate_private_key(ec.SECP256R1()),
+                        challenge=challenge,
+                        credential_id=b"registration-after-limit-race",
+                    ),
+                ),
+                context,
+            )
+
+        with migrated_database.engine.connect() as connection:
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT count(*) FROM webauthn_credentials WHERE household_id=? "
+                    "AND subject_id=? AND revoked_at IS NULL",
+                    (str(household_id), str(subject_id)),
+                ).scalar_one()
+                == 32
+            )
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT count(*) FROM webauthn_challenges "
+                    "WHERE purpose='registration' AND consumed_at IS NULL"
+                ).scalar_one()
+                == 1
+            )
+    finally:
+        await factory.aclose()
+
+
 async def test_passkey_revoke_consumes_action_bound_step_up_grant_once(
     migrated_database: Any,
 ) -> None:
@@ -1232,6 +1385,13 @@ async def test_passkey_revoke_consumes_action_bound_step_up_grant_once(
                 "SELECT revoked_at FROM webauthn_credentials WHERE id=?",
                 (str(credential_id),),
             ).scalar_one() == utc_storage(_NOW)
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT credential_version FROM webauthn_credentials WHERE id=?",
+                    (str(credential_id),),
+                ).scalar_one()
+                == 2
+            )
         with pytest.raises(PermissionError, match="auth_grant_already_consumed"):
             await service.revoke_passkey(
                 credential_id,
