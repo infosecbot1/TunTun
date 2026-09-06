@@ -10,8 +10,15 @@ from dataclasses import dataclass
 from typing import Annotated, Literal, Protocol, Self, TypeVar, cast
 from uuid import uuid4
 
-from cryptography.hazmat.primitives import serialization
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.x25519 import (
+    X25519PrivateKey,
+    X25519PublicKey,
+)
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from cryptography.x509.oid import NameOID
 from pydantic import Field, StringConstraints, field_validator, model_validator
 from tuntun_contracts.base import (
     ContractModel,
@@ -1067,6 +1074,347 @@ class LocalPhysicalProofVerifierPort(Protocol):
 
 class ReachyCommissioningRequestFactoryPort(Protocol):
     def current_rfc1918_request(self) -> ReachyCommissioningRequestV1: ...
+
+
+class ReachyPrivateMaterialGenerator:
+    """Reachy-side production key generator.
+
+    Only public CSR/agreement/signing material is returned. The TLS private key,
+    device signing key, and derived frame-HMAC root are written to the supplied
+    owner-only Reachy stores before the public bundle leaves this boundary.
+    """
+
+    def __init__(
+        self,
+        *,
+        key_store: OwnerOnlyArtifactStorePort,
+        certificate_store: OwnerOnlyArtifactStorePort,
+    ) -> None:
+        self._key_store = key_store
+        self._certificate_store = certificate_store
+        self._pending_artifact_deletions = self._load_pending_artifact_deletions()
+
+    def generate(
+        self,
+        *,
+        request: ReachyCommissioningRequestV1,
+        generation: int,
+        core_hmac_agreement_public_key_b64: str,
+    ) -> GeneratedReachyMaterialBundle:
+        if generation < 1:
+            raise ValueError("commissioning generation must be positive")
+        core_public_raw = base64.b64decode(
+            validate_canonical_base64(
+                core_hmac_agreement_public_key_b64,
+                expected_bytes=32,
+                label="Core public key",
+            ),
+            validate=True,
+        )
+        suffix = secrets.token_hex(8)
+        artifacts = ReachyCommissioningArtifactMapV1(
+            generation=generation,
+            client_tls_private_key_handle=_artifact_handle(
+                "reachy-client-tls", generation, suffix
+            ),
+            client_certificate_handle=_artifact_handle(
+                "reachy-client-cert", generation, suffix
+            ),
+            device_signing_private_key_handle=_artifact_handle(
+                "reachy-device-sign", generation, suffix
+            ),
+            frame_hmac_root_handle=_artifact_handle(
+                "reachy-frame-hmac", generation, suffix
+            ),
+        )
+        client_tls_key_id = _artifact_handle("reachy-client-tls-id", generation, suffix)
+        hmac_key_id = _artifact_handle("reachy-frame-hmac-id", generation, suffix)
+        client_private = Ed25519PrivateKey.generate()
+        client_public = client_private.public_key().public_bytes(
+            serialization.Encoding.Raw,
+            serialization.PublicFormat.Raw,
+        )
+        signing_private = Ed25519PrivateKey.generate()
+        signing_private_raw = signing_private.private_bytes(
+            serialization.Encoding.Raw,
+            serialization.PrivateFormat.Raw,
+            serialization.NoEncryption(),
+        )
+        signing_public = signing_private.public_key().public_bytes(
+            serialization.Encoding.Raw,
+            serialization.PublicFormat.Raw,
+        )
+        agreement_private = X25519PrivateKey.generate()
+        agreement_public = agreement_private.public_key().public_bytes(
+            serialization.Encoding.Raw,
+            serialization.PublicFormat.Raw,
+        )
+        reachy_public_b64 = _b64(agreement_public)
+        context = _frame_hmac_context_bytes(
+            request=request,
+            generation=generation,
+            core_public_key_b64=core_hmac_agreement_public_key_b64,
+            reachy_public_key_b64=reachy_public_b64,
+        )
+        hmac_root = HKDF(
+            algorithm=hashes.SHA256(),
+            length=32,
+            salt=hashlib.sha256(context).digest(),
+            info=FRAME_HMAC_INFO,
+        ).derive(agreement_private.exchange(X25519PublicKey.from_public_bytes(core_public_raw)))
+        csr = (
+            x509.CertificateSigningRequestBuilder()
+            .subject_name(
+                x509.Name(
+                    [
+                        x509.NameAttribute(
+                            NameOID.COMMON_NAME,
+                            f"tuntun-reachy-client-g{generation}",
+                        )
+                    ]
+                )
+            )
+            .sign(client_private, algorithm=None)
+        )
+        public = GeneratedReachyMaterialV1(
+            schema_version="tuntun.reachy-generated-public-material.v1",
+            generation=generation,
+            client_tls_key_id=client_tls_key_id,
+            client_tls_csr_pem=csr.public_bytes(serialization.Encoding.PEM).decode("ascii"),
+            client_tls_public_key_sha256=hashlib.sha256(client_public).hexdigest(),
+            device_signing_key_id=_public_ed25519_key_id("reachy-device-sign", generation),
+            device_signing_public_key_b64=_b64(signing_public),
+            device_signing_public_key_sha256=hashlib.sha256(signing_public).hexdigest(),
+            hmac_key_id=hmac_key_id,
+            hmac_agreement_public_key_b64=reachy_public_b64,
+            hmac_agreement_public_key_sha256=hashlib.sha256(agreement_public).hexdigest(),
+            hmac_key_sha256=hashlib.sha256(hmac_root).hexdigest(),
+        )
+        bundle = GeneratedReachyMaterialBundle(public=public, artifacts=artifacts)
+        cleanup_entry = _reachy_artifact_cleanup_entry_from_map(artifacts)
+        try:
+            self._queue_artifact_deletions((cleanup_entry,))
+            self._key_store.write(
+                artifacts.client_tls_private_key_handle,
+                client_private.private_bytes(
+                    serialization.Encoding.PEM,
+                    serialization.PrivateFormat.PKCS8,
+                    serialization.NoEncryption(),
+                ),
+            )
+            self._key_store.write(
+                artifacts.device_signing_private_key_handle,
+                signing_private_raw,
+            )
+            self._key_store.write(artifacts.frame_hmac_root_handle, hmac_root)
+        except Exception as error:
+            cleanup_error: Exception | None = None
+            try:
+                self._delete_artifact_deletion_entry(cleanup_entry)
+            except Exception as exception:
+                cleanup_error = exception
+            if cleanup_error is None:
+                try:
+                    self._unqueue_artifact_deletions((cleanup_entry,))
+                except Exception as exception:
+                    cleanup_error = exception
+            if cleanup_error is not None:
+                error.add_note(f"Reachy generated artifact cleanup failed: {cleanup_error}")
+            raise
+        return bundle
+
+    def install_client_certificate(
+        self,
+        *,
+        material: GeneratedReachyMaterialBundle,
+        certificate_pem: str,
+    ) -> None:
+        persisted_public = self._require_generated_bundle_integrity(material)
+        certificate = x509.load_pem_x509_certificate(certificate_pem.encode("ascii"))
+        certificate_public = certificate.public_key().public_bytes(
+            serialization.Encoding.Raw,
+            serialization.PublicFormat.Raw,
+        )
+        if not hmac.compare_digest(persisted_public, certificate_public):
+            raise PermissionError("commissioning_client_certificate_key_mismatch")
+        self._certificate_store.write(
+            material.artifacts.client_certificate_handle,
+            certificate_pem.encode("ascii"),
+        )
+
+    def _require_generated_bundle_integrity(
+        self,
+        material: GeneratedReachyMaterialBundle,
+    ) -> bytes:
+        public = material.public
+        artifacts = material.artifacts
+        if public.generation != artifacts.generation:
+            raise PermissionError("commissioning_generated_material_mismatch")
+        private_prefix = f"reachy-client-tls-g{public.generation}-"
+        if not artifacts.client_tls_private_key_handle.startswith(private_prefix):
+            raise PermissionError("commissioning_generated_material_mismatch")
+        suffix = artifacts.client_tls_private_key_handle.removeprefix(private_prefix)
+        if (
+            public.client_tls_key_id
+            != f"reachy-client-tls-id-g{public.generation}-{suffix}"
+            or public.hmac_key_id != f"reachy-frame-hmac-id-g{public.generation}-{suffix}"
+            or public.device_signing_key_id
+            != _public_ed25519_key_id("reachy-device-sign", public.generation)
+        ):
+            raise PermissionError("commissioning_generated_material_mismatch")
+        try:
+            persisted_private = serialization.load_pem_private_key(
+                self._key_store.read(artifacts.client_tls_private_key_handle),
+                password=None,
+            )
+            if not isinstance(persisted_private, Ed25519PrivateKey):
+                raise ValueError("unexpected client key type")
+            persisted_public = persisted_private.public_key().public_bytes(
+                serialization.Encoding.Raw,
+                serialization.PublicFormat.Raw,
+            )
+            csr = x509.load_pem_x509_csr(public.client_tls_csr_pem.encode("ascii"))
+            csr_public = csr.public_key().public_bytes(
+                serialization.Encoding.Raw,
+                serialization.PublicFormat.Raw,
+            )
+            expected_subject = x509.Name(
+                [
+                    x509.NameAttribute(
+                        NameOID.COMMON_NAME,
+                        f"tuntun-reachy-client-g{public.generation}",
+                    )
+                ]
+            )
+            device_private = Ed25519PrivateKey.from_private_bytes(
+                self._key_store.read(artifacts.device_signing_private_key_handle)
+            )
+            device_public = device_private.public_key().public_bytes(
+                serialization.Encoding.Raw,
+                serialization.PublicFormat.Raw,
+            )
+            hmac_root = self._key_store.read(artifacts.frame_hmac_root_handle)
+        except (TypeError, ValueError):
+            raise PermissionError("commissioning_generated_material_mismatch") from None
+        if (
+            not csr.is_signature_valid
+            or csr.subject != expected_subject
+            or not hmac.compare_digest(csr_public, persisted_public)
+            or not hmac.compare_digest(
+                public.client_tls_public_key_sha256,
+                hashlib.sha256(persisted_public).hexdigest(),
+            )
+            or not hmac.compare_digest(
+                base64.b64decode(public.device_signing_public_key_b64, validate=True),
+                device_public,
+            )
+            or not hmac.compare_digest(
+                public.device_signing_public_key_sha256,
+                hashlib.sha256(device_public).hexdigest(),
+            )
+            or len(hmac_root) != 32
+            or not hmac.compare_digest(
+                public.hmac_key_sha256,
+                hashlib.sha256(hmac_root).hexdigest(),
+            )
+        ):
+            raise PermissionError("commissioning_generated_material_mismatch")
+        return persisted_public
+
+    def discard(self, material: GeneratedReachyMaterialBundle) -> None:
+        cleanup_entry = _reachy_artifact_cleanup_entry_from_map(material.artifacts)
+        self._delete_artifact_deletion_entry(cleanup_entry)
+        self._unqueue_artifact_deletions((cleanup_entry,))
+
+    def queue_artifact_cleanup(self, artifact_map: ReachyCommissioningArtifactMapV1) -> None:
+        self._queue_artifact_deletions((_reachy_artifact_cleanup_entry_from_map(artifact_map),))
+
+    def reconcile_artifact_cleanup(
+        self,
+        current_artifact_map: ReachyCommissioningArtifactMapV1 | None,
+    ) -> None:
+        if not self._pending_artifact_deletions:
+            return
+        preserved = (
+            set()
+            if current_artifact_map is None
+            else set(_artifact_map_handles(current_artifact_map))
+        )
+        remaining = dict(self._pending_artifact_deletions)
+        for key, entry in sorted(self._pending_artifact_deletions.items()):
+            self._delete_artifact_deletion_entry(entry, preserved_handles=preserved)
+            remaining.pop(key, None)
+        self._persist_pending_artifact_deletions(remaining)
+        self._pending_artifact_deletions = remaining
+
+    def _load_pending_artifact_deletions(
+        self,
+    ) -> dict[tuple[str, str, str, str, str], ReachyGeneratorArtifactCleanupEntryV1]:
+        try:
+            raw = self._key_store.read(REACHY_GENERATOR_CLEANUP_STATE_ID)
+        except FileNotFoundError:
+            return {}
+        journal = parse_contract_json(
+            ReachyGeneratorArtifactCleanupJournalV1,
+            raw,
+            max_bytes=MAX_REACHY_GENERATOR_CLEANUP_STATE_BYTES,
+            require_canonical=True,
+        )
+        return {
+            _reachy_cleanup_entry_key(entry): entry for entry in journal.pending_artifact_deletions
+        }
+
+    def _queue_artifact_deletions(
+        self,
+        entries: tuple[ReachyGeneratorArtifactCleanupEntryV1, ...],
+    ) -> None:
+        updated = dict(self._pending_artifact_deletions)
+        for entry in entries:
+            updated[_reachy_cleanup_entry_key(entry)] = entry
+        self._persist_pending_artifact_deletions(updated)
+        self._pending_artifact_deletions = updated
+
+    def _unqueue_artifact_deletions(
+        self,
+        entries: tuple[ReachyGeneratorArtifactCleanupEntryV1, ...],
+    ) -> None:
+        updated = dict(self._pending_artifact_deletions)
+        for entry in entries:
+            updated.pop(_reachy_cleanup_entry_key(entry), None)
+        self._persist_pending_artifact_deletions(updated)
+        self._pending_artifact_deletions = updated
+
+    def _persist_pending_artifact_deletions(
+        self,
+        entries: dict[
+            tuple[str, str, str, str, str],
+            ReachyGeneratorArtifactCleanupEntryV1,
+        ],
+    ) -> None:
+        if not entries:
+            self._key_store.delete(REACHY_GENERATOR_CLEANUP_STATE_ID)
+            return
+        journal = ReachyGeneratorArtifactCleanupJournalV1(
+            schema_version="tuntun.reachy-generator-artifact-cleanup.v1",
+            pending_artifact_deletions=tuple(entry for _key, entry in sorted(entries.items())),
+        )
+        self._key_store.write(REACHY_GENERATOR_CLEANUP_STATE_ID, canonical_bytes(journal))
+
+    def _delete_artifact_deletion_entry(
+        self,
+        entry: ReachyGeneratorArtifactCleanupEntryV1,
+        *,
+        preserved_handles: set[str] | None = None,
+    ) -> None:
+        preserved = set() if preserved_handles is None else preserved_handles
+        if entry.client_tls_private_key_handle not in preserved:
+            self._key_store.delete(entry.client_tls_private_key_handle)
+        if entry.device_signing_private_key_handle not in preserved:
+            self._key_store.delete(entry.device_signing_private_key_handle)
+        if entry.frame_hmac_root_handle not in preserved:
+            self._key_store.delete(entry.frame_hmac_root_handle)
+        if entry.client_certificate_handle not in preserved:
+            self._certificate_store.delete(entry.client_certificate_handle)
 
 
 class SyntheticReachyPrivateMaterialGenerator:
@@ -2512,6 +2860,34 @@ def _commissioning_state_storage_sha256(state: CommissioningStateV1) -> str:
 
 def _synthetic_public_bytes(purpose: str, generation: int, suffix: str) -> bytes:
     return hashlib.sha256(f"{purpose}:{generation}:{suffix}".encode("ascii")).digest()
+
+
+def _frame_hmac_context_bytes(
+    *,
+    request: ReachyCommissioningRequestV1,
+    generation: int,
+    core_public_key_b64: str,
+    reachy_public_key_b64: str,
+) -> bytes:
+    validate_canonical_base64(core_public_key_b64, expected_bytes=32, label="Core public key")
+    validate_canonical_base64(
+        reachy_public_key_b64,
+        expected_bytes=32,
+        label="Reachy public key",
+    )
+    return canonical_mapping_bytes(
+        {
+            "boot_identity_sha256": request.boot_identity_sha256,
+            "capability_evidence_sha256": request.capability_evidence_sha256,
+            "commissioning_uuid": request.commissioning_uuid,
+            "core_ipv4": request.core_ipv4,
+            "core_link_address": request.core_link_address,
+            "core_public_key_b64": core_public_key_b64,
+            "generation": generation,
+            "port": request.port,
+            "reachy_public_key_b64": reachy_public_key_b64,
+        }
+    )
 
 
 def _derive_synthetic_frame_hmac_root(

@@ -10,6 +10,7 @@ from .commissioning import (
     ReachyCommissioningRequestV1,
     ReachyCommissioningService,
     ReachyCoreEndpointV1,
+    ReachyPrivateMaterialGenerator,
 )
 from .commissioning_repository import (
     COMMISSIONING_PUBLISH_FAULT_STAGES,
@@ -34,6 +35,7 @@ __all__ = [
     "ReachyCommissioningRequestV1",
     "ReachyCommissioningService",
     "ReachyCoreEndpointV1",
+    "ReachyPrivateMaterialGenerator",
     "ReachyOperatorAcceptancePublisher",
     "ReachyOperatorStateRepository",
 ]
