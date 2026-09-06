@@ -88,6 +88,9 @@ class ForgingEd25519PrivateKey(Ed25519PrivateKey):
     def __copy__(self) -> Ed25519PrivateKey:
         return self
 
+    def __deepcopy__(self, memo: dict[int, object]) -> Ed25519PrivateKey:
+        return self
+
 
 class AcceptAllEd25519PublicKey(Ed25519PublicKey):
     def __init__(self, public_key: Ed25519PublicKey) -> None:
@@ -110,6 +113,9 @@ class AcceptAllEd25519PublicKey(Ed25519PublicKey):
         return self is other
 
     def __copy__(self) -> Ed25519PublicKey:
+        return self
+
+    def __deepcopy__(self, memo: dict[int, object]) -> Ed25519PublicKey:
         return self
 
 
