@@ -55,7 +55,7 @@ def _filtered_read_parser_app(
     return app
 
 
-async def test_fastapi_filtered_read_parser_accepts_repeated_audit_arrays_and_rejects_comma_joined_form() -> None:
+async def test_fastapi_audit_parser_accepts_repeated_arrays_and_rejects_comma_joined() -> None:
     delegated_audit: list[AuditFilter] = []
     delegated_memory: list[MemoryFilter] = []
     transport = httpx.ASGITransport(
@@ -90,7 +90,7 @@ async def test_fastapi_filtered_read_parser_accepts_repeated_audit_arrays_and_re
     assert delegated_memory == []
 
 
-async def test_fastapi_filtered_read_parser_accepts_repeated_memory_arrays_and_rejects_comma_joined_form() -> None:
+async def test_fastapi_memory_parser_accepts_repeated_arrays_and_rejects_comma_joined() -> None:
     delegated_audit: list[AuditFilter] = []
     delegated_memory: list[MemoryFilter] = []
     transport = httpx.ASGITransport(
