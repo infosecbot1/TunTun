@@ -85,6 +85,7 @@ LIFECYCLE_TABLES = {
 WEBAUTHN_TABLES = {
     "webauthn_challenges",
     "webauthn_credentials",
+    "webauthn_session_authorities",
     "loopback_session_proofs",
     "loopback_dpop_replays",
 }
@@ -100,7 +101,7 @@ EXPECTED_HEAD_TABLES = (
 MAX_QUOTE_MICROS_SGD = 1_000_000_000_000
 
 assert len(EXPECTED_TABLES) == 17
-assert len(EXPECTED_HEAD_TABLES) == 47
+assert len(EXPECTED_HEAD_TABLES) == 48
 
 PRIVACY_ACK_NAMES = {
     "reachy",

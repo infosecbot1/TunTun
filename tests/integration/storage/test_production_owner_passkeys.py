@@ -699,6 +699,14 @@ async def test_production_passkey_login_issues_dpop_bound_session_and_rejects_re
             )
             assert (
                 connection.exec_driver_sql(
+                    "SELECT count(*) FROM webauthn_session_authorities "
+                    "WHERE credential_id=? AND credential_version=1",
+                    (str(_uuid(9403)),),
+                ).scalar_one()
+                == 1
+            )
+            assert (
+                connection.exec_driver_sql(
                     "SELECT sign_count FROM webauthn_credentials WHERE id=?",
                     (str(_uuid(9403)),),
                 ).scalar_one()
@@ -707,6 +715,84 @@ async def test_production_passkey_login_issues_dpop_bound_session_and_rejects_re
 
         with pytest.raises(PermissionError, match="webauthn_challenge_not_open"):
             await service.verify_passkey_assertion(request)
+    finally:
+        await factory.aclose()
+
+
+async def test_passkey_session_is_rejected_immediately_when_source_credential_is_revoked(
+    migrated_database: Any,
+) -> None:
+    passkey_private_key = ec.generate_private_key(ec.SECP256R1())
+    proof_private_key = ec.generate_private_key(ec.SECP256R1())
+    household_id, subject_id = _seed_owner_and_passkey(
+        migrated_database.engine,
+        passkey_private_key,
+    )
+    factory = AsyncUnitOfWorkFactory(
+        migrated_database.engine,
+        owner_auth_repository_facades(),
+    )
+    service = ProductionOwnerPasskeyAuthService(
+        uow_factory=factory,
+        clock=_Clock(),
+        relying_party=WebAuthnRelyingParty(
+            rp_id=_RP_ID,
+            origin=_ORIGIN,
+            rp_name="Tuntun Owner Console",
+        ),
+        local_authentication=None,
+        binding_root=_BINDING_ROOT,
+        binding_key_id=_BINDING_KEY_ID,
+    )
+    try:
+        options = await service.create_passkey_options(PasskeyOptionsRequest())
+        payload = json.loads(base64.b64decode(options.public_key_options_json_b64))
+        challenge = _unb64url(str(payload["challenge"]))
+        await service.verify_passkey_assertion(
+            PasskeyAssertionRequest(
+                assertion=_assertion(
+                    private_key=passkey_private_key,
+                    challenge=challenge,
+                    user_handle=_user_handle(household_id, subject_id),
+                ),
+                proof_public_key_p256_jwk_b64=_proof_public_key_b64(proof_private_key),
+            )
+        )
+        with migrated_database.engine.begin() as connection:
+            row = (
+                connection.exec_driver_sql(
+                    "SELECT id,authenticated_at,idle_expires_at,absolute_expires_at "
+                    "FROM admin_sessions"
+                )
+                .mappings()
+                .one()
+            )
+            principal = AdminSessionPrincipal(
+                admin_session_id=UUID(str(row["id"])),
+                household_id=household_id,
+                subject_id=subject_id,
+                owner_generation=1,
+                profile_version=1,
+                session_version=1,
+                access_mode="loopback",
+                authenticated_at=datetime.fromisoformat(
+                    str(row["authenticated_at"]).replace("Z", "+00:00")
+                ),
+                idle_expires_at=datetime.fromisoformat(
+                    str(row["idle_expires_at"]).replace("Z", "+00:00")
+                ),
+                absolute_expires_at=datetime.fromisoformat(
+                    str(row["absolute_expires_at"]).replace("Z", "+00:00")
+                ),
+            )
+            connection.exec_driver_sql(
+                "UPDATE webauthn_credentials "
+                "SET revoked_at=?,credential_version=credential_version+1 WHERE id=?",
+                (utc_storage(_NOW), str(_uuid(9403))),
+            )
+
+        with pytest.raises(PermissionError, match="webauthn_session_credential_not_current"):
+            await service.require_current_loopback_principal(principal)
     finally:
         await factory.aclose()
 
@@ -1349,6 +1435,26 @@ async def test_passkey_revoke_consumes_action_bound_step_up_grant_once(
         ),
         grant_id=grant_id,
     )
+    with migrated_database.engine.begin() as connection:
+        connection.exec_driver_sql(
+            "INSERT INTO webauthn_session_authorities "
+            "(admin_session_id,credential_id,credential_version,created_at) VALUES (?,?,1,?)",
+            (str(principal.admin_session_id), str(credential_id), utc_storage(_NOW)),
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO loopback_session_proofs "
+            "(token_sha256,admin_session_id,proof_public_key_p256_jwk_json,"
+            "current_nonce_sha256,issued_at,nonce_issued_at,revoked_at) "
+            "VALUES (?,?,?,?,?,?,NULL)",
+            (
+                hashlib.sha256(b"derived-session-token").digest(),
+                str(principal.admin_session_id),
+                b'{"crv":"P-256","kty":"EC","x":"test","y":"test"}',
+                hashlib.sha256(b"derived-session-nonce").digest(),
+                utc_storage(_NOW),
+                utc_storage(_NOW),
+            ),
+        )
     factory = AsyncUnitOfWorkFactory(
         migrated_database.engine,
         owner_auth_repository_facades(),
@@ -1392,7 +1498,15 @@ async def test_passkey_revoke_consumes_action_bound_step_up_grant_once(
                 ).scalar_one()
                 == 2
             )
-        with pytest.raises(PermissionError, match="auth_grant_already_consumed"):
+            assert connection.exec_driver_sql(
+                "SELECT revoked_at FROM admin_sessions WHERE id=?",
+                (str(principal.admin_session_id),),
+            ).scalar_one() == utc_storage(_NOW)
+            assert connection.exec_driver_sql(
+                "SELECT revoked_at FROM loopback_session_proofs WHERE admin_session_id=?",
+                (str(principal.admin_session_id),),
+            ).scalar_one() == utc_storage(_NOW)
+        with pytest.raises(PermissionError, match="current_owner_authority_required"):
             await service.revoke_passkey(
                 credential_id,
                 request,

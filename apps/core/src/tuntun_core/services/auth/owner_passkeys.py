@@ -222,6 +222,14 @@ class ProductionOwnerPasskeyAuthService:
                 absolute_expires_at=now + timedelta(seconds=_LOOPBACK_ABSOLUTE_SECONDS),
             )
             await uow.admin_sessions.insert_in_uow(principal, None)
+            await uow.run_sync(
+                lambda tx: _insert_webauthn_session_authority(
+                    tx,
+                    principal=principal,
+                    credential=credential,
+                    now=now,
+                )
+            )
             token = "tkn_" + secrets.token_urlsafe(_TOKEN_BYTES)
             nonce = "nonce_" + secrets.token_urlsafe(_NONCE_BYTES)
             await uow.run_sync(
@@ -276,6 +284,14 @@ class ProductionOwnerPasskeyAuthService:
                 session["principal"],
                 now,
             )
+            await uow.run_sync(
+                lambda tx: _require_webauthn_session_authority(
+                    tx,
+                    principal=principal,
+                    relying_party=self._rp,
+                    now=now,
+                )
+            )
             await uow.commit()
         return LoopbackProofVerification(principal=principal, next_nonce=next_nonce)
 
@@ -288,6 +304,14 @@ class ProductionOwnerPasskeyAuthService:
             current = cast(
                 AdminSessionPrincipal,
                 await uow.admin_sessions.require_principal_in_uow(principal, now),
+            )
+            await uow.run_sync(
+                lambda tx: _require_webauthn_session_authority(
+                    tx,
+                    principal=current,
+                    relying_party=self._rp,
+                    now=now,
+                )
             )
             await uow.commit()
             return current
@@ -673,6 +697,14 @@ class ProductionOwnerPasskeyAuthService:
                 context.principal.household_id,
                 revoked_at=now,
             )
+            await uow.run_sync(
+                lambda tx: _revoke_webauthn_credential_sessions(
+                    tx,
+                    credential_id=credential_id,
+                    household_id=context.principal.household_id,
+                    now=now,
+                )
+            )
             await uow.commit()
 
     async def set_pin(
@@ -879,6 +911,36 @@ def _insert_loopback_proof(
     )
 
 
+def _insert_webauthn_session_authority(
+    tx: UnitOfWorkProtocol,
+    *,
+    principal: AdminSessionPrincipal,
+    credential: WebAuthnCredentialRecord,
+    now: datetime,
+) -> None:
+    if (
+        credential.household_id != principal.household_id
+        or credential.subject_id != principal.subject_id
+        or credential.owner_generation != principal.owner_generation
+        or credential.profile_version != principal.profile_version
+        or credential.capability != "owner_admin"
+        or credential.revoked_at is not None
+    ):
+        raise PermissionError("webauthn_session_credential_not_current")
+    changed = tx.exec_driver_sql(
+        "INSERT INTO webauthn_session_authorities "
+        "(admin_session_id,credential_id,credential_version,created_at) VALUES (?,?,?,?)",
+        (
+            str(principal.admin_session_id),
+            str(credential.id),
+            credential.credential_version,
+            utc_storage(now),
+        ),
+    ).rowcount
+    if changed != 1:
+        raise RuntimeError("webauthn_session_authority_insert_lost_ownership")
+
+
 def _load_loopback_proof(
     tx: UnitOfWorkProtocol,
     token_sha256: bytes,
@@ -976,6 +1038,63 @@ def _revoke_loopback_proof(
     if row is None:
         raise PermissionError("loopback_token_required")
     return UUID(str(row["admin_session_id"]))
+
+
+def _require_webauthn_session_authority(
+    tx: UnitOfWorkProtocol,
+    *,
+    principal: AdminSessionPrincipal,
+    relying_party: WebAuthnRelyingParty,
+    now: datetime,
+) -> None:
+    current = tx.exec_driver_sql(
+        "SELECT 1 FROM webauthn_session_authorities AS authority "
+        "JOIN webauthn_credentials AS credential ON credential.id=authority.credential_id "
+        "WHERE authority.admin_session_id=? "
+        "AND authority.credential_version=credential.credential_version "
+        "AND authority.created_at<=? AND credential.revoked_at IS NULL "
+        "AND credential.capability='owner_admin' "
+        "AND credential.household_id=? AND credential.subject_id=? "
+        "AND credential.owner_generation=? AND credential.profile_version=? "
+        "AND credential.rp_id=? AND credential.origin=?",
+        (
+            str(principal.admin_session_id),
+            utc_storage(now),
+            str(principal.household_id),
+            str(principal.subject_id),
+            principal.owner_generation,
+            principal.profile_version,
+            relying_party.rp_id,
+            relying_party.origin,
+        ),
+    ).scalar_one_or_none()
+    if current != 1:
+        raise PermissionError("webauthn_session_credential_not_current")
+
+
+def _revoke_webauthn_credential_sessions(
+    tx: UnitOfWorkProtocol,
+    *,
+    credential_id: UUID,
+    household_id: UUID,
+    now: datetime,
+) -> None:
+    now_text = utc_storage(now)
+    session_selector = (
+        "SELECT authority.admin_session_id FROM webauthn_session_authorities AS authority "
+        "JOIN admin_sessions AS session ON session.id=authority.admin_session_id "
+        "WHERE authority.credential_id=? AND session.household_id=?"
+    )
+    tx.exec_driver_sql(
+        "UPDATE loopback_session_proofs SET revoked_at=? "
+        f"WHERE revoked_at IS NULL AND admin_session_id IN ({session_selector})",
+        (now_text, str(credential_id), str(household_id)),
+    )
+    tx.exec_driver_sql(
+        "UPDATE admin_sessions SET revoked_at=?,session_version=session_version+1 "
+        f"WHERE revoked_at IS NULL AND id IN ({session_selector})",
+        (now_text, str(credential_id), str(household_id)),
+    )
 
 
 def _single_current_owner(tx: UnitOfWorkProtocol, now: datetime) -> _CurrentOwner:

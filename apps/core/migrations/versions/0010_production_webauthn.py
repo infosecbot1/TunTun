@@ -61,6 +61,32 @@ def upgrade() -> None:
     )
 
     op.create_table(
+        "webauthn_session_authorities",
+        sa.Column(
+            "admin_session_id",
+            sa.String(36),
+            sa.ForeignKey("admin_sessions.id"),
+            primary_key=True,
+        ),
+        sa.Column(
+            "credential_id",
+            sa.String(36),
+            sa.ForeignKey("webauthn_credentials.id"),
+            nullable=False,
+        ),
+        sa.Column("credential_version", sa.Integer(), nullable=False),
+        sa.Column("created_at", sa.String(27), nullable=False),
+        sa.CheckConstraint("length(admin_session_id)=36"),
+        sa.CheckConstraint("length(credential_id)=36"),
+        sa.CheckConstraint("credential_version>=1"),
+    )
+    op.create_index(
+        "ix_webauthn_session_authorities_credential",
+        "webauthn_session_authorities",
+        ["credential_id", "credential_version"],
+    )
+
+    op.create_table(
         "webauthn_challenges",
         sa.Column("id", sa.String(36), primary_key=True),
         sa.Column("purpose", sa.String(16), nullable=False),
@@ -188,5 +214,10 @@ def downgrade() -> None:
     op.drop_index("ix_webauthn_challenges_subject", table_name="webauthn_challenges")
     op.drop_index("ix_webauthn_challenges_expiry", table_name="webauthn_challenges")
     op.drop_table("webauthn_challenges")
+    op.drop_index(
+        "ix_webauthn_session_authorities_credential",
+        table_name="webauthn_session_authorities",
+    )
+    op.drop_table("webauthn_session_authorities")
     op.drop_index("ix_webauthn_credentials_subject", table_name="webauthn_credentials")
     op.drop_table("webauthn_credentials")
