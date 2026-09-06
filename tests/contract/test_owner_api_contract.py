@@ -73,6 +73,8 @@ EXPECTED_OWNER_API_V1_ROUTES: tuple[tuple[str, str, str, str], ...] = (
     ),
     ("GET", "/api/v1/overview", "Empty", "OverviewView"),
     ("GET", "/api/v1/status/events", "Empty", "text/event-stream StatusEventView"),
+    ("GET", "/api/v1/capabilities", "Empty", "OwnerConsoleCapabilitiesView"),
+    ("GET", "/api/v1/search", "OwnerSearchFilter", "OwnerSearchView"),
     ("GET", "/api/v1/profiles", "ProfileFilter", "ProfileListView"),
     ("POST", "/api/v1/profiles", "ProfileCreateRequest", "ProfileView"),
     ("GET", "/api/v1/profiles/{profile_id}", "Empty", "ProfileView"),
@@ -292,9 +294,9 @@ def _route_rows() -> tuple[tuple[str, str, str, str], ...]:
 
 def test_owner_api_v1_route_contract_matches_task26_table_exactly() -> None:
     actual = _route_rows()
-    assert len(EXPECTED_OWNER_API_V1_ROUTES) == 59
+    assert len(EXPECTED_OWNER_API_V1_ROUTES) == 61
     assert actual == EXPECTED_OWNER_API_V1_ROUTES
-    assert len(actual) == len(set(actual)) == 59
+    assert len(actual) == len(set(actual)) == 61
     assert all(method == method.upper() for method, _, _, _ in actual)
     assert all(path.startswith("/api/v1/") for _, path, _, _ in actual)
 

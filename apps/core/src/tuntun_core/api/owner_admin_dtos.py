@@ -24,6 +24,8 @@ _OPAQUE_CURSOR_PATTERN: Final = r"^[A-Za-z0-9_-]+$"
 _HEX_SHA256_PATTERN: Final = r"^[0-9a-f]{64}$"
 _MODEL_SLUG_PATTERN: Final = r"^[A-Za-z0-9_.:-]+$"
 _MONTH_KEY_PATTERN: Final = r"^[0-9]{4}-(?:0[1-9]|1[0-2])$"
+_OWNER_API_PATH_PATTERN: Final = r"^/api/v1(?:/[A-Za-z0-9{}_-]+)+$"
+_SEARCH_RESULT_ID_PATTERN: Final = r"^[A-Za-z0-9_.:-]+$"
 _PROVIDER_REVIEW_MAX_AGE: Final = timedelta(days=90)
 _PURPOSE_TO_CATEGORY: Final[dict[str, str]] = {
     "cloud_stt": "stt",
@@ -71,6 +73,33 @@ type MonthKey = Annotated[str, Field(pattern=_MONTH_KEY_PATTERN)]
 type MicrosSgd = Annotated[int, Field(ge=0, le=1_000_000_000_000)]
 type ApprovalStorageImpact = Literal["none", "low", "moderate", "high"]
 type ApprovalCountImpact = Literal["none", "single", "few", "many"]
+type OwnerApiSurfacePath = Annotated[
+    str,
+    Field(min_length=7, max_length=128, pattern=_OWNER_API_PATH_PATTERN),
+]
+type OwnerConsoleRouteId = Literal[
+    "home",
+    "family",
+    "approvals",
+    "people-identity",
+    "memory",
+    "ai-budget",
+    "reachy-offline",
+    "privacy",
+    "privacy-access",
+    "backups",
+    "audit",
+    "system",
+]
+type OwnerSearchResultKind = Literal["owner_record", "device", "route"]
+type OwnerSearchQuery = Annotated[
+    str,
+    Field(min_length=1, max_length=64, pattern=_NO_CONTROL_CHARS_PATTERN),
+]
+type OwnerSearchResultId = Annotated[
+    str,
+    Field(min_length=8, max_length=128, pattern=_SEARCH_RESULT_ID_PATTERN),
+]
 
 type ApprovalKind = Literal[
     "memory",
@@ -111,6 +140,56 @@ class ApprovalFilter(OwnerApiModel):
     risk: ApprovalRisk | None = None
     limit: Annotated[int, Field(ge=1, le=100)] = 50
     cursor: OpaquePageCursor | None = None
+
+
+class OwnerSearchFilter(OwnerApiModel):
+    query: OwnerSearchQuery
+    limit: Annotated[int, Field(ge=1, le=20)] = 8
+
+
+class OwnerSearchResultView(OwnerApiModel):
+    result_id: OwnerSearchResultId
+    kind: OwnerSearchResultKind
+    label: AdminDisplayText
+    target_route: OwnerConsoleRouteId
+    description: AdminDisplayText512 | None = None
+
+
+class OwnerSearchView(OwnerApiModel):
+    query: OwnerSearchQuery
+    results: Annotated[tuple[OwnerSearchResultView, ...], Field(max_length=20)] = ()
+    truncated: bool
+
+    @model_validator(mode="after")
+    def result_ids_are_unique(self) -> Self:
+        result_ids = tuple(result.result_id for result in self.results)
+        if len(result_ids) != len(set(result_ids)):
+            raise ValueError("duplicate owner search result")
+        return self
+
+
+class OwnerConsoleCapabilitiesView(OwnerApiModel):
+    access_mode: Literal["loopback", "lan_https"]
+    read_paths: Annotated[tuple[OwnerApiSurfacePath, ...], Field(max_length=64)] = ()
+    mutation_paths: Annotated[tuple[OwnerApiSurfacePath, ...], Field(max_length=64)] = ()
+    event_stream_paths: Annotated[tuple[OwnerApiSurfacePath, ...], Field(max_length=16)] = ()
+    lan_https_available: bool
+    owner_search_available: bool
+    feature_manifest_available: bool
+    generated_at: AwareDatetime
+
+    @model_validator(mode="after")
+    def paths_are_unique_and_truthful(self) -> Self:
+        for paths in (self.read_paths, self.mutation_paths, self.event_stream_paths):
+            if len(paths) != len(set(paths)):
+                raise ValueError("owner capability paths must be unique")
+        if self.owner_search_available is ("/api/v1/search" not in self.read_paths):
+            raise ValueError("owner search capability must match read paths")
+        if self.lan_https_available and "/api/v1/access" not in self.mutation_paths:
+            raise ValueError("LAN HTTPS capability requires access mutation path")
+        if self.feature_manifest_available and "/api/v1/feature-manifest" not in self.read_paths:
+            raise ValueError("feature manifest capability requires manifest read path")
+        return self
 
 
 class ApprovalDecisionRequest(BoundMutationRequest):
@@ -429,6 +508,9 @@ OWNER_ADMIN_SHARED_ROUTE_DTO_MODELS: Final[tuple[type[OwnerApiModel], ...]] = (
 OWNER_ADMIN_ROUTE_DTO_MODELS: Final[tuple[type[OwnerApiModel], ...]] = (
     OverviewView,
     StatusEventView,
+    OwnerConsoleCapabilitiesView,
+    OwnerSearchFilter,
+    OwnerSearchView,
     ApprovalFilter,
     ApprovalListView,
     ApprovalDecisionRequest,
@@ -447,6 +529,7 @@ OWNER_ADMIN_SUPPORTING_DTO_MODELS: Final[tuple[type[OwnerApiModel], ...]] = (
     ApprovalDecisionFields,
     ApprovalEditFields,
     ApprovalSummaryView,
+    OwnerSearchResultView,
     ProviderPatchFields,
     ProviderReviewFields,
     ProviderReviewStatusView,
@@ -496,6 +579,15 @@ __all__ = (
     "MicrosSgd",
     "ModelSlug",
     "MonthKey",
+    "OwnerApiSurfacePath",
+    "OwnerConsoleCapabilitiesView",
+    "OwnerConsoleRouteId",
+    "OwnerSearchFilter",
+    "OwnerSearchQuery",
+    "OwnerSearchResultId",
+    "OwnerSearchResultKind",
+    "OwnerSearchResultView",
+    "OwnerSearchView",
     "OWNER_ADMIN_DOMAIN_MUTATION_REQUEST_MODELS",
     "OWNER_ADMIN_OWNER_DTO_MODELS",
     "OWNER_ADMIN_ROUTE_DTO_MODELS",

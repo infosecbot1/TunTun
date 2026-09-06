@@ -244,6 +244,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/capabilities": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["owner_get_capabilities"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["owner_get_search"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/profiles": {
         parameters: {
             query?: never;
@@ -11401,6 +11433,48 @@ export interface components {
             /** Step Up Grant Id */
             step_up_grant_id: string | null;
         };
+        /** PrivacyEffectStatusView */
+        "tuntun_core.api.operational_dtos.PrivacyEffectStatusView": {
+            effect_id: components["schemas"]["tuntun_core.api.operational_dtos.PrivacyEffectStatusView"]["$defs"]["PrivacyEffectId"];
+            /** Privacy Generation */
+            privacy_generation: number;
+            state: components["schemas"]["tuntun_core.api.operational_dtos.PrivacyEffectStatusView"]["$defs"]["PrivacyEffectState"];
+            /**
+             * Authority Revoked At
+             * Format: date-time
+             */
+            authority_revoked_at: string;
+            /**
+             * Stop Requested At
+             * @default null
+             */
+            stop_requested_at: string | null;
+            /**
+             * Acknowledged At
+             * @default null
+             */
+            acknowledged_at: string | null;
+            /**
+             * Physically Verified At
+             * @default null
+             */
+            physically_verified_at: string | null;
+            /**
+             * Deadline At
+             * @default null
+             */
+            deadline_at: string | null;
+            controller: components["schemas"]["tuntun_core.api.operational_dtos.PrivacyEffectStatusView"]["$defs"]["DisplayText"];
+            reason_code: components["schemas"]["tuntun_core.api.operational_dtos.PrivacyEffectStatusView"]["$defs"]["DisplayText"];
+            safe_message_id: components["schemas"]["tuntun_core.api.operational_dtos.PrivacyEffectStatusView"]["$defs"]["DisplayText"];
+            $defs: {
+                DisplayText: string;
+                /** @enum {string} */
+                PrivacyEffectId: "p1.conversation_capture" | "p2.tuntun_home_dispatch" | "p3.camera_outcomes" | "p4.room_media_display" | "p5.private_ai_desktop_robot" | "p6.remote_plugin" | "shared_display_projection";
+                /** @enum {string} */
+                PrivacyEffectState: "authority_revoked" | "stop_requested" | "acknowledged" | "physically_verified" | "unverified";
+            };
+        };
         /** PrivacyView */
         "tuntun_core.api.operational_dtos.PrivacyView": {
             state: components["schemas"]["tuntun_core.api.operational_dtos.PrivacyView"]["$defs"]["PrivacyShieldState"];
@@ -11414,13 +11488,58 @@ export interface components {
              */
             missing_acknowledgements: components["schemas"]["tuntun_core.api.operational_dtos.PrivacyView"]["$defs"]["PrivacyAcknowledgementComponent"][];
             /**
+             * Privacy Effects
+             * @default []
+             */
+            privacy_effects: components["schemas"]["tuntun_core.api.operational_dtos.PrivacyView"]["$defs"]["PrivacyEffectStatusView"][];
+            /**
              * Updated At
              * Format: date-time
              */
             updated_at: string;
             $defs: {
+                DisplayText: string;
                 /** @enum {string} */
                 PrivacyAcknowledgementComponent: "reachy" | "stt" | "llm" | "tts" | "outputs" | "graph" | "ephemeral" | "identity_buffers" | "admin_cache";
+                /** @enum {string} */
+                PrivacyEffectId: "p1.conversation_capture" | "p2.tuntun_home_dispatch" | "p3.camera_outcomes" | "p4.room_media_display" | "p5.private_ai_desktop_robot" | "p6.remote_plugin" | "shared_display_projection";
+                /** @enum {string} */
+                PrivacyEffectState: "authority_revoked" | "stop_requested" | "acknowledged" | "physically_verified" | "unverified";
+                /** PrivacyEffectStatusView */
+                PrivacyEffectStatusView: {
+                    effect_id: components["schemas"]["tuntun_core.api.operational_dtos.PrivacyView"]["$defs"]["PrivacyEffectId"];
+                    /** Privacy Generation */
+                    privacy_generation: number;
+                    state: components["schemas"]["tuntun_core.api.operational_dtos.PrivacyView"]["$defs"]["PrivacyEffectState"];
+                    /**
+                     * Authority Revoked At
+                     * Format: date-time
+                     */
+                    authority_revoked_at: string;
+                    /**
+                     * Stop Requested At
+                     * @default null
+                     */
+                    stop_requested_at: string | null;
+                    /**
+                     * Acknowledged At
+                     * @default null
+                     */
+                    acknowledged_at: string | null;
+                    /**
+                     * Physically Verified At
+                     * @default null
+                     */
+                    physically_verified_at: string | null;
+                    /**
+                     * Deadline At
+                     * @default null
+                     */
+                    deadline_at: string | null;
+                    controller: components["schemas"]["tuntun_core.api.operational_dtos.PrivacyView"]["$defs"]["DisplayText"];
+                    reason_code: components["schemas"]["tuntun_core.api.operational_dtos.PrivacyView"]["$defs"]["DisplayText"];
+                    safe_message_id: components["schemas"]["tuntun_core.api.operational_dtos.PrivacyView"]["$defs"]["DisplayText"];
+                };
                 /** @enum {string} */
                 PrivacyShieldState: "inactive" | "active" | "degraded_local_blocked" | "failed_local_authority";
             };
@@ -11748,6 +11867,103 @@ export interface components {
                 ProviderFreshnessState: "current" | "stale" | "missing" | "drifted";
                 /** @enum {string} */
                 ProviderReviewState: "current" | "stale" | "missing" | "drifted" | "rejected";
+            };
+        };
+        /** OwnerConsoleCapabilitiesView */
+        "tuntun_core.api.owner_admin_dtos.OwnerConsoleCapabilitiesView": {
+            /**
+             * Access Mode
+             * @enum {string}
+             */
+            access_mode: "loopback" | "lan_https";
+            /**
+             * Read Paths
+             * @default []
+             */
+            read_paths: components["schemas"]["tuntun_core.api.owner_admin_dtos.OwnerConsoleCapabilitiesView"]["$defs"]["OwnerApiSurfacePath"][];
+            /**
+             * Mutation Paths
+             * @default []
+             */
+            mutation_paths: components["schemas"]["tuntun_core.api.owner_admin_dtos.OwnerConsoleCapabilitiesView"]["$defs"]["OwnerApiSurfacePath"][];
+            /**
+             * Event Stream Paths
+             * @default []
+             */
+            event_stream_paths: components["schemas"]["tuntun_core.api.owner_admin_dtos.OwnerConsoleCapabilitiesView"]["$defs"]["OwnerApiSurfacePath"][];
+            /** Lan Https Available */
+            lan_https_available: boolean;
+            /** Owner Search Available */
+            owner_search_available: boolean;
+            /** Feature Manifest Available */
+            feature_manifest_available: boolean;
+            /**
+             * Generated At
+             * Format: date-time
+             */
+            generated_at: string;
+            $defs: {
+                OwnerApiSurfacePath: string;
+            };
+        };
+        /** OwnerSearchFilter */
+        "tuntun_core.api.owner_admin_dtos.OwnerSearchFilter": {
+            query: components["schemas"]["tuntun_core.api.owner_admin_dtos.OwnerSearchFilter"]["$defs"]["OwnerSearchQuery"];
+            /**
+             * Limit
+             * @default 8
+             */
+            limit: number;
+            $defs: {
+                OwnerSearchQuery: string;
+            };
+        };
+        /** OwnerSearchResultView */
+        "tuntun_core.api.owner_admin_dtos.OwnerSearchResultView": {
+            result_id: components["schemas"]["tuntun_core.api.owner_admin_dtos.OwnerSearchResultView"]["$defs"]["OwnerSearchResultId"];
+            kind: components["schemas"]["tuntun_core.api.owner_admin_dtos.OwnerSearchResultView"]["$defs"]["OwnerSearchResultKind"];
+            label: components["schemas"]["tuntun_core.api.owner_admin_dtos.OwnerSearchResultView"]["$defs"]["AdminDisplayText"];
+            target_route: components["schemas"]["tuntun_core.api.owner_admin_dtos.OwnerSearchResultView"]["$defs"]["OwnerConsoleRouteId"];
+            /** @default null */
+            description: components["schemas"]["tuntun_core.api.owner_admin_dtos.OwnerSearchResultView"]["$defs"]["AdminDisplayText512"] | null;
+            $defs: {
+                AdminDisplayText: string;
+                AdminDisplayText512: string;
+                /** @enum {string} */
+                OwnerConsoleRouteId: "home" | "family" | "approvals" | "people-identity" | "memory" | "ai-budget" | "reachy-offline" | "privacy" | "privacy-access" | "backups" | "audit" | "system";
+                OwnerSearchResultId: string;
+                /** @enum {string} */
+                OwnerSearchResultKind: "owner_record" | "device" | "route";
+            };
+        };
+        /** OwnerSearchView */
+        "tuntun_core.api.owner_admin_dtos.OwnerSearchView": {
+            query: components["schemas"]["tuntun_core.api.owner_admin_dtos.OwnerSearchView"]["$defs"]["OwnerSearchQuery"];
+            /**
+             * Results
+             * @default []
+             */
+            results: components["schemas"]["tuntun_core.api.owner_admin_dtos.OwnerSearchView"]["$defs"]["OwnerSearchResultView"][];
+            /** Truncated */
+            truncated: boolean;
+            $defs: {
+                AdminDisplayText: string;
+                AdminDisplayText512: string;
+                /** @enum {string} */
+                OwnerConsoleRouteId: "home" | "family" | "approvals" | "people-identity" | "memory" | "ai-budget" | "reachy-offline" | "privacy" | "privacy-access" | "backups" | "audit" | "system";
+                OwnerSearchQuery: string;
+                OwnerSearchResultId: string;
+                /** @enum {string} */
+                OwnerSearchResultKind: "owner_record" | "device" | "route";
+                /** OwnerSearchResultView */
+                OwnerSearchResultView: {
+                    result_id: components["schemas"]["tuntun_core.api.owner_admin_dtos.OwnerSearchView"]["$defs"]["OwnerSearchResultId"];
+                    kind: components["schemas"]["tuntun_core.api.owner_admin_dtos.OwnerSearchView"]["$defs"]["OwnerSearchResultKind"];
+                    label: components["schemas"]["tuntun_core.api.owner_admin_dtos.OwnerSearchView"]["$defs"]["AdminDisplayText"];
+                    target_route: components["schemas"]["tuntun_core.api.owner_admin_dtos.OwnerSearchView"]["$defs"]["OwnerConsoleRouteId"];
+                    /** @default null */
+                    description: components["schemas"]["tuntun_core.api.owner_admin_dtos.OwnerSearchView"]["$defs"]["AdminDisplayText512"] | null;
+                };
             };
         };
         /** ProviderHardLimitView */
@@ -15588,6 +15804,49 @@ export interface operations {
                 };
                 content: {
                     "text/event-stream": string;
+                };
+            };
+        };
+    };
+    owner_get_capabilities: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OwnerConsoleCapabilitiesView */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["tuntun_core.api.owner_admin_dtos.OwnerConsoleCapabilitiesView"];
+                };
+            };
+        };
+    };
+    owner_get_search: {
+        parameters: {
+            query: {
+                query: components["schemas"]["tuntun_core.api.owner_admin_dtos.OwnerSearchFilter"]["$defs"]["OwnerSearchQuery"];
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OwnerSearchView */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["tuntun_core.api.owner_admin_dtos.OwnerSearchView"];
                 };
             };
         };
