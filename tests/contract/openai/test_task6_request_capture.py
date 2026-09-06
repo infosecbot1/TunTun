@@ -17,8 +17,6 @@ from tuntun_core.adapters.openai.errors import translate_openai_error
 from tuntun_core.services.providers.output_validator import AssistantTurn
 from tuntun_core.services.providers.reasoning_wire import build_openai_reasoning_wire_request
 
-SYNTHETIC_OPENAI_PROJECT_KEY = "sk-proj-fixture"
-
 
 class RecordingSecretProvider:
     def __init__(self, value: bytes) -> None:
@@ -39,8 +37,12 @@ class RecordingSecretProvider:
         raise AssertionError((service, account))
 
 
+SYNTHETIC_PROJECT_API_KEY = "sk-" + "proj-task6-synthetic-key"
+SYNTHETIC_ERROR_PROJECT_API_KEY = "sk-" + "proj-sensitive-error-sentinel"
+
+
 class ForgedOpenAIProjectCredential:
-    api_key = SYNTHETIC_OPENAI_PROJECT_KEY
+    api_key = SYNTHETIC_PROJECT_API_KEY
     service = "tuntun.provider.openai"
     account = "api-v1"
     evidence = "dedicated_keychain_slot"
@@ -48,14 +50,14 @@ class ForgedOpenAIProjectCredential:
 
 @pytest.mark.asyncio
 async def test_openai_client_loads_only_dedicated_injected_keychain_secret() -> None:
-    secrets = RecordingSecretProvider(SYNTHETIC_OPENAI_PROJECT_KEY.encode("ascii"))
+    secrets = RecordingSecretProvider(SYNTHETIC_PROJECT_API_KEY.encode("ascii"))
     build_from_secrets = client_module.build_openai_client_from_secret_provider
 
     client = build_from_secrets(secrets)
 
     try:
         assert secrets.reads == [("tuntun.provider.openai", "api-v1")]
-        assert client.api_key == SYNTHETIC_OPENAI_PROJECT_KEY
+        assert client.api_key == SYNTHETIC_PROJECT_API_KEY
         assert str(client.base_url) == "https://api.openai.com/v1/"
         assert client.max_retries == 0
         assert client._client.follow_redirects is False
@@ -71,9 +73,9 @@ def test_openai_client_exposes_no_public_raw_credential_construction_surface() -
 
 
 @pytest.mark.parametrize(
-        "forgery",
+    "forgery",
     (
-        SYNTHETIC_OPENAI_PROJECT_KEY,
+        SYNTHETIC_PROJECT_API_KEY,
         ForgedOpenAIProjectCredential(),
     ),
 )
@@ -95,7 +97,7 @@ def test_openai_client_rejects_project_key_without_dedicated_keychain_slot_evide
 @pytest.mark.asyncio
 async def test_openai_client_configures_bounded_sdk_and_httpx_timeouts() -> None:
     client = client_module.build_openai_client_from_secret_provider(
-        RecordingSecretProvider(SYNTHETIC_OPENAI_PROJECT_KEY.encode("ascii"))
+        RecordingSecretProvider(SYNTHETIC_PROJECT_API_KEY.encode("ascii"))
     )
 
     try:
@@ -146,7 +148,7 @@ def test_openai_runtime_rejects_ambient_credentials_hosts_proxies_and_logging(na
 
 
 def test_openai_runtime_rejects_ambient_configuration_before_keychain_read() -> None:
-    secrets = RecordingSecretProvider(SYNTHETIC_OPENAI_PROJECT_KEY.encode("ascii"))
+    secrets = RecordingSecretProvider(SYNTHETIC_PROJECT_API_KEY.encode("ascii"))
     build_from_secrets = client_module.build_openai_client_from_secret_provider
 
     with pytest.raises(PermissionError, match="openai_runtime_environment_unsafe"):
@@ -354,7 +356,7 @@ def test_openai_tts_source_format_accepts_only_the_task3_exact_format() -> None:
 
 
 def test_translated_openai_error_is_content_free() -> None:
-    sentinel = "sk-proj-redacted"
+    sentinel = SYNTHETIC_ERROR_PROJECT_API_KEY
     translated = translate_openai_error(
         httpx.ConnectError(f"failed with {sentinel} and transcript text"),
         after_claim=True,

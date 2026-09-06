@@ -357,6 +357,51 @@ paths:
                 type: string
               x-tuntun-event-payload:
                 $ref: '#/components/schemas/tuntun_core.api.profile_consent_dtos.StatusEventView'
+  /api/v1/capabilities:
+    get:
+      operationId: owner_get_capabilities
+      x-tuntun-request-dto: Empty
+      x-tuntun-response-dto: OwnerConsoleCapabilitiesView
+      security:
+      - TuntunAuthorization: []
+        TuntunDPoP: []
+      responses:
+        '200':
+          description: OwnerConsoleCapabilitiesView
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/tuntun_core.api.owner_admin_dtos.OwnerConsoleCapabilitiesView'
+  /api/v1/search:
+    get:
+      operationId: owner_get_search
+      x-tuntun-request-dto: OwnerSearchFilter
+      x-tuntun-response-dto: OwnerSearchView
+      security:
+      - TuntunAuthorization: []
+        TuntunDPoP: []
+      parameters:
+      - name: query
+        in: query
+        required: true
+        schema:
+          $ref: '#/components/schemas/tuntun_core.api.owner_admin_dtos.OwnerSearchFilter/$defs/OwnerSearchQuery'
+      - name: limit
+        in: query
+        required: false
+        schema:
+          default: 8
+          maximum: 20
+          minimum: 1
+          title: Limit
+          type: integer
+      responses:
+        '200':
+          description: OwnerSearchView
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/tuntun_core.api.owner_admin_dtos.OwnerSearchView'
   /api/v1/profiles:
     get:
       operationId: owner_get_profiles
@@ -20816,8 +20861,95 @@ components:
       - step_up_grant_id
       title: OfflinePromptTestRequest
       type: object
+    tuntun_core.api.operational_dtos.PrivacyEffectStatusView:
+      $defs:
+        DisplayText:
+          maxLength: 256
+          minLength: 1
+          type: string
+        PrivacyEffectId:
+          enum:
+          - p1.conversation_capture
+          - p2.tuntun_home_dispatch
+          - p3.camera_outcomes
+          - p4.room_media_display
+          - p5.private_ai_desktop_robot
+          - p6.remote_plugin
+          - shared_display_projection
+          type: string
+        PrivacyEffectState:
+          enum:
+          - authority_revoked
+          - stop_requested
+          - acknowledged
+          - physically_verified
+          - unverified
+          type: string
+      additionalProperties: false
+      properties:
+        effect_id:
+          $ref: '#/components/schemas/tuntun_core.api.operational_dtos.PrivacyEffectStatusView/$defs/PrivacyEffectId'
+        privacy_generation:
+          maximum: 9007199254740991
+          minimum: 0
+          title: Privacy Generation
+          type: integer
+        state:
+          $ref: '#/components/schemas/tuntun_core.api.operational_dtos.PrivacyEffectStatusView/$defs/PrivacyEffectState'
+        authority_revoked_at:
+          format: date-time
+          title: Authority Revoked At
+          type: string
+        stop_requested_at:
+          anyOf:
+          - format: date-time
+            type: string
+          - type: 'null'
+          default: null
+          title: Stop Requested At
+        acknowledged_at:
+          anyOf:
+          - format: date-time
+            type: string
+          - type: 'null'
+          default: null
+          title: Acknowledged At
+        physically_verified_at:
+          anyOf:
+          - format: date-time
+            type: string
+          - type: 'null'
+          default: null
+          title: Physically Verified At
+        deadline_at:
+          anyOf:
+          - format: date-time
+            type: string
+          - type: 'null'
+          default: null
+          title: Deadline At
+        controller:
+          $ref: '#/components/schemas/tuntun_core.api.operational_dtos.PrivacyEffectStatusView/$defs/DisplayText'
+        reason_code:
+          $ref: '#/components/schemas/tuntun_core.api.operational_dtos.PrivacyEffectStatusView/$defs/DisplayText'
+        safe_message_id:
+          $ref: '#/components/schemas/tuntun_core.api.operational_dtos.PrivacyEffectStatusView/$defs/DisplayText'
+      required:
+      - effect_id
+      - privacy_generation
+      - state
+      - authority_revoked_at
+      - controller
+      - reason_code
+      - safe_message_id
+      title: PrivacyEffectStatusView
+      type: object
     tuntun_core.api.operational_dtos.PrivacyView:
       $defs:
+        DisplayText:
+          maxLength: 256
+          minLength: 1
+          type: string
         PrivacyAcknowledgementComponent:
           enum:
           - reachy
@@ -20830,6 +20962,84 @@ components:
           - identity_buffers
           - admin_cache
           type: string
+        PrivacyEffectId:
+          enum:
+          - p1.conversation_capture
+          - p2.tuntun_home_dispatch
+          - p3.camera_outcomes
+          - p4.room_media_display
+          - p5.private_ai_desktop_robot
+          - p6.remote_plugin
+          - shared_display_projection
+          type: string
+        PrivacyEffectState:
+          enum:
+          - authority_revoked
+          - stop_requested
+          - acknowledged
+          - physically_verified
+          - unverified
+          type: string
+        PrivacyEffectStatusView:
+          additionalProperties: false
+          properties:
+            effect_id:
+              $ref: '#/components/schemas/tuntun_core.api.operational_dtos.PrivacyView/$defs/PrivacyEffectId'
+            privacy_generation:
+              maximum: 9007199254740991
+              minimum: 0
+              title: Privacy Generation
+              type: integer
+            state:
+              $ref: '#/components/schemas/tuntun_core.api.operational_dtos.PrivacyView/$defs/PrivacyEffectState'
+            authority_revoked_at:
+              format: date-time
+              title: Authority Revoked At
+              type: string
+            stop_requested_at:
+              anyOf:
+              - format: date-time
+                type: string
+              - type: 'null'
+              default: null
+              title: Stop Requested At
+            acknowledged_at:
+              anyOf:
+              - format: date-time
+                type: string
+              - type: 'null'
+              default: null
+              title: Acknowledged At
+            physically_verified_at:
+              anyOf:
+              - format: date-time
+                type: string
+              - type: 'null'
+              default: null
+              title: Physically Verified At
+            deadline_at:
+              anyOf:
+              - format: date-time
+                type: string
+              - type: 'null'
+              default: null
+              title: Deadline At
+            controller:
+              $ref: '#/components/schemas/tuntun_core.api.operational_dtos.PrivacyView/$defs/DisplayText'
+            reason_code:
+              $ref: '#/components/schemas/tuntun_core.api.operational_dtos.PrivacyView/$defs/DisplayText'
+            safe_message_id:
+              $ref: '#/components/schemas/tuntun_core.api.operational_dtos.PrivacyView/$defs/DisplayText'
+          required:
+          - effect_id
+          - privacy_generation
+          - state
+          - authority_revoked_at
+          - controller
+          - reason_code
+          - safe_message_id
+          title: PrivacyEffectStatusView
+          type: object
         PrivacyShieldState:
           enum:
           - inactive
@@ -20853,6 +21063,13 @@ components:
             $ref: '#/components/schemas/tuntun_core.api.operational_dtos.PrivacyView/$defs/PrivacyAcknowledgementComponent'
           maxItems: 9
           title: Missing Acknowledgements
+          type: array
+        privacy_effects:
+          default: []
+          items:
+            $ref: '#/components/schemas/tuntun_core.api.operational_dtos.PrivacyView/$defs/PrivacyEffectStatusView'
+          maxItems: 7
+          title: Privacy Effects
           type: array
         updated_at:
           format: date-time
@@ -21564,6 +21781,229 @@ components:
       - pricing_state
       - updated_at
       title: BudgetView
+      type: object
+    tuntun_core.api.owner_admin_dtos.OwnerConsoleCapabilitiesView:
+      $defs:
+        OwnerApiSurfacePath:
+          maxLength: 128
+          minLength: 7
+          pattern: ^/api/v1(?:/[A-Za-z0-9{}_-]+)+$
+          type: string
+      additionalProperties: false
+      properties:
+        access_mode:
+          enum:
+          - loopback
+          - lan_https
+          title: Access Mode
+          type: string
+        read_paths:
+          default: []
+          items:
+            $ref: '#/components/schemas/tuntun_core.api.owner_admin_dtos.OwnerConsoleCapabilitiesView/$defs/OwnerApiSurfacePath'
+          maxItems: 64
+          title: Read Paths
+          type: array
+        mutation_paths:
+          default: []
+          items:
+            $ref: '#/components/schemas/tuntun_core.api.owner_admin_dtos.OwnerConsoleCapabilitiesView/$defs/OwnerApiSurfacePath'
+          maxItems: 64
+          title: Mutation Paths
+          type: array
+        event_stream_paths:
+          default: []
+          items:
+            $ref: '#/components/schemas/tuntun_core.api.owner_admin_dtos.OwnerConsoleCapabilitiesView/$defs/OwnerApiSurfacePath'
+          maxItems: 16
+          title: Event Stream Paths
+          type: array
+        lan_https_available:
+          title: Lan Https Available
+          type: boolean
+        owner_search_available:
+          title: Owner Search Available
+          type: boolean
+        feature_manifest_available:
+          title: Feature Manifest Available
+          type: boolean
+        generated_at:
+          format: date-time
+          title: Generated At
+          type: string
+      required:
+      - access_mode
+      - lan_https_available
+      - owner_search_available
+      - feature_manifest_available
+      - generated_at
+      title: OwnerConsoleCapabilitiesView
+      type: object
+    tuntun_core.api.owner_admin_dtos.OwnerSearchFilter:
+      $defs:
+        OwnerSearchQuery:
+          maxLength: 64
+          minLength: 1
+          pattern: ^[^\x00-\x1f\x7f]+$
+          type: string
+      additionalProperties: false
+      properties:
+        query:
+          $ref: '#/components/schemas/tuntun_core.api.owner_admin_dtos.OwnerSearchFilter/$defs/OwnerSearchQuery'
+        limit:
+          default: 8
+          maximum: 20
+          minimum: 1
+          title: Limit
+          type: integer
+      required:
+      - query
+      title: OwnerSearchFilter
+      type: object
+    tuntun_core.api.owner_admin_dtos.OwnerSearchResultView:
+      $defs:
+        AdminDisplayText:
+          maxLength: 256
+          minLength: 1
+          pattern: ^[^\x00-\x1f\x7f]+$
+          type: string
+        AdminDisplayText512:
+          maxLength: 512
+          minLength: 1
+          pattern: ^[^\x00-\x1f\x7f]+$
+          type: string
+        OwnerConsoleRouteId:
+          enum:
+          - home
+          - family
+          - approvals
+          - people-identity
+          - memory
+          - ai-budget
+          - reachy-offline
+          - privacy
+          - privacy-access
+          - backups
+          - audit
+          - system
+          type: string
+        OwnerSearchResultId:
+          maxLength: 128
+          minLength: 8
+          pattern: ^[A-Za-z0-9_.:-]+$
+          type: string
+        OwnerSearchResultKind:
+          enum:
+          - owner_record
+          - device
+          - route
+          type: string
+      additionalProperties: false
+      properties:
+        result_id:
+          $ref: '#/components/schemas/tuntun_core.api.owner_admin_dtos.OwnerSearchResultView/$defs/OwnerSearchResultId'
+        kind:
+          $ref: '#/components/schemas/tuntun_core.api.owner_admin_dtos.OwnerSearchResultView/$defs/OwnerSearchResultKind'
+        label:
+          $ref: '#/components/schemas/tuntun_core.api.owner_admin_dtos.OwnerSearchResultView/$defs/AdminDisplayText'
+        target_route:
+          $ref: '#/components/schemas/tuntun_core.api.owner_admin_dtos.OwnerSearchResultView/$defs/OwnerConsoleRouteId'
+        description:
+          anyOf:
+          - $ref: '#/components/schemas/tuntun_core.api.owner_admin_dtos.OwnerSearchResultView/$defs/AdminDisplayText512'
+          - type: 'null'
+          default: null
+      required:
+      - result_id
+      - kind
+      - label
+      - target_route
+      title: OwnerSearchResultView
+      type: object
+    tuntun_core.api.owner_admin_dtos.OwnerSearchView:
+      $defs:
+        AdminDisplayText:
+          maxLength: 256
+          minLength: 1
+          pattern: ^[^\x00-\x1f\x7f]+$
+          type: string
+        AdminDisplayText512:
+          maxLength: 512
+          minLength: 1
+          pattern: ^[^\x00-\x1f\x7f]+$
+          type: string
+        OwnerConsoleRouteId:
+          enum:
+          - home
+          - family
+          - approvals
+          - people-identity
+          - memory
+          - ai-budget
+          - reachy-offline
+          - privacy
+          - privacy-access
+          - backups
+          - audit
+          - system
+          type: string
+        OwnerSearchQuery:
+          maxLength: 64
+          minLength: 1
+          pattern: ^[^\x00-\x1f\x7f]+$
+          type: string
+        OwnerSearchResultId:
+          maxLength: 128
+          minLength: 8
+          pattern: ^[A-Za-z0-9_.:-]+$
+          type: string
+        OwnerSearchResultKind:
+          enum:
+          - owner_record
+          - device
+          - route
+          type: string
+        OwnerSearchResultView:
+          additionalProperties: false
+          properties:
+            result_id:
+              $ref: '#/components/schemas/tuntun_core.api.owner_admin_dtos.OwnerSearchView/$defs/OwnerSearchResultId'
+            kind:
+              $ref: '#/components/schemas/tuntun_core.api.owner_admin_dtos.OwnerSearchView/$defs/OwnerSearchResultKind'
+            label:
+              $ref: '#/components/schemas/tuntun_core.api.owner_admin_dtos.OwnerSearchView/$defs/AdminDisplayText'
+            target_route:
+              $ref: '#/components/schemas/tuntun_core.api.owner_admin_dtos.OwnerSearchView/$defs/OwnerConsoleRouteId'
+            description:
+              anyOf:
+              - $ref: '#/components/schemas/tuntun_core.api.owner_admin_dtos.OwnerSearchView/$defs/AdminDisplayText512'
+              - type: 'null'
+              default: null
+          required:
+          - result_id
+          - kind
+          - label
+          - target_route
+          title: OwnerSearchResultView
+          type: object
+      additionalProperties: false
+      properties:
+        query:
+          $ref: '#/components/schemas/tuntun_core.api.owner_admin_dtos.OwnerSearchView/$defs/OwnerSearchQuery'
+        results:
+          default: []
+          items:
+            $ref: '#/components/schemas/tuntun_core.api.owner_admin_dtos.OwnerSearchView/$defs/OwnerSearchResultView'
+          maxItems: 20
+          title: Results
+          type: array
+        truncated:
+          title: Truncated
+          type: boolean
+      required:
+      - query
+      - truncated
+      title: OwnerSearchView
       type: object
     tuntun_core.api.owner_admin_dtos.ProviderHardLimitView:
       additionalProperties: false

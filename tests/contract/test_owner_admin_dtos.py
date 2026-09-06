@@ -108,6 +108,8 @@ PROVIDER_RESPONSE_ONLY_FIELDS = frozenset(
 TARGET_OWNER_ADMIN_ROWS = (
     ("GET", "/api/v1/overview", "Empty", "OverviewView"),
     ("GET", "/api/v1/status/events", "Empty", "text/event-stream StatusEventView"),
+    ("GET", "/api/v1/capabilities", "Empty", "OwnerConsoleCapabilitiesView"),
+    ("GET", "/api/v1/search", "OwnerSearchFilter", "OwnerSearchView"),
     ("GET", "/api/v1/approvals", "ApprovalFilter", "ApprovalListView"),
     (
         "POST",
@@ -270,6 +272,9 @@ def test_owner_admin_dtos_cover_exact_route_contract_names_without_duplicates() 
     expected_names = (
         "OverviewView",
         "StatusEventView",
+        "OwnerConsoleCapabilitiesView",
+        "OwnerSearchFilter",
+        "OwnerSearchView",
         "ApprovalFilter",
         "ApprovalListView",
         "ApprovalDecisionRequest",
@@ -312,6 +317,61 @@ def test_owner_admin_dtos_cover_exact_route_contract_names_without_duplicates() 
         admin_dtos.StatusEventView,
         admin_dtos.BudgetPatchRequest,
     ) == admin_dtos.OWNER_ADMIN_SHARED_ROUTE_DTO_MODELS
+
+
+def test_owner_admin_capabilities_and_search_contracts_are_bound_to_routes() -> None:
+    admin_dtos = _admin_dtos()
+    rows = _route_rows()
+    assert (
+        "GET",
+        "/api/v1/capabilities",
+        "Empty",
+        "OwnerConsoleCapabilitiesView",
+    ) in rows
+    assert ("GET", "/api/v1/search", "OwnerSearchFilter", "OwnerSearchView") in rows
+
+    capabilities = admin_dtos.OwnerConsoleCapabilitiesView(
+        access_mode="loopback",
+        read_paths=(
+            "/api/v1/capabilities",
+            "/api/v1/overview",
+            "/api/v1/search",
+        ),
+        mutation_paths=(),
+        event_stream_paths=(),
+        lan_https_available=False,
+        owner_search_available=True,
+        feature_manifest_available=False,
+        generated_at=_now(),
+    )
+    assert capabilities.mutation_paths == ()
+    assert capabilities.event_stream_paths == ()
+    assert capabilities.owner_search_available is True
+
+    search = admin_dtos.OwnerSearchView(
+        query="Adult",
+        results=(
+            {
+                "result_id": "owner_record:profile:adult",
+                "kind": "owner_record",
+                "label": "Adult profile",
+                "target_route": "people-identity",
+                "description": "Profile record",
+            },
+            {
+                "result_id": "device:camera:front",
+                "kind": "device",
+                "label": "Front camera",
+                "target_route": "privacy-access",
+                "description": "Recorder status",
+            },
+        ),
+        truncated=False,
+    )
+    assert tuple(result.kind for result in search.results) == ("owner_record", "device")
+
+    with pytest.raises(ValidationError):
+        admin_dtos.OwnerSearchFilter(query="x" * 65, limit=8)
 
 
 def test_owner_admin_public_dtos_are_strict_frozen_extra_forbid() -> None:

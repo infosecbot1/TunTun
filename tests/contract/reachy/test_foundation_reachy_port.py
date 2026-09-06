@@ -120,6 +120,9 @@ class MutableRawEd25519PrivateKey(Ed25519PrivateKey):
     def __copy__(self) -> Ed25519PrivateKey:
         return self
 
+    def __deepcopy__(self, memo: dict[int, object]) -> Ed25519PrivateKey:
+        return self
+
 
 class InboundKeyResolver:
     def __init__(self, inbound: KeyBundle) -> None:

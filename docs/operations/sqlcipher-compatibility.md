@@ -36,6 +36,13 @@ Locked dependency evidence:
 - Probe mode: owner-only database file (`0o600`)
 - SQLite open flags: `17104898`
 
+This captured SQLCipher probe predates the Phase 1 WebAuthn integration and remains evidence
+only for that exact historical lock. The current WebAuthn runtime requires
+`webauthn==3.0.0` and `cryptography>=49,<50`. The current lock contains a macOS arm64
+cryptography wheel and a source distribution, but no macOS x86_64 or universal2 wheel.
+The Intel Mac release therefore remains blocked until the source-built x86_64 artifact and
+the complete SQLCipher/WebAuthn runtime are built and exercised on the target Intel Mac.
+
 The probe result intentionally contains no key, account name, username, database path,
 hardware serial, or other host identifier. The committed tests use only a synthetic key.
 
