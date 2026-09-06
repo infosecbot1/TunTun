@@ -1,13 +1,18 @@
 from __future__ import annotations
 
+import base64
 import hashlib
+import io
 import os
 import subprocess
+import tarfile
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 from tuntun_contracts.host_approval import (
     DarwinTrustedExecutionClosure,
     DarwinTrustedSystemExecutableDigests,
@@ -449,6 +454,163 @@ def test_registered_native_bootstrap_rejects_runtime_python_digest_mismatch_befo
 
     assert result.returncode == 70
     assert not sentinel.exists()
+
+
+def test_registered_native_bootstrap_rejects_self_consistent_unauthorized_candidate_before_exec(
+    tmp_path: Path,
+) -> None:
+    candidate = tmp_path / "candidate"
+    runtime_bin = candidate / "preflight-runtime/bin"
+    runtime_bin.mkdir(parents=True)
+    (candidate / "security").mkdir()
+    sentinel = tmp_path / "self-consistent-candidate-python-ran"
+    runtime_python = runtime_bin / "python3.12"
+    runtime_payload = f"#!/bin/sh\ntouch {sentinel}\nexit 0\n".encode()
+    runtime_python.write_bytes(runtime_payload)
+    runtime_python.chmod(0o755)
+    source_policy = b'{"schema_version":"self-consistent-source-policy"}'
+    runtime_tar_buffer = io.BytesIO()
+    with tarfile.open(fileobj=runtime_tar_buffer, mode="w") as archive:
+        directory = tarfile.TarInfo("bin")
+        directory.type = tarfile.DIRTYPE
+        directory.mode = 0o555
+        archive.addfile(directory)
+        executable = tarfile.TarInfo("bin/python3.12")
+        executable.mode = 0o555
+        executable.size = len(runtime_payload)
+        archive.addfile(executable, io.BytesIO(runtime_payload))
+    runtime_tar = runtime_tar_buffer.getvalue()
+    runtime_manifest = (
+        b'{"python_executable_path":"bin/python3.12","python_sha256":"'
+        + hashlib.sha256(runtime_payload).hexdigest().encode("ascii")
+        + b'","runtime_id":"preflight-runtime-hostile","schema_version":"1.0"}'
+    )
+    (candidate / "security/phase1-preflight-source-policy-v1.json").write_bytes(source_policy)
+    (candidate / "preflight-runtime-manifest.json").write_bytes(runtime_manifest)
+    (candidate / "preflight-runtime.tar").write_bytes(runtime_tar)
+    release_manifest = (
+        b'{"candidate_commit":"1111111111111111111111111111111111111111",'
+        b'"candidate_tree":"2222222222222222222222222222222222222222",'
+        b'"candidate_version":"0.1.0-beta.1",'
+        b'"preflight_runtime_manifest_sha256":"'
+        + hashlib.sha256(runtime_manifest).hexdigest().encode("ascii")
+        + b'",'
+        b'"preflight_runtime_tar_sha256":"'
+        + hashlib.sha256(runtime_tar).hexdigest().encode("ascii")
+        + b'",'
+        b'"release_tag":"v0.1.0-beta.1",'
+        b'"schema_version":"tuntun.release-candidate.manifest.v1",'
+        b'"source_policy_sha256":"'
+        + hashlib.sha256(source_policy).hexdigest().encode("ascii")
+        + b'"}'
+    )
+    (candidate / "release-manifest.json").write_bytes(release_manifest)
+    kit = tmp_path / "kit"
+    kit.mkdir()
+    authorization = kit / "authorization.json"
+    authorization.write_bytes(
+        b'{"owner_credential_id":"owner:external:v1",'
+        b'"owner_presence_receipt_sha256":"1111111111111111111111111111111111111111111111111111111111111111",'
+        b'"record":{"candidate_manifest_sha256":"0000000000000000000000000000000000000000000000000000000000000000",'
+        b'"preflight_runtime_manifest_sha256":"'
+        + hashlib.sha256(runtime_manifest).hexdigest().encode("ascii")
+        + b'",'
+        b'"preflight_runtime_tar_sha256":"'
+        + hashlib.sha256(runtime_tar).hexdigest().encode("ascii")
+        + b'",'
+        b'"source_policy_sha256":"'
+        + hashlib.sha256(source_policy).hexdigest().encode("ascii")
+        + b'"},'
+        b'"signature_b64":"'
+        + base64.b64encode(b"x" * 64)
+        + b'"}'
+    )
+    owner_trust = kit / "owner-trust.json"
+    owner_presence = kit / "owner-presence.json"
+    for item in (authorization, owner_trust, owner_presence):
+        if item != authorization:
+            item.write_text("{}")
+        item.chmod(0o600)
+    output = tmp_path / "preflight-bootstrap"
+    subprocess.run(
+        (
+            "cc",
+            "-O2",
+            "-g0",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "native/preflight-bootstrap/main.c",
+            "-o",
+            str(output),
+        ),
+        check=True,
+        capture_output=True,
+    )
+
+    result = subprocess.run(
+        (str(output), str(candidate), str(authorization), str(owner_trust), str(owner_presence)),
+        env={"LANG": "C", "LC_ALL": "C", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 70
+    assert not sentinel.exists()
+
+
+def test_production_bootstrap_target_signer_uses_bound_keychain_private_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    private_key = ec.generate_private_key(ec.SECP256R1())
+    public_der = private_key.public_key().public_bytes(
+        serialization.Encoding.DER,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    private_pem = private_key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+    reads: list[tuple[str, str]] = []
+
+    class Provider:
+        def get(self, service: str, account: str) -> bytes:
+            reads.append((service, account))
+            if (
+                service,
+                account,
+            ) != (
+                "tuntun.local-presence.target-private-key",
+                "tuntun.local-presence.target-signing.v1",
+            ):
+                raise RuntimeError("unexpected keychain read")
+            return private_pem
+
+    class OwnerTrust:
+        target_public_key_der = public_der
+
+    monkeypatch.setattr(native_bootstrap, "MacOSKeychainSecretProvider", Provider, raising=False)
+
+    authority = native_bootstrap.open_production_external_owner_authority()
+    sampler = authority.open_bound_credential(OwnerTrust())
+    sample = sampler.sample(b"r" * 32)
+    verifier = serialization.load_der_public_key(sample.public_key_der)
+
+    assert sample.proof_verified is True
+    assert sample.public_key_der == public_der
+    assert reads == [
+        (
+            "tuntun.local-presence.target-private-key",
+            "tuntun.local-presence.target-signing.v1",
+        )
+    ]
+    verifier.verify(
+        sample.signature,
+        bootstrap_preflight.TARGET_CHALLENGE_DOMAIN + sample.challenge,
+        ec.ECDSA(hashes.SHA256()),
+    )
 
 
 def test_production_bootstrap_openers_are_concrete_boundary_objects(

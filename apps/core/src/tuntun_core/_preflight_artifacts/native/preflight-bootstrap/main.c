@@ -10,8 +10,10 @@
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #ifndef O_CLOEXEC
@@ -31,6 +33,8 @@
 #define TUNTUN_SOURCE_POLICY_PATH "security/phase1-preflight-source-policy-v1.json"
 #define TUNTUN_RUNTIME_MANIFEST_PATH "preflight-runtime-manifest.json"
 #define TUNTUN_RUNTIME_TAR_PATH "preflight-runtime.tar"
+#define TUNTUN_RUNTIME_PYTHON_MANIFEST_PATH "bin/python3.12"
+#define TUNTUN_MAX_RUNTIME_ID_BYTES 96
 
 typedef struct {
     uint8_t data[64];
@@ -269,6 +273,64 @@ static int tuntun_extract_digest(const char *json, const char *field, char diges
     return start[64] == '"' && tuntun_is_hex_digest(digest);
 }
 
+static int tuntun_extract_runtime_id(const char *json, char runtime_id[TUNTUN_MAX_RUNTIME_ID_BYTES]) {
+    const char *pattern = "\"runtime_id\":\"";
+    const char *start = strstr(json, pattern);
+    size_t length = 0;
+    if (start == NULL) {
+        return 0;
+    }
+    start += strlen(pattern);
+    while (start[length] != '\0' && start[length] != '"') {
+        char character = start[length];
+        if (
+            !((character >= 'a' && character <= 'z') ||
+              (character >= '0' && character <= '9') ||
+              character == '_' ||
+              character == '-')
+        ) {
+            return 0;
+        }
+        length++;
+        if (length >= TUNTUN_MAX_RUNTIME_ID_BYTES) {
+            return 0;
+        }
+    }
+    if (start[length] != '"' || length < strlen("preflight-runtime-")) {
+        return 0;
+    }
+    if (memcmp(start, "preflight-runtime-", strlen("preflight-runtime-")) != 0) {
+        return 0;
+    }
+    memcpy(runtime_id, start, length);
+    runtime_id[length] = '\0';
+    return 1;
+}
+
+static int tuntun_has_canonical_signature_field(const char *json) {
+    const char *pattern = "\"signature_b64\":\"";
+    const char *start = strstr(json, pattern);
+    size_t index;
+    if (start == NULL) {
+        return 0;
+    }
+    start += strlen(pattern);
+    for (index = 0; index < 88; index++) {
+        char character = start[index];
+        int base64_character =
+            (character >= 'A' && character <= 'Z') ||
+            (character >= 'a' && character <= 'z') ||
+            (character >= '0' && character <= '9') ||
+            character == '+' ||
+            character == '/' ||
+            character == '=';
+        if (!base64_character) {
+            return 0;
+        }
+    }
+    return start[86] == '=' && start[87] == '=' && start[88] == '"';
+}
+
 static int tuntun_sha256_fd_hex(int fd, char digest_hex[65]) {
     tuntun_sha256_ctx ctx;
     uint8_t hash[32];
@@ -313,6 +375,29 @@ static int tuntun_fd_digest_matches(int fd, const char *expected_digest) {
     return memcmp(actual, expected_digest, 65) == 0;
 }
 
+static int tuntun_owner_kit_file_fd_valid(int fd, off_t max_bytes) {
+    struct stat metadata;
+    if (fstat(fd, &metadata) == -1) {
+        return 0;
+    }
+    if (!S_ISREG(metadata.st_mode)) {
+        return 0;
+    }
+    if (metadata.st_nlink != 1) {
+        return 0;
+    }
+    if (metadata.st_uid != geteuid()) {
+        return 0;
+    }
+    if ((metadata.st_mode & 0777) != 0600) {
+        return 0;
+    }
+    if (metadata.st_size < 0 || metadata.st_size > max_bytes) {
+        return 0;
+    }
+    return 1;
+}
+
 static int tuntun_open_regular_file(const char *path, off_t max_bytes, int require_executable) {
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd == -1) {
@@ -322,6 +407,19 @@ static int tuntun_open_regular_file(const char *path, off_t max_bytes, int requi
         !tuntun_regular_file_fd_valid(fd, max_bytes, require_executable) ||
         tuntun_clear_cloexec(fd) == -1
     ) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int tuntun_open_owner_kit_file(const char *path) {
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd == -1) {
+        return -1;
+    }
+    if (!tuntun_owner_kit_file_fd_valid(fd, TUNTUN_MAX_BOOTSTRAP_FILE_BYTES) ||
+        tuntun_clear_cloexec(fd) == -1) {
         close(fd);
         return -1;
     }
@@ -353,6 +451,58 @@ static int tuntun_open_regular_file_at(
         return -1;
     }
     return fd;
+}
+
+static int tuntun_verify_owner_authorization_bindings(
+    int authorization_fd,
+    const char *candidate_manifest_digest,
+    const char *source_policy_digest,
+    const char *runtime_manifest_digest,
+    const char *runtime_tar_digest
+) {
+    char authorization_json[TUNTUN_MAX_BOOTSTRAP_FILE_BYTES + 1];
+    char authorized_candidate_manifest_digest[65];
+    char authorized_source_policy_digest[65];
+    char authorized_runtime_manifest_digest[65];
+    char authorized_runtime_tar_digest[65];
+
+    if (
+        !tuntun_read_fd_bounded(
+            authorization_fd,
+            authorization_json,
+            sizeof(authorization_json),
+            TUNTUN_MAX_BOOTSTRAP_FILE_BYTES
+        ) ||
+        !strstr(authorization_json, "\"purpose\":\"phase1.household-core.bootstrap.v1\"") ||
+        !strstr(authorization_json, "\"owner_credential_id\":\"owner:external:v") ||
+        !tuntun_has_canonical_signature_field(authorization_json) ||
+        !tuntun_extract_digest(
+            authorization_json,
+            "candidate_manifest_sha256",
+            authorized_candidate_manifest_digest
+        ) ||
+        !tuntun_extract_digest(
+            authorization_json,
+            "source_policy_sha256",
+            authorized_source_policy_digest
+        ) ||
+        !tuntun_extract_digest(
+            authorization_json,
+            "preflight_runtime_manifest_sha256",
+            authorized_runtime_manifest_digest
+        ) ||
+        !tuntun_extract_digest(
+            authorization_json,
+            "preflight_runtime_tar_sha256",
+            authorized_runtime_tar_digest
+        )
+    ) {
+        return 0;
+    }
+    return memcmp(authorized_candidate_manifest_digest, candidate_manifest_digest, 65) == 0 &&
+           memcmp(authorized_source_policy_digest, source_policy_digest, 65) == 0 &&
+           memcmp(authorized_runtime_manifest_digest, runtime_manifest_digest, 65) == 0 &&
+           memcmp(authorized_runtime_tar_digest, runtime_tar_digest, 65) == 0;
 }
 
 static int tuntun_path_matches_fd(int fd, const char *path) {
@@ -402,19 +552,23 @@ static int tuntun_open_manifest_at(int candidate_fd) {
 static int tuntun_verify_candidate_artifacts(
     int candidate_fd,
     int manifest_fd,
-    char runtime_python_digest[65]
+    char candidate_manifest_digest[65],
+    char source_policy_digest[65],
+    char runtime_manifest_digest[65],
+    char runtime_tar_digest[65],
+    char runtime_python_digest[65],
+    char runtime_id[TUNTUN_MAX_RUNTIME_ID_BYTES],
+    int *runtime_tar_fd_out
 ) {
     char manifest_json[TUNTUN_MAX_BOOTSTRAP_FILE_BYTES + 1];
     char runtime_manifest_json[TUNTUN_MAX_RUNTIME_MANIFEST_BYTES + 1];
-    char source_policy_digest[65];
-    char runtime_manifest_digest[65];
-    char runtime_tar_digest[65];
     int source_policy_fd = -1;
     int runtime_manifest_fd = -1;
     int runtime_tar_fd = -1;
     int ok = 0;
 
     if (
+        !tuntun_sha256_fd_hex(manifest_fd, candidate_manifest_digest) ||
         !tuntun_read_fd_bounded(
             manifest_fd,
             manifest_json,
@@ -465,7 +619,16 @@ static int tuntun_verify_candidate_artifacts(
              sizeof(runtime_manifest_json),
              TUNTUN_MAX_RUNTIME_MANIFEST_BYTES
          ) &&
-         tuntun_extract_digest(runtime_manifest_json, "python_sha256", runtime_python_digest);
+         tuntun_extract_digest(runtime_manifest_json, "python_sha256", runtime_python_digest) &&
+         strstr(
+             runtime_manifest_json,
+             "\"python_executable_path\":\"" TUNTUN_RUNTIME_PYTHON_MANIFEST_PATH "\""
+         ) &&
+         tuntun_extract_runtime_id(runtime_manifest_json, runtime_id);
+    if (ok) {
+        *runtime_tar_fd_out = runtime_tar_fd;
+        runtime_tar_fd = -1;
+    }
     tuntun_close_if_open(&source_policy_fd);
     tuntun_close_if_open(&runtime_manifest_fd);
     tuntun_close_if_open(&runtime_tar_fd);
@@ -477,19 +640,179 @@ static int tuntun_fd_string(int fd, char *buffer, size_t length) {
     return written > 0 && (size_t)written < length;
 }
 
+static int tuntun_fsync_directory_path(const char *path) {
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd == -1) {
+        return 0;
+    }
+    int ok = fsync(fd) == 0;
+    close(fd);
+    return ok;
+}
+
+static int tuntun_wait_success(pid_t pid) {
+    int status = 0;
+    if (pid <= 0) {
+        return 0;
+    }
+    while (waitpid(pid, &status, 0) == -1) {
+        if (errno != EINTR) {
+            return 0;
+        }
+    }
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static int tuntun_verify_root_owned_nonwritable_path(
+    const char *path,
+    int require_directory,
+    int require_executable,
+    const char *digest
+) {
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat metadata;
+    struct stat named;
+    int ok = 0;
+    if (fd == -1) {
+        return 0;
+    }
+    if (fstat(fd, &metadata) == -1 || lstat(path, &named) == -1) {
+        close(fd);
+        return 0;
+    }
+    ok =
+        metadata.st_dev == named.st_dev &&
+        metadata.st_ino == named.st_ino &&
+        metadata.st_uid == 0 &&
+        (metadata.st_mode & 0222) == 0;
+    if (require_directory) {
+        ok = ok && S_ISDIR(metadata.st_mode);
+    } else {
+        ok = ok &&
+             S_ISREG(metadata.st_mode) &&
+             (!require_executable || (metadata.st_mode & 0111) != 0) &&
+             tuntun_fd_digest_matches(fd, digest);
+    }
+    if (require_directory) {
+        ok = ok && fsync(fd) == 0;
+    }
+    close(fd);
+    return ok;
+}
+
+static int tuntun_materialize_runtime_tar(
+    int runtime_tar_fd,
+    const char *runtime_id,
+    const char *runtime_python_digest,
+    char runtime_python_path[4096]
+) {
+    char parent_template[] = "/tmp/tuntun-preflight-runtime.XXXXXX";
+    char root_path[4096];
+    char bin_path[4096];
+    char fd_path[64];
+    char *parent_path;
+    pid_t child;
+    char *const closed_env[] = {
+        "LANG=C",
+        "LC_ALL=C",
+        "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
+        NULL,
+    };
+
+    if (geteuid() != 0) {
+        return 0;
+    }
+    parent_path = mkdtemp(parent_template);
+    if (parent_path == NULL) {
+        return 0;
+    }
+    if (
+        snprintf(root_path, sizeof(root_path), "%s/%s", parent_path, runtime_id) <= 0 ||
+        snprintf(root_path, sizeof(root_path), "%s/%s", parent_path, runtime_id) >=
+            (int)sizeof(root_path) ||
+        snprintf(bin_path, sizeof(bin_path), "%s/bin", root_path) <= 0 ||
+        snprintf(bin_path, sizeof(bin_path), "%s/bin", root_path) >= (int)sizeof(bin_path) ||
+        snprintf(
+            runtime_python_path,
+            4096,
+            "%s/%s",
+            root_path,
+            TUNTUN_RUNTIME_PYTHON_MANIFEST_PATH
+        ) <= 0 ||
+        snprintf(
+            runtime_python_path,
+            4096,
+            "%s/%s",
+            root_path,
+            TUNTUN_RUNTIME_PYTHON_MANIFEST_PATH
+        ) >= 4096 ||
+        mkdir(root_path, 0700) == -1 ||
+        chown(parent_path, 0, 0) == -1 ||
+        chown(root_path, 0, 0) == -1 ||
+        snprintf(fd_path, sizeof(fd_path), "/dev/fd/%d", runtime_tar_fd) <= 0 ||
+        snprintf(fd_path, sizeof(fd_path), "/dev/fd/%d", runtime_tar_fd) >= (int)sizeof(fd_path) ||
+        tuntun_clear_cloexec(runtime_tar_fd) == -1
+    ) {
+        return 0;
+    }
+
+    child = fork();
+    if (child == 0) {
+        char *const tar_argv[] = {
+            "tar",
+            "-xf",
+            fd_path,
+            "-C",
+            root_path,
+            NULL,
+        };
+        execve("/usr/bin/tar", tar_argv, closed_env);
+        _exit(127);
+    }
+    if (!tuntun_wait_success(child)) {
+        return 0;
+    }
+    if (
+        chown(bin_path, 0, 0) == -1 ||
+        chmod(bin_path, 0555) == -1 ||
+        chown(runtime_python_path, 0, 0) == -1 ||
+        chmod(runtime_python_path, 0555) == -1 ||
+        chown(root_path, 0, 0) == -1 ||
+        chmod(root_path, 0555) == -1 ||
+        chmod(parent_path, 0555) == -1
+    ) {
+        return 0;
+    }
+    return tuntun_verify_root_owned_nonwritable_path(bin_path, 1, 0, "0") &&
+           tuntun_verify_root_owned_nonwritable_path(
+               runtime_python_path,
+               0,
+               1,
+               runtime_python_digest
+           ) &&
+           tuntun_verify_root_owned_nonwritable_path(root_path, 1, 0, "0") &&
+           tuntun_fsync_directory_path(parent_path);
+}
+
 int main(int argc, char **argv) {
     int candidate_fd = -1;
     int manifest_fd = -1;
     int authorization_fd = -1;
     int owner_trust_fd = -1;
     int owner_presence_fd = -1;
+    int runtime_tar_fd = -1;
     int runtime_python_fd = -1;
     char candidate_fd_arg[32];
     char manifest_fd_arg[32];
     char authorization_fd_arg[32];
     char owner_trust_fd_arg[32];
     char owner_presence_fd_arg[32];
+    char candidate_manifest_digest[65];
+    char source_policy_digest[65];
+    char runtime_manifest_digest[65];
+    char runtime_tar_digest[65];
     char runtime_python_digest[65];
+    char runtime_id[TUNTUN_MAX_RUNTIME_ID_BYTES];
     char runtime_python_path[4096];
     char *python_argv[28];
     char *const closed_env[] = {
@@ -513,9 +836,9 @@ int main(int argc, char **argv) {
 
     candidate_fd = tuntun_open_candidate_dir(argv[1]);
     manifest_fd = candidate_fd < 0 ? -1 : tuntun_open_manifest_at(candidate_fd);
-    authorization_fd = tuntun_open_regular_file(argv[2], TUNTUN_MAX_BOOTSTRAP_FILE_BYTES, 0);
-    owner_trust_fd = tuntun_open_regular_file(argv[3], TUNTUN_MAX_BOOTSTRAP_FILE_BYTES, 0);
-    owner_presence_fd = tuntun_open_regular_file(argv[4], TUNTUN_MAX_BOOTSTRAP_FILE_BYTES, 0);
+    authorization_fd = tuntun_open_owner_kit_file(argv[2]);
+    owner_trust_fd = tuntun_open_owner_kit_file(argv[3]);
+    owner_presence_fd = tuntun_open_owner_kit_file(argv[4]);
     if (
         candidate_fd < 0 ||
         manifest_fd < 0 ||
@@ -526,13 +849,37 @@ int main(int argc, char **argv) {
         fputs("trusted bootstrap unavailable\n", stderr);
         return 70;
     }
-    if (!tuntun_verify_candidate_artifacts(candidate_fd, manifest_fd, runtime_python_digest)) {
+    if (
+        !tuntun_verify_candidate_artifacts(
+            candidate_fd,
+            manifest_fd,
+            candidate_manifest_digest,
+            source_policy_digest,
+            runtime_manifest_digest,
+            runtime_tar_digest,
+            runtime_python_digest,
+            runtime_id,
+            &runtime_tar_fd
+        ) ||
+        !tuntun_verify_owner_authorization_bindings(
+            authorization_fd,
+            candidate_manifest_digest,
+            source_policy_digest,
+            runtime_manifest_digest,
+            runtime_tar_digest
+        ) ||
+        !tuntun_materialize_runtime_tar(
+            runtime_tar_fd,
+            runtime_id,
+            runtime_python_digest,
+            runtime_python_path
+        )
+    ) {
         fputs("trusted bootstrap unavailable\n", stderr);
         return 70;
     }
-    runtime_python_fd = tuntun_open_regular_file_at(
-        candidate_fd,
-        TUNTUN_RUNTIME_PYTHON_PATH,
+    runtime_python_fd = tuntun_open_regular_file(
+        runtime_python_path,
         TUNTUN_MAX_RUNTIME_EXECUTABLE_BYTES,
         1
     );
@@ -551,17 +898,6 @@ int main(int argc, char **argv) {
         !tuntun_fd_string(owner_trust_fd, owner_trust_fd_arg, sizeof(owner_trust_fd_arg)) ||
         !tuntun_fd_string(owner_presence_fd, owner_presence_fd_arg, sizeof(owner_presence_fd_arg))
     ) {
-        fputs("trusted bootstrap unavailable\n", stderr);
-        return 70;
-    }
-    int runtime_path_length = snprintf(
-        runtime_python_path,
-        sizeof(runtime_python_path),
-        "%s/%s",
-        argv[1],
-        TUNTUN_RUNTIME_PYTHON_PATH
-    );
-    if (runtime_path_length <= 0 || (size_t)runtime_path_length >= sizeof(runtime_python_path)) {
         fputs("trusted bootstrap unavailable\n", stderr);
         return 70;
     }

@@ -11,8 +11,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 from tuntun_contracts.base import canonical_mapping_bytes, parse_bounded_json_value
 
+from tuntun_core.adapters.keychain.macos import MacOSKeychainSecretProvider
 from tuntun_core.deploy.host_approval import (
     read_owner_only_fd_bounded,
     read_owner_only_nofollow_bounded,
@@ -28,6 +31,8 @@ RELEASE_CANDIDATE_VERSION = "0.1.0-beta.1"
 RELEASE_TAG = "v0.1.0-beta.1"
 _ACTIVE_CONTEXTS: list[NativeBootstrapContext] = []
 _CLOSED_BOOTSTRAP_ENV = {"LANG": "C", "LC_ALL": "C", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
+_TARGET_KEY_PRIVATE_SERVICE = "tuntun.local-presence.target-private-key"
+_TARGET_KEY_ID = "tuntun.local-presence.target-signing.v1"
 _CLEAN_BOOTSTRAP_COMMANDS = {
     "uname": "/usr/bin/uname",
     "fdesetup": "/usr/bin/fdesetup",
@@ -481,8 +486,9 @@ class _ProductionCleanBootstrapRunner:
 
 
 class _ProductionExternalTargetSigner:
-    def __init__(self, owner_trust: object) -> None:
+    def __init__(self, owner_trust: object, provider: object | None = None) -> None:
         self._owner_trust = owner_trust
+        self._provider = provider
 
     def public_key_der(self) -> bytes:
         public_key = getattr(self._owner_trust, "target_public_key_der", None)
@@ -490,8 +496,45 @@ class _ProductionExternalTargetSigner:
             raise RuntimeError("trusted bootstrap unavailable")
         return public_key
 
-    def sign(self, _payload: bytes) -> bytes:
-        raise RuntimeError("trusted bootstrap unavailable")
+    def _provider_get(self, service: str, account: str) -> bytes:
+        provider = self._provider if self._provider is not None else MacOSKeychainSecretProvider()
+        getter = getattr(provider, "get", None)
+        if not callable(getter):
+            raise RuntimeError("trusted bootstrap unavailable")
+        value = getter(service, account)
+        if type(value) is not bytes:
+            raise RuntimeError("trusted bootstrap unavailable")
+        return value
+
+    @staticmethod
+    def _load_private_key(raw: bytes) -> ec.EllipticCurvePrivateKey:
+        try:
+            private = serialization.load_pem_private_key(raw, password=None)
+        except ValueError:
+            private = serialization.load_der_private_key(raw, password=None)
+        if not isinstance(private, ec.EllipticCurvePrivateKey) or not isinstance(
+            private.curve,
+            ec.SECP256R1,
+        ):
+            raise RuntimeError("trusted bootstrap unavailable")
+        return private
+
+    def sign(self, payload: bytes) -> bytes:
+        if type(payload) is not bytes:
+            raise RuntimeError("trusted bootstrap unavailable")
+        try:
+            private = self._load_private_key(
+                self._provider_get(_TARGET_KEY_PRIVATE_SERVICE, _TARGET_KEY_ID)
+            )
+            public_der = private.public_key().public_bytes(
+                serialization.Encoding.DER,
+                serialization.PublicFormat.SubjectPublicKeyInfo,
+            )
+            if public_der != self.public_key_der():
+                raise RuntimeError
+            return private.sign(payload, ec.ECDSA(hashes.SHA256()))
+        except Exception:
+            raise RuntimeError("trusted bootstrap unavailable") from None
 
 
 class _ProductionExternalOwnerAuthority:

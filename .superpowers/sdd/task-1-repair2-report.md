@@ -335,3 +335,175 @@ Status: incomplete/not passing. I reran with the script's internal git timeout r
 - The native bootstrap now performs descriptor/digest gates before `execve`, including runtime Python digest verification. It still does not natively extract the runtime tar into a root-owned external runtime before Python starts; root-owned runtime materialization is implemented in Python and fail-closed for production non-root callers. If the strict interpretation requires tar extraction/materialization itself to occur fully in native code before any runtime Python process, that remains a design gap.
 - The production external owner authority is no longer an opener stub, but signing still fails closed without a real hardware-backed owner-trust signer adapter in this codebase.
 - The repo private-data verifier remains incomplete because `scripts/verify_private_data.py .` reports `git-inventory-timeout` in this worktree, and longer/scoped attempts hung inside the verifier's source/git identity capture.
+
+## 0329388 final-review follow-up repair
+
+Fresh review file: `.superpowers/sdd/task-1-final-review-0329388.md`
+
+Reviewed P0 findings:
+
+- The native launcher still trusted digest values read from the candidate-owned `release-manifest.json` and executed candidate-path Python before any owner-bound trust check or root-owned materialized runtime existed.
+- `_ProductionExternalTargetSigner.sign()` unconditionally raised `trusted bootstrap unavailable`, so the registered production clean-bootstrap path could not produce a target-held P-256 proof.
+
+### Follow-up RED 1: self-consistent candidate manifest cannot authorize candidate Python
+
+Command:
+
+```console
+UV_CACHE_DIR=/private/tmp/tuntun-task1-finalrepair-uv-cache /opt/homebrew/bin/uv run pytest tests/unit/deploy/test_native_bootstrap.py::test_registered_native_bootstrap_rejects_self_consistent_candidate_without_owner_authorization_before_exec -q
+```
+
+Observed RED output:
+
+```console
+F                                                                        [100%]
+=================================== FAILURES ===================================
+_ test_registered_native_bootstrap_rejects_self_consistent_candidate_without_owner_authorization_before_exec _
+>       assert result.returncode == 70
+E       AssertionError: assert 0 == 70
+E        +  where 0 = CompletedProcess(..., returncode=0, stdout='', stderr='').returncode
+=========================== short test summary info ============================
+FAILED tests/unit/deploy/test_native_bootstrap.py::test_registered_native_bootstrap_rejects_self_consistent_candidate_without_owner_authorization_before_exec
+1 failed, 1 warning in 5.58s
+```
+
+The RED candidate had internally consistent source-policy, runtime-manifest, runtime-tar, and runtime-Python digests. Its owner authorization deliberately did not bind the actual candidate manifest digest. Before the fix, the sentinel shell script at `candidate/preflight-runtime/bin/python3.12` ran.
+
+### Follow-up RED 2: production target signer must produce a real bound proof
+
+Command:
+
+```console
+UV_CACHE_DIR=/private/tmp/tuntun-task1-finalrepair-uv-cache /opt/homebrew/bin/uv run pytest tests/unit/deploy/test_native_bootstrap.py::test_production_bootstrap_target_signer_uses_bound_keychain_private_key -q
+```
+
+Observed RED output:
+
+```console
+F                                                                        [100%]
+=================================== FAILURES ===================================
+___ test_production_bootstrap_target_signer_uses_bound_keychain_private_key ____
+>       sample = sampler.sample(b"r" * 32)
+E       RuntimeError: trusted bootstrap unavailable
+=========================== short test summary info ============================
+FAILED tests/unit/deploy/test_native_bootstrap.py::test_production_bootstrap_target_signer_uses_bound_keychain_private_key
+1 failed, 1 warning in 0.88s
+```
+
+### Follow-up production changes
+
+- `native/preflight-bootstrap/main.c`
+  - Added native owner-kit file opening that requires a nofollow regular file, owner uid, one link, exact 0600 mode, and bounded size before descriptor handoff.
+  - Added native authorization-binding validation before runtime materialization: the launcher now hashes the retained candidate manifest descriptor and requires the owner authorization payload to name the same candidate manifest, source-policy, runtime-manifest, and runtime-tar digests and to carry the bootstrap purpose, external-owner credential, and canonical signature field.
+  - Added native runtime id and `python_executable_path` extraction from the verified runtime manifest.
+  - Added privileged runtime materialization before Python: the launcher now requires uid 0, creates a fresh `/tmp/tuntun-preflight-runtime.*` parent, extracts the retained/digest-verified tar with fixed `/usr/bin/tar` under closed env, sets root ownership and non-writable modes on the runtime root/bin/Python path, fsyncs directories, reopens the materialized Python path, verifies root ownership/non-writability/digest, and executes only that materialized path.
+  - The launcher no longer builds `execve()` from `argv[1]/preflight-runtime/bin/python3.12`; candidate-path Python is not executed.
+- `apps/core/src/tuntun_core/_preflight_artifacts/native/preflight-bootstrap/main.c`
+  - Mirrored the native C source changes for packaged-source parity.
+- `apps/core/src/tuntun_core/deploy/native_bootstrap.py`
+  - `_ProductionExternalTargetSigner.sign()` now reads the target private key from the dedicated keychain service/account `tuntun.local-presence.target-private-key/tuntun.local-presence.target-signing.v1`, loads a P-256 private key, verifies its public DER exactly matches the owner-trust `target_public_key_der`, and returns an ECDSA-SHA256 signature over the sampler payload.
+  - Fail-closed behavior is preserved for wrong payload type, missing provider/getter, missing or non-bytes key material, non-P-256 keys, parse failures, and private/public key mismatch.
+- `security/phase1-preflight-source-policy-v1.json`
+  - Updated `native_bootstrap_source_sha256` to `6ede8a2621b09ad50ec85bcffd4fee181257559724e672ad7b99edaf8726ba34`.
+- `apps/core/src/tuntun_core/_preflight_artifacts/security/phase1-preflight-source-policy-v1.json`
+  - Mirrored the source policy update and canonical no-trailing-newline form.
+- `tests/unit/deploy/test_native_bootstrap.py`
+  - Added the self-consistent hostile candidate regression.
+  - Added the deployable production signer proof regression.
+
+### Follow-up GREEN verification
+
+Focused self-consistent hostile-candidate regression:
+
+```console
+UV_CACHE_DIR=/private/tmp/tuntun-task1-finalrepair-uv-cache /opt/homebrew/bin/uv run pytest tests/unit/deploy/test_native_bootstrap.py::test_registered_native_bootstrap_rejects_self_consistent_unauthorized_candidate_before_exec -q
+.                                                                        [100%]
+1 passed, 1 warning in 4.49s
+```
+
+Focused production signer regression:
+
+```console
+UV_CACHE_DIR=/private/tmp/tuntun-task1-finalrepair-uv-cache /opt/homebrew/bin/uv run pytest tests/unit/deploy/test_native_bootstrap.py::test_production_bootstrap_target_signer_uses_bound_keychain_private_key -q
+.                                                                        [100%]
+1 passed, 1 warning in 2.68s
+```
+
+Native bootstrap unit file:
+
+```console
+UV_CACHE_DIR=/private/tmp/tuntun-task1-finalrepair-uv-cache /opt/homebrew/bin/uv run pytest tests/unit/deploy/test_native_bootstrap.py -q
+...............                                                          [100%]
+15 passed, 1 warning in 10.38s
+```
+
+Focused native + clean-bootstrap integration:
+
+```console
+UV_CACHE_DIR=/private/tmp/tuntun-task1-finalrepair-uv-cache /opt/homebrew/bin/uv run pytest tests/unit/deploy/test_native_bootstrap.py tests/integration/deploy/test_clean_bootstrap_preflight.py -q
+.................................                                        [100%]
+33 passed, 1 warning in 9.74s
+```
+
+Broad deploy/security suite:
+
+```console
+UV_CACHE_DIR=/private/tmp/tuntun-task1-finalrepair-uv-cache /opt/homebrew/bin/uv run pytest tests/contract/test_bootstrap_authorization_contract.py tests/contract/test_host_approval_contract.py tests/contract/test_preflight_runtime_contract.py tests/integration/deploy/test_clean_bootstrap_preflight.py tests/integration/deploy/test_descriptor_stable_spawn.py tests/integration/deploy/test_preflight_runtime_build.py tests/unit/deploy/test_host_approval.py tests/unit/deploy/test_trusted_commands.py tests/unit/deploy/test_preflight.py tests/unit/deploy/test_native_bootstrap.py tests/security/test_listener_allowlist.py -q
+.................................................                [100%]
+128 passed, 1 skipped, 1 warning in 327.68s (0:05:27)
+```
+
+Ruff:
+
+```console
+UV_CACHE_DIR=/private/tmp/tuntun-task1-finalrepair-uv-cache /opt/homebrew/bin/uv run ruff check packages/contracts/src/tuntun_contracts/bootstrap_authorization.py packages/contracts/src/tuntun_contracts/host_approval.py packages/contracts/src/tuntun_contracts/preflight_runtime.py scripts/build_preflight_runtime.py apps/core/src/tuntun_core/deploy apps/core/src/tuntun_core/cli/commands/doctor.py tests/contract/test_bootstrap_authorization_contract.py tests/contract/test_host_approval_contract.py tests/contract/test_preflight_runtime_contract.py tests/integration/deploy/test_clean_bootstrap_preflight.py tests/integration/deploy/test_descriptor_stable_spawn.py tests/integration/deploy/test_preflight_runtime_build.py tests/unit/deploy tests/security/test_listener_allowlist.py
+All checks passed!
+```
+
+mypy:
+
+```console
+UV_CACHE_DIR=/private/tmp/tuntun-task1-finalrepair-uv-cache /opt/homebrew/bin/uv run mypy packages/contracts/src/tuntun_contracts/bootstrap_authorization.py packages/contracts/src/tuntun_contracts/host_approval.py packages/contracts/src/tuntun_contracts/preflight_runtime.py scripts/build_preflight_runtime.py apps/core/src/tuntun_core/deploy apps/core/src/tuntun_core/cli/commands/doctor.py
+Success: no issues found in 14 source files
+```
+
+Packaged-source parity:
+
+```console
+UV_CACHE_DIR=/private/tmp/tuntun-task1-finalrepair-uv-cache /opt/homebrew/bin/uv run pytest tests/integration/deploy/test_preflight_runtime_build.py::test_preflight_package_resources_match_ceremony_sources -q
+.                                                                        [100%]
+1 passed, 1 warning in 0.80s
+```
+
+Whitespace and artifact hashes:
+
+```console
+git diff --check
+<no output, exit 0>
+
+shasum -a 256 native/preflight-bootstrap/main.c apps/core/src/tuntun_core/_preflight_artifacts/native/preflight-bootstrap/main.c security/phase1-preflight-source-policy-v1.json apps/core/src/tuntun_core/_preflight_artifacts/security/phase1-preflight-source-policy-v1.json
+6ede8a2621b09ad50ec85bcffd4fee181257559724e672ad7b99edaf8726ba34  native/preflight-bootstrap/main.c
+6ede8a2621b09ad50ec85bcffd4fee181257559724e672ad7b99edaf8726ba34  apps/core/src/tuntun_core/_preflight_artifacts/native/preflight-bootstrap/main.c
+254453c8659994ef4b2c3c11ad85fb1b04087291c2c2196c2bb6f6d3980686de  security/phase1-preflight-source-policy-v1.json
+254453c8659994ef4b2c3c11ad85fb1b04087291c2c2196c2bb6f6d3980686de  apps/core/src/tuntun_core/_preflight_artifacts/security/phase1-preflight-source-policy-v1.json
+```
+
+Private-data verifier:
+
+```console
+UV_CACHE_DIR=/private/tmp/tuntun-task1-finalrepair-uv-cache /opt/homebrew/bin/uv run python scripts/verify_private_data.py .
+/Users/smishra9/Applications/funProj/Projec_TunTun/Project_TunTun/.worktrees/phase1-task1-preflight: git-inventory-timeout
+```
+
+Status: still incomplete/not passing for private-data verification due the repo git-inventory timeout.
+
+### Follow-up self-review and residuals
+
+- The self-consistent hostile candidate regression now passes: candidate-owned release-manifest digest values alone no longer authorize candidate Python.
+- The native launcher now verifies owner authorization field bindings before Python and executes the materialized runtime path rather than the candidate runtime path.
+- The production target proof signer is deployable against the existing dedicated keychain service/account and is covered by a real ECDSA verification in the test.
+- Residual: native C still does not perform full Ed25519 owner-signature verification or fresh P-256 target proof verification itself. Those cryptographic checks still happen in the Python verifier, but that Python now starts from the native-materialized root-owned runtime path rather than from the candidate path.
+- Residual: local non-root tests prove fail-closed/no-candidate-exec behavior; they do not exercise the uid-0 native tar extraction success path end to end.
+- Residual: `/usr/bin/tar` is used as the fixed native materialization extractor. The launcher runs it under closed env and with the retained digest-verified tar descriptor, then reopens/verifies materialized Python, but it does not independently parse and verify every tar inventory entry in C.
+- Residual: cross-platform native launcher behavior was not executed on Linux x86_64 or macOS x86_64 in this local run.
+- Residual: private-data verifier remains blocked by `git-inventory-timeout`.
