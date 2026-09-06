@@ -11,11 +11,13 @@ from tuntun_contracts.search import (
     SanitizedSearchRequest,
     SearchAnswer,
     SearchFirstPassResult,
+    SearchRouteAuthorization,
     SearchRouteConsumptionClaim,
     SearchSourceCandidate,
 )
 from tuntun_core.services.search.citation_registry import CitationRegistry, CitationRejected
 from tuntun_core.services.search.normalizer import SourceNormalizer
+from tuntun_core.services.search.receipts import SearchReceiptDraft
 from tuntun_core.services.search.source_gate import SourceGate
 from tuntun_core.services.search.two_pass import (
     SearchReasoningInput,
@@ -68,6 +70,40 @@ def _request(
             consumed_at=NOW,
             expires_at=NOW + timedelta(seconds=30),
         ),
+    )
+
+
+def _route(request: SanitizedSearchRequest) -> SearchRouteAuthorization:
+    claim = request.route_consumption
+    return SearchRouteAuthorization(
+        schema_version="1.0",
+        route_authorization_id=request.route_authorization_id,
+        request_id=claim.request_id,
+        attempt_id=claim.attempt_id,
+        household_id=UUID(int=51),
+        subject_id=UUID(int=52),
+        subject_authority_generation=1,
+        session_id=SESSION_ID,
+        turn_id=request.turn_id,
+        experimental_parent_capability_id=None,
+        pass_number=1,
+        consent_receipt_id=UUID(int=53),
+        consent_generation=1,
+        privacy_generation=1,
+        purpose="web_search",
+        provider="openai",
+        model="gpt-5.6-sol",
+        provider_review_version="openai-search-review-v1",
+        policy_version="search-policy-v1",
+        pricing_version="pricing-v1",
+        citation_review_version="citation-review-v1",
+        source_cap=request.result_cap,
+        pass_cap=1,
+        budget_reservation_id=claim.budget_reservation_id,
+        idempotency_key=UUID(int=54),
+        request_commitment=_commitment(),
+        issued_at=NOW,
+        expires_at=NOW + timedelta(seconds=30),
     )
 
 
@@ -132,6 +168,15 @@ class ForbiddenReasoner:
         raise AssertionError("second pass must not run without an accepted source")
 
 
+class ReceiptWriter:
+    def __init__(self) -> None:
+        self.drafts: list[SearchReceiptDraft] = []
+
+    async def record(self, draft: SearchReceiptDraft) -> object:
+        self.drafts.append(draft)
+        return object()
+
+
 def _registry(clock: FakeClock) -> CitationRegistry:
     counter = 0
 
@@ -156,6 +201,7 @@ def _orchestrator(
     reasoner: Any,
     registry: CitationRegistry,
     source_gate: SourceGate | None = None,
+    receipts: Any | None = None,
 ) -> TwoPassSearchOrchestrator:
     return TwoPassSearchOrchestrator(
         search=search,
@@ -166,6 +212,7 @@ def _orchestrator(
         ),
         citations=registry,
         reasoner=reasoner,
+        receipts=receipts or ReceiptWriter(),
     )
 
 
@@ -186,12 +233,15 @@ async def test_two_pass_uses_only_safe_normalized_excerpts_and_erases_them_after
         )
     )
     reasoner = Reasoner()
+    receipts = ReceiptWriter()
+    request = _request()
 
     outcome = await _orchestrator(
         search=search,
         reasoner=reasoner,
         registry=registry,
-    ).run(request=_request(), session_id=SESSION_ID)
+        receipts=receipts,
+    ).run(request=request, route=_route(request), session_id=SESSION_ID)
 
     assert outcome.decision_code == "answered_with_citations"
     assert outcome.answer.answer_text == "The current synthetic weather is mild."
@@ -199,6 +249,12 @@ async def test_two_pass_uses_only_safe_normalized_excerpts_and_erases_them_after
     assert outcome.accepted_source_count == 1
     assert search.requests == [_request()]
     assert len(reasoner.requests) == 1
+    assert len(receipts.drafts) == 1
+    assert receipts.drafts[0].route == _route(request)
+    assert [excerpt.normalized_text for excerpt in receipts.drafts[0].excerpts] == [
+        "Temperature is 25 C."
+    ]
+    assert receipts.drafts[0].first_pass_response_commitment == _commitment()
     reasoning = reasoner.requests[0]
     assert reasoning.turn_id == TURN_ID
     assert reasoning.session_id == SESSION_ID
@@ -221,12 +277,15 @@ async def test_zero_public_sources_returns_explicit_limitation_without_second_pa
     registry = _registry(clock)
     search = Search((_source("https://private.example.test/status", "Private status."),))
     reasoner = ForbiddenReasoner()
+    receipts = ReceiptWriter()
+    request = _request()
 
     outcome = await _orchestrator(
         search=search,
         reasoner=reasoner,
         registry=registry,
-    ).run(request=_request(), session_id=SESSION_ID)
+        receipts=receipts,
+    ).run(request=request, route=_route(request), session_id=SESSION_ID)
 
     assert outcome.decision_code == "no_accepted_public_sources"
     assert outcome.answer.citation_ids == ()
@@ -234,6 +293,9 @@ async def test_zero_public_sources_returns_explicit_limitation_without_second_pa
     assert outcome.accepted_source_count == 0
     assert reasoner.calls == 0
     assert registry.count == 0
+    assert len(receipts.drafts) == 1
+    assert receipts.drafts[0].excerpts == ()
+    assert receipts.drafts[0].decision_code == "no_accepted_public_sources"
 
 
 @pytest.mark.asyncio
@@ -249,12 +311,19 @@ async def test_new_turn_without_public_sources_clears_previous_turn_citations() 
         registry=registry,
     )
 
-    await orchestrator.run(request=_request(), session_id=SESSION_ID)
+    first_request = _request()
+    await orchestrator.run(
+        request=first_request,
+        route=_route(first_request),
+        session_id=SESSION_ID,
+    )
     assert registry.count == 1
 
     search.sources = (_source("https://private.example.test/status", "Private status."),)
+    next_request = _request(turn_id=next_turn_id, route_id=next_route_id)
     outcome = await orchestrator.run(
-        request=_request(turn_id=next_turn_id, route_id=next_route_id),
+        request=next_request,
+        route=_route(next_request),
         session_id=SESSION_ID,
     )
 
@@ -276,13 +345,14 @@ async def test_second_pass_unknown_citation_is_rejected_and_registry_is_destroye
     clock = FakeClock(NOW)
     registry = _registry(clock)
     search = Search((_source("https://public.example.test/fact", "A current safe fact."),))
+    request = _request()
 
     with pytest.raises(CitationRejected, match="unknown_citation"):
         await _orchestrator(
             search=search,
             reasoner=BadReasoner(),
             registry=registry,
-        ).run(request=_request(), session_id=SESSION_ID)
+        ).run(request=request, route=_route(request), session_id=SESSION_ID)
 
     assert registry.count == 0
 
@@ -303,12 +373,13 @@ async def test_cancellation_during_second_pass_destroys_ephemeral_citations() ->
     registry = _registry(clock)
     search = Search((_source("https://public.example.test/fact", "A current safe fact."),))
     reasoner = BlockingReasoner()
+    request = _request()
     task = asyncio.create_task(
         _orchestrator(
             search=search,
             reasoner=reasoner,
             registry=registry,
-        ).run(request=_request(), session_id=SESSION_ID)
+        ).run(request=request, route=_route(request), session_id=SESSION_ID)
     )
     await asyncio.wait_for(reasoner.started.wait(), timeout=10)
     task.cancel()
@@ -340,17 +411,24 @@ async def test_cancellation_during_first_pass_closes_the_started_turn_registry()
         reasoner=Reasoner(),
         registry=registry,
     )
-    await initial.run(request=_request(), session_id=SESSION_ID)
+    initial_request = _request()
+    await initial.run(
+        request=initial_request,
+        route=_route(initial_request),
+        session_id=SESSION_ID,
+    )
     assert registry.count == 1
 
     blocking_search = BlockingSearch()
+    next_request = _request(turn_id=next_turn_id, route_id=next_route_id)
     task = asyncio.create_task(
         _orchestrator(
             search=blocking_search,
             reasoner=ForbiddenReasoner(),
             registry=registry,
         ).run(
-            request=_request(turn_id=next_turn_id, route_id=next_route_id),
+            request=next_request,
+            route=_route(next_request),
             session_id=SESSION_ID,
         )
     )
@@ -381,13 +459,14 @@ async def test_cancellation_during_source_validation_closes_the_turn_registry() 
     clock = FakeClock(NOW)
     registry = _registry(clock)
     resolver = BlockingResolver()
+    request = _request()
     task = asyncio.create_task(
         _orchestrator(
             search=Search((_source("https://public.example.test/fact", "A current safe fact."),)),
             reasoner=ForbiddenReasoner(),
             registry=registry,
             source_gate=SourceGate(resolver),
-        ).run(request=_request(), session_id=SESSION_ID)
+        ).run(request=request, route=_route(request), session_id=SESSION_ID)
     )
     await asyncio.wait_for(resolver.started.wait(), timeout=10)
     task.cancel()
@@ -416,13 +495,58 @@ async def test_invalid_first_pass_correlation_closes_the_turn_registry() -> None
             )
 
     registry = _registry(FakeClock(NOW))
+    request = _request()
 
     with pytest.raises(TwoPassSearchRejected, match="first_pass_turn_mismatch"):
         await _orchestrator(
             search=WrongTurnSearch(),
             reasoner=ForbiddenReasoner(),
             registry=registry,
-        ).run(request=_request(), session_id=SESSION_ID)
+        ).run(request=request, route=_route(request), session_id=SESSION_ID)
 
     with pytest.raises(CitationRejected, match="wrong_turn"):
         registry.minimize_after_presentation(turn_id=TURN_ID)
+
+
+@pytest.mark.asyncio
+async def test_route_mismatch_is_rejected_before_search_or_receipt_side_effects() -> None:
+    clock = FakeClock(NOW)
+    registry = _registry(clock)
+    search = Search((_source("https://public.example.test/fact", "A current safe fact."),))
+    receipts = ReceiptWriter()
+    request = _request()
+    wrong_route = _route(request).model_copy(update={"session_id": UUID(int=999)})
+
+    with pytest.raises(TwoPassSearchRejected, match="search_route_binding_mismatch"):
+        await _orchestrator(
+            search=search,
+            reasoner=Reasoner(),
+            registry=registry,
+            receipts=receipts,
+        ).run(request=request, route=wrong_route, session_id=SESSION_ID)
+
+    assert search.requests == []
+    assert receipts.drafts == []
+    assert registry.count == 0
+
+
+@pytest.mark.asyncio
+async def test_receipt_failure_destroys_ephemeral_citations_and_returns_no_answer() -> None:
+    class FailingReceiptWriter:
+        async def record(self, draft: SearchReceiptDraft) -> object:
+            assert draft.excerpts[0].normalized_text == "A current safe fact."
+            raise RuntimeError("receipt persistence failed")
+
+    clock = FakeClock(NOW)
+    registry = _registry(clock)
+    request = _request()
+
+    with pytest.raises(RuntimeError, match="receipt persistence failed"):
+        await _orchestrator(
+            search=Search((_source("https://public.example.test/fact", "A current safe fact."),)),
+            reasoner=Reasoner(),
+            registry=registry,
+            receipts=FailingReceiptWriter(),
+        ).run(request=request, route=_route(request), session_id=SESSION_ID)
+
+    assert registry.count == 0

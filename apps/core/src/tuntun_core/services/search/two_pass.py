@@ -12,9 +12,11 @@ from tuntun_contracts.search import (
     SanitizedSearchRequest,
     SearchAnswer,
     SearchFirstPassResult,
+    SearchRouteAuthorization,
 )
 from tuntun_core.services.search.citation_registry import CitationRegistry, CitationRejected
 from tuntun_core.services.search.normalizer import NormalizationRejected, SourceNormalizer
+from tuntun_core.services.search.receipts import SearchReceiptDraft
 from tuntun_core.services.search.source_gate import (
     SourceGate,
     SourceRejected,
@@ -42,6 +44,10 @@ class SearchPort(Protocol):
 
 class SearchReasonerPort(Protocol):
     def answer(self, request: SearchReasoningInput) -> Awaitable[SearchAnswer]: ...
+
+
+class SearchReceiptWriterPort(Protocol):
+    async def record(self, draft: SearchReceiptDraft) -> object: ...
 
 
 def _has_prohibited_text_character(value: str) -> bool:
@@ -125,6 +131,7 @@ class TwoPassSearchOrchestrator:
         normalizer: SourceNormalizer,
         citations: CitationRegistry,
         reasoner: SearchReasonerPort,
+        receipts: SearchReceiptWriterPort,
     ) -> None:
         if not callable(getattr(search, "search", None)):
             raise TypeError("search port required")
@@ -136,22 +143,27 @@ class TwoPassSearchOrchestrator:
             raise TypeError("exact citation registry required")
         if not callable(getattr(reasoner, "answer", None)):
             raise TypeError("search reasoner required")
+        if not callable(getattr(receipts, "record", None)):
+            raise TypeError("search receipt writer required")
         self._search = search
         self._source_gate = source_gate
         self._normalizer = normalizer
         self._citations = citations
         self._reasoner = reasoner
+        self._receipts = receipts
 
     async def run(
         self,
         *,
         request: SanitizedSearchRequest,
+        route: SearchRouteAuthorization,
         session_id: UUID,
     ) -> TwoPassSearchOutcome:
         if type(request) is not SanitizedSearchRequest:
             raise TypeError("exact sanitized search request required")
         if type(session_id) is not UUID:
             raise TypeError("session_id must be an exact UUID")
+        _require_route_binding(request, route, session_id)
         if session_id != self._citations.session_id:
             raise TwoPassSearchRejected("citation_session_mismatch")
         current_question = _require_current_question(request.query_fragment)
@@ -160,6 +172,7 @@ class TwoPassSearchOrchestrator:
         try:
             return await self._run_started_turn(
                 request=request,
+                route=route,
                 session_id=session_id,
                 current_question=current_question,
             )
@@ -171,6 +184,7 @@ class TwoPassSearchOrchestrator:
         self,
         *,
         request: SanitizedSearchRequest,
+        route: SearchRouteAuthorization,
         session_id: UUID,
         current_question: str,
     ) -> TwoPassSearchOutcome:
@@ -194,13 +208,24 @@ class TwoPassSearchOrchestrator:
             accepted.append(source)
 
         if not accepted:
+            answer = SearchAnswer(
+                schema_version="1.0",
+                answer_text=_LIMITATION_BY_LOCALE[request.locale],
+                citation_ids=(),
+            )
+            decision_code: SearchDecisionCode = "no_accepted_public_sources"
+            await self._receipts.record(
+                SearchReceiptDraft(
+                    route=route,
+                    excerpts=(),
+                    answer=answer,
+                    decision_code=decision_code,
+                    first_pass_response_commitment=first_pass.response_commitment,
+                )
+            )
             return TwoPassSearchOutcome(
-                answer=SearchAnswer(
-                    schema_version="1.0",
-                    answer_text=_LIMITATION_BY_LOCALE[request.locale],
-                    citation_ids=(),
-                ),
-                decision_code="no_accepted_public_sources",
+                answer=answer,
+                decision_code=decision_code,
                 accepted_source_count=0,
                 first_pass_response_commitment=first_pass.response_commitment,
             )
@@ -233,7 +258,15 @@ class TwoPassSearchOrchestrator:
             session_id=session_id,
             citation_ids=answer.citation_ids,
         )
+        receipt_draft = SearchReceiptDraft(
+            route=route,
+            excerpts=excerpts,
+            answer=answer,
+            decision_code="answered_with_citations",
+            first_pass_response_commitment=first_pass.response_commitment,
+        )
         self._citations.minimize_after_presentation(turn_id=request.turn_id)
+        await self._receipts.record(receipt_draft)
 
         return TwoPassSearchOutcome(
             answer=answer,
@@ -243,9 +276,36 @@ class TwoPassSearchOrchestrator:
         )
 
 
+def _require_route_binding(
+    request: SanitizedSearchRequest,
+    route: SearchRouteAuthorization,
+    session_id: UUID,
+) -> None:
+    claim = request.route_consumption
+    if (
+        type(route) is not SearchRouteAuthorization
+        or request.mode != "controlled"
+        or route.experimental_parent_capability_id is not None
+        or route.pass_number != 1
+        or route.pass_cap != 1
+        or route.route_authorization_id != request.route_authorization_id
+        or route.request_id != claim.request_id
+        or route.attempt_id != claim.attempt_id
+        or route.budget_reservation_id != claim.budget_reservation_id
+        or route.session_id != session_id
+        or route.turn_id != request.turn_id
+        or route.pass_number != request.pass_number
+        or route.experimental_parent_capability_id != request.experimental_parent_capability_id
+        or route.source_cap < request.result_cap
+        or route.expires_at != claim.expires_at
+    ):
+        raise TwoPassSearchRejected("search_route_binding_mismatch")
+
+
 __all__ = (
     "SearchPort",
     "SearchReasonerPort",
+    "SearchReceiptWriterPort",
     "SearchReasoningInput",
     "TwoPassSearchOrchestrator",
     "TwoPassSearchOutcome",
