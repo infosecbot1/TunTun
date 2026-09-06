@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import re
+import secrets
 import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -392,6 +393,44 @@ def _load_presence_receipt_bytes(
         raise RuntimeError("trusted bootstrap unavailable") from None
 
 
+def _open_external_owner_target_sampler(
+    *,
+    external_authority: object,
+    owner_trust: BootstrapOwnerTrust,
+) -> ExternalHardwareBootstrapTargetKeySampler:
+    try:
+        opener = getattr(external_authority, "open_bound_credential", None)
+        if not callable(opener):
+            raise RuntimeError
+        sampler = opener(owner_trust)
+        if type(sampler) is not ExternalHardwareBootstrapTargetKeySampler:
+            raise RuntimeError
+        return sampler
+    except Exception:
+        raise RuntimeError("trusted bootstrap unavailable") from None
+
+
+def _verify_external_target_key_sample(
+    *,
+    sampler: ExternalHardwareBootstrapTargetKeySampler,
+    owner_presence: OwnerPresenceReceipt,
+) -> None:
+    try:
+        sample = sampler.sample(owner_presence.target_proof_challenge)
+        if (
+            type(sample) is not TargetKeySample
+            or sample.proof_verified is not True
+            or sample.challenge != owner_presence.target_proof_challenge
+            or not secrets.compare_digest(
+                sample.public_key_der,
+                owner_presence.target_public_key_der,
+            )
+        ):
+            raise RuntimeError
+    except Exception:
+        raise RuntimeError("trusted bootstrap unavailable") from None
+
+
 @contextmanager
 def test_only_external_bootstrap_credentials(
     *,
@@ -578,21 +617,25 @@ def production_clean_bootstrap_preflight(
         native_context.open_owner_kit_file(owner_trust_path),
         expected_target_id=envelope.record.target_id,
     )
-    external_authority = native_context.owner_authority()
-    if getattr(external_authority, "allows_owner_kit_target_proof", None) is not True:
-        raise RuntimeError("trusted bootstrap unavailable")
+    bound_target_sampler = _open_external_owner_target_sampler(
+        external_authority=native_context.owner_authority(),
+        owner_trust=owner_trust,
+    )
+    owner_presence = _load_presence_receipt_bytes(
+        native_context.open_owner_kit_file(owner_presence_receipt_path),
+        owner_trust=owner_trust,
+        authorization_record_sha256=hashlib.sha256(canonical_bytes(envelope.record)).hexdigest(),
+        expected_receipt_sha256=envelope.owner_presence_receipt_sha256,
+        now=now,
+    )
+    _verify_external_target_key_sample(
+        sampler=bound_target_sampler,
+        owner_presence=owner_presence,
+    )
     verifier = BootstrapAuthorizationVerifier(
         envelope=envelope,
         owner_trust=owner_trust,
-        owner_presence=_load_presence_receipt_bytes(
-            native_context.open_owner_kit_file(owner_presence_receipt_path),
-            owner_trust=owner_trust,
-            authorization_record_sha256=hashlib.sha256(
-                canonical_bytes(envelope.record)
-            ).hexdigest(),
-            expected_receipt_sha256=envelope.owner_presence_receipt_sha256,
-            now=now,
-        ),
+        owner_presence=owner_presence,
         now=now,
     )
     approval = verifier.verify_candidate(candidate)

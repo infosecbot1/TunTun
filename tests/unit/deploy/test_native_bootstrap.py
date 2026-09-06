@@ -3,8 +3,10 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
+import json
 import os
 import subprocess
+import sys
 import tarfile
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
@@ -37,6 +39,26 @@ from tuntun_core.deploy.native_bootstrap import (
     seal_verified_candidate_context,
 )
 from tuntun_core.deploy.preflight import Check, PreflightReport, approval_commitment_sha256
+
+RELEASE_MANIFEST_TEST_PRIVATE_KEY = Ed25519PrivateKey.from_private_bytes(b"\x01" * 32)
+RELEASE_MANIFEST_TEST_PUBLIC_KEY_RAW = RELEASE_MANIFEST_TEST_PRIVATE_KEY.public_key().public_bytes(
+    serialization.Encoding.Raw,
+    serialization.PublicFormat.Raw,
+)
+RELEASE_MANIFEST_TEST_PUBLIC_KEY_SHA256 = hashlib.sha256(
+    RELEASE_MANIFEST_TEST_PUBLIC_KEY_RAW
+).hexdigest()
+RELEASE_MANIFEST_SIGNATURE_DOMAIN = b"tuntun:release-candidate-manifest:v1\0"
+RELEASE_MANIFEST_KEY_ID = "tuntun.release-manifest.signer.v1"
+
+
+@pytest.fixture(autouse=True)
+def _trust_release_manifest_test_signer(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        native_bootstrap,
+        "RELEASE_MANIFEST_SIGNER_PUBLIC_KEY_SHA256",
+        RELEASE_MANIFEST_TEST_PUBLIC_KEY_SHA256,
+    )
 
 
 def _candidate(tmp_path: Path) -> CandidateContext:
@@ -79,7 +101,7 @@ def _write_launcher_bound_manifest(
     native_launcher.write_bytes(launcher_payload)
     native_launcher.chmod(0o755)
     (candidate / "release-manifest.json").write_bytes(
-        canonical_mapping_bytes(
+        _signed_release_manifest_bytes(
             {
                 "candidate_commit": "1" * 40,
                 "candidate_tree": "2" * 40,
@@ -99,6 +121,113 @@ def _write_launcher_bound_manifest(
         )
     )
     return native_launcher
+
+
+def _signed_release_manifest_bytes(
+    payload: dict[str, object],
+    *,
+    private_key: Ed25519PrivateKey = RELEASE_MANIFEST_TEST_PRIVATE_KEY,
+    public_key_raw: bytes = RELEASE_MANIFEST_TEST_PUBLIC_KEY_RAW,
+    key_id: str = RELEASE_MANIFEST_KEY_ID,
+) -> bytes:
+    payload_raw = canonical_mapping_bytes(payload)
+    signature = private_key.sign(RELEASE_MANIFEST_SIGNATURE_DOMAIN + payload_raw)
+    return canonical_mapping_bytes(
+        {
+            "payload": payload,
+            "release_key_id": key_id,
+            "release_public_key_b64": base64.b64encode(public_key_raw).decode("ascii"),
+            "signature_b64": base64.b64encode(signature).decode("ascii"),
+        }
+    )
+
+
+def _release_manifest_payload(
+    *,
+    native_launcher: Path,
+    source_policy: bytes,
+    runtime_manifest: bytes,
+    runtime_tar: bytes,
+) -> dict[str, object]:
+    return {
+        "candidate_commit": "1" * 40,
+        "candidate_tree": "2" * 40,
+        "candidate_version": "0.1.0-beta.1",
+        "native_bootstrap_launcher_path": "native/preflight-bootstrap/preflight-bootstrap",
+        "native_bootstrap_launcher_sha256": hashlib.sha256(
+            native_launcher.read_bytes()
+        ).hexdigest(),
+        "preflight_runtime_manifest_sha256": hashlib.sha256(runtime_manifest).hexdigest(),
+        "preflight_runtime_tar_sha256": hashlib.sha256(runtime_tar).hexdigest(),
+        "release_tag": "v0.1.0-beta.1",
+        "schema_version": "tuntun.release-candidate.manifest.v1",
+        "source_policy_sha256": hashlib.sha256(source_policy).hexdigest(),
+    }
+
+
+def _mutate_signed_release_manifest(raw: bytes, mutation: str) -> bytes:
+    value = json.loads(raw)
+    if mutation == "payload":
+        value["payload"]["candidate_tree"] = "9" * 40
+    elif mutation == "signature":
+        signature = bytearray(base64.b64decode(value["signature_b64"], validate=True))
+        signature[0] ^= 1
+        value["signature_b64"] = base64.b64encode(signature).decode("ascii")
+    elif mutation == "wrong_key":
+        wrong_private = Ed25519PrivateKey.from_private_bytes(b"\x02" * 32)
+        wrong_public = wrong_private.public_key().public_bytes(
+            serialization.Encoding.Raw,
+            serialization.PublicFormat.Raw,
+        )
+        value["release_public_key_b64"] = base64.b64encode(wrong_public).decode("ascii")
+        value["signature_b64"] = base64.b64encode(
+            wrong_private.sign(
+                RELEASE_MANIFEST_SIGNATURE_DOMAIN
+                + canonical_mapping_bytes(value["payload"])
+            )
+        ).decode("ascii")
+    else:
+        raise AssertionError(f"unknown mutation {mutation}")
+    return canonical_mapping_bytes(value)
+
+
+def _darwin_cdhash_for_path(path: Path) -> str:
+    result = subprocess.run(
+        ("codesign", "-d", "-vvvv", str(path)),
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    for line in (result.stdout + "\n" + result.stderr).splitlines():
+        if line.startswith("CDHash="):
+            value = line.removeprefix("CDHash=").strip()
+            if len(value) == 40 and all(character in "0123456789abcdef" for character in value):
+                return value
+    raise AssertionError("codesign did not report a CDHash")
+
+
+def _compile_sentinel_runtime(tmp_path: Path, sentinel: Path) -> tuple[bytes, str]:
+    source = tmp_path / f"{sentinel.name}.c"
+    output = tmp_path / f"{sentinel.name}.bin"
+    source.write_text(
+        "\n".join(
+            (
+                "#include <fcntl.h>",
+                "#include <unistd.h>",
+                "int main(void) {",
+                f"    int fd = open({json.dumps(str(sentinel))}, O_WRONLY | O_CREAT, 0600);",
+                "    if (fd >= 0) {",
+                "        close(fd);",
+                "    }",
+                "    return 0;",
+                "}",
+                "",
+            )
+        )
+    )
+    subprocess.run(("cc", str(source), "-o", str(output)), check=True, capture_output=True)
+    subprocess.run(("codesign", "-s", "-", "--force", str(output)), check=True, capture_output=True)
+    return output.read_bytes(), _darwin_cdhash_for_path(output)
 
 
 def _approval() -> VerifiedBootstrapApproval:
@@ -144,6 +273,120 @@ def _report() -> PreflightReport:
     )
 
 
+def _external_bootstrap_owner_fixture(
+    *,
+    mutation: str | None = None,
+) -> tuple[bootstrap_preflight.BootstrapOwnerTrust, object, ec.EllipticCurvePrivateKey]:
+    now = datetime(2026, 9, 5, 12, 0, tzinfo=UTC)
+    owner_private = Ed25519PrivateKey.generate()
+    owner_public_raw = owner_private.public_key().public_bytes(
+        serialization.Encoding.Raw,
+        serialization.PublicFormat.Raw,
+    )
+    target_private = ec.generate_private_key(ec.SECP256R1())
+    target_public_der = target_private.public_key().public_bytes(
+        serialization.Encoding.DER,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    credential = native_bootstrap.ExternalBootstrapOwnerCredential(
+        schema_version="tuntun.bootstrap.external-owner-credential.v1",
+        owner_credential_id=(
+            "owner:external:v2" if mutation == "wrong_owner_credential" else "owner:external:v1"
+        ),
+        target_id="target:opaque-01",
+        owner_public_key_raw=b"x" * 32 if mutation == "wrong_owner_key" else owner_public_raw,
+        target_public_key_der=(
+            ec.generate_private_key(ec.SECP256R1())
+            .public_key()
+            .public_bytes(
+                serialization.Encoding.DER,
+                serialization.PublicFormat.SubjectPublicKeyInfo,
+            )
+            if mutation == "wrong_target_key"
+            else target_public_der
+        ),
+        valid_from=now - timedelta(days=2) if mutation == "stale" else now - timedelta(minutes=1),
+        valid_until=now - timedelta(days=1) if mutation == "stale" else now + timedelta(minutes=10),
+    )
+
+    class Store:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str]] = []
+
+        def open_current(self, *, service: str, account: str) -> object:
+            self.calls.append((service, account))
+            if mutation == "missing_credential":
+                raise RuntimeError("trusted bootstrap unavailable")
+            return credential
+
+    class Signer:
+        def public_key_der(self) -> bytes:
+            return target_public_der
+
+        def sign(self, payload: bytes) -> bytes:
+            return target_private.sign(payload, ec.ECDSA(hashes.SHA256()))
+
+    class Container:
+        external_bootstrap_owner_credential_store = Store()
+        bootstrap_target_keychain_signer = Signer()
+
+    owner_trust = bootstrap_preflight.BootstrapOwnerTrust(
+        target_id="target:opaque-01",
+        owner_credential_id="owner:external:v1",
+        owner_public_key_raw=owner_public_raw,
+        owner_public_key=owner_private.public_key(),
+        target_public_key_der=target_public_der,
+    )
+    return owner_trust, Container(), target_private
+
+
+def test_production_external_owner_authority_opens_enrolled_bound_target_sampler() -> None:
+    owner_trust, container, _target_private = _external_bootstrap_owner_fixture()
+    now = datetime(2026, 9, 5, 12, 0, tzinfo=UTC)
+    authority = native_bootstrap.open_production_external_owner_authority(
+        container=container,
+        now=lambda: now,
+    )
+
+    sampler = authority.open_bound_credential(owner_trust)  # type: ignore[attr-defined]
+    sample = sampler.sample(b"x" * 32)  # type: ignore[attr-defined]
+
+    assert sample.proof_verified is True
+    assert sample.public_key_der == owner_trust.target_public_key_der
+    assert container.external_bootstrap_owner_credential_store.calls == [
+        (
+            native_bootstrap.BOOTSTRAP_OWNER_CREDENTIAL_SERVICE,
+            native_bootstrap.BOOTSTRAP_OWNER_CREDENTIAL_ACCOUNT,
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    (
+        "missing_credential",
+        "stale",
+        "wrong_owner_credential",
+        "wrong_owner_key",
+        "wrong_target_key",
+    ),
+)
+def test_production_external_owner_authority_rejects_absent_stale_or_substituted_record(
+    mutation: str,
+) -> None:
+    owner_trust, container, _target_private = _external_bootstrap_owner_fixture(
+        mutation=mutation,
+    )
+    now = datetime(2026, 9, 5, 12, 0, tzinfo=UTC)
+    authority = native_bootstrap.open_production_external_owner_authority(
+        container=container,
+        now=lambda: now,
+    )
+
+    with pytest.raises(RuntimeError, match="^trusted bootstrap unavailable$"):
+        authority.open_bound_credential(owner_trust)  # type: ignore[attr-defined]
+
+
 def _compile_native_preflight_bootstrap(
     tmp_path: Path,
     *,
@@ -167,6 +410,10 @@ def _compile_native_preflight_bootstrap(
             "-Wextra",
             "-Werror",
             "-DTUNTUN_NATIVE_BOOTSTRAP_CLOSED_STATIC_CRYPTO=1",
+            (
+                "-DTUNTUN_RELEASE_MANIFEST_SIGNER_PUBLIC_KEY_SHA256="
+                f'"{RELEASE_MANIFEST_TEST_PUBLIC_KEY_SHA256}"'
+            ),
             *cflags,
             "native/preflight-bootstrap/main.c",
             str(static_libcrypto),
@@ -240,6 +487,10 @@ def _compile_native_timestamp_harness(tmp_path: Path) -> Path:
             "-Wextra",
             "-Werror",
             "-DTUNTUN_NATIVE_BOOTSTRAP_CLOSED_STATIC_CRYPTO=1",
+            (
+                "-DTUNTUN_RELEASE_MANIFEST_SIGNER_PUBLIC_KEY_SHA256="
+                f'"{RELEASE_MANIFEST_TEST_PUBLIC_KEY_SHA256}"'
+            ),
             "-I.",
             str(source),
             str(_static_libcrypto_path()),
@@ -306,10 +557,12 @@ def _native_authorized_bootstrap_kit(
     tmp_path: Path,
     *,
     runtime_payload: bytes,
+    runtime_python_darwin_cdhash: str | None = None,
     native_launcher_payload: bytes | None = None,
     candidate_runtime_payload: bytes | None = None,
     forged_signature: bool = False,
     unsigned_top_level_digest_bindings: bool = False,
+    release_manifest_mutation: str | None = None,
     attack_member: str | None = None,
     outside_marker: str = "native-bootstrap-outside-write",
     missing_target_proof: bool = False,
@@ -334,6 +587,15 @@ def _native_authorized_bootstrap_kit(
         attack_member=attack_member,
         outside_marker=outside_marker,
     )
+    runtime_manifest_python_entry = {
+        "kind": "regular",
+        "mode": 0o555,
+        "path": "bin/python3.12",
+        "sha256": hashlib.sha256(runtime_payload).hexdigest(),
+        "size": len(runtime_payload),
+    }
+    if runtime_python_darwin_cdhash is not None:
+        runtime_manifest_python_entry["darwin_cdhash"] = runtime_python_darwin_cdhash
     runtime_manifest = canonical_mapping_bytes(
         {
             "files": (
@@ -344,13 +606,7 @@ def _native_authorized_bootstrap_kit(
                     "sha256": "0" * 64,
                     "size": 0,
                 },
-                {
-                    "kind": "regular",
-                    "mode": 0o555,
-                    "path": "bin/python3.12",
-                    "sha256": hashlib.sha256(runtime_payload).hexdigest(),
-                    "size": len(runtime_payload),
-                },
+                runtime_manifest_python_entry,
             ),
             "python_executable_path": "bin/python3.12",
             "python_sha256": hashlib.sha256(runtime_payload).hexdigest(),
@@ -361,22 +617,19 @@ def _native_authorized_bootstrap_kit(
     (candidate / "security/phase1-preflight-source-policy-v1.json").write_bytes(source_policy)
     (candidate / "preflight-runtime-manifest.json").write_bytes(runtime_manifest)
     (candidate / "preflight-runtime.tar").write_bytes(runtime_tar)
-    release_manifest = canonical_mapping_bytes(
-        {
-            "candidate_commit": "1" * 40,
-            "candidate_tree": "2" * 40,
-            "candidate_version": "0.1.0-beta.1",
-            "native_bootstrap_launcher_path": "native/preflight-bootstrap/preflight-bootstrap",
-            "native_bootstrap_launcher_sha256": hashlib.sha256(
-                native_launcher.read_bytes()
-            ).hexdigest(),
-            "preflight_runtime_manifest_sha256": hashlib.sha256(runtime_manifest).hexdigest(),
-            "preflight_runtime_tar_sha256": hashlib.sha256(runtime_tar).hexdigest(),
-            "release_tag": "v0.1.0-beta.1",
-            "schema_version": "tuntun.release-candidate.manifest.v1",
-            "source_policy_sha256": hashlib.sha256(source_policy).hexdigest(),
-        }
+    release_manifest = _signed_release_manifest_bytes(
+        _release_manifest_payload(
+            native_launcher=native_launcher,
+            source_policy=source_policy,
+            runtime_manifest=runtime_manifest,
+            runtime_tar=runtime_tar,
+        )
     )
+    if release_manifest_mutation is not None:
+        release_manifest = _mutate_signed_release_manifest(
+            release_manifest,
+            release_manifest_mutation,
+        )
     (candidate / "release-manifest.json").write_bytes(release_manifest)
 
     owner_private = Ed25519PrivateKey.generate()
@@ -730,16 +983,22 @@ def test_candidate_manifest_accepts_exact_native_launcher_binding(tmp_path: Path
     candidate = tmp_path / "candidate"
     candidate.mkdir()
     (candidate / "release-manifest.json").write_bytes(
-        b'{"candidate_commit":"1111111111111111111111111111111111111111",'
-        b'"candidate_tree":"2222222222222222222222222222222222222222",'
-        b'"candidate_version":"0.1.0-beta.1",'
-        b'"native_bootstrap_launcher_path":"native/preflight-bootstrap/preflight-bootstrap",'
-        b'"native_bootstrap_launcher_sha256":"6666666666666666666666666666666666666666666666666666666666666666",'
-        b'"preflight_runtime_manifest_sha256":"4444444444444444444444444444444444444444444444444444444444444444",'
-        b'"preflight_runtime_tar_sha256":"5555555555555555555555555555555555555555555555555555555555555555",'
-        b'"release_tag":"v0.1.0-beta.1",'
-        b'"schema_version":"tuntun.release-candidate.manifest.v1",'
-        b'"source_policy_sha256":"3333333333333333333333333333333333333333333333333333333333333333"}'
+        _signed_release_manifest_bytes(
+            {
+                "candidate_commit": "1" * 40,
+                "candidate_tree": "2" * 40,
+                "candidate_version": "0.1.0-beta.1",
+                "native_bootstrap_launcher_path": (
+                    "native/preflight-bootstrap/preflight-bootstrap"
+                ),
+                "native_bootstrap_launcher_sha256": "6" * 64,
+                "preflight_runtime_manifest_sha256": "4" * 64,
+                "preflight_runtime_tar_sha256": "5" * 64,
+                "release_tag": "v0.1.0-beta.1",
+                "schema_version": "tuntun.release-candidate.manifest.v1",
+                "source_policy_sha256": "3" * 64,
+            }
+        )
     )
 
     context = native_bootstrap.read_candidate_manifest(candidate)
@@ -749,6 +1008,69 @@ def test_candidate_manifest_accepts_exact_native_launcher_binding(tmp_path: Path
         == "native/preflight-bootstrap/preflight-bootstrap"
     )
     assert context.manifest.native_bootstrap_launcher_sha256 == "6" * 64
+
+
+def test_candidate_manifest_rejects_unsigned_release_manifest(tmp_path: Path) -> None:
+    candidate = tmp_path / "candidate"
+    candidate.mkdir()
+    (candidate / "release-manifest.json").write_bytes(
+        canonical_mapping_bytes(
+            {
+                "candidate_commit": "1" * 40,
+                "candidate_tree": "2" * 40,
+                "candidate_version": "0.1.0-beta.1",
+                "native_bootstrap_launcher_path": (
+                    "native/preflight-bootstrap/preflight-bootstrap"
+                ),
+                "native_bootstrap_launcher_sha256": "6" * 64,
+                "preflight_runtime_manifest_sha256": "4" * 64,
+                "preflight_runtime_tar_sha256": "5" * 64,
+                "release_tag": "v0.1.0-beta.1",
+                "schema_version": "tuntun.release-candidate.manifest.v1",
+                "source_policy_sha256": "3" * 64,
+            }
+        )
+    )
+
+    with pytest.raises(RuntimeError, match="^trusted bootstrap unavailable$"):
+        native_bootstrap.read_candidate_manifest(candidate)
+
+
+@pytest.mark.parametrize("mutation", ("signature", "payload", "wrong_key"))
+def test_candidate_manifest_rejects_release_signature_or_key_substitution(
+    tmp_path: Path,
+    mutation: str,
+) -> None:
+    candidate = tmp_path / "candidate"
+    candidate.mkdir()
+    signed = _signed_release_manifest_bytes(
+        {
+            "candidate_commit": "1" * 40,
+            "candidate_tree": "2" * 40,
+            "candidate_version": "0.1.0-beta.1",
+            "native_bootstrap_launcher_path": "native/preflight-bootstrap/preflight-bootstrap",
+            "native_bootstrap_launcher_sha256": "6" * 64,
+            "preflight_runtime_manifest_sha256": "4" * 64,
+            "preflight_runtime_tar_sha256": "5" * 64,
+            "release_tag": "v0.1.0-beta.1",
+            "schema_version": "tuntun.release-candidate.manifest.v1",
+            "source_policy_sha256": "3" * 64,
+        }
+    )
+    (candidate / "release-manifest.json").write_bytes(
+        _mutate_signed_release_manifest(signed, mutation)
+    )
+
+    with pytest.raises(RuntimeError, match="^trusted bootstrap unavailable$"):
+        native_bootstrap.read_candidate_manifest(candidate)
+
+
+def test_release_manifest_test_signer_is_not_the_production_pin() -> None:
+    python_source = Path(native_bootstrap.__file__).read_text()
+    assert RELEASE_MANIFEST_TEST_PUBLIC_KEY_SHA256 not in python_source
+    assert RELEASE_MANIFEST_TEST_PUBLIC_KEY_SHA256 not in Path(
+        "native/preflight-bootstrap/main.c"
+    ).read_text()
 
 
 def test_native_bootstrap_source_has_descriptor_handoff_path() -> None:
@@ -1080,9 +1402,15 @@ def test_registered_native_bootstrap_executes_only_authenticated_materialized_ru
         tmp_path,
         allow_unprivileged_materialization=True,
     )
+    if sys.platform == "darwin":
+        runtime_payload, runtime_cdhash = _compile_sentinel_runtime(tmp_path, materialized_sentinel)
+    else:
+        runtime_payload = f"#!/bin/sh\ntouch {materialized_sentinel}\nexit 0\n".encode()
+        runtime_cdhash = None
     kit = _native_authorized_bootstrap_kit(
         tmp_path,
-        runtime_payload=f"#!/bin/sh\ntouch {materialized_sentinel}\nexit 0\n".encode(),
+        runtime_payload=runtime_payload,
+        runtime_python_darwin_cdhash=runtime_cdhash,
         native_launcher_payload=output.read_bytes(),
         candidate_runtime_payload=f"#!/bin/sh\ntouch {candidate_sentinel}\nexit 0\n".encode(),
     )
@@ -1103,6 +1431,83 @@ def test_registered_native_bootstrap_executes_only_authenticated_materialized_ru
 
     assert result.returncode == 0, result.stderr
     assert materialized_sentinel.exists()
+    assert not candidate_sentinel.exists()
+
+
+@pytest.mark.parametrize("mutation", ("signature", "payload", "wrong_key"))
+def test_native_release_manifest_signature_is_verified_before_exec(
+    tmp_path: Path,
+    mutation: str,
+) -> None:
+    materialized_sentinel = tmp_path / f"release-manifest-{mutation}-runtime-ran"
+    candidate_sentinel = tmp_path / f"release-manifest-{mutation}-candidate-ran"
+    output = _compile_native_preflight_bootstrap(
+        tmp_path,
+        allow_unprivileged_materialization=True,
+    )
+    kit = _native_authorized_bootstrap_kit(
+        tmp_path,
+        runtime_payload=f"#!/bin/sh\ntouch {materialized_sentinel}\nexit 0\n".encode(),
+        native_launcher_payload=output.read_bytes(),
+        candidate_runtime_payload=f"#!/bin/sh\ntouch {candidate_sentinel}\nexit 0\n".encode(),
+        release_manifest_mutation=mutation,
+    )
+
+    result = subprocess.run(
+        (
+            str(kit["native_launcher"]),
+            str(kit["candidate"]),
+            str(kit["authorization"]),
+            str(kit["owner_trust"]),
+            str(kit["owner_presence"]),
+        ),
+        env={"LANG": "C", "LC_ALL": "C", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 70
+    assert not materialized_sentinel.exists()
+    assert not candidate_sentinel.exists()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="CodeDirectory cdhash is Darwin-only")
+def test_native_darwin_rejects_python_cdhash_mismatch_before_sigcont(
+    tmp_path: Path,
+) -> None:
+    materialized_sentinel = tmp_path / "mismatched-cdhash-materialized-python-ran"
+    candidate_sentinel = tmp_path / "mismatched-cdhash-candidate-python-ran"
+    output = _compile_native_preflight_bootstrap(
+        tmp_path,
+        allow_unprivileged_materialization=True,
+    )
+    runtime_payload, actual_cdhash = _compile_sentinel_runtime(tmp_path, materialized_sentinel)
+    assert actual_cdhash != "0" * 40
+    kit = _native_authorized_bootstrap_kit(
+        tmp_path,
+        runtime_payload=runtime_payload,
+        runtime_python_darwin_cdhash="0" * 40,
+        native_launcher_payload=output.read_bytes(),
+        candidate_runtime_payload=f"#!/bin/sh\ntouch {candidate_sentinel}\nexit 0\n".encode(),
+    )
+
+    result = subprocess.run(
+        (
+            str(kit["native_launcher"]),
+            str(kit["candidate"]),
+            str(kit["authorization"]),
+            str(kit["owner_trust"]),
+            str(kit["owner_presence"]),
+        ),
+        env={"LANG": "C", "LC_ALL": "C", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 70
+    assert not materialized_sentinel.exists()
     assert not candidate_sentinel.exists()
 
 
@@ -1305,15 +1710,21 @@ def test_native_runtime_materialization_rejects_unsafe_tar_members_before_exec(
     assert list(Path("/tmp").glob(f"tuntun-preflight-runtime.*/{outside_marker}")) == []
 
 
-def test_production_bootstrap_openers_do_not_use_subprocess_or_keychain_boundaries() -> None:
+def test_production_bootstrap_openers_require_bound_external_owner_authority() -> None:
     source = Path(native_bootstrap.__file__).read_text()
-    authority = native_bootstrap.open_production_external_owner_authority()
+    owner_trust, container, _target_private = _external_bootstrap_owner_fixture()
+    authority = native_bootstrap.open_production_external_owner_authority(
+        container=container,
+        now=lambda: datetime(2026, 9, 5, 12, 0, tzinfo=UTC),
+    )
 
-    assert "MacOSKeychainSecretProvider" not in source
     assert "subprocess.run" not in source
+    assert "allows_owner_kit_target_proof" not in source
+    assert getattr(authority, "allows_owner_kit_target_proof", None) is None
+    assert callable(getattr(authority, "open_bound_credential", None))
+    assert authority.open_bound_credential(owner_trust) is not None  # type: ignore[attr-defined]
     with pytest.raises(RuntimeError, match="^trusted bootstrap unavailable$"):
         native_bootstrap.open_production_clean_bootstrap_runner()
-    assert getattr(authority, "allows_owner_kit_target_proof", None) is True
 
 
 def test_native_python_handoff_uses_descriptor_spawn_bridge_not_path_execve() -> None:
@@ -1321,6 +1732,9 @@ def test_native_python_handoff_uses_descriptor_spawn_bridge_not_path_execve() ->
 
     assert "execve(runtime_python_path" not in source
     assert "tuntun_spawn_descriptor_verified_python" in source
+    assert "tuntun_child_codedirectory_matches" in source
+    cdhash_check = source.index("tuntun_child_codedirectory_matches(pid")
+    assert cdhash_check < source.index("kill(pid, SIGCONT)", cdhash_check)
     assert "--runtime-root-fd" in source
     assert "--runtime-manifest-fd" in source
     assert "--source-policy-fd" in source

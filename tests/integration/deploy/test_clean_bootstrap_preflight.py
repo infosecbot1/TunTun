@@ -20,13 +20,13 @@ from tuntun_contracts.host_approval import (
     DarwinTrustedExecutionClosure,
     DarwinTrustedSystemExecutableDigests,
 )
-from tuntun_core.deploy import native_bootstrap
 from tuntun_core.deploy.bootstrap_preflight import (
     TARGET_CHALLENGE_DOMAIN,
     VerifiedBootstrapApproval,
     VerifiedBootstrapPreflight,
     consume_verified_bootstrap_preflight,
     production_clean_bootstrap_preflight,
+    test_only_external_bootstrap_credentials,
 )
 from tuntun_core.deploy.host_approval import production_installed_approval
 from tuntun_core.deploy.native_bootstrap import (
@@ -36,6 +36,24 @@ from tuntun_core.deploy.native_bootstrap import (
 from tuntun_core.deploy.preflight import approval_commitment_sha256
 
 NOW = datetime(2026, 9, 5, 12, 0, tzinfo=UTC)
+RELEASE_MANIFEST_TEST_PRIVATE_KEY = Ed25519PrivateKey.from_private_bytes(b"\x01" * 32)
+RELEASE_MANIFEST_TEST_PUBLIC_KEY_RAW = RELEASE_MANIFEST_TEST_PRIVATE_KEY.public_key().public_bytes(
+    encoding=serialization.Encoding.Raw,
+    format=serialization.PublicFormat.Raw,
+)
+RELEASE_MANIFEST_TEST_PUBLIC_KEY_SHA256 = sha256(
+    RELEASE_MANIFEST_TEST_PUBLIC_KEY_RAW
+).hexdigest()
+RELEASE_MANIFEST_SIGNATURE_DOMAIN = b"tuntun:release-candidate-manifest:v1\0"
+RELEASE_MANIFEST_KEY_ID = "tuntun.release-manifest.signer.v1"
+
+
+@pytest.fixture(autouse=True)
+def _trust_release_manifest_test_signer(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "tuntun_core.deploy.native_bootstrap.RELEASE_MANIFEST_SIGNER_PUBLIC_KEY_SHA256",
+        RELEASE_MANIFEST_TEST_PUBLIC_KEY_SHA256,
+    )
 
 
 def _presence_timestamp(mutation: str | None) -> str:
@@ -74,6 +92,32 @@ class SyntheticTargetSigner:
 
     def sign(self, payload: bytes) -> bytes:
         return self._private_key.sign(payload, ec.ECDSA(hashes.SHA256()))
+
+
+def _signed_release_manifest_bytes(payload: dict[str, object]) -> bytes:
+    payload_raw = canonical_mapping_bytes(payload)
+    signature = RELEASE_MANIFEST_TEST_PRIVATE_KEY.sign(
+        RELEASE_MANIFEST_SIGNATURE_DOMAIN + payload_raw
+    )
+    return canonical_mapping_bytes(
+        {
+            "payload": payload,
+            "release_key_id": RELEASE_MANIFEST_KEY_ID,
+            "release_public_key_b64": base64.b64encode(
+                RELEASE_MANIFEST_TEST_PUBLIC_KEY_RAW
+            ).decode("ascii"),
+            "signature_b64": base64.b64encode(signature).decode("ascii"),
+        }
+    )
+
+
+def _external_authority_for_kit(kit: BootstrapKit) -> object:
+    return test_only_external_bootstrap_credentials(
+        owner_credential_id=kit["owner_credential_id"],
+        owner_public_key_raw=kit["owner_public_key_raw"],
+        target_public_key_der=kit["target_public_key_der"],
+        target_signer=kit["target_signer"],
+    )
 
 
 def _write_json(path: Path, value: object) -> None:
@@ -135,7 +179,7 @@ def _kit(tmp_path: Path, *, mutation: str | None = None) -> BootstrapKit:
         "preflight_runtime_manifest_sha256": runtime_manifest_sha256,
         "preflight_runtime_tar_sha256": runtime_tar_sha256,
     }
-    candidate_manifest_bytes = canonical_mapping_bytes(candidate_manifest)
+    candidate_manifest_bytes = _signed_release_manifest_bytes(candidate_manifest)
     candidate_manifest_path.write_bytes(candidate_manifest_bytes)
     execution_closure = DarwinTrustedExecutionClosure(
         platform_id="darwin-arm64",
@@ -260,7 +304,7 @@ def _kit(tmp_path: Path, *, mutation: str | None = None) -> BootstrapKit:
         )
     if mutation == "candidate_manifest_drift":
         candidate_manifest_path.write_bytes(
-            canonical_mapping_bytes({**candidate_manifest, "candidate_tree": "3" * 40})
+            _signed_release_manifest_bytes({**candidate_manifest, "candidate_tree": "3" * 40})
         )
     owner_trust_path = (
         candidate / "owner-trust.json"
@@ -310,9 +354,12 @@ def test_clean_home_uses_descriptor_verified_candidate_and_external_owner_kit(
     home.mkdir()
     monkeypatch.setattr("tuntun_core.deploy.bootstrap_preflight.secure_utc_now", lambda: NOW)
 
-    with test_only_verified_candidate_context(
-        kit["candidate"],
-        external_owner_authority=native_bootstrap.open_production_external_owner_authority(),
+    with (
+        _external_authority_for_kit(kit) as authority,
+        test_only_verified_candidate_context(
+            kit["candidate"],
+            external_owner_authority=authority,
+        ),
     ):
         verified = production_clean_bootstrap_preflight(
             candidate_dir=kit["candidate"],
@@ -343,9 +390,12 @@ def test_installer_consumes_exact_verified_preflight_once_without_claim_dir_auth
     monkeypatch.setattr("tuntun_core.deploy.bootstrap_preflight.secure_utc_now", lambda: NOW)
     monkeypatch.setattr("tuntun_core.deploy.native_bootstrap.datetime", FrozenSealClock)
 
-    with test_only_verified_candidate_context(
-        kit["candidate"],
-        external_owner_authority=native_bootstrap.open_production_external_owner_authority(),
+    with (
+        _external_authority_for_kit(kit) as authority,
+        test_only_verified_candidate_context(
+            kit["candidate"],
+            external_owner_authority=authority,
+        ),
     ):
         verified = production_clean_bootstrap_preflight(
             candidate_dir=kit["candidate"],
@@ -395,10 +445,11 @@ def test_clean_bootstrap_rejects_every_unbound_or_changed_input_before_mutation(
     monkeypatch.setattr("tuntun_core.deploy.bootstrap_preflight.secure_utc_now", lambda: NOW)
 
     with (
+        _external_authority_for_kit(kit) as authority,
         pytest.raises(RuntimeError, match="^trusted bootstrap unavailable$"),
         test_only_verified_candidate_context(
             kit["candidate"],
-            external_owner_authority=native_bootstrap.open_production_external_owner_authority(),
+            external_owner_authority=authority,
         ),
     ):
         production_clean_bootstrap_preflight(
@@ -418,10 +469,11 @@ def test_clean_bootstrap_rejects_owner_presence_timestamp_without_six_fraction_d
     monkeypatch.setattr("tuntun_core.deploy.bootstrap_preflight.secure_utc_now", lambda: NOW)
 
     with (
+        _external_authority_for_kit(kit) as authority,
         pytest.raises(RuntimeError, match="^trusted bootstrap unavailable$"),
         test_only_verified_candidate_context(
             kit["candidate"],
-            external_owner_authority=native_bootstrap.open_production_external_owner_authority(),
+            external_owner_authority=authority,
         ),
     ):
         production_clean_bootstrap_preflight(
@@ -432,6 +484,96 @@ def test_clean_bootstrap_rejects_owner_presence_timestamp_without_six_fraction_d
             home=tmp_path / "home",
         )
     assert not (tmp_path / "home/Library/Application Support/Tuntun").exists()
+
+
+def test_clean_bootstrap_requires_bound_external_credential_before_commands(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    kit = _kit(tmp_path)
+    monkeypatch.setattr("tuntun_core.deploy.bootstrap_preflight.secure_utc_now", lambda: NOW)
+
+    class MarkerWithRejectedCredential:
+        allows_owner_kit_target_proof = True
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def open_bound_credential(self, owner_trust: object) -> object:
+            self.calls += 1
+            raise RuntimeError("trusted bootstrap unavailable")
+
+    class ExplodingRunner:
+        calls = 0
+
+        def run(self, _argv: tuple[str, ...]) -> object:
+            self.calls += 1
+            raise AssertionError("bootstrap commands must not run without external credential")
+
+    authority = MarkerWithRejectedCredential()
+    runner = ExplodingRunner()
+
+    with (
+        pytest.raises(RuntimeError, match="^trusted bootstrap unavailable$"),
+        test_only_verified_candidate_context(
+            kit["candidate"],
+            runner=runner,
+            external_owner_authority=authority,
+        ),
+    ):
+        production_clean_bootstrap_preflight(
+            candidate_dir=kit["candidate"],
+            authorization_path=kit["authorization"],
+            owner_trust_path=kit["owner_trust"],
+            owner_presence_receipt_path=kit["presence"],
+            home=tmp_path / "home",
+        )
+
+    assert authority.calls == 1
+    assert runner.calls == 0
+    assert not (tmp_path / "home/Library/Application Support/Tuntun").exists()
+
+
+def test_clean_bootstrap_requires_external_target_key_sampler_match_before_commands(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    kit = _kit(tmp_path)
+    monkeypatch.setattr("tuntun_core.deploy.bootstrap_preflight.secure_utc_now", lambda: NOW)
+    wrong_target_signer = SyntheticTargetSigner(ec.generate_private_key(ec.SECP256R1()))
+
+    class Runner:
+        calls = 0
+
+        def run(self, _argv: tuple[str, ...]) -> object:
+            self.calls += 1
+            raise AssertionError("bootstrap commands must not run with substituted target key")
+
+    runner = Runner()
+
+    with (
+        test_only_external_bootstrap_credentials(
+            owner_credential_id=kit["owner_credential_id"],
+            owner_public_key_raw=kit["owner_public_key_raw"],
+            target_public_key_der=kit["target_public_key_der"],
+            target_signer=wrong_target_signer,
+        ) as authority,
+        pytest.raises(RuntimeError, match="^trusted bootstrap unavailable$"),
+        test_only_verified_candidate_context(
+            kit["candidate"],
+            runner=runner,
+            external_owner_authority=authority,
+        ),
+    ):
+        production_clean_bootstrap_preflight(
+            candidate_dir=kit["candidate"],
+            authorization_path=kit["authorization"],
+            owner_trust_path=kit["owner_trust"],
+            owner_presence_receipt_path=kit["presence"],
+            home=tmp_path / "home",
+        )
+
+    assert runner.calls == 0
 
 
 @pytest.mark.parametrize("fake", ("target:opaque-01", object(), ProtocolApprovalFake()))

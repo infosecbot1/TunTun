@@ -1,17 +1,22 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import os
+import secrets
 import stat
 import sys
 import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, cast
 
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from tuntun_contracts.base import canonical_mapping_bytes, parse_bounded_json_value
 
 from tuntun_core.deploy.host_approval import (
@@ -27,6 +32,16 @@ MAX_BOOTSTRAP_JSON_BYTES = 65_536
 RELEASE_MANIFEST_NAME = "release-manifest.json"
 RELEASE_CANDIDATE_VERSION = "0.1.0-beta.1"
 RELEASE_TAG = "v0.1.0-beta.1"
+RELEASE_MANIFEST_SIGNATURE_DOMAIN = b"tuntun:release-candidate-manifest:v1\0"
+RELEASE_MANIFEST_SIGNER_KEY_ID = "tuntun.release-manifest.signer.v1"
+RELEASE_MANIFEST_SIGNER_PUBLIC_KEY_SHA256 = (
+    "9f4a83255b76dc5a2b0f4e6f3d6bd7c27f841934b8ff2615e8d149bdc5a6f193"
+)
+BOOTSTRAP_OWNER_CREDENTIAL_SERVICE = "tuntun.bootstrap.external-owner-credential"
+BOOTSTRAP_OWNER_CREDENTIAL_ACCOUNT = "current-v1"
+BOOTSTRAP_TARGET_KEY_ID = "tuntun.bootstrap.target-signing.v1"
+BOOTSTRAP_TARGET_PRIVATE_SERVICE = "tuntun.bootstrap.target-private-key"
+BOOTSTRAP_TARGET_PUBLIC_SERVICE = "tuntun.bootstrap.target-public-key"
 _ACTIVE_CONTEXTS: list[NativeBootstrapContext] = []
 PREFLIGHT_RUNTIME_MANIFEST_NAME = "preflight-runtime-manifest.json"
 PREFLIGHT_SOURCE_POLICY_RELATIVE_PATH = Path("security/phase1-preflight-source-policy-v1.json")
@@ -56,6 +71,17 @@ class CandidateContext:
     manifest_path: Path
     manifest: ReleaseCandidateManifest
     manifest_file_sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class ExternalBootstrapOwnerCredential:
+    schema_version: Literal["tuntun.bootstrap.external-owner-credential.v1"]
+    owner_credential_id: str
+    target_id: str
+    owner_public_key_raw: bytes
+    target_public_key_der: bytes
+    valid_from: datetime
+    valid_until: datetime
 
 
 class VerificationSeal:
@@ -384,6 +410,70 @@ def _verify_materialized_runtime_descriptor_authority(
         raise RuntimeError("trusted bootstrap unavailable") from None
 
 
+def _parse_utc_microsecond_timestamp(value: object) -> datetime:
+    if (
+        type(value) is not str
+        or len(value) != 27
+        or value[4] != "-"
+        or value[7] != "-"
+        or value[10] != "T"
+        or value[13] != ":"
+        or value[16] != ":"
+        or value[19] != "."
+        or value[26] != "Z"
+    ):
+        raise RuntimeError("trusted bootstrap unavailable")
+    try:
+        parsed = datetime.fromisoformat(value.removesuffix("Z") + "+00:00")
+    except ValueError:
+        raise RuntimeError("trusted bootstrap unavailable") from None
+    if parsed.tzinfo is None:
+        raise RuntimeError("trusted bootstrap unavailable")
+    return parsed.astimezone(UTC)
+
+
+def _signed_release_manifest_payload_from_bytes(raw: bytes) -> dict[object, object]:
+    try:
+        value = parse_bounded_json_value(
+            raw,
+            max_bytes=MAX_BOOTSTRAP_JSON_BYTES,
+            max_depth=5,
+            max_containers=24,
+            max_structure_tokens=160,
+        )
+        if not isinstance(value, dict) or set(value) != {
+            "payload",
+            "release_key_id",
+            "release_public_key_b64",
+            "signature_b64",
+        }:
+            raise RuntimeError
+        if value["release_key_id"] != RELEASE_MANIFEST_SIGNER_KEY_ID:
+            raise RuntimeError
+        payload = value["payload"]
+        if not isinstance(payload, dict):
+            raise RuntimeError
+        if canonical_mapping_bytes(value) != raw:
+            raise RuntimeError
+        payload_raw = canonical_mapping_bytes(payload)
+        public_key_raw = base64.b64decode(str(value["release_public_key_b64"]), validate=True)
+        signature = base64.b64decode(str(value["signature_b64"]), validate=True)
+        if len(public_key_raw) != 32 or len(signature) != 64:
+            raise RuntimeError
+        if (
+            hashlib.sha256(public_key_raw).hexdigest()
+            != RELEASE_MANIFEST_SIGNER_PUBLIC_KEY_SHA256
+        ):
+            raise RuntimeError
+        Ed25519PublicKey.from_public_bytes(public_key_raw).verify(
+            signature,
+            RELEASE_MANIFEST_SIGNATURE_DOMAIN + payload_raw,
+        )
+        return cast(dict[object, object], payload)
+    except Exception:
+        raise RuntimeError("trusted bootstrap unavailable") from None
+
+
 def _candidate_manifest_from_bytes(
     *,
     root: Path,
@@ -392,13 +482,7 @@ def _candidate_manifest_from_bytes(
 ) -> CandidateContext:
     root = Path(root)
     try:
-        value = parse_bounded_json_value(
-            raw,
-            max_bytes=MAX_BOOTSTRAP_JSON_BYTES,
-            max_depth=4,
-            max_containers=16,
-            max_structure_tokens=128,
-        )
+        value = _signed_release_manifest_payload_from_bytes(raw)
         if not isinstance(value, dict) or set(value) != {
             "schema_version",
             "candidate_version",
@@ -637,16 +721,232 @@ class _TestOnlyCleanBootstrapRunner:
             return command_result(78, "", "")
 
 
+def _is_external_owner_credential_id(value: object) -> bool:
+    if type(value) is not str or not value.startswith("owner:external:v"):
+        return False
+    generation = value.removeprefix("owner:external:v")
+    return generation.isdecimal() and 1 <= int(generation) <= 999_999_999
+
+
+def _is_target_id(value: object) -> bool:
+    if type(value) is not str or not value.startswith("target:"):
+        return False
+    opaque = value.removeprefix("target:")
+    allowed = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
+    return 8 <= len(opaque) <= 64 and all(character in allowed for character in opaque)
+
+
+class _MacOSExternalBootstrapCredentialStore:
+    def __init__(self, provider: object) -> None:
+        self._provider = provider
+
+    def open_current(self, *, service: str, account: str) -> ExternalBootstrapOwnerCredential:
+        if (
+            service != BOOTSTRAP_OWNER_CREDENTIAL_SERVICE
+            or account != BOOTSTRAP_OWNER_CREDENTIAL_ACCOUNT
+        ):
+            raise RuntimeError("trusted bootstrap unavailable")
+        getter = getattr(self._provider, "get", None)
+        if not callable(getter):
+            raise RuntimeError("trusted bootstrap unavailable")
+        value = parse_bounded_json_value(
+            getter(service, account),
+            max_bytes=4096,
+            max_depth=4,
+            max_containers=16,
+            max_structure_tokens=128,
+        )
+        try:
+            if not isinstance(value, dict) or set(value) != {
+                "schema_version",
+                "owner_credential_id",
+                "target_id",
+                "owner_public_key_b64",
+                "target_public_key_der_b64",
+                "valid_from",
+                "valid_until",
+            }:
+                raise RuntimeError
+            if (
+                value["schema_version"] != "tuntun.bootstrap.external-owner-credential.v1"
+                or not _is_external_owner_credential_id(value["owner_credential_id"])
+                or not _is_target_id(value["target_id"])
+            ):
+                raise RuntimeError
+            owner_public_key_raw = base64.b64decode(
+                str(value["owner_public_key_b64"]),
+                validate=True,
+            )
+            target_public_key_der = base64.b64decode(
+                str(value["target_public_key_der_b64"]),
+                validate=True,
+            )
+            if len(owner_public_key_raw) != 32 or not 16 <= len(target_public_key_der) <= 2048:
+                raise RuntimeError
+            public = serialization.load_der_public_key(target_public_key_der)
+            if not isinstance(public, ec.EllipticCurvePublicKey) or not isinstance(
+                public.curve,
+                ec.SECP256R1,
+            ):
+                raise RuntimeError
+            valid_from = _parse_utc_microsecond_timestamp(value["valid_from"])
+            valid_until = _parse_utc_microsecond_timestamp(value["valid_until"])
+            if valid_until <= valid_from:
+                raise RuntimeError
+            return ExternalBootstrapOwnerCredential(
+                schema_version="tuntun.bootstrap.external-owner-credential.v1",
+                owner_credential_id=str(value["owner_credential_id"]),
+                target_id=str(value["target_id"]),
+                owner_public_key_raw=owner_public_key_raw,
+                target_public_key_der=target_public_key_der,
+                valid_from=valid_from,
+                valid_until=valid_until,
+            )
+        except Exception:
+            raise RuntimeError("trusted bootstrap unavailable") from None
+
+
+class _MacOSBootstrapTargetSigner:
+    KEY_ID = BOOTSTRAP_TARGET_KEY_ID
+
+    def __init__(self, provider: object) -> None:
+        self._provider = provider
+
+    def _get_bytes(self, service: str, account: str) -> bytes:
+        getter = getattr(self._provider, "get", None)
+        if not callable(getter):
+            raise RuntimeError("trusted bootstrap unavailable")
+        value = getter(service, account)
+        if type(value) is not bytes:
+            raise RuntimeError("trusted bootstrap unavailable")
+        return value
+
+    def public_key_der(self) -> bytes:
+        try:
+            raw = self._get_bytes(BOOTSTRAP_TARGET_PUBLIC_SERVICE, self.KEY_ID)
+            public = serialization.load_der_public_key(raw)
+            if not isinstance(public, ec.EllipticCurvePublicKey) or not isinstance(
+                public.curve,
+                ec.SECP256R1,
+            ):
+                raise RuntimeError
+            return raw
+        except Exception:
+            raise RuntimeError("trusted bootstrap unavailable") from None
+
+    def sign(self, payload: bytes) -> bytes:
+        if type(payload) is not bytes:
+            raise RuntimeError("trusted bootstrap unavailable")
+        try:
+            raw = self._get_bytes(BOOTSTRAP_TARGET_PRIVATE_SERVICE, self.KEY_ID)
+            private = serialization.load_pem_private_key(raw, password=None)
+            if not isinstance(private, ec.EllipticCurvePrivateKey) or not isinstance(
+                private.curve,
+                ec.SECP256R1,
+            ):
+                raise RuntimeError
+            return private.sign(payload, ec.ECDSA(hashes.SHA256()))
+        except Exception:
+            raise RuntimeError("trusted bootstrap unavailable") from None
+
+
+@dataclass(frozen=True, slots=True)
 class _ProductionExternalOwnerAuthority:
-    allows_owner_kit_target_proof = True
+    credential_store: object
+    target_signer: object
+    now: object
+
+    def open_bound_credential(self, owner_trust: object) -> object:
+        from tuntun_core.deploy.bootstrap_preflight import (
+            BootstrapOwnerTrust,
+            ExternalHardwareBootstrapTargetKeySampler,
+        )
+
+        try:
+            if type(owner_trust) is not BootstrapOwnerTrust:
+                raise RuntimeError
+            opener = getattr(self.credential_store, "open_current", None)
+            if not callable(opener):
+                raise RuntimeError
+            credential = opener(
+                service=BOOTSTRAP_OWNER_CREDENTIAL_SERVICE,
+                account=BOOTSTRAP_OWNER_CREDENTIAL_ACCOUNT,
+            )
+            if type(credential) is not ExternalBootstrapOwnerCredential:
+                raise RuntimeError
+            clock = self.now
+            if not callable(clock):
+                raise RuntimeError
+            now = clock()
+            if not isinstance(now, datetime):
+                raise RuntimeError
+            now = now.astimezone(UTC)
+            if not credential.valid_from <= now < credential.valid_until:
+                raise RuntimeError
+            if credential.valid_until - credential.valid_from > timedelta(days=90):
+                raise RuntimeError
+            if (
+                credential.owner_credential_id != owner_trust.owner_credential_id
+                or credential.target_id != owner_trust.target_id
+                or not secrets.compare_digest(
+                    credential.owner_public_key_raw,
+                    owner_trust.owner_public_key_raw,
+                )
+                or not secrets.compare_digest(
+                    credential.target_public_key_der,
+                    owner_trust.target_public_key_der,
+                )
+            ):
+                raise RuntimeError
+            sampler = ExternalHardwareBootstrapTargetKeySampler(self.target_signer)
+            sample_challenge = secrets.token_bytes(32)
+            sample = sampler.sample(sample_challenge)
+            if (
+                sample.proof_verified is not True
+                or sample.challenge != sample_challenge
+                or not secrets.compare_digest(
+                    sample.public_key_der,
+                    credential.target_public_key_der,
+                )
+            ):
+                raise RuntimeError
+            return sampler
+        except Exception:
+            raise RuntimeError("trusted bootstrap unavailable") from None
 
 
 def open_production_clean_bootstrap_runner() -> object:
     raise RuntimeError("trusted bootstrap unavailable")
 
 
-def open_production_external_owner_authority() -> object:
-    return _ProductionExternalOwnerAuthority()
+def open_production_external_owner_authority(
+    *,
+    container: object | None = None,
+    now: object | None = None,
+) -> object:
+    clock = now or (lambda: datetime.now(UTC))
+    if container is None:
+        try:
+            from tuntun_core.adapters.keychain.macos import MacOSKeychainSecretProvider
+
+            provider = MacOSKeychainSecretProvider()
+        except Exception:
+            raise RuntimeError("trusted bootstrap unavailable") from None
+        return _ProductionExternalOwnerAuthority(
+            credential_store=_MacOSExternalBootstrapCredentialStore(provider),
+            target_signer=_MacOSBootstrapTargetSigner(provider),
+            now=clock,
+        )
+    try:
+        credential_store = container.external_bootstrap_owner_credential_store  # type: ignore[attr-defined]
+        target_signer = container.bootstrap_target_keychain_signer  # type: ignore[attr-defined]
+    except Exception:
+        raise RuntimeError("trusted bootstrap unavailable") from None
+    return _ProductionExternalOwnerAuthority(
+        credential_store=credential_store,
+        target_signer=target_signer,
+        now=clock,
+    )
 
 
 def _open_trusted_clean_command_runner(
@@ -808,11 +1108,20 @@ test_only_verified_candidate_context.__test__ = False  # type: ignore[attr-defin
 
 
 __all__ = (
+    "BOOTSTRAP_OWNER_CREDENTIAL_ACCOUNT",
+    "BOOTSTRAP_OWNER_CREDENTIAL_SERVICE",
+    "BOOTSTRAP_TARGET_KEY_ID",
+    "BOOTSTRAP_TARGET_PRIVATE_SERVICE",
+    "BOOTSTRAP_TARGET_PUBLIC_SERVICE",
     "CandidateContext",
     "BootstrapConsumptionClaim",
+    "ExternalBootstrapOwnerCredential",
     "MAX_BOOTSTRAP_JSON_BYTES",
     "NativeBootstrapContext",
     "RELEASE_MANIFEST_NAME",
+    "RELEASE_MANIFEST_SIGNATURE_DOMAIN",
+    "RELEASE_MANIFEST_SIGNER_KEY_ID",
+    "RELEASE_MANIFEST_SIGNER_PUBLIC_KEY_SHA256",
     "ReleaseCandidateManifest",
     "VerificationSeal",
     "claim_verified_candidate_context",
