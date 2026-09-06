@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import secrets
@@ -57,6 +58,7 @@ _BACKOFF_AFTER_FAILURES = 3
 _MAX_FAILED_ATTEMPTS = 20
 _MAX_BACKOFF_SECONDS = 60
 _LOCAL_ADMIN_ACCESS_VERSION = 1
+_RECOVERY_CODE_COUNT = 10
 
 
 class ClockPort(Protocol):
@@ -117,6 +119,16 @@ class _CredentialVerifier:
     scheme: str
     salt: bytes
     digest: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class _PreparedLocalCredential:
+    credential_id: UUID
+    household_id: UUID
+    subject_id: UUID
+    factor: LocalCredentialFactor
+    capability: LocalCredentialCapability
+    verifier: _CredentialVerifier
 
 
 @dataclass(frozen=True, slots=True)
@@ -219,15 +231,20 @@ class LocalAuthenticationService:
     async def start(self, request: AuthenticationRequest) -> AuthenticationChallenge:
         if request.requested_assurance not in {
             AssuranceLevel.CONFIRMED,
+            AssuranceLevel.PIN_VERIFIED,
             AssuranceLevel.PASSKEY_VERIFIED,
         }:
             raise PermissionError("local_auth_assurance_not_supported")
         binding = request.binding
         if binding.subject_id != request.subject_id:
             raise PermissionError("authentication_subject_binding_mismatch")
-        factor: _ChallengeFactor = (
-            "confirmation" if request.requested_assurance is AssuranceLevel.CONFIRMED else "passkey"
-        )
+        factor: _ChallengeFactor
+        if request.requested_assurance is AssuranceLevel.CONFIRMED:
+            factor = "confirmation"
+        elif request.requested_assurance is AssuranceLevel.PIN_VERIFIED:
+            factor = "pin"
+        else:
+            factor = "passkey"
         now = self._clock.now()
         expires_at = now + timedelta(seconds=_CHALLENGE_SECONDS)
         binding_json = canonical_bytes(binding)
@@ -290,6 +307,93 @@ class LocalAuthenticationService:
                 raise
             await uow.commit()
         return grant
+
+    async def verify_owner_pin(
+        self,
+        response: AuthenticationResponse,
+        principal: AdminSessionPrincipal,
+    ) -> AuthGrant:
+        if type(response) is not AuthenticationResponse:
+            raise TypeError("authentication response must be exact")
+        if type(principal) is not AdminSessionPrincipal:
+            raise TypeError("owner principal must be exact")
+        now = self._clock.now()
+        async with self._uow_factory() as uow:
+            await uow.admin_sessions.require_principal_in_uow(principal, now)
+            try:
+                grant = await self._verify_in_uow(uow, response, now)
+            except PermissionError:
+                await uow.commit()
+                raise
+            if (
+                grant.assurance is not AssuranceLevel.PIN_VERIFIED
+                or grant.assurance_source != "pin"
+            ):
+                raise PermissionError("owner_pin_assurance_required")
+            await uow.run_sync(lambda tx: _require_exact_owner_principal(tx, principal))
+            await uow.commit()
+        return grant
+
+    async def replace_owner_credentials(
+        self,
+        principal: AdminSessionPrincipal,
+        grant_id: UUID,
+        binding: ActionBinding,
+        *,
+        factor: Literal["pin", "recovery"],
+        secrets_: tuple[str, ...],
+    ) -> None:
+        if type(principal) is not AdminSessionPrincipal:
+            raise TypeError("owner principal must be exact")
+        if type(grant_id) is not UUID:
+            raise TypeError("auth grant id must be an exact UUID")
+        binding = _require_action_binding(binding)
+        if type(secrets_) is not tuple or any(type(secret) is not str for secret in secrets_):
+            raise TypeError("local credential secrets must be an exact tuple of text")
+        expected_count = 1 if factor == "pin" else _RECOVERY_CODE_COUNT
+        if factor not in {"pin", "recovery"} or len(secrets_) != expected_count:
+            raise ValueError("local credential rotation shape is invalid")
+        if len(set(secrets_)) != len(secrets_):
+            raise ValueError("local credential secrets must be unique")
+        expected_action = (
+            "credential.pin.change" if factor == "pin" else "credential.recovery.rotate"
+        )
+        _require_owner_credential_binding(binding, principal, expected_action)
+
+        # Authenticate and authorize before paying the memory-hard KDF cost. This
+        # transaction is deliberately rolled back; final consumption and rotation
+        # are repeated atomically after verifier preparation.
+        preflight_now = self._clock.now()
+        async with self._uow_factory() as preflight:
+            await preflight.admin_sessions.require_principal_in_uow(principal, preflight_now)
+            context = await self.consume_in_uow(preflight, grant_id, binding)
+            _require_owner_rotation_context(context, principal, expected_action)
+            await preflight.run_sync(lambda tx: _require_exact_owner_principal(tx, principal))
+            await preflight.rollback()
+
+        prepared = await asyncio.to_thread(
+            self._prepare_local_credentials,
+            principal.household_id,
+            principal.subject_id,
+            factor,
+            secrets_,
+        )
+
+        final_now = self._clock.now()
+        async with self._uow_factory() as uow:
+            await uow.admin_sessions.require_principal_in_uow(principal, final_now)
+            context = await self.consume_in_uow(uow, grant_id, binding)
+            _require_owner_rotation_context(context, principal, expected_action)
+            await uow.run_sync(lambda tx: _require_exact_owner_principal(tx, principal))
+            await uow.run_sync(
+                lambda tx: self._replace_prepared_credentials(
+                    tx,
+                    prepared=prepared,
+                    factor=factor,
+                    now=final_now,
+                )
+            )
+            await uow.commit()
 
     async def consume(self, grant_id: UUID, binding: ActionBinding) -> AuthContext:
         async with self._uow_factory() as uow:
@@ -457,6 +561,14 @@ class LocalAuthenticationService:
         challenge = await uow.run_sync(
             lambda tx: self._require_open_challenge(tx, response.challenge_id, now)
         )
+        expected_assurance = {
+            "confirmation": AssuranceLevel.CONFIRMED,
+            "pin": AssuranceLevel.PIN_VERIFIED,
+            "passkey": AssuranceLevel.PASSKEY_VERIFIED,
+        }[challenge.factor]
+        if challenge.requested_assurance is not expected_assurance:
+            await _deny_challenge(uow, challenge.challenge_id, now)
+            raise PermissionError("authentication_factor_assurance_mismatch")
         credential_id = challenge.credential_id
         if credential_id is None:
             if challenge.factor != "confirmation" or response.response != "CONFIRM":
@@ -486,10 +598,7 @@ class LocalAuthenticationService:
                     )
                 )
                 raise PermissionError("authentication_response_invalid")
-        if (
-            challenge.requested_assurance is AssuranceLevel.PASSKEY_VERIFIED
-            and assurance_source != "passkey"
-        ):
+        if assurance_source != challenge.factor and challenge.factor != "confirmation":
             await _deny_challenge(uow, challenge.challenge_id, now)
             raise PermissionError("authentication_response_invalid")
         grant_id = uuid4()
@@ -555,6 +664,101 @@ class LocalAuthenticationService:
             ),
         )
 
+    def _prepare_local_credentials(
+        self,
+        household_id: UUID,
+        subject_id: UUID,
+        factor: Literal["pin", "recovery"],
+        secrets_: tuple[str, ...],
+    ) -> tuple[_PreparedLocalCredential, ...]:
+        prepared: list[_PreparedLocalCredential] = []
+        for secret in secrets_:
+            credential_id = uuid4()
+            prepared.append(
+                _PreparedLocalCredential(
+                    credential_id=credential_id,
+                    household_id=household_id,
+                    subject_id=subject_id,
+                    factor=factor,
+                    capability="owner_admin",
+                    verifier=self._credential_verifier(
+                        credential_id=credential_id,
+                        household_id=household_id,
+                        subject_id=subject_id,
+                        factor=factor,
+                        capability="owner_admin",
+                        secret=secret,
+                    ),
+                )
+            )
+        return tuple(prepared)
+
+    def _replace_prepared_credentials(
+        self,
+        tx: UnitOfWorkProtocol,
+        *,
+        prepared: tuple[_PreparedLocalCredential, ...],
+        factor: Literal["pin", "recovery"],
+        now: datetime,
+    ) -> None:
+        if not prepared:
+            raise ValueError("prepared local credentials required")
+        first = prepared[0]
+        if any(
+            type(item) is not _PreparedLocalCredential
+            or item.household_id != first.household_id
+            or item.subject_id != first.subject_id
+            or item.factor != factor
+            or item.capability != "owner_admin"
+            for item in prepared
+        ):
+            raise ValueError("prepared local credential scope mismatch")
+        _require_active_auth_subject(
+            tx,
+            household_id=first.household_id,
+            subject_id=first.subject_id,
+        )
+        current_version = tx.exec_driver_sql(
+            "SELECT COALESCE(MAX(version),0) FROM auth_credentials "
+            "WHERE household_id=? AND subject_id=? AND factor=?",
+            (str(first.household_id), str(first.subject_id), factor),
+        ).scalar_one()
+        if type(current_version) is not int or current_version < 0:
+            raise ValueError("local credential version state is invalid")
+        tx.exec_driver_sql(
+            "UPDATE auth_credentials SET active=0,revoked_at=? "
+            "WHERE household_id=? AND subject_id=? AND factor=? "
+            "AND active=1 AND revoked_at IS NULL",
+            (utc_storage(now), str(first.household_id), str(first.subject_id), factor),
+        )
+        for offset, item in enumerate(prepared, start=1):
+            inserted = tx.exec_driver_sql(
+                "INSERT INTO auth_credentials "
+                "(id,household_id,subject_id,factor,capability,verifier_key_id,verifier_scheme,"
+                "verifier_salt,verifier_hmac,active,authority_generation,version,created_at,"
+                "revoked_at,failed_attempts,throttle_until,last_failed_at) "
+                "SELECT ?,?,?,?,?,?,?,?,?,1,authority_generation,?,?,NULL,0,NULL,NULL "
+                "FROM subjects WHERE id=? AND household_id=? AND active=1 "
+                "AND revoked_at IS NULL AND profile_class='owner'",
+                (
+                    str(item.credential_id),
+                    str(item.household_id),
+                    str(item.subject_id),
+                    item.factor,
+                    item.capability,
+                    self._secret_key_id,
+                    item.verifier.scheme,
+                    item.verifier.salt,
+                    item.verifier.digest,
+                    current_version + offset,
+                    utc_storage(now),
+                    str(item.subject_id),
+                    str(item.household_id),
+                ),
+            ).rowcount
+            if inserted != 1:
+                raise PermissionError("current_owner_authority_required")
+
     def _require_credential(
         self,
         tx: UnitOfWorkProtocol,
@@ -583,6 +787,7 @@ class LocalAuthenticationService:
         if row is None:
             raise PermissionError("local_credential_required")
         credential = _credential_from_row(cast(Mapping[str, Any], row))
+        _require_local_credential_current(tx, credential)
         if credential.capability not in {required_capability, "owner_admin"}:
             raise PermissionError("local_credential_capability_mismatch")
         _raise_if_throttled(credential, now)
@@ -696,7 +901,9 @@ class LocalAuthenticationService:
         )
         if row is None:
             raise PermissionError("local_credential_required")
-        return _credential_from_row(cast(Mapping[str, Any], row))
+        credential = _credential_from_row(cast(Mapping[str, Any], row))
+        _require_local_credential_current(tx, credential)
+        return credential
 
     def _insert_grant(
         self,
@@ -1164,6 +1371,52 @@ def _require_owner_session_authority(
     )
 
 
+def _require_exact_owner_principal(
+    tx: UnitOfWorkProtocol,
+    principal: AdminSessionPrincipal,
+) -> None:
+    authority = _require_owner_session_authority(
+        tx,
+        household_id=principal.household_id,
+        subject_id=principal.subject_id,
+    )
+    if (
+        authority.owner_generation != principal.owner_generation
+        or authority.profile_version != principal.profile_version
+        or principal.access_mode != "loopback"
+    ):
+        raise PermissionError("current_owner_authority_required")
+
+
+def _require_owner_credential_binding(
+    binding: ActionBinding,
+    principal: AdminSessionPrincipal,
+    expected_action: str,
+) -> None:
+    if (
+        binding.household_id != principal.household_id
+        or binding.subject_id != principal.subject_id
+        or binding.action_name != expected_action
+        or binding.resource_type != "credential"
+        or binding.resource_id is not None
+    ):
+        raise PermissionError("auth_grant_binding_mismatch")
+
+
+def _require_owner_rotation_context(
+    context: AuthContext,
+    principal: AdminSessionPrincipal,
+    expected_action: str,
+) -> None:
+    if (
+        context.assurance is not AssuranceLevel.PASSKEY_VERIFIED
+        or context.assurance_source != "passkey"
+        or context.subject_id != principal.subject_id
+    ):
+        raise PermissionError("owner_passkey_step_up_required")
+    _require_owner_credential_binding(context.binding, principal, expected_action)
+
+
 def _require_active_auth_subject(
     tx: UnitOfWorkProtocol,
     *,
@@ -1182,6 +1435,25 @@ def _require_active_auth_subject(
         raise PermissionError("active_local_auth_subject_required")
     if str(row["profile_class"]) not in {"owner", "adult"}:
         raise PermissionError("adult_local_auth_subject_required")
+
+
+def _require_local_credential_current(
+    tx: UnitOfWorkProtocol,
+    credential: _CredentialState,
+) -> None:
+    current_generation = _require_current_subject_authority_generation(
+        tx,
+        household_id=credential.household_id,
+        subject_id=credential.subject_id,
+    )
+    if current_generation != credential.authority_generation:
+        raise PermissionError("current_subject_authority_required")
+    if credential.capability == "owner_admin":
+        _require_owner_session_authority(
+            tx,
+            household_id=credential.household_id,
+            subject_id=credential.subject_id,
+        )
 
 
 def _require_current_subject_authority_generation(
@@ -1294,6 +1566,12 @@ def _revoke_local_auth_authorities(
     now: datetime,
 ) -> None:
     stored_now = utc_storage(now)
+    _revoke_webauthn_authorities_if_installed(
+        tx,
+        household_id=household_id,
+        subject_id=subject_id,
+        stored_now=stored_now,
+    )
     tx.exec_driver_sql(
         "UPDATE auth_credentials SET active=0,revoked_at=? "
         "WHERE household_id=? AND subject_id=? AND revoked_at IS NULL",
@@ -1310,7 +1588,59 @@ def _revoke_local_auth_authorities(
         (stored_now, str(household_id), str(subject_id)),
     )
     tx.exec_driver_sql(
-        "UPDATE admin_sessions SET revoked_at=? "
+        "UPDATE admin_sessions SET revoked_at=?,session_version=session_version+1 "
+        "WHERE household_id=? AND subject_id=? AND revoked_at IS NULL",
+        (stored_now, str(household_id), str(subject_id)),
+    )
+
+
+def _revoke_webauthn_authorities_if_installed(
+    tx: UnitOfWorkProtocol,
+    *,
+    household_id: UUID,
+    subject_id: UUID,
+    stored_now: str,
+) -> None:
+    required_tables = frozenset(
+        {
+            "loopback_session_proofs",
+            "webauthn_challenges",
+            "webauthn_credentials",
+            "webauthn_session_authorities",
+        }
+    )
+    installed_tables = {
+        str(row[0])
+        for row in tx.exec_driver_sql(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN (?,?,?,?)",
+            tuple(sorted(required_tables)),
+        ).fetchall()
+    }
+    if not installed_tables:
+        return
+    if installed_tables != required_tables:
+        raise RuntimeError("webauthn revocation schema incomplete")
+
+    session_selector = (
+        "SELECT authority.admin_session_id "
+        "FROM webauthn_session_authorities AS authority "
+        "JOIN webauthn_credentials AS credential ON credential.id=authority.credential_id "
+        "WHERE credential.household_id=? AND credential.subject_id=?"
+    )
+    tx.exec_driver_sql(
+        "UPDATE loopback_session_proofs SET revoked_at=? "
+        f"WHERE revoked_at IS NULL AND admin_session_id IN ({session_selector})",
+        (stored_now, str(household_id), str(subject_id)),
+    )
+    tx.exec_driver_sql(
+        "UPDATE webauthn_challenges SET consumed_at=? "
+        "WHERE household_id=? AND consumed_at IS NULL "
+        "AND (subject_id=? OR purpose='login')",
+        (stored_now, str(household_id), str(subject_id)),
+    )
+    tx.exec_driver_sql(
+        "UPDATE webauthn_credentials "
+        "SET revoked_at=?,credential_version=credential_version+1 "
         "WHERE household_id=? AND subject_id=? AND revoked_at IS NULL",
         (stored_now, str(household_id), str(subject_id)),
     )

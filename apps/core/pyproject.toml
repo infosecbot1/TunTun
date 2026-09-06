@@ -4,7 +4,7 @@ version = "0.1.0.dev0"
 requires-python = "==3.12.*"
 dependencies = [
   "alembic>=1.16,<2",
-  "cryptography>=45,<46",
+  "cryptography>=49,<50",
   "fastapi>=0.141.1,<0.142",
   "keyring>=25.6,<26",
   "jsonschema>=4.25,<5",
@@ -22,6 +22,7 @@ dependencies = [
   "httpx==0.28.1",
   "idna==3.19",
   "websockets==15.0.1",
+  "webauthn==3.0.0",
   "langgraph==1.0.3",
 ]
 
@@ -53,3 +54,4 @@ build-backend = "hatchling.build"
 "migrations/versions/0007_privacy_post_response_jobs.py" = "tuntun_core/_migration_assets/migrations/versions/0007_privacy_post_response_jobs.py"
 "migrations/versions/0008_prepared_mutations.py" = "tuntun_core/_migration_assets/migrations/versions/0008_prepared_mutations.py"
 "migrations/versions/0009_lifecycle_action_results.py" = "tuntun_core/_migration_assets/migrations/versions/0009_lifecycle_action_results.py"
+"migrations/versions/0010_production_webauthn.py" = "tuntun_core/_migration_assets/migrations/versions/0010_production_webauthn.py"

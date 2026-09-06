@@ -163,6 +163,7 @@ class BoundPasskeyAssertionRequest(BoundActionRequest):
 
 class PasskeyRegistrationOptionsRequest(AuthCredentialDomainMutationRequest):
     capability: OwnerCredentialCapability
+    ceremony_id: UUID
 
 
 class PasskeyRegistrationRequest(AuthCredentialDomainMutationRequest):

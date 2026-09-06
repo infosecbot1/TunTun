@@ -82,6 +82,14 @@ OWNER_AUTH_TABLES = {
 LIFECYCLE_TABLES = {
     "lifecycle_action_results",
 }
+WEBAUTHN_TABLES = {
+    "webauthn_challenges",
+    "webauthn_credentials",
+    "webauthn_rate_limits",
+    "webauthn_session_authorities",
+    "loopback_session_proofs",
+    "loopback_dpop_replays",
+}
 EXPECTED_HEAD_TABLES = (
     EXPECTED_TABLES
     | TASK1_TABLES
@@ -89,11 +97,12 @@ EXPECTED_HEAD_TABLES = (
     | PRIVACY_TABLES
     | OWNER_AUTH_TABLES
     | LIFECYCLE_TABLES
+    | WEBAUTHN_TABLES
 )
 MAX_QUOTE_MICROS_SGD = 1_000_000_000_000
 
 assert len(EXPECTED_TABLES) == 17
-assert len(EXPECTED_HEAD_TABLES) == 43
+assert len(EXPECTED_HEAD_TABLES) == 49
 
 PRIVACY_ACK_NAMES = {
     "reachy",
@@ -1134,7 +1143,7 @@ def test_downgrade_ddl_is_atomic_when_revision_fails(
     assert _non_sqlite_tables(db) == EXPECTED_HEAD_TABLES
     assert _triggers(db) == EXPECTED_TRIGGERS
     assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
-        ("0009_lifecycle_action_results",)
+        ("0010_production_webauthn",)
     ]
     db.close()
 
@@ -1211,7 +1220,7 @@ def test_enrollment_template_binding_columns_are_migrated(
     assert "enrollment_session_id" in reupgraded_template_columns
     assert "synthetic_template_id" in reupgraded_enrollment_columns
     assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
-        ("0009_lifecycle_action_results",)
+        ("0010_production_webauthn",)
     ]
     db.close()
 
@@ -1349,6 +1358,7 @@ def test_0008_upgrade_downgrade_preserves_loopback_admin_sessions(
         ]
     finally:
         db.close()
+
 
 def test_0008_downgrade_refuses_lan_https_admin_sessions_fail_closed(
     tmp_path: Path,

@@ -570,6 +570,7 @@ def test_auth_and_credential_route_dtos_resolve_to_concrete_public_models() -> N
             "idempotency_key",
             "step_up_grant_id",
             "capability",
+            "ceremony_id",
         ),
         "PasskeyRegistrationRequest": ("idempotency_key", "step_up_grant_id", "attestation"),
         "PasskeyView": ("credential_id", "capability", "factor", "created_at", "last_used_at"),
@@ -631,6 +632,7 @@ def test_auth_credential_domain_mutation_dtos_require_nullable_step_up_grants() 
             idempotency_key=idempotency_key,
             step_up_grant_id=grant,
             capability="owner_admin",
+            ceremony_id=UUID(int=22),
         )
         auth_dtos.PasskeyRegistrationRequest(
             idempotency_key=idempotency_key,
@@ -726,6 +728,7 @@ def _auth_credential_valid_payloads() -> dict[str, dict[str, object]]:
             "idempotency_key": UUID(int=39),
             "step_up_grant_id": None,
             "capability": "owner_admin",
+            "ceremony_id": UUID(int=40),
         },
         "PasskeyRegistrationRequest": {
             "idempotency_key": UUID(int=40),

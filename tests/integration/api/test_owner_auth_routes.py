@@ -9,15 +9,26 @@ import pytest
 from fastapi import FastAPI
 from tuntun_contracts.policy import AdminSessionPrincipal
 from tuntun_core.api.auth_dtos import (
+    BoundActionRequest,
+    BoundPasskeyAssertionRequest,
+    CredentialStatusView,
     LoopbackOrLanSessionView,
+    OneTimeRecoveryCodesView,
     PasskeyAssertionRequest,
     PasskeyOptionsRequest,
     PasskeyOptionsView,
+    PasskeyRegistrationOptionsRequest,
+    PasskeyRegistrationRequest,
+    PasskeyView,
+    PinChallengeRequest,
+    PinSetRequest,
 )
+from tuntun_core.api.dtos import BoundMutationRequest, StepUpGrantView
 from tuntun_core.api.owner_auth import (
     LoopbackProofRequest,
     LoopbackProofVerification,
     OwnerAuthPorts,
+    OwnerRequestContext,
 )
 from tuntun_core.api.routes.owner_auth import register_owner_auth_routes
 
@@ -57,7 +68,7 @@ def _auth_headers(token: str = _TOKEN, proof: str = _DPOP) -> dict[str, str]:
 def _passkey_assertion_payload() -> dict[str, object]:
     return {
         "assertion": {
-            "credential_id_b64": _b64(b"credential-id"),
+            "credential_id_b64": _b64(bytes(range(1, 18))),
             "client_data_json_b64": _b64(b'{"type":"webauthn.get"}'),
             "authenticator_data_b64": _b64(b"authenticator-data"),
             "signature_b64": _b64(b"signature"),
@@ -134,11 +145,138 @@ class RecordingSessionAuthority:
         self.revoked_tokens.append(token)
 
 
+class RecordingStepUpPort:
+    def __init__(self) -> None:
+        self.confirmation_requests: list[BoundActionRequest] = []
+        self.pin_requests: list[PinChallengeRequest] = []
+        self.passkey_options_requests: list[BoundActionRequest] = []
+        self.passkey_verify_requests: list[BoundPasskeyAssertionRequest] = []
+        self.contexts: list[OwnerRequestContext] = []
+
+    async def confirm(
+        self,
+        request: BoundActionRequest,
+        context: OwnerRequestContext,
+    ) -> StepUpGrantView:
+        self.confirmation_requests.append(request)
+        self.contexts.append(context)
+        return StepUpGrantView(
+            step_up_grant_id=UUID("00000000-0000-4000-8000-000000000501"),
+            expires_at=_NOW + timedelta(seconds=120),
+        )
+
+    async def verify_pin(
+        self,
+        request: PinChallengeRequest,
+        context: OwnerRequestContext,
+    ) -> StepUpGrantView:
+        self.pin_requests.append(request)
+        self.contexts.append(context)
+        return StepUpGrantView(
+            step_up_grant_id=UUID("00000000-0000-4000-8000-000000000502"),
+            expires_at=_NOW + timedelta(seconds=120),
+        )
+
+    async def create_passkey_options(
+        self,
+        request: BoundActionRequest,
+        context: OwnerRequestContext,
+    ) -> PasskeyOptionsView:
+        self.passkey_options_requests.append(request)
+        self.contexts.append(context)
+        return PasskeyOptionsView(
+            public_key_options_json_b64=_b64(b'{"challenge":"step-up"}'),
+            expires_at=_NOW + timedelta(seconds=120),
+        )
+
+    async def verify_passkey_assertion(
+        self,
+        request: BoundPasskeyAssertionRequest,
+        context: OwnerRequestContext,
+    ) -> StepUpGrantView:
+        self.passkey_verify_requests.append(request)
+        self.contexts.append(context)
+        return StepUpGrantView(
+            step_up_grant_id=UUID("00000000-0000-4000-8000-000000000503"),
+            expires_at=_NOW + timedelta(seconds=120),
+        )
+
+
+class RecordingCredentialPort:
+    def __init__(self) -> None:
+        self.registration_options_requests: list[PasskeyRegistrationOptionsRequest] = []
+        self.registration_verify_requests: list[PasskeyRegistrationRequest] = []
+        self.revocation_requests: list[tuple[UUID, BoundMutationRequest]] = []
+        self.pin_set_requests: list[PinSetRequest] = []
+        self.recovery_rotation_requests: list[BoundMutationRequest] = []
+        self.contexts: list[OwnerRequestContext] = []
+
+    async def create_passkey_registration_options(
+        self,
+        request: PasskeyRegistrationOptionsRequest,
+        context: OwnerRequestContext,
+    ) -> PasskeyOptionsView:
+        self.registration_options_requests.append(request)
+        self.contexts.append(context)
+        return PasskeyOptionsView(
+            public_key_options_json_b64=_b64(b'{"challenge":"registration"}'),
+            expires_at=_NOW + timedelta(seconds=120),
+        )
+
+    async def verify_passkey_registration(
+        self,
+        request: PasskeyRegistrationRequest,
+        context: OwnerRequestContext,
+    ) -> PasskeyView:
+        self.registration_verify_requests.append(request)
+        self.contexts.append(context)
+        return PasskeyView(
+            credential_id=UUID("00000000-0000-4000-8000-000000000601"),
+            capability="owner_admin",
+            factor="passkey",
+            created_at=_NOW,
+            last_used_at=None,
+        )
+
+    async def revoke_passkey(
+        self,
+        credential_id: UUID,
+        request: BoundMutationRequest,
+        context: OwnerRequestContext,
+    ) -> None:
+        self.revocation_requests.append((credential_id, request))
+        self.contexts.append(context)
+
+    async def set_pin(
+        self,
+        request: PinSetRequest,
+        context: OwnerRequestContext,
+    ) -> CredentialStatusView:
+        self.pin_set_requests.append(request)
+        self.contexts.append(context)
+        return CredentialStatusView(
+            pin_configured=True,
+            passkey_count=1,
+            recovery_codes_remaining=8,
+        )
+
+    async def rotate_recovery_codes(
+        self,
+        request: BoundMutationRequest,
+        context: OwnerRequestContext,
+    ) -> OneTimeRecoveryCodesView:
+        self.recovery_rotation_requests.append(request)
+        self.contexts.append(context)
+        return OneTimeRecoveryCodesView(recovery_codes=("alpha-1111", "bravo-2222"))
+
+
 def _auth_app(
     *,
     login: RecordingLoginPort | None = None,
     proof: TokenCheckingProofVerifier | None = None,
     sessions: RecordingSessionAuthority | None = None,
+    step_up: RecordingStepUpPort | None = None,
+    credentials: RecordingCredentialPort | None = None,
     access_mode: str = "loopback",
     install_ports: bool = True,
 ) -> FastAPI:
@@ -148,6 +286,8 @@ def _auth_app(
             login=login,
             loopback_proofs=proof,
             sessions=sessions,
+            step_up=step_up,
+            credentials=credentials,
         )
     app.state.owner_access_mode = access_mode
     register_owner_auth_routes(app)
@@ -305,3 +445,134 @@ async def test_logout_revokes_only_the_authenticated_loopback_token() -> None:
     assert proof.requests[0].method == "POST"
     assert proof.requests[0].canonical_url == "http://127.0.0.1:8787/api/v1/auth/logout"
     assert proof.requests[0].body == b""
+
+
+async def test_step_up_routes_delegate_after_loopback_dpop_revalidation() -> None:
+    proof = TokenCheckingProofVerifier()
+    sessions = RecordingSessionAuthority()
+    step_up = RecordingStepUpPort()
+    app = _auth_app(proof=proof, sessions=sessions, step_up=step_up)
+    bound: dict[str, object] = {
+        "prepared_mutation_id": "00000000-0000-4000-8000-000000000701",
+        "idempotency_key": "00000000-0000-4000-8000-000000000702",
+    }
+
+    confirmation = await _client_request(
+        app,
+        "POST",
+        "/api/v1/auth/step-up/confirmation",
+        headers=_auth_headers(),
+        json=bound | {"response": "confirm"},
+    )
+    pin = await _client_request(
+        app,
+        "POST",
+        "/api/v1/auth/step-up/pin",
+        headers=_auth_headers(proof=_DPOP + "2"),
+        json=bound | {"pin": "synthetic-test-pin-0001"},
+    )
+    passkey_options = await _client_request(
+        app,
+        "POST",
+        "/api/v1/auth/step-up/passkey/options",
+        headers=_auth_headers(proof=_DPOP + "3"),
+        json=bound,
+    )
+    passkey_verify = await _client_request(
+        app,
+        "POST",
+        "/api/v1/auth/step-up/passkey/verify",
+        headers=_auth_headers(proof=_DPOP + "4"),
+        json=bound | {"assertion": _passkey_assertion_payload()["assertion"]},
+    )
+
+    assert confirmation.status_code == 200
+    assert pin.status_code == 200
+    assert passkey_options.status_code == 200
+    assert passkey_verify.status_code == 200
+    assert confirmation.json()["step_up_grant_id"] == "00000000-0000-4000-8000-000000000501"
+    assert pin.json()["step_up_grant_id"] == "00000000-0000-4000-8000-000000000502"
+    assert passkey_verify.json()["step_up_grant_id"] == "00000000-0000-4000-8000-000000000503"
+    assert len(proof.requests) == 4
+    assert len(sessions.principals) == 4
+    assert len(step_up.confirmation_requests) == 1
+    assert len(step_up.pin_requests) == 1
+    assert len(step_up.passkey_options_requests) == 1
+    assert len(step_up.passkey_verify_requests) == 1
+    assert "set-cookie" not in passkey_verify.headers
+    assert passkey_verify.headers["dpop-nonce"] == _NEXT_NONCE
+
+
+async def test_credential_routes_delegate_after_loopback_dpop_revalidation() -> None:
+    proof = TokenCheckingProofVerifier()
+    sessions = RecordingSessionAuthority()
+    credentials = RecordingCredentialPort()
+    app = _auth_app(proof=proof, sessions=sessions, credentials=credentials)
+    mutation: dict[str, object] = {
+        "idempotency_key": "00000000-0000-4000-8000-000000000801",
+        "step_up_grant_id": "00000000-0000-4000-8000-000000000802",
+    }
+
+    registration_options = await _client_request(
+        app,
+        "POST",
+        "/api/v1/credentials/passkeys/registration/options",
+        headers=_auth_headers(),
+        json=mutation
+        | {
+            "capability": "owner_admin",
+            "ceremony_id": "00000000-0000-4000-8000-000000000803",
+        },
+    )
+    registration_verify = await _client_request(
+        app,
+        "POST",
+        "/api/v1/credentials/passkeys/registration/verify",
+        headers=_auth_headers(proof=_DPOP + "2"),
+        json=mutation
+        | {
+            "attestation": {
+                "credential_id_b64": _b64(bytes(range(33, 49))),
+                "client_data_json_b64": _b64(b'{"type":"webauthn.create"}'),
+                "attestation_object_b64": _b64(b"attestation"),
+                "transports": ["internal"],
+            }
+        },
+    )
+    revoke = await _client_request(
+        app,
+        "DELETE",
+        "/api/v1/credentials/passkeys/00000000-0000-4000-8000-000000000601",
+        headers=_auth_headers(proof=_DPOP + "3"),
+        json=mutation,
+    )
+    pin = await _client_request(
+        app,
+        "PUT",
+        "/api/v1/credentials/pin",
+        headers=_auth_headers(proof=_DPOP + "4"),
+        json=mutation | {"pin": "synthetic-test-pin-0002"},
+    )
+    recovery = await _client_request(
+        app,
+        "POST",
+        "/api/v1/credentials/recovery-codes",
+        headers=_auth_headers(proof=_DPOP + "5"),
+        json=mutation,
+    )
+
+    assert registration_options.status_code == 200
+    assert registration_verify.status_code == 200
+    assert revoke.status_code == 204
+    assert pin.status_code == 200
+    assert recovery.status_code == 200
+    assert registration_verify.json()["credential_id"] == "00000000-0000-4000-8000-000000000601"
+    assert pin.json()["pin_configured"] is True
+    assert recovery.json()["recovery_codes"] == ["alpha-1111", "bravo-2222"]
+    assert len(proof.requests) == 5
+    assert len(sessions.principals) == 5
+    assert len(credentials.registration_options_requests) == 1
+    assert len(credentials.registration_verify_requests) == 1
+    assert credentials.revocation_requests[0][0] == UUID("00000000-0000-4000-8000-000000000601")
+    assert len(credentials.pin_set_requests) == 1
+    assert len(credentials.recovery_rotation_requests) == 1
