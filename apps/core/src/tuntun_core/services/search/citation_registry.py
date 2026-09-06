@@ -4,13 +4,13 @@ import base64
 import secrets
 import unicodedata
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from tuntun_contracts.base import Commitment
 from tuntun_contracts.ports import ClockPort
-from tuntun_contracts.search import NormalizedSearchExcerpt
+from tuntun_contracts.search import NormalizedSearchExcerpt, SearchSourceCandidate
 from tuntun_core.services.search.normalizer import NormalizedSourceMaterial
 from tuntun_core.services.search.source_gate import ValidatedSearchSource
 
@@ -101,6 +101,17 @@ class CitationRegistry:
     @property
     def generation(self) -> int:
         return self._generation
+
+    def begin_turn(self, *, turn_id: UUID) -> None:
+        """Invalidate prior capabilities before any work for a replacement turn begins."""
+
+        self._require_open()
+        if type(turn_id) is not UUID:
+            raise TypeError("turn_id must be an exact UUID")
+        if self._active_turn_id != turn_id or self._records:
+            self._records.clear()
+            self._generation += 1
+        self._active_turn_id = turn_id
 
     def issue(
         self,
@@ -201,6 +212,37 @@ class CitationRegistry:
             policy_version=policy_version,
         )
         return tuple(record.excerpt for record in records)
+
+    def minimize_after_presentation(self, *, turn_id: UUID) -> None:
+        """Erase copied provider text while preserving the local link-inspection capability."""
+
+        self._require_open()
+        if type(turn_id) is not UUID:
+            raise TypeError("turn_id must be an exact UUID")
+        if self._active_turn_id != turn_id:
+            raise CitationRejected("wrong_turn")
+        minimized: dict[str, CitationRecord] = {}
+        for citation_id, record in self._records.items():
+            source = record.source
+            candidate = SearchSourceCandidate(
+                schema_version="1.0",
+                source_url=source.canonical_url,
+                observed_at=source.candidate.observed_at,
+                title=None,
+                cited_text=None,
+            )
+            minimized[citation_id] = replace(
+                record,
+                source=ValidatedSearchSource(
+                    candidate=candidate,
+                    canonical_url=source.canonical_url,
+                    hostname=source.hostname,
+                    port=source.port,
+                    pinned_addresses=source.pinned_addresses,
+                ),
+                excerpt=record.excerpt.model_copy(update={"normalized_text": ""}),
+            )
+        self._records = minimized
 
     def resolve_for_inspection(
         self,

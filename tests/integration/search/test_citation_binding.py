@@ -252,6 +252,29 @@ def test_inspection_resolution_returns_only_current_immutable_record() -> None:
     assert source.normalized_text not in repr(record)
 
 
+def test_post_presentation_minimization_retains_only_link_capability_and_commitments() -> None:
+    clock = FakeClock(NOW)
+    source = material(text="Ephemeral normalized source body.")
+    citations = registry(clock, b"a" * 24)
+    issued = citations.issue(turn_id=TURN_A, sources=(source,))[0]
+
+    citations.minimize_after_presentation(turn_id=TURN_A)
+    record = citations.resolve_for_inspection(
+        citation_id=issued.citation_id,
+        turn_id=TURN_A,
+        session_id=SESSION_A,
+    )
+
+    assert record.source.canonical_url == source.source.canonical_url
+    assert record.source.pinned_addresses == source.source.pinned_addresses
+    assert record.source.candidate.cited_text is None
+    assert record.excerpt.normalized_text == ""
+    assert record.excerpt.source_commitment == source.source_commitment
+    assert record.excerpt.domain_commitment == source.domain_commitment
+    assert record.text_commitment == source.text_commitment
+    assert "Ephemeral normalized source body." not in repr(record)
+
+
 @pytest.mark.parametrize("reason", ("arbitrary", "privacy\nshield", "", " cancel"))
 def test_close_reason_is_a_closed_non_content_code(reason: str) -> None:
     citations = registry(FakeClock(NOW), b"a" * 24)
