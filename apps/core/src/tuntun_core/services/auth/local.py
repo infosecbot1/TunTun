@@ -1566,6 +1566,12 @@ def _revoke_local_auth_authorities(
     now: datetime,
 ) -> None:
     stored_now = utc_storage(now)
+    _revoke_webauthn_authorities_if_installed(
+        tx,
+        household_id=household_id,
+        subject_id=subject_id,
+        stored_now=stored_now,
+    )
     tx.exec_driver_sql(
         "UPDATE auth_credentials SET active=0,revoked_at=? "
         "WHERE household_id=? AND subject_id=? AND revoked_at IS NULL",
@@ -1582,7 +1588,59 @@ def _revoke_local_auth_authorities(
         (stored_now, str(household_id), str(subject_id)),
     )
     tx.exec_driver_sql(
-        "UPDATE admin_sessions SET revoked_at=? "
+        "UPDATE admin_sessions SET revoked_at=?,session_version=session_version+1 "
+        "WHERE household_id=? AND subject_id=? AND revoked_at IS NULL",
+        (stored_now, str(household_id), str(subject_id)),
+    )
+
+
+def _revoke_webauthn_authorities_if_installed(
+    tx: UnitOfWorkProtocol,
+    *,
+    household_id: UUID,
+    subject_id: UUID,
+    stored_now: str,
+) -> None:
+    required_tables = frozenset(
+        {
+            "loopback_session_proofs",
+            "webauthn_challenges",
+            "webauthn_credentials",
+            "webauthn_session_authorities",
+        }
+    )
+    installed_tables = {
+        str(row[0])
+        for row in tx.exec_driver_sql(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN (?,?,?,?)",
+            tuple(sorted(required_tables)),
+        ).fetchall()
+    }
+    if not installed_tables:
+        return
+    if installed_tables != required_tables:
+        raise RuntimeError("webauthn revocation schema incomplete")
+
+    session_selector = (
+        "SELECT authority.admin_session_id "
+        "FROM webauthn_session_authorities AS authority "
+        "JOIN webauthn_credentials AS credential ON credential.id=authority.credential_id "
+        "WHERE credential.household_id=? AND credential.subject_id=?"
+    )
+    tx.exec_driver_sql(
+        "UPDATE loopback_session_proofs SET revoked_at=? "
+        f"WHERE revoked_at IS NULL AND admin_session_id IN ({session_selector})",
+        (stored_now, str(household_id), str(subject_id)),
+    )
+    tx.exec_driver_sql(
+        "UPDATE webauthn_challenges SET consumed_at=? "
+        "WHERE household_id=? AND consumed_at IS NULL "
+        "AND (subject_id=? OR purpose='login')",
+        (stored_now, str(household_id), str(subject_id)),
+    )
+    tx.exec_driver_sql(
+        "UPDATE webauthn_credentials "
+        "SET revoked_at=?,credential_version=credential_version+1 "
         "WHERE household_id=? AND subject_id=? AND revoked_at IS NULL",
         (stored_now, str(household_id), str(subject_id)),
     )

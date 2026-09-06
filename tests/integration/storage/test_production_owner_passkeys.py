@@ -42,6 +42,7 @@ from tuntun_core.services.actions.parameter_binding import (
     ActionParameterBindingVerifier,
 )
 from tuntun_core.services.auth.local import (
+    ActionAuthoritySubjectRevocationHandler,
     LocalAuthenticationService,
     LocalCredentialBootstrapService,
 )
@@ -400,6 +401,150 @@ def _seed_admin_session(engine: sa.Engine, principal: AdminSessionPrincipal) -> 
                 utc_storage(principal.absolute_expires_at),
             ),
         )
+
+
+async def test_subject_revocation_closes_webauthn_credentials_challenges_and_proofs(
+    migrated_database: Any,
+) -> None:
+    private_key = ec.generate_private_key(ec.SECP256R1())
+    household_id, subject_id = _seed_owner_and_passkey(
+        migrated_database.engine,
+        private_key,
+    )
+    principal = _principal(household_id, subject_id)
+    grant_id = _uuid(9691)
+    binding = _credential_binding(
+        principal,
+        idempotency_key=_uuid(9692),
+        action_name="credential.passkey.revoke",
+        resource_id=_uuid(9403),
+    )
+    _seed_admin_session_and_grant(
+        migrated_database.engine,
+        principal,
+        binding,
+        grant_id=grant_id,
+    )
+    challenge_id = _uuid(9693)
+    login_challenge_id = _uuid(9694)
+    token_sha256 = b"t" * 32
+    with migrated_database.engine.begin() as connection:
+        connection.exec_driver_sql(
+            "INSERT INTO webauthn_challenges "
+            "(id,purpose,challenge_sha256,public_key_options_json,household_id,subject_id,"
+            "credential_id,prepared_mutation_id,auth_grant_id,admin_session_id,"
+            "idempotency_key,access_mode,rp_id,origin,capability,owner_generation,"
+            "profile_version,session_version,issued_at,expires_at,consumed_at) "
+            "VALUES (?,?,?,?,?,?,NULL,NULL,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
+            (
+                str(challenge_id),
+                "registration",
+                b"h" * 32,
+                b"{}",
+                str(household_id),
+                str(subject_id),
+                str(grant_id),
+                str(principal.admin_session_id),
+                str(binding.idempotency_key),
+                "loopback",
+                _RP_ID,
+                _ORIGIN,
+                "owner_admin",
+                1,
+                1,
+                1,
+                utc_storage(_NOW),
+                utc_storage(_NOW + timedelta(seconds=120)),
+            ),
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO webauthn_session_authorities "
+            "(admin_session_id,credential_id,credential_version,created_at) VALUES (?,?,?,?)",
+            (str(principal.admin_session_id), str(_uuid(9403)), 1, utc_storage(_NOW)),
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO webauthn_challenges "
+            "(id,purpose,challenge_sha256,public_key_options_json,household_id,subject_id,"
+            "credential_id,prepared_mutation_id,auth_grant_id,admin_session_id,"
+            "idempotency_key,access_mode,rp_id,origin,capability,owner_generation,"
+            "profile_version,session_version,issued_at,expires_at,consumed_at) "
+            "VALUES (?,?,?,?,?,NULL,NULL,NULL,NULL,NULL,NULL,?,?,?,?,?,?,NULL,?,?,NULL)",
+            (
+                str(login_challenge_id),
+                "login",
+                b"l" * 32,
+                b"{}",
+                str(household_id),
+                "loopback",
+                _RP_ID,
+                _ORIGIN,
+                "owner_admin",
+                1,
+                1,
+                utc_storage(_NOW),
+                utc_storage(_NOW + timedelta(seconds=120)),
+            ),
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO loopback_session_proofs "
+            "(token_sha256,admin_session_id,proof_public_key_p256_jwk_json,"
+            "current_nonce_sha256,issued_at,nonce_issued_at,revoked_at) "
+            "VALUES (?,?,?,?,?,?,NULL)",
+            (
+                token_sha256,
+                str(principal.admin_session_id),
+                b'{"crv":"P-256","kty":"EC","x":"x","y":"y"}',
+                b"n" * 32,
+                utc_storage(_NOW),
+                utc_storage(_NOW),
+            ),
+        )
+
+    factory = AsyncUnitOfWorkFactory(
+        migrated_database.engine,
+        owner_auth_repository_facades(),
+    )
+    try:
+        async with factory() as uow:
+            await ActionAuthoritySubjectRevocationHandler().revoke_in_uow(
+                cast(Any, uow),
+                household_id=household_id,
+                subject_id=subject_id,
+                through_generation=1,
+                reason="owner_replaced",
+                now=_NOW,
+            )
+            await uow.commit()
+    finally:
+        await factory.aclose()
+
+    with migrated_database.engine.connect() as connection:
+        credential = connection.exec_driver_sql(
+            "SELECT credential_version,revoked_at FROM webauthn_credentials WHERE id=?",
+            (str(_uuid(9403)),),
+        ).one()
+        challenge = connection.exec_driver_sql(
+            "SELECT consumed_at FROM webauthn_challenges WHERE id=?",
+            (str(challenge_id),),
+        ).one()
+        login_challenge = connection.exec_driver_sql(
+            "SELECT consumed_at FROM webauthn_challenges WHERE id=?",
+            (str(login_challenge_id),),
+        ).one()
+        session = connection.exec_driver_sql(
+            "SELECT session_version,revoked_at FROM admin_sessions WHERE id=?",
+            (str(principal.admin_session_id),),
+        ).one()
+        proof = connection.exec_driver_sql(
+            "SELECT revoked_at FROM loopback_session_proofs WHERE token_sha256=?",
+            (token_sha256,),
+        ).one()
+
+    assert tuple(credential) == (2, utc_storage(_NOW))
+    assert challenge[0] == utc_storage(_NOW)
+    assert login_challenge[0] == utc_storage(_NOW)
+    assert tuple(session) == (2, utc_storage(_NOW))
+    assert proof[0] == utc_storage(_NOW)
 
 
 def _insert_extra_passkeys(
