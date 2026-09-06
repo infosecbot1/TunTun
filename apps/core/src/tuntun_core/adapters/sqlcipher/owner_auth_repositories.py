@@ -570,11 +570,13 @@ class SqlWebAuthnCredentialRepository:
         revoked_at = _require_datetime(revoked_at, "webauthn credential revocation")
         revoked_text = utc_storage(revoked_at)
         changed = await self._uow.run_sync(
-            lambda tx: tx.exec_driver_sql(
-                "UPDATE webauthn_credentials SET revoked_at=? "
-                "WHERE id=? AND household_id=? AND revoked_at IS NULL",
-                (revoked_text, str(credential_id), str(household_id)),
-            ).rowcount
+            lambda tx: (
+                tx.exec_driver_sql(
+                    "UPDATE webauthn_credentials SET revoked_at=? "
+                    "WHERE id=? AND household_id=? AND revoked_at IS NULL",
+                    (revoked_text, str(credential_id), str(household_id)),
+                ).rowcount
+            )
         )
         if changed != 1:
             raise PermissionError("webauthn_credential_not_active")

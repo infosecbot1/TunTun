@@ -863,16 +863,20 @@ def _load_loopback_proof(
     token_sha256: bytes,
     now: datetime,
 ) -> dict[str, Any]:
-    row = tx.exec_driver_sql(
-        "SELECT p.proof_public_key_p256_jwk_json,p.current_nonce_sha256,"
-        "s.id,s.household_id,s.subject_id,s.owner_generation,s.profile_version,"
-        "s.session_version,s.access_mode,s.authenticated_at,s.idle_expires_at,"
-        "s.absolute_expires_at "
-        "FROM loopback_session_proofs AS p "
-        "JOIN admin_sessions AS s ON s.id=p.admin_session_id "
-        "WHERE p.token_sha256=? AND p.revoked_at IS NULL AND s.revoked_at IS NULL",
-        (token_sha256,),
-    ).mappings().one_or_none()
+    row = (
+        tx.exec_driver_sql(
+            "SELECT p.proof_public_key_p256_jwk_json,p.current_nonce_sha256,"
+            "s.id,s.household_id,s.subject_id,s.owner_generation,s.profile_version,"
+            "s.session_version,s.access_mode,s.authenticated_at,s.idle_expires_at,"
+            "s.absolute_expires_at "
+            "FROM loopback_session_proofs AS p "
+            "JOIN admin_sessions AS s ON s.id=p.admin_session_id "
+            "WHERE p.token_sha256=? AND p.revoked_at IS NULL AND s.revoked_at IS NULL",
+            (token_sha256,),
+        )
+        .mappings()
+        .one_or_none()
+    )
     if row is None:
         raise PermissionError("loopback_token_required")
     data = dict(row)
@@ -939,26 +943,34 @@ def _revoke_loopback_proof(
     token_hash: bytes,
     now: datetime,
 ) -> UUID:
-    row = tx.exec_driver_sql(
-        "UPDATE loopback_session_proofs SET revoked_at=? "
-        "WHERE token_sha256=? AND revoked_at IS NULL RETURNING admin_session_id",
-        (utc_storage(now), token_hash),
-    ).mappings().one_or_none()
+    row = (
+        tx.exec_driver_sql(
+            "UPDATE loopback_session_proofs SET revoked_at=? "
+            "WHERE token_sha256=? AND revoked_at IS NULL RETURNING admin_session_id",
+            (utc_storage(now), token_hash),
+        )
+        .mappings()
+        .one_or_none()
+    )
     if row is None:
         raise PermissionError("loopback_token_required")
     return UUID(str(row["admin_session_id"]))
 
 
 def _single_current_owner(tx: UnitOfWorkProtocol, now: datetime) -> _CurrentOwner:
-    rows = tx.exec_driver_sql(
-        "SELECT owner.household_id,owner.subject_id,owner.owner_generation,subject.version "
-        "FROM current_owner_authority AS owner "
-        "JOIN subjects AS subject ON subject.household_id=owner.household_id "
-        "AND subject.id=owner.subject_id AND subject.profile_class='owner' "
-        "AND subject.active=1 AND subject.revoked_at IS NULL "
-        "WHERE owner.changed_at<=?",
-        (utc_storage(now),),
-    ).mappings().fetchall()
+    rows = (
+        tx.exec_driver_sql(
+            "SELECT owner.household_id,owner.subject_id,owner.owner_generation,subject.version "
+            "FROM current_owner_authority AS owner "
+            "JOIN subjects AS subject ON subject.household_id=owner.household_id "
+            "AND subject.id=owner.subject_id AND subject.profile_class='owner' "
+            "AND subject.active=1 AND subject.revoked_at IS NULL "
+            "WHERE owner.changed_at<=?",
+            (utc_storage(now),),
+        )
+        .mappings()
+        .fetchall()
+    )
     if len(rows) != 1:
         raise PermissionError("current_owner_authority_required")
     row = rows[0]
@@ -1009,12 +1021,16 @@ def _consume_credential_step_up_grant(
 ) -> None:
     if type(grant_id) is not UUID:
         raise TypeError("auth grant id must be an exact UUID")
-    row = tx.exec_driver_sql(
-        "SELECT id,household_id,subject_id,binding_json,binding_hmac_key_id,binding_hmac,"
-        "assurance,assurance_source,subject_authority_generation,expires_at,consumed_at "
-        "FROM authentication_grants WHERE id=?",
-        (str(grant_id),),
-    ).mappings().one_or_none()
+    row = (
+        tx.exec_driver_sql(
+            "SELECT id,household_id,subject_id,binding_json,binding_hmac_key_id,binding_hmac,"
+            "assurance,assurance_source,subject_authority_generation,expires_at,consumed_at "
+            "FROM authentication_grants WHERE id=?",
+            (str(grant_id),),
+        )
+        .mappings()
+        .one_or_none()
+    )
     if row is None:
         raise PermissionError("auth_grant_required")
     grant = _credential_step_up_grant_from_row(cast(Mapping[str, object], row))
@@ -1130,17 +1146,25 @@ def _binding_for_prepared(
 ) -> ActionBinding:
     if prepared_mutation_id is None:
         raise PermissionError("prepared_mutation_required")
-    row = tx.exec_driver_sql(
-        "SELECT proposal.id AS proposal_id,proposal.household_id,proposal.subject_id,"
-        "proposal.session_id,proposal.turn_id,proposal.action_name,proposal.resource_type,"
-        "proposal.resource_id,proposal.parameter_commitment_key_id,"
-        "proposal.parameter_commitment_hmac,proposal.policy_version,proposal.idempotency_key "
-        "FROM prepared_mutations AS prepared "
-        "JOIN action_proposals AS proposal ON proposal.id=prepared.proposal_id "
-        "WHERE prepared.id=? AND prepared.admin_session_id=? AND prepared.idempotency_key=? "
-        "AND prepared.state='open'",
-        (str(prepared_mutation_id), str(context.principal.admin_session_id), str(idempotency_key)),
-    ).mappings().one_or_none()
+    row = (
+        tx.exec_driver_sql(
+            "SELECT proposal.id AS proposal_id,proposal.household_id,proposal.subject_id,"
+            "proposal.session_id,proposal.turn_id,proposal.action_name,proposal.resource_type,"
+            "proposal.resource_id,proposal.parameter_commitment_key_id,"
+            "proposal.parameter_commitment_hmac,proposal.policy_version,proposal.idempotency_key "
+            "FROM prepared_mutations AS prepared "
+            "JOIN action_proposals AS proposal ON proposal.id=prepared.proposal_id "
+            "WHERE prepared.id=? AND prepared.admin_session_id=? AND prepared.idempotency_key=? "
+            "AND prepared.state='open'",
+            (
+                str(prepared_mutation_id),
+                str(context.principal.admin_session_id),
+                str(idempotency_key),
+            ),
+        )
+        .mappings()
+        .one_or_none()
+    )
     if row is None:
         raise PermissionError("prepared_mutation_required")
     return ActionBinding(

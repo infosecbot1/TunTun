@@ -569,8 +569,6 @@ async def test_credential_routes_delegate_after_loopback_dpop_revalidation() -> 
     assert len(sessions.principals) == 5
     assert len(credentials.registration_options_requests) == 1
     assert len(credentials.registration_verify_requests) == 1
-    assert credentials.revocation_requests[0][0] == UUID(
-        "00000000-0000-4000-8000-000000000601"
-    )
+    assert credentials.revocation_requests[0][0] == UUID("00000000-0000-4000-8000-000000000601")
     assert len(credentials.pin_set_requests) == 1
     assert len(credentials.recovery_rotation_requests) == 1

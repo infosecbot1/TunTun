@@ -190,8 +190,7 @@ def test_registration_and_assertion_verify_real_client_and_authenticator_bytes()
     assert assertion.user_handle == USER_HANDLE
 
 
-def test_assertion_rejects_mismatched_challenge_origin_user_and_flags(
-) -> None:
+def test_assertion_rejects_mismatched_challenge_origin_user_and_flags() -> None:
     private_key = ec.generate_private_key(ec.SECP256R1())
     registration = _verifier().verify_registration(
         attestation=_registration_attestation(private_key=private_key),

@@ -685,8 +685,7 @@ async def test_production_passkey_login_issues_dpop_bound_session_and_rejects_re
                 == 1
             )
             assert (
-                connection.exec_driver_sql("SELECT count(*) FROM admin_sessions").scalar_one()
-                == 1
+                connection.exec_driver_sql("SELECT count(*) FROM admin_sessions").scalar_one() == 1
             )
             assert (
                 connection.exec_driver_sql(
@@ -922,13 +921,10 @@ async def test_passkey_registration_options_consume_action_bound_step_up_grant_o
                 ).scalar_one()
                 == 1
             )
-            assert (
-                connection.exec_driver_sql(
-                    "SELECT consumed_at FROM authentication_grants WHERE id=?",
-                    (str(grant_id),),
-                ).scalar_one()
-                == utc_storage(_NOW)
-            )
+            assert connection.exec_driver_sql(
+                "SELECT consumed_at FROM authentication_grants WHERE id=?",
+                (str(grant_id),),
+            ).scalar_one() == utc_storage(_NOW)
 
         with pytest.raises(PermissionError, match="auth_grant_already_consumed"):
             await service.create_passkey_registration_options(request, context)
@@ -1228,20 +1224,14 @@ async def test_passkey_revoke_consumes_action_bound_step_up_grant_once(
         )
 
         with migrated_database.engine.connect() as connection:
-            assert (
-                connection.exec_driver_sql(
-                    "SELECT consumed_at FROM authentication_grants WHERE id=?",
-                    (str(grant_id),),
-                ).scalar_one()
-                == utc_storage(_NOW)
-            )
-            assert (
-                connection.exec_driver_sql(
-                    "SELECT revoked_at FROM webauthn_credentials WHERE id=?",
-                    (str(credential_id),),
-                ).scalar_one()
-                == utc_storage(_NOW)
-            )
+            assert connection.exec_driver_sql(
+                "SELECT consumed_at FROM authentication_grants WHERE id=?",
+                (str(grant_id),),
+            ).scalar_one() == utc_storage(_NOW)
+            assert connection.exec_driver_sql(
+                "SELECT revoked_at FROM webauthn_credentials WHERE id=?",
+                (str(credential_id),),
+            ).scalar_one() == utc_storage(_NOW)
         with pytest.raises(PermissionError, match="auth_grant_already_consumed"):
             await service.revoke_passkey(
                 credential_id,

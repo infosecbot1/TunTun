@@ -116,9 +116,7 @@ def test_loopback_dpop_verifies_session_bound_nonce_and_body() -> None:
         now=_NOW,
     )
 
-    assert verified.jti_sha256 == hashlib.sha256(
-        b"00000000-0000-4000-8000-000000000123"
-    ).digest()
+    assert verified.jti_sha256 == hashlib.sha256(b"00000000-0000-4000-8000-000000000123").digest()
     assert verified.token_sha256 == hashlib.sha256(_TOKEN.encode("ascii")).digest()
 
 
@@ -141,9 +139,7 @@ def test_loopback_dpop_accepts_raw_webcrypto_p256_signature() -> None:
         now=_NOW,
     )
 
-    assert verified.jti_sha256 == hashlib.sha256(
-        b"00000000-0000-4000-8000-000000000123"
-    ).digest()
+    assert verified.jti_sha256 == hashlib.sha256(b"00000000-0000-4000-8000-000000000123").digest()
 
 
 @pytest.mark.parametrize(

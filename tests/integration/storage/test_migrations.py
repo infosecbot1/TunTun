@@ -1357,6 +1357,7 @@ def test_0008_upgrade_downgrade_preserves_loopback_admin_sessions(
     finally:
         db.close()
 
+
 def test_0008_downgrade_refuses_lan_https_admin_sessions_fail_closed(
     tmp_path: Path,
 ) -> None:
