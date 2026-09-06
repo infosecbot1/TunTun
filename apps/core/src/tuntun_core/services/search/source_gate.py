@@ -135,6 +135,13 @@ def _canonical_source_url(raw: str) -> tuple[str, str, int]:
     return canonical, canonical_hostname, 443
 
 
+def canonicalize_source_reference(raw: str) -> str:
+    """Canonicalize an untrusted provider URL without granting network authority."""
+
+    canonical, _hostname, _port = _canonical_source_url(raw)
+    return canonical
+
+
 def _public_addresses(values: object) -> tuple[str, ...]:
     if type(values) is not tuple or not 1 <= len(values) <= _MAX_RESOLVED_ADDRESSES:
         raise SourceRejected("dns_resolution_invalid")
@@ -218,4 +225,5 @@ __all__ = (
     "SourceGate",
     "SourceRejected",
     "ValidatedSearchSource",
+    "canonicalize_source_reference",
 )
