@@ -332,7 +332,7 @@ async def test_new_turn_without_public_sources_clears_previous_turn_citations() 
 
 
 @pytest.mark.asyncio
-async def test_second_pass_unknown_citation_is_rejected_and_registry_is_destroyed() -> None:
+async def test_second_pass_unknown_citation_returns_limitation_and_registry_is_destroyed() -> None:
     class BadReasoner:
         async def answer(self, request: SearchReasoningInput) -> SearchAnswer:
             del request
@@ -345,16 +345,59 @@ async def test_second_pass_unknown_citation_is_rejected_and_registry_is_destroye
     clock = FakeClock(NOW)
     registry = _registry(clock)
     search = Search((_source("https://public.example.test/fact", "A current safe fact."),))
+    receipts = ReceiptWriter()
     request = _request()
 
-    with pytest.raises(CitationRejected, match="unknown_citation"):
-        await _orchestrator(
-            search=search,
-            reasoner=BadReasoner(),
-            registry=registry,
-        ).run(request=request, route=_route(request), session_id=SESSION_ID)
+    outcome = await _orchestrator(
+        search=search,
+        reasoner=BadReasoner(),
+        registry=registry,
+        receipts=receipts,
+    ).run(request=request, route=_route(request), session_id=SESSION_ID)
 
+    assert outcome.decision_code == "no_accepted_public_sources"
+    assert outcome.answer.citation_ids == ()
+    assert "couldn't verify" in outcome.answer.answer_text
+    assert outcome.accepted_source_count == 0
     assert registry.count == 0
+    assert len(receipts.drafts) == 1
+    assert receipts.drafts[0].excerpts == ()
+    assert receipts.drafts[0].decision_code == "no_accepted_public_sources"
+
+
+@pytest.mark.asyncio
+async def test_second_pass_missing_citation_returns_limitation_and_records_receipt() -> None:
+    class MissingCitationReasoner:
+        async def answer(self, request: SearchReasoningInput) -> SearchAnswer:
+            del request
+            return SearchAnswer(
+                schema_version="1.0",
+                answer_text="Unsupported current claim.",
+                citation_ids=(),
+            )
+
+    clock = FakeClock(NOW)
+    registry = _registry(clock)
+    search = Search((_source("https://public.example.test/fact", "A current safe fact."),))
+    receipts = ReceiptWriter()
+    request = _request()
+
+    outcome = await _orchestrator(
+        search=search,
+        reasoner=MissingCitationReasoner(),
+        registry=registry,
+        receipts=receipts,
+    ).run(request=request, route=_route(request), session_id=SESSION_ID)
+
+    assert outcome.decision_code == "no_accepted_public_sources"
+    assert outcome.answer.citation_ids == ()
+    assert "couldn't verify" in outcome.answer.answer_text
+    assert outcome.accepted_source_count == 0
+    assert registry.count == 0
+    assert len(receipts.drafts) == 1
+    assert receipts.drafts[0].excerpts == ()
+    assert receipts.drafts[0].answer == outcome.answer
+    assert receipts.drafts[0].decision_code == "no_accepted_public_sources"
 
 
 @pytest.mark.asyncio

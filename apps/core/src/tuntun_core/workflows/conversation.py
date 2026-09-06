@@ -62,6 +62,7 @@ class TurnOutcome:
     spoken: bool
     route: Literal["cloud", "offline"] = "cloud"
     local_outcome: object | None = None
+    citation_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if type(self.spoken) is not bool:
@@ -70,6 +71,14 @@ class TurnOutcome:
             raise ValueError("turn outcome route is invalid")
         if self.route == "cloud" and self.local_outcome is not None:
             raise ValueError("cloud turn outcome cannot carry a local result")
+        if (
+            type(self.citation_ids) is not tuple
+            or any(type(citation_id) is not str for citation_id in self.citation_ids)
+            or len(set(self.citation_ids)) != len(self.citation_ids)
+        ):
+            raise TypeError("turn outcome citation ids must be a unique exact tuple")
+        if self.route == "offline" and self.citation_ids:
+            raise ValueError("offline turn outcome cannot carry citation ids")
 
 
 class WorkflowPorts(Protocol):
@@ -183,6 +192,7 @@ class ControlledSearchPlannedBranch:
     decision: WebModeDecision
     route: SearchRouteAuthorization
     request_intent: object
+    authority_context: object | None = None
 
     def __post_init__(self) -> None:
         if type(self.decision) is not WebModeDecision:
@@ -202,6 +212,7 @@ class ControlledSearchAnswerBranch:
 
     decision: WebModeDecision
     answer_text: str
+    citation_ids: tuple[str, ...]
     decision_code: Literal["answered_with_citations", "no_accepted_public_sources"]
     accepted_source_count: int
     first_pass_response_commitment: Commitment
@@ -211,6 +222,19 @@ class ControlledSearchAnswerBranch:
             raise TypeError("exact web-mode decision required")
         if type(self.answer_text) is not str:
             raise TypeError("controlled search answer text must be exact str")
+        if (
+            type(self.citation_ids) is not tuple
+            or any(
+                type(citation_id) is not str or not 16 <= len(citation_id) <= 128
+                for citation_id in self.citation_ids
+            )
+            or len(set(self.citation_ids)) != len(self.citation_ids)
+        ):
+            raise TypeError("controlled search citation ids must be a unique exact tuple")
+        if self.decision_code == "answered_with_citations" and not self.citation_ids:
+            raise ValueError("answered controlled search requires citation ids")
+        if self.decision_code == "no_accepted_public_sources" and self.citation_ids:
+            raise ValueError("limitation controlled search cannot carry citation ids")
         if self.decision_code not in {"answered_with_citations", "no_accepted_public_sources"}:
             raise ValueError("controlled search answer decision code invalid")
         if type(self.accepted_source_count) is not int or not 0 <= self.accepted_source_count <= 8:
@@ -382,6 +406,7 @@ class LinearConversationEngine:
         search_decision_started = False
         search_branch: SearchBranchDecision | None = None
         controlled_answer_presented = False
+        citation_ids: tuple[str, ...] = ()
         controlled_search = self._controlled_search
         self.ephemeral.put(turn.turn_id, {"wav": turn.wav_bytes})
         try:
@@ -435,6 +460,7 @@ class LinearConversationEngine:
                         await controlled_search.answer(turn.turn_id, search_branch)
                     )
                     answer = search_answer.answer_text
+                    citation_ids = search_answer.citation_ids
                 else:
                     context = await authorize_provider_egress(self._provider_egress, context)
                     if not self._accepts_turn_results(turn.turn_id):
@@ -448,7 +474,7 @@ class LinearConversationEngine:
                 return TurnOutcome(spoken=False)
             await self._ports.play(turn.turn_id, pcm)
             controlled_answer_presented = type(search_branch) is ControlledSearchPlannedBranch
-            return TurnOutcome(spoken=True)
+            return TurnOutcome(spoken=True, citation_ids=citation_ids)
         except BaseException as error:
             primary_error = error
             raise

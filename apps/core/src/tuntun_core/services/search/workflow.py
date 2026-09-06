@@ -4,13 +4,15 @@ import hmac
 import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, cast
 from uuid import UUID, uuid4
 
 from tuntun_contracts.base import Commitment, Sensitivity
 from tuntun_contracts.budget import LlmUsageUnits
 from tuntun_contracts.commitments import commit_private
+from tuntun_contracts.provider import RedactionReceipt
 from tuntun_contracts.search import (
+    CitationInspection,
     FreshnessNeed,
     SanitizedSearchRequest,
     SearchAnswer,
@@ -26,15 +28,24 @@ from tuntun_core.adapters.openai.search import (
 from tuntun_core.domain.profile import ProfileClass
 from tuntun_core.services.personalized_turn_context import ProviderTurnContext
 from tuntun_core.services.providers.attempts import AttemptRunner
+from tuntun_core.services.search.citation_inspection import (
+    CitationInspectionPresenter,
+    CitationLinkSafety,
+    PinnedHeadPort,
+)
 from tuntun_core.services.search.citation_registry import CitationRegistry
-from tuntun_core.services.search.mode_policy import CloudPreflight, SearchModeContext
+from tuntun_core.services.search.mode_policy import CloudPreflight, SearchDenied, SearchModeContext
+from tuntun_core.services.search.normalizer import SourceNormalizer
+from tuntun_core.services.search.query_minimizer import QueryMinimizer
 from tuntun_core.services.search.reasoning_execution import (
     SearchReasoningAttemptContext,
     SearchReasoningAttemptExecutionAuthority,
     SearchReasoningGatewayPort,
 )
+from tuntun_core.services.search.source_gate import SourceGate
 from tuntun_core.services.search.two_pass import (
     SearchReasoningInput,
+    TwoPassSearchOrchestrator,
     TwoPassSearchOutcome,
 )
 from tuntun_core.workflows.conversation import (
@@ -53,6 +64,13 @@ _SEARCH_MODEL = "gpt-5.6-sol"
 _VALID_LOCALES = frozenset({"en", "hi", "hinglish"})
 _VALID_FRESHNESS = frozenset({"none", "recent", "current", "source_attribution"})
 _VALID_MONTH_DIGITS = frozenset("0123456789")
+_CITATION_CLOSE_REASONS = frozenset({"cancel", "privacy_shield", "restart", "session_end", "stop"})
+_REPLY_MODE_LOCALE = {
+    "en": "en",
+    "hi": "hi",
+    "hi_romanized": "hinglish",
+    "hinglish": "hinglish",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,6 +229,7 @@ class SearchTurnAuthorityProviderPort(Protocol):
     async def prepare(
         self,
         *,
+        turn_id: UUID,
         provider_context: ProviderTurnContext,
     ) -> SearchTurnAuthorityContext: ...
 
@@ -278,6 +297,10 @@ class CitationRegistryManagerPort(Protocol):
     async def close_turn(self, *, turn_id: UUID, reason: SearchCloseReason) -> None: ...
 
 
+class SearchRouteTurnLifecyclePort(Protocol):
+    async def close_turn(self, *, turn_id: UUID, reason: SearchCloseReason) -> None: ...
+
+
 class SearchReasoningAttemptContextFactoryPort(Protocol):
     def build(
         self,
@@ -287,7 +310,22 @@ class SearchReasoningAttemptContextFactoryPort(Protocol):
         request_commitment: Commitment,
         input_bytes: int,
         input_units: int,
+        redaction_receipt_id: UUID | None = None,
     ) -> SearchReasoningAttemptContext: ...
+
+
+class SearchAdapterRegistryPort(Protocol):
+    def get(self, provider: str) -> object: ...
+
+
+class SearchReasoningRedactionReceiptPort(Protocol):
+    async def record(
+        self,
+        *,
+        request: SearchReasoningInput,
+        request_body: bytes,
+        request_commitment: Commitment,
+    ) -> UUID: ...
 
 
 def _commitments_equal(left: Commitment, right: Commitment) -> bool:
@@ -326,6 +364,345 @@ def _require_turn_id(value: UUID) -> UUID:
     return value
 
 
+def _fail_closed_no_web(reason_code: str) -> BaselineNoWebBranch:
+    return BaselineNoWebBranch(
+        decision=WebModeDecision(
+            schema_version="1.0",
+            cloud_state="ONLINE_ALLOWED",
+            web_mode="no_web",
+            reason_code=reason_code,
+            reasoning_route_allowed=True,
+            search_authorization=None,
+        )
+    )
+
+
+class ProviderContextSearchIntentBuilder:
+    """Build the minimized first-pass query from the current provider-visible utterance only."""
+
+    def __init__(
+        self,
+        *,
+        query_minimizer: QueryMinimizer | None = None,
+        freshness_need: FreshnessNeed = "current",
+        result_cap: int = _MAX_SEARCH_RESULTS,
+    ) -> None:
+        if query_minimizer is not None and type(query_minimizer) is not QueryMinimizer:
+            raise TypeError("exact search query minimizer required")
+        if freshness_need not in _VALID_FRESHNESS:
+            raise ValueError("search intent freshness invalid")
+        if type(result_cap) is not int or not 1 <= result_cap <= _MAX_SEARCH_RESULTS:
+            raise ValueError("search intent result cap invalid")
+        self._query_minimizer = query_minimizer or QueryMinimizer(
+            allowed_household_terms=frozenset()
+        )
+        self._freshness_need = freshness_need
+        self._result_cap = result_cap
+
+    def build(
+        self,
+        *,
+        provider_context: ProviderTurnContext,
+        authority: SearchTurnAuthorityContext,
+    ) -> SearchRequestIntent:
+        if type(provider_context) is not ProviderTurnContext:
+            raise TypeError("exact provider turn context required")
+        if type(authority) is not SearchTurnAuthorityContext:
+            raise TypeError("exact search turn authority context required")
+        current_message = provider_context.messages[-1]
+        if current_message["role"] != "user":
+            raise ValueError("search query source message invalid")
+        query_fragment = self._query_minimizer.minimize(
+            current_question=current_message["content"],
+            previous_turn_text="",
+            private_memory_fragments=(),
+            stable_identifiers=(),
+            secrets=(),
+        )
+        selected_locale = _REPLY_MODE_LOCALE.get(provider_context.reply_mode)
+        if selected_locale is None:
+            raise ValueError("search intent locale invalid")
+        locale = cast(Literal["en", "hi", "hinglish"], selected_locale)
+        return SearchRequestIntent(
+            turn_id=authority.turn_id,
+            query_fragment=query_fragment,
+            locale=locale,
+            freshness_need=self._freshness_need,
+            result_cap=self._result_cap,
+        )
+
+
+class InMemoryCitationRegistryManager:
+    """Process-local citation registry and copy-only inspection router."""
+
+    def __init__(
+        self,
+        *,
+        source_gate: SourceGate,
+        head_transport: PinnedHeadPort,
+        clock: Any,
+        timeout_seconds: float = 2.0,
+    ) -> None:
+        if type(source_gate) is not SourceGate:
+            raise TypeError("exact source gate required")
+        if not callable(getattr(head_transport, "head", None)):
+            raise TypeError("pinned citation head transport required")
+        if not callable(getattr(clock, "now", None)) or not callable(
+            getattr(clock, "monotonic", None)
+        ):
+            raise TypeError("citation registry manager clock required")
+        self._source_gate = source_gate
+        self._head_transport = head_transport
+        self._clock = clock
+        self._timeout_seconds = timeout_seconds
+        self._registries: dict[UUID, CitationRegistry] = {}
+        self._versions: dict[UUID, tuple[str, str]] = {}
+
+    def registry_for(
+        self,
+        *,
+        session_id: UUID,
+        turn_id: UUID,
+        provider_review_version: str,
+        policy_version: str,
+    ) -> CitationRegistry:
+        del turn_id
+        registry = self._registries.get(session_id)
+        versions = (provider_review_version, policy_version)
+        if registry is None or self._versions.get(session_id) != versions:
+            registry = CitationRegistry(
+                session_id=session_id,
+                clock=self._clock,
+                provider_review_version=provider_review_version,
+                policy_version=policy_version,
+            )
+            self._registries[session_id] = registry
+            self._versions[session_id] = versions
+        return registry
+
+    async def close_turn(self, *, turn_id: UUID, reason: SearchCloseReason) -> None:
+        close_reason = reason if reason in _CITATION_CLOSE_REASONS else None
+        for session_id, registry in tuple(self._registries.items()):
+            if close_reason in {"privacy_shield", "restart", "session_end", "stop"}:
+                registry.close(reason=close_reason)
+                self._registries.pop(session_id, None)
+                self._versions.pop(session_id, None)
+            else:
+                registry.dismiss(turn_id=turn_id)
+
+    async def inspect(
+        self,
+        citation_id: str,
+        turn_id: UUID,
+        session_id: UUID,
+    ) -> CitationInspection:
+        registry = self._registries.get(session_id)
+        if registry is None:
+            raise PermissionError("citation_registry_unavailable")
+        return await CitationInspectionPresenter(
+            safety=CitationLinkSafety(
+                registry=registry,
+                source_gate=self._source_gate,
+                transport=self._head_transport,
+                clock=self._clock,
+                timeout_seconds=self._timeout_seconds,
+            )
+        ).inspect(citation_id, turn_id, session_id)
+
+
+class SearchReasoningAuthorityContextFactory:
+    def __init__(self, authority: SearchReasoningAuthorityMaterial) -> None:
+        if type(authority) is not SearchReasoningAuthorityMaterial:
+            raise TypeError("exact search reasoning authority material required")
+        self._authority = authority
+
+    def build(
+        self,
+        request: SearchReasoningInput,
+        *,
+        request_id: UUID,
+        request_commitment: Commitment,
+        input_bytes: int,
+        input_units: int,
+        redaction_receipt_id: UUID | None = None,
+    ) -> SearchReasoningAttemptContext:
+        if (
+            request.turn_id != self._authority.turn_id
+            or request.session_id != self._authority.session_id
+        ):
+            raise PermissionError("search_reasoning_authority_mismatch")
+        effective_redaction_receipt_id = (
+            self._authority.redaction_receipt_id
+            if redaction_receipt_id is None
+            else redaction_receipt_id
+        )
+        if (
+            type(effective_redaction_receipt_id) is not UUID
+            or effective_redaction_receipt_id.int == 0
+        ):
+            raise TypeError("search reasoning redaction receipt invalid")
+        return SearchReasoningAttemptContext(
+            request_id=request_id,
+            household_id=self._authority.household_id,
+            subject_id=self._authority.subject_id,
+            session_id=self._authority.session_id,
+            turn_id=self._authority.turn_id,
+            request_commitment=request_commitment,
+            max_input_bytes=self._authority.max_input_bytes,
+            max_input_units=self._authority.max_input_units,
+            input_units=input_units,
+            privacy_receipt_id=self._authority.privacy_receipt_id,
+            consent_receipt_ids=self._authority.consent_receipt_ids,
+            redaction_receipt_id=effective_redaction_receipt_id,
+            maximum_sensitivity=self._authority.maximum_sensitivity,
+            month_key=self._authority.month_key,
+            usage_ceiling=self._authority.usage_ceiling,
+        )
+
+
+class ExactBodySearchReasoningRedactionReceipts:
+    """Record a body-bound no-removal receipt for the already minimized search reasoning body."""
+
+    def __init__(
+        self,
+        *,
+        repository: Any,
+        commitment_root: bytes,
+        commitment_key_id: str,
+        policy_version: str,
+        maximum_sensitivity: Sensitivity,
+        id_factory: Callable[[], UUID] = uuid4,
+    ) -> None:
+        if not callable(getattr(repository, "record", None)):
+            raise TypeError("search reasoning redaction receipt repository required")
+        if type(policy_version) is not str or not 1 <= len(policy_version) <= 128:
+            raise ValueError("search reasoning redaction policy version invalid")
+        if not isinstance(maximum_sensitivity, Sensitivity):
+            raise TypeError("search reasoning redaction sensitivity invalid")
+        if not callable(id_factory):
+            raise TypeError("search reasoning redaction receipt id factory required")
+        self._repository = repository
+        self._commitment_root = _require_commitment_root(commitment_root)
+        self._commitment_key_id = _require_key_id(commitment_key_id)
+        self._policy_version = policy_version
+        self._maximum_sensitivity = maximum_sensitivity
+        self._id_factory = id_factory
+
+    async def record(
+        self,
+        *,
+        request: SearchReasoningInput,
+        request_body: bytes,
+        request_commitment: Commitment,
+    ) -> UUID:
+        if type(request) is not SearchReasoningInput:
+            raise TypeError("exact search reasoning input required")
+        if (
+            type(request_body) is not bytes
+            or not request_body
+            or len(request_body) > _MAX_WIRE_BYTES
+        ):
+            raise ValueError("search reasoning redaction body invalid")
+        expected_commitment = _request_commitment(
+            commitment_root=self._commitment_root,
+            key_id=self._commitment_key_id,
+            material="provider.request.cloud_reasoning",
+            body=request_body,
+        )
+        if not _commitments_equal(expected_commitment, request_commitment):
+            raise PermissionError("search reasoning redaction commitment mismatch")
+        receipt_id = self._id_factory()
+        if type(receipt_id) is not UUID or receipt_id.int == 0:
+            raise TypeError("search reasoning redaction receipt id invalid")
+        await self._repository.record(
+            RedactionReceipt(
+                receipt_id=receipt_id,
+                purpose="cloud_reasoning",
+                input_commitment=commit_private(
+                    self._commitment_root,
+                    self._commitment_key_id,
+                    "redaction.input.cloud_reasoning",
+                    request_body,
+                ),
+                output_commitment=request_commitment,
+                removed_categories=(),
+                removed_count=0,
+                policy_version=self._policy_version,
+                maximum_sensitivity=self._maximum_sensitivity,
+            )
+        )
+        return receipt_id
+
+
+class AttemptBackedSearchOrchestratorFactory:
+    def __init__(
+        self,
+        *,
+        search: SearchAdapterRegistryPort,
+        source_gate: SourceGate,
+        normalizer: SourceNormalizer,
+        receipts: Any,
+        client: Any,
+        attempt_runner: AttemptRunner,
+        gateway: SearchReasoningGatewayPort,
+        commitment_root: bytes,
+        request_commitment_key_id: str,
+        redaction_receipts: SearchReasoningRedactionReceiptPort | None = None,
+    ) -> None:
+        if not callable(getattr(search, "get", None)):
+            raise TypeError("search adapter registry required")
+        if type(source_gate) is not SourceGate:
+            raise TypeError("exact source gate required")
+        if type(normalizer) is not SourceNormalizer:
+            raise TypeError("exact source normalizer required")
+        if not callable(getattr(receipts, "record", None)):
+            raise TypeError("search receipt writer required")
+        if type(attempt_runner) is not AttemptRunner:
+            raise TypeError("exact attempt runner required")
+        if not callable(getattr(gateway, "send", None)):
+            raise TypeError("search reasoning gateway required")
+        if redaction_receipts is not None and not callable(
+            getattr(redaction_receipts, "record", None)
+        ):
+            raise TypeError("search reasoning redaction receipts required")
+        self._search = search
+        self._source_gate = source_gate
+        self._normalizer = normalizer
+        self._receipts = receipts
+        self._client = client
+        self._attempt_runner = attempt_runner
+        self._gateway = gateway
+        self._commitment_root = _require_commitment_root(commitment_root)
+        self._request_commitment_key_id = _require_key_id(request_commitment_key_id)
+        self._redaction_receipts = redaction_receipts
+
+    def build_for(
+        self,
+        *,
+        planned: ControlledSearchPlannedBranch,
+        citations: CitationRegistry,
+    ) -> TwoPassSearchOrchestrator:
+        authority = planned.authority_context
+        if type(authority) is not SearchTurnAuthorityContext:
+            raise TypeError("exact planned search authority context required")
+        return TwoPassSearchOrchestrator(
+            search=cast(Any, self._search.get(planned.route.provider)),
+            source_gate=self._source_gate,
+            normalizer=self._normalizer,
+            citations=citations,
+            reasoner=AttemptBackedSearchReasoner(
+                client=self._client,
+                attempt_runner=self._attempt_runner,
+                gateway=self._gateway,
+                context_factory=SearchReasoningAuthorityContextFactory(authority.reasoning),
+                redaction_receipts=self._redaction_receipts,
+                commitment_root=self._commitment_root,
+                request_commitment_key_id=self._request_commitment_key_id,
+            ),
+            receipts=self._receipts,
+        )
+
+
 class ControlledSearchWorkflow:
     """Private production façade for one controlled-search branch."""
 
@@ -338,6 +715,7 @@ class ControlledSearchWorkflow:
         adapter_authorizer: SearchRouteAdapterAuthorizerPort,
         orchestrator_factory: SearchOrchestratorFactoryPort,
         citation_registries: CitationRegistryManagerPort,
+        route_lifecycle: SearchRouteTurnLifecyclePort,
         commitment_root: bytes,
         request_commitment_key_id: str,
     ) -> None:
@@ -355,12 +733,15 @@ class ControlledSearchWorkflow:
             getattr(citation_registries, "close_turn", None)
         ):
             raise TypeError("citation registry manager required")
+        if not callable(getattr(route_lifecycle, "close_turn", None)):
+            raise TypeError("search route turn lifecycle required")
         self._authority_provider = authority_provider
         self._intent_builder = intent_builder
         self._mode_policy = mode_policy
         self._adapter_authorizer = adapter_authorizer
         self._orchestrator_factory = orchestrator_factory
         self._citation_registries = citation_registries
+        self._route_lifecycle = route_lifecycle
         self._commitment_root = _require_commitment_root(commitment_root)
         self._request_commitment_key_id = _require_key_id(request_commitment_key_id)
 
@@ -372,12 +753,21 @@ class ControlledSearchWorkflow:
         checked_turn_id = _require_turn_id(turn_id)
         if type(context) is not ProviderTurnContext:
             raise TypeError("exact provider turn context required")
-        authority = await self._authority_provider.prepare(provider_context=context)
+        try:
+            authority = await self._authority_provider.prepare(
+                turn_id=checked_turn_id,
+                provider_context=context,
+            )
+        except (TypeError, ValueError, RuntimeError, PermissionError):
+            return _fail_closed_no_web("search_authority_unavailable")
         if type(authority) is not SearchTurnAuthorityContext:
             raise TypeError("exact search turn authority context required")
         if authority.turn_id != checked_turn_id:
             raise PermissionError("search_authority_turn_mismatch")
-        intent = self._intent_builder.build(provider_context=context, authority=authority)
+        try:
+            intent = self._intent_builder.build(provider_context=context, authority=authority)
+        except (TypeError, ValueError, RuntimeError, PermissionError):
+            return _fail_closed_no_web("search_intent_unavailable")
         if type(intent) is not SearchRequestIntent:
             raise TypeError("exact search request intent required")
         if intent.turn_id != checked_turn_id:
@@ -396,25 +786,28 @@ class ControlledSearchWorkflow:
             material="provider.request.web_search",
             body=body,
         )
-        decision = await self._mode_policy.decide(
-            authority.cloud_preflight,
-            SearchModeContext(
-                profile_class=authority.profile_class,
-                identity_state=authority.identity_state,
-                subject_id=authority.subject_id,
-                household_id=authority.household_id,
-                session_id=authority.session_id,
-                turn_id=authority.turn_id,
-                subject_authority_generation=authority.subject_authority_generation,
-                privacy_generation=authority.privacy_generation,
-                provider=authority.provider,
-                model=authority.model,
-                request_commitment=request_commitment,
-                no_web_requested=authority.no_web_requested,
-                input_token_ceiling=authority.first_pass_input_token_ceiling,
-                output_token_ceiling=authority.first_pass_output_token_ceiling,
-            ),
-        )
+        try:
+            decision = await self._mode_policy.decide(
+                authority.cloud_preflight,
+                SearchModeContext(
+                    profile_class=authority.profile_class,
+                    identity_state=authority.identity_state,
+                    subject_id=authority.subject_id,
+                    household_id=authority.household_id,
+                    session_id=authority.session_id,
+                    turn_id=authority.turn_id,
+                    subject_authority_generation=authority.subject_authority_generation,
+                    privacy_generation=authority.privacy_generation,
+                    provider=authority.provider,
+                    model=authority.model,
+                    request_commitment=request_commitment,
+                    no_web_requested=authority.no_web_requested,
+                    input_token_ceiling=authority.first_pass_input_token_ceiling,
+                    output_token_ceiling=authority.first_pass_output_token_ceiling,
+                ),
+            )
+        except SearchDenied as error:
+            return _fail_closed_no_web(str(error) or "search_denied")
         if type(decision) is not WebModeDecision:
             raise TypeError("exact web-mode decision required")
         if decision.cloud_state == "OFFLINE_ONLY":
@@ -438,6 +831,7 @@ class ControlledSearchWorkflow:
             decision=decision,
             route=route,
             request_intent=intent,
+            authority_context=authority,
         )
 
     async def answer(
@@ -483,6 +877,7 @@ class ControlledSearchWorkflow:
         return ControlledSearchAnswerBranch(
             decision=plan.decision,
             answer_text=outcome.answer.answer_text,
+            citation_ids=outcome.answer.citation_ids,
             decision_code=outcome.decision_code,
             accepted_source_count=outcome.accepted_source_count,
             first_pass_response_commitment=outcome.first_pass_response_commitment,
@@ -490,7 +885,22 @@ class ControlledSearchWorkflow:
 
     async def close_turn(self, turn_id: UUID, reason: SearchCloseReason) -> None:
         checked_turn_id = _require_turn_id(turn_id)
-        await self._citation_registries.close_turn(turn_id=checked_turn_id, reason=reason)
+        primary_error: BaseException | None = None
+        try:
+            await self._route_lifecycle.close_turn(turn_id=checked_turn_id, reason=reason)
+        except BaseException as error:
+            primary_error = error
+        try:
+            await self._citation_registries.close_turn(turn_id=checked_turn_id, reason=reason)
+        except BaseException as error:
+            if primary_error is None:
+                primary_error = error
+            else:
+                primary_error.add_note(
+                    f"additional citation lifecycle close failure: {type(error).__name__}"
+                )
+        if primary_error is not None:
+            raise primary_error
 
 
 class AttemptBackedSearchReasoner:
@@ -506,6 +916,7 @@ class AttemptBackedSearchReasoner:
         attempt_runner: AttemptRunner,
         gateway: SearchReasoningGatewayPort,
         context_factory: SearchReasoningAttemptContextFactoryPort,
+        redaction_receipts: SearchReasoningRedactionReceiptPort | None = None,
         commitment_root: bytes,
         request_commitment_key_id: str,
         id_factory: Callable[[], UUID] = uuid4,
@@ -517,6 +928,10 @@ class AttemptBackedSearchReasoner:
             raise TypeError("search reasoning gateway required")
         if not callable(getattr(context_factory, "build", None)):
             raise TypeError("search reasoning context factory required")
+        if redaction_receipts is not None and not callable(
+            getattr(redaction_receipts, "record", None)
+        ):
+            raise TypeError("search reasoning redaction receipts required")
         if not callable(id_factory):
             raise TypeError("search reasoning id factory required")
         if input_unit_counter is not None and not callable(input_unit_counter):
@@ -525,6 +940,7 @@ class AttemptBackedSearchReasoner:
         self._attempt_runner = attempt_runner
         self._gateway = gateway
         self._context_factory = context_factory
+        self._redaction_receipts = redaction_receipts
         self._commitment_root = _require_commitment_root(commitment_root)
         self._request_commitment_key_id = _require_key_id(request_commitment_key_id)
         self._id_factory = id_factory
@@ -545,12 +961,22 @@ class AttemptBackedSearchReasoner:
         )
         if type(input_units) is not int or input_units < 0:
             raise ValueError("search reasoning input units invalid")
+        redaction_receipt_id = None
+        if self._redaction_receipts is not None:
+            redaction_receipt_id = await self._redaction_receipts.record(
+                request=request,
+                request_body=body,
+                request_commitment=request_commitment,
+            )
+            if type(redaction_receipt_id) is not UUID or redaction_receipt_id.int == 0:
+                raise TypeError("search reasoning redaction receipt invalid")
         context = self._context_factory.build(
             request,
             request_id=self._id_factory(),
             request_commitment=request_commitment,
             input_bytes=len(body),
             input_units=input_units,
+            redaction_receipt_id=redaction_receipt_id,
         )
         if type(context) is not SearchReasoningAttemptContext:
             raise TypeError("exact search reasoning context required")
@@ -568,16 +994,23 @@ class AttemptBackedSearchReasoner:
 
 __all__ = (
     "AttemptBackedSearchReasoner",
+    "AttemptBackedSearchOrchestratorFactory",
     "CitationRegistryManagerPort",
     "ControlledSearchWorkflow",
+    "ExactBodySearchReasoningRedactionReceipts",
+    "InMemoryCitationRegistryManager",
+    "ProviderContextSearchIntentBuilder",
     "SearchIntentBuilderPort",
     "SearchModePolicyPort",
     "SearchOrchestratorFactoryPort",
     "SearchOrchestratorPort",
+    "SearchReasoningAuthorityContextFactory",
     "SearchReasoningAttemptContextFactoryPort",
     "SearchReasoningAuthorityMaterial",
+    "SearchReasoningRedactionReceiptPort",
     "SearchRequestIntent",
     "SearchRouteAdapterAuthorizerPort",
+    "SearchRouteTurnLifecyclePort",
     "SearchTurnAuthorityContext",
     "SearchTurnAuthorityProviderPort",
 )

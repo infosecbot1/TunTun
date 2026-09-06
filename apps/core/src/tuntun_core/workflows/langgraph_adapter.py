@@ -26,6 +26,7 @@ from tuntun_core.workflows.conversation import (
 )
 from tuntun_core.workflows.ephemeral_turn_context import EphemeralTurnContext
 from tuntun_core.workflows.nodes import (
+    _CITATION_IDS_KEY,
     _CONTROLLED_SEARCH_PRESENTED_KEY,
     _OFFLINE_OUTCOME_KEY,
     _SEARCH_BRANCH_KEY,
@@ -277,7 +278,13 @@ class LangGraphConversationEngine:
                     route="offline",
                     local_outcome=context[_OFFLINE_OUTCOME_KEY],
                 )
-            return TurnOutcome(spoken=not state.cancelled and played)
+            spoken = not state.cancelled and played
+            citation_ids = ()
+            if spoken:
+                raw_citation_ids = context.get(_CITATION_IDS_KEY, ())
+                if type(raw_citation_ids) is tuple:
+                    citation_ids = raw_citation_ids
+            return TurnOutcome(spoken=spoken, citation_ids=citation_ids)
         except BaseException as error:
             primary_error = error
             if isinstance(error, GraphNodeFailure):

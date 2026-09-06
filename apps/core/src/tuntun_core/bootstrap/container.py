@@ -13,7 +13,11 @@ from fastapi import FastAPI
 from fastapi.routing import APIRoute
 from platformdirs import user_data_path
 from sqlalchemy import Engine
+from tuntun_contracts.base import Sensitivity
+from tuntun_contracts.budget import LlmUsageUnits
+from tuntun_contracts.identity import IdentityDecision, IdentityStatus, PersonaProjection
 from tuntun_contracts.ports import ClockPort
+from tuntun_contracts.search import SearchRouteAuthorization
 from tuntun_core.adapters.reachy.authenticated_control import AuthenticatedControlClient
 from tuntun_core.adapters.reachy.current_session import (
     CoreDisconnectSafetyFacade,
@@ -62,7 +66,11 @@ from tuntun_core.adapters.sqlcipher.subject_revocation_outbox_repository import 
     SubjectRevocationOutboxRepository,
 )
 from tuntun_core.api.app import create_app
-from tuntun_core.api.dependencies import ReadinessDependency, SimulatedGuestAppDependencies
+from tuntun_core.api.dependencies import (
+    CitationInspectionPort,
+    ReadinessDependency,
+    SimulatedGuestAppDependencies,
+)
 from tuntun_core.bootstrap.action_memory import (
     ActionMemoryRuntime,
     build_sqlcipher_action_memory_runtime,
@@ -85,7 +93,7 @@ from tuntun_core.bootstrap.timers import (
     build_sqlcipher_timer_runtime,
     install_timer_action_provider,
 )
-from tuntun_core.domain.profile import ConsentPurpose
+from tuntun_core.domain.profile import ConsentPurpose, ConsentReceipt, ProfileClass
 from tuntun_core.offline.actions import (
     OfflineActionRouter,
     OfflineGuestConsentChallengeService,
@@ -173,9 +181,11 @@ from tuntun_core.services.identity.subject_revocation_processor import SubjectRe
 from tuntun_core.services.models.registry import ModelRegistry
 from tuntun_core.services.persona_builder import PersonaBuilder
 from tuntun_core.services.personalized_turn_context import (
+    ActiveSessionContext,
     IdentityContextPort,
     PersonalizedTurnContextProvider,
     ProfileProjectionPort,
+    ProviderTurnContext,
     SessionLanguageRegistry,
 )
 from tuntun_core.services.policy.action_registry import ActionRegistry
@@ -196,6 +206,7 @@ from tuntun_core.services.providers.redaction_repository import (
     RedactionReceiptRepository,
 )
 from tuntun_core.services.providers.review import (
+    ProviderReviewV1,
     RuntimeProviderIdentityReader,
     SqlcipherCurrentProviderReviews,
 )
@@ -203,14 +214,30 @@ from tuntun_core.services.providers.route_authorization import (
     RouteAuthorizationService,
     SqlRoutePrerequisites,
 )
+from tuntun_core.services.providers.search_capability_probe import SearchCapabilityProbeRecord
+from tuntun_core.services.search.mode_policy import CloudPreflight, ProviderReviewRecordPort
 from tuntun_core.services.search.route_authorization import (
     SearchActiveTaskRegistry,
+    SearchPrivacyAuthorityPort,
+    SearchRouteAdapterAuthorizer,
     SearchRouteConsentRevocationHandler,
     SearchRouteRevocationAfterCommitPort,
     SearchRouteRevocationEffects,
     SearchRouteRevocationOutbox,
     SearchRouteRevocationWorker,
+    SearchRouteTurnLifecycle,
+    SqlSearchRouteAuthoritativePrerequisites,
     SqlSearchRouteAuthorizations,
+    StaticSearchPolicyVersion,
+)
+from tuntun_core.services.search.workflow import (
+    AttemptBackedSearchOrchestratorFactory,
+    ControlledSearchWorkflow,
+    ExactBodySearchReasoningRedactionReceipts,
+    InMemoryCitationRegistryManager,
+    ProviderContextSearchIntentBuilder,
+    SearchReasoningAuthorityMaterial,
+    SearchTurnAuthorityContext,
 )
 from tuntun_core.services.sessions.manager import SessionManager
 from tuntun_core.services.sessions.turn_coordinator import (
@@ -218,6 +245,7 @@ from tuntun_core.services.sessions.turn_coordinator import (
     OfflineRecognizerPort,
     TurnCoordinator,
 )
+from tuntun_core.services.storage_time import utc_storage
 from tuntun_core.services.transactions.identity_uow import (
     IdentityUnitOfWork,
     IdentityUnitOfWorkFactory,
@@ -247,11 +275,15 @@ from tuntun_core.workflows.conversation import (
     ProviderEgressAuthorizer,
     ProviderEgressBoundary,
     WorkflowPorts,
+    _require_controlled_search,
 )
 from tuntun_core.workflows.langgraph_adapter import LangGraphConversationEngine
 
 _SIMULATED_GUEST_ROUTE_NAMES = frozenset(
     {"health.ready", "session.simulated_end", "session.simulated_turn"}
+)
+_SIMULATED_GUEST_SEARCH_ROUTE_NAMES = frozenset(
+    {*_SIMULATED_GUEST_ROUTE_NAMES, "citations.inspect_copy_only"}
 )
 _LOOPBACK_LISTENER_BINDINGS = frozenset({"loopback"})
 _REPOSITORY_MODEL_MANIFEST = Path(__file__).parents[5] / "models" / "manifest.yaml"
@@ -430,6 +462,18 @@ class SimulatedGuestComposition:
     linear_engine: LinearConversationEngine | None = None
     langgraph_engine: LangGraphConversationEngine | None = None
     context_provider: PersonalizedTurnContextProvider | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ControlledSearchProductionRuntime:
+    workflow: ControlledSearchWorkflowPort
+    citation_inspection: CitationInspectionPort
+
+    def __post_init__(self) -> None:
+        if _require_controlled_search(self.workflow) is not self.workflow:
+            raise TypeError("controlled search production workflow required")
+        if not callable(getattr(self.citation_inspection, "inspect", None)):
+            raise TypeError("controlled search citation inspection required")
 
 
 @dataclass(frozen=True, slots=True)
@@ -637,6 +681,359 @@ def _build_production_route_authorizer(
     )
 
 
+class _SqlSearchRoutePersistence:
+    def __init__(
+        self,
+        *,
+        uow_factory: AsyncUnitOfWorkFactory,
+        routes: SqlSearchRouteAuthorizations,
+    ) -> None:
+        if type(routes) is not SqlSearchRouteAuthorizations:
+            raise TypeError("exact search route repository required")
+        self._uow_factory = uow_factory
+        self._routes = routes
+
+    async def persist_issued(self, route: SearchRouteAuthorization) -> None:
+        if type(route) is not SearchRouteAuthorization:
+            raise TypeError("exact search route authorization required")
+        async with self._uow_factory() as uow:
+            await self._routes.persist_issued_in_uow(uow, route)
+            await uow.commit()
+
+
+class _PrivacyReceiptAuthorityPort(SearchPrivacyAuthorityPort, Protocol):
+    def receipt_id_for(self, generation: int) -> UUID: ...
+
+
+class _SearchConsentEvidencePort(Protocol):
+    async def require(
+        self,
+        household_id: UUID,
+        subject_id: UUID | None,
+        session_id: UUID,
+        purposes: tuple[str, ...],
+        now: datetime,
+    ) -> tuple[object, ...]: ...
+
+
+class _SearchConsentRepository:
+    """Web-search consent view that exposes the durable receipt generation."""
+
+    def __init__(
+        self,
+        *,
+        uow_factory: IdentityUnitOfWorkFactory,
+        consents: object,
+    ) -> None:
+        self._uow_factory = uow_factory
+        self._consents = consents
+
+    async def require_current(
+        self,
+        subject_id: UUID,
+        purpose: ConsentPurpose,
+        now: datetime,
+    ) -> tuple[UUID, int]:
+        require_current_in_uow = getattr(self._consents, "require_current_in_uow", None)
+        if not callable(require_current_in_uow):
+            raise PermissionError("search_consent_repository_unavailable")
+        async with self._uow_factory() as uow:
+            receipt = await require_current_in_uow(uow, subject_id, purpose, now)
+            if (
+                type(receipt) is not ConsentReceipt
+                or receipt.subject_id != subject_id
+                or receipt.purpose is not purpose
+                or not receipt.granted
+            ):
+                raise PermissionError("search_consent_repository_unavailable")
+            generation = await uow.run_sync(lambda db: self._consent_generation(db, receipt))
+            await uow.rollback()
+        return receipt.id, generation
+
+    @staticmethod
+    def _consent_generation(db: UnitOfWorkProtocol, receipt: ConsentReceipt) -> int:
+        row = db.exec_driver_sql(
+            "SELECT count(*) FROM consent_receipts WHERE household_id=? AND subject_id=? "
+            "AND purpose=? AND created_at<=?",
+            (
+                str(receipt.household_id),
+                str(receipt.subject_id),
+                receipt.purpose.value,
+                utc_storage(receipt.created_at),
+            ),
+        ).fetchone()
+        if row is None:
+            raise PermissionError("search_consent_generation_unavailable")
+        try:
+            generation = int(row[0])
+        except (TypeError, ValueError):
+            raise PermissionError("search_consent_generation_unavailable") from None
+        if generation < 1:
+            raise PermissionError("search_consent_generation_unavailable")
+        return generation
+
+
+@dataclass(frozen=True, slots=True)
+class _SearchAdapterProviderReviewSnapshot:
+    review_version: str
+
+
+class _ProbeBoundSearchAdapterProviderReviews:
+    """Synchronous registry gate bound to the attested capability-probe snapshot.
+
+    The durable SQL provider review remains authoritative on the turn-decision and
+    immediate-before-I/O paths, where asynchronous unit-of-work checks are legal.
+    """
+
+    def __init__(self, probe: SearchCapabilityProbeRecord | None) -> None:
+        self._probe = probe
+
+    def require_current(
+        self,
+        provider: str,
+        model: str,
+        purpose: str,
+        now: datetime,
+    ) -> object:
+        probe = self._probe
+        if (
+            probe is None
+            or provider != probe.provider
+            or model != probe.model
+            or purpose != "web_search"
+            or not probe.measured_at <= now < probe.valid_until
+        ):
+            raise PermissionError("search_capability_review_not_current")
+        return _SearchAdapterProviderReviewSnapshot(probe.provider_review_version)
+
+
+class _AsyncSqlcipherProviderReviewsForSearchPolicy:
+    def __init__(
+        self,
+        *,
+        uow_factory: AsyncUnitOfWorkFactory,
+        provider_reviews: SqlcipherCurrentProviderReviews,
+    ) -> None:
+        if type(provider_reviews) is not SqlcipherCurrentProviderReviews:
+            raise TypeError("exact sqlcipher provider reviews required")
+        self._uow_factory = uow_factory
+        self._provider_reviews = provider_reviews
+
+    async def require_current(
+        self,
+        provider: str,
+        model: str,
+        purpose: str,
+        now: datetime,
+    ) -> ProviderReviewRecordPort:
+        async with self._uow_factory() as uow:
+            review = await uow.run_sync(
+                lambda transaction: self._provider_reviews.require_current(
+                    transaction,
+                    provider,
+                    model,
+                    purpose,
+                    now,
+                )
+            )
+            await uow.rollback()
+        if type(review) is not ProviderReviewV1:
+            raise PermissionError("provider_review_not_current")
+        return cast(ProviderReviewRecordPort, review)
+
+
+class _ProductionSearchTurnAuthorityProvider:
+    def __init__(
+        self,
+        *,
+        sessions: SessionManager,
+        identity: IdentityContextPort,
+        profiles: ProfileProjectionPort,
+        uow_factory: AsyncUnitOfWorkFactory,
+        privacy_authority: _PrivacyReceiptAuthorityPort,
+        consent_evidence: _SearchConsentEvidencePort,
+        clock: ClockPort,
+    ) -> None:
+        if type(sessions) is not SessionManager:
+            raise TypeError("production session manager required")
+        if not callable(getattr(identity, "require_current_for_turn", None)):
+            raise TypeError("production identity context required")
+        if not callable(getattr(profiles, "get_persona_projection", None)):
+            raise TypeError("production profile projection required")
+        if not callable(uow_factory):
+            raise TypeError("production search authority uow factory required")
+        if not callable(getattr(privacy_authority, "require_open", None)) or not callable(
+            getattr(privacy_authority, "receipt_id_for", None)
+        ):
+            raise TypeError("production privacy authority required")
+        if not callable(getattr(consent_evidence, "require", None)):
+            raise TypeError("production consent evidence required")
+        self._sessions = sessions
+        self._identity = identity
+        self._profiles = profiles
+        self._uow_factory = uow_factory
+        self._privacy_authority = privacy_authority
+        self._consent_evidence = consent_evidence
+        self._clock = clock
+
+    async def prepare(
+        self,
+        *,
+        turn_id: UUID,
+        provider_context: ProviderTurnContext,
+    ) -> SearchTurnAuthorityContext:
+        if type(turn_id) is not UUID:
+            raise TypeError("search authority turn id must be an exact UUID")
+        if type(provider_context) is not ProviderTurnContext:
+            raise TypeError("exact provider turn context required")
+        async with self._sessions.active_context_lease(turn_id) as session:
+            now = self._clock.now()
+            decision = await self._identity.require_current_for_turn(turn_id)
+            subject_id = _verified_subject_id(decision, now)
+            if subject_id is None:
+                profile_class = ProfileClass.GUEST
+                identity_state = "guest"
+                subject_generation = 1
+            else:
+                profile_class, subject_generation = await self._subject_authority(
+                    session,
+                    subject_id,
+                    now,
+                )
+                identity_state = "identified"
+            self._privacy_authority.require_open()
+            privacy_generation = getattr(self._privacy_authority, "current_generation", None)
+            if type(privacy_generation) is not int or privacy_generation < 1:
+                raise PermissionError("search_privacy_generation_unavailable")
+            privacy_receipt_id = self._privacy_authority.receipt_id_for(privacy_generation)
+            if type(privacy_receipt_id) is not UUID or privacy_receipt_id.int == 0:
+                raise PermissionError("search_privacy_receipt_unavailable")
+            consent_receipt_ids = await self._cloud_reasoning_consent_receipts(
+                session,
+                subject_id,
+                now,
+            )
+            from tuntun_core.services.budget.month import singapore_month_key
+
+            return SearchTurnAuthorityContext(
+                profile_class=profile_class,
+                identity_state=identity_state,
+                household_id=session.household_id,
+                subject_id=subject_id,
+                session_id=session.id,
+                turn_id=turn_id,
+                subject_authority_generation=subject_generation,
+                privacy_generation=privacy_generation,
+                provider="openai",
+                model="gpt-5.6-sol",
+                no_web_requested=False,
+                cloud_preflight=CloudPreflight(
+                    cloud_state="ONLINE_ALLOWED",
+                    reason_code="online_allowed",
+                    reasoning_route_allowed=True,
+                ),
+                first_pass_input_token_ceiling=2_048,
+                first_pass_output_token_ceiling=2_048,
+                reasoning=SearchReasoningAuthorityMaterial(
+                    household_id=session.household_id,
+                    subject_id=subject_id,
+                    session_id=session.id,
+                    turn_id=turn_id,
+                    max_input_bytes=8_388_608,
+                    max_input_units=8_000,
+                    privacy_receipt_id=privacy_receipt_id,
+                    consent_receipt_ids=consent_receipt_ids,
+                    redaction_receipt_id=privacy_receipt_id,
+                    maximum_sensitivity=Sensitivity.HOUSEHOLD,
+                    month_key=singapore_month_key(now),
+                    usage_ceiling=LlmUsageUnits(
+                        category="llm",
+                        input_tokens=8_000,
+                        output_tokens=4_096,
+                    ),
+                ),
+            )
+
+    async def _subject_authority(
+        self,
+        session: ActiveSessionContext,
+        subject_id: UUID,
+        now: datetime,
+    ) -> tuple[ProfileClass, int]:
+        projection = await self._profiles.get_persona_projection(
+            session.household_id,
+            subject_id,
+            now,
+        )
+        if type(projection) is not PersonaProjection:
+            raise TypeError("profile projection must be exact")
+        try:
+            projected_profile = ProfileClass(projection.role)
+        except ValueError:
+            raise PermissionError("search_profile_projection_stale") from None
+
+        def require_subject(transaction: UnitOfWorkProtocol) -> tuple[ProfileClass, int]:
+            row = transaction.exec_driver_sql(
+                "SELECT profile_class,active,revoked_at,authority_generation "
+                "FROM subjects WHERE id=? AND household_id=?",
+                (str(subject_id), str(session.household_id)),
+            ).fetchone()
+            if row is None:
+                raise PermissionError("search_subject_authority_unavailable")
+            try:
+                profile_class = ProfileClass(str(row[0]))
+                active = int(str(row[1]))
+                revoked_at = row[2]
+                authority_generation = int(str(row[3]))
+            except (TypeError, ValueError):
+                raise PermissionError("search_subject_authority_unavailable") from None
+            if active != 1 or revoked_at is not None or authority_generation < 1:
+                raise PermissionError("search_subject_authority_unavailable")
+            return profile_class, authority_generation
+
+        async with self._uow_factory() as uow:
+            profile_class, authority_generation = await uow.run_sync(require_subject)
+            await uow.rollback()
+        if profile_class is not projected_profile:
+            raise PermissionError("search_profile_projection_stale")
+        return profile_class, authority_generation
+
+    async def _cloud_reasoning_consent_receipts(
+        self,
+        session: ActiveSessionContext,
+        subject_id: UUID | None,
+        now: datetime,
+    ) -> tuple[UUID, ...]:
+        records = await self._consent_evidence.require(
+            session.household_id,
+            subject_id,
+            session.id,
+            ("cloud_reasoning",),
+            now,
+        )
+        receipt_ids = tuple(getattr(record, "receipt_id", None) for record in records)
+        if (
+            type(receipt_ids) is not tuple
+            or len(receipt_ids) != 1
+            or type(receipt_ids[0]) is not UUID
+            or receipt_ids[0].int == 0
+        ):
+            raise PermissionError("search_reasoning_consent_required")
+        return cast(tuple[UUID, ...], receipt_ids)
+
+
+def _verified_subject_id(decision: object, observed_at: datetime) -> UUID | None:
+    if type(decision) is not IdentityDecision:
+        return None
+    if decision.status is not IdentityStatus.VERIFIED:
+        return None
+    if decision.expires_at <= observed_at:
+        return None
+    if type(decision.subject_id) is not UUID:
+        return None
+    return decision.subject_id
+
+
 class ProductionContainer:
     """Process-lifetime composition root; exactly one supervised reconciler."""
 
@@ -658,6 +1055,7 @@ class ProductionContainer:
         "task1_identity",
         "identity_lifecycle",
         "privacy_post_response",
+        "controlled_search",
         "action_memory",
         "timer_runtime",
         "timer_lifecycle",
@@ -685,6 +1083,7 @@ class ProductionContainer:
         task1_identity: Task1IdentityContainer | None = None,
         identity_lifecycle: Task1IdentityRuntimeSupervisor | None = None,
         privacy_post_response: PrivacyPostResponseProductionRuntime | None = None,
+        controlled_search: ControlledSearchProductionRuntime | None = None,
         action_memory: ActionMemoryRuntime | None = None,
         timer_runtime: TimerRuntime | None = None,
         timer_lifecycle: TimerRuntimeSupervisor | None = None,
@@ -712,6 +1111,7 @@ class ProductionContainer:
         self.task1_identity = task1_identity
         self.identity_lifecycle = identity_lifecycle
         self.privacy_post_response = privacy_post_response
+        self.controlled_search = controlled_search
         self.action_memory = action_memory
         self.timer_runtime = timer_runtime
         self.timer_lifecycle = timer_lifecycle
@@ -1012,6 +1412,211 @@ class ProductionContainer:
         except BaseException:
             lease.release_after_shutdown()
             raise
+
+    def compose_controlled_search(
+        self,
+        *,
+        identity: IdentityContextPort,
+        profiles: ProfileProjectionPort,
+        runtime_provider_identities: RuntimeProviderIdentityReader,
+        openai_client: Any,
+        citation_head_transport: Any | None = None,
+        source_resolver: object | None = None,
+        citation_compliance: object | None = None,
+        search_capability_probe: SearchCapabilityProbeRecord | None = None,
+        commitment_root: bytes,
+        commitment_key_id: str,
+        redaction_policy_version: str = "cw02-search-redaction-v1",
+    ) -> ControlledSearchProductionRuntime:
+        """Compose the production-owned CW02 controlled-search workflow for this app."""
+
+        if self.controlled_search is not None:
+            raise RuntimeError("controlled_search_already_composed")
+        if self.task1_identity is None or self.identity_lifecycle is None:
+            raise RuntimeError("controlled_search_identity_runtime_required")
+        if self.privacy_post_response is None:
+            raise RuntimeError("controlled_search_privacy_runtime_required")
+        if self.turn_coordinator is None or self.session_manager is None:
+            raise RuntimeError("controlled_search_turn_runtime_required")
+        if not callable(getattr(runtime_provider_identities, "require_current", None)):
+            raise TypeError("controlled search runtime provider identities required")
+        if type(commitment_root) is not bytes or len(commitment_root) != 32:
+            raise ValueError("controlled search commitment root must be exactly 32 bytes")
+        if type(commitment_key_id) is not str or not commitment_key_id.strip():
+            raise ValueError("controlled search commitment key id required")
+        privacy_authority = cast(
+            _PrivacyReceiptAuthorityPort,
+            self.privacy_post_response.authority,
+        )
+        if not callable(getattr(privacy_authority, "require_open", None)) or not callable(
+            getattr(privacy_authority, "receipt_id_for", None)
+        ):
+            raise TypeError("controlled search privacy authority required")
+        from tuntun_core.adapters.network.bodyless_link_preflight import (
+            PinnedBodylessHeadTransport,
+        )
+        from tuntun_core.adapters.network.public_resolver import SystemPublicResolver
+        from tuntun_core.adapters.openai.search import OpenAISearch
+        from tuntun_core.services.providers.attempts import AttemptRunner
+        from tuntun_core.services.providers.search_capability_probe import SearchAdapterRegistry
+        from tuntun_core.services.providers.search_output_validator import SearchOutputValidator
+        from tuntun_core.services.search.citation_compliance import (
+            CitationPresentationComplianceStore,
+        )
+        from tuntun_core.services.search.consent_budget import SearchBudgetService
+        from tuntun_core.services.search.mode_policy import WebModePolicy
+        from tuntun_core.services.search.normalizer import SourceNormalizer
+        from tuntun_core.services.search.provider_execution import SearchProviderExecutionAuthority
+        from tuntun_core.services.search.receipts import ControlledSearchReceiptStore
+        from tuntun_core.services.search.source_gate import PublicResolverPort, SourceGate
+
+        if citation_compliance is None:
+            citation_compliance = CitationPresentationComplianceStore()
+        if type(citation_compliance) is not CitationPresentationComplianceStore:
+            raise TypeError("controlled search citation compliance store required")
+        head_transport = (
+            PinnedBodylessHeadTransport()
+            if citation_head_transport is None
+            else citation_head_transport
+        )
+        if not callable(getattr(head_transport, "head", None)):
+            raise TypeError("controlled search citation head transport required")
+        resolver = SystemPublicResolver() if source_resolver is None else source_resolver
+        source_gate = SourceGate(cast(PublicResolverPort, resolver))
+        clock = self.core.clock
+        uow_factory = self.core.sqlcipher_uow_factory
+        identity_uow_factory = cast(IdentityUnitOfWorkFactory, self.task1_identity.uow_factory)
+        routes = SqlSearchRouteAuthorizations()
+        provider_reviews = SqlcipherCurrentProviderReviews(runtime_provider_identities)
+        policy_versions = StaticSearchPolicyVersion("search-policy-v1")
+        prerequisites = SqlSearchRouteAuthoritativePrerequisites(
+            provider_reviews=provider_reviews,
+            citation_compliance=citation_compliance,
+            privacy_authority=privacy_authority,
+            policy_versions=policy_versions,
+        )
+        search_execution = SearchProviderExecutionAuthority(
+            uow_factory=uow_factory,
+            routes=routes,
+            prerequisites=prerequisites,
+            budget=self.core.budget_guard,
+            gateway=self.core.provider_gateway,
+            budget_evidence=self.core.budget_evidence,
+            clock=clock,
+            commitment_root=commitment_root,
+        )
+        openai_search = OpenAISearch(
+            client=openai_client,
+            execution=search_execution,
+            validator=SearchOutputValidator(
+                clock=clock,
+                commitment_root=commitment_root,
+                commitment_key_id=commitment_key_id,
+            ),
+        )
+        search_adapters = SearchAdapterRegistry(
+            runtime_identities=runtime_provider_identities,
+            provider_reviews=_ProbeBoundSearchAdapterProviderReviews(search_capability_probe),
+            citation_reviews=citation_compliance,
+            clock=clock,
+            attestation_root=commitment_root,
+            attestation_key_id=commitment_key_id,
+        )
+        if search_capability_probe is not None:
+            search_adapters.register_openai(search_capability_probe, openai_search)
+        citation_registries = InMemoryCitationRegistryManager(
+            source_gate=source_gate,
+            head_transport=head_transport,
+            clock=clock,
+        )
+        workflow = ControlledSearchWorkflow(
+            authority_provider=_ProductionSearchTurnAuthorityProvider(
+                sessions=self.session_manager,
+                identity=identity,
+                profiles=profiles,
+                uow_factory=uow_factory,
+                privacy_authority=privacy_authority,
+                consent_evidence=cast(
+                    _SearchConsentEvidencePort,
+                    self.task1_identity.identity_services.consent_evidence,
+                ),
+                clock=clock,
+            ),
+            intent_builder=ProviderContextSearchIntentBuilder(),
+            mode_policy=WebModePolicy(
+                clock=clock.now,
+                consents=_SearchConsentRepository(
+                    uow_factory=identity_uow_factory,
+                    consents=self.task1_identity.identity_services.consents,
+                ),
+                budget=SearchBudgetService(self.core.budget_guard),
+                routes=_SqlSearchRoutePersistence(
+                    uow_factory=uow_factory,
+                    routes=routes,
+                ),
+                citation_compliance=citation_compliance,
+                provider_reviews=_AsyncSqlcipherProviderReviewsForSearchPolicy(
+                    uow_factory=uow_factory,
+                    provider_reviews=provider_reviews,
+                ),
+                policy_versions=policy_versions,
+            ),
+            adapter_authorizer=SearchRouteAdapterAuthorizer(
+                uow_factory=uow_factory,
+                routes=routes,
+                prerequisites=prerequisites,
+                clock=clock.now,
+            ),
+            orchestrator_factory=AttemptBackedSearchOrchestratorFactory(
+                search=search_adapters,
+                source_gate=source_gate,
+                normalizer=SourceNormalizer(
+                    commitment_root=commitment_root,
+                    key_id=commitment_key_id,
+                ),
+                receipts=ControlledSearchReceiptStore(
+                    uow_factory=uow_factory,
+                    routes=routes,
+                    clock=clock,
+                    budget_evidence=self.core.budget_evidence,
+                    commitment_root=commitment_root,
+                    commitment_key_id=commitment_key_id,
+                ),
+                client=openai_client,
+                attempt_runner=AttemptRunner(
+                    self.core.route_authorizer,
+                    self.core.budget_guard,
+                    self.turn_coordinator,
+                    clock,
+                ),
+                gateway=self.core.provider_gateway,
+                commitment_root=commitment_root,
+                request_commitment_key_id=commitment_key_id,
+                redaction_receipts=ExactBodySearchReasoningRedactionReceipts(
+                    repository=self.core.redaction_receipt_repository,
+                    commitment_root=commitment_root,
+                    commitment_key_id=commitment_key_id,
+                    policy_version=redaction_policy_version,
+                    maximum_sensitivity=Sensitivity.HOUSEHOLD,
+                ),
+            ),
+            citation_registries=citation_registries,
+            route_lifecycle=SearchRouteTurnLifecycle(
+                uow_factory=cast(Any, uow_factory),
+                revocation_effects=SearchRouteRevocationEffects(
+                    self.task1_identity.search_route_revocation_outbox,
+                ),
+                clock=clock.now,
+            ),
+            commitment_root=commitment_root,
+            request_commitment_key_id=commitment_key_id,
+        )
+        runtime = ControlledSearchProductionRuntime(
+            workflow=workflow,
+            citation_inspection=citation_registries,
+        )
+        self.controlled_search = runtime
+        return runtime
 
     @staticmethod
     def _build_privacy_post_response_runtime(
@@ -1323,6 +1928,14 @@ class ProductionContainer:
                 context_builder,
                 self.core.clock,
             )
+        effective_controlled_search = controlled_search
+        citation_inspection: CitationInspectionPort | None = None
+        if self.controlled_search is not None:
+            citation_inspection = self.controlled_search.citation_inspection
+            if effective_controlled_search is None:
+                effective_controlled_search = self.controlled_search.workflow
+            elif effective_controlled_search is not self.controlled_search.workflow:
+                raise TypeError("simulated guest controlled search must use production runtime")
         if (
             offline_recognizer is None
             and offline_actions is None
@@ -1361,7 +1974,7 @@ class ProductionContainer:
                 ports,
                 context_provider=context_provider,
                 provider_egress=provider_egress,
-                controlled_search=controlled_search,
+                controlled_search=effective_controlled_search,
                 offline_recognizer=offline_recognizer,
                 offline_actions=offline_actions,
                 accepts_results=self.session_manager.accepts_results,
@@ -1372,7 +1985,7 @@ class ProductionContainer:
                 cast(WorkflowPorts, ports),
                 context_provider=context_provider,
                 provider_egress=provider_egress,
-                controlled_search=controlled_search,
+                controlled_search=effective_controlled_search,
                 offline_recognizer=offline_recognizer,
                 offline_actions=offline_actions,
                 accepts_results=self.session_manager.accepts_results,
@@ -1386,7 +1999,7 @@ class ProductionContainer:
             self.turn_coordinator,
             context_provider=context_provider,
             provider_egress=provider_egress,
-            controlled_search=controlled_search,
+            controlled_search=effective_controlled_search,
             offline_recognizer=offline_recognizer,
             offline_actions=offline_actions,
             turn_context_factory=turn_context_factory,
@@ -1401,6 +2014,7 @@ class ProductionContainer:
             device_id=device_id,
             loopback_host=loopback_host,
             readiness_dependencies=self.readiness_dependencies,
+            citation_inspection=citation_inspection,
         )
         app = create_app(dependencies)
         route_id_sequence = tuple(
@@ -1408,7 +2022,12 @@ class ProductionContainer:
         )
         duplicate_route_ids = _duplicate_route_ids(route_id_sequence)
         route_ids = set(route_id_sequence)
-        if frozenset(route_ids) != _SIMULATED_GUEST_ROUTE_NAMES or duplicate_route_ids:
+        expected_route_names = (
+            _SIMULATED_GUEST_SEARCH_ROUTE_NAMES
+            if citation_inspection is not None
+            else _SIMULATED_GUEST_ROUTE_NAMES
+        )
+        if frozenset(route_ids) != expected_route_names or duplicate_route_ids:
             raise RuntimeError("simulated_guest_route_inventory_mismatch")
         installed = InstalledSimulatedGuestApp(
             composition=SimulatedGuestComposition(

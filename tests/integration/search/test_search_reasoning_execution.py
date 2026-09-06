@@ -250,6 +250,7 @@ class RecordingReasoningContextFactory:
         request_commitment: Commitment,
         input_bytes: int,
         input_units: int,
+        redaction_receipt_id: UUID | None = None,
     ) -> SearchReasoningAttemptContext:
         self._events.append("context.build")
         context = SearchReasoningAttemptContext(
@@ -264,7 +265,7 @@ class RecordingReasoningContextFactory:
             input_units=input_units,
             privacy_receipt_id=UUID(int=206),
             consent_receipt_ids=(UUID(int=207),),
-            redaction_receipt_id=UUID(int=208),
+            redaction_receipt_id=redaction_receipt_id or UUID(int=208),
             maximum_sensitivity=Sensitivity.HOUSEHOLD,
             month_key="2026-09",
             usage_ceiling=LlmUsageUnits(category="llm", input_tokens=8_000, output_tokens=4_096),
@@ -293,6 +294,23 @@ class RecordingOpenAIClient:
     def with_options(self, **options: Any) -> RecordingOpenAIClient:
         self.options.append(dict(options))
         return self
+
+
+class RecordingSearchReasoningRedactionReceipts:
+    def __init__(self, events: list[str]) -> None:
+        self._events = events
+        self.calls: list[tuple[SearchReasoningInput, bytes, Commitment]] = []
+
+    async def record(
+        self,
+        *,
+        request: SearchReasoningInput,
+        request_body: bytes,
+        request_commitment: Commitment,
+    ) -> UUID:
+        self._events.append("redaction.record")
+        self.calls.append((request, request_body, request_commitment))
+        return UUID(int=208)
 
 
 def _case(
@@ -368,6 +386,7 @@ async def test_attempt_backed_reasoner_commits_second_pass_body_before_attempt_p
     runner = AttemptRunner(route_authorizer, budget, attempts, clock)
     gateway = OrderingReasoningGateway(budget, events)
     context_factory = RecordingReasoningContextFactory(events)
+    redaction_receipts = RecordingSearchReasoningRedactionReceipts(events)
     client = RecordingOpenAIClient(events)
 
     answer = await AttemptBackedSearchReasoner(
@@ -375,6 +394,7 @@ async def test_attempt_backed_reasoner_commits_second_pass_body_before_attempt_p
         attempt_runner=runner,
         gateway=gateway,
         context_factory=context_factory,
+        redaction_receipts=redaction_receipts,
         commitment_root=ROOT,
         request_commitment_key_id=KEY_ID,
         id_factory=lambda: UUID(int=203),
@@ -383,8 +403,15 @@ async def test_attempt_backed_reasoner_commits_second_pass_body_before_attempt_p
 
     assert answer.answer_text == "Bounded answer."
     assert context_factory.calls[0].request_commitment == expected_commitment
+    assert redaction_receipts.calls == [(request, body, expected_commitment)]
     assert route_authorizer.requests[0].request_commitment == expected_commitment
-    assert events == ["context.build", "route.authorize", "gateway.send", "client.create"]
+    assert events == [
+        "redaction.record",
+        "context.build",
+        "route.authorize",
+        "gateway.send",
+        "client.create",
+    ]
     assert client.options == [{"max_retries": 0}]
 
 

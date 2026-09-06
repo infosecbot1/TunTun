@@ -208,25 +208,9 @@ class TwoPassSearchOrchestrator:
             accepted.append(source)
 
         if not accepted:
-            answer = SearchAnswer(
-                schema_version="1.0",
-                answer_text=_LIMITATION_BY_LOCALE[request.locale],
-                citation_ids=(),
-            )
-            decision_code: SearchDecisionCode = "no_accepted_public_sources"
-            await self._receipts.record(
-                SearchReceiptDraft(
-                    route=route,
-                    excerpts=(),
-                    answer=answer,
-                    decision_code=decision_code,
-                    first_pass_response_commitment=first_pass.response_commitment,
-                )
-            )
-            return TwoPassSearchOutcome(
-                answer=answer,
-                decision_code=decision_code,
-                accepted_source_count=0,
+            return await self._limitation_outcome(
+                request=request,
+                route=route,
                 first_pass_response_commitment=first_pass.response_commitment,
             )
 
@@ -251,13 +235,21 @@ class TwoPassSearchOrchestrator:
             or _has_prohibited_text_character(answer.answer_text)
         ):
             raise TwoPassSearchRejected("answer_text_invalid")
-        if not answer.citation_ids:
-            raise CitationRejected("citation_required")
-        self._citations.validate(
-            turn_id=request.turn_id,
-            session_id=session_id,
-            citation_ids=answer.citation_ids,
-        )
+        try:
+            if not answer.citation_ids:
+                raise CitationRejected("citation_required")
+            self._citations.validate(
+                turn_id=request.turn_id,
+                session_id=session_id,
+                citation_ids=answer.citation_ids,
+            )
+        except CitationRejected:
+            self._citations.dismiss(turn_id=request.turn_id)
+            return await self._limitation_outcome(
+                request=request,
+                route=route,
+                first_pass_response_commitment=first_pass.response_commitment,
+            )
         receipt_draft = SearchReceiptDraft(
             route=route,
             excerpts=excerpts,
@@ -273,6 +265,35 @@ class TwoPassSearchOrchestrator:
             decision_code="answered_with_citations",
             accepted_source_count=len(materials),
             first_pass_response_commitment=first_pass.response_commitment,
+        )
+
+    async def _limitation_outcome(
+        self,
+        *,
+        request: SanitizedSearchRequest,
+        route: SearchRouteAuthorization,
+        first_pass_response_commitment: Commitment,
+    ) -> TwoPassSearchOutcome:
+        answer = SearchAnswer(
+            schema_version="1.0",
+            answer_text=_LIMITATION_BY_LOCALE[request.locale],
+            citation_ids=(),
+        )
+        decision_code: SearchDecisionCode = "no_accepted_public_sources"
+        await self._receipts.record(
+            SearchReceiptDraft(
+                route=route,
+                excerpts=(),
+                answer=answer,
+                decision_code=decision_code,
+                first_pass_response_commitment=first_pass_response_commitment,
+            )
+        )
+        return TwoPassSearchOutcome(
+            answer=answer,
+            decision_code=decision_code,
+            accepted_source_count=0,
+            first_pass_response_commitment=first_pass_response_commitment,
         )
 
 

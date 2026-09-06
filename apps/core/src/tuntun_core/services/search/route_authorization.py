@@ -7,7 +7,7 @@ from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal, Protocol, TypeVar, cast
+from typing import Any, Literal, Protocol, Self, TypeVar, cast
 from uuid import UUID, uuid4, uuid5
 
 from pydantic import AwareDatetime, Field
@@ -469,6 +469,119 @@ class SearchRouteRevocationEffects:
         signal = getattr(uow, "signal_after_commit", None)
         if callable(signal):
             signal(self._signal_name)
+
+
+class _SearchRouteAsyncUnitOfWork(SearchRouteUnitOfWorkPort, Protocol):
+    async def __aenter__(self) -> Self: ...
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: object | None,
+    ) -> bool: ...
+
+    async def commit(self) -> None: ...
+
+    async def rollback(self) -> None: ...
+
+
+class _SearchRouteAsyncUnitOfWorkFactory(Protocol):
+    def __call__(self) -> _SearchRouteAsyncUnitOfWork: ...
+
+
+_SEARCH_ROUTE_CLOSE_REASONS = frozenset(
+    {"cancel", "privacy_shield", "restart", "session_end", "stop", "error"}
+)
+
+
+def _search_routes_for_turn_in_transaction(
+    db: UnitOfWorkProtocol,
+    *,
+    turn_id: UUID,
+) -> tuple[SearchRouteAuthorization, ...]:
+    rows = db.exec_driver_sql(
+        "SELECT key,value_json FROM runtime_settings "
+        "WHERE key LIKE 'search.route.authorization.%' ORDER BY key"
+    ).fetchall()
+    routes: list[SearchRouteAuthorization] = []
+    for _key, raw in rows:
+        route = _parse_persisted_search_route(raw)
+        if route.turn_id == turn_id and route.purpose == ConsentPurpose.WEB_SEARCH.value:
+            routes.append(route)
+    return tuple(routes)
+
+
+def _group_route_ids_by_subject(
+    routes: tuple[SearchRouteAuthorization, ...],
+    route_ids: tuple[UUID, ...],
+) -> dict[UUID, tuple[UUID, ...]]:
+    subjects = {route.subject_id for route in routes}
+    grouped: dict[UUID, list[UUID]] = {subject_id: [] for subject_id in subjects}
+    route_subjects = {route.route_authorization_id: route.subject_id for route in routes}
+    for route_id in route_ids:
+        subject_id = route_subjects.get(route_id)
+        if subject_id is not None:
+            grouped[subject_id].append(route_id)
+    return {subject_id: tuple(values) for subject_id, values in grouped.items()}
+
+
+class SearchRouteTurnLifecycle:
+    """Turn-scoped cleanup owner for issued controlled-search route authority."""
+
+    def __init__(
+        self,
+        *,
+        uow_factory: _SearchRouteAsyncUnitOfWorkFactory,
+        revocation_effects: SearchRouteRevocationAfterCommitPort,
+        clock: Callable[[], datetime],
+        event_id_factory: Callable[[], UUID] = uuid4,
+    ) -> None:
+        if not callable(uow_factory):
+            raise TypeError("search route lifecycle uow factory required")
+        if not callable(getattr(revocation_effects, "schedule_after_commit", None)):
+            raise TypeError("search route lifecycle revocation effects required")
+        if not callable(clock):
+            raise TypeError("search route lifecycle clock required")
+        if not callable(event_id_factory):
+            raise TypeError("search route lifecycle event id factory required")
+        self._uow_factory = uow_factory
+        self._revocation_effects = revocation_effects
+        self._clock = clock
+        self._event_id_factory = event_id_factory
+
+    async def close_turn(self, *, turn_id: UUID, reason: str) -> None:
+        if type(turn_id) is not UUID:
+            raise TypeError("search route lifecycle turn_id must be an exact UUID")
+        if reason not in _SEARCH_ROUTE_CLOSE_REASONS:
+            raise ValueError("search route lifecycle close reason invalid")
+        now = _trusted_route_boundary_now(self._clock())
+        async with self._uow_factory() as uow:
+            routes = await uow.run_sync(
+                lambda db: _search_routes_for_turn_in_transaction(db, turn_id=turn_id)
+            )
+            if not routes:
+                await uow.rollback()
+                return
+            released_route_ids = await uow.run_sync(
+                lambda db: release_and_delete_proven_unsent_search_routes_in_transaction(
+                    db,
+                    now=now,
+                    purpose=ConsentPurpose.WEB_SEARCH.value,
+                    turn_id=turn_id,
+                )
+            )
+            grouped_released_route_ids = _group_route_ids_by_subject(routes, released_route_ids)
+            for subject_id, revoked_route_ids in grouped_released_route_ids.items():
+                await self._revocation_effects.schedule_after_commit(
+                    uow,
+                    event_id=self._event_id_factory(),
+                    subject_id=subject_id,
+                    purpose=ConsentPurpose.WEB_SEARCH.value,
+                    revoked_route_authorization_ids=revoked_route_ids,
+                    now=now,
+                )
+            await uow.commit()
 
 
 def _profile(value: ProfileClass | str) -> ProfileClass:

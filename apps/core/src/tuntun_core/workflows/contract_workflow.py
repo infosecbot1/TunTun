@@ -34,6 +34,12 @@ class TurnCoordinatorPort(Protocol):
     async def cancel(self, turn_id: UUID, reason: str) -> None: ...
 
 
+def _citation_marker_paths(turn_id: UUID, citation_ids: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(
+        f"/citations/{citation_id}/inspect?turn_id={turn_id}" for citation_id in citation_ids
+    )
+
+
 class TurnRequestContextFactory(Protocol):
     async def build_for_turn(self, turn: TurnInput) -> object: ...
 
@@ -84,6 +90,7 @@ class ContractConversationWorkflow:
         tracked = False
         result: _PublicOutcome = "failed"
         cancel_reason: str | None = None
+        outcome: TurnOutcome | None = None
 
         async def execute() -> TurnOutcome:
             wav_bytes = await self._audio.consume_once(turn)
@@ -151,7 +158,17 @@ class ContractConversationWorkflow:
                     self._cleanup_reason_codes.append("coordinator_cancel_barrier_failed")
                     result = "failed"
                 self._untrack_if_terminal(tracked=tracked, turn_id=turn.turn_id, task=task)
-        return TurnOutput(turn_id=turn.turn_id, outcome=result)
+        citation_ids = (
+            outcome.citation_ids
+            if result == "completed" and outcome is not None and outcome.spoken
+            else ()
+        )
+        return TurnOutput(
+            turn_id=turn.turn_id,
+            outcome=result,
+            citation_ids=citation_ids,
+            citation_marker_paths=_citation_marker_paths(turn.turn_id, citation_ids),
+        )
 
     async def _build_turn_request_context(self, turn: TurnInput) -> TurnRequestContext:
         if self._turn_context_factory is None:

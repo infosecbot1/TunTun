@@ -123,7 +123,8 @@ class _AuthorityProvider:
         self._events = events
         self._workflow_module = workflow_module
 
-    async def prepare(self, *, provider_context: ProviderTurnContext) -> object:
+    async def prepare(self, *, turn_id: UUID, provider_context: ProviderTurnContext) -> object:
+        assert turn_id == TURN_ID
         assert provider_context == _provider_context()
         self._events.append("authority.prepare")
         return self._workflow_module.SearchTurnAuthorityContext(
@@ -303,6 +304,16 @@ class _CitationRegistries:
         self.close_calls.append((turn_id, reason))
 
 
+class _RouteLifecycle:
+    def __init__(self, events: list[str]) -> None:
+        self._events = events
+        self.close_calls: list[tuple[UUID, str]] = []
+
+    async def close_turn(self, *, turn_id: UUID, reason: str) -> None:
+        self._events.append(f"routes.close.{reason}")
+        self.close_calls.append((turn_id, reason))
+
+
 def _workflow_fixture(
     workflow_module: Any,
 ) -> tuple[
@@ -312,6 +323,7 @@ def _workflow_fixture(
     _AdapterAuthorizer,
     _OrchestratorFactory,
     _CitationRegistries,
+    _RouteLifecycle,
     list[str],
 ]:
     events: list[str] = []
@@ -320,6 +332,7 @@ def _workflow_fixture(
     adapter_authorizer = _AdapterAuthorizer(events)
     orchestrator_factory = _OrchestratorFactory(events)
     citations = _CitationRegistries(events)
+    route_lifecycle = _RouteLifecycle(events)
     workflow = workflow_module.ControlledSearchWorkflow(
         authority_provider=_AuthorityProvider(events, workflow_module),
         intent_builder=intent_builder,
@@ -327,6 +340,7 @@ def _workflow_fixture(
         adapter_authorizer=adapter_authorizer,
         orchestrator_factory=orchestrator_factory,
         citation_registries=citations,
+        route_lifecycle=route_lifecycle,
         commitment_root=ROOT,
         request_commitment_key_id=KEY_ID,
     )
@@ -337,6 +351,7 @@ def _workflow_fixture(
         adapter_authorizer,
         orchestrator_factory,
         citations,
+        route_lifecycle,
         events,
     )
 
@@ -345,7 +360,7 @@ def _workflow_fixture(
 async def test_first_pass_commitment_is_exact_before_web_mode_policy_decides() -> None:
     from tuntun_core.services.search import workflow as search_workflow
 
-    workflow, intent_builder, mode_policy, _, _, _, events = _workflow_fixture(search_workflow)
+    workflow, intent_builder, mode_policy, _, _, _, _, events = _workflow_fixture(search_workflow)
 
     branch = await workflow.decide(TURN_ID, _provider_context())
 
@@ -369,6 +384,7 @@ async def test_answer_consumes_only_minimized_request_and_turn_private_citations
         adapter_authorizer,
         orchestrator_factory,
         citations,
+        _route_lifecycle,
         events,
     ) = _workflow_fixture(search_workflow)
     branch = await workflow.decide(TURN_ID, _provider_context())
@@ -377,6 +393,7 @@ async def test_answer_consumes_only_minimized_request_and_turn_private_citations
 
     assert type(answer) is ControlledSearchAnswerBranch
     assert answer.answer_text == "controlled answer"
+    assert answer.citation_ids == ("cit_000000000000000000000001",)
     assert answer.decision_code == "answered_with_citations"
     assert adapter_authorizer.calls == [
         {
@@ -439,9 +456,10 @@ async def test_answer_consumes_only_minimized_request_and_turn_private_citations
 async def test_controlled_workflow_close_owns_citation_turn_lifecycle() -> None:
     from tuntun_core.services.search import workflow as search_workflow
 
-    workflow, *_unused, citations, events = _workflow_fixture(search_workflow)
+    workflow, *_unused, citations, route_lifecycle, events = _workflow_fixture(search_workflow)
 
     await workflow.close_turn(TURN_ID, "cancel")
 
+    assert route_lifecycle.close_calls == [(TURN_ID, "cancel")]
     assert citations.close_calls == [(TURN_ID, "cancel")]
-    assert events == ["citations.close.cancel"]
+    assert events == ["routes.close.cancel", "citations.close.cancel"]

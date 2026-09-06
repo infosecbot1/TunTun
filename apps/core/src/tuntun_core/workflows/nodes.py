@@ -35,6 +35,7 @@ _OFFLINE_OUTCOME_KEY = "_offline_outcome"
 _SEARCH_BRANCH_KEY = "_search_branch"
 _SEARCH_DECISION_STARTED_KEY = "_search_decision_started"
 _CONTROLLED_SEARCH_PRESENTED_KEY = "_controlled_search_presented"
+_CITATION_IDS_KEY = "_citation_ids"
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,7 +170,8 @@ def build_nodes(
                     context,
                     lambda: checked_controlled_search.answer(state.turn_id, branch),
                 )
-                answer = _require_search_answer(search_answer).answer_text
+                controlled_answer = _require_search_answer(search_answer)
+                answer = controlled_answer.answer_text
             else:
                 answer = await _content_free_await(
                     context,
@@ -179,6 +181,8 @@ def build_nodes(
             context.pop("provider_context", None)
             if not state.cancelled:
                 context["answer"] = answer
+                if type(branch) is ControlledSearchPlannedBranch:
+                    context[_CITATION_IDS_KEY] = controlled_answer.citation_ids
         return state
 
     async def decide_web_mode(state: GraphState) -> GraphState:

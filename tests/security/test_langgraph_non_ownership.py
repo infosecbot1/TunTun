@@ -84,6 +84,7 @@ class _ContextProvider:
 
 
 _CONTROLLED_PLAN_ID = UUID("db2e2963-183a-4a92-9395-b179f670a326")
+_CONTROLLED_CITATION_ID = "cit_private_controlled_search_marker"
 
 
 def _commitment() -> Commitment:
@@ -158,6 +159,7 @@ class _ControlledSearch:
         return ControlledSearchAnswerBranch(
             decision=plan.decision,
             answer_text="private-controlled-search-answer",
+            citation_ids=(_CONTROLLED_CITATION_ID,),
             decision_code="answered_with_citations",
             accepted_source_count=1,
             first_pass_response_commitment=_commitment(),
@@ -286,6 +288,7 @@ async def test_controlled_search_branch_never_enters_graph_checkpoints() -> None
         for sentinel in (
             b"private-controlled-search-audio",
             b"private-controlled-search-answer",
+            _CONTROLLED_CITATION_ID.encode("ascii"),
             str(_CONTROLLED_PLAN_ID).encode("ascii"),
             _CONTROLLED_PLAN_ID.bytes,
             b"ControlledSearchPlannedBranch",

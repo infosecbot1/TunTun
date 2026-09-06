@@ -35,6 +35,7 @@ _SEARCH_REQUEST_ID = UUID(int=706)
 _SEARCH_ATTEMPT_ID = UUID(int=707)
 _SEARCH_BUDGET_RESERVATION_ID = UUID(int=708)
 _SEARCH_IDEMPOTENCY_KEY = UUID(int=709)
+_CITATION_ID = "cit_000000000000000000000001"
 
 
 def _provider_context() -> ProviderTurnContext:
@@ -316,6 +317,7 @@ class _SearchBranch:
         return ControlledSearchAnswerBranch(
             decision=plan.decision,
             answer_text="controlled-answer",
+            citation_ids=(_CITATION_ID,),
             decision_code="answered_with_citations",
             accepted_source_count=1,
             first_pass_response_commitment=_commitment(),
@@ -429,7 +431,7 @@ async def test_controlled_search_never_mints_baseline_reasoning_route(kind: Engi
 
     outcome = await engine.run(TurnRequest(uuid4(), b"private-audio"))
 
-    assert outcome == TurnOutcome(spoken=True)
+    assert outcome == TurnOutcome(spoken=True, citation_ids=(_CITATION_ID,))
     assert events == [
         "start",
         "transcribe",

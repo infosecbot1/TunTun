@@ -333,3 +333,168 @@ Generator/drift checks: not run; this repair did not touch generated contracts, 
 
 - `scripts/scan_private_data.py` could not complete in this worktree because its hardened git inventory phase repeatedly hit `git-inventory-timeout`; all other focused, broad, lint, type, and diff verifications passed.
 - The verification commands continue to emit the existing LangGraph serializer deprecation warning; the broad sweep also emits the existing pytest assert-rewrite warning for `tests.fixtures.provider_routes`.
+
+---
+
+# CW02 Complete-Range Final-Review Repair Report
+
+Reviewed head preserved: `3944abe`
+Branch: `feat/cw02-secure-two-pass-search`
+
+This section supersedes the earlier workflow-composition report note that “no real production controlled-search runtime was enabled.” The repair adds a production composition façade on `ProductionContainer.compose_controlled_search(...)` and wires the simulated guest app as a truthful production-composition test seam. It does not auto-enable live controlled search by default; `controlled_search` still defaults to `None` unless the production runtime is explicitly composed and installed.
+
+## Scope Completed
+
+- Re-read `.superpowers/sdd/cw02-complete-final-review-3944abe.md` and the full CW02 binding design before repair work.
+- Fixed blocker 1: production composition now builds the controlled-search runtime from production ports: authority provider, first-pass intent builder, web-mode policy, route adapter authorizer, OpenAI search adapter registry, two-pass orchestrator factory, exact-body second-pass redaction receipt seam, citation registry, route lifecycle cleanup, and citation inspection routing. The simulated guest app threads the runtime and installs `/citations/{citation_id}/inspect`.
+- Fixed blocker 2: cleanup closes citation registries and search route lifecycle. Proven pre-send authority is released/deleted with never-sent proof; usage-present/in-flight authority is retained and reconciled through the durable search route revocation outbox. Repeated cancellation during blocked close still preserves the original `CancelledError` and closes exactly once.
+- Fixed blocker 3: `ControlledSearchAnswerBranch`, `TurnOutcome`, LangGraph adapter output, contract workflow output, and `TurnOutput` now preserve local citation IDs and render only local marker paths; raw URLs/content remain inside citation inspection.
+- Fixed blocker 4: missing or invalid second-pass citations are converted to the explicit no-web limitation response, with citation registry dismissal and search receipt recording, instead of re-raising.
+- Preserved forbidden files untouched:
+  - `apps/core/src/tuntun_core/services/search/receipts.py`
+  - `tests/integration/search/test_search_receipts.py`
+
+## TDD Evidence
+
+### RED: production composition and commitment seam
+
+```bash
+UV_CACHE_DIR=/private/tmp/cw02-uv-cache TMPDIR=/private/tmp uv run pytest tests/integration/api/test_guest_bootstrap.py::test_production_container_composes_controlled_search_runtime_and_installs_routes tests/integration/search/test_search_reasoning_execution.py::test_attempt_backed_reasoner_commits_second_pass_body_before_attempt_preparation tests/integration/search/test_controlled_search_workflow_composition.py::test_first_pass_commitment_is_exact_before_web_mode_policy_decides -q
+```
+
+Result: exit 1, expected RED, `3 failed, 1 warning in 17.44s`. Failures covered missing `compose_controlled_search(...)`, the missing `redaction_receipts` second-pass commitment seam, and an authority-provider signature mismatch before the first-pass commitment test could reach the intended route.
+
+### GREEN: production composition and commitment seam
+
+```bash
+UV_CACHE_DIR=/private/tmp/cw02-uv-cache TMPDIR=/private/tmp uv run pytest tests/integration/api/test_guest_bootstrap.py::test_production_container_composes_controlled_search_runtime_and_installs_routes tests/integration/search/test_search_reasoning_execution.py::test_attempt_backed_reasoner_commits_second_pass_body_before_attempt_preparation tests/integration/search/test_controlled_search_workflow_composition.py::test_first_pass_commitment_is_exact_before_web_mode_policy_decides -q
+```
+
+Result: exit 0, `3 passed, 1 warning in 0.79s`.
+
+### RED/GREEN: route lifecycle in-flight cleanup regression
+
+Initial regression command:
+
+```bash
+UV_CACHE_DIR=/private/tmp/cw02-uv-cache TMPDIR=/private/tmp uv run pytest tests/integration/search/test_search_route_persistence.py::test_turn_lifecycle_reconciles_consumed_route_without_unsent_release -q
+```
+
+Result: exit 1, expected RED for the draft regression. The failure showed that a consumed route with no provider usage is treated as pre-send/cancelable and is released/deleted. The test was tightened to model the actual usage-present in-flight boundary.
+
+Final regression command:
+
+```bash
+UV_CACHE_DIR=/private/tmp/cw02-uv-cache TMPDIR=/private/tmp uv run pytest tests/integration/search/test_search_route_persistence.py::test_turn_lifecycle_reconciles_in_flight_route_without_unsent_release -q
+```
+
+Result: exit 0, `1 passed, 1 warning in 0.38s`.
+
+## Final Verification Evidence
+
+Focused CW02 workflow/search/API set after final source changes:
+
+```bash
+UV_CACHE_DIR=/private/tmp/cw02-uv-cache TMPDIR=/private/tmp uv run pytest tests/integration/search/test_controlled_search_workflow_composition.py tests/integration/search/test_search_workflow_branching.py tests/contract/test_conversation_workflow_adapter.py tests/integration/search/test_two_pass_search.py tests/integration/search/test_search_route_persistence.py tests/integration/search/test_search_reasoning_execution.py tests/integration/api/test_guest_bootstrap.py -q
+```
+
+Result: exit 0, `104 passed, 1 warning in 5.37s`.
+
+Broad relevant search/workflow/security regression sweep after final source changes:
+
+```bash
+UV_CACHE_DIR=/private/tmp/cw02-uv-cache TMPDIR=/private/tmp uv run pytest tests/contract/openai/test_search_request.py tests/contract/search tests/unit/search tests/integration/search tests/unit/workflows tests/security/test_langgraph_non_ownership.py tests/contract/test_conversation_workflow_adapter.py tests/integration/api/test_guest_bootstrap.py -q
+```
+
+Result: exit 0, `365 passed, 2 warnings in 23.50s`.
+
+Scoped Ruff format:
+
+```bash
+UV_CACHE_DIR=/private/tmp/cw02-uv-cache TMPDIR=/private/tmp uv run ruff format --check apps/core/src/tuntun_core/bootstrap/container.py apps/core/src/tuntun_core/services/search/mode_policy.py apps/core/src/tuntun_core/services/search/route_authorization.py apps/core/src/tuntun_core/services/search/two_pass.py apps/core/src/tuntun_core/services/search/workflow.py apps/core/src/tuntun_core/workflows/contract_workflow.py apps/core/src/tuntun_core/workflows/conversation.py apps/core/src/tuntun_core/workflows/langgraph_adapter.py apps/core/src/tuntun_core/workflows/nodes.py packages/contracts/src/tuntun_contracts/ports.py tests/contract/test_conversation_workflow_adapter.py tests/integration/api/test_guest_bootstrap.py tests/integration/search/test_controlled_search_workflow_composition.py tests/integration/search/test_search_reasoning_execution.py tests/integration/search/test_search_route_persistence.py tests/integration/search/test_search_workflow_branching.py tests/integration/search/test_two_pass_search.py tests/security/test_langgraph_non_ownership.py
+```
+
+Result: exit 0, `18 files already formatted`.
+
+Scoped Ruff check:
+
+```bash
+UV_CACHE_DIR=/private/tmp/cw02-uv-cache TMPDIR=/private/tmp uv run ruff check apps/core/src/tuntun_core/bootstrap/container.py apps/core/src/tuntun_core/services/search/mode_policy.py apps/core/src/tuntun_core/services/search/route_authorization.py apps/core/src/tuntun_core/services/search/two_pass.py apps/core/src/tuntun_core/services/search/workflow.py apps/core/src/tuntun_core/workflows/contract_workflow.py apps/core/src/tuntun_core/workflows/conversation.py apps/core/src/tuntun_core/workflows/langgraph_adapter.py apps/core/src/tuntun_core/workflows/nodes.py packages/contracts/src/tuntun_contracts/ports.py tests/contract/test_conversation_workflow_adapter.py tests/integration/api/test_guest_bootstrap.py tests/integration/search/test_controlled_search_workflow_composition.py tests/integration/search/test_search_reasoning_execution.py tests/integration/search/test_search_route_persistence.py tests/integration/search/test_search_workflow_branching.py tests/integration/search/test_two_pass_search.py tests/security/test_langgraph_non_ownership.py
+```
+
+Result: exit 0, `All checks passed!`.
+
+Strict mypy for touched workflow/search/container sources:
+
+```bash
+UV_CACHE_DIR=/private/tmp/cw02-uv-cache TMPDIR=/private/tmp uv run mypy --strict apps/core/src/tuntun_core/bootstrap/container.py apps/core/src/tuntun_core/services/search/mode_policy.py apps/core/src/tuntun_core/services/search/route_authorization.py apps/core/src/tuntun_core/services/search/two_pass.py apps/core/src/tuntun_core/services/search/workflow.py apps/core/src/tuntun_core/workflows/contract_workflow.py apps/core/src/tuntun_core/workflows/conversation.py apps/core/src/tuntun_core/workflows/langgraph_adapter.py apps/core/src/tuntun_core/workflows/nodes.py packages/contracts/src/tuntun_contracts/ports.py
+```
+
+Result: exit 0, `Success: no issues found in 10 source files`.
+
+Lock/drift check:
+
+```bash
+UV_CACHE_DIR=/private/tmp/cw02-uv-cache TMPDIR=/private/tmp uv lock --check
+```
+
+Result: exit 0, `Resolved 100 packages in 128ms`.
+
+Whitespace diff check:
+
+```bash
+git diff --check
+```
+
+Result: exit 0, no output.
+
+Exact temp-copy private-data scan over the 18 source/test changed paths before this report append:
+
+```bash
+scan_root="$(mktemp -d /private/tmp/cw02-private-scan.XXXXXX)"
+git diff --name-only | while IFS= read -r scan_path; do
+  mkdir -p "$scan_root/$(dirname "$scan_path")"
+  cp "$scan_path" "$scan_root/$scan_path"
+done
+find "$scan_root" -type f | sort | xargs shasum -a 256
+.venv/bin/python scripts/verify_private_data.py "$scan_root"
+```
+
+Result: exit 0. The command printed SHA-256s for all 18 copied files and ended with `private-data scan: PASS`.
+
+Report-inclusive exact temp-copy private-data scan over the committed 19-file repair set:
+
+```bash
+scan_root="$(mktemp -d /private/tmp/cw02-private-scan.XXXXXX)"
+git show --name-only --pretty=format: HEAD | while IFS= read -r scan_path; do
+  if [ -n "$scan_path" ]; then
+    mkdir -p "$scan_root/$(dirname "$scan_path")"
+    cp "$scan_path" "$scan_root/$scan_path"
+  fi
+done
+find "$scan_root" -type f | sort | xargs shasum -a 256
+.venv/bin/python scripts/verify_private_data.py "$scan_root"
+```
+
+Result before report correction/amend: exit 0. The command printed SHA-256s for all 19 copied files, including this report, and ended with `private-data scan: PASS`.
+
+Generator/drift checks: no schema generator or migration generator was touched; `uv lock --check` was run and passed.
+
+## Self-Review
+
+- Reviewed the complete scoped diff and confirmed it is limited to CW02 workflow/search/container/contracts tests plus this report.
+- Confirmed the previous `conversation.py __all__` concern is resolved: `apps/core/src/tuntun_core/workflows/conversation.py` has no `__all__`.
+- Confirmed `ControlledSearchWorkflow` now composes authority → minimized intent → exact first-pass OpenAI body commitment → `WebModePolicy.decide(...)` route persistence → adapter authorization → two-pass orchestrator.
+- Confirmed the first-pass provider request consumed by the adapter is minimized and does not contain route IDs, consumption claims, private content, household IDs, subject IDs, or raw source content beyond the controlled query fragment.
+- Confirmed `AttemptBackedSearchReasoner` records an exact body-bound second-pass redaction receipt before building `SearchReasoningAttemptContext` and before `AttemptRunner` route preparation.
+- Confirmed `ProductionContainer.compose_controlled_search(...)` uses production SQL/provider/budget/privacy/identity authorities, while live adapter reachability remains gated by existing capability probe, provider review, citation-compliance, route, and dispatch checks.
+- Confirmed citation IDs flow through controlled search answer → `TurnOutcome` → `TurnOutput` marker paths only; marker paths are local inspection URLs and raw source URLs/content are not exposed in the product output.
+- Confirmed invalid or missing second-pass citations dismiss the in-memory citation registry and return the explicit no-web limitation answer with a receipt, rather than escaping as `CitationRejected`.
+- Confirmed cleanup closes route lifecycle before citation registries and preserves the primary cancellation/error semantics.
+- Confirmed LangGraph checkpoints still do not persist controlled-search branch objects, route IDs, provider request objects, query text, answer text, citation IDs, citation text, household IDs, or subject IDs.
+- Confirmed `apps/core/src/tuntun_core/services/search/receipts.py` and `tests/integration/search/test_search_receipts.py` were not edited.
+
+## Concerns
+
+- The verification commands still emit the existing LangGraph serializer pending-deprecation warning; the broad sweep also emits the existing pytest assert-rewrite warning for `tests.fixtures.provider_routes`.
+- The report-inclusive temp-copy private-data scan passed for the full 19-file repair set. The verification commands still print a harmless `pyenv` rehash warning because the sandbox cannot write to the user's pyenv shim directory.
