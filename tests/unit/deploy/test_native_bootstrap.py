@@ -11,7 +11,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from tuntun_contracts.base import canonical_bytes, canonical_mapping_bytes
@@ -200,6 +200,8 @@ def _native_authorized_bootstrap_kit(
     attack_member: str | None = None,
     outside_marker: str = "native-bootstrap-outside-write",
     missing_target_proof: bool = False,
+    invalid_target_proof_signature: bool = False,
+    invalid_owner_presence_signature: bool = False,
 ) -> dict[str, Path]:
     candidate = tmp_path / "candidate"
     runtime_bin = candidate / "preflight-runtime/bin"
@@ -322,6 +324,52 @@ def _native_authorized_bootstrap_kit(
         valid_from=datetime.now(UTC) - timedelta(minutes=1),
         valid_until=datetime.now(UTC) + timedelta(minutes=10),
     )
+    authorization_record_sha256 = hashlib.sha256(canonical_bytes(record)).hexdigest()
+    target_proof_challenge = b"native-target-proof-challenge001"
+    target_proof_signature = target_private.sign(
+        bootstrap_preflight.TARGET_CHALLENGE_DOMAIN
+        + canonical_mapping_bytes(
+            {
+                "authorization_record_sha256": authorization_record_sha256,
+                "challenge_b64": base64.b64encode(target_proof_challenge).decode("ascii"),
+                "owner_credential_id": "owner:external:v1",
+                "schema_version": "tuntun.bootstrap-target-proof.v1",
+                "target_id": "target:opaque-01",
+                "target_public_key_sha256": hashlib.sha256(target_public_der).hexdigest(),
+            }
+        ),
+        ec.ECDSA(hashes.SHA256()),
+    )
+    if invalid_target_proof_signature:
+        target_proof_signature = b"x" * 72
+    owner_presence_body = (
+        {}
+        if missing_target_proof
+        else {
+            "schema_version": "1.0",
+            "owner_credential_id": "owner:external:v1",
+            "target_id": "target:opaque-01",
+            "authorization_record_sha256": authorization_record_sha256,
+            "owner_public_key_sha256": hashlib.sha256(owner_public).hexdigest(),
+            "target_proof_challenge_b64": base64.b64encode(target_proof_challenge).decode(
+                "ascii"
+            ),
+            "target_proof_signature_b64": base64.b64encode(target_proof_signature).decode(
+                "ascii"
+            ),
+            "authorized": True,
+            "verified_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        }
+    )
+    owner_presence_body_bytes = canonical_mapping_bytes(owner_presence_body)
+    owner_presence_digest = hashlib.sha256(owner_presence_body_bytes).hexdigest()
+    owner_presence_signature = (
+        b"y" * 64
+        if invalid_owner_presence_signature
+        else owner_private.sign(
+            bootstrap_preflight.OWNER_PRESENCE_DOMAIN + owner_presence_body_bytes
+        )
+    )
     signature = (
         b"x" * 64
         if forged_signature
@@ -336,7 +384,7 @@ def _native_authorized_bootstrap_kit(
             + candidate_manifest_sha256.encode("ascii")
             + b'","owner_credential_id":"owner:external:v1",'
             b'"owner_presence_receipt_sha256":"'
-            + ("4" * 64).encode("ascii")
+            + owner_presence_digest.encode("ascii")
             + b'","preflight_runtime_manifest_sha256":"'
             + hashlib.sha256(runtime_manifest).hexdigest().encode("ascii")
             + b'","preflight_runtime_tar_sha256":"'
@@ -355,7 +403,7 @@ def _native_authorized_bootstrap_kit(
                 SignedBootstrapAuthorization(
                     record=record,
                     owner_credential_id="owner:external:v1",
-                    owner_presence_receipt_sha256="4" * 64,
+                    owner_presence_receipt_sha256=owner_presence_digest,
                     signature_b64=base64.b64encode(signature).decode("ascii"),
                 )
             )
@@ -374,12 +422,14 @@ def _native_authorized_bootstrap_kit(
     )
     owner_presence = kit / "owner-presence.json"
     owner_presence.write_bytes(
-        b"{}"
+        owner_presence_body_bytes
         if missing_target_proof
         else canonical_mapping_bytes(
             {
-                "target_proof_challenge_b64": base64.b64encode(b"r" * 32).decode("ascii"),
-                "target_proof_signature_b64": base64.b64encode(b"x" * 64).decode("ascii"),
+                **owner_presence_body,
+                "receipt_signature_b64": base64.b64encode(owner_presence_signature).decode(
+                    "ascii"
+                ),
             }
         )
     )
@@ -955,6 +1005,48 @@ def test_native_owner_presence_requires_target_proof_material_before_exec(
     assert not candidate_sentinel.exists()
 
 
+@pytest.mark.parametrize(
+    "mutation",
+    ("invalid_target_proof_signature", "invalid_owner_presence_signature"),
+)
+def test_native_owner_presence_rejects_bogus_well_shaped_proof_before_exec(
+    tmp_path: Path,
+    mutation: str,
+) -> None:
+    materialized_sentinel = tmp_path / f"{mutation}-materialized-python-ran"
+    candidate_sentinel = tmp_path / f"{mutation}-candidate-python-ran"
+    kit = _native_authorized_bootstrap_kit(
+        tmp_path,
+        runtime_payload=f"#!/bin/sh\ntouch {materialized_sentinel}\nexit 0\n".encode(),
+        candidate_runtime_payload=f"#!/bin/sh\ntouch {candidate_sentinel}\nexit 0\n".encode(),
+        invalid_target_proof_signature=mutation == "invalid_target_proof_signature",
+        invalid_owner_presence_signature=mutation == "invalid_owner_presence_signature",
+    )
+    output = _compile_native_preflight_bootstrap(
+        tmp_path,
+        allow_unprivileged_materialization=True,
+    )
+
+    result = subprocess.run(
+        (
+            str(output),
+            str(kit["candidate"]),
+            str(kit["authorization"]),
+            str(kit["owner_trust"]),
+            str(kit["owner_presence"]),
+        ),
+        env={"LANG": "C", "LC_ALL": "C", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 70
+    assert "trusted bootstrap unavailable" in result.stderr
+    assert not materialized_sentinel.exists()
+    assert not candidate_sentinel.exists()
+
+
 def test_native_owner_authorization_rejects_unsigned_digest_smuggling_before_exec(
     tmp_path: Path,
 ) -> None:
@@ -1046,6 +1138,17 @@ def test_production_bootstrap_openers_do_not_use_subprocess_or_keychain_boundari
     assert getattr(authority, "allows_owner_kit_target_proof", None) is True
 
 
+def test_native_python_handoff_uses_descriptor_spawn_bridge_not_path_execve() -> None:
+    source = Path("native/preflight-bootstrap/main.c").read_text()
+
+    assert "execve(runtime_python_path" not in source
+    assert "tuntun_spawn_descriptor_verified_python" in source
+    assert "--runtime-root-fd" in source
+    assert "--runtime-manifest-fd" in source
+    assert "--source-policy-fd" in source
+    assert "--runtime-python-fd" in source
+
+
 def test_descriptor_context_requires_real_runner_and_external_owner_authority(
     tmp_path: Path,
 ) -> None:
@@ -1099,6 +1202,110 @@ def test_descriptor_context_uses_materialized_runtime_registry_instead_of_runner
 ) -> None:
     candidate = tmp_path / "candidate"
     candidate.mkdir()
+    source_policy = candidate / "security/phase1-preflight-source-policy-v1.json"
+    source_policy.parent.mkdir()
+    source_policy.write_text("{}")
+    (candidate / "release-manifest.json").write_bytes(
+        b'{"candidate_commit":"1111111111111111111111111111111111111111",'
+        b'"candidate_tree":"2222222222222222222222222222222222222222",'
+        b'"candidate_version":"0.1.0-beta.1",'
+        b'"preflight_runtime_manifest_sha256":"4444444444444444444444444444444444444444444444444444444444444444",'
+        b'"preflight_runtime_tar_sha256":"5555555555555555555555555555555555555555555555555555555555555555",'
+        b'"release_tag":"v0.1.0-beta.1",'
+        b'"schema_version":"tuntun.release-candidate.manifest.v1",'
+        b'"source_policy_sha256":"3333333333333333333333333333333333333333333333333333333333333333"}'
+    )
+    owner_files = []
+    for name in ("authorization.json", "owner-trust.json", "owner-presence.json"):
+        path = tmp_path / name
+        path.write_text("{}")
+        path.chmod(0o600)
+        owner_files.append(path)
+    runtime_root = tmp_path / "runtime"
+    runtime_python = runtime_root / "bin/python3.12"
+    runtime_python.parent.mkdir(parents=True)
+    runtime_python.write_text("#!/bin/sh\nexit 0\n")
+    runtime_manifest = tmp_path / "runtime-manifest.json"
+    runtime_manifest.write_text("{}")
+    opened = [
+        os.open(candidate / "release-manifest.json", os.O_RDONLY),
+        *(os.open(path, os.O_RDONLY) for path in owner_files),
+        os.open(runtime_root, os.O_RDONLY),
+        os.open(runtime_manifest, os.O_RDONLY),
+        os.open(source_policy, os.O_RDONLY),
+        os.open(runtime_python, os.O_RDONLY),
+    ]
+    observed: dict[str, object] = {}
+
+    class InjectedRunner:
+        def run(self, _argv: tuple[str, ...]) -> object:
+            raise AssertionError("descriptor context must not run injected commands")
+
+    trusted_runner = object()
+
+    def open_trusted(
+        *,
+        approval: VerifiedBootstrapApproval,
+        runtime_root: Path,
+        runtime_manifest_path: Path,
+        runtime_root_fd: int,
+        runtime_manifest_fd: int,
+        source_policy_fd: int,
+        runtime_python_fd: int,
+    ) -> object:
+        observed["approval"] = approval
+        observed["runtime_root"] = runtime_root
+        observed["runtime_manifest_path"] = runtime_manifest_path
+        observed["runtime_root_fd"] = runtime_root_fd
+        observed["runtime_manifest_fd"] = runtime_manifest_fd
+        observed["source_policy_fd"] = source_policy_fd
+        observed["runtime_python_fd"] = runtime_python_fd
+        return trusted_runner
+
+    monkeypatch.setattr(native_bootstrap, "_open_trusted_clean_command_runner", open_trusted)
+
+    try:
+        with native_bootstrap.verified_candidate_context_from_native_descriptors(
+            candidate_dir=candidate,
+            manifest_fd=opened[0],
+            authorization_path=owner_files[0],
+            authorization_fd=opened[1],
+            owner_trust_path=owner_files[1],
+            owner_trust_fd=opened[2],
+            owner_presence_receipt_path=owner_files[2],
+            owner_presence_receipt_fd=opened[3],
+            runner=InjectedRunner(),
+            external_owner_authority=native_bootstrap.open_production_external_owner_authority(),
+            materialized_runtime_root=runtime_root,
+            materialized_runtime_manifest_path=runtime_manifest,
+            materialized_runtime_root_fd=opened[4],
+            materialized_runtime_manifest_fd=opened[5],
+            source_policy_fd=opened[6],
+            runtime_python_fd=opened[7],
+        ) as context:
+            assert context.command_runner(_approval()) is trusted_runner
+    finally:
+        for fd in opened:
+            with suppress(OSError):
+                os.close(fd)
+
+    assert observed == {
+        "approval": _approval(),
+        "runtime_root": runtime_root,
+        "runtime_manifest_path": runtime_manifest,
+        "runtime_root_fd": opened[4],
+        "runtime_manifest_fd": opened[5],
+        "source_policy_fd": opened[6],
+        "runtime_python_fd": opened[7],
+    }
+
+
+def test_descriptor_context_rejects_path_only_materialized_runtime_handoff(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    candidate = tmp_path / "candidate"
+    candidate.mkdir()
     (candidate / "release-manifest.json").write_bytes(
         b'{"candidate_commit":"1111111111111111111111111111111111111111",'
         b'"candidate_tree":"2222222222222222222222222222222222222222",'
@@ -1123,26 +1330,13 @@ def test_descriptor_context_uses_materialized_runtime_registry_instead_of_runner
         os.open(candidate / "release-manifest.json", os.O_RDONLY),
         *(os.open(path, os.O_RDONLY) for path in owner_files),
     ]
-    observed: dict[str, object] = {}
+    trusted_opens = []
 
-    class InjectedRunner:
-        def run(self, _argv: tuple[str, ...]) -> object:
-            raise AssertionError("descriptor context must not run injected commands")
-
-    trusted_runner = object()
-
-    def open_trusted(
-        *,
-        approval: VerifiedBootstrapApproval,
-        runtime_root: Path,
-        runtime_manifest_path: Path,
-    ) -> object:
-        observed["approval"] = approval
-        observed["runtime_root"] = runtime_root
-        observed["runtime_manifest_path"] = runtime_manifest_path
-        return trusted_runner
-
-    monkeypatch.setattr(native_bootstrap, "_open_trusted_clean_command_runner", open_trusted)
+    monkeypatch.setattr(
+        native_bootstrap,
+        "_open_trusted_clean_command_runner",
+        lambda **kwargs: trusted_opens.append(kwargs),
+    )
 
     try:
         with native_bootstrap.verified_candidate_context_from_native_descriptors(
@@ -1154,22 +1348,17 @@ def test_descriptor_context_uses_materialized_runtime_registry_instead_of_runner
             owner_trust_fd=opened[2],
             owner_presence_receipt_path=owner_files[2],
             owner_presence_receipt_fd=opened[3],
-            runner=InjectedRunner(),
             external_owner_authority=native_bootstrap.open_production_external_owner_authority(),
             materialized_runtime_root=runtime_root,
             materialized_runtime_manifest_path=runtime_manifest,
-        ) as context:
-            assert context.command_runner(_approval()) is trusted_runner
+        ) as context, pytest.raises(RuntimeError, match="^trusted bootstrap unavailable$"):
+            context.command_runner(_approval())
     finally:
         for fd in opened:
             with suppress(OSError):
                 os.close(fd)
 
-    assert observed == {
-        "approval": _approval(),
-        "runtime_root": runtime_root,
-        "runtime_manifest_path": runtime_manifest,
-    }
+    assert trusted_opens == []
 
 
 def test_descriptor_context_without_materialized_runtime_rejects_injected_runner(

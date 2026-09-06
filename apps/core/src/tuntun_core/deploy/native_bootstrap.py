@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import stat
 import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
@@ -27,6 +28,11 @@ RELEASE_CANDIDATE_VERSION = "0.1.0-beta.1"
 RELEASE_TAG = "v0.1.0-beta.1"
 _ACTIVE_CONTEXTS: list[NativeBootstrapContext] = []
 PREFLIGHT_RUNTIME_MANIFEST_NAME = "preflight-runtime-manifest.json"
+PREFLIGHT_SOURCE_POLICY_RELATIVE_PATH = Path("security/phase1-preflight-source-policy-v1.json")
+PREFLIGHT_RUNTIME_PYTHON_RELATIVE_PATH = Path("bin/python3.12")
+MAX_RUNTIME_MANIFEST_BYTES = 512 * 1024
+MAX_SOURCE_POLICY_BYTES = 256 * 1024
+MAX_RUNTIME_EXECUTABLE_BYTES = 256 * 1024 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,6 +124,10 @@ class NativeBootstrapContext:
     native_descriptor_fds: tuple[int, ...] = ()
     materialized_runtime_root: Path | None = None
     materialized_runtime_manifest_path: Path | None = None
+    materialized_runtime_root_fd: int | None = None
+    materialized_runtime_manifest_fd: int | None = None
+    source_policy_fd: int | None = None
+    runtime_python_fd: int | None = None
     allow_test_runner: bool = False
 
     @property
@@ -156,10 +166,21 @@ class NativeBootstrapContext:
 
             if type(approval) is not VerifiedBootstrapApproval:
                 raise RuntimeError("trusted bootstrap unavailable")
+            if (
+                self.materialized_runtime_root_fd is None
+                or self.materialized_runtime_manifest_fd is None
+                or self.source_policy_fd is None
+                or self.runtime_python_fd is None
+            ):
+                raise RuntimeError("trusted bootstrap unavailable")
             return _open_trusted_clean_command_runner(
                 approval=approval,
                 runtime_root=self.materialized_runtime_root,
                 runtime_manifest_path=self.materialized_runtime_manifest_path,
+                runtime_root_fd=self.materialized_runtime_root_fd,
+                runtime_manifest_fd=self.materialized_runtime_manifest_fd,
+                source_policy_fd=self.source_policy_fd,
+                runtime_python_fd=self.runtime_python_fd,
             )
         if self.allow_test_runner and self.runner is not None:
             return self.runner
@@ -218,6 +239,76 @@ def _read_fd_bounded(fd: int, max_bytes: int) -> bytes:
     finally:
         with suppress(OSError):
             os.lseek(fd, offset, os.SEEK_SET)
+
+
+def _fd_sha256_hex(fd: int, max_bytes: int) -> str:
+    return hashlib.sha256(_read_fd_bounded(fd, max_bytes)).hexdigest()
+
+
+def _path_fd_identity_matches(
+    path: Path,
+    fd: int,
+    *,
+    kind: Literal["directory", "regular"],
+) -> bool:
+    try:
+        fd_metadata = os.fstat(fd)
+        path_metadata = path.stat(follow_symlinks=False)
+    except OSError:
+        return False
+    if kind == "directory":
+        if not stat.S_ISDIR(fd_metadata.st_mode) or not stat.S_ISDIR(path_metadata.st_mode):
+            return False
+    elif not stat.S_ISREG(fd_metadata.st_mode) or not stat.S_ISREG(path_metadata.st_mode):
+        return False
+    return (
+        fd_metadata.st_dev == path_metadata.st_dev
+        and fd_metadata.st_ino == path_metadata.st_ino
+    )
+
+
+def _verify_materialized_runtime_descriptor_authority(
+    *,
+    approval: VerifiedBootstrapApproval,
+    runtime_root: Path,
+    runtime_manifest_path: Path,
+    runtime_root_fd: int,
+    runtime_manifest_fd: int,
+    source_policy_fd: int,
+    runtime_python_fd: int,
+) -> None:
+    source_policy_path = runtime_manifest_path.parent / PREFLIGHT_SOURCE_POLICY_RELATIVE_PATH
+    runtime_python_path = runtime_root / PREFLIGHT_RUNTIME_PYTHON_RELATIVE_PATH
+    try:
+        if not _path_fd_identity_matches(runtime_root, runtime_root_fd, kind="directory"):
+            raise RuntimeError
+        if not _path_fd_identity_matches(
+            runtime_manifest_path,
+            runtime_manifest_fd,
+            kind="regular",
+        ):
+            raise RuntimeError
+        if not _path_fd_identity_matches(source_policy_path, source_policy_fd, kind="regular"):
+            raise RuntimeError
+        if not _path_fd_identity_matches(runtime_python_path, runtime_python_fd, kind="regular"):
+            raise RuntimeError
+        if (
+            _fd_sha256_hex(runtime_manifest_fd, MAX_RUNTIME_MANIFEST_BYTES)
+            != approval.execution_closure.runtime_manifest_sha256
+        ):
+            raise RuntimeError
+        if (
+            _fd_sha256_hex(source_policy_fd, MAX_SOURCE_POLICY_BYTES)
+            != approval.source_policy_sha256
+        ):
+            raise RuntimeError
+        if (
+            _fd_sha256_hex(runtime_python_fd, MAX_RUNTIME_EXECUTABLE_BYTES)
+            != approval.execution_closure.python_sha256
+        ):
+            raise RuntimeError
+    except Exception:
+        raise RuntimeError("trusted bootstrap unavailable") from None
 
 
 def _candidate_manifest_from_bytes(
@@ -486,9 +577,22 @@ def _open_trusted_clean_command_runner(
     approval: VerifiedBootstrapApproval,
     runtime_root: Path,
     runtime_manifest_path: Path,
+    runtime_root_fd: int,
+    runtime_manifest_fd: int,
+    source_policy_fd: int,
+    runtime_python_fd: int,
 ) -> object:
     from tuntun_core.deploy.trusted_commands import CommandRunner, TrustedCommandRegistry
 
+    _verify_materialized_runtime_descriptor_authority(
+        approval=approval,
+        runtime_root=runtime_root,
+        runtime_manifest_path=runtime_manifest_path,
+        runtime_root_fd=runtime_root_fd,
+        runtime_manifest_fd=runtime_manifest_fd,
+        source_policy_fd=source_policy_fd,
+        runtime_python_fd=runtime_python_fd,
+    )
     registry = TrustedCommandRegistry.open(
         approval.execution_closure,
         runtime_root,
@@ -528,11 +632,29 @@ def verified_candidate_context_from_native_descriptors(
     external_owner_authority: object | None = None,
     materialized_runtime_root: Path | None = None,
     materialized_runtime_manifest_path: Path | None = None,
+    materialized_runtime_root_fd: int | None = None,
+    materialized_runtime_manifest_fd: int | None = None,
+    source_policy_fd: int | None = None,
+    runtime_python_fd: int | None = None,
 ) -> Iterator[NativeBootstrapContext]:
     if external_owner_authority is None:
         raise RuntimeError("trusted bootstrap unavailable")
     candidate_root = Path(candidate_dir).resolve(strict=True)
     manifest_raw = _read_fd_bounded(manifest_fd, MAX_BOOTSTRAP_JSON_BYTES)
+    descriptor_fds = tuple(
+        fd
+        for fd in (
+            manifest_fd,
+            authorization_fd,
+            owner_trust_fd,
+            owner_presence_receipt_fd,
+            materialized_runtime_root_fd,
+            materialized_runtime_manifest_fd,
+            source_policy_fd,
+            runtime_python_fd,
+        )
+        if fd is not None
+    )
     context = NativeBootstrapContext(
         candidate=_candidate_manifest_from_bytes(
             root=candidate_root,
@@ -547,12 +669,7 @@ def verified_candidate_context_from_native_descriptors(
             os.fspath(owner_trust_path): owner_trust_fd,
             os.fspath(owner_presence_receipt_path): owner_presence_receipt_fd,
         },
-        native_descriptor_fds=(
-            manifest_fd,
-            authorization_fd,
-            owner_trust_fd,
-            owner_presence_receipt_fd,
-        ),
+        native_descriptor_fds=descriptor_fds,
         materialized_runtime_root=(
             Path(materialized_runtime_root).resolve(strict=True)
             if materialized_runtime_root is not None
@@ -563,6 +680,10 @@ def verified_candidate_context_from_native_descriptors(
             if materialized_runtime_manifest_path is not None
             else None
         ),
+        materialized_runtime_root_fd=materialized_runtime_root_fd,
+        materialized_runtime_manifest_fd=materialized_runtime_manifest_fd,
+        source_policy_fd=source_policy_fd,
+        runtime_python_fd=runtime_python_fd,
         allow_test_runner=False,
     )
     _ACTIVE_CONTEXTS.append(context)

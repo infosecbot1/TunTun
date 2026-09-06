@@ -42,7 +42,11 @@ def main() -> None:
     parser.add_argument("--owner-presence", type=Path, required=True)
     parser.add_argument("--owner-presence-fd", type=int, required=True)
     parser.add_argument("--runtime-root", type=Path, required=True)
+    parser.add_argument("--runtime-root-fd", type=int, required=True)
     parser.add_argument("--runtime-manifest", type=Path, required=True)
+    parser.add_argument("--runtime-manifest-fd", type=int, required=True)
+    parser.add_argument("--source-policy-fd", type=int, required=True)
+    parser.add_argument("--runtime-python-fd", type=int, required=True)
     parser.add_argument("--home", type=Path, default=Path.home())
     args = parser.parse_args()
     try:
@@ -60,6 +64,10 @@ def main() -> None:
             external_owner_authority=external_owner_authority,
             materialized_runtime_root=args.runtime_root,
             materialized_runtime_manifest_path=args.runtime_manifest,
+            materialized_runtime_root_fd=args.runtime_root_fd,
+            materialized_runtime_manifest_fd=args.runtime_manifest_fd,
+            source_policy_fd=args.source_policy_fd,
+            runtime_python_fd=args.runtime_python_fd,
         ):
             verified = production_clean_bootstrap_preflight(
                 candidate_dir=args.candidate_dir,

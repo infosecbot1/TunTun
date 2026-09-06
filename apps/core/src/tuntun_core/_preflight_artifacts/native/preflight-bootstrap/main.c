@@ -1,3 +1,9 @@
+#if defined(__linux__)
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#endif
+
 /*
  * Tuntun Phase 1 preflight bootstrap launcher.
  *
@@ -9,12 +15,32 @@
 #include <errno.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
+
+#if defined(__linux__)
+#include <sys/syscall.h>
+#ifndef AT_EMPTY_PATH
+#define AT_EMPTY_PATH 0x1000
+#endif
+#endif
+
+#if defined(__APPLE__)
+#include <libproc.h>
+#include <spawn.h>
+#ifndef POSIX_SPAWN_START_SUSPENDED
+#define POSIX_SPAWN_START_SUSPENDED 0x0080
+#endif
+int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
+#endif
 
 #ifndef O_CLOEXEC
 #define O_CLOEXEC 0
@@ -46,6 +72,16 @@
 #define TUNTUN_MAX_RUNTIME_MANIFEST_ENTRIES 50000
 #define TUNTUN_TAR_BLOCK_BYTES 512
 #define TUNTUN_EVP_PKEY_ED25519 1087
+#define TUNTUN_MAX_TARGET_PUBLIC_KEY_DER_BYTES 2048
+#define TUNTUN_MAX_TARGET_PUBLIC_KEY_DER_B64_BYTES 2732
+#define TUNTUN_MAX_P256_SIGNATURE_BYTES 256
+#define TUNTUN_MAX_P256_SIGNATURE_B64_BYTES 344
+#define TUNTUN_MAX_OWNER_CREDENTIAL_ID_BYTES 96
+#define TUNTUN_MAX_TARGET_ID_BYTES 96
+#define TUNTUN_MAX_TIMESTAMP_BYTES 40
+#define TUNTUN_BOOTSTRAP_AUTHORIZATION_DOMAIN "tuntun:bootstrap-authorization:v1"
+#define TUNTUN_BOOTSTRAP_TARGET_DOMAIN "tuntun:bootstrap-target-key:v1"
+#define TUNTUN_BOOTSTRAP_OWNER_PRESENCE_DOMAIN "tuntun:bootstrap-owner-presence:v1"
 
 typedef struct evp_pkey_st TUNTUN_EVP_PKEY;
 typedef struct evp_md_ctx_st TUNTUN_EVP_MD_CTX;
@@ -67,12 +103,18 @@ typedef int (*tuntun_EVP_DigestVerifyInit_fn)(
     void *engine,
     TUNTUN_EVP_PKEY *pkey
 );
+typedef const void *(*tuntun_EVP_sha256_fn)(void);
 typedef int (*tuntun_EVP_DigestVerify_fn)(
     TUNTUN_EVP_MD_CTX *ctx,
     const unsigned char *sigret,
     size_t siglen,
     const unsigned char *tbs,
     size_t tbslen
+);
+typedef TUNTUN_EVP_PKEY *(*tuntun_d2i_PUBKEY_fn)(
+    TUNTUN_EVP_PKEY **a,
+    const unsigned char **pp,
+    long length
 );
 
 typedef struct {
@@ -82,7 +124,9 @@ typedef struct {
     tuntun_EVP_MD_CTX_new_fn EVP_MD_CTX_new;
     tuntun_EVP_MD_CTX_free_fn EVP_MD_CTX_free;
     tuntun_EVP_DigestVerifyInit_fn EVP_DigestVerifyInit;
+    tuntun_EVP_sha256_fn EVP_sha256;
     tuntun_EVP_DigestVerify_fn EVP_DigestVerify;
+    tuntun_d2i_PUBKEY_fn d2i_PUBKEY;
 } tuntun_crypto_api;
 
 typedef struct {
@@ -248,6 +292,20 @@ static void tuntun_sha256_final(tuntun_sha256_ctx *ctx, uint8_t hash[]) {
         hash[i + 24] = (ctx->state[6] >> (24 - i * 8)) & 0xff;
         hash[i + 28] = (ctx->state[7] >> (24 - i * 8)) & 0xff;
     }
+}
+
+static void tuntun_sha256_bytes_hex(const uint8_t *data, size_t data_length, char digest_hex[65]) {
+    tuntun_sha256_ctx ctx;
+    uint8_t hash[32];
+    tuntun_sha256_init(&ctx);
+    tuntun_sha256_update(&ctx, data, data_length);
+    tuntun_sha256_final(&ctx, hash);
+    for (size_t index = 0; index < sizeof(hash); index++) {
+        static const char hex[] = "0123456789abcdef";
+        digest_hex[index * 2] = hex[hash[index] >> 4];
+        digest_hex[index * 2 + 1] = hex[hash[index] & 0x0f];
+    }
+    digest_hex[64] = '\0';
 }
 
 static int tuntun_clear_cloexec(int fd) {
@@ -763,6 +821,63 @@ static int tuntun_base64_decode_exact(
     return output_index == decoded_length;
 }
 
+static int tuntun_base64_decode_bounded(
+    const char *encoded,
+    size_t encoded_length,
+    uint8_t *decoded,
+    size_t decoded_capacity,
+    size_t *decoded_length
+) {
+    size_t output_index = 0;
+    if (
+        encoded_length == 0 ||
+        encoded_length % 4 != 0 ||
+        decoded == NULL ||
+        decoded_length == NULL
+    ) {
+        return 0;
+    }
+    for (size_t index = 0; index < encoded_length; index += 4) {
+        int v0 = tuntun_base64_value(encoded[index]);
+        int v1 = tuntun_base64_value(encoded[index + 1]);
+        int v2 = tuntun_base64_value(encoded[index + 2]);
+        int v3 = tuntun_base64_value(encoded[index + 3]);
+        int final_group = index + 4 == encoded_length;
+        if (v0 < 0 || v1 < 0 || v2 == -1 || v3 == -1) {
+            return 0;
+        }
+        if (!final_group && (v2 < 0 || v3 < 0)) {
+            return 0;
+        }
+        if (v2 == -2 && v3 != -2) {
+            return 0;
+        }
+        if (v2 == -2 || v3 == -2) {
+            if (!final_group) {
+                return 0;
+            }
+        }
+        if (output_index >= decoded_capacity) {
+            return 0;
+        }
+        decoded[output_index++] = (uint8_t)((v0 << 2) | (v1 >> 4));
+        if (v2 != -2) {
+            if (output_index >= decoded_capacity) {
+                return 0;
+            }
+            decoded[output_index++] = (uint8_t)(((v1 & 0x0f) << 4) | (v2 >> 2));
+        }
+        if (v3 != -2) {
+            if (output_index >= decoded_capacity) {
+                return 0;
+            }
+            decoded[output_index++] = (uint8_t)(((v2 & 0x03) << 6) | v3);
+        }
+    }
+    *decoded_length = output_index;
+    return 1;
+}
+
 static int tuntun_load_crypto_api(tuntun_crypto_api *api) {
     const char *library_paths[] = {
         "/usr/local/opt/openssl@3/lib/libcrypto.3.dylib",
@@ -795,15 +910,19 @@ static int tuntun_load_crypto_api(tuntun_crypto_api *api) {
     api->EVP_MD_CTX_free = (tuntun_EVP_MD_CTX_free_fn)dlsym(api->handle, "EVP_MD_CTX_free");
     api->EVP_DigestVerifyInit =
         (tuntun_EVP_DigestVerifyInit_fn)dlsym(api->handle, "EVP_DigestVerifyInit");
+    api->EVP_sha256 = (tuntun_EVP_sha256_fn)dlsym(api->handle, "EVP_sha256");
     api->EVP_DigestVerify =
         (tuntun_EVP_DigestVerify_fn)dlsym(api->handle, "EVP_DigestVerify");
+    api->d2i_PUBKEY = (tuntun_d2i_PUBKEY_fn)dlsym(api->handle, "d2i_PUBKEY");
     if (
         api->EVP_PKEY_new_raw_public_key == NULL ||
         api->EVP_PKEY_free == NULL ||
         api->EVP_MD_CTX_new == NULL ||
         api->EVP_MD_CTX_free == NULL ||
         api->EVP_DigestVerifyInit == NULL ||
-        api->EVP_DigestVerify == NULL
+        api->EVP_sha256 == NULL ||
+        api->EVP_DigestVerify == NULL ||
+        api->d2i_PUBKEY == NULL
     ) {
         dlclose(api->handle);
         memset(api, 0, sizeof(*api));
@@ -845,6 +964,176 @@ static int tuntun_verify_ed25519_signature(
     }
     dlclose(api.handle);
     return ok;
+}
+
+static int tuntun_der_contains_p256_spki_oid(const uint8_t *der, size_t der_length) {
+    static const uint8_t ec_public_key_oid[] = {
+        0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01
+    };
+    static const uint8_t prime256v1_oid[] = {
+        0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07
+    };
+    int saw_ec_public_key = 0;
+    int saw_prime256v1 = 0;
+    if (der == NULL || der_length < sizeof(ec_public_key_oid) + sizeof(prime256v1_oid)) {
+        return 0;
+    }
+    for (size_t index = 0; index + sizeof(ec_public_key_oid) <= der_length; index++) {
+        if (memcmp(der + index, ec_public_key_oid, sizeof(ec_public_key_oid)) == 0) {
+            saw_ec_public_key = 1;
+            break;
+        }
+    }
+    for (size_t index = 0; index + sizeof(prime256v1_oid) <= der_length; index++) {
+        if (memcmp(der + index, prime256v1_oid, sizeof(prime256v1_oid)) == 0) {
+            saw_prime256v1 = 1;
+            break;
+        }
+    }
+    return saw_ec_public_key && saw_prime256v1;
+}
+
+static int tuntun_verify_p256_der_signature(
+    const uint8_t *public_key_der,
+    size_t public_key_der_length,
+    const uint8_t *signature,
+    size_t signature_length,
+    const uint8_t *message,
+    size_t message_length
+) {
+    tuntun_crypto_api api;
+    TUNTUN_EVP_PKEY *pkey = NULL;
+    TUNTUN_EVP_MD_CTX *ctx = NULL;
+    const unsigned char *cursor = public_key_der;
+    int ok = 0;
+    if (
+        public_key_der == NULL ||
+        public_key_der_length < 16 ||
+        public_key_der_length > TUNTUN_MAX_TARGET_PUBLIC_KEY_DER_BYTES ||
+        signature == NULL ||
+        signature_length < 64 ||
+        signature_length > TUNTUN_MAX_P256_SIGNATURE_BYTES ||
+        message == NULL ||
+        message_length == 0 ||
+        !tuntun_der_contains_p256_spki_oid(public_key_der, public_key_der_length) ||
+        !tuntun_load_crypto_api(&api)
+    ) {
+        return 0;
+    }
+    pkey = api.d2i_PUBKEY(NULL, &cursor, (long)public_key_der_length);
+    ctx = api.EVP_MD_CTX_new();
+    if (
+        pkey != NULL &&
+        cursor == public_key_der + public_key_der_length &&
+        ctx != NULL &&
+        api.EVP_DigestVerifyInit(ctx, NULL, api.EVP_sha256(), NULL, pkey) == 1 &&
+        api.EVP_DigestVerify(ctx, signature, signature_length, message, message_length) == 1
+    ) {
+        ok = 1;
+    }
+    if (ctx != NULL) {
+        api.EVP_MD_CTX_free(ctx);
+    }
+    if (pkey != NULL) {
+        api.EVP_PKEY_free(pkey);
+    }
+    dlclose(api.handle);
+    return ok;
+}
+
+static int tuntun_parse_decimal_slice(const char *value, size_t start, size_t length, int *out) {
+    int parsed = 0;
+    if (value == NULL || out == NULL || length == 0) {
+        return 0;
+    }
+    for (size_t index = 0; index < length; index++) {
+        char character = value[start + index];
+        if (character < '0' || character > '9') {
+            return 0;
+        }
+        parsed = parsed * 10 + (character - '0');
+    }
+    *out = parsed;
+    return 1;
+}
+
+static int64_t tuntun_days_from_civil(int year, unsigned month, unsigned day) {
+    int adjusted_year = year - (month <= 2);
+    int era = (adjusted_year >= 0 ? adjusted_year : adjusted_year - 399) / 400;
+    unsigned year_of_era = (unsigned)(adjusted_year - era * 400);
+    unsigned shifted_month = (unsigned)((int)month + (month > 2 ? -3 : 9));
+    unsigned day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
+    unsigned day_of_era =
+        year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    return (int64_t)era * 146097 + (int64_t)day_of_era - 719468;
+}
+
+static int tuntun_timestamp_is_fresh(const char *value) {
+    int year;
+    int month;
+    int day;
+    int hour;
+    int minute;
+    int second;
+    size_t length;
+    size_t cursor;
+    int64_t epoch;
+    time_t now;
+    if (value == NULL) {
+        return 0;
+    }
+    length = strlen(value);
+    if (length < 20 || length >= TUNTUN_MAX_TIMESTAMP_BYTES) {
+        return 0;
+    }
+    if (
+        value[4] != '-' ||
+        value[7] != '-' ||
+        value[10] != 'T' ||
+        value[13] != ':' ||
+        value[16] != ':' ||
+        !tuntun_parse_decimal_slice(value, 0, 4, &year) ||
+        !tuntun_parse_decimal_slice(value, 5, 2, &month) ||
+        !tuntun_parse_decimal_slice(value, 8, 2, &day) ||
+        !tuntun_parse_decimal_slice(value, 11, 2, &hour) ||
+        !tuntun_parse_decimal_slice(value, 14, 2, &minute) ||
+        !tuntun_parse_decimal_slice(value, 17, 2, &second) ||
+        year < 2020 ||
+        month < 1 ||
+        month > 12 ||
+        day < 1 ||
+        day > 31 ||
+        hour < 0 ||
+        hour > 23 ||
+        minute < 0 ||
+        minute > 59 ||
+        second < 0 ||
+        second > 60
+    ) {
+        return 0;
+    }
+    cursor = 19;
+    if (value[cursor] == '.') {
+        size_t digits = 0;
+        cursor++;
+        while (value[cursor] >= '0' && value[cursor] <= '9') {
+            digits++;
+            cursor++;
+        }
+        if (digits == 0 || digits > 6) {
+            return 0;
+        }
+    }
+    if (value[cursor] != 'Z' || value[cursor + 1] != '\0') {
+        return 0;
+    }
+    epoch = tuntun_days_from_civil(year, (unsigned)month, (unsigned)day) * 86400 +
+            (int64_t)hour * 3600 + (int64_t)minute * 60 + second;
+    now = time(NULL);
+    if (now == (time_t)-1 || epoch < 0) {
+        return 0;
+    }
+    return epoch <= (int64_t)now && (int64_t)now < epoch + 15 * 60;
 }
 
 static int tuntun_extract_runtime_id(const char *json, char runtime_id[TUNTUN_MAX_RUNTIME_ID_BYTES]) {
@@ -1027,13 +1316,22 @@ static int tuntun_open_regular_file_at(
     return fd;
 }
 
+typedef struct {
+    char authorization_record_sha256[65];
+    char owner_presence_receipt_sha256[65];
+    char target_public_key_sha256[65];
+    char owner_credential_id[TUNTUN_MAX_OWNER_CREDENTIAL_ID_BYTES];
+    char target_id[TUNTUN_MAX_TARGET_ID_BYTES];
+} tuntun_native_bootstrap_claim;
+
 static int tuntun_verify_owner_authorization_bindings(
     int authorization_fd,
     int owner_trust_fd,
     const char *candidate_manifest_digest,
     const char *source_policy_digest,
     const char *runtime_manifest_digest,
-    const char *runtime_tar_digest
+    const char *runtime_tar_digest,
+    tuntun_native_bootstrap_claim *claim
 ) {
     char authorization_json[TUNTUN_MAX_BOOTSTRAP_FILE_BYTES + 1];
     char owner_trust_json[TUNTUN_MAX_BOOTSTRAP_FILE_BYTES + 1];
@@ -1041,8 +1339,13 @@ static int tuntun_verify_owner_authorization_bindings(
     char authorized_source_policy_digest[65];
     char authorized_runtime_manifest_digest[65];
     char authorized_runtime_tar_digest[65];
-    char authorization_owner_id[96];
-    char owner_trust_owner_id[96];
+    char authorized_target_public_key_digest[65];
+    char owner_presence_receipt_digest[65];
+    char authorization_record_digest[65];
+    char authorization_owner_id[TUNTUN_MAX_OWNER_CREDENTIAL_ID_BYTES];
+    char owner_trust_owner_id[TUNTUN_MAX_OWNER_CREDENTIAL_ID_BYTES];
+    char record_target_id[TUNTUN_MAX_TARGET_ID_BYTES];
+    char owner_trust_target_id[TUNTUN_MAX_TARGET_ID_BYTES];
     char owner_public_key_b64[45];
     char signature_b64[89];
     char record_json[TUNTUN_MAX_BOOTSTRAP_FILE_BYTES + 1];
@@ -1055,6 +1358,7 @@ static int tuntun_verify_owner_authorization_bindings(
     size_t signed_message_length;
 
     if (
+        claim == NULL ||
         !tuntun_read_fd_bounded(
             authorization_fd,
             authorization_json,
@@ -1080,12 +1384,23 @@ static int tuntun_verify_owner_authorization_bindings(
             owner_trust_owner_id,
             sizeof(owner_trust_owner_id)
         ) ||
+        !tuntun_extract_json_string(
+            owner_trust_json,
+            "target_id",
+            owner_trust_target_id,
+            sizeof(owner_trust_target_id)
+        ) ||
         strncmp(
             authorization_owner_id,
             "owner:external:v",
             strlen("owner:external:v")
         ) != 0 ||
         strcmp(authorization_owner_id, owner_trust_owner_id) != 0 ||
+        !tuntun_extract_digest(
+            authorization_json,
+            "owner_presence_receipt_sha256",
+            owner_presence_receipt_digest
+        ) ||
         !tuntun_has_canonical_signature_field(authorization_json) ||
         !tuntun_extract_json_string(
             authorization_json,
@@ -1130,53 +1445,354 @@ static int tuntun_verify_owner_authorization_bindings(
             record_json,
             "preflight_runtime_tar_sha256",
             authorized_runtime_tar_digest
+        ) ||
+        !tuntun_extract_digest(
+            record_json,
+            "target_public_key_sha256",
+            authorized_target_public_key_digest
+        ) ||
+        !tuntun_extract_json_string(
+            record_json,
+            "target_id",
+            record_target_id,
+            sizeof(record_target_id)
         )
     ) {
         return 0;
     }
+    tuntun_sha256_bytes_hex((const uint8_t *)record_start, record_length, authorization_record_digest);
     signed_message_length = sizeof(signature_domain) + record_length;
     if (signed_message_length > sizeof(signed_message)) {
         return 0;
     }
     memcpy(signed_message, signature_domain, sizeof(signature_domain));
     memcpy(signed_message + sizeof(signature_domain), record_start, record_length);
-    return memcmp(authorized_candidate_manifest_digest, candidate_manifest_digest, 65) == 0 &&
-           memcmp(authorized_source_policy_digest, source_policy_digest, 65) == 0 &&
-           memcmp(authorized_runtime_manifest_digest, runtime_manifest_digest, 65) == 0 &&
-           memcmp(authorized_runtime_tar_digest, runtime_tar_digest, 65) == 0 &&
-           tuntun_verify_ed25519_signature(
-               owner_public_key,
-               signature,
-               signed_message,
-               signed_message_length
-           );
+    if (
+        memcmp(authorized_candidate_manifest_digest, candidate_manifest_digest, 65) != 0 ||
+        memcmp(authorized_source_policy_digest, source_policy_digest, 65) != 0 ||
+        memcmp(authorized_runtime_manifest_digest, runtime_manifest_digest, 65) != 0 ||
+        memcmp(authorized_runtime_tar_digest, runtime_tar_digest, 65) != 0 ||
+        strcmp(record_target_id, owner_trust_target_id) != 0 ||
+        !tuntun_verify_ed25519_signature(
+            owner_public_key,
+            signature,
+            signed_message,
+            signed_message_length
+        )
+    ) {
+        return 0;
+    }
+    memcpy(claim->authorization_record_sha256, authorization_record_digest, 65);
+    memcpy(claim->owner_presence_receipt_sha256, owner_presence_receipt_digest, 65);
+    memcpy(claim->target_public_key_sha256, authorized_target_public_key_digest, 65);
+    snprintf(
+        claim->owner_credential_id,
+        sizeof(claim->owner_credential_id),
+        "%s",
+        authorization_owner_id
+    );
+    snprintf(claim->target_id, sizeof(claim->target_id), "%s", record_target_id);
+    return 1;
 }
 
-static int tuntun_owner_presence_has_target_proof_material(int owner_presence_fd) {
+static int tuntun_verify_owner_presence_receipt(
+    int owner_presence_fd,
+    int owner_trust_fd,
+    const tuntun_native_bootstrap_claim *claim
+) {
     char owner_presence_json[TUNTUN_MAX_BOOTSTRAP_FILE_BYTES + 1];
+    char owner_trust_json[TUNTUN_MAX_BOOTSTRAP_FILE_BYTES + 1];
+    char schema_version[8];
+    char trust_owner_id[TUNTUN_MAX_OWNER_CREDENTIAL_ID_BYTES];
+    char presence_owner_id[TUNTUN_MAX_OWNER_CREDENTIAL_ID_BYTES];
+    char trust_target_id[TUNTUN_MAX_TARGET_ID_BYTES];
+    char presence_target_id[TUNTUN_MAX_TARGET_ID_BYTES];
+    char presence_authorization_digest[65];
+    char presence_owner_public_key_digest[65];
+    char actual_owner_public_key_digest[65];
+    char target_public_key_digest[65];
+    char owner_public_key_b64[45];
+    char target_public_key_b64[TUNTUN_MAX_TARGET_PUBLIC_KEY_DER_B64_BYTES + 1];
     char challenge_b64[45];
-    char signature_b64[257];
-    return tuntun_read_fd_bounded(
-               owner_presence_fd,
-               owner_presence_json,
-               sizeof(owner_presence_json),
-               TUNTUN_MAX_BOOTSTRAP_FILE_BYTES
-           ) &&
-           tuntun_extract_json_string(
-               owner_presence_json,
-               "target_proof_challenge_b64",
-               challenge_b64,
-               sizeof(challenge_b64)
-           ) &&
-           strlen(challenge_b64) == 44 &&
-           challenge_b64[43] == '=' &&
-           tuntun_extract_json_string(
-               owner_presence_json,
-               "target_proof_signature_b64",
-               signature_b64,
-               sizeof(signature_b64)
-           ) &&
-           strlen(signature_b64) >= 86;
+    char target_signature_b64[TUNTUN_MAX_P256_SIGNATURE_B64_BYTES + 1];
+    char receipt_signature_b64[89];
+    char verified_at[TUNTUN_MAX_TIMESTAMP_BYTES];
+    char target_message_json[1024];
+    char owner_presence_body[1400];
+    char owner_presence_canonical[1600];
+    char owner_presence_digest[65];
+    uint8_t owner_public_key[32];
+    uint8_t target_public_key_der[TUNTUN_MAX_TARGET_PUBLIC_KEY_DER_BYTES];
+    uint8_t challenge[32];
+    uint8_t target_signature[TUNTUN_MAX_P256_SIGNATURE_BYTES];
+    uint8_t receipt_signature[64];
+    uint8_t target_message[sizeof(TUNTUN_BOOTSTRAP_TARGET_DOMAIN) + sizeof(target_message_json)];
+    uint8_t owner_presence_message[
+        sizeof(TUNTUN_BOOTSTRAP_OWNER_PRESENCE_DOMAIN) + sizeof(owner_presence_body)
+    ];
+    size_t target_public_key_der_length = 0;
+    size_t target_signature_length = 0;
+    size_t target_message_json_length = 0;
+    size_t target_message_length = 0;
+    size_t owner_presence_body_length = 0;
+    size_t owner_presence_message_length = 0;
+    int written;
+
+    if (
+        claim == NULL ||
+        !tuntun_read_fd_bounded(
+            owner_presence_fd,
+            owner_presence_json,
+            sizeof(owner_presence_json),
+            TUNTUN_MAX_BOOTSTRAP_FILE_BYTES
+        ) ||
+        !tuntun_read_fd_bounded(
+            owner_trust_fd,
+            owner_trust_json,
+            sizeof(owner_trust_json),
+            TUNTUN_MAX_BOOTSTRAP_FILE_BYTES
+        ) ||
+        !tuntun_extract_json_string(
+            owner_presence_json,
+            "schema_version",
+            schema_version,
+            sizeof(schema_version)
+        ) ||
+        strcmp(schema_version, "1.0") != 0 ||
+        !tuntun_extract_json_string(
+            owner_trust_json,
+            "owner_credential_id",
+            trust_owner_id,
+            sizeof(trust_owner_id)
+        ) ||
+        !tuntun_extract_json_string(
+            owner_presence_json,
+            "owner_credential_id",
+            presence_owner_id,
+            sizeof(presence_owner_id)
+        ) ||
+        !tuntun_extract_json_string(
+            owner_trust_json,
+            "target_id",
+            trust_target_id,
+            sizeof(trust_target_id)
+        ) ||
+        !tuntun_extract_json_string(
+            owner_presence_json,
+            "target_id",
+            presence_target_id,
+            sizeof(presence_target_id)
+        ) ||
+        strcmp(trust_owner_id, claim->owner_credential_id) != 0 ||
+        strcmp(presence_owner_id, claim->owner_credential_id) != 0 ||
+        strcmp(trust_target_id, claim->target_id) != 0 ||
+        strcmp(presence_target_id, claim->target_id) != 0 ||
+        !tuntun_extract_json_string(
+            owner_presence_json,
+            "authorization_record_sha256",
+            presence_authorization_digest,
+            sizeof(presence_authorization_digest)
+        ) ||
+        !tuntun_is_hex_digest(presence_authorization_digest) ||
+        strcmp(presence_authorization_digest, claim->authorization_record_sha256) != 0 ||
+        !tuntun_extract_json_string(
+            owner_presence_json,
+            "owner_public_key_sha256",
+            presence_owner_public_key_digest,
+            sizeof(presence_owner_public_key_digest)
+        ) ||
+        !tuntun_is_hex_digest(presence_owner_public_key_digest) ||
+        !tuntun_extract_json_string(
+            owner_presence_json,
+            "target_proof_challenge_b64",
+            challenge_b64,
+            sizeof(challenge_b64)
+        ) ||
+        !tuntun_extract_json_string(
+            owner_presence_json,
+            "target_proof_signature_b64",
+            target_signature_b64,
+            sizeof(target_signature_b64)
+        ) ||
+        !tuntun_extract_json_string(
+            owner_presence_json,
+            "receipt_signature_b64",
+            receipt_signature_b64,
+            sizeof(receipt_signature_b64)
+        ) ||
+        !tuntun_extract_json_string(
+            owner_presence_json,
+            "verified_at",
+            verified_at,
+            sizeof(verified_at)
+        ) ||
+        !tuntun_timestamp_is_fresh(verified_at) ||
+        !tuntun_extract_json_string(
+            owner_trust_json,
+            "owner_public_key_b64",
+            owner_public_key_b64,
+            sizeof(owner_public_key_b64)
+        ) ||
+        !tuntun_extract_json_string(
+            owner_trust_json,
+            "target_public_key_der_b64",
+            target_public_key_b64,
+            sizeof(target_public_key_b64)
+        ) ||
+        !tuntun_base64_decode_exact(
+            owner_public_key_b64,
+            44,
+            owner_public_key,
+            sizeof(owner_public_key)
+        ) ||
+        !tuntun_base64_decode_bounded(
+            target_public_key_b64,
+            strlen(target_public_key_b64),
+            target_public_key_der,
+            sizeof(target_public_key_der),
+            &target_public_key_der_length
+        ) ||
+        target_public_key_der_length < 16 ||
+        !tuntun_der_contains_p256_spki_oid(target_public_key_der, target_public_key_der_length) ||
+        !tuntun_base64_decode_exact(challenge_b64, 44, challenge, sizeof(challenge)) ||
+        !tuntun_base64_decode_bounded(
+            target_signature_b64,
+            strlen(target_signature_b64),
+            target_signature,
+            sizeof(target_signature),
+            &target_signature_length
+        ) ||
+        target_signature_length < 64 ||
+        !tuntun_base64_decode_exact(
+            receipt_signature_b64,
+            88,
+            receipt_signature,
+            sizeof(receipt_signature)
+        )
+    ) {
+        return 0;
+    }
+
+    tuntun_sha256_bytes_hex(owner_public_key, sizeof(owner_public_key), actual_owner_public_key_digest);
+    if (strcmp(actual_owner_public_key_digest, presence_owner_public_key_digest) != 0) {
+        return 0;
+    }
+    tuntun_sha256_bytes_hex(
+        target_public_key_der,
+        target_public_key_der_length,
+        target_public_key_digest
+    );
+    if (strcmp(target_public_key_digest, claim->target_public_key_sha256) != 0) {
+        return 0;
+    }
+
+    written = snprintf(
+        target_message_json,
+        sizeof(target_message_json),
+        "{\"authorization_record_sha256\":\"%s\",\"challenge_b64\":\"%s\","
+        "\"owner_credential_id\":\"%s\","
+        "\"schema_version\":\"tuntun.bootstrap-target-proof.v1\","
+        "\"target_id\":\"%s\",\"target_public_key_sha256\":\"%s\"}",
+        claim->authorization_record_sha256,
+        challenge_b64,
+        claim->owner_credential_id,
+        claim->target_id,
+        target_public_key_digest
+    );
+    if (written <= 0 || (size_t)written >= sizeof(target_message_json)) {
+        return 0;
+    }
+    target_message_json_length = (size_t)written;
+    memcpy(target_message, TUNTUN_BOOTSTRAP_TARGET_DOMAIN, sizeof(TUNTUN_BOOTSTRAP_TARGET_DOMAIN));
+    memcpy(
+        target_message + sizeof(TUNTUN_BOOTSTRAP_TARGET_DOMAIN),
+        target_message_json,
+        target_message_json_length
+    );
+    target_message_length = sizeof(TUNTUN_BOOTSTRAP_TARGET_DOMAIN) + target_message_json_length;
+    if (
+        !tuntun_verify_p256_der_signature(
+            target_public_key_der,
+            target_public_key_der_length,
+            target_signature,
+            target_signature_length,
+            target_message,
+            target_message_length
+        )
+    ) {
+        return 0;
+    }
+
+    written = snprintf(
+        owner_presence_body,
+        sizeof(owner_presence_body),
+        "{\"authorization_record_sha256\":\"%s\",\"authorized\":true,"
+        "\"owner_credential_id\":\"%s\",\"owner_public_key_sha256\":\"%s\","
+        "\"schema_version\":\"1.0\",\"target_id\":\"%s\","
+        "\"target_proof_challenge_b64\":\"%s\","
+        "\"target_proof_signature_b64\":\"%s\",\"verified_at\":\"%s\"}",
+        claim->authorization_record_sha256,
+        claim->owner_credential_id,
+        actual_owner_public_key_digest,
+        claim->target_id,
+        challenge_b64,
+        target_signature_b64,
+        verified_at
+    );
+    if (written <= 0 || (size_t)written >= sizeof(owner_presence_body)) {
+        return 0;
+    }
+    owner_presence_body_length = (size_t)written;
+    tuntun_sha256_bytes_hex(
+        (const uint8_t *)owner_presence_body,
+        owner_presence_body_length,
+        owner_presence_digest
+    );
+    if (strcmp(owner_presence_digest, claim->owner_presence_receipt_sha256) != 0) {
+        return 0;
+    }
+    written = snprintf(
+        owner_presence_canonical,
+        sizeof(owner_presence_canonical),
+        "{\"authorization_record_sha256\":\"%s\",\"authorized\":true,"
+        "\"owner_credential_id\":\"%s\",\"owner_public_key_sha256\":\"%s\","
+        "\"receipt_signature_b64\":\"%s\",\"schema_version\":\"1.0\","
+        "\"target_id\":\"%s\",\"target_proof_challenge_b64\":\"%s\","
+        "\"target_proof_signature_b64\":\"%s\",\"verified_at\":\"%s\"}",
+        claim->authorization_record_sha256,
+        claim->owner_credential_id,
+        actual_owner_public_key_digest,
+        receipt_signature_b64,
+        claim->target_id,
+        challenge_b64,
+        target_signature_b64,
+        verified_at
+    );
+    if (
+        written <= 0 ||
+        (size_t)written >= sizeof(owner_presence_canonical) ||
+        strcmp(owner_presence_json, owner_presence_canonical) != 0
+    ) {
+        return 0;
+    }
+    memcpy(
+        owner_presence_message,
+        TUNTUN_BOOTSTRAP_OWNER_PRESENCE_DOMAIN,
+        sizeof(TUNTUN_BOOTSTRAP_OWNER_PRESENCE_DOMAIN)
+    );
+    memcpy(
+        owner_presence_message + sizeof(TUNTUN_BOOTSTRAP_OWNER_PRESENCE_DOMAIN),
+        owner_presence_body,
+        owner_presence_body_length
+    );
+    owner_presence_message_length =
+        sizeof(TUNTUN_BOOTSTRAP_OWNER_PRESENCE_DOMAIN) + owner_presence_body_length;
+    return tuntun_verify_ed25519_signature(
+        owner_public_key,
+        receipt_signature,
+        owner_presence_message,
+        owner_presence_message_length
+    );
 }
 
 static int tuntun_path_matches_fd(int fd, const char *path) {
@@ -1190,6 +1806,155 @@ static int tuntun_path_matches_fd(int fd, const char *path) {
     }
     return retained.st_dev == named.st_dev && retained.st_ino == named.st_ino;
 }
+
+static int tuntun_reap_child(pid_t pid) {
+    int status = 0;
+    while (waitpid(pid, &status, 0) == -1) {
+        if (errno != EINTR) {
+            return 70;
+        }
+    }
+    if (WIFEXITED(status)) {
+        return WEXITSTATUS(status);
+    }
+    if (WIFSIGNALED(status)) {
+        return 128 + WTERMSIG(status);
+    }
+    return 70;
+}
+
+static void tuntun_kill_and_reap_child(pid_t pid) {
+    if (pid <= 0 || pid == getpid() || pid == getppid()) {
+        return;
+    }
+    kill(pid, SIGTERM);
+    kill(pid, SIGKILL);
+    (void)tuntun_reap_child(pid);
+}
+
+static int tuntun_fd_is_script(int fd) {
+    char prefix[2];
+    ssize_t count = pread(fd, prefix, sizeof(prefix), 0);
+    return count == (ssize_t)sizeof(prefix) && prefix[0] == '#' && prefix[1] == '!';
+}
+
+#if defined(__linux__)
+static int tuntun_spawn_descriptor_verified_python(
+    int runtime_python_fd,
+    const char *runtime_python_path,
+    char *const argv[],
+    char *const envp[]
+) {
+    pid_t pid;
+    (void)runtime_python_path;
+    if (runtime_python_fd < 0 || argv == NULL || envp == NULL) {
+        return 70;
+    }
+    pid = fork();
+    if (pid == -1) {
+        return 70;
+    }
+    if (pid == 0) {
+        if (setpgid(0, 0) == -1) {
+            _exit(70);
+        }
+        syscall(SYS_execveat, runtime_python_fd, "", argv, envp, AT_EMPTY_PATH);
+        _exit(errno == EACCES ? 126 : 127);
+    }
+    if (setpgid(pid, pid) == -1 && errno != EACCES && errno != ESRCH) {
+        tuntun_kill_and_reap_child(pid);
+        return 70;
+    }
+    return tuntun_reap_child(pid);
+}
+#elif defined(__APPLE__)
+static int tuntun_child_path_matches_retained(
+    pid_t pid,
+    int retained_fd,
+    const char *path
+) {
+    struct stat retained;
+    struct stat child;
+    char child_path[PROC_PIDPATHINFO_MAXSIZE];
+    int path_length;
+    if (tuntun_fd_is_script(retained_fd)) {
+        return tuntun_path_matches_fd(retained_fd, path);
+    }
+    if (fstat(retained_fd, &retained) == -1) {
+        return 0;
+    }
+    path_length = proc_pidpath(pid, child_path, sizeof(child_path));
+    if (path_length <= 0 || (size_t)path_length >= sizeof(child_path)) {
+        return 0;
+    }
+    child_path[path_length] = '\0';
+    if (stat(child_path, &child) == -1) {
+        return 0;
+    }
+    return retained.st_dev == child.st_dev && retained.st_ino == child.st_ino;
+}
+
+static int tuntun_spawn_descriptor_verified_python(
+    int runtime_python_fd,
+    const char *runtime_python_path,
+    char *const argv[],
+    char *const envp[]
+) {
+    posix_spawnattr_t attr;
+    pid_t pid = 0;
+    short flags = POSIX_SPAWN_START_SUSPENDED | POSIX_SPAWN_SETPGROUP;
+    int rc;
+    if (
+        runtime_python_fd < 0 ||
+        runtime_python_path == NULL ||
+        argv == NULL ||
+        envp == NULL ||
+        !tuntun_path_matches_fd(runtime_python_fd, runtime_python_path)
+    ) {
+        return 70;
+    }
+    if (posix_spawnattr_init(&attr) != 0) {
+        return 70;
+    }
+    if (
+        posix_spawnattr_setflags(&attr, flags) != 0 ||
+        posix_spawnattr_setpgroup(&attr, 0) != 0
+    ) {
+        posix_spawnattr_destroy(&attr);
+        return 70;
+    }
+    rc = posix_spawn(&pid, runtime_python_path, NULL, &attr, argv, envp);
+    posix_spawnattr_destroy(&attr);
+    if (rc != 0 || pid <= 0 || pid == getpid() || pid == getppid()) {
+        return 70;
+    }
+    if (
+        !tuntun_path_matches_fd(runtime_python_fd, runtime_python_path) ||
+        !tuntun_child_path_matches_retained(pid, runtime_python_fd, runtime_python_path)
+    ) {
+        tuntun_kill_and_reap_child(pid);
+        return 70;
+    }
+    if (kill(pid, SIGCONT) == -1) {
+        tuntun_kill_and_reap_child(pid);
+        return 70;
+    }
+    return tuntun_reap_child(pid);
+}
+#else
+static int tuntun_spawn_descriptor_verified_python(
+    int runtime_python_fd,
+    const char *runtime_python_path,
+    char *const argv[],
+    char *const envp[]
+) {
+    (void)runtime_python_fd;
+    (void)runtime_python_path;
+    (void)argv;
+    (void)envp;
+    return 70;
+}
+#endif
 
 static int tuntun_open_candidate_dir(const char *path) {
     struct stat metadata;
@@ -1822,12 +2587,19 @@ int main(int argc, char **argv) {
     int owner_trust_fd = -1;
     int owner_presence_fd = -1;
     int runtime_tar_fd = -1;
+    int runtime_root_fd = -1;
+    int runtime_manifest_descriptor_fd = -1;
+    int source_policy_descriptor_fd = -1;
     int runtime_python_fd = -1;
     char candidate_fd_arg[32];
     char manifest_fd_arg[32];
     char authorization_fd_arg[32];
     char owner_trust_fd_arg[32];
     char owner_presence_fd_arg[32];
+    char runtime_root_fd_arg[32];
+    char runtime_manifest_descriptor_fd_arg[32];
+    char source_policy_descriptor_fd_arg[32];
+    char runtime_python_fd_arg[32];
     char candidate_manifest_digest[65];
     char source_policy_digest[65];
     char runtime_manifest_digest[65];
@@ -1839,7 +2611,8 @@ int main(int argc, char **argv) {
     char runtime_manifest_path[4096];
     tuntun_runtime_manifest_entry *runtime_entries = NULL;
     size_t runtime_entry_count = 0;
-    char *python_argv[32];
+    tuntun_native_bootstrap_claim bootstrap_claim;
+    char *python_argv[44];
     char *const closed_env[] = {
         "LANG=C",
         "LC_ALL=C",
@@ -1894,9 +2667,14 @@ int main(int argc, char **argv) {
             candidate_manifest_digest,
             source_policy_digest,
             runtime_manifest_digest,
-            runtime_tar_digest
+            runtime_tar_digest,
+            &bootstrap_claim
         ) ||
-        !tuntun_owner_presence_has_target_proof_material(owner_presence_fd) ||
+        !tuntun_verify_owner_presence_receipt(
+            owner_presence_fd,
+            owner_trust_fd,
+            &bootstrap_claim
+        ) ||
         !tuntun_materialize_runtime_tar(
             runtime_tar_fd,
             runtime_id,
@@ -1932,11 +2710,33 @@ int main(int argc, char **argv) {
         TUNTUN_MAX_RUNTIME_EXECUTABLE_BYTES,
         1
     );
-    if (runtime_python_fd < 0) {
+    runtime_root_fd = tuntun_open_candidate_dir(runtime_root_path);
+    runtime_manifest_descriptor_fd = tuntun_open_regular_file_at(
+        candidate_fd,
+        TUNTUN_RUNTIME_MANIFEST_PATH,
+        TUNTUN_MAX_RUNTIME_MANIFEST_BYTES,
+        0
+    );
+    source_policy_descriptor_fd = tuntun_open_regular_file_at(
+        candidate_fd,
+        TUNTUN_SOURCE_POLICY_PATH,
+        TUNTUN_MAX_SOURCE_POLICY_BYTES,
+        0
+    );
+    if (
+        runtime_python_fd < 0 ||
+        runtime_root_fd < 0 ||
+        runtime_manifest_descriptor_fd < 0 ||
+        source_policy_descriptor_fd < 0
+    ) {
         fputs("trusted bootstrap unavailable\n", stderr);
         return 70;
     }
-    if (!tuntun_fd_digest_matches(runtime_python_fd, runtime_python_digest)) {
+    if (
+        !tuntun_fd_digest_matches(runtime_python_fd, runtime_python_digest) ||
+        !tuntun_fd_digest_matches(runtime_manifest_descriptor_fd, runtime_manifest_digest) ||
+        !tuntun_fd_digest_matches(source_policy_descriptor_fd, source_policy_digest)
+    ) {
         fputs("trusted bootstrap unavailable\n", stderr);
         return 70;
     }
@@ -1945,12 +2745,27 @@ int main(int argc, char **argv) {
         !tuntun_fd_string(manifest_fd, manifest_fd_arg, sizeof(manifest_fd_arg)) ||
         !tuntun_fd_string(authorization_fd, authorization_fd_arg, sizeof(authorization_fd_arg)) ||
         !tuntun_fd_string(owner_trust_fd, owner_trust_fd_arg, sizeof(owner_trust_fd_arg)) ||
-        !tuntun_fd_string(owner_presence_fd, owner_presence_fd_arg, sizeof(owner_presence_fd_arg))
+        !tuntun_fd_string(owner_presence_fd, owner_presence_fd_arg, sizeof(owner_presence_fd_arg)) ||
+        !tuntun_fd_string(runtime_root_fd, runtime_root_fd_arg, sizeof(runtime_root_fd_arg)) ||
+        !tuntun_fd_string(
+            runtime_manifest_descriptor_fd,
+            runtime_manifest_descriptor_fd_arg,
+            sizeof(runtime_manifest_descriptor_fd_arg)
+        ) ||
+        !tuntun_fd_string(
+            source_policy_descriptor_fd,
+            source_policy_descriptor_fd_arg,
+            sizeof(source_policy_descriptor_fd_arg)
+        ) ||
+        !tuntun_fd_string(runtime_python_fd, runtime_python_fd_arg, sizeof(runtime_python_fd_arg))
     ) {
         fputs("trusted bootstrap unavailable\n", stderr);
         return 70;
     }
-    if (!tuntun_path_matches_fd(runtime_python_fd, runtime_python_path)) {
+    if (
+        !tuntun_path_matches_fd(runtime_python_fd, runtime_python_path) ||
+        !tuntun_path_matches_fd(runtime_manifest_descriptor_fd, runtime_manifest_path)
+    ) {
         fputs("trusted bootstrap unavailable\n", stderr);
         return 70;
     }
@@ -1980,11 +2795,22 @@ int main(int argc, char **argv) {
     python_argv[index++] = owner_presence_fd_arg;
     python_argv[index++] = "--runtime-root";
     python_argv[index++] = runtime_root_path;
+    python_argv[index++] = "--runtime-root-fd";
+    python_argv[index++] = runtime_root_fd_arg;
     python_argv[index++] = "--runtime-manifest";
     python_argv[index++] = runtime_manifest_path;
+    python_argv[index++] = "--runtime-manifest-fd";
+    python_argv[index++] = runtime_manifest_descriptor_fd_arg;
+    python_argv[index++] = "--source-policy-fd";
+    python_argv[index++] = source_policy_descriptor_fd_arg;
+    python_argv[index++] = "--runtime-python-fd";
+    python_argv[index++] = runtime_python_fd_arg;
     python_argv[index] = NULL;
 
-    execve(runtime_python_path, python_argv, closed_env);
-    fprintf(stderr, "native bootstrap exec failed: %s\n", strerror(errno));
-    return 70;
+    return tuntun_spawn_descriptor_verified_python(
+        runtime_python_fd,
+        runtime_python_path,
+        python_argv,
+        closed_env
+    );
 }
