@@ -21,7 +21,6 @@
 }
 
 body {
-  min-width: 320px;
   margin: 0;
   overflow-x: hidden;
   background: var(--owner-surface);
@@ -53,12 +52,72 @@ a {
 .owner-console {
   display: grid;
   grid-template-columns: 280px minmax(0, 1fr);
+  width: 100%;
+  max-width: 100vw;
   min-height: 100vh;
   background: linear-gradient(
     90deg,
     #e5eee9 0 280px,
     var(--owner-surface) 280px
   );
+}
+
+.login-shell {
+  display: grid;
+  min-height: 100vh;
+  padding: 24px;
+  place-items: center;
+  background: var(--owner-surface);
+}
+
+.login-panel {
+  display: grid;
+  gap: 16px;
+  width: min(100%, 440px);
+  padding: clamp(22px, 5vw, 36px);
+  background: var(--owner-panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: var(--shadow);
+}
+
+.login-panel button,
+.logout-button {
+  min-height: 44px;
+  padding: 0 14px;
+  font-weight: 800;
+  color: #fff;
+  cursor: pointer;
+  background: var(--privacy-teal);
+  border: 0;
+  border-radius: 8px;
+}
+
+.login-panel button:disabled {
+  cursor: not-allowed;
+  background: var(--unknown-slate);
+}
+
+.language-control {
+  display: grid;
+  gap: 6px;
+  max-width: 240px;
+}
+
+.language-control span {
+  font-size: 0.78rem;
+  font-weight: 800;
+  color: var(--unknown-slate);
+  text-transform: uppercase;
+}
+
+.language-control select {
+  min-height: 44px;
+  padding: 0 36px 0 12px;
+  color: var(--owner-ink);
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 8px;
 }
 
 .owner-rail {
@@ -121,10 +180,12 @@ h1 {
   display: flex;
   align-items: center;
   min-height: 44px;
+  min-width: 0;
   padding: 0 14px;
   color: var(--owner-ink);
   text-align: left;
   text-decoration: none;
+  overflow-wrap: anywhere;
   cursor: pointer;
   background: transparent;
   border: 1px solid transparent;
@@ -139,7 +200,16 @@ h1 {
 
 .route-button:focus-visible,
 .privacy-control button:focus-visible,
-.privacy-panel button:focus-visible {
+.privacy-panel button:focus-visible,
+.global-shell-context button:focus-visible,
+.context-search input:focus-visible,
+.toolbar-row button:focus-visible,
+.action-row button:focus-visible,
+.form-strip button:focus-visible,
+.login-panel button:focus-visible,
+.logout-button:focus-visible,
+.language-control select:focus-visible,
+input:focus-visible {
   outline: 3px solid color-mix(in srgb, var(--privacy-teal), white 55%);
   outline-offset: 2px;
 }
@@ -158,7 +228,10 @@ h1 {
 }
 
 .privacy-control button,
-.privacy-panel button {
+.privacy-panel button,
+.toolbar-row button,
+.action-row button,
+.form-strip button {
   width: 100%;
   min-height: 44px;
   font-weight: 700;
@@ -170,7 +243,10 @@ h1 {
 }
 
 .privacy-control button:disabled,
-.privacy-panel button:disabled {
+.privacy-panel button:disabled,
+.toolbar-row button:disabled,
+.action-row button:disabled,
+.form-strip button:disabled {
   color: #f5f7f6;
   cursor: not-allowed;
   background: var(--unknown-slate);
@@ -183,7 +259,99 @@ h1 {
   padding: 24px clamp(18px, 4vw, 48px);
 }
 
+.global-shell-context {
+  display: grid;
+  gap: 14px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  padding: 16px;
+  background: rgba(255, 255, 255, 0.76);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.context-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.context-grid div {
+  display: grid;
+  gap: 4px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  padding: 10px;
+  background: #fbfcfb;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.context-grid span,
+.context-search span {
+  font-size: 0.74rem;
+  font-weight: 800;
+  color: var(--unknown-slate);
+  text-transform: uppercase;
+  overflow-wrap: anywhere;
+}
+
+.context-grid strong {
+  overflow-wrap: anywhere;
+}
+
+.context-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: end;
+  min-width: 0;
+}
+
+.global-shell-context button {
+  min-height: 44px;
+  min-width: 0;
+  padding: 0 14px;
+  font-weight: 800;
+  color: #fff;
+  cursor: pointer;
+  background: var(--privacy-teal);
+  border: 0;
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.context-search {
+  display: grid;
+  flex: 1 1 220px;
+  gap: 6px;
+  min-width: 0;
+}
+
+.context-search input {
+  width: 100%;
+  min-height: 44px;
+  padding: 0 12px;
+  color: var(--owner-ink);
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.context-help {
+  margin: 0;
+  font-weight: 800;
+  color: var(--unknown-slate);
+}
+
 .connection-status {
+  align-self: start;
   justify-self: start;
   padding: 7px 10px;
   margin: 0;
@@ -320,6 +488,164 @@ h1 {
   border-radius: 8px;
 }
 
+.management-stack {
+  display: grid;
+  gap: 16px;
+  max-width: 1040px;
+}
+
+.management-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.management-card,
+.modal-panel {
+  display: grid;
+  gap: 14px;
+  padding: 18px;
+  background: #fbfcfb;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.card-head {
+  display: flex;
+  gap: 16px;
+  align-items: start;
+  justify-content: space-between;
+  min-width: 0;
+}
+
+.card-head h3 {
+  margin-bottom: 0;
+  overflow-wrap: anywhere;
+}
+
+.record-handle {
+  margin: 4px 0 0;
+  font-family: ui-monospace, "SFMono-Regular", "SF Mono", Consolas, monospace;
+  font-size: 0.82rem;
+  color: var(--unknown-slate);
+  overflow-wrap: anywhere;
+}
+
+.state-pill {
+  flex: none;
+  padding: 5px 8px;
+  font-size: 0.75rem;
+  font-weight: 800;
+  color: #fff;
+  text-transform: uppercase;
+  background: var(--unknown-slate);
+  border-radius: 8px;
+}
+
+.state-pill.low,
+.state-pill.ok,
+.state-pill.current,
+.state-pill.verified,
+.state-pill.active {
+  background: var(--privacy-teal);
+}
+
+.state-pill.medium,
+.state-pill.needs_attention,
+.state-pill.review_due,
+.state-pill.not_verified {
+  background: var(--attention-marigold);
+}
+
+.state-pill.high,
+.state-pill.critical,
+.state-pill.blocked,
+.state-pill.failed,
+.state-pill.tampered {
+  background: var(--danger-kumkum);
+}
+
+.detail-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 16px;
+  margin: 0;
+}
+
+.detail-grid dt {
+  font-size: 0.74rem;
+  color: var(--unknown-slate);
+  text-transform: uppercase;
+}
+
+.detail-grid dd {
+  min-width: 0;
+  margin: 0;
+  font-weight: 760;
+  overflow-wrap: anywhere;
+}
+
+.toolbar-row,
+.action-row,
+.form-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+}
+
+.toolbar-row button,
+.action-row button,
+.form-strip button {
+  width: auto;
+  min-width: 180px;
+  padding: 0 14px;
+  background: var(--privacy-teal);
+}
+
+.action-row span {
+  color: var(--unknown-slate);
+}
+
+.form-strip label,
+.modal-panel label {
+  font-weight: 800;
+}
+
+.form-strip input,
+.modal-panel input,
+.pin-step-up input {
+  width: min(100%, 220px);
+  min-height: 44px;
+  padding: 0 12px;
+  color: var(--owner-ink);
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.modal-panel {
+  max-width: 560px;
+  margin-top: 16px;
+  border-color: color-mix(in srgb, var(--privacy-teal), var(--line) 64%);
+  box-shadow: var(--shadow);
+}
+
+.pin-step-up {
+  display: grid;
+  gap: 8px;
+}
+
+.unavailable-state {
+  padding: 14px;
+  margin: 0;
+  font-weight: 800;
+  color: var(--danger-kumkum);
+  background: #fff8f7;
+  border: 1px solid color-mix(in srgb, var(--danger-kumkum), white 60%);
+  border-radius: 8px;
+}
+
 .muted-copy,
 .home-grid p,
 .privacy-panel p,
@@ -341,6 +667,7 @@ h1 {
 @media (width <= 1050px) {
   .owner-console {
     grid-template-columns: 1fr;
+    overflow-x: clip;
     background: var(--owner-surface);
   }
 
@@ -361,26 +688,58 @@ h1 {
 
 @media (width <= 720px) {
   .route-list,
+  .context-grid,
   .plane-ledger,
   .home-grid,
-  .family-layout {
+  .family-layout,
+  .management-grid,
+  .detail-grid {
     grid-template-columns: 1fr;
   }
 
   .owner-rail,
   .owner-workspace {
-    padding: 18px;
+    width: 100%;
+    max-width: 100vw;
+    padding: 12px;
+  }
+
+  .global-shell-context {
+    padding: 10px;
+  }
+
+  .context-grid div {
+    padding: 8px;
+  }
+
+  .language-control {
+    max-width: none;
   }
 
   .plane-fact {
     min-height: 0;
   }
+
+  .toolbar-row button,
+  .action-row button,
+  .form-strip button,
+  .form-strip input,
+  .modal-panel input,
+  .pin-step-up input {
+    width: 100%;
+  }
 }
 
 @media (prefers-reduced-motion: no-preference) {
   .route-button,
-  .privacy-control button,
-  .privacy-panel button {
+    .global-shell-context button,
+    .privacy-control button,
+    .privacy-panel button,
+    .login-panel button,
+    .logout-button,
+    .toolbar-row button,
+    .action-row button,
+    .form-strip button {
     transition:
       background-color 0.16s ease,
       border-color 0.16s ease,
@@ -388,8 +747,112 @@ h1 {
   }
 
   .route-button:hover,
-  .privacy-control button:hover:not(:disabled),
-  .privacy-panel button:hover:not(:disabled) {
+    .global-shell-context button:hover:not(:disabled),
+    .privacy-control button:hover:not(:disabled),
+    .privacy-panel button:hover:not(:disabled),
+    .login-panel button:hover:not(:disabled),
+    .logout-button:hover,
+    .toolbar-row button:hover:not(:disabled),
+    .action-row button:hover:not(:disabled),
+    .form-strip button:hover:not(:disabled) {
     transform: translateY(-1px);
+  }
+}
+
+@media (forced-colors: active) {
+  :root,
+  body,
+  .login-shell,
+  .owner-console {
+    color: CanvasText;
+    background: Canvas;
+  }
+
+  .login-shell *,
+  .owner-console * {
+    color: CanvasText;
+  }
+
+  .brand-mark,
+  .connection-status,
+  .global-shell-context,
+  .login-panel,
+  .management-card,
+  .modal-panel,
+  .plane-fact,
+  .privacy-control,
+  .privacy-panel {
+    border: 1px solid CanvasText;
+    box-shadow: none;
+  }
+
+  .context-grid div,
+  .home-grid article,
+  .family-layout article,
+  .private-row,
+  .system-list div,
+  .unavailable-state {
+    color: CanvasText;
+    background: Canvas;
+  }
+
+  .route-button {
+    color: LinkText;
+    background: Canvas;
+  }
+
+  .route-button[aria-current="page"] {
+    color: CanvasText;
+    background: Canvas;
+  }
+
+  .context-grid span,
+  .context-search span,
+  .eyebrow,
+  .family-layout p,
+  .home-grid p,
+  .language-control span,
+  .muted-copy,
+  .page-kicker,
+  .plane-fact dt,
+  .plane-fact dd,
+  .plane-fact p,
+  .plane-fact span,
+  .privacy-panel p,
+  .system-list span {
+    color: CanvasText;
+  }
+
+  .context-search input,
+  .form-strip input,
+  .language-control select,
+  .modal-panel input,
+  .pin-step-up input {
+    color: FieldText;
+    background: Field;
+    border: 1px solid FieldText;
+  }
+
+  .login-panel button,
+  .logout-button,
+  .global-shell-context button,
+  .privacy-control button,
+  .privacy-panel button,
+  .toolbar-row button,
+  .action-row button,
+  .form-strip button {
+    color: ButtonText;
+    background: ButtonFace;
+    border: 1px solid ButtonText;
+  }
+
+  .state-pill {
+    color: Canvas;
+    background: CanvasText;
+    border: 1px solid CanvasText;
+  }
+
+  .route-button[aria-current="page"] {
+    outline: 2px solid CanvasText;
   }
 }

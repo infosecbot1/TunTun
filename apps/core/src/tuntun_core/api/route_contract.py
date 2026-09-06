@@ -111,6 +111,8 @@ OWNER_API_V1_ROUTES: Final[tuple[OwnerApiRoute, ...]] = (
     ),
     _route("GET", "/overview", "Empty", "OverviewView"),
     _route("GET", "/status/events", "Empty", "text/event-stream StatusEventView"),
+    _route("GET", "/capabilities", "Empty", "OwnerConsoleCapabilitiesView"),
+    _route("GET", "/search", "OwnerSearchFilter", "OwnerSearchView"),
     _route("GET", "/profiles", "ProfileFilter", "ProfileListView"),
     _route("POST", "/profiles", "ProfileCreateRequest", "ProfileView"),
     _route("GET", "/profiles/{profile_id}", "Empty", "ProfileView"),

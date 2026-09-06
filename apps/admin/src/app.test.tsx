@@ -3,14 +3,27 @@ import {
   fireEvent,
   render,
   screen,
+  act,
   waitFor,
   within,
 } from "@testing-library/react";
 import {afterEach, describe, expect, it, vi} from "vitest";
-import {App, type OwnerConsoleSnapshot} from "./app";
+import {
+  App,
+  classifyRouteOrigin,
+  type AdminClient,
+  type ManagementViews,
+  type OwnerConsoleSnapshot,
+} from "./app";
+import type {
+  OwnerConsoleCapabilitiesView,
+  OwnerSearchView,
+} from "./api/owner-console-client";
+import type {StatusEventView} from "./api/status-events";
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   window.history.replaceState(null, "", "/");
 });
 
@@ -40,7 +53,99 @@ function expectDisconnectedLedger() {
   ).toBeDisabled();
 }
 
+function unavailableAdminClient() {
+  return {
+    isAuthenticated: vi.fn(() => true),
+    read: vi.fn().mockRejectedValue(new Error("Owner API unavailable")),
+  };
+}
+
+function neverRead(): AdminClient["read"] {
+  return vi.fn(() => new Promise(() => {})) as unknown as AdminClient["read"];
+}
+
+function readOnlyCapabilities(
+  overrides: Partial<OwnerConsoleCapabilitiesView> = {},
+): OwnerConsoleCapabilitiesView {
+  return {
+    access_mode: "loopback",
+    event_stream_paths: [],
+    feature_manifest_available: false,
+    generated_at: "2026-08-27T09:00:00Z",
+    lan_https_available: false,
+    mutation_paths: [],
+    owner_search_available: true,
+    read_paths: ["/api/v1/capabilities", "/api/v1/overview", "/api/v1/search"],
+    ...overrides,
+  };
+}
+
+function writeCapabilities(
+  mutationPaths: OwnerConsoleCapabilitiesView["mutation_paths"],
+  eventStreamPaths: OwnerConsoleCapabilitiesView["event_stream_paths"] = [
+    "/api/v1/status/events",
+  ],
+): OwnerConsoleCapabilitiesView {
+  return readOnlyCapabilities({
+    event_stream_paths: eventStreamPaths,
+    lan_https_available: mutationPaths.includes("/api/v1/access"),
+    mutation_paths: mutationPaths,
+  });
+}
+
+function pendingApprovalViews(): Partial<ManagementViews> {
+  return {
+    approvals: {
+      items: [
+        {
+          approval_id: "appr_unit_test_00001",
+          consent_health: "ok",
+          count_impact: "single",
+          created_at: "2026-08-27T09:00:00Z",
+          expires_at: "2026-08-27T10:00:00Z",
+          kind: "memory",
+          requires_step_up: true,
+          reviewed_at: null,
+          risk: "low",
+          sensitivity: "low",
+          state: "pending",
+          storage_impact: "low",
+          summary: "Approve server-prepared unit test action",
+        },
+      ],
+      next_cursor: null,
+    },
+  };
+}
+
+function privacyAccessViews(): Partial<ManagementViews> {
+  return {
+    access: {
+      access_mode: "loopback",
+      lan_https: null,
+      updated_at: "2026-08-27T09:00:00Z",
+    },
+    privacy: {
+      edge_acknowledged: false,
+      local_authority_closed: false,
+      missing_acknowledgements: [],
+      privacy_effects: [],
+      state: "inactive",
+      updated_at: "2026-08-27T09:00:00Z",
+    },
+  };
+}
+
 describe("App", () => {
+  it("labels only numeric RFC1918 addresses as paired LAN origins", () => {
+    expect(classifyRouteOrigin("192.168.1.8")).toBe("paired LAN");
+    expect(classifyRouteOrigin("10.20.30.40")).toBe("paired LAN");
+    expect(classifyRouteOrigin("172.31.255.254")).toBe("paired LAN");
+    expect(classifyRouteOrigin("reachy.local")).toBe("unverified origin");
+    expect(classifyRouteOrigin("tuntun.lan")).toBe("unverified origin");
+    expect(classifyRouteOrigin("172.32.0.1")).toBe("unverified origin");
+  });
+
   it("renders a fail-closed preview when Core has not supplied evidence", () => {
     render(<App />);
     const ledger = screen.getByLabelText("Phase 1 status ledger");
@@ -71,7 +176,7 @@ describe("App", () => {
         initialSnapshot={
           {
             ...freshSnapshot(),
-            privateProfileMemory: "daughter likes chess",
+            privateProfileMemory: "forbidden_extra_field_value",
           } as OwnerConsoleSnapshot
         }
       />,
@@ -136,6 +241,7 @@ describe("App", () => {
     render(
       <App
         initialSnapshot={freshSnapshot()}
+        initialCapabilities={writeCapabilities(["/api/v1/privacy/activate"])}
         activatePrivacyShield={vi.fn()}
       />,
     );
@@ -182,6 +288,738 @@ describe("App", () => {
     expect(screen.getByRole("heading", {name: "Privacy"})).toBeVisible();
   });
 
+  it("exposes the remaining Phase 1 management screens as owner routes", () => {
+    render(
+      <App
+        adminClient={unavailableAdminClient()}
+        initialCapabilities={writeCapabilities(["/api/v1/identity/enrollments"])}
+      />,
+    );
+
+    for (const routeName of [
+      "Family + memory",
+      "Approvals",
+      "People & identity",
+      "Memory",
+      "AI & budget",
+      "Reachy & offline",
+      "Privacy & access",
+      "Backups",
+      "Audit",
+    ]) {
+      expect(screen.getByRole("link", {name: routeName})).toBeVisible();
+    }
+
+    fireEvent.click(screen.getByRole("link", {name: "People & identity"}));
+
+    expect(screen.getByRole("heading", {name: "People & identity"})).toBeVisible();
+    expect(
+      screen.getByRole("button", {name: "Start face enrollment"}),
+    ).toBeVisible();
+    expect(screen.queryByText(/candidate currently|unknown person/i)).not.toBeInTheDocument();
+  });
+
+  it("disables prepared mutations until owner authority is fresh and after the freshness lease expires", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-08-27T09:00:00Z"));
+    let emitStatus: ((event: StatusEventView) => void) | null = null;
+    const client: AdminClient = {
+      isAuthenticated: vi.fn(() => true),
+      mutate: vi.fn(),
+      read: neverRead(),
+      subscribeStatusEvents: vi.fn((onEvent) => {
+        emitStatus = onEvent;
+        return () => {};
+      }),
+    };
+
+    render(
+      <App
+        adminClient={client}
+        initialCapabilities={writeCapabilities([
+          "/api/v1/approvals/{approval_id}/approve",
+          "/api/v1/approvals/{approval_id}/reject",
+        ])}
+        initialManagementViews={pendingApprovalViews()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("link", {name: "Approvals"}));
+    const approve = screen.getByRole("button", {name: "Approve"});
+
+    expect(approve).toBeDisabled();
+    expect(client.subscribeStatusEvents).toHaveBeenCalledOnce();
+
+    act(() => {
+      emitStatus?.({
+        event_id: "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588b",
+        kind: "overview_changed",
+        occurred_at: "2026-08-27T09:00:00Z",
+        profile_class: null,
+        profile_id: null,
+        sequence: 1,
+        summary: "Authority fresh",
+      });
+    });
+    expect(approve).toBeEnabled();
+
+    act(() => {
+      vi.advanceTimersByTime(60_001);
+    });
+    expect(approve).toBeDisabled();
+  });
+
+  it("sends approval writes through C15 route templates with path parameters", async () => {
+    let emitStatus: ((event: StatusEventView) => void) | null = null;
+    const mutate = vi.fn().mockResolvedValue({state: "accepted"});
+    const client: AdminClient = {
+      isAuthenticated: vi.fn(() => true),
+      mutate,
+      read: neverRead(),
+      subscribeStatusEvents: vi.fn((onEvent) => {
+        emitStatus = onEvent;
+        return () => {};
+      }),
+    };
+
+    render(
+      <App
+        adminClient={client}
+        initialCapabilities={writeCapabilities([
+          "/api/v1/approvals/{approval_id}/approve",
+          "/api/v1/approvals/{approval_id}/reject",
+        ])}
+        initialManagementViews={pendingApprovalViews()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("link", {name: "Approvals"}));
+    act(() => {
+      emitStatus?.({
+        event_id: "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588b",
+        kind: "overview_changed",
+        occurred_at: "2026-08-27T09:00:00Z",
+        profile_class: null,
+        profile_id: null,
+        sequence: 1,
+        summary: "Authority fresh",
+      });
+    });
+    fireEvent.click(screen.getByRole("button", {name: "Approve"}));
+
+    await waitFor(() => {
+      expect(mutate).toHaveBeenCalledWith(
+        {
+          method: "POST",
+          path: "/api/v1/approvals/{approval_id}/approve",
+          pathParams: {approval_id: "appr_unit_test_00001"},
+          payload: {desired_decision: {confirmed: true}},
+        },
+        expect.any(Function),
+      );
+    });
+  });
+
+  it("routes recovery step-up to a local-presence ceremony instead of a generic completion button", async () => {
+    let emitStatus: ((event: StatusEventView) => void) | null = null;
+    const mutate = vi.fn(async (_request, stepUp) => {
+      await stepUp({
+        code: "step_up_required",
+        display_text: "Restore backup backup-2026-08-27.",
+        idempotency_key: "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588b",
+        prepared_mutation_id: "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588c",
+        required_assurance: "recovery_verified",
+      });
+      return {state: "accepted"};
+    }) as unknown as AdminClient["mutate"];
+    const client: AdminClient = {
+      isAuthenticated: vi.fn(() => true),
+      mutate,
+      read: neverRead(),
+      subscribeStatusEvents: vi.fn((onEvent) => {
+        emitStatus = onEvent;
+        return () => {};
+      }),
+    };
+
+    render(
+      <App
+        adminClient={client}
+        initialCapabilities={writeCapabilities([
+          "/api/v1/approvals/{approval_id}/approve",
+          "/api/v1/approvals/{approval_id}/reject",
+        ])}
+        initialManagementViews={pendingApprovalViews()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("link", {name: "Approvals"}));
+    act(() => {
+      emitStatus?.({
+        event_id: "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588b",
+        kind: "overview_changed",
+        occurred_at: "2026-08-27T09:00:00Z",
+        profile_class: null,
+        profile_id: null,
+        sequence: 1,
+        summary: "Authority fresh",
+      });
+    });
+    fireEvent.click(screen.getByRole("button", {name: "Approve"}));
+
+    expect(
+      await screen.findByRole("dialog", {name: "Local recovery required"}),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("button", {name: "Verify recovery and continue"}),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText("Recovery cannot be completed in this browser modal.")).toBeVisible();
+  });
+
+  it("renders the required authenticated global shell context and search affordance", () => {
+    const client: AdminClient = {
+      isAuthenticated: vi.fn(() => true),
+      read: neverRead(),
+    };
+
+    render(
+      <App
+        adminClient={client}
+        initialManagementViews={pendingApprovalViews()}
+      />,
+    );
+
+    const context = screen.getByLabelText("Global owner console context");
+    expect(within(context).getByText("Environment")).toBeVisible();
+    expect(within(context).getByText("Local beta")).toBeVisible();
+    expect(within(context).getByText("Route")).toBeVisible();
+    expect(within(context).getByText("Home")).toBeVisible();
+    expect(within(context).getByText("Session")).toBeVisible();
+    expect(within(context).getByText("active")).toBeVisible();
+    expect(within(context).getByText("Route origin")).toBeVisible();
+    expect(within(context).getByText("localhost")).toBeVisible();
+    expect(within(context).getByText("Attention")).toBeVisible();
+    expect(within(context).getByText("1")).toBeVisible();
+    expect(
+      within(context).getByRole("button", {name: "Feature manifest and freshness"}),
+    ).toBeVisible();
+    expect(
+      within(context).getByRole("searchbox", {name: "Search owner console"}),
+    ).toBeVisible();
+    expect(screen.getByText("Help: Home shows family-safe posture only.")).toBeVisible();
+  });
+
+  it("hides SSE, mutation, and LAN controls when capabilities do not expose them", () => {
+    const client: AdminClient = {
+      isAuthenticated: vi.fn(() => true),
+      mutate: vi.fn(),
+      read: neverRead(),
+      subscribeStatusEvents: vi.fn(() => () => {}),
+    };
+
+    render(
+      <App
+        adminClient={client}
+        initialCapabilities={readOnlyCapabilities()}
+        initialManagementViews={{
+          ...pendingApprovalViews(),
+          ...privacyAccessViews(),
+        }}
+      />,
+    );
+
+    expect(client.subscribeStatusEvents).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("link", {name: "Approvals"}));
+    expect(screen.queryByRole("button", {name: "Approve"})).not.toBeInTheDocument();
+    expect(screen.getByText("Owner API write controls are not available.")).toBeVisible();
+
+    fireEvent.click(screen.getByRole("link", {name: "Privacy & access"}));
+    expect(
+      screen.queryByRole("button", {name: "Enable LAN HTTPS"}),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText("Owner API write controls are not available.")).toBeVisible();
+  });
+
+  it("renders bounded server search results and navigates to returned targets", async () => {
+    const search: OwnerSearchView = {
+      query: "Front",
+      results: [
+        {
+          description: "Recorder status",
+          kind: "device",
+          label: "Front camera",
+          result_id: "device:camera:front",
+          target_route: "privacy-access",
+        },
+      ],
+      truncated: false,
+    };
+    const searchOwnerConsole = vi.fn().mockResolvedValue(search);
+    const client: AdminClient = {
+      isAuthenticated: vi.fn(() => true),
+      read: neverRead(),
+      searchOwnerConsole,
+    };
+
+    render(
+      <App
+        adminClient={client}
+        initialCapabilities={readOnlyCapabilities()}
+        initialManagementViews={privacyAccessViews()}
+      />,
+    );
+
+    fireEvent.change(screen.getByRole("searchbox", {name: "Search owner console"}), {
+      target: {value: "Front"},
+    });
+
+    await waitFor(() => {
+      expect(searchOwnerConsole).toHaveBeenCalledWith("Front", 8);
+    });
+    expect(await screen.findByText("Front camera")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", {name: "Front camera Recorder status"}));
+    expect(screen.getByRole("heading", {name: "Privacy & access"})).toBeVisible();
+  });
+
+  it("wires provider review and enablement through prepared mutations", async () => {
+    let emitStatus: ((event: StatusEventView) => void) | null = null;
+    const mutate = vi.fn().mockResolvedValue({state: "accepted"});
+    const client: AdminClient = {
+      isAuthenticated: vi.fn(() => true),
+      mutate,
+      read: neverRead(),
+      subscribeStatusEvents: vi.fn((onEvent) => {
+        emitStatus = onEvent;
+        return () => {};
+      }),
+    };
+
+    render(
+      <App
+        adminClient={client}
+        initialCapabilities={writeCapabilities([
+          "/api/v1/providers/{provider}/review",
+          "/api/v1/providers/{provider}",
+        ])}
+        initialManagementViews={{
+          budget: {
+            generated_at: "2026-08-27T09:00:00Z",
+            hard_limit_micros_sgd: 100_000_000,
+            month_key: "2026-08",
+            pricing_state: "current",
+            projected_micros_sgd: 48_000_000,
+            provider_review_state: "current",
+            reserved_micros_sgd: 5_000_000,
+            soft_limit_micros_sgd: 100_000_000,
+            spent_micros_sgd: 30_000_000,
+            state: "ok",
+            timezone: "Asia/Singapore",
+            updated_at: "2026-08-27T09:01:00Z",
+          },
+          providers: {
+            providers: [
+              {
+                availability: "enabled",
+                enabled: true,
+                hard_limit: {
+                  currency: "USD",
+                  enforcement_status: "enforcing",
+                  interval: "provider_month",
+                  project_identity_state: "bound",
+                  runtime_admin_key_present: false,
+                  runtime_credential_kind: "project_service_account",
+                  threshold_micros_usd: 20_000_000,
+                },
+                pricing: {
+                  effective_at: "2026-08-27T00:00:00Z",
+                  expires_at: "2026-09-26T00:00:00Z",
+                  fx_source_sha256: null,
+                  fx_version: "sgd-usd-2026-08-27",
+                  price_source_sha256: null,
+                  pricing_version: "qwen-plus-2026-08-27",
+                  state: "current",
+                },
+                provider: "qwen",
+                review: {
+                  accepted: false,
+                  dashboard_sha256: null,
+                  expires_at: "2026-09-26T00:00:00Z",
+                  reviewed_at: "2026-08-27T00:00:00Z",
+                  source_sha256: null,
+                  state: "stale",
+                },
+                routes: [],
+                updated_at: "2026-08-27T09:00:00Z",
+              },
+            ],
+          },
+        }}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("link", {name: "AI & budget"}));
+    act(() => {
+      emitStatus?.({
+        event_id: "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588b",
+        kind: "overview_changed",
+        occurred_at: "2026-08-27T09:00:00Z",
+        profile_class: null,
+        profile_id: null,
+        sequence: 1,
+        summary: "Authority fresh",
+      });
+    });
+
+    fireEvent.click(screen.getByRole("button", {name: "Review provider"}));
+    fireEvent.click(screen.getByRole("button", {name: "Disable provider"}));
+
+    await waitFor(() => {
+      expect(mutate).toHaveBeenCalledWith(
+        {
+          method: "POST",
+          path: "/api/v1/providers/{provider}/review",
+          pathParams: {provider: "qwen"},
+          payload: {
+            desired_review: {
+              accept_current_evidence: true,
+              acknowledge_non_zdr_processing: true,
+              acknowledge_provider_limit_is_defense_in_depth: true,
+            },
+          },
+        },
+        expect.any(Function),
+      );
+      expect(mutate).toHaveBeenCalledWith(
+        {
+          method: "PATCH",
+          path: "/api/v1/providers/{provider}",
+          pathParams: {provider: "qwen"},
+          payload: {desired_provider: {enabled: false}},
+        },
+        expect.any(Function),
+      );
+    });
+  });
+
+  it("renders owner-not-subject memory rows without body-derived fields", () => {
+    render(
+      <App
+        initialCapabilities={writeCapabilities([
+          "/api/v1/backups/{backup_id}/restore",
+        ])}
+        initialManagementViews={{
+          memories: {
+            items: [
+              {
+                projection_kind: "opaque_admin",
+                memory_handle: "memory_opaque_test",
+                kind: "semantic",
+                state: "active",
+                sensitivity_band: "personal",
+                created_at: "2026-08-27T08:00:00Z",
+                review_at: "2026-09-26T08:00:00Z",
+                expires_at: "2026-11-25T08:00:00Z",
+                storage_impact: {storage_band: "low", pending_erasure: false},
+                count_impact: {
+                  related_count_band: "single",
+                  pending_lifecycle_actions: 0,
+                },
+                consent_health: {
+                  state: "current",
+                  next_review_at: "2026-09-26T08:00:00Z",
+                },
+              },
+            ],
+            next_cursor: null,
+          },
+        } satisfies Partial<ManagementViews>}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("link", {name: "Memory"}));
+
+    expect(screen.getByRole("heading", {name: "Memory"})).toBeVisible();
+    expect(screen.getByText("Body hidden - subject access required")).toBeVisible();
+    expect(screen.queryByText("Private body sentinel")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("memory-content-length")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("memory-content-commitment")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("memory-source-provenance")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("memory-audience-detail")).not.toBeInTheDocument();
+  });
+
+  it("renders independent privacy effect statuses and fails closed without them", () => {
+    const privacyWithEffects = {
+      edge_acknowledged: false,
+      local_authority_closed: true,
+      missing_acknowledgements: ["reachy"],
+      privacy_effects: [
+        {
+          acknowledged_at: "2026-08-27T09:00:02Z",
+          authority_revoked_at: "2026-08-27T09:00:00Z",
+          controller: "reachy_core",
+          deadline_at: "2026-08-27T09:00:01Z",
+          effect_id: "p1.conversation_capture",
+          physically_verified_at: "2026-08-27T09:00:03Z",
+          privacy_generation: 42,
+          reason_code: "privacy_shield",
+          safe_message_id: "privacy.effect.conversation_capture",
+          state: "physically_verified",
+          stop_requested_at: "2026-08-27T09:00:00Z",
+        },
+        {
+          acknowledged_at: null,
+          authority_revoked_at: "2026-08-27T09:00:00Z",
+          controller: "home_dispatch",
+          deadline_at: "2026-08-27T09:00:05Z",
+          effect_id: "p2.tuntun_home_dispatch",
+          physically_verified_at: null,
+          privacy_generation: 42,
+          reason_code: "privacy_shield",
+          safe_message_id: "privacy.effect.tuntun_home_dispatch",
+          state: "authority_revoked",
+          stop_requested_at: null,
+        },
+        {
+          acknowledged_at: null,
+          authority_revoked_at: "2026-08-27T09:00:00Z",
+          controller: "camera_outcomes",
+          deadline_at: "2026-08-27T09:00:05Z",
+          effect_id: "p3.camera_outcomes",
+          physically_verified_at: null,
+          privacy_generation: 42,
+          reason_code: "privacy_timeout",
+          safe_message_id: "privacy.effect.camera_outcomes",
+          state: "unverified",
+          stop_requested_at: "2026-08-27T09:00:00Z",
+        },
+        {
+          acknowledged_at: null,
+          authority_revoked_at: "2026-08-27T09:00:00Z",
+          controller: "room_media",
+          deadline_at: "2026-08-27T09:00:05Z",
+          effect_id: "p4.room_media_display",
+          physically_verified_at: null,
+          privacy_generation: 42,
+          reason_code: "privacy_shield",
+          safe_message_id: "privacy.effect.room_media_display",
+          state: "authority_revoked",
+          stop_requested_at: null,
+        },
+        {
+          acknowledged_at: null,
+          authority_revoked_at: "2026-08-27T09:00:00Z",
+          controller: "desktop_robot",
+          deadline_at: "2026-08-27T09:00:05Z",
+          effect_id: "p5.private_ai_desktop_robot",
+          physically_verified_at: null,
+          privacy_generation: 42,
+          reason_code: "privacy_shield",
+          safe_message_id: "privacy.effect.private_ai_desktop_robot",
+          state: "authority_revoked",
+          stop_requested_at: null,
+        },
+        {
+          acknowledged_at: null,
+          authority_revoked_at: "2026-08-27T09:00:00Z",
+          controller: "remote_plugin",
+          deadline_at: "2026-08-27T09:00:05Z",
+          effect_id: "p6.remote_plugin",
+          physically_verified_at: null,
+          privacy_generation: 42,
+          reason_code: "privacy_shield",
+          safe_message_id: "privacy.effect.remote_plugin",
+          state: "authority_revoked",
+          stop_requested_at: null,
+        },
+        {
+          acknowledged_at: null,
+          authority_revoked_at: "2026-08-27T09:00:00Z",
+          controller: "shared_display",
+          deadline_at: "2026-08-27T09:00:05Z",
+          effect_id: "shared_display_projection",
+          physically_verified_at: null,
+          privacy_generation: 42,
+          reason_code: "privacy_shield",
+          safe_message_id: "privacy.effect.shared_display_projection",
+          state: "authority_revoked",
+          stop_requested_at: null,
+        },
+      ],
+      state: "degraded_local_blocked",
+      updated_at: "2026-08-27T09:00:03Z",
+    } as unknown as ManagementViews["privacy"];
+    const access = {
+      access_mode: "loopback",
+      lan_https: null,
+      updated_at: "2026-08-27T09:00:00Z",
+    } satisfies ManagementViews["access"];
+
+    render(
+      <App
+        initialManagementViews={{
+          access,
+          privacy: privacyWithEffects,
+        }}
+      />,
+    );
+    fireEvent.click(screen.getByRole("link", {name: "Privacy & access"}));
+
+    expect(screen.getByText("Conversation capture")).toBeVisible();
+    expect(screen.getByText("physically verified")).toBeVisible();
+    expect(screen.getByText("Camera outcomes")).toBeVisible();
+    expect(screen.getByText("unverified")).toBeVisible();
+    expect(screen.queryByText("new cloud egress blocked by local authority")).not.toBeInTheDocument();
+
+    cleanup();
+    render(
+      <App
+        initialManagementViews={{
+          access,
+          privacy: {
+            edge_acknowledged: true,
+            local_authority_closed: true,
+            missing_acknowledgements: [],
+            state: "active",
+            updated_at: "2026-08-27T09:00:03Z",
+          } as unknown as ManagementViews["privacy"],
+        }}
+      />,
+    );
+    fireEvent.click(screen.getByRole("link", {name: "Privacy & access"}));
+    expect(
+      screen.getByText("Privacy effects unavailable - Core did not provide independent status."),
+    ).toBeVisible();
+    expect(screen.queryByText("new cloud egress blocked by local authority")).not.toBeInTheDocument();
+  });
+
+  it("renders the composed passkey inventory with safe empty and capability states", () => {
+    window.history.replaceState(null, "", "/#/privacy-access");
+    render(
+      <App
+        initialManagementViews={{
+          ...privacyAccessViews(),
+          passkeys: {
+            passkeys: [
+              {
+                capability: "owner_admin",
+                created_at: "2026-08-27T09:00:00Z",
+                credential_id: "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588f",
+                factor: "passkey",
+                last_used_at: null,
+              },
+            ],
+          },
+        }}
+      />,
+    );
+
+    expect(screen.getByRole("heading", {name: "Owner passkeys"})).toBeVisible();
+    expect(screen.getByText("Owner administration")).toBeVisible();
+    expect(screen.getByText("Never used")).toBeVisible();
+    expect(screen.getByText("…cbf2588f")).toBeVisible();
+
+    cleanup();
+    render(
+      <App
+        initialManagementViews={{
+          ...privacyAccessViews(),
+          passkeys: {passkeys: []},
+        }}
+      />,
+    );
+    expect(screen.getByText("No passkeys returned by Core.")).toBeVisible();
+  });
+
+  it("moves focus into dialogs and restores the opener on Escape", async () => {
+    window.history.replaceState(null, "", "/#/backups");
+    render(
+      <App
+        initialCapabilities={writeCapabilities([
+          "/api/v1/backups/{backup_id}/restore",
+        ])}
+        initialManagementViews={{
+          backups: {
+            items: [
+              {
+                backup_handle: "backh_v1_backup_0001",
+                chunk_count_band: "few",
+                completed_at: "2026-08-27T09:03:00Z",
+                confirmation_label: "backup-2026-08-27",
+                created_at: "2026-08-27T09:00:00Z",
+                expires_at: "2026-09-26T09:00:00Z",
+                integrity_state: "verified",
+                manifest_hash_hex:
+                  "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                size_band: "small",
+                state: "verified",
+              },
+            ],
+            next_cursor: null,
+          },
+        }}
+      />,
+    );
+    await screen.findByRole("heading", {name: "Backups"});
+    const opener = screen.getByRole("button", {name: "Restore backup-2026-08-27"});
+    opener.focus();
+
+    fireEvent.click(opener);
+
+    const dialog = await screen.findByRole("dialog", {name: "Confirm restore"});
+    const restoreInput = within(dialog).getByLabelText("Type backup-2026-08-27");
+    const closeAction = within(dialog).getByRole("button", {name: "Close"});
+    await waitFor(() => {
+      expect(restoreInput).toHaveFocus();
+    });
+    opener.focus();
+    fireEvent.keyDown(dialog, {key: "Tab"});
+    expect(restoreInput).toHaveFocus();
+    fireEvent.keyDown(restoreInput, {key: "Tab", shiftKey: true});
+    expect(closeAction).toHaveFocus();
+    fireEvent.keyDown(closeAction, {key: "Tab"});
+    expect(restoreInput).toHaveFocus();
+    fireEvent.keyDown(restoreInput, {key: "Escape"});
+    await waitFor(() => {
+      expect(dialog).not.toBeInTheDocument();
+      expect(opener).toHaveFocus();
+    });
+  });
+
+  it("does not render synthetic records when production has no API data", async () => {
+    render(<App adminClient={unavailableAdminClient()} />);
+
+    for (const routeName of [
+      "Approvals",
+      "People & identity",
+      "Memory",
+      "AI & budget",
+      "Reachy & offline",
+      "Privacy & access",
+      "Backups",
+      "Audit",
+    ]) {
+      fireEvent.click(screen.getByRole("link", {name: routeName}));
+      expect(screen.getByRole("heading", {name: routeName})).toBeVisible();
+      await waitFor(() => {
+        expect(screen.getByText("Owner API unavailable")).toBeVisible();
+      });
+    }
+
+    for (const forbidden of [
+      "Adult subject A",
+      "Child subject A",
+      "memory-proposal-2026-08-27-a",
+      "backup-2026-08-27",
+      "Private body sentinel",
+      "eligible-generation-p1-r0",
+      "Example profile structure",
+      "Family member",
+      "Guarded learner",
+    ]) {
+      expect(screen.queryByText(forbidden)).not.toBeInTheDocument();
+    }
+  });
+
   it("shows only backend-confirmed Privacy Shield state", async () => {
     const activatePrivacyShield = vi.fn().mockResolvedValue({
       ...freshSnapshot(),
@@ -193,6 +1031,7 @@ describe("App", () => {
     render(
       <App
         initialSnapshot={connectedSnapshot}
+        initialCapabilities={writeCapabilities(["/api/v1/privacy/activate"])}
         activatePrivacyShield={activatePrivacyShield}
       />,
     );
@@ -218,6 +1057,7 @@ describe("App", () => {
     render(
       <App
         initialSnapshot={connectedSnapshot}
+        initialCapabilities={writeCapabilities(["/api/v1/privacy/activate"])}
         activatePrivacyShield={activatePrivacyShield}
       />,
     );

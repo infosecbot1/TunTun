@@ -30,9 +30,17 @@ from tuntun_core.api.owner_admin_dtos import (
     ApprovalListView,
     ApprovalSummaryView,
     BudgetView,
+    OwnerConsoleCapabilitiesView,
+    OwnerSearchFilter,
+    OwnerSearchResultView,
+    OwnerSearchView,
     ProviderListView,
 )
-from tuntun_core.api.owner_auth import OwnerRequestContext, owner_context
+from tuntun_core.api.owner_auth import (
+    OwnerRequestContext,
+    owner_context,
+    revalidate_owner_request_context,
+)
 from tuntun_core.api.owner_reads import (
     CanonicalUuidPath,
     OpaqueMemoryHandlePath,
@@ -68,6 +76,10 @@ class _ApprovalFilterQuery(ApprovalFilter):
     model_config = ConfigDict(strict=False)
 
 
+class _OwnerSearchFilterQuery(OwnerSearchFilter):
+    model_config = ConfigDict(strict=False)
+
+
 class _AuditFilterQuery(AuditFilter):
     model_config = ConfigDict(strict=False)
 
@@ -75,7 +87,30 @@ class _AuditFilterQuery(AuditFilter):
 type _ProfileFilterQueryParameter = Annotated[_ProfileFilterQuery, Query()]
 type _MemoryFilterQueryParameter = Annotated[_MemoryFilterQuery, Query()]
 type _ApprovalFilterQueryParameter = Annotated[_ApprovalFilterQuery, Query()]
+type _OwnerSearchFilterQueryParameter = Annotated[_OwnerSearchFilterQuery, Query()]
 type _AuditFilterQueryParameter = Annotated[_AuditFilterQuery, Query()]
+
+_COMPOSED_READ_PATHS = (
+    "/api/v1/access",
+    "/api/v1/approvals",
+    "/api/v1/audit",
+    "/api/v1/backups",
+    "/api/v1/budget",
+    "/api/v1/capabilities",
+    "/api/v1/credentials/passkeys",
+    "/api/v1/identity/enrollments/{enrollment_id}",
+    "/api/v1/memories",
+    "/api/v1/memories/{memory_id}",
+    "/api/v1/offline",
+    "/api/v1/overview",
+    "/api/v1/privacy",
+    "/api/v1/profiles",
+    "/api/v1/profiles/{profile_id}",
+    "/api/v1/profiles/{profile_id}/consents",
+    "/api/v1/providers",
+    "/api/v1/reachy",
+    "/api/v1/search",
+)
 
 
 def register_owner_read_routes(app: FastAPI) -> None:
@@ -96,6 +131,24 @@ def register_owner_read_routes(app: FastAPI) -> None:
         return await require_exact_owner_read_model(
             request, ports.providers, context, ProviderListView
         )
+
+    async def capabilities(
+        request: Request,
+        context: OwnerRequestContext = _OWNER_CONTEXT_DEPENDENCY,
+    ) -> OwnerConsoleCapabilitiesView:
+        await reject_owner_read_request_authority(request)
+        result = OwnerConsoleCapabilitiesView(
+            access_mode=context.principal.access_mode,
+            read_paths=_COMPOSED_READ_PATHS,
+            mutation_paths=(),
+            event_stream_paths=(),
+            lan_https_available=False,
+            owner_search_available=True,
+            feature_manifest_available=False,
+            generated_at=context.principal.authenticated_at,
+        )
+        await revalidate_owner_request_context(request, context)
+        return result
 
     async def budget(
         request: Request,
@@ -283,6 +336,23 @@ def register_owner_read_routes(app: FastAPI) -> None:
             (ApprovalSummaryView,),
         )
 
+    async def search(
+        request: Request,
+        query: _OwnerSearchFilterQueryParameter,
+        context: OwnerRequestContext = _OWNER_CONTEXT_DEPENDENCY,
+    ) -> OwnerSearchView:
+        filters = await require_exact_owner_filter_query(request, query, OwnerSearchFilter)
+        ports = owner_read_ports_from_request(request)
+        return await require_exact_owner_filtered_read_model(
+            request,
+            ports.search,
+            context,
+            filters,
+            OwnerSearchView,
+            lambda result: result.results,
+            (OwnerSearchResultView,),
+        )
+
     async def audit(
         request: Request,
         query: _AuditFilterQueryParameter,
@@ -313,6 +383,13 @@ def register_owner_read_routes(app: FastAPI) -> None:
         methods=["GET"],
         response_model=ProviderListView,
         name="owner_reads.providers",
+    )
+    app.add_api_route(
+        "/api/v1/capabilities",
+        capabilities,
+        methods=["GET"],
+        response_model=OwnerConsoleCapabilitiesView,
+        name="owner_reads.capabilities",
     )
     app.add_api_route(
         "/api/v1/budget",
@@ -411,6 +488,13 @@ def register_owner_read_routes(app: FastAPI) -> None:
         methods=["GET"],
         response_model=ApprovalListView,
         name="owner_reads.approvals",
+    )
+    app.add_api_route(
+        "/api/v1/search",
+        search,
+        methods=["GET"],
+        response_model=OwnerSearchView,
+        name="owner_reads.search",
     )
     app.add_api_route(
         "/api/v1/audit",

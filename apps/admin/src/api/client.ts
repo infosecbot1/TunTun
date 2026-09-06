@@ -1,3 +1,4 @@
+import {parseCanonicalJson} from "./bounded-json";
 import type {components, paths} from "./generated/admin-v1";
 
 const MAX_RESPONSE_BYTES = 1024 * 1024;
@@ -31,6 +32,7 @@ export type LogoutProtocolPath = typeof LOGOUT_PROTOCOL_PATH;
 const STEP_UP_PROTOCOL_PATH_SET: ReadonlySet<string> = new Set(STEP_UP_PROTOCOL_PATHS);
 
 const OWNER_JSON_GET_PATHS = [
+  "/api/v1/capabilities",
   "/api/v1/credentials/passkeys",
   "/api/v1/overview",
   "/api/v1/profiles",
@@ -48,6 +50,7 @@ const OWNER_JSON_GET_PATHS = [
   "/api/v1/access",
   "/api/v1/audit",
   "/api/v1/backups",
+  "/api/v1/search",
 ] as const satisfies ReadonlyArray<OwnerJsonReadPath>;
 
 const OWNER_RAW_GET_PATHS = [
@@ -204,6 +207,10 @@ const OWNER_READ_QUERY_PARAMETERS = {
     occurred_after: {kind: "date_time"},
     occurred_before: {kind: "date_time"},
     outcomes: {kind: "list", maximumItems: 6, itemMaximumLength: 64},
+  },
+  "/api/v1/search": {
+    limit: {kind: "limit", minimum: 1, maximum: 20},
+    query: {kind: "token", maximumLength: 64},
   },
 } as const satisfies Partial<Record<OwnerJsonReadPath, QueryParameterSpec>>;
 
@@ -798,23 +805,55 @@ export type LoopbackTransportRequest = Readonly<{
   headers: Readonly<Record<string, string>>;
   body: Uint8Array;
   signal: AbortSignal;
-  credentials: "omit";
+  credentials: "include" | "omit";
   redirect: "error";
   cache: "no-store";
   referrerPolicy: "no-referrer";
 }>;
 
 export type StepUpRequired = Readonly<GeneratedStepUpRequired>;
+export type OwnerClientAccessMode = "lan_https" | "loopback";
 
-export type TuntunClientOptions = Readonly<{
+type CommonTuntunClientOptions = Readonly<{
   baseOrigin: string;
-  token: string;
-  proofNonce: string;
-  signProof: (input: LoopbackProofInput) => Promise<string>;
   transport: (request: LoopbackTransportRequest) => Promise<Response>;
   idempotencyKey?: () => string;
   requestTimeoutMs?: number;
 }>;
+
+export type LoopbackTuntunClientOptions = CommonTuntunClientOptions &
+  Readonly<{
+    accessMode?: "loopback";
+    token: string;
+    proofNonce: string;
+    signProof: (input: LoopbackProofInput) => Promise<string>;
+    csrfToken?: never;
+  }>;
+
+export type LanHttpsTuntunClientOptions = CommonTuntunClientOptions &
+  Readonly<{
+    accessMode: "lan_https";
+    csrfToken: string;
+    token?: never;
+    proofNonce?: never;
+    signProof?: never;
+  }>;
+
+export type TuntunClientOptions = LoopbackTuntunClientOptions | LanHttpsTuntunClientOptions;
+
+type LoopbackAuthState = Readonly<{
+  mode: "loopback";
+  token: string;
+  proofNonce: string;
+  signProof: (input: LoopbackProofInput) => Promise<string>;
+}>;
+
+type LanHttpsAuthState = Readonly<{
+  mode: "lan_https";
+  csrfToken: string;
+}>;
+
+type OwnerAuthState = LanHttpsAuthState | LoopbackAuthState;
 
 type RequestDeadline = Readonly<{
   signal: AbortSignal;
@@ -829,6 +868,7 @@ type RuntimeRequestOptions = Readonly<{
   path?: unknown;
   query?: unknown;
   body?: unknown;
+  lastEventId?: unknown;
 }>;
 
 type MutationFirstResponse<T> =
@@ -854,28 +894,53 @@ export class TuntunHttpError extends Error {
   }
 }
 
+export function classifyOwnerBaseOrigin(value: string): OwnerClientAccessMode {
+  try {
+    requireLoopbackOrigin(value);
+    return "loopback";
+  } catch {
+    requireLanHttpsOrigin(value);
+    return "lan_https";
+  }
+}
+
 export class TuntunClient {
   readonly #baseOrigin: string;
   readonly #transport: (request: LoopbackTransportRequest) => Promise<Response>;
   readonly #idempotencyKey: () => string;
   readonly #requestTimeoutMs: number;
-  #signProof: ((input: LoopbackProofInput) => Promise<string>) | null;
-  #token: string | null;
-  #proofNonce: string | null;
+  #auth: OwnerAuthState | null;
   #generation = 0;
   #requestTail: Promise<void> = Promise.resolve();
 
   constructor(options: TuntunClientOptions) {
-    this.#baseOrigin = requireLoopbackOrigin(options.baseOrigin);
-    this.#token = requireOpaqueValue(options.token, "loopback token");
-    this.#proofNonce = requireOpaqueValue(options.proofNonce, "proof nonce");
-    if (typeof options.signProof !== "function" || typeof options.transport !== "function") {
-      throw new TypeError("loopback client dependencies must be callable");
+    const accessMode = options.accessMode ?? "loopback";
+    this.#baseOrigin =
+      accessMode === "lan_https"
+        ? requireLanHttpsOrigin(options.baseOrigin)
+        : requireLoopbackOrigin(options.baseOrigin);
+    if (typeof options.transport !== "function") {
+      throw new TypeError("owner client transport must be callable");
+    }
+    if (options.accessMode === "lan_https") {
+      this.#auth = {
+        mode: "lan_https",
+        csrfToken: requireOpaqueValue(options.csrfToken, "CSRF token"),
+      };
+    } else {
+      if (typeof options.signProof !== "function") {
+        throw new TypeError("loopback proof signer must be callable");
+      }
+      this.#auth = {
+        mode: "loopback",
+        proofNonce: requireOpaqueValue(options.proofNonce, "proof nonce"),
+        signProof: options.signProof,
+        token: requireOpaqueValue(options.token, "loopback token"),
+      };
     }
     if (options.idempotencyKey !== undefined && typeof options.idempotencyKey !== "function") {
       throw new TypeError("idempotency key factory must be callable");
     }
-    this.#signProof = options.signProof;
     this.#transport = options.transport;
     this.#idempotencyKey = options.idempotencyKey ?? (() => crypto.randomUUID());
     this.#requestTimeoutMs = requireRequestTimeoutMs(options.requestTimeoutMs);
@@ -891,7 +956,7 @@ export class TuntunClient {
   raw<P extends OwnerRawGetPath>(
     method: "GET",
     path: P,
-    options?: RequestOptions<OperationFor<P, "GET">>,
+    options?: RequestOptions<OperationFor<P, "GET">> & {lastEventId?: string},
   ): Promise<Response>;
   raw(
     method: OwnerApiMethod,
@@ -912,8 +977,12 @@ export class TuntunClient {
       throw new TuntunClientProtocolError("raw requests are bodyless");
     }
     const path = materializeOwnerApiPath(routeTemplate, runtimeOptions);
+    const lastEventId = runtimeOptions.lastEventId;
     return this.#sendParsed(method, path, undefined, {
       Accept: rawAcceptHeaderFor(routeTemplate),
+      ...(lastEventId === undefined
+        ? {}
+        : {"Last-Event-ID": requireSseEventId(lastEventId, "last event id")}),
     }, async (response, signal) => {
       await requireGeneratedSuccessResponse(response, signal, 200, "text/event-stream");
       return response;
@@ -930,6 +999,9 @@ export class TuntunClient {
     const runtimeOptions = requireRuntimeOptions(options);
     if (hasOwn(runtimeOptions, "body")) {
       throw new TuntunClientProtocolError("download requests are bodyless");
+    }
+    if (hasOwn(runtimeOptions, "lastEventId")) {
+      throw new TuntunClientProtocolError("SSE resume is only allowed for event streams");
     }
     const materializedPath = materializeOwnerApiPath(path, runtimeOptions);
     return this.#sendParsed("GET", materializedPath, undefined, {
@@ -966,6 +1038,9 @@ export class TuntunClient {
       if (hasOwn(runtimeOptions, "body")) {
         throw new TuntunClientProtocolError("read requests are bodyless GET");
       }
+      if (hasOwn(runtimeOptions, "lastEventId")) {
+        throw new TuntunClientProtocolError("SSE resume is only allowed for event streams");
+      }
       const path = materializeOwnerApiPath(routeTemplate, runtimeOptions);
       return this.#sendParsed(method, path, undefined, {}, async (response, signal) => {
         await requireGeneratedSuccessResponse(response, signal, 200, "application/json");
@@ -978,6 +1053,9 @@ export class TuntunClient {
       }
       if (!hasOwn(runtimeOptions, "body")) {
         throw new TuntunClientProtocolError("protocol POST requests require a body");
+      }
+      if (hasOwn(runtimeOptions, "lastEventId")) {
+        throw new TuntunClientProtocolError("SSE resume is only allowed for event streams");
       }
       const body = runtimeOptions.body;
       if (!isPlainObject(body)) {
@@ -1100,6 +1178,9 @@ export class TuntunClient {
       throw new TuntunClientProtocolError("mutation route does not use step-up");
     }
     const runtimeOptions = requireRuntimeOptions(options);
+    if (hasOwn(runtimeOptions, "lastEventId")) {
+      throw new TuntunClientProtocolError("SSE resume is only allowed for event streams");
+    }
     if (!hasOwn(runtimeOptions, "body")) {
       throw new TuntunClientProtocolError("mutation requests require a body");
     }
@@ -1185,9 +1266,7 @@ export class TuntunClient {
 
   clear(): void {
     this.#generation += 1;
-    this.#token = null;
-    this.#proofNonce = null;
-    this.#signProof = null;
+    this.#auth = null;
   }
 
   async #rawOnceWithinDeadline(
@@ -1198,33 +1277,37 @@ export class TuntunClient {
     additionalHeaders: Readonly<Record<string, string>>,
     signal: AbortSignal,
   ): Promise<Response> {
-    if (this.#token === null || this.#proofNonce === null || this.#signProof === null) {
-      throw new TuntunClientProtocolError("loopback session is cleared");
+    if (this.#auth === null) {
+      throw new TuntunClientProtocolError("owner session is cleared");
     }
     const generation = this.#generation;
-    const token = this.#token;
-    const priorNonce = this.#proofNonce;
-    const signProof = this.#signProof;
-    const proof = await signProof({
-      token,
-      proofNonce: priorNonce,
-      method,
-      url,
-      body: Uint8Array.from(bodyBytes),
-    });
-    if (generation !== this.#generation) {
-      throw new TuntunClientProtocolError("session was cleared during request");
-    }
-    if (
-      typeof proof !== "string" ||
-      !VISIBLE_ASCII.test(proof) ||
-      proof.length > 16_384
-    ) {
-      throw new TuntunClientProtocolError("proof signer returned an invalid envelope");
-    }
+    const auth = this.#auth;
     const headers = requireAdditionalHeaders(additionalHeaders);
-    headers.Authorization = `Tuntun ${token}`;
-    headers.DPoP = proof;
+    let priorNonce: string | null = null;
+    if (auth.mode === "loopback") {
+      priorNonce = auth.proofNonce;
+      const proof = await auth.signProof({
+        token: auth.token,
+        proofNonce: priorNonce,
+        method,
+        url,
+        body: Uint8Array.from(bodyBytes),
+      });
+      if (generation !== this.#generation) {
+        throw new TuntunClientProtocolError("session was cleared during request");
+      }
+      if (
+        typeof proof !== "string" ||
+        !VISIBLE_ASCII.test(proof) ||
+        proof.length > 16_384
+      ) {
+        throw new TuntunClientProtocolError("proof signer returned an invalid envelope");
+      }
+      headers.Authorization = `Tuntun ${auth.token}`;
+      headers.DPoP = proof;
+    } else {
+      headers["X-CSRF-Token"] = auth.csrfToken;
+    }
     if (!("Accept" in headers)) headers.Accept = "application/json";
     if (hasBody) headers["Content-Type"] = "application/json";
 
@@ -1236,7 +1319,7 @@ export class TuntunClient {
         headers,
         body: bodyBytes,
         signal,
-        credentials: "omit",
+        credentials: auth.mode === "lan_https" ? "include" : "omit",
         redirect: "error",
         cache: "no-store",
         referrerPolicy: "no-referrer",
@@ -1252,16 +1335,18 @@ export class TuntunClient {
     if (generation !== this.#generation) {
       throw new TuntunClientProtocolError("session was cleared during request");
     }
-    const nextNonce = response.headers.get("DPoP-Nonce");
-    if (
-      nextNonce === null ||
-      !OPAQUE_VALUE.test(nextNonce) ||
-      nextNonce === priorNonce
-    ) {
-      this.clear();
-      throw new TuntunClientProtocolError("server did not provide a fresh proof nonce");
+    if (auth.mode === "loopback") {
+      const nextNonce = response.headers.get("DPoP-Nonce");
+      if (
+        nextNonce === null ||
+        !OPAQUE_VALUE.test(nextNonce) ||
+        nextNonce === priorNonce
+      ) {
+        this.clear();
+        throw new TuntunClientProtocolError("server did not provide a fresh proof nonce");
+      }
+      this.#auth = {...auth, proofNonce: nextNonce};
     }
-    this.#proofNonce = nextNonce;
     return response;
   }
 }
@@ -1273,11 +1358,18 @@ export function browserLoopbackTransport(
   return (request) => browserLoopbackFetch(transportBaseOrigin, request);
 }
 
+export function browserLanHttpsTransport(
+  baseOrigin: string,
+): (request: LoopbackTransportRequest) => Promise<Response> {
+  const transportBaseOrigin = requireLanHttpsOrigin(baseOrigin);
+  return (request) => browserLanHttpsFetch(transportBaseOrigin, request);
+}
+
 async function browserLoopbackFetch(
   baseOrigin: string,
   request: LoopbackTransportRequest,
 ): Promise<Response> {
-  const {headers, url} = requireLoopbackTransportRequest(baseOrigin, request);
+  const {headers, url} = requireTransportRequest(baseOrigin, request, "loopback");
   const body = request.body.byteLength === 0 ? undefined : Uint8Array.from(request.body).buffer;
   return fetch(url, {
     method: request.method,
@@ -1291,9 +1383,30 @@ async function browserLoopbackFetch(
   });
 }
 
-function requireLoopbackTransportRequest(
+async function browserLanHttpsFetch(
   baseOrigin: string,
   request: LoopbackTransportRequest,
+): Promise<Response> {
+  const {headers, url} = requireTransportRequest(baseOrigin, request, "lan_https");
+  const body = request.body.byteLength === 0 ? undefined : Uint8Array.from(request.body).buffer;
+  return fetch(url, {
+    method: request.method,
+    headers,
+    body,
+    signal: request.signal,
+    credentials: "include",
+    redirect: "error",
+    cache: "no-store",
+    referrerPolicy: "no-referrer",
+  });
+}
+
+type TransportAuthMode = "lan_https" | "loopback";
+
+function requireTransportRequest(
+  baseOrigin: string,
+  request: LoopbackTransportRequest,
+  mode: TransportAuthMode,
 ): {
   headers: Readonly<Record<string, string>>;
   url: string;
@@ -1305,10 +1418,14 @@ function requireLoopbackTransportRequest(
     !(request.body instanceof Uint8Array) ||
     !isAbortSignal(request.signal)
   ) {
-    throw new TuntunClientProtocolError("transport request is invalid");
+      throw new TuntunClientProtocolError("transport request is invalid");
   }
   const url = requireLoopbackTransportUrl(baseOrigin, request.url);
-  const headers = requireTransportHeaders(request.headers, request.body.byteLength > 0);
+  const headers = requireTransportHeaders(request.headers, request.body.byteLength > 0, mode);
+  const expectedCredentials = mode === "lan_https" ? "include" : "omit";
+  if (request.credentials !== expectedCredentials) {
+    throw new TuntunClientProtocolError("transport credentials are invalid");
+  }
   if (request.method === "GET" && request.body.byteLength !== 0) {
     throw new TuntunClientProtocolError("GET transport body is forbidden");
   }
@@ -1341,12 +1458,14 @@ function requireLoopbackTransportUrl(baseOrigin: string, value: string): string 
 function requireTransportHeaders(
   value: Readonly<Record<string, string>>,
   hasBody: boolean,
+  mode: TransportAuthMode,
 ): Record<string, string> {
   if (!isPlainObject(value)) {
     throw new TuntunClientProtocolError("transport headers are invalid");
   }
   let hasAuthorization = false;
   let hasProof = false;
+  let hasCsrf = false;
   const headers: Record<string, string> = {};
   for (const [name, headerValue] of Object.entries(value)) {
     if (typeof headerValue !== "string") {
@@ -1369,10 +1488,15 @@ function requireTransportHeaders(
       headers[name] = headerValue;
       continue;
     }
+    if (name === "X-CSRF-Token") {
+      requireOpaqueValue(headerValue, "transport CSRF token");
+      hasCsrf = true;
+      headers[name] = headerValue;
+      continue;
+    }
     if (
       name === "Accept" &&
       (headerValue === "application/json" ||
-        headerValue === DOWNLOAD_ACCEPT_HEADER ||
         headerValue === "application/octet-stream" ||
         headerValue === "text/event-stream")
     ) {
@@ -1387,9 +1511,16 @@ function requireTransportHeaders(
       headers[name] = headerValue;
       continue;
     }
+    if (name === "Last-Event-ID") {
+      headers[name] = requireSseEventId(headerValue, "last event id");
+      continue;
+    }
     throw new TuntunClientProtocolError("transport header is forbidden");
   }
-  if (!hasAuthorization || !hasProof) {
+  if (mode === "loopback" && (!hasAuthorization || !hasProof || hasCsrf)) {
+    throw new TuntunClientProtocolError("transport authorization is missing");
+  }
+  if (mode === "lan_https" && (!hasCsrf || hasAuthorization || hasProof)) {
     throw new TuntunClientProtocolError("transport authorization is missing");
   }
   return headers;
@@ -1413,6 +1544,46 @@ function requireLoopbackOrigin(value: string): string {
     throw new TuntunClientProtocolError("loopback origin must be an exact local origin");
   }
   return parsed.origin;
+}
+
+function requireLanHttpsOrigin(value: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new TuntunClientProtocolError("LAN HTTPS origin is invalid");
+  }
+  if (
+    parsed.origin !== value ||
+    parsed.protocol !== "https:" ||
+    parsed.port === "" ||
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    !isPrivateLanHost(parsed.hostname)
+  ) {
+    throw new TuntunClientProtocolError(
+      "LAN HTTPS origin must be an approved private LAN origin",
+    );
+  }
+  return parsed.origin;
+}
+
+export function isPrivateLanHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/u);
+  if (ipv4 !== null) {
+    const octets = ipv4.slice(1).map(Number);
+    if (octets.some((octet) => !Number.isInteger(octet) || octet < 0 || octet > 255)) {
+      return false;
+    }
+    const [first, second] = octets;
+    return (
+      first === 10 ||
+      (first === 192 && second === 168) ||
+      (first === 172 && second >= 16 && second <= 31)
+    );
+  }
+  return false;
 }
 
 function requireOwnerApiUrl(baseOrigin: string, path: string): string {
@@ -1454,6 +1625,18 @@ function requireOpaqueValue(value: string, label: string): string {
 
 function requireUuid(value: string, label: string): string {
   if (typeof value !== "string" || !UUID_VALUE.test(value)) {
+    throw new TuntunClientProtocolError(`${label} is invalid`);
+  }
+  return value;
+}
+
+function requireSseEventId(value: unknown, label: string): string {
+  if (
+    typeof value !== "string" ||
+    value.length < 1 ||
+    value.length > 256 ||
+    !VISIBLE_ASCII.test(value)
+  ) {
     throw new TuntunClientProtocolError(`${label} is invalid`);
   }
   return value;
@@ -1535,7 +1718,7 @@ function requireRuntimeOptions(value: unknown): RuntimeRequestOptions {
   }
   const options: Record<string, unknown> = {};
   for (const [key, item] of Object.entries(value)) {
-    if (key !== "path" && key !== "query" && key !== "body") {
+    if (key !== "path" && key !== "query" && key !== "body" && key !== "lastEventId") {
       throw new TuntunClientProtocolError("request option is not generated");
     }
     options[key] = item;
@@ -1789,6 +1972,10 @@ function requireAdditionalHeaders(
         headerValue === "text/event-stream")
     ) {
       headers[name] = headerValue;
+      continue;
+    }
+    if (name === "Last-Event-ID") {
+      headers[name] = requireSseEventId(headerValue, "last event id");
       continue;
     }
     throw new TuntunClientProtocolError("caller-controlled header is forbidden");
@@ -2190,8 +2377,20 @@ async function readBoundedJson(response: Response, signal: AbortSignal): Promise
     throw new TuntunClientProtocolError("response is not valid UTF-8");
   }
   try {
-    return JSON.parse(text) as unknown;
-  } catch {
+    return parseCanonicalJson(text, {
+      maxBytes: MAX_RESPONSE_BYTES,
+      maxContainers: 4_096,
+      maxDepth: 64,
+      maxStructureTokens: 16_384,
+    });
+  } catch (error) {
+    if (error instanceof TuntunClientProtocolError) throw error;
+    if (error instanceof SyntaxError) {
+      throw new TuntunClientProtocolError("response JSON is invalid");
+    }
+    if (error instanceof Error) {
+      throw new TuntunClientProtocolError(error.message);
+    }
     throw new TuntunClientProtocolError("response JSON is invalid");
   }
 }

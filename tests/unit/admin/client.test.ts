@@ -108,13 +108,35 @@ function loopbackRequest(
 }
 
 function jsonResponse(status: number, value: unknown, nextNonce: string): Response {
-  return new Response(JSON.stringify(value), {
+  return new Response(canonicalJson(value), {
     status,
     headers: {
       "Content-Type": "application/json",
       "DPoP-Nonce": nextNonce,
     },
   });
+}
+
+function canonicalJson(value: unknown): string {
+  if (
+    value === null ||
+    typeof value === "boolean" ||
+    typeof value === "number" ||
+    typeof value === "string"
+  ) {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
+  }
+  if (typeof value === "object" && value !== null) {
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`)
+      .join(",")}}`;
+  }
+  throw new TypeError("test fixture must be JSON");
 }
 
 function noContentResponse(nextNonce: string): Response {
@@ -254,6 +276,51 @@ describe("TuntunClient", () => {
     ).toThrow("loopback token is invalid");
   });
 
+  it("admits only exact RFC1918 private unicast HTTPS origins for LAN mode", () => {
+    const validOrigins = [
+      "https://10.0.0.7:8443",
+      "https://172.16.0.1:8443",
+      "https://172.31.255.254:8443",
+      "https://192.168.1.25:8443",
+    ];
+    const invalidOrigins = [
+      "https://169.254.1.5:8443",
+      "https://127.0.0.1:8443",
+      "https://224.0.0.1:8443",
+      "https://192.0.0.1:8443",
+      "https://8.8.8.8:8443",
+      "https://tuntun.local:8443",
+      "https://tuntun.lan:8443",
+      "https://tuntun:8443",
+      "http://192.168.1.25:8443",
+      "https://192.168.1.25",
+    ];
+
+    for (const origin of validOrigins) {
+      expect(
+        () =>
+          new TuntunClient({
+            accessMode: "lan_https",
+            baseOrigin: origin,
+            csrfToken: "c".repeat(43),
+            transport: async () => jsonResponse(200, {}, secondNonce),
+          }),
+      ).not.toThrow();
+    }
+    for (const origin of invalidOrigins) {
+      expect(
+        () =>
+          new TuntunClient({
+            accessMode: "lan_https",
+            baseOrigin: origin,
+            csrfToken: "c".repeat(43),
+            transport: async () => jsonResponse(200, {}, secondNonce),
+          }),
+        origin,
+      ).toThrow("LAN HTTPS origin must be an approved private LAN origin");
+    }
+  });
+
   it("rejects HEAD because it is absent from the frozen owner route contract", () => {
     const calls: LoopbackTransportRequest[] = [];
     const proofs: LoopbackProofInput[] = [];
@@ -271,7 +338,7 @@ describe("TuntunClient", () => {
     const fetchMock = vi
       .spyOn(globalThis, "fetch")
       .mockResolvedValue(jsonResponse(200, {status: "ok"}, secondNonce));
-    const forgedRequest = loopbackRequest({
+    const forgedCredentialRequest = loopbackRequest({
       method: "GET",
       url: `${baseOrigin}/api/v1/overview`,
       headers: {
@@ -281,6 +348,26 @@ describe("TuntunClient", () => {
       },
       body: new Uint8Array(),
       credentials: "include",
+      redirect: "error",
+      cache: "no-store",
+      referrerPolicy: "no-referrer",
+    });
+
+    await expect(
+      browserLoopbackTransport(baseOrigin)(forgedCredentialRequest),
+    ).rejects.toThrow("transport credentials are invalid");
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    const forgedRequest = loopbackRequest({
+      method: "GET",
+      url: `${baseOrigin}/api/v1/overview`,
+      headers: {
+        Accept: "application/json",
+        Authorization: `Tuntun ${token}`,
+        DPoP: "proof.signature",
+      },
+      body: new Uint8Array(),
+      credentials: "omit",
       redirect: "follow",
       cache: "default",
       referrerPolicy: "unsafe-url",
