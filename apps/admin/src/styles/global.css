@@ -21,7 +21,6 @@
 }
 
 body {
-  min-width: 320px;
   margin: 0;
   overflow-x: hidden;
   background: var(--owner-surface);
@@ -53,6 +52,8 @@ a {
 .owner-console {
   display: grid;
   grid-template-columns: 280px minmax(0, 1fr);
+  width: 100%;
+  max-width: 100vw;
   min-height: 100vh;
   background: linear-gradient(
     90deg,
@@ -261,6 +262,8 @@ input:focus-visible {
 .global-shell-context {
   display: grid;
   gap: 14px;
+  width: 100%;
+  max-width: 100%;
   min-width: 0;
   padding: 16px;
   background: rgba(255, 255, 255, 0.76);
@@ -272,11 +275,16 @@ input:focus-visible {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .context-grid div {
   display: grid;
   gap: 4px;
+  width: 100%;
+  max-width: 100%;
   min-width: 0;
   padding: 10px;
   background: #fbfcfb;
@@ -290,6 +298,7 @@ input:focus-visible {
   font-weight: 800;
   color: var(--unknown-slate);
   text-transform: uppercase;
+  overflow-wrap: anywhere;
 }
 
 .context-grid strong {
@@ -301,10 +310,12 @@ input:focus-visible {
   flex-wrap: wrap;
   gap: 10px;
   align-items: end;
+  min-width: 0;
 }
 
 .global-shell-context button {
   min-height: 44px;
+  min-width: 0;
   padding: 0 14px;
   font-weight: 800;
   color: #fff;
@@ -312,6 +323,8 @@ input:focus-visible {
   background: var(--privacy-teal);
   border: 0;
   border-radius: 8px;
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 
 .context-search {
@@ -654,6 +667,7 @@ input:focus-visible {
 @media (width <= 1050px) {
   .owner-console {
     grid-template-columns: 1fr;
+    overflow-x: clip;
     background: var(--owner-surface);
   }
 
@@ -685,7 +699,17 @@ input:focus-visible {
 
   .owner-rail,
   .owner-workspace {
-    padding: 18px;
+    width: 100%;
+    max-width: 100vw;
+    padding: 12px;
+  }
+
+  .global-shell-context {
+    padding: 10px;
+  }
+
+  .context-grid div {
+    padding: 8px;
   }
 
   .language-control {
@@ -736,6 +760,19 @@ input:focus-visible {
 }
 
 @media (forced-colors: active) {
+  :root,
+  body,
+  .login-shell,
+  .owner-console {
+    color: CanvasText;
+    background: Canvas;
+  }
+
+  .login-shell *,
+  .owner-console * {
+    color: CanvasText;
+  }
+
   .brand-mark,
   .connection-status,
   .global-shell-context,
@@ -749,6 +786,53 @@ input:focus-visible {
     box-shadow: none;
   }
 
+  .context-grid div,
+  .home-grid article,
+  .family-layout article,
+  .private-row,
+  .system-list div,
+  .unavailable-state {
+    color: CanvasText;
+    background: Canvas;
+  }
+
+  .route-button {
+    color: LinkText;
+    background: Canvas;
+  }
+
+  .route-button[aria-current="page"] {
+    color: CanvasText;
+    background: Canvas;
+  }
+
+  .context-grid span,
+  .context-search span,
+  .eyebrow,
+  .family-layout p,
+  .home-grid p,
+  .language-control span,
+  .muted-copy,
+  .page-kicker,
+  .plane-fact dt,
+  .plane-fact dd,
+  .plane-fact p,
+  .plane-fact span,
+  .privacy-panel p,
+  .system-list span {
+    color: CanvasText;
+  }
+
+  .context-search input,
+  .form-strip input,
+  .language-control select,
+  .modal-panel input,
+  .pin-step-up input {
+    color: FieldText;
+    background: Field;
+    border: 1px solid FieldText;
+  }
+
   .login-panel button,
   .logout-button,
   .global-shell-context button,
@@ -760,6 +844,12 @@ input:focus-visible {
     color: ButtonText;
     background: ButtonFace;
     border: 1px solid ButtonText;
+  }
+
+  .state-pill {
+    color: Canvas;
+    background: CanvasText;
+    border: 1px solid CanvasText;
   }
 
   .route-button[aria-current="page"] {

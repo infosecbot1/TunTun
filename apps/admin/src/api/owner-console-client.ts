@@ -3,6 +3,7 @@ import {parseCanonicalJson, readBoundedJson} from "./bounded-json";
 import {
   browserLanHttpsTransport,
   browserLoopbackTransport,
+  classifyOwnerBaseOrigin,
   TuntunClient,
   TuntunClientProtocolError,
   type LoopbackProofInput,
@@ -73,6 +74,10 @@ export type StepUpGrantView = Schema<"tuntun_core.api.dtos.StepUpGrantView">;
 export type {StepUpRequired};
 export type PrivacyView =
   Schema<"tuntun_core.api.operational_dtos.PrivacyView">;
+export type OwnerConsoleCapabilitiesView =
+  Schema<"tuntun_core.api.owner_admin_dtos.OwnerConsoleCapabilitiesView">;
+export type OwnerSearchView =
+  Schema<"tuntun_core.api.owner_admin_dtos.OwnerSearchView">;
 
 export const adminReadPaths = {
   access: "/api/v1/access",
@@ -216,6 +221,7 @@ export type AdminMutationRequest =
 export type AdminApiClient = {
   activatePrivacyShield: () => Promise<PrivacyView>;
   authorityFreshMs: () => number;
+  capabilities: () => Promise<OwnerConsoleCapabilitiesView>;
   clearSession: () => void;
   completeStepUp: (
     required: StepUpRequired,
@@ -230,6 +236,7 @@ export type AdminApiClient = {
     stepUp: (required: StepUpRequired) => Promise<string>,
   ) => Promise<Result>;
   read: <Key extends AdminReadKey>(key: Key) => Promise<AdminReadViews[Key]>;
+  searchOwnerConsole: (query: string, limit?: number) => Promise<OwnerSearchView>;
   subscribeStatusEvents: (
     onEvent: (event: StatusEventView) => void,
     options?: {
@@ -259,6 +266,7 @@ export function createAdminApiClient(
 ): AdminApiClient {
   const fetchImpl = options.fetch ?? globalThis.fetch?.bind(globalThis);
   const baseOrigin = options.baseOrigin ?? currentLoopbackOrigin();
+  const baseOriginAccessMode = classifyOwnerBaseOrigin(baseOrigin);
   const authorityFreshMs = AUTHORITY_FRESH_MS;
   let proofKey: ProofKeyState | null = null;
   let client: TuntunClient | null =
@@ -330,7 +338,7 @@ export function createAdminApiClient(
       const response = await fetchImpl(ownerApiUrl(baseOrigin, path), {
         body: JSON.stringify(body),
         cache: "no-store",
-        credentials: isLanHttpsOrigin(baseOrigin) ? "include" : "omit",
+        credentials: baseOriginAccessMode === "lan_https" ? "include" : "omit",
         headers: {
           Accept: "application/json",
           "Content-Type": "application/json",
@@ -344,7 +352,7 @@ export function createAdminApiClient(
         throw new TuntunClientProtocolError("owner API request failed");
       }
       requireResponseMedia(response, "application/json");
-      return readBoundedJson(response, 262_144);
+      return readBoundedJson(response, 262_144, signal);
     });
   }
 
@@ -362,6 +370,13 @@ export function createAdminApiClient(
     },
     authorityFreshMs() {
       return authorityFreshMs;
+    },
+    async capabilities() {
+      const result = await requireClient().read("/api/v1/capabilities");
+      if (!isOwnerConsoleCapabilitiesView(result)) {
+        throw new TuntunClientProtocolError("capabilities response is invalid");
+      }
+      return result;
     },
     clearSession() {
       client?.clear();
@@ -485,6 +500,15 @@ export function createAdminApiClient(
     },
     read(key) {
       return readAdminView(requireClient(), key);
+    },
+    async searchOwnerConsole(query, limit = 8) {
+      const result = await requireClient().read("/api/v1/search", {
+        query: {limit, query},
+      });
+      if (!isOwnerSearchView(result)) {
+        throw new TuntunClientProtocolError("search response is invalid");
+      }
+      return result;
     },
     subscribeStatusEvents(onEvent, optionsForStream = {}) {
       const controller = new AbortController();
@@ -805,15 +829,6 @@ function currentLoopbackOrigin(): string {
   return origin;
 }
 
-function isLanHttpsOrigin(value: string): boolean {
-  try {
-    const parsed = new URL(value);
-    return parsed.origin === value && parsed.protocol === "https:" && parsed.port !== "";
-  } catch {
-    return false;
-  }
-}
-
 function ownerApiUrl(baseOrigin: string, path: string): string {
   const url = new URL(path, baseOrigin);
   if (
@@ -1009,6 +1024,7 @@ const privacyEffectIds = new Set([
   "p4.room_media_display",
   "p5.private_ai_desktop_robot",
   "p6.remote_plugin",
+  "shared_display_projection",
 ]);
 const privacyEffectStates = new Set([
   "acknowledged",
@@ -1022,6 +1038,142 @@ const privacyStates = new Set([
   "degraded_local_blocked",
   "failed_local_authority",
   "inactive",
+]);
+const consentHealthStates = new Set(["ok", "needs_attention", "unavailable"]);
+const approvalKinds = new Set([
+  "budget",
+  "identity_enrollment",
+  "memory",
+  "provider",
+  "sensitive_change",
+]);
+const approvalStates = new Set(["approved", "expired", "pending", "rejected"]);
+const approvalRisks = new Set(["critical", "high", "low", "medium"]);
+const approvalSensitivityBands = new Set([
+  "high",
+  "low",
+  "moderate",
+  "restricted",
+]);
+const storageImpactBands = new Set(["high", "low", "moderate", "none"]);
+const countImpactBands = new Set(["few", "many", "none", "single"]);
+const auditCategories = new Set([
+  "access",
+  "auth",
+  "backup",
+  "budget",
+  "consent",
+  "download",
+  "memory",
+  "privacy",
+  "profile",
+  "provider",
+  "system",
+]);
+const auditOutcomes = new Set([
+  "allowed",
+  "blocked",
+  "denied",
+  "executed",
+  "failed",
+  "redacted",
+]);
+const auditIntegrityStates = new Set([
+  "gap",
+  "tampered",
+  "unavailable",
+  "verified",
+]);
+const backupLifecycleStates = new Set([
+  "available",
+  "creating",
+  "expired",
+  "failed",
+  "restore_pending",
+  "restore_running",
+  "restored",
+  "verified",
+  "verifying",
+]);
+const backupIntegrityStates = new Set([
+  "failed",
+  "not_verified",
+  "unavailable",
+  "verified",
+]);
+const lifecycleSizeBands = new Set(["empty", "large", "medium", "small"]);
+const profileClasses = new Set(["adult", "guest", "k2", "n1", "owner"]);
+const providerNames = new Set(["openai", "qwen"]);
+const providerAvailabilities = new Set([
+  "disabled",
+  "enabled",
+  "pricing_required",
+  "review_required",
+  "unavailable",
+]);
+const providerReviewStates = new Set([
+  "current",
+  "drifted",
+  "missing",
+  "rejected",
+  "stale",
+]);
+const providerFreshnessStates = new Set([
+  "current",
+  "drifted",
+  "missing",
+  "stale",
+]);
+const providerPurposes = new Set([
+  "cloud_reasoning",
+  "cloud_stt",
+  "cloud_tts",
+]);
+const providerCategories = new Set(["llm", "stt", "tts"]);
+const memoryKinds = new Set([
+  "episodic",
+  "policy",
+  "preference",
+  "procedural",
+  "relational",
+  "semantic",
+  "working",
+]);
+const memoryStates = new Set([
+  "active",
+  "expired",
+  "pending_delete",
+  "suspended",
+]);
+const memorySensitivityBands = new Set(["high", "low", "personal"]);
+const memorySensitivityValues = new Set([
+  "household",
+  "personal",
+  "public",
+  "restricted",
+  "sensitive",
+]);
+const memoryAudienceValues = new Set([
+  "guardian_child",
+  "household_adults",
+  "household_all",
+  "subject_private",
+]);
+const memoryConsentStates = new Set(["blocked", "current", "review_due", "stale"]);
+const ownerSearchResultKinds = new Set(["device", "owner_record", "route"]);
+const ownerConsoleRouteIds = new Set([
+  "ai-budget",
+  "approvals",
+  "audit",
+  "backups",
+  "family",
+  "home",
+  "memory",
+  "people-identity",
+  "privacy",
+  "privacy-access",
+  "reachy-offline",
+  "system",
 ]);
 
 function validateAdminRead<Key extends AdminReadKey>(
@@ -1045,13 +1197,19 @@ function isValidAdminRead(key: AdminReadKey, value: unknown): boolean {
         typeof value.updated_at === "string"
       );
     case "approvals":
+      return isPagedItemsView(value, isApprovalSummaryView);
     case "audit":
+      return isPagedItemsView(value, isAuditEventSummaryView);
     case "backups":
+      return isPagedItemsView(value, isBackupSummaryView);
     case "memories":
+      return isPagedItemsView(value, isMemoryView);
     case "profiles":
-      return hasExactKeys(value, ["items", "next_cursor"]) &&
-        Array.isArray(value.items) &&
-        (value.next_cursor === null || typeof value.next_cursor === "string");
+      return (
+        hasExactKeys(value, ["next_cursor", "profiles"]) &&
+        isNullableString(value.next_cursor) &&
+        isArrayOf(value.profiles, isProfileSummaryView)
+      );
     case "budget":
       return (
         hasExactKeys(value, [
@@ -1114,7 +1272,8 @@ function isValidAdminRead(key: AdminReadKey, value: unknown): boolean {
     case "privacy":
       return isPrivacyView(value);
     case "providers":
-      return hasExactKeys(value, ["providers"]) && Array.isArray(value.providers);
+      return hasExactKeys(value, ["providers"]) &&
+        isArrayOf(value.providers, isProviderView);
     case "reachy":
       return (
         hasExactKeys(value, [
@@ -1142,6 +1301,502 @@ function hasExactKeys(
   return (
     actual.length === sortedExpected.length &&
     actual.every((key, index) => key === sortedExpected[index])
+  );
+}
+
+function isPagedItemsView(
+  value: Record<string, unknown>,
+  itemValidator: (item: unknown) => boolean,
+): boolean {
+  return (
+    hasExactKeys(value, ["items", "next_cursor"]) &&
+    isNullableString(value.next_cursor) &&
+    isArrayOf(value.items, itemValidator)
+  );
+}
+
+function isArrayOf(
+  value: unknown,
+  itemValidator: (item: unknown) => boolean,
+): boolean {
+  return Array.isArray(value) && value.length <= 100 && value.every(itemValidator);
+}
+
+function unknownArrayIncludes(value: unknown, item: string): boolean {
+  return Array.isArray(value) && value.includes(item);
+}
+
+function isNullableString(value: unknown): boolean {
+  return value === null || typeof value === "string";
+}
+
+function isString(value: unknown): value is string {
+  return typeof value === "string";
+}
+
+function enumHas(values: ReadonlySet<string>, value: unknown): boolean {
+  return typeof value === "string" && values.has(value);
+}
+
+function isStringArray(value: unknown): boolean {
+  return isArrayOf(value, isString);
+}
+
+function isApprovalSummaryView(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  return (
+    hasExactKeys(value, [
+      "approval_id",
+      "consent_health",
+      "count_impact",
+      "created_at",
+      "expires_at",
+      "kind",
+      "requires_step_up",
+      "reviewed_at",
+      "risk",
+      "sensitivity",
+      "state",
+      "storage_impact",
+      "summary",
+    ]) &&
+    isString(value.approval_id) &&
+    enumHas(approvalKinds, value.kind) &&
+    enumHas(approvalStates, value.state) &&
+    enumHas(approvalRisks, value.risk) &&
+    enumHas(approvalSensitivityBands, value.sensitivity) &&
+    isString(value.summary) &&
+    isString(value.created_at) &&
+    isNullableString(value.reviewed_at) &&
+    isNullableString(value.expires_at) &&
+    enumHas(storageImpactBands, value.storage_impact) &&
+    enumHas(countImpactBands, value.count_impact) &&
+    enumHas(consentHealthStates, value.consent_health) &&
+    typeof value.requires_step_up === "boolean"
+  );
+}
+
+function isAuditEventSummaryView(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  return (
+    hasExactKeys(value, [
+      "audit_handle",
+      "category",
+      "integrity_state",
+      "occurred_at",
+      "outcome",
+      "public_hash_hex",
+      "reason_code",
+    ]) &&
+    isString(value.audit_handle) &&
+    isString(value.occurred_at) &&
+    enumHas(auditCategories, value.category) &&
+    enumHas(auditOutcomes, value.outcome) &&
+    isString(value.reason_code) &&
+    enumHas(auditIntegrityStates, value.integrity_state) &&
+    isString(value.public_hash_hex)
+  );
+}
+
+function isBackupSummaryView(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  return (
+    hasExactKeys(value, [
+      "backup_handle",
+      "chunk_count_band",
+      "completed_at",
+      "confirmation_label",
+      "created_at",
+      "expires_at",
+      "integrity_state",
+      "manifest_hash_hex",
+      "size_band",
+      "state",
+    ]) &&
+    isString(value.backup_handle) &&
+    isString(value.confirmation_label) &&
+    enumHas(backupLifecycleStates, value.state) &&
+    isString(value.created_at) &&
+    isNullableString(value.completed_at) &&
+    isNullableString(value.expires_at) &&
+    enumHas(lifecycleSizeBands, value.size_band) &&
+    enumHas(countImpactBands, value.chunk_count_band) &&
+    enumHas(backupIntegrityStates, value.integrity_state) &&
+    isNullableString(value.manifest_hash_hex)
+  );
+}
+
+function isProfileSummaryView(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  return (
+    hasExactKeys(value, [
+      "active",
+      "consent_health",
+      "display_label",
+      "profile_class",
+      "profile_id",
+      "updated_at",
+    ]) &&
+    isString(value.profile_id) &&
+    enumHas(profileClasses, value.profile_class) &&
+    isString(value.display_label) &&
+    typeof value.active === "boolean" &&
+    enumHas(consentHealthStates, value.consent_health) &&
+    isString(value.updated_at)
+  );
+}
+
+function isProviderView(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  return (
+    hasExactKeys(value, [
+      "availability",
+      "enabled",
+      "hard_limit",
+      "pricing",
+      "provider",
+      "review",
+      "routes",
+      "updated_at",
+    ]) &&
+    enumHas(providerNames, value.provider) &&
+    typeof value.enabled === "boolean" &&
+    enumHas(providerAvailabilities, value.availability) &&
+    isProviderReviewStatusView(value.review) &&
+    isProviderPricingStatusView(value.pricing) &&
+    (value.hard_limit === null || isProviderHardLimitView(value.hard_limit)) &&
+    isArrayOf(value.routes, isProviderRouteView) &&
+    isString(value.updated_at)
+  );
+}
+
+function isProviderReviewStatusView(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  return (
+    hasExactKeys(value, [
+      "accepted",
+      "dashboard_sha256",
+      "expires_at",
+      "reviewed_at",
+      "source_sha256",
+      "state",
+    ]) &&
+    enumHas(providerReviewStates, value.state) &&
+    typeof value.accepted === "boolean" &&
+    isNullableString(value.reviewed_at) &&
+    isNullableString(value.expires_at) &&
+    isNullableString(value.source_sha256) &&
+    isNullableString(value.dashboard_sha256)
+  );
+}
+
+function isProviderPricingStatusView(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  return (
+    hasExactKeys(value, [
+      "effective_at",
+      "expires_at",
+      "fx_source_sha256",
+      "fx_version",
+      "price_source_sha256",
+      "pricing_version",
+      "state",
+    ]) &&
+    enumHas(providerFreshnessStates, value.state) &&
+    isNullableString(value.pricing_version) &&
+    isNullableString(value.fx_version) &&
+    isNullableString(value.effective_at) &&
+    isNullableString(value.expires_at) &&
+    isNullableString(value.price_source_sha256) &&
+    isNullableString(value.fx_source_sha256)
+  );
+}
+
+function isProviderHardLimitView(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  return (
+    hasExactKeys(value, [
+      "currency",
+      "enforcement_status",
+      "interval",
+      "project_identity_state",
+      "runtime_admin_key_present",
+      "runtime_credential_kind",
+      "threshold_micros_usd",
+    ]) &&
+    Number.isSafeInteger(value.threshold_micros_usd) &&
+    value.currency === "USD" &&
+    value.interval === "provider_month" &&
+    value.enforcement_status === "enforcing" &&
+    value.runtime_credential_kind === "project_service_account" &&
+    value.runtime_admin_key_present === false &&
+    value.project_identity_state === "bound"
+  );
+}
+
+function isProviderRouteView(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  return (
+    hasExactKeys(value, [
+      "availability",
+      "category",
+      "configured_model",
+      "pricing_state",
+      "purpose",
+      "review_state",
+    ]) &&
+    enumHas(providerPurposes, value.purpose) &&
+    enumHas(providerCategories, value.category) &&
+    isString(value.configured_model) &&
+    enumHas(providerAvailabilities, value.availability) &&
+    enumHas(providerReviewStates, value.review_state) &&
+    enumHas(providerFreshnessStates, value.pricing_state)
+  );
+}
+
+function isMemoryView(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  if (value.projection_kind === "opaque_admin") return isOpaqueMemoryView(value);
+  if (value.projection_kind === "authorized_body") return isMemoryBodyView(value);
+  return false;
+}
+
+function hasCommonMemoryKeys(value: Record<string, unknown>): boolean {
+  return (
+    isString(value.memory_handle) &&
+    enumHas(memoryKinds, value.kind) &&
+    enumHas(memoryStates, value.state) &&
+    isString(value.created_at) &&
+    isNullableString(value.review_at) &&
+    isNullableString(value.expires_at) &&
+    isMemoryStorageImpactView(value.storage_impact) &&
+    isMemoryCountImpactView(value.count_impact) &&
+    isMemoryConsentHealthView(value.consent_health)
+  );
+}
+
+function isOpaqueMemoryView(value: Record<string, unknown>): boolean {
+  return (
+    hasExactKeys(value, [
+      "consent_health",
+      "count_impact",
+      "created_at",
+      "expires_at",
+      "kind",
+      "memory_handle",
+      "projection_kind",
+      "review_at",
+      "sensitivity_band",
+      "state",
+      "storage_impact",
+    ]) &&
+    hasCommonMemoryKeys(value) &&
+    enumHas(memorySensitivityBands, value.sensitivity_band)
+  );
+}
+
+function isMemoryBodyView(value: Record<string, unknown>): boolean {
+  return (
+    hasExactKeys(value, [
+      "audience",
+      "consent_health",
+      "content",
+      "count_impact",
+      "created_at",
+      "expires_at",
+      "kind",
+      "memory_handle",
+      "projection_kind",
+      "review_at",
+      "sensitivity",
+      "state",
+      "storage_impact",
+    ]) &&
+    hasCommonMemoryKeys(value) &&
+    enumHas(memoryAudienceValues, value.audience) &&
+    enumHas(memorySensitivityValues, value.sensitivity) &&
+    isMemoryContentView(value.content)
+  );
+}
+
+function isMemoryStorageImpactView(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  return (
+    hasExactKeys(value, ["pending_erasure", "storage_band"]) &&
+    typeof value.pending_erasure === "boolean" &&
+    enumHas(storageImpactBands, value.storage_band)
+  );
+}
+
+function isMemoryCountImpactView(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  return (
+    hasExactKeys(value, ["pending_lifecycle_actions", "related_count_band"]) &&
+    Number.isSafeInteger(value.pending_lifecycle_actions) &&
+    enumHas(countImpactBands, value.related_count_band)
+  );
+}
+
+function isMemoryConsentHealthView(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  return (
+    hasExactKeys(value, ["next_review_at", "state"]) &&
+    enumHas(memoryConsentStates, value.state) &&
+    isNullableString(value.next_review_at)
+  );
+}
+
+function isMemoryContentView(value: unknown): boolean {
+  if (!isRecord(value) || typeof value.kind !== "string") return false;
+  switch (value.kind) {
+    case "working":
+      return (
+        hasExactKeys(value, ["kind", "state_summary", "unresolved_intents"]) &&
+        isString(value.state_summary) &&
+        isStringArray(value.unresolved_intents)
+      );
+    case "episodic":
+      return (
+        hasExactKeys(value, [
+          "event_summary",
+          "kind",
+          "occurred_at",
+          "participant_handles",
+        ]) &&
+        isString(value.event_summary) &&
+        isString(value.occurred_at) &&
+        isStringArray(value.participant_handles)
+      );
+    case "semantic":
+      return (
+        hasExactKeys(value, ["kind", "object", "predicate", "subject"]) &&
+        isString(value.subject) &&
+        isString(value.predicate) &&
+        isString(value.object)
+      );
+    case "preference":
+      return (
+        hasExactKeys(value, ["category", "key", "kind", "strength_micros", "value"]) &&
+        isString(value.category) &&
+        isString(value.key) &&
+        isString(value.value) &&
+        Number.isSafeInteger(value.strength_micros)
+      );
+    case "procedural":
+      return (
+        hasExactKeys(value, ["kind", "name", "steps", "tool_label"]) &&
+        isString(value.name) &&
+        isStringArray(value.steps) &&
+        isNullableString(value.tool_label)
+      );
+    case "relational":
+      return (
+        hasExactKeys(value, [
+          "kind",
+          "note",
+          "object_profile_handle",
+          "relation",
+          "subject_profile_handle",
+        ]) &&
+        isString(value.subject_profile_handle) &&
+        isString(value.relation) &&
+        isString(value.object_profile_handle) &&
+        isNullableString(value.note)
+      );
+    case "policy":
+      return (
+        hasExactKeys(value, ["key", "kind", "value"]) &&
+        isString(value.key) &&
+        (isString(value.value) ||
+          typeof value.value === "boolean" ||
+          Number.isSafeInteger(value.value))
+      );
+    default:
+      return false;
+  }
+}
+
+function isOwnerConsoleCapabilitiesView(
+  value: unknown,
+): value is OwnerConsoleCapabilitiesView {
+  if (!isRecord(value)) return false;
+  const readPaths = value.read_paths;
+  const mutationPaths = value.mutation_paths;
+  const eventStreamPaths = value.event_stream_paths;
+  return (
+    hasExactKeys(value, [
+      "access_mode",
+      "event_stream_paths",
+      "feature_manifest_available",
+      "generated_at",
+      "lan_https_available",
+      "mutation_paths",
+      "owner_search_available",
+      "read_paths",
+    ]) &&
+    (value.access_mode === "loopback" || value.access_mode === "lan_https") &&
+    isArrayOf(readPaths, isOwnerApiSurfacePath) &&
+    isArrayOf(mutationPaths, isOwnerApiSurfacePath) &&
+    isArrayOf(eventStreamPaths, isOwnerApiSurfacePath) &&
+    typeof value.lan_https_available === "boolean" &&
+    typeof value.owner_search_available === "boolean" &&
+    typeof value.feature_manifest_available === "boolean" &&
+    typeof value.generated_at === "string" &&
+    value.owner_search_available ===
+      unknownArrayIncludes(readPaths, "/api/v1/search") &&
+    (!value.lan_https_available ||
+      unknownArrayIncludes(mutationPaths, "/api/v1/access")) &&
+    (!value.feature_manifest_available ||
+      unknownArrayIncludes(readPaths, "/api/v1/feature-manifest"))
+  );
+}
+
+function isOwnerSearchView(value: unknown): value is OwnerSearchView {
+  if (!isRecord(value)) return false;
+  return (
+    hasExactKeys(value, ["query", "results", "truncated"]) &&
+    isOwnerSearchQuery(value.query) &&
+    isArrayOf(value.results, isOwnerSearchResultView) &&
+    typeof value.truncated === "boolean"
+  );
+}
+
+function isOwnerSearchResultView(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  return (
+    hasExactKeys(value, [
+      "description",
+      "kind",
+      "label",
+      "result_id",
+      "target_route",
+    ]) &&
+    isString(value.result_id) &&
+    value.result_id.length >= 8 &&
+    value.result_id.length <= 128 &&
+    /^[A-Za-z0-9_.:-]+$/u.test(value.result_id) &&
+    enumHas(ownerSearchResultKinds, value.kind) &&
+    isString(value.label) &&
+    enumHas(ownerConsoleRouteIds, value.target_route) &&
+    isNullableString(value.description)
+  );
+}
+
+function isOwnerSearchQuery(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length >= 1 &&
+    value.length <= 64 &&
+    !hasControlCharacter(value)
+  );
+}
+
+function isOwnerApiSurfacePath(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length >= 7 &&
+    value.length <= 128 &&
+    /^\/api\/v1(?:\/[A-Za-z0-9{}_-]+)+$/u.test(value)
   );
 }
 

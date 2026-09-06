@@ -45,6 +45,9 @@ from tuntun_core.api.owner_admin_dtos import (
     ApprovalListView,
     ApprovalSummaryView,
     BudgetView,
+    OwnerSearchFilter,
+    OwnerSearchView,
+    OwnerSearchResultView,
     ProviderListView,
 )
 from tuntun_core.api.owner_app import OwnerApiApplication, OwnerAppDependencies, create_owner_app
@@ -60,6 +63,7 @@ from tuntun_core.api.owner_reads import (
     OfflineCapabilityReader,
     OverviewReader,
     OwnerReadPorts,
+    OwnerSearchReader,
     PrivacyReader,
     ProviderListReader,
     ReachyReader,
@@ -82,6 +86,7 @@ type _ReadOverride = (
     | OfflineCapabilityReader
     | PrivacyReader
     | AccessConfigReader
+    | OwnerSearchReader
 )
 
 _NOW = datetime(2026, 9, 5, 12, 0, tzinfo=UTC)
@@ -388,6 +393,27 @@ class _Reads:
         self.arguments["approvals"] = filters
         return ApprovalListView(items=(), next_cursor=None)
 
+    async def search(
+        self,
+        context: OwnerRequestContext,
+        filters: OwnerSearchFilter,
+    ) -> OwnerSearchView:
+        self._record("search", context)
+        self.arguments["search"] = filters
+        return OwnerSearchView(
+            query=filters.query,
+            results=(
+                OwnerSearchResultView(
+                    result_id="owner_record:profile:adult",
+                    kind="owner_record",
+                    label="Adult profile",
+                    target_route="people-identity",
+                    description="Profile record",
+                ),
+            ),
+            truncated=False,
+        )
+
     async def audit(
         self,
         context: OwnerRequestContext,
@@ -416,6 +442,7 @@ def _read_ports(reads: _Reads) -> OwnerReadPorts:
         profile_list_reader=reads.profiles,
         memory_list_reader=reads.memories,
         approval_list_reader=reads.approvals,
+        owner_search_reader=reads.search,
         audit_list_reader=reads.audit,
     )
 
@@ -447,6 +474,9 @@ def _read_ports_with_override(
         profile_list_reader=reads.profiles,
         memory_list_reader=reads.memories,
         approval_list_reader=reads.approvals,
+        owner_search_reader=cast(OwnerSearchReader, reader)
+        if name == "search"
+        else reads.search,
         audit_list_reader=reads.audit,
     )
 
@@ -773,6 +803,38 @@ async def test_owner_filtered_reads_delegate_exact_canonical_filter(
     assert response.status_code == 200
     assert type(reads.arguments[name]) is type(expected)
     assert reads.arguments[name] == expected
+
+
+@pytest.mark.asyncio
+async def test_owner_app_exposes_fail_closed_capabilities_and_delegates_server_search() -> None:
+    app, _login, _sessions, reads = _app()
+
+    capabilities_response = await _request(
+        app,
+        "GET",
+        "/api/v1/capabilities",
+        headers=_owner_headers(),
+    )
+    search_response = await _request(
+        app,
+        "GET",
+        "/api/v1/search?query=Adult&limit=2",
+        headers=_owner_headers(),
+    )
+
+    assert capabilities_response.status_code == 200
+    capabilities = capabilities_response.json()
+    assert capabilities["access_mode"] == "loopback"
+    assert "/api/v1/search" in capabilities["read_paths"]
+    assert capabilities["mutation_paths"] == []
+    assert capabilities["event_stream_paths"] == []
+    assert capabilities["lan_https_available"] is False
+    assert capabilities["owner_search_available"] is True
+    assert capabilities["feature_manifest_available"] is False
+    assert search_response.status_code == 200
+    assert search_response.json()["results"][0]["kind"] == "owner_record"
+    assert reads.arguments["search"].query == "Adult"
+    assert reads.arguments["search"].limit == 2
 
 
 @pytest.mark.asyncio
@@ -1531,6 +1593,7 @@ async def test_owner_read_route_subclass_result_fails_closed_without_detail_leak
             memory_list_reader=reads.memories,
             approval_list_reader=reads.approvals,
             audit_list_reader=reads.audit,
+            owner_search_reader=reads.search,
         )
     )
 
@@ -1577,6 +1640,7 @@ def test_owner_app_schema_identity_and_protected_read_inventory_are_exact() -> N
         "/api/v1/memories",
         "/api/v1/approvals",
         "/api/v1/audit",
+        "/api/v1/capabilities",
         "/api/v1/credentials/passkeys",
         "/api/v1/identity/enrollments/{enrollment_id}",
         "/api/v1/memories/{memory_id}",
@@ -1587,4 +1651,5 @@ def test_owner_app_schema_identity_and_protected_read_inventory_are_exact() -> N
         "/api/v1/profiles/{profile_id}/consents",
         "/api/v1/providers",
         "/api/v1/reachy",
+        "/api/v1/search",
     }

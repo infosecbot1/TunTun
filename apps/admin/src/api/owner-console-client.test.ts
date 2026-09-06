@@ -215,6 +215,42 @@ describe("owner console browser client", () => {
     expect(sessionStorage.length).toBe(0);
   });
 
+  it("cancels public login JSON before buffering beyond the byte cap", async () => {
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      value: new URL("http://127.0.0.1:4173/"),
+    });
+    const encoder = new TextEncoder();
+    let wasCancelled = false;
+    let pulls = 0;
+    const oversizedBody = new ReadableStream<Uint8Array>({
+      cancel() {
+        wasCancelled = true;
+      },
+      pull(controller) {
+        pulls += 1;
+        controller.enqueue(encoder.encode("x".repeat(4096)));
+        if (pulls > 70) controller.close();
+      },
+    });
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(oversizedBody, {
+        status: 200,
+        headers: {"Content-Type": "application/json"},
+      }),
+    );
+    const client = createAdminApiClient({
+      baseOrigin: "http://127.0.0.1:4173",
+      signProof: async () => "proof.signature",
+    });
+
+    await expect(client.loginWithPasskey()).rejects.toThrow(
+      "browser JSON size invalid",
+    );
+    expect(wasCancelled).toBe(true);
+    expect(pulls).toBeLessThan(70);
+  });
+
   it("posts generated PIN step-up proof to the prepared mutation PIN route", async () => {
     Object.defineProperty(window, "location", {
       configurable: true,
@@ -412,6 +448,174 @@ describe("owner console browser client", () => {
     );
     await expect(client.read("overview")).rejects.toThrow(
       "overview response is invalid",
+    );
+  });
+
+  it("accepts the generated profile list DTO shape instead of a generic item list", async () => {
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      value: new URL("http://127.0.0.1:4173/"),
+    });
+    const profileList = {
+      next_cursor: null,
+      profiles: [
+        {
+          active: true,
+          consent_health: "ok",
+          display_label: "Adult subject A",
+          profile_class: "adult",
+          profile_id: "018f6d41-7b0d-7bb7-8c2a-64e7cbf2588f",
+          updated_at: "2026-08-27T09:00:00Z",
+        },
+      ],
+    };
+    const fetchImpl: FetchLike = vi.fn(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/profiles")) {
+        return jsonResponse(200, profileList, secondNonce);
+      }
+      throw new Error(`unexpected URL ${url}`);
+    });
+    vi.spyOn(globalThis, "fetch").mockImplementation(fetchImpl);
+    const client = createAdminApiClient({
+      baseOrigin: "http://127.0.0.1:4173",
+      initialSession: session(),
+      signProof: async () => "proof.signature",
+    });
+
+    await expect(client.read("profiles")).resolves.toEqual(profileList);
+  });
+
+  it("reads authoritative owner console capabilities from the generated route", async () => {
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      value: new URL("http://127.0.0.1:4173/"),
+    });
+    const capabilities = {
+      access_mode: "loopback",
+      event_stream_paths: [],
+      feature_manifest_available: false,
+      generated_at: "2026-08-27T09:00:00Z",
+      lan_https_available: false,
+      mutation_paths: [],
+      owner_search_available: true,
+      read_paths: ["/api/v1/capabilities", "/api/v1/overview", "/api/v1/search"],
+    };
+    const fetchImpl: FetchLike = vi.fn(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/capabilities")) {
+        return jsonResponse(200, capabilities, secondNonce);
+      }
+      throw new Error(`unexpected URL ${url}`);
+    });
+    vi.spyOn(globalThis, "fetch").mockImplementation(fetchImpl);
+    const client = createAdminApiClient({
+      baseOrigin: "http://127.0.0.1:4173",
+      initialSession: session(),
+      signProof: async () => "proof.signature",
+    });
+
+    await expect(client.capabilities()).resolves.toEqual(capabilities);
+  });
+
+  it("searches owner records and devices through the bounded server route", async () => {
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      value: new URL("http://127.0.0.1:4173/"),
+    });
+    const calls: Array<Readonly<{url: string; init: RequestInit | undefined}>> = [];
+    const search = {
+      query: "Adult",
+      results: [
+        {
+          description: "Profile record",
+          kind: "owner_record",
+          label: "Adult profile",
+          result_id: "owner_record:profile:adult",
+          target_route: "people-identity",
+        },
+        {
+          description: "Recorder status",
+          kind: "device",
+          label: "Front camera",
+          result_id: "device:camera:front",
+          target_route: "privacy-access",
+        },
+      ],
+      truncated: false,
+    };
+    const fetchImpl: FetchLike = vi.fn(async (input, init) => {
+      const url = String(input);
+      calls.push({url, init});
+      if (url.endsWith("/api/v1/search?limit=2&query=Adult")) {
+        return jsonResponse(200, search, secondNonce);
+      }
+      throw new Error(`unexpected URL ${url}`);
+    });
+    vi.spyOn(globalThis, "fetch").mockImplementation(fetchImpl);
+    const client = createAdminApiClient({
+      baseOrigin: "http://127.0.0.1:4173",
+      initialSession: session(),
+      signProof: async () => "proof.signature",
+    });
+
+    await expect(client.searchOwnerConsole("Adult", 2)).resolves.toEqual(search);
+    expect(new Headers(calls[0].init?.headers).get("Authorization")).toBe(
+      `Tuntun ${token}`,
+    );
+  });
+
+  it("rejects malformed nested generated list DTO items before projection", async () => {
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      value: new URL("http://127.0.0.1:4173/"),
+    });
+    const fetchImpl: FetchLike = vi
+      .fn()
+      .mockResolvedValueOnce(
+        jsonResponse(
+          200,
+          {
+            items: [
+              {
+                approval_id: "appr_unit_test_00001",
+                kind: "memory",
+                state: "pending",
+              },
+            ],
+            next_cursor: null,
+          },
+          secondNonce,
+        ),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse(
+          200,
+          {
+            providers: [
+              {
+                availability: "enabled",
+                enabled: true,
+                provider: "openai",
+                updated_at: "2026-08-27T09:00:00Z",
+              },
+            ],
+          },
+          thirdNonce,
+        ),
+      );
+    vi.spyOn(globalThis, "fetch").mockImplementation(fetchImpl);
+    const client = createAdminApiClient({
+      baseOrigin: "http://127.0.0.1:4173",
+      initialSession: session(),
+      signProof: async () => "proof.signature",
+    });
+
+    await expect(client.read("approvals")).rejects.toThrow(
+      "approvals response is invalid",
+    );
+    await expect(client.read("providers")).rejects.toThrow(
+      "providers response is invalid",
     );
   });
 

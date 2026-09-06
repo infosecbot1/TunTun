@@ -276,6 +276,51 @@ describe("TuntunClient", () => {
     ).toThrow("loopback token is invalid");
   });
 
+  it("admits only exact RFC1918 private unicast HTTPS origins for LAN mode", () => {
+    const validOrigins = [
+      "https://10.0.0.7:8443",
+      "https://172.16.0.1:8443",
+      "https://172.31.255.254:8443",
+      "https://192.168.1.25:8443",
+    ];
+    const invalidOrigins = [
+      "https://169.254.1.5:8443",
+      "https://127.0.0.1:8443",
+      "https://224.0.0.1:8443",
+      "https://192.0.0.1:8443",
+      "https://8.8.8.8:8443",
+      "https://tuntun.local:8443",
+      "https://tuntun.lan:8443",
+      "https://tuntun:8443",
+      "http://192.168.1.25:8443",
+      "https://192.168.1.25",
+    ];
+
+    for (const origin of validOrigins) {
+      expect(
+        () =>
+          new TuntunClient({
+            accessMode: "lan_https",
+            baseOrigin: origin,
+            csrfToken: "c".repeat(43),
+            transport: async () => jsonResponse(200, {}, secondNonce),
+          }),
+      ).not.toThrow();
+    }
+    for (const origin of invalidOrigins) {
+      expect(
+        () =>
+          new TuntunClient({
+            accessMode: "lan_https",
+            baseOrigin: origin,
+            csrfToken: "c".repeat(43),
+            transport: async () => jsonResponse(200, {}, secondNonce),
+          }),
+        origin,
+      ).toThrow("LAN HTTPS origin must be an approved private LAN origin");
+    }
+  });
+
   it("rejects HEAD because it is absent from the frozen owner route contract", () => {
     const calls: LoopbackTransportRequest[] = [];
     const proofs: LoopbackProofInput[] = [];

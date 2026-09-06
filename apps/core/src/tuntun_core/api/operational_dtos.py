@@ -43,6 +43,7 @@ type PrivacyEffectId = Literal[
     "p4.room_media_display",
     "p5.private_ai_desktop_robot",
     "p6.remote_plugin",
+    "shared_display_projection",
 ]
 type PrivacyEffectState = Literal[
     "authority_revoked",
@@ -209,7 +210,7 @@ class PrivacyView(OperationalRouteModel):
     ] = ()
     privacy_effects: Annotated[
         tuple[PrivacyEffectStatusView, ...],
-        Field(max_length=6),
+        Field(max_length=7),
     ] = ()
     updated_at: AwareDatetime
 

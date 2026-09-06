@@ -702,6 +702,47 @@ def test_privacy_view_requires_independent_effect_statuses() -> None:
             operational_dtos.PrivacyView.model_validate(invalid)
 
 
+def test_privacy_view_accepts_every_spec_registered_independent_effect_status() -> None:
+    operational_dtos = _operational_dtos()
+    now = datetime(2026, 8, 27, 12, 0, tzinfo=UTC)
+    effect_ids = (
+        "p1.conversation_capture",
+        "p2.tuntun_home_dispatch",
+        "p3.camera_outcomes",
+        "p4.room_media_display",
+        "p5.private_ai_desktop_robot",
+        "p6.remote_plugin",
+        "shared_display_projection",
+    )
+    effects = tuple(
+        {
+            "effect_id": effect_id,
+            "privacy_generation": 42,
+            "state": "physically_verified",
+            "authority_revoked_at": now,
+            "stop_requested_at": now,
+            "acknowledged_at": now,
+            "physically_verified_at": now,
+            "deadline_at": now,
+            "controller": "privacy_controller",
+            "reason_code": "privacy_shield",
+            "safe_message_id": f"privacy.effect.{effect_id}",
+        }
+        for effect_id in effect_ids
+    )
+
+    view = operational_dtos.PrivacyView(
+        state="active",
+        local_authority_closed=True,
+        edge_acknowledged=True,
+        missing_acknowledgements=(),
+        privacy_effects=effects,
+        updated_at=now,
+    )
+
+    assert tuple(effect.effect_id for effect in view.privacy_effects) == effect_ids
+
+
 def test_access_config_is_loopback_by_default_and_lan_patch_cannot_express_public_networks() -> (
     None
 ):

@@ -29,6 +29,7 @@ export type LogoutProtocolPath = typeof LOGOUT_PROTOCOL_PATH;
 const STEP_UP_PROTOCOL_PATH_SET: ReadonlySet<string> = new Set(STEP_UP_PROTOCOL_PATHS);
 
 const OWNER_JSON_GET_PATHS = [
+  "/api/v1/capabilities",
   "/api/v1/credentials/passkeys",
   "/api/v1/overview",
   "/api/v1/profiles",
@@ -46,6 +47,7 @@ const OWNER_JSON_GET_PATHS = [
   "/api/v1/access",
   "/api/v1/audit",
   "/api/v1/backups",
+  "/api/v1/search",
 ] as const satisfies ReadonlyArray<OwnerJsonReadPath>;
 
 const OWNER_RAW_GET_PATHS = [
@@ -202,6 +204,10 @@ const OWNER_READ_QUERY_PARAMETERS = {
     occurred_after: {kind: "date_time"},
     occurred_before: {kind: "date_time"},
     outcomes: {kind: "list", maximumItems: 6, itemMaximumLength: 64},
+  },
+  "/api/v1/search": {
+    limit: {kind: "limit", minimum: 1, maximum: 20},
+    query: {kind: "token", maximumLength: 64},
   },
 } as const satisfies Partial<Record<OwnerJsonReadPath, QueryParameterSpec>>;
 
@@ -881,6 +887,16 @@ export class TuntunHttpError extends Error {
   }
 }
 
+export function classifyOwnerBaseOrigin(value: string): OwnerClientAccessMode {
+  try {
+    requireLoopbackOrigin(value);
+    return "loopback";
+  } catch {
+    requireLanHttpsOrigin(value);
+    return "lan_https";
+  }
+}
+
 export class TuntunClient {
   readonly #baseOrigin: string;
   readonly #transport: (request: LoopbackTransportRequest) => Promise<Response>;
@@ -1557,19 +1573,10 @@ function isPrivateLanHost(hostname: string): boolean {
     return (
       first === 10 ||
       (first === 192 && second === 168) ||
-      (first === 172 && second >= 16 && second <= 31) ||
-      (first === 169 && second === 254)
+      (first === 172 && second >= 16 && second <= 31)
     );
   }
-  if (host === "localhost" || host.endsWith(".localhost")) return false;
-  if (
-    !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/u.test(
-      host,
-    )
-  ) {
-    return false;
-  }
-  return !host.includes(".") || host.endsWith(".local") || host.endsWith(".lan");
+  return false;
 }
 
 function requireOwnerApiUrl(baseOrigin: string, path: string): string {

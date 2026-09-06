@@ -9,6 +9,10 @@ import {
 } from "@testing-library/react";
 import {afterEach, describe, expect, it, vi} from "vitest";
 import {App, type AdminClient, type ManagementViews, type OwnerConsoleSnapshot} from "./app";
+import type {
+  OwnerConsoleCapabilitiesView,
+  OwnerSearchView,
+} from "./api/owner-console-client";
 import type {StatusEventView} from "./api/status-events";
 
 afterEach(() => {
@@ -54,6 +58,35 @@ function neverRead(): AdminClient["read"] {
   return vi.fn(() => new Promise(() => {})) as unknown as AdminClient["read"];
 }
 
+function readOnlyCapabilities(
+  overrides: Partial<OwnerConsoleCapabilitiesView> = {},
+): OwnerConsoleCapabilitiesView {
+  return {
+    access_mode: "loopback",
+    event_stream_paths: [],
+    feature_manifest_available: false,
+    generated_at: "2026-08-27T09:00:00Z",
+    lan_https_available: false,
+    mutation_paths: [],
+    owner_search_available: true,
+    read_paths: ["/api/v1/capabilities", "/api/v1/overview", "/api/v1/search"],
+    ...overrides,
+  };
+}
+
+function writeCapabilities(
+  mutationPaths: OwnerConsoleCapabilitiesView["mutation_paths"],
+  eventStreamPaths: OwnerConsoleCapabilitiesView["event_stream_paths"] = [
+    "/api/v1/status/events",
+  ],
+): OwnerConsoleCapabilitiesView {
+  return readOnlyCapabilities({
+    event_stream_paths: eventStreamPaths,
+    lan_https_available: mutationPaths.includes("/api/v1/access"),
+    mutation_paths: mutationPaths,
+  });
+}
+
 function pendingApprovalViews(): Partial<ManagementViews> {
   return {
     approvals: {
@@ -75,6 +108,24 @@ function pendingApprovalViews(): Partial<ManagementViews> {
         },
       ],
       next_cursor: null,
+    },
+  };
+}
+
+function privacyAccessViews(): Partial<ManagementViews> {
+  return {
+    access: {
+      access_mode: "loopback",
+      lan_https: null,
+      updated_at: "2026-08-27T09:00:00Z",
+    },
+    privacy: {
+      edge_acknowledged: false,
+      local_authority_closed: false,
+      missing_acknowledgements: [],
+      privacy_effects: [],
+      state: "inactive",
+      updated_at: "2026-08-27T09:00:00Z",
     },
   };
 }
@@ -175,6 +226,7 @@ describe("App", () => {
     render(
       <App
         initialSnapshot={freshSnapshot()}
+        initialCapabilities={writeCapabilities(["/api/v1/privacy/activate"])}
         activatePrivacyShield={vi.fn()}
       />,
     );
@@ -222,7 +274,12 @@ describe("App", () => {
   });
 
   it("exposes the remaining Phase 1 management screens as owner routes", () => {
-    render(<App adminClient={unavailableAdminClient()} />);
+    render(
+      <App
+        adminClient={unavailableAdminClient()}
+        initialCapabilities={writeCapabilities(["/api/v1/identity/enrollments"])}
+      />,
+    );
 
     for (const routeName of [
       "Family + memory",
@@ -264,6 +321,10 @@ describe("App", () => {
     render(
       <App
         adminClient={client}
+        initialCapabilities={writeCapabilities([
+          "/api/v1/approvals/{approval_id}/approve",
+          "/api/v1/approvals/{approval_id}/reject",
+        ])}
         initialManagementViews={pendingApprovalViews()}
       />,
     );
@@ -309,6 +370,10 @@ describe("App", () => {
     render(
       <App
         adminClient={client}
+        initialCapabilities={writeCapabilities([
+          "/api/v1/approvals/{approval_id}/approve",
+          "/api/v1/approvals/{approval_id}/reject",
+        ])}
         initialManagementViews={pendingApprovalViews()}
       />,
     );
@@ -365,6 +430,10 @@ describe("App", () => {
     render(
       <App
         adminClient={client}
+        initialCapabilities={writeCapabilities([
+          "/api/v1/approvals/{approval_id}/approve",
+          "/api/v1/approvals/{approval_id}/reject",
+        ])}
         initialManagementViews={pendingApprovalViews()}
       />,
     );
@@ -425,6 +494,78 @@ describe("App", () => {
     expect(screen.getByText("Help: Home shows family-safe posture only.")).toBeVisible();
   });
 
+  it("hides SSE, mutation, and LAN controls when capabilities do not expose them", () => {
+    const client: AdminClient = {
+      isAuthenticated: vi.fn(() => true),
+      mutate: vi.fn(),
+      read: neverRead(),
+      subscribeStatusEvents: vi.fn(() => () => {}),
+    };
+
+    render(
+      <App
+        adminClient={client}
+        initialCapabilities={readOnlyCapabilities()}
+        initialManagementViews={{
+          ...pendingApprovalViews(),
+          ...privacyAccessViews(),
+        }}
+      />,
+    );
+
+    expect(client.subscribeStatusEvents).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("link", {name: "Approvals"}));
+    expect(screen.queryByRole("button", {name: "Approve"})).not.toBeInTheDocument();
+    expect(screen.getByText("Owner API write controls are not available.")).toBeVisible();
+
+    fireEvent.click(screen.getByRole("link", {name: "Privacy & access"}));
+    expect(
+      screen.queryByRole("button", {name: "Enable LAN HTTPS"}),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText("Owner API write controls are not available.")).toBeVisible();
+  });
+
+  it("renders bounded server search results and navigates to returned targets", async () => {
+    const search: OwnerSearchView = {
+      query: "Front",
+      results: [
+        {
+          description: "Recorder status",
+          kind: "device",
+          label: "Front camera",
+          result_id: "device:camera:front",
+          target_route: "privacy-access",
+        },
+      ],
+      truncated: false,
+    };
+    const searchOwnerConsole = vi.fn().mockResolvedValue(search);
+    const client: AdminClient = {
+      isAuthenticated: vi.fn(() => true),
+      read: neverRead(),
+      searchOwnerConsole,
+    };
+
+    render(
+      <App
+        adminClient={client}
+        initialCapabilities={readOnlyCapabilities()}
+        initialManagementViews={privacyAccessViews()}
+      />,
+    );
+
+    fireEvent.change(screen.getByRole("searchbox", {name: "Search owner console"}), {
+      target: {value: "Front"},
+    });
+
+    await waitFor(() => {
+      expect(searchOwnerConsole).toHaveBeenCalledWith("Front", 8);
+    });
+    expect(await screen.findByText("Front camera")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", {name: "Front camera Recorder status"}));
+    expect(screen.getByRole("heading", {name: "Privacy & access"})).toBeVisible();
+  });
+
   it("wires provider review and enablement through prepared mutations", async () => {
     let emitStatus: ((event: StatusEventView) => void) | null = null;
     const mutate = vi.fn().mockResolvedValue({state: "accepted"});
@@ -441,6 +582,10 @@ describe("App", () => {
     render(
       <App
         adminClient={client}
+        initialCapabilities={writeCapabilities([
+          "/api/v1/providers/{provider}/review",
+          "/api/v1/providers/{provider}",
+        ])}
         initialManagementViews={{
           budget: {
             generated_at: "2026-08-27T09:00:00Z",
@@ -544,6 +689,9 @@ describe("App", () => {
   it("renders owner-not-subject memory rows without body-derived fields", () => {
     render(
       <App
+        initialCapabilities={writeCapabilities([
+          "/api/v1/backups/{backup_id}/restore",
+        ])}
         initialManagementViews={{
           memories: {
             items: [
@@ -668,6 +816,9 @@ describe("App", () => {
     window.history.replaceState(null, "", "/#/backups");
     render(
       <App
+        initialCapabilities={writeCapabilities([
+          "/api/v1/backups/{backup_id}/restore",
+        ])}
         initialManagementViews={{
           backups: {
             items: [
@@ -698,9 +849,17 @@ describe("App", () => {
 
     const dialog = await screen.findByRole("dialog", {name: "Confirm restore"});
     const restoreInput = within(dialog).getByLabelText("Type backup-2026-08-27");
+    const closeAction = within(dialog).getByRole("button", {name: "Close"});
     await waitFor(() => {
       expect(restoreInput).toHaveFocus();
     });
+    opener.focus();
+    fireEvent.keyDown(dialog, {key: "Tab"});
+    expect(restoreInput).toHaveFocus();
+    fireEvent.keyDown(restoreInput, {key: "Tab", shiftKey: true});
+    expect(closeAction).toHaveFocus();
+    fireEvent.keyDown(closeAction, {key: "Tab"});
+    expect(restoreInput).toHaveFocus();
     fireEvent.keyDown(restoreInput, {key: "Escape"});
     await waitFor(() => {
       expect(dialog).not.toBeInTheDocument();
@@ -754,6 +913,7 @@ describe("App", () => {
     render(
       <App
         initialSnapshot={connectedSnapshot}
+        initialCapabilities={writeCapabilities(["/api/v1/privacy/activate"])}
         activatePrivacyShield={activatePrivacyShield}
       />,
     );
@@ -779,6 +939,7 @@ describe("App", () => {
     render(
       <App
         initialSnapshot={connectedSnapshot}
+        initialCapabilities={writeCapabilities(["/api/v1/privacy/activate"])}
         activatePrivacyShield={activatePrivacyShield}
       />,
     );

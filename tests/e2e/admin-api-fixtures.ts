@@ -1,9 +1,72 @@
 import {expect, type Page, type Route} from "@playwright/test";
 
+import type {
+  OwnerConsoleCapabilitiesView,
+  OwnerSearchView,
+} from "../../apps/admin/src/api/owner-console-client";
+
 export const mockLoopbackToken = `loopback-token-e2e-${"t".repeat(24)}`;
 
 const initialProofNonce = `nonce-e2e-${"n".repeat(33)}`;
 let proofNonceCounter = 0;
+
+const readPaths = [
+  "/api/v1/access",
+  "/api/v1/approvals",
+  "/api/v1/audit",
+  "/api/v1/backups",
+  "/api/v1/budget",
+  "/api/v1/capabilities",
+  "/api/v1/memories",
+  "/api/v1/offline",
+  "/api/v1/overview",
+  "/api/v1/privacy",
+  "/api/v1/profiles",
+  "/api/v1/providers",
+  "/api/v1/reachy",
+  "/api/v1/search",
+] as const;
+
+const mutationPaths = [
+  "/api/v1/access",
+  "/api/v1/approvals/{approval_id}/approve",
+  "/api/v1/approvals/{approval_id}/reject",
+  "/api/v1/audit/verify",
+  "/api/v1/backups",
+  "/api/v1/backups/{backup_id}/restore",
+  "/api/v1/backups/{backup_id}/verify",
+  "/api/v1/budget",
+  "/api/v1/identity/enrollments",
+  "/api/v1/memories/{memory_id}",
+  "/api/v1/memories/{memory_id}/expire",
+  "/api/v1/offline/prompts/test",
+  "/api/v1/privacy/activate",
+  "/api/v1/privacy/deactivate",
+  "/api/v1/providers/{provider}",
+  "/api/v1/providers/{provider}/review",
+  "/api/v1/reachy/gestures/{gesture}/test",
+] as const;
+
+type MockPasskeyLoginOptions = {
+  capabilities?: Partial<OwnerConsoleCapabilitiesView>;
+  searchResults?: (query: string) => OwnerSearchView;
+};
+
+export function defaultOwnerCapabilities(
+  overrides: Partial<OwnerConsoleCapabilitiesView> = {},
+): OwnerConsoleCapabilitiesView {
+  return {
+    access_mode: "loopback",
+    event_stream_paths: ["/api/v1/status/events"],
+    feature_manifest_available: false,
+    generated_at: "2026-08-27T09:00:00Z",
+    lan_https_available: true,
+    mutation_paths: [...mutationPaths],
+    owner_search_available: true,
+    read_paths: [...readPaths],
+    ...overrides,
+  };
+}
 
 export function freshDpopNonceHeaders(): Record<string, string> {
   proofNonceCounter += 1;
@@ -15,7 +78,7 @@ export async function mockAdminGet(
   path: string,
   body: unknown,
 ): Promise<void> {
-  await page.route(`**${path}`, async (route: Route) => {
+  await page.route(ownerApiPathPattern(path), async (route: Route) => {
     if (route.request().method() !== "GET") {
       await route.fallback();
       return;
@@ -36,7 +99,7 @@ export async function mockAdminMutation(
   body: unknown,
   status = 200,
 ): Promise<void> {
-  await page.route(`**${path}`, async (route: Route) => {
+  await page.route(ownerApiPathPattern(path), async (route: Route) => {
     if (route.request().method() !== method) {
       await route.fallback();
       return;
@@ -50,7 +113,29 @@ export async function mockAdminMutation(
   });
 }
 
-export async function installMockPasskeyLogin(page: Page): Promise<void> {
+export async function mockAdminGetFailure(
+  page: Page,
+  path: string,
+  status = 503,
+): Promise<void> {
+  await page.route(ownerApiPathPattern(path), async (route: Route) => {
+    if (route.request().method() !== "GET") {
+      await route.fallback();
+      return;
+    }
+    await route.fulfill({
+      body: canonicalJson({code: "owner_api_unavailable"}),
+      contentType: "application/json",
+      headers: {"Cache-Control": "no-store", ...freshDpopNonceHeaders()},
+      status,
+    });
+  });
+}
+
+export async function installMockPasskeyLogin(
+  page: Page,
+  options: MockPasskeyLoginOptions = {},
+): Promise<void> {
   proofNonceCounter = 0;
   await page.addInitScript(() => {
     const bytes = (values: number[]) => new Uint8Array(values).buffer;
@@ -118,6 +203,30 @@ export async function installMockPasskeyLogin(page: Page): Promise<void> {
     pending_operation_count: 0,
     profile_count: 0,
   });
+  await mockAdminGet(page, "/api/v1/capabilities", {
+    ...defaultOwnerCapabilities(options.capabilities),
+  });
+  await page.route("**/api/v1/search?*", async (route) => {
+    if (route.request().method() !== "GET") {
+      await route.fallback();
+      return;
+    }
+    const url = new URL(route.request().url());
+    const query = url.searchParams.get("query") ?? "";
+    const body =
+      options.searchResults?.(query) ??
+      ({
+        query,
+        results: [],
+        truncated: false,
+      } satisfies OwnerSearchView);
+    await route.fulfill({
+      body: canonicalJson(body),
+      contentType: "application/json",
+      headers: {"Cache-Control": "no-store", ...freshDpopNonceHeaders()},
+      status: 200,
+    });
+  });
   await page.route("**/api/v1/status/events", async (route) => {
     const headers = route.request().headers();
     expect(headers.authorization).toBe(`Tuntun ${mockLoopbackToken}`);
@@ -154,6 +263,14 @@ function base64Url(value: string): string {
     .replaceAll("+", "-")
     .replaceAll("/", "_")
     .replace(/=+$/u, "");
+}
+
+function ownerApiPathPattern(path: string): RegExp {
+  return new RegExp(`${escapeRegExp(path)}(?:\\?.*)?$`, "u");
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
 }
 
 function canonicalJson(value: unknown): string {

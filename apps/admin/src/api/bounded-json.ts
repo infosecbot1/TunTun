@@ -38,7 +38,7 @@ const limitCeilings: CanonicalJsonLimits = {
   maxStructureTokens: 16_384,
 };
 
-function normalizedScalar(value: string): string {
+function validateScalarUnicode(value: string): string {
   for (let index = 0; index < value.length; index += 1) {
     const current = value.charCodeAt(index);
     if (current >= 0xd800 && current <= 0xdbff) {
@@ -54,7 +54,7 @@ function normalizedScalar(value: string): string {
       throw new BoundedJsonError("json_unicode_invalid", "browser JSON Unicode invalid");
     }
   }
-  return value.normalize("NFC");
+  return value;
 }
 
 function encodeScalar(value: string | number | boolean | null): string {
@@ -67,9 +67,9 @@ function encodeScalar(value: string | number | boolean | null): string {
 
 function canonicalize(value: unknown): string {
   if (value === null || typeof value === "boolean") return encodeScalar(value);
-  if (typeof value === "string") return encodeScalar(normalizedScalar(value));
+  if (typeof value === "string") return encodeScalar(validateScalarUnicode(value));
   if (typeof value === "number") {
-    if (!Number.isSafeInteger(value)) {
+    if (!Number.isFinite(value) || Math.abs(value) > Number.MAX_SAFE_INTEGER) {
       throw new BoundedJsonError("json_number_invalid", "browser JSON number invalid");
     }
     return encodeScalar(value);
@@ -80,19 +80,18 @@ function canonicalize(value: unknown): string {
   if (typeof value === "object" && value !== null) {
     const record = value as Record<string, unknown>;
     const entries = Object.keys(record)
-      .map((key) => [normalizedScalar(key), record[key]] as const)
-      .sort(([left], [right]) => left.localeCompare(right));
-    if (new Set(entries.map(([key]) => key)).size !== entries.length) {
-      throw new BoundedJsonError(
-        "json_unicode_invalid",
-        "browser JSON key normalization collision",
-      );
-    }
+      .map((key) => [validateScalarUnicode(key), record[key]] as const)
+      .sort(([left], [right]) => compareUtf16CodeUnits(left, right));
     return `{${entries
       .map(([key, item]) => `${encodeScalar(key)}:${canonicalize(item)}`)
       .join(",")}}`;
   }
   throw new BoundedJsonError("json_value_invalid", "browser JSON value invalid");
+}
+
+function compareUtf16CodeUnits(left: string, right: string): number {
+  if (left === right) return 0;
+  return left < right ? -1 : 1;
 }
 
 export function parseCanonicalJson(
@@ -171,7 +170,110 @@ export function parseCanonicalJson(
   return value;
 }
 
-export async function readBoundedJson(response: Response, maxBytes = 262_144): Promise<unknown> {
-  const text = await response.text();
+export async function readBoundedJson(
+  response: Response,
+  maxBytes = 262_144,
+  signal?: AbortSignal,
+): Promise<unknown> {
+  const bytes = await readBoundedBytes(response, maxBytes, signal);
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", {fatal: true}).decode(bytes);
+  } catch {
+    throw new BoundedJsonError("json_unicode_invalid", "browser JSON Unicode invalid");
+  }
   return parseCanonicalJson(text, {maxBytes});
+}
+
+async function readBoundedBytes(
+  response: Response,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<Uint8Array> {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) {
+    throw new TypeError("invalid browser JSON limits");
+  }
+  const declaredLength = response.headers.get("Content-Length");
+  if (declaredLength !== null) {
+    if (!/^(0|[1-9][0-9]*)$/u.test(declaredLength)) {
+      throw new BoundedJsonError("json_size_invalid", "browser JSON size invalid");
+    }
+    if (Number(declaredLength) > maxBytes) {
+      throw new BoundedJsonError("json_size_invalid", "browser JSON size invalid");
+    }
+  }
+  if (response.body === null) {
+    throw new BoundedJsonError("json_size_invalid", "browser JSON body is absent");
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  const cancelOnAbort = (): void => {
+    void reader.cancel(abortedReadError(signal)).catch(() => undefined);
+  };
+  if (signal?.aborted) {
+    cancelOnAbort();
+    throw abortedReadError(signal);
+  }
+  signal?.addEventListener("abort", cancelOnAbort, {once: true});
+  try {
+    while (true) {
+      const result = await readBodyChunk(reader, signal);
+      if (result.done) break;
+      total += result.value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        throw new BoundedJsonError("json_size_invalid", "browser JSON size invalid");
+      }
+      chunks.push(result.value);
+    }
+  } finally {
+    signal?.removeEventListener("abort", cancelOnAbort);
+  }
+  if (declaredLength !== null && Number(declaredLength) !== total) {
+    throw new BoundedJsonError("json_size_invalid", "browser JSON size invalid");
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
+}
+
+function readBodyChunk(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  signal?: AbortSignal,
+): Promise<ReadableStreamReadResult<Uint8Array>> {
+  if (signal?.aborted) throw abortedReadError(signal);
+  return new Promise<ReadableStreamReadResult<Uint8Array>>((resolve, reject) => {
+    let settled = false;
+    const abort = (): void => {
+      if (settled) return;
+      settled = true;
+      reject(abortedReadError(signal));
+    };
+    signal?.addEventListener("abort", abort, {once: true});
+    reader.read().then(
+      (result) => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener("abort", abort);
+        resolve(result);
+      },
+      (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener("abort", abort);
+        reject(error);
+      },
+    );
+  });
+}
+
+function abortedReadError(signal?: AbortSignal): Error {
+  if (signal?.reason instanceof Error) return signal.reason;
+  return new BoundedJsonError("json_size_invalid", "browser JSON read aborted");
 }

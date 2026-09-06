@@ -31,6 +31,8 @@ from tuntun_core.api.owner_admin_dtos import (
     ApprovalFilter,
     ApprovalListView,
     BudgetView,
+    OwnerSearchFilter,
+    OwnerSearchView,
     ProviderListView,
 )
 from tuntun_core.api.owner_auth import OwnerRequestContext, revalidate_owner_request_context
@@ -85,6 +87,9 @@ type MemoryListReader = Callable[[OwnerRequestContext, MemoryFilter], Awaitable[
 type ApprovalListReader = Callable[
     [OwnerRequestContext, ApprovalFilter], Awaitable[ApprovalListView]
 ]
+type OwnerSearchReader = Callable[
+    [OwnerRequestContext, OwnerSearchFilter], Awaitable[OwnerSearchView]
+]
 type AuditListReader = Callable[[OwnerRequestContext, AuditFilter], Awaitable[AuditListView]]
 
 
@@ -108,6 +113,7 @@ class OwnerReadPorts:
     profile_list_reader: ProfileListReader
     memory_list_reader: MemoryListReader
     approval_list_reader: ApprovalListReader
+    owner_search_reader: OwnerSearchReader
     audit_list_reader: AuditListReader
 
     def __post_init__(self) -> None:
@@ -178,6 +184,13 @@ class OwnerReadPorts:
         filters: ApprovalFilter,
     ) -> ApprovalListView:
         return await self.approval_list_reader(context, filters)
+
+    async def search(
+        self,
+        context: OwnerRequestContext,
+        filters: OwnerSearchFilter,
+    ) -> OwnerSearchView:
+        return await self.owner_search_reader(context, filters)
 
     async def audit(
         self,
@@ -371,6 +384,7 @@ __all__ = (
     "OpaqueMemoryHandlePath",
     "OverviewReader",
     "OwnerReadPorts",
+    "OwnerSearchReader",
     "PasskeyListReader",
     "PrivacyReader",
     "ProfileReader",

@@ -126,6 +126,13 @@ describe("bounded SSE and canonical browser JSON", () => {
     );
   });
 
+  it("uses RFC8785/JCS UTF-16 code-unit ordering for object names", () => {
+    expect(parseCanonicalJson("{\"z\":1,\"ä\":2}")).toEqual({z: 1, ä: 2});
+    expect(() => parseCanonicalJson("{\"ä\":2,\"z\":1}")).toThrow(
+      "browser JSON is not canonical",
+    );
+  });
+
   it("cancels a pending read on abort", async () => {
     const fixture = pendingSseFixture();
     const controller = new AbortController();
