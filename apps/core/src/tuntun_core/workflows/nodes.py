@@ -14,8 +14,14 @@ from tuntun_core.services.sessions.turn_coordinator import (
     route_post_wake,
 )
 from tuntun_core.workflows.conversation import (
+    BaselineNoWebBranch,
+    ControlledSearchPlannedBranch,
+    ControlledSearchWorkflowPort,
+    OfflineOnlyBranch,
     ProviderEgressBoundary,
     WorkflowPorts,
+    _require_controlled_search,
+    _require_search_branch,
     authorize_provider_egress,
 )
 from tuntun_core.workflows.ephemeral_turn_context import EphemeralTurnContext
@@ -25,6 +31,9 @@ from tuntun_core.workflows.turn_lifecycle import TurnLifecycleRegistry
 Node = Callable[[GraphState], Awaitable[GraphState]]
 _NODE_ERROR_KEY = "_graph_node_error"
 _OFFLINE_OUTCOME_KEY = "_offline_outcome"
+_SEARCH_BRANCH_KEY = "_search_branch"
+_SEARCH_DECISION_STARTED_KEY = "_search_decision_started"
+_CONTROLLED_SEARCH_PRESENTED_KEY = "_controlled_search_presented"
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,9 +86,11 @@ def build_nodes(
     provider_egress: ProviderEgressBoundary,
     offline_recognizer: OfflineRecognizerPort | None = None,
     offline_actions: OfflineActionRouterPort | None = None,
+    controlled_search: ControlledSearchWorkflowPort | None = None,
 ) -> dict[str, Node]:
     if (offline_recognizer is None) != (offline_actions is None):
         raise TypeError("offline router requires recognizer and actions")
+    checked_controlled_search = _require_controlled_search(controlled_search)
 
     def enter(state: GraphState, phase: GraphPhase) -> GraphState:
         if state.cancelled or is_cancelled(state.turn_id):
@@ -150,20 +161,55 @@ def build_nodes(
         state = enter(state, "generate")
         if not state.cancelled:
             context = ephemeral.get(state.turn_id)
-            answer = await _content_free_await(
-                context,
-                lambda: ports.generate(cast(ProviderTurnContext, context["provider_context"])),
-            )
+            branch = context.get(_SEARCH_BRANCH_KEY)
+            if type(branch) is ControlledSearchPlannedBranch:
+                assert checked_controlled_search is not None
+                answer = await _content_free_await(
+                    context,
+                    lambda: checked_controlled_search.answer(state.turn_id, branch),
+                )
+            else:
+                answer = await _content_free_await(
+                    context,
+                    lambda: ports.generate(cast(ProviderTurnContext, context["provider_context"])),
+                )
             state = enter(state, "generate")
             context.pop("provider_context", None)
             if not state.cancelled:
                 context["answer"] = answer
         return state
 
+    async def decide_web_mode(state: GraphState) -> GraphState:
+        state = enter(state, "decide_web_mode")
+        if not state.cancelled and checked_controlled_search is not None:
+            context = ephemeral.get(state.turn_id)
+            context[_SEARCH_DECISION_STARTED_KEY] = True
+            branch = _require_search_branch(
+                await _content_free_await(
+                    context,
+                    lambda: checked_controlled_search.decide(
+                        state.turn_id,
+                        cast(ProviderTurnContext, context["provider_context"]),
+                    ),
+                )
+            )
+            state = enter(state, "decide_web_mode")
+            context[_SEARCH_BRANCH_KEY] = branch
+            if type(branch) is OfflineOnlyBranch:
+                context.pop("provider_context", None)
+                context[_OFFLINE_OUTCOME_KEY] = branch.local_outcome
+                return _advance(state, "decide_web_mode", cancelled=True)
+        return state
+
     async def authorize_provider_egress_node(state: GraphState) -> GraphState:
         state = enter(state, "authorize_provider_egress")
         if not state.cancelled:
             context = ephemeral.get(state.turn_id)
+            branch = context.get(_SEARCH_BRANCH_KEY)
+            if type(branch) is ControlledSearchPlannedBranch:
+                return state
+            if branch is not None and type(branch) is not BaselineNoWebBranch:
+                raise TypeError("controlled search branch result required")
             provider_context = await _content_free_await(
                 context,
                 lambda: authorize_provider_egress(
@@ -200,6 +246,8 @@ def build_nodes(
             )
             context.pop("pcm", None)
             lifecycle.mark_played(state.turn_id)
+            if type(context.get(_SEARCH_BRANCH_KEY)) is ControlledSearchPlannedBranch:
+                context[_CONTROLLED_SEARCH_PRESENTED_KEY] = True
         return state
 
     def phase_only(phase: GraphPhase) -> Node:
@@ -215,6 +263,7 @@ def build_nodes(
         "authorize_recall": phase_only("authorize_recall"),
         "retrieve_context": phase_only("retrieve_context"),
         "sanitize_and_reserve": phase_only("sanitize_and_reserve"),
+        "decide_web_mode": decide_web_mode,
         "authorize_provider_egress": authorize_provider_egress_node,
         "generate": generate,
         "validate": phase_only("validate"),

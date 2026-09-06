@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Final, Literal, Protocol, cast
@@ -139,6 +140,67 @@ class ProviderEgressClock(Protocol):
     def now(self) -> datetime: ...
 
 
+SearchCloseReason = Literal["cancel", "privacy_shield", "restart", "session_end", "stop", "error"]
+
+
+@dataclass(frozen=True, slots=True)
+class BaselineNoWebBranch:
+    """Content-free branch marker for the existing reasoning path."""
+
+
+@dataclass(frozen=True, slots=True)
+class OfflineOnlyBranch:
+    """Content-free decision plus an optional local result."""
+
+    local_outcome: object | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ControlledSearchPlannedBranch:
+    """Opaque turn-scoped capability for one controlled search answer."""
+
+    plan_id: UUID
+
+    def __post_init__(self) -> None:
+        if type(self.plan_id) is not UUID or self.plan_id.int == 0:
+            raise ValueError("controlled search plan id must be a non-zero UUID")
+
+
+SearchBranchResult = BaselineNoWebBranch | OfflineOnlyBranch | ControlledSearchPlannedBranch
+
+
+class ControlledSearchWorkflowPort(Protocol):
+    async def decide(
+        self,
+        turn_id: UUID,
+        context: ProviderTurnContext,
+    ) -> SearchBranchResult: ...
+
+    async def answer(
+        self,
+        turn_id: UUID,
+        plan: ControlledSearchPlannedBranch,
+    ) -> str: ...
+
+    async def close_turn(self, turn_id: UUID, reason: SearchCloseReason) -> None: ...
+
+
+def _require_search_branch(value: object) -> SearchBranchResult:
+    if type(value) in {BaselineNoWebBranch, OfflineOnlyBranch, ControlledSearchPlannedBranch}:
+        return cast(SearchBranchResult, value)
+    raise TypeError("controlled search branch result required")
+
+
+def _require_controlled_search(
+    value: ControlledSearchWorkflowPort | None,
+) -> ControlledSearchWorkflowPort | None:
+    if value is None:
+        return None
+    if all(callable(getattr(value, name, None)) for name in ("decide", "answer", "close_turn")):
+        return value
+    raise TypeError("controlled search workflow port required")
+
+
 @dataclass(frozen=True, slots=True)
 class SyntheticNoProviderTransport:
     mode: Literal["synthetic_no_provider_transport"] = "synthetic_no_provider_transport"
@@ -196,6 +258,25 @@ def _always_accepts_results(turn_id: UUID) -> bool:
     return True
 
 
+async def _await_owned_cleanup(
+    operation: Awaitable[None],
+) -> tuple[BaseException | None, bool]:
+    task = asyncio.ensure_future(operation)
+    cancellation_observed = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancellation_observed = True
+        except BaseException as error:
+            return error, cancellation_observed
+    try:
+        await asyncio.shield(task)
+    except BaseException as error:
+        return error, cancellation_observed
+    return None, cancellation_observed
+
+
 class LinearConversationEngine:
     """Private deterministic orchestrator for the simulated Guest slice."""
 
@@ -207,6 +288,7 @@ class LinearConversationEngine:
         provider_egress: ProviderEgressBoundary | None = None,
         offline_recognizer: OfflineRecognizerPort | None = None,
         offline_actions: OfflineActionRouterPort | None = None,
+        controlled_search: ControlledSearchWorkflowPort | None = None,
         allow_legacy_guest_identity: bool = False,
         accepts_results: Callable[[UUID], bool] = _always_accepts_results,
     ) -> None:
@@ -219,6 +301,7 @@ class LinearConversationEngine:
         self._provider_egress = _require_provider_egress(provider_egress)
         self._offline_recognizer = offline_recognizer
         self._offline_actions = offline_actions
+        self._controlled_search = _require_controlled_search(controlled_search)
         self._allow_legacy_guest_identity = allow_legacy_guest_identity
         self._accepts_results = accepts_results
         self.ephemeral: EphemeralTurnContext[dict[str, object]] = EphemeralTurnContext()
@@ -236,6 +319,10 @@ class LinearConversationEngine:
             raise TypeError("turn must be an exact TurnRequest")
         start_attempted = False
         primary_error: BaseException | None = None
+        search_decision_started = False
+        search_branch: SearchBranchResult | None = None
+        controlled_answer_presented = False
+        controlled_search = self._controlled_search
         self.ephemeral.put(turn.turn_id, {"wav": turn.wav_bytes})
         try:
             start_attempted = True
@@ -269,10 +356,27 @@ class LinearConversationEngine:
                 context = await self._context_provider.prepare(turn.turn_id, transcript)
                 if not self._accepts_turn_results(turn.turn_id):
                     return TurnOutcome(spoken=False)
-                context = await authorize_provider_egress(self._provider_egress, context)
-                if not self._accepts_turn_results(turn.turn_id):
-                    return TurnOutcome(spoken=False)
-                answer = await self._ports.generate(context)
+                if controlled_search is not None:
+                    search_decision_started = True
+                    search_branch = _require_search_branch(
+                        await controlled_search.decide(turn.turn_id, context)
+                    )
+                    if not self._accepts_turn_results(turn.turn_id):
+                        return TurnOutcome(spoken=False)
+                    if type(search_branch) is OfflineOnlyBranch:
+                        return TurnOutcome(
+                            spoken=False,
+                            route="offline",
+                            local_outcome=search_branch.local_outcome,
+                        )
+                if type(search_branch) is ControlledSearchPlannedBranch:
+                    assert controlled_search is not None
+                    answer = await controlled_search.answer(turn.turn_id, search_branch)
+                else:
+                    context = await authorize_provider_egress(self._provider_egress, context)
+                    if not self._accepts_turn_results(turn.turn_id):
+                        return TurnOutcome(spoken=False)
+                    answer = await self._ports.generate(context)
             if not self._accepts_turn_results(turn.turn_id):
                 return TurnOutcome(spoken=False)
             self.ephemeral.put(turn.turn_id, {"answer": answer})
@@ -280,16 +384,43 @@ class LinearConversationEngine:
             if not self._accepts_turn_results(turn.turn_id):
                 return TurnOutcome(spoken=False)
             await self._ports.play(turn.turn_id, pcm)
+            controlled_answer_presented = type(search_branch) is ControlledSearchPlannedBranch
             return TurnOutcome(spoken=True)
         except BaseException as error:
             primary_error = error
             raise
         finally:
             cleanup_error: BaseException | None = None
+            decision_failed_before_branch = (
+                primary_error is not None and search_decision_started and search_branch is None
+            )
+            should_close_search = controlled_search is not None and (
+                decision_failed_before_branch
+                or (
+                    type(search_branch) is ControlledSearchPlannedBranch
+                    and not controlled_answer_presented
+                )
+            )
+            if should_close_search:
+                assert controlled_search is not None
+                reason: SearchCloseReason = (
+                    "cancel"
+                    if isinstance(primary_error, asyncio.CancelledError)
+                    or not self._accepts_turn_results(turn.turn_id)
+                    else "error"
+                )
+                close_error, cancellation_observed = await _await_owned_cleanup(
+                    controlled_search.close_turn(turn.turn_id, reason)
+                )
+                if close_error is not None:
+                    cleanup_error = close_error
+                elif cancellation_observed and primary_error is None:
+                    cleanup_error = asyncio.CancelledError()
             try:
                 self.ephemeral.clear(turn.turn_id)
             except BaseException as error:
-                cleanup_error = error
+                if cleanup_error is None:
+                    cleanup_error = error
             if start_attempted:
                 try:
                     await self._ports.finish(turn.turn_id)

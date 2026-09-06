@@ -29,6 +29,7 @@ def test_graph_has_exact_reviewed_linear_order() -> None:
         "authorize_recall",
         "retrieve_context",
         "sanitize_and_reserve",
+        "decide_web_mode",
         "authorize_provider_egress",
         "generate",
         "validate",

@@ -9,7 +9,11 @@ from langgraph.checkpoint.memory import InMemorySaver
 from tuntun_core.services.personalized_turn_context import TranscribedTurn
 from tuntun_core.workflows import langgraph_adapter
 from tuntun_core.workflows.contract_workflow import ContractConversationWorkflow
-from tuntun_core.workflows.conversation import SYNTHETIC_NO_PROVIDER_TRANSPORT, TurnRequest
+from tuntun_core.workflows.conversation import (
+    SYNTHETIC_NO_PROVIDER_TRANSPORT,
+    ControlledSearchPlannedBranch,
+    TurnRequest,
+)
 from tuntun_core.workflows.ephemeral_turn_context import EphemeralTurnContext
 from tuntun_core.workflows.langgraph_adapter import (
     NODE_ORDER,
@@ -73,6 +77,28 @@ class _ContextProvider:
     async def prepare(self, turn_id: UUID, transcript: object) -> object:
         del turn_id, transcript
         return object()
+
+
+_CONTROLLED_PLAN_ID = UUID("db2e2963-183a-4a92-9395-b179f670a326")
+
+
+class _ControlledSearch:
+    async def decide(self, turn_id: UUID, context: object) -> object:
+        del turn_id, context
+        return ControlledSearchPlannedBranch(plan_id=_CONTROLLED_PLAN_ID)
+
+    async def answer(
+        self,
+        turn_id: UUID,
+        plan: ControlledSearchPlannedBranch,
+    ) -> str:
+        del turn_id
+        assert plan.plan_id == _CONTROLLED_PLAN_ID
+        return "private-controlled-search-answer"
+
+    async def close_turn(self, turn_id: UUID, reason: str) -> None:
+        del turn_id, reason
+        raise AssertionError("successful presentation must not invoke failure cleanup")
 
 
 class _RecordingSaver(InMemorySaver):
@@ -150,6 +176,53 @@ async def test_every_serialized_checkpoint_is_content_free() -> None:
             b"synthetic-guest-context",
             b"synthetic-namaste-welcome",
             UUID("00000000-0000-0000-0000-000000000902").bytes,
+        ):
+            assert sentinel not in payload
+
+    await saver.adelete_thread(str(turn_id))
+    ephemeral.clear(turn_id)
+    lifecycle.clear(turn_id)
+
+
+@pytest.mark.asyncio
+async def test_controlled_search_branch_never_enters_graph_checkpoints() -> None:
+    turn_id = uuid4()
+    ephemeral: EphemeralTurnContext[dict[str, object]] = EphemeralTurnContext()
+    lifecycle = TurnLifecycleRegistry()
+    saver = _RecordingSaver()
+    ephemeral.put(turn_id, {"wav": b"private-controlled-search-audio"})
+    lifecycle.begin(turn_id)
+    graph = build_graph(
+        _FailingPorts("never"),
+        _ContextProvider(),
+        ephemeral,
+        lifecycle,
+        lambda _: False,
+        provider_egress=SYNTHETIC_NO_PROVIDER_TRANSPORT,
+        controlled_search=_ControlledSearch(),
+        checkpointer=saver,
+    )
+
+    await graph.ainvoke(
+        GraphState(
+            turn_id=turn_id,
+            phase="new",
+            cancelled=False,
+            content_commitments=(),
+        ),
+        config={"configurable": {"thread_id": str(turn_id)}, "callbacks": []},
+    )
+
+    serialized = tuple(saver.serialized_checkpoints + saver.serialized_writes)
+    assert serialized
+    for payload in serialized:
+        for sentinel in (
+            b"private-controlled-search-audio",
+            b"private-controlled-search-answer",
+            str(_CONTROLLED_PLAN_ID).encode("ascii"),
+            _CONTROLLED_PLAN_ID.bytes,
+            b"ControlledSearchPlannedBranch",
+            b"_search_branch",
         ):
             assert sentinel not in payload
 
