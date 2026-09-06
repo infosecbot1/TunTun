@@ -5,6 +5,9 @@ import dataclasses
 import json
 import os
 import re
+import select
+import stat
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Protocol
@@ -25,6 +28,8 @@ _BACKUP_LABEL = re.compile(
 )
 _STATE_ROOT_ENV = "TUNTUN_STATE_ROOT"
 _DATABASE_NAME = "tuntun.db"
+_MAX_SECRET_INPUT_BYTES = 65_536
+_SECRET_READ_TIMEOUT_SECONDS = 5.0
 
 
 class RecoveryCliRuntime(Protocol):
@@ -35,42 +40,40 @@ class RecoveryCliRuntime(Protocol):
 def bootstrap_restore(
     archive: Annotated[Path, typer.Option("--archive")],
     exact_label: Annotated[str, typer.Option("--exact-label")],
-    recovery_private_key: Annotated[str, typer.Option("--recovery-private-key")],
-    local_console: Annotated[bool, typer.Option("--local-console")] = False,
-    filevault: Annotated[bool, typer.Option("--filevault")] = False,
-    os_auth: Annotated[bool, typer.Option("--os-auth")] = False,
-    pin: Annotated[str | None, typer.Option("--pin")] = None,
-    recovery_code: Annotated[str | None, typer.Option("--recovery-code")] = None,
-    passkey_credential_id: Annotated[str | None, typer.Option("--passkey-credential-id")] = None,
-    passkey_challenge: Annotated[str | None, typer.Option("--passkey-challenge")] = None,
-    passkey_signature_b64: Annotated[str | None, typer.Option("--passkey-signature-b64")] = None,
+    recovery_private_key_fd: Annotated[int, typer.Option("--recovery-private-key-fd")],
+    factor_fd: Annotated[int, typer.Option("--factor-fd")],
     dry_run: Annotated[bool, typer.Option("--dry-run")] = False,
 ) -> None:
     """Stage a fresh-Mac restore through the owner-console recovery runtime."""
-    factor = _factor(
-        pin=pin,
-        recovery_code=recovery_code,
-        passkey_credential_id=passkey_credential_id,
-        passkey_challenge=passkey_challenge,
-        passkey_signature_b64=passkey_signature_b64,
+    recovery_private_key = _recovery_key(
+        _read_secret_descriptor(recovery_private_key_fd, "recovery-private-key")
     )
+    factor = _factor_from_descriptor(factor_fd)
+    if factor is None and not dry_run:
+        typer.echo("recovery-factor-required", err=True)
+        raise typer.Exit(code=65)
     payload = {
         "action": "backup.bootstrap_restore",
         "archive": _safe_archive_path(archive),
         "exact_label": _label(exact_label),
         "factor": factor,
         "presence": {
-            "filevault": bool(filevault),
-            "local_console": bool(local_console),
-            "os_auth": bool(os_auth),
+            "filevault": True,
+            "local_console": True,
+            "os_auth": True,
             "ssh": False,
         },
-        "recovery_private_key": _recovery_key(recovery_private_key),
+        "recovery_private_key": recovery_private_key,
     }
     if dry_run:
-        dry_payload = dict(payload)
-        dry_payload["recovery_private_key_format"] = _recovery_key_format(recovery_private_key)
-        del dry_payload["recovery_private_key"]
+        dry_payload = {
+            "action": payload["action"],
+            "archive": payload["archive"],
+            "exact_label": payload["exact_label"],
+            "factor_kind": None if factor is None else factor["kind"],
+            "presence": payload["presence"],
+            "recovery_private_key_format": _recovery_key_format(recovery_private_key),
+        }
         typer.echo(json.dumps(_json_ready(dry_payload), sort_keys=True, separators=(",", ":")))
         return
     try:
@@ -196,54 +199,105 @@ def _recovery_key(value: str) -> str:
     return value
 
 
-def _factor(
-    *,
-    pin: str | None,
-    recovery_code: str | None,
-    passkey_credential_id: str | None,
-    passkey_challenge: str | None,
-    passkey_signature_b64: str | None,
-) -> dict[str, str] | None:
-    pin_values = (pin, recovery_code)
-    passkey_values = (passkey_credential_id, passkey_challenge, passkey_signature_b64)
-    has_pin = any(value is not None for value in pin_values)
-    has_passkey = any(value is not None for value in passkey_values)
-    if has_pin and has_passkey:
-        typer.echo("recovery-factor-exclusive", err=True)
+def _factor_from_descriptor(descriptor: int) -> dict[str, str] | None:
+    raw = _read_secret_descriptor(descriptor, "recovery-factor")
+    try:
+        parsed = json.loads(raw, object_pairs_hook=_unique_json_object)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        typer.echo("recovery-factor-invalid", err=True)
+        raise typer.Exit(code=65) from None
+    if type(parsed) is not dict or type(parsed.get("kind")) is not str:
+        typer.echo("recovery-factor-invalid", err=True)
         raise typer.Exit(code=65)
-    if has_pin:
-        if pin is None or recovery_code is None:
-            typer.echo("recovery-pin-code-required", err=True)
-            raise typer.Exit(code=65)
+    kind = parsed["kind"]
+    if kind == "none" and set(parsed) == {"kind"}:
+        return None
+    if kind == "pin_recovery_code" and set(parsed) == {"kind", "pin", "recovery_code"}:
         return {
             "kind": "pin_recovery_code",
-            "pin": _bounded_text(pin, "recovery-pin"),
-            "recovery_code": _bounded_text(recovery_code, "recovery-code"),
+            "pin": _bounded_text(parsed["pin"], "recovery-pin"),
+            "recovery_code": _bounded_text(parsed["recovery_code"], "recovery-code"),
         }
-    if has_passkey:
-        if (
-            passkey_credential_id is None
-            or passkey_challenge is None
-            or passkey_signature_b64 is None
-        ):
-            typer.echo("recovery-passkey-required", err=True)
-            raise typer.Exit(code=65)
+    if kind == "passkey" and set(parsed) == {
+        "kind",
+        "credential_id",
+        "challenge",
+        "signature_b64",
+    }:
         return {
-            "challenge": _bounded_text(passkey_challenge, "recovery-passkey-challenge"),
+            "challenge": _bounded_text(parsed["challenge"], "recovery-passkey-challenge"),
             "credential_id": _bounded_text(
-                passkey_credential_id,
+                parsed["credential_id"],
                 "recovery-passkey-credential-id",
             ),
             "kind": "passkey",
             "signature_b64": _bounded_text(
-                passkey_signature_b64,
+                parsed["signature_b64"],
                 "recovery-passkey-signature",
             ),
         }
-    return None
+    typer.echo("recovery-factor-invalid", err=True)
+    raise typer.Exit(code=65)
 
 
-def _bounded_text(value: str, reason: str) -> str:
+def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if type(key) is not str or key in result:
+            raise ValueError("duplicate or invalid JSON key")
+        result[key] = value
+    return result
+
+
+def _read_secret_descriptor(descriptor: int, reason: str) -> str:
+    if type(descriptor) is not int or not 3 <= descriptor <= 1_048_576:
+        typer.echo("unsafe-recovery-secret-fd", err=True)
+        raise typer.Exit(code=65)
+    try:
+        metadata = os.fstat(descriptor)
+    except OSError:
+        typer.echo("unsafe-recovery-secret-fd", err=True)
+        raise typer.Exit(code=65) from None
+    mode = stat.S_IMODE(metadata.st_mode)
+    is_private_regular = (
+        stat.S_ISREG(metadata.st_mode) and metadata.st_uid == os.getuid() and mode & 0o077 == 0
+    )
+    is_private_stream = (
+        stat.S_ISFIFO(metadata.st_mode) or stat.S_ISSOCK(metadata.st_mode)
+    ) and metadata.st_uid == os.getuid()
+    if not (is_private_regular or is_private_stream):
+        typer.echo("unsafe-recovery-secret-fd", err=True)
+        raise typer.Exit(code=65)
+
+    duplicate = os.dup(descriptor)
+    data = bytearray()
+    try:
+        os.set_inheritable(duplicate, False)
+        deadline = time.monotonic() + _SECRET_READ_TIMEOUT_SECONDS
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            ready, _, _ = select.select((duplicate,), (), (), remaining)
+            if not ready:
+                raise TimeoutError
+            chunk = os.read(duplicate, min(4096, _MAX_SECRET_INPUT_BYTES + 1 - len(data)))
+            if not chunk:
+                break
+            data.extend(chunk)
+            if len(data) > _MAX_SECRET_INPUT_BYTES:
+                raise ValueError
+        value = bytes(data).decode("utf-8").strip()
+        return _bounded_text(value, reason)
+    except (OSError, TimeoutError, UnicodeDecodeError, ValueError):
+        typer.echo(reason, err=True)
+        raise typer.Exit(code=65) from None
+    finally:
+        data[:] = b"\x00" * len(data)
+        os.close(duplicate)
+
+
+def _bounded_text(value: object, reason: str) -> str:
     if type(value) is not str or not 1 <= len(value) <= 16_384:
         typer.echo(reason, err=True)
         raise typer.Exit(code=65)

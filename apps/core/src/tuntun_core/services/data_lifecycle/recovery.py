@@ -1198,9 +1198,10 @@ def _macos_console_user() -> str | None:
         return None
     try:
         result = subprocess.run(
-            ("stat", "-f", "%Su", "/dev/console"),
+            ("/usr/bin/stat", "-f", "%Su", "/dev/console"),
             check=True,
             capture_output=True,
+            stdin=subprocess.DEVNULL,
             text=True,
             timeout=5,
         )
@@ -1215,9 +1216,10 @@ def _macos_filevault_status() -> str:
         return ""
     try:
         result = subprocess.run(
-            ("fdesetup", "status"),
+            ("/usr/bin/fdesetup", "status"),
             check=True,
             capture_output=True,
+            stdin=subprocess.DEVNULL,
             text=True,
             timeout=5,
         )

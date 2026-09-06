@@ -1,3 +1,6 @@
+import json
+import os
+import re
 from pathlib import Path
 
 import pytest
@@ -6,6 +9,15 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from tuntun_core.cli.commands import doctor, recovery as recovery_commands
 from tuntun_core.cli.main import app
 from typer.testing import CliRunner
+
+
+def _secret_pipe(value: str) -> int:
+    read_fd, write_fd = os.pipe()
+    try:
+        os.write(write_fd, value.encode("utf-8"))
+    finally:
+        os.close(write_fd)
+    return read_fd
 
 
 def test_version_command_exercises_the_bootstrap_cli() -> None:
@@ -57,32 +69,66 @@ def test_recovery_command_group_is_registered() -> None:
     assert "requires wiring" not in recovery.stdout
 
 
+def test_recovery_cli_never_accepts_secret_values_in_process_arguments() -> None:
+    help_result = CliRunner().invoke(app, ["recovery", "bootstrap-restore", "--help"])
+
+    assert help_result.exit_code == 0
+    for unsafe_option in (
+        "--recovery-private-key",
+        "--pin",
+        "--recovery-code",
+        "--passkey-signature-b64",
+    ):
+        assert re.search(rf"{re.escape(unsafe_option)}(?:[ =]|$)", help_result.stdout) is None
+    assert "--recovery-private-key-fd" in help_result.stdout
+    assert "--factor-fd" in help_result.stdout
+
+
 def test_recovery_bootstrap_restore_cli_has_bounded_dry_run_arguments(tmp_path: Path) -> None:
     archive = tmp_path / "backup.ttbk"
     archive.write_bytes(b"synthetic archive")
     archive.chmod(0o600)
 
-    result = CliRunner().invoke(
-        app,
-        [
-            "recovery",
-            "bootstrap-restore",
-            "--archive",
-            str(archive),
-            "--exact-label",
-            "backup-123456789abc-aaaaaaaaaaaa-bbbbbbbbbbbb",
-            "--recovery-private-key",
-            "AGE-SECRET-KEY-1SYNTHETIC",
-            "--local-console",
-            "--filevault",
-            "--os-auth",
-            "--dry-run",
-        ],
+    recovery_key = "AGE-SECRET-KEY-1SYNTHETIC"
+    recovery_key_fd = _secret_pipe(recovery_key)
+    pin = "483920"
+    recovery_code = "unused-recovery-code"
+    factor_fd = _secret_pipe(
+        json.dumps(
+            {
+                "kind": "pin_recovery_code",
+                "pin": pin,
+                "recovery_code": recovery_code,
+            }
+        )
     )
+    try:
+        result = CliRunner().invoke(
+            app,
+            [
+                "recovery",
+                "bootstrap-restore",
+                "--archive",
+                str(archive),
+                "--exact-label",
+                "backup-123456789abc-aaaaaaaaaaaa-bbbbbbbbbbbb",
+                "--recovery-private-key-fd",
+                str(recovery_key_fd),
+                "--factor-fd",
+                str(factor_fd),
+                "--dry-run",
+            ],
+        )
+    finally:
+        os.close(recovery_key_fd)
+        os.close(factor_fd)
 
     assert result.exit_code == 0
     assert "backup.bootstrap_restore" in result.stdout
     assert "requires wiring" not in result.stdout + result.stderr
+    assert recovery_key not in result.stdout + result.stderr
+    assert pin not in result.stdout + result.stderr
+    assert recovery_code not in result.stdout + result.stderr
 
 
 def test_recovery_bootstrap_restore_non_dry_run_routes_exact_payload_to_runtime(
@@ -101,22 +147,35 @@ def test_recovery_bootstrap_restore_non_dry_run_routes_exact_payload_to_runtime(
     archive.write_bytes(b"synthetic archive")
     archive.chmod(0o600)
 
-    result = CliRunner().invoke(
-        app,
-        [
-            "recovery",
-            "bootstrap-restore",
-            "--archive",
-            str(archive),
-            "--exact-label",
-            "backup-123456789abc-aaaaaaaaaaaa-bbbbbbbbbbbb",
-            "--recovery-private-key",
-            "AGE-SECRET-KEY-1SYNTHETIC",
-            "--local-console",
-            "--filevault",
-            "--os-auth",
-        ],
+    recovery_key_fd = _secret_pipe("AGE-SECRET-KEY-1SYNTHETIC")
+    factor_fd = _secret_pipe(
+        json.dumps(
+            {
+                "kind": "pin_recovery_code",
+                "pin": "483920",
+                "recovery_code": "unused-recovery-code",
+            }
+        )
     )
+    try:
+        result = CliRunner().invoke(
+            app,
+            [
+                "recovery",
+                "bootstrap-restore",
+                "--archive",
+                str(archive),
+                "--exact-label",
+                "backup-123456789abc-aaaaaaaaaaaa-bbbbbbbbbbbb",
+                "--recovery-private-key-fd",
+                str(recovery_key_fd),
+                "--factor-fd",
+                str(factor_fd),
+            ],
+        )
+    finally:
+        os.close(recovery_key_fd)
+        os.close(factor_fd)
 
     assert result.exit_code == 0
     assert "owner-console-recovery-runtime-unavailable" not in result.stderr
@@ -125,7 +184,11 @@ def test_recovery_bootstrap_restore_non_dry_run_routes_exact_payload_to_runtime(
             "action": "backup.bootstrap_restore",
             "archive": archive,
             "exact_label": "backup-123456789abc-aaaaaaaaaaaa-bbbbbbbbbbbb",
-            "factor": None,
+            "factor": {
+                "kind": "pin_recovery_code",
+                "pin": "483920",
+                "recovery_code": "unused-recovery-code",
+            },
             "presence": {
                 "filevault": True,
                 "local_console": True,
@@ -135,6 +198,74 @@ def test_recovery_bootstrap_restore_non_dry_run_routes_exact_payload_to_runtime(
             "recovery_private_key": "AGE-SECRET-KEY-1SYNTHETIC",
         }
     ]
+
+def test_recovery_cli_rejects_standard_streams_as_secret_descriptors(tmp_path: Path) -> None:
+    archive = tmp_path / "backup.ttbk"
+    archive.write_bytes(b"synthetic archive")
+    archive.chmod(0o600)
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "recovery",
+            "bootstrap-restore",
+            "--archive",
+            str(archive),
+            "--exact-label",
+            "backup-123456789abc-aaaaaaaaaaaa-bbbbbbbbbbbb",
+            "--recovery-private-key-fd",
+            "0",
+            "--factor-fd",
+            "1",
+            "--dry-run",
+        ],
+    )
+
+    assert result.exit_code == 65
+    assert "unsafe-recovery-secret-fd" in result.stderr
+
+
+def test_recovery_cli_never_leaves_a_non_dry_restore_staged_without_a_factor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    called = False
+
+    class Runtime:
+        def bootstrap_restore(self, payload: dict[str, object]) -> object:
+            nonlocal called
+            called = True
+            return payload
+
+    monkeypatch.setattr(recovery_commands, "build_recovery_cli_runtime", lambda: Runtime())
+    archive = tmp_path / "backup.ttbk"
+    archive.write_bytes(b"synthetic archive")
+    archive.chmod(0o600)
+    recovery_key_fd = _secret_pipe("AGE-SECRET-KEY-1SYNTHETIC")
+    factor_fd = _secret_pipe(json.dumps({"kind": "none"}))
+    try:
+        result = CliRunner().invoke(
+            app,
+            [
+                "recovery",
+                "bootstrap-restore",
+                "--archive",
+                str(archive),
+                "--exact-label",
+                "backup-123456789abc-aaaaaaaaaaaa-bbbbbbbbbbbb",
+                "--recovery-private-key-fd",
+                str(recovery_key_fd),
+                "--factor-fd",
+                str(factor_fd),
+            ],
+        )
+    finally:
+        os.close(recovery_key_fd)
+        os.close(factor_fd)
+
+    assert result.exit_code == 65
+    assert result.stderr == "recovery-factor-required\n"
+    assert called is False
 
 
 def test_macos_local_presence_signer_uses_commissioned_keychain_material() -> None:

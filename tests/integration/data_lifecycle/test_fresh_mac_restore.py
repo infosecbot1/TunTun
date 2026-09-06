@@ -897,3 +897,22 @@ def test_macos_local_authentication_prompts_device_owner(
 
     assert recovery_module._macos_local_authentication() is True
     assert context.prompted is True
+
+
+def test_macos_presence_probes_execute_only_fixed_system_binaries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[tuple[str, ...], object]] = []
+
+    def run(argv: tuple[str, ...], **kwargs: object) -> object:
+        calls.append((argv, kwargs.get("stdin")))
+        stdout = "owner\n" if argv[0] == "/usr/bin/stat" else "FileVault is On.\n"
+        return types.SimpleNamespace(stdout=stdout)
+
+    monkeypatch.setattr(recovery_module.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(recovery_module.subprocess, "run", run)
+
+    assert recovery_module._macos_console_user() == "owner"
+    assert recovery_module._macos_filevault_status() == "FileVault is On."
+    assert [argv[0] for argv, _ in calls] == ["/usr/bin/stat", "/usr/bin/fdesetup"]
+    assert all(stdin is recovery_module.subprocess.DEVNULL for _, stdin in calls)
