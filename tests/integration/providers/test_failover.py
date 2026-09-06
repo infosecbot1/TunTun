@@ -94,6 +94,13 @@ class _GateStateSources:
     def __init__(self, state: QwenFallbackGateState) -> None:
         self.state = state
         self._lookups: list[object] = []
+        self.commitments = {
+            "evaluation_report": _commitment_for("evaluation-report"),
+            "endpoint_authority": _commitment_for("endpoint-authority"),
+            "workspace_probe": _commitment_for("workspace-probe"),
+            "pricing_schedule": _commitment_for("pricing-schedule"),
+            "fx_record": _commitment_for("fx-record"),
+        }
 
     @property
     def lookups(self) -> list[object]:
@@ -113,7 +120,14 @@ class _GateStateSources:
         self._record(request_id, now)
         if not self.state.owner_activation_current:
             raise PermissionError("owner_activation_not_current")
-        return SimpleNamespace(expires_at=self.state.expires_at)
+        return SimpleNamespace(
+            evaluation_report_commitment=self.commitments["evaluation_report"],
+            endpoint_authority_commitment=self.commitments["endpoint_authority"],
+            workspace_probe_commitment=self.commitments["workspace_probe"],
+            pricing_schedule_commitment=self.commitments["pricing_schedule"],
+            fx_record_commitment=self.commitments["fx_record"],
+            expires_at=self.state.expires_at,
+        )
 
     async def require_current_evaluation_report(self, request_id, now):
         self._record(request_id, now)
@@ -122,6 +136,7 @@ class _GateStateSources:
         return SimpleNamespace(
             accepted=self.state.evaluation_accepted,
             case_count=self.state.evaluation_case_count,
+            report_commitment=self.commitments["evaluation_report"],
             expires_at=self.state.expires_at,
         )
 
@@ -132,6 +147,7 @@ class _GateStateSources:
         return SimpleNamespace(
             runtime_model=self.state.runtime_model,
             resolved_model_snapshot=self.state.resolved_model_snapshot,
+            authority_commitment=self.commitments["endpoint_authority"],
             expires_at=self.state.expires_at,
         )
 
@@ -139,19 +155,28 @@ class _GateStateSources:
         self._record(request_id, now)
         if not self.state.workspace_probe_current:
             raise PermissionError("workspace_probe_not_current")
-        return SimpleNamespace(expires_at=self.state.expires_at)
+        return SimpleNamespace(
+            receipt_commitment=self.commitments["workspace_probe"],
+            expires_at=self.state.expires_at,
+        )
 
     async def require_current_pricing(self, request_id, now):
         self._record(request_id, now)
         if not self.state.pricing_current:
             raise PermissionError("pricing_not_current")
-        return SimpleNamespace(expires_at=self.state.expires_at)
+        return SimpleNamespace(
+            schedule_commitment=self.commitments["pricing_schedule"],
+            expires_at=self.state.expires_at,
+        )
 
     async def require_current_fx(self, request_id, now):
         self._record(request_id, now)
         if not self.state.fx_current:
             raise PermissionError("fx_not_current")
-        return SimpleNamespace(expires_at=self.state.expires_at)
+        return SimpleNamespace(
+            record_commitment=self.commitments["fx_record"],
+            expires_at=self.state.expires_at,
+        )
 
     async def require_current_terms(self, request_id, now):
         self._record(request_id, now)

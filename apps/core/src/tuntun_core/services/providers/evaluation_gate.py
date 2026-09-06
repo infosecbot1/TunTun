@@ -222,14 +222,36 @@ class _ExpiringEvidence(Protocol):
     expires_at: datetime
 
 
+class _OwnerQwenActivationEvidence(_ExpiringEvidence, Protocol):
+    evaluation_report_commitment: Commitment
+    endpoint_authority_commitment: Commitment
+    workspace_probe_commitment: Commitment
+    pricing_schedule_commitment: Commitment
+    fx_record_commitment: Commitment
+
+
 class _EvaluationEvidence(_ExpiringEvidence, Protocol):
     accepted: bool
     case_count: int
+    report_commitment: Commitment
 
 
 class _EndpointEvidence(_ExpiringEvidence, Protocol):
     runtime_model: str
     resolved_model_snapshot: str
+    authority_commitment: Commitment
+
+
+class _WorkspaceProbeEvidence(_ExpiringEvidence, Protocol):
+    receipt_commitment: Commitment
+
+
+class _PricingEvidence(_ExpiringEvidence, Protocol):
+    schedule_commitment: Commitment
+
+
+class _FxEvidence(_ExpiringEvidence, Protocol):
+    record_commitment: Commitment
 
 
 class _PrimaryHealthEvidence(_ExpiringEvidence, Protocol):
@@ -255,7 +277,7 @@ class DerivedQwenFallbackGateStateStore:
                 ),
             )
             owner_activation = cast(
-                _ExpiringEvidence,
+                _OwnerQwenActivationEvidence,
                 await self._call(
                     "require_current_owner_qwen_activation",
                     request_id,
@@ -271,14 +293,17 @@ class DerivedQwenFallbackGateStateStore:
                 await self._call("require_current_endpoint_authority", request_id, now),
             )
             workspace_probe = cast(
-                _ExpiringEvidence,
+                _WorkspaceProbeEvidence,
                 await self._call("require_current_workspace_probe", request_id, now),
             )
             pricing = cast(
-                _ExpiringEvidence,
+                _PricingEvidence,
                 await self._call("require_current_pricing", request_id, now),
             )
-            fx = cast(_ExpiringEvidence, await self._call("require_current_fx", request_id, now))
+            fx = cast(
+                _FxEvidence,
+                await self._call("require_current_fx", request_id, now),
+            )
             terms = cast(
                 _ExpiringEvidence,
                 await self._call("require_current_terms", request_id, now),
@@ -379,16 +404,23 @@ class DerivedQwenFallbackGateStateStore:
             (owner_activation, "fx_record_commitment", fx, "record_commitment"),
         )
         for left_obj, left_name, right_obj, right_name in pairs:
-            left = getattr(left_obj, left_name, None)
-            right = getattr(right_obj, right_name, None)
-            if left is None and right is None:
-                continue
-            if (
-                type(left) is not Commitment
-                or type(right) is not Commitment
-                or not _commitment_equal(left, right)
-            ):
+            left = DerivedQwenFallbackGateStateStore._required_commitment(
+                left_obj,
+                left_name,
+            )
+            right = DerivedQwenFallbackGateStateStore._required_commitment(
+                right_obj,
+                right_name,
+            )
+            if not _commitment_equal(left, right):
                 raise PermissionError("qwen_fallback_gate_state_not_current")
+
+    @staticmethod
+    def _required_commitment(value: object, name: str) -> Commitment:
+        commitment = getattr(value, name, None)
+        if type(commitment) is not Commitment:
+            raise PermissionError("qwen_fallback_gate_state_not_current")
+        return commitment
 
 
 def _eligibility_receipt_body(

@@ -42,7 +42,7 @@ class OpenAIProviderDefaultsV1(ContractModel):
 
 
 class QwenProviderDefaultsV1(ContractModel):
-    enabled: Literal[False]
+    enabled: bool
     live_shadow: Literal[False]
     region: Literal["ap-southeast-1"]
     endpoint_authority_receipt_id: None

@@ -621,6 +621,25 @@ class SqlQwenActivationStore:
         expected: QwenRouteActivationBindingV1 | None,
         now: datetime,
     ) -> QwenRouteActivationBindingV1:
+        material = self.require_current_material_in_transaction(
+            transaction,
+            model=model,
+            purpose=purpose,
+            now=now,
+        )
+        actual = _route_binding_from_material(material)
+        if expected is not None and actual != expected:
+            raise PermissionError("qwen_activation_material_not_current")
+        return actual
+
+    def require_current_material_in_transaction(
+        self,
+        transaction: UnitOfWorkProtocol,
+        *,
+        model: str,
+        purpose: str,
+        now: datetime,
+    ) -> VerifiedQwenActivationMaterial:
         if model != QWEN_MODEL or purpose != "cloud_reasoning":
             raise PermissionError("qwen_activation_material_not_current")
         row = transaction.exec_driver_sql(
@@ -644,12 +663,7 @@ class SqlQwenActivationStore:
             workspace_probes=SqlQwenWorkspaceProbeStore(transaction, self._root),
             evaluation_reports=SqlQwenEvaluationReportStore(transaction, self._root),
         )
-        actual = _route_binding_from_material(
-            verifier.require_current(authority, self._catalog, now)
-        )
-        if expected is not None and actual != expected:
-            raise PermissionError("qwen_activation_material_not_current")
-        return actual
+        return verifier.require_current(authority, self._catalog, now)
 
 
 def parse_qwen_authority(raw: bytes) -> QwenEndpointAuthorityV1:

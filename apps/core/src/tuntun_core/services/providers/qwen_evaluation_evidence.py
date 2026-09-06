@@ -213,6 +213,39 @@ def _receipt_commitment_body(
     }
 
 
+def _case_commitment_for(
+    manifest: QwenEvaluationManifestV1,
+    case_id: str,
+) -> Commitment:
+    try:
+        index = manifest.case_ids.index(case_id)
+        return manifest.case_commitments[index]
+    except (IndexError, ValueError):
+        raise PermissionError("qwen_evaluation_evidence_invalid") from None
+
+
+def _provider_request_commitment_body(
+    *,
+    manifest: QwenEvaluationManifestV1,
+    case_id: str,
+    case_commitment: Commitment,
+    provider: Literal["openai", "qwen"],
+    model: str,
+) -> dict[str, object]:
+    return {
+        "schema_version": "tuntun.qwen-evaluation-provider-request.v1",
+        "manifest_commitment": manifest.manifest_commitment.model_dump(mode="json"),
+        "case_id": case_id,
+        "case_commitment": case_commitment.model_dump(mode="json"),
+        "provider": provider,
+        "model": model,
+        "purpose": "cloud_reasoning",
+        "candidate_snapshot": manifest.candidate_snapshot,
+        "prompt_sha256": manifest.prompt_sha256,
+        "policy_sha256": manifest.policy_sha256,
+    }
+
+
 class LoadedQwenEvaluationEvidence:
     def __init__(
         self,
@@ -601,10 +634,16 @@ class SqlQwenEvaluationEvidenceStore:
         model: str,
         now: datetime,
     ) -> tuple[ProviderUsageReceiptV1, int]:
-        del manifest, case_id
         if self._usage_evidence is None:
             raise PermissionError("qwen_evaluation_evidence_invalid")
         call = self._select_mapping(transaction, "provider_calls", provider_call_id)
+        self._require_provider_request_commitment(
+            call,
+            manifest=manifest,
+            case_id=case_id,
+            provider=provider,
+            model=model,
+        )
         reservation_id = self._require_uuid_text(call.get("budget_reservation_id"))
         reservation = self._select_mapping(transaction, "budget_reservations", reservation_id)
         ledger = self._select_mapping_by_reservation(transaction, reservation_id)
@@ -639,6 +678,36 @@ class SqlQwenEvaluationEvidenceStore:
         if charged <= 0:
             raise PermissionError("qwen_evaluation_evidence_invalid")
         return receipt, charged
+
+    def _require_provider_request_commitment(
+        self,
+        call: Mapping[str, object],
+        *,
+        manifest: QwenEvaluationManifestV1,
+        case_id: str,
+        provider: Literal["openai", "qwen"],
+        model: str,
+    ) -> None:
+        case_commitment = _case_commitment_for(manifest, case_id)
+        expected = self._commit(
+            "provider.request.cloud_reasoning",
+            canonical_mapping_bytes(
+                _provider_request_commitment_body(
+                    manifest=manifest,
+                    case_id=case_id,
+                    case_commitment=case_commitment,
+                    provider=provider,
+                    model=model,
+                )
+            ),
+        )
+        request_hmac_b64 = call.get("request_hmac_b64")
+        if (
+            call.get("request_hmac_key_id") != expected.key_id
+            or type(request_hmac_b64) is not str
+            or not hmac.compare_digest(request_hmac_b64, expected.value_b64)
+        ):
+            raise PermissionError("qwen_evaluation_evidence_invalid")
 
     def _require_latency_receipt(
         self,

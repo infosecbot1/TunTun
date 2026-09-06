@@ -122,6 +122,47 @@ def _manifest(case_ids: tuple[str, ...]) -> dict[str, object]:
     return body
 
 
+def _case_commitment_from_manifest(
+    manifest: dict[str, object],
+    case_id: str,
+) -> Commitment:
+    case_ids = tuple(str(item) for item in manifest["case_ids"])
+    commitments = tuple(manifest["case_commitments"])
+    index = case_ids.index(case_id)
+    return Commitment.model_validate(commitments[index], strict=True)
+
+
+def _expected_eval_provider_request_commitment(
+    manifest: dict[str, object],
+    *,
+    case_id: str,
+    provider: str,
+    model: str,
+) -> Commitment:
+    return commit_private(
+        _ROOT,
+        _KEY_ID,
+        "provider.request.cloud_reasoning",
+        canonical_mapping_bytes(
+            {
+                "schema_version": "tuntun.qwen-evaluation-provider-request.v1",
+                "manifest_commitment": manifest["manifest_commitment"],
+                "case_id": case_id,
+                "case_commitment": _case_commitment_from_manifest(
+                    manifest,
+                    case_id,
+                ).model_dump(mode="json"),
+                "provider": provider,
+                "model": model,
+                "purpose": "cloud_reasoning",
+                "candidate_snapshot": manifest["candidate_snapshot"],
+                "prompt_sha256": manifest["prompt_sha256"],
+                "policy_sha256": manifest["policy_sha256"],
+            }
+        ),
+    )
+
+
 def _row_refs(rows: tuple[dict[str, object], ...]) -> tuple[dict[str, object], ...]:
     return tuple(
         {
@@ -141,6 +182,7 @@ def _row_refs(rows: tuple[dict[str, object], ...]) -> tuple[dict[str, object], .
 def _provider_call_pair(
     budget_evidence: BudgetEvidenceService,
     *,
+    manifest: dict[str, object],
     case_id: str,
     provider: str,
     model: str,
@@ -170,9 +212,11 @@ def _provider_call_pair(
     )
     usage_json = budget_evidence.canonical_usage(receipt.billable_usage)
     receipt_json = budget_evidence.canonical_receipt(receipt)
-    request_commitment = _commit(
-        "provider.request.cloud_reasoning",
-        {"case_id": case_id, "provider": provider},
+    request_commitment = _expected_eval_provider_request_commitment(
+        manifest,
+        case_id=case_id,
+        provider=provider,
+        model=model,
     )
     return {
         "authorization_id": authorization_id,
@@ -264,6 +308,7 @@ async def _seed_sql_qwen_evaluation_records(
             case_id = str(row["case_id"])
             qwen = _provider_call_pair(
                 budget_evidence,
+                manifest=manifest,
                 case_id=case_id,
                 provider="qwen",
                 model="qwen3.7-plus",
@@ -272,6 +317,7 @@ async def _seed_sql_qwen_evaluation_records(
             )
             sol = _provider_call_pair(
                 budget_evidence,
+                manifest=manifest,
                 case_id=case_id,
                 provider="openai",
                 model="gpt-5.6-sol",
@@ -588,6 +634,80 @@ async def test_sql_qwen_evaluation_evidence_issuer_reader_scores_only_persisted_
     tampered_evidence = await store.load_scoring_evidence(manifest, refs)
     with pytest.raises(PermissionError, match="qwen_evaluation_evidence_invalid"):
         score_report(manifest, refs, tampered_evidence, CommitmentService(), _NOW)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mutation",
+    ("different_case", "different_provider", "wrong_key_id"),
+)
+async def test_sql_qwen_eval_rejects_provider_request_hmac_not_bound_to_manifest_case(
+    route_uow_factory,
+    mutation: str,
+) -> None:
+    from tuntun_core.services.providers.qwen_evaluation_evidence import (
+        SqlQwenEvaluationEvidenceStore,
+    )
+
+    rows = _rows()
+    manifest = _manifest(tuple(row["case_id"] for row in rows))
+    clock = type("Clock", (), {"now": lambda self: _NOW})()
+    budget_evidence = BudgetEvidenceService(_BUDGET_ROOT, _BUDGET_KEY_ID, clock)
+    store = SqlQwenEvaluationEvidenceStore(
+        route_uow_factory,
+        commitment_root=_ROOT,
+        key_id=_KEY_ID,
+        clock=clock,
+        usage_evidence=budget_evidence,
+    )
+
+    assembly_inputs = await _seed_sql_qwen_evaluation_records(
+        route_uow_factory,
+        store,
+        manifest,
+        rows,
+        budget_evidence,
+    )
+    first_case = str(rows[0]["case_id"])
+    second_case = str(rows[1]["case_id"])
+    if mutation == "different_case":
+        replacement = _expected_eval_provider_request_commitment(
+            manifest,
+            case_id=second_case,
+            provider="qwen",
+            model="qwen3.7-plus",
+        )
+    elif mutation == "different_provider":
+        replacement = _expected_eval_provider_request_commitment(
+            manifest,
+            case_id=first_case,
+            provider="openai",
+            model="gpt-5.6-sol",
+        )
+    else:
+        replacement = Commitment(
+            algorithm="HMAC-SHA-256",
+            key_id="wrong-evaluation-key",
+            value_b64="A" * 43 + "=",
+        )
+    qwen_call_id = assembly_inputs[0]["qwen_provider_call_id"]
+    async with route_uow_factory() as uow:
+        await uow.run_sync(
+            lambda tx: (
+                tx.exec_driver_sql(
+                    "UPDATE provider_calls SET request_hmac_key_id=?,request_hmac_b64=? WHERE id=?",
+                    (
+                        replacement.key_id,
+                        replacement.value_b64,
+                        str(qwen_call_id),
+                    ),
+                ).rowcount
+            )
+        )
+        await uow.commit()
+
+    with pytest.raises(PermissionError, match="qwen_evaluation_evidence_invalid"):
+        await store.issue_verified_rows(manifest, assembly_inputs)
 
 
 @pytest.mark.parametrize(

@@ -127,6 +127,16 @@ def _commitment_for(label: str) -> Commitment:
     )
 
 
+def _gate_commitments() -> dict[str, Commitment]:
+    return {
+        "evaluation_report": _commitment_for("evaluation-report"),
+        "endpoint_authority": _commitment_for("endpoint-authority"),
+        "workspace_probe": _commitment_for("workspace-probe"),
+        "pricing_schedule": _commitment_for("pricing-schedule"),
+        "fx_record": _commitment_for("fx-record"),
+    }
+
+
 def _template() -> AttemptTemplate:
     return AttemptTemplate(
         request_id=uuid4(),
@@ -702,42 +712,108 @@ async def test_sql_provider_route_claim_store_terminalizes_uncertain_restart_sta
     assert await restarted_again.complete_if_current(qwen_claim.id, "qwen") is False
 
 
+_CROSS_COMMITMENT_FIELDS = {
+    "evaluation_report": (
+        ("owner_activation", "evaluation_report_commitment"),
+        ("evaluation", "report_commitment"),
+    ),
+    "endpoint_authority": (
+        ("owner_activation", "endpoint_authority_commitment"),
+        ("endpoint_authority", "authority_commitment"),
+    ),
+    "workspace_probe": (
+        ("owner_activation", "workspace_probe_commitment"),
+        ("workspace_probe", "receipt_commitment"),
+    ),
+    "pricing_schedule": (
+        ("owner_activation", "pricing_schedule_commitment"),
+        ("pricing", "schedule_commitment"),
+    ),
+    "fx_record": (
+        ("owner_activation", "fx_record_commitment"),
+        ("fx", "record_commitment"),
+    ),
+}
+
+
 class _AuthoritativeGateSources:
-    def __init__(self, expires_at: datetime) -> None:
+    def __init__(
+        self,
+        expires_at: datetime,
+        *,
+        omit_cross_commitment: str | None = None,
+    ) -> None:
         self.calls: list[tuple[str, UUID, datetime]] = []
         self.expires_at = expires_at
+        self.commitments = _gate_commitments()
+        self.omit_cross_commitment = omit_cross_commitment
+
+    def _evidence(self, source: str, **attrs: object) -> SimpleNamespace:
+        fields = _CROSS_COMMITMENT_FIELDS.get(self.omit_cross_commitment or "", ())
+        for field_source, field_name in fields:
+            if field_source == source:
+                attrs.pop(field_name, None)
+        return SimpleNamespace(**attrs)
 
     async def require_current_owner_passkey_activation(self, request_id: UUID, now: datetime):
         self.calls.append(("owner_passkey", request_id, now))
-        return SimpleNamespace(expires_at=self.expires_at)
+        return self._evidence("owner_passkey", expires_at=self.expires_at)
 
     async def require_current_owner_qwen_activation(self, request_id: UUID, now: datetime):
         self.calls.append(("owner_activation", request_id, now))
-        return SimpleNamespace(expires_at=self.expires_at)
+        return self._evidence(
+            "owner_activation",
+            expires_at=self.expires_at,
+            evaluation_report_commitment=self.commitments["evaluation_report"],
+            endpoint_authority_commitment=self.commitments["endpoint_authority"],
+            workspace_probe_commitment=self.commitments["workspace_probe"],
+            pricing_schedule_commitment=self.commitments["pricing_schedule"],
+            fx_record_commitment=self.commitments["fx_record"],
+        )
 
     async def require_current_evaluation_report(self, request_id: UUID, now: datetime):
         self.calls.append(("evaluation", request_id, now))
-        return SimpleNamespace(accepted=True, case_count=240, expires_at=self.expires_at)
+        return self._evidence(
+            "evaluation",
+            accepted=True,
+            case_count=240,
+            report_commitment=self.commitments["evaluation_report"],
+            expires_at=self.expires_at,
+        )
 
     async def require_current_endpoint_authority(self, request_id: UUID, now: datetime):
         self.calls.append(("endpoint_authority", request_id, now))
-        return SimpleNamespace(
+        return self._evidence(
+            "endpoint_authority",
             runtime_model="qwen3.7-plus",
             resolved_model_snapshot="qwen3.7-plus-2026-05-26",
+            authority_commitment=self.commitments["endpoint_authority"],
             expires_at=self.expires_at,
         )
 
     async def require_current_workspace_probe(self, request_id: UUID, now: datetime):
         self.calls.append(("workspace_probe", request_id, now))
-        return SimpleNamespace(expires_at=self.expires_at)
+        return self._evidence(
+            "workspace_probe",
+            receipt_commitment=self.commitments["workspace_probe"],
+            expires_at=self.expires_at,
+        )
 
     async def require_current_pricing(self, request_id: UUID, now: datetime):
         self.calls.append(("pricing", request_id, now))
-        return SimpleNamespace(expires_at=self.expires_at)
+        return self._evidence(
+            "pricing",
+            schedule_commitment=self.commitments["pricing_schedule"],
+            expires_at=self.expires_at,
+        )
 
     async def require_current_fx(self, request_id: UUID, now: datetime):
         self.calls.append(("fx", request_id, now))
-        return SimpleNamespace(expires_at=self.expires_at)
+        return self._evidence(
+            "fx",
+            record_commitment=self.commitments["fx_record"],
+            expires_at=self.expires_at,
+        )
 
     async def require_current_terms(self, request_id: UUID, now: datetime):
         self.calls.append(("terms", request_id, now))
@@ -769,3 +845,19 @@ async def test_derived_qwen_gate_state_store_reads_authoritative_sources_not_boo
         ("terms", template.request_id, _NOW),
         ("health", template.request_id, _NOW),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing_pair", tuple(_CROSS_COMMITMENT_FIELDS))
+async def test_derived_qwen_gate_state_store_rejects_missing_mandatory_cross_commitments(
+    missing_pair: str,
+) -> None:
+    template = _template()
+    sources = _AuthoritativeGateSources(
+        _NOW + timedelta(minutes=5),
+        omit_cross_commitment=missing_pair,
+    )
+    store = DerivedQwenFallbackGateStateStore(sources, clock=FakeClock(_NOW))
+
+    with pytest.raises(PermissionError, match="qwen_fallback_gate_state_not_current"):
+        await store.require_current_signed(template.request_id)

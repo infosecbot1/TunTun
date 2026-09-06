@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import inspect
 import shutil
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -76,6 +77,87 @@ def _commitment() -> Commitment:
         key_id="route-hmac-v1",
         value_b64="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
     )
+
+
+def _reasoning_template():
+    from tuntun_core.services.providers.attempts import AttemptTemplate
+
+    return AttemptTemplate(
+        request_id=uuid4(),
+        purpose="cloud_reasoning",
+        household_id=uuid4(),
+        subject_id=uuid4(),
+        session_id=uuid4(),
+        turn_id=uuid4(),
+        provider="openai",
+        model="gpt-5.6-sol",
+        request_commitment=_commitment(),
+        max_input_bytes=32_000,
+        max_input_units=8_000,
+        input_bytes=128,
+        input_units=32,
+        privacy_receipt_id=uuid4(),
+        consent_receipt_ids=(uuid4(),),
+        maximum_sensitivity=Sensitivity.HOUSEHOLD,
+        month_key="2026-08",
+        category="llm",
+        usage_ceiling=LlmUsageUnits(category="llm", input_tokens=8_000, output_tokens=1_024),
+        sanitized_input_commitment=_commitment(),
+    )
+
+
+def _qwen_template(template):
+    return replace(
+        template,
+        provider="qwen",
+        model="qwen3.7-plus",
+        qwen_fallback_claim_id=uuid4(),
+    )
+
+
+def _reasoning_draft(template):
+    from tuntun_core.services.providers.fallback import ReasoningRequestDraft
+
+    return ReasoningRequestDraft(
+        request_id=template.request_id,
+        messages=(("user", "Synthetic public fallback question."),),
+        allowed_tools=(),
+        max_output_tokens=256,
+        store=False,
+        redaction_receipt_id=uuid4(),
+        timeout_ms=10_000,
+    )
+
+
+def _qwen_eligibility(template, route_clock):
+    from tuntun_core.services.providers.evaluation_gate import QwenFallbackEligibility
+
+    return QwenFallbackEligibility(
+        request_id=template.request_id,
+        household_id=template.household_id,
+        subject_id=template.subject_id,
+        subject_profile="adult",
+        intent_kind="read_only",
+        maximum_sensitivity=Sensitivity.HOUSEHOLD,
+        contains_raw_household_history=False,
+        contains_memory=False,
+        contains_identity_or_biometrics=False,
+        contains_live_mirrored_conversation=False,
+        allowed_tool_names=(),
+        policy_version="phase1-qwen-fallback-v1",
+        expires_at=route_clock.now() + timedelta(minutes=5),
+    )
+
+
+async def _qwen_reservation_count(async_uow_factory) -> int:
+    async with async_uow_factory() as uow:
+        count = await uow.run_sync(
+            lambda transaction: transaction.exec_driver_sql(
+                "SELECT count(*) FROM budget_reservations WHERE provider='qwen'",
+            ).scalar_one()
+        )
+        await uow.rollback()
+    return int(count)
 
 
 def _build_test_production_container(
@@ -393,7 +475,13 @@ async def _provider_call_count(async_uow_factory, route: RouteAuthorization) -> 
     return int(count)
 
 
-def _provider_defaults_document(*, soft_limit: int, hard_limit: int, expiry_seconds: int):
+def _provider_defaults_document(
+    *,
+    soft_limit: int,
+    hard_limit: int,
+    expiry_seconds: int,
+    qwen_enabled: bool = False,
+):
     from tuntun_core.services.providers.defaults import ProviderDefaultsDocumentV1
 
     return ProviderDefaultsDocumentV1.model_validate(
@@ -417,6 +505,16 @@ def _provider_defaults_document(*, soft_limit: int, hard_limit: int, expiry_seco
                         "enforcement_status": "enforcing",
                         "runtime_admin_key_forbidden": True,
                     },
+                },
+                "qwen": {
+                    "enabled": qwen_enabled,
+                    "live_shadow": False,
+                    "region": "ap-southeast-1",
+                    "endpoint_authority_receipt_id": None,
+                    "sdk_retries": 0,
+                    "runtime_models": ["qwen3.7-plus"],
+                    "benchmark_only_models": ["qwen3.7-max"],
+                    "maximum_sensitivity": "household",
                 },
             },
         },
@@ -528,6 +626,150 @@ def test_production_container_constructs_exact_sql_route_receipt_gate(
     assert type(privacy_receipts) is PrivacyRouteReceiptRepository
     assert privacy_receipts._receipt_hmac_root == keys.receipt.root_key
     assert privacy_receipts._receipt_hmac_key_id == keys.receipt.key_id
+
+
+def test_provider_defaults_accept_explicit_enabled_qwen_runtime_config() -> None:
+    defaults = _provider_defaults_document(
+        soft_limit=5,
+        hard_limit=10,
+        expiry_seconds=45,
+        qwen_enabled=True,
+    )
+
+    assert defaults.providers.qwen is not None
+    assert defaults.providers.qwen.enabled is True
+
+
+@pytest.mark.asyncio
+async def test_default_production_composes_qwen_runtime_but_denies_before_qwen_reservation(
+    async_uow_factory,
+    route_clock,
+    catalog,
+    runtime_provider_identities,
+    budget_evidence,
+    tmp_path,
+) -> None:
+    from tuntun_core.services.providers.evaluation_gate import (
+        DerivedQwenFallbackGateStateStore,
+        QwenActivationGate,
+    )
+    from tuntun_core.services.providers.fallback import SqlProviderRouteClaimStore
+    from tuntun_core.services.providers.qwen_activation import SqlQwenActivationStore
+    from tuntun_core.services.providers.qwen_evaluation_evidence import (
+        SqlQwenEvaluationEvidenceStore,
+    )
+    from tuntun_core.services.providers.router import ProviderRouter
+
+    production = _build_test_production_container(
+        async_uow_factory=async_uow_factory,
+        route_clock=route_clock,
+        catalog=catalog,
+        runtime_provider_identities=runtime_provider_identities,
+        budget_evidence=budget_evidence,
+        tmp_path=tmp_path,
+    )
+    try:
+        runtime = production.core.qwen_fallback
+        template = _reasoning_template()
+        await runtime.eligibility_store.put_current_signed(
+            _qwen_eligibility(template, route_clock),
+        )
+
+        with pytest.raises(PermissionError, match="qwen_fallback_gate_state_not_current"):
+            await runtime.gate.require(
+                draft=_reasoning_draft(template),
+                primary_template=template,
+                fallback_template=_qwen_template(template),
+            )
+
+        assert runtime.enabled is False
+        assert type(runtime.route_claims) is SqlProviderRouteClaimStore
+        assert type(runtime.activation_store) is SqlQwenActivationStore
+        assert type(runtime.evaluation_evidence_store) is SqlQwenEvaluationEvidenceStore
+        assert type(runtime.gate_state_store) is DerivedQwenFallbackGateStateStore
+        assert type(runtime.gate) is QwenActivationGate
+        assert type(runtime.router) is ProviderRouter
+        prerequisites = production.core.route_authorizer._prerequisites
+        assert prerequisites._qwen_activation_store is runtime.activation_store
+        assert await _qwen_reservation_count(async_uow_factory) == 0
+    finally:
+        production.core_process_lease.release_after_shutdown()
+
+
+def test_enabled_production_composes_executable_gateway_backed_qwen_router(
+    monkeypatch: pytest.MonkeyPatch,
+    async_uow_factory,
+    route_clock,
+    catalog,
+    runtime_provider_identities,
+    budget_evidence,
+    tmp_path,
+) -> None:
+    from tuntun_core.adapters.keychain.provider import SECRET_IDS, InMemorySecretProvider
+    from tuntun_core.adapters.qwen.client import QwenClient
+    from tuntun_core.bootstrap import container as container_module
+    from tuntun_core.services.providers.evaluation_gate import (
+        DerivedQwenFallbackGateStateStore,
+        QwenActivationGate,
+    )
+    from tuntun_core.services.providers.fallback import SqlProviderRouteClaimStore
+    from tuntun_core.services.providers.qwen_activation import SqlQwenActivationStore
+    from tuntun_core.services.providers.qwen_evaluation_evidence import (
+        SqlQwenEvaluationEvidenceStore,
+    )
+    from tuntun_core.services.providers.router import ProviderRouter
+
+    defaults_path = tmp_path / "provider-defaults.yaml"
+    enabled_defaults = _provider_defaults_document(
+        soft_limit=5,
+        hard_limit=10,
+        expiry_seconds=45,
+        qwen_enabled=True,
+    )
+    secrets = InMemorySecretProvider()
+    service, account = SECRET_IDS["openai"]
+    secrets.set(service, account, b"sk-proj-a")
+    service, account = SECRET_IDS["qwen"]
+    secrets.set(service, account, b"sk-qwen-fixture")
+
+    monkeypatch.setattr(
+        container_module,
+        "load_provider_defaults",
+        lambda path: enabled_defaults,
+    )
+    state_root = tmp_path / "production-state-enabled"
+    state_root.mkdir(mode=0o700)
+    state_root.chmod(0o700)
+
+    production = container_module.ProductionContainer.build(
+        configured_state_root=state_root,
+        reachy=object(),
+        sqlcipher_uow_factory=async_uow_factory,
+        timer_prompt_player=_UnusedTimerPromptPlayer(),
+        task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
+        clock=route_clock,
+        price_catalog=catalog,
+        runtime_provider_identities=runtime_provider_identities,
+        budget_evidence=budget_evidence,
+        provider_defaults_path=defaults_path,
+        provider_secret_provider=secrets,
+    )
+    try:
+        runtime = production.core.qwen_fallback
+        assert runtime.enabled is True
+        assert type(runtime.route_claims) is SqlProviderRouteClaimStore
+        assert type(runtime.activation_store) is SqlQwenActivationStore
+        assert type(runtime.evaluation_evidence_store) is SqlQwenEvaluationEvidenceStore
+        assert type(runtime.gate_state_store) is DerivedQwenFallbackGateStateStore
+        assert type(runtime.gate) is QwenActivationGate
+        assert type(runtime.router) is ProviderRouter
+        assert runtime.primary_client.gateway_boundary == "ProviderGateway"
+        assert runtime.fallback_client.gateway_boundary == "ProviderGateway"
+        assert runtime.qwen_client_type is QwenClient
+        prerequisites = production.core.route_authorizer._prerequisites
+        assert prerequisites._qwen_activation_store is runtime.activation_store
+    finally:
+        production.core_process_lease.release_after_shutdown()
 
 
 @pytest.mark.asyncio

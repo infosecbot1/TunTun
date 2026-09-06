@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import hmac
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 from tuntun_contracts.base import ContractParseError, parse_contract_json
@@ -26,6 +26,8 @@ _REASONING_TIMEOUT_SECONDS = 30.0
 
 
 class OpenAISol:
+    gateway_boundary: Literal["ProviderGateway"] = "ProviderGateway"
+
     def __init__(self, client: Any, gateway: Any, commitment_root: bytes, clock: Any) -> None:
         if type(commitment_root) is not bytes or len(commitment_root) != 32:
             raise ValueError("OpenAI route commitment root must be 32 bytes")

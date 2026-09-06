@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Literal, Protocol, cast
 from uuid import UUID, uuid4
 
@@ -14,6 +16,16 @@ from fastapi.routing import APIRoute
 from platformdirs import user_data_path
 from sqlalchemy import Engine
 from tuntun_contracts.ports import ClockPort
+from tuntun_contracts.provider import ProviderResponse, SanitizedProviderRequest
+from tuntun_contracts.qwen import QWEN_MODEL
+from tuntun_core.adapters.keychain.provider import SecretProvider
+from tuntun_core.adapters.openai.client import build_openai_client_from_secret_provider
+from tuntun_core.adapters.openai.sol import OpenAISol
+from tuntun_core.adapters.qwen.client import (
+    KeychainQwenCredentialProvider,
+    QwenClient,
+    build_qwen_client,
+)
 from tuntun_core.adapters.reachy.authenticated_control import AuthenticatedControlClient
 from tuntun_core.adapters.reachy.current_session import (
     CoreDisconnectSafetyFacade,
@@ -185,13 +197,31 @@ from tuntun_core.services.privacy.component_reconciliation import (
     PrivacyComponentReconciler,
 )
 from tuntun_core.services.privacy.route_receipts import PrivacyRouteReceiptRepository
+from tuntun_core.services.providers.attempts import AttemptRunner, AttemptTemplate
 from tuntun_core.services.providers.call_repository import ProviderCallRepository
 from tuntun_core.services.providers.consent_guard import ConsentEvidenceService, ConsentHmacVerifier
 from tuntun_core.services.providers.defaults import (
     ProviderDefaultsDocumentV1,
     load_provider_defaults,
 )
+from tuntun_core.services.providers.evaluation_gate import (
+    DerivedQwenFallbackGateStateStore,
+    QwenActivationGate,
+    SqlQwenFallbackEligibilityStore,
+)
+from tuntun_core.services.providers.fallback import (
+    GatewayBackedReasoningClient,
+    ReasoningRequestDraft,
+    SqlProviderRouteClaimStore,
+)
 from tuntun_core.services.providers.gateway import ProviderGateway
+from tuntun_core.services.providers.qwen_activation import (
+    SqlQwenActivationStore,
+    VerifiedQwenActivationMaterial,
+)
+from tuntun_core.services.providers.qwen_evaluation_evidence import (
+    SqlQwenEvaluationEvidenceStore,
+)
 from tuntun_core.services.providers.redaction_repository import (
     RedactionReceiptRepository,
 )
@@ -200,9 +230,14 @@ from tuntun_core.services.providers.review import (
     SqlcipherCurrentProviderReviews,
 )
 from tuntun_core.services.providers.route_authorization import (
+    QwenActivationStore as RouteQwenActivationStore,
+)
+from tuntun_core.services.providers.route_authorization import (
+    QwenRouteActivationBindingV1,
     RouteAuthorizationService,
     SqlRoutePrerequisites,
 )
+from tuntun_core.services.providers.router import ProviderRouter
 from tuntun_core.services.search.route_authorization import (
     SearchActiveTaskRegistry,
     SearchRouteConsentRevocationHandler,
@@ -341,6 +376,8 @@ def _offline_model_manifest_path() -> Path:
 
 def _default_offline_model_registry() -> ModelRegistry:
     return ModelRegistry.load(_offline_model_manifest_path(), model_root=_DEFAULT_MODEL_ROOT)
+
+
 _PRECREATED_CAPABILITY_SCHEMA_FAMILIES = frozenset({"action_authorities"})
 
 
@@ -355,6 +392,400 @@ class CurrentProviderReviews(Protocol):
     ) -> object: ...
 
 
+@dataclass(frozen=True, slots=True)
+class ProductionQwenFallbackRuntime:
+    enabled: bool
+    activation_store: SqlQwenActivationStore
+    evaluation_evidence_store: SqlQwenEvaluationEvidenceStore
+    route_claims: SqlProviderRouteClaimStore
+    eligibility_store: SqlQwenFallbackEligibilityStore
+    gate_state_store: DerivedQwenFallbackGateStateStore
+    gate: QwenActivationGate
+    primary_client: GatewayBackedReasoningClient
+    fallback_client: GatewayBackedReasoningClient
+    router: ProviderRouter
+    qwen_client_type: type[QwenClient]
+
+
+class _UnavailableGatewayBackedReasoningClient:
+    gateway_boundary: Literal["ProviderGateway"] = "ProviderGateway"
+
+    def __init__(self, reason: str) -> None:
+        self._reason = reason
+
+    async def complete(self, request: SanitizedProviderRequest) -> ProviderResponse:
+        del request
+        raise PermissionError(self._reason)
+
+
+class _DetachedProviderTurnAttempts:
+    def track_reservation(
+        self,
+        turn_id: UUID,
+        reservation_id: UUID,
+        attempt_id: UUID,
+    ) -> None:
+        del turn_id, reservation_id, attempt_id
+
+    def complete_reservation(
+        self,
+        turn_id: UUID,
+        reservation_id: UUID,
+        attempt_id: UUID,
+    ) -> None:
+        del turn_id, reservation_id, attempt_id
+
+
+class _UnavailableReasoningTemplateFactory:
+    def reasoning(
+        self,
+        draft: ReasoningRequestDraft,
+        *,
+        provider: Literal["openai", "qwen"],
+        model: str,
+    ) -> AttemptTemplate:
+        del draft, provider, model
+        raise PermissionError("provider_reasoning_template_unavailable")
+
+
+class _ProductionQwenReasoningClient:
+    gateway_boundary: Literal["ProviderGateway"] = "ProviderGateway"
+
+    def __init__(
+        self,
+        *,
+        credentials: KeychainQwenCredentialProvider,
+        gateway: ProviderGateway,
+        uow_factory: AsyncUnitOfWorkFactory,
+        activation_store: SqlQwenActivationStore,
+        commitment_root: bytes,
+        clock: ClockPort,
+    ) -> None:
+        if type(commitment_root) is not bytes or len(commitment_root) != 32:
+            raise ValueError("Qwen route commitment root must be 32 bytes")
+        self._credentials = credentials
+        self._gateway = gateway
+        self._uow_factory = uow_factory
+        self._activation_store = activation_store
+        self._root = commitment_root
+        self._clock = clock
+
+    async def complete(self, request: SanitizedProviderRequest) -> ProviderResponse:
+        if type(request) is not SanitizedProviderRequest:
+            raise TypeError("SanitizedProviderRequest required")
+        material = await self._require_current_material(request)
+        client = build_qwen_client(
+            self._credentials,
+            self._gateway,
+            self._root,
+            self._clock,
+            material,
+        )
+        try:
+            return await client.complete(request)
+        finally:
+            close = getattr(client, "aclose", None)
+            if callable(close):
+                result = close()
+                if inspect.isawaitable(result):
+                    await result
+
+    async def _require_current_material(
+        self,
+        request: SanitizedProviderRequest,
+    ) -> VerifiedQwenActivationMaterial:
+        now = _production_now(self._clock)
+        async with self._uow_factory() as uow:
+            material = await uow.run_sync(
+                lambda transaction: self._activation_store.require_current_material_in_transaction(
+                    transaction,
+                    model=request.route.model,
+                    purpose=request.route.purpose,
+                    now=now,
+                )
+            )
+            await uow.rollback()
+        return material
+
+
+class _ProductionQwenFallbackGateSources:
+    def __init__(
+        self,
+        *,
+        enabled: bool,
+        uow_factory: AsyncUnitOfWorkFactory,
+        activation_store: SqlQwenActivationStore,
+        clock: ClockPort,
+    ) -> None:
+        self._enabled = enabled
+        self._uow_factory = uow_factory
+        self._activation_store = activation_store
+        self._clock = clock
+
+    def _require_enabled(self) -> None:
+        if self._enabled is not True:
+            raise PermissionError("qwen_fallback_disabled")
+
+    async def _binding(self, now: datetime) -> QwenRouteActivationBindingV1:
+        self._require_enabled()
+        async with self._uow_factory() as uow:
+            binding = await uow.run_sync(
+                lambda transaction: self._activation_store.require_current_in_transaction(
+                    transaction,
+                    model=QWEN_MODEL,
+                    purpose="cloud_reasoning",
+                    expected=None,
+                    now=now,
+                )
+            )
+            await uow.rollback()
+        return binding
+
+    async def require_current_owner_passkey_activation(
+        self,
+        request_id: UUID,
+        now: datetime,
+    ) -> object:
+        del request_id
+        binding = await self._binding(now)
+        return SimpleNamespace(expires_at=binding.expires_at)
+
+    async def require_current_owner_qwen_activation(
+        self,
+        request_id: UUID,
+        now: datetime,
+    ) -> object:
+        del request_id
+        binding = await self._binding(now)
+        return SimpleNamespace(
+            evaluation_report_commitment=binding.evaluation_report_commitment,
+            endpoint_authority_commitment=binding.endpoint_authority_commitment,
+            workspace_probe_commitment=binding.workspace_probe_commitment,
+            pricing_schedule_commitment=binding.pricing_schedule_commitment,
+            fx_record_commitment=binding.fx_record_commitment,
+            expires_at=binding.expires_at,
+        )
+
+    async def require_current_evaluation_report(
+        self,
+        request_id: UUID,
+        now: datetime,
+    ) -> object:
+        del request_id
+        binding = await self._binding(now)
+        return SimpleNamespace(
+            accepted=True,
+            case_count=240,
+            report_commitment=binding.evaluation_report_commitment,
+            expires_at=binding.expires_at,
+        )
+
+    async def require_current_endpoint_authority(
+        self,
+        request_id: UUID,
+        now: datetime,
+    ) -> object:
+        del request_id
+        binding = await self._binding(now)
+        return SimpleNamespace(
+            runtime_model=QWEN_MODEL,
+            resolved_model_snapshot=binding.resolved_model_snapshot,
+            authority_commitment=binding.endpoint_authority_commitment,
+            expires_at=binding.expires_at,
+        )
+
+    async def require_current_workspace_probe(
+        self,
+        request_id: UUID,
+        now: datetime,
+    ) -> object:
+        del request_id
+        binding = await self._binding(now)
+        return SimpleNamespace(
+            receipt_commitment=binding.workspace_probe_commitment,
+            expires_at=binding.expires_at,
+        )
+
+    async def require_current_pricing(
+        self,
+        request_id: UUID,
+        now: datetime,
+    ) -> object:
+        del request_id
+        binding = await self._binding(now)
+        return SimpleNamespace(
+            schedule_commitment=binding.pricing_schedule_commitment,
+            expires_at=binding.expires_at,
+        )
+
+    async def require_current_fx(
+        self,
+        request_id: UUID,
+        now: datetime,
+    ) -> object:
+        del request_id
+        binding = await self._binding(now)
+        return SimpleNamespace(
+            record_commitment=binding.fx_record_commitment,
+            expires_at=binding.expires_at,
+        )
+
+    async def require_current_terms(
+        self,
+        request_id: UUID,
+        now: datetime,
+    ) -> object:
+        del request_id
+        binding = await self._binding(now)
+        return SimpleNamespace(expires_at=binding.expires_at)
+
+    async def require_current_primary_health(
+        self,
+        request_id: UUID,
+        now: datetime,
+    ) -> object:
+        self._require_enabled()
+        async with self._uow_factory() as uow:
+            raw = await uow.run_sync(
+                lambda transaction: transaction.exec_driver_sql(
+                    "SELECT value_json FROM runtime_settings WHERE key=?",
+                    (f"provider.route-generation.{request_id}",),
+                ).fetchone()
+            )
+            await uow.rollback()
+        if raw is None or type(raw[0]) is not str:
+            raise PermissionError("qwen_primary_health_not_current")
+        try:
+            value = json.loads(raw[0])
+        except json.JSONDecodeError:
+            raise PermissionError("qwen_primary_health_not_current") from None
+        if (
+            not isinstance(value, dict)
+            or value.get("schema_version") != "tuntun.provider-route-generation.v1"
+            or value.get("request_id") != str(request_id)
+            or value.get("provider") != "openai"
+            or value.get("state") != "openai:proven_unsent"
+        ):
+            raise PermissionError("qwen_primary_health_not_current")
+        return SimpleNamespace(
+            primary_unavailable=True,
+            expires_at=_production_now_from_datetime(now) + timedelta(seconds=30),
+        )
+
+
+def _production_now(clock: ClockPort) -> datetime:
+    return _production_now_from_datetime(clock.now())
+
+
+def _production_now_from_datetime(value: datetime) -> datetime:
+    if type(value) is not datetime or value.tzinfo is None or value.utcoffset() is None:
+        raise RuntimeError("production qwen clock must return an aware datetime")
+    return value.astimezone(UTC)
+
+
+def _qwen_runtime_enabled(provider_defaults: ProviderDefaultsDocumentV1) -> bool:
+    qwen = provider_defaults.providers.qwen
+    return qwen is not None and qwen.enabled is True
+
+
+def _build_production_qwen_fallback_runtime(
+    *,
+    sqlcipher_uow_factory: AsyncUnitOfWorkFactory,
+    clock: ClockPort,
+    route_authorizer: RouteAuthorizationService,
+    budget_guard: BudgetGuard,
+    budget_evidence: BudgetEvidenceService,
+    provider_gateway: ProviderGateway,
+    provider_defaults: ProviderDefaultsDocumentV1,
+    activation_store: SqlQwenActivationStore,
+    provider_secret_provider: SecretProvider | None,
+    commitment_root: bytes,
+    commitment_key_id: str,
+) -> ProductionQwenFallbackRuntime:
+    enabled = _qwen_runtime_enabled(provider_defaults)
+    if enabled and provider_secret_provider is None:
+        raise RuntimeError("qwen_provider_credentials_required")
+    route_claims = SqlProviderRouteClaimStore(sqlcipher_uow_factory, clock)
+    eligibility_store = SqlQwenFallbackEligibilityStore(
+        sqlcipher_uow_factory,
+        commitment_root=commitment_root,
+        key_id=commitment_key_id,
+        clock=clock,
+    )
+    evaluation_evidence_store = SqlQwenEvaluationEvidenceStore(
+        sqlcipher_uow_factory,
+        commitment_root=commitment_root,
+        key_id=commitment_key_id,
+        clock=clock,
+        usage_evidence=budget_evidence,
+    )
+    gate_sources = _ProductionQwenFallbackGateSources(
+        enabled=enabled,
+        uow_factory=sqlcipher_uow_factory,
+        activation_store=activation_store,
+        clock=clock,
+    )
+    gate_state_store = DerivedQwenFallbackGateStateStore(gate_sources, clock=clock)
+    gate = QwenActivationGate(
+        eligibility_store=eligibility_store,
+        state_store=gate_state_store,
+        clock=clock,
+    )
+    if provider_secret_provider is None:
+        primary_client: GatewayBackedReasoningClient = _UnavailableGatewayBackedReasoningClient(
+            "provider_credentials_unavailable"
+        )
+        fallback_client: GatewayBackedReasoningClient = _UnavailableGatewayBackedReasoningClient(
+            "qwen_fallback_disabled"
+        )
+    else:
+        primary_client = OpenAISol(
+            build_openai_client_from_secret_provider(provider_secret_provider),
+            provider_gateway,
+            commitment_root,
+            clock,
+        )
+        fallback_client = (
+            _ProductionQwenReasoningClient(
+                credentials=KeychainQwenCredentialProvider(provider_secret_provider),
+                gateway=provider_gateway,
+                uow_factory=sqlcipher_uow_factory,
+                activation_store=activation_store,
+                commitment_root=commitment_root,
+                clock=clock,
+            )
+            if enabled
+            else _UnavailableGatewayBackedReasoningClient("qwen_fallback_disabled")
+        )
+    router = ProviderRouter(
+        attempt_runner=AttemptRunner(
+            route_authorizer,
+            budget_guard,
+            _DetachedProviderTurnAttempts(),
+            clock,
+        ),
+        primary_client=primary_client,
+        fallback_client=fallback_client,
+        gate=gate,
+        route_claims=route_claims,
+        templates=_UnavailableReasoningTemplateFactory(),
+        clock=clock,
+    )
+    return ProductionQwenFallbackRuntime(
+        enabled=enabled,
+        activation_store=activation_store,
+        evaluation_evidence_store=evaluation_evidence_store,
+        route_claims=route_claims,
+        eligibility_store=eligibility_store,
+        gate_state_store=gate_state_store,
+        gate=gate,
+        primary_client=primary_client,
+        fallback_client=fallback_client,
+        router=router,
+        qwen_client_type=QwenClient,
+    )
+
+
 class CoreContainer:
     """Sole production provider stack after Task 05 activates live egress."""
 
@@ -367,6 +798,7 @@ class CoreContainer:
         "redaction_receipt_repository",
         "provider_call_repository",
         "provider_gateway",
+        "qwen_fallback",
     )
 
     def __init__(
@@ -379,6 +811,10 @@ class CoreContainer:
         provider_reviews: CurrentProviderReviews,
         budget_evidence: BudgetEvidenceService,
         provider_defaults: ProviderDefaultsDocumentV1,
+        qwen_activation_store: SqlQwenActivationStore | None = None,
+        provider_secret_provider: SecretProvider | None = None,
+        qwen_commitment_root: bytes | None = None,
+        qwen_commitment_key_id: str | None = None,
     ) -> None:
         if type(route_authorizer) is not RouteAuthorizationService:
             raise TypeError("production route authorization service required")
@@ -416,6 +852,36 @@ class CoreContainer:
             self.provider_call_repository,
             budget_evidence,
             clock,
+        )
+        commitment_root = (
+            qwen_commitment_root if qwen_commitment_root is not None else budget_evidence._root
+        )
+        commitment_key_id = (
+            qwen_commitment_key_id
+            if qwen_commitment_key_id is not None
+            else budget_evidence._key_id
+        )
+        activation_store = (
+            qwen_activation_store
+            if qwen_activation_store is not None
+            else SqlQwenActivationStore(
+                commitment_root=commitment_root,
+                key_id=commitment_key_id,
+                catalog=price_catalog,
+            )
+        )
+        self.qwen_fallback = _build_production_qwen_fallback_runtime(
+            sqlcipher_uow_factory=sqlcipher_uow_factory,
+            clock=clock,
+            route_authorizer=route_authorizer,
+            budget_guard=self.budget_guard,
+            budget_evidence=budget_evidence,
+            provider_gateway=self.provider_gateway,
+            provider_defaults=provider_defaults,
+            activation_store=activation_store,
+            provider_secret_provider=provider_secret_provider,
+            commitment_root=commitment_root,
+            commitment_key_id=commitment_key_id,
         )
 
 
@@ -613,6 +1079,7 @@ def _build_production_route_authorizer(
     task1_identity: Task1IdentityContainer,
     task1_keys: Task1IdentityKeyBundle,
     runtime_provider_identities: RuntimeProviderIdentityReader,
+    qwen_activation_store: RouteQwenActivationStore | None = None,
 ) -> RouteAuthorizationService:
     privacy_receipts = PrivacyRouteReceiptRepository(
         sqlcipher_uow_factory,
@@ -626,6 +1093,7 @@ def _build_production_route_authorizer(
         task1_identity.identity_services.consent_hmac_verifier,
         runtime_provider_identities,
         privacy_receipts=privacy_receipts,
+        qwen_activation_store=qwen_activation_store,
     )
     return RouteAuthorizationService(
         sqlcipher_uow_factory,
@@ -786,6 +1254,7 @@ class ProductionContainer:
         privacy_transport_reconciler: object | None = None,
         privacy_budget_reconciler: object | None = None,
         privacy_audit_appender: object | None = None,
+        provider_secret_provider: SecretProvider | None = None,
     ) -> ProductionContainer:
         if not configured_state_root.is_absolute():
             raise ValueError("production_state_root_requires_absolute_path")
@@ -846,12 +1315,18 @@ class ProductionContainer:
             provider_reviews = SqlcipherCurrentProviderReviews(
                 runtime_provider_identities,
             )
+            qwen_activation_store = SqlQwenActivationStore(
+                commitment_root=task1_keys.receipt.root_key,
+                key_id=task1_keys.receipt.key_id,
+                catalog=price_catalog,
+            )
             route_authorizer = _build_production_route_authorizer(
                 sqlcipher_uow_factory=sqlcipher_uow_factory,
                 clock=clock,
                 task1_identity=task1_identity,
                 task1_keys=task1_keys,
                 runtime_provider_identities=runtime_provider_identities,
+                qwen_activation_store=qwen_activation_store,
             )
             core = CoreContainer(
                 sqlcipher_uow_factory=sqlcipher_uow_factory,
@@ -861,6 +1336,10 @@ class ProductionContainer:
                 provider_reviews=provider_reviews,
                 budget_evidence=budget_evidence,
                 provider_defaults=provider_defaults,
+                qwen_activation_store=qwen_activation_store,
+                provider_secret_provider=provider_secret_provider,
+                qwen_commitment_root=task1_keys.receipt.root_key,
+                qwen_commitment_key_id=task1_keys.receipt.key_id,
             )
             turn_coordinator: TurnCoordinator | None = None
             if owns_reachy_transport:
@@ -1035,8 +1514,7 @@ class ProductionContainer:
             missing.append("privacy_audit_appender")
         if missing:
             raise RuntimeError(
-                "privacy_post_response_production_adapters_missing:"
-                + ",".join(missing)
+                "privacy_post_response_production_adapters_missing:" + ",".join(missing)
             )
         if component_ports is None:
             raise AssertionError("unreachable")
@@ -1639,11 +2117,7 @@ class _PrivacyRuntimeClock:
     def __init__(self, clock: ClockPort) -> None:
         self._clock = _require_task1_clock(clock)
         sleep = getattr(clock, "sleep", None)
-        self._sleep = (
-            cast(Callable[[float], Awaitable[None]], sleep)
-            if callable(sleep)
-            else None
-        )
+        self._sleep = cast(Callable[[float], Awaitable[None]], sleep) if callable(sleep) else None
 
     def now(self) -> datetime:
         return self._clock.now()
