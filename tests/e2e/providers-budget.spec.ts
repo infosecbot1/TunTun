@@ -94,6 +94,27 @@ test("hard-cap and Qwen changes require bound passkey", async ({page}) => {
   await loginWithMockPasskey(page);
   await page.goto("/#/ai-budget");
 
+  const searchBoundary = page.getByLabel("Web search boundary");
+  await expect(
+    searchBoundary.getByRole("heading", {name: "Controlled search"}),
+  ).toBeVisible();
+  await expect(searchBoundary.getByText("Online allowed")).toBeVisible();
+  await expect(searchBoundary.getByText("8 sources / 1 pass")).toBeVisible();
+  await expect(searchBoundary.getByText(/SGD\s+0\.002000/u)).toBeVisible();
+  await expect(searchBoundary.getByText(/SGD\s+0\.001000/u)).toBeVisible();
+  await expect(
+    searchBoundary.getByText(
+      "Queries and page content stay ephemeral. store=false is not Zero Data Retention.",
+    ),
+  ).toBeVisible();
+  await expect(
+    searchBoundary.getByText("Experimental research is not included in this build."),
+  ).toBeVisible();
+  await expect(
+    searchBoundary.getByRole("button", {name: /experimental research/iu}),
+  ).toHaveCount(0);
+  await expect(searchBoundary.getByRole("link")).toHaveCount(0);
+
   await page.getByLabel("Hard limit").fill("150");
   await page.getByRole("button", {name: "Save"}).click();
 

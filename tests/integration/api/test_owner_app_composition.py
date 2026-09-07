@@ -67,6 +67,7 @@ from tuntun_core.api.owner_reads import (
     PrivacyReader,
     ProviderListReader,
     ReachyReader,
+    SearchStatusReader,
 )
 from tuntun_core.api.profile_consent_dtos import (
     ConsentListView,
@@ -77,6 +78,7 @@ from tuntun_core.api.profile_consent_dtos import (
     ProfileSummaryView,
     ProfileView,
 )
+from tuntun_core.api.search_dtos import SearchModeSummaryV1, SearchStatusV1
 
 type _ReadOverride = (
     OverviewReader
@@ -87,6 +89,7 @@ type _ReadOverride = (
     | PrivacyReader
     | AccessConfigReader
     | OwnerSearchReader
+    | SearchStatusReader
 )
 
 _NOW = datetime(2026, 9, 5, 12, 0, tzinfo=UTC)
@@ -105,6 +108,7 @@ _READ_ROUTE_CASES = (
     ("offline", "/api/v1/offline"),
     ("privacy", "/api/v1/privacy"),
     ("access", "/api/v1/access"),
+    ("search_status", "/api/v1/search/status"),
 )
 _ENTITY_READ_ROUTE_CASES = (
     ("passkeys", "/api/v1/credentials/passkeys", "/api/v1/credentials/passkeys"),
@@ -289,6 +293,34 @@ class _Reads:
         self._record("access", context)
         return AccessConfigView(access_mode="loopback", lan_https=None, updated_at=_NOW)
 
+    async def search_status(self, context: OwnerRequestContext) -> SearchStatusV1:
+        self._record("search_status", context)
+        return SearchStatusV1(
+            schema_version="1.0",
+            cloud_state="ONLINE_ALLOWED",
+            mode=SearchModeSummaryV1(
+                schema_version="1.0",
+                web_mode="controlled",
+                reason_code="search_authorized",
+                controlled_available=True,
+                experimental_available=False,
+                source_cap=8,
+                pass_cap=1,
+                experimental_expires_at=None,
+            ),
+            health="healthy",
+            provider_review_version="provider-review-v1",
+            provider_review_age_seconds=60,
+            pricing_version="pricing-v1",
+            search_tool_version="web-search-v1",
+            reserved_cost_micro_sgd=2_000,
+            actual_cost_micro_sgd=1_000,
+            citation_status="validated",
+            latest_receipt_id=None,
+            observed_at=_NOW,
+            valid_until=_NOW + timedelta(seconds=30),
+        )
+
     async def passkeys(self, context: OwnerRequestContext) -> PasskeyListView:
         self._record("passkeys", context)
         return PasskeyListView(passkeys=())
@@ -443,6 +475,7 @@ def _read_ports(reads: _Reads) -> OwnerReadPorts:
         memory_list_reader=reads.memories,
         approval_list_reader=reads.approvals,
         owner_search_reader=reads.search,
+        search_status_reader=reads.search_status,
         audit_list_reader=reads.audit,
     )
 
@@ -475,6 +508,9 @@ def _read_ports_with_override(
         memory_list_reader=reads.memories,
         approval_list_reader=reads.approvals,
         owner_search_reader=cast(OwnerSearchReader, reader) if name == "search" else reads.search,
+        search_status_reader=(
+            cast(SearchStatusReader, reader) if name == "search_status" else reads.search_status
+        ),
         audit_list_reader=reads.audit,
     )
 
@@ -1523,6 +1559,9 @@ async def test_owner_read_route_wrong_result_fails_closed_without_detail_leakage
     async def wrong_access(context: OwnerRequestContext) -> AccessConfigView:
         return cast(AccessConfigView, await wrong_result(context))
 
+    async def wrong_search_status(context: OwnerRequestContext) -> SearchStatusV1:
+        return cast(SearchStatusV1, await wrong_result(context))
+
     overrides: dict[str, _ReadOverride] = {
         "overview": wrong_overview,
         "providers": wrong_providers,
@@ -1531,6 +1570,7 @@ async def test_owner_read_route_wrong_result_fails_closed_without_detail_leakage
         "offline": wrong_offline,
         "privacy": wrong_privacy,
         "access": wrong_access,
+        "search_status": wrong_search_status,
     }
 
     app = _app_with_read_ports(
@@ -1592,6 +1632,7 @@ async def test_owner_read_route_subclass_result_fails_closed_without_detail_leak
             approval_list_reader=reads.approvals,
             audit_list_reader=reads.audit,
             owner_search_reader=reads.search,
+            search_status_reader=reads.search_status,
         )
     )
 
@@ -1660,6 +1701,7 @@ def test_owner_app_schema_identity_and_protected_read_inventory_are_exact() -> N
         "/api/v1/providers",
         "/api/v1/reachy",
         "/api/v1/search",
+        "/api/v1/search/status",
         "/api/v1/status/events",
     }
     status_response = schema["paths"]["/api/v1/status/events"]["get"]["responses"]["200"]

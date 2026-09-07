@@ -43,6 +43,7 @@ from tuntun_core.api.profile_consent_dtos import (
     ProfileListView,
     ProfileView,
 )
+from tuntun_core.api.search_dtos import SearchStatusV1
 
 _CANONICAL_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 _RFC3339_QUERY = re.compile(
@@ -90,6 +91,7 @@ type ApprovalListReader = Callable[
 type OwnerSearchReader = Callable[
     [OwnerRequestContext, OwnerSearchFilter], Awaitable[OwnerSearchView]
 ]
+type SearchStatusReader = Callable[[OwnerRequestContext], Awaitable[SearchStatusV1]]
 type AuditListReader = Callable[[OwnerRequestContext, AuditFilter], Awaitable[AuditListView]]
 
 
@@ -114,6 +116,7 @@ class OwnerReadPorts:
     memory_list_reader: MemoryListReader
     approval_list_reader: ApprovalListReader
     owner_search_reader: OwnerSearchReader
+    search_status_reader: SearchStatusReader
     audit_list_reader: AuditListReader
 
     def __post_init__(self) -> None:
@@ -191,6 +194,9 @@ class OwnerReadPorts:
         filters: OwnerSearchFilter,
     ) -> OwnerSearchView:
         return await self.owner_search_reader(context, filters)
+
+    async def search_status(self, context: OwnerRequestContext) -> SearchStatusV1:
+        return await self.search_status_reader(context)
 
     async def audit(
         self,
@@ -391,6 +397,7 @@ __all__ = (
     "ProfileListReader",
     "ProviderListReader",
     "ReachyReader",
+    "SearchStatusReader",
     "owner_read_ports_from_request",
     "owner_read_request_invalid",
     "owner_read_unavailable",

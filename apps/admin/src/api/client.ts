@@ -51,6 +51,7 @@ const OWNER_JSON_GET_PATHS = [
   "/api/v1/audit",
   "/api/v1/backups",
   "/api/v1/search",
+  "/api/v1/search/status",
 ] as const satisfies ReadonlyArray<OwnerJsonReadPath>;
 
 const OWNER_RAW_GET_PATHS = [

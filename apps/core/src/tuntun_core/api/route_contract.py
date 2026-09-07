@@ -22,6 +22,7 @@ def owner_download_response_content() -> dict[str, object]:
         },
     }
 
+
 type OwnerApiMethod = Literal["DELETE", "GET", "PATCH", "POST", "PUT"]
 
 
@@ -113,6 +114,7 @@ OWNER_API_V1_ROUTES: Final[tuple[OwnerApiRoute, ...]] = (
     _route("GET", "/status/events", "Empty", "text/event-stream StatusEventView"),
     _route("GET", "/capabilities", "Empty", "OwnerConsoleCapabilitiesView"),
     _route("GET", "/search", "OwnerSearchFilter", "OwnerSearchView"),
+    _route("GET", "/search/status", "Empty", "SearchStatusV1"),
     _route("GET", "/profiles", "ProfileFilter", "ProfileListView"),
     _route("POST", "/profiles", "ProfileCreateRequest", "ProfileView"),
     _route("GET", "/profiles/{profile_id}", "Empty", "ProfileView"),

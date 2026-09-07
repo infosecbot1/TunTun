@@ -51,6 +51,34 @@ function session(): LoopbackSessionView {
   };
 }
 
+function searchStatusFixture() {
+  return {
+    actual_cost_micro_sgd: 1_000,
+    citation_status: "validated",
+    cloud_state: "ONLINE_ALLOWED",
+    health: "healthy",
+    latest_receipt_id: null,
+    mode: {
+      controlled_available: true,
+      experimental_available: false,
+      experimental_expires_at: null,
+      pass_cap: 1,
+      reason_code: "search_authorized",
+      schema_version: "1.0",
+      source_cap: 8,
+      web_mode: "controlled",
+    },
+    observed_at: "2026-08-27T09:00:00Z",
+    pricing_version: "openai-search-pricing-v1",
+    provider_review_age_seconds: 60,
+    provider_review_version: "openai-search-review-v1",
+    reserved_cost_micro_sgd: 2_000,
+    schema_version: "1.0",
+    search_tool_version: "web-search-v1",
+    valid_until: "2026-08-27T09:00:30Z",
+  };
+}
+
 function lanSession(): LoopbackSessionView {
   return {
     absolute_expires_at: "2026-08-27T10:00:00Z",
@@ -614,6 +642,74 @@ describe("owner console browser client", () => {
     expect(new Headers(calls[0].init?.headers).get("Authorization")).toBe(
       `Tuntun ${token}`,
     );
+  });
+
+  it("accepts only the content-minimal owner search status projection", async () => {
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      value: new URL("http://127.0.0.1:4173/"),
+    });
+    const status = searchStatusFixture();
+    const fetchImpl: FetchLike = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse(200, status, secondNonce))
+      .mockResolvedValueOnce(
+        jsonResponse(
+          200,
+          {...status, query_fragment: "private-query-sentinel"},
+          thirdNonce,
+        ),
+      );
+    const client = createAdminApiClient({
+      baseOrigin: "http://127.0.0.1:4173",
+      fetch: fetchImpl,
+      initialSession: session(),
+      signProof: async () => "proof.signature",
+    });
+
+    await expect(client.read("searchStatus")).resolves.toEqual(status);
+    await expect(client.read("searchStatus")).rejects.toThrow(
+      "searchStatus response is invalid",
+    );
+    expect(fetchImpl).toHaveBeenNthCalledWith(
+      1,
+      "http://127.0.0.1:4173/api/v1/search/status",
+      expect.objectContaining({cache: "no-store", method: "GET"}),
+    );
+  });
+
+  it("rejects incoherent or out-of-bounds search status evidence", async () => {
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      value: new URL("http://127.0.0.1:4173/"),
+    });
+    const base = searchStatusFixture();
+    const invalidStatuses = [
+      {...base, reserved_cost_micro_sgd: -1},
+      {...base, valid_until: base.observed_at},
+      {...base, observed_at: "2026-02-30T09:00:00Z"},
+      {...base, observed_at: "0000-01-01T09:00:00Z"},
+      {...base, latest_receipt_id: "not-a-canonical-uuid"},
+      {...base, cloud_state: "OFFLINE_ONLY"},
+      {...base, mode: {...base.mode, reason_code: "private query sentinel"}},
+      {...base, mode: {...base.mode, source_cap: 21}},
+      {...base, mode: {...base.mode, pass_cap: 5}},
+      {...base, mode: {...base.mode, experimental_expires_at: "not-a-time"}},
+    ];
+
+    for (const invalidStatus of invalidStatuses) {
+      const client = createAdminApiClient({
+        baseOrigin: "http://127.0.0.1:4173",
+        fetch: vi.fn().mockResolvedValueOnce(
+          jsonResponse(200, invalidStatus, secondNonce),
+        ),
+        initialSession: session(),
+        signProof: async () => "proof.signature",
+      });
+      await expect(client.read("searchStatus")).rejects.toThrow(
+        "searchStatus response is invalid",
+      );
+    }
   });
 
   it("rejects malformed nested generated list DTO items before projection", async () => {

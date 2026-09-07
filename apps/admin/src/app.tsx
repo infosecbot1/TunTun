@@ -23,6 +23,7 @@ import {
 import {isPrivateLanHost} from "./api/client";
 import {
   formatMessage,
+  formatSgdMicrosExactForLocale,
   formatSgdMicrosForLocale,
   formatTimestampForLocale,
   type Locale,
@@ -88,6 +89,7 @@ const managementResourcePaths = {
   profiles: adminReadPaths.profiles,
   providers: adminReadPaths.providers,
   reachy: adminReadPaths.reachy,
+  searchStatus: adminReadPaths.searchStatus,
 } as const satisfies Record<ManagementKey, string>;
 
 type ManagementPayload = ManagementViews[ManagementKey];
@@ -180,7 +182,7 @@ const managementResourceKeys = Object.keys(
   managementResourcePaths,
 ) as ManagementKey[];
 const routeManagementResourceKeys = {
-  "ai-budget": ["budget", "providers"],
+  "ai-budget": ["budget", "providers", "searchStatus"],
   approvals: ["approvals"],
   audit: ["audit"],
   backups: ["backups"],
@@ -716,6 +718,7 @@ export function App({
             actionAuthorityFresh={actionAuthorityFresh}
             budget={management.budget}
             providers={management.providers}
+            searchStatus={management.searchStatus}
             draft={budgetDraft}
             locale={locale}
             mutationAvailable={mutationAvailable}
@@ -1654,6 +1657,7 @@ function AiBudgetView({
   actionAuthorityFresh,
   budget,
   providers,
+  searchStatus,
   draft,
   locale,
   mutationAvailable,
@@ -1664,6 +1668,7 @@ function AiBudgetView({
   actionAuthorityFresh: boolean;
   budget: ManagementResource<"budget">;
   providers: ManagementResource<"providers">;
+  searchStatus: ManagementResource<"searchStatus">;
   draft: string;
   locale: Locale;
   mutationAvailable: (path: AdminMutationRequest["path"]) => boolean;
@@ -1693,7 +1698,8 @@ function AiBudgetView({
     <section className="owner-page">
       <div className="page-kicker">{t("common.pricing")}</div>
       <h2>{t("route.aiBudget")}</h2>
-      <ResourceMessage resources={[budget, providers]} t={t} />
+      <SearchBoundaryCard locale={locale} resource={searchStatus} t={t} />
+      <ResourceMessage resources={[budget, providers, searchStatus]} t={t} />
       {ready && budget.data !== null && providers.data !== null && (
         <div className="management-stack">
           {!writeControlsAvailable && (
@@ -1828,6 +1834,166 @@ function AiBudgetView({
       )}
     </section>
   );
+}
+
+function SearchBoundaryCard({
+  locale,
+  resource,
+  t,
+}: {
+  locale: Locale;
+  resource: ManagementResource<"searchStatus">;
+  t: Translate;
+}) {
+  if (resource.status !== "ready" || resource.data === null) return null;
+  const status = resource.data;
+  const experimentalMessage = status.mode.experimental_available
+    ? status.mode.experimental_expires_at === null
+      ? t("search.experimentalAvailable")
+      : t("search.experimentalAvailableUntil", {
+          timestamp: formatTimestamp(locale, status.mode.experimental_expires_at),
+        })
+    : t("search.experimentalAbsent");
+  return (
+    <article
+      aria-label={t("search.boundary")}
+      className="management-card search-boundary-card"
+    >
+      <div className="card-head">
+        <div>
+          <p className="eyebrow">{t("search.kicker")}</p>
+          <h3>{t(searchModeMessageKey(status.mode.web_mode))}</h3>
+        </div>
+        <span className={`state-pill ${status.health}`}>
+          {t(searchHealthMessageKey(status.health))}
+        </span>
+      </div>
+      <div className="boundary-axes">
+        <div>
+          <span>{t("search.cloudRoute")}</span>
+          <strong>{t(searchCloudMessageKey(status.cloud_state))}</strong>
+        </div>
+        <div>
+          <span>{t("search.webMode")}</span>
+          <strong>{t(searchModeMessageKey(status.mode.web_mode))}</strong>
+        </div>
+      </div>
+      <p className="boundary-cap">
+        {t(
+          status.mode.pass_cap === 1
+            ? "search.capSummaryOne"
+            : "search.capSummaryMany",
+          {passes: status.mode.pass_cap, sources: status.mode.source_cap},
+        )}
+      </p>
+      <dl className="detail-grid">
+        <div>
+          <dt>{t("search.providerReview")}</dt>
+          <dd>{status.provider_review_version ?? t("common.notVerified")}</dd>
+        </div>
+        <div>
+          <dt>{t("search.providerReviewAge")}</dt>
+          <dd>
+            {status.provider_review_age_seconds === null
+              ? t("common.notVerified")
+              : t("search.ageSeconds", {
+                  seconds: status.provider_review_age_seconds,
+                })}
+          </dd>
+        </div>
+        <div>
+          <dt>{t("search.pricingVersion")}</dt>
+          <dd>{status.pricing_version ?? t("common.notVerified")}</dd>
+        </div>
+        <div>
+          <dt>{t("search.toolVersion")}</dt>
+          <dd>{status.search_tool_version ?? t("common.notVerified")}</dd>
+        </div>
+        <div>
+          <dt>{t("search.reservedCost")}</dt>
+          <dd>
+            {formatSgdMicrosExactForLocale(
+              locale,
+              status.reserved_cost_micro_sgd,
+            )}
+          </dd>
+        </div>
+        <div>
+          <dt>{t("search.actualCost")}</dt>
+          <dd>
+            {formatSgdMicrosExactForLocale(locale, status.actual_cost_micro_sgd)}
+          </dd>
+        </div>
+        <div>
+          <dt>{t("search.citations")}</dt>
+          <dd>{t(searchCitationMessageKey(status.citation_status))}</dd>
+        </div>
+        <div>
+          <dt>{t("search.reason")}</dt>
+          <dd className="record-handle">{status.mode.reason_code}</dd>
+        </div>
+        <div>
+          <dt>{t("common.seen")}</dt>
+          <dd>{formatTimestamp(locale, status.observed_at)}</dd>
+        </div>
+        <div>
+          <dt>{t("common.valid")}</dt>
+          <dd>{formatTimestamp(locale, status.valid_until)}</dd>
+        </div>
+      </dl>
+      <p className="boundary-disclosure">{t("search.ephemeralDisclosure")}</p>
+      <p className="boundary-experimental">{experimentalMessage}</p>
+    </article>
+  );
+}
+
+function searchCloudMessageKey(
+  cloudState: ManagementViews["searchStatus"]["cloud_state"],
+): MessageKey {
+  return cloudState === "ONLINE_ALLOWED"
+    ? "search.cloudOnline"
+    : "search.cloudOffline";
+}
+
+function searchModeMessageKey(
+  webMode: ManagementViews["searchStatus"]["mode"]["web_mode"],
+): MessageKey {
+  switch (webMode) {
+    case "controlled":
+      return "search.modeControlled";
+    case "no_web":
+      return "search.modeNoWeb";
+    case "experimental_multi_pass":
+      return "search.modeExperimental";
+  }
+}
+
+function searchHealthMessageKey(
+  health: ManagementViews["searchStatus"]["health"],
+): MessageKey {
+  switch (health) {
+    case "healthy":
+      return "search.healthHealthy";
+    case "disabled":
+      return "search.healthDisabled";
+    case "unavailable":
+      return "search.healthUnavailable";
+  }
+}
+
+function searchCitationMessageKey(
+  citationStatus: ManagementViews["searchStatus"]["citation_status"],
+): MessageKey {
+  switch (citationStatus) {
+    case "validated":
+      return "search.citationValidated";
+    case "rejected":
+      return "search.citationRejected";
+    case "partial":
+      return "search.citationPartial";
+    case "not_started":
+      return "search.citationNotStarted";
+  }
 }
 
 function ReachyOfflineView({

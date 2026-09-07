@@ -110,6 +110,7 @@ _COMPOSED_READ_PATHS = (
     "/api/v1/providers",
     "/api/v1/reachy",
     "/api/v1/search",
+    "/api/v1/search/status",
 )
 
 
