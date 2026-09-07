@@ -202,6 +202,56 @@ async def test_concurrent_restart_callers_share_one_failed_reconciliation() -> N
 
 
 @pytest.mark.asyncio
+async def test_restart_recovery_retries_after_failed_attempt_latches_error_safe() -> None:
+    events: list[str] = []
+    error_safe = ErrorSafe(events)
+    fail_first_settle = Step("settle-fail", events, OSError("private state path"))
+    retry_settle = Step("settle-ok", events)
+
+    async def settle() -> None:
+        if "settle-fail" not in events:
+            await fail_first_settle.run()
+            return
+        await retry_settle.run()
+
+    recovery = RestartRecovery(
+        settle_ambiguous=settle,
+        reconcile_idempotency=Step("idempotency", events).run,
+        discard_stale_media=Step("media", events).run,
+        preserve_unapproved_proposals=Step("proposals", events).run,
+        error_safe=error_safe,
+    )
+
+    with pytest.raises(RestartRecoveryError) as captured:
+        await recovery.reconcile()
+
+    assert captured.value.failed_steps == ("settle_ambiguous",)
+    assert events == ["settle-fail", "idempotency", "media", "proposals", "error_safe"]
+    assert error_safe.reasons == ["restart_reconciliation_failed"]
+
+    report = await recovery.reconcile()
+
+    assert report.completed_steps == (
+        "settle_ambiguous",
+        "reconcile_idempotency",
+        "discard_stale_media",
+        "preserve_unapproved_proposals",
+    )
+    assert report.failed_steps == ()
+    assert events == [
+        "settle-fail",
+        "idempotency",
+        "media",
+        "proposals",
+        "error_safe",
+        "settle-ok",
+        "idempotency",
+        "media",
+        "proposals",
+    ]
+
+
+@pytest.mark.asyncio
 async def test_hung_cleanup_is_bounded_and_does_not_prevent_other_cleanup() -> None:
     events: list[str] = []
     never = asyncio.Event()

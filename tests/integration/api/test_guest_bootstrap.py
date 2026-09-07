@@ -17,8 +17,11 @@ from tuntun_core.api.app import create_app
 from tuntun_core.api.dependencies import SimulatedGuestAppDependencies
 from tuntun_core.bootstrap.container import ControlledSearchProductionRuntime, ProductionContainer
 from tuntun_core.services.personalized_turn_context import ProviderTurnContext, TranscribedTurn
+from tuntun_core.services.providers.attempts import TransientProviderError
 from tuntun_core.services.providers.search_capability_probe import SearchAdapterRegistry
+from tuntun_core.services.resilience import build_production_resilience_runtime
 from tuntun_core.services.search.active_tasks import SearchFirstPassTaskCanceller
+from tuntun_core.services.search.provider_execution import SearchProviderExecutionAuthority
 from tuntun_core.services.search.route_authorization import (
     SearchActiveTaskRegistry,
     SearchRouteTurnLifecycle,
@@ -283,6 +286,10 @@ class _SearchConsentEvidence:
 class _SearchCore(_Core):
     def __init__(self, clock: FakeClock) -> None:
         super().__init__(clock)
+        self.resilience = build_production_resilience_runtime(
+            clock=clock,
+            transient_provider_errors=(TransientProviderError,),
+        )
         self.sqlcipher_uow_factory = _AsyncUowFactory()
         self.budget_guard = _SearchBudgetGuard()
         self.budget_evidence = _SearchBudgetEvidence()
@@ -1226,6 +1233,65 @@ async def test_production_container_composes_controlled_search_runtime_and_insta
         "session.simulated_turn",
         "citations.inspect_copy_only",
     }
+
+
+@pytest.mark.asyncio
+async def test_controlled_search_first_pass_receives_production_web_search_breaker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured_breakers: list[object | None] = []
+    original_init = SearchProviderExecutionAuthority.__init__
+
+    def capture_init(self: SearchProviderExecutionAuthority, **kwargs: object) -> None:
+        captured_breakers.append(kwargs.get("provider_circuit_breaker"))
+        original_init(self, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(SearchProviderExecutionAuthority, "__init__", capture_init)
+    reachy = _Reachy()
+    clock = FakeClock(datetime(2026, 8, 27, tzinfo=UTC))
+    coordinator = TurnCoordinator(
+        budget=_Budget(),
+        reachy=reachy,
+        clock=clock,
+    )
+    session_manager = RealSessionManager(coordinator)
+    process_lease = object()
+    startup = _Startup(process_lease)
+    reconciler = object()
+    lifecycle = _Lifecycle(reconciler, startup)
+    core = _SearchCore(clock)
+    task1_identity = _SearchTask1Identity(core.sqlcipher_uow_factory)
+    container = ProductionContainer(
+        core=core,  # type: ignore[arg-type]
+        core_process_lease=process_lease,  # type: ignore[arg-type]
+        budget_reconciler=reconciler,  # type: ignore[arg-type]
+        startup_turn_recovery=startup,  # type: ignore[arg-type]
+        budget_lifecycle=lifecycle,  # type: ignore[arg-type]
+        turn_coordinator=coordinator,
+        session_manager=session_manager,
+        task1_identity=task1_identity,  # type: ignore[arg-type]
+        identity_lifecycle=_IdentityLifecycle(task1_identity),  # type: ignore[arg-type]
+        privacy_post_response=_PrivacyRuntime(),  # type: ignore[arg-type]
+    )
+
+    runtime = container.compose_controlled_search(
+        identity=_Identity(uuid4()),
+        profiles=_Profiles(),
+        runtime_provider_identities=_RuntimeProviderIdentities(),
+        openai_client=_OpenAIClient(),
+        citation_head_transport=_HeadTransport(),
+        commitment_root=b"s" * 32,
+        commitment_key_id="search-wire-v1",
+    )
+
+    assert type(runtime.workflow) is ControlledSearchWorkflow
+    web_search_breakers = [
+        breaker
+        for key, breaker in container.resilience.provider_circuit_breakers.items()
+        if key.provider == "openai" and key.purpose == "web_search"
+    ]
+    assert len(web_search_breakers) == 1
+    assert captured_breakers == [web_search_breakers[0]]
 
 
 def test_controlled_search_composition_rolls_back_active_canceller_on_adapter_failure(

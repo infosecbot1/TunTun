@@ -8,12 +8,14 @@ import os
 import stat
 from collections.abc import Callable, Coroutine, Mapping
 from contextlib import suppress
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol, cast
 
 from tuntun_contracts.reachy import SafetyReceipt
 from tuntun_core.services.budget.reconciler import ExpiredBudgetReconciler
 from tuntun_core.services.identity.subject_revocation_processor import POST_COMMIT_FAMILIES
+from tuntun_core.services.resilience.recovery import RestartRecovery, RestartRecoveryError
 from tuntun_core.services.sessions.turn_coordinator import TurnCoordinator
 from tuntun_core.services.storage_time import utc_storage
 from tuntun_core.workers.privacy_post_response_worker import PrivacyRecoveryDeferred
@@ -124,7 +126,23 @@ class StartupTurnRecovery:
         self._attempt_timeout = attempt_timeout
         self.process_lease = process_lease
         self._ready = False
+        self._error_safe_latched = False
+        self._restart_cutoff: datetime | None = None
+        self._restart_global_safety_verified = False
         self._background: set[asyncio.Task[Any]] = set()
+        self.restart_recovery = RestartRecovery(
+            discard_stale_media=self._discard_stale_media,
+            settle_ambiguous=self._settle_ambiguous_restart_attempts,
+            reconcile_idempotency=self._reconcile_restart_idempotency,
+            preserve_unapproved_proposals=self._preserve_unapproved_proposals,
+            error_safe=self,
+            operation_order=(
+                "discard_stale_media",
+                "settle_ambiguous",
+                "reconcile_idempotency",
+                "preserve_unapproved_proposals",
+            ),
+        )
 
     def _retain(self, task: asyncio.Task[Any]) -> None:
         self._background.add(task)
@@ -204,40 +222,79 @@ class StartupTurnRecovery:
                 return
         raise RuntimeError("startup_global_reachy_safety_unverified")
 
+    async def enter_error_safe(self, reason: str) -> None:
+        if type(reason) is not str or not reason:
+            raise ValueError("startup_error_safe_reason_required")
+        self._ready = False
+        self._error_safe_latched = True
+
+    def _require_restart_cutoff(self) -> datetime:
+        cutoff = self._restart_cutoff
+        if type(cutoff) is not datetime:
+            raise RuntimeError("startup_restart_cutoff_unavailable")
+        return cutoff
+
+    def _require_restart_global_safety_verified(self) -> None:
+        if not self._restart_global_safety_verified:
+            raise RuntimeError("startup_global_reachy_safety_unverified")
+
+    async def _discard_stale_media(self) -> None:
+        self.process_lease.require_held()
+        await self._verify_global_safety()
+        self.process_lease.require_held()
+        self._restart_global_safety_verified = True
+
+    async def _settle_ambiguous_restart_attempts(self) -> None:
+        cutoff = self._require_restart_cutoff()
+        self._require_restart_global_safety_verified()
+        self.process_lease.require_held()
+        if self._data_lifecycle_reconciler is not None:
+            await self._data_lifecycle_reconciler.reconcile_pending()
+            self.process_lease.require_held()
+        await self._reconciler.drain_restart_open_attempts(cutoff)
+        self.process_lease.require_held()
+
+    async def _reconcile_restart_idempotency(self) -> None:
+        cutoff = self._require_restart_cutoff()
+        self._require_restart_global_safety_verified()
+        self.process_lease.require_held()
+        async with self._uow_factory() as uow:
+
+            def abandon(db: Any) -> None:
+                db.exec_driver_sql(
+                    "UPDATE sessions SET state='cancelled',closed_at=?,last_activity_at=? "
+                    "WHERE closed_at IS NULL AND opened_at<=?",
+                    (utc_storage(cutoff), utc_storage(cutoff), utc_storage(cutoff)),
+                )
+
+            await uow.run_sync(abandon)
+            await uow.commit()
+        self.process_lease.require_held()
+
+    async def _preserve_unapproved_proposals(self) -> None:
+        self.process_lease.require_held()
+
     async def recover_before_ready(self) -> None:
         self._ready = False
         try:
             self.process_lease.require_held()
-            cutoff = self._clock.now()
-            await self._verify_global_safety()
-            self.process_lease.require_held()
-            if self._data_lifecycle_reconciler is not None:
-                await self._data_lifecycle_reconciler.reconcile_pending()
-                self.process_lease.require_held()
-            await self._reconciler.drain_restart_open_attempts(cutoff)
-            self.process_lease.require_held()
-            async with self._uow_factory() as uow:
-
-                def abandon(db: Any) -> None:
-                    db.exec_driver_sql(
-                        "UPDATE sessions SET state='cancelled',closed_at=?,last_activity_at=? "
-                        "WHERE closed_at IS NULL AND opened_at<=?",
-                        (utc_storage(cutoff), utc_storage(cutoff), utc_storage(cutoff)),
-                    )
-
-                await uow.run_sync(abandon)
-                await uow.commit()
+            self._restart_cutoff = self._clock.now()
+            self._restart_global_safety_verified = False
+            await self.restart_recovery.reconcile()
             self.process_lease.require_held()
         except asyncio.CancelledError:
             self._ready = False
             raise
         except BaseException as error:
             self._ready = False
+            if isinstance(error, RestartRecoveryError):
+                error.add_note("restart_recovery_failed_steps=" + ",".join(error.failed_steps))
             raise RuntimeError("startup_turn_recovery_unhealthy") from error
+        self._error_safe_latched = False
         self._ready = True
 
     def require_ready(self) -> None:
-        if not self._ready:
+        if not self._ready or self._error_safe_latched:
             raise RuntimeError("startup_turn_recovery_unhealthy")
 
 

@@ -27,6 +27,7 @@ from tuntun_contracts.speech import (
 from tuntun_core.adapters.openai.sol import OpenAISol
 from tuntun_core.adapters.openai.transcribe import OpenAITranscriber
 from tuntun_core.adapters.openai.tts import OPENAI_TTS_SOURCE_FORMAT, OpenAITTS
+from tuntun_core.services.providers.attempts import TransientProviderError
 from tuntun_core.services.providers.gateway import (
     GatewayResult,
     GatewayStreamLease,
@@ -35,6 +36,7 @@ from tuntun_core.services.providers.gateway import (
 )
 from tuntun_core.services.providers.output_validator import AssistantTurn
 from tuntun_core.services.providers.reasoning_wire import build_openai_reasoning_wire_request
+from tuntun_core.services.resilience import CircuitBreaker
 
 ROOT = b"o" * 32
 KEY_ID = "route-hmac-v1"
@@ -43,9 +45,13 @@ KEY_ID = "route-hmac-v1"
 class FixedClock:
     def __init__(self) -> None:
         self._now = datetime(2026, 8, 27, tzinfo=UTC)
+        self._monotonic = 1.0
 
     def now(self) -> datetime:
         return self._now
+
+    def monotonic(self) -> float:
+        return self._monotonic
 
 
 def _route(
@@ -312,9 +318,7 @@ class FakeTranscriptionClient:
         self.used_with_streaming_response = False
         create = self._create
         self.audio = SimpleNamespace(
-            transcriptions=SimpleNamespace(
-                with_streaming_response=SimpleNamespace(create=create)
-            )
+            transcriptions=SimpleNamespace(with_streaming_response=SimpleNamespace(create=create))
         )
 
     def _create(self, **kwargs):
@@ -365,9 +369,17 @@ class SttAccountingCase:
         audio: bytes,
         reserved_audio_millis: int,
         activation_gate: Any | None = None,
+        provider_circuit_breaker: CircuitBreaker | None = None,
     ) -> None:
         self.gateway = RecordingSendGateway()
         self.client = FakeTranscriptionClient(raw)
+        self.clock = FixedClock()
+        self.provider_circuit_breaker = provider_circuit_breaker or CircuitBreaker(
+            clock=self.clock,
+            transient_errors=(TransientProviderError,),
+            failure_threshold=2,
+            recovery_timeout_seconds=30.0,
+        )
         commitment = commit_private(ROOT, KEY_ID, "provider.request.cloud_stt", audio)
         self.route = _route(
             purpose="cloud_stt",
@@ -398,8 +410,9 @@ class SttAccountingCase:
             self.client,
             self.gateway,
             ROOT,
-            FixedClock(),
+            self.clock,
             self.activation_gate,
+            provider_circuit_breaker=self.provider_circuit_breaker,
         )
         self.audio = audio
         self.body = body
@@ -442,6 +455,7 @@ def stt_accounting_case():
         response_bytes: int | None = None,
         chunk_bytes: int = 65_536,
         activation_gate: Any | None = None,
+        provider_circuit_breaker: CircuitBreaker | None = None,
     ) -> SttAccountingCase:
         payload: dict[str, object] = {
             "text": "ok",
@@ -463,6 +477,7 @@ def stt_accounting_case():
                 raw=FakeTranscriptionRaw(headers=headers, chunks=(body,)),
                 audio=audio,
                 reserved_audio_millis=reserved_audio_millis,
+                provider_circuit_breaker=provider_circuit_breaker,
             )
         elif mutation == "usage_negative":
             payload["usage"] = {"type": "duration", "seconds": "-0.1"}
@@ -484,6 +499,7 @@ def stt_accounting_case():
             audio=audio,
             reserved_audio_millis=reserved_audio_millis,
             activation_gate=activation_gate,
+            provider_circuit_breaker=provider_circuit_breaker,
         )
 
     return create

@@ -82,7 +82,7 @@ from tuntun_core.services.resilience import (
     FaultPolicy,
     PriorityLane,
     ProductionResilienceRuntime,
-    ProviderCircuitKey,
+    RestartRecovery,
 )
 from tuntun_core.services.search.route_authorization import (
     SearchActiveTaskRegistry,
@@ -612,16 +612,20 @@ async def test_production_container_wires_c22_resilience_boundaries_without_clai
             lane.safety_capacity <= 64 and lane.work_capacity <= 256
             for lane in resilience.safety_lanes.values()
         )
-        assert set(resilience.provider_circuit_breakers) == {
-            ProviderCircuitKey(provider="openai", purpose="cloud_stt"),
-            ProviderCircuitKey(provider="openai", purpose="cloud_reasoning"),
-            ProviderCircuitKey(provider="openai", purpose="cloud_tts"),
-            ProviderCircuitKey(provider="qwen", purpose="cloud_reasoning"),
+        assert {(key.provider, key.purpose) for key in resilience.provider_circuit_breakers} == {
+            ("openai", "cloud_stt"),
+            ("openai", "cloud_reasoning"),
+            ("openai", "cloud_tts"),
+            ("openai", "web_search"),
+            ("qwen", "cloud_reasoning"),
         }
         assert all(
             type(breaker) is CircuitBreaker
             for breaker in resilience.provider_circuit_breakers.values()
         )
+        assert type(resilience.restart_recovery) is RestartRecovery
+        assert resilience.restart_recovery is production.startup_turn_recovery.restart_recovery
+        assert production.core.resilience is resilience
         assert (
             production.core.qwen_fallback.router._attempt_runner._provider_circuit_breakers
             is resilience.provider_circuit_breakers

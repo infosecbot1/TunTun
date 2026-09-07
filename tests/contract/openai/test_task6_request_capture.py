@@ -211,6 +211,7 @@ def test_openai_transcriber_requires_activation_gate_at_construction() -> None:
             b"o" * 32,
             object(),
             SimpleNamespace(require_cloud_transcription=None),
+            provider_circuit_breaker=object(),  # type: ignore[arg-type]
         )
 
 

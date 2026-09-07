@@ -4,7 +4,7 @@ import asyncio
 import inspect
 import json
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -1983,6 +1983,11 @@ class ProductionContainer:
                 lease,
                 data_lifecycle_reconciler=data_lifecycle_reconciler,
             )
+            resilience = replace(
+                resilience,
+                restart_recovery=startup_recovery.restart_recovery,
+            )
+            core.resilience = resilience
             lifecycle = BudgetReconciliationSupervisor(
                 reconciler,
                 startup_recovery,
@@ -2208,6 +2213,11 @@ class ProductionContainer:
             privacy_authority=privacy_authority,
             policy_versions=policy_versions,
         )
+        if self.resilience is None:
+            raise RuntimeError("controlled_search_resilience_runtime_required")
+        web_search_circuit_breaker = self.resilience.provider_circuit_breakers[
+            ProviderCircuitKey(provider="openai", purpose="web_search")
+        ]
         search_execution = SearchProviderExecutionAuthority(
             uow_factory=uow_factory,
             routes=routes,
@@ -2217,6 +2227,7 @@ class ProductionContainer:
             budget_evidence=self.core.budget_evidence,
             clock=clock,
             commitment_root=commitment_root,
+            provider_circuit_breaker=web_search_circuit_breaker,
         )
         openai_search = OpenAISearch(
             client=openai_client,

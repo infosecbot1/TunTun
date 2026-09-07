@@ -21,6 +21,7 @@ from tuntun_core.services.budget.month import singapore_month_key
 from tuntun_core.services.providers.call_repository import ProviderCallRepository
 from tuntun_core.services.providers.gateway import ProviderGateway, ProviderUsageObservation
 from tuntun_core.services.providers.redaction_repository import RedactionReceiptRepository
+from tuntun_core.services.resilience import CircuitBreaker
 from tuntun_core.services.search.consent_budget import SearchBudgetService
 from tuntun_core.services.search.provider_execution import SearchProviderExecutionAuthority
 from tuntun_core.services.search.route_authorization import SqlSearchRouteAuthorizations
@@ -200,6 +201,12 @@ async def _prepare_search(
         budget_evidence=budget_evidence,
         clock=route_clock,
         commitment_root=_ROOT,
+        provider_circuit_breaker=CircuitBreaker(
+            clock=route_clock,
+            transient_errors=(TimeoutError,),
+            failure_threshold=2,
+            recovery_timeout_seconds=30.0,
+        ),
     )
     return PreparedSearch(
         authority=authority,

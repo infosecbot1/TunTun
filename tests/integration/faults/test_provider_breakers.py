@@ -1,13 +1,18 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 
 import pytest
+from tuntun_contracts.search import SanitizedSearchRequest, SearchRouteConsumptionClaim
 from tuntun_core.services.resilience.circuit_breaker import (
     CircuitBreaker,
     CircuitOpenError,
     CircuitState,
 )
+from tuntun_core.services.search.provider_execution import SearchProviderExecutionAuthority
+from tuntun_core.services.search.route_authorization import SqlSearchRouteAuthorizations
 
 
 class TransientProviderError(RuntimeError):
@@ -25,9 +30,13 @@ class ProcessAbort(BaseException):
 class Clock:
     def __init__(self) -> None:
         self.value = 10.0
+        self._now = datetime(2026, 9, 7, 12, 0, tzinfo=UTC)
 
     def monotonic(self) -> float:
         return self.value
+
+    def now(self) -> datetime:
+        return self._now
 
 
 @pytest.mark.asyncio
@@ -143,6 +152,63 @@ async def test_permanent_errors_and_cancellation_do_not_poison_transient_breaker
 
     assert breaker.snapshot().state is CircuitState.CLOSED
     assert breaker.snapshot().consecutive_failures == 0
+
+
+@pytest.mark.asyncio
+async def test_non_transient_closed_failure_resets_prior_transient_count() -> None:
+    clock = Clock()
+    breaker = CircuitBreaker(
+        clock=clock,
+        transient_errors=(TransientProviderError,),
+        failure_threshold=2,
+        recovery_timeout_seconds=1.0,
+    )
+
+    with pytest.raises(TransientProviderError):
+        await breaker.call(_raise(TransientProviderError()))
+    with pytest.raises(PermanentProviderError):
+        await breaker.call(_raise(PermanentProviderError()))
+    with pytest.raises(TransientProviderError):
+        await breaker.call(_raise(TransientProviderError()))
+
+    assert breaker.snapshot().state is CircuitState.CLOSED
+    assert breaker.snapshot().consecutive_failures == 1
+
+
+@pytest.mark.asyncio
+async def test_search_first_pass_open_circuit_blocks_before_scope_binding_or_gateway() -> None:
+    clock = Clock()
+    breaker = CircuitBreaker(
+        clock=clock,
+        transient_errors=(TransientProviderError,),
+        failure_threshold=1,
+        recovery_timeout_seconds=30.0,
+    )
+    with pytest.raises(TransientProviderError):
+        await breaker.call(_raise(TransientProviderError()))
+
+    gateway = _ForbiddenSearchGateway()
+    authority = SearchProviderExecutionAuthority(
+        uow_factory=_ForbiddenUnitOfWorkFactory(),
+        routes=SqlSearchRouteAuthorizations(),
+        prerequisites=_ForbiddenSearchPrerequisites(),
+        budget=_ForbiddenSearchBudget(),
+        gateway=gateway,
+        budget_evidence=_ForbiddenSearchBudgetEvidence(),
+        clock=clock,
+        commitment_root=b"s" * 32,
+        provider_circuit_breaker=breaker,
+    )
+
+    with pytest.raises(CircuitOpenError, match="circuit_open"):
+        await authority.execute(
+            _search_request(clock),
+            request_body=b'{"query":"synthetic"}',
+            invoke=_forbidden_search_invoke,
+            observe=_forbidden_search_observe,
+        )
+
+    assert gateway.calls == 0
 
 
 @pytest.mark.asyncio
@@ -276,3 +342,75 @@ def _raise(error: BaseException):  # type: ignore[no-untyped-def]
         raise error
 
     return operation
+
+
+class _ForbiddenUnitOfWorkFactory:
+    def __call__(self):  # type: ignore[no-untyped-def]
+        raise AssertionError("open circuit must block before search scope binding")
+
+
+class _ForbiddenSearchPrerequisites:
+    async def require_current_for_dispatch_in_uow(self, *args, **kwargs) -> None:  # type: ignore[no-untyped-def]
+        raise AssertionError("open circuit must block before search prerequisites")
+
+
+class _ForbiddenSearchBudget:
+    async def release_unsent(self, *args, **kwargs) -> None:  # type: ignore[no-untyped-def]
+        raise AssertionError("open circuit must block before search budget release")
+
+    async def settle(self, *args, **kwargs) -> object:  # type: ignore[no-untyped-def]
+        raise AssertionError("open circuit must block before search budget settle")
+
+
+class _ForbiddenSearchGateway:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def send_preclaimed(self, *args, **kwargs) -> object:  # type: ignore[no-untyped-def]
+        self.calls += 1
+        raise AssertionError("open circuit must block before search provider gateway")
+
+
+class _ForbiddenSearchBudgetEvidence:
+    def require_pricing_snapshot(self, *args, **kwargs) -> object:  # type: ignore[no-untyped-def]
+        raise AssertionError("open circuit must block before search pricing")
+
+
+async def _forbidden_search_invoke() -> object:
+    raise AssertionError("open circuit must block before search network invoke")
+
+
+def _forbidden_search_observe(_value: object) -> object:
+    raise AssertionError("open circuit must block before search observation")
+
+
+def _search_request(clock: Clock) -> SanitizedSearchRequest:
+    route_authorization_id = uuid4()
+    request_id = uuid4()
+    attempt_id = uuid4()
+    budget_reservation_id = uuid4()
+    expires_at = clock.now() + timedelta(seconds=30)
+    return SanitizedSearchRequest(
+        schema_version="1.0",
+        turn_id=uuid4(),
+        query_fragment="synthetic public query",
+        locale="en",
+        freshness_need="current",
+        result_cap=3,
+        mode="controlled",
+        pass_number=1,
+        route_authorization_id=route_authorization_id,
+        route_consumption=SearchRouteConsumptionClaim(
+            schema_version="1.0",
+            route_authorization_id=route_authorization_id,
+            consumption_receipt_id=uuid4(),
+            provider_call_id=uuid4(),
+            request_id=request_id,
+            attempt_id=attempt_id,
+            budget_reservation_id=budget_reservation_id,
+            mode="controlled",
+            pass_number=1,
+            consumed_at=clock.now(),
+            expires_at=expires_at,
+        ),
+    )

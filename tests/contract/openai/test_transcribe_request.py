@@ -12,7 +12,9 @@ from tuntun_core.adapters.openai.transcribe import (
     _normalize_transcription_languages,
     _parse_transcription_json,
 )
+from tuntun_core.services.providers.attempts import TransientProviderError
 from tuntun_core.services.providers.gateway import ProviderUsageUnknownError
+from tuntun_core.services.resilience import CircuitBreaker, CircuitOpenError
 
 
 class DenyingSttActivationGate:
@@ -27,6 +29,14 @@ class DenyingSttActivationGate:
         raise RuntimeError("cloud_stt_unavailable")
 
 
+class MonotonicClock:
+    def __init__(self) -> None:
+        self.value = 1.0
+
+    def monotonic(self) -> float:
+        return self.value
+
+
 def _exact_phase1_stt_format() -> AudioFormat:
     return AudioFormat(
         sample_format="s16le",
@@ -39,6 +49,10 @@ def _exact_phase1_stt_format() -> AudioFormat:
 
 async def _single_chunk_audio(body: bytes):
     yield body
+
+
+async def _raise_transient_provider_error() -> None:
+    raise TransientProviderError(503, "sent", "provider_temporarily_unavailable")
 
 
 def _transcription_request_with_format(
@@ -116,8 +130,7 @@ def test_invalid_duration_is_rejected(seconds) -> None:
 
 def test_raw_transcription_json_preserves_fractional_decimal() -> None:
     payload = _parse_transcription_json(
-        b'{"text":"ok","usage":{"type":"duration","seconds":0.0001},'
-        b'"languages":[{"code":"en"}]}'
+        b'{"text":"ok","usage":{"type":"duration","seconds":0.0001},"languages":[{"code":"en"}]}'
     )
     assert isinstance(payload["usage"]["seconds"], Decimal)
     assert _duration_millis(payload["usage"]["seconds"]) == 1
@@ -131,9 +144,7 @@ def test_empty_documented_languages_array_is_accepted_as_unknown() -> None:
 
 
 def test_absent_optional_languages_field_is_accepted_as_unknown() -> None:
-    payload = _parse_transcription_json(
-        b'{"text":"ok","usage":{"type":"duration","seconds":1}}'
-    )
+    payload = _parse_transcription_json(b'{"text":"ok","usage":{"type":"duration","seconds":1}}')
     assert _normalize_transcription_languages(payload.get("languages")) == "unknown"
 
 
@@ -187,6 +198,27 @@ async def test_transcriber_requires_activation_before_gateway_claim_or_network(
         await case.invoke()
 
     assert activation_gate.requests == [case.request]
+    assert case.gateway.calls == 0
+    assert case.sent_parameters == {}
+
+
+@pytest.mark.asyncio
+async def test_transcriber_open_circuit_blocks_gateway_claim_and_provider_network(
+    stt_accounting_case,
+) -> None:
+    breaker = CircuitBreaker(
+        clock=MonotonicClock(),
+        transient_errors=(TransientProviderError,),
+        failure_threshold=1,
+        recovery_timeout_seconds=30.0,
+    )
+    with pytest.raises(TransientProviderError):
+        await breaker.call(_raise_transient_provider_error)
+    case = await stt_accounting_case(provider_circuit_breaker=breaker)
+
+    with pytest.raises(CircuitOpenError, match="circuit_open"):
+        await case.invoke()
+
     assert case.gateway.calls == 0
     assert case.sent_parameters == {}
 

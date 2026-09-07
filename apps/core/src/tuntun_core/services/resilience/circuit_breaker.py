@@ -208,11 +208,14 @@ class CircuitBreaker:
     async def _record_non_transient(self, admission: _CircuitAdmission) -> None:
         async with self._lock:
             self._read_monotonic_locked()
-            if (
-                admission.state is CircuitState.HALF_OPEN
-                and admission.generation == self._generation
-                and self._state is CircuitState.HALF_OPEN
-            ):
+            if admission.generation != self._generation:
+                return
+            if admission.state is CircuitState.CLOSED:
+                if self._state is CircuitState.CLOSED:
+                    self._consecutive_failures = 0
+                    self._half_open_probe_in_flight = False
+                return
+            if admission.state is CircuitState.HALF_OPEN and self._state is CircuitState.HALF_OPEN:
                 self._state = CircuitState.CLOSED
                 self._consecutive_failures = 0
                 self._open_until = None

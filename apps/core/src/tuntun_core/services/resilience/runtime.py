@@ -11,12 +11,21 @@ from tuntun_core.services.resilience.faults import FaultPolicy
 from tuntun_core.services.resilience.recovery import RestartRecovery
 
 ProviderName = Literal["openai", "qwen"]
-ProviderPurpose = Literal["cloud_stt", "cloud_reasoning", "cloud_tts"]
+ProviderPurpose = Literal["cloud_stt", "cloud_reasoning", "cloud_tts", "web_search"]
 ResilienceLaneName = Literal["reachy", "timer", "privacy", "restart"]
 
 _PROVIDERS = frozenset({"openai", "qwen"})
-_PURPOSES = frozenset({"cloud_stt", "cloud_reasoning", "cloud_tts"})
+_PURPOSES = frozenset({"cloud_stt", "cloud_reasoning", "cloud_tts", "web_search"})
 _LANES = frozenset({"reachy", "timer", "privacy", "restart"})
+_REQUIRED_PROVIDER_CIRCUITS = frozenset(
+    {
+        ("openai", "cloud_stt"),
+        ("openai", "cloud_reasoning"),
+        ("openai", "cloud_tts"),
+        ("openai", "web_search"),
+        ("qwen", "cloud_reasoning"),
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +62,10 @@ class ProductionResilienceRuntime:
                 raise TypeError("provider circuit key must be exact")
             if type(breaker) is not CircuitBreaker:
                 raise TypeError("provider circuit breaker must be exact")
+        if {
+            (key.provider, key.purpose) for key in self.provider_circuit_breakers
+        } != _REQUIRED_PROVIDER_CIRCUITS:
+            raise ValueError("production provider circuit breakers incomplete")
         if set(self.safety_lanes) != _LANES:
             raise ValueError("production resilience lanes incomplete")
         for lane_name, lane in self.safety_lanes.items():
@@ -80,6 +93,10 @@ def build_production_resilience_runtime(
                 transient_provider_errors,
             ),
             ProviderCircuitKey(provider="openai", purpose="cloud_tts"): _provider_breaker(
+                clock,
+                transient_provider_errors,
+            ),
+            ProviderCircuitKey(provider="openai", purpose="web_search"): _provider_breaker(
                 clock,
                 transient_provider_errors,
             ),

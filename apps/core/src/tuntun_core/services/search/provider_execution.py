@@ -7,6 +7,8 @@ from datetime import UTC, datetime
 from typing import Any, Protocol, TypeVar, cast
 from uuid import UUID
 
+import httpx
+from openai import OpenAIError
 from tuntun_contracts.base import ContractParseError, parse_contract_json
 from tuntun_contracts.budget import (
     BudgetAccountingContext,
@@ -18,7 +20,9 @@ from tuntun_contracts.commitments import commit_private
 from tuntun_contracts.search import SanitizedSearchRequest, SearchRouteAuthorization
 from tuntun_core.services.budget.evidence import parse_usage_units_json
 from tuntun_core.services.budget.guard import BudgetTurnBindingV1
+from tuntun_core.services.providers.attempts import TransientProviderError
 from tuntun_core.services.providers.gateway import GatewayResult, ProviderUsageObservation
+from tuntun_core.services.resilience import CircuitBreaker
 from tuntun_core.services.search.route_authorization import (
     SqlSearchRouteAuthorizations,
     derive_search_route_adapter_mode,
@@ -136,11 +140,14 @@ class SearchProviderExecutionAuthority:
         budget_evidence: Any,
         clock: Any,
         commitment_root: bytes,
+        provider_circuit_breaker: CircuitBreaker,
     ) -> None:
         if type(commitment_root) is not bytes or len(commitment_root) != 32:
             raise ValueError("search dispatch commitment root must be 32 bytes")
         if type(routes) is not SqlSearchRouteAuthorizations:
             raise TypeError("exact search route repository required")
+        if type(provider_circuit_breaker) is not CircuitBreaker:
+            raise TypeError("search dispatch provider circuit breaker required")
         if not callable(getattr(prerequisites, "require_current_for_dispatch_in_uow", None)):
             raise TypeError("search dispatch prerequisites required")
         for dependency, operation in (
@@ -161,6 +168,7 @@ class SearchProviderExecutionAuthority:
         self._budget_evidence = budget_evidence
         self._clock = clock
         self._root = commitment_root
+        self._provider_circuit_breaker = provider_circuit_breaker
 
     @staticmethod
     def _require_consumption_and_call_scope(
@@ -479,14 +487,22 @@ class SearchProviderExecutionAuthority:
         if not callable(invoke) or not callable(observe):
             raise TypeError("search invocation and observer required")
         now = _trusted_now(self._clock.now())
-        route, binding_cancellation = await self._complete_scope_binding(
-            self._require_bound_route(request, now)
-        )
-        if binding_cancellation is not None:
-            await self._release_or_settle(
-                route,
-                "search_dispatch_cancelled_during_scope_binding",
+        permit = await self._provider_circuit_breaker.admit()
+        try:
+            route, binding_cancellation = await self._complete_scope_binding(
+                self._require_bound_route(request, now)
             )
+        except BaseException:
+            await permit.record_aborted()
+            raise
+        if binding_cancellation is not None:
+            try:
+                await self._release_or_settle(
+                    route,
+                    "search_dispatch_cancelled_during_scope_binding",
+                )
+            finally:
+                await permit.record_aborted()
             raise binding_cancellation
         try:
             if (
@@ -497,7 +513,10 @@ class SearchProviderExecutionAuthority:
                 raise ValueError("search wire body invalid")
             accounting = await self._mark_sent(request, route, request_body)
         except BaseException:
-            await self._release_or_settle(route, "search_dispatch_rejected_before_network")
+            try:
+                await self._release_or_settle(route, "search_dispatch_rejected_before_network")
+            finally:
+                await permit.record_aborted()
             raise
 
         async def observe_async(value: Any) -> ProviderUsageObservation:
@@ -507,13 +526,27 @@ class SearchProviderExecutionAuthority:
             return observation
 
         try:
-            result = await self._gateway.send_preclaimed(
-                route,
-                request.route_consumption.provider_call_id,
-                accounting,
-                invoke,
-                observe_async,
-            )
+            try:
+                result = await self._gateway.send_preclaimed(
+                    route,
+                    request.route_consumption.provider_call_id,
+                    accounting,
+                    invoke,
+                    observe_async,
+                )
+            except asyncio.CancelledError:
+                await permit.record_aborted()
+                raise
+            except (httpx.TransportError, OpenAIError, TransientProviderError):
+                await permit.record_transient_failure()
+                raise
+            except Exception:
+                await permit.record_non_transient()
+                raise
+            except BaseException:
+                await permit.record_aborted()
+                raise
+            await permit.record_success()
         except BaseException:
             await self._shield_terminal(self._settle(route))
             raise

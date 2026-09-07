@@ -25,6 +25,10 @@ def test_openai_adapters_expose_only_frozen_authorized_contracts() -> None:
         "activation_gate"
     ]
     assert transcriber_activation.default is inspect.Parameter.empty
+    transcriber_breaker = inspect.signature(OpenAITranscriber.__init__).parameters[
+        "provider_circuit_breaker"
+    ]
+    assert transcriber_breaker.default is inspect.Parameter.empty
 
 
 @pytest.mark.asyncio

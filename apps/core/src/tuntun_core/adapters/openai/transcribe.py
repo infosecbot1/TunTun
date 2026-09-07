@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hmac
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -20,7 +21,12 @@ from tuntun_contracts.speech import (
 )
 from tuntun_core.adapters.openai.errors import translate_openai_error
 from tuntun_core.services.providers.attempts import TransientProviderError
-from tuntun_core.services.providers.gateway import ProviderUsageObservation
+from tuntun_core.services.providers.gateway import (
+    ProviderNotSentCancellation,
+    ProviderNotSentError,
+    ProviderUsageObservation,
+)
+from tuntun_core.services.resilience import CircuitBreaker
 
 from openai import OpenAIError
 
@@ -211,16 +217,21 @@ class OpenAITranscriber:
         commitment_root: bytes,
         clock: Any,
         activation_gate: Any,
+        *,
+        provider_circuit_breaker: CircuitBreaker,
     ) -> None:
         if type(commitment_root) is not bytes or len(commitment_root) != 32:
             raise ValueError("OpenAI route commitment root must be 32 bytes")
         if not callable(getattr(activation_gate, "require_cloud_transcription", None)):
             raise TypeError("openai_stt_activation_gate_required")
+        if type(provider_circuit_breaker) is not CircuitBreaker:
+            raise TypeError("openai_stt_provider_circuit_breaker_required")
         self._client = client
         self._gateway = gateway
         self._root = commitment_root
         self._clock = clock
         self._activation_gate = activation_gate
+        self._provider_circuit_breaker = provider_circuit_breaker
         self.peak_audio_buffer_bytes = 0
 
     async def transcribe(
@@ -304,6 +315,7 @@ class OpenAITranscriber:
                 provider_id,
             )
 
+        permit = await self._provider_circuit_breaker.admit()
         try:
             result = await self._gateway.send(
                 request.route,
@@ -312,8 +324,28 @@ class OpenAITranscriber:
                 invoke,
                 observe,
             )
+        except ProviderNotSentCancellation:
+            await permit.record_aborted()
+            raise
+        except ProviderNotSentError:
+            await permit.record_aborted()
+            raise
+        except asyncio.CancelledError:
+            await permit.record_aborted()
+            raise
+        except TransientProviderError:
+            await permit.record_transient_failure()
+            raise
         except (httpx.TransportError, OpenAIError) as error:
+            await permit.record_transient_failure()
             raise translate_openai_error(error, after_claim=True) from None
+        except Exception:
+            await permit.record_non_transient()
+            raise
+        except BaseException:
+            await permit.record_aborted()
+            raise
+        await permit.record_success()
 
         payload = _parse_transcription_json(result.value.body)
         return TranscriptResult(

@@ -6,6 +6,8 @@ from tuntun_contracts.commitments import commit_private
 from tuntun_contracts.provider import RouteAuthorization
 from tuntun_contracts.speech import AudioFormat, AuthorizedTranscriptionRequest
 from tuntun_core.adapters.openai.transcribe import OpenAITranscriber
+from tuntun_core.services.providers.attempts import TransientProviderError
+from tuntun_core.services.resilience import CircuitBreaker
 
 from tests.contract.openai.conftest import FakeTranscriptionRaw, RecordingSendGateway
 
@@ -59,6 +61,9 @@ class _Clock:
 
         return datetime(2026, 8, 27, tzinfo=UTC)
 
+    def monotonic(self) -> float:
+        return 1.0
+
 
 class _AllowingSttActivationGate:
     async def require_cloud_transcription(
@@ -91,7 +96,20 @@ async def test_stt_rejects_chunk_type_and_capacity_before_extending_buffer() -> 
         route=route,
     )
     gateway = RecordingSendGateway()
-    adapter = OpenAITranscriber(_Client(), gateway, ROOT, _Clock(), _AllowingSttActivationGate())
+    clock = _Clock()
+    adapter = OpenAITranscriber(
+        _Client(),
+        gateway,
+        ROOT,
+        clock,
+        _AllowingSttActivationGate(),
+        provider_circuit_breaker=CircuitBreaker(
+            clock=clock,
+            transient_errors=(TransientProviderError,),
+            failure_threshold=2,
+            recovery_timeout_seconds=30.0,
+        ),
+    )
 
     async def hostile_audio():
         yield bytearray(audio)
