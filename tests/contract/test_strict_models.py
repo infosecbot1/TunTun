@@ -51,7 +51,7 @@ def valid_python_event() -> dict[str, object]:
 
 
 def test_task1_version_and_task4_event_exports_are_preserved() -> None:
-    assert tuntun_contracts.__version__ == "0.1.0.dev0"
+    assert tuntun_contracts.__version__ == "0.1.0-beta.1"
     assert tuntun_contracts.EventEnvelope is EventEnvelope
     assert tuntun_contracts.WakeDetectedPayload is WakeDetectedPayload
 

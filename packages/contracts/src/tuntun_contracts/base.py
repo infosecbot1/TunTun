@@ -212,7 +212,7 @@ def parse_bounded_json_value(
     max_structure_tokens: int = 16_384,
 ) -> JSONValue:
     limits = (max_bytes, max_depth, max_containers, max_structure_tokens)
-    ceilings = (8_388_608, 32, 4_096, 16_384)
+    ceilings = (8_388_608, 32, 16_384, 65_536)
     if type(raw) is not bytes:
         raise TypeError("contract JSON raw input must be bytes")
     if any(type(value) is not int for value in limits) or any(
@@ -248,11 +248,20 @@ def parse_contract_json(  # noqa: UP047 -- contracts remain Python 3.11 compatib
     raw: bytes,
     *,
     max_bytes: int,
+    max_depth: int = 32,
+    max_containers: int = 4_096,
+    max_structure_tokens: int = 16_384,
     require_canonical: bool = False,
 ) -> ContractT:
     if not isinstance(model_type, type) or not issubclass(model_type, ContractModel):
         raise TypeError("model_type must be a ContractModel subclass")
-    parse_bounded_json_value(raw, max_bytes=max_bytes)
+    parse_bounded_json_value(
+        raw,
+        max_bytes=max_bytes,
+        max_depth=max_depth,
+        max_containers=max_containers,
+        max_structure_tokens=max_structure_tokens,
+    )
     try:
         model = model_type.model_validate_json(raw, strict=True)
     except (ValidationError, RecursionError) as error:

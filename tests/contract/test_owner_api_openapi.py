@@ -228,6 +228,12 @@ def test_generated_admin_client_preserves_both_download_media_variants() -> None
     assert '"application/octet-stream": string;' in operation
 
 
+def test_generated_admin_client_includes_release_preflight_authorization_schema() -> None:
+    generated = (_ROOT / "apps/admin/src/api/generated/admin-v1.ts").read_text(encoding="utf-8")
+
+    assert '"tuntun_contracts.bootstrap_authorization.BootstrapAuthorizationRecord":' in generated
+
+
 def test_download_token_path_schema_matches_runtime_canonical_alphabet() -> None:
     document = _document()
     operation = document["paths"]["/api/v1/downloads/{one_time_token}"]["get"]
