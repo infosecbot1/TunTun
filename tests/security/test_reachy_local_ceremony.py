@@ -5,6 +5,7 @@ import os
 import socket
 import stat
 import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import cast
@@ -18,6 +19,7 @@ from tuntun_edge.transport.commissioning import ReachyCommissioningRequestV1
 
 ONE_TIME_CODE = "123456"
 PINNED_HOST_KEY = hashlib.sha256(b"pinned-host-key").hexdigest()
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _digest(label: str | bytes) -> str:
@@ -270,7 +272,10 @@ def test_production_composition_has_fixed_paths_and_no_parameters() -> None:
     assert bootstrap.PRODUCTION_ROOTS.issuer_state_root == Path(
         "/var/lib/tuntun/reachy/issuer-state"
     )
-    assert bootstrap.PRODUCTION_ROOTS.operator_state_root == Path("/private/var/lib/tuntun/reachy")
+    assert bootstrap.PRODUCTION_ROOTS.operator_state_root == Path("/var/lib/tuntun/reachy")
+    assert bootstrap.PRODUCTION_ROOTS.one_time_code_receipt_root == Path(
+        "/var/lib/tuntun/reachy/one-time-code-receipts"
+    )
     assert bootstrap._operator_state_repository_root(bootstrap.PRODUCTION_ROOTS) == (
         bootstrap.PRODUCTION_ROOTS.operator_state_root
     )
@@ -278,6 +283,66 @@ def test_production_composition_has_fixed_paths_and_no_parameters() -> None:
         "ReachyCommissioningComposition"
     )
     assert bootstrap.build_production_commissioning.__defaults__ is None
+
+
+def test_edge_package_ships_no_core_issuer_or_core_bridge_private_material_surface() -> None:
+    import tuntun_edge.transport as transport_exports
+
+    edge_pyproject = (_REPO_ROOT / "apps" / "edge" / "pyproject.toml").read_text(encoding="utf-8")
+    edge_commissioning = (
+        _REPO_ROOT / "apps" / "edge" / "src" / "tuntun_edge" / "transport" / "commissioning.py"
+    ).read_text(encoding="utf-8")
+
+    assert "tuntun-reachy-core-commissioning-bridge" not in edge_pyproject
+    assert not (
+        _REPO_ROOT
+        / "apps"
+        / "edge"
+        / "src"
+        / "tuntun_edge"
+        / "cli"
+        / "reachy_core_commissioning_bridge.py"
+    ).exists()
+    assert not hasattr(transport_exports, "CoreCommissioningIssuer")
+    assert "class CoreCommissioningIssuer(" not in edge_commissioning
+    assert "CORE_HOUSEHOLD_CA_KEY_ID" not in edge_commissioning
+    assert "core-household-ca-key" not in edge_commissioning
+    assert '"core-issuer-state.v1"' not in edge_commissioning
+
+
+def test_shipped_local_ceremony_probe_fails_closed_without_live_hardware_collectors() -> None:
+    edge_pyproject = (_REPO_ROOT / "apps" / "edge" / "pyproject.toml").read_text(encoding="utf-8")
+    shipped_probe = (
+        _REPO_ROOT
+        / "apps"
+        / "edge"
+        / "src"
+        / "tuntun_edge"
+        / "cli"
+        / "reachy_local_ceremony_probe.py"
+    )
+
+    assert (
+        'tuntun-reachy-local-ceremony-probe = "tuntun_edge.cli.reachy_local_ceremony_probe:main"'
+    ) in edge_pyproject
+    completed = subprocess.run(
+        (
+            sys.executable,
+            os.fspath(shipped_probe),
+            "collect",
+            "--schema",
+            "tuntun.reachy-local-ceremony.v1",
+        ),
+        input=b"",
+        capture_output=True,
+        check=False,
+        shell=False,
+        timeout=10.0,
+    )
+
+    assert completed.returncode == 70
+    assert completed.stdout == b""
+    assert completed.stderr == b""
 
 
 @pytest.mark.parametrize(

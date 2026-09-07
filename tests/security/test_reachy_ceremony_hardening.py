@@ -234,11 +234,12 @@ def _receipt_json_names(root: Path) -> list[str]:
     return sorted(path.name for path in root.iterdir() if path.name.endswith(".json"))
 
 
-def test_production_operator_projection_targets_core_fixed_file_without_host_touch() -> None:
+def test_production_edge_roots_do_not_target_mac_operator_projection_path() -> None:
     production_operator_root = bootstrap._operator_state_repository_root(bootstrap.PRODUCTION_ROOTS)
 
-    assert production_operator_root == OPERATOR_STATE_PATH.parent
-    assert production_operator_root / OPERATOR_STATE_NAME == (OPERATOR_STATE_PATH)
+    assert production_operator_root == Path("/var/lib/tuntun/reachy")
+    assert production_operator_root != OPERATOR_STATE_PATH.parent
+    assert production_operator_root / OPERATOR_STATE_NAME != OPERATOR_STATE_PATH
 
 
 def test_production_builder_fails_closed_before_filesystem_or_synthetic_wiring(
@@ -257,10 +258,10 @@ def test_production_builder_fails_closed_before_filesystem_or_synthetic_wiring(
     monkeypatch.setattr(bootstrap, "SyntheticCoreCommissioningIssuer", forbidden)
     monkeypatch.setattr(bootstrap, "load_reachy_local_ceremony", forbidden)
 
-    with pytest.raises(RuntimeError) as error:
+    with pytest.raises(ceremony.ReachyLocalCeremonyError) as error:
         bootstrap.build_production_commissioning()
 
-    assert str(error.value) == "Reachy local ceremony unavailable"
+    assert str(error.value) == "unsafe Reachy local ceremony"
     assert "synthetic" not in str(error.value).lower()
     assert "/var/lib" not in str(error.value)
     assert touched == []

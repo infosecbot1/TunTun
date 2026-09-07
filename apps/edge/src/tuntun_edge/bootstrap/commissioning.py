@@ -18,6 +18,7 @@ from tuntun_edge.transport.commissioning_repository import (
 )
 from tuntun_edge.transport.reachy_local_ceremony import (
     ReachyLocalCeremony,
+    ReachyLocalCeremonyError,
     ReachyLocalCeremonyInputPaths,
     ReachyLocalProofAuthority,
     ReachyOneTimeCodeReceiptRepository,
@@ -54,8 +55,8 @@ PRODUCTION_ROOTS = ReachyCommissioningRoots(
     private_material_root=Path("/var/lib/tuntun/reachy/private"),
     certificate_root=Path("/var/lib/tuntun/reachy/certificates"),
     issuer_state_root=Path("/var/lib/tuntun/reachy/issuer-state"),
-    operator_state_root=Path("/private/var/lib/tuntun/reachy"),
-    one_time_code_receipt_root=Path("/private/var/lib/tuntun/reachy/one-time-code-receipts"),
+    operator_state_root=Path("/var/lib/tuntun/reachy"),
+    one_time_code_receipt_root=Path("/var/lib/tuntun/reachy/one-time-code-receipts"),
 )
 
 
@@ -188,7 +189,7 @@ class ReachyCommissioningComposition:
 
 
 def build_production_commissioning() -> ReachyCommissioningComposition:
-    raise RuntimeError("Reachy local ceremony unavailable")
+    raise ReachyLocalCeremonyError("unsafe Reachy local ceremony")
 
 
 def build_commissioning_for_test_roots(root: Path) -> ReachyCommissioningComposition:
