@@ -224,18 +224,25 @@ def test_search_mode_context_excludes_caller_supplied_authoritative_versions() -
         (ProfileClass.GUEST, "stale_profile"),
     ],
 )
-async def test_child_and_guest_deny_precedes_consent_lookup(profile_class, identity_state) -> None:
+async def test_child_and_guest_are_hard_no_web_before_consent_lookup(
+    profile_class, identity_state
+) -> None:
     consents = ConsentRepo()
     web_policy = policy(consents=consents)
-    with pytest.raises(SearchDenied, match="actor_ineligible"):
-        await web_policy.decide(
-            CloudPreflight(
-                cloud_state="ONLINE_ALLOWED",
-                reason_code="online",
-                reasoning_route_allowed=True,
-            ),
-            context(profile_class=profile_class, identity_state=identity_state),
-        )
+    decision = await web_policy.decide(
+        CloudPreflight(
+            cloud_state="ONLINE_ALLOWED",
+            reason_code="online",
+            reasoning_route_allowed=True,
+        ),
+        context(profile_class=profile_class, identity_state=identity_state),
+    )
+
+    assert decision.cloud_state == "ONLINE_ALLOWED"
+    assert decision.web_mode == "no_web"
+    assert decision.reason_code == "profile_ineligible_no_web"
+    assert decision.reasoning_route_allowed is True
+    assert decision.search_authorization is None
     assert consents.lookup_calls == 0
 
 

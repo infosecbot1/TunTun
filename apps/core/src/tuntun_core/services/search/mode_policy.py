@@ -136,6 +136,12 @@ class WebModePolicy:
                 reasoning_route_allowed=False,
                 search_authorization=None,
             )
+        if context.profile_class in {
+            ProfileClass.K2,
+            ProfileClass.N1,
+            ProfileClass.GUEST,
+        }:
+            return self._no_web("profile_ineligible_no_web")
         if context.no_web_requested:
             return self._no_web("profile_or_session_no_web")
         now = self._decision_time()
