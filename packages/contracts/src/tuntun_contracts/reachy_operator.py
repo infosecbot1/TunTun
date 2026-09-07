@@ -14,9 +14,7 @@ _RFC1918_CIDRS: Final = (
 )
 _RFC1918_NETWORKS: Final = tuple(IPv4Network(cidr) for cidr in _RFC1918_CIDRS)
 _SHA256_PATTERN: Final = r"^[0-9a-f]{64}$"
-_STABLE_SEMVER_PATTERN: Final = (
-    r"^(?:0|[1-9][0-9]*)[.](?:0|[1-9][0-9]*)[.](?:0|[1-9][0-9]*)$"
-)
+_STABLE_SEMVER_PATTERN: Final = r"^(?:0|[1-9][0-9]*)[.](?:0|[1-9][0-9]*)[.](?:0|[1-9][0-9]*)$"
 _STABLE_SEMVER_MIN_LENGTH: Final = 5
 _STABLE_SEMVER_MAX_LENGTH: Final = 32
 _POSIX_NON_ROOT_USERNAME_PATTERN: Final = (
