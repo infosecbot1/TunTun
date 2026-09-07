@@ -238,15 +238,22 @@ class CircuitBreaker:
     def _read_monotonic_locked(self) -> float:
         raw = self._clock.monotonic()
         if type(raw) not in {int, float}:
+            self._open_after_clock_failure_locked()
             raise CircuitClockError("monotonic_clock_invalid")
         now = float(raw)
         if not math.isfinite(now) or now < 0:
+            self._open_after_clock_failure_locked()
             raise CircuitClockError("monotonic_clock_invalid")
         if self._last_monotonic is not None and now < self._last_monotonic:
-            self._state = CircuitState.OPEN
-            self._open_until = self._last_monotonic + self._recovery_timeout_seconds
-            self._half_open_probe_in_flight = False
-            self._generation += 1
+            self._open_after_clock_failure_locked()
             raise CircuitClockError("monotonic_clock_regressed")
         self._last_monotonic = now
         return now
+
+    def _open_after_clock_failure_locked(self) -> None:
+        if self._last_monotonic is None:
+            return
+        self._state = CircuitState.OPEN
+        self._open_until = self._last_monotonic + self._recovery_timeout_seconds
+        self._half_open_probe_in_flight = False
+        self._generation += 1
