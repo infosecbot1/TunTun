@@ -103,8 +103,8 @@ def test_owner_api_aggregate_route_registry_covers_every_route_name_exactly() ->
         )
         == _route_rows()
     )
-    assert len(registry.OWNER_API_ROUTE_BINDINGS) == 61
-    assert len(registry.OWNER_API_ROUTE_BINDINGS_BY_KEY) == 61
+    assert len(registry.OWNER_API_ROUTE_BINDINGS) == 62
+    assert len(registry.OWNER_API_ROUTE_BINDINGS_BY_KEY) == 62
     for binding in registry.OWNER_API_ROUTE_BINDINGS:
         assert registry.OWNER_API_ROUTE_BINDINGS_BY_KEY[(binding.method, binding.path)] is binding
 

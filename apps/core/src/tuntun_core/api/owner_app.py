@@ -13,6 +13,7 @@ from tuntun_core.api.owner_auth import OwnerAuthPorts
 from tuntun_core.api.owner_reads import OwnerReadPorts
 from tuntun_core.api.routes.owner_auth import register_owner_auth_routes
 from tuntun_core.api.routes.owner_reads import register_owner_read_routes
+from tuntun_core.api.routes.search import register_owner_search_routes
 from tuntun_core.api.routes.status import OwnerStatusPorts, register_owner_status_route
 from tuntun_core.api.static import AdminStaticBundle, register_owner_static_routes
 
@@ -67,6 +68,7 @@ class OwnerApiApplication:
         inner.add_exception_handler(RequestValidationError, _validation_error_handler)
         register_owner_auth_routes(inner)
         register_owner_read_routes(inner)
+        register_owner_search_routes(inner)
         register_owner_status_route(inner)
         register_owner_download_route(inner)
         if dependencies.static is not None:

@@ -276,6 +276,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/search/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["owner_get_search_status"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/profiles": {
         parameters: {
             query?: never;
@@ -12938,6 +12954,115 @@ export interface components {
                 StatusEventKind: "overview_changed" | "operation_state_changed" | "profile_created" | "profile_deleted" | "profile_export_ready" | "profile_updated" | "consent_granted" | "consent_revoked" | "approval_state_changed" | "budget_changed" | "provider_review_changed" | "provider_state_changed";
             };
         };
+        /**
+         * SearchModeSummaryV1
+         * @description Content-minimal web-mode projection safe for the owner console.
+         */
+        "tuntun_core.api.search_dtos.SearchModeSummaryV1": {
+            /**
+             * Schema Version
+             * @constant
+             */
+            schema_version: "1.0";
+            /**
+             * Web Mode
+             * @enum {string}
+             */
+            web_mode: "controlled" | "no_web" | "experimental_multi_pass";
+            /** Reason Code */
+            reason_code: string;
+            /** Controlled Available */
+            controlled_available: boolean;
+            /** Experimental Available */
+            experimental_available: boolean;
+            /** Source Cap */
+            source_cap: number;
+            /** Pass Cap */
+            pass_cap: number;
+            /** Experimental Expires At */
+            experimental_expires_at: string | null;
+        };
+        /**
+         * SearchStatusV1
+         * @description Fresh owner-only search status with no query or retrieved content.
+         */
+        "tuntun_core.api.search_dtos.SearchStatusV1": {
+            /**
+             * Schema Version
+             * @constant
+             */
+            schema_version: "1.0";
+            /**
+             * Cloud State
+             * @enum {string}
+             */
+            cloud_state: "ONLINE_ALLOWED" | "OFFLINE_ONLY";
+            mode: components["schemas"]["tuntun_core.api.search_dtos.SearchStatusV1"]["$defs"]["SearchModeSummaryV1"];
+            /**
+             * Health
+             * @enum {string}
+             */
+            health: "healthy" | "unavailable" | "disabled";
+            /** Provider Review Version */
+            provider_review_version: string | null;
+            /** Provider Review Age Seconds */
+            provider_review_age_seconds: number | null;
+            /** Pricing Version */
+            pricing_version: string | null;
+            /** Search Tool Version */
+            search_tool_version: string | null;
+            /** Reserved Cost Micro Sgd */
+            reserved_cost_micro_sgd: number;
+            /** Actual Cost Micro Sgd */
+            actual_cost_micro_sgd: number;
+            /**
+             * Citation Status
+             * @enum {string}
+             */
+            citation_status: "not_started" | "validated" | "rejected" | "partial";
+            /** Latest Receipt Id */
+            latest_receipt_id: string | null;
+            /**
+             * Observed At
+             * Format: date-time
+             */
+            observed_at: string;
+            /**
+             * Valid Until
+             * Format: date-time
+             */
+            valid_until: string;
+            $defs: {
+                /**
+                 * SearchModeSummaryV1
+                 * @description Content-minimal web-mode projection safe for the owner console.
+                 */
+                SearchModeSummaryV1: {
+                    /**
+                     * Schema Version
+                     * @constant
+                     */
+                    schema_version: "1.0";
+                    /**
+                     * Web Mode
+                     * @enum {string}
+                     */
+                    web_mode: "controlled" | "no_web" | "experimental_multi_pass";
+                    /** Reason Code */
+                    reason_code: string;
+                    /** Controlled Available */
+                    controlled_available: boolean;
+                    /** Experimental Available */
+                    experimental_available: boolean;
+                    /** Source Cap */
+                    source_cap: number;
+                    /** Pass Cap */
+                    pass_cap: number;
+                    /** Experimental Expires At */
+                    experimental_expires_at: string | null;
+                };
+            };
+        };
         /** EpisodicMemoryContentView */
         EpisodicMemoryContentView: {
             /**
@@ -15852,6 +15977,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["tuntun_core.api.owner_admin_dtos.OwnerSearchView"];
+                };
+            };
+        };
+    };
+    owner_get_search_status: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description SearchStatusV1 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["tuntun_core.api.search_dtos.SearchStatusV1"];
                 };
             };
         };

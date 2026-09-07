@@ -402,6 +402,21 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/tuntun_core.api.owner_admin_dtos.OwnerSearchView'
+  /api/v1/search/status:
+    get:
+      operationId: owner_get_search_status
+      x-tuntun-request-dto: Empty
+      x-tuntun-response-dto: SearchStatusV1
+      security:
+      - TuntunAuthorization: []
+        TuntunDPoP: []
+      responses:
+        '200':
+          description: SearchStatusV1
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/tuntun_core.api.search_dtos.SearchStatusV1'
   /api/v1/profiles:
     get:
       operationId: owner_get_profiles
@@ -23758,6 +23773,207 @@ components:
       - occurred_at
       - summary
       title: StatusEventView
+      type: object
+    tuntun_core.api.search_dtos.SearchModeSummaryV1:
+      additionalProperties: false
+      description: Content-minimal web-mode projection safe for the owner console.
+      properties:
+        schema_version:
+          const: '1.0'
+          title: Schema Version
+          type: string
+        web_mode:
+          enum:
+          - controlled
+          - no_web
+          - experimental_multi_pass
+          title: Web Mode
+          type: string
+        reason_code:
+          maxLength: 128
+          minLength: 1
+          title: Reason Code
+          type: string
+        controlled_available:
+          title: Controlled Available
+          type: boolean
+        experimental_available:
+          title: Experimental Available
+          type: boolean
+        source_cap:
+          maximum: 20
+          minimum: 0
+          title: Source Cap
+          type: integer
+        pass_cap:
+          maximum: 4
+          minimum: 0
+          title: Pass Cap
+          type: integer
+        experimental_expires_at:
+          anyOf:
+          - format: date-time
+            type: string
+          - type: 'null'
+          title: Experimental Expires At
+      required:
+      - schema_version
+      - web_mode
+      - reason_code
+      - controlled_available
+      - experimental_available
+      - source_cap
+      - pass_cap
+      - experimental_expires_at
+      title: SearchModeSummaryV1
+      type: object
+    tuntun_core.api.search_dtos.SearchStatusV1:
+      $defs:
+        SearchModeSummaryV1:
+          additionalProperties: false
+          description: Content-minimal web-mode projection safe for the owner console.
+          properties:
+            schema_version:
+              const: '1.0'
+              title: Schema Version
+              type: string
+            web_mode:
+              enum:
+              - controlled
+              - no_web
+              - experimental_multi_pass
+              title: Web Mode
+              type: string
+            reason_code:
+              maxLength: 128
+              minLength: 1
+              title: Reason Code
+              type: string
+            controlled_available:
+              title: Controlled Available
+              type: boolean
+            experimental_available:
+              title: Experimental Available
+              type: boolean
+            source_cap:
+              maximum: 20
+              minimum: 0
+              title: Source Cap
+              type: integer
+            pass_cap:
+              maximum: 4
+              minimum: 0
+              title: Pass Cap
+              type: integer
+            experimental_expires_at:
+              anyOf:
+              - format: date-time
+                type: string
+              - type: 'null'
+              title: Experimental Expires At
+          required:
+          - schema_version
+          - web_mode
+          - reason_code
+          - controlled_available
+          - experimental_available
+          - source_cap
+          - pass_cap
+          - experimental_expires_at
+          title: SearchModeSummaryV1
+          type: object
+      additionalProperties: false
+      description: Fresh owner-only search status with no query or retrieved content.
+      properties:
+        schema_version:
+          const: '1.0'
+          title: Schema Version
+          type: string
+        cloud_state:
+          enum:
+          - ONLINE_ALLOWED
+          - OFFLINE_ONLY
+          title: Cloud State
+          type: string
+        mode:
+          $ref: '#/components/schemas/tuntun_core.api.search_dtos.SearchStatusV1/$defs/SearchModeSummaryV1'
+        health:
+          enum:
+          - healthy
+          - unavailable
+          - disabled
+          title: Health
+          type: string
+        provider_review_version:
+          anyOf:
+          - maxLength: 128
+            type: string
+          - type: 'null'
+          title: Provider Review Version
+        provider_review_age_seconds:
+          anyOf:
+          - minimum: 0
+            type: integer
+          - type: 'null'
+          title: Provider Review Age Seconds
+        pricing_version:
+          anyOf:
+          - maxLength: 128
+            type: string
+          - type: 'null'
+          title: Pricing Version
+        search_tool_version:
+          anyOf:
+          - maxLength: 128
+            type: string
+          - type: 'null'
+          title: Search Tool Version
+        reserved_cost_micro_sgd:
+          minimum: 0
+          title: Reserved Cost Micro Sgd
+          type: integer
+        actual_cost_micro_sgd:
+          minimum: 0
+          title: Actual Cost Micro Sgd
+          type: integer
+        citation_status:
+          enum:
+          - not_started
+          - validated
+          - rejected
+          - partial
+          title: Citation Status
+          type: string
+        latest_receipt_id:
+          anyOf:
+          - format: uuid
+            type: string
+          - type: 'null'
+          title: Latest Receipt Id
+        observed_at:
+          format: date-time
+          title: Observed At
+          type: string
+        valid_until:
+          format: date-time
+          title: Valid Until
+          type: string
+      required:
+      - schema_version
+      - cloud_state
+      - mode
+      - health
+      - provider_review_version
+      - provider_review_age_seconds
+      - pricing_version
+      - search_tool_version
+      - reserved_cost_micro_sgd
+      - actual_cost_micro_sgd
+      - citation_status
+      - latest_receipt_id
+      - observed_at
+      - valid_until
+      title: SearchStatusV1
       type: object
   securitySchemes:
     TuntunAuthorization:
