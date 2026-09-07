@@ -252,6 +252,9 @@ from tuntun_core.services.providers.route_authorization import (
 from tuntun_core.services.providers.router import ProviderRouter
 from tuntun_core.services.providers.search_capability_probe import SearchCapabilityProbeRecord
 from tuntun_core.services.search.mode_policy import CloudPreflight, ProviderReviewRecordPort
+from tuntun_core.services.search.reasoning_execution import (
+    SearchReasoningAttemptExecutionAuthority,
+)
 from tuntun_core.services.search.route_authorization import (
     SearchActiveTaskRegistry,
     SearchPrivacyAuthorityPort,
@@ -273,6 +276,7 @@ from tuntun_core.services.search.workflow import (
     InMemoryCitationRegistryManager,
     ProviderContextSearchIntentBuilder,
     SearchReasoningAuthorityMaterial,
+    SearchRequestIntent,
     SearchTurnAuthorityContext,
 )
 from tuntun_core.services.sessions.manager import SessionManager
@@ -2073,7 +2077,13 @@ class ProductionContainer:
             PinnedBodylessHeadTransport,
         )
         from tuntun_core.adapters.network.public_resolver import SystemPublicResolver
-        from tuntun_core.adapters.openai.search import OpenAISearch
+        from tuntun_core.adapters.openai.search import (
+            OpenAISearch,
+            OpenAISearchReasoner,
+            OpenAISearchWireIntent,
+            build_openai_search_reasoning_wire_request,
+            build_openai_search_wire_body_for_intent,
+        )
         from tuntun_core.services.providers.attempts import AttemptRunner
         from tuntun_core.services.providers.search_capability_probe import SearchAdapterRegistry
         from tuntun_core.services.providers.search_output_validator import SearchOutputValidator
@@ -2104,6 +2114,25 @@ class ProductionContainer:
             raise TypeError("controlled search citation head transport required")
         resolver = SystemPublicResolver() if source_resolver is None else source_resolver
         source_gate = SourceGate(cast(PublicResolverPort, resolver))
+
+        def build_first_pass_wire_body(intent: SearchRequestIntent) -> bytes:
+            return build_openai_search_wire_body_for_intent(
+                OpenAISearchWireIntent(
+                    query_fragment=intent.query_fragment,
+                    locale=intent.locale,
+                    freshness_need=intent.freshness_need,
+                    result_cap=intent.result_cap,
+                )
+            )
+
+        def build_search_reasoner(
+            execution: SearchReasoningAttemptExecutionAuthority,
+        ) -> OpenAISearchReasoner:
+            return OpenAISearchReasoner(
+                client=openai_client,
+                execution=execution,
+            )
+
         clock = self.core.clock
         uow_factory = self.core.sqlcipher_uow_factory
         identity_uow_factory = cast(IdentityUnitOfWorkFactory, self.task1_identity.uow_factory)
@@ -2218,7 +2247,8 @@ class ProductionContainer:
                         commitment_root=commitment_root,
                         commitment_key_id=commitment_key_id,
                     ),
-                    client=openai_client,
+                    wire_request_builder=build_openai_search_reasoning_wire_request,
+                    reasoner_builder=build_search_reasoner,
                     attempt_runner=AttemptRunner(
                         self.core.route_authorizer,
                         self.core.budget_guard,
@@ -2244,6 +2274,7 @@ class ProductionContainer:
                     ),
                     clock=clock.now,
                 ),
+                first_pass_wire_body_builder=build_first_pass_wire_body,
                 commitment_root=commitment_root,
                 request_commitment_key_id=commitment_key_id,
             )
