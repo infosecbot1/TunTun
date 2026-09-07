@@ -45,21 +45,16 @@ from tuntun_contracts.reachy_operator import ReachyAcceptedCapabilityV1, ReachyO
 from tuntun_contracts.reachy_time import CoreTimeProofV1
 from tuntun_edge.transport import commissioning_repository as repository_module
 from tuntun_edge.transport.commissioning import (
-    SYNTHETIC_ISSUER_CLEANUP_STATE_ID,
-    SYNTHETIC_ISSUER_STATE_ID,
     CommissioningStateV1,
     GeneratedReachyMaterialBundle,
     GeneratedReachyMaterialV1,
     IssuedClientMaterialV1,
     LocalPhysicalProof,
-    PreparedCoreMaterialV1,
     ReachyCommissioningArtifactMapV1,
     ReachyCommissioningRequestV1,
     ReachyCommissioningService,
     ReachyCoreEndpointV1,
     ReachyPrivateMaterialGenerator,
-    SyntheticCoreCommissioningIssuer,
-    SyntheticCoreIssuerLifecycleV1,
     SyntheticReachyPrivateMaterialGenerator,
     _SyntheticLocalPhysicalEvidence,
     _SyntheticLocalPhysicalProofIssuer,
@@ -71,6 +66,15 @@ from tuntun_edge.transport.commissioning_repository import (
     OwnerOnlyArtifactStore,
     ReachyOperatorAcceptancePublisher,
     ReachyOperatorStateRepository,
+)
+
+from tests.fixtures import reachy_synthetic_core_issuer as synthetic_core_issuer
+from tests.fixtures.reachy_synthetic_core_issuer import (
+    SYNTHETIC_ISSUER_CLEANUP_STATE_ID,
+    SYNTHETIC_ISSUER_STATE_ID,
+    PreparedCoreMaterialV1,
+    SyntheticCoreCommissioningIssuer,
+    SyntheticCoreIssuerLifecycleV1,
 )
 
 _CONTROL_FLOW_EXCEPTION_TYPES: tuple[type[BaseException], ...] = (
@@ -133,7 +137,7 @@ def _read_reachy_generator_cleanup_journal(key_store: OwnerOnlyArtifactStore) ->
 
 def _read_synthetic_core_cleanup_journal(key_store: OwnerOnlyArtifactStore) -> Any:
     return parse_contract_json(
-        commissioning_module.SyntheticCoreIssuerCleanupV1,
+        synthetic_core_issuer.SyntheticCoreIssuerCleanupV1,
         key_store.read(SYNTHETIC_ISSUER_CLEANUP_STATE_ID),
         max_bytes=16_384,
         require_canonical=True,
@@ -481,9 +485,7 @@ def test_production_reachy_generator_uses_real_ed25519_x25519_and_hkdf(
     bundle = generator.generate(
         request=request,
         generation=1,
-        core_hmac_agreement_public_key_b64=base64.b64encode(core_agreement_public).decode(
-            "ascii"
-        ),
+        core_hmac_agreement_public_key_b64=base64.b64encode(core_agreement_public).decode("ascii"),
     )
 
     tls_private_raw = key_store.read(bundle.artifacts.client_tls_private_key_handle)
@@ -495,10 +497,13 @@ def test_production_reachy_generator_uses_real_ed25519_x25519_and_hkdf(
         serialization.Encoding.Raw,
         serialization.PublicFormat.Raw,
     )
-    assert csr.public_key().public_bytes(
-        serialization.Encoding.Raw,
-        serialization.PublicFormat.Raw,
-    ) == tls_public
+    assert (
+        csr.public_key().public_bytes(
+            serialization.Encoding.Raw,
+            serialization.PublicFormat.Raw,
+        )
+        == tls_public
+    )
     assert bundle.public.client_tls_public_key_sha256 == hashlib.sha256(tls_public).hexdigest()
 
     device_private_raw = key_store.read(bundle.artifacts.device_signing_private_key_handle)
@@ -2091,7 +2096,7 @@ def test_begin_generation_status_interrupt_cleanup_survives_fresh_issuer_restart
         scripted_store.write_events.index(interrupted_private_handle)
     )
     cleanup = parse_contract_json(
-        commissioning_module.SyntheticCoreIssuerCleanupV1,
+        synthetic_core_issuer.SyntheticCoreIssuerCleanupV1,
         backing_store.read(SYNTHETIC_ISSUER_CLEANUP_STATE_ID),
         max_bytes=16_384,
         require_canonical=True,
@@ -2165,7 +2170,7 @@ def test_begin_generation_status_interrupt_published_handle_stays_journaled_but_
     )
     assert lifecycle.staged_generations[0].server_private_key_handle == published_private_handle
     cleanup = parse_contract_json(
-        commissioning_module.SyntheticCoreIssuerCleanupV1,
+        synthetic_core_issuer.SyntheticCoreIssuerCleanupV1,
         backing_store.read(SYNTHETIC_ISSUER_CLEANUP_STATE_ID),
         max_bytes=16_384,
         require_canonical=True,
@@ -2208,7 +2213,7 @@ def test_synthetic_core_cleanup_journal_rejects_untrusted_handles(
     else:
         pending = tuple(
             f"reachy-server-g1-{index:016x}"
-            for index in range(commissioning_module.MAX_SYNTHETIC_ISSUER_PENDING_DELETIONS + 1)
+            for index in range(synthetic_core_issuer.MAX_SYNTHETIC_ISSUER_PENDING_DELETIONS + 1)
         )
     backing_store = OwnerOnlyArtifactStore(tmp_path / "issuer-state")
     backing_store.write(
@@ -3855,7 +3860,7 @@ def test_synthetic_core_lifecycle_requires_active_generation_to_be_staged(
     model_type: type[ContractModel]
     staged: tuple[dict[str, object], ...]
     if legacy:
-        model_type = commissioning_module.LegacySyntheticCoreIssuerLifecycleV1
+        model_type = synthetic_core_issuer.LegacySyntheticCoreIssuerLifecycleV1
         staged = (_legacy_prepared_core_material_values(1),)
     else:
         model_type = SyntheticCoreIssuerLifecycleV1
@@ -3886,7 +3891,7 @@ def test_synthetic_core_lifecycle_rejects_revoked_active_or_staged_generation(
     model_type: type[ContractModel]
     staged: tuple[dict[str, object], ...]
     if legacy:
-        model_type = commissioning_module.LegacySyntheticCoreIssuerLifecycleV1
+        model_type = synthetic_core_issuer.LegacySyntheticCoreIssuerLifecycleV1
         staged = (_legacy_prepared_core_material_values(1),)
     else:
         model_type = SyntheticCoreIssuerLifecycleV1

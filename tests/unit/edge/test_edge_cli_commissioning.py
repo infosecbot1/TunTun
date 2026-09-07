@@ -25,7 +25,7 @@ def test_edge_cli_keeps_importable_typer_app_and_single_dispatcher() -> None:
         "capture_hex",
     ]
     reachy = command.commands["reachy"]  # type: ignore[attr-defined]
-    assert list(reachy.commands) == ["commission", "recommission"]
+    assert list(reachy.commands) == ["commission", "recommission", "local-ceremony-probe"]
     assert reachy.commands["commission"].params == []
     assert reachy.commands["recommission"].params == []
 

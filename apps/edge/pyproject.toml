@@ -12,7 +12,6 @@ dependencies = [
 
 [project.scripts]
 tuntun-edge = "tuntun_edge.cli.main:main"
-tuntun-reachy-local-ceremony-probe = "tuntun_edge.cli.reachy_local_ceremony_probe:main"
 
 [tool.uv.sources]
 tuntun-contracts = { workspace = true }

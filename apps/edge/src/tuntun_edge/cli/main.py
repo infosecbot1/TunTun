@@ -41,6 +41,19 @@ def recommission() -> None:
     run_recommission()
 
 
+@reachy_app.command("local-ceremony-probe")
+def local_ceremony_probe(
+    operation: Annotated[str, typer.Argument()],
+    schema: Annotated[
+        str,
+        typer.Option("--schema", help="Reachy local ceremony descriptor schema."),
+    ],
+) -> None:
+    if operation != "collect" or schema != "tuntun.reachy-local-ceremony.v1":
+        raise typer.Exit(code=65)
+    raise typer.Exit(code=70)
+
+
 @app.command("simulate-ptt")
 def simulate_ptt(
     turn_id: Annotated[

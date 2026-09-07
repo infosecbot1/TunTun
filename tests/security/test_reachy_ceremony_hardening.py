@@ -12,10 +12,12 @@ from typing import NoReturn, cast
 import pytest
 from tuntun_contracts.base import canonical_mapping_bytes
 from tuntun_core.services.reachy.operator import OPERATOR_STATE_PATH
-from tuntun_edge.bootstrap import commissioning as bootstrap
+from tuntun_edge.bootstrap import commissioning as production_bootstrap
 from tuntun_edge.transport import reachy_local_ceremony as ceremony
 from tuntun_edge.transport.commissioning import ReachyCommissioningRequestV1
 from tuntun_edge.transport.commissioning_repository import OPERATOR_STATE_NAME
+
+from tests.fixtures import reachy_commissioning_bootstrap as bootstrap
 
 ONE_TIME_CODE = "123456"
 PINNED_HOST_KEY = hashlib.sha256(b"pinned-host-key").hexdigest()
@@ -235,7 +237,9 @@ def _receipt_json_names(root: Path) -> list[str]:
 
 
 def test_production_edge_roots_do_not_target_mac_operator_projection_path() -> None:
-    production_operator_root = bootstrap._operator_state_repository_root(bootstrap.PRODUCTION_ROOTS)
+    production_operator_root = production_bootstrap._operator_state_repository_root(
+        production_bootstrap.PRODUCTION_ROOTS
+    )
 
     assert production_operator_root == Path("/var/lib/tuntun/reachy")
     assert production_operator_root != OPERATOR_STATE_PATH.parent
@@ -251,15 +255,17 @@ def test_production_builder_fails_closed_before_filesystem_or_synthetic_wiring(
         touched.append("constructor")
         raise AssertionError("production builder must fail before constructing collaborators")
 
-    monkeypatch.setattr(bootstrap, "CommissioningRepository", forbidden)
-    monkeypatch.setattr(bootstrap, "OwnerOnlyArtifactStore", forbidden)
-    monkeypatch.setattr(bootstrap, "ReachyOperatorStateRepository", forbidden)
-    monkeypatch.setattr(bootstrap, "SyntheticReachyPrivateMaterialGenerator", forbidden)
-    monkeypatch.setattr(bootstrap, "SyntheticCoreCommissioningIssuer", forbidden)
-    monkeypatch.setattr(bootstrap, "load_reachy_local_ceremony", forbidden)
+    assert not hasattr(production_bootstrap, "CommissioningRepository")
+    assert not hasattr(production_bootstrap, "OwnerOnlyArtifactStore")
+    assert not hasattr(production_bootstrap, "ReachyOperatorStateRepository")
+    assert not hasattr(production_bootstrap, "SyntheticReachyPrivateMaterialGenerator")
+    assert not hasattr(production_bootstrap, "SyntheticCoreCommissioningIssuer")
+    assert not hasattr(production_bootstrap, "load_reachy_local_ceremony")
+    monkeypatch.setattr(production_bootstrap, "_validated_roots", forbidden)
+    monkeypatch.setattr(production_bootstrap, "_absolute_lexical_path", forbidden)
 
     with pytest.raises(ceremony.ReachyLocalCeremonyError) as error:
-        bootstrap.build_production_commissioning()
+        production_bootstrap.build_production_commissioning()
 
     assert str(error.value) == "unsafe Reachy local ceremony"
     assert "synthetic" not in str(error.value).lower()
