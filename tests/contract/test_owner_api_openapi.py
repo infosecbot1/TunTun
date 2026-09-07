@@ -74,7 +74,7 @@ def test_owner_openapi_publishes_exact_frozen_route_set_and_identity() -> None:
     }
     expected = {(route.method, route.path) for route in OWNER_API_V1_ROUTES}
     assert actual == expected
-    assert len(actual) == 59
+    assert len(actual) == 61
     joined_paths = "\n".join(document["paths"])
     assert "/identity/candidates" not in joined_paths
     assert "reencounter" not in joined_paths
@@ -91,7 +91,7 @@ def test_owner_openapi_binds_every_operation_to_registry_targets_and_unique_id()
         assert operation["x-tuntun-request-dto"] == binding.request.name
         assert operation["x-tuntun-response-dto"] == binding.response.name
 
-    assert len(operation_ids) == len(set(operation_ids)) == 59
+    assert len(operation_ids) == len(set(operation_ids)) == 61
 
 
 def test_owner_openapi_has_closed_auth_and_idempotency_contracts() -> None:
