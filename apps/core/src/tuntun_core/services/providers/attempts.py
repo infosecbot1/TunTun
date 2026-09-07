@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
 from inspect import isawaitable
@@ -29,6 +29,7 @@ from tuntun_core.services.providers.route_verifier import (
     authorization_from_request,
     verify_route_consumption,
 )
+from tuntun_core.services.resilience import CircuitBreaker, CircuitBreakerPermit, ProviderCircuitKey
 
 ResultT = TypeVar("ResultT")
 _SUPPORTED_PURPOSES = frozenset({"cloud_stt", "cloud_reasoning", "cloud_tts"})
@@ -156,12 +157,20 @@ class AttemptRunner:
         clock: Any,
         *,
         pre_reservation_authorizer: Callable[[AttemptTemplate], Awaitable[None]] | None = None,
+        provider_circuit_breakers: Mapping[ProviderCircuitKey, CircuitBreaker] | None = None,
     ) -> None:
+        if provider_circuit_breakers is not None:
+            for key, breaker in provider_circuit_breakers.items():
+                if type(key) is not ProviderCircuitKey:
+                    raise TypeError("provider circuit key must be exact")
+                if type(breaker) is not CircuitBreaker:
+                    raise TypeError("provider circuit breaker must be exact")
         self._authority = authority
         self._budget = budget
         self._turn_attempts = turn_attempts
         self._clock = clock
         self._pre_reservation_authorizer = pre_reservation_authorizer
+        self._provider_circuit_breakers = provider_circuit_breakers or {}
 
     async def run(
         self,
@@ -178,23 +187,36 @@ class AttemptRunner:
         if prepare_authorization is not None and not callable(prepare_authorization):
             raise TypeError("prepare_authorization must be callable")
         self._validate_policy(template, policy)
+        breaker = self._provider_breaker_for(template)
         prepared_receipt_ids: set[UUID] = set()
         for attempt_index in range(policy.max_attempts):
-            state = await self._prepare_attempt(
-                template,
-                prepare_authorization=prepare_authorization,
-                prepared_receipt_ids=prepared_receipt_ids,
-            )
+            permit = await self._admit_provider(breaker)
+            try:
+                state = await self._prepare_attempt(
+                    template,
+                    prepare_authorization=prepare_authorization,
+                    prepared_receipt_ids=prepared_receipt_ids,
+                )
+            except BaseException:
+                await self._record_provider_abort(permit)
+                raise
             try:
                 result = await invoke(state.route, state.consumption)
             except ProviderNotSentCancellation as error:
-                await self._handle_not_sent(state, error)
+                try:
+                    await self._handle_not_sent(state, error)
+                finally:
+                    await self._record_provider_abort(permit)
                 raise error.cause from None
             except ProviderNotSentError as error:
-                await self._handle_not_sent(state, error)
+                try:
+                    await self._handle_not_sent(state, error)
+                finally:
+                    await self._record_provider_abort(permit)
                 raise error.cause from None
             except TransientProviderError as error:
                 terminal = await self._terminalize_transient(state, error)
+                await self._record_provider_transient_failure(permit)
                 if (
                     error.disposition == "never_sent"
                     and terminal == "released"
@@ -206,11 +228,14 @@ class AttemptRunner:
                 raise
             except asyncio.CancelledError:
                 await self._release_or_settle(state, "cancelled_before_success")
+                await self._record_provider_abort(permit)
                 raise
             except BaseException as error:
                 await self._release_or_settle(state, type(error).__name__)
+                await self._record_provider_non_transient(permit)
                 raise
             await self._settle(state)
+            await self._record_provider_success(permit)
             return result
         raise RuntimeError("retry policy exhausted")
 
@@ -229,26 +254,39 @@ class AttemptRunner:
         if prepare_authorization is not None and not callable(prepare_authorization):
             raise TypeError("prepare_authorization must be callable")
         self._validate_policy(template, policy)
+        breaker = self._provider_breaker_for(template)
         attempt_index = 0
         prepared_receipt_ids: set[UUID] = set()
         while attempt_index < policy.max_attempts:
-            state = await self._prepare_attempt(
-                template,
-                prepare_authorization=prepare_authorization,
-                prepared_receipt_ids=prepared_receipt_ids,
-            )
+            permit = await self._admit_provider(breaker)
+            try:
+                state = await self._prepare_attempt(
+                    template,
+                    prepare_authorization=prepare_authorization,
+                    prepared_receipt_ids=prepared_receipt_ids,
+                )
+            except BaseException:
+                await self._record_provider_abort(permit)
+                raise
             first_payload_sent = False
             expected_sequence = 0
             try:
                 stream = invoke(state.route, state.consumption)
             except ProviderNotSentCancellation as error:
-                await self._handle_not_sent(state, error)
+                try:
+                    await self._handle_not_sent(state, error)
+                finally:
+                    await self._record_provider_abort(permit)
                 raise error.cause from None
             except ProviderNotSentError as error:
-                await self._handle_not_sent(state, error)
+                try:
+                    await self._handle_not_sent(state, error)
+                finally:
+                    await self._record_provider_abort(permit)
                 raise error.cause from None
             except BaseException as error:
                 await self._release_or_settle(state, type(error).__name__)
+                await self._record_provider_non_transient(permit)
                 raise
 
             iterator = stream.__aiter__()
@@ -258,15 +296,23 @@ class AttemptRunner:
                 except StopAsyncIteration as error:
                     await self._aclose(iterator)
                     await self._release_or_settle(state, "stream_closed_without_terminal")
+                    await self._record_provider_non_transient(permit)
                     raise RuntimeError("provider_stream_missing_terminal_chunk") from error
                 except ProviderNotSentCancellation as error:
-                    await self._handle_not_sent(state, error)
+                    try:
+                        await self._handle_not_sent(state, error)
+                    finally:
+                        await self._record_provider_abort(permit)
                     raise error.cause from None
                 except ProviderNotSentError as error:
-                    await self._handle_not_sent(state, error)
+                    try:
+                        await self._handle_not_sent(state, error)
+                    finally:
+                        await self._record_provider_abort(permit)
                     raise error.cause from None
                 except TransientProviderError as error:
                     terminal = await self._terminalize_transient(state, error)
+                    await self._record_provider_transient_failure(permit)
                     if (
                         not first_payload_sent
                         and error.disposition == "never_sent"
@@ -281,22 +327,27 @@ class AttemptRunner:
                     raise
                 except (asyncio.CancelledError, GeneratorExit):
                     await self._release_or_settle(state, "stream_cancelled")
+                    await self._record_provider_abort(permit)
                     raise
                 except BaseException as error:
                     await self._release_or_settle(state, type(error).__name__)
+                    await self._record_provider_non_transient(permit)
                     raise
 
                 if type(chunk) is not SpeechChunk:
                     await self._release_or_settle(state, "invalid_speech_chunk")
+                    await self._record_provider_non_transient(permit)
                     raise TypeError("invalid speech chunk")
                 if chunk.request_id != template.request_id or chunk.sequence != expected_sequence:
                     await self._release_or_settle(state, "speech_chunk_sequence_mismatch")
+                    await self._record_provider_non_transient(permit)
                     raise ValueError("speech chunk sequence mismatch")
                 expected_sequence += 1
                 if chunk.final:
                     if chunk.pcm or not first_payload_sent:
                         await self._aclose(iterator)
                         await self._release_or_settle(state, "invalid_terminal_speech_chunk")
+                        await self._record_provider_non_transient(permit)
                         raise ValueError("invalid terminal speech chunk")
                     try:
                         extra = await iterator.__anext__()
@@ -306,8 +357,10 @@ class AttemptRunner:
                         del extra
                         await self._aclose(iterator)
                         await self._release_or_settle(state, "duplicate_terminal_speech_chunk")
+                        await self._record_provider_non_transient(permit)
                         raise RuntimeError("provider_stream_extra_after_terminal")
                     await self._settle(state)
+                    await self._record_provider_success(permit)
                     try:
                         yield chunk
                     finally:
@@ -315,6 +368,7 @@ class AttemptRunner:
                     return
                 if not chunk.pcm:
                     await self._release_or_settle(state, "empty_nonterminal_speech_chunk")
+                    await self._record_provider_non_transient(permit)
                     raise ValueError("empty nonterminal speech chunk")
                 first_payload_sent = True
                 try:
@@ -322,6 +376,7 @@ class AttemptRunner:
                 except (asyncio.CancelledError, GeneratorExit):
                     await self._aclose(iterator)
                     await self._release_or_settle(state, "stream_cancelled_after_payload")
+                    await self._record_provider_abort(permit)
                     raise
             else:
                 return
@@ -582,6 +637,37 @@ class AttemptRunner:
     def _validate_policy(template: AttemptTemplate, policy: RetryPolicy) -> None:
         if policy.max_attempts > _MAX_ATTEMPTS_BY_PURPOSE[template.purpose]:
             raise ValueError("retry_policy_exceeds_purpose_ceiling")
+
+    def _provider_breaker_for(self, template: AttemptTemplate) -> CircuitBreaker | None:
+        return self._provider_circuit_breakers.get(
+            ProviderCircuitKey(provider=template.provider, purpose=template.purpose)
+        )
+
+    @staticmethod
+    async def _admit_provider(breaker: CircuitBreaker | None) -> CircuitBreakerPermit | None:
+        if breaker is None:
+            return None
+        return await breaker.admit()
+
+    @staticmethod
+    async def _record_provider_success(permit: CircuitBreakerPermit | None) -> None:
+        if permit is not None:
+            await permit.record_success()
+
+    @staticmethod
+    async def _record_provider_transient_failure(permit: CircuitBreakerPermit | None) -> None:
+        if permit is not None:
+            await permit.record_transient_failure()
+
+    @staticmethod
+    async def _record_provider_non_transient(permit: CircuitBreakerPermit | None) -> None:
+        if permit is not None:
+            await permit.record_non_transient()
+
+    @staticmethod
+    async def _record_provider_abort(permit: CircuitBreakerPermit | None) -> None:
+        if permit is not None:
+            await permit.record_aborted()
 
     @staticmethod
     async def _delay(policy: RetryPolicy, attempt_index: int) -> None:

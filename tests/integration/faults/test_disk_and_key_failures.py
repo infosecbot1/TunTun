@@ -164,6 +164,44 @@ async def test_concurrent_restart_callers_share_one_successful_reconciliation() 
 
 
 @pytest.mark.asyncio
+async def test_concurrent_restart_callers_share_one_failed_reconciliation() -> None:
+    events: list[str] = []
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def settle() -> None:
+        events.append("settle")
+        entered.set()
+        await release.wait()
+        raise OSError("private state path")
+
+    error_safe = ErrorSafe(events)
+    recovery = RestartRecovery(
+        settle_ambiguous=settle,
+        reconcile_idempotency=Step("idempotency", events).run,
+        discard_stale_media=Step("media", events).run,
+        preserve_unapproved_proposals=Step("proposals", events).run,
+        error_safe=error_safe,
+    )
+
+    first = asyncio.create_task(recovery.reconcile())
+    await entered.wait()
+    second = asyncio.create_task(recovery.reconcile())
+    release.set()
+
+    errors: list[RestartRecoveryError] = []
+    for task in (first, second):
+        with pytest.raises(RestartRecoveryError) as captured:
+            await task
+        errors.append(captured.value)
+
+    assert errors[0] is errors[1]
+    assert errors[0].failed_steps == ("settle_ambiguous",)
+    assert events == ["settle", "idempotency", "media", "proposals", "error_safe"]
+    assert error_safe.reasons == ["restart_reconciliation_failed"]
+
+
+@pytest.mark.asyncio
 async def test_hung_cleanup_is_bounded_and_does_not_prevent_other_cleanup() -> None:
     events: list[str] = []
     never = asyncio.Event()

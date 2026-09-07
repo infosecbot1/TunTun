@@ -23,6 +23,12 @@ from tuntun_core.services.providers.gateway import (
     ProviderNotSentCancellation,
     ProviderNotSentError,
 )
+from tuntun_core.services.resilience import (
+    CircuitBreaker,
+    CircuitOpenError,
+    CircuitState,
+    ProviderCircuitKey,
+)
 from tuntun_testing.fake_clock import FakeClock
 from tuntun_testing.fake_providers import (
     RecordingBudget,
@@ -392,6 +398,61 @@ async def test_reasoning_sent_or_unknown_retryable_failure_never_retries(
     assert len(budget.reservation_ids) == 1
     assert budget.released_pairs == set()
     assert len(budget.conservative_settlements) == 1
+    assert attempts.completed == attempts.tracked
+
+
+@pytest.mark.asyncio
+async def test_provider_circuit_breaker_rejects_before_reservation_or_transport() -> None:
+    clock = FakeClock(datetime(2026, 8, 27, tzinfo=UTC))
+    authority = RecordingRouteAuthorizer(clock)
+    budget = RecordingBudget(clock)
+    attempts = RecordingTurnAttempts(budget)
+    breaker = CircuitBreaker(
+        clock=clock,
+        transient_errors=(TransientProviderError,),
+        failure_threshold=1,
+        recovery_timeout_seconds=60.0,
+    )
+    runner = AttemptRunner(
+        authority=authority,
+        budget=budget,
+        turn_attempts=attempts,
+        clock=clock,
+        provider_circuit_breakers={
+            ProviderCircuitKey(provider="openai", purpose="cloud_reasoning"): breaker,
+        },
+    )
+    transport_calls = 0
+
+    async def transient_provider_failure(_route, _consumption) -> str:
+        nonlocal transport_calls
+        transport_calls += 1
+        raise TransientProviderError(503, "sent", "http_503")
+
+    with pytest.raises(TransientProviderError, match="http_503"):
+        await runner.run(
+            template=_reasoning_template(),
+            policy=RetryPolicy(max_attempts=1, base_delay_ms=0),
+            invoke=transient_provider_failure,
+        )
+
+    reservation_count_after_failure = len(budget.reservation_ids)
+    assert breaker.snapshot().state is CircuitState.OPEN
+
+    async def must_not_run(_route, _consumption) -> str:
+        nonlocal transport_calls
+        transport_calls += 1
+        raise AssertionError("open circuit must reject before provider transport")
+
+    with pytest.raises(CircuitOpenError, match="circuit_open"):
+        await runner.run(
+            template=_reasoning_template(),
+            policy=RetryPolicy(max_attempts=1, base_delay_ms=0),
+            invoke=must_not_run,
+        )
+
+    assert transport_calls == 1
+    assert len(budget.reservation_ids) == reservation_count_after_failure
     assert attempts.completed == attempts.tracked
 
 

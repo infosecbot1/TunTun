@@ -35,6 +35,42 @@ class CircuitBreakerSnapshot:
     half_open_probe_in_flight: bool
 
 
+@dataclass(frozen=True, slots=True)
+class _CircuitAdmission:
+    state: CircuitState
+    generation: int
+
+
+class CircuitBreakerPermit:
+    """A single admission that records one terminal provider outcome."""
+
+    def __init__(self, breaker: CircuitBreaker, admission: _CircuitAdmission) -> None:
+        self._breaker = breaker
+        self._admission = admission
+        self._recorded = False
+
+    async def record_success(self) -> None:
+        await self._record_once(self._breaker._record_success)
+
+    async def record_transient_failure(self) -> None:
+        await self._record_once(self._breaker._record_transient_failure)
+
+    async def record_non_transient(self) -> None:
+        await self._record_once(self._breaker._record_non_transient)
+
+    async def record_aborted(self) -> None:
+        await self._record_once(self._breaker._record_aborted)
+
+    async def _record_once(
+        self,
+        recorder: Callable[[_CircuitAdmission], Awaitable[None]],
+    ) -> None:
+        if self._recorded:
+            return
+        self._recorded = True
+        await recorder(self._admission)
+
+
 class CircuitBreaker:
     """A monotonic, single-probe circuit breaker for one provider boundary."""
 
@@ -74,6 +110,7 @@ class CircuitBreaker:
         self._open_until: float | None = None
         self._half_open_probe_in_flight = False
         self._last_monotonic: float | None = None
+        self._generation = 0
         self._lock = asyncio.Lock()
 
     def snapshot(self) -> CircuitBreakerSnapshot:
@@ -86,25 +123,28 @@ class CircuitBreaker:
     async def call(self, operation: Callable[[], Awaitable[_Result]]) -> _Result:
         if not callable(operation):
             raise TypeError("circuit operation must be callable")
-        admitted_state = await self._admit()
+        permit = await self.admit()
         try:
             result = await operation()
         except asyncio.CancelledError:
-            await self._record_aborted(admitted_state)
+            await permit.record_aborted()
             raise
         except Exception as error:
             if isinstance(error, self._transient_errors):
-                await self._record_transient_failure(admitted_state)
+                await permit.record_transient_failure()
             else:
-                await self._record_non_transient(admitted_state)
+                await permit.record_non_transient()
             raise
         except BaseException:
-            await self._record_aborted(admitted_state)
+            await permit.record_aborted()
             raise
-        await self._record_success()
+        await permit.record_success()
         return result
 
-    async def _admit(self) -> CircuitState:
+    async def admit(self) -> CircuitBreakerPermit:
+        return CircuitBreakerPermit(self, await self._admit())
+
+    async def _admit(self) -> _CircuitAdmission:
         async with self._lock:
             now = self._read_monotonic_locked()
             if self._state is CircuitState.OPEN:
@@ -114,53 +154,83 @@ class CircuitBreaker:
                     raise CircuitOpenError("circuit_open")
                 self._state = CircuitState.HALF_OPEN
                 self._half_open_probe_in_flight = True
-                return CircuitState.HALF_OPEN
+                self._generation += 1
+                return _CircuitAdmission(CircuitState.HALF_OPEN, self._generation)
             if self._state is CircuitState.HALF_OPEN:
                 raise CircuitOpenError("circuit_half_open")
-            return CircuitState.CLOSED
+            return _CircuitAdmission(CircuitState.CLOSED, self._generation)
 
-    async def _record_success(self) -> None:
+    async def _record_success(self, admission: _CircuitAdmission) -> None:
         async with self._lock:
             self._read_monotonic_locked()
+            if admission.generation != self._generation:
+                return
+            if admission.state is CircuitState.CLOSED:
+                if self._state is CircuitState.CLOSED:
+                    self._consecutive_failures = 0
+                return
+            if self._state is not CircuitState.HALF_OPEN:
+                return
             self._state = CircuitState.CLOSED
             self._consecutive_failures = 0
             self._open_until = None
             self._half_open_probe_in_flight = False
+            self._generation += 1
 
-    async def _record_transient_failure(self, admitted_state: CircuitState) -> None:
+    async def _record_transient_failure(self, admission: _CircuitAdmission) -> None:
         async with self._lock:
             now = self._read_monotonic_locked()
-            if admitted_state is CircuitState.HALF_OPEN:
+            if admission.generation != self._generation:
+                return
+            if admission.state is CircuitState.HALF_OPEN:
+                if self._state is not CircuitState.HALF_OPEN:
+                    return
                 self._consecutive_failures = max(
                     self._failure_threshold,
                     self._consecutive_failures + 1,
                 )
-            else:
-                self._consecutive_failures += 1
-            if (
-                admitted_state is CircuitState.HALF_OPEN
-                or self._consecutive_failures >= self._failure_threshold
-            ):
                 self._state = CircuitState.OPEN
                 self._open_until = now + self._recovery_timeout_seconds
-            self._half_open_probe_in_flight = False
+                self._half_open_probe_in_flight = False
+                self._generation += 1
+                return
+            if self._state is not CircuitState.CLOSED:
+                return
+            self._consecutive_failures += 1
+            if self._consecutive_failures >= self._failure_threshold:
+                self._state = CircuitState.OPEN
+                self._open_until = now + self._recovery_timeout_seconds
+                self._half_open_probe_in_flight = False
+                self._generation += 1
+            else:
+                self._half_open_probe_in_flight = False
 
-    async def _record_non_transient(self, admitted_state: CircuitState) -> None:
+    async def _record_non_transient(self, admission: _CircuitAdmission) -> None:
         async with self._lock:
             self._read_monotonic_locked()
-            if admitted_state is CircuitState.HALF_OPEN:
+            if (
+                admission.state is CircuitState.HALF_OPEN
+                and admission.generation == self._generation
+                and self._state is CircuitState.HALF_OPEN
+            ):
                 self._state = CircuitState.CLOSED
                 self._consecutive_failures = 0
                 self._open_until = None
-            self._half_open_probe_in_flight = False
+                self._half_open_probe_in_flight = False
+                self._generation += 1
 
-    async def _record_aborted(self, admitted_state: CircuitState) -> None:
+    async def _record_aborted(self, admission: _CircuitAdmission) -> None:
         async with self._lock:
             now = self._read_monotonic_locked()
-            if admitted_state is CircuitState.HALF_OPEN:
+            if (
+                admission.state is CircuitState.HALF_OPEN
+                and admission.generation == self._generation
+                and self._state is CircuitState.HALF_OPEN
+            ):
                 self._state = CircuitState.OPEN
                 self._open_until = now + self._recovery_timeout_seconds
-            self._half_open_probe_in_flight = False
+                self._half_open_probe_in_flight = False
+                self._generation += 1
 
     def _read_monotonic_locked(self) -> float:
         raw = self._clock.monotonic()
@@ -173,6 +243,7 @@ class CircuitBreaker:
             self._state = CircuitState.OPEN
             self._open_until = self._last_monotonic + self._recovery_timeout_seconds
             self._half_open_probe_in_flight = False
+            self._generation += 1
             raise CircuitClockError("monotonic_clock_regressed")
         self._last_monotonic = now
         return now

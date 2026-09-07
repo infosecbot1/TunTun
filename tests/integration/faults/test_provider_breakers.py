@@ -92,6 +92,41 @@ async def test_half_open_allows_exactly_one_concurrent_probe() -> None:
 
 
 @pytest.mark.asyncio
+async def test_older_inflight_success_cannot_close_later_open_circuit() -> None:
+    clock = Clock()
+    breaker = CircuitBreaker(
+        clock=clock,
+        transient_errors=(TransientProviderError,),
+        failure_threshold=1,
+        recovery_timeout_seconds=30.0,
+    )
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    stale_success_calls = 0
+
+    async def stale_success() -> str:
+        nonlocal stale_success_calls
+        stale_success_calls += 1
+        entered.set()
+        await release.wait()
+        return "stale-success"
+
+    first = asyncio.create_task(breaker.call(stale_success))
+    await entered.wait()
+
+    with pytest.raises(TransientProviderError):
+        await breaker.call(_raise(TransientProviderError()))
+
+    assert breaker.snapshot().state is CircuitState.OPEN
+    release.set()
+    assert await first == "stale-success"
+    assert stale_success_calls == 1
+    assert breaker.snapshot().state is CircuitState.OPEN
+    with pytest.raises(CircuitOpenError, match="circuit_open"):
+        await breaker.call(_return("must-not-run"))
+
+
+@pytest.mark.asyncio
 async def test_permanent_errors_and_cancellation_do_not_poison_transient_breaker() -> None:
     clock = Clock()
     breaker = CircuitBreaker(

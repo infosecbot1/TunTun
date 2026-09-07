@@ -77,6 +77,13 @@ from tuntun_core.services.providers.output_pipeline import (
 from tuntun_core.services.providers.output_validator import AssistantTurn
 from tuntun_core.services.providers.response_receipts import VerifiedProviderResponseReceipt
 from tuntun_core.services.providers.review import RuntimeProviderIdentity
+from tuntun_core.services.resilience import (
+    CircuitBreaker,
+    FaultPolicy,
+    PriorityLane,
+    ProductionResilienceRuntime,
+    ProviderCircuitKey,
+)
 from tuntun_core.services.search.route_authorization import (
     SearchActiveTaskRegistry,
     SearchRouteRevocationOutbox,
@@ -578,6 +585,49 @@ async def test_production_container_exposes_timer_runtime_and_startup_readiness(
             await production.stop()
         else:
             production.core_process_lease.release_after_shutdown()
+        await async_uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_production_container_wires_c22_resilience_boundaries_without_claiming_c21(
+    migrated_sqlcipher_engine,
+    clock,
+    tmp_path: Path,
+) -> None:
+    async_uow_factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
+    production = _build_production_container(
+        tmp_path=tmp_path,
+        async_uow_factory=async_uow_factory,
+        clock=clock,
+    )
+    try:
+        resilience = production.resilience
+
+        assert type(resilience) is ProductionResilienceRuntime
+        assert type(resilience.fault_policy) is FaultPolicy
+        assert resilience.c21_data_lifecycle_complete is False
+        assert set(resilience.safety_lanes) == {"reachy", "timer", "privacy", "restart"}
+        assert all(type(lane) is PriorityLane for lane in resilience.safety_lanes.values())
+        assert all(
+            lane.safety_capacity <= 64 and lane.work_capacity <= 256
+            for lane in resilience.safety_lanes.values()
+        )
+        assert set(resilience.provider_circuit_breakers) == {
+            ProviderCircuitKey(provider="openai", purpose="cloud_stt"),
+            ProviderCircuitKey(provider="openai", purpose="cloud_reasoning"),
+            ProviderCircuitKey(provider="openai", purpose="cloud_tts"),
+            ProviderCircuitKey(provider="qwen", purpose="cloud_reasoning"),
+        }
+        assert all(
+            type(breaker) is CircuitBreaker
+            for breaker in resilience.provider_circuit_breakers.values()
+        )
+        assert (
+            production.core.qwen_fallback.router._attempt_runner._provider_circuit_breakers
+            is resilience.provider_circuit_breakers
+        )
+    finally:
+        production.core_process_lease.release_after_shutdown()
         await async_uow_factory.aclose()
 
 

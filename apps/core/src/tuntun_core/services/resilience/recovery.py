@@ -60,12 +60,15 @@ class RestartRecovery:
         self._error_safe = error_safe
         self._step_timeout_seconds = timeout
         self._completed_report: RestartRecoveryReport | None = None
+        self._terminal_error: BaseException | None = None
         self._lock = asyncio.Lock()
 
     async def reconcile(self) -> RestartRecoveryReport:
         async with self._lock:
             if self._completed_report is not None:
                 return self._completed_report
+            if self._terminal_error is not None:
+                raise self._terminal_error
             completed: list[str] = []
             failed: list[str] = []
             cancellation: asyncio.CancelledError | None = None
@@ -94,8 +97,11 @@ class RestartRecovery:
                 except Exception:
                     failed.append("enter_error_safe")
                 if cancellation is not None:
+                    self._terminal_error = cancellation
                     raise cancellation
-                raise RestartRecoveryError(tuple(failed))
+                terminal_error = RestartRecoveryError(tuple(failed))
+                self._terminal_error = terminal_error
+                raise terminal_error
 
             report = RestartRecoveryReport(
                 completed_steps=tuple(completed),

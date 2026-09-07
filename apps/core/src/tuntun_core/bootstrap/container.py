@@ -230,7 +230,11 @@ from tuntun_core.services.privacy.component_reconciliation import (
     PrivacyComponentReconciler,
 )
 from tuntun_core.services.privacy.route_receipts import PrivacyRouteReceiptRepository
-from tuntun_core.services.providers.attempts import AttemptRunner, AttemptTemplate
+from tuntun_core.services.providers.attempts import (
+    AttemptRunner,
+    AttemptTemplate,
+    TransientProviderError,
+)
 from tuntun_core.services.providers.call_repository import ProviderCallRepository
 from tuntun_core.services.providers.consent_guard import ConsentEvidenceService, ConsentHmacVerifier
 from tuntun_core.services.providers.defaults import (
@@ -273,6 +277,12 @@ from tuntun_core.services.providers.route_authorization import (
 )
 from tuntun_core.services.providers.router import ProviderRouter
 from tuntun_core.services.providers.search_capability_probe import SearchCapabilityProbeRecord
+from tuntun_core.services.resilience import (
+    CircuitBreaker,
+    ProductionResilienceRuntime,
+    ProviderCircuitKey,
+    build_production_resilience_runtime,
+)
 from tuntun_core.services.search.mode_policy import CloudPreflight, ProviderReviewRecordPort
 from tuntun_core.services.search.reasoning_execution import (
     SearchReasoningAttemptExecutionAuthority,
@@ -819,6 +829,7 @@ def _build_production_qwen_fallback_runtime(
     provider_gateway: ProviderGateway,
     provider_defaults: ProviderDefaultsDocumentV1,
     activation_store: SqlQwenActivationStore,
+    provider_circuit_breakers: Mapping[ProviderCircuitKey, CircuitBreaker] | None = None,
     provider_secret_provider: SecretProvider | None,
     commitment_root: bytes,
     commitment_key_id: str,
@@ -894,6 +905,7 @@ def _build_production_qwen_fallback_runtime(
                 activation_store=activation_store,
                 clock=clock,
             ),
+            provider_circuit_breakers=provider_circuit_breakers,
         ),
         primary_client=primary_client,
         fallback_client=fallback_client,
@@ -932,6 +944,7 @@ class CoreContainer:
         "redaction_receipt_repository",
         "provider_call_repository",
         "provider_gateway",
+        "resilience",
         "qwen_fallback",
     )
 
@@ -950,6 +963,7 @@ class CoreContainer:
         qwen_commitment_root: bytes | None = None,
         qwen_commitment_key_id: str | None = None,
         qwen_action_parameter_root: bytes | None = None,
+        resilience: ProductionResilienceRuntime | None = None,
         allow_test_provider_secret_provider: bool = False,
     ) -> None:
         if type(route_authorizer) is not RouteAuthorizationService:
@@ -962,6 +976,14 @@ class CoreContainer:
         self.clock = clock
         self.route_authorizer = route_authorizer
         self.budget_evidence = budget_evidence
+        self.resilience = (
+            resilience
+            if resilience is not None
+            else build_production_resilience_runtime(
+                clock=clock,
+                transient_provider_errors=(TransientProviderError,),
+            )
+        )
         self.redaction_receipt_repository = RedactionReceiptRepository(
             sqlcipher_uow_factory,
             clock,
@@ -1016,6 +1038,7 @@ class CoreContainer:
             provider_gateway=self.provider_gateway,
             provider_defaults=provider_defaults,
             activation_store=activation_store,
+            provider_circuit_breakers=self.resilience.provider_circuit_breakers,
             provider_secret_provider=provider_secret_provider,
             commitment_root=commitment_root,
             commitment_key_id=commitment_key_id,
@@ -1657,6 +1680,7 @@ class ProductionContainer:
         "action_memory",
         "timer_runtime",
         "timer_lifecycle",
+        "resilience",
         "readiness_dependencies",
         "simulated_guest_app",
     )
@@ -1685,6 +1709,7 @@ class ProductionContainer:
         action_memory: ActionMemoryRuntime | None = None,
         timer_runtime: TimerRuntime | None = None,
         timer_lifecycle: TimerRuntimeSupervisor | None = None,
+        resilience: ProductionResilienceRuntime | None = None,
     ) -> None:
         if budget_lifecycle.reconciler is not budget_reconciler:
             raise TypeError("production reconciler identity mismatch")
@@ -1713,6 +1738,14 @@ class ProductionContainer:
         self.action_memory = action_memory
         self.timer_runtime = timer_runtime
         self.timer_lifecycle = timer_lifecycle
+        core_resilience = getattr(core, "resilience", None)
+        if (
+            resilience is not None
+            and core_resilience is not None
+            and core_resilience is not resilience
+        ):
+            raise TypeError("production resilience composition mismatch")
+        self.resilience = resilience if resilience is not None else core_resilience
         if (task1_identity is None) != (identity_lifecycle is None):
             raise TypeError("production identity composition incomplete")
         if identity_lifecycle is not None and identity_lifecycle.identity is not task1_identity:
@@ -1851,6 +1884,10 @@ class ProductionContainer:
             provider_reviews = SqlcipherCurrentProviderReviews(
                 runtime_provider_identities,
             )
+            resilience = build_production_resilience_runtime(
+                clock=clock,
+                transient_provider_errors=(TransientProviderError,),
+            )
             qwen_activation_store = SqlQwenActivationStore(
                 commitment_root=task1_keys.receipt.root_key,
                 key_id=task1_keys.receipt.key_id,
@@ -1878,6 +1915,7 @@ class ProductionContainer:
                 qwen_commitment_root=task1_keys.receipt.root_key,
                 qwen_commitment_key_id=task1_keys.receipt.key_id,
                 qwen_action_parameter_root=task1_keys.action_parameters.root_key,
+                resilience=resilience,
                 allow_test_provider_secret_provider=allow_test_provider_secret_provider,
             )
             turn_coordinator: TurnCoordinator | None = None
@@ -2053,6 +2091,7 @@ class ProductionContainer:
                 action_memory=action_memory,
                 timer_runtime=timer_runtime,
                 timer_lifecycle=timer_lifecycle,
+                resilience=resilience,
             )
         except BaseException:
             lease.release_after_shutdown()
@@ -2278,6 +2317,11 @@ class ProductionContainer:
                         self.core.budget_guard,
                         self.turn_coordinator,
                         clock,
+                        provider_circuit_breakers=(
+                            self.resilience.provider_circuit_breakers
+                            if self.resilience is not None
+                            else None
+                        ),
                     ),
                     gateway=self.core.provider_gateway,
                     commitment_root=commitment_root,

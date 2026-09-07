@@ -8,6 +8,7 @@ from tuntun_core.services.resilience.backpressure import (
 )
 from tuntun_core.services.resilience.circuit_breaker import (
     CircuitBreaker,
+    CircuitBreakerPermit,
     CircuitBreakerSnapshot,
     CircuitClockError,
     CircuitOpenError,
@@ -29,10 +30,19 @@ from tuntun_core.services.resilience.recovery import (
     RestartRecoveryError,
     RestartRecoveryReport,
 )
+from tuntun_core.services.resilience.runtime import (
+    ProductionResilienceRuntime,
+    ProviderCircuitKey,
+    ProviderName,
+    ProviderPurpose,
+    ResilienceLaneName,
+    build_production_resilience_runtime,
+)
 
 __all__ = [
     "AuditIntegrityFailure",
     "CircuitBreaker",
+    "CircuitBreakerPermit",
     "CircuitBreakerSnapshot",
     "CircuitClockError",
     "CircuitOpenError",
@@ -44,12 +54,18 @@ __all__ = [
     "KeyUnavailableFailure",
     "PriorityLane",
     "PriorityLaneSnapshot",
+    "ProductionResilienceRuntime",
+    "ProviderCircuitKey",
+    "ProviderName",
+    "ProviderPurpose",
     "QueueClosedError",
     "QueueSaturatedFailure",
+    "ResilienceLaneName",
     "RestartRecovery",
     "RestartRecoveryError",
     "RestartRecoveryReport",
     "StorageUnavailableFailure",
     "TransientProviderFailure",
     "WorkQueueFullError",
+    "build_production_resilience_runtime",
 ]
