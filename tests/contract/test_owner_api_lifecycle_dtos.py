@@ -255,7 +255,7 @@ def _assert_rejects_payload(model: type[ContractModel], payload: dict[str, objec
 
 def test_lifecycle_route_slice_is_exact_download_route_remains_stream_only() -> None:
     rows = _route_rows()
-    assert len(rows) == 61
+    assert len(rows) == 62
     start = rows.index(LIFECYCLE_ROUTE_ROWS[0])
     stop = start + len(LIFECYCLE_ROUTE_ROWS)
     assert rows[start:stop] == LIFECYCLE_ROUTE_ROWS

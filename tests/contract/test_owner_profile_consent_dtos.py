@@ -118,6 +118,7 @@ TARGET_PROFILE_CONSENT_ROWS = (
 TARGET_OWNER_READ_ROWS_BETWEEN_STATUS_AND_PROFILES = (
     ("GET", "/api/v1/capabilities", "Empty", "OwnerConsoleCapabilitiesView"),
     ("GET", "/api/v1/search", "OwnerSearchFilter", "OwnerSearchView"),
+    ("GET", "/api/v1/search/status", "Empty", "SearchStatusV1"),
 )
 
 
@@ -238,7 +239,7 @@ def _valid_mutation_payloads(profile_dtos: ModuleType) -> dict[Any, dict[str, ob
 
 def test_profile_consent_slice_route_rows_are_exact_and_stop_before_identity() -> None:
     rows = _route_rows()
-    assert len(rows) == 61
+    assert len(rows) == 62
     start = rows.index(TARGET_PROFILE_CONSENT_ROWS[0])
     end = rows.index(
         (

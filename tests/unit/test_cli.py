@@ -6,7 +6,8 @@ from pathlib import Path
 import pytest
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
-from tuntun_core.cli.commands import doctor, recovery as recovery_commands
+from tuntun_core.cli.commands import doctor
+from tuntun_core.cli.commands import recovery as recovery_commands
 from tuntun_core.cli.main import app
 from tuntun_core.services.data_lifecycle import recovery as recovery_service
 from typer.testing import CliRunner
@@ -199,6 +200,7 @@ def test_recovery_bootstrap_restore_non_dry_run_routes_exact_payload_to_runtime(
             "recovery_private_key": "AGE-SECRET-KEY-1SYNTHETIC",
         }
     ]
+
 
 def test_recovery_cli_rejects_standard_streams_as_secret_descriptors(tmp_path: Path) -> None:
     archive = tmp_path / "backup.ttbk"

@@ -350,7 +350,7 @@ def _assert_rejects_payload(model: type[ContractModel], payload: dict[str, objec
 
 def test_identity_memory_route_slice_is_exact_without_changing_inventory() -> None:
     rows = _route_rows()
-    assert len(rows) == 61
+    assert len(rows) == 62
     start = rows.index(IDENTITY_MEMORY_ROUTE_ROWS[0])
     stop = start + len(IDENTITY_MEMORY_ROUTE_ROWS)
     assert rows[start:stop] == IDENTITY_MEMORY_ROUTE_ROWS
