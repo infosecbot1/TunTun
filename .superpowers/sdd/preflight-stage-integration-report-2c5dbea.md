@@ -24,6 +24,7 @@ No conflict was resolved by choosing one parent wholesale. The user-owned root `
 
 - Contract/registry/fixture suite: `158 passed, 1 warning`.
 - Native/bootstrap regression pair: `98 passed, 1 warning`.
+- Built-package and CLI smoke suite: `10 passed, 1 warning`; this exercises the combined packaged migration/native-asset inventory.
 - Ruff affected-tree check: passed.
 - Ruff affected-tree format check: 21 files formatted.
 - Strict mypy for the three production bootstrap modules: passed.
