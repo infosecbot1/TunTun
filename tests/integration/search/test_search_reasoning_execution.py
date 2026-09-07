@@ -17,7 +17,10 @@ from tuntun_contracts.provider import (
     RouteConsumption,
 )
 from tuntun_contracts.search import NormalizedSearchExcerpt
-from tuntun_core.adapters.openai.search import build_openai_search_reasoning_wire_request
+from tuntun_core.adapters.openai.search import (
+    OpenAISearchReasoner,
+    build_openai_search_reasoning_wire_request,
+)
 from tuntun_core.services.providers.attempts import (
     AttemptRunner,
     TransientProviderError,
@@ -390,7 +393,11 @@ async def test_attempt_backed_reasoner_commits_second_pass_body_before_attempt_p
     client = RecordingOpenAIClient(events)
 
     answer = await AttemptBackedSearchReasoner(
-        client=client,
+        wire_request_builder=build_openai_search_reasoning_wire_request,
+        reasoner_builder=lambda execution: OpenAISearchReasoner(
+            client=client,
+            execution=execution,
+        ),
         attempt_runner=runner,
         gateway=gateway,
         context_factory=context_factory,
@@ -413,6 +420,46 @@ async def test_attempt_backed_reasoner_commits_second_pass_body_before_attempt_p
         "client.create",
     ]
     assert client.options == [{"max_retries": 0}]
+
+
+@pytest.mark.asyncio
+async def test_attempt_backed_reasoner_rejects_wire_body_mismatch_before_side_effects() -> None:
+    from tuntun_core.services.search.workflow import AttemptBackedSearchReasoner
+
+    events: list[str] = []
+    clock = FakeClock(NOW)
+    budget = RecordingBudget(clock)
+    attempts = RecordingTurnAttempts(budget)
+    route_authorizer = OrderingCloudRouteAuthorizer(clock, events)
+    runner = AttemptRunner(route_authorizer, budget, attempts, clock)
+    gateway = OrderingReasoningGateway(budget, events)
+    context_factory = RecordingReasoningContextFactory(events)
+    redaction_receipts = RecordingSearchReasoningRedactionReceipts(events)
+
+    def mismatched_builder(request: SearchReasoningInput) -> tuple[dict[str, Any], bytes]:
+        payload, body = build_openai_search_reasoning_wire_request(request)
+        return payload, body + b" "
+
+    def forbidden_reasoner(_execution: object) -> object:
+        raise AssertionError("reasoner built after wire mismatch")
+
+    with pytest.raises(PermissionError, match="search_reasoning_wire_body_mismatch"):
+        await AttemptBackedSearchReasoner(
+            wire_request_builder=mismatched_builder,
+            reasoner_builder=forbidden_reasoner,  # type: ignore[arg-type]
+            attempt_runner=runner,
+            gateway=gateway,
+            context_factory=context_factory,
+            redaction_receipts=redaction_receipts,
+            commitment_root=ROOT,
+            request_commitment_key_id=KEY_ID,
+        ).answer(_request())
+
+    assert events == []
+    assert redaction_receipts.calls == []
+    assert context_factory.calls == []
+    assert route_authorizer.requests == []
+    assert budget.reservation_ids == []
 
 
 @pytest.mark.asyncio

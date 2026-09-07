@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import Any, Literal, Protocol, cast
 from uuid import UUID, uuid4
 
-from tuntun_contracts.base import Commitment, Sensitivity
+from tuntun_contracts.base import Commitment, Sensitivity, canonical_mapping_bytes
 from tuntun_contracts.budget import LlmUsageUnits
 from tuntun_contracts.commitments import commit_private
 from tuntun_contracts.provider import RedactionReceipt
@@ -18,12 +18,6 @@ from tuntun_contracts.search import (
     SearchAnswer,
     SearchRouteAuthorization,
     WebModeDecision,
-)
-from tuntun_core.adapters.openai.search import (
-    OpenAISearchReasoner,
-    OpenAISearchWireIntent,
-    build_openai_search_reasoning_wire_request,
-    build_openai_search_wire_body_for_intent,
 )
 from tuntun_core.domain.profile import ProfileClass
 from tuntun_core.services.personalized_turn_context import ProviderTurnContext
@@ -243,6 +237,10 @@ class SearchIntentBuilderPort(Protocol):
     ) -> SearchRequestIntent: ...
 
 
+class SearchFirstPassWireBodyBuilderPort(Protocol):
+    def __call__(self, intent: SearchRequestIntent) -> bytes: ...
+
+
 class SearchModePolicyPort(Protocol):
     async def decide(
         self,
@@ -326,6 +324,24 @@ class SearchReasoningRedactionReceiptPort(Protocol):
         request_body: bytes,
         request_commitment: Commitment,
     ) -> UUID: ...
+
+
+class SearchReasoningWireRequestBuilderPort(Protocol):
+    def __call__(
+        self,
+        request: SearchReasoningInput,
+    ) -> tuple[dict[str, Any], bytes]: ...
+
+
+class SearchReasonerPort(Protocol):
+    async def answer(self, request: SearchReasoningInput) -> SearchAnswer: ...
+
+
+class SearchReasonerBuilderPort(Protocol):
+    def __call__(
+        self,
+        execution: SearchReasoningAttemptExecutionAuthority,
+    ) -> SearchReasonerPort: ...
 
 
 def _commitments_equal(left: Commitment, right: Commitment) -> bool:
@@ -655,7 +671,8 @@ class AttemptBackedSearchOrchestratorFactory:
         source_gate: SourceGate,
         normalizer: SourceNormalizer,
         receipts: Any,
-        client: Any,
+        wire_request_builder: SearchReasoningWireRequestBuilderPort,
+        reasoner_builder: SearchReasonerBuilderPort,
         attempt_runner: AttemptRunner,
         gateway: SearchReasoningGatewayPort,
         commitment_root: bytes,
@@ -670,6 +687,10 @@ class AttemptBackedSearchOrchestratorFactory:
             raise TypeError("exact source normalizer required")
         if not callable(getattr(receipts, "record", None)):
             raise TypeError("search receipt writer required")
+        if not callable(wire_request_builder):
+            raise TypeError("search reasoning wire request builder required")
+        if not callable(reasoner_builder):
+            raise TypeError("search reasoner builder required")
         if type(attempt_runner) is not AttemptRunner:
             raise TypeError("exact attempt runner required")
         if not callable(getattr(gateway, "send", None)):
@@ -682,7 +703,8 @@ class AttemptBackedSearchOrchestratorFactory:
         self._source_gate = source_gate
         self._normalizer = normalizer
         self._receipts = receipts
-        self._client = client
+        self._wire_request_builder = wire_request_builder
+        self._reasoner_builder = reasoner_builder
         self._attempt_runner = attempt_runner
         self._gateway = gateway
         self._commitment_root = _require_commitment_root(commitment_root)
@@ -704,7 +726,8 @@ class AttemptBackedSearchOrchestratorFactory:
             normalizer=self._normalizer,
             citations=citations,
             reasoner=AttemptBackedSearchReasoner(
-                client=self._client,
+                wire_request_builder=self._wire_request_builder,
+                reasoner_builder=self._reasoner_builder,
                 attempt_runner=self._attempt_runner,
                 gateway=self._gateway,
                 context_factory=SearchReasoningAuthorityContextFactory(authority.reasoning),
@@ -729,6 +752,7 @@ class ControlledSearchWorkflow:
         orchestrator_factory: SearchOrchestratorFactoryPort,
         citation_registries: CitationRegistryManagerPort,
         route_lifecycle: SearchRouteTurnLifecyclePort,
+        first_pass_wire_body_builder: SearchFirstPassWireBodyBuilderPort,
         commitment_root: bytes,
         request_commitment_key_id: str,
     ) -> None:
@@ -748,6 +772,8 @@ class ControlledSearchWorkflow:
             raise TypeError("citation registry manager required")
         if not callable(getattr(route_lifecycle, "close_turn", None)):
             raise TypeError("search route turn lifecycle required")
+        if not callable(first_pass_wire_body_builder):
+            raise TypeError("search first-pass wire body builder required")
         self._authority_provider = authority_provider
         self._intent_builder = intent_builder
         self._mode_policy = mode_policy
@@ -755,6 +781,7 @@ class ControlledSearchWorkflow:
         self._orchestrator_factory = orchestrator_factory
         self._citation_registries = citation_registries
         self._route_lifecycle = route_lifecycle
+        self._first_pass_wire_body_builder = first_pass_wire_body_builder
         self._commitment_root = _require_commitment_root(commitment_root)
         self._request_commitment_key_id = _require_key_id(request_commitment_key_id)
 
@@ -787,14 +814,12 @@ class ControlledSearchWorkflow:
             raise TypeError("exact search request intent required")
         if intent.turn_id != checked_turn_id:
             raise PermissionError("search_intent_turn_mismatch")
-        body = build_openai_search_wire_body_for_intent(
-            OpenAISearchWireIntent(
-                query_fragment=intent.query_fragment,
-                locale=intent.locale,
-                freshness_need=intent.freshness_need,
-                result_cap=intent.result_cap,
-            )
-        )
+        try:
+            body = self._first_pass_wire_body_builder(intent)
+        except Exception:
+            return _fail_closed_no_web("search_wire_body_unavailable")
+        if type(body) is not bytes or not body or len(body) > _MAX_WIRE_BYTES:
+            return _fail_closed_no_web("search_wire_body_unavailable")
         request_commitment = _request_commitment(
             commitment_root=self._commitment_root,
             key_id=self._request_commitment_key_id,
@@ -927,7 +952,8 @@ class AttemptBackedSearchReasoner:
     def __init__(
         self,
         *,
-        client: Any,
+        wire_request_builder: SearchReasoningWireRequestBuilderPort,
+        reasoner_builder: SearchReasonerBuilderPort,
         attempt_runner: AttemptRunner,
         gateway: SearchReasoningGatewayPort,
         context_factory: SearchReasoningAttemptContextFactoryPort,
@@ -937,6 +963,10 @@ class AttemptBackedSearchReasoner:
         id_factory: Callable[[], UUID] = uuid4,
         input_unit_counter: Callable[[SearchReasoningInput], int] | None = None,
     ) -> None:
+        if not callable(wire_request_builder):
+            raise TypeError("search reasoning wire request builder required")
+        if not callable(reasoner_builder):
+            raise TypeError("search reasoner builder required")
         if type(attempt_runner) is not AttemptRunner:
             raise TypeError("exact attempt runner required")
         if not callable(getattr(gateway, "send", None)):
@@ -951,7 +981,8 @@ class AttemptBackedSearchReasoner:
             raise TypeError("search reasoning id factory required")
         if input_unit_counter is not None and not callable(input_unit_counter):
             raise TypeError("search reasoning input unit counter required")
-        self._client = client
+        self._wire_request_builder = wire_request_builder
+        self._reasoner_builder = reasoner_builder
         self._attempt_runner = attempt_runner
         self._gateway = gateway
         self._context_factory = context_factory
@@ -964,7 +995,23 @@ class AttemptBackedSearchReasoner:
     async def answer(self, request: SearchReasoningInput) -> SearchAnswer:
         if type(request) is not SearchReasoningInput:
             raise TypeError("exact search reasoning input required")
-        _payload, body = build_openai_search_reasoning_wire_request(request)
+        wire_request: object = self._wire_request_builder(request)
+        if type(wire_request) is not tuple or len(wire_request) != 2:
+            raise TypeError("search reasoning wire request invalid")
+        payload, body = wire_request
+        if (
+            type(payload) is not dict
+            or type(body) is not bytes
+            or not body
+            or len(body) > _MAX_WIRE_BYTES
+        ):
+            raise ValueError("search reasoning wire request invalid")
+        try:
+            canonical_body = canonical_mapping_bytes(payload)
+        except (TypeError, ValueError, UnicodeError):
+            raise ValueError("search reasoning wire request invalid") from None
+        if not hmac.compare_digest(canonical_body, body):
+            raise PermissionError("search_reasoning_wire_body_mismatch")
         request_commitment = _request_commitment(
             commitment_root=self._commitment_root,
             key_id=self._request_commitment_key_id,
@@ -1001,10 +1048,13 @@ class AttemptBackedSearchReasoner:
             context=context,
             commitment_root=self._commitment_root,
         )
-        return await OpenAISearchReasoner(
-            client=self._client,
-            execution=execution,
-        ).answer(request)
+        reasoner = self._reasoner_builder(execution)
+        if not callable(getattr(reasoner, "answer", None)):
+            raise TypeError("search reasoner invalid")
+        answer = await reasoner.answer(request)
+        if type(answer) is not SearchAnswer:
+            raise TypeError("exact search answer required")
+        return answer
 
 
 __all__ = (
@@ -1016,6 +1066,7 @@ __all__ = (
     "InMemoryCitationRegistryManager",
     "ProviderContextSearchIntentBuilder",
     "SearchIntentBuilderPort",
+    "SearchFirstPassWireBodyBuilderPort",
     "SearchModePolicyPort",
     "SearchOrchestratorFactoryPort",
     "SearchOrchestratorPort",
@@ -1023,6 +1074,9 @@ __all__ = (
     "SearchReasoningAttemptContextFactoryPort",
     "SearchReasoningAuthorityMaterial",
     "SearchReasoningRedactionReceiptPort",
+    "SearchReasoningWireRequestBuilderPort",
+    "SearchReasonerBuilderPort",
+    "SearchReasonerPort",
     "SearchRequestIntent",
     "SearchRouteAdapterAuthorizerPort",
     "SearchRouteTurnLifecyclePort",

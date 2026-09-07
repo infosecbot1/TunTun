@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import inspect
+import math
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -14,11 +15,6 @@ from pydantic import AwareDatetime, Field, model_validator
 from tuntun_contracts.base import Commitment, ContractModel, canonical_mapping_bytes
 from tuntun_contracts.commitments import commit_private
 from tuntun_contracts.ports import ClockPort
-from tuntun_core.adapters.openai.search import (
-    OPENAI_SEARCH_TIMEOUT_SECONDS,
-    build_openai_search_capability_probe_wire_request,
-    observe_search_accounting,
-)
 from tuntun_core.services.providers.gateway import GatewayResult, ProviderUsageObservation
 from tuntun_core.services.providers.review import (
     RuntimeProviderIdentity,
@@ -38,6 +34,7 @@ _PROVIDER = "openai"
 _MODEL = "gpt-5.6-sol"
 _PURPOSE = "web_search"
 _PROBE_VALIDITY = timedelta(hours=24)
+_MAX_PROBE_TIMEOUT_SECONDS = 60.0
 _HEX_SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _REQUEST_CONTRACT_VERSION: Final[Literal["openai-responses-web-search-request-v1"]] = (
     "openai-responses-web-search-request-v1"
@@ -259,6 +256,9 @@ class OpenAISearchCapabilityProbe:
         provider_reviews: CurrentProviderReviewPort,
         citation_reviews: CitationPresentationComplianceStore,
         execution: SearchCapabilityProbeExecutionPort,
+        request_builder: Callable[[], dict[str, object]],
+        usage_observer: Callable[[dict[str, Any]], ProviderUsageObservation],
+        timeout_seconds: float,
         clock: ClockPort,
         attestation_root: bytes,
         attestation_key_id: str,
@@ -280,6 +280,16 @@ class OpenAISearchCapabilityProbe:
             raise TypeError("exact citation compliance store required")
         if not callable(getattr(execution, "execute", None)):
             raise TypeError("search capability probe execution authority required")
+        if not callable(request_builder):
+            raise TypeError("search capability request builder required")
+        if not callable(usage_observer):
+            raise TypeError("search capability usage observer required")
+        if (
+            type(timeout_seconds) not in {int, float}
+            or not math.isfinite(timeout_seconds)
+            or not 0.0 < timeout_seconds <= _MAX_PROBE_TIMEOUT_SECONDS
+        ):
+            raise TypeError("search capability timeout invalid")
         if not isinstance(clock, ClockPort):
             raise TypeError("clock port required")
         self._client = configured
@@ -288,6 +298,9 @@ class OpenAISearchCapabilityProbe:
         self._provider_reviews = provider_reviews
         self._citation_reviews = citation_reviews
         self._execution = execution
+        self._request_builder = request_builder
+        self._usage_observer = usage_observer
+        self._timeout_seconds = float(timeout_seconds)
         self._clock = clock
         self._attestation_root, self._attestation_key_id = _attestation_inputs(
             attestation_root,
@@ -343,14 +356,29 @@ class OpenAISearchCapabilityProbe:
                 reason="runtime_project_identity_unavailable",
             )
 
-        payload = build_openai_search_capability_probe_wire_request()
+        try:
+            payload = self._request_builder()
+            if type(payload) is not dict:
+                raise TypeError
+            request_body = canonical_mapping_bytes(payload)
+            if not request_body:
+                raise ValueError
+        except Exception:
+            return self._record(
+                version=version,
+                citation_version=citation_version,
+                measured_at=measured_at,
+                project_commitment=before.project_id_commitment_sha256,
+                decision="rejected",
+                reason="provider_probe_unavailable",
+            )
 
         async def invoke() -> dict[str, Any]:
-            async with asyncio.timeout(OPENAI_SEARCH_TIMEOUT_SECONDS):
+            async with asyncio.timeout(self._timeout_seconds):
                 try:
                     raw_response = await self._client.responses.create(
                         **payload,
-                        timeout=OPENAI_SEARCH_TIMEOUT_SECONDS,
+                        timeout=self._timeout_seconds,
                     )
                 except TypeError:
                     raise _UnsupportedRequestControl from None
@@ -361,9 +389,9 @@ class OpenAISearchCapabilityProbe:
                 provider=_PROVIDER,
                 model=_MODEL,
                 project_id_commitment_sha256=before.project_id_commitment_sha256,
-                request_body=canonical_mapping_bytes(payload),
+                request_body=request_body,
                 invoke=invoke,
-                observe=observe_search_accounting,
+                observe=self._usage_observer,
             )
         except asyncio.CancelledError:
             raise
@@ -467,7 +495,7 @@ class OpenAISearchCapabilityProbe:
                 reason="source_inclusion_or_url_citation_unavailable",
             )
         try:
-            usage = observe_search_accounting(response)
+            usage = self._usage_observer(response)
         except Exception:
             usage = None
         if usage is None or usage.evidence_state != "exact" or usage.reported_usage is None:

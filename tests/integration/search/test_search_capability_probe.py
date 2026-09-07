@@ -9,7 +9,12 @@ from uuid import UUID
 
 import pytest
 from tuntun_contracts.base import Commitment, canonical_mapping_bytes
-from tuntun_core.adapters.openai.search import OpenAISearch
+from tuntun_core.adapters.openai.search import (
+    OPENAI_SEARCH_TIMEOUT_SECONDS,
+    OpenAISearch,
+    build_openai_search_capability_probe_wire_request,
+    observe_search_accounting,
+)
 from tuntun_core.services.providers.gateway import GatewayResult, ProviderUsageObservation
 from tuntun_core.services.providers.review import RuntimeProviderIdentity
 from tuntun_core.services.providers.search_capability_probe import (
@@ -219,6 +224,13 @@ def _probe(
     provider_reviews: _ProviderReviews | None = None,
     citation_reviews: CitationPresentationComplianceStore | None = None,
     execution: _ProbeExecution | None = None,
+    request_builder: Callable[[], dict[str, object]] = (
+        build_openai_search_capability_probe_wire_request
+    ),
+    usage_observer: Callable[[dict[str, Any]], ProviderUsageObservation] = (
+        observe_search_accounting
+    ),
+    timeout_seconds: float = OPENAI_SEARCH_TIMEOUT_SECONDS,
 ) -> tuple[OpenAISearchCapabilityProbe, _Client, _RuntimeIdentities, FakeClock]:
     clock = FakeClock(NOW)
     resolved_identities = identities or _RuntimeIdentities()
@@ -231,6 +243,9 @@ def _probe(
             provider_reviews=provider_reviews or _ProviderReviews(),
             citation_reviews=citation_reviews or _citation_reviews(),
             execution=execution or _ProbeExecution(),
+            request_builder=request_builder,
+            usage_observer=usage_observer,
+            timeout_seconds=timeout_seconds,
             clock=clock,
             attestation_root=ATTESTATION_ROOT,
             attestation_key_id=ATTESTATION_KEY_ID,
@@ -328,6 +343,9 @@ def test_probe_record_rejects_incoherent_security_state(
         ("reviews", "current provider review reader required"),
         ("citations", "exact citation compliance store required"),
         ("execution", "search capability probe execution authority required"),
+        ("request_builder", "search capability request builder required"),
+        ("usage_observer", "search capability usage observer required"),
+        ("timeout_seconds", "search capability timeout invalid"),
         ("clock", "clock port required"),
     ),
 )
@@ -340,6 +358,9 @@ def test_probe_constructor_rejects_untrusted_dependencies(case: str, message: st
         "provider_reviews": _ProviderReviews(),
         "citation_reviews": _citation_reviews(),
         "execution": _ProbeExecution(),
+        "request_builder": build_openai_search_capability_probe_wire_request,
+        "usage_observer": observe_search_accounting,
+        "timeout_seconds": OPENAI_SEARCH_TIMEOUT_SECONDS,
         "clock": clock,
         "attestation_root": ATTESTATION_ROOT,
         "attestation_key_id": ATTESTATION_KEY_ID,
@@ -358,6 +379,12 @@ def test_probe_constructor_rejects_untrusted_dependencies(case: str, message: st
         kwargs["citation_reviews"] = object()
     elif case == "execution":
         kwargs["execution"] = object()
+    elif case == "request_builder":
+        kwargs["request_builder"] = object()
+    elif case == "usage_observer":
+        kwargs["usage_observer"] = object()
+    elif case == "timeout_seconds":
+        kwargs["timeout_seconds"] = float("nan")
     else:
         kwargs["clock"] = object()
 
@@ -389,6 +416,9 @@ def test_probe_constructor_rejects_invalid_attestation_inputs(
             provider_reviews=_ProviderReviews(),
             citation_reviews=_citation_reviews(),
             execution=_ProbeExecution(),
+            request_builder=build_openai_search_capability_probe_wire_request,
+            usage_observer=observe_search_accounting,
+            timeout_seconds=OPENAI_SEARCH_TIMEOUT_SECONDS,
             clock=clock,
             attestation_root=root,  # type: ignore[arg-type]
             attestation_key_id=key_id,  # type: ignore[arg-type]
@@ -485,6 +515,28 @@ async def test_probe_uses_exact_search_controls_and_records_no_probe_content() -
         b"capability contract probe",
     ):
         assert forbidden not in durable
+
+
+@pytest.mark.asyncio
+async def test_probe_request_builder_failure_stays_closed_before_execution() -> None:
+    execution = _ProbeExecution()
+
+    def failing_builder() -> dict[str, object]:
+        raise RuntimeError("builder emitted private diagnostic")
+
+    probe, client, identities, _clock = _probe(
+        execution=execution,
+        request_builder=failing_builder,
+    )
+
+    result = await probe.run()
+
+    assert result.decision == "rejected"
+    assert result.reason_code == "provider_probe_unavailable"
+    assert identities.calls == 1
+    assert execution.calls == []
+    assert client.responses.calls == []
+    assert b"private diagnostic" not in canonical_mapping_bytes(result.model_dump(mode="python"))
 
 
 @pytest.mark.asyncio
@@ -600,6 +652,9 @@ async def test_probe_reduces_clock_failure_to_a_closed_error() -> None:
         provider_reviews=_ProviderReviews(),
         citation_reviews=_citation_reviews(),
         execution=_ProbeExecution(),
+        request_builder=build_openai_search_capability_probe_wire_request,
+        usage_observer=observe_search_accounting,
+        timeout_seconds=OPENAI_SEARCH_TIMEOUT_SECONDS,
         clock=clock,
         attestation_root=ATTESTATION_ROOT,
         attestation_key_id=ATTESTATION_KEY_ID,
@@ -625,6 +680,9 @@ async def test_probe_rejects_naive_clock_value() -> None:
         provider_reviews=_ProviderReviews(),
         citation_reviews=_citation_reviews(),
         execution=_ProbeExecution(),
+        request_builder=build_openai_search_capability_probe_wire_request,
+        usage_observer=observe_search_accounting,
+        timeout_seconds=OPENAI_SEARCH_TIMEOUT_SECONDS,
         clock=NaiveClock(),
         attestation_root=ATTESTATION_ROOT,
         attestation_key_id=ATTESTATION_KEY_ID,
@@ -773,6 +831,9 @@ async def test_probe_reduces_unexpected_validator_failure_to_invalid_contract() 
         provider_reviews=_ProviderReviews(),
         citation_reviews=_citation_reviews(),
         execution=_ProbeExecution(),
+        request_builder=build_openai_search_capability_probe_wire_request,
+        usage_observer=observe_search_accounting,
+        timeout_seconds=OPENAI_SEARCH_TIMEOUT_SECONDS,
         clock=probe_clock,
         attestation_root=ATTESTATION_ROOT,
         attestation_key_id=ATTESTATION_KEY_ID,
@@ -1422,7 +1483,7 @@ async def test_probe_rejects_an_execution_without_a_usage_receipt() -> None:
 
 
 @pytest.mark.asyncio
-async def test_probe_rejects_post_execution_accounting_observer_failure(monkeypatch) -> None:
+async def test_probe_rejects_post_execution_accounting_observer_failure() -> None:
     class NoObserveExecution:
         async def execute(
             self,
@@ -1438,12 +1499,9 @@ async def test_probe_rejects_post_execution_accounting_observer_failure(monkeypa
     def fail_observer(_response: object) -> ProviderUsageObservation:
         raise RuntimeError("observer emitted private diagnostic")
 
-    monkeypatch.setattr(
-        "tuntun_core.services.providers.search_capability_probe.observe_search_accounting",
-        fail_observer,
-    )
     probe, _client, _identities, _clock = _probe(
         execution=NoObserveExecution(),  # type: ignore[arg-type]
+        usage_observer=fail_observer,  # type: ignore[arg-type]
     )
 
     result = await probe.run()

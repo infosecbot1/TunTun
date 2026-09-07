@@ -29,6 +29,7 @@ from tuntun_core.services.personalized_turn_context import (
 from tuntun_core.services.search.mode_policy import CloudPreflight
 from tuntun_core.services.search.two_pass import TwoPassSearchOutcome
 from tuntun_core.workflows.conversation import (
+    BaselineNoWebBranch,
     ControlledSearchAnswerBranch,
     ControlledSearchPlannedBranch,
     OfflineOnlyBranch,
@@ -117,6 +118,17 @@ def _expected_first_pass_commitment() -> Commitment:
         )
     )
     return commit_private(ROOT, KEY_ID, "provider.request.web_search", body)
+
+
+def _first_pass_wire_body(intent: Any) -> bytes:
+    return build_openai_search_wire_body_for_intent(
+        OpenAISearchWireIntent(
+            query_fragment=intent.query_fragment,
+            locale=intent.locale,
+            freshness_need=intent.freshness_need,
+            result_cap=intent.result_cap,
+        )
+    )
 
 
 class _AuthorityProvider:
@@ -328,6 +340,8 @@ class _RouteLifecycle:
 
 def _workflow_fixture(
     workflow_module: Any,
+    *,
+    first_pass_wire_body_builder: Any = _first_pass_wire_body,
 ) -> tuple[
     object,
     _IntentBuilder,
@@ -353,6 +367,7 @@ def _workflow_fixture(
         orchestrator_factory=orchestrator_factory,
         citation_registries=citations,
         route_lifecycle=route_lifecycle,
+        first_pass_wire_body_builder=first_pass_wire_body_builder,
         commitment_root=ROOT,
         request_commitment_key_id=KEY_ID,
     )
@@ -383,6 +398,49 @@ async def test_first_pass_commitment_is_exact_before_web_mode_policy_decides() -
     assert not hasattr(mode_policy.contexts[0], "messages")
     assert not hasattr(mode_policy.contexts[0], "reasoning")
     assert events == ["authority.prepare", "intent.build", "mode.decide"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid_body", (b"", "not-bytes", b"x" * 8_388_609))
+async def test_first_pass_wire_builder_failure_denies_web_before_policy(
+    invalid_body: object,
+) -> None:
+    from tuntun_core.services.search import workflow as search_workflow
+
+    def invalid_builder(_intent: object) -> Any:
+        return invalid_body
+
+    workflow, _intent, mode_policy, *_rest, events = _workflow_fixture(
+        search_workflow,
+        first_pass_wire_body_builder=invalid_builder,
+    )
+
+    branch = await workflow.decide(TURN_ID, _provider_context())
+
+    assert type(branch) is BaselineNoWebBranch
+    assert branch.decision.reason_code == "search_wire_body_unavailable"
+    assert mode_policy.contexts == []
+    assert events == ["authority.prepare", "intent.build"]
+
+
+@pytest.mark.asyncio
+async def test_first_pass_wire_builder_exception_denies_web_before_policy() -> None:
+    from tuntun_core.services.search import workflow as search_workflow
+
+    def failing_builder(_intent: object) -> bytes:
+        raise RuntimeError("wire builder emitted private diagnostic")
+
+    workflow, _intent, mode_policy, *_rest, events = _workflow_fixture(
+        search_workflow,
+        first_pass_wire_body_builder=failing_builder,
+    )
+
+    branch = await workflow.decide(TURN_ID, _provider_context())
+
+    assert type(branch) is BaselineNoWebBranch
+    assert branch.decision.reason_code == "search_wire_body_unavailable"
+    assert mode_policy.contexts == []
+    assert events == ["authority.prepare", "intent.build"]
 
 
 @pytest.mark.asyncio
@@ -477,6 +535,7 @@ async def test_privacy_closed_authority_fails_decision_closed_offline_before_any
         orchestrator_factory=_OrchestratorFactory(events),
         citation_registries=_CitationRegistries(events),
         route_lifecycle=_RouteLifecycle(events),
+        first_pass_wire_body_builder=_first_pass_wire_body,
         commitment_root=ROOT,
         request_commitment_key_id=KEY_ID,
     )
