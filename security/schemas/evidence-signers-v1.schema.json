@@ -26,6 +26,7 @@
                 "target_runtime",
                 "network_scan",
                 "acceptance",
+                "controlled_web",
                 "soak_run",
                 "soak_bundle",
                 "latency_deviation",
