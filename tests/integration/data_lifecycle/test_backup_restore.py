@@ -509,6 +509,7 @@ async def test_sql_backup_restore_switcher_waits_for_active_uow_before_replacing
     restore_task: asyncio.Task[BackupRestoreReceipt] | None = None
     try:
         async with factory() as uow:
+
             def hold_write_transaction(tx) -> None:
                 tx.exec_driver_sql("INSERT INTO restore_probe(value) VALUES ('pending-uow')")
 
@@ -628,6 +629,47 @@ async def test_sql_backup_restore_switcher_rolls_back_target_when_publish_fsync_
     assert _read_sqlcipher_probe(target) == ("target",)
     assert _read_sqlcipher_probe(source) == ("restored",)
     assert list(target.parent.glob(f".{target.name}.*.rollback")) == []
+    assert list(target.parent.glob(f".{target.name}.*.restore")) == []
+
+
+@pytest.mark.asyncio
+async def test_sql_backup_restore_switcher_preserves_unowned_target_swap_on_publish_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = tmp_path / "live" / "app.db"
+    source = tmp_path / "backup" / "app.db"
+    foreign = tmp_path / "foreign" / "app.db"
+    _write_sqlcipher_probe(target, "target")
+    _write_sqlcipher_probe(source, "restored")
+    _write_sqlcipher_probe(foreign, "foreign")
+    factory = AsyncUnitOfWorkFactory(create_sqlcipher_engine(target, SQLCIPHER_DB_KEY))
+    switcher = SqlBackupRestoreSwitcher(factory, database_path=target)
+    real_fsync = sql_data_lifecycle_module._fsync_file_and_parent
+
+    def swap_target_after_publish(path: Path) -> None:
+        if path == target:
+            foreign.replace(target)
+            raise RuntimeError("restore publish fsync failed after target swap")
+        real_fsync(path)
+
+    monkeypatch.setattr(
+        sql_data_lifecycle_module,
+        "_fsync_file_and_parent",
+        swap_target_after_publish,
+    )
+
+    try:
+        with pytest.raises(RuntimeError, match="restore publish fsync failed after target swap"):
+            await switcher.atomic_restore(uuid4(), _verified_sqlcipher_backup(source))
+    finally:
+        with suppress(BaseException):
+            await factory.aclose()
+
+    assert _read_sqlcipher_probe(target) == ("foreign",)
+    rollback_files = list(target.parent.glob(f".{target.name}.*.rollback"))
+    assert len(rollback_files) == 1
+    assert _read_sqlcipher_probe(rollback_files[0]) == ("target",)
     assert list(target.parent.glob(f".{target.name}.*.restore")) == []
 
 

@@ -136,9 +136,7 @@ def upgrade() -> None:
         f"SELECT {column_list} FROM webauthn_challenges"
     )
     op.execute("DROP TABLE webauthn_challenges")
-    op.execute(
-        "ALTER TABLE webauthn_challenges_0013_restore_compat RENAME TO webauthn_challenges"
-    )
+    op.execute("ALTER TABLE webauthn_challenges_0013_restore_compat RENAME TO webauthn_challenges")
     op.create_index(
         "ix_webauthn_challenges_expiry",
         "webauthn_challenges",

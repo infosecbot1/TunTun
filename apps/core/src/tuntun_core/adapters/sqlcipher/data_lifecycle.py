@@ -10,7 +10,7 @@ import shutil
 import stat
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import Enum
 from functools import partial
@@ -2558,6 +2558,10 @@ class SqlBackupRestoreSwitcher:
         ensure_private_directory(target.parent)
         backup = target.with_name(f".{target.name}.{uuid4().hex}.rollback")
         staging = target.with_name(f".{target.name}.{uuid4().hex}.restore")
+        backup_identity: _RestoreDatabaseIdentity | None = None
+        published_identity: _RestoreDatabaseIdentity | None = None
+        cleanup_target_sidecars = True
+        discard_rollback_backup = True
         if not source.is_file():
             raise PermissionError("restore_verified_snapshot_unavailable")
         self._prepare_target_for_restore(engine, target)
@@ -2566,27 +2570,55 @@ class SqlBackupRestoreSwitcher:
         _fsync_file_and_parent(staging)
         if target.exists():
             os.replace(target, backup)
+            backup_identity = _restore_database_identity(
+                backup,
+                invalid_code="restore_rollback_invalid",
+            )
         try:
             os.replace(staging, target)
             os.chmod(target, 0o600)
+            published_identity = _restore_database_identity(
+                target,
+                invalid_code="restore_target_invalid",
+            )
             _fsync_file_and_parent(target)
             self._verify_restored_target(engine, target)
             with suppress(OSError):
                 backup.unlink()
-        except BaseException:
+            backup_identity = None
+        except BaseException as error:
             with suppress(OSError):
                 staging.unlink()
-            if backup.exists():
-                with suppress(OSError):
-                    if target.exists():
-                        target.unlink()
-                with suppress(OSError):
-                    os.replace(backup, target)
+            if backup_identity is not None and backup.exists():
+                try:
+                    if _restore_target_replaced(target, published_identity):
+                        cleanup_target_sidecars = False
+                        discard_rollback_backup = False
+                        error.add_note("restore rollback skipped because target identity changed")
+                    elif _restore_database_identity_matches(backup, backup_identity):
+                        with suppress(FileNotFoundError):
+                            target.unlink()
+                        os.replace(backup, target)
+                        backup_identity = None
+                    else:
+                        cleanup_target_sidecars = False
+                        discard_rollback_backup = False
+                        error.add_note("restore rollback skipped because rollback identity changed")
+                except BaseException as rollback_error:
+                    cleanup_target_sidecars = False
+                    discard_rollback_backup = False
+                    error.add_note(
+                        "restore rollback failed before deleting target: "
+                        f"{type(rollback_error).__name__}: {rollback_error}"
+                    )
             raise
         finally:
-            _unlink_sqlcipher_sidecars(target)
-            with suppress(OSError):
-                backup.unlink()
+            if cleanup_target_sidecars:
+                _unlink_sqlcipher_sidecars(target)
+            if discard_rollback_backup and backup_identity is not None:
+                with suppress(OSError):
+                    if _restore_database_identity_matches(backup, backup_identity):
+                        backup.unlink()
             _fsync_parent_directory(target.parent)
 
     def _prepare_target_for_restore(self, engine: Engine, target: Path) -> None:
@@ -2631,6 +2663,86 @@ def _reject_active_sqlcipher_connections(path: Path) -> None:
         return
     if snapshot.active or snapshot.initializing or snapshot.failed_closes:
         raise PermissionError("restore_active_sqlcipher_connections")
+
+
+@dataclass(frozen=True, slots=True)
+class _RestoreDatabaseIdentity:
+    device: int
+    inode: int
+    mode: int
+    nlink: int
+    size: int
+    uid: int
+
+
+def _restore_target_replaced(
+    path: Path,
+    expected: _RestoreDatabaseIdentity | None,
+) -> bool:
+    if expected is None:
+        return path.exists()
+    return not _restore_database_identity_matches(path, expected)
+
+
+def _restore_database_identity_matches(
+    path: Path,
+    expected: _RestoreDatabaseIdentity,
+) -> bool:
+    try:
+        current = _restore_database_identity(path, invalid_code="restore_target_invalid")
+    except PermissionError:
+        return False
+    return current == expected
+
+
+def _restore_database_identity(
+    path: Path,
+    *,
+    invalid_code: str,
+) -> _RestoreDatabaseIdentity | None:
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise PermissionError(invalid_code) from error
+    try:
+        opened = os.fstat(descriptor)
+        named = os.stat(path, follow_symlinks=False)
+        _require_restore_database_stat(opened, invalid_code=invalid_code)
+        _require_restore_database_stat(named, invalid_code=invalid_code)
+        identity_fields = ("st_dev", "st_ino", "st_mode", "st_nlink", "st_size", "st_uid")
+        if any(getattr(opened, field) != getattr(named, field) for field in identity_fields):
+            raise PermissionError(invalid_code)
+        return _restore_database_identity_from_stat(opened)
+    finally:
+        os.close(descriptor)
+
+
+def _require_restore_database_stat(
+    value: os.stat_result,
+    *,
+    invalid_code: str,
+) -> None:
+    if (
+        not stat.S_ISREG(value.st_mode)
+        or value.st_uid != os.geteuid()
+        or value.st_nlink != 1
+        or stat.S_IMODE(value.st_mode) != 0o600
+    ):
+        raise PermissionError(invalid_code)
+
+
+def _restore_database_identity_from_stat(value: os.stat_result) -> _RestoreDatabaseIdentity:
+    return _RestoreDatabaseIdentity(
+        device=value.st_dev,
+        inode=value.st_ino,
+        mode=stat.S_IMODE(value.st_mode),
+        nlink=value.st_nlink,
+        size=value.st_size,
+        uid=value.st_uid,
+    )
 
 
 def _unlink_sqlcipher_sidecars(path: Path) -> None:
