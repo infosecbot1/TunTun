@@ -109,6 +109,7 @@ def build_recovery_cli_runtime() -> RecoveryCliRuntime:
         BackupArchiveLabelVerifier,
         BackupArchiveRecoveryReader,
         FileOwnerRecoveryStateRepository,
+        FileRecoveryLock,
         KeychainRecoveryStager,
         KeychainRestoreSwitcher,
         MacOSEmptyInstallDetector,
@@ -128,7 +129,10 @@ def build_recovery_cli_runtime() -> RecoveryCliRuntime:
         presence_verifier=MacOSRecoveryPresenceVerifier(),
         archive_labels=BackupArchiveLabelVerifier(),
         reader=BackupArchiveRecoveryReader(quarantine_dir=paths.backups / ".restore-quarantine"),
-        stager=KeychainRecoveryStager(secret_provider=secrets),
+        stager=KeychainRecoveryStager(
+            secret_provider=secrets,
+            staging_inventory_path=paths.data / "owner-recovery-staging.json",
+        ),
         integrity=RecoveryIntegrityVerifier(
             database_opener=open_sqlcipher,
             engine_factory=create_sqlcipher_engine,
@@ -136,6 +140,7 @@ def build_recovery_cli_runtime() -> RecoveryCliRuntime:
         factor_verifier=RestoredOwnerFactorVerifier(database_opener=open_sqlcipher),
         switcher=KeychainRestoreSwitcher(secret_provider=secrets, database_path=database_path),
         state_recorder=FileOwnerRecoveryStateRepository(paths.logs / "owner-recovery-state.jsonl"),
+        recovery_lock=FileRecoveryLock(paths.data / "owner-recovery.lock"),
     )
     return _ProductionRecoveryCliRuntime(bootstrap)
 

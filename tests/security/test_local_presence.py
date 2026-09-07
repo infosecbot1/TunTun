@@ -6,7 +6,7 @@ import sys
 import tomllib
 from collections.abc import AsyncIterator
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID, uuid4
@@ -16,9 +16,15 @@ import pytest_asyncio
 import rfc8785
 import sqlalchemy as sa
 import tuntun_core.services.auth.local_presence as local_presence_module
-from tuntun_contracts.actions import ActionBinding
+from tuntun_contracts.actions import (
+    ActionBinding,
+    ActionReceipt,
+    BackupActionDraft,
+    ValidatedActionProposal,
+)
 from tuntun_contracts.base import canonical_mapping_bytes
 from tuntun_contracts.commitments import commit_private
+from tuntun_contracts.policy import AssuranceLevel, AuthContext
 from tuntun_core.bootstrap.container import build_task1_sqlcipher_uow_factory
 from tuntun_core.services.audit.ledger import AsyncAuditLedger, AuditLedger
 from tuntun_core.services.auth.local_presence import (
@@ -31,7 +37,17 @@ from tuntun_core.services.auth.local_presence import (
     MacOSLocalUserPresenceVerifier,
     MacOSSecuritySession,
 )
-from tuntun_core.services.data_lifecycle.backup import BackupLocalPresenceVerifier
+from tuntun_core.services.data_lifecycle.backup import (
+    BackupCreateCommand,
+    BackupExternalActionProvider,
+    BackupLifecycleActionCommandMapper,
+    BackupLocalPresenceVerifier,
+    BackupRecoveryRecipientCommand,
+    BackupRestoreCommand,
+    BackupVerifyCommand,
+    OneTimePrivateRecoveryKeyView,
+    backup_recovery_key_create_parameters,
+)
 from tuntun_core.services.storage_time import utc_storage
 from tuntun_testing.fake_clock import FakeClock  # type: ignore[import-untyped]
 
@@ -231,6 +247,134 @@ def _service(database: SqlcipherDatabase, clock: FakeClock) -> LocalPresenceServ
         audit_root=keys.audit_payload.root_key,
         audit_key_id=keys.audit_payload.key_id,
     )
+
+
+def _recovery_key_binding(
+    *,
+    proposal_id: UUID,
+    idempotency_key: UUID,
+    recipient_key_id: str,
+) -> ActionBinding:
+    keys = task1_test_identity_keys()
+    return ActionBinding(
+        household_id=_HOUSEHOLD_ID,
+        proposal_id=proposal_id,
+        turn_id=uuid4(),
+        idempotency_key=idempotency_key,
+        action_name="backup.recovery_key.create",
+        resource_type="backup",
+        resource_id=None,
+        parameter_commitment=commit_private(
+            keys.action_parameters.root_key,
+            keys.action_parameters.key_id,
+            "action.parameters",
+            canonical_mapping_bytes(
+                backup_recovery_key_create_parameters(recipient_key_id=recipient_key_id)
+            ),
+        ),
+        policy_version="phase1-v1",
+        session_id=uuid4(),
+        subject_id=_OWNER_ID,
+    )
+
+
+def _recovery_key_proposal(recipient_key_id: str) -> ValidatedActionProposal:
+    proposal_id = uuid4()
+    idempotency_key = uuid4()
+    binding = _recovery_key_binding(
+        proposal_id=proposal_id,
+        idempotency_key=idempotency_key,
+        recipient_key_id=recipient_key_id,
+    )
+    draft = BackupActionDraft(
+        proposal_id=proposal_id,
+        schema_version="1.0",
+        action_name="backup.recovery_key.create",
+        resource_type="backup",
+        resource_id=None,
+        parameters_commitment=binding.parameter_commitment,
+        uncertainty_micros=0,
+        expires_at=_NOW + timedelta(minutes=10),
+        idempotency_key=idempotency_key,
+        backup_id=None,
+        recipient_key_id=recipient_key_id,
+        manifest_sha256=None,
+    )
+    return ValidatedActionProposal(
+        draft=draft,
+        binding=binding,
+        resource_scope="backup:singleton",
+        required_assurance="passkey_verified",
+    )
+
+
+def _auth(binding: ActionBinding) -> AuthContext:
+    assert binding.subject_id is not None
+    return AuthContext(
+        grant_id=uuid4(),
+        subject_id=binding.subject_id,
+        binding=binding,
+        assurance=AssuranceLevel.PASSKEY_VERIFIED,
+        assurance_source="passkey",
+        consumed_at=_NOW,
+    )
+
+
+class _BackupPresenceConsumingOperations:
+    def __init__(self, service: LocalPresenceService) -> None:
+        self._verifier = BackupLocalPresenceVerifier(local_presence=service)
+        self.recovery_key_calls = 0
+
+    async def create_recovery_recipient(
+        self,
+        command: BackupRecoveryRecipientCommand,
+        auth: AuthContext,
+        presence_receipt: object,
+    ) -> OneTimePrivateRecoveryKeyView:
+        await self._verifier.verify_and_consume(
+            presence_receipt,
+            binding=command.binding,
+            purpose="backup_recovery_key_create",
+            physical_non_ssh=True,
+            max_age_seconds=60,
+        )
+        self.recovery_key_calls += 1
+        assert auth.binding == command.binding
+        return OneTimePrivateRecoveryKeyView(
+            recipient_id=command.recipient_key_id,
+            public_key=b"R" * 32,
+            private_key="AGE-SECRET-KEY-1SYNTHETIC",
+        )
+
+    async def create(self, command: BackupCreateCommand, auth: AuthContext) -> object:
+        raise AssertionError((command, auth))
+
+    async def verify(self, command: BackupVerifyCommand, auth: AuthContext) -> object:
+        raise AssertionError((command, auth))
+
+    async def restore(self, command: BackupRestoreCommand, auth: AuthContext) -> object:
+        raise AssertionError((command, auth))
+
+
+class _ReceiptFactory:
+    def executed(
+        self,
+        proposal: ValidatedActionProposal,
+        *,
+        provider_name: str,
+    ) -> ActionReceipt:
+        return ActionReceipt(
+            receipt_id=uuid4(),
+            proposal_id=proposal.draft.proposal_id,
+            household_id=proposal.binding.household_id,
+            action_name=proposal.draft.action_name,
+            resource_scope=proposal.resource_scope,
+            resource_id=proposal.draft.resource_id,
+            idempotency_key=proposal.draft.idempotency_key,
+            outcome="executed",
+            reason_code=f"{provider_name}_executed",
+            occurred_at=_NOW,
+        )
 
 
 def _local_console() -> LocalConsoleObservation:
@@ -750,6 +894,71 @@ async def test_backup_local_presence_verifier_consumes_production_signed_receipt
             physical_non_ssh=True,
             max_age_seconds=60,
         )
+
+
+@pytest.mark.asyncio
+async def test_backup_provider_uses_production_local_presence_and_denies_replay_or_spoof(
+    auth_database: SqlcipherDatabase,
+    clock: FakeClock,
+    tmp_path: Path,
+) -> None:
+    _seed_owner(auth_database.engine)
+    service = _service(auth_database, clock)
+    proposal = _recovery_key_proposal("owner-recovery-v1")
+    auth = _auth(proposal.binding)
+    operations = _BackupPresenceConsumingOperations(service)
+
+    async def issue_local_presence(
+        closed: ValidatedActionProposal,
+        supplied_auth: AuthContext,
+    ) -> LocalPresenceReceipt:
+        assert closed.binding == proposal.binding
+        assert supplied_auth == auth
+        return await service.issue(_local_console(), supplied_auth.binding)
+
+    provider = BackupExternalActionProvider(
+        backups=operations,
+        command_mapper=BackupLifecycleActionCommandMapper(
+            destination_resolver=lambda backup_id: tmp_path / f"{backup_id}.ttbk"
+        ),
+        receipts=_ReceiptFactory(),
+        presence_receipt_source=issue_local_presence,
+    )
+
+    receipt = await provider.execute(proposal, auth)
+
+    assert receipt.reason_code == "backup_executed"
+    assert operations.recovery_key_calls == 1
+
+    replay_receipt = await service.issue(_local_console(), proposal.binding)
+    replay_provider = BackupExternalActionProvider(
+        backups=_BackupPresenceConsumingOperations(service),
+        command_mapper=BackupLifecycleActionCommandMapper(
+            destination_resolver=lambda backup_id: tmp_path / f"{backup_id}.ttbk"
+        ),
+        receipts=_ReceiptFactory(),
+        presence_receipt_source=lambda closed, supplied_auth: replay_receipt,
+    )
+    await replay_provider.execute(proposal, auth)
+    with pytest.raises(PermissionError, match="local_presence_receipt_consumed"):
+        await replay_provider.execute(proposal, auth)
+
+    spoof_binding = _recovery_key_binding(
+        proposal_id=uuid4(),
+        idempotency_key=uuid4(),
+        recipient_key_id="attacker-recovery-v1",
+    )
+    spoof_receipt = await service.issue(_local_console(), spoof_binding)
+    spoof_provider = BackupExternalActionProvider(
+        backups=_BackupPresenceConsumingOperations(service),
+        command_mapper=BackupLifecycleActionCommandMapper(
+            destination_resolver=lambda backup_id: tmp_path / f"{backup_id}.ttbk"
+        ),
+        receipts=_ReceiptFactory(),
+        presence_receipt_source=lambda closed, supplied_auth: spoof_receipt,
+    )
+    with pytest.raises(PermissionError, match="local_presence_binding_mismatch"):
+        await spoof_provider.execute(proposal, auth)
 
 
 @pytest.mark.asyncio

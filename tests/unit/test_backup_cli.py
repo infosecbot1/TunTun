@@ -276,3 +276,74 @@ def test_production_backup_cli_recovery_key_create_fails_closed_without_signed_p
         runtime.recovery_key_create({"recipient_key_id": "owner-recovery-v1"})
 
     assert calls == []
+
+
+def test_production_backup_cli_recovery_key_create_issues_local_presence_and_calls_service(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, object]] = []
+    binding = ActionBinding(
+        household_id=uuid4(),
+        proposal_id=uuid4(),
+        turn_id=uuid4(),
+        idempotency_key=uuid4(),
+        action_name="backup.recovery_key.create",
+        resource_type="backup",
+        resource_id=None,
+        parameter_commitment=Commitment(
+            algorithm="HMAC-SHA-256",
+            key_id="backup-cli-test-v1",
+            value_b64="A" * 43 + "=",
+        ),
+        policy_version="phase1-v1",
+        session_id=uuid4(),
+        subject_id=uuid4(),
+    )
+    auth = AuthContext(
+        grant_id=uuid4(),
+        subject_id=binding.subject_id,
+        binding=binding,
+        assurance=AssuranceLevel.PASSKEY_VERIFIED,
+        assurance_source="passkey",
+        consumed_at=datetime(2026, 9, 7, tzinfo=UTC),
+    )
+
+    class Console:
+        def observe(self) -> str:
+            calls.append(("observe", None))
+            return "local-console"
+
+    class Presence:
+        async def issue(self, console: object, supplied_binding: ActionBinding) -> object:
+            calls.append(("issue", console))
+            assert supplied_binding == binding
+            return "signed-local-presence"
+
+    class Service:
+        async def create_recovery_recipient(
+            self,
+            command: object,
+            supplied_auth: AuthContext,
+            presence_receipt: object,
+        ) -> object:
+            calls.append(("create_recovery_recipient", presence_receipt))
+            assert supplied_auth == auth
+            return {"recipient_id": "owner-recovery-v1"}
+
+    monkeypatch.setattr(backup_commands, "_auth_context", lambda: auth)
+    runtime = backup_commands._ProductionBackupCliRuntime(
+        catalog=object(),
+        service=Service(),
+        secrets=object(),
+        local_presence=Presence(),
+        local_console=Console(),
+    )
+
+    result = runtime.recovery_key_create({"recipient_key_id": "owner-recovery-v1"})
+
+    assert result == {"recipient_id": "owner-recovery-v1"}
+    assert calls == [
+        ("observe", None),
+        ("issue", "local-console"),
+        ("create_recovery_recipient", "signed-local-presence"),
+    ]

@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import hmac
 import json
+import multiprocessing
 import os
 import sys
+import time
 import types
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -456,6 +459,91 @@ async def test_recovery_lock_spans_empty_check_stage_and_activation(
     )
 
     assert receipt.database_restored is True
+
+
+@pytest.mark.asyncio
+async def test_staged_restore_abort_rolls_back_and_releases_recovery_lock(
+    tmp_path: Path,
+) -> None:
+    fresh, archive = _fresh(tmp_path)
+    staged = await fresh.recovery.stage(
+        archive.request(local_console=True, filevault=True, os_auth=True)
+    )
+
+    with pytest.raises(PermissionError, match="recovery_already_running"):
+        await fresh.recovery.stage(
+            archive.request(local_console=True, filevault=True, os_auth=True)
+        )
+
+    await staged.abort()
+    staged_again = await fresh.recovery.stage(
+        archive.request(local_console=True, filevault=True, os_auth=True)
+    )
+
+    assert fresh.switcher.rollbacks == [fresh.temp]
+    await staged_again.abort()
+    assert fresh.switcher.rollbacks == [fresh.temp, fresh.temp]
+
+
+@pytest.mark.asyncio
+async def test_stage_reconciles_incomplete_restore_before_empty_check(
+    tmp_path: Path,
+) -> None:
+    fresh, archive = _fresh(tmp_path)
+    fresh.install.empty = False
+
+    staged = await fresh.recovery.stage(
+        archive.request(local_console=True, filevault=True, os_auth=True)
+    )
+
+    assert fresh.install.require_empty_calls == 1
+    await staged.abort()
+
+
+def _wait_until_exists(path: Path, process: multiprocessing.Process) -> None:
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if path.exists():
+            return
+        if process.exitcode is not None:
+            raise AssertionError(f"lock holder exited early with status {process.exitcode}")
+        time.sleep(0.02)
+    raise AssertionError("lock holder did not become ready")
+
+
+def _hold_file_recovery_lock(lock_path: Path, ready: Path, release: Path) -> None:
+    lease = recovery_module.FileRecoveryLock(lock_path).acquire()
+    try:
+        ready.write_text("ready", encoding="utf-8")
+        while not release.exists():
+            time.sleep(0.02)
+    finally:
+        lease.release()
+
+
+def test_file_recovery_lock_blocks_other_processes_and_releases_on_exit(tmp_path: Path) -> None:
+    lock_path = tmp_path / "fresh" / "owner-recovery.lock"
+    ready = tmp_path / "holder-ready"
+    release = tmp_path / "holder-release"
+    context = multiprocessing.get_context("fork")
+    process = context.Process(
+        target=_hold_file_recovery_lock,
+        args=(lock_path, ready, release),
+    )
+    process.start()
+    try:
+        _wait_until_exists(ready, process)
+        with pytest.raises(PermissionError, match="recovery_already_running"):
+            recovery_module.FileRecoveryLock(lock_path).acquire()
+        release.write_text("release", encoding="utf-8")
+        process.join(timeout=5)
+        assert process.exitcode == 0
+        lease = recovery_module.FileRecoveryLock(lock_path).acquire()
+        lease.release()
+    finally:
+        if process.is_alive():
+            process.kill()
+            process.join(timeout=5)
 
 
 def _bundle() -> RecoveryKeyBundle:
@@ -1296,6 +1384,378 @@ async def test_keychain_restore_switcher_journal_survives_partial_writes(
         await switcher.atomic_import_without_provider_or_tls(temp)
 
     assert recovery_module.json.loads(journal.read_text())["phase"] == "prepared"
+
+
+def _resign_recovery_journal(payload: dict[str, object]) -> dict[str, object]:
+    payload.pop("journal_hmac_b64", None)
+    payload["journal_hmac_b64"] = recovery_module._journal_hmac_b64(payload, AUDIT_KEY)
+    return payload
+
+
+@pytest.mark.asyncio
+async def test_rollback_rejects_symlinked_restore_journal_without_cleanup(
+    tmp_path: Path,
+) -> None:
+    provider, target_db, journal = await _crashed_restore_with_signed_journal(tmp_path)
+    linked_payload = tmp_path / "attacker-journal.json"
+    linked_payload.write_bytes(journal.read_bytes())
+    linked_payload.chmod(0o600)
+    journal.unlink()
+    journal.symlink_to(linked_payload)
+    original_database_secret = provider.get(*SECRET_IDS["database"])
+    switcher = KeychainRestoreSwitcher(
+        secret_provider=provider,
+        database_path=target_db,
+        journal_path=journal,
+    )
+
+    with pytest.raises(PermissionError, match="restore_journal_invalid"):
+        await switcher.rollback_incomplete_restore()
+
+    assert target_db.exists()
+    assert provider.get(*SECRET_IDS["database"]) == original_database_secret
+    assert journal.is_symlink()
+
+
+@pytest.mark.asyncio
+async def test_rollback_rejects_oversized_restore_journal_without_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider, target_db, journal = await _crashed_restore_with_signed_journal(tmp_path)
+    original_database_secret = provider.get(*SECRET_IDS["database"])
+    monkeypatch.setattr(recovery_module, "_MAX_RECOVERY_JOURNAL_BYTES", 8, raising=False)
+    switcher = KeychainRestoreSwitcher(
+        secret_provider=provider,
+        database_path=target_db,
+        journal_path=journal,
+    )
+
+    with pytest.raises(PermissionError, match="restore_journal_invalid"):
+        await switcher.rollback_incomplete_restore()
+
+    assert target_db.exists()
+    assert provider.get(*SECRET_IDS["database"]) == original_database_secret
+    assert journal.exists()
+
+
+@pytest.mark.asyncio
+async def test_rollback_rejects_signed_journal_with_open_schema_without_cleanup(
+    tmp_path: Path,
+) -> None:
+    provider, target_db, journal = await _crashed_restore_with_signed_journal(tmp_path)
+    original_database_secret = provider.get(*SECRET_IDS["database"])
+    payload = json.loads(journal.read_text(encoding="utf-8"))
+    payload["unexpected_field"] = "must fail closed"
+    journal.write_text(json.dumps(_resign_recovery_journal(payload)), encoding="utf-8")
+    journal.chmod(0o600)
+    switcher = KeychainRestoreSwitcher(
+        secret_provider=provider,
+        database_path=target_db,
+        journal_path=journal,
+    )
+
+    with pytest.raises(PermissionError, match="restore_journal_invalid"):
+        await switcher.rollback_incomplete_restore()
+
+    assert target_db.exists()
+    assert provider.get(*SECRET_IDS["database"]) == original_database_secret
+    assert journal.exists()
+
+
+@pytest.mark.asyncio
+async def test_rollback_rejects_signed_journal_with_unbounded_identifiers_without_cleanup(
+    tmp_path: Path,
+) -> None:
+    provider, target_db, journal = await _crashed_restore_with_signed_journal(tmp_path)
+    original_database_secret = provider.get(*SECRET_IDS["database"])
+    payload = json.loads(journal.read_text(encoding="utf-8"))
+    payload["restore_id"] = "x" * 129
+    journal.write_text(json.dumps(_resign_recovery_journal(payload)), encoding="utf-8")
+    journal.chmod(0o600)
+    switcher = KeychainRestoreSwitcher(
+        secret_provider=provider,
+        database_path=target_db,
+        journal_path=journal,
+    )
+
+    with pytest.raises(PermissionError, match="restore_journal_invalid"):
+        await switcher.rollback_incomplete_restore()
+
+    assert target_db.exists()
+    assert provider.get(*SECRET_IDS["database"]) == original_database_secret
+    assert journal.exists()
+
+
+def test_file_identity_rejects_path_swap_during_descriptor_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database = tmp_path / "database.sqlcipher"
+    swapped = tmp_path / "swapped.sqlcipher"
+    database.write_bytes(b"owned database")
+    database.chmod(0o600)
+    swapped.write_bytes(b"foreign database")
+    swapped.chmod(0o600)
+    real_stat = recovery_module.os.stat
+    calls = 0
+
+    def swap_before_name_stability_check(path: object, *args: object, **kwargs: object) -> object:
+        nonlocal calls
+        if Path(path) == database and kwargs.get("follow_symlinks") is False:
+            calls += 1
+            if calls == 1:
+                database.unlink()
+                swapped.rename(database)
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(recovery_module.os, "stat", swap_before_name_stability_check)
+
+    with pytest.raises(PermissionError, match="restore_file_invalid"):
+        recovery_module._file_identity(database)
+
+
+def test_file_identity_rejects_fifo_without_blocking(tmp_path: Path) -> None:
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("FIFO unavailable on this platform")
+    fifo = tmp_path / "database.sqlcipher"
+    os.mkfifo(fifo)
+    fifo.chmod(0o600)
+    context = multiprocessing.get_context("fork")
+    result = context.Queue()
+    process = context.Process(target=_probe_file_identity, args=(fifo, result))
+    process.start()
+    process.join(timeout=2)
+    if process.is_alive():
+        process.kill()
+        process.join(timeout=5)
+        pytest.fail("file identity validation blocked on a FIFO")
+
+    assert process.exitcode == 0
+    assert result.get(timeout=1) == "restore_file_invalid"
+
+
+def _probe_file_identity(path: Path, result: multiprocessing.Queue[str]) -> None:
+    try:
+        recovery_module._file_identity(path)
+    except PermissionError as error:
+        result.put(str(error))
+        return
+    result.put("accepted")
+
+
+class _DirectorySecretProvider:
+    def __init__(self, root: Path) -> None:
+        self._root = root
+        self._root.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    def get(self, service: str, account: str) -> bytes:
+        try:
+            return self._path(service, account).read_bytes()
+        except FileNotFoundError:
+            raise RuntimeError("missing secret") from None
+
+    def set(self, service: str, account: str, value: bytes) -> None:
+        path = self._path(service, account)
+        path.write_bytes(value)
+        path.chmod(0o600)
+
+    def delete(self, service: str, account: str) -> None:
+        with contextlib.suppress(FileNotFoundError):
+            self._path(service, account).unlink()
+
+    def exists(self, service: str, account: str) -> bool:
+        return self._path(service, account).exists()
+
+    def _path(self, service: str, account: str) -> Path:
+        encoded = base64.urlsafe_b64encode(f"{service}\0{account}".encode()).decode("ascii")
+        return self._root / encoded
+
+
+def _stage_recovery_secrets_and_wait(
+    secret_root: Path,
+    inventory_path: Path,
+    source_db: Path,
+    ready: Path,
+) -> None:
+    import asyncio
+
+    provider = _DirectorySecretProvider(secret_root)
+    stager = KeychainRecoveryStager(
+        secret_provider=provider,
+        staging_inventory_path=inventory_path,
+    )
+    asyncio.run(stager.decrypt_private(_verified_restore(source_db, _bundle())))
+    ready.write_text("ready", encoding="utf-8")
+    while True:
+        time.sleep(0.05)
+
+
+def _crash_during_restore_journal_phase(
+    secret_root: Path,
+    inventory_path: Path,
+    source_db: Path,
+    target_db: Path,
+    journal_path: Path,
+    phase: str,
+) -> None:
+    import asyncio
+
+    async def run() -> None:
+        provider = _DirectorySecretProvider(secret_root)
+        temp = await KeychainRecoveryStager(
+            secret_provider=provider,
+            staging_inventory_path=inventory_path,
+        ).decrypt_private(_verified_restore(source_db, _bundle()))
+        await KeychainRestoreSwitcher(
+            secret_provider=provider,
+            database_path=target_db,
+            journal_path=journal_path,
+            crash_after_phase=phase,
+            local_backup_slot_key_source=lambda: b"L" * 32,
+        ).atomic_import_without_provider_or_tls(temp)
+
+    asyncio.run(run())
+
+
+@pytest.mark.asyncio
+async def test_keychain_recovery_stager_recovers_process_kill_before_restore_journal(
+    tmp_path: Path,
+) -> None:
+    source_db = tmp_path / "source.sqlcipher"
+    _write_sqlcipher_fixture(source_db)
+    secret_root = tmp_path / "keychain"
+    inventory_path = tmp_path / "fresh" / "staging-inventory.json"
+    ready = tmp_path / "stager-ready"
+    context = multiprocessing.get_context("fork")
+    process = context.Process(
+        target=_stage_recovery_secrets_and_wait,
+        args=(secret_root, inventory_path, source_db, ready),
+    )
+    process.start()
+    try:
+        _wait_until_exists(ready, process)
+        process.kill()
+        process.join(timeout=5)
+    finally:
+        if process.is_alive():
+            process.kill()
+            process.join(timeout=5)
+    assert process.exitcode not in {None, 0}
+    assert inventory_path.exists()
+    assert any(secret_root.iterdir())
+
+    provider = _DirectorySecretProvider(secret_root)
+    stager = KeychainRecoveryStager(
+        secret_provider=provider,
+        staging_inventory_path=inventory_path,
+    )
+
+    await stager.rollback_incomplete_stage()
+
+    assert not inventory_path.exists()
+    assert list(secret_root.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "phase",
+    (
+        "prepared",
+        "database_staged",
+        "database_publishing",
+        "database_restored",
+        "target_secrets_importing",
+        "target_secret_written_before_confirm_journal",
+        "local_backup_slot_generated",
+        "local_backup_slot_written_before_confirm_journal",
+        "secrets_imported",
+    ),
+)
+@pytest.mark.asyncio
+async def test_keychain_restore_switcher_reopens_after_process_crash_at_journal_phase(
+    tmp_path: Path,
+    phase: str,
+) -> None:
+    source_db = tmp_path / "source.sqlcipher"
+    _write_sqlcipher_fixture(source_db)
+    secret_root = tmp_path / "keychain"
+    inventory_path = tmp_path / "fresh" / "staging-inventory.json"
+    target_db = tmp_path / "fresh" / "database.sqlcipher"
+    journal_path = tmp_path / "fresh" / "restore-journal.json"
+    context = multiprocessing.get_context("fork")
+    process = context.Process(
+        target=_crash_during_restore_journal_phase,
+        args=(secret_root, inventory_path, source_db, target_db, journal_path, phase),
+    )
+    process.start()
+    try:
+        process.join(timeout=10)
+    finally:
+        if process.is_alive():
+            process.kill()
+            process.join(timeout=5)
+
+    assert process.exitcode not in {None, 0}
+    assert journal_path.exists()
+    assert inventory_path.exists()
+    assert any(secret_root.iterdir())
+
+    provider = _DirectorySecretProvider(secret_root)
+    restarted = KeychainRestoreSwitcher(
+        secret_provider=provider,
+        database_path=target_db,
+        journal_path=journal_path,
+        local_backup_slot_key_source=lambda: b"L" * 32,
+    )
+    stager = KeychainRecoveryStager(
+        secret_provider=provider,
+        staging_inventory_path=inventory_path,
+    )
+
+    await restarted.rollback_incomplete_restore()
+    await stager.rollback_incomplete_stage()
+
+    assert not journal_path.exists()
+    assert not inventory_path.exists()
+    assert not target_db.exists()
+    assert list(secret_root.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_restore_rollback_cleans_database_published_before_confirm_journal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source_db = tmp_path / "source.sqlcipher"
+    _write_sqlcipher_fixture(source_db)
+    provider = InMemorySecretProvider()
+    temp = await KeychainRecoveryStager(secret_provider=provider).decrypt_private(
+        _verified_restore(source_db, _bundle())
+    )
+    target_db = tmp_path / "fresh" / "database.sqlcipher"
+    journal = tmp_path / "fresh" / "restore-journal.json"
+    switcher = KeychainRestoreSwitcher(
+        secret_provider=provider,
+        database_path=target_db,
+        journal_path=journal,
+        local_backup_slot_key_source=lambda: b"L" * 32,
+    )
+    real_publish = switcher._publish_database_noreplace
+
+    def crash_after_publish(source: Path) -> None:
+        real_publish(source)
+        raise RuntimeError("database published before confirm journal")
+
+    monkeypatch.setattr(switcher, "_publish_database_noreplace", crash_after_publish)
+
+    with pytest.raises(RuntimeError, match="database published before confirm journal"):
+        await switcher.atomic_import_without_provider_or_tls(temp)
+
+    assert not journal.exists()
+    assert not target_db.exists()
+    assert not provider.exists(*SECRET_IDS["database"])
+    assert not provider.exists(*SECRET_IDS["audit"])
+    assert not provider.exists(*SECRET_IDS["records"])
 
 
 @pytest.mark.asyncio

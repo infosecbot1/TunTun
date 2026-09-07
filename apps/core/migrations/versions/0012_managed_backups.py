@@ -27,6 +27,7 @@ def upgrade() -> None:
         sa.Column("created_at", sa.String(27), nullable=False),
         sa.Column("completed_at", sa.String(27), nullable=True),
         sa.Column("verified_at", sa.String(27), nullable=True),
+        sa.Column("content_indexed_at", sa.String(27), nullable=True),
         sa.Column("restore_run_id", sa.String(36), nullable=True),
         sa.Column("restore_started_at", sa.String(27), nullable=True),
         sa.Column("restored_at", sa.String(27), nullable=True),
@@ -43,6 +44,7 @@ def upgrade() -> None:
         sa.CheckConstraint("manifest_json IS NULL OR length(manifest_json) BETWEEN 2 AND 65536"),
         sa.CheckConstraint("manifest_sha256 IS NULL OR length(manifest_sha256)=64"),
         sa.CheckConstraint("archive_id IS NULL OR length(archive_id)=32"),
+        sa.CheckConstraint("content_indexed_at IS NULL OR length(content_indexed_at)=27"),
         sa.CheckConstraint("restore_run_id IS NULL OR length(restore_run_id)=36"),
         sa.CheckConstraint(
             "state IN ('creating','available','verified','restore_running','restored','failed')"
@@ -64,6 +66,24 @@ def upgrade() -> None:
     op.create_index("ix_managed_backups_state", "managed_backups", ["state", "created_at"])
 
     op.create_table(
+        "managed_backup_profile_index",
+        sa.Column("backup_id", sa.String(36), nullable=False),
+        sa.Column("profile_id", sa.String(36), nullable=False),
+        sa.Column("evidence_sha256", sa.String(64), nullable=False),
+        sa.Column("indexed_at", sa.String(27), nullable=False),
+        sa.PrimaryKeyConstraint("backup_id", "profile_id"),
+        sa.ForeignKeyConstraint(["backup_id"], ["managed_backups.backup_id"], ondelete="CASCADE"),
+        sa.CheckConstraint("length(backup_id)=36"),
+        sa.CheckConstraint("length(profile_id)=36"),
+        sa.CheckConstraint("length(evidence_sha256)=64"),
+    )
+    op.create_index(
+        "ix_managed_backup_profile_index_profile",
+        "managed_backup_profile_index",
+        ["profile_id", "backup_id"],
+    )
+
+    op.create_table(
         "backup_recovery_recipients",
         sa.Column("recipient_key_id", sa.String(128), primary_key=True),
         sa.Column("recipient_id", sa.String(128), nullable=False),
@@ -80,6 +100,11 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     op.drop_table("backup_recovery_recipients")
+    op.drop_index(
+        "ix_managed_backup_profile_index_profile",
+        table_name="managed_backup_profile_index",
+    )
+    op.drop_table("managed_backup_profile_index")
     op.drop_index("ix_managed_backups_state", table_name="managed_backups")
     op.drop_index("ux_managed_backups_create_idempotency", table_name="managed_backups")
     op.drop_table("managed_backups")

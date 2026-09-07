@@ -26,6 +26,7 @@ from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFac
 from tuntun_core.adapters.sqlcipher.data_lifecycle import (
     SqlBackupRecipientRepository,
     SqlBackupRestoreSwitcher,
+    SqlCipherBackupContentIndexer,
     SqlDatabaseMaintenance,
     SqlManagedBackupCatalog,
     SqlMemoryBodyDecryptor,
@@ -70,6 +71,11 @@ from tuntun_core.services.actions.receipts import ActionReceiptAuthenticator, Ac
 from tuntun_core.services.actions.source_receipts import AuditActionSourceReceiptService
 from tuntun_core.services.actions.validator import ActionValidator
 from tuntun_core.services.audit.ledger import AsyncAuditLedger, AuditLedger
+from tuntun_core.services.auth.local_presence import (
+    LocalPresenceKeychainAuthority,
+    LocalPresenceService,
+    MacOSLocalConsoleInspector,
+)
 from tuntun_core.services.budget.evidence import BudgetEvidenceService
 from tuntun_core.services.data_lifecycle.backup import (
     BackupExternalActionProvider,
@@ -78,10 +84,11 @@ from tuntun_core.services.data_lifecycle.backup import (
     BackupOperationsPort,
     BackupService,
     BackupSwitcherPort,
+    PostDeletionBackupArchiveCreator,
     SecretProviderBackupKeyProvider,
 )
 from tuntun_core.services.data_lifecycle.deletion import (
-    ManagedBackupCatalog,
+    ManagedBackupCatalogPort,
     ProfileDeletionService,
 )
 from tuntun_core.services.data_lifecycle.export import (
@@ -109,6 +116,7 @@ from tuntun_core.services.providers.response_receipts import (
     ProviderResponseReceiptRepository,
     ProviderResponseReceiptService,
 )
+from tuntun_core.services.transactions.identity_uow import IdentityUnitOfWorkFactory
 from tuntun_core.services.transactions.mutation_scope import AtomicMutationScope
 
 _ACTION_PROPOSAL_AUDIT_PURPOSE = "action.proposal.audit.v1"
@@ -313,6 +321,41 @@ def require_backup_external_action_provider_ready(
             raise RuntimeError("backup_external_provider_required")
 
 
+def _build_local_presence_service(
+    *,
+    async_uow_factory: AsyncUnitOfWorkFactory,
+    clock: ClockPort,
+    keys: Task1IdentityKeyBundle,
+) -> LocalPresenceService:
+    return LocalPresenceService(
+        cast(IdentityUnitOfWorkFactory, async_uow_factory),
+        clock,
+        LocalPresenceKeychainAuthority(
+            keys.receipt.root_key,
+            key_id=keys.receipt.key_id,
+        ),
+        AsyncAuditLedger(AuditLedger(keys.audit_chain.key_id, keys.audit_chain.root_key, clock)),
+        audit_root=keys.audit_payload.root_key,
+        audit_key_id=keys.audit_payload.key_id,
+    )
+
+
+def _backup_local_presence_receipt_source(
+    local_presence: LocalPresenceService,
+) -> Any:
+    console = MacOSLocalConsoleInspector()
+
+    async def issue(
+        proposal: ValidatedActionProposal,
+        auth: Any,
+    ) -> object:
+        if proposal.binding != auth.binding:
+            raise PermissionError("backup_owner_presence_receipt_mismatch")
+        return await local_presence.issue(console.observe(), auth.binding)
+
+    return issue
+
+
 def build_backup_external_action_provider(
     keys: Task1IdentityKeyBundle,
     *,
@@ -346,6 +389,11 @@ def build_backup_external_action_provider(
             raise TypeError("backup provider production composition incomplete")
         if switcher is None:
             switcher = SqlBackupRestoreSwitcher(async_uow_factory)
+        local_presence = _build_local_presence_service(
+            async_uow_factory=async_uow_factory,
+            clock=clock,
+            keys=keys,
+        )
         backups = BackupService(
             database=SqlDatabaseMaintenance(
                 async_uow_factory,
@@ -354,15 +402,22 @@ def build_backup_external_action_provider(
             keys=SecretProviderBackupKeyProvider(secret_provider, keys),
             recipients=SqlBackupRecipientRepository(async_uow_factory, clock=clock.now),
             catalog=SqlManagedBackupCatalog(async_uow_factory, clock=clock.now),
-            presence=BackupLocalPresenceVerifier(clock=clock.now),
+            presence=BackupLocalPresenceVerifier(
+                local_presence=local_presence,
+                clock=clock.now,
+            ),
             binding_verifier=ActionBindingVerifier(),
             parameter_verifier=ActionParameterBindingVerifier(
                 keys.action_parameters.root_key,
                 key_id=keys.action_parameters.key_id,
             ),
             switcher=switcher,
+            content_indexer=SqlCipherBackupContentIndexer(),
             quarantine_dir=destination_root / ".restore-quarantine",
         )
+        presence_receipt_source = _backup_local_presence_receipt_source(local_presence)
+    else:
+        presence_receipt_source = None
 
     return BackupExternalActionProvider(
         backups=backups,
@@ -370,6 +425,7 @@ def build_backup_external_action_provider(
             destination_resolver=destination_resolver
         ),
         receipts=receipts,
+        presence_receipt_source=presence_receipt_source,
     )
 
 
@@ -382,7 +438,9 @@ def build_sqlcipher_lifecycle_external_action_provider(
     action_results: SqlOneTimeActionResultStore,
     memory_queries: LocalMemoryQueryService,
     subject_revocations: SubjectAuthorityRevocationCascade,
-    backups: ManagedBackupCatalog | None = None,
+    destination_root: Path | None = None,
+    secret_provider: SecretProvider | None = None,
+    backups: ManagedBackupCatalogPort | None = None,
 ) -> LifecycleExternalActionProvider:
     if type(async_uow_factory) is not AsyncUnitOfWorkFactory:
         raise TypeError("lifecycle provider requires exact SQLCipher unit-of-work factory")
@@ -414,6 +472,33 @@ def build_sqlcipher_lifecycle_external_action_provider(
         parameter_verifier=parameter_verifier,
         clock=clock,
     )
+    backup_catalog: ManagedBackupCatalogPort
+    if backups is None:
+        if destination_root is None or secret_provider is None:
+            raise TypeError("lifecycle provider backup reconciliation composition incomplete")
+        if not isinstance(destination_root, Path) or not destination_root.is_absolute():
+            raise TypeError("lifecycle provider backup destination root must be absolute")
+        sql_backup_catalog = SqlManagedBackupCatalog(async_uow_factory, clock=clock.now)
+
+        def post_deletion_destination(backup_id: UUID) -> Path:
+            return destination_root / f"{backup_id}.ttbk"
+
+        post_deletion_backups = PostDeletionBackupArchiveCreator(
+            database=SqlDatabaseMaintenance(
+                async_uow_factory,
+                snapshot_root=destination_root / ".online-snapshots",
+            ),
+            keys=SecretProviderBackupKeyProvider(secret_provider, keys),
+            catalog=sql_backup_catalog,
+            destination_resolver=post_deletion_destination,
+            content_indexer=SqlCipherBackupContentIndexer(),
+            quarantine_dir=destination_root / ".post-deletion-quarantine",
+        )
+        backup_catalog = sql_backup_catalog
+    else:
+        backup_catalog = backups
+        post_deletion_backups = None
+
     profile_deletions = ProfileDeletionService(
         sessions=SqlProfileSessionRevocations(async_uow_factory, clock),
         profile_data=SqlProfileDataDestroyer(
@@ -422,12 +507,11 @@ def build_sqlcipher_lifecycle_external_action_provider(
             subject_revocations=subject_revocations,
         ),
         deletion_jobs=SqlProfileDeletionJobRepository(async_uow_factory, clock),
-        backups=SqlManagedBackupCatalog(async_uow_factory, clock=clock.now)
-        if backups is None
-        else backups,
+        backups=backup_catalog,
         database=SqlDatabaseMaintenance(async_uow_factory),
         binding_verifier=binding_verifier,
         parameter_verifier=parameter_verifier,
+        post_deletion_backups=post_deletion_backups,
     )
     return LifecycleExternalActionProvider(
         memory_exports=memory_exports,

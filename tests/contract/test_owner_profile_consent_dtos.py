@@ -115,6 +115,10 @@ TARGET_PROFILE_CONSENT_ROWS = (
         "OneTimeDownloadView",
     ),
 )
+TARGET_OWNER_READ_ROWS_BETWEEN_STATUS_AND_PROFILES = (
+    ("GET", "/api/v1/capabilities", "Empty", "OwnerConsoleCapabilitiesView"),
+    ("GET", "/api/v1/search", "OwnerSearchFilter", "OwnerSearchView"),
+)
 
 
 def _module(name: str) -> ModuleType:
@@ -234,7 +238,7 @@ def _valid_mutation_payloads(profile_dtos: ModuleType) -> dict[Any, dict[str, ob
 
 def test_profile_consent_slice_route_rows_are_exact_and_stop_before_identity() -> None:
     rows = _route_rows()
-    assert len(rows) == 59
+    assert len(rows) == 61
     start = rows.index(TARGET_PROFILE_CONSENT_ROWS[0])
     end = rows.index(
         (
@@ -244,7 +248,14 @@ def test_profile_consent_slice_route_rows_are_exact_and_stop_before_identity() -
             "EnrollmentView",
         )
     )
-    assert rows[start:end] == TARGET_PROFILE_CONSENT_ROWS
+    overview_status = TARGET_PROFILE_CONSENT_ROWS[:2]
+    profile_consent = TARGET_PROFILE_CONSENT_ROWS[2:]
+    profile_start = rows.index(profile_consent[0])
+    assert rows[start : start + len(overview_status)] == overview_status
+    assert rows[start + len(overview_status) : profile_start] == (
+        TARGET_OWNER_READ_ROWS_BETWEEN_STATUS_AND_PROFILES
+    )
+    assert rows[profile_start:end] == profile_consent
 
 
 def test_profile_consent_dtos_cover_exact_route_contract_names() -> None:

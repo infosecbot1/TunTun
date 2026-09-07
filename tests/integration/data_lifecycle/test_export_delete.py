@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import json
 from collections.abc import Iterator, Mapping
@@ -40,8 +41,11 @@ from tuntun_contracts.policy import (
 )
 from tuntun_contracts.provider import RouteAuthorization
 from tuntun_contracts.search import SearchRouteAuthorization
+from tuntun_core.adapters.keychain.provider import SECRET_IDS, InMemorySecretProvider
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+from tuntun_core.adapters.sqlcipher.connection import open_sqlcipher
 from tuntun_core.adapters.sqlcipher.data_lifecycle import (
+    SqlCipherBackupContentIndexer,
     SqlDatabaseMaintenance,
     SqlManagedBackupCatalog,
     SqlMemoryBodyDecryptor,
@@ -80,6 +84,11 @@ from tuntun_core.services.actions.provider_registry import ActionProviderRegistr
 from tuntun_core.services.actions.source_receipts import AuditActionSourceReceiptService
 from tuntun_core.services.auth.local import LocalCredentialBootstrapService
 from tuntun_core.services.budget.evidence import BudgetEvidenceService
+from tuntun_core.services.data_lifecycle.backup import (
+    PostDeletionBackupArchiveCreator,
+    SecretProviderBackupKeyProvider,
+)
+from tuntun_core.services.data_lifecycle.backup_format import BackupIdentity, BackupReader
 from tuntun_core.services.data_lifecycle.deletion import (
     BackupReconciliationResult,
     ManagedBackupCatalog,
@@ -89,6 +98,7 @@ from tuntun_core.services.data_lifecycle.deletion import (
     ProfileDeletionJob,
     ProfileDeletionOutcome,
     ProfileDeletionService,
+    post_deletion_backup_id,
 )
 from tuntun_core.services.data_lifecycle.export import (
     ActionResult,
@@ -114,6 +124,9 @@ NOW = datetime(2026, 9, 5, 9, 15, tzinfo=UTC)
 PARAMETER_ROOT = b"P" * 32
 PARAMETER_KEY_ID = "params-v1"
 SQLCIPHER_KEY = bytes(range(32))
+BACKUP_LOCAL_SLOT_KEY = b"L" * 32
+BACKUP_AUDIT_KEY = b"A" * 32
+BACKUP_RECORD_ROOT_KEY = b"R" * 32
 OWNER_PASSKEY_SECRET = "owner-passkey-fixture-0123456789abcdef0123456789abcdef"
 
 
@@ -1532,6 +1545,26 @@ def _sql_profile_deletion_service(
     backup_catalog = (
         SqlManagedBackupCatalog(factory, clock=clock.now) if backups is None else backups
     )
+    post_deletion_backups = None
+    if backups is None:
+        secret_provider = InMemorySecretProvider()
+        secret_provider.set(*SECRET_IDS["database"], SQLCIPHER_KEY)
+        secret_provider.set(*SECRET_IDS["audit"], BACKUP_AUDIT_KEY)
+        secret_provider.set(*SECRET_IDS["records"], BACKUP_RECORD_ROOT_KEY)
+        secret_provider.set(*SECRET_IDS["backup"], BACKUP_LOCAL_SLOT_KEY)
+        post_deletion_backups = PostDeletionBackupArchiveCreator(
+            database=SqlDatabaseMaintenance(
+                factory,
+                snapshot_root=database.path.parent / "online-snapshots",
+            ),
+            keys=SecretProviderBackupKeyProvider(secret_provider, keys),
+            catalog=backup_catalog,
+            destination_resolver=lambda backup_id: (
+                database.path.parent / "managed-backups" / f"{backup_id}.ttbk"
+            ),
+            content_indexer=SqlCipherBackupContentIndexer(),
+            quarantine_dir=database.path.parent / "post-delete-quarantine",
+        )
     service = ProfileDeletionService(
         sessions=SqlProfileSessionRevocations(factory, clock),
         profile_data=SqlProfileDataDestroyer(
@@ -1544,6 +1577,7 @@ def _sql_profile_deletion_service(
         database=SqlDatabaseMaintenance(factory),
         binding_verifier=ActionBindingVerifier(),
         parameter_verifier=ActionParameterBindingVerifier(PARAMETER_ROOT, key_id=PARAMETER_KEY_ID),
+        post_deletion_backups=post_deletion_backups,
     )
     return factory, service
 
@@ -3410,8 +3444,9 @@ async def test_sql_managed_backup_catalog_deletes_existing_snapshots_and_replay_
 ) -> None:
     household_id = uuid4()
     profile_id = uuid4()
+    survivor_profile_id = uuid4()
     old_backup_id = uuid4()
-    restoring_backup_id = uuid4()
+    survivor_backup_id = uuid4()
     now_text = utc_storage(NOW)
     with lifecycle_database.engine.begin() as connection:
         _insert_lifecycle_household(
@@ -3424,18 +3459,23 @@ async def test_sql_managed_backup_catalog_deletes_existing_snapshots_and_replay_
             household_id=household_id,
             subject_id=profile_id,
         )
-        for backup_id, state, restore_run_id in (
-            (old_backup_id, "verified", None),
-            (restoring_backup_id, "restore_running", uuid4()),
+        _insert_lifecycle_subject(
+            connection,
+            household_id=household_id,
+            subject_id=survivor_profile_id,
+        )
+        for backup_id, indexed_profile_id in (
+            (old_backup_id, profile_id),
+            (survivor_backup_id, survivor_profile_id),
         ):
             manifest_sha256 = (backup_id.hex * 2)[:64]
             connection.exec_driver_sql(
                 "INSERT INTO managed_backups "
                 "(backup_id,household_id,proposal_id,create_idempotency_key,recipient_key_id,"
                 "path,confirmation_label,manifest_json,manifest_sha256,archive_id,state,"
-                "integrity_state,created_at,completed_at,verified_at,restore_run_id,"
+                "integrity_state,created_at,completed_at,verified_at,content_indexed_at,restore_run_id,"
                 "restore_started_at,restored_at,last_error) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
                 (
                     str(backup_id),
                     str(household_id),
@@ -3458,14 +3498,27 @@ async def test_sql_managed_backup_catalog_deletes_existing_snapshots_and_replay_
                     ),
                     manifest_sha256,
                     backup_id.hex,
-                    state,
+                    "verified",
                     "verified",
                     now_text,
                     now_text,
                     now_text,
-                    None if restore_run_id is None else str(restore_run_id),
-                    None if restore_run_id is None else now_text,
+                    now_text,
                     None,
+                    None,
+                    None,
+                ),
+            )
+            connection.exec_driver_sql(
+                "INSERT INTO managed_backup_profile_index "
+                "(backup_id,profile_id,evidence_sha256,indexed_at) VALUES (?,?,?,?)",
+                (
+                    str(backup_id),
+                    str(indexed_profile_id),
+                    hashlib.sha256(
+                        f"test-index:{backup_id}:{indexed_profile_id}".encode("ascii")
+                    ).hexdigest(),
+                    now_text,
                 ),
             )
     command, auth = _profile_delete_command_for(
@@ -3489,6 +3542,10 @@ async def test_sql_managed_backup_catalog_deletes_existing_snapshots_and_replay_
         outcome.job_id,
         profile_id,
     )
+    assert outcome.post_deletion_backup_id == post_deletion_backup_id(
+        outcome.job_id,
+        profile_id,
+    )
 
     with lifecycle_database.engine.connect() as connection:
         job_state = connection.exec_driver_sql(
@@ -3498,18 +3555,216 @@ async def test_sql_managed_backup_catalog_deletes_existing_snapshots_and_replay_
         ).scalar_one()
         backup_rows = (
             connection.exec_driver_sql(
-                "SELECT backup_id,path,state,integrity_state,restore_run_id "
+                "SELECT backup_id,path,state,integrity_state,restore_run_id,manifest_sha256 "
                 "FROM managed_backups ORDER BY backup_id"
             )
             .mappings()
             .all()
         )
+        post_index_count = int(
+            connection.exec_driver_sql(
+                "SELECT count(*) FROM managed_backup_profile_index "
+                "WHERE backup_id=? AND profile_id=?",
+                (str(outcome.post_deletion_backup_id), str(profile_id)),
+            ).scalar_one()
+        )
     assert job_state == "complete"
-    assert [row["backup_id"] for row in backup_rows] == [str(outcome.post_deletion_backup_id)]
-    assert backup_rows[0]["path"] == (f"post-deletion://profile/{profile_id}/job/{outcome.job_id}")
-    assert backup_rows[0]["state"] == "verified"
-    assert backup_rows[0]["integrity_state"] == "verified"
-    assert backup_rows[0]["restore_run_id"] is None
+    assert [row["backup_id"] for row in backup_rows] == sorted(
+        [str(survivor_backup_id), str(outcome.post_deletion_backup_id)]
+    )
+    post_row = next(
+        row for row in backup_rows if row["backup_id"] == str(outcome.post_deletion_backup_id)
+    )
+    post_path = Path(str(post_row["path"]))
+    assert post_path.suffix == ".ttbk"
+    assert post_path.exists()
+    assert "post-deletion://" not in str(post_path)
+    assert post_row["state"] == "verified"
+    assert post_row["integrity_state"] == "verified"
+    assert post_row["restore_run_id"] is None
+    assert post_index_count == 0
+
+    verify_dir = lifecycle_database.path.parent / "post-delete-verify"
+    verify_dir.mkdir(mode=0o700)
+    verify_dir.chmod(0o700)
+    verified = BackupReader(verify_dir).verify(
+        post_path,
+        BackupIdentity.local_slot("local-slot", "local-slot-v1", BACKUP_LOCAL_SLOT_KEY),
+    )
+    assert verified.manifest.manifest_sha256 == post_row["manifest_sha256"]
+    restored = open_sqlcipher(verified.path, SQLCIPHER_KEY)
+    try:
+        row = restored.execute(
+            "SELECT active,revoked_at FROM subjects WHERE id=?",
+            (str(profile_id),),
+        ).fetchone()
+    finally:
+        restored.close()
+    assert row is not None
+    assert row[0] == 0
+    assert row[1] is not None
+
+
+@pytest.mark.asyncio
+async def test_sql_managed_backup_catalog_blocks_deletion_during_containing_restore(
+    lifecycle_database: _LifecycleDatabase,
+) -> None:
+    household_id = uuid4()
+    profile_id = uuid4()
+    backup_id = uuid4()
+    restore_run_id = uuid4()
+    now_text = utc_storage(NOW)
+    manifest_sha256 = (backup_id.hex * 2)[:64]
+    with lifecycle_database.engine.begin() as connection:
+        _insert_lifecycle_household(connection, household_id=household_id)
+        _insert_lifecycle_subject(
+            connection,
+            household_id=household_id,
+            subject_id=profile_id,
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO managed_backups "
+            "(backup_id,household_id,proposal_id,create_idempotency_key,recipient_key_id,"
+            "path,confirmation_label,manifest_json,manifest_sha256,archive_id,state,"
+            "integrity_state,created_at,completed_at,verified_at,content_indexed_at,restore_run_id,"
+            "restore_started_at,restored_at,last_error) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
+            (
+                str(backup_id),
+                str(household_id),
+                str(uuid4()),
+                str(uuid4()),
+                "owner-recovery-v1",
+                str(lifecycle_database.path.parent / f"{backup_id}.ttbk"),
+                f"backup-{backup_id.hex[:12]}",
+                json.dumps(
+                    {
+                        "archive_id": backup_id.hex,
+                        "chunk_count": 1,
+                        "manifest_sha256": manifest_sha256,
+                        "plaintext_sha256": "a" * 64,
+                        "total_plaintext_bytes": 1,
+                    },
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ),
+                manifest_sha256,
+                backup_id.hex,
+                "restore_running",
+                "verified",
+                now_text,
+                now_text,
+                now_text,
+                now_text,
+                str(restore_run_id),
+                now_text,
+                None,
+            ),
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO managed_backup_profile_index "
+            "(backup_id,profile_id,evidence_sha256,indexed_at) VALUES (?,?,?,?)",
+            (
+                str(backup_id),
+                str(profile_id),
+                hashlib.sha256(f"test-index:{backup_id}:{profile_id}".encode("ascii")).hexdigest(),
+                now_text,
+            ),
+        )
+    factory = AsyncUnitOfWorkFactory(lifecycle_database.engine)
+    try:
+        with pytest.raises(
+            ManagedBackupReconciliationPending,
+            match="managed_backup_restore_in_progress",
+        ):
+            await SqlManagedBackupCatalog(factory, clock=lambda: NOW).delete_all_containing(
+                profile_id
+            )
+    finally:
+        await factory.aclose()
+
+    with lifecycle_database.engine.connect() as connection:
+        state = connection.exec_driver_sql(
+            "SELECT state FROM managed_backups WHERE backup_id=?",
+            (str(backup_id),),
+        ).scalar_one()
+    assert state == "restore_running"
+
+
+@pytest.mark.asyncio
+async def test_sql_managed_backup_catalog_blocks_deletion_when_backup_content_is_unindexed(
+    lifecycle_database: _LifecycleDatabase,
+) -> None:
+    household_id = uuid4()
+    profile_id = uuid4()
+    backup_id = uuid4()
+    now_text = utc_storage(NOW)
+    manifest_sha256 = (backup_id.hex * 2)[:64]
+    with lifecycle_database.engine.begin() as connection:
+        _insert_lifecycle_household(connection, household_id=household_id)
+        _insert_lifecycle_subject(
+            connection,
+            household_id=household_id,
+            subject_id=profile_id,
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO managed_backups "
+            "(backup_id,household_id,proposal_id,create_idempotency_key,recipient_key_id,"
+            "path,confirmation_label,manifest_json,manifest_sha256,archive_id,state,"
+            "integrity_state,created_at,completed_at,verified_at,restore_run_id,"
+            "restore_started_at,restored_at,last_error) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
+            (
+                str(backup_id),
+                str(household_id),
+                str(uuid4()),
+                str(uuid4()),
+                "owner-recovery-v1",
+                str(lifecycle_database.path.parent / f"{backup_id}.ttbk"),
+                f"backup-{backup_id.hex[:12]}",
+                json.dumps(
+                    {
+                        "archive_id": backup_id.hex,
+                        "chunk_count": 1,
+                        "manifest_sha256": manifest_sha256,
+                        "plaintext_sha256": "a" * 64,
+                        "total_plaintext_bytes": 1,
+                    },
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ),
+                manifest_sha256,
+                backup_id.hex,
+                "verified",
+                "verified",
+                now_text,
+                now_text,
+                now_text,
+                None,
+                None,
+                None,
+            ),
+        )
+    factory = AsyncUnitOfWorkFactory(lifecycle_database.engine)
+    try:
+        with pytest.raises(
+            ManagedBackupReconciliationPending,
+            match="managed_backup_content_index_required",
+        ):
+            await SqlManagedBackupCatalog(factory, clock=lambda: NOW).delete_all_containing(
+                profile_id
+            )
+    finally:
+        await factory.aclose()
+
+    with lifecycle_database.engine.connect() as connection:
+        state = connection.exec_driver_sql(
+            "SELECT state FROM managed_backups WHERE backup_id=?",
+            (str(backup_id),),
+        ).scalar_one()
+    assert state == "verified"
 
 
 @pytest.mark.asyncio

@@ -7,7 +7,7 @@ import json
 import os
 import secrets
 import shutil
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -26,6 +26,7 @@ from tuntun_contracts.memory import MemoryReadContext, MemoryRecord
 from tuntun_contracts.policy import AuthContext
 from tuntun_contracts.ports import ClockPort
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+from tuntun_core.adapters.sqlcipher.connection import open_sqlcipher
 from tuntun_core.adapters.sqlcipher.local_memory import LocalMemoryQueryService
 from tuntun_core.config.secure_paths import ensure_private_directory
 from tuntun_core.domain.profile import Profile
@@ -48,6 +49,7 @@ from tuntun_core.services.data_lifecycle.deletion import (
     PostDeletionBackup,
     ProfileDeletionCommand,
     ProfileDeletionJob,
+    post_deletion_backup_id,
 )
 from tuntun_core.services.data_lifecycle.export import (
     ActionResult,
@@ -71,10 +73,6 @@ _PROFILE_DELETION_JOB_NAMESPACE = uuid5(
 _PROFILE_DELETION_TOMBSTONE_NAMESPACE = uuid5(
     NAMESPACE_URL,
     "https://tuntun.local/profile-deletion/tombstone/v1",
-)
-_PROFILE_DELETION_BACKUP_NAMESPACE = uuid5(
-    NAMESPACE_URL,
-    "https://tuntun.local/profile-deletion/post-backup/v1",
 )
 _PROFILE_DELETION_TIMER_CANCEL_NAMESPACE = uuid5(
     NAMESPACE_URL,
@@ -157,27 +155,7 @@ def _profile_deletion_tombstone_id(profile_id: UUID, idempotency_key: UUID) -> U
 
 
 def _post_deletion_backup_id(job_id: UUID, profile_id: UUID) -> UUID:
-    return uuid5(_PROFILE_DELETION_BACKUP_NAMESPACE, f"{job_id}:{profile_id}")
-
-
-def _post_deletion_backup_manifest(
-    job_id: UUID,
-    profile_id: UUID,
-    backup_id: UUID,
-) -> BackupManifest:
-    plaintext_sha256 = hashlib.sha256(
-        f"post-deletion-plaintext:{job_id}:{profile_id}".encode("ascii")
-    ).hexdigest()
-    manifest_sha256 = hashlib.sha256(
-        f"post-deletion-manifest:{job_id}:{profile_id}:{backup_id}".encode("ascii")
-    ).hexdigest()
-    return BackupManifest(
-        archive_id=backup_id.hex,
-        manifest_sha256=manifest_sha256,
-        plaintext_sha256=plaintext_sha256,
-        total_plaintext_bytes=0,
-        chunk_count=0,
-    )
+    return post_deletion_backup_id(job_id, profile_id)
 
 
 def _timer_cancel_idempotency_key(profile_id: UUID, idempotency_key: UUID) -> UUID:
@@ -281,6 +259,61 @@ def _backup_manifest_from_json(value: object) -> BackupManifest:
         ),
         chunk_count=_int_field(document["chunk_count"], "managed backup manifest row corrupt"),
     )
+
+
+def _indexed_profile_ids(content_profile_ids: Sequence[UUID] | None) -> tuple[UUID, ...] | None:
+    if content_profile_ids is None:
+        return None
+    profile_ids = tuple(content_profile_ids)
+    if any(type(profile_id) is not UUID for profile_id in profile_ids):
+        raise TypeError("managed backup content profile ids must be exact UUIDs")
+    unique = tuple(sorted(set(profile_ids), key=lambda profile_id: profile_id.hex))
+    if len(unique) != len(profile_ids):
+        raise ValueError("managed backup content profile ids must be unique")
+    return unique
+
+
+def _managed_backup_profile_index_evidence(
+    *,
+    backup_id: UUID,
+    manifest_sha256: str,
+    profile_id: UUID,
+) -> str:
+    _text_field(manifest_sha256, "managed backup manifest row corrupt", maximum=64)
+    return hashlib.sha256(
+        f"managed-backup-profile-index-v1:{backup_id}:{manifest_sha256}:{profile_id}".encode(
+            "ascii"
+        )
+    ).hexdigest()
+
+
+def _replace_managed_backup_profile_index(
+    tx: UnitOfWorkProtocol,
+    *,
+    backup_id: UUID,
+    manifest_sha256: str,
+    profile_ids: Sequence[UUID],
+    indexed_at: str,
+) -> None:
+    tx.exec_driver_sql(
+        "DELETE FROM managed_backup_profile_index WHERE backup_id=?",
+        (str(backup_id),),
+    )
+    for profile_id in profile_ids:
+        tx.exec_driver_sql(
+            "INSERT INTO managed_backup_profile_index "
+            "(backup_id,profile_id,evidence_sha256,indexed_at) VALUES (?,?,?,?)",
+            (
+                str(backup_id),
+                str(profile_id),
+                _managed_backup_profile_index_evidence(
+                    backup_id=backup_id,
+                    manifest_sha256=manifest_sha256,
+                    profile_id=profile_id,
+                ),
+                indexed_at,
+            ),
+        )
 
 
 def _backup_lifecycle_state(value: object) -> BackupLifecycleState:
@@ -1951,6 +1984,7 @@ class SqlManagedBackupCatalog:
         manifest: BackupManifest,
         path: Path,
         confirmation_label: str,
+        content_profile_ids: Sequence[UUID] | None = None,
     ) -> ManagedBackup:
         if type(command) is not BackupCreateCommand:
             raise TypeError("managed backup create command must be exact")
@@ -1958,6 +1992,7 @@ class SqlManagedBackupCatalog:
             raise TypeError("managed backup path must be a pathlib path")
         if type(confirmation_label) is not str or not 1 <= len(confirmation_label) <= 128:
             raise ValueError("managed backup confirmation label invalid")
+        indexed_profile_ids = _indexed_profile_ids(content_profile_ids)
         factory = self._require_backup_uow_factory()
         now_text = utc_storage(self._clock())
         manifest_json = _backup_manifest_json(manifest)
@@ -1975,6 +2010,22 @@ class SqlManagedBackupCatalog:
                 raise PermissionError("managed_backup_idempotency_conflict")
             state = _backup_lifecycle_state(existing["state"])
             if state in {"available", "verified", "restore_running", "restored"}:
+                if indexed_profile_ids is not None:
+                    tx.exec_driver_sql(
+                        "UPDATE managed_backups SET content_indexed_at=? WHERE backup_id=?",
+                        (now_text, str(command.backup_id)),
+                    )
+                    _replace_managed_backup_profile_index(
+                        tx,
+                        backup_id=command.backup_id,
+                        manifest_sha256=_text_field(
+                            existing["manifest_sha256"],
+                            "managed backup row corrupt",
+                            maximum=64,
+                        ),
+                        profile_ids=indexed_profile_ids,
+                        indexed_at=now_text,
+                    )
                 return existing
             if state == "failed":
                 raise PermissionError("managed_backup_create_failed")
@@ -2000,6 +2051,18 @@ class SqlManagedBackupCatalog:
             )
             if row is None:
                 raise PermissionError("managed_backup_not_found")
+            if indexed_profile_ids is not None:
+                tx.exec_driver_sql(
+                    "UPDATE managed_backups SET content_indexed_at=? WHERE backup_id=?",
+                    (now_text, str(command.backup_id)),
+                )
+                _replace_managed_backup_profile_index(
+                    tx,
+                    backup_id=command.backup_id,
+                    manifest_sha256=manifest.manifest_sha256,
+                    profile_ids=indexed_profile_ids,
+                    indexed_at=now_text,
+                )
             return row
 
         async with factory() as uow:
@@ -2250,6 +2313,12 @@ class SqlManagedBackupCatalog:
         factory = self._require_backup_uow_factory()
 
         def delete_in_tx(tx: UnitOfWorkProtocol) -> BackupReconciliationResult:
+            household_id = tx.exec_driver_sql(
+                "SELECT household_id FROM subjects WHERE id=?",
+                (str(profile_id),),
+            ).scalar_one_or_none()
+            if household_id is None:
+                raise ManagedBackupReconciliationPending("managed_backup_profile_not_found")
             creating_count = tx.exec_driver_sql(
                 "SELECT count(*) FROM managed_backups "
                 "WHERE state='creating' AND path NOT LIKE 'post-deletion://%'"
@@ -2258,15 +2327,54 @@ class SqlManagedBackupCatalog:
                 raise ManagedBackupReconciliationPending("managed_backup_catalog_corrupt")
             if creating_count:
                 raise ManagedBackupReconciliationPending("managed_backup_creation_in_progress")
+            unindexed_count = tx.exec_driver_sql(
+                "SELECT count(*) FROM managed_backups AS backup "
+                "WHERE backup.household_id=? "
+                "AND backup.path NOT LIKE 'post-deletion://%' "
+                "AND backup.state IN ('available','verified','restore_running','restored') "
+                "AND backup.content_indexed_at IS NULL",
+                (_text_field(household_id, "managed backup profile row corrupt", maximum=36),),
+            ).scalar_one()
+            if type(unindexed_count) is not int:
+                raise ManagedBackupReconciliationPending("managed_backup_catalog_corrupt")
+            if unindexed_count:
+                raise ManagedBackupReconciliationPending("managed_backup_content_index_required")
+            restoring_count = tx.exec_driver_sql(
+                "SELECT count(*) FROM managed_backups AS backup "
+                "JOIN managed_backup_profile_index AS profile_index "
+                "ON profile_index.backup_id=backup.backup_id "
+                "WHERE profile_index.profile_id=? "
+                "AND backup.path NOT LIKE 'post-deletion://%' "
+                "AND backup.state='restore_running'",
+                (str(profile_id),),
+            ).scalar_one()
+            if type(restoring_count) is not int:
+                raise ManagedBackupReconciliationPending("managed_backup_catalog_corrupt")
+            if restoring_count:
+                raise ManagedBackupReconciliationPending("managed_backup_restore_in_progress")
             rows = tx.exec_driver_sql(
-                "SELECT backup_id FROM managed_backups "
-                "WHERE path NOT LIKE 'post-deletion://%' ORDER BY backup_id"
+                "SELECT backup.backup_id FROM managed_backups AS backup "
+                "JOIN managed_backup_profile_index AS profile_index "
+                "ON profile_index.backup_id=backup.backup_id "
+                "WHERE profile_index.profile_id=? "
+                "AND backup.path NOT LIKE 'post-deletion://%' "
+                "ORDER BY backup.backup_id",
+                (str(profile_id),),
             ).fetchall()
             deleted = tuple(
                 _uuid_field(row[0], "managed backup row corrupt") for row in rows if row is not None
             )
+            if not deleted:
+                return BackupReconciliationResult(deleted_backup_ids=())
+            placeholders = ",".join("?" for _ in deleted)
+            delete_ids = tuple(str(backup_id) for backup_id in deleted)
+            tx.exec_driver_sql(
+                f"DELETE FROM managed_backup_profile_index WHERE backup_id IN ({placeholders})",
+                delete_ids,
+            )
             changed = tx.exec_driver_sql(
-                "DELETE FROM managed_backups WHERE path NOT LIKE 'post-deletion://%'"
+                f"DELETE FROM managed_backups WHERE backup_id IN ({placeholders})",
+                delete_ids,
             ).rowcount
             if changed != len(deleted):
                 raise ManagedBackupReconciliationPending("managed_backup_delete_conflict")
@@ -2286,64 +2394,47 @@ class SqlManagedBackupCatalog:
             raise TypeError("managed backup ids must be exact UUIDs")
         factory = self._require_backup_uow_factory()
         backup_id = _post_deletion_backup_id(job_id, profile_id)
-        path = f"post-deletion://profile/{profile_id}/job/{job_id}"
-        now_text = utc_storage(self._clock())
-        manifest = _post_deletion_backup_manifest(job_id, profile_id, backup_id)
-        manifest_json = _backup_manifest_json(manifest)
-        confirmation_label = f"post-deletion-{profile_id.hex[:12]}-{job_id.hex[:12]}"
 
         def create_in_tx(tx: UnitOfWorkProtocol) -> PostDeletionBackup:
             existing = _row_to_dict(
                 tx.exec_driver_sql(
-                    "SELECT backup_id,path,state,integrity_state,manifest_sha256 "
+                    "SELECT backup_id,path,state,integrity_state,manifest_json,"
+                    "manifest_sha256,archive_id,content_indexed_at "
                     "FROM managed_backups WHERE backup_id=?",
                     (str(backup_id),),
                 ).fetchone()
             )
-            if existing is not None:
-                if (
-                    existing["path"] != path
-                    or existing["state"] != "verified"
-                    or existing["integrity_state"] != "verified"
-                    or existing["manifest_sha256"] != manifest.manifest_sha256
-                ):
-                    raise ManagedBackupReconciliationPending("post_deletion_backup_marker_conflict")
-                return PostDeletionBackup(
-                    job_id=job_id,
-                    profile_id=profile_id,
-                    backup_id=backup_id,
-                )
-            household_id = tx.exec_driver_sql(
-                "SELECT household_id FROM subjects WHERE id=?",
-                (str(profile_id),),
-            ).scalar_one_or_none()
-            if household_id is None:
-                raise ManagedBackupReconciliationPending("post_deletion_profile_not_found")
-            tx.exec_driver_sql(
-                "INSERT INTO managed_backups "
-                "(backup_id,household_id,proposal_id,create_idempotency_key,recipient_key_id,"
-                "path,confirmation_label,manifest_json,manifest_sha256,archive_id,state,"
-                "integrity_state,created_at,completed_at,verified_at,restore_run_id,"
-                "restore_started_at,restored_at,last_error) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,NULL,NULL)",
-                (
-                    str(backup_id),
-                    _text_field(household_id, "post deletion profile row corrupt", maximum=36),
-                    str(job_id),
-                    str(backup_id),
-                    "post-deletion-v1",
-                    path,
-                    confirmation_label,
-                    manifest_json,
-                    manifest.manifest_sha256,
-                    manifest.archive_id,
-                    "verified",
-                    "verified",
-                    now_text,
-                    now_text,
-                    now_text,
-                ),
+            if existing is None:
+                raise ManagedBackupReconciliationPending("post_deletion_backup_missing")
+            archive_path = Path(
+                _text_field(existing["path"], "managed backup row corrupt", maximum=4096)
             )
+            if str(archive_path).startswith("post-deletion://"):
+                raise ManagedBackupReconciliationPending("post_deletion_backup_marker_conflict")
+            if (
+                existing["state"] != "verified"
+                or existing["integrity_state"] != "verified"
+                or existing["manifest_json"] is None
+                or existing["manifest_sha256"] is None
+                or existing["archive_id"] is None
+                or existing["content_indexed_at"] is None
+            ):
+                raise ManagedBackupReconciliationPending("post_deletion_backup_not_verified")
+            if (
+                not archive_path.is_absolute()
+                or archive_path.suffix != ".ttbk"
+                or not archive_path.exists()
+            ):
+                raise ManagedBackupReconciliationPending("post_deletion_backup_archive_missing")
+            contains_profile = tx.exec_driver_sql(
+                "SELECT count(*) FROM managed_backup_profile_index "
+                "WHERE backup_id=? AND profile_id=?",
+                (str(backup_id), str(profile_id)),
+            ).scalar_one()
+            if type(contains_profile) is not int:
+                raise ManagedBackupReconciliationPending("managed_backup_catalog_corrupt")
+            if contains_profile:
+                raise ManagedBackupReconciliationPending("post_deletion_profile_still_present")
             return PostDeletionBackup(
                 job_id=job_id,
                 profile_id=profile_id,
@@ -2410,6 +2501,25 @@ class SqlDatabaseMaintenance:
         if not path.is_absolute() or not path.exists():
             raise ManagedBackupReconciliationPending("database_path_unavailable")
         return path
+
+
+class SqlCipherBackupContentIndexer:
+    async def active_profile_ids(self, snapshot: Path, sqlcipher_key: bytes) -> tuple[UUID, ...]:
+        if not isinstance(snapshot, Path):
+            raise TypeError("backup content snapshot must be a pathlib path")
+        if type(sqlcipher_key) is not bytes or len(sqlcipher_key) != 32:
+            raise TypeError("backup content SQLCipher key must be exact bytes")
+        return await asyncio.to_thread(self._active_profile_ids_sync, snapshot, sqlcipher_key)
+
+    def _active_profile_ids_sync(self, snapshot: Path, sqlcipher_key: bytes) -> tuple[UUID, ...]:
+        database = open_sqlcipher(snapshot, sqlcipher_key)
+        try:
+            rows = database.execute(
+                "SELECT id FROM subjects WHERE active=1 AND revoked_at IS NULL ORDER BY id"
+            ).fetchall()
+        finally:
+            database.close()
+        return tuple(_uuid_field(row[0], "backup content index row corrupt") for row in rows)
 
 
 class SqlBackupRestoreSwitcher:
@@ -2487,6 +2597,7 @@ def _fsync_file_and_parent(path: Path) -> None:
 __all__ = [
     "SqlBackupRecipientRepository",
     "SqlBackupRestoreSwitcher",
+    "SqlCipherBackupContentIndexer",
     "SqlDatabaseMaintenance",
     "SqlManagedBackupCatalog",
     "SqlActionResultRepository",

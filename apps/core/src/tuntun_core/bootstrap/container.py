@@ -2005,6 +2005,8 @@ class ProductionContainer:
                 action_results=action_memory.action_results,
                 memory_queries=action_memory.memory_queries,
                 subject_revocations=task1_identity.subject_revocation_cascade,
+                destination_root=configured_state_root / "backups",
+                secret_provider=secrets,
             )
             install_lifecycle_external_action_provider(
                 action_memory.action_provider_registry,

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import fcntl
 import hashlib
 import hmac
 import json
@@ -9,6 +10,7 @@ import os
 import platform
 import re
 import shutil
+import stat
 import subprocess
 import threading
 from collections.abc import Callable, Mapping, Sequence
@@ -17,7 +19,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from sqlalchemy import text
 from tuntun_core.api.auth_dtos import PasskeyAssertionApi
@@ -68,6 +70,17 @@ _RECOVERY_HMAC_SNAPSHOT_LABEL = b"tuntun.restore.webauthn.snapshot.v1:"
 _RECOVERY_JOURNAL_SCHEMA = "tuntun.restore.journal.v2"
 _RECOVERY_JOURNAL_HMAC_LABEL = b"tuntun.restore.journal.v2:"
 _RECOVERY_JOURNAL_SECRET_LABEL = b"tuntun.restore.journal.secret.v2:"
+_RECOVERY_STAGING_INVENTORY_SCHEMA = "tuntun.restore.staging.v1"
+_RECOVERY_STAGING_INVENTORY_HMAC_LABEL = b"tuntun.restore.staging.inventory.v1:"
+_RECOVERY_STAGING_SECRET_LABEL = b"tuntun.restore.staging.secret.v1:"
+_MAX_RECOVERY_JOURNAL_BYTES = 1_048_576
+_MAX_RECOVERY_STAGING_INVENTORY_BYTES = 1_048_576
+_MAX_RECOVERY_FILE_IDENTITY_BYTES = 4_294_967_296
+_MAX_RECOVERY_JOURNAL_SECRETS = 16
+_MAX_RECOVERY_JOURNAL_TEXT_BYTES = 256
+_MAX_RECOVERY_JOURNAL_PATH_BYTES = 4096
+_JOURNAL_HEX32 = re.compile(r"^[0-9a-f]{32}$", flags=re.ASCII)
+_JOURNAL_HEX64 = re.compile(r"^[0-9a-f]{64}$", flags=re.ASCII)
 _RECOVERY_JOURNAL_PHASES = frozenset(
     {
         "prepared",
@@ -77,6 +90,44 @@ _RECOVERY_JOURNAL_PHASES = frozenset(
         "target_secrets_importing",
         "local_backup_slot_generated",
         "secrets_imported",
+    }
+)
+_RECOVERY_JOURNAL_FIELDS = frozenset(
+    {
+        "archive_id",
+        "database_identity",
+        "database_path",
+        "imported_secrets",
+        "journal_hmac_b64",
+        "journal_hmac_key_id",
+        "manifest_sha256",
+        "phase",
+        "restore_id",
+        "schema_version",
+        "staged_secrets",
+        "staging_database",
+        "staging_database_identity",
+    }
+)
+_RECOVERY_JOURNAL_IDENTITY_FIELDS = frozenset(
+    {
+        "bytes",
+        "device",
+        "inode",
+        "mode",
+        "nlink",
+        "sha256",
+        "uid",
+    }
+)
+_RECOVERY_STAGING_INVENTORY_FIELDS = frozenset(
+    {
+        "archive_id",
+        "inventory_hmac_b64",
+        "manifest_sha256",
+        "restore_id",
+        "schema_version",
+        "staged_secrets",
     }
 )
 _PROHIBITED_MATERIAL_TOKENS = (
@@ -222,6 +273,7 @@ class KeychainStagedRestore:
     staged_secrets: tuple[StagedSecret, ...]
     database_snapshot: Path
     secret_provider: SecretProvider
+    staging_inventory_path: Path | None = None
     restore_id: str = field(default_factory=lambda: str(uuid4()))
     restored_passkey_challenge: bytes = field(
         default_factory=lambda: os.urandom(_RECOVERY_WEBAUTHN_CHALLENGE_BYTES)
@@ -349,6 +401,72 @@ class _InProcessRecoveryLease:
             return
         self._released = True
         self._lock.release()
+
+
+class FileRecoveryLock:
+    """Process-wide recovery lock backed by an owner-only lockfile and kernel lock."""
+
+    def __init__(self, path: Path) -> None:
+        if not isinstance(path, Path):
+            raise TypeError("recovery lock path must be a pathlib path")
+        self._path = path
+
+    def acquire(self) -> RecoveryLockLeasePort:
+        ensure_private_directory(self._path.parent)
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = -1
+        try:
+            descriptor = os.open(self._path, flags, 0o600)
+            stat_result = os.fstat(descriptor)
+            _require_owned_regular_stat(
+                stat_result,
+                max_bytes=4096,
+                invalid_code="recovery_lock_invalid",
+                allow_empty=True,
+            )
+            os.fchmod(descriptor, 0o600)
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise PermissionError("recovery_already_running") from error
+            except OSError as error:
+                if getattr(error, "errno", None) in {
+                    getattr(os, "EAGAIN", object()),
+                    getattr(os, "EWOULDBLOCK", object()),
+                }:
+                    raise PermissionError("recovery_already_running") from error
+                raise
+            os.ftruncate(descriptor, 0)
+            _write_all_descriptor(descriptor, f"pid={os.getpid()}\n".encode("ascii"))
+            os.fsync(descriptor)
+            return _FileRecoveryLease(descriptor)
+        except PermissionError:
+            if descriptor >= 0:
+                os.close(descriptor)
+            raise
+        except OSError as error:
+            if descriptor >= 0:
+                os.close(descriptor)
+            raise PermissionError("recovery_lock_invalid") from error
+
+
+class _FileRecoveryLease:
+    def __init__(self, descriptor: int) -> None:
+        self._descriptor = descriptor
+        self._released = False
+
+    def release(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        try:
+            fcntl.flock(self._descriptor, fcntl.LOCK_UN)
+        finally:
+            os.close(self._descriptor)
+
+    def __del__(self) -> None:
+        with suppress(BaseException):
+            self.release()
 
 
 class MacOSEmptyInstallDetector:
@@ -511,15 +629,23 @@ class KeychainRecoveryStager:
         self,
         *,
         secret_provider: SecretProvider,
+        staging_inventory_path: Path | None = None,
     ) -> None:
         self._secrets = secret_provider
+        self._staging_inventory_path = (
+            None if staging_inventory_path is None else Path(staging_inventory_path)
+        )
 
     async def decrypt_private(self, verified: object) -> KeychainStagedRestore:
         if type(verified) is not VerifiedBackup or verified.recovery_key_bundle is None:
             raise PermissionError("recovery_bundle_required")
         bundle = verified.recovery_key_bundle
         stage_id = uuid4().hex
+        restore_id = str(uuid4())
+        restored_passkey_challenge = os.urandom(_RECOVERY_WEBAUTHN_CHALLENGE_BYTES)
         staged: list[StagedSecret] = []
+        staged_values: dict[tuple[str, str], bytes] = {}
+        inventory_key: bytes | None = None
         try:
             for target, value in _restore_targets(bundle):
                 staging = StagedSecret(
@@ -527,6 +653,16 @@ class KeychainRecoveryStager:
                     staging_account=f"{stage_id}.{target[0]}.{target[1]}",
                     target_service=target[0],
                     target_account=target[1],
+                )
+                staged_values[(staging.staging_service, staging.staging_account)] = value
+                if inventory_key is None:
+                    inventory_key = value
+                self._write_staging_inventory(
+                    verified=verified,
+                    restore_id=restore_id,
+                    staged=(*staged, staging),
+                    staged_values=staged_values,
+                    inventory_key=inventory_key,
                 )
                 self._secrets.set(staging.staging_service, staging.staging_account, value)
                 staged.append(staging)
@@ -536,12 +672,94 @@ class KeychainRecoveryStager:
                 staged_secrets=tuple(staged),
                 database_snapshot=verified.path,
                 secret_provider=self._secrets,
+                staging_inventory_path=self._staging_inventory_path,
+                restore_id=restore_id,
+                restored_passkey_challenge=restored_passkey_challenge,
             )
         except BaseException:
             for secret in staged:
                 with suppress(BaseException):
                     self._secrets.delete(secret.staging_service, secret.staging_account)
             raise
+
+    async def rollback_incomplete_stage(self) -> None:
+        if self._staging_inventory_path is None:
+            return
+        inventory = _read_recovery_staging_inventory(self._staging_inventory_path)
+        if inventory is None:
+            return
+        staged = _staging_inventory_secrets(inventory)
+        if not staged:
+            _delete_recovery_staging_inventory(self._staging_inventory_path)
+            return
+        first_secret = staged[0][0]
+        try:
+            inventory_key = _require_secret(
+                self._secrets,
+                first_secret.staging_service,
+                first_secret.staging_account,
+            )
+        except Exception:
+            if any(
+                self._secrets.exists(secret.staging_service, secret.staging_account)
+                for secret, _owner_hmac_b64 in staged
+            ):
+                raise PermissionError("restore_staging_inventory_unverified") from None
+            _delete_recovery_staging_inventory(self._staging_inventory_path)
+            return
+        _verify_recovery_staging_inventory(inventory, inventory_key)
+        for secret, owner_hmac_b64 in staged:
+            if not self._secrets.exists(secret.staging_service, secret.staging_account):
+                continue
+            value = _require_secret(self._secrets, secret.staging_service, secret.staging_account)
+            expected = _staging_secret_owner_hmac(secret, value, inventory_key)
+            if not hmac.compare_digest(owner_hmac_b64, expected):
+                raise PermissionError("restore_staging_inventory_invalid")
+        for secret, _owner_hmac_b64 in staged:
+            self._secrets.delete(secret.staging_service, secret.staging_account)
+        if any(
+            self._secrets.exists(secret.staging_service, secret.staging_account)
+            for secret, _owner_hmac_b64 in staged
+        ):
+            raise PermissionError("restore_staging_cleanup_failed")
+        _delete_recovery_staging_inventory(self._staging_inventory_path)
+
+    def _write_staging_inventory(
+        self,
+        *,
+        verified: VerifiedBackup,
+        restore_id: str,
+        staged: Sequence[StagedSecret],
+        staged_values: Mapping[tuple[str, str], bytes],
+        inventory_key: bytes,
+    ) -> None:
+        if self._staging_inventory_path is None:
+            return
+        if not staged:
+            return
+        ensure_private_directory(self._staging_inventory_path.parent)
+        payload: dict[str, object] = {
+            "archive_id": verified.manifest.archive_id,
+            "manifest_sha256": verified.manifest.manifest_sha256,
+            "restore_id": restore_id,
+            "schema_version": _RECOVERY_STAGING_INVENTORY_SCHEMA,
+            "staged_secrets": [
+                [
+                    secret.staging_service,
+                    secret.staging_account,
+                    secret.target_service,
+                    secret.target_account,
+                    _staging_secret_owner_hmac(
+                        secret,
+                        staged_values[(secret.staging_service, secret.staging_account)],
+                        inventory_key,
+                    ),
+                ]
+                for secret in staged
+            ],
+        }
+        payload["inventory_hmac_b64"] = _staging_inventory_hmac_b64(payload, inventory_key)
+        _write_recovery_staging_inventory(self._staging_inventory_path, payload)
 
 
 class RecoveryIntegrityVerifier:
@@ -695,7 +913,7 @@ class KeychainRestoreSwitcher:
         if type(temp) is not KeychainStagedRestore:
             raise TypeError("keychain staged restore must be exact")
         self._require_no_prohibited_credentials()
-        imported: list[tuple[str, str]] = []
+        imported: list[tuple[str, str, str]] = []
         staging_database: Path | None = None
         try:
             self._write_journal(
@@ -735,8 +953,21 @@ class KeychainRestoreSwitcher:
                     secret.staging_service,
                     secret.staging_account,
                 )
+                planned_import = self._planned_import(
+                    temp,
+                    secret.target_service,
+                    secret.target_account,
+                    value,
+                )
+                self._write_journal(
+                    phase="target_secrets_importing",
+                    temp=temp,
+                    staging_database=staging_database,
+                    imported=(*imported, planned_import),
+                )
                 self._secrets.set(secret.target_service, secret.target_account, value)
-                imported.append((secret.target_service, secret.target_account))
+                self._crash_if("target_secret_written_before_confirm_journal")
+                imported.append(planned_import)
                 self._write_journal(
                     phase="target_secrets_importing",
                     temp=temp,
@@ -748,8 +979,20 @@ class KeychainRestoreSwitcher:
                     self._local_backup_slot_key_source(),
                     "local_backup_slot",
                 )
+                planned_import = self._planned_import(
+                    temp,
+                    *SECRET_IDS["backup"],
+                    local_slot,
+                )
+                self._write_journal(
+                    phase="local_backup_slot_generated",
+                    temp=temp,
+                    staging_database=staging_database,
+                    imported=(*imported, planned_import),
+                )
                 self._secrets.set(*SECRET_IDS["backup"], local_slot)
-                imported.append(SECRET_IDS["backup"])
+                self._crash_if("local_backup_slot_written_before_confirm_journal")
+                imported.append(planned_import)
                 self._write_journal(
                     phase="local_backup_slot_generated",
                     temp=temp,
@@ -877,13 +1120,27 @@ class KeychainRestoreSwitcher:
         ):
             raise PermissionError("restore_imported_prohibited_credentials")
 
+    def _planned_import(
+        self,
+        temp: KeychainStagedRestore,
+        service: str,
+        account: str,
+        value: bytes,
+    ) -> tuple[str, str, str]:
+        _, hmac_key = _restore_webauthn_hmac_material(temp)
+        return (
+            service,
+            account,
+            _journal_secret_owner_hmac(service, account, value, hmac_key),
+        )
+
     def _write_journal(
         self,
         *,
         phase: str,
         temp: KeychainStagedRestore,
         staging_database: Path | None,
-        imported: Sequence[tuple[str, str]],
+        imported: Sequence[tuple[str, str, str]],
     ) -> None:
         _require_text(phase, "owner recovery journal phase")
         if phase not in _RECOVERY_JOURNAL_PHASES:
@@ -895,17 +1152,8 @@ class KeychainRestoreSwitcher:
             "database_path": str(self._database_path),
             "database_identity": _file_identity(self._database_path),
             "imported_secrets": [
-                [
-                    service,
-                    account,
-                    _journal_secret_owner_hmac(
-                        service,
-                        account,
-                        _require_secret(self._secrets, service, account),
-                        hmac_key,
-                    ),
-                ]
-                for service, account in imported
+                [service, account, _journal_hmac_text(owner_hmac_b64)]
+                for service, account, owner_hmac_b64 in imported
             ],
             "journal_hmac_key_id": hmac_key_id,
             "manifest_sha256": temp.verified.manifest.manifest_sha256,
@@ -945,9 +1193,14 @@ class KeychainRestoreSwitcher:
         self._crash_if(phase)
 
     def _read_journal(self) -> Mapping[str, object] | None:
-        try:
-            raw = self._journal_path.read_bytes()
-        except FileNotFoundError:
+        raw = _read_owned_regular_file(
+            self._journal_path,
+            max_bytes=_MAX_RECOVERY_JOURNAL_BYTES,
+            invalid_code="restore_journal_invalid",
+            allow_empty=False,
+            max_links=1,
+        )
+        if raw is None:
             return None
         try:
             parsed = json.loads(raw)
@@ -955,6 +1208,7 @@ class KeychainRestoreSwitcher:
             raise PermissionError("restore_journal_invalid") from error
         if type(parsed) is not dict:
             raise PermissionError("restore_journal_invalid")
+        _validate_recovery_journal_schema(parsed, expected_database_path=self._database_path)
         _verify_journal_hmac(parsed, self._secrets)
         return parsed
 
@@ -1014,6 +1268,8 @@ class RecoveryBootstrap:
         lease: RecoveryLockLeasePort | None = None
         try:
             lease = self._recovery_lock.acquire()
+            await self._switcher.rollback_incomplete_restore()
+            await _rollback_incomplete_stage(self._stager)
             self._install.require_empty()
             await self._requests.require_exact(request)
             verified = self._reader.verify(request.archive, request.recovery_private_key)
@@ -1040,6 +1296,12 @@ class RecoveryBootstrap:
             raise
 
 
+async def _rollback_incomplete_stage(stager: RestoreStagerPort) -> None:
+    rollback = getattr(stager, "rollback_incomplete_stage", None)
+    if callable(rollback):
+        await rollback()
+
+
 class StagedRestore:
     def __init__(
         self,
@@ -1054,9 +1316,12 @@ class StagedRestore:
         self._switcher = switcher
         self._states = states or _NoopOwnerRecoveryStateRecorder()
         self._recovery_lock_lease = recovery_lock_lease
+        self._closed = False
 
     async def activate(self, factor: object) -> RestoreReceipt:
         try:
+            if self._closed:
+                raise PermissionError("restore_stage_closed")
             if not await self._factor_verifier.verify_restored(factor, self._temp):
                 error = PermissionError("restored_owner_factor")
                 await _rollback_preserving(
@@ -1087,8 +1352,33 @@ class StagedRestore:
                 )
                 raise
         finally:
-            if self._recovery_lock_lease is not None:
-                self._recovery_lock_lease.release()
+            _delete_staging_inventory_for_temp(self._temp)
+            self._release_recovery_lock()
+
+    async def abort(self) -> None:
+        try:
+            if self._closed:
+                return
+            await _rollback_preserving(
+                switcher=self._switcher,
+                temp=self._temp,
+                states=self._states,
+                primary=PermissionError("restore_stage_aborted"),
+            )
+        finally:
+            _delete_staging_inventory_for_temp(self._temp)
+            self._release_recovery_lock()
+
+    def _release_recovery_lock(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._recovery_lock_lease is not None:
+            self._recovery_lock_lease.release()
+
+    def __del__(self) -> None:
+        with suppress(BaseException):
+            self._release_recovery_lock()
 
 
 async def _rollback_preserving(
@@ -1663,24 +1953,235 @@ def _pin_code_hmac(value: str, salt: bytes, hmac_key: bytes) -> str:
 
 
 def _file_identity(path: Path) -> dict[str, object] | None:
-    try:
-        stat_result = Path(path).stat()
-    except FileNotFoundError:
+    opened = _open_owned_regular_file(
+        path,
+        max_bytes=_MAX_RECOVERY_FILE_IDENTITY_BYTES,
+        invalid_code="restore_file_invalid",
+        allow_empty=True,
+        max_links=2,
+    )
+    if opened is None:
         return None
+    descriptor, stat_result = opened
+    try:
+        digest = _file_sha256_from_descriptor(
+            descriptor,
+            max_bytes=_MAX_RECOVERY_FILE_IDENTITY_BYTES,
+            invalid_code="restore_file_invalid",
+        )
+        _require_descriptor_still_names_path(
+            descriptor,
+            path,
+            stat_result,
+            invalid_code="restore_file_invalid",
+            max_links=2,
+        )
+    finally:
+        os.close(descriptor)
     return {
         "bytes": stat_result.st_size,
         "device": stat_result.st_dev,
         "inode": stat_result.st_ino,
-        "sha256": _file_sha256(path),
+        "mode": stat.S_IMODE(stat_result.st_mode),
+        "nlink": stat_result.st_nlink,
+        "sha256": digest,
+        "uid": stat_result.st_uid,
     }
 
 
 def _file_sha256(path: Path) -> str:
+    opened = _open_owned_regular_file(
+        path,
+        max_bytes=_MAX_RECOVERY_FILE_IDENTITY_BYTES,
+        invalid_code="restore_file_invalid",
+        allow_empty=True,
+        max_links=2,
+    )
+    if opened is None:
+        raise FileNotFoundError(path)
+    descriptor, initial = opened
+    try:
+        digest = _file_sha256_from_descriptor(
+            descriptor,
+            max_bytes=_MAX_RECOVERY_FILE_IDENTITY_BYTES,
+            invalid_code="restore_file_invalid",
+        )
+        _require_descriptor_still_names_path(
+            descriptor,
+            path,
+            initial,
+            invalid_code="restore_file_invalid",
+            max_links=2,
+        )
+        return digest
+    finally:
+        os.close(descriptor)
+
+
+def _read_owned_regular_file(
+    path: Path,
+    *,
+    max_bytes: int,
+    invalid_code: str,
+    allow_empty: bool,
+    max_links: int,
+) -> bytes | None:
+    opened = _open_owned_regular_file(
+        path,
+        max_bytes=max_bytes,
+        invalid_code=invalid_code,
+        allow_empty=allow_empty,
+        max_links=max_links,
+    )
+    if opened is None:
+        return None
+    descriptor, initial = opened
+    try:
+        raw = _read_descriptor_bytes(
+            descriptor,
+            max_bytes=max_bytes,
+            invalid_code=invalid_code,
+        )
+        if not allow_empty and not raw:
+            raise PermissionError(invalid_code)
+        _require_descriptor_still_names_path(
+            descriptor,
+            path,
+            initial,
+            invalid_code=invalid_code,
+            max_links=max_links,
+        )
+        return raw
+    finally:
+        os.close(descriptor)
+
+
+def _open_owned_regular_file(
+    path: Path,
+    *,
+    max_bytes: int,
+    invalid_code: str,
+    allow_empty: bool,
+    max_links: int,
+) -> tuple[int, os.stat_result] | None:
+    if not isinstance(path, Path) or not path.is_absolute():
+        raise PermissionError(invalid_code)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        descriptor = os.open(path, flags)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise PermissionError(invalid_code) from error
+    try:
+        initial = os.fstat(descriptor)
+        _require_owned_regular_stat(
+            initial,
+            max_bytes=max_bytes,
+            invalid_code=invalid_code,
+            allow_empty=allow_empty,
+            max_links=max_links,
+        )
+        return descriptor, initial
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def _require_owned_regular_stat(
+    stat_result: os.stat_result,
+    *,
+    max_bytes: int,
+    invalid_code: str,
+    allow_empty: bool,
+    max_links: int = 1,
+) -> None:
+    if (
+        not stat.S_ISREG(stat_result.st_mode)
+        or stat_result.st_uid != os.geteuid()
+        or stat.S_IMODE(stat_result.st_mode) & 0o077
+        or stat_result.st_nlink < 1
+        or stat_result.st_nlink > max_links
+        or stat_result.st_size < 0
+        or stat_result.st_size > max_bytes
+        or (not allow_empty and stat_result.st_size == 0)
+    ):
+        raise PermissionError(invalid_code)
+
+
+def _read_descriptor_bytes(
+    descriptor: int,
+    *,
+    max_bytes: int,
+    invalid_code: str,
+) -> bytes:
+    digestible = bytearray()
+    while True:
+        chunk = os.read(descriptor, min(1024 * 1024, max_bytes + 1 - len(digestible)))
+        if not chunk:
+            break
+        digestible.extend(chunk)
+        if len(digestible) > max_bytes:
+            raise PermissionError(invalid_code)
+    return bytes(digestible)
+
+
+def _file_sha256_from_descriptor(
+    descriptor: int,
+    *,
+    max_bytes: int,
+    invalid_code: str,
+) -> str:
     digest = hashlib.sha256()
-    with Path(path).open("rb") as handle:
-        while chunk := handle.read(1024 * 1024):
-            digest.update(chunk)
+    total = 0
+    while True:
+        chunk = os.read(descriptor, min(1024 * 1024, max_bytes + 1 - total))
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise PermissionError(invalid_code)
+        digest.update(chunk)
     return digest.hexdigest()
+
+
+def _require_descriptor_still_names_path(
+    descriptor: int,
+    path: Path,
+    initial: os.stat_result,
+    *,
+    invalid_code: str,
+    max_links: int,
+) -> None:
+    final = os.fstat(descriptor)
+    _require_owned_regular_stat(
+        final,
+        max_bytes=max(initial.st_size, final.st_size),
+        invalid_code=invalid_code,
+        allow_empty=True,
+        max_links=max_links,
+    )
+    try:
+        path_stat = os.stat(path, follow_symlinks=False)
+    except OSError as error:
+        raise PermissionError(invalid_code) from error
+    _require_owned_regular_stat(
+        path_stat,
+        max_bytes=max(initial.st_size, path_stat.st_size),
+        invalid_code=invalid_code,
+        allow_empty=True,
+        max_links=max_links,
+    )
+    stable_fields = ("st_dev", "st_ino", "st_mode", "st_uid", "st_size", "st_nlink")
+    if any(getattr(final, field) != getattr(initial, field) for field in stable_fields):
+        raise PermissionError(invalid_code)
+    if any(getattr(path_stat, field) != getattr(initial, field) for field in stable_fields):
+        raise PermissionError(invalid_code)
 
 
 def _journal_secret_owner_hmac(
@@ -1706,6 +2207,259 @@ def _journal_hmac_b64(payload: Mapping[str, object], key: bytes) -> str:
     raw = json.dumps(unsigned, sort_keys=True, separators=(",", ":")).encode("utf-8")
     digest = hmac.new(key, _RECOVERY_JOURNAL_HMAC_LABEL + raw, hashlib.sha256).digest()
     return base64.b64encode(digest).decode("ascii")
+
+
+def _staging_secret_owner_hmac(
+    secret: StagedSecret,
+    value: bytes,
+    key: bytes,
+) -> str:
+    payload = (
+        _RECOVERY_STAGING_SECRET_LABEL
+        + secret.staging_service.encode("utf-8")
+        + b"\x00"
+        + secret.staging_account.encode("utf-8")
+        + b"\x00"
+        + secret.target_service.encode("utf-8")
+        + b"\x00"
+        + secret.target_account.encode("utf-8")
+        + b"\x00"
+        + hashlib.sha256(value).digest()
+    )
+    return base64.b64encode(hmac.new(key, payload, hashlib.sha256).digest()).decode("ascii")
+
+
+def _staging_inventory_hmac_b64(payload: Mapping[str, object], key: bytes) -> str:
+    unsigned = dict(payload)
+    unsigned.pop("inventory_hmac_b64", None)
+    raw = json.dumps(unsigned, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    digest = hmac.new(
+        key,
+        _RECOVERY_STAGING_INVENTORY_HMAC_LABEL + raw,
+        hashlib.sha256,
+    ).digest()
+    return base64.b64encode(digest).decode("ascii")
+
+
+def _write_recovery_staging_inventory(path: Path, payload: Mapping[str, object]) -> None:
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    if len(raw) > _MAX_RECOVERY_STAGING_INVENTORY_BYTES:
+        raise PermissionError("restore_staging_inventory_invalid")
+    temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+    descriptor = os.open(
+        temporary,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0),
+        0o600,
+    )
+    try:
+        _write_all_descriptor(descriptor, raw)
+        os.fchmod(descriptor, 0o600)
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    os.replace(temporary, path)
+    os.chmod(path, 0o600)
+    _fsync_file_and_parent(path)
+
+
+def _read_recovery_staging_inventory(path: Path) -> Mapping[str, object] | None:
+    raw = _read_owned_regular_file(
+        path,
+        max_bytes=_MAX_RECOVERY_STAGING_INVENTORY_BYTES,
+        invalid_code="restore_staging_inventory_invalid",
+        allow_empty=False,
+        max_links=1,
+    )
+    if raw is None:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as error:
+        raise PermissionError("restore_staging_inventory_invalid") from error
+    if type(parsed) is not dict:
+        raise PermissionError("restore_staging_inventory_invalid")
+    _validate_recovery_staging_inventory_schema(parsed)
+    return parsed
+
+
+def _validate_recovery_staging_inventory_schema(inventory: Mapping[str, object]) -> None:
+    if set(inventory) != _RECOVERY_STAGING_INVENTORY_FIELDS:
+        raise PermissionError("restore_staging_inventory_invalid")
+    if inventory["schema_version"] != _RECOVERY_STAGING_INVENTORY_SCHEMA:
+        raise PermissionError("restore_staging_inventory_invalid")
+    _journal_uuid_text(inventory["restore_id"])
+    _journal_hex_text(inventory["archive_id"], _JOURNAL_HEX32)
+    _journal_hex_text(inventory["manifest_sha256"], _JOURNAL_HEX64)
+    _journal_hmac_text(inventory["inventory_hmac_b64"])
+    _staging_inventory_secrets(inventory)
+
+
+def _verify_recovery_staging_inventory(
+    inventory: Mapping[str, object],
+    key: bytes,
+) -> None:
+    expected = _staging_inventory_hmac_b64(inventory, key)
+    supplied = inventory.get("inventory_hmac_b64")
+    if type(supplied) is not str or not hmac.compare_digest(supplied, expected):
+        raise PermissionError("restore_staging_inventory_invalid")
+
+
+def _staging_inventory_secrets(
+    inventory: Mapping[str, object],
+) -> tuple[tuple[StagedSecret, str], ...]:
+    raw = inventory.get("staged_secrets")
+    if type(raw) is not list or not raw or len(raw) > _MAX_RECOVERY_JOURNAL_SECRETS:
+        raise PermissionError("restore_staging_inventory_invalid")
+    result: list[tuple[StagedSecret, str]] = []
+    for item in raw:
+        if type(item) is not list or len(item) != 5:
+            raise PermissionError("restore_staging_inventory_invalid")
+        result.append(
+            (
+                StagedSecret(
+                    _journal_bounded_text(item[0]),
+                    _journal_bounded_text(item[1]),
+                    _journal_bounded_text(item[2]),
+                    _journal_bounded_text(item[3]),
+                ),
+                _journal_hmac_text(item[4]),
+            )
+        )
+    if len(set((secret.staging_service, secret.staging_account) for secret, _ in result)) != len(
+        result
+    ):
+        raise PermissionError("restore_staging_inventory_invalid")
+    if len(set((secret.target_service, secret.target_account) for secret, _ in result)) != len(
+        result
+    ):
+        raise PermissionError("restore_staging_inventory_invalid")
+    return tuple(result)
+
+
+def _delete_recovery_staging_inventory(path: Path) -> None:
+    with suppress(FileNotFoundError):
+        path.unlink()
+    _fsync_parent(path)
+
+
+def _delete_staging_inventory_for_temp(temp: object) -> None:
+    if type(temp) is not KeychainStagedRestore or temp.staging_inventory_path is None:
+        return
+    _delete_recovery_staging_inventory(temp.staging_inventory_path)
+
+
+def _validate_recovery_journal_schema(
+    journal: Mapping[str, object],
+    *,
+    expected_database_path: Path,
+) -> None:
+    if set(journal) != _RECOVERY_JOURNAL_FIELDS:
+        raise PermissionError("restore_journal_invalid")
+    if journal["schema_version"] != _RECOVERY_JOURNAL_SCHEMA:
+        raise PermissionError("restore_journal_invalid")
+    phase = _journal_phase(journal)
+    _journal_uuid_text(journal["restore_id"])
+    _journal_hex_text(journal["archive_id"], _JOURNAL_HEX32)
+    _journal_hex_text(journal["manifest_sha256"], _JOURNAL_HEX64)
+    _journal_bounded_text(journal["journal_hmac_key_id"])
+    _journal_hmac_text(journal["journal_hmac_b64"])
+    database_path = _journal_path(journal, "database_path")
+    if database_path != expected_database_path:
+        raise PermissionError("restore_journal_invalid")
+    database_identity = _journal_identity(journal["database_identity"], allow_none=True)
+    staging_database = _journal_path(journal, "staging_database")
+    staging_identity = _journal_identity(journal["staging_database_identity"], allow_none=True)
+    if staging_database is None:
+        if phase != "prepared" or staging_identity is not None:
+            raise PermissionError("restore_journal_invalid")
+    else:
+        _require_staging_database_path(staging_database, expected_database_path.parent)
+        if staging_identity is None:
+            raise PermissionError("restore_journal_invalid")
+    if phase in {"prepared", "database_staged", "database_publishing"}:
+        if database_identity is not None:
+            raise PermissionError("restore_journal_invalid")
+    else:
+        if database_identity is None:
+            raise PermissionError("restore_journal_invalid")
+    imported = _journal_imported_secrets(journal)
+    staged = _journal_staged_secrets(journal)
+    if not staged or len(staged) > _MAX_RECOVERY_JOURNAL_SECRETS:
+        raise PermissionError("restore_journal_invalid")
+    if len(imported) > len(staged) + 1:
+        raise PermissionError("restore_journal_invalid")
+    if len(set((secret.staging_service, secret.staging_account) for secret in staged)) != len(
+        staged
+    ):
+        raise PermissionError("restore_journal_invalid")
+    if len(set((secret.target_service, secret.target_account) for secret in staged)) != len(staged):
+        raise PermissionError("restore_journal_invalid")
+    if len(set((service, account) for service, account, _ in imported)) != len(imported):
+        raise PermissionError("restore_journal_invalid")
+
+
+def _journal_uuid_text(value: object) -> str:
+    text_value = _journal_bounded_text(value)
+    try:
+        UUID(text_value)
+    except ValueError as error:
+        raise PermissionError("restore_journal_invalid") from error
+    return text_value
+
+
+def _journal_hex_text(value: object, pattern: re.Pattern[str]) -> str:
+    text_value = _journal_bounded_text(value)
+    if pattern.fullmatch(text_value) is None:
+        raise PermissionError("restore_journal_invalid")
+    return text_value
+
+
+def _journal_bounded_text(
+    value: object,
+    *,
+    maximum: int = _MAX_RECOVERY_JOURNAL_TEXT_BYTES,
+) -> str:
+    if type(value) is not str:
+        raise PermissionError("restore_journal_invalid")
+    try:
+        encoded = value.encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise PermissionError("restore_journal_invalid") from error
+    if not 1 <= len(encoded) <= maximum or "\x00" in value:
+        raise PermissionError("restore_journal_invalid")
+    return value
+
+
+def _journal_hmac_text(value: object) -> str:
+    text_value = _journal_bounded_text(value)
+    try:
+        decoded = base64.b64decode(text_value, validate=True)
+    except (ValueError, binascii.Error) as error:
+        raise PermissionError("restore_journal_invalid") from error
+    if len(decoded) != 32 or base64.b64encode(decoded).decode("ascii") != text_value:
+        raise PermissionError("restore_journal_invalid")
+    return text_value
+
+
+def _journal_identity(value: object, *, allow_none: bool) -> Mapping[str, object] | None:
+    if value is None:
+        if allow_none:
+            return None
+        raise PermissionError("restore_journal_invalid")
+    if type(value) is not dict or set(value) != _RECOVERY_JOURNAL_IDENTITY_FIELDS:
+        raise PermissionError("restore_journal_invalid")
+    for key in ("bytes", "device", "inode", "mode", "nlink", "uid"):
+        item = value[key]
+        if type(item) is not int or item < 0:
+            raise PermissionError("restore_journal_invalid")
+    if value["bytes"] > _MAX_RECOVERY_FILE_IDENTITY_BYTES:
+        raise PermissionError("restore_journal_invalid")
+    if value["mode"] & 0o077:
+        raise PermissionError("restore_journal_invalid")
+    if value["nlink"] < 1 or value["nlink"] > 2:
+        raise PermissionError("restore_journal_invalid")
+    _journal_hex_text(value["sha256"], _JOURNAL_HEX64)
+    return value
 
 
 def _verify_journal_hmac(journal: Mapping[str, object], provider: SecretProvider) -> None:
@@ -1773,22 +2527,44 @@ def _journal_database_owned_for_phase(
     }:
         return _journal_identity_matches(database_path, journal.get("database_identity"))
     if phase == "database_publishing":
-        return _journal_identity_matches(database_path, journal.get("staging_database_identity"))
+        return _journal_database_published_from_staging(database_path, journal)
     return False
 
 
 def _journal_identity_matches(path: Path, expected: object) -> bool:
     if expected is None:
         return False
-    if type(expected) is not dict:
-        raise PermissionError("restore_journal_invalid")
+    expected_identity = _journal_identity(expected, allow_none=False)
+    if expected_identity is None:
+        return False
     current = _file_identity(path)
     if current is None:
         return False
-    required = {"bytes", "device", "inode", "sha256"}
-    if set(expected) != required:
-        raise PermissionError("restore_journal_invalid")
-    return all(current[key] == expected[key] for key in required)
+    return all(current[key] == expected_identity[key] for key in _RECOVERY_JOURNAL_IDENTITY_FIELDS)
+
+
+def _journal_database_published_from_staging(
+    database_path: Path,
+    journal: Mapping[str, object],
+) -> bool:
+    """Recognize the crash window after hardlink publish but before confirmation."""
+    staging_database = _journal_path(journal, "staging_database")
+    if staging_database is None or not staging_database.exists():
+        return False
+    expected = _journal_identity(journal.get("staging_database_identity"), allow_none=False)
+    if expected is None or expected["nlink"] != 1:
+        return False
+    current_database = _file_identity(database_path)
+    current_staging = _file_identity(staging_database)
+    if current_database is None or current_staging is None:
+        return False
+    if current_database["nlink"] != 2 or current_staging["nlink"] != 2:
+        return False
+    expected_fields = _RECOVERY_JOURNAL_IDENTITY_FIELDS - {"nlink"}
+    return all(
+        current_database[key] == expected[key] and current_staging[key] == expected[key]
+        for key in expected_fields
+    )
 
 
 def _require_staging_database_path(path: Path, database_parent: Path) -> None:
@@ -1807,16 +2583,15 @@ def _journal_imported_secrets(
     if type(raw) is not list:
         raise PermissionError("restore_journal_invalid")
     result: list[tuple[str, str, str]] = []
+    if len(raw) > _MAX_RECOVERY_JOURNAL_SECRETS + 1:
+        raise PermissionError("restore_journal_invalid")
     for item in raw:
-        if (
-            type(item) is not list
-            or len(item) != 3
-            or type(item[0]) is not str
-            or type(item[1]) is not str
-            or type(item[2]) is not str
-        ):
+        if type(item) is not list or len(item) != 3:
             raise PermissionError("restore_journal_invalid")
-        result.append((item[0], item[1], item[2]))
+        service = _journal_bounded_text(item[0])
+        account = _journal_bounded_text(item[1])
+        owner_hmac = _journal_hmac_text(item[2])
+        result.append((service, account, owner_hmac))
     return tuple(result)
 
 
@@ -1824,15 +2599,20 @@ def _journal_staged_secrets(journal: Mapping[str, object]) -> tuple[StagedSecret
     raw = journal.get("staged_secrets")
     if type(raw) is not list:
         raise PermissionError("restore_journal_invalid")
+    if not raw or len(raw) > _MAX_RECOVERY_JOURNAL_SECRETS:
+        raise PermissionError("restore_journal_invalid")
     result: list[StagedSecret] = []
     for item in raw:
-        if (
-            type(item) is not list
-            or len(item) != 4
-            or any(type(value) is not str for value in item)
-        ):
+        if type(item) is not list or len(item) != 4:
             raise PermissionError("restore_journal_invalid")
-        result.append(StagedSecret(item[0], item[1], item[2], item[3]))
+        result.append(
+            StagedSecret(
+                _journal_bounded_text(item[0]),
+                _journal_bounded_text(item[1]),
+                _journal_bounded_text(item[2]),
+                _journal_bounded_text(item[3]),
+            )
+        )
     return tuple(result)
 
 
@@ -1840,9 +2620,10 @@ def _journal_path(journal: Mapping[str, object], key: str) -> Path | None:
     value = journal.get(key)
     if value is None:
         return None
-    if type(value) is not str or not value:
+    path = Path(_journal_bounded_text(value, maximum=_MAX_RECOVERY_JOURNAL_PATH_BYTES))
+    if not path.is_absolute():
         raise PermissionError("restore_journal_invalid")
-    return Path(value)
+    return path
 
 
 def _fsync_file_and_parent(path: Path) -> None:
@@ -1957,6 +2738,7 @@ __all__ = [
     "BackupArchiveLabelVerifier",
     "BackupArchiveRecoveryReader",
     "EmptyInstallPort",
+    "FileRecoveryLock",
     "FileOwnerRecoveryStateRepository",
     "InMemoryOwnerRecoveryStateRepository",
     "KeychainRecoveryStager",

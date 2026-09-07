@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
-from uuid import UUID, uuid4
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from tuntun_contracts.actions import ActionBinding
 from tuntun_contracts.policy import AuthContext
@@ -13,6 +13,10 @@ from tuntun_core.services.actions.parameter_binding import (
 )
 
 DeletionJobState = Literal["open", "backup_reconciliation_pending", "complete"]
+_POST_DELETION_BACKUP_NAMESPACE = uuid5(
+    NAMESPACE_URL,
+    "https://tuntun.local/profile-deletion/post-backup/v1",
+)
 
 
 class ManagedBackupReconciliationPending(RuntimeError):
@@ -112,6 +116,16 @@ class ManagedBackupCatalogPort(Protocol):
     ) -> PostDeletionBackup: ...
 
 
+class PostDeletionBackupCreatorPort(Protocol):
+    async def create_verified_post_deletion_backup(
+        self,
+        *,
+        job_id: UUID,
+        profile_id: UUID,
+        household_id: UUID,
+    ) -> PostDeletionBackup: ...
+
+
 class DatabaseMaintenancePort(Protocol):
     async def checkpoint_truncate_wal(self) -> None: ...
 
@@ -161,6 +175,7 @@ class ProfileDeletionService:
         database: DatabaseMaintenancePort,
         binding_verifier: ActionBindingVerifier,
         parameter_verifier: ActionParameterBindingVerifier | None = None,
+        post_deletion_backups: PostDeletionBackupCreatorPort | None = None,
     ) -> None:
         self._sessions = sessions
         self._profile_data = profile_data
@@ -169,6 +184,7 @@ class ProfileDeletionService:
         self._database = database
         self._binding_verifier = binding_verifier
         self._parameter_verifier = parameter_verifier
+        self._post_deletion_backups = post_deletion_backups
 
     async def delete(
         self,
@@ -210,6 +226,12 @@ class ProfileDeletionService:
                 "managed_backup_reconciliation_pending"
             ) from error
         await self._database.checkpoint_truncate_wal()
+        if self._post_deletion_backups is not None:
+            await self._post_deletion_backups.create_verified_post_deletion_backup(
+                job_id=job.job_id,
+                profile_id=command.profile_id,
+                household_id=command.household_id,
+            )
         post_deletion = await self._backups.create_verified_post_deletion_once(
             job.job_id,
             command.profile_id,
@@ -297,14 +319,22 @@ def _complete_outcome(job: ProfileDeletionJob) -> ProfileDeletionOutcome:
     )
 
 
+def post_deletion_backup_id(job_id: UUID, profile_id: UUID) -> UUID:
+    if type(job_id) is not UUID or type(profile_id) is not UUID:
+        raise TypeError("post deletion backup ids must be exact UUIDs")
+    return uuid5(_POST_DELETION_BACKUP_NAMESPACE, f"{job_id}:{profile_id}")
+
+
 __all__ = [
     "BackupReconciliationResult",
     "ManagedBackupCatalog",
     "ManagedBackupReconciliationPending",
     "PostDeletionBackup",
+    "PostDeletionBackupCreatorPort",
     "ProfileDeletionCommand",
     "ProfileDeletionJob",
     "ProfileDeletionOutcome",
     "ProfileDeletionService",
+    "post_deletion_backup_id",
     "profile_delete_parameters",
 ]

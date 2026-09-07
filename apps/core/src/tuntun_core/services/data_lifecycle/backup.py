@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import os
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from inspect import isawaitable
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Literal, Protocol, cast
 from uuid import UUID
 
 from cryptography.hazmat.primitives import serialization
@@ -18,6 +22,7 @@ from tuntun_contracts.actions import (
     BackupActionDraft,
     ValidatedActionProposal,
 )
+from tuntun_contracts.base import Commitment
 from tuntun_contracts.policy import AssuranceLevel, AuthContext
 from tuntun_core.config.secure_paths import ensure_private_directory
 from tuntun_core.services.actions.parameter_binding import (
@@ -43,6 +48,11 @@ from .backup_format import (
     BackupWriter,
     RecoveryKeyBundle,
     VerifiedBackup,
+)
+from .deletion import (
+    ManagedBackupReconciliationPending,
+    PostDeletionBackup,
+    post_deletion_backup_id,
 )
 
 BackupLifecycleState = Literal[
@@ -261,6 +271,7 @@ class BackupCatalogPort(Protocol):
         manifest: BackupManifest,
         path: Path,
         confirmation_label: str,
+        content_profile_ids: Sequence[UUID] | None = None,
     ) -> ManagedBackup: ...
 
     async def mark_failed(
@@ -291,6 +302,12 @@ class BackupSwitcherPort(Protocol):
     async def atomic_restore(
         self, backup_id: UUID, verified: VerifiedBackup
     ) -> BackupRestoreReceipt: ...
+
+
+class BackupContentIndexerPort(Protocol):
+    async def active_profile_ids(
+        self, snapshot: Path, sqlcipher_key: bytes
+    ) -> tuple[UUID, ...]: ...
 
 
 class BackupOperationsPort(Protocol):
@@ -357,7 +374,9 @@ class InMemoryManagedBackupCatalog:
         manifest: BackupManifest,
         path: Path,
         confirmation_label: str,
+        content_profile_ids: Sequence[UUID] | None = None,
     ) -> ManagedBackup:
+        del content_profile_ids
         now = self._clock()
         record = ManagedBackup(
             backup_id=command.backup_id,
@@ -566,6 +585,7 @@ class BackupService:
         binding_verifier: ActionBindingVerifier,
         parameter_verifier: ActionParameterBindingVerifier | None = None,
         switcher: BackupSwitcherPort | None = None,
+        content_indexer: BackupContentIndexerPort | None = None,
         quarantine_dir: Path | None = None,
         recovery_private_key_source: Callable[[], x25519.X25519PrivateKey] | None = None,
         writer_factory: Callable[[Path], BackupWriter] | None = None,
@@ -587,6 +607,7 @@ class BackupService:
         self._binding_verifier = binding_verifier
         self._parameter_verifier = parameter_verifier
         self._switcher = switcher
+        self._content_indexer = content_indexer
         self._quarantine_dir = (
             Path(".tuntun-restore-quarantine") if quarantine_dir is None else quarantine_dir
         )
@@ -666,6 +687,7 @@ class BackupService:
             key_bundle = (
                 await self._keys.required_recovery_bundle_without_provider_tls_passkey_private()
             )
+            content_profile_ids = await self._content_profile_ids(snapshot, key_bundle)
             recipients = await self._active_recipients(command.recipient_key_id)
             manifest = self._writer_factory(command.destination).write(
                 snapshot,
@@ -677,6 +699,7 @@ class BackupService:
                 manifest=manifest,
                 path=command.destination,
                 confirmation_label=_confirmation_label(command.backup_id, manifest),
+                content_profile_ids=content_profile_ids,
             )
         except BaseException as error:
             await self._catalog.mark_failed(command.backup_id, type(error).__name__)
@@ -786,6 +809,21 @@ class BackupService:
             raise TypeError("backup debug secret storage must be bytes")
         return value
 
+    async def _content_profile_ids(
+        self,
+        snapshot: Path,
+        key_bundle: BackupKeyBundle,
+    ) -> tuple[UUID, ...] | None:
+        if self._content_indexer is None:
+            return None
+        recovery_bundle = key_bundle.recovery_bundle
+        if recovery_bundle is None:
+            return ()
+        return await self._content_indexer.active_profile_ids(
+            snapshot,
+            recovery_bundle.sqlcipher_db_key.root_key,
+        )
+
     async def _active_recipients(
         self, required_recipient_key_id: str
     ) -> tuple[BackupRecipient, ...]:
@@ -857,6 +895,139 @@ class BackupService:
                 actor_id=auth.subject_id,
                 parameters=parameters,
             )
+
+
+class PostDeletionBackupArchiveCreator:
+    def __init__(
+        self,
+        *,
+        database: BackupDatabasePort,
+        keys: BackupKeyProviderPort,
+        catalog: BackupCatalogPort,
+        destination_resolver: Callable[[UUID], Path],
+        content_indexer: BackupContentIndexerPort,
+        quarantine_dir: Path,
+        writer_factory: Callable[[Path], BackupWriter] | None = None,
+        reader_factory: Callable[[Path], BackupReader] | None = None,
+    ) -> None:
+        if not callable(destination_resolver):
+            raise TypeError("post deletion backup destination resolver must be callable")
+        self._database = database
+        self._keys = keys
+        self._catalog = catalog
+        self._destination_resolver = destination_resolver
+        self._content_indexer = content_indexer
+        self._quarantine_dir = Path(quarantine_dir)
+        self._writer_factory = BackupWriter if writer_factory is None else writer_factory
+        self._reader_factory = BackupReader if reader_factory is None else reader_factory
+
+    async def create_verified_post_deletion_backup(
+        self,
+        *,
+        job_id: UUID,
+        profile_id: UUID,
+        household_id: UUID,
+    ) -> PostDeletionBackup:
+        if (
+            type(job_id) is not UUID
+            or type(profile_id) is not UUID
+            or type(household_id) is not UUID
+        ):
+            raise TypeError("post deletion backup ids must be exact UUIDs")
+        backup_id = post_deletion_backup_id(job_id, profile_id)
+        destination = self._destination_resolver(backup_id)
+        if not isinstance(destination, Path) or not destination.is_absolute():
+            raise TypeError("post deletion backup destination must be absolute Path")
+        command = _post_deletion_backup_create_command(
+            household_id=household_id,
+            job_id=job_id,
+            profile_id=profile_id,
+            backup_id=backup_id,
+            destination=destination,
+        )
+        existing = await self._catalog.begin_create(command)
+        if existing is None:
+            existing = await self._create_or_adopt_archive(
+                command,
+                profile_id=profile_id,
+            )
+        verified, content_profile_ids = await self._verify_archive_content(existing, backup_id)
+        if verified.manifest.manifest_sha256 != existing.manifest_sha256:
+            raise ManagedBackupReconciliationPending("post_deletion_backup_manifest_mismatch")
+        if profile_id in set(content_profile_ids):
+            raise ManagedBackupReconciliationPending("post_deletion_profile_still_present")
+        if existing.state != "verified" or existing.integrity_state != "verified":
+            existing = await self._catalog.mark_verified(
+                backup_id,
+                manifest_sha256=verified.manifest.manifest_sha256,
+            )
+        if existing.backup_id != backup_id:
+            raise ManagedBackupReconciliationPending("post_deletion_backup_id_mismatch")
+        return PostDeletionBackup(job_id=job_id, profile_id=profile_id, backup_id=backup_id)
+
+    async def _create_or_adopt_archive(
+        self,
+        command: BackupCreateCommand,
+        *,
+        profile_id: UUID,
+    ) -> ManagedBackup:
+        ensure_private_directory(command.destination.parent)
+        key_bundle = (
+            await self._keys.required_recovery_bundle_without_provider_tls_passkey_private()
+        )
+        identity = await self._keys.local_identity()
+        db_key = _post_deletion_sqlcipher_key(key_bundle)
+        if command.destination.exists():
+            quarantine_dir = self._quarantine_dir / command.backup_id.hex
+            ensure_private_directory(quarantine_dir)
+            verified = self._reader_factory(quarantine_dir).verify(command.destination, identity)
+            content_profile_ids = await self._content_indexer.active_profile_ids(
+                verified.path,
+                db_key,
+            )
+            manifest = verified.manifest
+        else:
+            snapshot = await self._database.verified_online_backup_after_checkpoint()
+            content_profile_ids = await self._content_indexer.active_profile_ids(snapshot, db_key)
+            if profile_id in set(content_profile_ids):
+                raise ManagedBackupReconciliationPending("post_deletion_profile_still_present")
+            manifest = self._writer_factory(command.destination).write(
+                snapshot,
+                (BackupRecipient.local_slot(_LOCAL_SLOT_RECIPIENT_ID, _LOCAL_SLOT_KEY_ID),),
+                key_bundle,
+            )
+            quarantine_dir = self._quarantine_dir / command.backup_id.hex
+            ensure_private_directory(quarantine_dir)
+            verified = self._reader_factory(quarantine_dir).verify(command.destination, identity)
+            if verified.manifest.manifest_sha256 != manifest.manifest_sha256:
+                raise ManagedBackupReconciliationPending("post_deletion_backup_manifest_mismatch")
+        if profile_id in set(content_profile_ids):
+            raise ManagedBackupReconciliationPending("post_deletion_profile_still_present")
+        return await self._catalog.complete_create(
+            command,
+            manifest=manifest,
+            path=command.destination,
+            confirmation_label=f"post-deletion-{profile_id.hex[:12]}-{command.backup_id.hex[:12]}",
+            content_profile_ids=content_profile_ids,
+        )
+
+    async def _verify_archive_content(
+        self,
+        backup: ManagedBackup,
+        backup_id: UUID,
+    ) -> tuple[VerifiedBackup, tuple[UUID, ...]]:
+        key_bundle = (
+            await self._keys.required_recovery_bundle_without_provider_tls_passkey_private()
+        )
+        identity = await self._keys.local_identity()
+        quarantine_dir = self._quarantine_dir / f"{backup_id.hex}-verify"
+        ensure_private_directory(quarantine_dir)
+        verified = self._reader_factory(quarantine_dir).verify(backup.path, identity)
+        content_profile_ids = await self._content_indexer.active_profile_ids(
+            verified.path,
+            _post_deletion_sqlcipher_key(key_bundle),
+        )
+        return verified, content_profile_ids
 
 
 class BackupLifecycleActionCommandMapper:
@@ -942,6 +1113,7 @@ class BackupExternalActionProvider:
         command_mapper: BackupLifecycleActionCommandMapper,
         receipts: ActionReceiptFactoryPort,
         presence_receipt_source: Callable[[ValidatedActionProposal, AuthContext], object]
+        | Callable[[ValidatedActionProposal, AuthContext], Awaitable[object]]
         | None = None,
     ) -> None:
         if type(command_mapper) is not BackupLifecycleActionCommandMapper:
@@ -969,6 +1141,8 @@ class BackupExternalActionProvider:
         command = self._command_mapper.backup(draft, closed.binding)
         if type(command) is BackupRecoveryRecipientCommand:
             presence = self._presence_receipt_source(closed, auth)
+            if isawaitable(presence):
+                presence = await cast(Awaitable[object], presence)
             await self._backups.create_recovery_recipient(command, auth, presence)
         elif type(command) is BackupCreateCommand:
             await self._backups.create(command, auth)
@@ -1226,6 +1400,55 @@ def _confirmation_label(backup_id: UUID, manifest: BackupManifest) -> str:
     return f"backup-{backup_id.hex[:12]}-{manifest.archive_id[:12]}-{manifest.manifest_sha256[:12]}"
 
 
+def _post_deletion_backup_create_command(
+    *,
+    household_id: UUID,
+    job_id: UUID,
+    profile_id: UUID,
+    backup_id: UUID,
+    destination: Path,
+) -> BackupCreateCommand:
+    binding = ActionBinding(
+        household_id=household_id,
+        proposal_id=job_id,
+        turn_id=job_id,
+        idempotency_key=backup_id,
+        action_name="backup.post_deletion.create",
+        resource_type="backup",
+        resource_id=backup_id,
+        parameter_commitment=_post_deletion_commitment(job_id, profile_id, backup_id),
+        policy_version="phase1-internal-v1",
+        session_id=job_id,
+        subject_id=profile_id,
+    )
+    return BackupCreateCommand(
+        household_id=household_id,
+        proposal_id=job_id,
+        idempotency_key=backup_id,
+        backup_id=backup_id,
+        recipient_key_id=_LOCAL_SLOT_KEY_ID,
+        destination=destination,
+        binding=binding,
+    )
+
+
+def _post_deletion_commitment(job_id: UUID, profile_id: UUID, backup_id: UUID) -> Commitment:
+    payload = f"post-deletion-backup:{job_id}:{profile_id}:{backup_id}".encode("ascii")
+    key = hashlib.sha256(b"tuntun.post-deletion-backup.internal-binding.v1").digest()
+    return Commitment(
+        algorithm="HMAC-SHA-256",
+        key_id="post-deletion-backup-internal-v1",
+        value_b64=base64.b64encode(hmac.new(key, payload, hashlib.sha256).digest()).decode("ascii"),
+    )
+
+
+def _post_deletion_sqlcipher_key(key_bundle: BackupKeyBundle) -> bytes:
+    recovery_bundle = key_bundle.recovery_bundle
+    if recovery_bundle is None:
+        raise ManagedBackupReconciliationPending("post_deletion_backup_key_unavailable")
+    return recovery_bundle.sqlcipher_db_key.root_key
+
+
 def _command_binding(command: object) -> ActionBinding:
     binding = getattr(command, "binding", None)
     if type(binding) is not ActionBinding:
@@ -1262,6 +1485,7 @@ def _utc_now() -> datetime:
 
 __all__ = [
     "BackupCatalogPort",
+    "BackupContentIndexerPort",
     "BackupCreateCommand",
     "BackupDatabasePort",
     "BackupExternalActionProvider",
@@ -1284,6 +1508,7 @@ __all__ = [
     "LocalPresenceVerifierPort",
     "ManagedBackup",
     "OneTimePrivateRecoveryKeyView",
+    "PostDeletionBackupArchiveCreator",
     "SecretProviderBackupKeyProvider",
     "age_public_key_to_recipient",
     "age_secret_key_from_private_bytes",

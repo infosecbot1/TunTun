@@ -6,10 +6,11 @@ import dataclasses
 import json
 import os
 import re
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, Protocol
+from typing import TYPE_CHECKING, Annotated, Any, Protocol, cast
 from uuid import UUID
 
 import typer
@@ -36,6 +37,17 @@ class BackupCliRuntime(Protocol):
     def restore(self, payload: dict[str, object]) -> object: ...
 
     def recovery_key_create(self, payload: dict[str, object]) -> object: ...
+
+
+class _FunctionClock:
+    def __init__(self, now: Callable[[], datetime]) -> None:
+        self._now = now
+
+    def now(self) -> datetime:
+        return self._now()
+
+    def monotonic(self) -> float:
+        return time.monotonic()
 
 
 @backup_app.command("create")
@@ -147,6 +159,7 @@ def build_backup_cli_runtime() -> BackupCliRuntime:
     from tuntun_core.adapters.sqlcipher.data_lifecycle import (
         SqlBackupRecipientRepository,
         SqlBackupRestoreSwitcher,
+        SqlCipherBackupContentIndexer,
         SqlDatabaseMaintenance,
         SqlManagedBackupCatalog,
     )
@@ -155,12 +168,19 @@ def build_backup_cli_runtime() -> BackupCliRuntime:
         ActionBindingVerifier,
         ActionParameterBindingVerifier,
     )
+    from tuntun_core.services.audit.ledger import AsyncAuditLedger, AuditLedger
+    from tuntun_core.services.auth.local_presence import (
+        LocalPresenceKeychainAuthority,
+        LocalPresenceService,
+        MacOSLocalConsoleInspector,
+    )
     from tuntun_core.services.data_lifecycle.backup import (
         BackupLocalPresenceVerifier,
         BackupService,
         SecretProviderBackupKeyProvider,
     )
     from tuntun_core.services.identity.runtime import SecretProviderTask1IdentityKeyProvider
+    from tuntun_core.services.transactions.identity_uow import IdentityUnitOfWorkFactory
 
     paths = ApplicationPaths.create(
         Path(os.environ[_STATE_ROOT_ENV]) if _STATE_ROOT_ENV in os.environ else None
@@ -170,22 +190,44 @@ def build_backup_cli_runtime() -> BackupCliRuntime:
     engine = create_sqlcipher_engine(paths.data / _DATABASE_NAME, database_key)
     factory = AsyncUnitOfWorkFactory(engine)
     task1_keys = SecretProviderTask1IdentityKeyProvider(secrets).current_keys()
+    clock = _FunctionClock(_utc_now)
+    audit = AsyncAuditLedger(
+        AuditLedger(task1_keys.audit_chain.key_id, task1_keys.audit_chain.root_key, clock)
+    )
+    local_presence = LocalPresenceService(
+        cast(IdentityUnitOfWorkFactory, factory),
+        clock,
+        LocalPresenceKeychainAuthority(
+            task1_keys.receipt.root_key,
+            key_id=task1_keys.receipt.key_id,
+        ),
+        audit,
+        audit_root=task1_keys.audit_payload.root_key,
+        audit_key_id=task1_keys.audit_payload.key_id,
+    )
     catalog = SqlManagedBackupCatalog(factory, clock=_utc_now)
     service = BackupService(
         database=SqlDatabaseMaintenance(factory, snapshot_root=paths.backups / ".online-snapshots"),
         keys=SecretProviderBackupKeyProvider(secrets, task1_keys),
         recipients=SqlBackupRecipientRepository(factory, clock=_utc_now),
         catalog=catalog,
-        presence=BackupLocalPresenceVerifier(clock=_utc_now),
+        presence=BackupLocalPresenceVerifier(local_presence=local_presence, clock=_utc_now),
         binding_verifier=ActionBindingVerifier(),
         parameter_verifier=ActionParameterBindingVerifier(
             task1_keys.action_parameters.root_key,
             key_id=task1_keys.action_parameters.key_id,
         ),
         switcher=SqlBackupRestoreSwitcher(factory, database_path=paths.data / _DATABASE_NAME),
+        content_indexer=SqlCipherBackupContentIndexer(),
         quarantine_dir=paths.backups / ".restore-quarantine",
     )
-    return _ProductionBackupCliRuntime(catalog=catalog, service=service, secrets=secrets)
+    return _ProductionBackupCliRuntime(
+        catalog=catalog,
+        service=service,
+        secrets=secrets,
+        local_presence=local_presence,
+        local_console=MacOSLocalConsoleInspector(),
+    )
 
 
 class _ProductionBackupCliRuntime:
@@ -195,10 +237,14 @@ class _ProductionBackupCliRuntime:
         catalog: Any,
         service: Any,
         secrets: Any,
+        local_presence: Any | None = None,
+        local_console: Any | None = None,
     ) -> None:
         self._catalog = catalog
         self._service = service
         self._secrets = secrets
+        self._local_presence = local_presence
+        self._local_console = local_console
 
     def create(self, payload: dict[str, object]) -> object:
         from tuntun_core.services.data_lifecycle.backup import BackupCreateCommand
@@ -255,9 +301,29 @@ class _ProductionBackupCliRuntime:
         return asyncio.run(self._service.restore(command, auth))
 
     def recovery_key_create(self, payload: dict[str, object]) -> object:
-        _payload_text(payload, "recipient_key_id")
-        _auth_context()
-        raise PermissionError("backup_owner_presence_receipt_unavailable")
+        from tuntun_core.services.data_lifecycle.backup import BackupRecoveryRecipientCommand
+
+        recipient_key_id = _payload_text(payload, "recipient_key_id")
+        auth = _auth_context()
+        if self._local_presence is None or self._local_console is None:
+            raise PermissionError("backup_owner_presence_receipt_unavailable")
+        command = BackupRecoveryRecipientCommand(
+            household_id=auth.binding.household_id,
+            proposal_id=auth.binding.proposal_id,
+            idempotency_key=auth.binding.idempotency_key,
+            recipient_key_id=recipient_key_id,
+            binding=auth.binding,
+        )
+        return asyncio.run(self._create_recovery_key(command, auth))
+
+    async def _create_recovery_key(self, command: object, auth: AuthContext) -> object:
+        local_console = self._local_console
+        local_presence = self._local_presence
+        if local_console is None or local_presence is None:
+            raise PermissionError("backup_owner_presence_receipt_unavailable")
+        console = local_console.observe()
+        presence = await local_presence.issue(console, auth.binding)
+        return await self._service.create_recovery_recipient(command, auth, presence)
 
 
 def _safe_backup_path(path: Path) -> Path:

@@ -8,6 +8,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from tuntun_core.cli.commands import doctor, recovery as recovery_commands
 from tuntun_core.cli.main import app
+from tuntun_core.services.data_lifecycle import recovery as recovery_service
 from typer.testing import CliRunner
 
 
@@ -277,6 +278,40 @@ def test_recovery_secret_descriptor_marks_original_fd_close_on_exec() -> None:
         assert os.get_inheritable(fd) is False
     finally:
         os.close(fd)
+
+
+def test_production_recovery_cli_runtime_injects_process_file_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, object] = {}
+
+    class FakeSecrets:
+        pass
+
+    class FakeBootstrap:
+        def __init__(self, **kwargs: object) -> None:
+            captured.update(kwargs)
+
+        async def stage(self, request: object) -> object:
+            return request
+
+    from tuntun_core.adapters.keychain import macos as macos_keychain
+
+    monkeypatch.setenv(recovery_commands._STATE_ROOT_ENV, str(tmp_path))
+    monkeypatch.setattr(macos_keychain, "MacOSKeychainSecretProvider", FakeSecrets)
+    monkeypatch.setattr(recovery_service, "RecoveryBootstrap", FakeBootstrap)
+
+    recovery_commands.build_recovery_cli_runtime()
+
+    lock = captured.get("recovery_lock")
+    assert type(lock) is recovery_service.FileRecoveryLock
+    lease = lock.acquire()
+    try:
+        with pytest.raises(PermissionError, match="recovery_already_running"):
+            recovery_service.FileRecoveryLock(tmp_path / "data" / "owner-recovery.lock").acquire()
+    finally:
+        lease.release()
 
 
 def test_recovery_cli_never_leaves_a_non_dry_restore_staged_without_a_factor(

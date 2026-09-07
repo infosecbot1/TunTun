@@ -96,6 +96,7 @@ LOCAL_PRESENCE_TABLES = {
 }
 BACKUP_TABLES = {
     "managed_backups",
+    "managed_backup_profile_index",
     "backup_recovery_recipients",
 }
 EXPECTED_HEAD_TABLES = (
@@ -112,7 +113,7 @@ EXPECTED_HEAD_TABLES = (
 MAX_QUOTE_MICROS_SGD = 1_000_000_000_000
 
 assert len(EXPECTED_TABLES) == 17
-assert len(EXPECTED_HEAD_TABLES) == 52
+assert len(EXPECTED_HEAD_TABLES) == 53
 
 PRIVACY_ACK_NAMES = {
     "reachy",
@@ -208,10 +209,17 @@ MANAGED_BACKUP_COLUMNS = {
     "created_at",
     "completed_at",
     "verified_at",
+    "content_indexed_at",
     "restore_run_id",
     "restore_started_at",
     "restored_at",
     "last_error",
+}
+MANAGED_BACKUP_PROFILE_INDEX_COLUMNS = {
+    "backup_id",
+    "profile_id",
+    "evidence_sha256",
+    "indexed_at",
 }
 BACKUP_RECOVERY_RECIPIENT_COLUMNS = {
     "recipient_key_id",
@@ -1732,18 +1740,36 @@ def test_0012_adds_durable_managed_backup_state_without_open_restore_journal_tab
     try:
         assert _non_sqlite_tables(db) >= BACKUP_TABLES
         assert set(_table_columns(db, "managed_backups")) == MANAGED_BACKUP_COLUMNS
+        assert set(_table_columns(db, "managed_backup_profile_index")) == (
+            MANAGED_BACKUP_PROFILE_INDEX_COLUMNS
+        )
         assert set(_table_columns(db, "backup_recovery_recipients")) == (
             BACKUP_RECOVERY_RECIPIENT_COLUMNS
         )
         assert "backup_restore_journals" not in _non_sqlite_tables(db)
         assert _primary_key_columns(db, "managed_backups") == ("backup_id",)
+        assert _primary_key_columns(db, "managed_backup_profile_index") == (
+            "backup_id",
+            "profile_id",
+        )
         assert _primary_key_columns(db, "backup_recovery_recipients") == ("recipient_key_id",)
+        assert _foreign_key_edges(db, "managed_backup_profile_index") == {
+            ("backup_id", "managed_backups", "backup_id", "CASCADE")
+        }
         assert _unique_column_sets(db, "managed_backups") == {
             ("backup_id",),
             ("create_idempotency_key",),
         }
         assert "ix_managed_backups_state" in _index_names(db, "managed_backups")
         assert _index_columns(db, "ix_managed_backups_state") == ("state", "created_at")
+        assert "ix_managed_backup_profile_index_profile" in _index_names(
+            db,
+            "managed_backup_profile_index",
+        )
+        assert _index_columns(db, "ix_managed_backup_profile_index_profile") == (
+            "profile_id",
+            "backup_id",
+        )
         managed_schema = _table_schema(db, "managed_backups")
         for expected in (
             "state IN ('creating','available','verified','restore_running','restored','failed')",

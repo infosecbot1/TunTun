@@ -51,6 +51,7 @@ from tuntun_core.services.actions.evidence import ActionSourceEvidenceService
 from tuntun_core.services.actions.provider_registry import ActionProviderRegistry
 from tuntun_core.services.actions.providers.timer import TimerLocalActionProvider
 from tuntun_core.services.auth.local import ActionAuthoritySubjectRevocationHandler
+from tuntun_core.services.auth.local_presence import LocalPresenceService
 from tuntun_core.services.budget.catalog import FxRecord, PriceCatalog, PriceRecord
 from tuntun_core.services.budget.evidence import BudgetEvidenceService
 from tuntun_core.services.data_lifecycle.backup import BackupExternalActionProvider, BackupService
@@ -734,13 +735,38 @@ async def test_production_container_build_registers_timer_provider_once_on_actio
                 assurance_source="passkey",
                 consumed_at=clock.now(),
             )
+            source = backup_provider._presence_receipt_source
+            assert inspect.iscoroutinefunction(source)
+            closure_vars = inspect.getclosurevars(source)
+            assert type(closure_vars.nonlocals["local_presence"]) is LocalPresenceService
+            mismatched_binding = ActionBinding(
+                household_id=binding.household_id,
+                proposal_id=binding.proposal_id,
+                turn_id=binding.turn_id,
+                idempotency_key=uuid4(),
+                action_name=binding.action_name,
+                resource_type=binding.resource_type,
+                resource_id=binding.resource_id,
+                parameter_commitment=binding.parameter_commitment,
+                policy_version=binding.policy_version,
+                session_id=binding.session_id,
+                subject_id=binding.subject_id,
+            )
+            mismatched_auth = AuthContext(
+                grant_id=auth.grant_id,
+                subject_id=auth.subject_id,
+                binding=mismatched_binding,
+                assurance=auth.assurance,
+                assurance_source=auth.assurance_source,
+                consumed_at=auth.consumed_at,
+            )
             with pytest.raises(
                 PermissionError,
-                match="backup_owner_presence_receipt_unavailable",
+                match="backup_owner_presence_receipt_mismatch",
             ):
-                backup_provider._presence_receipt_source(
+                await source(
                     SimpleNamespace(binding=binding),
-                    auth,
+                    mismatched_auth,
                 )
     finally:
         production.core_process_lease.release_after_shutdown()
