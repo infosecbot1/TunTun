@@ -3856,6 +3856,262 @@ export interface components {
             /** Value B64 */
             value_b64: string;
         };
+        /** BootstrapAuthorizationRecord */
+        "tuntun_contracts.bootstrap_authorization.BootstrapAuthorizationRecord": {
+            /**
+             * Schema Version
+             * @constant
+             */
+            schema_version: "1.0";
+            /**
+             * Purpose
+             * @constant
+             */
+            purpose: "phase1.household-core.bootstrap.v1";
+            /**
+             * Candidate Version
+             * @constant
+             */
+            candidate_version: "0.1.0-beta.1";
+            /**
+             * Release Tag
+             * @constant
+             */
+            release_tag: "v0.1.0-beta.1";
+            /** Authority Generation */
+            authority_generation: number;
+            /** Target Id */
+            target_id: string;
+            /** Target Public Key Sha256 */
+            target_public_key_sha256: string;
+            /** Candidate Commit */
+            candidate_commit: string;
+            /** Candidate Tree */
+            candidate_tree: string;
+            /** Candidate Manifest Sha256 */
+            candidate_manifest_sha256: string;
+            /** Source Policy Sha256 */
+            source_policy_sha256: string;
+            /** Preflight Runtime Manifest Sha256 */
+            preflight_runtime_manifest_sha256: string;
+            /** Preflight Runtime Tar Sha256 */
+            preflight_runtime_tar_sha256: string;
+            /** Approval Commitment Sha256 */
+            approval_commitment_sha256: string;
+            /** Execution Closure */
+            execution_closure: components["schemas"]["tuntun_contracts.bootstrap_authorization.BootstrapAuthorizationRecord"]["$defs"]["DarwinTrustedExecutionClosure"] | components["schemas"]["tuntun_contracts.bootstrap_authorization.BootstrapAuthorizationRecord"]["$defs"]["LinuxTrustedExecutionClosure"];
+            /** One Use Nonce */
+            one_use_nonce: string;
+            /**
+             * Valid From
+             * Format: date-time
+             */
+            valid_from: string;
+            /**
+             * Valid Until
+             * Format: date-time
+             */
+            valid_until: string;
+            $defs: {
+                /** DarwinTrustedExecutionClosure */
+                DarwinTrustedExecutionClosure: {
+                    /** Python Sha256 */
+                    python_sha256: string;
+                    /** Runtime Manifest Sha256 */
+                    runtime_manifest_sha256: string;
+                    /** Preflight Runtime Tar Sha256 */
+                    preflight_runtime_tar_sha256: string;
+                    /** Native Spawn Bridge Sha256 */
+                    native_spawn_bridge_sha256: string;
+                    /**
+                     * @description discriminator enum property added by openapi-typescript (enum property replaced by openapi-typescript)
+                     * @enum {string}
+                     */
+                    platform_id: "darwin-arm64" | "darwin-x86_64";
+                    system_executable_sha256: components["schemas"]["tuntun_contracts.bootstrap_authorization.BootstrapAuthorizationRecord"]["$defs"]["DarwinTrustedSystemExecutableDigests"];
+                };
+                /** DarwinTrustedSystemExecutableDigests */
+                DarwinTrustedSystemExecutableDigests: {
+                    /** Uname */
+                    uname: string;
+                    /** Id */
+                    id: string;
+                    /** Fdesetup */
+                    fdesetup: string;
+                    /** Security */
+                    security: string;
+                    /** Route */
+                    route: string;
+                    /** Ipconfig */
+                    ipconfig: string;
+                    /** Stat */
+                    stat: string;
+                    /** Plutil */
+                    plutil: string;
+                    /** Lsof */
+                    lsof: string;
+                };
+                /** LinuxTrustedExecutionClosure */
+                LinuxTrustedExecutionClosure: {
+                    /** Python Sha256 */
+                    python_sha256: string;
+                    /** Runtime Manifest Sha256 */
+                    runtime_manifest_sha256: string;
+                    /** Preflight Runtime Tar Sha256 */
+                    preflight_runtime_tar_sha256: string;
+                    /** Native Spawn Bridge Sha256 */
+                    native_spawn_bridge_sha256: string;
+                    /**
+                     * @description discriminator enum property added by openapi-typescript (enum property replaced by openapi-typescript)
+                     * @enum {string}
+                     */
+                    platform_id: "linux-x86_64";
+                    system_executable_sha256: components["schemas"]["tuntun_contracts.bootstrap_authorization.BootstrapAuthorizationRecord"]["$defs"]["LinuxTrustedSystemExecutableDigests"];
+                };
+                /** LinuxTrustedSystemExecutableDigests */
+                LinuxTrustedSystemExecutableDigests: {
+                    /** Uname */
+                    uname: string;
+                    /** Id */
+                    id: string;
+                    /** Stat */
+                    stat: string;
+                };
+            };
+        };
+        /** SignedBootstrapAuthorization */
+        "tuntun_contracts.bootstrap_authorization.SignedBootstrapAuthorization": {
+            record: components["schemas"]["tuntun_contracts.bootstrap_authorization.SignedBootstrapAuthorization"]["$defs"]["BootstrapAuthorizationRecord"];
+            /** Owner Credential Id */
+            owner_credential_id: string;
+            /** Owner Presence Receipt Sha256 */
+            owner_presence_receipt_sha256: string;
+            /** Signature B64 */
+            signature_b64: string;
+            $defs: {
+                /** BootstrapAuthorizationRecord */
+                BootstrapAuthorizationRecord: {
+                    /**
+                     * Schema Version
+                     * @constant
+                     */
+                    schema_version: "1.0";
+                    /**
+                     * Purpose
+                     * @constant
+                     */
+                    purpose: "phase1.household-core.bootstrap.v1";
+                    /**
+                     * Candidate Version
+                     * @constant
+                     */
+                    candidate_version: "0.1.0-beta.1";
+                    /**
+                     * Release Tag
+                     * @constant
+                     */
+                    release_tag: "v0.1.0-beta.1";
+                    /** Authority Generation */
+                    authority_generation: number;
+                    /** Target Id */
+                    target_id: string;
+                    /** Target Public Key Sha256 */
+                    target_public_key_sha256: string;
+                    /** Candidate Commit */
+                    candidate_commit: string;
+                    /** Candidate Tree */
+                    candidate_tree: string;
+                    /** Candidate Manifest Sha256 */
+                    candidate_manifest_sha256: string;
+                    /** Source Policy Sha256 */
+                    source_policy_sha256: string;
+                    /** Preflight Runtime Manifest Sha256 */
+                    preflight_runtime_manifest_sha256: string;
+                    /** Preflight Runtime Tar Sha256 */
+                    preflight_runtime_tar_sha256: string;
+                    /** Approval Commitment Sha256 */
+                    approval_commitment_sha256: string;
+                    /** Execution Closure */
+                    execution_closure: components["schemas"]["tuntun_contracts.bootstrap_authorization.SignedBootstrapAuthorization"]["$defs"]["DarwinTrustedExecutionClosure"] | components["schemas"]["tuntun_contracts.bootstrap_authorization.SignedBootstrapAuthorization"]["$defs"]["LinuxTrustedExecutionClosure"];
+                    /** One Use Nonce */
+                    one_use_nonce: string;
+                    /**
+                     * Valid From
+                     * Format: date-time
+                     */
+                    valid_from: string;
+                    /**
+                     * Valid Until
+                     * Format: date-time
+                     */
+                    valid_until: string;
+                };
+                /** DarwinTrustedExecutionClosure */
+                DarwinTrustedExecutionClosure: {
+                    /** Python Sha256 */
+                    python_sha256: string;
+                    /** Runtime Manifest Sha256 */
+                    runtime_manifest_sha256: string;
+                    /** Preflight Runtime Tar Sha256 */
+                    preflight_runtime_tar_sha256: string;
+                    /** Native Spawn Bridge Sha256 */
+                    native_spawn_bridge_sha256: string;
+                    /**
+                     * @description discriminator enum property added by openapi-typescript (enum property replaced by openapi-typescript)
+                     * @enum {string}
+                     */
+                    platform_id: "darwin-arm64" | "darwin-x86_64";
+                    system_executable_sha256: components["schemas"]["tuntun_contracts.bootstrap_authorization.SignedBootstrapAuthorization"]["$defs"]["DarwinTrustedSystemExecutableDigests"];
+                };
+                /** DarwinTrustedSystemExecutableDigests */
+                DarwinTrustedSystemExecutableDigests: {
+                    /** Uname */
+                    uname: string;
+                    /** Id */
+                    id: string;
+                    /** Fdesetup */
+                    fdesetup: string;
+                    /** Security */
+                    security: string;
+                    /** Route */
+                    route: string;
+                    /** Ipconfig */
+                    ipconfig: string;
+                    /** Stat */
+                    stat: string;
+                    /** Plutil */
+                    plutil: string;
+                    /** Lsof */
+                    lsof: string;
+                };
+                /** LinuxTrustedExecutionClosure */
+                LinuxTrustedExecutionClosure: {
+                    /** Python Sha256 */
+                    python_sha256: string;
+                    /** Runtime Manifest Sha256 */
+                    runtime_manifest_sha256: string;
+                    /** Preflight Runtime Tar Sha256 */
+                    preflight_runtime_tar_sha256: string;
+                    /** Native Spawn Bridge Sha256 */
+                    native_spawn_bridge_sha256: string;
+                    /**
+                     * @description discriminator enum property added by openapi-typescript (enum property replaced by openapi-typescript)
+                     * @enum {string}
+                     */
+                    platform_id: "linux-x86_64";
+                    system_executable_sha256: components["schemas"]["tuntun_contracts.bootstrap_authorization.SignedBootstrapAuthorization"]["$defs"]["LinuxTrustedSystemExecutableDigests"];
+                };
+                /** LinuxTrustedSystemExecutableDigests */
+                LinuxTrustedSystemExecutableDigests: {
+                    /** Uname */
+                    uname: string;
+                    /** Id */
+                    id: string;
+                    /** Stat */
+                    stat: string;
+                };
+            };
+        };
         /** BudgetAccountingContext */
         "tuntun_contracts.budget.BudgetAccountingContext": {
             /**
@@ -4555,6 +4811,314 @@ export interface components {
             turn_id: string;
             /** Score Micros */
             score_micros: number;
+        };
+        /** DarwinTrustedExecutionClosure */
+        "tuntun_contracts.host_approval.DarwinTrustedExecutionClosure": {
+            /** Python Sha256 */
+            python_sha256: string;
+            /** Runtime Manifest Sha256 */
+            runtime_manifest_sha256: string;
+            /** Preflight Runtime Tar Sha256 */
+            preflight_runtime_tar_sha256: string;
+            /** Native Spawn Bridge Sha256 */
+            native_spawn_bridge_sha256: string;
+            /**
+             * Platform Id
+             * @enum {string}
+             */
+            platform_id: "darwin-arm64" | "darwin-x86_64";
+            system_executable_sha256: components["schemas"]["tuntun_contracts.host_approval.DarwinTrustedExecutionClosure"]["$defs"]["DarwinTrustedSystemExecutableDigests"];
+            $defs: {
+                /** DarwinTrustedSystemExecutableDigests */
+                DarwinTrustedSystemExecutableDigests: {
+                    /** Uname */
+                    uname: string;
+                    /** Id */
+                    id: string;
+                    /** Fdesetup */
+                    fdesetup: string;
+                    /** Security */
+                    security: string;
+                    /** Route */
+                    route: string;
+                    /** Ipconfig */
+                    ipconfig: string;
+                    /** Stat */
+                    stat: string;
+                    /** Plutil */
+                    plutil: string;
+                    /** Lsof */
+                    lsof: string;
+                };
+            };
+        };
+        /** DarwinTrustedSystemExecutableDigests */
+        "tuntun_contracts.host_approval.DarwinTrustedSystemExecutableDigests": {
+            /** Uname */
+            uname: string;
+            /** Id */
+            id: string;
+            /** Fdesetup */
+            fdesetup: string;
+            /** Security */
+            security: string;
+            /** Route */
+            route: string;
+            /** Ipconfig */
+            ipconfig: string;
+            /** Stat */
+            stat: string;
+            /** Plutil */
+            plutil: string;
+            /** Lsof */
+            lsof: string;
+        };
+        /** LinuxTrustedExecutionClosure */
+        "tuntun_contracts.host_approval.LinuxTrustedExecutionClosure": {
+            /** Python Sha256 */
+            python_sha256: string;
+            /** Runtime Manifest Sha256 */
+            runtime_manifest_sha256: string;
+            /** Preflight Runtime Tar Sha256 */
+            preflight_runtime_tar_sha256: string;
+            /** Native Spawn Bridge Sha256 */
+            native_spawn_bridge_sha256: string;
+            /**
+             * Platform Id
+             * @constant
+             */
+            platform_id: "linux-x86_64";
+            system_executable_sha256: components["schemas"]["tuntun_contracts.host_approval.LinuxTrustedExecutionClosure"]["$defs"]["LinuxTrustedSystemExecutableDigests"];
+            $defs: {
+                /** LinuxTrustedSystemExecutableDigests */
+                LinuxTrustedSystemExecutableDigests: {
+                    /** Uname */
+                    uname: string;
+                    /** Id */
+                    id: string;
+                    /** Stat */
+                    stat: string;
+                };
+            };
+        };
+        /** LinuxTrustedSystemExecutableDigests */
+        "tuntun_contracts.host_approval.LinuxTrustedSystemExecutableDigests": {
+            /** Uname */
+            uname: string;
+            /** Id */
+            id: string;
+            /** Stat */
+            stat: string;
+        };
+        /** SignedTrustedHostAuthorityRecord */
+        "tuntun_contracts.host_approval.SignedTrustedHostAuthorityRecord": {
+            record: components["schemas"]["tuntun_contracts.host_approval.SignedTrustedHostAuthorityRecord"]["$defs"]["TrustedHostAuthorityRecord"];
+            /** Owner Key Id */
+            owner_key_id: string;
+            /** Signature B64 */
+            signature_b64: string;
+            $defs: {
+                /** DarwinTrustedExecutionClosure */
+                DarwinTrustedExecutionClosure: {
+                    /** Python Sha256 */
+                    python_sha256: string;
+                    /** Runtime Manifest Sha256 */
+                    runtime_manifest_sha256: string;
+                    /** Preflight Runtime Tar Sha256 */
+                    preflight_runtime_tar_sha256: string;
+                    /** Native Spawn Bridge Sha256 */
+                    native_spawn_bridge_sha256: string;
+                    /**
+                     * @description discriminator enum property added by openapi-typescript (enum property replaced by openapi-typescript)
+                     * @enum {string}
+                     */
+                    platform_id: "darwin-arm64" | "darwin-x86_64";
+                    system_executable_sha256: components["schemas"]["tuntun_contracts.host_approval.SignedTrustedHostAuthorityRecord"]["$defs"]["DarwinTrustedSystemExecutableDigests"];
+                };
+                /** DarwinTrustedSystemExecutableDigests */
+                DarwinTrustedSystemExecutableDigests: {
+                    /** Uname */
+                    uname: string;
+                    /** Id */
+                    id: string;
+                    /** Fdesetup */
+                    fdesetup: string;
+                    /** Security */
+                    security: string;
+                    /** Route */
+                    route: string;
+                    /** Ipconfig */
+                    ipconfig: string;
+                    /** Stat */
+                    stat: string;
+                    /** Plutil */
+                    plutil: string;
+                    /** Lsof */
+                    lsof: string;
+                };
+                /** LinuxTrustedExecutionClosure */
+                LinuxTrustedExecutionClosure: {
+                    /** Python Sha256 */
+                    python_sha256: string;
+                    /** Runtime Manifest Sha256 */
+                    runtime_manifest_sha256: string;
+                    /** Preflight Runtime Tar Sha256 */
+                    preflight_runtime_tar_sha256: string;
+                    /** Native Spawn Bridge Sha256 */
+                    native_spawn_bridge_sha256: string;
+                    /**
+                     * @description discriminator enum property added by openapi-typescript (enum property replaced by openapi-typescript)
+                     * @enum {string}
+                     */
+                    platform_id: "linux-x86_64";
+                    system_executable_sha256: components["schemas"]["tuntun_contracts.host_approval.SignedTrustedHostAuthorityRecord"]["$defs"]["LinuxTrustedSystemExecutableDigests"];
+                };
+                /** LinuxTrustedSystemExecutableDigests */
+                LinuxTrustedSystemExecutableDigests: {
+                    /** Uname */
+                    uname: string;
+                    /** Id */
+                    id: string;
+                    /** Stat */
+                    stat: string;
+                };
+                /** TrustedHostAuthorityRecord */
+                TrustedHostAuthorityRecord: {
+                    /**
+                     * Schema Version
+                     * @constant
+                     */
+                    schema_version: "1.0";
+                    /**
+                     * Purpose
+                     * @constant
+                     */
+                    purpose: "phase1.household-core.preflight.v1";
+                    /** Authority Generation */
+                    authority_generation: number;
+                    /** Target Id */
+                    target_id: string;
+                    /** Approval Commitment Sha256 */
+                    approval_commitment_sha256: string;
+                    /** Target Public Key Sha256 */
+                    target_public_key_sha256: string;
+                    /**
+                     * Valid From
+                     * Format: date-time
+                     */
+                    valid_from: string;
+                    /**
+                     * Valid Until
+                     * Format: date-time
+                     */
+                    valid_until: string;
+                    /** Source Policy Sha256 */
+                    source_policy_sha256: string;
+                    /** Execution Closure */
+                    execution_closure: components["schemas"]["tuntun_contracts.host_approval.SignedTrustedHostAuthorityRecord"]["$defs"]["DarwinTrustedExecutionClosure"] | components["schemas"]["tuntun_contracts.host_approval.SignedTrustedHostAuthorityRecord"]["$defs"]["LinuxTrustedExecutionClosure"];
+                };
+            };
+        };
+        /** TrustedHostAuthorityRecord */
+        "tuntun_contracts.host_approval.TrustedHostAuthorityRecord": {
+            /**
+             * Schema Version
+             * @constant
+             */
+            schema_version: "1.0";
+            /**
+             * Purpose
+             * @constant
+             */
+            purpose: "phase1.household-core.preflight.v1";
+            /** Authority Generation */
+            authority_generation: number;
+            /** Target Id */
+            target_id: string;
+            /** Approval Commitment Sha256 */
+            approval_commitment_sha256: string;
+            /** Target Public Key Sha256 */
+            target_public_key_sha256: string;
+            /**
+             * Valid From
+             * Format: date-time
+             */
+            valid_from: string;
+            /**
+             * Valid Until
+             * Format: date-time
+             */
+            valid_until: string;
+            /** Source Policy Sha256 */
+            source_policy_sha256: string;
+            /** Execution Closure */
+            execution_closure: components["schemas"]["tuntun_contracts.host_approval.TrustedHostAuthorityRecord"]["$defs"]["DarwinTrustedExecutionClosure"] | components["schemas"]["tuntun_contracts.host_approval.TrustedHostAuthorityRecord"]["$defs"]["LinuxTrustedExecutionClosure"];
+            $defs: {
+                /** DarwinTrustedExecutionClosure */
+                DarwinTrustedExecutionClosure: {
+                    /** Python Sha256 */
+                    python_sha256: string;
+                    /** Runtime Manifest Sha256 */
+                    runtime_manifest_sha256: string;
+                    /** Preflight Runtime Tar Sha256 */
+                    preflight_runtime_tar_sha256: string;
+                    /** Native Spawn Bridge Sha256 */
+                    native_spawn_bridge_sha256: string;
+                    /**
+                     * @description discriminator enum property added by openapi-typescript (enum property replaced by openapi-typescript)
+                     * @enum {string}
+                     */
+                    platform_id: "darwin-arm64" | "darwin-x86_64";
+                    system_executable_sha256: components["schemas"]["tuntun_contracts.host_approval.TrustedHostAuthorityRecord"]["$defs"]["DarwinTrustedSystemExecutableDigests"];
+                };
+                /** DarwinTrustedSystemExecutableDigests */
+                DarwinTrustedSystemExecutableDigests: {
+                    /** Uname */
+                    uname: string;
+                    /** Id */
+                    id: string;
+                    /** Fdesetup */
+                    fdesetup: string;
+                    /** Security */
+                    security: string;
+                    /** Route */
+                    route: string;
+                    /** Ipconfig */
+                    ipconfig: string;
+                    /** Stat */
+                    stat: string;
+                    /** Plutil */
+                    plutil: string;
+                    /** Lsof */
+                    lsof: string;
+                };
+                /** LinuxTrustedExecutionClosure */
+                LinuxTrustedExecutionClosure: {
+                    /** Python Sha256 */
+                    python_sha256: string;
+                    /** Runtime Manifest Sha256 */
+                    runtime_manifest_sha256: string;
+                    /** Preflight Runtime Tar Sha256 */
+                    preflight_runtime_tar_sha256: string;
+                    /** Native Spawn Bridge Sha256 */
+                    native_spawn_bridge_sha256: string;
+                    /**
+                     * @description discriminator enum property added by openapi-typescript (enum property replaced by openapi-typescript)
+                     * @enum {string}
+                     */
+                    platform_id: "linux-x86_64";
+                    system_executable_sha256: components["schemas"]["tuntun_contracts.host_approval.TrustedHostAuthorityRecord"]["$defs"]["LinuxTrustedSystemExecutableDigests"];
+                };
+                /** LinuxTrustedSystemExecutableDigests */
+                LinuxTrustedSystemExecutableDigests: {
+                    /** Uname */
+                    uname: string;
+                    /** Id */
+                    id: string;
+                    /** Stat */
+                    stat: string;
+                };
+            };
         };
         /** IdentityDecision */
         "tuntun_contracts.identity.IdentityDecision": {
@@ -7510,6 +8074,306 @@ export interface components {
              * @default []
              */
             citation_marker_paths: string[];
+        };
+        /** LinkedLibraryRecordV1 */
+        "tuntun_contracts.preflight_runtime.LinkedLibraryRecordV1": {
+            /** Path */
+            path: string;
+            /** Sha256 */
+            sha256: string;
+            /** Install Name */
+            install_name: string;
+            /**
+             * Darwin Cdhash
+             * @default null
+             */
+            darwin_cdhash: string | null;
+        };
+        /** NativeModuleRecordV1 */
+        "tuntun_contracts.preflight_runtime.NativeModuleRecordV1": {
+            /**
+             * Module
+             * @enum {string}
+             */
+            module: "cryptography.hazmat.bindings._rust" | "pydantic_core._pydantic_core";
+            /** Path */
+            path: string;
+            /** Sha256 */
+            sha256: string;
+            /**
+             * Platform Tag
+             * @enum {string}
+             */
+            platform_tag: "darwin-arm64" | "darwin-x86_64" | "linux-x86_64";
+            /**
+             * Darwin Cdhash
+             * @default null
+             */
+            darwin_cdhash: string | null;
+        };
+        /** PreflightRuntimeManifestV1 */
+        "tuntun_contracts.preflight_runtime.PreflightRuntimeManifestV1": {
+            /**
+             * Schema Version
+             * @constant
+             */
+            schema_version: "1.0";
+            /** Runtime Id */
+            runtime_id: string;
+            /**
+             * Candidate Version
+             * @constant
+             */
+            candidate_version: "0.1.0-beta.1";
+            /**
+             * Release Tag
+             * @constant
+             */
+            release_tag: "v0.1.0-beta.1";
+            /**
+             * Platform Id
+             * @enum {string}
+             */
+            platform_id: "darwin-arm64" | "darwin-x86_64" | "linux-x86_64";
+            /** Cpython Abi */
+            cpython_abi: string;
+            /** Cpython Tag */
+            cpython_tag: string;
+            /** Source Commit */
+            source_commit: string;
+            /** Source Policy Sha256 */
+            source_policy_sha256: string;
+            /** Preflight Runtime Tar Sha256 */
+            preflight_runtime_tar_sha256: string;
+            /** Python Executable Path */
+            python_executable_path: string;
+            /** Python Sha256 */
+            python_sha256: string;
+            /** Native Spawn Bridge Path */
+            native_spawn_bridge_path: string;
+            /** Native Spawn Bridge Sha256 */
+            native_spawn_bridge_sha256: string;
+            /** Runtime Inventory Sha256 */
+            runtime_inventory_sha256: string;
+            /** Native Modules */
+            native_modules: components["schemas"]["tuntun_contracts.preflight_runtime.PreflightRuntimeManifestV1"]["$defs"]["NativeModuleRecordV1"][];
+            /** Linked Libraries */
+            linked_libraries: components["schemas"]["tuntun_contracts.preflight_runtime.PreflightRuntimeManifestV1"]["$defs"]["LinkedLibraryRecordV1"][];
+            /** Files */
+            files: components["schemas"]["tuntun_contracts.preflight_runtime.PreflightRuntimeManifestV1"]["$defs"]["RuntimeFileV1"][];
+            $defs: {
+                /** LinkedLibraryRecordV1 */
+                LinkedLibraryRecordV1: {
+                    /** Path */
+                    path: string;
+                    /** Sha256 */
+                    sha256: string;
+                    /** Install Name */
+                    install_name: string;
+                    /**
+                     * Darwin Cdhash
+                     * @default null
+                     */
+                    darwin_cdhash: string | null;
+                };
+                /** NativeModuleRecordV1 */
+                NativeModuleRecordV1: {
+                    /**
+                     * Module
+                     * @enum {string}
+                     */
+                    module: "cryptography.hazmat.bindings._rust" | "pydantic_core._pydantic_core";
+                    /** Path */
+                    path: string;
+                    /** Sha256 */
+                    sha256: string;
+                    /**
+                     * Platform Tag
+                     * @enum {string}
+                     */
+                    platform_tag: "darwin-arm64" | "darwin-x86_64" | "linux-x86_64";
+                    /**
+                     * Darwin Cdhash
+                     * @default null
+                     */
+                    darwin_cdhash: string | null;
+                };
+                /** RuntimeFileV1 */
+                RuntimeFileV1: {
+                    /** Path */
+                    path: string;
+                    /**
+                     * Kind
+                     * @enum {string}
+                     */
+                    kind: "regular" | "directory";
+                    /**
+                     * Mode
+                     * @enum {integer}
+                     */
+                    mode: 292 | 365;
+                    /** Size */
+                    size: number;
+                    /** Sha256 */
+                    sha256: string;
+                    /**
+                     * Darwin Cdhash
+                     * @default null
+                     */
+                    darwin_cdhash: string | null;
+                };
+            };
+        };
+        /** PreflightSourcePolicyV1 */
+        "tuntun_contracts.preflight_runtime.PreflightSourcePolicyV1": {
+            /**
+             * Schema Version
+             * @constant
+             */
+            schema_version: "1.0";
+            /**
+             * Policy Id
+             * @constant
+             */
+            policy_id: "phase1-preflight-source-policy-v1";
+            /** Native Bootstrap Source Sha256 */
+            native_bootstrap_source_sha256: string;
+            /** Native Spawn Source Sha256 */
+            native_spawn_source_sha256: string;
+            /**
+             * Entrypoint Module
+             * @constant
+             */
+            entrypoint_module: "tuntun_core.cli";
+            /** Isolation Flags */
+            isolation_flags: [
+                "-I",
+                "-S"
+            ];
+            environment: components["schemas"]["tuntun_contracts.preflight_runtime.PreflightSourcePolicyV1"]["$defs"]["_PreflightCommandEnvironment"];
+            /** Output Limit Bytes */
+            output_limit_bytes: number;
+            /** Timeout Seconds */
+            timeout_seconds: number;
+            /** Max Json Bytes */
+            max_json_bytes: number;
+            platform_fixed_system_executables: components["schemas"]["tuntun_contracts.preflight_runtime.PreflightSourcePolicyV1"]["$defs"]["_PlatformFixedSystemExecutablePaths"];
+            $defs: {
+                /** _DarwinFixedSystemExecutablePaths */
+                _DarwinFixedSystemExecutablePaths: {
+                    /**
+                     * Fdesetup
+                     * @constant
+                     */
+                    fdesetup: "/usr/bin/fdesetup";
+                    /**
+                     * Id
+                     * @constant
+                     */
+                    id: "/usr/bin/id";
+                    /**
+                     * Ipconfig
+                     * @constant
+                     */
+                    ipconfig: "/usr/sbin/ipconfig";
+                    /**
+                     * Lsof
+                     * @constant
+                     */
+                    lsof: "/usr/sbin/lsof";
+                    /**
+                     * Plutil
+                     * @constant
+                     */
+                    plutil: "/usr/bin/plutil";
+                    /**
+                     * Route
+                     * @constant
+                     */
+                    route: "/sbin/route";
+                    /**
+                     * Security
+                     * @constant
+                     */
+                    security: "/usr/bin/security";
+                    /**
+                     * Stat
+                     * @constant
+                     */
+                    stat: "/usr/bin/stat";
+                    /**
+                     * Uname
+                     * @constant
+                     */
+                    uname: "/usr/bin/uname";
+                };
+                /** _LinuxFixedSystemExecutablePaths */
+                _LinuxFixedSystemExecutablePaths: {
+                    /**
+                     * Id
+                     * @constant
+                     */
+                    id: "/usr/bin/id";
+                    /**
+                     * Stat
+                     * @constant
+                     */
+                    stat: "/usr/bin/stat";
+                    /**
+                     * Uname
+                     * @constant
+                     */
+                    uname: "/usr/bin/uname";
+                };
+                /** _PlatformFixedSystemExecutablePaths */
+                _PlatformFixedSystemExecutablePaths: {
+                    "darwin-arm64": components["schemas"]["tuntun_contracts.preflight_runtime.PreflightSourcePolicyV1"]["$defs"]["_DarwinFixedSystemExecutablePaths"];
+                    "darwin-x86_64": components["schemas"]["tuntun_contracts.preflight_runtime.PreflightSourcePolicyV1"]["$defs"]["_DarwinFixedSystemExecutablePaths"];
+                    "linux-x86_64": components["schemas"]["tuntun_contracts.preflight_runtime.PreflightSourcePolicyV1"]["$defs"]["_LinuxFixedSystemExecutablePaths"];
+                };
+                /** _PreflightCommandEnvironment */
+                _PreflightCommandEnvironment: {
+                    /**
+                     * Lang
+                     * @constant
+                     */
+                    LANG: "C";
+                    /**
+                     * Lc All
+                     * @constant
+                     */
+                    LC_ALL: "C";
+                    /**
+                     * Path
+                     * @constant
+                     */
+                    PATH: "/usr/bin:/bin:/usr/sbin:/sbin";
+                };
+            };
+        };
+        /** RuntimeFileV1 */
+        "tuntun_contracts.preflight_runtime.RuntimeFileV1": {
+            /** Path */
+            path: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "regular" | "directory";
+            /**
+             * Mode
+             * @enum {integer}
+             */
+            mode: 292 | 365;
+            /** Size */
+            size: number;
+            /** Sha256 */
+            sha256: string;
+            /**
+             * Darwin Cdhash
+             * @default null
+             */
+            darwin_cdhash: string | null;
         };
         /** PrivacyActivation */
         "tuntun_contracts.privacy.PrivacyActivation": {
@@ -14429,6 +15293,74 @@ export interface components {
             /** Label */
             label: string;
         };
+        /** DarwinTrustedExecutionClosure */
+        DarwinTrustedExecutionClosure: {
+            /** Python Sha256 */
+            python_sha256: string;
+            /** Runtime Manifest Sha256 */
+            runtime_manifest_sha256: string;
+            /** Preflight Runtime Tar Sha256 */
+            preflight_runtime_tar_sha256: string;
+            /** Native Spawn Bridge Sha256 */
+            native_spawn_bridge_sha256: string;
+            /**
+             * @description discriminator enum property added by openapi-typescript (enum property replaced by openapi-typescript)
+             * @enum {string}
+             */
+            platform_id: "darwin-arm64" | "darwin-x86_64";
+            system_executable_sha256: components["schemas"]["tuntun_contracts.bootstrap_authorization.BootstrapAuthorizationRecord"]["$defs"]["DarwinTrustedSystemExecutableDigests"];
+        };
+        /** LinuxTrustedExecutionClosure */
+        LinuxTrustedExecutionClosure: {
+            /** Python Sha256 */
+            python_sha256: string;
+            /** Runtime Manifest Sha256 */
+            runtime_manifest_sha256: string;
+            /** Preflight Runtime Tar Sha256 */
+            preflight_runtime_tar_sha256: string;
+            /** Native Spawn Bridge Sha256 */
+            native_spawn_bridge_sha256: string;
+            /**
+             * @description discriminator enum property added by openapi-typescript (enum property replaced by openapi-typescript)
+             * @enum {string}
+             */
+            platform_id: "linux-x86_64";
+            system_executable_sha256: components["schemas"]["tuntun_contracts.bootstrap_authorization.BootstrapAuthorizationRecord"]["$defs"]["LinuxTrustedSystemExecutableDigests"];
+        };
+        /** DarwinTrustedExecutionClosure */
+        "$defs-DarwinTrustedExecutionClosure": {
+            /** Python Sha256 */
+            python_sha256: string;
+            /** Runtime Manifest Sha256 */
+            runtime_manifest_sha256: string;
+            /** Preflight Runtime Tar Sha256 */
+            preflight_runtime_tar_sha256: string;
+            /** Native Spawn Bridge Sha256 */
+            native_spawn_bridge_sha256: string;
+            /**
+             * @description discriminator enum property added by openapi-typescript (enum property replaced by openapi-typescript)
+             * @enum {string}
+             */
+            platform_id: "darwin-arm64" | "darwin-x86_64";
+            system_executable_sha256: components["schemas"]["tuntun_contracts.bootstrap_authorization.SignedBootstrapAuthorization"]["$defs"]["DarwinTrustedSystemExecutableDigests"];
+        };
+        /** LinuxTrustedExecutionClosure */
+        "$defs-LinuxTrustedExecutionClosure": {
+            /** Python Sha256 */
+            python_sha256: string;
+            /** Runtime Manifest Sha256 */
+            runtime_manifest_sha256: string;
+            /** Preflight Runtime Tar Sha256 */
+            preflight_runtime_tar_sha256: string;
+            /** Native Spawn Bridge Sha256 */
+            native_spawn_bridge_sha256: string;
+            /**
+             * @description discriminator enum property added by openapi-typescript (enum property replaced by openapi-typescript)
+             * @enum {string}
+             */
+            platform_id: "linux-x86_64";
+            system_executable_sha256: components["schemas"]["tuntun_contracts.bootstrap_authorization.SignedBootstrapAuthorization"]["$defs"]["LinuxTrustedSystemExecutableDigests"];
+        };
         /** LlmUsageUnits */
         LlmUsageUnits: {
             /**
@@ -14504,6 +15436,74 @@ export interface components {
             turn_id: string;
             /** Score Micros */
             score_micros: number;
+        };
+        /** DarwinTrustedExecutionClosure */
+        "tuntun_contracts.host_approval.SignedTrustedHostAuthorityRecord-$defs-DarwinTrustedExecutionClosure": {
+            /** Python Sha256 */
+            python_sha256: string;
+            /** Runtime Manifest Sha256 */
+            runtime_manifest_sha256: string;
+            /** Preflight Runtime Tar Sha256 */
+            preflight_runtime_tar_sha256: string;
+            /** Native Spawn Bridge Sha256 */
+            native_spawn_bridge_sha256: string;
+            /**
+             * @description discriminator enum property added by openapi-typescript (enum property replaced by openapi-typescript)
+             * @enum {string}
+             */
+            platform_id: "darwin-arm64" | "darwin-x86_64";
+            system_executable_sha256: components["schemas"]["tuntun_contracts.host_approval.SignedTrustedHostAuthorityRecord"]["$defs"]["DarwinTrustedSystemExecutableDigests"];
+        };
+        /** LinuxTrustedExecutionClosure */
+        "tuntun_contracts.host_approval.SignedTrustedHostAuthorityRecord-$defs-LinuxTrustedExecutionClosure": {
+            /** Python Sha256 */
+            python_sha256: string;
+            /** Runtime Manifest Sha256 */
+            runtime_manifest_sha256: string;
+            /** Preflight Runtime Tar Sha256 */
+            preflight_runtime_tar_sha256: string;
+            /** Native Spawn Bridge Sha256 */
+            native_spawn_bridge_sha256: string;
+            /**
+             * @description discriminator enum property added by openapi-typescript (enum property replaced by openapi-typescript)
+             * @enum {string}
+             */
+            platform_id: "linux-x86_64";
+            system_executable_sha256: components["schemas"]["tuntun_contracts.host_approval.SignedTrustedHostAuthorityRecord"]["$defs"]["LinuxTrustedSystemExecutableDigests"];
+        };
+        /** DarwinTrustedExecutionClosure */
+        "tuntun_contracts.host_approval.TrustedHostAuthorityRecord-$defs-DarwinTrustedExecutionClosure": {
+            /** Python Sha256 */
+            python_sha256: string;
+            /** Runtime Manifest Sha256 */
+            runtime_manifest_sha256: string;
+            /** Preflight Runtime Tar Sha256 */
+            preflight_runtime_tar_sha256: string;
+            /** Native Spawn Bridge Sha256 */
+            native_spawn_bridge_sha256: string;
+            /**
+             * @description discriminator enum property added by openapi-typescript (enum property replaced by openapi-typescript)
+             * @enum {string}
+             */
+            platform_id: "darwin-arm64" | "darwin-x86_64";
+            system_executable_sha256: components["schemas"]["tuntun_contracts.host_approval.TrustedHostAuthorityRecord"]["$defs"]["DarwinTrustedSystemExecutableDigests"];
+        };
+        /** LinuxTrustedExecutionClosure */
+        "tuntun_contracts.host_approval.TrustedHostAuthorityRecord-$defs-LinuxTrustedExecutionClosure": {
+            /** Python Sha256 */
+            python_sha256: string;
+            /** Runtime Manifest Sha256 */
+            runtime_manifest_sha256: string;
+            /** Preflight Runtime Tar Sha256 */
+            preflight_runtime_tar_sha256: string;
+            /** Native Spawn Bridge Sha256 */
+            native_spawn_bridge_sha256: string;
+            /**
+             * @description discriminator enum property added by openapi-typescript (enum property replaced by openapi-typescript)
+             * @enum {string}
+             */
+            platform_id: "linux-x86_64";
+            system_executable_sha256: components["schemas"]["tuntun_contracts.host_approval.TrustedHostAuthorityRecord"]["$defs"]["LinuxTrustedSystemExecutableDigests"];
         };
         /** ProviderActionDraft */
         "$defs-ProviderActionDraft": {
