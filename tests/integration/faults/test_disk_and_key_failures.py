@@ -1,0 +1,309 @@
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+
+import pytest
+from tuntun_core.services.resilience.faults import (
+    AuditIntegrityFailure,
+    ClockRegressionFailure,
+    FaultCategory,
+    FaultPolicy,
+    KeyUnavailableFailure,
+    QueueSaturatedFailure,
+    StorageUnavailableFailure,
+    TransientProviderFailure,
+)
+from tuntun_core.services.resilience.recovery import RestartRecovery, RestartRecoveryError
+
+
+@pytest.mark.parametrize(
+    ("error", "category"),
+    (
+        (StorageUnavailableFailure(), FaultCategory.STORAGE_UNAVAILABLE),
+        (KeyUnavailableFailure(), FaultCategory.KEY_UNAVAILABLE),
+        (AuditIntegrityFailure(), FaultCategory.AUDIT_INTEGRITY),
+        (ClockRegressionFailure(), FaultCategory.CLOCK_REGRESSION),
+    ),
+)
+def test_storage_key_and_audit_failures_require_error_safe_without_plaintext_fallback(
+    error: Exception,
+    category: FaultCategory,
+) -> None:
+    decision = FaultPolicy().decide(error)
+
+    assert decision.category is category
+    assert decision.runtime_state == "error_safe"
+    assert decision.offline_essentials_allowed is True
+    assert decision.cloud_allowed is False
+    assert decision.memory_mutation_allowed is False
+    assert decision.auth_mutation_allowed is False
+    assert decision.plaintext_fallback_allowed is False
+
+
+@pytest.mark.parametrize(
+    ("error", "category"),
+    (
+        (TransientProviderFailure(), FaultCategory.TRANSIENT_PROVIDER),
+        (QueueSaturatedFailure(), FaultCategory.QUEUE_SATURATED),
+    ),
+)
+def test_transient_and_saturation_failures_degrade_to_offline_essentials(
+    error: Exception,
+    category: FaultCategory,
+) -> None:
+    decision = FaultPolicy().decide(error)
+    assert decision.category is category
+    assert decision.runtime_state == "offline_essential"
+    assert decision.offline_essentials_allowed is True
+    assert decision.cloud_allowed is False
+    assert decision.plaintext_fallback_allowed is False
+
+
+def test_unknown_faults_fail_safe_and_non_exceptions_are_rejected() -> None:
+    assert FaultPolicy().decide(RuntimeError()).category is FaultCategory.UNKNOWN
+    with pytest.raises(TypeError, match="requires an exception"):
+        FaultPolicy().decide(object())  # type: ignore[arg-type]
+
+
+@dataclass
+class Step:
+    name: str
+    events: list[str]
+    failure: BaseException | None = None
+
+    async def run(self) -> None:
+        self.events.append(self.name)
+        if self.failure is not None:
+            raise self.failure
+
+
+@dataclass
+class ErrorSafe:
+    events: list[str]
+    reasons: list[str] = field(default_factory=list)
+
+    async def enter_error_safe(self, reason: str) -> None:
+        self.events.append("error_safe")
+        self.reasons.append(reason)
+
+
+@pytest.mark.asyncio
+async def test_restart_recovery_runs_every_cleanup_and_latches_error_safe_on_any_failure() -> None:
+    events: list[str] = []
+    error_safe = ErrorSafe(events)
+    recovery = RestartRecovery(
+        settle_ambiguous=Step("settle", events, OSError("private path")).run,
+        reconcile_idempotency=Step("idempotency", events).run,
+        discard_stale_media=Step("media", events).run,
+        preserve_unapproved_proposals=Step("proposals", events).run,
+        error_safe=error_safe,
+    )
+
+    with pytest.raises(RestartRecoveryError) as captured:
+        await recovery.reconcile()
+
+    assert events == ["settle", "idempotency", "media", "proposals", "error_safe"]
+    assert captured.value.failed_steps == ("settle_ambiguous",)
+    assert str(captured.value) == "restart_reconciliation_failed"
+    assert error_safe.reasons == ["restart_reconciliation_failed"]
+
+
+@pytest.mark.asyncio
+async def test_successful_restart_recovery_reports_only_content_free_step_names() -> None:
+    events: list[str] = []
+    error_safe = ErrorSafe(events)
+    recovery = RestartRecovery(
+        settle_ambiguous=Step("settle", events).run,
+        reconcile_idempotency=Step("idempotency", events).run,
+        discard_stale_media=Step("media", events).run,
+        preserve_unapproved_proposals=Step("proposals", events).run,
+        error_safe=error_safe,
+    )
+
+    report = await recovery.reconcile()
+
+    assert report.completed_steps == (
+        "settle_ambiguous",
+        "reconcile_idempotency",
+        "discard_stale_media",
+        "preserve_unapproved_proposals",
+    )
+    assert report.failed_steps == ()
+    assert report.error_safe_latched is False
+    assert events == ["settle", "idempotency", "media", "proposals"]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_restart_callers_share_one_successful_reconciliation() -> None:
+    events: list[str] = []
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def settle() -> None:
+        events.append("settle")
+        entered.set()
+        await release.wait()
+
+    error_safe = ErrorSafe(events)
+    recovery = RestartRecovery(
+        settle_ambiguous=settle,
+        reconcile_idempotency=Step("idempotency", events).run,
+        discard_stale_media=Step("media", events).run,
+        preserve_unapproved_proposals=Step("proposals", events).run,
+        error_safe=error_safe,
+    )
+
+    first = asyncio.create_task(recovery.reconcile())
+    await entered.wait()
+    second = asyncio.create_task(recovery.reconcile())
+    release.set()
+
+    assert await first == await second
+    assert events == ["settle", "idempotency", "media", "proposals"]
+
+
+@pytest.mark.asyncio
+async def test_hung_cleanup_is_bounded_and_does_not_prevent_other_cleanup() -> None:
+    events: list[str] = []
+    never = asyncio.Event()
+
+    async def hung() -> None:
+        events.append("settle")
+        await never.wait()
+
+    error_safe = ErrorSafe(events)
+    recovery = RestartRecovery(
+        settle_ambiguous=hung,
+        reconcile_idempotency=Step("idempotency", events).run,
+        discard_stale_media=Step("media", events).run,
+        preserve_unapproved_proposals=Step("proposals", events).run,
+        error_safe=error_safe,
+        step_timeout_seconds=0.01,
+    )
+
+    with pytest.raises(RestartRecoveryError) as captured:
+        await recovery.reconcile()
+
+    assert captured.value.failed_steps == ("settle_ambiguous",)
+    assert events == ["settle", "idempotency", "media", "proposals", "error_safe"]
+
+
+@pytest.mark.asyncio
+async def test_cancellation_still_attempts_cleanup_and_latches_error_safe() -> None:
+    events: list[str] = []
+    error_safe = ErrorSafe(events)
+    recovery = RestartRecovery(
+        settle_ambiguous=Step("settle", events, asyncio.CancelledError()).run,
+        reconcile_idempotency=Step("idempotency", events).run,
+        discard_stale_media=Step("media", events).run,
+        preserve_unapproved_proposals=Step("proposals", events).run,
+        error_safe=error_safe,
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await recovery.reconcile()
+
+    assert events == ["settle", "idempotency", "media", "proposals", "error_safe"]
+
+
+@pytest.mark.asyncio
+async def test_repeated_cleanup_cancellation_preserves_the_first_cancellation() -> None:
+    events: list[str] = []
+    error_safe = ErrorSafe(events)
+    first = asyncio.CancelledError("first")
+    recovery = RestartRecovery(
+        settle_ambiguous=Step("settle", events, first).run,
+        reconcile_idempotency=Step("idempotency", events, asyncio.CancelledError("second")).run,
+        discard_stale_media=Step("media", events).run,
+        preserve_unapproved_proposals=Step("proposals", events).run,
+        error_safe=error_safe,
+    )
+
+    with pytest.raises(asyncio.CancelledError) as captured:
+        await recovery.reconcile()
+    assert captured.value is first
+    assert events == ["settle", "idempotency", "media", "proposals", "error_safe"]
+
+
+@pytest.mark.asyncio
+async def test_error_safe_latch_failure_is_reported_without_private_error_text() -> None:
+    events: list[str] = []
+
+    class FailingErrorSafe:
+        async def enter_error_safe(self, reason: str) -> None:
+            events.append(reason)
+            raise RuntimeError("private failure detail")
+
+    recovery = RestartRecovery(
+        settle_ambiguous=Step("settle", events, OSError("private path")).run,
+        reconcile_idempotency=Step("idempotency", events).run,
+        discard_stale_media=Step("media", events).run,
+        preserve_unapproved_proposals=Step("proposals", events).run,
+        error_safe=FailingErrorSafe(),
+    )
+
+    with pytest.raises(RestartRecoveryError) as captured:
+        await recovery.reconcile()
+    assert captured.value.failed_steps == ("settle_ambiguous", "enter_error_safe")
+    assert "private" not in str(captured.value)
+
+
+@pytest.mark.asyncio
+async def test_error_safe_latch_cancellation_propagates_after_all_cleanup() -> None:
+    events: list[str] = []
+
+    class CancelledErrorSafe:
+        async def enter_error_safe(self, reason: str) -> None:
+            events.append(reason)
+            raise asyncio.CancelledError("latch cancelled")
+
+    recovery = RestartRecovery(
+        settle_ambiguous=Step("settle", events, OSError()).run,
+        reconcile_idempotency=Step("idempotency", events).run,
+        discard_stale_media=Step("media", events).run,
+        preserve_unapproved_proposals=Step("proposals", events).run,
+        error_safe=CancelledErrorSafe(),
+    )
+
+    with pytest.raises(asyncio.CancelledError, match="latch cancelled"):
+        await recovery.reconcile()
+    assert events == [
+        "settle",
+        "idempotency",
+        "media",
+        "proposals",
+        "restart_reconciliation_failed",
+    ]
+
+
+def test_restart_recovery_rejects_invalid_ports_and_timeouts() -> None:
+    events: list[str] = []
+    valid = Step("valid", events).run
+    error_safe = ErrorSafe(events)
+    with pytest.raises(TypeError, match="operations"):
+        RestartRecovery(
+            settle_ambiguous=None,  # type: ignore[arg-type]
+            reconcile_idempotency=valid,
+            discard_stale_media=valid,
+            preserve_unapproved_proposals=valid,
+            error_safe=error_safe,
+        )
+    with pytest.raises(TypeError, match="controller"):
+        RestartRecovery(
+            settle_ambiguous=valid,
+            reconcile_idempotency=valid,
+            discard_stale_media=valid,
+            preserve_unapproved_proposals=valid,
+            error_safe=object(),  # type: ignore[arg-type]
+        )
+    for timeout in (True, 0.0, float("inf")):
+        with pytest.raises((TypeError, ValueError), match="timeout"):
+            RestartRecovery(
+                settle_ambiguous=valid,
+                reconcile_idempotency=valid,
+                discard_stale_media=valid,
+                preserve_unapproved_proposals=valid,
+                error_safe=error_safe,
+                step_timeout_seconds=timeout,
+            )
