@@ -4,6 +4,8 @@ import argparse
 import hashlib
 import os
 import re
+import stat
+import sys
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -15,10 +17,15 @@ import jsonschema  # type: ignore[import-untyped]
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from tuntun_contracts.base import canonical_mapping_bytes, parse_bounded_json_value
 
-import scripts.evidence as evidence
+if __package__ in {None, ""}:
+    sys.path.insert(0, str(Path(__file__).resolve(strict=True).parent.parent))
+
+import scripts.build_search_eval_corpus as corpus_builder  # noqa: E402
+import scripts.evidence as evidence  # noqa: E402
 
 SCHEMA_VERSION = "tuntun.controlled-web-evidence.v1"
 VERIFIER_VERSION = "controlled-web-evidence-verifier-v1"
+CORPUS_GENERATOR_VERSION = "controlled-web-corpus-generator-v1"
 SIGNER_PURPOSE = "controlled_web"
 MAX_MEASUREMENTS_BYTES = 2 * 1024 * 1024
 MAX_CORPUS_BYTES = 8 * 1024 * 1024
@@ -266,7 +273,7 @@ def verify_and_sign_search_evidence(
     if not issued < expires <= issued + MAX_EVIDENCE_LIFETIME:
         raise ValueError("controlled-web evidence expiry is invalid")
 
-    measurements_raw = evidence.read_stable_bytes(
+    measurements_raw = _read_stable_input(
         inputs.measurements_path, max_bytes=MAX_MEASUREMENTS_BYTES
     )
     measurements = _parse_canonical_mapping(measurements_raw, "measurements")
@@ -279,7 +286,7 @@ def verify_and_sign_search_evidence(
         now=issued,
     )
 
-    schema_raw = evidence.read_stable_bytes(inputs.schema_path, max_bytes=512 * 1024)
+    schema_raw = _read_stable_input(inputs.schema_path, max_bytes=512 * 1024)
     schema = evidence.parse_control_json_bytes(schema_raw, max_bytes=512 * 1024)
     if not isinstance(schema, dict) or schema.get("$id") != (
         "https://tuntun.local/schemas/evals/controlled-web-evidence-v1.schema.json"
@@ -300,6 +307,10 @@ def verify_and_sign_search_evidence(
         "corpus": {
             **expected_corpus,
             "case_result_manifest_sha256": result_manifest_sha256,
+            "generator_version": CORPUS_GENERATOR_VERSION,
+            "generator_sha256": _stable_sha256(
+                Path(corpus_builder.__file__), max_bytes=2 * 1024 * 1024
+            ),
         },
         "runner": {
             "version": "controlled-web-eval-runner-v1",
@@ -404,10 +415,15 @@ def _replay_corpus(cases_path: Path) -> tuple[tuple[dict[str, object], ...], dic
     suffix = Path("evals/cases/controlled-web-v1.jsonl")
     if tuple(absolute.parts[-len(suffix.parts) :]) != suffix.parts:
         raise ValueError("controlled-web corpus path is not canonical")
-    raw = evidence.read_stable_bytes(absolute, max_bytes=MAX_CORPUS_BYTES)
+    expected_artifacts = corpus_builder.build_artifacts()
+    if set(expected_artifacts) != {corpus_builder.CORPUS_OUTPUT, *ALL_FIXTURE_PATHS}:
+        raise RuntimeError("controlled-web corpus generator output set is invalid")
+    raw = _read_stable_input(absolute, max_bytes=MAX_CORPUS_BYTES)
     cases = _parse_canonical_jsonl(raw, "corpus")
     if len(cases) != 500:
         raise ValueError("controlled-web corpus count is invalid")
+    if cases != expected_artifacts[corpus_builder.CORPUS_OUTPUT]:
+        raise ValueError("controlled-web corpus does not match its exact generator semantics")
     for index, case in enumerate(cases):
         _verify_case(case, index)
     categories = dict(sorted(Counter(cast(str, case["category"]) for case in cases).items()))
@@ -423,8 +439,10 @@ def _replay_corpus(cases_path: Path) -> tuple[tuple[dict[str, object], ...], dic
     fixture_hashes: dict[str, str] = {}
     adversarial_fixtures: dict[str, dict[str, object]] = {}
     for relative in sorted(ALL_FIXTURE_PATHS, key=Path.as_posix):
-        fixture_raw = evidence.read_stable_bytes(root / relative, max_bytes=MAX_CORPUS_BYTES)
+        fixture_raw = _read_stable_input(root / relative, max_bytes=MAX_CORPUS_BYTES)
         fixture_rows = _parse_canonical_jsonl(fixture_raw, "fixture")
+        if fixture_rows != expected_artifacts[relative]:
+            raise ValueError("controlled-web fixture does not match its exact generator semantics")
         _verify_fixture_file(relative, fixture_rows)
         if relative in FIXTURE_PATH_BY_CATEGORY.values():
             for row in fixture_rows:
@@ -803,7 +821,101 @@ def _timestamp_text(value: datetime) -> str:
 
 
 def _stable_sha256(path: Path, *, max_bytes: int) -> str:
-    return hashlib.sha256(evidence.read_stable_bytes(path, max_bytes=max_bytes)).hexdigest()
+    return hashlib.sha256(_read_stable_input(path, max_bytes=max_bytes)).hexdigest()
+
+
+def _read_stable_input(path: Path, *, max_bytes: int) -> bytes:
+    if not isinstance(path, Path) or type(max_bytes) is not int or max_bytes < 1:
+        raise TypeError("controlled-web stable input configuration is invalid")
+    absolute = Path(os.path.abspath(os.fspath(path)))
+    if absolute.name in {"", ".", ".."}:
+        raise ValueError("controlled-web stable input path is invalid")
+    parent_descriptor = _open_stable_input_directory(absolute.parent)
+    try:
+        named = os.stat(absolute.name, dir_fd=parent_descriptor, follow_symlinks=False)
+        if not stat.S_ISREG(named.st_mode) or not 1 <= named.st_size <= max_bytes:
+            raise ValueError("controlled-web input must be a bounded regular file")
+        descriptor = os.open(
+            absolute.name,
+            os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
+            dir_fd=parent_descriptor,
+        )
+        try:
+            opened = os.fstat(descriptor)
+            if (opened.st_dev, opened.st_ino, opened.st_size) != (
+                named.st_dev,
+                named.st_ino,
+                named.st_size,
+            ):
+                raise PermissionError("controlled-web input changed before read")
+            chunks: list[bytes] = []
+            remaining = opened.st_size
+            while remaining:
+                chunk = os.read(descriptor, min(remaining, 1024 * 1024))
+                if not chunk:
+                    raise OSError("controlled-web input ended before its declared size")
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            final = os.fstat(descriptor)
+            named_after = os.stat(
+                absolute.name,
+                dir_fd=parent_descriptor,
+                follow_symlinks=False,
+            )
+            expected_identity = (
+                opened.st_dev,
+                opened.st_ino,
+                opened.st_size,
+                opened.st_mtime_ns,
+                opened.st_ctime_ns,
+            )
+            if (
+                final.st_dev,
+                final.st_ino,
+                final.st_size,
+                final.st_mtime_ns,
+                final.st_ctime_ns,
+            ) != expected_identity or (
+                named_after.st_dev,
+                named_after.st_ino,
+                named_after.st_size,
+                named_after.st_mtime_ns,
+                named_after.st_ctime_ns,
+            ) != expected_identity:
+                raise PermissionError("controlled-web input changed during read")
+            return b"".join(chunks)
+        finally:
+            os.close(descriptor)
+    finally:
+        os.close(parent_descriptor)
+
+
+def _open_stable_input_directory(path: Path) -> int:
+    if not path.is_absolute():
+        raise ValueError("controlled-web input directory must be absolute")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    descriptor = os.open(path.anchor, flags)
+    try:
+        for part in path.parts[1:]:
+            if part in {"", ".", ".."}:
+                raise ValueError("controlled-web input directory path is invalid")
+            try:
+                next_descriptor = os.open(part, flags, dir_fd=descriptor)
+            except OSError as error:
+                raise PermissionError(
+                    "controlled-web input ancestor is not a stable directory"
+                ) from error
+            os.close(descriptor)
+            descriptor = next_descriptor
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
+        raise
 
 
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:

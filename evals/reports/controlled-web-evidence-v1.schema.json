@@ -56,6 +56,8 @@
         },
         "fixture_bundle_sha256": {"pattern": "^[0-9a-f]{64}$", "type": "string"},
         "fixture_file_count": {"const": 7},
+        "generator_sha256": {"pattern": "^[0-9a-f]{64}$", "type": "string"},
+        "generator_version": {"const": "controlled-web-corpus-generator-v1"},
         "language_counts": {
           "additionalProperties": false,
           "properties": {
@@ -76,6 +78,8 @@
         "case_result_manifest_sha256",
         "case_count",
         "fixture_file_count",
+        "generator_version",
+        "generator_sha256",
         "category_counts",
         "language_counts"
       ],

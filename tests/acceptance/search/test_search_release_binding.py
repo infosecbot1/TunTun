@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import shutil
+import subprocess
+import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -26,6 +28,7 @@ ROOT = Path(__file__).parents[3]
 CASES = ROOT / "evals/cases/controlled-web-v1.jsonl"
 RUNNER = ROOT / "scripts/run_search_eval.py"
 SCHEMA = ROOT / "evals/reports/controlled-web-evidence-v1.schema.json"
+VERIFIER = ROOT / "scripts/verify_search_evidence.py"
 NOW = datetime(2026, 9, 7, 2, 0, 10, tzinfo=UTC)
 BINDINGS = {key: chr(97 + index) * 64 for index, key in enumerate(REQUIRED_BINDING_KEYS)}
 
@@ -123,6 +126,8 @@ def test_verifier_replays_measurements_and_signs_only_content_safe_aggregate(
     assert payload["bindings"] == BINDINGS
     assert payload["corpus"]["case_count"] == 500
     assert payload["corpus"]["fixture_file_count"] == 7
+    assert payload["corpus"]["generator_version"] == "controlled-web-corpus-generator-v1"
+    assert len(payload["corpus"]["generator_sha256"]) == 64
     assert payload["test_count"] == 500
     assert payload["failure_count"] == 0
     assert "case_results" not in payload
@@ -158,6 +163,7 @@ def test_controlled_web_signing_does_not_claim_an_unprovisioned_production_key()
         ("cases", 0, 1, ("language",)),
         ("cases", 0, 1, ("profile_class", "identity_state")),
         ("cases", 0, 6, ("fixture_id",)),
+        ("adversarial", 0, 6, ("instruction",)),
         ("valid-first", 0, 1, ("language", "source_count")),
         ("valid-second", 0, 1, ("language", "citation_count")),
     ),
@@ -172,6 +178,7 @@ def test_corpus_replay_rejects_sequence_preserving_rebindings(
     root, cases = _isolated_corpus(tmp_path)
     paths = {
         "cases": cases,
+        "adversarial": root / "fixtures/adversarial/search/query-minimization.jsonl",
         "valid-first": root / "fixtures/synthetic/search/valid-first-pass.jsonl",
         "valid-second": root / "fixtures/synthetic/search/valid-second-pass.jsonl",
     }
@@ -179,6 +186,28 @@ def test_corpus_replay_rejects_sequence_preserving_rebindings(
 
     with pytest.raises(ValueError, match="controlled-web"):
         _replay_corpus(cases)
+
+
+def test_corpus_replay_rejects_symlinked_ancestor(tmp_path: Path) -> None:
+    root, _ = _isolated_corpus(tmp_path)
+    linked_root = tmp_path / "linked-repo"
+    linked_root.symlink_to(root, target_is_directory=True)
+
+    with pytest.raises(PermissionError, match="ancestor"):
+        _replay_corpus(linked_root / "evals/cases/controlled-web-v1.jsonl")
+
+
+def test_verifier_cli_is_directly_runnable() -> None:
+    result = subprocess.run(
+        [sys.executable, str(VERIFIER), "--help"],
+        cwd=ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "Verify and sign controlled-web measurements" in result.stdout
 
 
 @pytest.mark.parametrize(
