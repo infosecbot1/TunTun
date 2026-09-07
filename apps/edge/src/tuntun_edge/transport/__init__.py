@@ -3,13 +3,14 @@
 from .commissioning import (
     CommissioningAssuranceV1,
     CommissioningStateV1,
+    CorePublicCommissioningMaterialV1,
     GeneratedReachyMaterialV1,
     IssuedClientMaterialV1,
     LocalPhysicalProof,
-    PreparedCoreMaterialV1,
     ReachyCommissioningRequestV1,
     ReachyCommissioningService,
     ReachyCoreEndpointV1,
+    ReachyPrivateMaterialGenerator,
 )
 from .commissioning_repository import (
     COMMISSIONING_PUBLISH_FAULT_STAGES,
@@ -26,14 +27,15 @@ __all__ = [
     "CommissioningRepository",
     "CommissioningAssuranceV1",
     "CommissioningStateV1",
+    "CorePublicCommissioningMaterialV1",
     "GeneratedReachyMaterialV1",
     "IssuedClientMaterialV1",
     "LocalPhysicalProof",
     "OwnerOnlyArtifactStore",
-    "PreparedCoreMaterialV1",
     "ReachyCommissioningRequestV1",
     "ReachyCommissioningService",
     "ReachyCoreEndpointV1",
+    "ReachyPrivateMaterialGenerator",
     "ReachyOperatorAcceptancePublisher",
     "ReachyOperatorStateRepository",
 ]

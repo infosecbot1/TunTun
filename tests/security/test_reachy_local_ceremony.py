@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import configparser
 import hashlib
 import os
+import shutil
 import socket
 import stat
 import subprocess
+import sys
+import tarfile
+import zipfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import cast
@@ -12,12 +17,113 @@ from typing import cast
 import pytest
 from tuntun_contracts.base import canonical_bytes, canonical_mapping_bytes
 from tuntun_contracts.reachy_operator import ReachyAcceptedCapabilityV1, ReachyOperatorStateV1
-from tuntun_edge.bootstrap import commissioning as bootstrap
+from tuntun_edge.bootstrap import commissioning as production_bootstrap
 from tuntun_edge.transport import reachy_local_ceremony as ceremony
 from tuntun_edge.transport.commissioning import ReachyCommissioningRequestV1
 
+from tests.fixtures import reachy_commissioning_bootstrap as bootstrap
+
 ONE_TIME_CODE = "123456"
 PINNED_HOST_KEY = hashlib.sha256(b"pinned-host-key").hexdigest()
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_FORBIDDEN_EDGE_DISTRIBUTION_TOKENS = (
+    "SyntheticCoreCommissioningIssuer",
+    "PreparedCoreMaterialV1",
+    "LegacyPreparedCoreMaterialV1",
+    "server_private_key_handle",
+    "synthetic-core-issuer-state.v1",
+    "synthetic-core-issuer-cleanup.v1",
+    "tuntun.synthetic-core-issuer-lifecycle.v1",
+    "tuntun.synthetic-core-issuer-cleanup.v1",
+    "MAX_SYNTHETIC_ISSUER_PENDING_DELETIONS",
+    "server_private_key = Ed25519PrivateKey.generate()",
+    "state_store.write(server_private_key_handle, server_private)",
+)
+_FORBIDDEN_EDGE_IMPORT_SYMBOLS = (
+    "SyntheticCoreCommissioningIssuer",
+    "PreparedCoreMaterialV1",
+    "LegacyPreparedCoreMaterialV1",
+    "SyntheticCoreIssuerLifecycleV1",
+    "SyntheticCoreIssuerCleanupV1",
+    "LegacySyntheticCoreIssuerLifecycleV1",
+)
+
+
+def _uv_binary() -> str:
+    uv = shutil.which("uv")
+    if uv is not None:
+        return uv
+    fallback = Path("/opt/homebrew/bin/uv")
+    if fallback.exists():
+        return os.fspath(fallback)
+    pytest.fail("uv is required for edge distribution boundary tests")
+
+
+@pytest.fixture(scope="module")
+def edge_distributions(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[Path, Path, Path]:
+    out_dir = tmp_path_factory.mktemp("tuntun-edge-dist")
+    env = os.environ.copy()
+    env["UV_CACHE_DIR"] = os.fspath(Path("/private/tmp/reachy-uv-cache"))
+    for package in ("tuntun-contracts", "tuntun-edge"):
+        subprocess.run(
+            (
+                _uv_binary(),
+                "build",
+                "--package",
+                package,
+                "--out-dir",
+                os.fspath(out_dir),
+            ),
+            cwd=_REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+            shell=False,
+            timeout=120.0,
+        )
+    edge_wheels = sorted(out_dir.glob("tuntun_edge-*.whl"))
+    edge_sdists = sorted(out_dir.glob("tuntun_edge-*.tar.gz"))
+    contract_wheels = sorted(out_dir.glob("tuntun_contracts-*.whl"))
+    assert len(edge_wheels) == len(edge_sdists) == len(contract_wheels) == 1
+    return edge_wheels[0], edge_sdists[0], contract_wheels[0]
+
+
+def _wheel_text_members(path: Path) -> dict[str, str]:
+    with zipfile.ZipFile(path) as archive:
+        return {
+            name: archive.read(name).decode("utf-8")
+            for name in archive.namelist()
+            if name.endswith((".py", ".txt"))
+        }
+
+
+def _sdist_text_members(path: Path) -> dict[str, str]:
+    members: dict[str, str] = {}
+    with tarfile.open(path, "r:gz") as archive:
+        for member in archive.getmembers():
+            if not member.isfile() or not member.name.endswith((".py", ".toml", ".txt")):
+                continue
+            extracted = archive.extractfile(member)
+            assert extracted is not None
+            members[member.name] = extracted.read().decode("utf-8")
+    return members
+
+
+def _install_edge_wheel(
+    *,
+    tmp_path: Path,
+    edge_wheel: Path,
+    contract_wheel: Path,
+) -> Path:
+    site_packages = tmp_path / "installed-edge"
+    site_packages.mkdir()
+    for wheel in (contract_wheel, edge_wheel):
+        with zipfile.ZipFile(wheel) as archive:
+            archive.extractall(site_packages)
+    return site_packages
 
 
 def _digest(label: str | bytes) -> str:
@@ -251,33 +357,153 @@ def _request_model(
 
 
 def test_production_composition_has_fixed_paths_and_no_parameters() -> None:
-    assert bootstrap.PRODUCTION_ROOTS.input_descriptor_path == Path(
+    assert production_bootstrap.PRODUCTION_ROOTS.input_descriptor_path == Path(
         "/etc/tuntun/reachy/commissioning.json"
     )
-    assert bootstrap.PRODUCTION_ROOTS.pinned_host_key_path == Path(
+    assert production_bootstrap.PRODUCTION_ROOTS.pinned_host_key_path == Path(
         "/etc/tuntun/reachy/pinned-host-key.sha256"
     )
-    assert bootstrap.PRODUCTION_ROOTS.dhcp_reservations_path == Path(
+    assert production_bootstrap.PRODUCTION_ROOTS.dhcp_reservations_path == Path(
         "/etc/tuntun/reachy/dhcp-reservations.json"
     )
-    assert bootstrap.PRODUCTION_ROOTS.state_root == Path("/var/lib/tuntun/reachy/commissioning")
-    assert bootstrap.PRODUCTION_ROOTS.private_material_root == Path(
+    assert production_bootstrap.PRODUCTION_ROOTS.state_root == Path(
+        "/var/lib/tuntun/reachy/commissioning"
+    )
+    assert production_bootstrap.PRODUCTION_ROOTS.private_material_root == Path(
         "/var/lib/tuntun/reachy/private"
     )
-    assert bootstrap.PRODUCTION_ROOTS.certificate_root == Path(
+    assert production_bootstrap.PRODUCTION_ROOTS.certificate_root == Path(
         "/var/lib/tuntun/reachy/certificates"
     )
-    assert bootstrap.PRODUCTION_ROOTS.issuer_state_root == Path(
+    assert production_bootstrap.PRODUCTION_ROOTS.issuer_state_root == Path(
         "/var/lib/tuntun/reachy/issuer-state"
     )
-    assert bootstrap.PRODUCTION_ROOTS.operator_state_root == Path("/private/var/lib/tuntun/reachy")
-    assert bootstrap._operator_state_repository_root(bootstrap.PRODUCTION_ROOTS) == (
-        bootstrap.PRODUCTION_ROOTS.operator_state_root
+    assert production_bootstrap.PRODUCTION_ROOTS.operator_state_root == Path(
+        "/var/lib/tuntun/reachy"
     )
-    assert bootstrap.build_production_commissioning.__annotations__["return"] == (
-        "ReachyCommissioningComposition"
+    assert production_bootstrap.PRODUCTION_ROOTS.one_time_code_receipt_root == Path(
+        "/var/lib/tuntun/reachy/one-time-code-receipts"
     )
-    assert bootstrap.build_production_commissioning.__defaults__ is None
+    assert production_bootstrap._operator_state_repository_root(
+        production_bootstrap.PRODUCTION_ROOTS
+    ) == (production_bootstrap.PRODUCTION_ROOTS.operator_state_root)
+    assert production_bootstrap.build_production_commissioning.__annotations__["return"] == (
+        "ReachyCommissioningCompositionPort"
+    )
+    assert production_bootstrap.build_production_commissioning.__defaults__ is None
+    assert not hasattr(production_bootstrap, "SyntheticCoreCommissioningIssuer")
+    assert not hasattr(production_bootstrap, "SyntheticReachyPrivateMaterialGenerator")
+
+
+def test_edge_distributions_ship_no_core_private_issuer_surface(
+    edge_distributions: tuple[Path, Path, Path],
+    tmp_path: Path,
+) -> None:
+    edge_wheel, edge_sdist, contract_wheel = edge_distributions
+    scanned_members = {
+        edge_wheel.name: _wheel_text_members(edge_wheel),
+        edge_sdist.name: _sdist_text_members(edge_sdist),
+    }
+
+    leaks = [
+        f"{artifact_name}:{member_name}:{token}"
+        for artifact_name, members in scanned_members.items()
+        for member_name, content in members.items()
+        for token in _FORBIDDEN_EDGE_DISTRIBUTION_TOKENS
+        if token in content
+    ]
+    assert leaks == []
+
+    installed = _install_edge_wheel(
+        tmp_path=tmp_path,
+        edge_wheel=edge_wheel,
+        contract_wheel=contract_wheel,
+    )
+    script = "\n".join(
+        (
+            "from pathlib import Path",
+            "import sys",
+            "import tuntun_edge.transport as transport",
+            "import tuntun_edge.transport.commissioning as commissioning",
+            "site = Path(sys.argv[1]).resolve()",
+            "for module in (transport, commissioning):",
+            "    module_path = Path(module.__file__).resolve()",
+            "    if site not in module_path.parents:",
+            "        raise SystemExit(f'{module.__name__} imported from {module_path}')",
+            f"forbidden = {tuple(_FORBIDDEN_EDGE_IMPORT_SYMBOLS)!r}",
+            "visible = [name for name in forbidden if hasattr(transport, name)]",
+            "visible += [name for name in forbidden if hasattr(commissioning, name)]",
+            "if visible:",
+            "    raise SystemExit(f'forbidden installed symbols: {sorted(set(visible))}')",
+            "for module_name in ('tuntun_edge.transport', 'tuntun_edge.transport.commissioning'):",
+            "    for name in forbidden:",
+            "        namespace = {}",
+            "        try:",
+            "            exec(f'from {module_name} import {name}', namespace)",
+            "        except ImportError:",
+            "            continue",
+            "        raise SystemExit(f'forbidden installed import: {module_name}.{name}')",
+        )
+    )
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.fspath(installed)
+    env["PYTHONNOUSERSITE"] = "1"
+    subprocess.run(
+        (sys.executable, "-c", script, os.fspath(installed)),
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+        shell=False,
+        timeout=30.0,
+    )
+
+
+def test_edge_wheel_registers_only_the_tuntun_edge_dispatcher(
+    edge_distributions: tuple[Path, Path, Path],
+) -> None:
+    edge_wheel, _edge_sdist, _contract_wheel = edge_distributions
+    entry_points = next(
+        content
+        for name, content in _wheel_text_members(edge_wheel).items()
+        if name.endswith(".dist-info/entry_points.txt")
+    )
+    parser = configparser.ConfigParser()
+    parser.read_string(entry_points)
+    assert dict(parser["console_scripts"]) == {
+        "tuntun-edge": "tuntun_edge.cli.main:main",
+    }
+
+
+def test_local_ceremony_probe_is_reached_only_through_edge_dispatcher() -> None:
+    from tuntun_edge.cli.main import main
+
+    assert (
+        main(
+            [
+                "reachy",
+                "local-ceremony-probe",
+                "collect",
+                "--schema",
+                "tuntun.reachy-local-ceremony.v1",
+            ]
+        )
+        == 70
+    )
+    assert (
+        main(
+            [
+                "reachy",
+                "local-ceremony-probe",
+                "collect",
+                "--schema",
+                "tuntun.reachy-local-ceremony.v1",
+                "/tmp/unexpected-input.json",
+            ]
+        )
+        == 65
+    )
 
 
 @pytest.mark.parametrize(

@@ -7,7 +7,7 @@ import json
 import os
 import secrets
 import stat
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 from uuid import UUID
@@ -15,9 +15,16 @@ from uuid import UUID
 import pytest
 import tuntun_edge.transport as transport_exports
 import tuntun_edge.transport.commissioning as commissioning_module
+from cryptography import x509
 from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.x25519 import (
+    X25519PrivateKey,
+    X25519PublicKey,
+)
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from cryptography.x509.oid import NameOID
 from pydantic import ValidationError
 from tuntun_contracts.base import (
     Commitment,
@@ -38,20 +45,16 @@ from tuntun_contracts.reachy_operator import ReachyAcceptedCapabilityV1, ReachyO
 from tuntun_contracts.reachy_time import CoreTimeProofV1
 from tuntun_edge.transport import commissioning_repository as repository_module
 from tuntun_edge.transport.commissioning import (
-    SYNTHETIC_ISSUER_CLEANUP_STATE_ID,
-    SYNTHETIC_ISSUER_STATE_ID,
     CommissioningStateV1,
     GeneratedReachyMaterialBundle,
     GeneratedReachyMaterialV1,
     IssuedClientMaterialV1,
     LocalPhysicalProof,
-    PreparedCoreMaterialV1,
     ReachyCommissioningArtifactMapV1,
     ReachyCommissioningRequestV1,
     ReachyCommissioningService,
     ReachyCoreEndpointV1,
-    SyntheticCoreCommissioningIssuer,
-    SyntheticCoreIssuerLifecycleV1,
+    ReachyPrivateMaterialGenerator,
     SyntheticReachyPrivateMaterialGenerator,
     _SyntheticLocalPhysicalEvidence,
     _SyntheticLocalPhysicalProofIssuer,
@@ -63,6 +66,15 @@ from tuntun_edge.transport.commissioning_repository import (
     OwnerOnlyArtifactStore,
     ReachyOperatorAcceptancePublisher,
     ReachyOperatorStateRepository,
+)
+
+from tests.fixtures import reachy_synthetic_core_issuer as synthetic_core_issuer
+from tests.fixtures.reachy_synthetic_core_issuer import (
+    SYNTHETIC_ISSUER_CLEANUP_STATE_ID,
+    SYNTHETIC_ISSUER_STATE_ID,
+    PreparedCoreMaterialV1,
+    SyntheticCoreCommissioningIssuer,
+    SyntheticCoreIssuerLifecycleV1,
 )
 
 _CONTROL_FLOW_EXCEPTION_TYPES: tuple[type[BaseException], ...] = (
@@ -125,7 +137,7 @@ def _read_reachy_generator_cleanup_journal(key_store: OwnerOnlyArtifactStore) ->
 
 def _read_synthetic_core_cleanup_journal(key_store: OwnerOnlyArtifactStore) -> Any:
     return parse_contract_json(
-        commissioning_module.SyntheticCoreIssuerCleanupV1,
+        synthetic_core_issuer.SyntheticCoreIssuerCleanupV1,
         key_store.read(SYNTHETIC_ISSUER_CLEANUP_STATE_ID),
         max_bytes=16_384,
         require_canonical=True,
@@ -452,6 +464,221 @@ def _state(
 def _write_owner_file(path: Path, payload: bytes, mode: int = 0o600) -> None:
     path.write_bytes(payload)
     path.chmod(mode)
+
+
+def test_production_reachy_generator_uses_real_ed25519_x25519_and_hkdf(
+    tmp_path: Path,
+) -> None:
+    key_store = OwnerOnlyArtifactStore(tmp_path / "private")
+    certificate_store = OwnerOnlyArtifactStore(tmp_path / "certificates")
+    core_agreement_private = X25519PrivateKey.generate()
+    core_agreement_public = core_agreement_private.public_key().public_bytes(
+        serialization.Encoding.Raw,
+        serialization.PublicFormat.Raw,
+    )
+    request = _request()
+    generator = ReachyPrivateMaterialGenerator(
+        key_store=key_store,
+        certificate_store=certificate_store,
+    )
+
+    bundle = generator.generate(
+        request=request,
+        generation=1,
+        core_hmac_agreement_public_key_b64=base64.b64encode(core_agreement_public).decode("ascii"),
+    )
+
+    tls_private_raw = key_store.read(bundle.artifacts.client_tls_private_key_handle)
+    tls_private = serialization.load_pem_private_key(tls_private_raw, password=None)
+    assert isinstance(tls_private, Ed25519PrivateKey)
+    csr = x509.load_pem_x509_csr(bundle.public.client_tls_csr_pem.encode("ascii"))
+    assert csr.is_signature_valid
+    tls_public = tls_private.public_key().public_bytes(
+        serialization.Encoding.Raw,
+        serialization.PublicFormat.Raw,
+    )
+    assert (
+        csr.public_key().public_bytes(
+            serialization.Encoding.Raw,
+            serialization.PublicFormat.Raw,
+        )
+        == tls_public
+    )
+    assert bundle.public.client_tls_public_key_sha256 == hashlib.sha256(tls_public).hexdigest()
+
+    device_private_raw = key_store.read(bundle.artifacts.device_signing_private_key_handle)
+    device_private = Ed25519PrivateKey.from_private_bytes(device_private_raw)
+    device_public = device_private.public_key().public_bytes(
+        serialization.Encoding.Raw,
+        serialization.PublicFormat.Raw,
+    )
+    assert base64.b64decode(bundle.public.device_signing_public_key_b64, validate=True) == (
+        device_public
+    )
+
+    reachy_agreement_public = base64.b64decode(
+        bundle.public.hmac_agreement_public_key_b64,
+        validate=True,
+    )
+    shared_secret = core_agreement_private.exchange(
+        X25519PublicKey.from_public_bytes(reachy_agreement_public)
+    )
+    context = canonical_mapping_bytes(
+        {
+            "boot_identity_sha256": request.boot_identity_sha256,
+            "capability_evidence_sha256": request.capability_evidence_sha256,
+            "commissioning_uuid": request.commissioning_uuid,
+            "core_ipv4": request.core_ipv4,
+            "core_link_address": request.core_link_address,
+            "core_public_key_b64": base64.b64encode(core_agreement_public).decode("ascii"),
+            "generation": 1,
+            "port": request.port,
+            "reachy_public_key_b64": bundle.public.hmac_agreement_public_key_b64,
+        }
+    )
+    expected_hmac_root = HKDF(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=hashlib.sha256(context).digest(),
+        info=b"tuntun/reachy/frame-hmac/v1",
+    ).derive(shared_secret)
+    persisted_hmac_root = key_store.read(bundle.artifacts.frame_hmac_root_handle)
+    assert persisted_hmac_root == expected_hmac_root
+    assert bundle.public.hmac_key_sha256 == hashlib.sha256(expected_hmac_root).hexdigest()
+
+    public_exchange = canonical_bytes(bundle.public)
+    assert tls_private_raw not in public_exchange
+    assert device_private_raw not in public_exchange
+    assert persisted_hmac_root not in public_exchange
+    assert not issubclass(ReachyPrivateMaterialGenerator, SyntheticReachyPrivateMaterialGenerator)
+
+
+def _issued_client_certificate(public_key: object, *, common_name: str) -> str:
+    issuer_private = Ed25519PrivateKey.generate()
+    now = datetime.now(UTC)
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)]))
+        .issuer_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Tuntun Test CA")]))
+        .public_key(public_key)
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=1))
+        .not_valid_after(now + timedelta(minutes=5))
+        .sign(issuer_private, algorithm=None)
+    )
+    return certificate.public_bytes(serialization.Encoding.PEM).decode("ascii")
+
+
+def test_production_reachy_generator_accepts_only_certificate_for_its_csr_key(
+    tmp_path: Path,
+) -> None:
+    key_store = OwnerOnlyArtifactStore(tmp_path / "private")
+    certificate_store = OwnerOnlyArtifactStore(tmp_path / "certificates")
+    core_private = X25519PrivateKey.generate()
+    generator = ReachyPrivateMaterialGenerator(
+        key_store=key_store,
+        certificate_store=certificate_store,
+    )
+    bundle = generator.generate(
+        request=_request(),
+        generation=1,
+        core_hmac_agreement_public_key_b64=base64.b64encode(
+            core_private.public_key().public_bytes(
+                serialization.Encoding.Raw,
+                serialization.PublicFormat.Raw,
+            )
+        ).decode("ascii"),
+    )
+    csr = x509.load_pem_x509_csr(bundle.public.client_tls_csr_pem.encode("ascii"))
+    matching = _issued_client_certificate(csr.public_key(), common_name="tuntun-reachy-client")
+
+    generator.install_client_certificate(material=bundle, certificate_pem=matching)
+
+    assert certificate_store.read(bundle.artifacts.client_certificate_handle) == matching.encode(
+        "ascii"
+    )
+    mismatched = _issued_client_certificate(
+        Ed25519PrivateKey.generate().public_key(),
+        common_name="tuntun-reachy-client",
+    )
+    with pytest.raises(PermissionError, match="commissioning_client_certificate_key_mismatch"):
+        generator.install_client_certificate(material=bundle, certificate_pem=mismatched)
+    assert certificate_store.read(bundle.artifacts.client_certificate_handle) == matching.encode(
+        "ascii"
+    )
+
+    rogue_private = Ed25519PrivateKey.generate()
+    rogue_csr = (
+        x509.CertificateSigningRequestBuilder()
+        .subject_name(
+            x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "tuntun-reachy-client-g1")])
+        )
+        .sign(rogue_private, algorithm=None)
+    )
+    forged_public = GeneratedReachyMaterialV1.model_validate(
+        bundle.public.model_dump()
+        | {
+            "client_tls_csr_pem": rogue_csr.public_bytes(serialization.Encoding.PEM).decode(
+                "ascii"
+            ),
+            "client_tls_public_key_sha256": hashlib.sha256(
+                rogue_private.public_key().public_bytes(
+                    serialization.Encoding.Raw,
+                    serialization.PublicFormat.Raw,
+                )
+            ).hexdigest(),
+        }
+    )
+    forged = GeneratedReachyMaterialBundle(public=forged_public, artifacts=bundle.artifacts)
+    rogue_certificate = _issued_client_certificate(
+        rogue_private.public_key(),
+        common_name="tuntun-reachy-client",
+    )
+    with pytest.raises(PermissionError, match="commissioning_generated_material_mismatch"):
+        generator.install_client_certificate(
+            material=forged,
+            certificate_pem=rogue_certificate,
+        )
+    assert certificate_store.read(bundle.artifacts.client_certificate_handle) == matching.encode(
+        "ascii"
+    )
+
+
+def test_production_reachy_generator_restart_cleans_unpublished_private_material(
+    tmp_path: Path,
+) -> None:
+    key_store = OwnerOnlyArtifactStore(tmp_path / "private")
+    certificate_store = OwnerOnlyArtifactStore(tmp_path / "certificates")
+    core_private = X25519PrivateKey.generate()
+    generator = ReachyPrivateMaterialGenerator(
+        key_store=key_store,
+        certificate_store=certificate_store,
+    )
+    bundle = generator.generate(
+        request=_request(),
+        generation=1,
+        core_hmac_agreement_public_key_b64=base64.b64encode(
+            core_private.public_key().public_bytes(
+                serialization.Encoding.Raw,
+                serialization.PublicFormat.Raw,
+            )
+        ).decode("ascii"),
+    )
+
+    restarted = ReachyPrivateMaterialGenerator(
+        key_store=key_store,
+        certificate_store=certificate_store,
+    )
+    restarted.reconcile_artifact_cleanup(None)
+
+    for identifier in (
+        bundle.artifacts.client_tls_private_key_handle,
+        bundle.artifacts.device_signing_private_key_handle,
+        bundle.artifacts.frame_hmac_root_handle,
+        commissioning_module.REACHY_GENERATOR_CLEANUP_STATE_ID,
+    ):
+        with pytest.raises(FileNotFoundError):
+            key_store.read(identifier)
 
 
 class _RawPath:
@@ -1869,7 +2096,7 @@ def test_begin_generation_status_interrupt_cleanup_survives_fresh_issuer_restart
         scripted_store.write_events.index(interrupted_private_handle)
     )
     cleanup = parse_contract_json(
-        commissioning_module.SyntheticCoreIssuerCleanupV1,
+        synthetic_core_issuer.SyntheticCoreIssuerCleanupV1,
         backing_store.read(SYNTHETIC_ISSUER_CLEANUP_STATE_ID),
         max_bytes=16_384,
         require_canonical=True,
@@ -1943,7 +2170,7 @@ def test_begin_generation_status_interrupt_published_handle_stays_journaled_but_
     )
     assert lifecycle.staged_generations[0].server_private_key_handle == published_private_handle
     cleanup = parse_contract_json(
-        commissioning_module.SyntheticCoreIssuerCleanupV1,
+        synthetic_core_issuer.SyntheticCoreIssuerCleanupV1,
         backing_store.read(SYNTHETIC_ISSUER_CLEANUP_STATE_ID),
         max_bytes=16_384,
         require_canonical=True,
@@ -1986,7 +2213,7 @@ def test_synthetic_core_cleanup_journal_rejects_untrusted_handles(
     else:
         pending = tuple(
             f"reachy-server-g1-{index:016x}"
-            for index in range(commissioning_module.MAX_SYNTHETIC_ISSUER_PENDING_DELETIONS + 1)
+            for index in range(synthetic_core_issuer.MAX_SYNTHETIC_ISSUER_PENDING_DELETIONS + 1)
         )
     backing_store = OwnerOnlyArtifactStore(tmp_path / "issuer-state")
     backing_store.write(
@@ -3633,7 +3860,7 @@ def test_synthetic_core_lifecycle_requires_active_generation_to_be_staged(
     model_type: type[ContractModel]
     staged: tuple[dict[str, object], ...]
     if legacy:
-        model_type = commissioning_module.LegacySyntheticCoreIssuerLifecycleV1
+        model_type = synthetic_core_issuer.LegacySyntheticCoreIssuerLifecycleV1
         staged = (_legacy_prepared_core_material_values(1),)
     else:
         model_type = SyntheticCoreIssuerLifecycleV1
@@ -3664,7 +3891,7 @@ def test_synthetic_core_lifecycle_rejects_revoked_active_or_staged_generation(
     model_type: type[ContractModel]
     staged: tuple[dict[str, object], ...]
     if legacy:
-        model_type = commissioning_module.LegacySyntheticCoreIssuerLifecycleV1
+        model_type = synthetic_core_issuer.LegacySyntheticCoreIssuerLifecycleV1
         staged = (_legacy_prepared_core_material_values(1),)
     else:
         model_type = SyntheticCoreIssuerLifecycleV1
@@ -4511,6 +4738,7 @@ def test_synthetic_helpers_and_proof_issuance_are_not_package_runtime_exports() 
     assert not hidden_exports & set(transport_exports.__all__)
     for name in hidden_exports:
         assert not hasattr(transport_exports, name)
+    assert transport_exports.ReachyPrivateMaterialGenerator is ReachyPrivateMaterialGenerator
 
 
 def test_ambiguous_publish_error_preserves_staged_material_for_recovery(
