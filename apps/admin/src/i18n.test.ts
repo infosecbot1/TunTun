@@ -2,6 +2,7 @@ import {describe, expect, it} from "vitest";
 
 import {
   formatMessage,
+  formatSgdMicrosExactForLocale,
   formatSgdMicrosForLocale,
   formatTimestampForLocale,
   messages,
@@ -119,5 +120,7 @@ describe("admin i18n catalog", () => {
     );
     expect(formatSgdMicrosForLocale("en", 150_000_000)).toBe("SGD 150.00");
     expect(formatSgdMicrosForLocale("hi", 150_000_000)).toContain("150.00");
+    expect(formatSgdMicrosExactForLocale("en", 2_000)).toBe("SGD 0.002000");
+    expect(formatSgdMicrosExactForLocale("en", 1_000)).toBe("SGD 0.001000");
   });
 });

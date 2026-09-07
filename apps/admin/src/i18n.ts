@@ -232,6 +232,41 @@ const englishMessages = {
   "route.privacyAccess": "Privacy & access",
   "route.reachyOffline": "Reachy & offline",
   "route.system": "System",
+  "search.actualCost": "Actual cost",
+  "search.ageSeconds": "{seconds} seconds",
+  "search.boundary": "Web search boundary",
+  "search.capSummaryMany": "{sources} sources / {passes} passes",
+  "search.capSummaryOne": "{sources} sources / 1 pass",
+  "search.citationNotStarted": "Not started",
+  "search.citationPartial": "Partial",
+  "search.citationRejected": "Rejected",
+  "search.citationValidated": "Validated",
+  "search.citations": "Citations",
+  "search.cloudOffline": "Offline only",
+  "search.cloudOnline": "Online allowed",
+  "search.cloudRoute": "Cloud route",
+  "search.ephemeralDisclosure":
+    "Queries and page content stay ephemeral. store=false is not Zero Data Retention.",
+  "search.experimentalAbsent":
+    "Experimental research is not included in this build.",
+  "search.experimentalAvailable":
+    "Experimental research is available, with no activation control in this console.",
+  "search.experimentalAvailableUntil":
+    "Experimental research is available until {timestamp}, with no activation control in this console.",
+  "search.healthDisabled": "Disabled",
+  "search.healthHealthy": "Healthy",
+  "search.healthUnavailable": "Unavailable",
+  "search.kicker": "Web boundary",
+  "search.modeControlled": "Controlled search",
+  "search.modeExperimental": "Experimental multi-pass",
+  "search.modeNoWeb": "No web",
+  "search.pricingVersion": "Pricing version",
+  "search.providerReview": "Provider review",
+  "search.providerReviewAge": "Review age",
+  "search.reason": "Reason",
+  "search.reservedCost": "Reserved cost",
+  "search.toolVersion": "Search tool",
+  "search.webMode": "Web mode",
   "shell.attention": "Attention",
   "shell.contextLabel": "Global owner console context",
   "shell.environment": "Environment",
@@ -522,6 +557,41 @@ const hindiMessages: Record<MessageKey, string> = {
   "route.privacyAccess": "गोपनीयता और पहुंच",
   "route.reachyOffline": "रीची और ऑफलाइन",
   "route.system": "सिस्टम",
+  "search.actualCost": "वास्तविक लागत",
+  "search.ageSeconds": "{seconds} सेकंड",
+  "search.boundary": "वेब खोज सीमा",
+  "search.capSummaryMany": "{sources} स्रोत / {passes} चरण",
+  "search.capSummaryOne": "{sources} स्रोत / 1 चरण",
+  "search.citationNotStarted": "शुरू नहीं हुआ",
+  "search.citationPartial": "आंशिक",
+  "search.citationRejected": "अस्वीकृत",
+  "search.citationValidated": "सत्यापित",
+  "search.citations": "स्रोत-संदर्भ",
+  "search.cloudOffline": "केवल ऑफलाइन",
+  "search.cloudOnline": "ऑनलाइन अनुमत",
+  "search.cloudRoute": "क्लाउड रूट",
+  "search.ephemeralDisclosure":
+    "प्रश्न और पेज सामग्री अस्थायी रहते हैं। store=false का अर्थ Zero Data Retention नहीं है।",
+  "search.experimentalAbsent":
+    "इस बिल्ड में प्रयोगात्मक शोध शामिल नहीं है।",
+  "search.experimentalAvailable":
+    "प्रयोगात्मक शोध उपलब्ध है; इस कंसोल में सक्रियण नियंत्रण नहीं है।",
+  "search.experimentalAvailableUntil":
+    "प्रयोगात्मक शोध {timestamp} तक उपलब्ध है; इस कंसोल में सक्रियण नियंत्रण नहीं है।",
+  "search.healthDisabled": "बंद",
+  "search.healthHealthy": "स्वस्थ",
+  "search.healthUnavailable": "अनुपलब्ध",
+  "search.kicker": "वेब सीमा",
+  "search.modeControlled": "नियंत्रित खोज",
+  "search.modeExperimental": "प्रयोगात्मक बहु-चरण",
+  "search.modeNoWeb": "वेब बंद",
+  "search.pricingVersion": "मूल्य संस्करण",
+  "search.providerReview": "प्रदाता समीक्षा",
+  "search.providerReviewAge": "समीक्षा आयु",
+  "search.reason": "कारण",
+  "search.reservedCost": "आरक्षित लागत",
+  "search.toolVersion": "खोज उपकरण",
+  "search.webMode": "वेब मोड",
   "shell.attention": "ध्यान",
   "shell.contextLabel": "वैश्विक मालिक कंसोल संदर्भ",
   "shell.environment": "पर्यावरण",
@@ -629,6 +699,22 @@ export function formatTimestampForLocale(locale: Locale, value: string): string 
 
 export function formatSgdMicrosForLocale(locale: Locale, value: number): string {
   return formatSgdDollarsForLocale(locale, value / 1_000_000);
+}
+
+export function formatSgdMicrosExactForLocale(
+  locale: Locale,
+  value: number,
+): string {
+  const amount = Number.isFinite(value) ? value / 1_000_000 : 0;
+  return new Intl.NumberFormat(localeTags[locale], {
+    currency: "SGD",
+    currencyDisplay: "code",
+    minimumFractionDigits: 6,
+    maximumFractionDigits: 6,
+    style: "currency",
+  })
+    .format(amount)
+    .replace(/SGD\s/u, "SGD\u00A0");
 }
 
 export function formatSgdDollarsForLocale(locale: Locale, value: number): string {

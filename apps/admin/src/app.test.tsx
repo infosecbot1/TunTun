@@ -701,6 +701,71 @@ describe("App", () => {
     });
   });
 
+  it("renders truthful content-minimal controlled web posture", () => {
+    render(
+      <App
+        initialCapabilities={readOnlyCapabilities({
+          read_paths: [
+            "/api/v1/capabilities",
+            "/api/v1/overview",
+            "/api/v1/search",
+            "/api/v1/search/status",
+          ],
+        })}
+        initialManagementViews={{
+          searchStatus: {
+            actual_cost_micro_sgd: 1_000,
+            citation_status: "validated",
+            cloud_state: "ONLINE_ALLOWED",
+            health: "healthy",
+            latest_receipt_id: null,
+            mode: {
+              controlled_available: true,
+              experimental_available: false,
+              experimental_expires_at: null,
+              pass_cap: 1,
+              reason_code: "search_authorized",
+              schema_version: "1.0",
+              source_cap: 8,
+              web_mode: "controlled",
+            },
+            observed_at: "2026-08-27T09:00:00Z",
+            pricing_version: "openai-search-pricing-v1",
+            provider_review_age_seconds: 60,
+            provider_review_version: "openai-search-review-v1",
+            reserved_cost_micro_sgd: 2_000,
+            schema_version: "1.0",
+            search_tool_version: "web-search-v1",
+            valid_until: "2026-08-27T09:00:30Z",
+          },
+        }}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("link", {name: "AI & budget"}));
+
+    const boundary = screen.getByLabelText("Web search boundary");
+    expect(within(boundary).getByRole("heading", {name: "Controlled search"})).toBeVisible();
+    expect(within(boundary).getByText("Online allowed")).toBeVisible();
+    expect(within(boundary).getByText("8 sources / 1 pass")).toBeVisible();
+    expect(within(boundary).getByText("openai-search-review-v1")).toBeVisible();
+    expect(within(boundary).getByText("openai-search-pricing-v1")).toBeVisible();
+    expect(within(boundary).getByText("web-search-v1")).toBeVisible();
+    expect(within(boundary).getByText(/SGD\s+0\.002000/u)).toBeVisible();
+    expect(within(boundary).getByText(/SGD\s+0\.001000/u)).toBeVisible();
+    expect(within(boundary).getByText("Validated")).toBeVisible();
+    expect(
+      within(boundary).getByText(
+        "Queries and page content stay ephemeral. store=false is not Zero Data Retention.",
+      ),
+    ).toBeVisible();
+    expect(
+      within(boundary).getByText("Experimental research is not included in this build."),
+    ).toBeVisible();
+    expect(within(boundary).queryByRole("button", {name: /experimental research/iu})).toBeNull();
+    expect(within(boundary).queryByRole("link")).toBeNull();
+  });
+
   it("renders owner-not-subject memory rows without body-derived fields", () => {
     render(
       <App

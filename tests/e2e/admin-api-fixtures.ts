@@ -5,6 +5,7 @@ import type {
   OwnerSearchView,
   PasskeyListView,
   PrivacyView,
+  SearchStatusView,
 } from "../../apps/admin/src/api/owner-console-client";
 
 export const mockLoopbackToken = `loopback-token-e2e-${"t".repeat(24)}`;
@@ -28,6 +29,7 @@ const readPaths = [
   "/api/v1/providers",
   "/api/v1/reachy",
   "/api/v1/search",
+  "/api/v1/search/status",
 ] as const;
 
 const mutationPaths = [
@@ -85,7 +87,36 @@ type MockPasskeyLoginOptions = {
   capabilities?: Partial<OwnerConsoleCapabilitiesView>;
   passkeys?: PasskeyListView;
   searchResults?: (query: string) => OwnerSearchView;
+  searchStatus?: SearchStatusView;
 };
+
+export function controlledSearchStatus(): SearchStatusView {
+  return {
+    actual_cost_micro_sgd: 1_000,
+    citation_status: "validated",
+    cloud_state: "ONLINE_ALLOWED",
+    health: "healthy",
+    latest_receipt_id: null,
+    mode: {
+      controlled_available: true,
+      experimental_available: false,
+      experimental_expires_at: null,
+      pass_cap: 1,
+      reason_code: "search_authorized",
+      schema_version: "1.0",
+      source_cap: 8,
+      web_mode: "controlled",
+    },
+    observed_at: "2026-08-27T09:00:00Z",
+    pricing_version: "openai-search-pricing-v1",
+    provider_review_age_seconds: 60,
+    provider_review_version: "openai-search-review-v1",
+    reserved_cost_micro_sgd: 2_000,
+    schema_version: "1.0",
+    search_tool_version: "web-search-v1",
+    valid_until: "2026-08-27T09:00:30Z",
+  };
+}
 
 export function defaultOwnerCapabilities(
   overrides: Partial<OwnerConsoleCapabilitiesView> = {},
@@ -245,6 +276,11 @@ export async function installMockPasskeyLogin(
     page,
     "/api/v1/credentials/passkeys",
     options.passkeys ?? {passkeys: []},
+  );
+  await mockAdminGet(
+    page,
+    "/api/v1/search/status",
+    options.searchStatus ?? controlledSearchStatus(),
   );
   await page.route("**/api/v1/search?*", async (route) => {
     if (route.request().method() !== "GET") {

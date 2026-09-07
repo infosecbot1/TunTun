@@ -316,6 +316,7 @@ type ReferenceState = {
   id: string;
   mainHeading: string;
   routeLinkText: string;
+  searchBoundaryText?: string;
   searchResultText: string;
   workspaceText: string;
 };
@@ -504,13 +505,25 @@ async function captureReferenceState(
     const searchResults = document.querySelector<HTMLElement>(
       "#owner-console-search-results",
     );
+    const searchBoundary = workspace?.querySelector<HTMLElement>(
+      ".search-boundary-card",
+    );
+    const workspaceWithoutSearchBoundary = workspace?.cloneNode(true) as
+      | HTMLElement
+      | undefined;
+    workspaceWithoutSearchBoundary
+      ?.querySelector(".search-boundary-card")
+      ?.remove();
     return {
       disabledButtons,
       hash: window.location.hash,
       mainHeading: normalize(workspace?.querySelector(".owner-page h2")?.textContent),
       routeLinkText: normalize(activeRoute?.textContent),
+      ...(searchBoundary === undefined || searchBoundary === null
+        ? {}
+        : {searchBoundaryText: normalize(searchBoundary.textContent).slice(0, 900)}),
       searchResultText: normalize(searchResults?.textContent),
-      workspaceText: normalize(workspace?.textContent).slice(0, 900),
+      workspaceText: normalize(workspaceWithoutSearchBoundary?.textContent).slice(0, 900),
     };
   });
   return {id, ...state};

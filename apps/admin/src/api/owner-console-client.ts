@@ -80,6 +80,8 @@ export type OwnerConsoleCapabilitiesView =
   Schema<"tuntun_core.api.owner_admin_dtos.OwnerConsoleCapabilitiesView">;
 export type OwnerSearchView =
   Schema<"tuntun_core.api.owner_admin_dtos.OwnerSearchView">;
+export type SearchStatusView =
+  Schema<"tuntun_core.api.search_dtos.SearchStatusV1">;
 
 export const adminReadPaths = {
   access: "/api/v1/access",
@@ -95,6 +97,7 @@ export const adminReadPaths = {
   profiles: "/api/v1/profiles",
   providers: "/api/v1/providers",
   reachy: "/api/v1/reachy",
+  searchStatus: "/api/v1/search/status",
 } as const satisfies Record<string, keyof paths>;
 
 export type AdminReadKey = keyof typeof adminReadPaths;
@@ -639,6 +642,9 @@ async function readAdminView<Key extends AdminReadKey>(
     case "reachy":
       value = await client.read("/api/v1/reachy");
       break;
+    case "searchStatus":
+      value = await client.read("/api/v1/search/status");
+      break;
   }
   return validateAdminRead(key, value);
 }
@@ -1175,6 +1181,22 @@ const memoryAudienceValues = new Set([
 ]);
 const memoryConsentStates = new Set(["blocked", "current", "review_due", "stale"]);
 const ownerSearchResultKinds = new Set(["device", "owner_record", "route"]);
+const searchCitationStates = new Set([
+  "not_started",
+  "partial",
+  "rejected",
+  "validated",
+]);
+const searchCloudStates = new Set(["OFFLINE_ONLY", "ONLINE_ALLOWED"]);
+const searchHealthStates = new Set(["disabled", "healthy", "unavailable"]);
+const searchWebModes = new Set([
+  "controlled",
+  "experimental_multi_pass",
+  "no_web",
+]);
+const searchReasonCodePattern = /^[a-z0-9][a-z0-9._-]{0,127}$/u;
+const awareRfc3339TimestampPattern =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/u;
 const ownerConsoleRouteIds = new Set([
   "ai-budget",
   "approvals",
@@ -1310,7 +1332,128 @@ function isValidAdminRead(key: AdminReadKey, value: unknown): boolean {
         typeof value.state === "string" &&
         typeof value.updated_at === "string"
       );
+    case "searchStatus":
+      return isSearchStatusView(value);
   }
+}
+
+function isSearchStatusView(value: Record<string, unknown>): boolean {
+  if (
+    !hasExactKeys(value, [
+      "actual_cost_micro_sgd",
+      "citation_status",
+      "cloud_state",
+      "health",
+      "latest_receipt_id",
+      "mode",
+      "observed_at",
+      "pricing_version",
+      "provider_review_age_seconds",
+      "provider_review_version",
+      "reserved_cost_micro_sgd",
+      "schema_version",
+      "search_tool_version",
+      "valid_until",
+    ]) ||
+    value.schema_version !== "1.0" ||
+    !enumHas(searchCloudStates, value.cloud_state) ||
+    !isSearchModeSummaryView(value.mode) ||
+    !enumHas(searchHealthStates, value.health) ||
+    !isNullableBoundedString(value.provider_review_version, 128, true) ||
+    !isNullableNonNegativeSafeInteger(value.provider_review_age_seconds) ||
+    !isNullableBoundedString(value.pricing_version, 128, true) ||
+    !isNullableBoundedString(value.search_tool_version, 128, true) ||
+    !isNonNegativeSafeInteger(value.reserved_cost_micro_sgd) ||
+    !isNonNegativeSafeInteger(value.actual_cost_micro_sgd) ||
+    !enumHas(searchCitationStates, value.citation_status) ||
+    !isNullableCanonicalUuid(value.latest_receipt_id) ||
+    !isAwareRfc3339Timestamp(value.observed_at) ||
+    !isAwareRfc3339Timestamp(value.valid_until)
+  ) {
+    return false;
+  }
+  const observedAt = Date.parse(value.observed_at);
+  const validUntil = Date.parse(value.valid_until);
+  if (validUntil <= observedAt) return false;
+  return value.cloud_state !== "OFFLINE_ONLY" || value.mode.web_mode === "no_web";
+}
+
+function isSearchModeSummaryView(
+  value: unknown,
+): value is Record<string, unknown> & {web_mode: string} {
+  if (!isRecord(value)) return false;
+  return (
+    hasExactKeys(value, [
+      "controlled_available",
+      "experimental_available",
+      "experimental_expires_at",
+      "pass_cap",
+      "reason_code",
+      "schema_version",
+      "source_cap",
+      "web_mode",
+    ]) &&
+    value.schema_version === "1.0" &&
+    enumHas(searchWebModes, value.web_mode) &&
+    typeof value.reason_code === "string" &&
+    searchReasonCodePattern.test(value.reason_code) &&
+    typeof value.controlled_available === "boolean" &&
+    typeof value.experimental_available === "boolean" &&
+    isBoundedSafeInteger(value.source_cap, 0, 20) &&
+    isBoundedSafeInteger(value.pass_cap, 0, 4) &&
+    (value.experimental_expires_at === null ||
+      isAwareRfc3339Timestamp(value.experimental_expires_at))
+  );
+}
+
+function isAwareRfc3339Timestamp(value: unknown): value is string {
+  if (typeof value !== "string" || value.length > 64) return false;
+  const match = awareRfc3339TimestampPattern.exec(value);
+  if (match === null) return false;
+  const [, yearText, monthText, dayText, hourText, minuteText, secondText] =
+    match;
+  const year = Number(yearText);
+  const month = Number(monthText);
+  const day = Number(dayText);
+  const hour = Number(hourText);
+  const minute = Number(minuteText);
+  const second = Number(secondText);
+  if (year < 1) return false;
+  if (month < 1 || month > 12) return false;
+  if (day < 1 || day > new Date(Date.UTC(year, month, 0)).getUTCDate()) {
+    return false;
+  }
+  if (hour > 23 || minute > 59 || second > 59) return false;
+  return Number.isFinite(Date.parse(value));
+}
+
+function isBoundedSafeInteger(value: unknown, minimum: number, maximum: number): boolean {
+  return Number.isSafeInteger(value) && Number(value) >= minimum && Number(value) <= maximum;
+}
+
+function isNonNegativeSafeInteger(value: unknown): boolean {
+  return Number.isSafeInteger(value) && Number(value) >= 0;
+}
+
+function isNullableNonNegativeSafeInteger(value: unknown): boolean {
+  return value === null || isNonNegativeSafeInteger(value);
+}
+
+function isNullableBoundedString(
+  value: unknown,
+  maximumLength: number,
+  allowEmpty: boolean,
+): boolean {
+  return (
+    value === null ||
+    (typeof value === "string" &&
+      value.length <= maximumLength &&
+      (allowEmpty || value.length > 0))
+  );
+}
+
+function isNullableCanonicalUuid(value: unknown): boolean {
+  return value === null || (typeof value === "string" && canonicalUuidPattern.test(value));
 }
 
 function isPasskeyView(value: unknown): boolean {

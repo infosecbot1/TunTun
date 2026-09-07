@@ -546,23 +546,84 @@ input:focus-visible {
 .state-pill.ok,
 .state-pill.current,
 .state-pill.verified,
-.state-pill.active {
+.state-pill.active,
+.state-pill.healthy,
+.state-pill.validated {
   background: var(--privacy-teal);
 }
 
 .state-pill.medium,
 .state-pill.needs_attention,
 .state-pill.review_due,
-.state-pill.not_verified {
+.state-pill.not_verified,
+.state-pill.partial,
+.state-pill.not_started {
   background: var(--attention-marigold);
 }
 
 .state-pill.high,
 .state-pill.critical,
 .state-pill.blocked,
+.state-pill.disabled,
 .state-pill.failed,
+.state-pill.rejected,
 .state-pill.tampered {
   background: var(--danger-kumkum);
+}
+
+.search-boundary-card {
+  max-width: 1040px;
+  margin-bottom: 16px;
+  border-color: color-mix(in srgb, var(--privacy-teal), var(--line) 55%);
+}
+
+.boundary-axes {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1px;
+  overflow: hidden;
+  background: var(--line);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.boundary-axes div {
+  display: grid;
+  gap: 4px;
+  padding: 14px;
+  background: #fff;
+}
+
+.boundary-axes span,
+.boundary-cap {
+  color: var(--unknown-slate);
+}
+
+.boundary-axes span {
+  font-size: 0.74rem;
+  text-transform: uppercase;
+}
+
+.boundary-cap,
+.boundary-disclosure,
+.boundary-experimental {
+  margin: 0;
+}
+
+.boundary-disclosure,
+.boundary-experimental {
+  padding: 12px 14px;
+  border-radius: 8px;
+}
+
+.boundary-disclosure {
+  color: var(--owner-ink);
+  background: color-mix(in srgb, var(--attention-marigold), white 84%);
+}
+
+.boundary-experimental {
+  color: var(--unknown-slate);
+  background: #f3f6f5;
 }
 
 .detail-grid {
@@ -693,7 +754,8 @@ input:focus-visible {
   .home-grid,
   .family-layout,
   .management-grid,
-  .detail-grid {
+  .detail-grid,
+  .boundary-axes {
     grid-template-columns: 1fr;
   }
 
