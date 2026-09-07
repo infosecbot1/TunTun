@@ -270,9 +270,9 @@ def test_release_migration_graph_has_single_backup_head_after_local_presence(
     config = _config(_private_path(tmp_path, "single-head.db"))
     script = ScriptDirectory.from_config(config)
 
-    assert script.get_heads() == ["0012_managed_backups"]
-    assert script.get_revision("0012_managed_backups").down_revision == (
-        "0011_local_presence_recovery"
+    assert script.get_heads() == ["0013_restore_webauthn_challenge_compat"]
+    assert script.get_revision("0013_restore_webauthn_challenge_compat").down_revision == (
+        "0012_managed_backups"
     )
 
 
@@ -294,6 +294,44 @@ def test_0010_webauthn_challenges_allow_restore_only_with_bound_ceremony(
     assert "prepared_mutation_id IS NULL" in schema
     assert "admin_session_id IS NULL" in schema
     assert "idempotency_key IS NOT NULL" in schema
+
+
+def test_upgrade_from_old_0010_rebuilds_webauthn_challenge_restore_checks(
+    tmp_path: Path,
+) -> None:
+    path = _private_path(tmp_path, "old-webauthn-restore-check.db")
+    config = _config(path)
+    command.upgrade(config, "0010_production_webauthn")
+
+    db = open_sqlcipher(path, KEY)
+    try:
+        _seed_0007_admin_session(db, access_mode="loopback")
+        _install_old_0010_webauthn_challenge_schema(db)
+        with pytest.raises(sqlcipher3.IntegrityError):
+            _insert_restore_webauthn_challenge(db, challenge_id=_owner_auth_uuid(9701))
+    finally:
+        db.close()
+
+    command.upgrade(config, "head")
+
+    db = open_sqlcipher(path, KEY)
+    try:
+        _insert_restore_webauthn_challenge(db, challenge_id=_owner_auth_uuid(9702))
+        with pytest.raises(sqlcipher3.IntegrityError):
+            _insert_restore_webauthn_challenge(
+                db,
+                challenge_id=_owner_auth_uuid(9703),
+                purpose="restore_admin",
+            )
+        assert db.execute(
+            "SELECT purpose FROM webauthn_challenges WHERE id=?",
+            (_owner_auth_uuid(9702),),
+        ).fetchone() == ("restore",)
+        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+            ("0013_restore_webauthn_challenge_compat",)
+        ]
+    finally:
+        db.close()
 
 
 def _non_sqlite_tables(db: sqlcipher3.Connection) -> set[str]:
@@ -370,6 +408,152 @@ def _privacy_uuid(value: int) -> str:
 
 def _owner_auth_uuid(value: int) -> str:
     return f"00000000-0000-0000-0000-{value:012d}"
+
+
+def _install_old_0010_webauthn_challenge_schema(db: sqlcipher3.Connection) -> None:
+    db.execute("DROP INDEX ix_webauthn_challenges_subject")
+    db.execute("DROP INDEX ix_webauthn_challenges_expiry")
+    db.execute("DROP TABLE webauthn_challenges")
+    db.execute(
+        """
+        CREATE TABLE webauthn_challenges (
+            id VARCHAR(36) NOT NULL PRIMARY KEY,
+            purpose VARCHAR(16) NOT NULL,
+            challenge_bytes BLOB NOT NULL,
+            challenge_sha256 BLOB NOT NULL,
+            public_key_options_json BLOB NOT NULL,
+            binding_json BLOB,
+            binding_hmac_key_id VARCHAR(128),
+            binding_hmac BLOB,
+            snapshot_hmac_key_id VARCHAR(128) NOT NULL,
+            snapshot_hmac BLOB NOT NULL,
+            household_id VARCHAR(36) NOT NULL REFERENCES households(id),
+            subject_id VARCHAR(36) REFERENCES subjects(id),
+            credential_id VARCHAR(36),
+            prepared_mutation_id VARCHAR(36) REFERENCES prepared_mutations(id),
+            auth_grant_id VARCHAR(36) REFERENCES authentication_grants(id),
+            admin_session_id VARCHAR(36) REFERENCES admin_sessions(id),
+            idempotency_key VARCHAR(36),
+            access_mode VARCHAR(16) NOT NULL,
+            rp_id VARCHAR(253) NOT NULL,
+            origin VARCHAR(512) NOT NULL,
+            capability VARCHAR(32),
+            owner_generation INTEGER NOT NULL,
+            profile_version INTEGER NOT NULL,
+            session_version INTEGER,
+            issued_at VARCHAR(27) NOT NULL,
+            expires_at VARCHAR(27) NOT NULL,
+            consumed_at VARCHAR(27),
+            CHECK (length(id)=36),
+            CHECK (purpose IN ('login','registration','step_up')),
+            CHECK (length(challenge_bytes)=32),
+            CHECK (length(challenge_sha256)=32),
+            CHECK (length(public_key_options_json) BETWEEN 2 AND 16384),
+            CHECK (binding_json IS NULL OR length(binding_json) BETWEEN 2 AND 65536),
+            CHECK (
+                binding_hmac_key_id IS NULL OR length(binding_hmac_key_id) BETWEEN 1 AND 128
+            ),
+            CHECK (binding_hmac IS NULL OR length(binding_hmac)=32),
+            CHECK (length(snapshot_hmac_key_id) BETWEEN 1 AND 128),
+            CHECK (length(snapshot_hmac)=32),
+            CHECK (
+                (purpose='login' AND binding_json IS NULL AND binding_hmac_key_id IS NULL
+                AND binding_hmac IS NULL) OR (purpose IN ('registration','step_up')
+                AND binding_json IS NOT NULL AND binding_hmac_key_id IS NOT NULL
+                AND binding_hmac IS NOT NULL)
+            ),
+            CHECK (length(household_id)=36),
+            CHECK (subject_id IS NULL OR length(subject_id)=36),
+            CHECK (credential_id IS NULL OR length(credential_id)=36),
+            CHECK (prepared_mutation_id IS NULL OR length(prepared_mutation_id)=36),
+            CHECK (auth_grant_id IS NULL OR length(auth_grant_id)=36),
+            CHECK (admin_session_id IS NULL OR length(admin_session_id)=36),
+            CHECK (idempotency_key IS NULL OR length(idempotency_key)=36),
+            CHECK (access_mode IN ('loopback','lan_https')),
+            CHECK (length(rp_id) BETWEEN 1 AND 253),
+            CHECK (length(origin) BETWEEN 1 AND 512),
+            CHECK (
+                capability IS NULL OR capability IN
+                ('owner_admin','adult_self_consent','profile_persona')
+            ),
+            CHECK (owner_generation>=1),
+            CHECK (profile_version>=1),
+            CHECK (session_version IS NULL OR session_version>=1),
+            CHECK (issued_at < expires_at),
+            CHECK (
+                (purpose='login' AND subject_id IS NULL AND credential_id IS NULL
+                AND prepared_mutation_id IS NULL AND auth_grant_id IS NULL
+                AND admin_session_id IS NULL AND idempotency_key IS NULL
+                AND capability='owner_admin' AND session_version IS NULL) OR
+                (purpose='registration' AND subject_id IS NOT NULL AND credential_id IS NOT NULL
+                AND prepared_mutation_id IS NULL AND auth_grant_id IS NOT NULL
+                AND admin_session_id IS NOT NULL AND idempotency_key IS NOT NULL
+                AND capability IS NOT NULL AND session_version IS NOT NULL) OR
+                (purpose='step_up' AND subject_id IS NOT NULL AND credential_id IS NULL
+                AND prepared_mutation_id IS NOT NULL AND auth_grant_id IS NULL
+                AND admin_session_id IS NOT NULL AND idempotency_key IS NOT NULL
+                AND capability='owner_admin' AND session_version IS NOT NULL)
+            ),
+            UNIQUE (purpose, challenge_sha256),
+            UNIQUE (credential_id)
+        )
+        """
+    )
+    db.execute(
+        "CREATE INDEX ix_webauthn_challenges_expiry "
+        "ON webauthn_challenges(purpose, expires_at, consumed_at)"
+    )
+    db.execute(
+        "CREATE INDEX ix_webauthn_challenges_subject "
+        "ON webauthn_challenges(household_id, subject_id, purpose)"
+    )
+    db.commit()
+
+
+def _insert_restore_webauthn_challenge(
+    db: sqlcipher3.Connection,
+    *,
+    challenge_id: str,
+    purpose: str = "restore",
+) -> None:
+    db.execute(
+        "INSERT INTO webauthn_challenges "
+        "(id,purpose,challenge_bytes,challenge_sha256,public_key_options_json,"
+        "binding_json,binding_hmac_key_id,binding_hmac,snapshot_hmac_key_id,snapshot_hmac,"
+        "household_id,subject_id,credential_id,prepared_mutation_id,auth_grant_id,"
+        "admin_session_id,idempotency_key,access_mode,rp_id,origin,capability,"
+        "owner_generation,profile_version,session_version,issued_at,expires_at,consumed_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
+        (
+            challenge_id,
+            purpose,
+            b"c" * 32,
+            bytes.fromhex(challenge_id.replace("-", "")) * 2,
+            b"{}",
+            b"{}",
+            "restore-binding-v1",
+            b"b" * 32,
+            "restore-snapshot-v1",
+            b"s" * 32,
+            _owner_auth_uuid(9101),
+            _owner_auth_uuid(9102),
+            None,
+            None,
+            None,
+            None,
+            _owner_auth_uuid(9801),
+            "loopback",
+            "localhost",
+            "http://localhost",
+            "owner_admin",
+            1,
+            1,
+            None,
+            "2026-09-04T12:00:00.000000Z",
+            "2026-09-04T12:05:00.000000Z",
+        ),
+    )
+    db.commit()
 
 
 def _seed_0007_admin_session(
@@ -1221,7 +1405,7 @@ def test_downgrade_ddl_is_atomic_when_revision_fails(
     assert _non_sqlite_tables(db) == EXPECTED_HEAD_TABLES
     assert _triggers(db) == EXPECTED_TRIGGERS
     assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
-        ("0012_managed_backups",)
+        ("0013_restore_webauthn_challenge_compat",)
     ]
     db.close()
 
@@ -1298,7 +1482,7 @@ def test_enrollment_template_binding_columns_are_migrated(
     assert "enrollment_session_id" in reupgraded_template_columns
     assert "synthetic_template_id" in reupgraded_enrollment_columns
     assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
-        ("0012_managed_backups",)
+        ("0013_restore_webauthn_challenge_compat",)
     ]
     db.close()
 

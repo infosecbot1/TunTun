@@ -7,6 +7,7 @@ import json
 import os
 import secrets
 import shutil
+import stat
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import replace
@@ -21,12 +22,13 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 from pydantic import ValidationError
 from sqlalchemy import Engine
 from sqlalchemy.exc import IntegrityError as SqlAlchemyIntegrityError
+from sqlalchemy.exc import OperationalError as SqlAlchemyOperationalError
 from tuntun_contracts.actions import ActionReceipt
 from tuntun_contracts.memory import MemoryReadContext, MemoryRecord
 from tuntun_contracts.policy import AuthContext
 from tuntun_contracts.ports import ClockPort
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
-from tuntun_core.adapters.sqlcipher.connection import open_sqlcipher
+from tuntun_core.adapters.sqlcipher.connection import _registry_snapshot, open_sqlcipher
 from tuntun_core.adapters.sqlcipher.local_memory import LocalMemoryQueryService
 from tuntun_core.config.secure_paths import ensure_private_directory
 from tuntun_core.domain.profile import Profile
@@ -80,6 +82,7 @@ _PROFILE_DELETION_TIMER_CANCEL_NAMESPACE = uuid5(
 )
 _DELETION_JOB_TTL = timedelta(days=30)
 _DeletionJobSnapshot = tuple[str, str, DeletionJobState]
+_SQLCIPHER_SIDECAR_SUFFIXES = ("-wal", "-shm")
 
 
 class _FacadeFactory:
@@ -2528,6 +2531,7 @@ class SqlBackupRestoreSwitcher:
     ) -> None:
         if type(uow_factory) is not AsyncUnitOfWorkFactory:
             raise TypeError("SQL backup restore switcher requires exact unit-of-work factory")
+        self._uow_factory = uow_factory
         self._engine: Engine = uow_factory._engine
         self._database_path = database_path
 
@@ -2538,7 +2542,9 @@ class SqlBackupRestoreSwitcher:
             raise TypeError("backup id must be exact UUID")
         if type(verified) is not VerifiedBackup:
             raise TypeError("verified backup must be exact")
-        await asyncio.to_thread(self._replace_database_sync, verified.path)
+        await self._uow_factory.run_exclusive_sync(
+            lambda engine: self._replace_database_sync(engine, verified.path)
+        )
         return BackupRestoreReceipt(
             backup_id=backup_id,
             manifest_sha256=verified.manifest.manifest_sha256,
@@ -2547,13 +2553,14 @@ class SqlBackupRestoreSwitcher:
             tls_credentials_restored=False,
         )
 
-    def _replace_database_sync(self, source: Path) -> None:
+    def _replace_database_sync(self, engine: Engine, source: Path) -> None:
         target = self._database_path or self._database_path_sync()
         ensure_private_directory(target.parent)
         backup = target.with_name(f".{target.name}.{uuid4().hex}.rollback")
         staging = target.with_name(f".{target.name}.{uuid4().hex}.restore")
         if not source.is_file():
             raise PermissionError("restore_verified_snapshot_unavailable")
+        self._prepare_target_for_restore(engine, target)
         shutil.copyfile(source, staging)
         os.chmod(staging, 0o600)
         _fsync_file_and_parent(staging)
@@ -2563,15 +2570,39 @@ class SqlBackupRestoreSwitcher:
             os.replace(staging, target)
             os.chmod(target, 0o600)
             _fsync_file_and_parent(target)
+            self._verify_restored_target(engine, target)
             with suppress(OSError):
                 backup.unlink()
         except BaseException:
             with suppress(OSError):
                 staging.unlink()
-            if backup.exists() and not target.exists():
+            if backup.exists():
+                with suppress(OSError):
+                    if target.exists():
+                        target.unlink()
                 with suppress(OSError):
                     os.replace(backup, target)
             raise
+        finally:
+            _unlink_sqlcipher_sidecars(target)
+            with suppress(OSError):
+                backup.unlink()
+            _fsync_parent_directory(target.parent)
+
+    def _prepare_target_for_restore(self, engine: Engine, target: Path) -> None:
+        _reject_active_sqlcipher_connections(target)
+        if target.exists():
+            _checkpoint_sqlcipher_wal(engine)
+            _reject_active_sqlcipher_connections(target)
+        engine.dispose()
+        _reject_active_sqlcipher_connections(target)
+        _unlink_sqlcipher_sidecars(target)
+
+    def _verify_restored_target(self, engine: Engine, target: Path) -> None:
+        engine.dispose()
+        _reject_active_sqlcipher_connections(target)
+        _checkpoint_sqlcipher_wal(engine)
+        engine.dispose()
 
     def _database_path_sync(self) -> Path:
         with self._engine.connect() as connection:
@@ -2584,10 +2615,49 @@ class SqlBackupRestoreSwitcher:
         return path
 
 
+def _checkpoint_sqlcipher_wal(engine: Engine) -> None:
+    try:
+        with engine.connect() as connection:
+            row = connection.exec_driver_sql("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+    except SqlAlchemyOperationalError as error:
+        raise PermissionError("restore_active_sqlcipher_connections") from error
+    if row is not None and len(row) >= 1 and row[0] != 0:
+        raise PermissionError("restore_active_sqlcipher_connections")
+
+
+def _reject_active_sqlcipher_connections(path: Path) -> None:
+    snapshot = _registry_snapshot(path)
+    if snapshot is None:
+        return
+    if snapshot.active or snapshot.initializing or snapshot.failed_closes:
+        raise PermissionError("restore_active_sqlcipher_connections")
+
+
+def _unlink_sqlcipher_sidecars(path: Path) -> None:
+    for suffix in _SQLCIPHER_SIDECAR_SUFFIXES:
+        sidecar = Path(f"{path}{suffix}")
+        try:
+            value = sidecar.stat(follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        if (
+            not stat.S_ISREG(value.st_mode)
+            or value.st_uid != os.geteuid()
+            or value.st_nlink != 1
+            or stat.S_IMODE(value.st_mode) != 0o600
+        ):
+            raise PermissionError("restore_sidecar_invalid")
+        sidecar.unlink()
+
+
 def _fsync_file_and_parent(path: Path) -> None:
     with path.open("rb") as handle:
         os.fsync(handle.fileno())
-    parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    _fsync_parent_directory(path.parent)
+
+
+def _fsync_parent_directory(path: Path) -> None:
+    parent_fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(parent_fd)
     finally:

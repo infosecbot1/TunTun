@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import importlib
 import stat
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -18,8 +21,14 @@ from tuntun_contracts.actions import (
 from tuntun_contracts.base import canonical_mapping_bytes
 from tuntun_contracts.commitments import commit_private
 from tuntun_contracts.policy import AssuranceLevel, AuthContext
+from tuntun_core.adapters.sqlcipher import data_lifecycle as sql_data_lifecycle_module
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
-from tuntun_core.adapters.sqlcipher.data_lifecycle import SqlManagedBackupCatalog
+from tuntun_core.adapters.sqlcipher.connection import open_sqlcipher
+from tuntun_core.adapters.sqlcipher.data_lifecycle import (
+    SqlBackupRestoreSwitcher,
+    SqlManagedBackupCatalog,
+)
+from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
 from tuntun_core.services.actions.parameter_binding import (
     ActionBindingVerifier,
     ActionParameterBindingVerifier,
@@ -50,6 +59,7 @@ from tuntun_core.services.data_lifecycle.backup_format import (
     BackupReader,
     BackupRecipient,
     RecoveryKeyBundle,
+    VerifiedBackup,
 )
 
 NOW = datetime(2026, 9, 5, 12, 0, tzinfo=UTC)
@@ -194,6 +204,66 @@ def _recovery_bundle(archive_key: bytes) -> RecoveryKeyBundle:
         ),
         archive_data_key=_key_material("backup.archive", "archive-data-v1", archive_key),
     )
+
+
+def _write_sqlcipher_probe(path: Path, value: str) -> None:
+    database = open_sqlcipher(path, SQLCIPHER_DB_KEY)
+    try:
+        database.execute("CREATE TABLE IF NOT EXISTS restore_probe(value TEXT NOT NULL)")
+        database.execute("DELETE FROM restore_probe")
+        database.execute("INSERT INTO restore_probe(value) VALUES (?)", (value,))
+        database.commit()
+        database.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+    finally:
+        database.close()
+
+
+def _read_sqlcipher_probe(path: Path) -> tuple[str, ...]:
+    database = open_sqlcipher(path, SQLCIPHER_DB_KEY)
+    try:
+        rows = database.execute("SELECT value FROM restore_probe ORDER BY value").fetchall()
+        database.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+    finally:
+        database.close()
+    return tuple(str(row[0]) for row in rows)
+
+
+def _verified_sqlcipher_backup(path: Path) -> VerifiedBackup:
+    raw = path.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    identity = path.stat()
+    return VerifiedBackup(
+        manifest=BackupManifest(
+            archive_id="a" * 32,
+            manifest_sha256=digest,
+            plaintext_sha256=digest,
+            total_plaintext_bytes=len(raw),
+            chunk_count=1,
+        ),
+        path=path,
+        device=identity.st_dev,
+        inode=identity.st_ino,
+        plaintext_bytes=len(raw),
+        plaintext_sha256=digest,
+    )
+
+
+def _write_stale_sqlcipher_sidecars(path: Path) -> tuple[Path, Path]:
+    sidecars = (Path(f"{path}-wal"), Path(f"{path}-shm"))
+    snapshots: dict[Path, bytes] = {}
+    database = open_sqlcipher(path, SQLCIPHER_DB_KEY)
+    try:
+        database.execute("PRAGMA wal_autocheckpoint=0")
+        database.execute("INSERT INTO restore_probe(value) VALUES ('closed-wal-before-restore')")
+        database.commit()
+        snapshots = {sidecar: sidecar.read_bytes() for sidecar in sidecars}
+    finally:
+        database.close()
+    for sidecar, content in snapshots.items():
+        sidecar.write_bytes(content)
+        sidecar.chmod(0o600)
+    assert all(sidecar.exists() for sidecar in sidecars)
+    return sidecars
 
 
 def _binding(
@@ -397,6 +467,168 @@ async def test_sql_managed_backup_catalog_persists_lifecycle_and_idempotency(
     restored = await restarted.mark_restored(backup_id, restore_id=restore_id)
     assert restored.state == "restored"
     assert restored.restore_run_id == restore_id
+
+
+@pytest.mark.asyncio
+async def test_sql_backup_restore_switcher_rejects_active_writer_without_replacing(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "live" / "app.db"
+    source = tmp_path / "backup" / "app.db"
+    _write_sqlcipher_probe(target, "target")
+    _write_sqlcipher_probe(source, "restored")
+    factory = AsyncUnitOfWorkFactory(create_sqlcipher_engine(target, SQLCIPHER_DB_KEY))
+    switcher = SqlBackupRestoreSwitcher(factory, database_path=target)
+    writer = open_sqlcipher(target, SQLCIPHER_DB_KEY)
+    try:
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute("INSERT INTO restore_probe(value) VALUES ('uncommitted-writer')")
+        with pytest.raises(PermissionError, match="restore_active_sqlcipher_connections"):
+            await switcher.atomic_restore(uuid4(), _verified_sqlcipher_backup(source))
+    finally:
+        with suppress(BaseException):
+            writer.execute("ROLLBACK")
+        writer.close()
+        with suppress(BaseException):
+            await factory.aclose()
+
+    assert _read_sqlcipher_probe(target) == ("target",)
+    assert _read_sqlcipher_probe(source) == ("restored",)
+
+
+@pytest.mark.asyncio
+async def test_sql_backup_restore_switcher_waits_for_active_uow_before_replacing(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "live" / "app.db"
+    source = tmp_path / "backup" / "app.db"
+    _write_sqlcipher_probe(target, "target")
+    _write_sqlcipher_probe(source, "restored")
+    factory = AsyncUnitOfWorkFactory(create_sqlcipher_engine(target, SQLCIPHER_DB_KEY))
+    switcher = SqlBackupRestoreSwitcher(factory, database_path=target)
+    restore_task: asyncio.Task[BackupRestoreReceipt] | None = None
+    try:
+        async with factory() as uow:
+            def hold_write_transaction(tx) -> None:
+                tx.exec_driver_sql("INSERT INTO restore_probe(value) VALUES ('pending-uow')")
+
+            await uow.run_sync(hold_write_transaction)
+            restore_task = asyncio.create_task(
+                switcher.atomic_restore(uuid4(), _verified_sqlcipher_backup(source))
+            )
+            done, _ = await asyncio.wait({restore_task}, timeout=0.05)
+            assert done == set()
+            await uow.rollback()
+
+        assert restore_task is not None
+        await asyncio.wait_for(restore_task, timeout=20)
+    finally:
+        if restore_task is not None and not restore_task.done():
+            restore_task.cancel()
+            with suppress(BaseException):
+                await restore_task
+        with suppress(BaseException):
+            await factory.aclose()
+
+    assert _read_sqlcipher_probe(target) == ("restored",)
+
+
+@pytest.mark.asyncio
+async def test_sql_backup_restore_switcher_removes_stale_wal_sidecars_and_reopens_target(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "live" / "app.db"
+    source = tmp_path / "backup" / "app.db"
+    _write_sqlcipher_probe(target, "target")
+    _write_sqlcipher_probe(source, "restored")
+    sidecars = _write_stale_sqlcipher_sidecars(target)
+    factory = AsyncUnitOfWorkFactory(create_sqlcipher_engine(target, SQLCIPHER_DB_KEY))
+    switcher = SqlBackupRestoreSwitcher(factory, database_path=target)
+    try:
+        receipt = await switcher.atomic_restore(uuid4(), _verified_sqlcipher_backup(source))
+    finally:
+        with suppress(BaseException):
+            await factory.aclose()
+
+    assert receipt.provider_credentials_restored is False
+    assert receipt.tls_credentials_restored is False
+    assert all(not sidecar.exists() for sidecar in sidecars)
+    assert _read_sqlcipher_probe(target) == ("restored",)
+
+
+@pytest.mark.asyncio
+async def test_sql_backup_restore_switcher_fsyncs_live_directory_after_publish(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = tmp_path / "live" / "app.db"
+    source = tmp_path / "backup" / "app.db"
+    _write_sqlcipher_probe(target, "target")
+    _write_sqlcipher_probe(source, "restored")
+    opened_directories: list[Path] = []
+    real_open = sql_data_lifecycle_module.os.open
+
+    def record_directory_open(
+        path: str | bytes,
+        flags: int,
+        mode: int = 0o777,
+        *,
+        dir_fd: int | None = None,
+    ) -> int:
+        if flags & sql_data_lifecycle_module.os.O_DIRECTORY:
+            opened_directories.append(Path(path))
+        if dir_fd is None:
+            return real_open(path, flags, mode)
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(sql_data_lifecycle_module.os, "open", record_directory_open)
+    factory = AsyncUnitOfWorkFactory(create_sqlcipher_engine(target, SQLCIPHER_DB_KEY))
+    switcher = SqlBackupRestoreSwitcher(factory, database_path=target)
+    try:
+        await switcher.atomic_restore(uuid4(), _verified_sqlcipher_backup(source))
+    finally:
+        with suppress(BaseException):
+            await factory.aclose()
+
+    assert target.parent in opened_directories
+    assert _read_sqlcipher_probe(target) == ("restored",)
+
+
+@pytest.mark.asyncio
+async def test_sql_backup_restore_switcher_rolls_back_target_when_publish_fsync_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = tmp_path / "live" / "app.db"
+    source = tmp_path / "backup" / "app.db"
+    _write_sqlcipher_probe(target, "target")
+    _write_sqlcipher_probe(source, "restored")
+    factory = AsyncUnitOfWorkFactory(create_sqlcipher_engine(target, SQLCIPHER_DB_KEY))
+    switcher = SqlBackupRestoreSwitcher(factory, database_path=target)
+    real_fsync = sql_data_lifecycle_module._fsync_file_and_parent
+
+    def fail_target_publish_fsync(path: Path) -> None:
+        if path == target:
+            raise RuntimeError("restore publish fsync failed")
+        real_fsync(path)
+
+    monkeypatch.setattr(
+        sql_data_lifecycle_module,
+        "_fsync_file_and_parent",
+        fail_target_publish_fsync,
+    )
+
+    try:
+        with pytest.raises(RuntimeError, match="restore publish fsync failed"):
+            await switcher.atomic_restore(uuid4(), _verified_sqlcipher_backup(source))
+    finally:
+        with suppress(BaseException):
+            await factory.aclose()
+
+    assert _read_sqlcipher_probe(target) == ("target",)
+    assert _read_sqlcipher_probe(source) == ("restored",)
+    assert list(target.parent.glob(f".{target.name}.*.rollback")) == []
+    assert list(target.parent.glob(f".{target.name}.*.restore")) == []
 
 
 @pytest.mark.asyncio

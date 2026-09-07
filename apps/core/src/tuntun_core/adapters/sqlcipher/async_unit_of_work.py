@@ -597,6 +597,50 @@ class AsyncUnitOfWorkFactory:
             self._quarantine_rejected_results,
         )
 
+    async def run_exclusive_sync(
+        self,
+        operation: Callable[[Engine], ResultT],
+    ) -> ResultT:
+        self._require_loop()
+        self._ensure_entry_allowed()
+        owner = asyncio.current_task()
+        if owner is None:
+            raise RuntimeError("unit-of-work task ownership invariant failed")
+        if self._active_owner is owner:
+            raise RuntimeError("cannot enter exclusive storage boundary from active transaction")
+        await self._transaction_lock.acquire()
+        self._active_owner = owner
+        try:
+            self._ensure_entry_allowed()
+            loop = asyncio.get_running_loop()
+            worker_call = loop.run_in_executor(self._executor, operation, self._engine)
+            cancellation: asyncio.CancelledError | None = None
+            while not worker_call.done():
+                try:
+                    await asyncio.shield(worker_call)
+                except asyncio.CancelledError as error:
+                    if cancellation is None:
+                        cancellation = error
+                except BaseException:
+                    pass
+            try:
+                result = worker_call.result()
+            except BaseException as operation_error:
+                if cancellation is not None:
+                    _record_cleanup_failure(
+                        cancellation,
+                        "exclusive worker operation",
+                        operation_error,
+                    )
+                    raise cancellation from None
+                raise
+            if cancellation is not None:
+                raise cancellation
+            return result
+        finally:
+            self._active_owner = None
+            self._transaction_lock.release()
+
     async def _shutdown(self) -> None:
         await self._transaction_lock.acquire()
         try:
