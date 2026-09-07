@@ -1713,6 +1713,13 @@ static void tuntun_terminate_ctap2_proxy_bounded(pid_t pid) {
     }
 }
 
+static void tuntun_close_external_credential_transport(int fd, pid_t proxy_pid) {
+    if (fd >= 0) {
+        close(fd);
+    }
+    tuntun_terminate_ctap2_proxy_bounded(proxy_pid);
+}
+
 static size_t tuntun_ctap2_hid_continuation_count(size_t payload_length) {
     if (payload_length <= TUNTUN_CTAP2_HID_INIT_FRAME_PAYLOAD_BYTES) {
         return 0;
@@ -3756,6 +3763,10 @@ int main(int argc, char **argv) {
             sizeof(external_credential_fd_arg)
         )) {
         fputs("trusted bootstrap unavailable\n", stderr);
+        tuntun_close_external_credential_transport(
+            external_credential_fd,
+            external_credential_proxy_pid
+        );
         return 70;
     }
     written = snprintf(
@@ -3766,6 +3777,10 @@ int main(int argc, char **argv) {
     );
     if (written <= 0 || written >= (int)sizeof(external_credential_proxy_pid_arg)) {
         fputs("trusted bootstrap unavailable\n", stderr);
+        tuntun_close_external_credential_transport(
+            external_credential_fd,
+            external_credential_proxy_pid
+        );
         return 70;
     }
 

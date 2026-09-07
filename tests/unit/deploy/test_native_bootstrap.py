@@ -1974,6 +1974,33 @@ def test_native_bootstrap_source_contains_darwin_ctap2_handoff_boundary() -> Non
     assert "TUNTUN_EXTERNAL_TARGET_CREDENTIAL_SOCKET_PATH" not in source
 
 
+def test_native_bootstrap_source_cleans_ctap2_proxy_after_post_open_argument_failures() -> None:
+    source = Path("native/preflight-bootstrap/main.c").read_text()
+    fd_string_failure = source.split(
+        "if (!tuntun_fd_string(\n"
+        "            external_credential_fd,\n"
+        "            external_credential_fd_arg,\n"
+        "            sizeof(external_credential_fd_arg)\n"
+        "        )) {",
+        maxsplit=1,
+    )[1].split(
+        "written = snprintf(",
+        maxsplit=1,
+    )[0]
+    pid_string_failure = source.split(
+        "if (written <= 0 || written >= (int)sizeof(external_credential_proxy_pid_arg)) {",
+        maxsplit=1,
+    )[1].split(
+        "python_argv[index++] = runtime_python_path;",
+        maxsplit=1,
+    )[0]
+
+    for failure_block in (fd_string_failure, pid_string_failure):
+        assert "tuntun_close_external_credential_transport(" in failure_block
+        assert "external_credential_fd" in failure_block
+        assert "external_credential_proxy_pid" in failure_block
+
+
 def test_external_target_sampler_rejects_generic_self_asserted_delegate() -> None:
     class RogueDelegate:
         called = False

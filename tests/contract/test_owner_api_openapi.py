@@ -74,7 +74,7 @@ def test_owner_openapi_publishes_exact_frozen_route_set_and_identity() -> None:
     }
     expected = {(route.method, route.path) for route in OWNER_API_V1_ROUTES}
     assert actual == expected
-    assert len(actual) == 59
+    assert len(actual) == 61
     joined_paths = "\n".join(document["paths"])
     assert "/identity/candidates" not in joined_paths
     assert "reencounter" not in joined_paths
@@ -91,7 +91,7 @@ def test_owner_openapi_binds_every_operation_to_registry_targets_and_unique_id()
         assert operation["x-tuntun-request-dto"] == binding.request.name
         assert operation["x-tuntun-response-dto"] == binding.response.name
 
-    assert len(operation_ids) == len(set(operation_ids)) == 59
+    assert len(operation_ids) == len(set(operation_ids)) == 61
 
 
 def test_owner_openapi_has_closed_auth_and_idempotency_contracts() -> None:
@@ -201,9 +201,7 @@ def test_owner_openapi_pins_array_query_serialization() -> None:
     for path, names in expected_arrays.items():
         operation = document["paths"][path]["get"]
         parameters = {
-            item["name"]: item
-            for item in operation.get("parameters", [])
-            if item["in"] == "query"
+            item["name"]: item for item in operation.get("parameters", []) if item["in"] == "query"
         }
         for name in names:
             parameter = parameters[name]
@@ -228,6 +226,12 @@ def test_generated_admin_client_preserves_both_download_media_variants() -> None
 
     assert '"application/json":' in operation
     assert '"application/octet-stream": string;' in operation
+
+
+def test_generated_admin_client_includes_release_preflight_authorization_schema() -> None:
+    generated = (_ROOT / "apps/admin/src/api/generated/admin-v1.ts").read_text(encoding="utf-8")
+
+    assert '"tuntun_contracts.bootstrap_authorization.BootstrapAuthorizationRecord":' in generated
 
 
 def test_download_token_path_schema_matches_runtime_canonical_alphabet() -> None:
