@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Sequence
 from inspect import isawaitable
+from types import MappingProxyType
 from typing import Any, cast
 from uuid import UUID, uuid4
 
@@ -38,9 +39,13 @@ from tuntun_core.services.providers.output_pipeline import (
     OutputPipeline,
 )
 from tuntun_core.services.providers.redactor import Redactor
+from tuntun_core.services.resilience import ProductionResilienceRuntime, ProviderCircuitKey
 
 _LIVE_TURN_FAILED = "live_cloud_turn_failed"
 _LIVE_OPEN_FAILED = "live_cloud_open_failed"
+_STT_CIRCUIT_KEY = ProviderCircuitKey(provider="openai", purpose="cloud_stt")
+_REASONING_CIRCUIT_KEY = ProviderCircuitKey(provider="openai", purpose="cloud_reasoning")
+_TTS_CIRCUIT_KEY = ProviderCircuitKey(provider="openai", purpose="cloud_tts")
 
 
 class LiveCloudSimulatedTurnError(RuntimeError):
@@ -181,6 +186,7 @@ class OpenAILiveVoiceTurnFactory:
         commitment_root: bytes,
         commitment_key_id: str,
         policy: LiveVoicePolicySnapshot,
+        resilience: ProductionResilienceRuntime,
     ) -> None:
         if type(household_id) is not UUID or household_id.int == 0:
             raise ValueError("openai_live_household_invalid")
@@ -238,12 +244,15 @@ class OpenAILiveVoiceTurnFactory:
             raise TypeError("openai_live_templates_required")
         if type(commitment_root) is not bytes or len(commitment_root) != 32:
             raise ValueError("openai_live_commitment_root_invalid")
-        if type(commitment_key_id) is not str or not 1 <= len(
-            commitment_key_id.encode("utf-8")
-        ) <= 128:
+        if (
+            type(commitment_key_id) is not str
+            or not 1 <= len(commitment_key_id.encode("utf-8")) <= 128
+        ):
             raise ValueError("openai_live_commitment_key_invalid")
         if type(policy) is not LiveVoicePolicySnapshot:
             raise TypeError("openai_live_policy_required")
+        if type(resilience) is not ProductionResilienceRuntime:
+            raise TypeError("openai_live_resilience_required")
         self._household_id = household_id
         self._subject_id = subject_id
         self._context_session_id = context_session_id
@@ -267,6 +276,15 @@ class OpenAILiveVoiceTurnFactory:
         self._root = commitment_root
         self._key_id = commitment_key_id
         self._policy = policy
+        self._stt_circuit_breaker = resilience.provider_circuit_breakers[_STT_CIRCUIT_KEY]
+        self._attempt_circuit_breakers = MappingProxyType(
+            {
+                _REASONING_CIRCUIT_KEY: resilience.provider_circuit_breakers[
+                    _REASONING_CIRCUIT_KEY
+                ],
+                _TTS_CIRCUIT_KEY: resilience.provider_circuit_breakers[_TTS_CIRCUIT_KEY],
+            }
+        )
 
     async def open(
         self,
@@ -305,6 +323,7 @@ class OpenAILiveVoiceTurnFactory:
                 self._budget,
                 self._turn_attempts,
                 self._wall_clock,
+                provider_circuit_breakers=self._attempt_circuit_breakers,
             )
             attempts = ProductionLiveVoiceAttemptFactory(
                 context=context,
@@ -335,6 +354,7 @@ class OpenAILiveVoiceTurnFactory:
                 self._root,
                 self._wall_clock,
                 self._stt_activation_gate,
+                provider_circuit_breaker=self._stt_circuit_breaker,
             )
             llm = OpenAISol(client, self._gateway, self._root, self._wall_clock)
             tts = OpenAITTS(

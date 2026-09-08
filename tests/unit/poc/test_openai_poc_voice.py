@@ -22,13 +22,18 @@ from tuntun_core.adapters.reachy.production_ptt import ReachyLiveVoiceTurn
 from tuntun_core.services.poc.live_voice_turn import LiveCloudVoiceTurnPipeline
 from tuntun_core.services.poc.production_live_attempts import LiveVoicePolicySnapshot
 from tuntun_core.services.poc.production_tts import ProductionTtsSegmentFactory
-from tuntun_core.services.providers.attempts import AttemptRunner
+from tuntun_core.services.providers.attempts import AttemptRunner, TransientProviderError
 from tuntun_core.services.providers.fallback import ProductionReasoningTemplateFactory
 from tuntun_core.services.providers.output_pipeline import (
     BoundedSentenceSegmenter,
     OutputPipeline,
 )
 from tuntun_core.services.providers.redactor import Redactor
+from tuntun_core.services.resilience import (
+    ProductionResilienceRuntime,
+    ProviderCircuitKey,
+    build_production_resilience_runtime,
+)
 
 HOUSEHOLD_ID = UUID(int=401)
 SUBJECT_ID = UUID(int=402)
@@ -50,6 +55,11 @@ class _MonotonicClock:
 class _WallClock:
     def now(self) -> datetime:
         return NOW
+
+
+class _CircuitClock:
+    def monotonic(self) -> float:
+        return 1.0
 
 
 class _Sessions:
@@ -178,10 +188,18 @@ def _policy() -> LiveVoicePolicySnapshot:
     )
 
 
+def _resilience() -> ProductionResilienceRuntime:
+    return build_production_resilience_runtime(
+        clock=_CircuitClock(),
+        transient_provider_errors=(TransientProviderError,),
+    )
+
+
 def _live_factory(
     *,
     sessions: _Sessions,
     client_factory: object,
+    resilience: ProductionResilienceRuntime | None = None,
 ) -> OpenAILiveVoiceTurnFactory:
     return OpenAILiveVoiceTurnFactory(
         household_id=HOUSEHOLD_ID,
@@ -210,6 +228,7 @@ def _live_factory(
         commitment_root=ROOT,
         commitment_key_id=KEY_ID,
         policy=_policy(),
+        resilience=_resilience() if resilience is None else resilience,
     )
 
 
@@ -284,6 +303,15 @@ def test_turn_transport_repr_does_not_expose_client() -> None:
     assert "PRIVATE_CLIENT_DETAIL" not in repr(transport)
 
 
+def test_live_factory_requires_exact_resilience_runtime() -> None:
+    with pytest.raises(TypeError, match="openai_live_resilience_required"):
+        _live_factory(
+            sessions=_Sessions([]),
+            client_factory=lambda: _Client([]),
+            resilience=object(),  # type: ignore[arg-type]
+        )
+
+
 @pytest.mark.asyncio
 async def test_live_factory_composes_exact_production_pipeline_after_session_admission() -> None:
     events: list[str] = []
@@ -294,9 +322,11 @@ async def test_live_factory_composes_exact_production_pipeline_after_session_adm
         events.append("client.open")
         return client
 
+    resilience = _resilience()
     lease = await _live_factory(
         sessions=sessions,
         client_factory=build_client,
+        resilience=resilience,
     ).open(turn_id=TURN_ID, clock=_MonotonicClock())
 
     assert events == ["session.open", "client.open"]
@@ -309,6 +339,18 @@ async def test_live_factory_composes_exact_production_pipeline_after_session_adm
     assert type(lease.pipeline._output_pipeline._segmenter) is BoundedSentenceSegmenter
     assert type(lease.pipeline._output_pipeline._template_factory) is ProductionTtsSegmentFactory
     assert lease.provider_cancellation is not None
+    stt_key = ProviderCircuitKey(provider="openai", purpose="cloud_stt")
+    reasoning_key = ProviderCircuitKey(provider="openai", purpose="cloud_reasoning")
+    tts_key = ProviderCircuitKey(provider="openai", purpose="cloud_tts")
+    assert (
+        lease.pipeline._stt._provider_circuit_breaker
+        is resilience.provider_circuit_breakers[stt_key]
+    )
+    assert lease.pipeline._attempt_runner._provider_circuit_breakers == {
+        reasoning_key: resilience.provider_circuit_breakers[reasoning_key],
+        tts_key: resilience.provider_circuit_breakers[tts_key],
+    }
+    assert stt_key not in lease.pipeline._attempt_runner._provider_circuit_breakers
 
     await lease.finalize(PttSessionOutcome.COMPLETED)
 
@@ -433,7 +475,11 @@ async def test_live_simulated_runner_binds_one_turn_and_finalizes_exact_outcome(
             captured["supervisor_turn"] = turn_id
             return PttSessionOutcome.COMPLETED
 
-    monkeypatch.setattr(poc_voice.SimulatedEdgeBridge, "spawn", spawn)
+    monkeypatch.setattr(
+        poc_voice.SimulatedEdgeBridge,  # type: ignore[attr-defined]
+        "spawn",
+        spawn,
+    )
     monkeypatch.setattr(poc_voice, "CorePttSessionSupervisor", Supervisor)
 
     result = await run_live_cloud_simulated_turn(
@@ -497,7 +543,11 @@ async def test_live_simulated_runner_cancels_live_lease_and_sanitizes_failure(
         async def run(self, _turn_id: UUID) -> PttSessionOutcome:
             raise RuntimeError("PRIVATE_AUDIO_DETAIL")
 
-    monkeypatch.setattr(poc_voice.SimulatedEdgeBridge, "spawn", spawn)
+    monkeypatch.setattr(
+        poc_voice.SimulatedEdgeBridge,  # type: ignore[attr-defined]
+        "spawn",
+        spawn,
+    )
     monkeypatch.setattr(poc_voice, "CorePttSessionSupervisor", Supervisor)
 
     with pytest.raises(LiveCloudSimulatedTurnError) as captured:
