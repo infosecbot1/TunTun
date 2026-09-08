@@ -71,6 +71,10 @@ class _ReadinessCheckedLiveVoiceTurnFactory:
     ) -> None:
         self._production = production
         self._delegate = delegate
+        self._active = True
+
+    def invalidate(self) -> None:
+        self._active = False
 
     async def open(
         self,
@@ -78,6 +82,8 @@ class _ReadinessCheckedLiveVoiceTurnFactory:
         turn_id: UUID,
         clock: MonotonicClock,
     ) -> ReachyLiveVoiceTurn:
+        if not self._active:
+            raise RuntimeError("managed live cloud factory closed")
         _require_readiness(self._production)
         return await self._delegate.open(turn_id=turn_id, clock=clock)
 
@@ -112,6 +118,7 @@ async def run_managed_live_cloud[ContainerT: _ProductionRuntime, ResultT](
     production: ContainerT | None = None
     admission: LiveCloudAdmission | None = None
     composition: ManagedLiveCloudComposition | None = None
+    guarded_factory: _ReadinessCheckedLiveVoiceTurnFactory | None = None
     result: ResultT | object = _MISSING
     primary: BaseException | None = None
     try:
@@ -136,6 +143,9 @@ async def run_managed_live_cloud[ContainerT: _ProductionRuntime, ResultT](
         result = await operation(guarded_factory)
     except BaseException as error:
         primary = error
+
+    if guarded_factory is not None:
+        guarded_factory.invalidate()
 
     cleanup_error: BaseException | None = None
     cleanup_cancellation: asyncio.CancelledError | None = None
@@ -191,8 +201,8 @@ async def _cleanup(
     if admission is not None:
         try:
             closed = await admission.sessions.close_context()
-            if type(closed) is not bool:
-                raise RuntimeError("live cloud context cleanup invalid")
+            if closed is not True:
+                raise RuntimeError("managed live cloud context cleanup incomplete")
         except BaseException as error:
             primary = error
     try:

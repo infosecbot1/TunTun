@@ -80,10 +80,12 @@ class _Sessions:
         *,
         close_failure: BaseException | None = None,
         close_release: asyncio.Event | None = None,
+        close_result: bool = True,
     ) -> None:
         self._events = events
         self._close_failure = close_failure
         self._close_release = close_release
+        self._close_result = close_result
         self.close_entered = asyncio.Event()
 
     async def close_context(self) -> bool:
@@ -93,7 +95,7 @@ class _Sessions:
             await self._close_release.wait()
         if self._close_failure is not None:
             raise self._close_failure
-        return True
+        return self._close_result
 
 
 class _Factory:
@@ -351,6 +353,55 @@ async def test_managed_runtime_surfaces_cleanup_failure_after_success() -> None:
 
     assert captured.value is cleanup
     assert events[-2:] == ["close_context", "stop"]
+
+
+@pytest.mark.asyncio
+async def test_managed_runtime_rejects_incomplete_context_cleanup() -> None:
+    events: list[str] = []
+    production = _Production(events)
+    sessions = _Sessions(events, close_result=False)
+    build, admit, compose = _callbacks(events, production, sessions)
+
+    with pytest.raises(RuntimeError, match="context cleanup incomplete"):
+        await run_managed_live_cloud(
+            build_provider_free_container=build,
+            admit_before_provider=admit,
+            compose_after_admission=compose,
+            operation=lambda _factory: _value("complete"),
+        )
+
+    assert events[-2:] == ["close_context", "stop"]
+
+
+@pytest.mark.asyncio
+async def test_managed_runtime_invalidates_factory_before_cleanup() -> None:
+    events: list[str] = []
+    release_cleanup = asyncio.Event()
+    production = _Production(events)
+    sessions = _Sessions(events, close_release=release_cleanup)
+    build, admit, compose = _callbacks(events, production, sessions)
+    escaped: list[Any] = []
+
+    async def operation(factory: Any) -> str:
+        escaped.append(factory)
+        return "complete"
+
+    task = asyncio.create_task(
+        run_managed_live_cloud(
+            build_provider_free_container=build,
+            admit_before_provider=admit,
+            compose_after_admission=compose,
+            operation=operation,
+        )
+    )
+    await sessions.close_entered.wait()
+    try:
+        with pytest.raises(RuntimeError, match="factory closed"):
+            await escaped[0].open(turn_id=object(), clock=object())
+    finally:
+        release_cleanup.set()
+    assert await task == "complete"
+    assert "delegate_open" not in events
 
 
 @pytest.mark.asyncio
