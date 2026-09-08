@@ -27,16 +27,17 @@ class PersistentSequenceStore:
     async def accept(self, event: EventEnvelope) -> None:
         _require_exact_event(event)
         occurred_at = utc_storage(event.occurred_at)
+        previous_sequence = event.device_sequence - 1
 
         def persist(transaction: UnitOfWorkProtocol) -> None:
             updated = transaction.exec_driver_sql(
                 "UPDATE devices SET last_sequence=? "
-                "WHERE id=? AND household_id=? AND revoked_at IS NULL AND last_sequence<?",
+                "WHERE id=? AND household_id=? AND revoked_at IS NULL AND last_sequence=?",
                 (
                     event.device_sequence,
                     str(event.device_id),
                     str(event.household_id),
-                    event.device_sequence,
+                    previous_sequence,
                 ),
             ).rowcount
             if updated != 1:
@@ -93,10 +94,7 @@ def _require_exact_event(event: EventEnvelope) -> None:
 def _receipt_event_type(event: EventEnvelope) -> str:
     payload = event.payload
     if type(payload) is GuestDisclosurePresentedPayload:
-        return (
-            "guest_disclosure_presentation:"
-            f"{payload.purpose}:{payload.disclosure_version}"
-        )
+        return f"guest_disclosure_presentation:{payload.purpose}:{payload.disclosure_version}"
     return event.event_type.value
 
 

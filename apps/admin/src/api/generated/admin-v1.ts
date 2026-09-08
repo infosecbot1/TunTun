@@ -4634,7 +4634,7 @@ export interface components {
             sensitivity: components["schemas"]["tuntun_contracts.events.EventEnvelope"]["$defs"]["Sensitivity"];
             payload_commitment: components["schemas"]["tuntun_contracts.events.EventEnvelope"]["$defs"]["Commitment"];
             /** Payload */
-            payload: components["schemas"]["tuntun_contracts.events.EventEnvelope"]["$defs"]["WakeDetectedPayload"] | components["schemas"]["tuntun_contracts.events.EventEnvelope"]["$defs"]["StopRequestedPayload"];
+            payload: components["schemas"]["tuntun_contracts.events.EventEnvelope"]["$defs"]["WakeDetectedPayload"] | components["schemas"]["tuntun_contracts.events.EventEnvelope"]["$defs"]["StopRequestedPayload"] | components["schemas"]["tuntun_contracts.events.EventEnvelope"]["$defs"]["GuestDisclosurePresentedPayload"];
             $defs: {
                 /** Commitment */
                 Commitment: {
@@ -4652,7 +4652,22 @@ export interface components {
                  * EventType
                  * @enum {string}
                  */
-                EventType: "speech.wake_detected" | "safety.stop_requested";
+                EventType: "speech.wake_detected" | "safety.stop_requested" | "identity.guest_disclosure_presented";
+                /** GuestDisclosurePresentedPayload */
+                GuestDisclosurePresentedPayload: {
+                    /**
+                     * @description discriminator enum property added by openapi-typescript
+                     * @enum {string}
+                     */
+                    kind: "GuestDisclosurePresentedPayload";
+                    /**
+                     * Purpose
+                     * @enum {string}
+                     */
+                    purpose: "cloud_stt" | "cloud_reasoning" | "cloud_tts";
+                    /** Disclosure Version */
+                    disclosure_version: string;
+                };
                 /**
                  * Sensitivity
                  * @enum {string}
@@ -4689,6 +4704,21 @@ export interface components {
                     score_micros: number;
                 };
             };
+        };
+        /** GuestDisclosurePresentedPayload */
+        "tuntun_contracts.events.GuestDisclosurePresentedPayload": {
+            /**
+             * Kind
+             * @constant
+             */
+            kind: "identity.guest_disclosure_presented";
+            /**
+             * Purpose
+             * @enum {string}
+             */
+            purpose: "cloud_stt" | "cloud_reasoning" | "cloud_tts";
+            /** Disclosure Version */
+            disclosure_version: string;
         };
         /** SignedEventEnvelope */
         "tuntun_contracts.events.SignedEventEnvelope": {
@@ -4752,13 +4782,28 @@ export interface components {
                     sensitivity: components["schemas"]["tuntun_contracts.events.SignedEventEnvelope"]["$defs"]["Sensitivity"];
                     payload_commitment: components["schemas"]["tuntun_contracts.events.SignedEventEnvelope"]["$defs"]["Commitment"];
                     /** Payload */
-                    payload: components["schemas"]["tuntun_contracts.events.SignedEventEnvelope"]["$defs"]["WakeDetectedPayload"] | components["schemas"]["tuntun_contracts.events.SignedEventEnvelope"]["$defs"]["StopRequestedPayload"];
+                    payload: components["schemas"]["tuntun_contracts.events.SignedEventEnvelope"]["$defs"]["WakeDetectedPayload"] | components["schemas"]["tuntun_contracts.events.SignedEventEnvelope"]["$defs"]["StopRequestedPayload"] | components["schemas"]["tuntun_contracts.events.SignedEventEnvelope"]["$defs"]["GuestDisclosurePresentedPayload"];
                 };
                 /**
                  * EventType
                  * @enum {string}
                  */
-                EventType: "speech.wake_detected" | "safety.stop_requested";
+                EventType: "speech.wake_detected" | "safety.stop_requested" | "identity.guest_disclosure_presented";
+                /** GuestDisclosurePresentedPayload */
+                GuestDisclosurePresentedPayload: {
+                    /**
+                     * @description discriminator enum property added by openapi-typescript (enum property replaced by openapi-typescript)
+                     * @enum {string}
+                     */
+                    kind: "GuestDisclosurePresentedPayload";
+                    /**
+                     * Purpose
+                     * @enum {string}
+                     */
+                    purpose: "cloud_stt" | "cloud_reasoning" | "cloud_tts";
+                    /** Disclosure Version */
+                    disclosure_version: string;
+                };
                 /**
                  * Sensitivity
                  * @enum {string}
@@ -15434,6 +15479,21 @@ export interface components {
             output_tokens: number;
             /** Web Search Calls */
             web_search_calls: number;
+        };
+        /** GuestDisclosurePresentedPayload */
+        GuestDisclosurePresentedPayload: {
+            /**
+             * @description discriminator enum property added by openapi-typescript (enum property replaced by openapi-typescript)
+             * @enum {string}
+             */
+            kind: "GuestDisclosurePresentedPayload";
+            /**
+             * Purpose
+             * @enum {string}
+             */
+            purpose: "cloud_stt" | "cloud_reasoning" | "cloud_tts";
+            /** Disclosure Version */
+            disclosure_version: string;
         };
         /** StopRequestedPayload */
         StopRequestedPayload: {

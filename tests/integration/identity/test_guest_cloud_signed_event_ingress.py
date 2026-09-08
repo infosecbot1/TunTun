@@ -405,6 +405,7 @@ async def _persist_presentation_via_core_session(
     payload: bytes | None = None,
     outer_sequence: int | None = None,
     outer_correlation_id: UUID | None = None,
+    expect_closed: bool = True,
 ) -> _NoGenericHandler:
     typed_purpose = cast(Any, purpose)
     event = event or _make_guest_disclosure_presented_event(
@@ -430,6 +431,7 @@ async def _persist_presentation_via_core_session(
             correlation_id=outer_correlation_id or session_id,
             payload=payload,
         ),
+        expect_closed=expect_closed,
     )
 
 
@@ -713,6 +715,68 @@ async def test_core_session_rechecks_signed_event_freshness_after_key_resolution
                     clock=resolver_clock,
                     advance=timedelta(seconds=31),
                 ),
+                expect_closed=False,
+            )
+
+        with migrated_sqlcipher_engine.engine.connect() as connection:
+            assert _receipt_counts(connection) == (0, 0, 0)
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT last_sequence FROM devices WHERE id=?",
+                    (str(device_id),),
+                ).scalar_one()
+                == 0
+            )
+    finally:
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_core_session_signed_presentation_rejects_forward_sequence_gap(
+    migrated_sqlcipher_engine,
+    clock,
+) -> None:
+    _keys, uow_factory, _container = _build_sql_identity_container(
+        migrated_sqlcipher_engine,
+        clock,
+    )
+    signing_key = Ed25519PrivateKey.generate()
+    household_id = uuid4()
+    device_id = uuid4()
+    session_id = uuid4()
+    presentation_receipt_id = uuid4()
+    purpose = "cloud_stt"
+    disclosure_version = "phase1-disclosure-v1"
+    now = clock.now()
+    try:
+        with migrated_sqlcipher_engine.engine.begin() as connection:
+            _insert_guest_device_context(
+                connection,
+                household_id=household_id,
+                device_id=device_id,
+                now=now,
+                last_sequence=0,
+            )
+            _insert_active_session(
+                connection,
+                household_id=household_id,
+                device_id=device_id,
+                session_id=session_id,
+                now=now,
+            )
+
+        with pytest.raises(ValueError, match="replayed device sequence"):
+            await _persist_presentation_via_core_session(
+                uow_factory=uow_factory,
+                household_id=household_id,
+                device_id=device_id,
+                session_id=session_id,
+                signing_key=signing_key,
+                presentation_receipt_id=presentation_receipt_id,
+                purpose=purpose,
+                disclosure_version=disclosure_version,
+                device_sequence=2,
+                now=now,
                 expect_closed=False,
             )
 

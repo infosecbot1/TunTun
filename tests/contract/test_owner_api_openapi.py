@@ -234,6 +234,17 @@ def test_generated_admin_client_includes_release_preflight_authorization_schema(
     assert '"tuntun_contracts.bootstrap_authorization.BootstrapAuthorizationRecord":' in generated
 
 
+def test_generated_admin_client_includes_guest_disclosure_presented_event_schema() -> None:
+    generated = (_ROOT / "apps/admin/src/api/generated/admin-v1.ts").read_text(encoding="utf-8")
+
+    assert '"identity.guest_disclosure_presented"' in generated
+    assert '"tuntun_contracts.events.GuestDisclosurePresentedPayload":' in generated
+    assert (
+        'components["schemas"]["tuntun_contracts.events.EventEnvelope"]["$defs"]'
+        '["GuestDisclosurePresentedPayload"]'
+    ) in generated
+
+
 def test_download_token_path_schema_matches_runtime_canonical_alphabet() -> None:
     document = _document()
     operation = document["paths"]["/api/v1/downloads/{one_time_token}"]["get"]

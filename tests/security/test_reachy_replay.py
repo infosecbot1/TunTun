@@ -237,6 +237,20 @@ async def test_sequence_is_persistent_and_strictly_increasing(
 
 
 @pytest.mark.asyncio
+async def test_sequence_rejects_forward_gap_without_advancing(
+    async_uow_factory: UnitOfWorkFactory,
+    clock: Clock,
+) -> None:
+    await _seed_device(async_uow_factory, clock)
+
+    with pytest.raises(ValueError, match="replayed device sequence"):
+        await PersistentSequenceStore(async_uow_factory).accept(_make_event(clock, 2))
+
+    assert await _device_last_sequence(async_uow_factory) == 0
+    assert await _receipt_rows(async_uow_factory) == []
+
+
+@pytest.mark.asyncio
 async def test_sequence_rejects_zero_as_replay(
     async_uow_factory: UnitOfWorkFactory,
     clock: Clock,
