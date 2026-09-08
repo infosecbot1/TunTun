@@ -22,6 +22,7 @@ class SqlGuestVoiceSessions:
     """Bind in-memory turn ownership to one durable, guest-only SQL session."""
 
     __slots__ = (
+        "_active_turn_id",
         "_clock",
         "_context_session_id",
         "_device_id",
@@ -65,6 +66,7 @@ class SqlGuestVoiceSessions:
         self._device_id = device_id
         self._context_session_id = context_session_id
         self._lock = asyncio.Lock()
+        self._active_turn_id: UUID | None = None
         self._opened_once = False
         self._durable_active = False
         self._terminal = False
@@ -101,6 +103,7 @@ class SqlGuestVoiceSessions:
                 await self._cleanup_failed_open(turn_id, owns_durable=False)
                 raise PermissionError("live_voice_session_admission_invalid")
             self._turn_ids.add(turn_id)
+            self._active_turn_id = turn_id
             try:
                 await self._open_or_touch_durable(allow_existing=self._opened_once)
             except asyncio.CancelledError as error:
@@ -117,6 +120,8 @@ class SqlGuestVoiceSessions:
         _require_uuid(turn_id, "live_voice_turn_invalid")
         async with self._lock:
             if self._terminal or not self._durable_active:
+                return False
+            if not self._owns_active_turn(turn_id):
                 return False
             try:
                 result = await _observe_to_completion(self._manager.finish(turn_id))
@@ -139,6 +144,7 @@ class SqlGuestVoiceSessions:
             except Exception as error:
                 await self._fail_closed_after_turn(turn_id, error)
                 raise PermissionError("live_voice_session_persistence_required") from None
+            self._active_turn_id = None
             return True
 
     async def cancel(self, turn_id: UUID, reason: str) -> None:
@@ -146,6 +152,8 @@ class SqlGuestVoiceSessions:
         del reason
         async with self._lock:
             if self._terminal:
+                return
+            if not self._owns_active_turn(turn_id):
                 return
             primary: BaseException | None = None
             try:
@@ -168,6 +176,7 @@ class SqlGuestVoiceSessions:
             except BaseException as error:
                 primary = error
             self._terminal = True
+            self._active_turn_id = None
             self._durable_active = False
             try:
                 ended = await _observe_to_completion(
@@ -191,6 +200,12 @@ class SqlGuestVoiceSessions:
         _require_uuid(context_session_id, "live_voice_context_invalid")
         if household_id != self._household_id or context_session_id != self._context_session_id:
             raise PermissionError("live_voice_session_scope_mismatch")
+
+    def _owns_active_turn(self, turn_id: UUID) -> bool:
+        if self._active_turn_id != turn_id:
+            return False
+        active = self._manager.active
+        return active is not None and active.turn_id == turn_id
 
     async def _open_or_touch_durable(self, *, allow_existing: bool) -> None:
         now = _trusted_now(self._clock)
@@ -305,6 +320,7 @@ class SqlGuestVoiceSessions:
                 else:
                     primary.add_note("additional durable session cleanup failure")
         self._terminal = True
+        self._active_turn_id = None
         self._durable_active = False
         if self._manager.active is None:
             try:
@@ -348,6 +364,7 @@ class SqlGuestVoiceSessions:
             else:
                 primary.add_note("additional durable session cleanup failure")
         self._terminal = True
+        self._active_turn_id = None
         self._durable_active = False
         if self._opened_once and self._manager.active is None:
             try:

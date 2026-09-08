@@ -230,6 +230,76 @@ async def test_guest_voice_cancel_closes_context_and_prevents_reuse(
 
 
 @pytest.mark.asyncio
+async def test_guest_voice_stale_finish_preserves_active_context_turn(
+    migrated_sqlcipher_engine: _EngineFixture,
+) -> None:
+    _seed_household_and_devices(migrated_sqlcipher_engine.engine)
+    clock = FakeClock(NOW)
+    manager = _manager(clock)
+    sessions = SqlGuestVoiceSessions(
+        manager=manager,
+        uow_factory=AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine),
+        clock=clock,
+        household_id=HOUSEHOLD_ID,
+        device_id=DEVICE_ID,
+        context_session_id=CONTEXT_SESSION_ID,
+    )
+    await sessions.open(
+        HOUSEHOLD_ID,
+        TURN_ID,
+        context_session_id=CONTEXT_SESSION_ID,
+    )
+    stale_turn_id = uuid4()
+
+    assert await sessions.finish(stale_turn_id) is False
+
+    row = _session_row(migrated_sqlcipher_engine.engine)
+    assert row is not None
+    assert row[2] == "active"
+    assert row[6] is None
+    assert manager.active is not None
+    assert manager.active.turn_id == TURN_ID
+    assert await sessions.finish(TURN_ID) is True
+    assert await sessions.close_context() is True
+
+
+@pytest.mark.asyncio
+async def test_guest_voice_stale_cancel_preserves_active_context_turn(
+    migrated_sqlcipher_engine: _EngineFixture,
+) -> None:
+    _seed_household_and_devices(migrated_sqlcipher_engine.engine)
+    clock = FakeClock(NOW)
+    reachy = _Reachy()
+    manager = _manager(clock, reachy)
+    sessions = SqlGuestVoiceSessions(
+        manager=manager,
+        uow_factory=AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine),
+        clock=clock,
+        household_id=HOUSEHOLD_ID,
+        device_id=DEVICE_ID,
+        context_session_id=CONTEXT_SESSION_ID,
+    )
+    await sessions.open(
+        HOUSEHOLD_ID,
+        TURN_ID,
+        context_session_id=CONTEXT_SESSION_ID,
+    )
+    stale_turn_id = uuid4()
+
+    await sessions.cancel(stale_turn_id, "live_cloud_turn_failed")
+
+    row = _session_row(migrated_sqlcipher_engine.engine)
+    assert row is not None
+    assert row[2] == "active"
+    assert row[6] is None
+    assert manager.active is not None
+    assert manager.active.turn_id == TURN_ID
+    assert reachy.stopped == []
+    await sessions.cancel(TURN_ID, "live_cloud_turn_failed")
+    assert reachy.stopped == [TURN_ID]
+
+
+@pytest.mark.asyncio
 async def test_guest_voice_rejects_foreign_durable_binding_and_releases_manager(
     migrated_sqlcipher_engine: _EngineFixture,
 ) -> None:
@@ -371,7 +441,7 @@ async def test_guest_voice_open_cancellation_after_commit_closes_durable_session
 
 
 @pytest.mark.asyncio
-async def test_guest_voice_false_finish_terminalizes_cancelled_context(
+async def test_guest_voice_finish_refuses_missing_manager_active_without_terminalizing(
     migrated_sqlcipher_engine: _EngineFixture,
 ) -> None:
     _seed_household_and_devices(migrated_sqlcipher_engine.engine)
@@ -391,14 +461,51 @@ async def test_guest_voice_false_finish_terminalizes_cancelled_context(
         context_session_id=CONTEXT_SESSION_ID,
     )
     await manager.cancel(TURN_ID, "workflow_cancelled")
+    assert manager.active is None
+    assert sessions._active_turn_id == TURN_ID  # noqa: SLF001 - missing-active regression guard
 
     assert await sessions.finish(TURN_ID) is False
 
     row = _session_row(migrated_sqlcipher_engine.engine)
     assert row is not None
-    assert row[2] == "cancelled"
-    assert row[6] == utc_storage(NOW)
-    assert await sessions.close_context() is False
+    assert row[2] == "active"
+    assert row[6] is None
+    assert await sessions.close_context() is True
+
+
+@pytest.mark.asyncio
+async def test_guest_voice_cancel_refuses_missing_manager_active_without_terminalizing(
+    migrated_sqlcipher_engine: _EngineFixture,
+) -> None:
+    _seed_household_and_devices(migrated_sqlcipher_engine.engine)
+    clock = FakeClock(NOW)
+    reachy = _Reachy()
+    manager = _manager(clock, reachy)
+    sessions = SqlGuestVoiceSessions(
+        manager=manager,
+        uow_factory=AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine),
+        clock=clock,
+        household_id=HOUSEHOLD_ID,
+        device_id=DEVICE_ID,
+        context_session_id=CONTEXT_SESSION_ID,
+    )
+    await sessions.open(
+        HOUSEHOLD_ID,
+        TURN_ID,
+        context_session_id=CONTEXT_SESSION_ID,
+    )
+    await manager.cancel(TURN_ID, "workflow_cancelled")
+    assert manager.active is None
+    assert sessions._active_turn_id == TURN_ID  # noqa: SLF001 - missing-active regression guard
+
+    await sessions.cancel(TURN_ID, "live_cloud_turn_failed")
+
+    row = _session_row(migrated_sqlcipher_engine.engine)
+    assert row is not None
+    assert row[2] == "active"
+    assert row[6] is None
+    assert reachy.stopped == [TURN_ID]
+    assert await sessions.close_context() is True
 
 
 @pytest.mark.asyncio
