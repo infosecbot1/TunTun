@@ -942,6 +942,7 @@ class CoreContainer:
         "budget_evidence",
         "budget_guard",
         "redaction_receipt_repository",
+        "privacy_route_receipt_repository",
         "provider_call_repository",
         "provider_gateway",
         "resilience",
@@ -965,6 +966,7 @@ class CoreContainer:
         qwen_action_parameter_root: bytes | None = None,
         resilience: ProductionResilienceRuntime | None = None,
         allow_test_provider_secret_provider: bool = False,
+        privacy_route_receipt_repository: PrivacyRouteReceiptRepository | None = None,
     ) -> None:
         if type(route_authorizer) is not RouteAuthorizationService:
             raise TypeError("production route authorization service required")
@@ -972,6 +974,14 @@ class CoreContainer:
             raise TypeError("production budget evidence service required")
         if type(provider_defaults) is not ProviderDefaultsDocumentV1:
             raise TypeError("validated provider defaults document required")
+        if privacy_route_receipt_repository is not None:
+            prerequisites = route_authorizer._prerequisites
+            if (
+                type(privacy_route_receipt_repository) is not PrivacyRouteReceiptRepository
+                or type(prerequisites) is not SqlRoutePrerequisites
+                or prerequisites._privacy_receipts is not privacy_route_receipt_repository
+            ):
+                raise TypeError("production privacy route receipt repository mismatch")
         self.sqlcipher_uow_factory = sqlcipher_uow_factory
         self.clock = clock
         self.route_authorizer = route_authorizer
@@ -984,6 +994,7 @@ class CoreContainer:
                 transient_provider_errors=(TransientProviderError,),
             )
         )
+        self.privacy_route_receipt_repository = privacy_route_receipt_repository
         self.redaction_receipt_repository = RedactionReceiptRepository(
             sqlcipher_uow_factory,
             clock,
@@ -1250,16 +1261,12 @@ def _build_production_route_authorizer(
     sqlcipher_uow_factory: AsyncUnitOfWorkFactory,
     clock: ClockPort,
     task1_identity: Task1IdentityContainer,
-    task1_keys: Task1IdentityKeyBundle,
     runtime_provider_identities: RuntimeProviderIdentityReader,
+    privacy_receipts: PrivacyRouteReceiptRepository,
     qwen_activation_store: RouteQwenActivationStore | None = None,
 ) -> RouteAuthorizationService:
-    privacy_receipts = PrivacyRouteReceiptRepository(
-        sqlcipher_uow_factory,
-        clock=clock,
-        receipt_hmac_root=task1_keys.receipt.root_key,
-        receipt_hmac_key_id=task1_keys.receipt.key_id,
-    )
+    if type(privacy_receipts) is not PrivacyRouteReceiptRepository:
+        raise TypeError("production privacy route receipt repository required")
     prerequisites = SqlRoutePrerequisites(
         clock,
         _SqlCurrentOwnerGuardianRouteSubjectAuthority(clock),
@@ -1906,12 +1913,18 @@ class ProductionContainer:
                 catalog=price_catalog,
                 action_parameter_root=task1_keys.action_parameters.root_key,
             )
+            privacy_route_receipts = PrivacyRouteReceiptRepository(
+                sqlcipher_uow_factory,
+                clock=clock,
+                receipt_hmac_root=task1_keys.receipt.root_key,
+                receipt_hmac_key_id=task1_keys.receipt.key_id,
+            )
             route_authorizer = _build_production_route_authorizer(
                 sqlcipher_uow_factory=sqlcipher_uow_factory,
                 clock=clock,
                 task1_identity=task1_identity,
-                task1_keys=task1_keys,
                 runtime_provider_identities=runtime_provider_identities,
+                privacy_receipts=privacy_route_receipts,
                 qwen_activation_store=qwen_activation_store,
             )
             core = CoreContainer(
@@ -1929,6 +1942,7 @@ class ProductionContainer:
                 qwen_action_parameter_root=task1_keys.action_parameters.root_key,
                 resilience=resilience,
                 allow_test_provider_secret_provider=allow_test_provider_secret_provider,
+                privacy_route_receipt_repository=privacy_route_receipts,
             )
             turn_coordinator: TurnCoordinator | None = None
             if owns_reachy_transport:

@@ -781,8 +781,47 @@ def test_production_container_constructs_exact_sql_route_receipt_gate(
     assert type(prerequisites) is SqlRoutePrerequisites
     privacy_receipts = prerequisites._privacy_receipts
     assert type(privacy_receipts) is PrivacyRouteReceiptRepository
+    assert production_container.core.privacy_route_receipt_repository is privacy_receipts
     assert privacy_receipts._receipt_hmac_root == keys.receipt.root_key
     assert privacy_receipts._receipt_hmac_key_id == keys.receipt.key_id
+
+
+def test_core_container_rejects_distinct_privacy_route_receipt_repository(
+    production_container,
+    async_uow_factory,
+    route_clock,
+    catalog,
+    provider_reviews,
+    budget_evidence,
+) -> None:
+    from tuntun_core.bootstrap.container import CoreContainer
+
+    keys = task1_test_identity_keys()
+    distinct = PrivacyRouteReceiptRepository(
+        async_uow_factory,
+        clock=route_clock,
+        receipt_hmac_root=keys.receipt.root_key,
+        receipt_hmac_key_id=keys.receipt.key_id,
+    )
+
+    with pytest.raises(
+        TypeError,
+        match="production privacy route receipt repository mismatch",
+    ):
+        CoreContainer(
+            sqlcipher_uow_factory=async_uow_factory,
+            clock=route_clock,
+            route_authorizer=production_container.core.route_authorizer,
+            price_catalog=catalog,
+            provider_reviews=provider_reviews,
+            budget_evidence=budget_evidence,
+            provider_defaults=_provider_defaults_document(
+                soft_limit=5,
+                hard_limit=10,
+                expiry_seconds=45,
+            ),
+            privacy_route_receipt_repository=distinct,
+        )
 
 
 def test_provider_defaults_accept_explicit_enabled_qwen_runtime_config() -> None:
