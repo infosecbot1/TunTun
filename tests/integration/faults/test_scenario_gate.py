@@ -225,6 +225,9 @@ async def test_b2_privacy_probe_uses_supervisor_path_not_fake_reachy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from tuntun_testing.fake_reachy import FakeReachy
+    from tuntun_testing.privacy_supervisor_probe import (
+        shutdown_privacy_supervisor_probe_harnesses,
+    )
 
     async def forbidden_stop_all(self: FakeReachy, turn_id: UUID | None) -> object:
         del self, turn_id
@@ -232,10 +235,55 @@ async def test_b2_privacy_probe_uses_supervisor_path_not_fake_reachy(
 
     monkeypatch.setattr(FakeReachy, "stop_all", forbidden_stop_all)
 
-    latency = await scenario_gate._measure_privacy_block_ms(0)
+    try:
+        latency = await scenario_gate._measure_privacy_block_ms(0)
+    finally:
+        cleanup = await shutdown_privacy_supervisor_probe_harnesses()
 
     assert type(latency) is int
     assert 0 <= latency <= _PRIVACY_BLOCK_P95_LIMIT_MS
+    assert cleanup.closed_harnesses >= 1
+    assert cleanup.temp_roots_removed
+
+
+@pytest.mark.asyncio
+async def test_b2_privacy_probe_bootstraps_real_sqlcipher_production_runtime() -> None:
+    from tuntun_core.services.privacy.component_reconciliation import ACK_NAMES
+    from tuntun_testing.privacy_supervisor_probe import (
+        run_privacy_supervisor_activation_probe,
+        shutdown_privacy_supervisor_probe_harnesses,
+    )
+
+    try:
+        result = await run_privacy_supervisor_activation_probe(0)
+    finally:
+        cleanup = await shutdown_privacy_supervisor_probe_harnesses()
+
+    assert result.bootstrap_runtime_type == "PrivacyPostResponseProductionRuntime"
+    assert result.authority_store_type == "PrivacyAuthorityStore"
+    assert result.authority_native_close_count >= 1
+    assert result.repository_type == "PrivacyPostResponseJobRepository"
+    assert result.activation_receipt_id == result.receipt.receipt_id
+    assert result.activation_job_persisted is True
+    assert result.activation_component_count == len(result.receipt.missing_acknowledgements)
+    assert result.activation_component_count > 0
+    assert result.persisted_job_count >= 1
+    assert result.persisted_component_count >= len(ACK_NAMES)
+    assert result.slow_ack_started == (
+        "stt",
+        "llm",
+        "tts",
+        "outputs",
+        "graph",
+        "ephemeral",
+        "identity_buffers",
+        "admin_cache",
+    )
+    assert result.circuit_open_observed is False
+    assert result.saturated_mailbox_depth >= 128
+    assert result.global_sweep_requested
+    assert cleanup.closed_harnesses >= 1
+    assert cleanup.temp_roots_removed
 
 
 @pytest.mark.asyncio
@@ -266,9 +314,17 @@ async def test_b2_campaign_excludes_exactly_fifty_warmup_turns(
         privacy_samples.append(turn_index)
         return 1
 
+    async def warm_privacy_runtime() -> None:
+        return None
+
     monkeypatch.setattr(scenario_module.ScenarioRunner, "run_async", counted_run)
     monkeypatch.setattr(scenario_gate, "_current_rss_bytes", lambda: next(rss))
     monkeypatch.setattr(scenario_gate, "_peak_rss_bytes", lambda: next(peak))
+    monkeypatch.setattr(
+        scenario_gate,
+        "_warm_privacy_block_measurement_runtime",
+        warm_privacy_runtime,
+    )
     monkeypatch.setattr(scenario_gate, "_measure_privacy_block_ms", privacy_probe)
 
     records, resources, b2 = await scenario_gate._execute(
@@ -308,7 +364,9 @@ def test_real_child_b2_gate_uses_only_manifested_runtime_imports() -> None:
         cwd=_ROOT,
         check=False,
         capture_output=True,
-        timeout=30,
+        timeout=int(
+            scenario_gate._CHILD_TIMEOUT_SECONDS + scenario_gate._CHILD_CLEANUP_SECONDS + 30
+        ),
     )
 
     assert result.returncode == 0
@@ -358,7 +416,9 @@ raise SystemExit(gate.main(
         cwd=_ROOT,
         check=False,
         capture_output=True,
-        timeout=30,
+        timeout=int(
+            scenario_gate._CHILD_TIMEOUT_SECONDS + scenario_gate._CHILD_CLEANUP_SECONDS + 30
+        ),
     )
 
     assert result.returncode == 1

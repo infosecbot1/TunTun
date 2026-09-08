@@ -1,14 +1,22 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import threading
 import time
-from collections.abc import Mapping
-from dataclasses import replace
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
 import rfc8785
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import Engine
 from tuntun_contracts.actions import (
     ActionBinding,
     ActionReceipt,
@@ -18,10 +26,24 @@ from tuntun_contracts.actions import (
 from tuntun_contracts.base import Commitment
 from tuntun_contracts.budget import BudgetReconciliationRequest
 from tuntun_contracts.commitments import commit_private
+from tuntun_contracts.memory import ProposalContext
 from tuntun_contracts.policy import AssuranceLevel, AuthContext
 from tuntun_contracts.ports import TurnInput
+from tuntun_contracts.privacy import PrivacyActivation
 from tuntun_contracts.reachy import SafetyReceipt
-from tuntun_core.services.actions.completion import ExternalActionCompletion
+from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+from tuntun_core.adapters.sqlcipher.data_lifecycle import (
+    SqlDatabaseMaintenance,
+    SqlManagedBackupCatalog,
+    SqlOneTimeActionResultStore,
+    SqlProfileDeletionJobRepository,
+)
+from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
+from tuntun_core.adapters.sqlcipher.privacy_post_response_job_repository import (
+    PrivacyPostResponseJobRepository,
+)
+from tuntun_core.domain.offline import OfflineMatch
+from tuntun_core.offline.actions import OfflinePreemptivePrivacyService
 from tuntun_core.services.actions.parameter_binding import (
     ActionBindingVerifier,
     ActionParameterBindingVerifier,
@@ -35,22 +57,52 @@ from tuntun_core.services.actions.providers.external import (
     ExternalServiceActionCommand,
     ExternalServiceActionProvider,
 )
+from tuntun_core.services.data_lifecycle.backup_format import (
+    BackupIdentity,
+    BackupKeyBundle,
+    BackupReader,
+    BackupRecipient,
+    BackupWriter,
+)
 from tuntun_core.services.data_lifecycle.deletion import (
-    ManagedBackupCatalog,
     ManagedBackupReconciliationPending,
     ProfileDeletionCommand,
-    ProfileDeletionJob,
     ProfileDeletionService,
 )
-from tuntun_core.services.data_lifecycle.export import ActionResult, OneTimeActionResultStore
+from tuntun_core.services.data_lifecycle.export import ActionResult
+from tuntun_core.services.identity.enrollment import EnrollmentService
+from tuntun_core.services.privacy.authority_store import PrivacyAuthorityStore
+from tuntun_core.services.privacy.component_ack_adapters import DiscardingPrivacyAckAdapter
+from tuntun_core.services.privacy.component_reconciliation import (
+    ACK_NAMES,
+    PrivacyAckName,
+    PrivacyComponentAckPort,
+    PrivacyComponentAckReceipt,
+    PrivacyComponentAckRequest,
+    PrivacyComponentReconciler,
+    ReachyPrivacyAckAdapter,
+)
+from tuntun_core.services.privacy.finish_registry import PrivacyFinishRegistry
+from tuntun_core.services.privacy.post_response_jobs import (
+    PrivacyEffectName,
+    PrivacyPostResponseEffectReceipt,
+    PrivacyPostResponseJobDraft,
+)
+from tuntun_core.services.privacy.supervisor import (
+    CancellationSafePrivacyActivationLock,
+    PrivacySupervisor,
+)
 from tuntun_core.services.sessions.turn_coordinator import CoordinatorState, TurnCoordinator
+from tuntun_core.workers.privacy_post_response_worker import (
+    PrivacyPostResponseWorker,
+    PrivacyRecoveryReceiptFactory,
+)
 from tuntun_core.workflows.contract_workflow import ContractConversationWorkflow
 from tuntun_core.workflows.conversation import (
     SYNTHETIC_NO_PROVIDER_TRANSPORT,
     LinearConversationEngine,
 )
 from tuntun_testing.fake_clock import FakeClock
-from tuntun_testing.privacy_supervisor_probe import run_privacy_supervisor_activation_probe
 
 from tests.identity_support import _cancel_enrollment_command
 
@@ -58,12 +110,50 @@ _ACTIVE_STAGES = ("audio", "start", "stt", "identity", "llm", "tts", "playback")
 _NOW = datetime(2026, 8, 27, tzinfo=UTC)
 _COMMITMENT_ROOT = b"C23 e2e privacy root key 0000000"
 _COMMITMENT_KEY_ID = "c23-e2e-privacy"
+_SQLCIPHER_KEY = bytes(range(32))
+
+
+@dataclass(frozen=True, slots=True)
+class _SqlcipherE2EDatabase:
+    path: Path
+    key: bytes
+    engine: Engine
+
+
+@pytest.fixture
+def e2e_sqlcipher_database(tmp_path: Path) -> Iterator[_SqlcipherE2EDatabase]:
+    private_root = Path(os.path.realpath(tmp_path)) / "private"
+    private_root.mkdir(mode=0o700)
+    private_root.chmod(0o700)
+    path = private_root / "privacy-e2e.db"
+    config = Config("apps/core/alembic.ini")
+    config.attributes["sqlcipher_path"] = path
+    config.attributes["sqlcipher_key"] = _SQLCIPHER_KEY
+    command.upgrade(config, "head")
+    database = _SqlcipherE2EDatabase(
+        path, _SQLCIPHER_KEY, create_sqlcipher_engine(path, _SQLCIPHER_KEY)
+    )
+    try:
+        yield database
+    finally:
+        database.engine.dispose()
+        for candidate in (path, Path(f"{path}-wal"), Path(f"{path}-shm")):
+            candidate.unlink(missing_ok=True)
 
 
 def _uuid(label: str) -> UUID:
     from uuid import NAMESPACE_URL, uuid5
 
     return uuid5(NAMESPACE_URL, f"tuntun-c23-e2e-privacy:{label}")
+
+
+def _open_privacy_authority(label: str) -> PrivacyAuthorityStore:
+    authority = PrivacyAuthorityStore(
+        process_epoch=_uuid(f"{label}:authority:{uuid4()}"),
+        initial_generation=1,
+    )
+    authority.reopen_after_verified_owner(authority.observe_closed_for_verified_owner())
+    return authority
 
 
 def _commitment(parameters: Mapping[str, object]) -> Commitment:
@@ -135,62 +225,6 @@ class _ReceiptFactory:
         )
 
 
-class _DeletionJobs:
-    def __init__(self) -> None:
-        self.job: ProfileDeletionJob | None = None
-
-    async def begin_or_resume(
-        self,
-        command: ProfileDeletionCommand,
-        auth: AuthContext,
-    ) -> ProfileDeletionJob:
-        del auth
-        if self.job is None:
-            self.job = ProfileDeletionJob(
-                job_id=_uuid("backup-delete:job"),
-                profile_id=command.profile_id,
-                idempotency_key=command.idempotency_key,
-                state="open",
-            )
-        return self.job
-
-    async def require_completed_in_uow(
-        self,
-        uow: object,
-        command: ProfileDeletionCommand,
-    ) -> ProfileDeletionJob:
-        del uow, command
-        if self.job is None or self.job.state != "complete":
-            raise PermissionError("profile_deletion_completion_proof_required")
-        return self.job
-
-    async def mark_backup_reconciliation_pending(
-        self,
-        job_id: UUID,
-        tombstone_receipt_id: UUID,
-    ) -> ProfileDeletionJob:
-        assert self.job is not None and self.job.job_id == job_id
-        self.job = replace(
-            self.job,
-            state="backup_reconciliation_pending",
-            tombstone_receipt_id=tombstone_receipt_id,
-        )
-        return self.job
-
-    async def complete_once(
-        self,
-        job_id: UUID,
-        post_deletion_backup_id: UUID,
-    ) -> ProfileDeletionJob:
-        assert self.job is not None and self.job.job_id == job_id
-        self.job = replace(
-            self.job,
-            state="complete",
-            post_deletion_backup_id=post_deletion_backup_id,
-        )
-        return self.job
-
-
 class _ProfileSessions:
     def __init__(self) -> None:
         self.revoked: list[UUID] = []
@@ -209,24 +243,31 @@ class _ProfileData:
         expected_version: int,
         auth: AuthContext,
     ) -> UUID:
-        del expected_version, auth
+        from tuntun_core.adapters.sqlcipher.data_lifecycle import _profile_deletion_tombstone_id
+
+        del expected_version
         self.destroyed.append(profile_id)
-        return _uuid("profile-delete:tombstone")
-
-
-class _DatabaseMaintenance:
-    def __init__(self) -> None:
-        self.checkpoints = 0
-
-    async def checkpoint_truncate_wal(self) -> None:
-        self.checkpoints += 1
+        return _profile_deletion_tombstone_id(profile_id, auth.binding.idempotency_key)
 
 
 class _RestorePreparationHandler:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        archive_path: Path,
+        identity: BackupIdentity,
+        quarantine_dir: Path,
+    ) -> None:
+        self._archive_path = archive_path
+        self._identity = identity
+        self._quarantine_dir = quarantine_dir
+        self._release = threading.Event()
         self.started = asyncio.Event()
-        self.release = asyncio.Event()
         self.command: ExternalServiceActionCommand | None = None
+        self.verified_plaintext_bytes: int | None = None
+
+    def release(self) -> None:
+        self._release.set()
 
     async def execute(
         self,
@@ -234,14 +275,32 @@ class _RestorePreparationHandler:
         auth: AuthContext,
     ) -> ExternalActionOutput:
         del auth
+        if command.action_name != "backup.restore":
+            raise AssertionError("restore handler received the wrong action")
         self.command = command
-        self.started.set()
-        await self.release.wait()
+        loop = asyncio.get_running_loop()
+
+        def before_publish(context: object) -> None:
+            del context
+            loop.call_soon_threadsafe(self.started.set)
+            if not self._release.wait(timeout=5):
+                raise TimeoutError("restore_preparation_release_timeout")
+
+        verified = await asyncio.to_thread(
+            BackupReader(self._quarantine_dir, before_publish=before_publish).verify,
+            self._archive_path,
+            self._identity,
+        )
+        manifest_sha256 = str(command.parameters["manifest_sha256"])
+        if verified.manifest.manifest_sha256 != manifest_sha256:
+            raise PermissionError("restore_manifest_mismatch")
+        self.verified_plaintext_bytes = verified.plaintext_bytes
         return ExternalActionOutput(
             reason_code=_reason(command.action_name),
             result_document={
                 "backup_id": str(command.resource_id),
-                "status": "restore-prepared",
+                "manifest_sha256": verified.manifest.manifest_sha256,
+                "plaintext_bytes": verified.plaintext_bytes,
             },
             result_filename="restore-prepared.json",
         )
@@ -249,6 +308,8 @@ class _RestorePreparationHandler:
 
 def _external_service_provider(
     restore_handler: _RestorePreparationHandler,
+    *,
+    privacy_authority: PrivacyAuthorityStore | None = None,
 ) -> ExternalServiceActionProvider:
     registrations: list[ExternalActionHandler] = []
 
@@ -278,6 +339,7 @@ def _external_service_provider(
             ActionParameterBindingVerifier(_COMMITMENT_ROOT, key_id=_COMMITMENT_KEY_ID),
         ),
         _ReceiptFactory(),
+        privacy_authority=privacy_authority,
     )
 
 
@@ -378,6 +440,314 @@ class _Budget:
         return ()
 
 
+class _PrivacyDiscardTarget:
+    def __init__(self) -> None:
+        self.discarded: list[UUID] = []
+
+    def discard(self, turn_id: UUID) -> None:
+        self.discarded.append(turn_id)
+
+
+class _PrivacyEffectPort:
+    def __init__(self, effect_name: PrivacyEffectName) -> None:
+        self._effect_name = effect_name
+
+    async def reconcile_open_once(
+        self,
+        job: object,
+        *,
+        idempotency_key: str,
+    ) -> PrivacyPostResponseEffectReceipt:
+        return self._receipt(job, idempotency_key=idempotency_key)
+
+    async def append_privacy_once(
+        self,
+        job: object,
+        *,
+        idempotency_key: str,
+    ) -> PrivacyPostResponseEffectReceipt:
+        return self._receipt(job, idempotency_key=idempotency_key)
+
+    def _receipt(self, job: object, *, idempotency_key: str) -> PrivacyPostResponseEffectReceipt:
+        job_id = getattr(job, "job_id", None)
+        authority_generation = getattr(job, "authority_generation", None)
+        if type(job_id) is not UUID or type(authority_generation) is not int:
+            raise TypeError("privacy job contract mismatch")
+        return PrivacyPostResponseEffectReceipt(
+            job_id=job_id,
+            effect_name=self._effect_name,
+            authority_generation=authority_generation,
+            idempotency_key=idempotency_key,
+            downstream_receipt_id=_uuid(f"{job_id}:{self._effect_name}:receipt"),
+        )
+
+
+def _component_receipt(
+    request: PrivacyComponentAckRequest,
+    *,
+    label: str,
+) -> PrivacyComponentAckReceipt:
+    safety = None
+    if request.component_code == "reachy":
+        safety = SafetyReceipt(
+            turn_id=request.turn_id,
+            playback_stopped=True,
+            motion_stopped=True,
+            buffers_cleared=True,
+        )
+    return PrivacyComponentAckReceipt(
+        job_id=request.job_id,
+        component_code=request.component_code,
+        authority_generation=request.authority_generation,
+        idempotency_key=request.idempotency_key,
+        downstream_receipt_id=_uuid(f"{label}:{request.job_id}:{request.component_code}:receipt"),
+        reachy_safety_receipt=safety,
+    )
+
+
+def _privacy_job_draft(label: str) -> PrivacyPostResponseJobDraft:
+    return PrivacyPostResponseJobDraft(
+        job_id=_uuid(f"{label}:privacy-job"),
+        activation_receipt_id=_uuid(f"{label}:privacy-receipt"),
+        authority_generation=1,
+        activation=PrivacyActivation(source="edge_keyword", turn_id=_uuid(f"{label}:turn")),
+        receipt_state="degraded_local_blocked",
+        local_authority_closed=True,
+        edge_acknowledged=False,
+        missing_ack_codes=ACK_NAMES,
+        recovery_state="global_sweep_required",
+        created_at=_NOW,
+    )
+
+
+class _SlowPrivacyAckPort:
+    def __init__(self, component_code: PrivacyAckName, *, delay_seconds: float = 0.35) -> None:
+        self._component_code = component_code
+        self._delay_seconds = delay_seconds
+        self.started = asyncio.Event()
+
+    async def acknowledge_privacy_component(
+        self,
+        request: PrivacyComponentAckRequest,
+    ) -> PrivacyComponentAckReceipt:
+        if request.component_code != self._component_code:
+            raise AssertionError("privacy ack component mismatch")
+        self.started.set()
+        await asyncio.sleep(self._delay_seconds)
+        return _component_receipt(request, label="slow-ack")
+
+
+class _SqlOutputCancellationAckPort:
+    def __init__(self, store: SqlOneTimeActionResultStore, subject_id: UUID) -> None:
+        self._store = store
+        self._subject_id = subject_id
+        self.requests: list[PrivacyComponentAckRequest] = []
+        self.cancelled_tokens: tuple[str, ...] = ()
+
+    async def acknowledge_privacy_component(
+        self,
+        request: PrivacyComponentAckRequest,
+    ) -> PrivacyComponentAckReceipt:
+        if request.component_code != "outputs":
+            raise AssertionError("privacy ack component mismatch")
+        self.requests.append(request)
+        self.cancelled_tokens = await self._store.cancel_for_privacy_activation(self._subject_id)
+        return _component_receipt(request, label="outputs-cancel")
+
+
+class _EnrollmentCancellationAckPort:
+    def __init__(
+        self,
+        *,
+        identity_env: object,
+        enrollment_service: EnrollmentService,
+        captured_session: Any,
+        owner_id: UUID,
+    ) -> None:
+        self._identity_env = identity_env
+        self._enrollment_service = enrollment_service
+        self._captured_session = captured_session
+        self._owner_id = owner_id
+        self.requests: list[PrivacyComponentAckRequest] = []
+        self.cancelled_state: str | None = None
+
+    async def acknowledge_privacy_component(
+        self,
+        request: PrivacyComponentAckRequest,
+    ) -> PrivacyComponentAckReceipt:
+        if request.component_code != "identity_buffers":
+            raise AssertionError("privacy ack component mismatch")
+        self.requests.append(request)
+        scope = self._identity_env.scope
+        async with scope.open() as uow:
+            cancel_command = _cancel_enrollment_command(self._identity_env, self._captured_session)
+            cancelled = await self._enrollment_service.cancel_in_uow(
+                uow,
+                cancel_command,
+                self._identity_env.auth_context(self._owner_id, cancel_command.action_binding),
+            )
+            await uow.commit()
+        self.cancelled_state = cancelled.state
+        return _component_receipt(request, label="identity-cancel")
+
+
+class _SqlPrivacySupervisorHarness:
+    def __init__(
+        self,
+        database: _SqlcipherE2EDatabase,
+        *,
+        authority: PrivacyAuthorityStore | None = None,
+        overrides: Mapping[PrivacyAckName, PrivacyComponentAckPort] | None = None,
+        saturated: bool = False,
+        slow_components: tuple[PrivacyAckName, ...] = (),
+    ) -> None:
+        self.database = database
+        self.factory = AsyncUnitOfWorkFactory(database.engine)
+        self.clock = FakeClock(_NOW)
+        self.authority = authority or _open_privacy_authority("privacy-supervisor")
+        ports: dict[PrivacyAckName, PrivacyComponentAckPort] = {
+            "reachy": ReachyPrivacyAckAdapter(_Reachy()),
+        }
+        ports.update(
+            {
+                name: DiscardingPrivacyAckAdapter(name, _PrivacyDiscardTarget())
+                for name in ACK_NAMES
+                if name != "reachy"
+            }
+        )
+        self.slow_ports = {name: _SlowPrivacyAckPort(name) for name in slow_components}
+        ports.update(self.slow_ports)
+        if overrides is not None:
+            ports.update(overrides)
+        components = PrivacyComponentReconciler(ports)
+        self.repository = PrivacyPostResponseJobRepository(self.factory)
+        self.worker = PrivacyPostResponseWorker(
+            repository=self.repository,
+            components=components,
+            transport=_PrivacyEffectPort("transport"),
+            budget=_PrivacyEffectPort("budget"),
+            audit=_PrivacyEffectPort("audit"),
+            receipt_factory=PrivacyRecoveryReceiptFactory(),
+            clock=self.clock,
+            authority=self.authority,
+            capacity=1 if saturated else 128,
+        )
+        if saturated and not self.worker.offer_draft_nowait(_privacy_job_draft("saturated")):
+            raise AssertionError("privacy worker saturation prefill failed")
+        self.supervisor = PrivacySupervisor(
+            authority=self.authority,
+            finish_registry=PrivacyFinishRegistry(),
+            post_response=self.worker,
+            components=components,
+            activation_lock=CancellationSafePrivacyActivationLock(),
+        )
+
+    async def activate_edge_privacy(
+        self,
+        *,
+        label: str,
+        turn_id: UUID,
+        subject_id: UUID | None,
+    ) -> Any:
+        return await OfflinePreemptivePrivacyService(privacy_supervisor=self.supervisor).execute(
+            OfflineMatch(intent="privacy_on", confidence_micros=1_000_000),
+            _privacy_action_context(label, turn_id=turn_id, subject_id=subject_id),
+        )
+
+    async def persist_accepted_drafts(self) -> None:
+        await self.worker.persist_accepted_drafts()
+
+    def activation_job_count(self, receipt_id: UUID) -> int:
+        with self.database.engine.connect() as connection:
+            return int(
+                connection.exec_driver_sql(
+                    "SELECT count(*) FROM privacy_post_response_jobs WHERE activation_receipt_id=?",
+                    (str(receipt_id),),
+                ).scalar_one()
+            )
+
+    def action_result_state(self, proposal_id: UUID) -> str:
+        with self.database.engine.connect() as connection:
+            state = connection.exec_driver_sql(
+                "SELECT state FROM lifecycle_action_results WHERE proposal_id=?",
+                (str(proposal_id),),
+            ).scalar_one()
+        return str(state)
+
+    def deletion_state(self, command: ProfileDeletionCommand) -> str:
+        with self.database.engine.connect() as connection:
+            state = connection.exec_driver_sql(
+                "SELECT state FROM idempotency_receipts "
+                "WHERE operation='profile.delete' AND scope=? AND idempotency_key=?",
+                (f"profile:{command.profile_id}", str(command.idempotency_key)),
+            ).scalar_one()
+        return str(state)
+
+    async def close(self) -> None:
+        await asyncio.sleep(0)
+        await self.factory.aclose()
+
+
+def _enrollment_service_with_privacy(
+    identity_env: object,
+    authority: PrivacyAuthorityStore,
+) -> EnrollmentService:
+    return EnrollmentService(
+        identity_env.uow_factory,
+        identity_env.scope,
+        identity_env.consent_service,
+        identity_env.parameter_verifier,
+        identity_env.binding_verifier,
+        identity_env.audit,
+        identity_env.clock,
+        privacy_authority=authority,
+    )
+
+
+def _privacy_action_context(
+    label: str,
+    *,
+    turn_id: UUID,
+    subject_id: UUID | None,
+) -> object:
+    return SimpleNamespace(
+        proposal_context=ProposalContext(
+            household_id=_uuid(f"{label}:privacy-household"),
+            subject_id=subject_id,
+            actor_subject_id=subject_id,
+            session_id=_uuid(f"{label}:privacy-session"),
+            turn_id=turn_id,
+        )
+    )
+
+
+@pytest.mark.asyncio
+async def test_offline_privacy_on_activates_authoritative_supervisor_path(
+    e2e_sqlcipher_database: _SqlcipherE2EDatabase,
+) -> None:
+    authority = _open_privacy_authority("offline")
+    subject_id = _uuid("offline-privacy:subject")
+    turn_id = _uuid("offline-privacy:turn")
+    harness = _SqlPrivacySupervisorHarness(
+        e2e_sqlcipher_database,
+        authority=authority,
+        slow_components=("llm",),
+    )
+    try:
+        result = await harness.activate_edge_privacy(
+            label="offline-privacy",
+            turn_id=turn_id,
+            subject_id=subject_id,
+        )
+        await harness.persist_accepted_drafts()
+    finally:
+        await harness.close()
+
+    assert result.receipt_id is not None
+    assert harness.activation_job_count(result.receipt_id) == 1
+    assert authority.is_closed
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stage", _ACTIVE_STAGES)
 async def test_privacy_interrupts_every_active_pipeline_stage_once(stage: str) -> None:
@@ -421,36 +791,67 @@ async def test_privacy_interrupts_every_active_pipeline_stage_once(stage: str) -
 
 
 @pytest.mark.asyncio
-async def test_privacy_interrupt_cancels_active_enrollment_capture_with_service(
+async def test_privacy_supervisor_interrupt_cancels_enrollment_and_blocks_continuation(
+    e2e_sqlcipher_database: _SqlcipherE2EDatabase,
     identity_env,
-    enrollment_mutations,
-    enrollment_service,
     mutation_scope,
     bound_enrollment_request_factory,
     owner_passkey_grant_factory,
     owner,
 ) -> None:
+    authority = _open_privacy_authority("enrollment")
+    enrollment_service = _enrollment_service_with_privacy(identity_env, authority)
     command = bound_enrollment_request_factory()
-    grant = owner_passkey_grant_factory(command.action_binding)
-    session = await enrollment_mutations.request(command, grant.id)
-
+    owner_passkey_grant_factory(command.action_binding)
+    session = await enrollment_service.request(
+        command,
+        identity_env.auth_context(owner.id, command.action_binding),
+    )
     async with mutation_scope.open() as uow:
         capturing = await enrollment_service.begin_capture_in_uow(uow, session.id)
-        cancel_command = _cancel_enrollment_command(identity_env, capturing)
-        cancelled = await enrollment_service.cancel_in_uow(
-            uow,
-            cancel_command,
-            identity_env.auth_context(owner.id, cancel_command.action_binding),
-        )
         await uow.commit()
 
+    identity_ack = _EnrollmentCancellationAckPort(
+        identity_env=identity_env,
+        enrollment_service=enrollment_service,
+        captured_session=capturing,
+        owner_id=owner.id,
+    )
+    harness = _SqlPrivacySupervisorHarness(
+        e2e_sqlcipher_database,
+        authority=authority,
+        overrides={"identity_buffers": identity_ack},
+        slow_components=("llm",),
+    )
+    try:
+        result = await harness.activate_edge_privacy(
+            label="enrollment",
+            turn_id=command.action_binding.turn_id,
+            subject_id=owner.id,
+        )
+        await harness.persist_accepted_drafts()
+        async with mutation_scope.open() as uow:
+            with pytest.raises(PermissionError, match="privacy_authority_closed"):
+                await enrollment_service.mark_calibrating_in_uow(uow, capturing.id)
+            await uow.rollback()
+    finally:
+        await harness.close()
+
     assert capturing.state == "capturing"
-    assert cancelled.state == "cancelled"
-    assert cancelled.closed_at is not None
+    assert result.receipt_id is not None
+    assert harness.activation_job_count(result.receipt_id) == 1
+    assert identity_ack.requests
+    assert identity_ack.requests[0].turn_id == command.action_binding.turn_id
+    assert identity_ack.cancelled_state == "cancelled"
+    assert authority.is_closed
 
 
 @pytest.mark.asyncio
-async def test_privacy_interrupt_cancels_available_export_result_with_store() -> None:
+async def test_privacy_supervisor_outputs_ack_cancels_sqlcipher_export_result(
+    e2e_sqlcipher_database: _SqlcipherE2EDatabase,
+) -> None:
+    factory = AsyncUnitOfWorkFactory(e2e_sqlcipher_database.engine)
+    authority = _open_privacy_authority("export")
     subject_id = _uuid("export:subject")
     binding = _binding(
         "export",
@@ -461,34 +862,82 @@ async def test_privacy_interrupt_cancels_available_export_result_with_store() ->
         parameters={"expected_version": 1, "subject_id": str(subject_id)},
     )
     auth = _auth(binding, subject_id)
-    store = OneTimeActionResultStore(
+    store = SqlOneTimeActionResultStore(
+        factory,
         clock=FakeClock(_NOW),
-        token_factory=lambda: "privacy-export-token",
+        token_factory=lambda: "privacy-export-token-000000000000000000",
+        privacy_authority=authority,
     )
-    published = await store.publish_once(
-        ActionResult(
+    try:
+        result_without_receipt = ActionResult(
             proposal_id=binding.proposal_id,
             idempotency_key=binding.idempotency_key,
             subject_id=subject_id,
-            grant_id=auth.grant_id,
             media_type="application/json",
             cache_control="no-store",
             document={"status": "prepared"},
             expires_at=_NOW + timedelta(minutes=5),
+            grant_id=auth.grant_id,
+            receipt_id=_uuid("export:receipt"),
+            profile_id=subject_id,
             filename="profile-export.json",
         )
-    )
-    assert published.token is not None
+        receipt = ActionReceipt(
+            receipt_id=result_without_receipt.receipt_id,
+            proposal_id=binding.proposal_id,
+            household_id=binding.household_id,
+            action_name="profile.export",
+            resource_scope=f"profile:{subject_id}",
+            resource_id=subject_id,
+            idempotency_key=binding.idempotency_key,
+            outcome="executed",
+            reason_code="lifecycle.executed",
+            occurred_at=_NOW,
+        )
+        published = await store.publish_once(
+            replace(result_without_receipt, receipt=receipt),
+        )
+        assert published.token is not None
 
-    cancelled_tokens = await store.cancel_for_privacy_activation(subject_id)
+        outputs_ack = _SqlOutputCancellationAckPort(store, subject_id)
+        harness = _SqlPrivacySupervisorHarness(
+            e2e_sqlcipher_database,
+            authority=authority,
+            overrides={"outputs": outputs_ack},
+            slow_components=("stt",),
+        )
+        try:
+            privacy = await harness.activate_edge_privacy(
+                label="export",
+                turn_id=binding.turn_id,
+                subject_id=subject_id,
+            )
+            await harness.persist_accepted_drafts()
+        finally:
+            await harness.close()
 
-    assert cancelled_tokens == (published.token,)
-    with pytest.raises(PermissionError, match="action_result_cancelled"):
-        await store.consume_authenticated_once(published.token, auth)
+        assert privacy.receipt_id is not None
+        assert harness.activation_job_count(privacy.receipt_id) == 1
+        assert outputs_ack.requests
+        assert outputs_ack.requests[0].turn_id == binding.turn_id
+        assert outputs_ack.cancelled_tokens == (published.token,)
+        assert harness.action_result_state(binding.proposal_id) == "cancelled"
+        with pytest.raises(PermissionError, match="privacy_authority_closed"):
+            await store.consume_authenticated_once(
+                published.token,
+                auth,
+                receipt=receipt,
+            )
+    finally:
+        await factory.aclose()
 
 
 @pytest.mark.asyncio
-async def test_privacy_interrupt_leaves_backup_reconciliation_pending_then_resume_safe() -> None:
+async def test_privacy_supervisor_keeps_sqlcipher_backup_delete_pending_under_saturation(
+    e2e_sqlcipher_database: _SqlcipherE2EDatabase,
+) -> None:
+    factory = AsyncUnitOfWorkFactory(e2e_sqlcipher_database.engine)
+    authority = _open_privacy_authority("backup")
     profile_id = _uuid("backup:profile")
     binding = _binding(
         "backup-delete",
@@ -507,53 +956,89 @@ async def test_privacy_interrupt_leaves_backup_reconciliation_pending_then_resum
         binding=binding,
     )
     auth = _auth(binding, profile_id)
-    jobs = _DeletionJobs()
-    sessions = _ProfileSessions()
-    profile_data = _ProfileData()
-    database = _DatabaseMaintenance()
-    backups = ManagedBackupCatalog(
-        profile_backup_ids={
-            profile_id: (_uuid("backup:pre-one"), _uuid("backup:pre-two")),
-        },
-    )
-    backups.fail_after_deleting_containing_backups()
     service = ProfileDeletionService(
-        sessions=sessions,
-        profile_data=profile_data,
-        deletion_jobs=jobs,
-        backups=backups,
-        database=database,
+        sessions=_ProfileSessions(),
+        profile_data=_ProfileData(),
+        deletion_jobs=SqlProfileDeletionJobRepository(factory, FakeClock(_NOW)),
+        backups=SqlManagedBackupCatalog(),
+        database=SqlDatabaseMaintenance(factory),
         binding_verifier=ActionBindingVerifier(),
+        privacy_authority=authority,
     )
+    harness = _SqlPrivacySupervisorHarness(
+        e2e_sqlcipher_database,
+        authority=authority,
+        saturated=True,
+        slow_components=("stt",),
+    )
+    try:
+        with pytest.raises(
+            ManagedBackupReconciliationPending,
+            match="managed_backup_catalog_unavailable",
+        ):
+            await service.delete_or_resume(command, auth)
+        assert harness.deletion_state(command) == "backup_reconciliation_pending"
 
-    with pytest.raises(
-        ManagedBackupReconciliationPending,
-        match="managed_backup_reconciliation_pending",
-    ):
-        await service.delete_or_resume(command, auth)
+        privacy = await harness.activate_edge_privacy(
+            label="backup",
+            turn_id=binding.turn_id,
+            subject_id=profile_id,
+        )
 
-    assert jobs.job is not None
-    assert jobs.job.state == "backup_reconciliation_pending"
-    assert not backups.contains_profile(profile_id)
-    assert sessions.revoked == [profile_id]
-    assert profile_data.destroyed == [profile_id]
+        assert privacy.receipt_id is not None
+        assert authority.is_closed
+        assert harness.worker.global_sweep_requested
+        assert harness.activation_job_count(privacy.receipt_id) == 0
+        with pytest.raises(PermissionError, match="privacy_authority_closed"):
+            await service.delete_or_resume(command, auth)
+        assert harness.deletion_state(command) == "backup_reconciliation_pending"
+    finally:
+        await harness.close()
+        await factory.aclose()
 
-    resumed = await service.delete_or_resume(command, auth)
 
-    assert resumed.state == "complete"
-    assert database.checkpoints == 1
-    assert jobs.job.state == "complete"
-    assert jobs.job.post_deletion_backup_id == resumed.post_deletion_backup_id
+@dataclass(frozen=True, slots=True)
+class _PreparedBackupArchive:
+    path: Path
+    quarantine_dir: Path
+    identity: BackupIdentity
+    manifest_sha256: str
+
+
+def _prepared_backup_archive(tmp_path: Path) -> _PreparedBackupArchive:
+    source = tmp_path / "profile.snapshot"
+    source.write_bytes(b"privacy-safe-restore-source" * 256)
+    source.chmod(0o600)
+    quarantine = tmp_path / "quarantine"
+    quarantine.mkdir(mode=0o700)
+    quarantine.chmod(0o700)
+    destination = tmp_path / "backup.ttbk"
+    local_slot_key = b"L" * 32
+    manifest = BackupWriter(destination).write(
+        source,
+        (BackupRecipient.local_slot("owner-local", "slot-v1"),),
+        BackupKeyBundle(local_slot_key=local_slot_key, archive_key=b"A" * 32),
+    )
+    return _PreparedBackupArchive(
+        path=destination,
+        quarantine_dir=quarantine,
+        identity=BackupIdentity.local_slot("owner-local", "slot-v1", local_slot_key),
+        manifest_sha256=manifest.manifest_sha256,
+    )
 
 
 @pytest.mark.asyncio
-async def test_privacy_interrupt_blocks_edge_while_restore_preparation_is_inflight() -> None:
+async def test_privacy_supervisor_blocks_restore_preparation_publish_after_backup_verify(
+    e2e_sqlcipher_database: _SqlcipherE2EDatabase,
+    tmp_path: Path,
+) -> None:
+    authority = _open_privacy_authority("restore")
     subject_id = _uuid("restore:subject")
     backup_id = _uuid("restore:backup")
-    manifest_sha256 = "b" * 64
+    archive = _prepared_backup_archive(tmp_path)
     parameters = {
         "backup_id": str(backup_id),
-        "manifest_sha256": manifest_sha256,
+        "manifest_sha256": archive.manifest_sha256,
     }
     binding = _binding(
         "restore",
@@ -575,7 +1060,7 @@ async def test_privacy_interrupt_blocks_edge_while_restore_preparation_is_inflig
         action_name="backup.restore",
         backup_id=backup_id,
         recipient_key_id=None,
-        manifest_sha256=manifest_sha256,
+        manifest_sha256=archive.manifest_sha256,
     )
     proposal = ValidatedActionProposal(
         draft=draft,
@@ -584,28 +1069,44 @@ async def test_privacy_interrupt_blocks_edge_while_restore_preparation_is_inflig
         required_assurance="recovery_verified",
     )
     auth = _auth(binding, subject_id)
-    restore_handler = _RestorePreparationHandler()
-    provider = _external_service_provider(restore_handler)
+    restore_handler = _RestorePreparationHandler(
+        archive_path=archive.path,
+        identity=archive.identity,
+        quarantine_dir=archive.quarantine_dir,
+    )
+    provider = _external_service_provider(
+        restore_handler,
+        privacy_authority=authority,
+    )
+    harness = _SqlPrivacySupervisorHarness(
+        e2e_sqlcipher_database,
+        authority=authority,
+        saturated=True,
+        slow_components=("tts",),
+    )
     restore_task = asyncio.create_task(provider.execute(proposal, auth))
-    await asyncio.wait_for(restore_handler.started.wait(), timeout=1)
-
-    privacy = await asyncio.wait_for(run_privacy_supervisor_activation_probe(911), timeout=0.250)
+    try:
+        await asyncio.wait_for(restore_handler.started.wait(), timeout=2)
+        privacy = await harness.activate_edge_privacy(
+            label="restore",
+            turn_id=binding.turn_id,
+            subject_id=subject_id,
+        )
+        restore_handler.release()
+        with pytest.raises(PermissionError, match="privacy_authority_closed"):
+            await asyncio.wait_for(restore_task, timeout=2)
+    finally:
+        restore_handler.release()
+        if not restore_task.done():
+            restore_task.cancel()
+            await asyncio.gather(restore_task, return_exceptions=True)
+        await harness.close()
 
     assert restore_handler.command is not None
     assert restore_handler.command.action_name == "backup.restore"
     assert dict(restore_handler.command.parameters) == parameters
-    assert privacy.receipt.local_authority_closed
-    assert privacy.receipt.edge_acknowledged
-    assert privacy.work_queue_full_observed
-    assert privacy.circuit_open_observed
-    assert privacy.elapsed_ms <= 250
-
-    restore_handler.release.set()
-    completion = await asyncio.wait_for(restore_task, timeout=1)
-
-    assert type(completion) is ExternalActionCompletion
-    assert completion.result is not None
-    assert completion.result.document == {
-        "backup_id": str(backup_id),
-        "status": "restore-prepared",
-    }
+    assert restore_handler.verified_plaintext_bytes is not None
+    assert privacy.receipt_id is not None
+    assert authority.is_closed
+    assert harness.worker.global_sweep_requested
+    assert harness.activation_job_count(privacy.receipt_id) == 0

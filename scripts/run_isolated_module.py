@@ -14,6 +14,7 @@ from unittest import mock
 _RETAINED_SITE_MARKER = "__tuntun_retained_site_packages__"
 _MAX_MYPY_CONFIG_BYTES = 1_048_576
 _MYPY_IMPORT_PATHS = (
+    "packages/privacy_atomic/src",
     "packages/contracts/src",
     "packages/testing/src",
     "apps/core/src",

@@ -89,6 +89,10 @@ class _ActionReceiptFactoryPort(Protocol):
     ) -> ActionReceipt: ...
 
 
+class PrivacyAuthorityPort(Protocol):
+    def require_open(self) -> None: ...
+
+
 ExternalActionCallable = Callable[
     ["ExternalServiceActionCommand", AuthContext],
     Awaitable["ExternalActionOutput"],
@@ -258,6 +262,8 @@ class ExternalServiceActionProvider:
         handlers: ExternalActionHandlerRegistry,
         command_mapper: ExternalActionCommandMapper,
         receipts: _ActionReceiptFactoryPort,
+        *,
+        privacy_authority: PrivacyAuthorityPort | None = None,
     ) -> None:
         if type(handlers) is not ExternalActionHandlerRegistry:
             raise TypeError("external action handlers must be exact")
@@ -270,6 +276,11 @@ class ExternalServiceActionProvider:
         self._receipts = receipts
         self._binding_verifier = ActionBindingVerifier()
         self._receipt_validator = ActionReceiptValidator()
+        if privacy_authority is not None and not callable(
+            getattr(privacy_authority, "require_open", None)
+        ):
+            raise TypeError("privacy authority must expose require_open")
+        self._privacy_authority = privacy_authority
 
     async def execute(
         self,
@@ -278,12 +289,14 @@ class ExternalServiceActionProvider:
     ) -> ActionReceipt | ExternalActionCompletion:
         closed = self._require_closed_operation(proposal)
         self._require_exact_auth(closed, auth)
+        self._require_privacy_open()
         draft = closed.draft
         handler = self._handlers.require(draft.action_name)
         if type(draft) is not handler.draft_type:
             raise PermissionError("action_provider_operation_mismatch")
         command = self._commands.external(draft, closed.binding)
         output = await handler.execute(command, auth)
+        self._require_privacy_open()
         if type(output) is not ExternalActionOutput:
             raise PermissionError("external_action_output_mismatch")
         receipt = self._receipt_for_output(closed, output)
@@ -349,6 +362,10 @@ class ExternalServiceActionProvider:
         if auth.subject_id != proposal.binding.subject_id or type(auth.grant_id) is not UUID:
             raise PermissionError("auth_context_mismatch")
         return auth
+
+    def _require_privacy_open(self) -> None:
+        if self._privacy_authority is not None:
+            self._privacy_authority.require_open()
 
     def _require_closed_operation(
         self,

@@ -34,6 +34,7 @@ from tuntun_core.services.privacy.post_response_jobs import (
 
 from tests.integration.faults.state_boundary_support import (
     BOUNDARIES,
+    BOUNDARY_DURABILITY,
     PRODUCTION_BOUNDARY_PROBES,
     BoundaryFaultRuntime,
 )
@@ -240,6 +241,54 @@ async def test_failure_is_safe_and_effects_are_unique_after_restart(
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("injection", ("before", "after"))
+async def test_real_crash_restart_replays_the_complete_boundary_matrix(
+    injection: str,
+) -> None:
+    private_sentinel = "synthetic-private-boundary-sentinel"
+    runtime = BoundaryFaultRuntime(private_sentinel=private_sentinel)
+
+    await runtime.run_matrix_and_restart(injection=injection)
+
+    assert runtime.completed_boundaries == BOUNDARIES
+    assert runtime.production_paths == tuple(
+        PRODUCTION_BOUNDARY_PROBES[boundary].production_path for boundary in BOUNDARIES
+    )
+    assert runtime.duplicate_effects() == ()
+    assert runtime.private_sentinels() == ()
+    assert runtime.restart_evidence.before_pid != runtime.restart_evidence.after_pid
+    assert runtime.restart_evidence.persisted_before_crash == (
+        ()
+        if injection == "before"
+        else tuple(
+            boundary for boundary in BOUNDARIES if BOUNDARY_DURABILITY[boundary] == "durable"
+        )
+    )
+    assert runtime.restart_evidence.replayed_after_restart == BOUNDARIES
+    assert runtime.restart_evidence.c11_acknowledgements == ("queued", "recovered", "completed")
+    assert tuple(run.boundary for run in runtime.restart_evidence.runs) == BOUNDARIES
+    for run in runtime.restart_evidence.runs:
+        durable = BOUNDARY_DURABILITY[run.boundary] == "durable"
+        assert run.injection == injection
+        assert run.crash_pid != run.replay_pid
+        assert run.production_path == PRODUCTION_BOUNDARY_PROBES[run.boundary].production_path
+        assert run.crash_invocations == (() if injection == "before" else (run.boundary,))
+        assert run.replay_invocations == (
+            () if injection == "after" and durable else (run.boundary,)
+        )
+        assert run.persisted_effect_count_before_replay == (
+            1 if injection == "after" and durable else 0
+        )
+        assert run.persisted_effect_count_after_replay == (1 if durable else 0)
+        assert run.duplicate_effect_count == 0
+        if run.boundary == "restore":
+            assert run.persistence_adapter.startswith("private-filesystem:")
+        else:
+            assert run.persistence_adapter.startswith("SQLCipher:" if durable else "ephemeral:")
+        assert "sqlite:///:memory:" not in run.persistence_adapter
+
+
 def test_boundary_matrix_is_exact_closed_and_points_at_production_paths() -> None:
     assert BOUNDARIES == (
         "wake",
@@ -264,9 +313,25 @@ def test_boundary_matrix_is_exact_closed_and_points_at_production_paths() -> Non
         "privacy_ack",
     )
     assert len(BOUNDARIES) == len(set(BOUNDARIES)) == 20
+    assert tuple(BOUNDARY_DURABILITY) == BOUNDARIES
     assert tuple(PRODUCTION_BOUNDARY_PROBES) == BOUNDARIES
     for boundary in BOUNDARIES:
         probe = PRODUCTION_BOUNDARY_PROBES[boundary]
         assert probe.name == boundary
         assert "synthetic" not in probe.production_path
+        assert "AuditActionSourceReceiptService.ensure_in_uow" not in probe.production_path
+        assert "SqlManagedBackupCatalog.delete_all_containing" not in probe.production_path
         assert probe.resolve() is not None
+    assert (
+        PRODUCTION_BOUNDARY_PROBES["export"].production_path
+        == "tuntun_core.adapters.sqlcipher.data_lifecycle.SqlOneTimeActionResultStore.publish_once"
+    )
+    assert (
+        PRODUCTION_BOUNDARY_PROBES["backup"].production_path
+        == "tuntun_core.adapters.sqlcipher.data_lifecycle."
+        "SqlProfileDeletionJobRepository.mark_backup_reconciliation_pending"
+    )
+    assert (
+        PRODUCTION_BOUNDARY_PROBES["restore"].production_path
+        == "tuntun_core.services.actions.providers.external.ExternalServiceActionProvider.execute"
+    )

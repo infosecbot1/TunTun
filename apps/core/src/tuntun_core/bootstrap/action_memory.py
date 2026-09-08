@@ -441,6 +441,7 @@ def build_sqlcipher_lifecycle_external_action_provider(
     destination_root: Path | None = None,
     secret_provider: SecretProvider | None = None,
     backups: ManagedBackupCatalogPort | None = None,
+    privacy_authority: Any | None = None,
 ) -> LifecycleExternalActionProvider:
     if type(async_uow_factory) is not AsyncUnitOfWorkFactory:
         raise TypeError("lifecycle provider requires exact SQLCipher unit-of-work factory")
@@ -513,6 +514,7 @@ def build_sqlcipher_lifecycle_external_action_provider(
         parameter_verifier=parameter_verifier,
         post_deletion_backups=post_deletion_backups,
         action_results=action_results,
+        privacy_authority=privacy_authority,
     )
     return LifecycleExternalActionProvider(
         memory_exports=memory_exports,
@@ -520,6 +522,7 @@ def build_sqlcipher_lifecycle_external_action_provider(
         profile_deletions=profile_deletions,
         command_mapper=LifecycleActionCommandMapper(parameter_verifier),
         receipts=receipts,
+        privacy_authority=privacy_authority,
     )
 
 

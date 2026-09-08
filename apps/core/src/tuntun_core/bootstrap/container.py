@@ -2613,7 +2613,13 @@ class ProductionContainer:
             policy_requests=self.action_memory.action_policy_requests,
             confirmation=cast(Any, confirmation),
             queries=OfflineQueryService(timers=self.timer_runtime.service),
-            preemptive=OfflinePreemptivePrivacyService(),
+            preemptive=OfflinePreemptivePrivacyService(
+                privacy_supervisor=(
+                    None
+                    if self.privacy_post_response is None
+                    else cast(Any, self.privacy_post_response.supervisor)
+                ),
+            ),
             consents=OfflineGuestConsentChallengeService(
                 guest_consents=identity_services.guest_consents,
                 clock=self.core.clock,

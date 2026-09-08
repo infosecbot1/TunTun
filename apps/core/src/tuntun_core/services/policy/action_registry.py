@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from importlib.resources import files
@@ -146,6 +147,11 @@ class ActionRegistry:
             return cls.from_text(packaged.read_text(encoding="utf-8"))
         except FileNotFoundError:
             pass
+        scenario_root = os.environ.get("TUNTUN_SCENARIO_ROOT_PATH")
+        if scenario_root:
+            scenario_path = Path(scenario_root) / "config" / "policies" / "default.yaml"
+            if scenario_path.is_file():
+                return cls.from_path(scenario_path)
         repository_root = Path(__file__).resolve().parents[6]
         return cls.from_path(repository_root / "config" / "policies" / "default.yaml")
 

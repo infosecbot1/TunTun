@@ -98,6 +98,10 @@ class _FacadeFactory:
         return self._factory(cast(AsyncUnitOfWorkProtocol, uow))
 
 
+class PrivacyAuthorityPort(Protocol):
+    def require_open(self) -> None: ...
+
+
 def action_result_repository_facades(
     action_results: SqlOneTimeActionResultStore,
 ) -> Mapping[str, _FacadeFactory]:
@@ -769,6 +773,7 @@ class SqlOneTimeActionResultStore:
         clock: ClockPort,
         token_factory: Callable[[], str] = _opaque_sql_result_token,
         terminal_retention_limit: int = 1024,
+        privacy_authority: PrivacyAuthorityPort | None = None,
     ) -> None:
         if type(uow_factory) is not AsyncUnitOfWorkFactory:
             raise TypeError("SQL action result store requires exact unit-of-work factory")
@@ -782,8 +787,14 @@ class SqlOneTimeActionResultStore:
         self._clock = clock
         self._token_factory: Callable[[], str] = token_factory
         self._terminal_retention_limit = terminal_retention_limit
+        if privacy_authority is not None and not callable(
+            getattr(privacy_authority, "require_open", None)
+        ):
+            raise TypeError("privacy authority must expose require_open")
+        self._privacy_authority = privacy_authority
 
     async def publish_once(self, result: ActionResult) -> ActionResult:
+        self._require_privacy_open()
         published = self._prepare_result_for_storage(result)
         for _attempt in range(8):
             token = self._new_token()
@@ -813,6 +824,7 @@ class SqlOneTimeActionResultStore:
     ) -> ActionResult | tuple[str]:
         if not isinstance(uow, AsyncUnitOfWorkProtocol):
             raise TypeError("action result unit of work is invalid")
+        self._require_privacy_open()
         published = self._prepare_result_for_storage(result)
         for _attempt in range(8):
             token = self._new_token()
@@ -840,6 +852,7 @@ class SqlOneTimeActionResultStore:
         receipt: ActionReceipt,
         auth: AuthContext,
     ) -> ActionResult:
+        self._require_privacy_open()
         if type(receipt) is not ActionReceipt:
             raise PermissionError("action_result_receipt_mismatch")
         if type(auth) is not AuthContext:
@@ -864,6 +877,7 @@ class SqlOneTimeActionResultStore:
         *,
         receipt: ActionReceipt | None = None,
     ) -> ActionResult:
+        self._require_privacy_open()
         if type(auth) is not AuthContext:
             raise PermissionError("action_result_token_invalid")
         token_hash = _token_sha256(token)
@@ -969,6 +983,10 @@ class SqlOneTimeActionResultStore:
         except PermissionError as exc:
             raise RuntimeError("action_result_token_factory_invalid") from exc
         return token
+
+    def _require_privacy_open(self) -> None:
+        if self._privacy_authority is not None:
+            self._privacy_authority.require_open()
 
     def _publish_once_in_tx(
         self,

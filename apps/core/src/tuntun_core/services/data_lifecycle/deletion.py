@@ -137,6 +137,10 @@ class DatabaseMaintenancePort(Protocol):
     async def checkpoint_truncate_wal(self) -> None: ...
 
 
+class PrivacyAuthorityPort(Protocol):
+    def require_open(self) -> None: ...
+
+
 @dataclass(slots=True)
 class ManagedBackupCatalog:
     profile_backup_ids: Mapping[UUID, Sequence[UUID]] = field(default_factory=dict)
@@ -184,6 +188,7 @@ class ProfileDeletionService:
         parameter_verifier: ActionParameterBindingVerifier | None = None,
         post_deletion_backups: PostDeletionBackupCreatorPort | None = None,
         action_results: ProfileActionResultCleanupPort | None = None,
+        privacy_authority: PrivacyAuthorityPort | None = None,
     ) -> None:
         self._sessions = sessions
         self._profile_data = profile_data
@@ -194,6 +199,11 @@ class ProfileDeletionService:
         self._parameter_verifier = parameter_verifier
         self._post_deletion_backups = post_deletion_backups
         self._action_results = action_results
+        if privacy_authority is not None and not callable(
+            getattr(privacy_authority, "require_open", None)
+        ):
+            raise TypeError("privacy authority must expose require_open")
+        self._privacy_authority = privacy_authority
 
     async def delete(
         self,
@@ -207,6 +217,7 @@ class ProfileDeletionService:
         command: ProfileDeletionCommand,
         auth: AuthContext,
     ) -> ProfileDeletionOutcome:
+        self._require_privacy_open()
         self._require_authorized(command, auth)
         job = await self._deletion_jobs.begin_or_resume(command, auth)
         if job.state == "complete":
@@ -352,6 +363,10 @@ class ProfileDeletionService:
                     expected_version=command.expected_version,
                 ),
             )
+
+    def _require_privacy_open(self) -> None:
+        if self._privacy_authority is not None:
+            self._privacy_authority.require_open()
 
 
 def profile_delete_parameters(

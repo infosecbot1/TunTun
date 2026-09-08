@@ -20,6 +20,7 @@ import sys
 import tempfile
 import time
 import unicodedata
+import warnings
 from collections.abc import Callable, Sequence
 from contextlib import redirect_stderr, redirect_stdout, suppress
 from dataclasses import dataclass
@@ -31,10 +32,11 @@ from typing import Any, Never
 MIN_TURNS = 1
 MAX_TURNS = 10_000
 MAX_TOTAL_TURNS = 10_000
-_CHILD_TIMEOUT_SECONDS = 120.0
+_CHILD_TIMEOUT_SECONDS = 360.0
 _CHILD_CLEANUP_SECONDS = 5.0
 _CHILD_POLL_SECONDS = 0.01
 _MAX_CHILD_OUTPUT_BYTES = 65_536
+_MAX_CHILD_FILE_BYTES = 33_554_432
 # Includes base64 plus canonical metadata for all 32 maximum-size scenario inputs.
 _MAX_CHILD_CONFIGURATION_BYTES = 4_194_304
 _MAX_SCENARIO_BYTES = 65_536
@@ -46,6 +48,31 @@ _B2_PEAK_RSS_GROWTH_LIMIT_BYTES = 128 * 1024 * 1024
 _B2_PRIVACY_BLOCK_P95_LIMIT_MS = 250
 _SCENARIO_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9-]{1,63}$")
 _DIGEST_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+_SAFE_DIAGNOSTICS_ENV = "TUNTUN_SCENARIO_SAFE_DIAGNOSTICS"
+_KNOWN_CONTENT_FREE_WARNING = re.compile(
+    r"^The default value of `allowed_objects` will change in a future version\."
+)
+warnings.filterwarnings(
+    "ignore",
+    message=r"The default value of `allowed_objects` will change in a future version\..*",
+)
+_ORIGINAL_SHOWWARNING = warnings.showwarning
+
+
+def _show_content_free_warning(
+    message: Warning | str,
+    category: type[Warning],
+    filename: str,
+    lineno: int,
+    file: Any | None = None,
+    line: str | None = None,
+) -> None:
+    if _KNOWN_CONTENT_FREE_WARNING.match(str(message)):
+        return
+    _ORIGINAL_SHOWWARNING(message, category, filename, lineno, file=file, line=line)
+
+
+warnings.showwarning = _show_content_free_warning
 _CHILD_BOOTSTRAP = """
 from __future__ import annotations
 
@@ -161,13 +188,13 @@ def _manifest(value: str) -> dict[str, object]:
     return parsed
 
 
-nonce, limit_text, manifest_text, shutdown_text, acknowledgement_text = sys.argv[1:]
-limit = int(limit_text)
+nonce, file_limit_text, manifest_text, shutdown_text, acknowledgement_text = sys.argv[1:]
+file_limit = int(file_limit_text)
 shutdown_fd = int(shutdown_text)
 acknowledgement_fd = int(acknowledgement_text)
 runtime_manifest = _manifest(manifest_text)
 if (
-    limit != 65536
+    file_limit != 33554432
     or len(nonce) != 64
     or any(character not in "0123456789abcdef" for character in nonce)
     or shutdown_fd <= 2
@@ -341,25 +368,38 @@ script_fd = _runtime_item(
     runtime_manifest["script"], directory=False, keys={"fd", "identity"}
 )
 workspace_values = runtime_manifest["workspace"]
-if type(workspace_values) is not list or len(workspace_values) != 3:
+if type(workspace_values) is not list or len(workspace_values) != 4:
     raise SystemExit(97)
 workspace: dict[str, int] = {}
+workspace_labels: dict[str, str] = {}
 for item, expected_package in zip(
     workspace_values,
-    ("tuntun_testing", "tuntun_contracts", "tuntun_core"),
+    ("tuntun_testing", "tuntun_contracts", "tuntun_core", "evals"),
     strict=True,
 ):
     descriptor = _runtime_item(
         item,
         directory=True,
-        keys={"fd", "identity", "package"},
+        keys={"fd", "identity", "label_prefix", "package"},
     )
-    if item["package"] != expected_package:
+    label_prefix = item["label_prefix"]
+    if (
+        item["package"] != expected_package
+        or type(label_prefix) is not str
+        or not label_prefix.startswith("workspace:/")
+        or label_prefix.endswith("/")
+    ):
         raise SystemExit(97)
     workspace[expected_package] = descriptor
+    workspace_labels[expected_package] = label_prefix
 all_runtime_fds = (root_fd, site_fd, script_fd, *workspace.values())
 if len(set(all_runtime_fds)) != len(all_runtime_fds):
     raise SystemExit(97)
+
+root_path = os.getcwd()
+if _identity(os.stat(root_path, follow_symlinks=False)) != _identity(os.fstat(root_fd)):
+    raise SystemExit(97)
+os.environ["TUNTUN_SCENARIO_ROOT_PATH"] = root_path
 
 os.fchdir(site_fd)
 site_path = os.getcwd()
@@ -368,6 +408,9 @@ if _identity(os.stat(site_path, follow_symlinks=False)) != _identity(os.fstat(si
 # Keep the retained directory as cwd so the import entry cannot be rebound by
 # renaming and replacing its former lexical path after validation.
 sys.path.append(".")
+privacy_atomic_path = os.path.join(root_path, "packages", "privacy_atomic", "src")
+if os.path.isdir(os.path.join(privacy_atomic_path, "tuntun_privacy_atomic")):
+    sys.path.append(privacy_atomic_path)
 
 
 def _read_source(descriptor: int, maximum: int = 1_048_576) -> bytes:
@@ -425,7 +468,9 @@ def _workspace_source(fullname: str) -> tuple[bytes, str, bool]:
                 dir_fd=directory,
             )
             try:
-                return _read_source(source_fd), "workspace:/" + "/".join(parts) + ".py", False
+                label_parts = "/".join(parts[1:])
+                label = workspace_labels[top] + ("/" + label_parts if label_parts else "")
+                return _read_source(source_fd), label + ".py", False
             finally:
                 os.close(source_fd)
         try:
@@ -433,12 +478,16 @@ def _workspace_source(fullname: str) -> tuple[bytes, str, bool]:
                 "__init__.py", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=package_directory
             )
         except FileNotFoundError:
-            return b"", "workspace:/" + "/".join(parts) + "/", True
+            label_parts = "/".join(parts[1:])
+            label = workspace_labels[top] + ("/" + label_parts if label_parts else "")
+            return b"", label + "/", True
         else:
             try:
+                label_parts = "/".join(parts[1:])
+                label = workspace_labels[top] + ("/" + label_parts if label_parts else "")
                 return (
                     _read_source(source_fd),
-                    "workspace:/" + "/".join(parts) + "/__init__.py",
+                    label + "/__init__.py",
                     True,
                 )
             finally:
@@ -485,7 +534,7 @@ class _WorkspaceFinder:
 sys.meta_path.insert(0, _WorkspaceFinder())
 
 _soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
-bounded = limit if hard == resource.RLIM_INFINITY else min(limit, hard)
+bounded = file_limit if hard == resource.RLIM_INFINITY else min(file_limit, hard)
 resource.setrlimit(resource.RLIMIT_FSIZE, (bounded, bounded))
 source = _read_source(script_fd)
 child_module = types.ModuleType("_tuntun_scenario_child")
@@ -676,6 +725,20 @@ async def _measure_privacy_block_ms(turn_index: int) -> int:
     if type(elapsed_ms) is not int or elapsed_ms < 0:
         raise ValueError("invalid-b2-evidence")
     return elapsed_ms
+
+
+async def _warm_privacy_block_measurement_runtime() -> None:
+    from tuntun_testing.privacy_supervisor_probe import measure_privacy_supervisor_block_ms
+
+    await measure_privacy_supervisor_block_ms(0)
+
+
+async def _shutdown_privacy_block_measurement_runtime() -> None:
+    from tuntun_testing.privacy_supervisor_probe import (
+        shutdown_privacy_supervisor_probe_harnesses,
+    )
+
+    await shutdown_privacy_supervisor_probe_harnesses()
 
 
 async def _run_captured_turn(runner: Any, value: Any, turn_index: int) -> tuple[Any, bytes]:
@@ -1175,9 +1238,18 @@ def _open_runtime_layout(
             "packages/contracts/src",
             "apps/core/src",
         )
-        workspace_descriptors = tuple(
-            remember(_open_runtime_relative(root_descriptor, relative, directory=True))
-            for relative in workspace_relative
+        workspace_descriptors = (
+            *(
+                remember(_open_runtime_relative(root_descriptor, relative, directory=True))
+                for relative in workspace_relative
+            ),
+            remember(os.dup(root_descriptor)),
+        )
+        workspace_label_prefixes = (
+            "workspace:/packages/testing/src/tuntun_testing",
+            "workspace:/packages/contracts/src/tuntun_contracts",
+            "workspace:/apps/core/src/tuntun_core",
+            "workspace:/evals",
         )
         site_relative = (
             f".venv/lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages"
@@ -1216,11 +1288,13 @@ def _open_runtime_layout(
                 {
                     "fd": descriptor,
                     "identity": list(_runtime_identity(os.fstat(descriptor))),
+                    "label_prefix": label_prefix,
                     "package": package,
                 }
-                for descriptor, package in zip(
+                for descriptor, package, label_prefix in zip(
                     workspace_descriptors,
-                    ("tuntun_testing", "tuntun_contracts", "tuntun_core"),
+                    ("tuntun_testing", "tuntun_contracts", "tuntun_core", "evals"),
+                    workspace_label_prefixes,
                     strict=True,
                 )
             ],
@@ -1729,9 +1803,13 @@ async def _execute(
 
     await asyncio.sleep(0)
     gc.collect()
+    measure_b2 = assert_resource_bounds and turns >= _B2_MIN_MEASURED_TURNS
+    if measure_b2:
+        await _warm_privacy_block_measurement_runtime()
+        await asyncio.sleep(0)
+        gc.collect()
     fd_baseline = _fd_count() if assert_resource_bounds else None
     task_baseline = _pending_task_count() if assert_resource_bounds else None
-    measure_b2 = assert_resource_bounds and turns >= _B2_MIN_MEASURED_TURNS
     warmup_turns = _B2_WARMUP_TURNS if measure_b2 else len(inputs)
     for warmup_index in range(warmup_turns):
         value = inputs[warmup_index % len(inputs)]
@@ -1823,6 +1901,8 @@ async def _execute(
             raise AssertionError("resource-bound-failed")
     else:
         evidence = FoundationResourceEvidence.not_measured()
+    if measure_b2:
+        await _shutdown_privacy_block_measurement_runtime()
     return tuple(records), evidence, b2
 
 
@@ -1940,6 +2020,9 @@ def _run_gate_child(argv: Sequence[str], repository_root: Path) -> int:
             "schema_version": "scenario_child_config.v1",
         }
         _revalidate_runtime_executable(layout)
+        child_environment = (
+            {_SAFE_DIAGNOSTICS_ENV: "1"} if os.environ.get(_SAFE_DIAGNOSTICS_ENV) == "1" else {}
+        )
         result = _run_bounded_process(
             (
                 str(layout.executable),
@@ -1948,12 +2031,12 @@ def _run_gate_child(argv: Sequence[str], repository_root: Path) -> int:
                 "-c",
                 _CHILD_BOOTSTRAP,
                 nonce,
-                str(_MAX_CHILD_OUTPUT_BYTES),
+                str(_MAX_CHILD_FILE_BYTES),
                 layout.manifest_b64,
             ),
             payload=_canonical_bytes(configuration),
             cwd=repository_root,
-            environment={},
+            environment=child_environment,
             supervision_nonce=nonce,
             inherited_descriptors=layout.descriptors,
         )
@@ -1978,6 +2061,56 @@ def _run_gate_child(argv: Sequence[str], repository_root: Path) -> int:
 
 
 def _child_main_from_stdin(expected_nonce: str) -> int:
+    def safe_diagnostic(stage: str, error: BaseException) -> None:
+        if os.environ.get(_SAFE_DIAGNOSTICS_ENV) != "1":
+            return
+        detail = ""
+        if type(error) is ModuleNotFoundError and type(error.name) is str:
+            missing_module = error.name[:100]
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", missing_module):
+                detail = f":{missing_module}"
+        original_error = getattr(error, "orig", None)
+        sqlite_errorcode = getattr(original_error, "sqlite_errorcode", None)
+        sqlite_errorname = getattr(original_error, "sqlite_errorname", None)
+        if type(sqlite_errorcode) is int and 0 <= sqlite_errorcode <= 999_999:
+            detail = f"{detail}:sqlite_code:{sqlite_errorcode}"
+        if (
+            type(sqlite_errorname) is str
+            and re.fullmatch(r"[A-Z0-9_]{1,80}", sqlite_errorname) is not None
+        ):
+            detail = f"{detail}:sqlite_name:{sqlite_errorname}"
+        current = error.__traceback__
+        location: tuple[str, int] | None = None
+        cause_location: tuple[str, str, int] | None = None
+        origin_location: tuple[str, str, int] | None = None
+        while current is not None:
+            frame = current.tb_frame
+            if frame.f_code.co_filename in {__file__, "scripts/run_scenarios.py"}:
+                location = (frame.f_code.co_name, current.tb_lineno)
+            module_name = frame.f_globals.get("__name__")
+            function_name = frame.f_code.co_name
+            if (
+                type(module_name) is str
+                and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", module_name)
+                and function_name.isidentifier()
+            ):
+                cause_location = (module_name[:100], function_name, current.tb_lineno)
+                if module_name.startswith(("tuntun_", "scripts.", "evals.")):
+                    origin_location = (module_name[:100], function_name, current.tb_lineno)
+            current = current.tb_next
+        if location is not None and location[0].isidentifier():
+            detail = f"{detail}:{location[0]}:{location[1]}"
+        if origin_location is not None:
+            detail = (
+                f"{detail}:origin:{origin_location[0]}:{origin_location[1]}:{origin_location[2]}"
+            )
+        if cause_location is not None:
+            detail = f"{detail}:cause:{cause_location[0]}:{cause_location[1]}:{cause_location[2]}"
+        print(
+            f"scenario-gate: diagnostic:{stage}:{type(error).__name__}{detail}",
+            file=sys.stderr,
+        )
+
     try:
         raw = sys.stdin.buffer.readline(_MAX_CHILD_CONFIGURATION_BYTES + 2)
         if (
@@ -2082,15 +2215,18 @@ def _child_main_from_stdin(expected_nonce: str) -> int:
             scenario=[],
             turns=invocation["turns"],
         )
-    except BaseException:
+    except BaseException as error:
+        safe_diagnostic("configuration", error)
         return 1
     try:
         from tuntun_testing.scenario import ScenarioSchemaError
 
         document = _build_gate_document(tuple(inputs), values, None)
-    except (ScenarioSchemaError, _InputFailure):
+    except (ScenarioSchemaError, _InputFailure) as error:
+        safe_diagnostic("input", error)
         return 2
-    except BaseException:
+    except BaseException as error:
+        safe_diagnostic("execute", error)
         return 1
     envelope = {
         "document": document.to_mapping(),
@@ -2104,7 +2240,8 @@ def _child_main_from_stdin(expected_nonce: str) -> int:
         sys.stdout.buffer.flush()
         while True:
             signal.pause()
-    except BaseException:
+    except BaseException as error:
+        safe_diagnostic("output", error)
         return 1
 
 

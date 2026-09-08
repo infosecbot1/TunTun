@@ -106,6 +106,10 @@ class MemoryExportAuthorization:
     may_decrypt_body: bool
 
 
+class PrivacyAuthorityPort(Protocol):
+    def require_open(self) -> None: ...
+
+
 @dataclass(frozen=True, slots=True)
 class ActionResult:
     proposal_id: UUID
@@ -838,12 +842,18 @@ class LifecycleExternalActionProvider:
         profile_deletions: ProfileDeletionServicePort,
         command_mapper: LifecycleActionCommandMapper,
         receipts: ActionReceiptFactoryPort,
+        privacy_authority: PrivacyAuthorityPort | None = None,
     ) -> None:
         self._memory_exports = memory_exports
         self._profile_exports = profile_exports
         self._profile_deletions = profile_deletions
         self._command_mapper = command_mapper
         self._receipts = receipts
+        if privacy_authority is not None and not callable(
+            getattr(privacy_authority, "require_open", None)
+        ):
+            raise TypeError("privacy authority must expose require_open")
+        self._privacy_authority = privacy_authority
 
     @property
     def profile_deletions(self) -> ProfileDeletionServicePort:
@@ -855,6 +865,7 @@ class LifecycleExternalActionProvider:
         auth: AuthContext,
     ) -> ActionReceipt | ExternalActionCompletion:
         closed = self._require_closed_operation(proposal)
+        self._require_privacy_open()
         command = self._command_mapper.lifecycle(closed.draft, closed.binding)
         if type(command) is MemoryExportCommand:
             receipt = self._receipts.executed(closed, provider_name=self.provider_name)
@@ -865,6 +876,7 @@ class LifecycleExternalActionProvider:
             )
             if result.receipt is None:
                 raise PermissionError("memory_export_receipt_mismatch")
+            self._require_privacy_open()
             return ExternalActionCompletion(receipt=receipt, result=result)
         elif type(command) is ProfileExportCommand:
             receipt = self._receipts.executed(closed, provider_name=self.provider_name)
@@ -875,14 +887,20 @@ class LifecycleExternalActionProvider:
             )
             if result.receipt is None:
                 raise PermissionError("profile_export_receipt_mismatch")
+            self._require_privacy_open()
             return ExternalActionCompletion(receipt=receipt, result=result)
         elif type(command) is ProfileDeletionCommand:
             outcome = await self._profile_deletions.delete_or_resume(command, auth)
             if type(outcome) is not ProfileDeletionOutcome:
                 raise PermissionError("profile_deletion_completion_proof_required")
+            self._require_privacy_open()
             return self._profile_deletion_receipt(closed, command, outcome)
         else:
             raise PermissionError("action_provider_operation_mismatch")
+
+    def _require_privacy_open(self) -> None:
+        if self._privacy_authority is not None:
+            self._privacy_authority.require_open()
 
     async def recover_receipt_after_authority_loss_in_uow(
         self,

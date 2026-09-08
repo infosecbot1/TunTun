@@ -44,6 +44,10 @@ class ClockPort(Protocol):
     def now(self) -> datetime: ...
 
 
+class PrivacyAuthorityPort(Protocol):
+    def require_open(self) -> None: ...
+
+
 class MutationScopePort(Protocol):
     def require_active_uow(self) -> IdentityUnitOfWork: ...
 
@@ -83,6 +87,7 @@ class EnrollmentService:
         action_binding_verifier: ActionBindingVerifier,
         audit_ledger: AuditLedgerPort,
         clock: ClockPort,
+        privacy_authority: PrivacyAuthorityPort | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._scope = mutation_scope
@@ -91,8 +96,14 @@ class EnrollmentService:
         self._bindings = action_binding_verifier
         self._audit = audit_ledger
         self._clock = clock
+        if privacy_authority is not None and not callable(
+            getattr(privacy_authority, "require_open", None)
+        ):
+            raise TypeError("privacy authority must expose require_open")
+        self._privacy_authority = privacy_authority
 
     async def request(self, command: RequestEnrollment, auth: AuthContext) -> EnrollmentSession:
+        self._require_privacy_open()
         self._require_request_authorization(command, auth)
         uow = self._active_uow_or_none()
         if uow is not None:
@@ -110,6 +121,7 @@ class EnrollmentService:
     ) -> EnrollmentSession:
         if self._scope.require_active_uow() is not uow:
             raise RuntimeError("enrollment_uow_scope_mismatch")
+        self._require_privacy_open()
         self._require_request_authorization(command, auth)
         return await self._request_in_active_uow(uow, command, auth)
 
@@ -148,6 +160,7 @@ class EnrollmentService:
     ) -> EnrollmentSession:
         if self._scope.require_active_uow() is not uow:
             raise RuntimeError("enrollment_uow_scope_mismatch")
+        self._require_privacy_open()
         return await uow.enrollments.begin_capture(enrollment_id, self._clock.now())
 
     async def mark_calibrating_in_uow(
@@ -157,6 +170,7 @@ class EnrollmentService:
     ) -> EnrollmentSession:
         if self._scope.require_active_uow() is not uow:
             raise RuntimeError("enrollment_uow_scope_mismatch")
+        self._require_privacy_open()
         return await uow.enrollments.mark_calibrating(enrollment_id, self._clock.now())
 
     async def complete_in_uow(
@@ -169,6 +183,7 @@ class EnrollmentService:
     ) -> EnrollmentSession:
         if self._scope.require_active_uow() is not uow:
             raise RuntimeError("enrollment_uow_scope_mismatch")
+        self._require_privacy_open()
         if not template_ids or any(type(template_id) is not UUID for template_id in template_ids):
             raise EnrollmentDenied("enrollment_template_required")
         try:
@@ -316,6 +331,10 @@ class EnrollmentService:
         age = self._clock.now() - auth.consumed_at
         if age < timedelta(0) or age > timedelta(seconds=_FRESH_OWNER_PASSKEY_SECONDS):
             raise EnrollmentDenied("fresh_owner_passkey_required")
+
+    def _require_privacy_open(self) -> None:
+        if self._privacy_authority is not None:
+            self._privacy_authority.require_open()
 
     async def _request_in_active_uow(
         self,

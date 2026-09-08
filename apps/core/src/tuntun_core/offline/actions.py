@@ -32,6 +32,7 @@ from tuntun_contracts.policy import (
     PolicyEffect,
 )
 from tuntun_contracts.ports import TurnInput
+from tuntun_contracts.privacy import PrivacyActivation
 from tuntun_core.domain.offline import ConsentChallenge, OfflineMatch
 from tuntun_core.services.actions.parameter_binding import (
     timer_create_parameters,
@@ -109,6 +110,10 @@ class _OfflineQueryServicePort(Protocol):
 
 class _PreemptivePrivacyServicePort(Protocol):
     async def execute(self, match: OfflineMatch, context: object) -> object: ...
+
+
+class _PrivacySupervisorPort(Protocol):
+    async def activate(self, activation: PrivacyActivation) -> object: ...
 
 
 class _ConsentChallengeServicePort(Protocol):
@@ -388,11 +393,22 @@ class OfflineQueryService:
 
 
 class OfflinePreemptivePrivacyService:
+    def __init__(self, *, privacy_supervisor: _PrivacySupervisorPort | None = None) -> None:
+        self._privacy_supervisor = privacy_supervisor
+
     async def execute(self, match: OfflineMatch, context: object) -> OfflineLocalResult:
-        del context
         checked = _require_match(match)
         if checked.intent not in OFFLINE_PREEMPTIVE_INTENTS:
             raise PermissionError("unregistered_offline_intent")
+        if checked.intent == "privacy_on" and self._privacy_supervisor is not None:
+            proposal_context = _require_proposal_context(context)
+            receipt = await self._privacy_supervisor.activate(
+                PrivacyActivation(source="edge_keyword", turn_id=proposal_context.turn_id)
+            )
+            receipt_id = getattr(receipt, "receipt_id", None)
+            if type(receipt_id) is not UUID:
+                raise RuntimeError("privacy_activation_receipt_invalid")
+            return OfflineLocalResult(intent=checked.intent, receipt_id=receipt_id)
         return OfflineLocalResult(intent=checked.intent)
 
 
