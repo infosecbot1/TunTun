@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import base64
 import json
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from typing import Any, cast
 from uuid import uuid4
 
@@ -47,7 +50,59 @@ class LocalSource:
 
 
 def _sha(byte: int) -> str:
-    return __import__("base64").b64encode(bytes([byte]) * 32).decode("ascii")
+    return base64.b64encode(bytes([byte]) * 32).decode("ascii")
+
+
+def _commitment_values(commitment: Commitment) -> dict[str, str]:
+    return {
+        "algorithm": commitment.algorithm,
+        "key_id": commitment.key_id,
+        "value_b64": commitment.value_b64,
+    }
+
+
+def _stt_request_binding_values(request: AuthorizedTranscriptionRequest) -> dict[str, object]:
+    return {
+        "schema_version": "tuntun.cloud-stt-authorized-request-binding.v1",
+        "request_id": request.request_id,
+        "turn_id": request.turn_id,
+        "audio_format": {
+            "sample_format": request.audio_format.sample_format,
+            "sample_rate_hz": request.audio_format.sample_rate_hz,
+            "channels": request.audio_format.channels,
+            "interleaved": request.audio_format.interleaved,
+            "channel_layout": request.audio_format.channel_layout,
+        },
+        "audio_commitment": _commitment_values(request.audio_commitment),
+        "audio_bytes": request.audio_bytes,
+        "duration_ms": request.duration_ms,
+        "language_hints": request.language_hints,
+        "route": {
+            "authorization_id": request.route.authorization_id,
+            "request_id": request.route.request_id,
+            "attempt_id": request.route.attempt_id,
+            "purpose": request.route.purpose,
+            "household_id": request.route.household_id,
+            "subject_id": request.route.subject_id,
+            "session_id": request.route.session_id,
+            "turn_id": request.route.turn_id,
+            "provider": request.route.provider,
+            "model": request.route.model,
+            "request_commitment": _commitment_values(request.route.request_commitment),
+            "max_input_bytes": request.route.max_input_bytes,
+            "max_input_units": request.route.max_input_units,
+            "privacy_receipt_id": request.route.privacy_receipt_id,
+            "consent_receipt_ids": request.route.consent_receipt_ids,
+            "budget_reservation_id": request.route.budget_reservation_id,
+            "maximum_sensitivity": request.route.maximum_sensitivity,
+            "expires_at": request.route.expires_at,
+        },
+    }
+
+
+def _stt_request_capture_sha256_b64(request: AuthorizedTranscriptionRequest) -> str:
+    digest = sha256(canonical_mapping_bytes(_stt_request_binding_values(request))).digest()
+    return base64.b64encode(digest).decode("ascii")
 
 
 def _cloud_tts_evidence(**overrides: object) -> CloudRequestBoundTtsEvidence:
@@ -173,9 +228,15 @@ def _bind_tts(evidence: CloudRequestBoundTtsEvidence) -> CloudRequestBoundTtsEvi
     )
 
 
-def _bind_stt(evidence: CloudRequestBoundSttEvidence) -> CloudRequestBoundSttEvidence:
+def _bind_stt(
+    evidence: CloudRequestBoundSttEvidence,
+    request: AuthorizedTranscriptionRequest,
+) -> CloudRequestBoundSttEvidence:
     return bind_cloud_stt_activation_evidence(
-        evidence,
+        replace(
+            evidence,
+            request_capture_sha256_b64=_stt_request_capture_sha256_b64(request),
+        ),
         receipt_id=uuid4(),
         issued_at=NOW,
         expires_at=NOW + timedelta(minutes=5),
@@ -214,7 +275,8 @@ async def test_stt_probe_and_verifier_bind_local_receipt_to_authorized_request()
         commitment_root=ROOT,
         key_id=KEY_ID,
     )
-    signed = _bind_stt(_cloud_stt_evidence())
+    request = _request()
+    signed = _bind_stt(_cloud_stt_evidence(), request)
     source = LocalSource(encode_cloud_stt_activation_evidence(signed))
 
     observed = await LocalCloudSttActivationEvidenceProbe(
@@ -224,7 +286,7 @@ async def test_stt_probe_and_verifier_bind_local_receipt_to_authorized_request()
     ).current_request_bound_receipt()
     receipt = verifier.require_bound_receipt(
         observed,
-        _request(),
+        request,
         now=NOW,
         max_age_seconds=86_400,
     )
@@ -240,8 +302,8 @@ def test_stt_verifier_rejects_authorized_request_drift_before_activation() -> No
         commitment_root=ROOT,
         key_id=KEY_ID,
     )
-    signed = _bind_stt(_cloud_stt_evidence())
     request = _request()
+    signed = _bind_stt(_cloud_stt_evidence(), request)
     wrong_route = RouteAuthorization.model_validate(
         request.route.model_dump(mode="python") | {"model": "gpt-4o-transcribe"}
     )
@@ -251,6 +313,124 @@ def test_stt_verifier_rejects_authorized_request_drift_before_activation() -> No
 
     with pytest.raises(PermissionError, match="cloud_stt_activation_evidence_unavailable"):
         verifier.require_bound_receipt(signed, wrong_request, now=NOW, max_age_seconds=86_400)
+
+
+def _with_request_id_substitution(
+    request: AuthorizedTranscriptionRequest,
+) -> AuthorizedTranscriptionRequest:
+    replacement = uuid4()
+    route = RouteAuthorization.model_validate(
+        request.route.model_dump(mode="python") | {"request_id": replacement}
+    )
+    return AuthorizedTranscriptionRequest.model_validate(
+        request.model_dump(mode="python") | {"request_id": replacement, "route": route}
+    )
+
+
+def _with_turn_id_substitution(
+    request: AuthorizedTranscriptionRequest,
+) -> AuthorizedTranscriptionRequest:
+    replacement = uuid4()
+    route = RouteAuthorization.model_validate(
+        request.route.model_dump(mode="python") | {"turn_id": replacement}
+    )
+    return AuthorizedTranscriptionRequest.model_validate(
+        request.model_dump(mode="python") | {"turn_id": replacement, "route": route}
+    )
+
+
+def _with_attempt_id_substitution(
+    request: AuthorizedTranscriptionRequest,
+) -> AuthorizedTranscriptionRequest:
+    route = RouteAuthorization.model_validate(
+        request.route.model_dump(mode="python") | {"attempt_id": uuid4()}
+    )
+    return AuthorizedTranscriptionRequest.model_validate(
+        request.model_dump(mode="python") | {"route": route}
+    )
+
+
+def _with_authorization_id_substitution(
+    request: AuthorizedTranscriptionRequest,
+) -> AuthorizedTranscriptionRequest:
+    route = RouteAuthorization.model_validate(
+        request.route.model_dump(mode="python") | {"authorization_id": uuid4()}
+    )
+    return AuthorizedTranscriptionRequest.model_validate(
+        request.model_dump(mode="python") | {"route": route}
+    )
+
+
+def _with_audio_commitment_substitution(
+    request: AuthorizedTranscriptionRequest,
+) -> AuthorizedTranscriptionRequest:
+    commitment = Commitment(
+        algorithm="HMAC-SHA-256",
+        key_id="route-hmac-v1",
+        value_b64=_sha(6),
+    )
+    route = RouteAuthorization.model_validate(
+        request.route.model_dump(mode="python") | {"request_commitment": commitment}
+    )
+    return AuthorizedTranscriptionRequest.model_validate(
+        request.model_dump(mode="python")
+        | {"audio_commitment": commitment, "route": route}
+    )
+
+
+@pytest.mark.parametrize(
+    "substitute",
+    (
+        _with_request_id_substitution,
+        _with_turn_id_substitution,
+        _with_attempt_id_substitution,
+        _with_authorization_id_substitution,
+        _with_audio_commitment_substitution,
+    ),
+)
+def test_stt_verifier_rejects_same_shape_authorized_request_replay(
+    substitute: Callable[[AuthorizedTranscriptionRequest], AuthorizedTranscriptionRequest],
+) -> None:
+    verifier = ProductionCloudSttActivationEvidenceVerifier(
+        commitment_root=ROOT,
+        key_id=KEY_ID,
+    )
+    request = _request()
+    signed = _bind_stt(_cloud_stt_evidence(), request)
+
+    with pytest.raises(PermissionError, match="cloud_stt_activation_evidence_unavailable"):
+        verifier.require_bound_receipt(
+            signed,
+            substitute(request),
+            now=NOW,
+            max_age_seconds=86_400,
+        )
+
+
+def test_production_verifiers_require_exact_runtime_schema_version() -> None:
+    tts_verifier = ProductionCloudTtsActivationEvidenceVerifier(
+        commitment_root=ROOT,
+        key_id=KEY_ID,
+    )
+    stt_verifier = ProductionCloudSttActivationEvidenceVerifier(
+        commitment_root=ROOT,
+        key_id=KEY_ID,
+    )
+    request = _request()
+
+    with pytest.raises(PermissionError, match="cloud_tts_activation_evidence_unavailable"):
+        tts_verifier.require_bound_receipt(
+            replace(_bind_tts(_cloud_tts_evidence()), schema_version=None),
+            now=NOW,
+            max_age_seconds=86_400,
+        )
+    with pytest.raises(PermissionError, match="cloud_stt_activation_evidence_unavailable"):
+        stt_verifier.require_bound_receipt(
+            replace(_bind_stt(_cloud_stt_evidence(), request), schema_version=None),
+            request,
+            now=NOW,
+            max_age_seconds=86_400,
+        )
 
 
 @pytest.mark.parametrize(
@@ -284,10 +464,11 @@ async def test_stt_probe_fails_closed_for_missing_oversized_contentful_or_forged
         commitment_root=ROOT,
         key_id=KEY_ID,
     )
-    signed = _bind_stt(_cloud_stt_evidence())
+    signed = _bind_stt(_cloud_stt_evidence(), _request())
     raw = encode_cloud_stt_activation_evidence(signed)
     contentful = json.loads(raw)
     contentful["transcript"] = "private child phrase"
+    assert signed.receipt_hmac_b64 is not None
     cases = (
         None,
         b"",
@@ -300,7 +481,7 @@ async def test_stt_probe_fails_closed_for_missing_oversized_contentful_or_forged
     for payload in cases:
         with pytest.raises(PermissionError) as caught:
             await LocalCloudSttActivationEvidenceProbe(
-                LocalSource(cast(bytes | None, payload)),
+                LocalSource(payload),
                 verifier,
                 FixedClock(),
             ).current_request_bound_receipt()

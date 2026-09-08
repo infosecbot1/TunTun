@@ -4,11 +4,13 @@ import base64
 import hmac
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from typing import Annotated, Any, Literal, Protocol, Self, TypeGuard
 from uuid import UUID
 
 from pydantic import AwareDatetime, Field, field_validator, model_validator
 from tuntun_contracts.base import (
+    Commitment,
     ContractModel,
     ContractParseError,
     canonical_bytes,
@@ -24,6 +26,7 @@ _TTS_EVIDENCE_KEY = "provider.openai.cloud_tts.activation.current"
 _STT_EVIDENCE_KEY = "provider.openai.cloud_stt.activation.current"
 _TTS_EVIDENCE_SCHEMA = "tuntun.cloud-tts-activation-evidence.v1"
 _STT_EVIDENCE_SCHEMA = "tuntun.cloud-stt-activation-evidence.v1"
+_STT_REQUEST_BINDING_SCHEMA = "tuntun.cloud-stt-authorized-request-binding.v1"
 _TTS_RECEIPT_PURPOSE = "cloud-tts-activation-evidence.v1"
 _STT_RECEIPT_PURPOSE = "cloud-stt-activation-evidence.v1"
 _TTS_ERROR = "cloud_tts_activation_evidence_unavailable"
@@ -448,6 +451,8 @@ class ProductionCloudSttActivationEvidenceVerifier:
             _require_valid_max_age(max_age_seconds)
             if not _valid_cloud_stt_evidence_shape(evidence, request, current, max_age_seconds):
                 raise PermissionError(_STT_ERROR)
+            if not _stt_request_capture_matches(evidence, request):
+                raise PermissionError(_STT_ERROR)
             record = _stt_record_from_evidence(evidence)
             _require_record_current(record, current, max_age_seconds, error_code=_STT_ERROR)
             _verify_record_hmac(
@@ -702,6 +707,12 @@ def parse_cloud_stt_activation_evidence(
         raise PermissionError(_STT_ERROR) from None
 
 
+def cloud_stt_authorized_request_capture_sha256_b64(
+    request: AuthorizedTranscriptionRequest,
+) -> str:
+    return _stt_authorized_request_capture_sha256_b64(request)
+
+
 def _tts_record_body_values(
     evidence: CloudRequestBoundTtsEvidence,
     *,
@@ -797,6 +808,8 @@ def _stt_record_body_values(
 def _tts_record_from_evidence(
     evidence: CloudRequestBoundTtsEvidence,
 ) -> CloudTtsActivationEvidenceRecordV1:
+    if evidence.schema_version != _TTS_EVIDENCE_SCHEMA:
+        raise PermissionError(_TTS_ERROR)
     return CloudTtsActivationEvidenceRecordV1.model_validate(
         _tts_record_body_values(
             evidence,
@@ -812,6 +825,8 @@ def _tts_record_from_evidence(
 def _stt_record_from_evidence(
     evidence: CloudRequestBoundSttEvidence,
 ) -> CloudSttActivationEvidenceRecordV1:
+    if evidence.schema_version != _STT_EVIDENCE_SCHEMA:
+        raise PermissionError(_STT_ERROR)
     return CloudSttActivationEvidenceRecordV1.model_validate(
         _stt_record_body_values(
             evidence,
@@ -822,6 +837,75 @@ def _stt_record_from_evidence(
         )
         | {"receipt_hmac_b64": _required_string(evidence.receipt_hmac_b64, error_code=_STT_ERROR)}
     )
+
+
+def _stt_request_capture_matches(
+    evidence: CloudRequestBoundSttEvidence,
+    request: AuthorizedTranscriptionRequest,
+) -> bool:
+    try:
+        expected = _stt_authorized_request_capture_sha256_b64(request)
+    except Exception:
+        return False
+    return hmac.compare_digest(evidence.request_capture_sha256_b64, expected)
+
+
+def _stt_authorized_request_capture_sha256_b64(
+    request: AuthorizedTranscriptionRequest,
+) -> str:
+    if type(request) is not AuthorizedTranscriptionRequest:
+        raise PermissionError(_STT_ERROR)
+    digest = sha256(canonical_mapping_bytes(_stt_request_binding_body_values(request))).digest()
+    return base64.b64encode(digest).decode("ascii")
+
+
+def _stt_request_binding_body_values(
+    request: AuthorizedTranscriptionRequest,
+) -> dict[str, object]:
+    return {
+        "schema_version": _STT_REQUEST_BINDING_SCHEMA,
+        "request_id": request.request_id,
+        "turn_id": request.turn_id,
+        "audio_format": {
+            "sample_format": request.audio_format.sample_format,
+            "sample_rate_hz": request.audio_format.sample_rate_hz,
+            "channels": request.audio_format.channels,
+            "interleaved": request.audio_format.interleaved,
+            "channel_layout": request.audio_format.channel_layout,
+        },
+        "audio_commitment": _commitment_body_values(request.audio_commitment),
+        "audio_bytes": request.audio_bytes,
+        "duration_ms": request.duration_ms,
+        "language_hints": request.language_hints,
+        "route": {
+            "authorization_id": request.route.authorization_id,
+            "request_id": request.route.request_id,
+            "attempt_id": request.route.attempt_id,
+            "purpose": request.route.purpose,
+            "household_id": request.route.household_id,
+            "subject_id": request.route.subject_id,
+            "session_id": request.route.session_id,
+            "turn_id": request.route.turn_id,
+            "provider": request.route.provider,
+            "model": request.route.model,
+            "request_commitment": _commitment_body_values(request.route.request_commitment),
+            "max_input_bytes": request.route.max_input_bytes,
+            "max_input_units": request.route.max_input_units,
+            "privacy_receipt_id": request.route.privacy_receipt_id,
+            "consent_receipt_ids": request.route.consent_receipt_ids,
+            "budget_reservation_id": request.route.budget_reservation_id,
+            "maximum_sensitivity": request.route.maximum_sensitivity,
+            "expires_at": request.route.expires_at,
+        },
+    }
+
+
+def _commitment_body_values(value: Commitment) -> dict[str, str]:
+    return {
+        "algorithm": value.algorithm,
+        "key_id": value.key_id,
+        "value_b64": value.value_b64,
+    }
 
 
 def _valid_cloud_tts_evidence_shape(
