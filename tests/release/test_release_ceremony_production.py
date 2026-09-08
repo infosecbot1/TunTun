@@ -360,7 +360,25 @@ def test_qualify_command_persists_full_signed_release_evidence_bundle(
     monkeypatch.setattr(ceremony, "ProductionReleaseRunner", lambda config, secret_provider: runner)
     monkeypatch.setattr(ceremony, "qualify", lambda *_args: qualification, raising=False)
     monkeypatch.setattr(ceremony, "commission_target", lambda *_args: commissioning, raising=False)
-    monkeypatch.setattr(ceremony, "collect", lambda *_args: security, raising=False)
+
+    def collect_with_current_candidate_binding(*_args):
+        binding = evidence.parse_control_json(
+            tmp_path
+            / "repo"
+            / "dist"
+            / "release-candidate"
+            / "security"
+            / "evidence"
+            / "candidate-binding.json",
+            max_bytes=65_536,
+            require_canonical=True,
+        )
+        assert binding["candidate_version"] == candidate.version
+        assert binding["commit"] == candidate.commit
+        assert binding["source_date_epoch"] == candidate.source_date_epoch
+        return security
+
+    monkeypatch.setattr(ceremony, "collect", collect_with_current_candidate_binding, raising=False)
     monkeypatch.setattr(
         ceremony, "extract_collection_evidence", lambda *_args: (requests, receipts), raising=False
     )

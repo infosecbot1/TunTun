@@ -17,6 +17,9 @@ from tuntun_core.services.providers.gateway import ProviderUsageUnknownError
 pytest_plugins = ("tests.fixtures.provider_egress",)
 
 
+_CONCURRENCY_GATE_TIMEOUT_SECONDS = 5.0
+
+
 def _transport_proof(case, disposition: str, **overrides) -> TransportProof:
     return TransportProof(
         reservation_id=overrides.get("reservation_id", case.route.budget_reservation_id),
@@ -37,7 +40,7 @@ async def _duplicate_reconcile_results(guard, request):
         release_arrivals += 1
         if release_arrivals == 2:
             release_both.set()
-        await asyncio.wait_for(release_both.wait(), timeout=1)
+        await asyncio.wait_for(release_both.wait(), timeout=_CONCURRENCY_GATE_TIMEOUT_SECONDS)
         return await original_release(reservation_id, attempt_id)
 
     guard._release_proven_unsent = gated_release

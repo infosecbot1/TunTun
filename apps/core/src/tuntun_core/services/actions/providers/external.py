@@ -434,7 +434,9 @@ def external_service_action_parameters(draft: object) -> Mapping[str, object]:
                 "finding_fingerprint": dumped["finding_fingerprint"],
                 "finding_id": dumped["finding_id"],
                 "finding_severity": dumped["finding_severity"],
+                "security_policy_version": dumped["security_policy_version"],
                 "suppression_expires_at": dumped["suppression_expires_at"],
+                "suppression_issued_at": dumped["suppression_issued_at"],
             }
         )
     raise PermissionError("action_provider_operation_mismatch")

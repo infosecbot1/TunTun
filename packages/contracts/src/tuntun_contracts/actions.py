@@ -1,16 +1,34 @@
 # packages/contracts/src/tuntun_contracts/actions.py
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Annotated, Literal, Self, TypeAlias
-from uuid import UUID
+from uuid import UUID, uuid5
 
 from pydantic import AwareDatetime, Field, model_validator
 
 from .base import Commitment, ContractModel
 from .identity import PersonaTraits
 from .memory import MemoryContent, MemoryProposalDraft
+
+_SECURITY_FINDING_ID = re.compile(r"^[A-Za-z][A-Za-z0-9_.:-]{0,127}$")
+_SECURITY_FINDING_NAMESPACE = UUID("37df89d1-57ab-53a5-a34e-6ffb2f224781")
+
+
+def security_finding_resource_id(finding_id: str) -> UUID:
+    """Return the domain-separated resource UUID for one security finding."""
+
+    if type(finding_id) is not str:
+        raise TypeError("finding id must be an exact string")
+    if _SECURITY_FINDING_ID.fullmatch(finding_id) is None:
+        raise ValueError("invalid finding id")
+    return uuid5(
+        _SECURITY_FINDING_NAMESPACE,
+        f"tuntun.security-finding.v1\0{finding_id}",
+    )
+
 
 ACTION_RESOURCE_TYPE_BY_NAME: Mapping[str, str] = MappingProxyType(
     {
@@ -600,13 +618,23 @@ class SearchActionDraft(ActionDraftBase):
 
 class SecurityFindingActionDraft(ActionDraftBase):
     action_name: Literal["security.finding.suppress"]
-    finding_id: Annotated[str, Field(min_length=1, max_length=128)]
+    finding_id: Annotated[str, Field(pattern=r"^[A-Za-z][A-Za-z0-9_.:-]{0,127}$")]
     finding_fingerprint: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
     finding_code: Annotated[str, Field(min_length=1, max_length=128)]
     finding_severity: Literal["critical", "high"]
     candidate_version: Annotated[str, Field(min_length=1, max_length=128)]
     candidate_commit: Annotated[str, Field(pattern=r"^[0-9a-f]{40,64}$")]
+    security_policy_version: Annotated[str, Field(pattern=r"^[0-9]+[.][0-9]+$")]
+    suppression_issued_at: AwareDatetime
     suppression_expires_at: AwareDatetime
+
+    @model_validator(mode="after")
+    def exact_finding_resource(self) -> Self:
+        if self.resource_id != security_finding_resource_id(self.finding_id):
+            raise ValueError("security finding resource must match finding id")
+        if self.suppression_expires_at <= self.suppression_issued_at:
+            raise ValueError("security finding suppression window must be positive")
+        return self
 
 
 class ReleaseP1R0ActionDraft(ActionDraftBase):

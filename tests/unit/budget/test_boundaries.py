@@ -169,7 +169,8 @@ async def test_exact_hard_cap_allowed_and_one_micro_above_denied(
         catalog,
         provider_reviews,
         budget_evidence,
-        hard_limit=150_000_000,
+        hard_limit=30_000_000,
+        soft_limit=20_000_000,
     )
     household_id, turn_id = uuid4(), uuid4()
     first = await guard.reserve(
@@ -181,7 +182,7 @@ async def test_exact_hard_cap_allowed_and_one_micro_above_denied(
             provider="openai",
             model="gpt-5.6-sol",
             category="llm",
-            usage_ceiling=LlmUsageUnits(category="llm", input_tokens=4, output_tokens=4_999_999),
+            usage_ceiling=LlmUsageUnits(category="llm", input_tokens=4, output_tokens=999_999),
             month_key="2026-08",
         )
     )
@@ -211,7 +212,7 @@ async def test_exact_hard_cap_allowed_and_one_micro_above_denied(
             month_key="2026-08",
         )
     )
-    assert (first.amount_micros_sgd, second.amount_micros_sgd) == (149_999_994, 6)
+    assert (first.amount_micros_sgd, second.amount_micros_sgd) == (29_999_994, 6)
     assert (first.outcome, second.outcome, denied.outcome) == (
         "allow_soft_warning",
         "allow",

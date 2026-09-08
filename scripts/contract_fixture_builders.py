@@ -158,8 +158,10 @@ _PATTERN_VALUES: Mapping[str, str] = {
     r"^cp3(11|12)$": "cp312",
     r"^cpython-3(11|12)-[A-Za-z0-9_.-]+$": "cpython-312-darwin-arm64",
     r"^(?:0|[1-9][0-9]*)[.](?:0|[1-9][0-9]*)[.](?:0|[1-9][0-9]*)$": "1.2.3",
+    r"^[0-9]+[.][0-9]+$": "1.0",
     r"^[A-Za-z0-9_-]+$": "citation_fixture_001",
     r"^[A-Za-z0-9_.:-]+$": "fixture-v1",
+    r"^[A-Za-z][A-Za-z0-9_.:-]{0,127}$": "S-17",
     r"^[a-z][a-z0-9_-]{0,63}$": "fixture",
     r"^[a-z][a-z0-9_]{0,63}$": "fixture",
     (
@@ -1037,6 +1039,23 @@ def _latency_values(factory: FixtureFactory) -> dict[str, JSONValue]:
     }
 
 
+def _security_finding_values(factory: FixtureFactory) -> dict[str, JSONValue]:
+    finding_id = "x"
+    _discarded_resource_id = factory.uuid_json()
+    return {
+        **action_base(
+            factory,
+            "security.finding.suppress",
+            "security_finding",
+            str(actions.security_finding_resource_id(finding_id)),
+        ),
+        "finding_id": finding_id,
+        "security_policy_version": "1.0",
+        "suppression_issued_at": "2026-08-27T00:00:00Z",
+        "suppression_expires_at": "2026-08-28T00:00:00Z",
+    }
+
+
 def _operator_state_values(factory: FixtureFactory) -> dict[str, JSONValue]:
     ssh_username = "tuntunops"
     accepted_payload = factory.schema_payload(reachy_operator.ReachyAcceptedCapabilityV1)
@@ -1631,12 +1650,18 @@ def semantic_specs() -> dict[type[ContractModel], SemanticSpec]:
             _search_values,
         ),
         actions.SecurityFindingActionDraft: SemanticSpec(
-            frozenset({"action_name", "resource_type"}),
-            lambda factory: action_base(
-                factory,
-                "security.finding.suppress",
-                "security_finding",
+            frozenset(
+                {
+                    "action_name",
+                    "resource_type",
+                    "resource_id",
+                    "finding_id",
+                    "security_policy_version",
+                    "suppression_issued_at",
+                    "suppression_expires_at",
+                }
             ),
+            _security_finding_values,
         ),
         actions.ReleaseP1R0ActionDraft: SemanticSpec(
             frozenset({"action_name", "resource_type"}),

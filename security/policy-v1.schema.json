@@ -1,0 +1,100 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tuntun.local/schemas/security-policy-v1.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "policy_version",
+    "action_policy_version",
+    "block_severities",
+    "block_codes",
+    "suppression",
+    "required_boundaries",
+    "documented_flow_ids"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "tuntun.security-policy.v1"
+    },
+    "policy_version": {
+      "const": "1.0"
+    },
+    "action_policy_version": {
+      "const": "phase1-v1"
+    },
+    "block_severities": {
+      "const": [
+        "critical",
+        "high"
+      ]
+    },
+    "block_codes": {
+      "const": [
+        "secret",
+        "real_family_fixture",
+        "raw_media",
+        "verbatim_transcript",
+        "unauthorized_egress",
+        "invalid_audit_chain",
+        "plaintext_fallback",
+        "failed_isolation",
+        "failed_authentication",
+        "failed_child_safety",
+        "failed_privacy_or_stop",
+        "unsafe_motion",
+        "incompatible_license"
+      ]
+    },
+    "suppression": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "action_name",
+        "owner_passkey_required",
+        "maximum_days"
+      ],
+      "properties": {
+        "action_name": {
+          "const": "security.finding.suppress"
+        },
+        "owner_passkey_required": {
+          "const": true
+        },
+        "maximum_days": {
+          "const": 30
+        }
+      }
+    },
+    "required_boundaries": {
+      "const": [
+        "reachy_hardware_daemon_edge",
+        "lan_pairing_ssh",
+        "mac_account_keychain_filesystem_process",
+        "browser_admin_session",
+        "sqlcipher_backup",
+        "model_weights",
+        "openai",
+        "qwen_disabled",
+        "prompts_model_outputs",
+        "source_supply_chain_ci"
+      ]
+    },
+    "documented_flow_ids": {
+      "const": [
+        "DF-01",
+        "DF-02",
+        "DF-03",
+        "DF-04",
+        "DF-05",
+        "DF-06",
+        "DF-07",
+        "DF-08",
+        "DF-09",
+        "DF-10",
+        "DF-11",
+        "DF-12"
+      ]
+    }
+  }
+}

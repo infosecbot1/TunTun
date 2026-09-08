@@ -1407,7 +1407,7 @@ def _config_from_args(arguments: Any) -> ReleaseCeremonyConfig:
 
 
 def _macos_keychain_provider() -> Any:
-    from tuntun_core.adapters.keychain.macos import (  # type: ignore[import-untyped]
+    from tuntun_core.adapters.keychain.macos import (
         MacOSKeychainSecretProvider,
     )
 
@@ -1470,6 +1470,40 @@ def _collection_verification_monotonic_ns(runner: Any) -> int:
     if monotonic is not None:
         return int(monotonic())
     return 0
+
+
+def _candidate_binding_payload(
+    *,
+    candidate: ReleaseCandidate,
+    expected_config_sha256: str,
+    verification_monotonic_ns: int,
+) -> dict[str, Any]:
+    return {
+        "schema_version": "tuntun.release-candidate-binding.v1",
+        "candidate_version": candidate.version,
+        "commit": candidate.commit,
+        "source_date_epoch": candidate.source_date_epoch,
+        "installed_artifact_sha256": candidate.installed_artifact_sha256,
+        "config_sha256": expected_config_sha256,
+        "verification_monotonic_ns": verification_monotonic_ns,
+    }
+
+
+def _persist_release_candidate_binding(
+    config: ReleaseCeremonyConfig,
+    *,
+    candidate: ReleaseCandidate,
+    expected_config_sha256: str,
+    verification_monotonic_ns: int,
+) -> None:
+    _write_canonical(
+        config.release_candidate_dir / "security" / "evidence" / "candidate-binding.json",
+        _candidate_binding_payload(
+            candidate=candidate,
+            expected_config_sha256=expected_config_sha256,
+            verification_monotonic_ns=verification_monotonic_ns,
+        ),
+    )
 
 
 def _scanner_commissioning_inputs(
@@ -1537,17 +1571,11 @@ def _persist_release_evidence_bundle(
         evidence_root / "target-fact-hashes.json",
         _receipt_target_fact_hashes(receipts),
     )
-    _write_canonical(
-        evidence_root / "candidate-binding.json",
-        {
-            "schema_version": "tuntun.release-candidate-binding.v1",
-            "candidate_version": candidate.version,
-            "commit": candidate.commit,
-            "source_date_epoch": candidate.source_date_epoch,
-            "installed_artifact_sha256": candidate.installed_artifact_sha256,
-            "config_sha256": expected_config_sha256,
-            "verification_monotonic_ns": verification_monotonic_ns,
-        },
+    _persist_release_candidate_binding(
+        config,
+        candidate=candidate,
+        expected_config_sha256=expected_config_sha256,
+        verification_monotonic_ns=verification_monotonic_ns,
     )
 
 
@@ -1608,11 +1636,20 @@ def qualify_command(arguments: Any) -> None:
         commissioning,
         expected_manifest_sha256=qualification_sha256,
     )
+    config_sha256 = runner.config_sha256() if hasattr(runner, "config_sha256") else "0" * 64
+    candidate_binding_monotonic_ns = (
+        int(runner.monotonic_ns()) if hasattr(runner, "monotonic_ns") else 0
+    )
+    _persist_release_candidate_binding(
+        config,
+        candidate=candidate,
+        expected_config_sha256=config_sha256,
+        verification_monotonic_ns=candidate_binding_monotonic_ns,
+    )
     security = collect(
         candidate, qualification, commissioning, runner, runner.evidence_signer("security")
     )
     requests, receipts = extract_collection_evidence(runner)
-    config_sha256 = runner.config_sha256() if hasattr(runner, "config_sha256") else "0" * 64
     _persist_release_evidence_bundle(
         config,
         qualification=qualification,

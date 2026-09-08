@@ -137,9 +137,12 @@ async def _invoke_raw_capturing_exception(
     headers: list[tuple[bytes, bytes]],
     incoming: list[Message],
 ) -> tuple[list[Message], BaseException | None]:
+    request_headers = list(headers)
+    if all(name.lower() != b"content-type" for name, _ in request_headers):
+        request_headers.append((b"content-type", b"application/json"))
     return await _invoke_scope_capturing_exception(
         app,
-        scope=_owner_http_scope(headers),
+        scope=_owner_http_scope(request_headers),
         incoming=incoming,
     )
 
@@ -225,9 +228,16 @@ async def _request(
     headers: dict[str, str] | None = None,
     content: bytes | AsyncIterator[bytes] | None = None,
 ) -> httpx.Response:
+    request_headers = dict(headers or {})
+    if (
+        method != "GET"
+        and content is not None
+        and all(name.lower() != "content-type" for name in request_headers)
+    ):
+        request_headers["Content-Type"] = "application/json"
     transport = httpx.ASGITransport(app=app, client=client)
     async with httpx.AsyncClient(transport=transport) as browser:
-        return await browser.request(method, url, headers=headers, content=content)
+        return await browser.request(method, url, headers=request_headers, content=content)
 
 
 @pytest.mark.asyncio

@@ -29,6 +29,7 @@ verify-private-data:
 security-scan:
 	uv run python scripts/release_command_specs.py run pip-audit --root .
 	uv run python scripts/release_command_specs.py run pnpm-audit --root .
+	uv run python scripts/release_command_specs.py run openapi-client-drift --root .
 	uv run python scripts/release_command_specs.py run gitleaks --root .
 	uv run python scripts/release_command_specs.py run bandit --root .
 	uv run python scripts/release_command_specs.py run semgrep --root .
@@ -36,6 +37,7 @@ security-scan:
 	uv run python scripts/verify_release_evidence.py check-tool-versions --tool-versions security/tool-versions-v1.json
 	mkdir -p dist var
 	uv run python scripts/release_command_specs.py run verify-private-data --root .
+	uv run python scripts/release_command_specs.py run security-gate --root .
 model-manifest-check:
 	uv run python scripts/release_command_specs.py run check-model-manifest --root .
 sbom:

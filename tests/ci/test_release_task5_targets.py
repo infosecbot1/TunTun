@@ -53,6 +53,26 @@ def test_checked_in_security_targets_execute_every_required_release_gate() -> No
 def test_release_command_specs_pin_exact_argv_and_output_bindings() -> None:
     specs = release_command_spec_by_name()
 
+    assert specs["security-gate"].argv == (
+        "uv",
+        "run",
+        "python",
+        "scripts/security_gate.py",
+        "--policy",
+        "security/policy-v1.yaml",
+        "--schema",
+        "security/policy-v1.schema.json",
+        "--findings",
+        "var/security/findings.json",
+        "--flows",
+        "var/security/observed-flows.json",
+        "--candidate-binding",
+        "dist/release-candidate/security/evidence/candidate-binding.json",
+    )
+    assert specs["openapi-client-drift"].argv == (
+        "sh",
+        "scripts/generate_openapi_client.sh",
+    )
     assert specs["bandit"].argv == (
         "uv",
         "run",

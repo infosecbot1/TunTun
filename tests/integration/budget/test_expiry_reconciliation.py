@@ -497,7 +497,7 @@ async def test_startup_recovery_waits_for_verified_global_stop_before_restart_dr
         case.factory,
         case.clock,
         lease,
-        attempt_timeout=0.5,
+        attempt_timeout=_EVENT_WAIT_TIMEOUT_SECONDS,
     )
     recovery_task = asyncio.create_task(recovery.recover_before_ready())
     try:

@@ -2353,6 +2353,13 @@ export interface components {
             candidate_version: string;
             /** Candidate Commit */
             candidate_commit: string;
+            /** Security Policy Version */
+            security_policy_version: string;
+            /**
+             * Suppression Issued At
+             * Format: date-time
+             */
+            suppression_issued_at: string;
             /**
              * Suppression Expires At
              * Format: date-time
@@ -3664,6 +3671,13 @@ export interface components {
                     candidate_version: string;
                     /** Candidate Commit */
                     candidate_commit: string;
+                    /** Security Policy Version */
+                    security_policy_version: string;
+                    /**
+                     * Suppression Issued At
+                     * Format: date-time
+                     */
+                    suppression_issued_at: string;
                     /**
                      * Suppression Expires At
                      * Format: date-time
@@ -7881,6 +7895,13 @@ export interface components {
                     candidate_version: string;
                     /** Candidate Commit */
                     candidate_commit: string;
+                    /** Security Policy Version */
+                    security_policy_version: string;
+                    /**
+                     * Suppression Issued At
+                     * Format: date-time
+                     */
+                    suppression_issued_at: string;
                     /**
                      * Suppression Expires At
                      * Format: date-time
@@ -15208,6 +15229,13 @@ export interface components {
             candidate_version: string;
             /** Candidate Commit */
             candidate_commit: string;
+            /** Security Policy Version */
+            security_policy_version: string;
+            /**
+             * Suppression Issued At
+             * Format: date-time
+             */
+            suppression_issued_at: string;
             /**
              * Suppression Expires At
              * Format: date-time
@@ -16447,6 +16475,13 @@ export interface components {
             candidate_version: string;
             /** Candidate Commit */
             candidate_commit: string;
+            /** Security Policy Version */
+            security_policy_version: string;
+            /**
+             * Suppression Issued At
+             * Format: date-time
+             */
+            suppression_issued_at: string;
             /**
              * Suppression Expires At
              * Format: date-time

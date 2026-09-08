@@ -5,6 +5,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 from tuntun_contracts.budget import LlmUsageUnits, SttUsageUnits, TtsUsageUnits, WebSearchUsageUnits
 from tuntun_core.services.budget.catalog import PriceCatalog
 from tuntun_core.services.budget.pricing import Pricing
@@ -99,7 +100,7 @@ def test_price_and_fx_control_files_are_frozen_strict_and_bounded(tmp_path, muta
         PriceCatalog.load(price, fx)
 
 
-def test_qwen_input_token_tiers_are_exact_and_snapshot_reselects_actual(
+def test_qwen_input_token_tiers_are_exact_snapshot_reselects_and_contract_caps(
     catalog, route_clock
 ) -> None:
     pricing = Pricing(catalog, route_clock)
@@ -138,12 +139,8 @@ def test_qwen_input_token_tiers_are_exact_and_snapshot_reselects_actual(
         )
         == 153_600
     )
-    with pytest.raises(PermissionError, match="missing_or_stale_price_tier"):
-        pricing.quote(
-            "qwen",
-            "qwen3.7-plus",
-            LlmUsageUnits(category="llm", input_tokens=1_000_001, output_tokens=0),
-        )
+    with pytest.raises(ValidationError, match="less than or equal to 1000000"):
+        LlmUsageUnits(category="llm", input_tokens=1_000_001, output_tokens=0)
 
 
 @pytest.mark.parametrize("mutation", ("gap", "overlap", "mixed_source"))

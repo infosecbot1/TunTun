@@ -50,6 +50,11 @@ REQUIRED_RELEASE_COMMAND_SPECS: tuple[ReleaseCommandSpec, ...] = (
         make_target="security-scan",
     ),
     ReleaseCommandSpec(
+        name="openapi-client-drift",
+        argv=("sh", "scripts/generate_openapi_client.sh"),
+        make_target="security-scan",
+    ),
+    ReleaseCommandSpec(
         name="gitleaks",
         argv=("gitleaks", "git", "--log-opts=--all"),
         make_target="security-scan",
@@ -67,6 +72,26 @@ REQUIRED_RELEASE_COMMAND_SPECS: tuple[ReleaseCommandSpec, ...] = (
     ReleaseCommandSpec(
         name="verify-private-data",
         argv=("uv", "run", "python", "scripts/verify_private_data.py", ".", "dist", "var"),
+        make_target="security-scan",
+    ),
+    ReleaseCommandSpec(
+        name="security-gate",
+        argv=(
+            "uv",
+            "run",
+            "python",
+            "scripts/security_gate.py",
+            "--policy",
+            "security/policy-v1.yaml",
+            "--schema",
+            "security/policy-v1.schema.json",
+            "--findings",
+            "var/security/findings.json",
+            "--flows",
+            "var/security/observed-flows.json",
+            "--candidate-binding",
+            "dist/release-candidate/security/evidence/candidate-binding.json",
+        ),
         make_target="security-scan",
     ),
     ReleaseCommandSpec(

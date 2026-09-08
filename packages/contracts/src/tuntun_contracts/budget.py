@@ -9,8 +9,11 @@ from pydantic import AwareDatetime, Field, field_validator, model_validator
 
 from .base import Commitment, ContractModel
 
-MAX_USAGE_UNITS = 10_000_000
-MAX_AUDIO_MILLIS = 3_600_000
+# Phase 1 accepts at most one bounded model turn and one 90-second audio turn.
+# Larger provider-reported values are hostile/malformed rather than billable
+# usage and must be rejected before pricing or persistence.
+MAX_USAGE_UNITS = 1_000_000
+MAX_AUDIO_MILLIS = 90_000
 MAX_WEB_SEARCH_CALLS = 16
 MAX_CHARGE_MICROS_SGD = 1_000_000_000_000
 

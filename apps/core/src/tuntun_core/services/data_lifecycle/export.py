@@ -7,10 +7,10 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import Enum
 from types import MappingProxyType
-from typing import Literal, Protocol, cast
+from typing import Annotated, Literal, Protocol, Self, cast
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
-from pydantic import ValidationError
+from pydantic import AwareDatetime, Field, ValidationError, model_validator
 from tuntun_contracts.actions import (
     ActionBinding,
     ActionReceipt,
@@ -18,6 +18,7 @@ from tuntun_contracts.actions import (
     ProfileActionDraft,
     ValidatedActionProposal,
 )
+from tuntun_contracts.base import JCS_MAX_SAFE_INTEGER, ContractModel
 from tuntun_contracts.policy import AuthContext
 from tuntun_core.services.actions.claims import ActionExecutionClaim
 from tuntun_core.services.actions.completion import ExternalActionCompletion
@@ -34,10 +35,40 @@ from .deletion import (
 )
 
 ExportFormat = Literal["json"]
+_PROFILE_TRANSFER_SECTIONS = ("profile", "persona", "consents", "memories")
+_PROFILE_TRANSFER_EXCLUDED_SECRETS = (
+    "provider_credentials",
+    "tls_private_keys",
+    "passkey_private_keys",
+    "recovery_private_key",
+)
 _PROFILE_DELETION_ACTION_RECEIPT_NAMESPACE = uuid5(
     NAMESPACE_URL,
     "https://tuntun.local/action-receipt/profile-deletion/v1",
 )
+
+
+class ProfileTransferManifest(ContractModel):
+    """Closed, content-addressed envelope for profile transfer payloads."""
+
+    schema_version: Literal["tuntun.profile-transfer.v1"]
+    profile_id: UUID
+    profile_version: Annotated[int, Field(ge=1, le=JCS_MAX_SAFE_INTEGER)]
+    exported_at: AwareDatetime
+    document_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+    document_bytes: Annotated[int, Field(ge=1, le=1_048_576)]
+    sections: Annotated[tuple[str, ...], Field(min_length=1, max_length=4)]
+    excluded_secrets: Annotated[tuple[str, ...], Field(min_length=4, max_length=4)]
+
+    @model_validator(mode="after")
+    def exact_transfer_surface(self) -> Self:
+        if (
+            len(self.sections) != len(set(self.sections))
+            or any(section not in _PROFILE_TRANSFER_SECTIONS for section in self.sections)
+            or self.excluded_secrets != _PROFILE_TRANSFER_EXCLUDED_SECRETS
+        ):
+            raise ValueError("profile transfer manifest surface invalid")
+        return self
 
 
 @dataclass(frozen=True, slots=True)
@@ -1044,6 +1075,7 @@ __all__ = [
     "OneTimeActionResultStore",
     "ProfileExportCommand",
     "ProfileExportService",
+    "ProfileTransferManifest",
     "memory_export_parameters",
     "profile_delete_parameters",
     "profile_export_parameters",

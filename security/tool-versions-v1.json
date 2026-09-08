@@ -7,6 +7,7 @@
     "cyclonedx-py": {"command": "uv run cyclonedx-py environment --output-file dist/release-candidate/security/python-sbom.cdx.json", "version": "external-pinned-with-sha256", "source": "release ceremony environment"},
     "gitleaks": {"command": "gitleaks git --log-opts=--all", "version": "external-pinned-with-sha256", "source": "release ceremony environment"},
     "mypy": {"command": "uv run mypy", "version": ">=1.17,<2", "source": "pyproject.toml"},
+    "openapi-client-drift": {"command": "sh scripts/generate_openapi_client.sh", "version": "source-bound", "source": "git commit"},
     "pip-audit": {"command": "uv run pip-audit", "version": "external-pinned-with-sha256", "source": "release ceremony environment"},
     "pip-licenses": {"command": "uv run pip-licenses --format=json --output-file dist/release-candidate/security/python-licenses.json", "version": "external-pinned-with-sha256", "source": "release ceremony environment"},
     "pnpm": {"command": "pnpm", "version": "10.15.0", "source": "GitHub Actions setup-pnpm"},
@@ -14,6 +15,7 @@
     "pnpm-licenses": {"command": "pnpm licenses list --json", "version": "locked-by-pnpm", "source": "pnpm-lock.yaml"},
     "pytest": {"command": "uv run pytest", "version": ">=8.4,<9", "source": "pyproject.toml"},
     "ruff": {"command": "uv run ruff", "version": ">=0.12,<1", "source": "pyproject.toml"},
+    "security-gate": {"command": "uv run python scripts/security_gate.py --policy security/policy-v1.yaml --schema security/policy-v1.schema.json --findings var/security/findings.json --flows var/security/observed-flows.json --candidate-binding dist/release-candidate/security/evidence/candidate-binding.json", "version": "source-bound", "source": "git commit"},
     "semgrep": {"command": "uv run semgrep scan --config auto --error", "version": "external-pinned-with-sha256", "source": "release ceremony environment"},
     "uv": {"command": "uv", "version": "0.8.13", "source": "GitHub Actions setup-uv"},
     "verify-private-data": {"command": "uv run python scripts/verify_private_data.py . dist var", "version": "source-bound", "source": "git commit"}

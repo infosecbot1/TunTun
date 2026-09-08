@@ -3531,8 +3531,7 @@
           "type": "string"
         },
         "finding_id": {
-          "maxLength": 128,
-          "minLength": 1,
+          "pattern": "^[A-Za-z][A-Za-z0-9_.:-]{0,127}$",
           "title": "Finding Id",
           "type": "string"
         },
@@ -3566,6 +3565,16 @@
           "title": "Candidate Commit",
           "type": "string"
         },
+        "security_policy_version": {
+          "pattern": "^[0-9]+[.][0-9]+$",
+          "title": "Security Policy Version",
+          "type": "string"
+        },
+        "suppression_issued_at": {
+          "format": "date-time",
+          "title": "Suppression Issued At",
+          "type": "string"
+        },
         "suppression_expires_at": {
           "format": "date-time",
           "title": "Suppression Expires At",
@@ -3588,6 +3597,8 @@
         "finding_severity",
         "candidate_version",
         "candidate_commit",
+        "security_policy_version",
+        "suppression_issued_at",
         "suppression_expires_at"
       ],
       "title": "SecurityFindingActionDraft",
@@ -6535,8 +6546,7 @@
               "type": "string"
             },
             "finding_id": {
-              "maxLength": 128,
-              "minLength": 1,
+              "pattern": "^[A-Za-z][A-Za-z0-9_.:-]{0,127}$",
               "title": "Finding Id",
               "type": "string"
             },
@@ -6570,6 +6580,16 @@
               "title": "Candidate Commit",
               "type": "string"
             },
+            "security_policy_version": {
+              "pattern": "^[0-9]+[.][0-9]+$",
+              "title": "Security Policy Version",
+              "type": "string"
+            },
+            "suppression_issued_at": {
+              "format": "date-time",
+              "title": "Suppression Issued At",
+              "type": "string"
+            },
             "suppression_expires_at": {
               "format": "date-time",
               "title": "Suppression Expires At",
@@ -6592,6 +6612,8 @@
             "finding_severity",
             "candidate_version",
             "candidate_commit",
+            "security_policy_version",
+            "suppression_issued_at",
             "suppression_expires_at"
           ],
           "title": "SecurityFindingActionDraft",
@@ -7810,13 +7832,13 @@
               "type": "string"
             },
             "input_tokens": {
-              "maximum": 10000000,
+              "maximum": 1000000,
               "minimum": 0,
               "title": "Input Tokens",
               "type": "integer"
             },
             "output_tokens": {
-              "maximum": 10000000,
+              "maximum": 1000000,
               "minimum": 0,
               "title": "Output Tokens",
               "type": "integer"
@@ -7839,7 +7861,7 @@
               "type": "string"
             },
             "audio_millis": {
-              "maximum": 3600000,
+              "maximum": 90000,
               "minimum": 0,
               "title": "Audio Millis",
               "type": "integer"
@@ -7883,13 +7905,13 @@
               "type": "string"
             },
             "input_tokens": {
-              "maximum": 10000000,
+              "maximum": 1000000,
               "minimum": 0,
               "title": "Input Tokens",
               "type": "integer"
             },
             "output_tokens": {
-              "maximum": 10000000,
+              "maximum": 1000000,
               "minimum": 0,
               "title": "Output Tokens",
               "type": "integer"
@@ -8166,13 +8188,13 @@
               "type": "string"
             },
             "input_tokens": {
-              "maximum": 10000000,
+              "maximum": 1000000,
               "minimum": 0,
               "title": "Input Tokens",
               "type": "integer"
             },
             "output_tokens": {
-              "maximum": 10000000,
+              "maximum": 1000000,
               "minimum": 0,
               "title": "Output Tokens",
               "type": "integer"
@@ -8195,7 +8217,7 @@
               "type": "string"
             },
             "audio_millis": {
-              "maximum": 3600000,
+              "maximum": 90000,
               "minimum": 0,
               "title": "Audio Millis",
               "type": "integer"
@@ -8239,13 +8261,13 @@
               "type": "string"
             },
             "input_tokens": {
-              "maximum": 10000000,
+              "maximum": 1000000,
               "minimum": 0,
               "title": "Input Tokens",
               "type": "integer"
             },
             "output_tokens": {
-              "maximum": 10000000,
+              "maximum": 1000000,
               "minimum": 0,
               "title": "Output Tokens",
               "type": "integer"
@@ -8426,13 +8448,13 @@
           "type": "string"
         },
         "input_tokens": {
-          "maximum": 10000000,
+          "maximum": 1000000,
           "minimum": 0,
           "title": "Input Tokens",
           "type": "integer"
         },
         "output_tokens": {
-          "maximum": 10000000,
+          "maximum": 1000000,
           "minimum": 0,
           "title": "Output Tokens",
           "type": "integer"
@@ -8488,13 +8510,13 @@
               "type": "string"
             },
             "input_tokens": {
-              "maximum": 10000000,
+              "maximum": 1000000,
               "minimum": 0,
               "title": "Input Tokens",
               "type": "integer"
             },
             "output_tokens": {
-              "maximum": 10000000,
+              "maximum": 1000000,
               "minimum": 0,
               "title": "Output Tokens",
               "type": "integer"
@@ -8517,7 +8539,7 @@
               "type": "string"
             },
             "audio_millis": {
-              "maximum": 3600000,
+              "maximum": 90000,
               "minimum": 0,
               "title": "Audio Millis",
               "type": "integer"
@@ -8561,13 +8583,13 @@
               "type": "string"
             },
             "input_tokens": {
-              "maximum": 10000000,
+              "maximum": 1000000,
               "minimum": 0,
               "title": "Input Tokens",
               "type": "integer"
             },
             "output_tokens": {
-              "maximum": 10000000,
+              "maximum": 1000000,
               "minimum": 0,
               "title": "Output Tokens",
               "type": "integer"
@@ -8726,7 +8748,7 @@
           "type": "string"
         },
         "audio_millis": {
-          "maximum": 3600000,
+          "maximum": 90000,
           "minimum": 0,
           "title": "Audio Millis",
           "type": "integer"
@@ -8812,13 +8834,13 @@
           "type": "string"
         },
         "input_tokens": {
-          "maximum": 10000000,
+          "maximum": 1000000,
           "minimum": 0,
           "title": "Input Tokens",
           "type": "integer"
         },
         "output_tokens": {
-          "maximum": 10000000,
+          "maximum": 1000000,
           "minimum": 0,
           "title": "Output Tokens",
           "type": "integer"
@@ -16721,8 +16743,7 @@
               "type": "string"
             },
             "finding_id": {
-              "maxLength": 128,
-              "minLength": 1,
+              "pattern": "^[A-Za-z][A-Za-z0-9_.:-]{0,127}$",
               "title": "Finding Id",
               "type": "string"
             },
@@ -16756,6 +16777,16 @@
               "title": "Candidate Commit",
               "type": "string"
             },
+            "security_policy_version": {
+              "pattern": "^[0-9]+[.][0-9]+$",
+              "title": "Security Policy Version",
+              "type": "string"
+            },
+            "suppression_issued_at": {
+              "format": "date-time",
+              "title": "Suppression Issued At",
+              "type": "string"
+            },
             "suppression_expires_at": {
               "format": "date-time",
               "title": "Suppression Expires At",
@@ -16778,6 +16809,8 @@
             "finding_severity",
             "candidate_version",
             "candidate_commit",
+            "security_policy_version",
+            "suppression_issued_at",
             "suppression_expires_at"
           ],
           "title": "SecurityFindingActionDraft",

@@ -24,6 +24,7 @@ from tuntun_contracts.actions import (
     ReleaseP1R0ActionDraft,
     SecurityFindingActionDraft,
     ValidatedActionProposal,
+    security_finding_resource_id,
 )
 from tuntun_contracts.base import Commitment
 from tuntun_contracts.commitments import commit_private
@@ -885,16 +886,23 @@ def _case(action_name: str) -> _Case:
             },
         )
     if action_name == "security.finding.suppress":
+        finding_id = "finding-001"
         return _Case(
             SecurityFindingActionDraft,
-            _common(action_name, "security_finding", None)
+            _common(
+                action_name,
+                "security_finding",
+                security_finding_resource_id(finding_id),
+            )
             | {
-                "finding_id": "finding-001",
+                "finding_id": finding_id,
                 "finding_fingerprint": SHA256,
                 "finding_code": "TUNTUN-CRITICAL-001",
                 "finding_severity": "critical",
                 "candidate_version": "p1-r0",
                 "candidate_commit": COMMIT,
+                "security_policy_version": "1.0",
+                "suppression_issued_at": NOW,
                 "suppression_expires_at": SUPPRESSION_EXPIRES_AT,
             },
             {
@@ -904,7 +912,9 @@ def _case(action_name: str) -> _Case:
                 "finding_fingerprint": SHA256,
                 "finding_id": "finding-001",
                 "finding_severity": "critical",
+                "security_policy_version": "1.0",
                 "suppression_expires_at": "2026-10-05T08:00:00Z",
+                "suppression_issued_at": NOW.isoformat().replace("+00:00", "Z"),
             },
         )
     raise AssertionError(f"unhandled external service action: {action_name}")

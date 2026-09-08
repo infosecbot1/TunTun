@@ -152,6 +152,7 @@
         "cyclonedx-py": {"$ref": "#/$defs/tool"},
         "gitleaks": {"$ref": "#/$defs/tool"},
         "mypy": {"$ref": "#/$defs/tool"},
+        "openapi-client-drift": {"$ref": "#/$defs/tool"},
         "pip-audit": {"$ref": "#/$defs/tool"},
         "pip-licenses": {"$ref": "#/$defs/tool"},
         "pnpm": {"$ref": "#/$defs/tool"},
@@ -159,11 +160,12 @@
         "pnpm-licenses": {"$ref": "#/$defs/tool"},
         "pytest": {"$ref": "#/$defs/tool"},
         "ruff": {"$ref": "#/$defs/tool"},
+        "security-gate": {"$ref": "#/$defs/tool"},
         "semgrep": {"$ref": "#/$defs/tool"},
         "uv": {"$ref": "#/$defs/tool"},
         "verify-private-data": {"$ref": "#/$defs/tool"}
       },
-      "required": ["bandit", "check-model-manifest", "cyclonedx-npm", "cyclonedx-py", "gitleaks", "mypy", "pip-audit", "pip-licenses", "pnpm", "pnpm-audit", "pnpm-licenses", "pytest", "ruff", "semgrep", "uv", "verify-private-data"],
+      "required": ["bandit", "check-model-manifest", "cyclonedx-npm", "cyclonedx-py", "gitleaks", "mypy", "openapi-client-drift", "pip-audit", "pip-licenses", "pnpm", "pnpm-audit", "pnpm-licenses", "pytest", "ruff", "security-gate", "semgrep", "uv", "verify-private-data"],
       "type": "object"
     }
   },

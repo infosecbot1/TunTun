@@ -185,24 +185,14 @@ EXPECTED_RELEASE_PREFLIGHT_SEMANTIC_MODEL_NAMES = frozenset(
     }
 )
 EXPECTED_PRIVACY_HEADINGS = (
+    "## Release rule",
     "## Assets",
     "## Actors",
     "## Trust boundaries",
     "## Foundation mitigations",
     "## Out of scope",
 )
-EXPECTED_INVENTORY_ROWS = {
-    "Configuration",
-    "Secrets",
-    "Event receipts",
-    "Audit receipts",
-    "Provider price and budget metadata",
-    "Model metadata",
-    "Synthetic contract fixtures",
-    "Raw audio",
-    "Conversation transcripts",
-    "Camera frames",
-}
+EXPECTED_FLOW_IDS = {f"DF-{ordinal:02d}" for ordinal in range(1, 13)}
 
 
 def _mapping(value: object) -> dict[str, object]:
@@ -827,25 +817,26 @@ def test_privacy_documents_have_the_exact_required_structure_and_closed_rows() -
 
     inventory = (ROOT / "docs/privacy/data-flow-inventory.md").read_text(encoding="utf-8")
     table_lines = [line for line in inventory.splitlines() if line.startswith("|")]
-    assert len(table_lines) == 12
+    assert len(table_lines) == 14
     assert table_lines[0] == (
-        "| Data class | Source | Purpose | Processor | Durable location | Egress | "
-        "Retention/deletion | Key |"
+        "| Flow ID | Source | Consent/purpose | Processor | Location | Egress | Retention | "
+        "Deletion/backups | Encryption/key custody | Access | Audit | Residual risk |"
     )
-    assert table_lines[1] == "| --- | --- | --- | --- | --- | --- | --- | --- |"
+    assert table_lines[1] == (
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+    )
     rows = {
         columns[0]: columns
         for line in table_lines[2:]
-        if len(columns := [item.strip() for item in line.strip("|").split("|")]) == 8
+        if len(columns := [item.strip() for item in line.strip("|").split("|")]) == 12
     }
-    assert len(rows) == 10
-    assert set(rows) == EXPECTED_INVENTORY_ROWS
-    for name in ("Raw audio", "Conversation transcripts", "Camera frames"):
-        columns = rows[name]
-        assert columns[3] == "not processed by foundation"
-        assert columns[4] == "none"
-        assert columns[5] == "none"
-        assert columns[6] == "not retained"
+    assert len(rows) == 12
+    assert set(rows) == EXPECTED_FLOW_IDS
+    assert rows["DF-04"][1] == "Reachy microphone"
+    assert "not durably retained" in rows["DF-04"][6]
+    assert "not verbatim prompt/output" in rows["DF-05"][6]
+    assert rows["DF-08"][5] == "None; Aliyun/Qwen endpoint is not allowlisted"
+    assert "Synthetic contract fixtures" in rows["DF-12"][1]
 
 
 def test_fixture_generator_direct_and_package_check_modes_match() -> None:

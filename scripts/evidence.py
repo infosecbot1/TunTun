@@ -22,7 +22,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
 from tuntun_contracts.base import ContractParseError, parse_bounded_json_value
-from tuntun_core.adapters.keychain.provider import (  # type: ignore[import-untyped]
+from tuntun_core.adapters.keychain.provider import (
     SecretProvider,
     validate_secret_identifier,
     validate_secret_value,
@@ -505,7 +505,7 @@ def _validated_key_spec(spec: ReleaseEvidenceKeySpec) -> ReleaseEvidenceKeySpec:
 
 def _load_seed(provider: SecretProvider, spec: ReleaseEvidenceKeySpec) -> bytes:
     try:
-        seed = cast(bytes, validate_secret_value(provider.get(spec.service, spec.account)))
+        seed = validate_secret_value(provider.get(spec.service, spec.account))
     except Exception as error:
         raise RuntimeError("missing release evidence signing key") from error
     if len(seed) != 32:
@@ -672,7 +672,7 @@ def macos_keychain_evidence_signer(
     account: str,
     clock: Clock,
 ) -> KeychainEvidenceSigner:
-    from tuntun_core.adapters.keychain.macos import (  # type: ignore[import-untyped]
+    from tuntun_core.adapters.keychain.macos import (
         MacOSKeychainSecretProvider,
     )
 

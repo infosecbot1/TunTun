@@ -1,0 +1,48 @@
+schema_version: tuntun.security-policy.v1
+policy_version: "1.0"
+action_policy_version: phase1-v1
+block_severities:
+  - critical
+  - high
+block_codes:
+  - secret
+  - real_family_fixture
+  - raw_media
+  - verbatim_transcript
+  - unauthorized_egress
+  - invalid_audit_chain
+  - plaintext_fallback
+  - failed_isolation
+  - failed_authentication
+  - failed_child_safety
+  - failed_privacy_or_stop
+  - unsafe_motion
+  - incompatible_license
+suppression:
+  action_name: security.finding.suppress
+  owner_passkey_required: true
+  maximum_days: 30
+required_boundaries:
+  - reachy_hardware_daemon_edge
+  - lan_pairing_ssh
+  - mac_account_keychain_filesystem_process
+  - browser_admin_session
+  - sqlcipher_backup
+  - model_weights
+  - openai
+  - qwen_disabled
+  - prompts_model_outputs
+  - source_supply_chain_ci
+documented_flow_ids:
+  - DF-01
+  - DF-02
+  - DF-03
+  - DF-04
+  - DF-05
+  - DF-06
+  - DF-07
+  - DF-08
+  - DF-09
+  - DF-10
+  - DF-11
+  - DF-12

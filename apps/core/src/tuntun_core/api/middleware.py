@@ -12,7 +12,9 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 OwnerAccessMode = Literal["loopback", "lan_https"]
 
 _MAX_JSON_BODY_BYTES: Final = 1024 * 1024
+_MAX_ERROR_RESPONSE_BYTES: Final = 64 * 1024
 _MAX_REQUEST_MESSAGES: Final = 1024
+_JSON_MEDIA_TYPE: Final = b"application/json"
 _SAFE_METHODS: Final = frozenset({"GET"})
 _ALLOWED_METHODS: Final = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE"})
 _FORBIDDEN_PROXY_HEADERS: Final = frozenset({b"forwarded", b"x-real-ip"})
@@ -223,6 +225,17 @@ class OwnerApiSecurityMiddleware:
         if method not in _SAFE_METHODS and not origins:
             await _send_json_error(send, status=403, body=b'{"status":"forbidden"}')
             return
+        content_types = _header_values(headers, b"content-type")
+        requires_json_media_type = method not in _SAFE_METHODS
+        if requires_json_media_type and (
+            len(content_types) > 1 or (content_types and content_types[0] != _JSON_MEDIA_TYPE)
+        ):
+            await _send_json_error(
+                send,
+                status=415,
+                body=b'{"status":"unsupported_media_type"}',
+            )
+            return
 
         declared_length = _content_length(headers)
         if declared_length is None:
@@ -237,6 +250,18 @@ class OwnerApiSecurityMiddleware:
         if declared_length.value > self._config.max_body_bytes:
             await _send_json_error(send, status=413, body=b'{"status":"too_large"}')
             return
+        if (
+            requires_json_media_type
+            and not content_types
+            and declared_length.present
+            and declared_length.value > 0
+        ):
+            await _send_json_error(
+                send,
+                status=415,
+                body=b'{"status":"unsupported_media_type"}',
+            )
+            return
         buffered = await _read_bounded_request(receive, self._config.max_body_bytes)
         if buffered is _BodyReadStatus.DISCONNECTED:
             return
@@ -248,6 +273,13 @@ class OwnerApiSecurityMiddleware:
             return
         if declared_length.present and buffered.body_bytes != declared_length.value:
             await _send_json_error(send, status=400, body=b'{"status":"invalid_transport"}')
+            return
+        if requires_json_media_type and not content_types and buffered.body_bytes > 0:
+            await _send_json_error(
+                send,
+                status=415,
+                body=b'{"status":"unsupported_media_type"}',
+            )
             return
 
         replay_receive = _replay_receive(buffered.messages, receive)
@@ -303,6 +335,17 @@ class OwnerApiSecurityMiddleware:
                     )
                     return
                 protected_headers, response_declared_length = protected_response
+                if status >= 400 and (
+                    not response_declared_length.present
+                    or response_declared_length.value > _MAX_ERROR_RESPONSE_BYTES
+                ):
+                    response_rejected = True
+                    await _send_json_error(
+                        send,
+                        status=500,
+                        body=b'{"status":"unsafe_response"}',
+                    )
+                    return
                 response_started = True
                 await send(
                     {
