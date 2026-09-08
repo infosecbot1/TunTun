@@ -360,6 +360,15 @@ class AllowingSttActivationGate:
         return "cloud_request_response_bound_exact"
 
 
+class AllowingTtsActivationGate:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def require_family_voice(self) -> str:
+        self.calls += 1
+        return "cloud_request_bound_exact"
+
+
 class SttAccountingCase:
     def __init__(
         self,
@@ -546,6 +555,7 @@ class TtsAccountingCase:
         binary_chunks: tuple[bytes, ...],
         response_headers: dict[str, str] | None = None,
         source_format: AudioFormat = OPENAI_TTS_SOURCE_FORMAT,
+        activation_gate: Any | None = None,
     ) -> None:
         body = canonical_mapping_bytes(
             {
@@ -577,12 +587,14 @@ class TtsAccountingCase:
         )
         self.gateway = RecordingStreamGateway()
         self.client = FakeSpeechClient(FakeSpeechRaw(binary_chunks, response_headers))
+        self.activation_gate = activation_gate or AllowingTtsActivationGate()
         self.adapter = OpenAITTS(
             self.client,
             self.gateway,
             ROOT,
             FixedClock(),
             source_format=source_format,
+            activation_gate=self.activation_gate,
         )
         self.events: list[str] = []
 
@@ -614,6 +626,7 @@ def tts_accounting_case():
         binary_chunks: tuple[bytes, ...] = (b"pcm-1", b"pcm-2"),
         response_headers: dict[str, str] | None = None,
         source_format: AudioFormat = OPENAI_TTS_SOURCE_FORMAT,
+        activation_gate: Any | None = None,
         **_ignored,
     ) -> TtsAccountingCase:
         return TtsAccountingCase(
@@ -622,6 +635,7 @@ def tts_accounting_case():
             binary_chunks=binary_chunks,
             response_headers=response_headers,
             source_format=source_format,
+            activation_gate=activation_gate,
         )
 
     return create

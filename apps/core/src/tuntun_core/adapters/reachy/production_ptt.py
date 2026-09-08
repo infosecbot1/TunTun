@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from typing import Protocol, runtime_checkable
 from uuid import UUID, uuid4, uuid5
 
 from tuntun_contracts.poc.framing import PttInputMode, PttSessionOutcome
@@ -17,6 +19,11 @@ from tuntun_core.adapters.reachy.commissioning import (
 )
 from tuntun_core.adapters.reachy.ssh_forced import ProcessFactory, SshBridgeError
 from tuntun_core.adapters.reachy.ssh_ptt import SshPttBridge, SshPttBridgeError
+from tuntun_core.services.poc.ports import (
+    MonotonicClock,
+    ProviderCancellationPort,
+    VoiceTurnPort,
+)
 from tuntun_core.services.poc.session_supervisor import CorePttSessionSupervisor
 
 _RUN_OPERATION_NAMESPACE = UUID("b949d21b-e00e-5197-bb3f-2d0ca30a5b7c")
@@ -40,6 +47,38 @@ class ReachyTalkReadiness:
             type(self.input_mode) is PttInputMode
         ):
             raise ValueError("invalid Reachy talk readiness")
+
+
+@dataclass(frozen=True, repr=False, slots=True)
+class ReachyLiveVoiceTurn:
+    """One turn-scoped live pipeline and the transport cleanup that owns it."""
+
+    pipeline: VoiceTurnPort
+    provider_cancellation: ProviderCancellationPort
+    finalizer: Callable[[PttSessionOutcome | None], Awaitable[None]]
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.pipeline, VoiceTurnPort)
+            or not isinstance(self.provider_cancellation, ProviderCancellationPort)
+            or not callable(self.finalizer)
+        ):
+            raise ValueError("invalid Reachy live voice turn")
+
+    async def finalize(self, outcome: PttSessionOutcome | None) -> None:
+        if outcome is not None and type(outcome) is not PttSessionOutcome:
+            raise ValueError("invalid Reachy live voice outcome")
+        await self.finalizer(outcome)
+
+
+@runtime_checkable
+class ReachyLiveVoiceTurnFactory(Protocol):
+    async def open(
+        self,
+        *,
+        turn_id: UUID,
+        clock: MonotonicClock,
+    ) -> ReachyLiveVoiceTurn: ...
 
 
 class _SystemMonotonicClock:
@@ -82,7 +121,23 @@ class ReachyA05TalkRuntime:
         )
 
     async def run_fake_turn(self) -> PttSessionOutcome:
+        return await self._run_turn(live_factory=None)
+
+    async def run_live_cloud_turn(
+        self,
+        factory: ReachyLiveVoiceTurnFactory,
+    ) -> PttSessionOutcome:
+        if not isinstance(factory, ReachyLiveVoiceTurnFactory):
+            raise ReachyTalkError
+        return await self._run_turn(live_factory=factory)
+
+    async def _run_turn(
+        self,
+        *,
+        live_factory: ReachyLiveVoiceTurnFactory | None,
+    ) -> PttSessionOutcome:
         bridge: SshPttBridge | None = None
+        live_voice: ReachyLiveVoiceTurn | None = None
         outcome: PttSessionOutcome | None = None
         failure: BaseException | None = None
         try:
@@ -107,10 +162,25 @@ class ReachyA05TalkRuntime:
                 process_factory=self._process_factory,
             )
             clock = _SystemMonotonicClock()
-            pipeline, provider_cancellation = fake_voice_pipeline(
-                FakeVoiceScript(),
-                clock=clock,
-            )
+            pipeline: VoiceTurnPort
+            provider_cancellation: ProviderCancellationPort
+            if live_factory is None:
+                fake_pipeline, fake_cancellation = fake_voice_pipeline(
+                    FakeVoiceScript(),
+                    clock=clock,
+                )
+                pipeline = fake_pipeline
+                provider_cancellation = fake_cancellation
+            else:
+                candidate = await live_factory.open(turn_id=turn_id, clock=clock)
+                if (
+                    type(candidate) is not ReachyLiveVoiceTurn
+                    or candidate.pipeline.clock is not clock
+                ):
+                    raise ReachyTalkError
+                live_voice = candidate
+                pipeline = live_voice.pipeline
+                provider_cancellation = live_voice.provider_cancellation
             input_port = (
                 TerminalPttInput()
                 if deployment.ptt_input_mode is PttInputMode.CORE_TERMINAL_TOGGLE
@@ -143,6 +213,24 @@ class ReachyA05TalkRuntime:
         except BaseException as error:
             failure = error
         finally:
+            if live_voice is not None:
+                try:
+                    await live_voice.finalize(outcome if failure is None else None)
+                except asyncio.CancelledError as error:
+                    if failure is None:
+                        failure = error
+                    else:
+                        failure.add_note("additional live provider cleanup cancellation")
+                except (OSError, PermissionError, RuntimeError, TypeError, ValueError):
+                    if failure is None:
+                        failure = ReachyTalkError()
+                    else:
+                        failure.add_note("additional live provider cleanup failure")
+                except BaseException as error:
+                    if failure is None:
+                        failure = error
+                    else:
+                        failure.add_note("additional live provider cleanup failure")
             if bridge is not None:
                 try:
                     await bridge.close()
@@ -179,4 +267,10 @@ def _run_operation_id(
     )
 
 
-__all__ = ["ReachyA05TalkRuntime", "ReachyTalkError", "ReachyTalkReadiness"]
+__all__ = [
+    "ReachyA05TalkRuntime",
+    "ReachyLiveVoiceTurn",
+    "ReachyLiveVoiceTurnFactory",
+    "ReachyTalkError",
+    "ReachyTalkReadiness",
+]

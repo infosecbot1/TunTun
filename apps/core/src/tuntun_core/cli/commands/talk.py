@@ -3,17 +3,25 @@ from __future__ import annotations
 import asyncio
 import os
 import stat
+import sys
+import wave
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
 from typing import Annotated, Any
 
 import typer
 from tuntun_contracts.poc.framing import PttInputMode, PttSessionOutcome
+from tuntun_core.adapters.openai.poc_voice import (
+    LiveCloudSimulatedTurnError,
+    run_live_cloud_simulated_turn,
+)
 from tuntun_core.adapters.poc.fake_voice import FakeVoiceScript, run_fake_simulated_turn
 from tuntun_core.adapters.reachy.production_ptt import (
     ReachyA05TalkRuntime,
+    ReachyLiveVoiceTurnFactory,
     ReachyTalkError,
     ReachyTalkReadiness,
 )
@@ -27,7 +35,10 @@ from tuntun_core.workflows.conversation import (
 
 _MAX_SYNTHETIC_WAV_BYTES = 8_388_608
 _HARDWARE_OPT_IN_ENV = "TUNTUN_ALLOW_REACHY_HARDWARE"
+_LIVE_CLOUD_OPT_IN_ENV = "TUNTUN_ALLOW_LIVE_CLOUD"
 _PHYSICAL_SUPERVISION_REQUIRED = "reachy-a05-physical-supervision-required"
+_LIVE_CLOUD_APPROVAL_REQUIRED = "live-cloud-owner-approval-required"
+_LIVE_CLOUD_WAV_REQUIRED = "live-cloud-simulated-wav-required"
 _READ_FLAGS = os.O_RDONLY | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
 _MODE_MATRIX: dict[tuple[str, str], dict[str, Any]] = {
@@ -127,6 +138,29 @@ def read_synthetic_wav(path: Path) -> bytes:
             buffer.clear()
         finally:
             _close_descriptors(fd, parent_fd, primary)
+
+
+def read_synthetic_pcm16_wav(path: Path) -> bytes:
+    raw = read_synthetic_wav(path)
+    try:
+        with wave.open(BytesIO(raw), "rb") as reader:
+            frames = reader.getnframes()
+            if (
+                reader.getnchannels() != 1
+                or reader.getsampwidth() != 2
+                or reader.getframerate() != 16_000
+                or reader.getcomptype() != "NONE"
+                or not 1 <= frames <= 16_000 * 90
+            ):
+                raise ValueError("synthetic WAV format unsupported")
+            pcm = reader.readframes(frames)
+            if reader.readframes(1):
+                raise ValueError("synthetic WAV format unsupported")
+    except (EOFError, OSError, wave.Error, ValueError):
+        raise ValueError("synthetic WAV format unsupported") from None
+    if len(pcm) != frames * 2 or not 2 <= len(pcm) <= _MAX_SYNTHETIC_WAV_BYTES:
+        raise ValueError("synthetic WAV format unsupported")
+    return pcm
 
 
 def _open_parent_directory(path: Path) -> tuple[int, str]:
@@ -233,6 +267,12 @@ def exact_mode_matrix(
     live_cloud_gate_available: bool = False,
 ) -> dict[tuple[str, str], dict[str, Any]]:
     matrix = {key: dict(value) for key, value in _MODE_MATRIX.items()}
+    if live_cloud_gate_available:
+        matrix[("live-cloud", "simulated")] = {
+            "available": True,
+            "input_mode": PttInputMode.CORE_TERMINAL_TOGGLE.value,
+            "status": "live_cloud_gate_active",
+        }
     if reachy_deployment_active:
         if type(reachy_input_mode) is not PttInputMode:
             raise TalkModeError
@@ -311,13 +351,22 @@ def talk(
 ) -> None:
     """Run the Phase 1 synthetic WAV or Task 5 fake simulated talk flow."""
 
-    if wav is not None:
+    if wav is not None and (mode, transport) == ("fake", "simulated"):
         data = read_synthetic_wav(wav)
         typer.echo(f"loaded synthetic WAV: {len(data)} bytes")
         return
-    if (mode, transport) not in _MODE_MATRIX or mode != "fake":
+    if (mode, transport) not in _MODE_MATRIX:
         _unsupported_talk_mode()
-    if transport == "simulated":
+    live_gate_available = False
+    if mode == "live-cloud":
+        try:
+            live_gate_available = live_cloud_talk_gate_available()
+        except (OSError, PermissionError, RuntimeError, TypeError, ValueError):
+            live_gate_available = False
+        if live_gate_available is not True:
+            _unsupported_talk_mode()
+        _require_live_cloud_opt_in()
+    if (mode, transport) == ("fake", "simulated"):
         try:
             validate_talk_mode(mode, transport)
         except TalkModeError:
@@ -325,9 +374,41 @@ def talk(
         outcomes = [
             asyncio.run(run_fake_simulated_turn(FakeVoiceScript())) for _index in range(turns)
         ]
+    elif (mode, transport) == ("live-cloud", "simulated"):
+        try:
+            validate_talk_mode(
+                mode,
+                transport,
+                live_cloud_gate_available=live_gate_available,
+            )
+        except TalkModeError:
+            _unsupported_talk_mode()
+        if wav is None:
+            typer.echo(_LIVE_CLOUD_WAV_REQUIRED, err=True)
+            raise typer.Exit(code=65)
+        try:
+            capture_pcm = read_synthetic_pcm16_wav(wav)
+            live_factory = _build_live_cloud_turn_factory()
+            outcomes = asyncio.run(
+                _run_live_cloud_simulated_turns(
+                    live_factory,
+                    capture_pcm=capture_pcm,
+                    turns=turns,
+                )
+            )
+        except (
+            LiveCloudSimulatedTurnError,
+            OSError,
+            PermissionError,
+            RuntimeError,
+            TypeError,
+            ValueError,
+        ):
+            typer.echo("live-cloud-talk-rejected", err=True)
+            raise typer.Exit(code=70) from None
     elif transport == "ssh":
         _require_reachy_hardware_opt_in()
-        runtime = _build_reachy_talk_runtime()
+        runtime = _build_reachy_talk_runtime(live=mode == "live-cloud")
         try:
             readiness = runtime.readiness()
         except (OSError, PermissionError, RuntimeError, TypeError, ValueError):
@@ -342,11 +423,24 @@ def talk(
                 transport,
                 reachy_deployment_active=readiness.deployment_active,
                 reachy_input_mode=readiness.input_mode,
+                live_cloud_gate_available=live_gate_available,
             )
         except TalkModeError:
             _unsupported_talk_mode()
         try:
-            outcomes = [asyncio.run(runtime.run_fake_turn()) for _index in range(turns)]
+            if mode == "fake":
+                outcomes = [asyncio.run(runtime.run_fake_turn()) for _index in range(turns)]
+            else:
+                live_factory = _build_live_cloud_turn_factory()
+                if not callable(getattr(runtime, "run_live_cloud_turn", None)):
+                    raise ReachyTalkError
+                outcomes = asyncio.run(
+                    _run_live_cloud_reachy_turns(
+                        runtime,
+                        live_factory,
+                        turns=turns,
+                    )
+                )
         except (ReachyTalkError, OSError, PermissionError, RuntimeError, TypeError, ValueError):
             typer.echo("reachy-talk-rejected", err=True)
             raise typer.Exit(code=70) from None
@@ -378,14 +472,65 @@ def build_reachy_talk_runtime() -> ReachyA05TalkRuntime:
     return ReachyA05TalkRuntime.from_login_home()
 
 
-def _build_reachy_talk_runtime() -> ReachyA05TalkRuntime:
+async def _run_live_cloud_simulated_turns(
+    factory: ReachyLiveVoiceTurnFactory,
+    *,
+    capture_pcm: bytes,
+    turns: int,
+) -> list[PttSessionOutcome]:
+    return [
+        await run_live_cloud_simulated_turn(factory, capture_pcm=capture_pcm)
+        for _index in range(turns)
+    ]
+
+
+async def _run_live_cloud_reachy_turns(
+    runtime: ReachyA05TalkRuntime,
+    factory: ReachyLiveVoiceTurnFactory,
+    *,
+    turns: int,
+) -> list[PttSessionOutcome]:
+    return [await runtime.run_live_cloud_turn(factory) for _index in range(turns)]
+
+
+def live_cloud_talk_gate_available() -> bool:
+    """Return false until the production Checkpoint A0 evidence composer is installed."""
+
+    return False
+
+
+def confirm_live_cloud_disclosure() -> bool:
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        return False
+    return typer.confirm(
+        "Send this supervised turn to OpenAI for transcription, reasoning, and speech?",
+        default=False,
+    )
+
+
+def build_live_cloud_turn_factory() -> ReachyLiveVoiceTurnFactory:
+    raise RuntimeError("live-cloud-composition-unavailable")
+
+
+def _build_live_cloud_turn_factory() -> ReachyLiveVoiceTurnFactory:
+    try:
+        factory = build_live_cloud_turn_factory()
+    except (OSError, PermissionError, RuntimeError, TypeError, ValueError):
+        raise ReachyTalkError from None
+    if not isinstance(factory, ReachyLiveVoiceTurnFactory):
+        raise ReachyTalkError
+    return factory
+
+
+def _build_reachy_talk_runtime(*, live: bool = False) -> ReachyA05TalkRuntime:
     try:
         runtime = build_reachy_talk_runtime()
     except (OSError, PermissionError, RuntimeError, TypeError, ValueError):
         typer.echo("reachy-talk-runtime-unavailable", err=True)
         raise typer.Exit(code=70) from None
+    run_method = "run_live_cloud_turn" if live else "run_fake_turn"
     if not callable(getattr(runtime, "readiness", None)) or not callable(
-        getattr(runtime, "run_fake_turn", None)
+        getattr(runtime, run_method, None)
     ):
         typer.echo("reachy-talk-runtime-unavailable", err=True)
         raise typer.Exit(code=70)
@@ -395,6 +540,15 @@ def _build_reachy_talk_runtime() -> ReachyA05TalkRuntime:
 def _require_reachy_hardware_opt_in() -> None:
     if os.environ.get(_HARDWARE_OPT_IN_ENV) != "1":
         typer.echo(_PHYSICAL_SUPERVISION_REQUIRED, err=True)
+        raise typer.Exit(code=70)
+
+
+def _require_live_cloud_opt_in() -> None:
+    if (
+        os.environ.get(_LIVE_CLOUD_OPT_IN_ENV) != "1"
+        or confirm_live_cloud_disclosure() is not True
+    ):
+        typer.echo(_LIVE_CLOUD_APPROVAL_REQUIRED, err=True)
         raise typer.Exit(code=70)
 
 

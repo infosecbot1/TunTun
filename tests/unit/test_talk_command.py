@@ -1,14 +1,20 @@
 from __future__ import annotations
 
 import inspect
+import io
 import os
 import traceback as traceback_module
+import wave
 from contextlib import suppress
 from pathlib import Path
 
 import pytest
 import tuntun_core.cli.commands.talk as talk_module
-from tuntun_core.cli.commands.talk import read_synthetic_wav, run_synthetic_turn
+from tuntun_core.cli.commands.talk import (
+    read_synthetic_pcm16_wav,
+    read_synthetic_wav,
+    run_synthetic_turn,
+)
 from tuntun_core.cli.main import app
 from typer.testing import CliRunner
 
@@ -87,6 +93,43 @@ def test_read_synthetic_wav_enforces_nonempty_turn_cap(tmp_path: Path) -> None:
         handle.write(b"x")
     with pytest.raises(ValueError, match="synthetic WAV outside turn bounds"):
         read_synthetic_wav(oversized)
+
+
+def _pcm16_wav(*, rate: int = 16_000, channels: int = 1, width: int = 2) -> bytes:
+    output = io.BytesIO()
+    with wave.open(output, "wb") as writer:
+        writer.setnchannels(channels)
+        writer.setsampwidth(width)
+        writer.setframerate(rate)
+        writer.writeframes(b"\x01\x00" * 160)
+    return output.getvalue()
+
+
+def test_read_synthetic_pcm16_wav_extracts_exact_mono_16khz_frames(tmp_path: Path) -> None:
+    wav = tmp_path / "turn.wav"
+    wav.write_bytes(_pcm16_wav())
+
+    assert read_synthetic_pcm16_wav(wav) == b"\x01\x00" * 160
+
+
+@pytest.mark.parametrize(
+    "payload",
+    (
+        b"RIFFsynthetic",
+        _pcm16_wav(rate=24_000),
+        _pcm16_wav(channels=2),
+        _pcm16_wav(width=1),
+    ),
+)
+def test_read_synthetic_pcm16_wav_rejects_unproved_format(
+    tmp_path: Path,
+    payload: bytes,
+) -> None:
+    wav = tmp_path / "turn.wav"
+    wav.write_bytes(payload)
+
+    with pytest.raises(ValueError, match="^synthetic WAV format unsupported$"):
+        read_synthetic_pcm16_wav(wav)
 
 
 @pytest.mark.parametrize(

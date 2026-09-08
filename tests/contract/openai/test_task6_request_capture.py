@@ -272,6 +272,7 @@ def test_tts_request_requires_source_format_proof_before_network(
             b"o" * 32,
             object(),
             source_format=tts_module.OPENAI_TTS_SOURCE_FORMAT,
+            activation_gate=SimpleNamespace(require_family_voice=lambda: None),
         )
 
     assert observed == [tts_module.OPENAI_TTS_SOURCE_FORMAT]
@@ -300,7 +301,37 @@ def test_openai_tts_rejects_pcm_format_drift_at_construction_before_network() ->
             b"o" * 32,
             object(),
             source_format=drift,
+            activation_gate=SimpleNamespace(require_family_voice=lambda: None),
         )
+
+
+def test_openai_tts_requires_explicit_cloud_activation_gate() -> None:
+    with pytest.raises(TypeError, match="openai_tts_activation_gate_required"):
+        tts_module.OpenAITTS(
+            object(),
+            object(),
+            b"o" * 32,
+            object(),
+            source_format=tts_module.OPENAI_TTS_SOURCE_FORMAT,
+            activation_gate=object(),
+        )
+
+
+@pytest.mark.asyncio
+async def test_openai_tts_rejects_offline_fallback_before_network(
+    tts_accounting_case: Any,
+) -> None:
+    class OfflineFallbackGate:
+        async def require_family_voice(self) -> str:
+            return "offline_macos_say"
+
+    case = await tts_accounting_case(activation_gate=OfflineFallbackGate())
+
+    with pytest.raises(PermissionError, match="^openai_tts_activation_required$"):
+        await __collect(case.adapter.synthesize(case.request))
+
+    assert case.gateway.route is None
+    assert case.sent_body == {}
 
 
 @pytest.mark.parametrize(

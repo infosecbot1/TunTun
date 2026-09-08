@@ -91,6 +91,57 @@ def test_task7_fake_ssh_requires_active_deployment_before_ssh_effect() -> None:
     assert effects == ["ssh"]
 
 
+def test_task6_live_cloud_simulated_requires_only_live_gate() -> None:
+    effects: list[str] = []
+
+    selection = validate_talk_mode(
+        "live-cloud",
+        "simulated",
+        live_cloud_gate_available=True,
+        before_keychain=lambda: effects.append("keychain"),
+        before_budget=lambda: effects.append("budget"),
+        before_network=lambda: effects.append("network"),
+        before_audio=lambda: effects.append("audio"),
+        before_ssh=lambda: effects.append("ssh"),
+    )
+
+    assert selection.input_mode is PttInputMode.CORE_TERMINAL_TOGGLE
+    assert selection.status == "live_cloud_gate_active"
+    assert effects == ["keychain", "budget", "network", "audio"]
+
+
+def test_task7_live_cloud_ssh_requires_live_gate_and_active_deployment() -> None:
+    effects: list[str] = []
+
+    with pytest.raises(TalkModeError, match="^unsupported-talk-mode$"):
+        validate_talk_mode(
+            "live-cloud",
+            "ssh",
+            reachy_deployment_active=True,
+            reachy_input_mode=PttInputMode.REACHY_LOCAL,
+            before_keychain=lambda: effects.append("keychain"),
+            before_ssh=lambda: effects.append("ssh"),
+        )
+
+    assert effects == []
+
+    selection = validate_talk_mode(
+        "live-cloud",
+        "ssh",
+        reachy_deployment_active=True,
+        reachy_input_mode=PttInputMode.REACHY_LOCAL,
+        live_cloud_gate_available=True,
+        before_keychain=lambda: effects.append("keychain"),
+        before_budget=lambda: effects.append("budget"),
+        before_network=lambda: effects.append("network"),
+        before_ssh=lambda: effects.append("ssh"),
+    )
+
+    assert selection.input_mode is PttInputMode.REACHY_LOCAL
+    assert selection.status == "reachy_a05_deployment_and_live_cloud_gate_active"
+    assert effects == ["keychain", "budget", "network", "ssh"]
+
+
 def test_task5_core_fake_path_does_not_import_edge_testing_storage_or_hardware_sdks() -> None:
     forbidden_roots = {
         "tuntun_edge",

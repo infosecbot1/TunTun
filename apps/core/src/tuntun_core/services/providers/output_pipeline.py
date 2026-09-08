@@ -4,7 +4,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal, Protocol, cast
-from unicodedata import normalize
+from unicodedata import category, name, normalize
 from uuid import UUID
 
 from tuntun_contracts.base import Commitment, Sensitivity, parse_contract_json
@@ -195,6 +195,85 @@ class AssistantProposalHandlerPort(Protocol):
         output: ValidatedAssistantOutput,
         context: OutputContext,
     ) -> object: ...
+
+
+class BoundedSentenceSegmenter:
+    """Split bilingual assistant text without truncating or breaking Unicode clusters."""
+
+    _TERMINATORS = frozenset({".", "!", "?", "।"})
+
+    def sentences(
+        self,
+        text: str,
+        *,
+        max_chars: int,
+        max_segments: int,
+    ) -> tuple[str, ...]:
+        if (
+            type(text) is not str
+            or text != normalize("NFC", text)
+            or not text.strip()
+            or type(max_chars) is not int
+            or not 1 <= max_chars <= 4_096
+            or type(max_segments) is not int
+            or not 1 <= max_segments <= 256
+        ):
+            raise ValueError("assistant output text invalid")
+        remaining = text.strip()
+        segments: list[str] = []
+        while remaining:
+            if len(segments) >= max_segments:
+                raise ValueError("assistant output segment limit")
+            if len(remaining) <= max_chars:
+                segment = remaining
+                remaining = ""
+            else:
+                boundary = self._preferred_boundary(remaining, max_chars)
+                if boundary <= 0:
+                    raise ValueError("assistant output segment boundary")
+                segment = remaining[:boundary].strip()
+                remaining = remaining[boundary:].strip()
+            if not segment or len(segment) > max_chars:
+                raise ValueError("assistant output segment boundary")
+            segments.append(segment)
+        return tuple(segments)
+
+    @classmethod
+    def _preferred_boundary(cls, text: str, maximum: int) -> int:
+        sentence_boundary = 0
+        for index, character in enumerate(text[:maximum], start=1):
+            if character in cls._TERMINATORS and (
+                index == len(text) or text[index].isspace()
+            ):
+                sentence_boundary = index
+        if sentence_boundary:
+            return sentence_boundary
+        whitespace_boundary = max(
+            (index for index in range(1, maximum + 1) if text[index - 1].isspace()),
+            default=0,
+        )
+        if whitespace_boundary:
+            return whitespace_boundary
+        boundary = maximum
+        while boundary > 0 and not cls._unicode_boundary_is_safe(text, boundary):
+            boundary -= 1
+        return boundary
+
+    @staticmethod
+    def _unicode_boundary_is_safe(text: str, boundary: int) -> bool:
+        if boundary <= 0 or boundary >= len(text):
+            return boundary == len(text)
+        previous = text[boundary - 1]
+        following = text[boundary]
+        previous_name = name(previous, "")
+        return not (
+            category(following).startswith("M")
+            or previous in {"\u200c", "\u200d"}
+            or following in {"\u200c", "\u200d"}
+            or "VIRAMA" in previous_name
+            or "HALANT" in previous_name
+            or "\U0001f3fb" <= following <= "\U0001f3ff"
+        )
 
 
 class OutputPipeline:

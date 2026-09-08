@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import re
@@ -62,6 +63,147 @@ def test_talk_unsupported_cell_fails_before_effectful_adapters() -> None:
     assert result.exit_code == 65
     assert result.stdout == ""
     assert result.stderr == "unsupported-talk-mode\n"
+
+
+def test_talk_live_simulated_requires_explicit_owner_approval_before_factory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    constructed = False
+
+    def build_factory() -> object:
+        nonlocal constructed
+        constructed = True
+        raise AssertionError
+
+    monkeypatch.setattr(talk_commands, "live_cloud_talk_gate_available", lambda: True)
+    monkeypatch.setattr(talk_commands, "build_live_cloud_turn_factory", build_factory)
+
+    result = CliRunner().invoke(
+        app,
+        ["talk", "--mode", "live-cloud", "--transport", "simulated"],
+    )
+
+    assert result.exit_code == 70
+    assert result.stdout == ""
+    assert result.stderr == "live-cloud-owner-approval-required\n"
+    assert constructed is False
+
+
+def test_talk_live_simulated_runs_real_factory_path_after_all_gates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[object] = []
+    loops: list[asyncio.AbstractEventLoop] = []
+
+    class Factory:
+        async def open(self, **_kwargs: object) -> object:
+            raise AssertionError
+
+    factory = Factory()
+    wav = tmp_path / "synthetic.wav"
+    wav.write_bytes(b"synthetic")
+
+    monkeypatch.setenv("TUNTUN_ALLOW_LIVE_CLOUD", "1")
+    monkeypatch.setattr(talk_commands, "live_cloud_talk_gate_available", lambda: True)
+    monkeypatch.setattr(talk_commands, "confirm_live_cloud_disclosure", lambda: True)
+    monkeypatch.setattr(
+        talk_commands,
+        "read_synthetic_pcm16_wav",
+        lambda path: calls.append(("wav", path)) or b"\x00\x00" * 160,
+    )
+    monkeypatch.setattr(
+        talk_commands,
+        "build_live_cloud_turn_factory",
+        lambda: calls.append("factory") or factory,
+    )
+
+    async def run(candidate: object, *, capture_pcm: bytes) -> PttSessionOutcome:
+        loops.append(asyncio.get_running_loop())
+        calls.append(("run", candidate, capture_pcm))
+        return PttSessionOutcome.COMPLETED
+
+    monkeypatch.setattr(talk_commands, "run_live_cloud_simulated_turn", run)
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "talk",
+            str(wav),
+            "--mode",
+            "live-cloud",
+            "--transport",
+            "simulated",
+            "--turns",
+            "2",
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert result.stdout == "turns=2\noutcome=completed\n"
+    assert result.stderr == ""
+    assert calls == [
+        ("wav", wav),
+        "factory",
+        ("run", factory, b"\x00\x00" * 160),
+        ("run", factory, b"\x00\x00" * 160),
+    ]
+    assert len(loops) == 2
+    assert loops[0] is loops[1]
+
+
+def test_talk_live_ssh_intersects_cloud_and_hardware_gates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[object] = []
+    loops: list[asyncio.AbstractEventLoop] = []
+
+    class Factory:
+        async def open(self, **_kwargs: object) -> object:
+            raise AssertionError
+
+    factory = Factory()
+
+    class Runtime:
+        def readiness(self) -> ReachyTalkReadiness:
+            calls.append("readiness")
+            return ReachyTalkReadiness(True, PttInputMode.REACHY_LOCAL)
+
+        async def run_live_cloud_turn(self, candidate: object) -> PttSessionOutcome:
+            loops.append(asyncio.get_running_loop())
+            calls.append(("run", candidate))
+            return PttSessionOutcome.COMPLETED
+
+    monkeypatch.setenv("TUNTUN_ALLOW_LIVE_CLOUD", "1")
+    monkeypatch.setenv("TUNTUN_ALLOW_REACHY_HARDWARE", "1")
+    monkeypatch.setattr(talk_commands, "live_cloud_talk_gate_available", lambda: True)
+    monkeypatch.setattr(talk_commands, "confirm_live_cloud_disclosure", lambda: True)
+    monkeypatch.setattr(talk_commands, "build_reachy_talk_runtime", Runtime)
+    monkeypatch.setattr(
+        talk_commands,
+        "build_live_cloud_turn_factory",
+        lambda: calls.append("factory") or factory,
+    )
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "talk",
+            "--mode",
+            "live-cloud",
+            "--transport",
+            "ssh",
+            "--turns",
+            "2",
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert result.stdout == "turns=2\noutcome=completed\n"
+    assert result.stderr == ""
+    assert calls == ["readiness", "factory", ("run", factory), ("run", factory)]
+    assert len(loops) == 2
+    assert loops[0] is loops[1]
 
 
 def test_talk_fake_ssh_runs_real_active_reachy_runtime(

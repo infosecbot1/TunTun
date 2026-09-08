@@ -43,14 +43,18 @@ class OpenAITTS:
         clock: Any,
         *,
         source_format: AudioFormat,
+        activation_gate: Any,
     ) -> None:
         if type(commitment_root) is not bytes or len(commitment_root) != 32:
             raise ValueError("OpenAI route commitment root must be 32 bytes")
+        if not callable(getattr(activation_gate, "require_family_voice", None)):
+            raise TypeError("openai_tts_activation_gate_required")
         self._source_format = require_openai_tts_source_format(source_format)
         self._client = client
         self._gateway = gateway
         self._root = commitment_root
         self._clock = clock
+        self._activation_gate = activation_gate
 
     async def synthesize(
         self,
@@ -64,6 +68,12 @@ class OpenAITTS:
             or request.route.model != "tts-1"
         ):
             raise PermissionError("openai_tts_route_required")
+        try:
+            activation_mode = await self._activation_gate.require_family_voice()
+        except Exception:
+            raise PermissionError("openai_tts_activation_required") from None
+        if activation_mode != "cloud_request_bound_exact":
+            raise PermissionError("openai_tts_activation_required")
         try:
             wire_request, body = build_openai_tts_wire_request(
                 text=request.text,
