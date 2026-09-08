@@ -9,7 +9,6 @@ import json
 import os
 import platform
 import re
-import shutil
 import stat
 import subprocess
 import threading
@@ -41,6 +40,7 @@ from .backup_format import (
     RecoveryKeyBundle,
     VerifiedBackup,
     _parse_header,
+    copy_current_verified_backup_snapshot,
 )
 
 _BACKUP_LABEL = re.compile(r"^backup-[A-Za-z0-9][A-Za-z0-9._-]{0,120}$", flags=re.ASCII)
@@ -922,7 +922,7 @@ class KeychainRestoreSwitcher:
                 staging_database=None,
                 imported=imported,
             )
-            staging_database = self._copy_database_to_staging(temp.database_snapshot)
+            staging_database = self._copy_database_to_staging(temp.verified)
             self._write_journal(
                 phase="database_staged",
                 temp=temp,
@@ -1091,14 +1091,17 @@ class KeychainRestoreSwitcher:
         self._delete_journal()
         _fsync_parent(self._database_path)
 
-    def _copy_database_to_staging(self, source: Path) -> Path:
+    def _copy_database_to_staging(self, verified: VerifiedBackup) -> Path:
         ensure_private_directory(self._database_path.parent)
         if self._database_path.exists():
             raise PermissionError("restore_database_exists")
         temporary = self._database_path.with_name(f".{self._database_path.name}.{uuid4().hex}.tmp")
         try:
-            shutil.copyfile(source, temporary)
-            os.chmod(temporary, 0o600)
+            copy_current_verified_backup_snapshot(
+                verified,
+                temporary,
+                invalid_code="restore_verified_snapshot_invalid",
+            )
             _fsync_file_and_parent(temporary)
             return temporary
         except BaseException:

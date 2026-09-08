@@ -698,6 +698,7 @@ def _write_webauthn_credentials(
 def _write_sqlcipher_fixture(
     path: Path,
     *,
+    proof_value: str = "restored",
     include_factor_commitments: bool = True,
     passkey_public_key: bytes | None = None,
     passkey_private_key: ec.EllipticCurvePrivateKey | None = None,
@@ -706,7 +707,7 @@ def _write_sqlcipher_fixture(
     database = open_sqlcipher(path, DB_KEY)
     try:
         database.execute("CREATE TABLE proof (kind TEXT PRIMARY KEY, value TEXT NOT NULL)")
-        database.execute("INSERT INTO proof(kind, value) VALUES ('db', 'restored')")
+        database.execute("INSERT INTO proof(kind, value) VALUES ('db', ?)", (proof_value,))
         database.execute(
             "CREATE TABLE recovery_record_root_commitments "
             "(name TEXT PRIMARY KEY, key_id TEXT NOT NULL, hmac_b64 TEXT NOT NULL)"
@@ -752,20 +753,33 @@ def _write_sqlcipher_fixture(
         database.close()
 
 
+def _read_sqlcipher_fixture_proof(path: Path) -> tuple[str, ...]:
+    database = open_sqlcipher(path, DB_KEY)
+    try:
+        rows = database.execute("SELECT value FROM proof ORDER BY value").fetchall()
+        database.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+    finally:
+        database.close()
+    return tuple(str(row[0]) for row in rows)
+
+
 def _verified_restore(path: Path, bundle: RecoveryKeyBundle) -> VerifiedBackup:
+    raw = path.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    identity = path.stat()
     return VerifiedBackup(
         manifest=BackupManifest(
             archive_id="a" * 32,
             manifest_sha256="b" * 64,
-            plaintext_sha256="c" * 64,
-            total_plaintext_bytes=path.stat().st_size,
+            plaintext_sha256=digest,
+            total_plaintext_bytes=len(raw),
             chunk_count=1,
         ),
         path=path,
-        device=path.stat().st_dev,
-        inode=path.stat().st_ino,
-        plaintext_bytes=path.stat().st_size,
-        plaintext_sha256="c" * 64,
+        device=identity.st_dev,
+        inode=identity.st_ino,
+        plaintext_bytes=len(raw),
+        plaintext_sha256=digest,
         recovery_key_bundle=bundle,
     )
 
@@ -1756,6 +1770,114 @@ async def test_restore_rollback_cleans_database_published_before_confirm_journal
     assert not provider.exists(*SECRET_IDS["database"])
     assert not provider.exists(*SECRET_IDS["audit"])
     assert not provider.exists(*SECRET_IDS["records"])
+
+
+@pytest.mark.asyncio
+async def test_keychain_restore_switcher_rejects_verified_source_replacement_before_activation(
+    tmp_path: Path,
+) -> None:
+    source_db = tmp_path / "source.sqlcipher"
+    replacement_db = tmp_path / "replacement.sqlcipher"
+    _write_sqlcipher_fixture(source_db, proof_value="restored")
+    _write_sqlcipher_fixture(replacement_db, proof_value="foreign")
+    provider = InMemorySecretProvider()
+    temp = await KeychainRecoveryStager(secret_provider=provider).decrypt_private(
+        _verified_restore(source_db, _bundle())
+    )
+    replacement_db.replace(source_db)
+    target_db = tmp_path / "fresh" / "database.sqlcipher"
+    journal = tmp_path / "fresh" / "restore-journal.json"
+    switcher = KeychainRestoreSwitcher(
+        secret_provider=provider,
+        database_path=target_db,
+        journal_path=journal,
+        local_backup_slot_key_source=lambda: b"L" * 32,
+    )
+
+    with pytest.raises(PermissionError, match="restore_verified_snapshot_invalid"):
+        await switcher.atomic_import_without_provider_or_tls(temp)
+
+    assert not target_db.exists()
+    assert not journal.exists()
+    assert _read_sqlcipher_fixture_proof(source_db) == ("foreign",)
+
+
+@pytest.mark.asyncio
+async def test_keychain_restore_switcher_rejects_verified_source_symlink_before_activation(
+    tmp_path: Path,
+) -> None:
+    source_db = tmp_path / "source.sqlcipher"
+    foreign_db = tmp_path / "foreign.sqlcipher"
+    _write_sqlcipher_fixture(source_db, proof_value="restored")
+    _write_sqlcipher_fixture(foreign_db, proof_value="foreign")
+    provider = InMemorySecretProvider()
+    temp = await KeychainRecoveryStager(secret_provider=provider).decrypt_private(
+        _verified_restore(source_db, _bundle())
+    )
+    source_db.unlink()
+    source_db.symlink_to(foreign_db)
+    target_db = tmp_path / "fresh" / "database.sqlcipher"
+    journal = tmp_path / "fresh" / "restore-journal.json"
+    switcher = KeychainRestoreSwitcher(
+        secret_provider=provider,
+        database_path=target_db,
+        journal_path=journal,
+        local_backup_slot_key_source=lambda: b"L" * 32,
+    )
+
+    with pytest.raises(PermissionError, match="restore_verified_snapshot_invalid"):
+        await switcher.atomic_import_without_provider_or_tls(temp)
+
+    assert source_db.is_symlink()
+    assert not target_db.exists()
+    assert not journal.exists()
+    assert _read_sqlcipher_fixture_proof(foreign_db) == ("foreign",)
+    assert list(target_db.parent.glob(f".{target_db.name}.*.tmp")) == []
+
+
+@pytest.mark.asyncio
+async def test_keychain_restore_switcher_rejects_verified_source_change_during_copy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source_db = tmp_path / "source.sqlcipher"
+    _write_sqlcipher_fixture(source_db, proof_value="restored")
+    original = source_db.read_bytes()
+    tampered = bytes([original[0] ^ 0xFF]) + original[1:]
+    provider = InMemorySecretProvider()
+    temp = await KeychainRecoveryStager(secret_provider=provider).decrypt_private(
+        _verified_restore(source_db, _bundle())
+    )
+    target_db = tmp_path / "fresh" / "database.sqlcipher"
+    journal = tmp_path / "fresh" / "restore-journal.json"
+    switcher = KeychainRestoreSwitcher(
+        secret_provider=provider,
+        database_path=target_db,
+        journal_path=journal,
+        local_backup_slot_key_source=lambda: b"L" * 32,
+    )
+    real_read = os.read
+    mutated = False
+
+    def mutate_source_after_first_read(descriptor: int, count: int) -> bytes:
+        nonlocal mutated
+        chunk = real_read(descriptor, count)
+        if not mutated and chunk:
+            source_db.write_bytes(tampered)
+            source_db.chmod(0o600)
+            mutated = True
+        return chunk
+
+    monkeypatch.setattr(os, "read", mutate_source_after_first_read)
+
+    with pytest.raises(PermissionError, match="restore_verified_snapshot_invalid"):
+        await switcher.atomic_import_without_provider_or_tls(temp)
+
+    assert mutated
+    assert not target_db.exists()
+    assert not journal.exists()
+    assert source_db.read_bytes() == tampered
+    assert list(target_db.parent.glob(f".{target_db.name}.*.tmp")) == []
 
 
 @pytest.mark.asyncio

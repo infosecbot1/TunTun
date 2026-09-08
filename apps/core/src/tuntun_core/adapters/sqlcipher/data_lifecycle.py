@@ -43,6 +43,7 @@ from tuntun_core.services.data_lifecycle.backup_format import (
     BackupManifest,
     BackupRecipient,
     VerifiedBackup,
+    copy_verified_backup_snapshot,
 )
 from tuntun_core.services.data_lifecycle.deletion import (
     BackupReconciliationResult,
@@ -2543,7 +2544,7 @@ class SqlBackupRestoreSwitcher:
         if type(verified) is not VerifiedBackup:
             raise TypeError("verified backup must be exact")
         await self._uow_factory.run_exclusive_sync(
-            lambda engine: self._replace_database_sync(engine, verified.path)
+            lambda engine: self._replace_database_sync(engine, verified)
         )
         return BackupRestoreReceipt(
             backup_id=backup_id,
@@ -2553,7 +2554,7 @@ class SqlBackupRestoreSwitcher:
             tls_credentials_restored=False,
         )
 
-    def _replace_database_sync(self, engine: Engine, source: Path) -> None:
+    def _replace_database_sync(self, engine: Engine, verified: VerifiedBackup) -> None:
         target = self._database_path or self._database_path_sync()
         ensure_private_directory(target.parent)
         backup = target.with_name(f".{target.name}.{uuid4().hex}.rollback")
@@ -2562,11 +2563,12 @@ class SqlBackupRestoreSwitcher:
         published_identity: _RestoreDatabaseIdentity | None = None
         cleanup_target_sidecars = True
         discard_rollback_backup = True
-        if not source.is_file():
-            raise PermissionError("restore_verified_snapshot_unavailable")
         self._prepare_target_for_restore(engine, target)
-        shutil.copyfile(source, staging)
-        os.chmod(staging, 0o600)
+        copy_verified_backup_snapshot(
+            verified,
+            staging,
+            invalid_code="restore_verified_snapshot_invalid",
+        )
         _fsync_file_and_parent(staging)
         if target.exists():
             os.replace(target, backup)

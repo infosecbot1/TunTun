@@ -96,6 +96,154 @@ class VerifiedBackup:
     recovery_key_bundle: RecoveryKeyBundle | None = None
 
 
+def copy_verified_backup_snapshot(
+    verified: VerifiedBackup,
+    destination: Path,
+    *,
+    invalid_code: str = "restore_verified_snapshot_invalid",
+) -> None:
+    """Copy a verified plaintext snapshot while binding the copy to its descriptor.
+
+    The VerifiedBackup path is only a locator. The trust boundary is the device,
+    inode, size, and plaintext digest recorded when the archive was verified.
+    """
+    _require_verified_backup_snapshot_metadata(verified, invalid_code=invalid_code)
+    source_descriptor = _open_verified_backup_snapshot(verified, invalid_code=invalid_code)
+    try:
+        _copy_verified_backup_descriptor_to_destination(
+            source_descriptor,
+            verified,
+            destination,
+            expected_bytes=verified.plaintext_bytes,
+            expected_sha256=verified.plaintext_sha256,
+            require_exact_snapshot=True,
+            invalid_code=invalid_code,
+        )
+    finally:
+        os.close(source_descriptor)
+
+
+def copy_current_verified_backup_snapshot(
+    verified: VerifiedBackup,
+    destination: Path,
+    *,
+    invalid_code: str = "restore_verified_snapshot_invalid",
+) -> None:
+    """Copy the current bytes of a verified snapshot inode from a retained descriptor.
+
+    Fresh-Mac staging intentionally writes restore challenge state into the decrypted
+    snapshot before activation. The inode still must be the originally verified
+    private regular file, and the digest used for the destination copy is bound to
+    the descriptor kept open through hashing and copying.
+    """
+    _require_verified_backup_snapshot_metadata(verified, invalid_code=invalid_code)
+    source_descriptor = _open_verified_backup_snapshot_inode(
+        verified,
+        invalid_code=invalid_code,
+    )
+    try:
+        current = _require_verified_backup_snapshot_inode(
+            source_descriptor,
+            verified,
+            invalid_code=invalid_code,
+        )
+        current_sha256 = _hash_verified_backup_descriptor(
+            source_descriptor,
+            size=current.st_size,
+            invalid_code=invalid_code,
+        )
+        after_hash = _require_verified_backup_snapshot_inode(
+            source_descriptor,
+            verified,
+            invalid_code=invalid_code,
+        )
+        if current.st_size != after_hash.st_size:
+            raise PermissionError(invalid_code)
+        _copy_verified_backup_descriptor_to_destination(
+            source_descriptor,
+            verified,
+            destination,
+            expected_bytes=current.st_size,
+            expected_sha256=current_sha256,
+            require_exact_snapshot=False,
+            invalid_code=invalid_code,
+        )
+    finally:
+        os.close(source_descriptor)
+
+
+def _copy_verified_backup_descriptor_to_destination(
+    source_descriptor: int,
+    verified: VerifiedBackup,
+    destination: Path,
+    *,
+    expected_bytes: int,
+    expected_sha256: str,
+    require_exact_snapshot: bool,
+    invalid_code: str,
+) -> None:
+    if not isinstance(destination, Path) or not destination.is_absolute():
+        raise PermissionError(invalid_code)
+    destination_descriptor: int | None = None
+    copied = False
+    try:
+        try:
+            destination_descriptor = os.open(destination, _CREATE_FLAGS, _PRIVATE_FILE_MODE)
+            os.fchmod(destination_descriptor, _PRIVATE_FILE_MODE)
+        except OSError as error:
+            raise PermissionError(invalid_code) from error
+        copied_bytes, copied_sha256 = _copy_verified_backup_descriptor(
+            source_descriptor,
+            destination_descriptor,
+            max_bytes=expected_bytes,
+            invalid_code=invalid_code,
+        )
+        if copied_bytes != expected_bytes or not hmac.compare_digest(
+            copied_sha256,
+            expected_sha256,
+        ):
+            raise PermissionError(invalid_code)
+        _require_verified_backup_snapshot_copy_source(
+            source_descriptor,
+            verified,
+            expected_bytes=expected_bytes,
+            require_exact_snapshot=require_exact_snapshot,
+            invalid_code=invalid_code,
+        )
+        destination_sha256 = _hash_verified_backup_descriptor(
+            destination_descriptor,
+            size=expected_bytes,
+            invalid_code=invalid_code,
+        )
+        if not hmac.compare_digest(destination_sha256, expected_sha256):
+            raise PermissionError(invalid_code)
+        source_sha256 = _hash_verified_backup_descriptor(
+            source_descriptor,
+            size=expected_bytes,
+            invalid_code=invalid_code,
+        )
+        if not hmac.compare_digest(source_sha256, expected_sha256):
+            raise PermissionError(invalid_code)
+        _require_verified_backup_snapshot_copy_source(
+            source_descriptor,
+            verified,
+            expected_bytes=expected_bytes,
+            require_exact_snapshot=require_exact_snapshot,
+            invalid_code=invalid_code,
+        )
+        os.fsync(destination_descriptor)
+        copied = True
+    except OSError as error:
+        raise PermissionError(invalid_code) from error
+    finally:
+        if destination_descriptor is not None:
+            with suppress(OSError):
+                os.close(destination_descriptor)
+            if not copied:
+                with suppress(OSError):
+                    destination.unlink()
+
+
 @dataclass(frozen=True, slots=True)
 class BackupPublishContext:
     quarantine_dir_fd: int
@@ -579,6 +727,202 @@ def _hash_descriptor(descriptor: int, *, size: int) -> str:
     except OSError as error:
         raise BackupFormatError("archive_or_quarantine_identity") from error
     return digest.hexdigest()
+
+
+def _require_verified_backup_snapshot_metadata(
+    verified: VerifiedBackup,
+    *,
+    invalid_code: str,
+) -> None:
+    if type(verified) is not VerifiedBackup:
+        raise TypeError("verified backup must be exact")
+    if not isinstance(verified.path, Path) or not verified.path.is_absolute():
+        raise PermissionError(invalid_code)
+    if (
+        type(verified.device) is not int
+        or verified.device < 0
+        or type(verified.inode) is not int
+        or verified.inode < 0
+        or type(verified.plaintext_bytes) is not int
+        or not 0 <= verified.plaintext_bytes <= MAX_PLAINTEXT_BYTES
+        or type(verified.plaintext_sha256) is not str
+        or _HEX_SHA256.fullmatch(verified.plaintext_sha256) is None
+        or verified.manifest.total_plaintext_bytes != verified.plaintext_bytes
+        or verified.manifest.plaintext_sha256 != verified.plaintext_sha256
+    ):
+        raise PermissionError(invalid_code)
+
+
+def _open_verified_backup_snapshot(
+    verified: VerifiedBackup,
+    *,
+    invalid_code: str,
+) -> int:
+    try:
+        descriptor = os.open(verified.path, _READ_FLAGS)
+    except OSError as error:
+        raise PermissionError(invalid_code) from error
+    try:
+        _require_verified_backup_snapshot_descriptor(
+            descriptor,
+            verified,
+            invalid_code=invalid_code,
+        )
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def _open_verified_backup_snapshot_inode(
+    verified: VerifiedBackup,
+    *,
+    invalid_code: str,
+) -> int:
+    try:
+        descriptor = os.open(verified.path, _READ_FLAGS)
+    except OSError as error:
+        raise PermissionError(invalid_code) from error
+    try:
+        _require_verified_backup_snapshot_inode(
+            descriptor,
+            verified,
+            invalid_code=invalid_code,
+        )
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def _require_verified_backup_snapshot_copy_source(
+    descriptor: int,
+    verified: VerifiedBackup,
+    *,
+    expected_bytes: int,
+    require_exact_snapshot: bool,
+    invalid_code: str,
+) -> None:
+    if require_exact_snapshot:
+        _require_verified_backup_snapshot_descriptor(
+            descriptor,
+            verified,
+            invalid_code=invalid_code,
+        )
+        return
+    current = _require_verified_backup_snapshot_inode(
+        descriptor,
+        verified,
+        invalid_code=invalid_code,
+    )
+    if current.st_size != expected_bytes:
+        raise PermissionError(invalid_code)
+
+
+def _require_verified_backup_snapshot_descriptor(
+    descriptor: int,
+    verified: VerifiedBackup,
+    *,
+    invalid_code: str,
+) -> None:
+    try:
+        opened = os.fstat(descriptor)
+        named = os.stat(verified.path, follow_symlinks=False)
+    except OSError as error:
+        raise PermissionError(invalid_code) from error
+    expected = (verified.device, verified.inode, verified.plaintext_bytes)
+    if (
+        not stat.S_ISREG(opened.st_mode)
+        or not stat.S_ISREG(named.st_mode)
+        or opened.st_uid != os.geteuid()
+        or named.st_uid != os.geteuid()
+        or stat.S_IMODE(opened.st_mode) != _PRIVATE_FILE_MODE
+        or stat.S_IMODE(named.st_mode) != _PRIVATE_FILE_MODE
+        or opened.st_nlink != 1
+        or named.st_nlink != 1
+        or (opened.st_dev, opened.st_ino, opened.st_size) != expected
+        or (named.st_dev, named.st_ino, named.st_size) != expected
+    ):
+        raise PermissionError(invalid_code)
+    try:
+        require_no_unsafe_acl(descriptor, invalid_code)
+    except PermissionError as error:
+        raise PermissionError(invalid_code) from error
+
+
+def _require_verified_backup_snapshot_inode(
+    descriptor: int,
+    verified: VerifiedBackup,
+    *,
+    invalid_code: str,
+) -> os.stat_result:
+    try:
+        opened = os.fstat(descriptor)
+        named = os.stat(verified.path, follow_symlinks=False)
+    except OSError as error:
+        raise PermissionError(invalid_code) from error
+    if (
+        not stat.S_ISREG(opened.st_mode)
+        or not stat.S_ISREG(named.st_mode)
+        or opened.st_uid != os.geteuid()
+        or named.st_uid != os.geteuid()
+        or stat.S_IMODE(opened.st_mode) != _PRIVATE_FILE_MODE
+        or stat.S_IMODE(named.st_mode) != _PRIVATE_FILE_MODE
+        or opened.st_nlink != 1
+        or named.st_nlink != 1
+        or (opened.st_dev, opened.st_ino) != (verified.device, verified.inode)
+        or (named.st_dev, named.st_ino) != (verified.device, verified.inode)
+        or opened.st_size < 0
+        or opened.st_size > MAX_PLAINTEXT_BYTES
+        or opened.st_size != named.st_size
+    ):
+        raise PermissionError(invalid_code)
+    try:
+        require_no_unsafe_acl(descriptor, invalid_code)
+    except PermissionError as error:
+        raise PermissionError(invalid_code) from error
+    return opened
+
+
+def _copy_verified_backup_descriptor(
+    source_descriptor: int,
+    destination_descriptor: int,
+    *,
+    max_bytes: int,
+    invalid_code: str,
+) -> tuple[int, str]:
+    digest = hashlib.sha256()
+    total = 0
+    while True:
+        try:
+            chunk = os.read(source_descriptor, min(1024 * 1024, max_bytes + 1 - total))
+        except BlockingIOError as error:
+            raise PermissionError(invalid_code) from error
+        except OSError as error:
+            raise PermissionError(invalid_code) from error
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise PermissionError(invalid_code)
+        digest.update(chunk)
+        try:
+            _write_all(destination_descriptor, chunk)
+        except OSError as error:
+            raise PermissionError(invalid_code) from error
+    return total, digest.hexdigest()
+
+
+def _hash_verified_backup_descriptor(
+    descriptor: int,
+    *,
+    size: int,
+    invalid_code: str,
+) -> str:
+    try:
+        return _hash_descriptor(descriptor, size=size)
+    except BackupFormatError as error:
+        raise PermissionError(invalid_code) from error
 
 
 def _chunk_nonce(prefix: bytes, index: int) -> bytes:

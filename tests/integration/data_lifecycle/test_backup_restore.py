@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import importlib
+import os
 import stat
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
@@ -670,6 +671,106 @@ async def test_sql_backup_restore_switcher_preserves_unowned_target_swap_on_publ
     rollback_files = list(target.parent.glob(f".{target.name}.*.rollback"))
     assert len(rollback_files) == 1
     assert _read_sqlcipher_probe(rollback_files[0]) == ("target",)
+    assert list(target.parent.glob(f".{target.name}.*.restore")) == []
+
+
+@pytest.mark.asyncio
+async def test_sql_backup_restore_switcher_rejects_verified_source_replacement(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "live" / "app.db"
+    source = tmp_path / "backup" / "app.db"
+    replacement = tmp_path / "replacement" / "app.db"
+    _write_sqlcipher_probe(target, "target")
+    _write_sqlcipher_probe(source, "restored")
+    _write_sqlcipher_probe(replacement, "foreign")
+    verified = _verified_sqlcipher_backup(source)
+    replacement.replace(source)
+    factory = AsyncUnitOfWorkFactory(create_sqlcipher_engine(target, SQLCIPHER_DB_KEY))
+    switcher = SqlBackupRestoreSwitcher(factory, database_path=target)
+
+    try:
+        with pytest.raises(PermissionError, match="restore_verified_snapshot_invalid"):
+            await switcher.atomic_restore(uuid4(), verified)
+    finally:
+        with suppress(BaseException):
+            await factory.aclose()
+
+    assert _read_sqlcipher_probe(target) == ("target",)
+    assert _read_sqlcipher_probe(source) == ("foreign",)
+    assert list(target.parent.glob(f".{target.name}.*.rollback")) == []
+    assert list(target.parent.glob(f".{target.name}.*.restore")) == []
+
+
+@pytest.mark.asyncio
+async def test_sql_backup_restore_switcher_rejects_verified_source_symlink(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "live" / "app.db"
+    source = tmp_path / "backup" / "app.db"
+    foreign = tmp_path / "foreign" / "app.db"
+    _write_sqlcipher_probe(target, "target")
+    _write_sqlcipher_probe(source, "restored")
+    _write_sqlcipher_probe(foreign, "foreign")
+    verified = _verified_sqlcipher_backup(source)
+    source.unlink()
+    source.symlink_to(foreign)
+    factory = AsyncUnitOfWorkFactory(create_sqlcipher_engine(target, SQLCIPHER_DB_KEY))
+    switcher = SqlBackupRestoreSwitcher(factory, database_path=target)
+
+    try:
+        with pytest.raises(PermissionError, match="restore_verified_snapshot_invalid"):
+            await switcher.atomic_restore(uuid4(), verified)
+    finally:
+        with suppress(BaseException):
+            await factory.aclose()
+
+    assert source.is_symlink()
+    assert _read_sqlcipher_probe(target) == ("target",)
+    assert _read_sqlcipher_probe(foreign) == ("foreign",)
+    assert list(target.parent.glob(f".{target.name}.*.rollback")) == []
+    assert list(target.parent.glob(f".{target.name}.*.restore")) == []
+
+
+@pytest.mark.asyncio
+async def test_sql_backup_restore_switcher_rejects_verified_source_mutation_during_copy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = tmp_path / "live" / "app.db"
+    source = tmp_path / "backup" / "app.db"
+    _write_sqlcipher_probe(target, "target")
+    _write_sqlcipher_probe(source, "restored")
+    original = source.read_bytes()
+    tampered = bytes([original[0] ^ 0xFF]) + original[1:]
+    verified = _verified_sqlcipher_backup(source)
+    factory = AsyncUnitOfWorkFactory(create_sqlcipher_engine(target, SQLCIPHER_DB_KEY))
+    switcher = SqlBackupRestoreSwitcher(factory, database_path=target)
+    real_read = os.read
+    mutated = False
+
+    def mutate_source_after_first_read(descriptor: int, count: int) -> bytes:
+        nonlocal mutated
+        chunk = real_read(descriptor, count)
+        if not mutated and chunk:
+            source.write_bytes(tampered)
+            source.chmod(0o600)
+            mutated = True
+        return chunk
+
+    monkeypatch.setattr(os, "read", mutate_source_after_first_read)
+
+    try:
+        with pytest.raises(PermissionError, match="restore_verified_snapshot_invalid"):
+            await switcher.atomic_restore(uuid4(), verified)
+    finally:
+        with suppress(BaseException):
+            await factory.aclose()
+
+    assert mutated
+    assert _read_sqlcipher_probe(target) == ("target",)
+    assert source.read_bytes() == tampered
+    assert list(target.parent.glob(f".{target.name}.*.rollback")) == []
     assert list(target.parent.glob(f".{target.name}.*.restore")) == []
 
 
