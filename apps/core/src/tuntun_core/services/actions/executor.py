@@ -176,8 +176,16 @@ class _ActionExecutionClaimRepositoryPort(Protocol):
     ) -> ActionExecutionClaim: ...
 
 
+_ACTION_RESULT_CANCELLED_OUTCOME = ("action_result_cancelled",)
+_ActionResultPublicationOutcome = ActionResult | tuple[str]
+_ExternalFinalizeOutcome = ActionReceipt | tuple[str]
+
+
 class _ActionResultRepositoryPort(Protocol):
-    async def publish_once_in_uow(self, result: ActionResult) -> ActionResult: ...
+    async def publish_once_in_uow(
+        self,
+        result: ActionResult,
+    ) -> _ActionResultPublicationOutcome: ...
 
 
 class _ActionUnitOfWorkPort(Protocol):
@@ -658,6 +666,10 @@ class ActionMutationCoordinator:
                         ExternalActionCompletion(receipt=durable_receipt),
                     )
                     await uow.commit()
+                    if finalized == _ACTION_RESULT_CANCELLED_OUTCOME:
+                        raise PermissionError("action_result_cancelled")
+                    if type(finalized) is not ActionReceipt:
+                        raise PermissionError("action_execution_result_invalid")
                     return finalized
                 if (
                     claim.state in {"sent", "ambiguous"}
@@ -703,6 +715,8 @@ class ActionMutationCoordinator:
             try:
                 return await self._finalize_external(prepared, proposal, auth, completion)
             except BaseException as error:
+                if type(error) is PermissionError and str(error) == "action_result_cancelled":
+                    raise
                 await self._record_ambiguous_after_send(
                     prepared,
                     proposal,
@@ -753,13 +767,18 @@ class ActionMutationCoordinator:
             provider_name=claim.provider_name,
             claim_created=False,
         )
-        return await self._finalize_external_in_uow(
+        finalized = await self._finalize_external_in_uow(
             uow,
             prepared,
             proposal,
             auth,
             ExternalActionCompletion(receipt=receipt),
         )
+        if finalized == _ACTION_RESULT_CANCELLED_OUTCOME:
+            raise PermissionError("action_result_cancelled")
+        if type(finalized) is not ActionReceipt:
+            raise PermissionError("action_execution_result_invalid")
+        return finalized
 
     async def execute_in_uow(
         self,
@@ -937,7 +956,7 @@ class ActionMutationCoordinator:
         if self._scope is None:
             raise RuntimeError("action mutation scope is not configured")
         async with self._scope.open() as uow:
-            exact_stored = await self._finalize_external_in_uow(
+            outcome = await self._finalize_external_in_uow(
                 uow,
                 prepared,
                 proposal,
@@ -945,7 +964,11 @@ class ActionMutationCoordinator:
                 completion,
             )
             await uow.commit()
-            return exact_stored
+        if outcome == _ACTION_RESULT_CANCELLED_OUTCOME:
+            raise PermissionError("action_result_cancelled")
+        if type(outcome) is not ActionReceipt:
+            raise PermissionError("action_execution_result_invalid")
+        return outcome
 
     async def _finalize_external_in_uow(
         self,
@@ -954,7 +977,7 @@ class ActionMutationCoordinator:
         proposal: StagedActionProposal,
         auth: AuthContext,
         completion: ExternalActionCompletion,
-    ) -> ActionReceipt:
+    ) -> _ExternalFinalizeOutcome:
         claim = self._require_exact_claim(
             await uow.action_execution_claims.lock(prepared.claim_id),
             claim_id=prepared.claim_id,
@@ -1005,6 +1028,10 @@ class ActionMutationCoordinator:
         )
         if result is not None:
             published = await _action_results_in_uow(uow).publish_once_in_uow(result)
+            if published == _ACTION_RESULT_CANCELLED_OUTCOME:
+                return _ACTION_RESULT_CANCELLED_OUTCOME
+            if type(published) is not ActionResult:
+                raise PermissionError("action_execution_result_invalid")
             self._require_external_result(
                 proposal.validated,
                 auth,

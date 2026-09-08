@@ -157,6 +157,11 @@ class _DeletionJobs:
         )
         return self.job
 
+    async def pending_backup_reconciliation_jobs(self) -> tuple[ProfileDeletionJob, ...]:
+        if self.job.state == "backup_reconciliation_pending":
+            return (self.job,)
+        return ()
+
 
 class _DatabaseMaintenance:
     def __init__(self) -> None:

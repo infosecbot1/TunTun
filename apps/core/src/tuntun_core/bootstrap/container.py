@@ -142,6 +142,11 @@ from tuntun_core.services.budget.evidence import BudgetEvidenceService
 from tuntun_core.services.budget.guard import BudgetGuard
 from tuntun_core.services.budget.reconciler import ExpiredBudgetReconciler
 from tuntun_core.services.context_builder import ContextBuilder
+from tuntun_core.services.data_lifecycle.recovery import (
+    DataLifecycleStartupReconciler,
+    KeychainRecoveryStager,
+    KeychainRestoreSwitcher,
+)
 from tuntun_core.services.identity.capability_state import (
     CAPABILITY_FACADE_NAMES as _CAPABILITY_FACADE_NAMES,
 )
@@ -346,6 +351,8 @@ _LOOPBACK_LISTENER_BINDINGS = frozenset({"loopback"})
 _REPOSITORY_MODEL_MANIFEST = Path(__file__).parents[5] / "models" / "manifest.yaml"
 _PACKAGED_MODEL_MANIFEST = Path(__file__).parents[1] / "resources" / "model-manifest.yaml"
 _DEFAULT_MODEL_ROOT = Path(user_data_path("Tuntun", appauthor=False)) / "models"
+_PRODUCTION_DATABASE_NAME = "tuntun.db"
+_RECOVERY_STAGING_INVENTORY_NAME = "owner-recovery-staging.json"
 TASK1_REQUIRED_IDENTITY_REPOSITORY_FACADES = frozenset(
     {
         "profiles",
@@ -1907,12 +1914,36 @@ class ProductionContainer:
                 clock,
                 core.budget_guard,
             )
+            lifecycle_provider = build_sqlcipher_lifecycle_external_action_provider(
+                sqlcipher_uow_factory,
+                clock,
+                task1_keys,
+                receipts=action_memory.action_receipts,
+                action_results=action_memory.action_results,
+                memory_queries=action_memory.memory_queries,
+                subject_revocations=task1_identity.subject_revocation_cascade,
+                destination_root=configured_state_root / "backups",
+                secret_provider=secrets,
+            )
+            data_lifecycle_reconciler = DataLifecycleStartupReconciler(
+                restore_switcher=KeychainRestoreSwitcher(
+                    secret_provider=secrets,
+                    database_path=configured_state_root / _PRODUCTION_DATABASE_NAME,
+                ),
+                restore_stager=KeychainRecoveryStager(
+                    secret_provider=secrets,
+                    staging_inventory_path=configured_state_root / _RECOVERY_STAGING_INVENTORY_NAME,
+                ),
+                profile_deletions=lifecycle_provider.profile_deletions,
+                action_results=action_memory.action_results,
+            )
             startup_recovery = StartupTurnRecovery(
                 reachy_runtime,
                 reconciler,
                 sqlcipher_uow_factory,
                 clock,
                 lease,
+                data_lifecycle_reconciler=data_lifecycle_reconciler,
             )
             lifecycle = BudgetReconciliationSupervisor(
                 reconciler,
@@ -1978,17 +2009,6 @@ class ProductionContainer:
                 action_memory.action_provider_registry,
                 timer_runtime,
                 action_memory.action_receipts,
-            )
-            lifecycle_provider = build_sqlcipher_lifecycle_external_action_provider(
-                sqlcipher_uow_factory,
-                clock,
-                task1_keys,
-                receipts=action_memory.action_receipts,
-                action_results=action_memory.action_results,
-                memory_queries=action_memory.memory_queries,
-                subject_revocations=task1_identity.subject_revocation_cascade,
-                destination_root=configured_state_root / "backups",
-                secret_provider=secrets,
             )
             install_lifecycle_external_action_provider(
                 action_memory.action_provider_registry,

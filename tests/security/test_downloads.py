@@ -131,6 +131,10 @@ async def _collect(source: AsyncIterator[bytes]) -> bytes:
     return b"".join([chunk async for chunk in source])
 
 
+async def _revalidate_ok() -> None:
+    return None
+
+
 @pytest.mark.asyncio
 async def test_bounded_download_stream_enforces_exact_size_and_revalidates_each_chunk() -> None:
     source = _ChunkStream(b"hello", b" ", b"world")
@@ -139,6 +143,7 @@ async def test_bounded_download_stream_enforces_exact_size_and_revalidates_each_
         media_type="application/json",
         content_length=11,
         chunks=source,
+        revalidate_authority=_revalidate_ok,
     )
     validations = 0
 
@@ -157,6 +162,51 @@ async def test_bounded_download_stream_enforces_exact_size_and_revalidates_each_
     assert payload == b"hello world"
     assert validations == 4
     assert source.closed.is_set()
+
+
+@pytest.mark.asyncio
+async def test_bounded_download_stream_runs_artifact_authority_before_later_chunks() -> None:
+    source = _ChunkStream(b"first", b"second")
+    checks = 0
+
+    async def revalidate_artifact() -> None:
+        nonlocal checks
+        checks += 1
+        if checks == 2:
+            raise PermissionError("action_result_cancelled")
+
+    artifact = DownloadArtifact(
+        safe_ascii_name="profile-export.json",
+        media_type="application/json",
+        content_length=11,
+        chunks=source,
+        revalidate_authority=revalidate_artifact,
+    )
+
+    stream = bounded_download_chunks(
+        artifact,
+        revalidate=lambda: asyncio.sleep(0),
+        monotonic=lambda: 100.0,
+    )
+    try:
+        assert await anext(stream) == b"first"
+        with pytest.raises(PermissionError, match="action_result_cancelled"):
+            await anext(stream)
+    finally:
+        await stream.aclose()
+
+    assert checks == 2
+    assert source.closed.is_set()
+
+
+def test_download_artifact_requires_authority_revalidator() -> None:
+    with pytest.raises(TypeError, match="revalidate_authority"):
+        DownloadArtifact(
+            safe_ascii_name="profile-export.json",
+            media_type="application/json",
+            content_length=2,
+            chunks=_ChunkStream(b"{}"),
+        )
 
 
 @pytest.mark.asyncio
@@ -180,6 +230,7 @@ async def test_bounded_download_stream_fails_closed_and_closes_source(
         media_type="application/json",
         content_length=length,
         chunks=source,
+        revalidate_authority=_revalidate_ok,
     )
 
     async def revalidate() -> None:
@@ -210,6 +261,7 @@ async def test_bounded_download_stream_enforces_one_nonrenewable_deadline() -> N
         media_type="application/json",
         content_length=2,
         chunks=chunks(),
+        revalidate_authority=_revalidate_ok,
     )
 
     async def revalidate() -> None:
@@ -234,6 +286,7 @@ async def test_download_stream_revalidates_within_nonrenewable_deadline() -> Non
         media_type="application/json",
         content_length=7,
         chunks=source,
+        revalidate_authority=_revalidate_ok,
     )
 
     async def revalidate() -> None:
@@ -282,6 +335,7 @@ async def test_bounded_download_stream_finishes_close_under_repeated_cancellatio
         media_type="application/json",
         content_length=0,
         chunks=_BlockingChunks(),
+        revalidate_authority=_revalidate_ok,
     )
     collector = asyncio.create_task(
         _collect(
@@ -321,6 +375,7 @@ def test_download_artifact_rejects_unsafe_metadata(mutation: dict[str, object]) 
         "media_type": "application/json",
         "content_length": 2,
         "chunks": _ChunkStream(b"{}"),
+        "revalidate_authority": _revalidate_ok,
     }
     values.update(mutation)
     with pytest.raises((TypeError, ValueError)):
@@ -406,6 +461,7 @@ async def test_download_route_is_authenticated_bound_single_use_and_no_store() -
         media_type="application/json",
         content_length=20,
         chunks=chunks,
+        revalidate_authority=_revalidate_ok,
     )
     downloads = _OneTimeDownloads(artifact)
     app, sessions = _download_app(downloads)
@@ -446,6 +502,7 @@ async def test_download_route_rejects_noncanonical_authority_before_consumption(
             media_type="application/json",
             content_length=2,
             chunks=_ChunkStream(b"{}"),
+            revalidate_authority=_revalidate_ok,
         )
     )
     app, _sessions = _download_app(downloads)
@@ -464,6 +521,7 @@ async def test_download_route_rejects_body_before_consumption() -> None:
             media_type="application/json",
             content_length=2,
             chunks=_ChunkStream(b"{}"),
+            revalidate_authority=_revalidate_ok,
         )
     )
     app, _sessions = _download_app(downloads)
@@ -500,6 +558,7 @@ async def test_download_route_closes_consumed_source_if_authority_changes_before
             media_type="application/json",
             content_length=2,
             chunks=chunks,
+            revalidate_authority=_revalidate_ok,
         )
     )
     app, sessions = _download_app(downloads)
@@ -521,6 +580,7 @@ async def test_download_route_closes_consumed_source_if_deadline_clock_is_invali
             media_type="application/json",
             content_length=2,
             chunks=chunks,
+            revalidate_authority=_revalidate_ok,
         )
     )
     app, _sessions = _download_app(downloads, monotonic=lambda: float("nan"))

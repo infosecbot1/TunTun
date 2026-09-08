@@ -58,6 +58,11 @@ from tuntun_core.services.data_lifecycle.backup import BackupExternalActionProvi
 from tuntun_core.services.data_lifecycle.export import (
     LifecycleExternalActionProvider,
 )
+from tuntun_core.services.data_lifecycle.recovery import (
+    DataLifecycleStartupReconciler,
+    KeychainRecoveryStager,
+    KeychainRestoreSwitcher,
+)
 from tuntun_core.services.identity.subject_revocation import (
     MemorySubjectAuthorityRevocationHandler,
 )
@@ -592,6 +597,11 @@ async def test_production_container_exposes_action_memory_runtime_and_facades(
         keys = task1_test_identity_keys()
         assert type(production.action_memory) is ActionMemoryRuntime
         assert type(production.action_memory.action_results) is SqlOneTimeActionResultStore
+        startup_lifecycle = production.startup_turn_recovery._data_lifecycle_reconciler
+        assert type(startup_lifecycle) is DataLifecycleStartupReconciler
+        assert startup_lifecycle._action_results is production.action_memory.action_results
+        assert type(startup_lifecycle._restore_switcher) is KeychainRestoreSwitcher
+        assert type(startup_lifecycle._restore_stager) is KeychainRecoveryStager
         assert (
             type(production.action_memory.action_proposals._source_evidence)
             is ActionSourceEvidenceService
@@ -620,6 +630,7 @@ async def test_production_container_exposes_action_memory_runtime_and_facades(
             assert type(provider) is LifecycleExternalActionProvider
             assert not hasattr(provider._memory_exports, "_action_results")
             assert not hasattr(provider._profile_exports, "_action_results")
+            assert startup_lifecycle._profile_deletions is provider.profile_deletions
         for action_name in BACKUP_ACTION_NAMES:
             provider = production.action_memory.action_provider_registry.get(action_name).provider
             assert type(provider) is BackupExternalActionProvider

@@ -86,6 +86,10 @@ _DeletionJobSnapshot = tuple[str, str, DeletionJobState]
 _SQLCIPHER_SIDECAR_SUFFIXES = ("-wal", "-shm")
 
 
+_CANCELLED_ACTION_RESULT_OUTCOME = ("action_result_cancelled",)
+_ActionResultRowOutcome = Mapping[str, object] | tuple[str]
+
+
 class _FacadeFactory:
     def __init__(self, factory: Callable[[AsyncUnitOfWorkProtocol], object]) -> None:
         self._factory = factory
@@ -524,6 +528,122 @@ def _terminalize_action_result_row(
     return token
 
 
+def _terminalize_action_results_bound_to_profile(
+    tx: UnitOfWorkProtocol,
+    *,
+    profile_id: UUID,
+    now_text: str,
+    household_id: UUID | None = None,
+) -> tuple[str, ...]:
+    if not _table_exists(tx, "lifecycle_action_results"):
+        return ()
+    where = [
+        "state='available'",
+        "((profile_id=?) OR (action_name='profile.export' AND resource_id=?))",
+    ]
+    params: list[object] = [str(profile_id), str(profile_id)]
+    if household_id is not None:
+        where.insert(1, "household_id=?")
+        params.insert(0, str(household_id))
+    rows = tx.exec_driver_sql(
+        "SELECT proposal_id,token FROM lifecycle_action_results "
+        f"WHERE {' AND '.join(where)} ORDER BY created_at,proposal_id",
+        tuple(params),
+    ).fetchall()
+    tokens: list[str] = []
+    for row in rows:
+        proposal_id = _uuid_field(row[0], "action result row corrupt")
+        token = _terminalize_action_result_row(
+            tx,
+            proposal_id=proposal_id,
+            state="cancelled",
+            now_text=now_text,
+        )
+        if token is not None:
+            tokens.append(token)
+    return tuple(tokens)
+
+
+def _action_result_target_profile_id(row: Mapping[str, object]) -> UUID | None:
+    profile_id = _optional_uuid_value(row["profile_id"], "action result row corrupt")
+    if profile_id is not None:
+        return profile_id
+    action_name = _text_field(row["action_name"], "action result row corrupt", maximum=128)
+    if action_name != "profile.export":
+        return None
+    return _optional_uuid_value(row["resource_id"], "action result row corrupt")
+
+
+def _profile_subject_is_deleted(
+    tx: UnitOfWorkProtocol,
+    *,
+    household_id: UUID,
+    profile_id: UUID,
+) -> bool:
+    if not _table_exists(tx, "subjects"):
+        return True
+    row = _row_to_dict(
+        tx.exec_driver_sql(
+            "SELECT household_id,active,revoked_at FROM subjects WHERE id=?",
+            (str(profile_id),),
+        ).fetchone()
+    )
+    if row is None:
+        return True
+    if _uuid_field(row["household_id"], "profile row corrupt") != household_id:
+        return True
+    return _int_field(row["active"], "profile row corrupt") == 0 or row["revoked_at"] is not None
+
+
+def _cancel_if_action_result_target_deleted(
+    tx: UnitOfWorkProtocol,
+    row: Mapping[str, object],
+    *,
+    now_text: str,
+    terminal_retention_limit: int,
+) -> bool:
+    profile_id = _action_result_target_profile_id(row)
+    household_id = _uuid_field(row["household_id"], "action result row corrupt")
+    if profile_id is None or not _profile_subject_is_deleted(
+        tx,
+        household_id=household_id,
+        profile_id=profile_id,
+    ):
+        return False
+    _terminalize_action_result_row(
+        tx,
+        proposal_id=_uuid_field(row["proposal_id"], "action result row corrupt"),
+        state="cancelled",
+        now_text=now_text,
+    )
+    _prune_terminal_action_result_rows(
+        tx,
+        terminal_retention_limit=terminal_retention_limit,
+    )
+    return True
+
+
+def _action_result_target_profile_id_from_result(result: ActionResult) -> UUID | None:
+    if result.profile_id is not None:
+        return result.profile_id
+    receipt = result.receipt
+    if (
+        type(receipt) is ActionReceipt
+        and receipt.action_name == "profile.export"
+        and type(receipt.resource_id) is UUID
+    ):
+        return receipt.resource_id
+    return None
+
+
+def _require_action_result_row(outcome: _ActionResultRowOutcome) -> Mapping[str, object]:
+    if outcome == _CANCELLED_ACTION_RESULT_OUTCOME:
+        raise PermissionError("action_result_cancelled")
+    if not isinstance(outcome, Mapping):
+        raise ValueError("action result transaction outcome corrupt")
+    return outcome
+
+
 def _prune_terminal_action_result_rows(
     tx: UnitOfWorkProtocol,
     *,
@@ -587,7 +707,7 @@ class SqlOneTimeActionResultStore:
                         )
                     )
                     await uow.commit()
-                return _action_result_from_row(row)
+                return _action_result_from_row(_require_action_result_row(row))
             except SqlAlchemyIntegrityError as exc:
                 if not self._is_token_collision(exc):
                     raise
@@ -597,7 +717,7 @@ class SqlOneTimeActionResultStore:
         self,
         uow: AsyncUnitOfWorkProtocol,
         result: ActionResult,
-    ) -> ActionResult:
+    ) -> ActionResult | tuple[str]:
         if not isinstance(uow, AsyncUnitOfWorkProtocol):
             raise TypeError("action result unit of work is invalid")
         published = self._prepare_result_for_storage(result)
@@ -614,7 +734,9 @@ class SqlOneTimeActionResultStore:
                         require_exact_replay=True,
                     )
                 )
-                return _action_result_from_row(row)
+                if row == _CANCELLED_ACTION_RESULT_OUTCOME:
+                    return row
+                return _action_result_from_row(_require_action_result_row(row))
             except SqlAlchemyIntegrityError as exc:
                 if not self._is_token_collision(exc):
                     raise
@@ -640,7 +762,7 @@ class SqlOneTimeActionResultStore:
                 )
             )
             await uow.commit()
-        return _action_result_from_row(row)
+        return _action_result_from_row(_require_action_result_row(row))
 
     async def consume_authenticated_once(
         self,
@@ -664,7 +786,7 @@ class SqlOneTimeActionResultStore:
                 )
             )
             await uow.commit()
-        return _action_result_from_row(row)
+        return _action_result_from_row(_require_action_result_row(row))
 
     async def cancel_for_logout(self, subject_id: UUID) -> tuple[str, ...]:
         return await self._cancel_subject(subject_id)
@@ -674,6 +796,41 @@ class SqlOneTimeActionResultStore:
 
     async def cancel_for_disconnect(self, subject_id: UUID) -> tuple[str, ...]:
         return await self._cancel_subject(subject_id)
+
+    async def cancel_available_for_deleted_profile(self, profile_id: UUID) -> tuple[str, ...]:
+        if type(profile_id) is not UUID:
+            raise TypeError("action result profile cancellation requires exact UUID")
+        now_text = utc_storage(self._clock.now())
+        async with self._uow_factory() as uow:
+            tokens = await uow.run_sync(
+                lambda tx: self._cancel_deleted_profile_in_tx(
+                    tx,
+                    profile_id=profile_id,
+                    now_text=now_text,
+                )
+            )
+            await uow.commit()
+        return tokens
+
+    async def require_target_live_for_result(self, result: ActionResult) -> None:
+        if type(result) is not ActionResult:
+            raise TypeError("action result target liveness requires exact result")
+        receipt = result.receipt
+        if type(receipt) is not ActionReceipt:
+            raise PermissionError("action_result_receipt_required")
+        target_profile_id = _action_result_target_profile_id_from_result(result)
+        if target_profile_id is None:
+            return
+        async with self._uow_factory() as uow:
+            deleted = await uow.run_sync(
+                lambda tx: _profile_subject_is_deleted(
+                    tx,
+                    household_id=receipt.household_id,
+                    profile_id=target_profile_id,
+                )
+            )
+        if deleted:
+            raise PermissionError("action_result_cancelled")
 
     async def cleanup_orphaned_results(self, *, limit: int) -> tuple[str, ...]:
         if type(limit) is not int or limit < 1:
@@ -718,7 +875,7 @@ class SqlOneTimeActionResultStore:
         token: str,
         now_text: str,
         require_exact_replay: bool,
-    ) -> Mapping[str, object]:
+    ) -> _ActionResultRowOutcome:
         receipt = result.receipt
         receipt_id = result.receipt_id
         if receipt is None or receipt_id is None:
@@ -733,6 +890,13 @@ class SqlOneTimeActionResultStore:
             row = _expire_action_result_row_if_due(tx, existing, now_text=now_text)
             if row["state"] != "available":
                 raise PermissionError(f"action_result_{row['state']}")
+            if _cancel_if_action_result_target_deleted(
+                tx,
+                row,
+                now_text=now_text,
+                terminal_retention_limit=self._terminal_retention_limit,
+            ):
+                return _CANCELLED_ACTION_RESULT_OUTCOME
             self._require_same_result_key(row, result)
             if require_exact_replay:
                 self._require_same_exact_result(row, result)
@@ -749,6 +913,13 @@ class SqlOneTimeActionResultStore:
             if refreshed is None:
                 raise PermissionError("action_result_token_unknown")
             return refreshed
+        target_profile_id = _action_result_target_profile_id_from_result(result)
+        if target_profile_id is not None and _profile_subject_is_deleted(
+            tx,
+            household_id=receipt.household_id,
+            profile_id=target_profile_id,
+        ):
+            return _CANCELLED_ACTION_RESULT_OUTCOME
         tx.exec_driver_sql(
             "INSERT INTO lifecycle_action_results "
             "(proposal_id,household_id,action_name,resource_scope,resource_id,"
@@ -801,7 +972,7 @@ class SqlOneTimeActionResultStore:
         auth: AuthContext,
         *,
         now_text: str,
-    ) -> Mapping[str, object]:
+    ) -> _ActionResultRowOutcome:
         row = _row_to_dict(
             tx.exec_driver_sql(
                 "SELECT * FROM lifecycle_action_results WHERE proposal_id=? AND receipt_id=?",
@@ -813,6 +984,13 @@ class SqlOneTimeActionResultStore:
         active_row = _expire_action_result_row_if_due(tx, row, now_text=now_text)
         if active_row["state"] != "available":
             raise PermissionError(f"action_result_{active_row['state']}")
+        if _cancel_if_action_result_target_deleted(
+            tx,
+            active_row,
+            now_text=now_text,
+            terminal_retention_limit=self._terminal_retention_limit,
+        ):
+            return _CANCELLED_ACTION_RESULT_OUTCOME
         self._require_receipt_and_auth(active_row, receipt, auth)
         tx.exec_driver_sql(
             "UPDATE lifecycle_action_results SET last_seen_at=? WHERE proposal_id=?",
@@ -836,7 +1014,7 @@ class SqlOneTimeActionResultStore:
         auth: AuthContext,
         receipt: ActionReceipt | None,
         now_text: str,
-    ) -> Mapping[str, object]:
+    ) -> _ActionResultRowOutcome:
         row = _row_to_dict(
             tx.exec_driver_sql(
                 "SELECT * FROM lifecycle_action_results WHERE token_sha256=?",
@@ -858,6 +1036,13 @@ class SqlOneTimeActionResultStore:
         active_row = _expire_action_result_row_if_due(tx, row, now_text=now_text)
         if active_row["state"] != "available":
             raise PermissionError(f"action_result_{active_row['state']}")
+        if _cancel_if_action_result_target_deleted(
+            tx,
+            active_row,
+            now_text=now_text,
+            terminal_retention_limit=self._terminal_retention_limit,
+        ):
+            return _CANCELLED_ACTION_RESULT_OUTCOME
         if type(receipt) is not ActionReceipt:
             raise PermissionError("action_result_receipt_mismatch")
         self._require_receipt_and_auth(active_row, receipt, auth)
@@ -919,6 +1104,24 @@ class SqlOneTimeActionResultStore:
             terminal_retention_limit=self._terminal_retention_limit,
         )
         return tuple(tokens)
+
+    def _cancel_deleted_profile_in_tx(
+        self,
+        tx: UnitOfWorkProtocol,
+        *,
+        profile_id: UUID,
+        now_text: str,
+    ) -> tuple[str, ...]:
+        tokens = _terminalize_action_results_bound_to_profile(
+            tx,
+            profile_id=profile_id,
+            now_text=now_text,
+        )
+        _prune_terminal_action_result_rows(
+            tx,
+            terminal_retention_limit=self._terminal_retention_limit,
+        )
+        return tokens
 
     def _cleanup_expired_in_tx(
         self,
@@ -1039,7 +1242,7 @@ class SqlActionResultRepository:
         self._uow = uow
         self._action_results = action_results
 
-    async def publish_once_in_uow(self, result: ActionResult) -> ActionResult:
+    async def publish_once_in_uow(self, result: ActionResult) -> ActionResult | tuple[str]:
         return await self._action_results.publish_once_in_uow(self._uow, result)
 
 
@@ -1149,6 +1352,12 @@ def _close_profile_deletion_inventories(
             "WHERE household_id=? AND subject_id=? AND status='pending' AND id<>?",
             (str(household_id), str(profile_id), str(proposal_id)),
         )
+    _terminalize_action_results_bound_to_profile(
+        tx,
+        household_id=household_id,
+        profile_id=profile_id,
+        now_text=now_text,
+    )
     if _table_exists(tx, "memory_records"):
         tx.exec_driver_sql(
             "UPDATE memory_records SET deleted_at=?,deleted_by_subject_id=?,"
@@ -1226,6 +1435,7 @@ def _job_from_parts(
     profile_id: UUID,
     idempotency_key: UUID,
     state: DeletionJobState,
+    household_id: UUID | None = None,
 ) -> ProfileDeletionJob:
     job_id = _profile_deletion_job_id(profile_id, idempotency_key)
     tombstone_receipt_id = (
@@ -1243,6 +1453,7 @@ def _job_from_parts(
         state=state,
         tombstone_receipt_id=tombstone_receipt_id,
         post_deletion_backup_id=post_deletion_backup_id,
+        household_id=household_id,
     )
 
 
@@ -1844,6 +2055,47 @@ class SqlProfileDeletionJobRepository:
             await uow.commit()
         return _job_from_snapshot(snapshot)
 
+    async def pending_backup_reconciliation_jobs(self) -> tuple[ProfileDeletionJob, ...]:
+        def pending_in_tx(tx: UnitOfWorkProtocol) -> tuple[tuple[str, str, str, str], ...]:
+            rows = tx.exec_driver_sql(
+                "SELECT scope,idempotency_key,state FROM idempotency_receipts "
+                "WHERE operation=? AND state='backup_reconciliation_pending' "
+                "ORDER BY first_seen_at,id",
+                (_PROFILE_DELETION_OPERATION,),
+            ).fetchall()
+            jobs: list[tuple[str, str, str, str]] = []
+            for row in rows:
+                snapshot = _job_snapshot_from_row(cast(_RowMappingSource, row)._mapping)
+                job = _job_from_snapshot(snapshot)
+                household_id = tx.exec_driver_sql(
+                    "SELECT household_id FROM subjects WHERE id=?",
+                    (str(job.profile_id),),
+                ).scalar_one_or_none()
+                if household_id is None:
+                    raise ManagedBackupReconciliationPending("profile_deletion_household_missing")
+                jobs.append((*snapshot, str(household_id)))
+            return tuple(jobs)
+
+        async with self._uow_factory() as uow:
+            snapshots = await uow.run_sync(pending_in_tx)
+            await uow.commit()
+        return tuple(
+            replace(
+                _job_from_snapshot(
+                    (
+                        scope,
+                        idempotency_key,
+                        _state_field(state),
+                    )
+                ),
+                household_id=_uuid_field(
+                    household_id,
+                    "profile deletion household row corrupt",
+                ),
+            )
+            for scope, idempotency_key, state, household_id in snapshots
+        )
+
 
 class SqlBackupRecipientRepository:
     def __init__(
@@ -2357,7 +2609,7 @@ class SqlManagedBackupCatalog:
             if restoring_count:
                 raise ManagedBackupReconciliationPending("managed_backup_restore_in_progress")
             rows = tx.exec_driver_sql(
-                "SELECT backup.backup_id FROM managed_backups AS backup "
+                "SELECT backup.backup_id,backup.path FROM managed_backups AS backup "
                 "JOIN managed_backup_profile_index AS profile_index "
                 "ON profile_index.backup_id=backup.backup_id "
                 "WHERE profile_index.profile_id=? "
@@ -2365,11 +2617,19 @@ class SqlManagedBackupCatalog:
                 "ORDER BY backup.backup_id",
                 (str(profile_id),),
             ).fetchall()
-            deleted = tuple(
-                _uuid_field(row[0], "managed backup row corrupt") for row in rows if row is not None
+            delete_targets = tuple(
+                (
+                    _uuid_field(row[0], "managed backup row corrupt"),
+                    _managed_backup_archive_path(row[1]),
+                )
+                for row in rows
+                if row is not None
             )
+            deleted = tuple(backup_id for backup_id, _path in delete_targets)
             if not deleted:
                 return BackupReconciliationResult(deleted_backup_ids=())
+            for _backup_id, path in delete_targets:
+                _unlink_managed_backup_archive(path)
             placeholders = ",".join("?" for _ in deleted)
             delete_ids = tuple(str(backup_id) for backup_id in deleted)
             tx.exec_driver_sql(
@@ -2777,6 +3037,36 @@ def _unlink_sqlcipher_sidecars(path: Path) -> None:
         ):
             raise PermissionError("restore_sidecar_invalid")
         sidecar.unlink()
+
+
+def _managed_backup_archive_path(value: object) -> Path:
+    path = Path(_text_field(value, "managed backup row corrupt", maximum=4096))
+    if not path.is_absolute() or path.suffix != ".ttbk":
+        raise ManagedBackupReconciliationPending("managed_backup_archive_path_invalid")
+    return path
+
+
+def _unlink_managed_backup_archive(path: Path) -> None:
+    try:
+        archive = path.stat(follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        raise ManagedBackupReconciliationPending("managed_backup_archive_delete_failed") from error
+    if (
+        not stat.S_ISREG(archive.st_mode)
+        or archive.st_uid != os.geteuid()
+        or archive.st_nlink != 1
+        or stat.S_IMODE(archive.st_mode) != 0o600
+    ):
+        raise ManagedBackupReconciliationPending("managed_backup_archive_invalid")
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        raise ManagedBackupReconciliationPending("managed_backup_archive_delete_failed") from error
+    _fsync_parent_directory(path.parent)
 
 
 def _fsync_file_and_parent(path: Path) -> None:

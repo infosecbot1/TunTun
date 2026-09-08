@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
-from typing import Annotated, Final, Literal, NoReturn
+from typing import Annotated, Final, Literal, NoReturn, Protocol, cast
 
 from fastapi import Depends, FastAPI, HTTPException, Path, Request
 from starlette.responses import StreamingResponse
+from tuntun_contracts.actions import ActionReceipt
+from tuntun_contracts.policy import AuthContext
 from tuntun_core.api.dtos import ONE_TIME_DOWNLOAD_TOKEN_PATTERN
 from tuntun_core.api.owner_auth import (
     OwnerRequestContext,
@@ -19,6 +22,7 @@ from tuntun_core.api.route_contract import (
     OWNER_DOWNLOAD_MEDIA_TYPES,
     owner_download_response_content,
 )
+from tuntun_core.services.data_lifecycle.export import ActionResult
 
 _SAFE_DOWNLOAD_NAME: Final = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,126}\Z")
 MAX_DOWNLOAD_BYTES: Final = 512 << 20
@@ -31,6 +35,7 @@ type DownloadMediaType = Literal[
     "application/octet-stream",
 ]
 type RevalidateDownloadAuthority = Callable[[], Awaitable[None]]
+type DownloadPayloadChunker = Callable[[bytes], AsyncIterator[bytes]]
 type Monotonic = Callable[[], float]
 type ConsumeDownloadOnce = Callable[
     [str, OwnerRequestContext, int],
@@ -42,6 +47,22 @@ type OneTimeDownloadTokenPath = Annotated[
 ]
 
 
+class ActionResultDownloadStorePort(Protocol):
+    async def consume_authenticated_once(
+        self,
+        token: str,
+        auth: AuthContext,
+        *,
+        receipt: ActionReceipt | None = None,
+    ) -> ActionResult: ...
+
+    async def require_target_live_for_result(self, result: ActionResult) -> None: ...
+
+
+async def _single_download_chunk(payload: bytes) -> AsyncIterator[bytes]:
+    yield payload
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class DownloadArtifact:
     """Already-authorized, single-owner stream returned by a one-time-token store."""
@@ -50,6 +71,7 @@ class DownloadArtifact:
     media_type: DownloadMediaType
     content_length: int
     chunks: AsyncIterator[bytes]
+    revalidate_authority: RevalidateDownloadAuthority
 
     def __post_init__(self) -> None:
         safe_content_disposition(self.safe_ascii_name)
@@ -64,6 +86,57 @@ class DownloadArtifact:
             getattr(self.chunks, "__anext__", None)
         ):
             raise TypeError("unsafe_download_chunks")
+        if not callable(self.revalidate_authority):
+            raise TypeError("unsafe_download_revalidator")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ActionResultDownloadConsumer:
+    """Production one-time action-result download consumer with target revalidation."""
+
+    store: ActionResultDownloadStorePort
+    auth: AuthContext
+    receipt: ActionReceipt
+    chunks_from_payload: DownloadPayloadChunker = _single_download_chunk
+
+    def __post_init__(self) -> None:
+        consume = getattr(self.store, "consume_authenticated_once", None)
+        revalidate = getattr(self.store, "require_target_live_for_result", None)
+        if not callable(consume) or not callable(revalidate):
+            raise TypeError("action result download store is invalid")
+        if type(self.auth) is not AuthContext or type(self.receipt) is not ActionReceipt:
+            raise TypeError("action result download authority is invalid")
+        if not callable(self.chunks_from_payload):
+            raise TypeError("action result download chunker is invalid")
+
+    async def consume_once(
+        self,
+        token: str,
+        context: OwnerRequestContext,
+        max_age_seconds: int,
+    ) -> DownloadArtifact:
+        if type(context) is not OwnerRequestContext:
+            raise PermissionError("owner download context invalid")
+        if type(max_age_seconds) is not int or max_age_seconds < 1:
+            raise ValueError("owner download max age invalid")
+        if (
+            context.principal.subject_id != self.auth.subject_id
+            or context.principal.household_id != self.receipt.household_id
+        ):
+            raise PermissionError("owner download authority mismatch")
+        result = await self.store.consume_authenticated_once(
+            token,
+            self.auth,
+            receipt=self.receipt,
+        )
+        payload = _action_result_download_payload(result)
+        return DownloadArtifact(
+            safe_ascii_name=result.filename,
+            media_type=cast(DownloadMediaType, result.media_type),
+            content_length=len(payload),
+            chunks=self.chunks_from_payload(payload),
+            revalidate_authority=lambda: self.store.require_target_live_for_result(result),
+        )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -106,6 +179,10 @@ def bounded_download_chunks(
     ):
         raise ValueError("download stream deadline is invalid")
 
+    async def revalidate_all() -> None:
+        await revalidate()
+        await artifact.revalidate_authority()
+
     async def stream() -> AsyncIterator[bytes]:
         started_at = _monotonic_now(monotonic)
         deadline = (
@@ -130,7 +207,7 @@ def bounded_download_chunks(
                 if total > artifact.content_length or total > MAX_DOWNLOAD_BYTES:
                     raise ValueError("download stream size exceeded")
                 await _await_before_download_deadline(
-                    revalidate,
+                    revalidate_all,
                     deadline=deadline,
                     monotonic=monotonic,
                 )
@@ -138,7 +215,7 @@ def bounded_download_chunks(
             if total != artifact.content_length:
                 raise ValueError("download stream length mismatch")
             await _await_before_download_deadline(
-                revalidate,
+                revalidate_all,
                 deadline=deadline,
                 monotonic=monotonic,
             )
@@ -175,6 +252,21 @@ def _monotonic_now(monotonic: Monotonic) -> float:
     if type(value) not in {int, float} or not math.isfinite(value):
         raise RuntimeError("download monotonic clock invalid")
     return float(value)
+
+
+def _action_result_download_payload(result: ActionResult) -> bytes:
+    if type(result) is not ActionResult:
+        raise PermissionError("action_result_download_invalid")
+    try:
+        return json.dumps(
+            result.document,
+            allow_nan=False,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    except (TypeError, ValueError) as error:
+        raise PermissionError("action_result_document_mismatch") from error
 
 
 async def _close_stream(iterator: AsyncIterator[bytes], primary: BaseException | None) -> None:
@@ -328,6 +420,9 @@ def _fail_download_request_invalid() -> NoReturn:
 
 
 __all__ = (
+    "ActionResultDownloadConsumer",
+    "ActionResultDownloadStorePort",
+    "DownloadPayloadChunker",
     "MAX_DOWNLOAD_BYTES",
     "MAX_DOWNLOAD_SECONDS",
     "DownloadArtifact",

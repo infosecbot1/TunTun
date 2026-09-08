@@ -16,6 +16,7 @@ from sqlalchemy.engine import Engine
 from tuntun_contracts.actions import (
     ActionReceipt,
     DiagnosticActionDraft,
+    ProfileActionDraft,
     ValidatedActionProposal,
 )
 from tuntun_contracts.audit import AuditDraft
@@ -73,7 +74,10 @@ from tuntun_core.services.actions.receipts import (
 )
 from tuntun_core.services.actions.source_receipts import AuditActionSourceReceiptService
 from tuntun_core.services.actions.validator import ActionValidator
-from tuntun_core.services.auth.local import LocalAuthenticationService
+from tuntun_core.services.auth.local import (
+    LocalAuthenticationService,
+    LocalCredentialBootstrapService,
+)
 from tuntun_core.services.data_lifecycle.export import ActionResult
 from tuntun_core.services.identity.runtime import PrivateCommitmentService
 from tuntun_core.services.policy.action_registry import ActionRegistry
@@ -84,6 +88,7 @@ from tests.identity_support import task1_test_identity_keys
 _NOW = datetime(2026, 9, 4, 21, 30, tzinfo=UTC)
 _OWNER_GENERATION = 7
 _SQLCIPHER_KEY = bytes(range(32))
+_OWNER_PASSKEY_SECRET = "owner-passkey-fixture-0123456789abcdef0123456789abcdef"
 
 
 class _Clock:
@@ -295,6 +300,84 @@ class _SqlObservingReachyProvider:
         )
 
 
+class _SqlDeletingProfileExportProvider:
+    provider_name = "profile_export_fake"
+    action_names = frozenset({"profile.export"})
+
+    def __init__(
+        self,
+        engine: Engine,
+        clock: _Clock,
+    ) -> None:
+        self._engine = engine
+        self._clock = clock
+        self.calls: list[tuple[ValidatedActionProposal, AuthContext]] = []
+        self.observed: list[_ObservedProviderIo] = []
+        self._receipt_id = uuid4()
+        self.private_marker = "profile-export-result-must-not-leak-after-delete"
+
+    async def execute(
+        self,
+        proposal: ValidatedActionProposal,
+        auth: AuthContext,
+    ) -> ExternalActionCompletion:
+        assert auth.grant_id is not None
+        assert type(proposal.draft) is ProfileActionDraft
+        self.calls.append((proposal, auth))
+        observed = _assert_sent_claim_is_durable_before_provider_io(
+            self._engine,
+            proposal=proposal,
+            auth=auth,
+            provider_name=self.provider_name,
+        )
+        self.observed.append(observed)
+        target_profile_id = proposal.draft.resource_id
+        now_text = utc_storage(self._clock.now())
+        with self._engine.begin() as connection:
+            connection.exec_driver_sql(
+                "UPDATE subjects SET active=0,revoked_at=?,updated_at=? "
+                "WHERE household_id=? AND id=?",
+                (
+                    now_text,
+                    now_text,
+                    str(proposal.binding.household_id),
+                    str(target_profile_id),
+                ),
+            )
+        receipt = ActionReceipt(
+            receipt_id=self._receipt_id,
+            proposal_id=proposal.draft.proposal_id,
+            household_id=proposal.binding.household_id,
+            action_name=proposal.draft.action_name,
+            resource_scope=proposal.resource_scope,
+            resource_id=target_profile_id,
+            idempotency_key=proposal.draft.idempotency_key,
+            outcome="executed",
+            reason_code="profile_export_raced_with_delete",
+            occurred_at=self._clock.now(),
+        )
+        return ExternalActionCompletion(
+            receipt=receipt,
+            result=ActionResult(
+                proposal_id=proposal.draft.proposal_id,
+                idempotency_key=proposal.draft.idempotency_key,
+                subject_id=auth.subject_id,
+                grant_id=auth.grant_id,
+                receipt_id=receipt.receipt_id,
+                receipt=receipt,
+                media_type="application/json",
+                cache_control="no-store",
+                document=MappingProxyType({"private_profile_payload": self.private_marker}),
+                expires_at=receipt.occurred_at + timedelta(minutes=10),
+                profile_id=target_profile_id,
+                filename="profile-export.json",
+            ),
+        )
+
+
+_SqlActionProvider = _SqlObservingReachyProvider | _SqlDeletingProfileExportProvider
+
+
 @dataclass
 class _ActionExecutionEnvironment:
     factory: AsyncUnitOfWorkFactory
@@ -303,7 +386,7 @@ class _ActionExecutionEnvironment:
     provenance: ActionProposalProvenance
     source_receipts: AuditActionSourceReceiptService
     action_results: SqlOneTimeActionResultStore
-    provider: _SqlObservingReachyProvider
+    provider: _SqlActionProvider
     coordinator: ActionMutationCoordinator
     audit: _RecordingAudit
     mutation_scope: object
@@ -413,12 +496,20 @@ def _build_environment(
     engine: Engine,
     *,
     include_result: bool = False,
+    provider_kind: Literal["reachy", "profile_export_delete_target"] = "reachy",
     mutation_scope_factory: Callable[[AsyncUnitOfWorkFactory], object] | None = None,
+    action_authorities_installed: bool = False,
+    replay_policy: Literal["deny", "idempotent_resume"] = "deny",
 ) -> _ActionExecutionEnvironment:
     clock = _Clock()
     keys = task1_test_identity_keys()
     factory = build_task1_sqlcipher_uow_factory(engine, clock, keys)
-    identity = build_task1_identity_container(factory, clock, keys)
+    identity = build_task1_identity_container(
+        factory,
+        clock,
+        keys,
+        action_authorities_installed=action_authorities_installed,
+    )
     source_receipts = AuditActionSourceReceiptService(
         chain_key_id=keys.audit_chain.key_id,
         chain_root=keys.audit_chain.root_key,
@@ -467,9 +558,12 @@ def _build_environment(
         token_factory=lambda: "reachy-result-token-000000000000",
     )
     factory.register_repository_facades(action_result_repository_facades(action_results))
-    provider = _SqlObservingReachyProvider(engine, clock, include_result=include_result)
+    if provider_kind == "profile_export_delete_target":
+        provider = _SqlDeletingProfileExportProvider(engine, clock)
+    else:
+        provider = _SqlObservingReachyProvider(engine, clock, include_result=include_result)
     providers = ActionProviderRegistry()
-    providers.register_external(provider, replay_policy="deny")
+    providers.register_external(provider, replay_policy=replay_policy)
     executor = ActionExecutor(
         policy=identity.identity_services.policy,
         policy_requests=ActionPolicyRequestFactory(registry, binding_verifier),
@@ -568,6 +662,51 @@ async def _stage_reachy_gesture_test(
     return await environment.proposals.stage(draft, context)
 
 
+async def _stage_profile_export(
+    environment: _ActionExecutionEnvironment,
+    *,
+    household_id: UUID,
+    profile_id: UUID,
+    session_id: UUID,
+) -> StagedActionProposal:
+    idempotency_key = uuid4()
+    turn_id = uuid4()
+    context = ProposalContext(
+        household_id=household_id,
+        subject_id=profile_id,
+        actor_subject_id=profile_id,
+        session_id=session_id,
+        turn_id=turn_id,
+    )
+    draft = ProfileActionDraft(
+        proposal_id=uuid4(),
+        schema_version="1.0",
+        action_name="profile.export",
+        resource_type="profile",
+        resource_id=profile_id,
+        parameters_commitment=_commitment("profile-export-parameters-test-v1"),
+        uncertainty_micros=0,
+        expires_at=_NOW + timedelta(minutes=5),
+        idempotency_key=idempotency_key,
+        subject_id=profile_id,
+        expected_version=1,
+    )
+    async with environment.factory() as uow:
+        source_receipt_id = await environment.source_receipts.issue_in_uow(
+            uow,
+            context,
+            origin="local",
+        )
+        await uow.commit()
+    environment.provenance.attach_local(
+        draft,
+        context,
+        source_receipt_id=source_receipt_id,
+        origin="local",
+    )
+    return await environment.proposals.stage(draft, context)
+
+
 async def _confirmed_grant(
     authentication: LocalAuthenticationService,
     proposal: StagedActionProposal,
@@ -586,6 +725,30 @@ async def _confirmed_grant(
         AuthenticationResponse(
             challenge_id=challenge.challenge_id,
             response="CONFIRM",
+            occurred_at=_NOW,
+        )
+    )
+    return grant.grant_id
+
+
+async def _passkey_grant(
+    authentication: LocalAuthenticationService,
+    proposal: StagedActionProposal,
+) -> UUID:
+    subject_id = proposal.validated.binding.subject_id
+    if subject_id is None:
+        raise AssertionError("passkey action integration requires a subject-bound proposal")
+    challenge = await authentication.start(
+        AuthenticationRequest(
+            subject_id=subject_id,
+            binding=proposal.validated.binding,
+            requested_assurance=AssuranceLevel.PASSKEY_VERIFIED,
+        )
+    )
+    grant = await authentication.verify(
+        AuthenticationResponse(
+            challenge_id=challenge.challenge_id,
+            response=_OWNER_PASSKEY_SECRET,
             occurred_at=_NOW,
         )
     )
@@ -885,6 +1048,74 @@ async def test_external_result_document_commits_atomically_and_replays_existing_
         assert recovered.token == result.token
         assert len(environment.provider.calls) == 1
         assert _result_count(engine, proposal.proposal_id) == 1
+    finally:
+        await environment.factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_profile_export_result_cancelled_after_target_delete_commits_without_document_leak(
+    head_sqlcipher_engine: Engine,
+) -> None:
+    engine = head_sqlcipher_engine
+    household_id, subject_id, session_id = _seed_owner_authority(engine)
+    environment = _build_environment(
+        engine,
+        provider_kind="profile_export_delete_target",
+        action_authorities_installed=True,
+        replay_policy="idempotent_resume",
+    )
+    provider = cast(_SqlDeletingProfileExportProvider, environment.provider)
+    try:
+        await LocalCredentialBootstrapService(environment.authentication).provision_credential(
+            household_id=household_id,
+            subject_id=subject_id,
+            factor="passkey",
+            capability="owner_admin",
+            secret=_OWNER_PASSKEY_SECRET,
+        )
+        proposal = await _stage_profile_export(
+            environment,
+            household_id=household_id,
+            profile_id=subject_id,
+            session_id=session_id,
+        )
+        grant_id = await _passkey_grant(environment.authentication, proposal)
+
+        with pytest.raises(PermissionError, match="action_result_cancelled"):
+            await environment.coordinator.execute(proposal.proposal_id, grant_id)
+
+        assert len(provider.calls) == 1
+        assert provider.observed == [
+            _ObservedProviderIo(
+                proposal_status="pending",
+                claim_state="sent",
+                receipt_count=0,
+                consumed_grant_generation=_OWNER_GENERATION,
+            )
+        ]
+        staged, claim, stored_receipt = await _load_finished_state(
+            environment.factory,
+            environment.proposals,
+            proposal.proposal_id,
+        )
+        assert stored_receipt.reason_code == "profile_export_raced_with_delete"
+        assert staged.status == "executed"
+        assert staged.execution_receipt_id == stored_receipt.receipt_id
+        assert claim.state == "succeeded"
+        assert claim.receipt_id == stored_receipt.receipt_id
+        assert _result_count(engine, proposal.proposal_id) == 0
+        with engine.connect() as connection:
+            leaked_rows = connection.exec_driver_sql(
+                "SELECT COUNT(*) FROM lifecycle_action_results WHERE document_json LIKE ?",
+                (f"%{provider.private_marker}%",),
+            ).scalar_one()
+        assert leaked_rows == 0
+
+        retry_receipt = await environment.coordinator.complete_post_commit(claim.claim_id)
+
+        assert retry_receipt == stored_receipt
+        assert len(provider.calls) == 1
+        assert _result_count(engine, proposal.proposal_id) == 0
     finally:
         await environment.factory.aclose()
 

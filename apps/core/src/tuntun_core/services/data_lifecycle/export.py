@@ -312,6 +312,19 @@ class OneTimeActionResultStore:
     async def cancel_for_disconnect(self, subject_id: UUID) -> tuple[str, ...]:
         return await self._cancel_subject(subject_id)
 
+    async def cancel_available_for_deleted_profile(self, profile_id: UUID) -> tuple[str, ...]:
+        if type(profile_id) is not UUID:
+            raise TypeError("action result profile cancellation requires exact UUID")
+        cancelled: list[str] = []
+        async with self._lock:
+            for token, entry in tuple(self._entries_by_token.items()):
+                result = entry.result
+                if entry.state != "available" or result is None or result.profile_id != profile_id:
+                    continue
+                self._terminalize(token, entry, "cancelled")
+                cancelled.append(token)
+        return tuple(cancelled)
+
     async def cleanup_orphaned_results(self, *, limit: int) -> tuple[str, ...]:
         if type(limit) is not int or limit < 1:
             raise ValueError("action result cleanup limit must be positive")
@@ -462,6 +475,8 @@ class ProfileDeletionServicePort(Protocol):
         command: ProfileDeletionCommand,
         auth: AuthContext,
     ) -> ProfileDeletionOutcome: ...
+
+    async def reconcile_pending(self) -> tuple[ProfileDeletionOutcome, ...]: ...
 
 
 class LifecycleActionCommandMapper:
@@ -828,6 +843,10 @@ class LifecycleExternalActionProvider:
         self._profile_deletions = profile_deletions
         self._command_mapper = command_mapper
         self._receipts = receipts
+
+    @property
+    def profile_deletions(self) -> ProfileDeletionServicePort:
+        return self._profile_deletions
 
     async def execute(
         self,

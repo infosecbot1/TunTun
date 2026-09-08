@@ -512,6 +512,7 @@ def build_sqlcipher_lifecycle_external_action_provider(
         binding_verifier=binding_verifier,
         parameter_verifier=parameter_verifier,
         post_deletion_backups=post_deletion_backups,
+        action_results=action_results,
     )
     return LifecycleExternalActionProvider(
         memory_exports=memory_exports,

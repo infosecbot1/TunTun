@@ -380,6 +380,9 @@ class _DeletionService:
             post_deletion_backup_id=uuid4(),
         )
 
+    async def reconcile_pending(self) -> tuple[ProfileDeletionOutcome, ...]:
+        return ()
+
 
 class _ReplayForbiddenLifecycleProvider:
     provider_name = "lifecycle"
@@ -456,6 +459,11 @@ class _DeletionJobs:
             post_deletion_backup_id=post_deletion_backup_id,
         )
         return self.job
+
+    async def pending_backup_reconciliation_jobs(self) -> tuple[ProfileDeletionJob, ...]:
+        if self.job.state == "backup_reconciliation_pending":
+            return (self.job,)
+        return ()
 
 
 class _ProfileData:
@@ -592,16 +600,18 @@ def _result_auth(
     idempotency_key: UUID | None = None,
     grant_id: UUID | None = None,
     household_id: UUID | None = None,
+    resource_id: UUID | None = None,
 ) -> AuthContext:
+    target_profile_id = resource_id or subject_id
     binding = _binding(
         household_id=household_id or uuid4(),
         proposal_id=proposal_id,
         idempotency_key=idempotency_key or uuid4(),
         action_name="profile.export",
         resource_type="profile",
-        resource_id=subject_id,
+        resource_id=target_profile_id,
         actor_id=subject_id,
-        parameters=profile_export_parameters(profile_id=subject_id, expected_version=3),
+        parameters=profile_export_parameters(profile_id=target_profile_id, expected_version=3),
     )
     return AuthContext(
         grant_id=grant_id or uuid4(),
@@ -829,6 +839,25 @@ def _insert_lifecycle_subject(
             utc_storage(NOW),
         ),
     )
+
+
+def _seed_live_action_result_profile(
+    database: _LifecycleDatabase,
+    *,
+    household_id: UUID,
+    profile_id: UUID,
+) -> None:
+    with database.engine.begin() as connection:
+        _insert_lifecycle_household(
+            connection,
+            household_id=household_id,
+            speaker_subject_id=profile_id,
+        )
+        _insert_lifecycle_subject(
+            connection,
+            household_id=household_id,
+            subject_id=profile_id,
+        )
 
 
 def _insert_child_memory_consent(
@@ -1113,6 +1142,12 @@ def _seed_deletion_inventory(
             household_id=household_id,
             subject_id=profile_id,
             profile_class=profile_class,
+            guardian_id=actor_id
+            if actor_id != profile_id and profile_class in {"k2", "n1"}
+            else None,
+            guardian_generation=1
+            if actor_id != profile_id and profile_class in {"k2", "n1"}
+            else 0,
             version=3,
         )
         if profile_class == "owner":
@@ -1578,6 +1613,7 @@ def _sql_profile_deletion_service(
         binding_verifier=ActionBindingVerifier(),
         parameter_verifier=ActionParameterBindingVerifier(PARAMETER_ROOT, key_id=PARAMETER_KEY_ID),
         post_deletion_backups=post_deletion_backups,
+        action_results=SqlOneTimeActionResultStore(factory, clock=clock),
     )
     return factory, service
 
@@ -2107,6 +2143,11 @@ async def test_sql_action_result_store_replays_publish_before_finalize_after_res
         grant_id=grant_id,
         household_id=household_id,
     )
+    _seed_live_action_result_profile(
+        lifecycle_database,
+        household_id=household_id,
+        profile_id=actor_id,
+    )
     try:
         published = await first_store.publish_once(result)
     finally:
@@ -2193,6 +2234,11 @@ async def test_sql_action_result_store_enforces_auth_expiry_single_use_and_paylo
         idempotency_key=idempotency_key,
         grant_id=grant_id,
         household_id=household_id,
+    )
+    _seed_live_action_result_profile(
+        lifecycle_database,
+        household_id=household_id,
+        profile_id=actor_id,
     )
     try:
         published = await store.publish_once(result)

@@ -97,6 +97,10 @@ class CoreProcessLease:
             os.close(self._descriptor)
 
 
+class DataLifecycleStartupReconcilerPort(Protocol):
+    async def reconcile_pending(self) -> object: ...
+
+
 class StartupTurnRecovery:
     """Mandatory after authenticated Reachy connect and before any traffic/readiness."""
 
@@ -109,11 +113,13 @@ class StartupTurnRecovery:
         process_lease: CoreProcessLease,
         retry_limit: int = 3,
         attempt_timeout: float = 0.250,
+        data_lifecycle_reconciler: DataLifecycleStartupReconcilerPort | None = None,
     ) -> None:
         self._reachy = reachy
         self._reconciler = reconciler
         self._uow_factory = uow_factory
         self._clock = clock
+        self._data_lifecycle_reconciler = data_lifecycle_reconciler
         self._retry_limit = retry_limit
         self._attempt_timeout = attempt_timeout
         self.process_lease = process_lease
@@ -205,6 +211,9 @@ class StartupTurnRecovery:
             cutoff = self._clock.now()
             await self._verify_global_safety()
             self.process_lease.require_held()
+            if self._data_lifecycle_reconciler is not None:
+                await self._data_lifecycle_reconciler.reconcile_pending()
+                self.process_lease.require_held()
             await self._reconciler.drain_restart_open_attempts(cutoff)
             self.process_lease.require_held()
             async with self._uow_factory() as uow:
@@ -924,10 +933,7 @@ async def start_identity_runtime(
     if revocation_worker is None or not revocation_worker.available:
         raise RuntimeError("subject revocation worker unavailable")
     await revocation_worker.recover_and_drain_before_ready()
-    if (
-        search_route_revocation_worker is not None
-        and not search_route_revocation_worker.available
-    ):
+    if search_route_revocation_worker is not None and not search_route_revocation_worker.available:
         raise RuntimeError("search route revocation worker unavailable")
     if search_route_revocation_worker is not None:
         await search_route_revocation_worker.recover_and_drain_before_ready()

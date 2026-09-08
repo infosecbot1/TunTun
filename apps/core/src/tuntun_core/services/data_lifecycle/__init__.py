@@ -19,10 +19,12 @@ from .export import (
     ProfileExportCommand,
     ProfileExportService,
 )
+from .recovery import DataLifecycleStartupReconciler, StartupReconciliationResult
 from .retention import RetentionCandidate, RetentionPlan, RetentionPlanner
 
 __all__ = [
     "ActionResult",
+    "DataLifecycleStartupReconciler",
     "LifecycleActionCommandMapper",
     "LifecycleExternalActionProvider",
     "ManagedBackupCatalog",
@@ -40,4 +42,5 @@ __all__ = [
     "RetentionCandidate",
     "RetentionPlan",
     "RetentionPlanner",
+    "StartupReconciliationResult",
 ]

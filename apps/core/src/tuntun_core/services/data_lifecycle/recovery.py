@@ -43,6 +43,7 @@ from .backup_format import (
     _parse_header,
     stage_current_verified_backup_snapshot,
 )
+from .deletion import ProfileDeletionOutcome
 
 _BACKUP_LABEL = re.compile(r"^backup-[A-Za-z0-9][A-Za-z0-9._-]{0,120}$", flags=re.ASCII)
 _BOUND_BACKUP_LABEL = re.compile(
@@ -326,6 +327,14 @@ class RestoreSwitcherPort(Protocol):
     async def rollback_incomplete_restore(self) -> None: ...
 
 
+class ProfileDeletionStartupReconcilerPort(Protocol):
+    async def reconcile_pending(self) -> tuple[ProfileDeletionOutcome, ...]: ...
+
+
+class ActionResultCleanupPort(Protocol):
+    async def cleanup_orphaned_results(self, *, limit: int) -> tuple[str, ...]: ...
+
+
 class OwnerRecoveryStateRecorderPort(Protocol):
     async def record(self, state: OwnerRecoveryState) -> None: ...
 
@@ -336,6 +345,49 @@ class RecoveryLockLeasePort(Protocol):
 
 class RecoveryLockPort(Protocol):
     def acquire(self) -> RecoveryLockLeasePort: ...
+
+
+@dataclass(frozen=True, slots=True)
+class StartupReconciliationResult:
+    deletion_outcomes: tuple[ProfileDeletionOutcome, ...] = ()
+    expired_download_tokens: tuple[str, ...] = ()
+
+
+class DataLifecycleStartupReconciler:
+    def __init__(
+        self,
+        *,
+        restore_switcher: RestoreSwitcherPort | None = None,
+        restore_stager: RestoreStagerPort | None = None,
+        profile_deletions: ProfileDeletionStartupReconcilerPort | None = None,
+        action_results: ActionResultCleanupPort | None = None,
+        download_cleanup_limit: int = 1024,
+    ) -> None:
+        if type(download_cleanup_limit) is not int or download_cleanup_limit < 1:
+            raise ValueError("startup download cleanup limit must be positive")
+        self._restore_switcher = restore_switcher
+        self._restore_stager = restore_stager
+        self._profile_deletions = profile_deletions
+        self._action_results = action_results
+        self._download_cleanup_limit = download_cleanup_limit
+
+    async def reconcile_pending(self) -> StartupReconciliationResult:
+        if self._restore_switcher is not None:
+            await self._restore_switcher.rollback_incomplete_restore()
+        if self._restore_stager is not None:
+            await _rollback_incomplete_stage(self._restore_stager)
+        deletion_outcomes: tuple[ProfileDeletionOutcome, ...] = ()
+        if self._profile_deletions is not None:
+            deletion_outcomes = await self._profile_deletions.reconcile_pending()
+        expired_download_tokens: tuple[str, ...] = ()
+        if self._action_results is not None:
+            expired_download_tokens = await self._action_results.cleanup_orphaned_results(
+                limit=self._download_cleanup_limit,
+            )
+        return StartupReconciliationResult(
+            deletion_outcomes=deletion_outcomes,
+            expired_download_tokens=expired_download_tokens,
+        )
 
 
 class InMemoryOwnerRecoveryStateRepository:
@@ -2831,6 +2883,7 @@ __all__ = [
     "ArchiveLabelVerifierPort",
     "BackupArchiveLabelVerifier",
     "BackupArchiveRecoveryReader",
+    "DataLifecycleStartupReconciler",
     "EmptyInstallPort",
     "FileRecoveryLock",
     "FileOwnerRecoveryStateRepository",
@@ -2859,4 +2912,5 @@ __all__ = [
     "RestoreSwitcherPort",
     "StagedSecret",
     "StagedRestore",
+    "StartupReconciliationResult",
 ]

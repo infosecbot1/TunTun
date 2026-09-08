@@ -45,6 +45,7 @@ class ProfileDeletionJob:
     state: DeletionJobState
     tombstone_receipt_id: UUID | None = None
     post_deletion_backup_id: UUID | None = None
+    household_id: UUID | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,6 +70,10 @@ class BackupReconciliationResult:
 
 class ProfileSessionRevocationPort(Protocol):
     async def revoke_subject(self, profile_id: UUID) -> None: ...
+
+
+class ProfileActionResultCleanupPort(Protocol):
+    async def cancel_available_for_deleted_profile(self, profile_id: UUID) -> tuple[str, ...]: ...
 
 
 class ProfileDataDestroyerPort(Protocol):
@@ -104,6 +109,8 @@ class ProfileDeletionJobRepositoryPort(Protocol):
         job_id: UUID,
         post_deletion_backup_id: UUID,
     ) -> ProfileDeletionJob: ...
+
+    async def pending_backup_reconciliation_jobs(self) -> tuple[ProfileDeletionJob, ...]: ...
 
 
 class ManagedBackupCatalogPort(Protocol):
@@ -176,6 +183,7 @@ class ProfileDeletionService:
         binding_verifier: ActionBindingVerifier,
         parameter_verifier: ActionParameterBindingVerifier | None = None,
         post_deletion_backups: PostDeletionBackupCreatorPort | None = None,
+        action_results: ProfileActionResultCleanupPort | None = None,
     ) -> None:
         self._sessions = sessions
         self._profile_data = profile_data
@@ -185,6 +193,7 @@ class ProfileDeletionService:
         self._binding_verifier = binding_verifier
         self._parameter_verifier = parameter_verifier
         self._post_deletion_backups = post_deletion_backups
+        self._action_results = action_results
 
     async def delete(
         self,
@@ -202,8 +211,10 @@ class ProfileDeletionService:
         job = await self._deletion_jobs.begin_or_resume(command, auth)
         if job.state == "complete":
             return _complete_outcome(job)
+        sessions_already_revoked = False
         if job.state == "open":
             await self._sessions.revoke_subject(command.profile_id)
+            sessions_already_revoked = True
             tombstone_receipt_id = await self._profile_data.destroy_profile_data(
                 command.profile_id,
                 command.expected_version,
@@ -217,8 +228,42 @@ class ProfileDeletionService:
             raise PermissionError("profile_deletion_job_state_invalid")
         if job.tombstone_receipt_id is None:
             raise PermissionError("profile_deletion_tombstone_missing")
+        return await self._finish_pending_backup_reconciliation(
+            job,
+            household_id=command.household_id,
+            revoke_sessions=not sessions_already_revoked,
+        )
+
+    async def reconcile_pending(self) -> tuple[ProfileDeletionOutcome, ...]:
+        outcomes: list[ProfileDeletionOutcome] = []
+        for job in await self._deletion_jobs.pending_backup_reconciliation_jobs():
+            if job.state != "backup_reconciliation_pending":
+                raise PermissionError("profile_deletion_job_state_invalid")
+            if job.tombstone_receipt_id is None:
+                raise PermissionError("profile_deletion_tombstone_missing")
+            if job.household_id is None:
+                raise ManagedBackupReconciliationPending("profile_deletion_household_missing")
+            outcomes.append(
+                await self._finish_pending_backup_reconciliation(
+                    job,
+                    household_id=job.household_id,
+                    revoke_sessions=True,
+                )
+            )
+        return tuple(outcomes)
+
+    async def _finish_pending_backup_reconciliation(
+        self,
+        job: ProfileDeletionJob,
+        *,
+        household_id: UUID,
+        revoke_sessions: bool,
+    ) -> ProfileDeletionOutcome:
+        if revoke_sessions:
+            await self._sessions.revoke_subject(job.profile_id)
+        await self._cancel_action_results_for_deleted_profile(job.profile_id)
         try:
-            await self._backups.delete_all_containing(command.profile_id)
+            await self._backups.delete_all_containing(job.profile_id)
         except ManagedBackupReconciliationPending:
             raise
         except Exception as error:
@@ -229,18 +274,30 @@ class ProfileDeletionService:
         if self._post_deletion_backups is not None:
             await self._post_deletion_backups.create_verified_post_deletion_backup(
                 job_id=job.job_id,
-                profile_id=command.profile_id,
-                household_id=command.household_id,
+                profile_id=job.profile_id,
+                household_id=household_id,
             )
         post_deletion = await self._backups.create_verified_post_deletion_once(
             job.job_id,
-            command.profile_id,
+            job.profile_id,
         )
         complete = await self._deletion_jobs.complete_once(
             job.job_id,
             post_deletion.backup_id,
         )
         return _complete_outcome(complete)
+
+    async def _cancel_action_results_for_deleted_profile(self, profile_id: UUID) -> None:
+        if self._action_results is None:
+            return
+        try:
+            await self._action_results.cancel_available_for_deleted_profile(profile_id)
+        except ManagedBackupReconciliationPending:
+            raise
+        except Exception as error:
+            raise ManagedBackupReconciliationPending(
+                "profile_deletion_action_result_reconciliation_pending"
+            ) from error
 
     async def completed_self_delete_outcome_in_uow(
         self,
@@ -331,6 +388,7 @@ __all__ = [
     "ManagedBackupReconciliationPending",
     "PostDeletionBackup",
     "PostDeletionBackupCreatorPort",
+    "ProfileActionResultCleanupPort",
     "ProfileDeletionCommand",
     "ProfileDeletionJob",
     "ProfileDeletionOutcome",
