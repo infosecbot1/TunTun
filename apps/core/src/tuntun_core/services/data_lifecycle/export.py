@@ -735,6 +735,7 @@ class MemoryExportService:
             receipt=receipt,
             memory_id=command.memory_id,
             memory_version=command.expected_version,
+            profile_id=command.subject_id,
             filename="memory-export.json",
         )
 

@@ -2526,6 +2526,7 @@ async def test_memory_export_is_one_exact_projected_record_and_no_store() -> Non
     assert view.media_type == "application/json"
     assert view.memory_id == draft.memory_id
     assert view.memory_version == draft.expected_version
+    assert view.profile_id == draft.subject_id
     assert view.document["memories"] == (
         {
             "memory_id": str(record.memory_id),
@@ -2699,6 +2700,7 @@ async def test_sql_memory_export_requires_guardian_and_child_durable_consent(
         await factory.aclose()
 
     assert allowed.memory_id == child_memory.memory_id
+    assert allowed.profile_id == child_id
     assert consent_verifier.calls >= 1
 
 

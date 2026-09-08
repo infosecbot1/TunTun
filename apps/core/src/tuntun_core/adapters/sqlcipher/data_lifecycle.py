@@ -537,11 +537,26 @@ def _terminalize_action_results_bound_to_profile(
 ) -> tuple[str, ...]:
     if not _table_exists(tx, "lifecycle_action_results"):
         return ()
+    profile_text = str(profile_id)
     where = [
         "state='available'",
-        "((profile_id=?) OR (action_name='profile.export' AND resource_id=?))",
+        "((profile_id=?) OR (action_name='profile.export' AND resource_id=?)",
     ]
-    params: list[object] = [str(profile_id), str(profile_id)]
+    params: list[object] = [profile_text, profile_text]
+    if _table_exists(tx, "memory_records"):
+        memory_scope = "subject_id=?"
+        memory_params: list[object] = [profile_text]
+        if household_id is not None:
+            memory_scope = "household_id=? AND subject_id=?"
+            memory_params = [str(household_id), profile_text]
+        memory_subquery = f"SELECT memory_id FROM memory_records WHERE {memory_scope}"
+        where[-1] += (
+            " OR (action_name='memory.export' "
+            f"AND (memory_id IN ({memory_subquery}) OR resource_id IN ({memory_subquery})))"
+        )
+        params.extend(memory_params)
+        params.extend(memory_params)
+    where[-1] += ")"
     if household_id is not None:
         where.insert(1, "household_id=?")
         params.insert(0, str(household_id))
@@ -564,14 +579,66 @@ def _terminalize_action_results_bound_to_profile(
     return tuple(tokens)
 
 
-def _action_result_target_profile_id(row: Mapping[str, object]) -> UUID | None:
+def _target_bound_action_name(action_name: str) -> bool:
+    return action_name in {"memory.export", "profile.export"}
+
+
+def _action_result_memory_id(row: Mapping[str, object]) -> UUID | None:
+    memory_id = _optional_uuid_value(row["memory_id"], "action result row corrupt")
+    resource_id = _optional_uuid_value(row["resource_id"], "action result row corrupt")
+    action_name = _text_field(row["action_name"], "action result row corrupt", maximum=128)
+    if action_name != "memory.export":
+        return None
+    if memory_id is None:
+        return resource_id
+    if resource_id is not None and resource_id != memory_id:
+        return None
+    return memory_id
+
+
+def _memory_record_subject_profile_id(
+    tx: UnitOfWorkProtocol,
+    *,
+    household_id: UUID,
+    memory_id: UUID,
+) -> UUID | None:
+    if not _table_exists(tx, "memory_records"):
+        return None
+    row = tx.exec_driver_sql(
+        "SELECT subject_id FROM memory_records WHERE household_id=? AND memory_id=? "
+        "ORDER BY version DESC LIMIT 1",
+        (str(household_id), str(memory_id)),
+    ).fetchone()
+    if row is None:
+        return None
+    return _uuid_field(row[0], "memory record row corrupt")
+
+
+def _action_result_target_profile_id(
+    tx: UnitOfWorkProtocol,
+    row: Mapping[str, object],
+) -> UUID | None:
     profile_id = _optional_uuid_value(row["profile_id"], "action result row corrupt")
+    action_name = _text_field(row["action_name"], "action result row corrupt", maximum=128)
+    if action_name == "memory.export":
+        memory_id = _action_result_memory_id(row)
+        memory_profile_id = None
+        if memory_id is not None:
+            memory_profile_id = _memory_record_subject_profile_id(
+                tx,
+                household_id=_uuid_field(row["household_id"], "action result row corrupt"),
+                memory_id=memory_id,
+            )
+        if profile_id is not None:
+            if memory_profile_id is not None and memory_profile_id != profile_id:
+                return None
+            return profile_id
+        return memory_profile_id
     if profile_id is not None:
         return profile_id
-    action_name = _text_field(row["action_name"], "action result row corrupt", maximum=128)
-    if action_name != "profile.export":
-        return None
-    return _optional_uuid_value(row["resource_id"], "action result row corrupt")
+    if action_name == "profile.export":
+        return _optional_uuid_value(row["resource_id"], "action result row corrupt")
+    return None
 
 
 def _profile_subject_is_deleted(
@@ -602,13 +669,13 @@ def _cancel_if_action_result_target_deleted(
     now_text: str,
     terminal_retention_limit: int,
 ) -> bool:
-    profile_id = _action_result_target_profile_id(row)
+    action_name = _text_field(row["action_name"], "action result row corrupt", maximum=128)
+    profile_id = _action_result_target_profile_id(tx, row)
     household_id = _uuid_field(row["household_id"], "action result row corrupt")
-    if profile_id is None or not _profile_subject_is_deleted(
-        tx,
-        household_id=household_id,
-        profile_id=profile_id,
-    ):
+    if profile_id is None:
+        if not _target_bound_action_name(action_name):
+            return False
+    elif not _profile_subject_is_deleted(tx, household_id=household_id, profile_id=profile_id):
         return False
     _terminalize_action_result_row(
         tx,
@@ -623,10 +690,29 @@ def _cancel_if_action_result_target_deleted(
     return True
 
 
-def _action_result_target_profile_id_from_result(result: ActionResult) -> UUID | None:
+def _action_result_target_profile_id_from_result(
+    tx: UnitOfWorkProtocol,
+    result: ActionResult,
+) -> UUID | None:
+    receipt = result.receipt
+    if type(receipt) is ActionReceipt and receipt.action_name == "memory.export":
+        memory_profile_id = None
+        memory_id = result.memory_id
+        if memory_id is None and type(receipt.resource_id) is UUID:
+            memory_id = receipt.resource_id
+        if memory_id is not None:
+            memory_profile_id = _memory_record_subject_profile_id(
+                tx,
+                household_id=receipt.household_id,
+                memory_id=memory_id,
+            )
+        if result.profile_id is not None:
+            if memory_profile_id is not None and memory_profile_id != result.profile_id:
+                return None
+            return result.profile_id
+        return memory_profile_id
     if result.profile_id is not None:
         return result.profile_id
-    receipt = result.receipt
     if (
         type(receipt) is ActionReceipt
         and receipt.action_name == "profile.export"
@@ -634,6 +720,13 @@ def _action_result_target_profile_id_from_result(result: ActionResult) -> UUID |
     ):
         return receipt.resource_id
     return None
+
+
+def _action_result_has_target_bound_receipt(result: ActionResult) -> bool:
+    receipt = result.receipt
+    if type(receipt) is ActionReceipt and _target_bound_action_name(receipt.action_name):
+        return True
+    return result.profile_id is not None or result.memory_id is not None
 
 
 def _require_action_result_row(outcome: _ActionResultRowOutcome) -> Mapping[str, object]:
@@ -818,16 +911,9 @@ class SqlOneTimeActionResultStore:
         receipt = result.receipt
         if type(receipt) is not ActionReceipt:
             raise PermissionError("action_result_receipt_required")
-        target_profile_id = _action_result_target_profile_id_from_result(result)
-        if target_profile_id is None:
-            return
         async with self._uow_factory() as uow:
             deleted = await uow.run_sync(
-                lambda tx: _profile_subject_is_deleted(
-                    tx,
-                    household_id=receipt.household_id,
-                    profile_id=target_profile_id,
-                )
+                lambda tx: self._result_target_is_deleted_in_tx(tx, result)
             )
         if deleted:
             raise PermissionError("action_result_cancelled")
@@ -842,6 +928,23 @@ class SqlOneTimeActionResultStore:
             )
             await uow.commit()
         return tokens
+
+    @staticmethod
+    def _result_target_is_deleted_in_tx(
+        tx: UnitOfWorkProtocol,
+        result: ActionResult,
+    ) -> bool:
+        receipt = result.receipt
+        if type(receipt) is not ActionReceipt:
+            raise PermissionError("action_result_receipt_required")
+        target_profile_id = _action_result_target_profile_id_from_result(tx, result)
+        if target_profile_id is None:
+            return _action_result_has_target_bound_receipt(result)
+        return _profile_subject_is_deleted(
+            tx,
+            household_id=receipt.household_id,
+            profile_id=target_profile_id,
+        )
 
     def _prepare_result_for_storage(self, result: ActionResult) -> ActionResult:
         if type(result) is not ActionResult:
@@ -897,6 +1000,9 @@ class SqlOneTimeActionResultStore:
                 terminal_retention_limit=self._terminal_retention_limit,
             ):
                 return _CANCELLED_ACTION_RESULT_OUTCOME
+            existing_target_profile_id = _action_result_target_profile_id(tx, row)
+            if existing_target_profile_id is not None and result.profile_id is None:
+                result = replace(result, profile_id=existing_target_profile_id)
             self._require_same_result_key(row, result)
             if require_exact_replay:
                 self._require_same_exact_result(row, result)
@@ -913,7 +1019,12 @@ class SqlOneTimeActionResultStore:
             if refreshed is None:
                 raise PermissionError("action_result_token_unknown")
             return refreshed
-        target_profile_id = _action_result_target_profile_id_from_result(result)
+        target_profile_id = _action_result_target_profile_id_from_result(tx, result)
+        if target_profile_id is None:
+            if _action_result_has_target_bound_receipt(result):
+                return _CANCELLED_ACTION_RESULT_OUTCOME
+        elif result.profile_id is None:
+            result = replace(result, profile_id=target_profile_id)
         if target_profile_id is not None and _profile_subject_is_deleted(
             tx,
             household_id=receipt.household_id,
@@ -941,7 +1052,7 @@ class SqlOneTimeActionResultStore:
                 str(result.result_id),
                 None if result.memory_id is None else str(result.memory_id),
                 result.memory_version,
-                None if result.profile_id is None else str(result.profile_id),
+                None if target_profile_id is None else str(target_profile_id),
                 result.media_type,
                 result.cache_control,
                 result.filename,
@@ -2174,6 +2285,52 @@ class SqlBackupRecipientRepository:
         )
 
 
+def _managed_backup_creating_row_is_current_post_deletion(
+    tx: UnitOfWorkProtocol,
+    row: Mapping[str, object],
+    *,
+    household_id: UUID,
+    profile_id: UUID,
+) -> bool:
+    try:
+        row_household_id = _uuid_field(row["household_id"], "managed backup row corrupt")
+        backup_id = _uuid_field(row["backup_id"], "managed backup row corrupt")
+        proposal_id = _uuid_field(row["proposal_id"], "managed backup row corrupt")
+        create_idempotency_key = _uuid_field(
+            row["create_idempotency_key"],
+            "managed backup row corrupt",
+        )
+        archive_path = Path(_text_field(row["path"], "managed backup row corrupt", maximum=4096))
+    except ValueError:
+        return False
+    if (
+        row_household_id != household_id
+        or create_idempotency_key != backup_id
+        or not archive_path.is_absolute()
+        or archive_path.suffix != ".ttbk"
+    ):
+        return False
+    pending_rows = (
+        tx.exec_driver_sql(
+            "SELECT scope,idempotency_key,state FROM idempotency_receipts "
+            "WHERE operation=? AND scope=? AND state='backup_reconciliation_pending' "
+            "ORDER BY first_seen_at,id",
+            (_PROFILE_DELETION_OPERATION, _deletion_job_scope(profile_id)),
+        )
+        .mappings()
+        .all()
+    )
+    for pending_row in pending_rows:
+        job = _job_from_snapshot(_job_snapshot_from_row(cast(Mapping[str, object], pending_row)))
+        if (
+            job.profile_id == profile_id
+            and job.job_id == proposal_id
+            and _post_deletion_backup_id(job.job_id, profile_id) == backup_id
+        ):
+            return True
+    return False
+
+
 class SqlManagedBackupCatalog:
     def __init__(
         self,
@@ -2575,14 +2732,26 @@ class SqlManagedBackupCatalog:
             ).scalar_one_or_none()
             if household_id is None:
                 raise ManagedBackupReconciliationPending("managed_backup_profile_not_found")
-            creating_count = tx.exec_driver_sql(
-                "SELECT count(*) FROM managed_backups "
-                "WHERE state='creating' AND path NOT LIKE 'post-deletion://%'"
-            ).scalar_one()
-            if type(creating_count) is not int:
-                raise ManagedBackupReconciliationPending("managed_backup_catalog_corrupt")
-            if creating_count:
-                raise ManagedBackupReconciliationPending("managed_backup_creation_in_progress")
+            creating_rows = (
+                tx.exec_driver_sql(
+                    "SELECT backup_id,household_id,proposal_id,create_idempotency_key,path "
+                    "FROM managed_backups WHERE state='creating' "
+                    "AND path NOT LIKE 'post-deletion://%'"
+                )
+                .mappings()
+                .all()
+            )
+            for row in creating_rows:
+                if not _managed_backup_creating_row_is_current_post_deletion(
+                    tx,
+                    cast(Mapping[str, object], row),
+                    household_id=_uuid_field(
+                        household_id,
+                        "managed backup profile row corrupt",
+                    ),
+                    profile_id=profile_id,
+                ):
+                    raise ManagedBackupReconciliationPending("managed_backup_creation_in_progress")
             unindexed_count = tx.exec_driver_sql(
                 "SELECT count(*) FROM managed_backups AS backup "
                 "WHERE backup.household_id=? "

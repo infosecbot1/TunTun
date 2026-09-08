@@ -37,7 +37,7 @@ from tuntun_core.api.owner_auth import (
     OwnerProofNonceMiddleware,
     OwnerRequestContext,
 )
-from tuntun_core.services.data_lifecycle.export import ActionResult
+from tuntun_core.services.data_lifecycle.export import ActionResult, memory_export_parameters
 from tuntun_core.services.data_lifecycle.recovery import DataLifecycleStartupReconciler
 from tuntun_core.services.storage_time import utc_storage
 
@@ -48,6 +48,8 @@ from tests.integration.data_lifecycle.test_export_delete import (
     NOW,
     SQLCIPHER_KEY,
     _action_result,
+    _auth_with,
+    _binding,
     _Clock,
     _lifecycle_config,
     _LifecycleDatabase,
@@ -488,6 +490,64 @@ def _resource_id_only_profile_result_with_receipt(
         household_id=household_id,
         resource_id=target_profile_id,
     )
+    return result, receipt, auth
+
+
+def _memory_result_with_receipt(
+    *,
+    household_id: UUID,
+    actor_id: UUID,
+    target_profile_id: UUID,
+    memory_id: UUID,
+    grant_id: UUID | None = None,
+    profile_id: UUID | None = None,
+    document: dict[str, object] | None = None,
+) -> tuple[ActionResult, ActionReceipt, AuthContext]:
+    result = ActionResult(
+        proposal_id=uuid4(),
+        idempotency_key=uuid4(),
+        subject_id=actor_id,
+        grant_id=grant_id or uuid4(),
+        receipt_id=uuid4(),
+        media_type="application/json",
+        cache_control="no-store",
+        document=document or {"memory": "private-export"},
+        expires_at=NOW + timedelta(minutes=10),
+        memory_id=memory_id,
+        memory_version=1,
+        profile_id=profile_id,
+        filename="memory-export.json",
+    )
+    assert result.receipt_id is not None
+    receipt = ActionReceipt(
+        receipt_id=result.receipt_id,
+        proposal_id=result.proposal_id,
+        household_id=household_id,
+        action_name="memory.export",
+        resource_scope=f"memory:{memory_id}",
+        resource_id=memory_id,
+        idempotency_key=result.idempotency_key,
+        outcome="executed",
+        reason_code="lifecycle_executed",
+        occurred_at=NOW,
+    )
+    result = replace(result, receipt=receipt)
+    binding = _binding(
+        household_id=household_id,
+        proposal_id=result.proposal_id,
+        idempotency_key=result.idempotency_key,
+        action_name="memory.export",
+        resource_type="memory",
+        resource_id=memory_id,
+        actor_id=actor_id,
+        parameters=memory_export_parameters(
+            subject_id=target_profile_id,
+            memory_id=memory_id,
+            expected_version=1,
+            export_format="json",
+        ),
+    )
+    auth = _auth_with(binding, subject_id=actor_id, grant_id=result.grant_id)
     return result, receipt, auth
 
 
@@ -1195,6 +1255,344 @@ async def test_sql_target_liveness_is_household_bound_for_publish_consume_and_re
             count = connection.exec_driver_sql(
                 "SELECT COUNT(*) FROM lifecycle_action_results WHERE proposal_id=?",
                 (str(publish_result.proposal_id),),
+            ).scalar_one()
+        assert count == 0
+    finally:
+        await factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_memory_export_token_for_deleted_child_target_is_terminalized_by_profile_delete(
+    lifecycle_database: _LifecycleDatabase,
+) -> None:
+    clock = _MutableClock(NOW)
+    household_id = uuid4()
+    owner_id = uuid4()
+    child_id = uuid4()
+    _seed_deletion_inventory(
+        lifecycle_database,
+        household_id=household_id,
+        profile_id=child_id,
+        actor_id=owner_id,
+        profile_class="k2",
+    )
+    child_memory_id = await _seed_deleted_profile_memory(
+        lifecycle_database,
+        household_id=household_id,
+        profile_id=child_id,
+    )
+    owner_memory_id = await _seed_deleted_profile_memory(
+        lifecycle_database,
+        household_id=household_id,
+        profile_id=owner_id,
+    )
+    route_result, route_receipt, route_auth = _memory_result_with_receipt(
+        household_id=household_id,
+        actor_id=owner_id,
+        target_profile_id=child_id,
+        memory_id=child_memory_id,
+        document={"memory": "deleted-child-route"},
+    )
+    direct_result, direct_receipt, direct_auth = _memory_result_with_receipt(
+        household_id=household_id,
+        actor_id=owner_id,
+        target_profile_id=child_id,
+        memory_id=child_memory_id,
+        document={"memory": "deleted-child-direct"},
+    )
+    recover_result, recover_receipt, recover_auth = _memory_result_with_receipt(
+        household_id=household_id,
+        actor_id=owner_id,
+        target_profile_id=child_id,
+        memory_id=child_memory_id,
+        document={"memory": "deleted-child-recover"},
+    )
+    publish_after_delete, _publish_after_delete_receipt, _publish_after_delete_auth = (
+        _memory_result_with_receipt(
+            household_id=household_id,
+            actor_id=owner_id,
+            target_profile_id=child_id,
+            memory_id=child_memory_id,
+            document={"memory": "deleted-child-publish-after-delete"},
+        )
+    )
+    live_result, live_receipt, live_auth = _memory_result_with_receipt(
+        household_id=household_id,
+        actor_id=owner_id,
+        target_profile_id=owner_id,
+        memory_id=owner_memory_id,
+        document={"memory": "live-owner-memory"},
+    )
+    factory = AsyncUnitOfWorkFactory(lifecycle_database.engine)
+    store = SqlOneTimeActionResultStore(factory, clock=clock)
+    try:
+        route_published = await store.publish_once(route_result)
+        direct_published = await store.publish_once(direct_result)
+        recover_published = await store.publish_once(recover_result)
+        live_published = await store.publish_once(live_result)
+        assert route_published.token is not None
+        assert direct_published.token is not None
+        assert recover_published.token is not None
+        assert live_published.token is not None
+
+        delete_factory, deletion = _sql_profile_deletion_service(
+            lifecycle_database,
+            clock=_Clock(),
+            backups=None,
+        )
+        try:
+            command, auth = _profile_delete_command_for(
+                profile_id=child_id,
+                household_id=household_id,
+                actor_id=owner_id,
+            )
+            await deletion.delete(command, auth)
+        finally:
+            await delete_factory.aclose()
+
+        with pytest.raises(PermissionError, match="action_result_cancelled"):
+            await store.consume_authenticated_once(
+                direct_published.token,
+                direct_auth,
+                receipt=direct_receipt,
+            )
+        with pytest.raises(PermissionError, match="action_result_cancelled"):
+            await store.recover_token_for_receipt(recover_receipt, recover_auth)
+        with pytest.raises(PermissionError, match="action_result_cancelled"):
+            await store.publish_once(route_result)
+        with pytest.raises(PermissionError, match="action_result_cancelled"):
+            await store.publish_once(publish_after_delete)
+        with lifecycle_database.engine.connect() as connection:
+            count = connection.exec_driver_sql(
+                "SELECT COUNT(*) FROM lifecycle_action_results WHERE proposal_id=?",
+                (str(publish_after_delete.proposal_id),),
+            ).scalar_one()
+        assert count == 0
+
+        app, sessions = _download_app(
+            ActionResultDownloadConsumer(
+                store=store,
+                auth=route_auth,
+                receipt=route_receipt,
+            ),
+            principal=_principal(owner_id, household_id),
+            monotonic=clock.monotonic,
+        )
+        response = await _get_download(app, route_published.token)
+        assert response.status_code == 410
+        assert route_published.token not in response.text
+        assert sessions.calls == 1
+        _terminal_result_is_scrubbed(lifecycle_database, route_result.proposal_id)
+        _terminal_result_is_scrubbed(lifecycle_database, direct_result.proposal_id)
+        _terminal_result_is_scrubbed(lifecycle_database, recover_result.proposal_id)
+
+        live_app, _live_sessions = _download_app(
+            ActionResultDownloadConsumer(
+                store=store,
+                auth=live_auth,
+                receipt=live_receipt,
+            ),
+            principal=_principal(owner_id, household_id),
+            monotonic=clock.monotonic,
+        )
+        live_response = await _get_download(live_app, live_published.token)
+        assert live_response.status_code == 200
+        assert live_response.content == _download_payload(live_result.document)
+        _terminal_result_is_scrubbed(lifecycle_database, live_result.proposal_id)
+    finally:
+        await factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_memory_export_stream_rechecks_deleted_child_target_after_consumption(
+    lifecycle_database: _LifecycleDatabase,
+) -> None:
+    clock = _MutableClock(NOW)
+    household_id = uuid4()
+    owner_id = uuid4()
+    child_id = uuid4()
+    _seed_deletion_inventory(
+        lifecycle_database,
+        household_id=household_id,
+        profile_id=child_id,
+        actor_id=owner_id,
+        profile_class="k2",
+    )
+    child_memory_id = await _seed_deleted_profile_memory(
+        lifecycle_database,
+        household_id=household_id,
+        profile_id=child_id,
+    )
+    result, receipt, auth = _memory_result_with_receipt(
+        household_id=household_id,
+        actor_id=owner_id,
+        target_profile_id=child_id,
+        memory_id=child_memory_id,
+        document={"memory": "first-chunk-and-second-chunk"},
+    )
+    factory = AsyncUnitOfWorkFactory(lifecycle_database.engine)
+    store = SqlOneTimeActionResultStore(factory, clock=clock)
+    chunker = _GatedPayloadChunker(len(b'{"memory":"first'))
+    events: list[Message] = []
+    try:
+        published = await store.publish_once(result)
+        assert published.token is not None
+        app, _sessions = _download_app(
+            ActionResultDownloadConsumer(
+                store=store,
+                auth=auth,
+                receipt=receipt,
+                chunks_from_payload=chunker,
+            ),
+            principal=_principal(owner_id, household_id),
+            monotonic=clock.monotonic,
+        )
+        request = asyncio.create_task(
+            _run_download_asgi_request(app, published.token, events),
+            name="production-owner-memory-download",
+        )
+        try:
+            await asyncio.wait_for(chunker.first_chunk_sent.wait(), timeout=3)
+        except TimeoutError:
+            done = request.done()
+            error = request.exception() if done and not request.cancelled() else None
+            pytest.fail(
+                f"memory download stream did not reach first chunk; "
+                f"done={done} error={error!r} events={events!r}"
+            )
+
+        delete_factory, deletion = _sql_profile_deletion_service(
+            lifecycle_database,
+            clock=_Clock(),
+            backups=None,
+        )
+        try:
+            command, delete_auth = _profile_delete_command_for(
+                profile_id=child_id,
+                household_id=household_id,
+                actor_id=owner_id,
+            )
+            await deletion.delete(command, delete_auth)
+        finally:
+            await delete_factory.aclose()
+
+        chunker.allow_second_chunk.set()
+        with pytest.raises(RuntimeError, match="owner_api_response_protocol_violation"):
+            await asyncio.wait_for(request, timeout=3)
+        assert [
+            event.get("body", b"")
+            for event in events
+            if event["type"] == "http.response.body" and event.get("body")
+        ] == [b'{"memory":"first']
+        assert chunker.closed.is_set()
+        _terminal_result_is_scrubbed(lifecycle_database, result.proposal_id)
+    finally:
+        if "request" in locals() and not request.done():
+            request.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await request
+        await factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_startup_reconciliation_cancels_deleted_target_memory_export_after_crash(
+    lifecycle_database: _LifecycleDatabase,
+) -> None:
+    clock = _MutableClock(NOW)
+    household_id = uuid4()
+    owner_id = uuid4()
+    child_id = uuid4()
+    _seed_deletion_inventory(
+        lifecycle_database,
+        household_id=household_id,
+        profile_id=child_id,
+        actor_id=owner_id,
+        profile_class="k2",
+    )
+    child_memory_id = await _seed_deleted_profile_memory(
+        lifecycle_database,
+        household_id=household_id,
+        profile_id=child_id,
+    )
+    result, receipt, auth = _memory_result_with_receipt(
+        household_id=household_id,
+        actor_id=owner_id,
+        target_profile_id=child_id,
+        memory_id=child_memory_id,
+        document={"memory": "crashed-deleted-child-memory-export"},
+    )
+    factory = AsyncUnitOfWorkFactory(lifecycle_database.engine)
+    store = SqlOneTimeActionResultStore(factory, clock=clock)
+    try:
+        published = await store.publish_once(result)
+        assert published.token is not None
+
+        _run_delete_crash_boundary(
+            lifecycle_database,
+            household_id=household_id,
+            profile_id=child_id,
+            actor_id=owner_id,
+            boundary="after_tombstone",
+        )
+
+        restart_factory, restarted_delete = _sql_profile_deletion_service(
+            lifecycle_database,
+            clock=_Clock(),
+            backups=None,
+        )
+        restarted_store = SqlOneTimeActionResultStore(restart_factory, clock=clock)
+        try:
+            await DataLifecycleStartupReconciler(
+                profile_deletions=restarted_delete,
+                action_results=restarted_store,
+            ).reconcile_pending()
+        finally:
+            await restart_factory.aclose()
+
+        with pytest.raises(PermissionError, match="action_result_cancelled"):
+            await store.consume_authenticated_once(published.token, auth, receipt=receipt)
+        _terminal_result_is_scrubbed(lifecycle_database, result.proposal_id)
+    finally:
+        await factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_memory_export_publish_rejects_mismatched_memory_profile_binding(
+    lifecycle_database: _LifecycleDatabase,
+) -> None:
+    clock = _MutableClock(NOW)
+    household_id = uuid4()
+    owner_id = uuid4()
+    child_id = uuid4()
+    _seed_deletion_inventory(
+        lifecycle_database,
+        household_id=household_id,
+        profile_id=child_id,
+        actor_id=owner_id,
+        profile_class="k2",
+    )
+    child_memory_id = await _seed_deleted_profile_memory(
+        lifecycle_database,
+        household_id=household_id,
+        profile_id=child_id,
+    )
+    result, _receipt, _auth = _memory_result_with_receipt(
+        household_id=household_id,
+        actor_id=owner_id,
+        target_profile_id=child_id,
+        memory_id=child_memory_id,
+        profile_id=owner_id,
+        document={"memory": "mismatched-memory-profile-binding"},
+    )
+    factory = AsyncUnitOfWorkFactory(lifecycle_database.engine)
+    store = SqlOneTimeActionResultStore(factory, clock=clock)
+    try:
+        with pytest.raises(PermissionError, match="action_result_cancelled"):
+            await store.publish_once(result)
+        with lifecycle_database.engine.connect() as connection:
+            count = connection.exec_driver_sql(
+                "SELECT COUNT(*) FROM lifecycle_action_results WHERE proposal_id=?",
+                (str(result.proposal_id),),
             ).scalar_one()
         assert count == 0
     finally:

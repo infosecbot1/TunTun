@@ -8,7 +8,7 @@ When an owner deletes a profile, the runtime first records a deletion tombstone,
 
 - Managed TunTun backups that contain the deleted profile are deleted before the deletion job is receipted complete.
 - Managed post-deletion backups are verified to exclude the deleted profile and are safe to use for fresh-Mac restore.
-- Still-available profile export download tokens bound to the deleted profile are cancelled and scrubbed during deletion/restart reconciliation. A stream that already consumed its one-time token revalidates the target profile before each later chunk is yielded by the app; chunks whose revalidation completed before the delete may already have left the app, but the next revalidation after the deletion commit fails before yielding another chunk.
+- Still-available profile and memory export download tokens bound to the deleted profile are cancelled and scrubbed during deletion/restart reconciliation. Memory exports are durably bound to the memory subject profile, not just the owner actor who requested the export. A stream that already consumed its one-time token revalidates the target profile before each later chunk is yielded by the app; chunks whose revalidation completed before the delete may already have left the app, but the next revalidation after the deletion commit fails before yielding another chunk.
 - Owner-held exports or copied archives that left the managed backup catalog cannot be remotely revoked. Anyone retaining such a copy plus the needed recovery key material may restore the old data outside TunTun’s managed deletion boundary.
 - SSD wear leveling, APFS snapshots, filesystem journaling, Time Machine, and cloud/device backups may retain physical remnants outside TunTun’s process. TunTun reduces application-level resurrection risk by deleting managed archives, truncating SQLCipher WAL, and using encrypted-at-rest stores; it cannot promise physical media overwrite on modern SSDs.
 
@@ -18,7 +18,7 @@ Recovery keys and local backup-slot keys are owner custody material. If they are
 
 ## Export download warnings
 
-Owner export downloads are one-time, authenticated, session-bound, target-profile-bound, and served with `Cache-Control: no-store`. The download token is not a static URL and is scrubbed when consumed, cancelled, expired, disconnected, logged out, Privacy Shield activates, or the target profile is deleted or no longer active in the same household. After bytes reach the owner’s download location, TunTun cannot delete browser, OS, sync-provider, or user-made copies.
+Owner profile and memory export downloads are one-time, authenticated, session-bound, target-profile-bound, and served with `Cache-Control: no-store`. The download token is not a static URL and is scrubbed when consumed, cancelled, expired, disconnected, logged out, Privacy Shield activates, or the target profile is deleted or no longer active in the same household. After bytes reach the owner’s download location, TunTun cannot delete browser, OS, sync-provider, or user-made copies.
 
 ## C21 no-resurrection drill checklist
 

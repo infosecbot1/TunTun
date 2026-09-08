@@ -8,6 +8,7 @@ This runbook covers the Phase-1 managed backup lifecycle. It assumes SQLCipher s
 - A profile deletion cannot complete while a containing managed backup is still creating, unindexed, or restoring.
 - During deletion reconciliation, TunTun removes every managed backup catalog row and archive file that is indexed as containing the deleted profile, then checkpoints/truncates SQLCipher WAL.
 - A post-deletion managed backup is created and marked verified only after its content index proves the deleted profile is absent.
+- If the process stops after the deterministic post-deletion backup is registered as `creating`, startup reconciliation may resume that exact job-bound row; unrelated `creating` backups still block deletion reconciliation fail-closed.
 
 ## Startup reconciliation
 
@@ -34,7 +35,7 @@ Deleting a managed archive removes TunTun’s catalog reference and the applicat
 
 ## Drill evidence to capture
 
-- Boundary tested: `after_tombstone`, `after_first_backup_delete`, `after_wal_checkpoint`, or `before_post_backup`.
+- Boundary tested: `after_tombstone`, `after_first_backup_delete`, `after_wal_checkpoint`, `before_post_backup`, or `after_post_backup_begin_create`.
 - Deleted profile id and deletion job id.
 - Managed backup ids and archive paths removed.
 - WAL sidecar state: absent or size `0`, with sentinel absent.

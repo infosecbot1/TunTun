@@ -24,7 +24,9 @@ from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
 from tuntun_core.bootstrap.lifecycle import StartupTurnRecovery
 from tuntun_core.config.secure_paths import ensure_private_directory
 from tuntun_core.services.data_lifecycle.backup import (
+    BackupCatalogPort,
     BackupCreateCommand,
+    ManagedBackup,
     backup_create_parameters,
 )
 from tuntun_core.services.data_lifecycle.backup_format import (
@@ -35,6 +37,7 @@ from tuntun_core.services.data_lifecycle.backup_format import (
     BackupRecipient,
     BackupWriter,
 )
+from tuntun_core.services.data_lifecycle.deletion import ManagedBackupReconciliationPending
 from tuntun_core.services.data_lifecycle.recovery import DataLifecycleStartupReconciler
 
 from tests.integration.data_lifecycle.test_export_delete import (
@@ -59,6 +62,7 @@ type _DeleteCrashBoundary = Literal[
     "after_first_backup_delete",
     "after_wal_checkpoint",
     "before_post_backup",
+    "after_post_backup_begin_create",
 ]
 _DELETE_CRASH_BOUNDARIES: tuple[_DeleteCrashBoundary, ...] = (
     "after_tombstone",
@@ -135,6 +139,20 @@ class _CrashBeforePostDeletionBackup:
     ) -> object:
         del job_id, profile_id, household_id
         _crash_now()
+
+
+class _CrashAfterPostDeletionBeginCreate:
+    def __init__(self, delegate: BackupCatalogPort) -> None:
+        self._delegate = delegate
+
+    async def begin_create(self, command: BackupCreateCommand) -> ManagedBackup | None:
+        existing = await self._delegate.begin_create(command)
+        if command.binding.action_name == "backup.post_deletion.create":
+            _crash_now()
+        return existing
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._delegate, name)
 
 
 @dataclass(frozen=True, slots=True)
@@ -304,6 +322,17 @@ def _install_delete_crash_boundary(
             raise RuntimeError("post deletion backup creator missing")
         instrumented._post_deletion_backups = _CrashBeforePostDeletionBackup()
         return lambda: None
+    if boundary == "after_post_backup_begin_create":
+        post_deletion = instrumented._post_deletion_backups
+        if post_deletion is None:
+            raise RuntimeError("post deletion backup creator missing")
+        real_catalog = cast(Any, post_deletion)._catalog
+        cast(Any, post_deletion)._catalog = _CrashAfterPostDeletionBeginCreate(real_catalog)
+
+        def restore_catalog() -> None:
+            cast(Any, post_deletion)._catalog = real_catalog
+
+        return restore_catalog
     if boundary == "after_first_backup_delete":
         real_unlink = sql_lifecycle._unlink_managed_backup_archive
         calls = 0
@@ -647,3 +676,110 @@ async def test_startup_reconciliation_finishes_delete_after_process_kill_boundar
         post_deletion_backup_id=outcome.post_deletion_backup_id,
     )
     _assert_wal_sentinel_absent(lifecycle_database, wal_sentinel)
+
+
+@pytest.mark.asyncio
+async def test_startup_reconciliation_adopts_post_deletion_creating_row_after_begin_create_crash(
+    lifecycle_database: _LifecycleDatabase,
+) -> None:
+    household_id = uuid4()
+    profile_id = uuid4()
+    clock = _Clock()
+    _seed_deletion_inventory(
+        lifecycle_database,
+        household_id=household_id,
+        profile_id=profile_id,
+        actor_id=profile_id,
+    )
+    await _seed_deleted_profile_memory(
+        lifecycle_database,
+        household_id=household_id,
+        profile_id=profile_id,
+    )
+
+    _run_delete_crash_boundary(
+        lifecycle_database,
+        household_id=household_id,
+        profile_id=profile_id,
+        boundary="after_post_backup_begin_create",
+    )
+    assert _profile_is_revoked(lifecycle_database, profile_id)
+
+    with lifecycle_database.engine.connect() as connection:
+        creating_row = (
+            connection.exec_driver_sql(
+                "SELECT backup_id,path,state FROM managed_backups WHERE state='creating'"
+            )
+            .mappings()
+            .one()
+        )
+    creating_backup_id = _uuid_text(creating_row["backup_id"])
+    creating_path = Path(str(creating_row["path"]))
+    assert creating_path.is_absolute()
+    assert not str(creating_path).startswith("post-deletion://")
+    assert creating_backup_id in _managed_backup_ids(lifecycle_database)
+
+    restart_factory, restarted = _sql_profile_deletion_service(
+        lifecycle_database,
+        clock=clock,
+        backups=None,
+    )
+    try:
+        summary = await DataLifecycleStartupReconciler(
+            profile_deletions=restarted,
+        ).reconcile_pending()
+    finally:
+        await restart_factory.aclose()
+
+    outcomes = summary.deletion_outcomes
+    assert len(outcomes) == 1
+    outcome = outcomes[0]
+    assert outcome.profile_id == profile_id
+    assert outcome.post_deletion_backup_id == creating_backup_id
+    assert _deletion_job_states(lifecycle_database, profile_id) == ("complete",)
+    await _assert_archives_cannot_resurrect_profile(
+        lifecycle_database,
+        profile_id=profile_id,
+        pre_delete_archives=(),
+        post_deletion_backup_id=outcome.post_deletion_backup_id,
+    )
+
+
+@pytest.mark.asyncio
+async def test_delete_reconciliation_keeps_unrelated_creating_backup_fail_closed(
+    lifecycle_database: _LifecycleDatabase,
+) -> None:
+    household_id = uuid4()
+    profile_id = uuid4()
+    backup_id = uuid4()
+    _seed_deletion_inventory(
+        lifecycle_database,
+        household_id=household_id,
+        profile_id=profile_id,
+        actor_id=profile_id,
+    )
+    factory = AsyncUnitOfWorkFactory(lifecycle_database.engine)
+    catalog = SqlManagedBackupCatalog(factory, clock=_Clock().now)
+    try:
+        command = _backup_create_command(
+            household_id=household_id,
+            actor_id=profile_id,
+            backup_id=backup_id,
+            destination=lifecycle_database.path.parent / "managed-backups" / f"{backup_id}.ttbk",
+        )
+        assert await catalog.begin_create(command) is None
+
+        with pytest.raises(
+            ManagedBackupReconciliationPending,
+            match="managed_backup_creation_in_progress",
+        ):
+            await catalog.delete_all_containing(profile_id)
+    finally:
+        await factory.aclose()
+
+    with lifecycle_database.engine.connect() as connection:
+        state = connection.exec_driver_sql(
+            "SELECT state FROM managed_backups WHERE backup_id=?",
+            (str(backup_id),),
+        ).scalar_one()
+    assert state == "creating"
