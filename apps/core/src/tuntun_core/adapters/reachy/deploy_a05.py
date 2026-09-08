@@ -32,6 +32,7 @@ CommitSha = Annotated[str, Field(min_length=40, max_length=40, pattern=r"^[0-9a-
 _OPERATION_NAMESPACE = UUID("2c3347ab-ed30-5602-b672-8958fe6ba057")
 _MAX_MUTATING_DISPATCH_ATTEMPTS = 2
 _BUNDLE_DESCRIPTOR_SCHEMA_VERSION = "tuntun.reachy-a05-bundle.v1"
+_MAX_BUNDLE_ARTIFACT_BYTES = 256 * 1024 * 1024
 
 
 class ReachyA05DeploymentError(PermissionError):
@@ -82,6 +83,16 @@ class ReachyA05StagePayload(ContractModel):
         if type(value) is list:
             return tuple(value)
         return value
+
+    @model_validator(mode="after")
+    def bounded_unique_artifacts(self) -> ReachyA05StagePayload:
+        paths = tuple(artifact.path for artifact in self.artifacts)
+        if (
+            len(set(paths)) != len(paths)
+            or sum(artifact.size for artifact in self.artifacts) > _MAX_BUNDLE_ARTIFACT_BYTES
+        ):
+            raise ValueError("invalid artifact set")
+        return self
 
     def as_dispatch_payload(self) -> dict[str, object]:
         return {
@@ -158,6 +169,12 @@ class ReachyA05DispatcherBridge(Protocol):
     ) -> SshDispatcherResponse: ...
 
 
+class ReachyA05TransitionRecorder(Protocol):
+    """Durably mirror one already-validated remote lifecycle transition."""
+
+    def record(self, result: ReachyA05DeploymentResult) -> None: ...
+
+
 class ReachyA05DeploymentService:
     """Stage, activate, and remove one content-addressed A0.5 bundle."""
 
@@ -170,25 +187,21 @@ class ReachyA05DeploymentService:
         operation_id: UUID,
         input_mode: PttInputMode,
         artifact_bytes: bytes,
+        transition_recorder: ReachyA05TransitionRecorder | None = None,
     ) -> ReachyA05DeploymentResult:
+        self.validate_deploy_inputs(
+            state=state,
+            bundle=bundle,
+            input_mode=input_mode,
+            artifact_bytes=artifact_bytes,
+        )
         self._require_common_inputs(
             state=state,
             bundle=bundle,
             operation_id=operation_id,
             bridge=bridge,
+            transition_recorder=transition_recorder,
         )
-        if (
-            type(input_mode) is not PttInputMode
-            or input_mode is not state.deployment.ptt_input_mode
-        ):
-            raise ReachyA05DeploymentError
-        if (
-            type(artifact_bytes) is not bytes
-            or not artifact_bytes
-            or bundle.artifact_bytes_sha256 != hashlib.sha256(artifact_bytes).hexdigest()
-        ):
-            raise ReachyA05DeploymentError
-
         if state.deployment.status is ReachyA05StateStatus.ACTIVE:
             if state.deployment.active_bundle_sha256 != bundle.bundle_sha256:
                 raise ReachyA05DeploymentError
@@ -217,6 +230,7 @@ class ReachyA05DeploymentService:
                     expected_status=ReachyA05StateStatus.STAGED,
                     original_status=ReachyA05StateStatus.COMMISSIONED,
                     bundle_sha256=bundle.bundle_sha256,
+                    transition_recorder=transition_recorder,
                 )
             ).result
         else:
@@ -234,72 +248,28 @@ class ReachyA05DeploymentService:
                 expected_status=ReachyA05StateStatus.ACTIVE,
                 original_status=ReachyA05StateStatus.STAGED,
                 bundle_sha256=bundle.bundle_sha256,
+                transition_recorder=transition_recorder,
             )
         ).result
 
-    async def remove(
-        self,
-        *,
-        state: ReachyA05CommissioningStateV1,
-        bundle_sha256: str,
-        bridge: ReachyA05DispatcherBridge,
-        operation_id: UUID,
-    ) -> ReachyA05DeploymentResult:
-        if (
-            type(state) is not ReachyA05CommissioningStateV1
-            or type(operation_id) is not UUID
-            or not _is_sha256(bundle_sha256)
-            or not callable(getattr(bridge, "dispatch", None))
-            or state.deployment.status is not ReachyA05StateStatus.ACTIVE
-            or state.deployment.active_bundle_sha256 != bundle_sha256
-        ):
-            raise ReachyA05DeploymentError
-        removed = await self._dispatch_mutation(
-            bridge=bridge,
-            verb=DispatchVerb.REMOVE,
-            operation_id=operation_id,
-            expected_generation=state.deployment.state_generation,
-            payload={"bundle_sha256": bundle_sha256},
-            expected_status=ReachyA05StateStatus.REMOVED,
-            original_status=ReachyA05StateStatus.ACTIVE,
-            bundle_sha256=bundle_sha256,
-            require_verified_absent=True,
-        )
-        if removed.committed_reconciliation:
-            return removed.result
-        verify_operation_id = _child_operation_id(
-            operation_id, DispatchVerb.VERIFY_ABSENT, bundle_sha256
-        )
-        try:
-            verify_response = await bridge.dispatch(
-                DispatchVerb.VERIFY_ABSENT,
-                operation_id=verify_operation_id,
-                expected_generation=removed.result.state_generation,
-                payload={"bundle_sha256": bundle_sha256},
-            )
-        except BaseException:
-            raise ReachyA05DeploymentError from None
-        return self._require_response(
-            verify_response,
-            expected_operation_id=verify_operation_id,
-            expected_status=ReachyA05StateStatus.REMOVED,
-            bundle_sha256=bundle_sha256,
-            require_verified_absent=True,
-        )
-
-    def _require_common_inputs(
+    def validate_deploy_inputs(
         self,
         *,
         state: ReachyA05CommissioningStateV1,
         bundle: ReachyA05BundleDescriptor,
-        operation_id: UUID,
-        bridge: ReachyA05DispatcherBridge,
+        input_mode: PttInputMode,
+        artifact_bytes: bytes,
     ) -> None:
+        """Validate all immutable deployment inputs before constructing an SSH bridge."""
+
         if (
             type(state) is not ReachyA05CommissioningStateV1
             or type(bundle) is not ReachyA05BundleDescriptor
-            or type(operation_id) is not UUID
-            or not callable(getattr(bridge, "dispatch", None))
+            or type(input_mode) is not PttInputMode
+            or input_mode is not state.deployment.ptt_input_mode
+            or type(artifact_bytes) is not bytes
+            or not artifact_bytes
+            or bundle.artifact_bytes_sha256 != hashlib.sha256(artifact_bytes).hexdigest()
         ):
             raise ReachyA05DeploymentError
         deployment = state.deployment
@@ -315,7 +285,92 @@ class ReachyA05DeploymentService:
             or bundle.dispatcher_sha256 != deployment.dispatcher_sha256
         ):
             raise ReachyA05DeploymentError
-        ReachyA05StagePayload.model_validate(bundle.stage_payload)
+        try:
+            ReachyA05StagePayload.model_validate(bundle.stage_payload)
+        except Exception:
+            raise ReachyA05DeploymentError from None
+
+    async def remove(
+        self,
+        *,
+        state: ReachyA05CommissioningStateV1,
+        bundle_sha256: str,
+        bridge: ReachyA05DispatcherBridge,
+        operation_id: UUID,
+        transition_recorder: ReachyA05TransitionRecorder | None = None,
+    ) -> ReachyA05DeploymentResult:
+        if (
+            type(state) is not ReachyA05CommissioningStateV1
+            or type(operation_id) is not UUID
+            or not _is_sha256(bundle_sha256)
+            or not callable(getattr(bridge, "dispatch", None))
+            or state.deployment.status is not ReachyA05StateStatus.ACTIVE
+            or state.deployment.active_bundle_sha256 != bundle_sha256
+            or (
+                transition_recorder is not None
+                and not callable(getattr(transition_recorder, "record", None))
+            )
+        ):
+            raise ReachyA05DeploymentError
+        removed = await self._dispatch_mutation(
+            bridge=bridge,
+            verb=DispatchVerb.REMOVE,
+            operation_id=operation_id,
+            expected_generation=state.deployment.state_generation,
+            payload={"bundle_sha256": bundle_sha256},
+            expected_status=ReachyA05StateStatus.REMOVED,
+            original_status=ReachyA05StateStatus.ACTIVE,
+            bundle_sha256=bundle_sha256,
+            require_verified_absent=True,
+            transition_recorder=transition_recorder,
+            record_transition=False,
+        )
+        if removed.committed_reconciliation:
+            self._record_transition(transition_recorder, removed.result)
+            return removed.result
+        verify_operation_id = _child_operation_id(
+            operation_id, DispatchVerb.VERIFY_ABSENT, bundle_sha256
+        )
+        try:
+            verify_response = await bridge.dispatch(
+                DispatchVerb.VERIFY_ABSENT,
+                operation_id=verify_operation_id,
+                expected_generation=removed.result.state_generation,
+                payload={"bundle_sha256": bundle_sha256},
+            )
+        except BaseException:
+            raise ReachyA05DeploymentError from None
+        verified = self._require_response(
+            verify_response,
+            expected_operation_id=verify_operation_id,
+            expected_state_generation=removed.result.state_generation,
+            expected_status=ReachyA05StateStatus.REMOVED,
+            bundle_sha256=bundle_sha256,
+            require_verified_absent=True,
+        )
+        self._record_transition(transition_recorder, removed.result)
+        return verified
+
+    def _require_common_inputs(
+        self,
+        *,
+        state: ReachyA05CommissioningStateV1,
+        bundle: ReachyA05BundleDescriptor,
+        operation_id: UUID,
+        bridge: ReachyA05DispatcherBridge,
+        transition_recorder: ReachyA05TransitionRecorder | None,
+    ) -> None:
+        if (
+            type(state) is not ReachyA05CommissioningStateV1
+            or type(bundle) is not ReachyA05BundleDescriptor
+            or type(operation_id) is not UUID
+            or not callable(getattr(bridge, "dispatch", None))
+            or (
+                transition_recorder is not None
+                and not callable(getattr(transition_recorder, "record", None))
+            )
+        ):
+            raise ReachyA05DeploymentError
 
     async def _dispatch_mutation(
         self,
@@ -330,6 +385,8 @@ class ReachyA05DeploymentService:
         bundle_sha256: str,
         artifact_bytes: bytes = b"",
         require_verified_absent: bool = False,
+        transition_recorder: ReachyA05TransitionRecorder | None = None,
+        record_transition: bool = True,
     ) -> _MutationDispatchOutcome:
         for _attempt in range(_MAX_MUTATING_DISPATCH_ATTEMPTS):
             try:
@@ -350,23 +407,43 @@ class ReachyA05DeploymentService:
                 )
                 if reconciled is None:
                     continue
+                if record_transition:
+                    self._record_transition(transition_recorder, reconciled)
                 return _MutationDispatchOutcome(
                     result=reconciled,
                     committed_reconciliation=True,
                 )
             except BaseException:
                 raise ReachyA05DeploymentError from None
+            result = self._require_response(
+                response,
+                expected_operation_id=operation_id,
+                expected_state_generation=expected_generation + 1,
+                expected_status=expected_status,
+                bundle_sha256=bundle_sha256,
+                require_verified_absent=require_verified_absent,
+            )
+            if record_transition:
+                self._record_transition(transition_recorder, result)
             return _MutationDispatchOutcome(
-                result=self._require_response(
-                    response,
-                    expected_operation_id=operation_id,
-                    expected_status=expected_status,
-                    bundle_sha256=bundle_sha256,
-                    require_verified_absent=require_verified_absent,
-                ),
+                result=result,
                 committed_reconciliation=False,
             )
         raise ReachyA05DeploymentError
+
+    @staticmethod
+    def _record_transition(
+        recorder: ReachyA05TransitionRecorder | None,
+        result: ReachyA05DeploymentResult,
+    ) -> None:
+        if recorder is None:
+            return
+        if not callable(getattr(recorder, "record", None)):
+            raise ReachyA05DeploymentError
+        try:
+            recorder.record(result)
+        except Exception:
+            raise ReachyA05DeploymentError from None
 
     def _reconcile_uncertain_dispatch(
         self,
@@ -386,7 +463,7 @@ class ReachyA05DeploymentService:
             if (
                 reconciliation.status is not expected_status
                 or type(reconciliation.state_generation) is not int
-                or not 1 <= reconciliation.state_generation <= JCS_MAX_SAFE_INTEGER
+                or reconciliation.state_generation != expected_generation + 1
             ):
                 raise ReachyA05DeploymentError
             return ReachyA05DeploymentResult(
@@ -408,6 +485,7 @@ class ReachyA05DeploymentService:
         response: SshDispatcherResponse,
         *,
         expected_operation_id: UUID,
+        expected_state_generation: int,
         expected_status: ReachyA05StateStatus,
         bundle_sha256: str,
         require_verified_absent: bool = False,
@@ -416,6 +494,7 @@ class ReachyA05DeploymentService:
             type(response) is not SshDispatcherResponse
             or response.ok is not True
             or response.operation_id != expected_operation_id
+            or response.state_generation != expected_state_generation
         ):
             raise ReachyA05DeploymentError
         try:
@@ -424,10 +503,18 @@ class ReachyA05DeploymentService:
             raise ReachyA05DeploymentError from None
         if (
             status is not expected_status
-            or not 1 <= response.state_generation <= JCS_MAX_SAFE_INTEGER
+            or not 1 <= expected_state_generation <= JCS_MAX_SAFE_INTEGER
         ):
             raise ReachyA05DeploymentError
         payload = response.payload
+        expected_payload_fields = {
+            "active_bundle_sha256",
+            "staged_bundle_sha256",
+        }
+        if require_verified_absent:
+            expected_payload_fields.add("verified_absent")
+        if type(payload) is not dict or set(payload) != expected_payload_fields:
+            raise ReachyA05DeploymentError
         if status is ReachyA05StateStatus.STAGED:
             valid = (
                 payload.get("staged_bundle_sha256") == bundle_sha256
@@ -496,5 +583,6 @@ __all__ = [
     "ReachyA05DeploymentError",
     "ReachyA05DeploymentResult",
     "ReachyA05DeploymentService",
+    "ReachyA05TransitionRecorder",
     "ReachyA05StagePayload",
 ]

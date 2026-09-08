@@ -28,6 +28,7 @@ from tuntun_core.adapters.reachy.ssh_forced import (
     SshDispatcherResponse,
 )
 from tuntun_core.adapters.reachy.ssh_ptt import SshPttBridge, SshPttBridgeError
+from tuntun_core.services.poc.ports import PttSendCommit
 
 from tests.fixtures.reachy_a05_commissioning import (
     private_repository,
@@ -213,16 +214,60 @@ async def test_ptt_bridge_sends_run_ptt_then_switches_stdio_to_wire_frames(
         control=PttControl.session_open(TURN_ID, PttInputMode.REACHY_LOCAL),
     )
 
-    await bridge.send(session_open)
+    send_commit = await bridge.send(session_open, priority=True)
     received = await bridge.receive(65_536)
 
     assert b'"verb":"run_ptt"' in fake_process.stdin.writes[0]
     assert b'"operation_id":"51000000-0000-4000-8000-000000000001"' in fake_process.stdin.writes[0]
     assert fake_process.stdin.writes[1] == session_open
+    assert send_commit is PttSendCommit.COMMITTED
     assert received == edge_ready
     assert bridge.final_outcome is None
     _exit_after_sigkill(monkeypatch, fake_process)
     await bridge.close(reason=PttErrorReason.TURN_CANCELLED)
+
+
+@pytest.mark.asyncio
+async def test_ptt_bridge_resolves_cancel_after_stream_admission_as_committed() -> None:
+    safety_receipt = encode_control_frame(
+        sequence=0,
+        control=PttControl.safety_receipt(TURN_ID, _complete_receipt()),
+    )
+
+    class AdmittedThenCancelledProcess:
+        def __init__(self) -> None:
+            self.writes: list[bytes] = []
+            self.reads = [safety_receipt]
+            self.closed = False
+
+        async def write(self, data: bytes) -> None:
+            self.writes.append(data)
+            if len(self.writes) == 1:
+                raise asyncio.CancelledError
+
+        async def read(self, _max_bytes: int) -> bytes:
+            return self.reads.pop(0) if self.reads else b""
+
+        async def close(self) -> None:
+            self.closed = True
+
+    process = AdmittedThenCancelledProcess()
+    bridge = SshPttBridge(
+        process=process,  # type: ignore[arg-type]
+        turn_id=TURN_ID,
+        input_mode=PttInputMode.REACHY_LOCAL,
+        expected_generation=3,
+    )
+    session_open = encode_control_frame(
+        sequence=0,
+        control=PttControl.session_open(TURN_ID, PttInputMode.REACHY_LOCAL),
+    )
+
+    resolution = await bridge.send(session_open, priority=False)
+
+    assert resolution is PttSendCommit.COMMITTED
+    assert process.writes[0] == session_open
+    assert process.closed is True
 
 
 @pytest.mark.asyncio

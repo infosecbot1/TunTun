@@ -45,6 +45,7 @@ from tuntun_core.adapters.reachy.commissioning import (
     ReachyA05StateStatus,
     render_operator_state_schema,
     render_remote_state_schema,
+    state_expectation,
 )
 from tuntun_edge.diagnostics.capability import render_capability_schema
 
@@ -5130,3 +5131,17 @@ def test_atomic_replace_fsyncs_file_before_rename_and_parent_after(
     )
 
     assert events == ["file-fsync", "parent-fsync", "noreplace", "parent-fsync"]
+
+
+def test_repository_observes_current_bound_state_then_derives_exact_spawn_expectation(
+    tmp_path: Path,
+) -> None:
+    repository = private_repository(tmp_path)
+    current = publish_initial_state(repository)
+
+    observed = repository.observe_current_bound_state()
+    expectation = state_expectation(observed)
+
+    assert observed == current
+    assert expectation == valid_expectation(current)
+    assert repository.require_current(expectation=expectation) == current

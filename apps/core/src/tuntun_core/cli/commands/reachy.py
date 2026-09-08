@@ -1,16 +1,26 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import os
 import stat
 import zipfile
 from collections.abc import Callable
+from dataclasses import dataclass
 from enum import StrEnum
 from io import BytesIO
 from pathlib import Path
 from typing import Annotated
 
 import typer
-from tuntun_core.adapters.reachy.deploy_a05 import ReachyA05BundleDescriptor
+from tuntun_contracts.base import JCS_MAX_SAFE_INTEGER
+from tuntun_core.adapters.reachy.commissioning import ReachyA05StateStatus
+from tuntun_core.adapters.reachy.deploy_a05 import (
+    ReachyA05BundleDescriptor,
+    ReachyA05DeploymentError,
+    ReachyA05DeploymentResult,
+)
+from tuntun_core.adapters.reachy.production_a05 import ReachyA05PhysicalRuntime
 from tuntun_core.services.reachy.operator import (
     ReachyOperatorReader,
     ReachyOperatorStateUnavailable,
@@ -22,6 +32,17 @@ reachy_app = typer.Typer(
 )
 _OPERATIONAL_ERROR_MESSAGE = "Reachy qualified state unavailable"
 _PHYSICAL_SUPERVISION_REQUIRED = "reachy-a05-physical-supervision-required"
+_HARDWARE_OPT_IN_ENV = "TUNTUN_ALLOW_REACHY_HARDWARE"
+_MAX_BUNDLE_DESCRIPTOR_BYTES = 256 * 1024
+_MAX_BUNDLE_ARTIFACT_BYTES = 256 * 1024 * 1024
+_MAX_BUNDLE_ARCHIVE_BYTES = _MAX_BUNDLE_ARTIFACT_BYTES + 1024 * 1024
+_READ_FLAGS = os.O_RDONLY | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
+
+
+@dataclass(frozen=True, slots=True)
+class _LoadedBundle:
+    descriptor: ReachyA05BundleDescriptor
+    artifact_bytes: bytes
 
 
 class CompatibilityField(StrEnum):
@@ -91,10 +112,32 @@ def deploy_a05(
 ) -> None:
     """Inspect or physically deploy the disposable A0.5 bundle."""
     if not dry_run:
-        _physical_supervision_required()
-    descriptor = _load_bundle_descriptor(bundle)
+        _require_physical_supervision()
+    loaded = _load_bundle(bundle)
+    descriptor = loaded.descriptor
+    if dry_run:
+        typer.echo(f"bundle_sha256={descriptor.bundle_sha256}")
+        typer.echo("physical_deploy=not_run")
+        return
+    runtime = _build_physical_runtime()
+    try:
+        result = asyncio.run(
+            runtime.deploy(
+                bundle=descriptor,
+                artifact_bytes=loaded.artifact_bytes,
+            )
+        )
+    except (ReachyA05DeploymentError, OSError, PermissionError, RuntimeError, ValueError):
+        typer.echo("reachy-a05-deploy-rejected", err=True)
+        raise typer.Exit(code=70) from None
+    _require_physical_result(
+        result,
+        expected_bundle_sha256=descriptor.bundle_sha256,
+        expected_status=ReachyA05StateStatus.ACTIVE,
+    )
     typer.echo(f"bundle_sha256={descriptor.bundle_sha256}")
-    typer.echo("physical_deploy=not_run")
+    typer.echo(f"state_generation={result.state_generation}")
+    typer.echo("physical_deploy=completed")
 
 
 @reachy_app.command("remove-a05")
@@ -110,12 +153,28 @@ def remove_a05(
 ) -> None:
     """Prepare the safe removal command for the disposable A0.5 generation."""
     if not dry_run:
-        _physical_supervision_required()
+        _require_physical_supervision()
     if not _is_sha256(bundle_sha256):
         typer.echo("reachy-a05-bundle-rejected", err=True)
         raise typer.Exit(code=70)
+    if dry_run:
+        typer.echo(f"bundle_sha256={bundle_sha256}")
+        typer.echo("physical_removal=not_run")
+        return
+    runtime = _build_physical_runtime()
+    try:
+        result = asyncio.run(runtime.remove(bundle_sha256=bundle_sha256))
+    except (ReachyA05DeploymentError, OSError, PermissionError, RuntimeError, ValueError):
+        typer.echo("reachy-a05-remove-rejected", err=True)
+        raise typer.Exit(code=70) from None
+    _require_physical_result(
+        result,
+        expected_bundle_sha256=bundle_sha256,
+        expected_status=ReachyA05StateStatus.REMOVED,
+    )
     typer.echo(f"bundle_sha256={bundle_sha256}")
-    typer.echo("physical_removal=not_run")
+    typer.echo(f"state_generation={result.state_generation}")
+    typer.echo("physical_removal=completed")
 
 
 @reachy_app.command("decommission-a05")
@@ -131,13 +190,16 @@ def decommission_a05(
     typer.echo("physical_decommission=not_run")
 
 
-def _load_bundle_descriptor(bundle: Path) -> ReachyA05BundleDescriptor:
+def _load_bundle(bundle: Path) -> _LoadedBundle:
     try:
-        bundle_bytes = bundle.read_bytes()
-        raw = Path(str(bundle) + ".json").read_bytes()
+        bundle_bytes = _read_stable_regular_file(bundle, _MAX_BUNDLE_ARCHIVE_BYTES)
+        raw = _read_stable_regular_file(
+            Path(str(bundle) + ".json"),
+            _MAX_BUNDLE_DESCRIPTOR_BYTES,
+        )
         descriptor = ReachyA05BundleDescriptor.model_validate_json(raw, strict=True)
-        _require_bundle_archive_matches_descriptor(bundle_bytes, descriptor)
-        return descriptor
+        artifact_bytes = _require_bundle_archive_matches_descriptor(bundle_bytes, descriptor)
+        return _LoadedBundle(descriptor=descriptor, artifact_bytes=artifact_bytes)
     except Exception:
         typer.echo("reachy-a05-bundle-rejected", err=True)
         raise typer.Exit(code=70) from None
@@ -146,31 +208,151 @@ def _load_bundle_descriptor(bundle: Path) -> ReachyA05BundleDescriptor:
 def _require_bundle_archive_matches_descriptor(
     bundle_bytes: bytes,
     descriptor: ReachyA05BundleDescriptor,
-) -> None:
+) -> bytes:
     if hashlib.sha256(bundle_bytes).hexdigest() != descriptor.archive_sha256:
         raise ValueError("bundle archive digest mismatch")
     stage_payload = descriptor.parsed_stage_payload
+    paths = [artifact.path for artifact in stage_payload.artifacts]
+    aggregate_size = sum(artifact.size for artifact in stage_payload.artifacts)
+    if len(set(paths)) != len(paths) or not 1 <= aggregate_size <= _MAX_BUNDLE_ARTIFACT_BYTES:
+        raise ValueError("bundle archive members rejected")
     artifact_bytes: list[bytes] = []
     with zipfile.ZipFile(BytesIO(bundle_bytes)) as archive:
-        paths = [artifact.path for artifact in stage_payload.artifacts]
-        if archive.namelist() != paths:
+        infos = archive.infolist()
+        if archive.comment or [info.filename for info in infos] != paths:
             raise ValueError("bundle archive members mismatch")
-        for artifact in stage_payload.artifacts:
-            info = archive.getinfo(artifact.path)
+        for artifact, info in zip(stage_payload.artifacts, infos, strict=True):
             expected_mode = 0o100700 if artifact.executable else 0o100644
-            if stat.S_IMODE(info.external_attr >> 16) != stat.S_IMODE(expected_mode):
+            archive_mode = info.external_attr >> 16
+            if (
+                info.is_dir()
+                or info.compress_type != zipfile.ZIP_STORED
+                or info.flag_bits & 0x1
+                or info.extra
+                or info.file_size != artifact.size
+                or info.compress_size != artifact.size
+                or stat.S_IFMT(archive_mode) != stat.S_IFREG
+                or stat.S_IMODE(archive_mode) != stat.S_IMODE(expected_mode)
+            ):
                 raise ValueError("bundle archive mode mismatch")
-            raw = archive.read(artifact.path)
+            with archive.open(info, "r") as member:
+                raw = member.read(artifact.size + 1)
             if len(raw) != artifact.size or hashlib.sha256(raw).hexdigest() != artifact.sha256:
                 raise ValueError("bundle archive artifact mismatch")
             artifact_bytes.append(raw)
-    if hashlib.sha256(b"".join(artifact_bytes)).hexdigest() != descriptor.artifact_bytes_sha256:
+    combined = b"".join(artifact_bytes)
+    if hashlib.sha256(combined).hexdigest() != descriptor.artifact_bytes_sha256:
         raise ValueError("bundle artifact stream mismatch")
+    return combined
+
+
+def _read_stable_regular_file(path: Path, maximum_bytes: int) -> bytes:
+    if type(maximum_bytes) is not int or maximum_bytes < 1:
+        raise ValueError("invalid file bound")
+    fd: int | None = None
+    primary: BaseException | None = None
+    try:
+        named_before = os.stat(path, follow_symlinks=False)
+        fd = os.open(path, _READ_FLAGS)
+        opened_before = os.fstat(fd)
+        _require_same_regular_file(named_before, opened_before)
+        if not 1 <= opened_before.st_size <= maximum_bytes:
+            raise ValueError("bounded file input rejected")
+        buffer = bytearray()
+        while True:
+            remaining = maximum_bytes + 1 - len(buffer)
+            chunk = os.read(fd, min(65_536, remaining))
+            if not chunk:
+                break
+            buffer.extend(chunk)
+            if len(buffer) > maximum_bytes:
+                raise ValueError("bounded file input rejected")
+        opened_after = os.fstat(fd)
+        named_after = os.stat(path, follow_symlinks=False)
+        _require_same_regular_file(named_after, opened_after)
+        if len(buffer) != opened_before.st_size or _file_identity(opened_before) != _file_identity(
+            opened_after
+        ):
+            raise PermissionError("unstable file input")
+        return bytes(buffer)
+    except BaseException as error:
+        primary = error
+        raise
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                if primary is None:
+                    raise PermissionError("file input cleanup failed") from None
+                primary.add_note("additional file input cleanup failure")
+
+
+def _require_same_regular_file(named: os.stat_result, opened: os.stat_result) -> None:
+    if (
+        not stat.S_ISREG(named.st_mode)
+        or not stat.S_ISREG(opened.st_mode)
+        or named.st_nlink != 1
+        or opened.st_nlink != 1
+        or (named.st_dev, named.st_ino) != (opened.st_dev, opened.st_ino)
+    ):
+        raise PermissionError("unsafe file input")
+
+
+def _file_identity(value: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (
+        value.st_dev,
+        value.st_ino,
+        value.st_size,
+        value.st_mtime_ns,
+        value.st_ctime_ns,
+    )
 
 
 def _physical_supervision_required() -> None:
     typer.echo(_PHYSICAL_SUPERVISION_REQUIRED, err=True)
     raise typer.Exit(code=70)
+
+
+def _require_physical_supervision() -> None:
+    if os.environ.get(_HARDWARE_OPT_IN_ENV) != "1":
+        _physical_supervision_required()
+
+
+def build_reachy_a05_cli_runtime() -> ReachyA05PhysicalRuntime:
+    return ReachyA05PhysicalRuntime.from_login_home()
+
+
+def _build_physical_runtime() -> ReachyA05PhysicalRuntime:
+    try:
+        runtime = build_reachy_a05_cli_runtime()
+    except (OSError, PermissionError, RuntimeError, TypeError, ValueError):
+        typer.echo("reachy-a05-runtime-unavailable", err=True)
+        raise typer.Exit(code=70) from None
+    if not callable(getattr(runtime, "deploy", None)) or not callable(
+        getattr(runtime, "remove", None)
+    ):
+        typer.echo("reachy-a05-runtime-unavailable", err=True)
+        raise typer.Exit(code=70)
+    return runtime
+
+
+def _require_physical_result(
+    result: ReachyA05DeploymentResult,
+    *,
+    expected_bundle_sha256: str,
+    expected_status: ReachyA05StateStatus,
+) -> None:
+    if (
+        type(result) is not ReachyA05DeploymentResult
+        or type(expected_status) is not ReachyA05StateStatus
+        or result.status is not expected_status
+        or result.bundle_sha256 != expected_bundle_sha256
+        or type(result.state_generation) is not int
+        or not 1 <= result.state_generation <= JCS_MAX_SAFE_INTEGER
+    ):
+        typer.echo("reachy-a05-runtime-rejected", err=True)
+        raise typer.Exit(code=70)
 
 
 def _is_sha256(value: str) -> bool:

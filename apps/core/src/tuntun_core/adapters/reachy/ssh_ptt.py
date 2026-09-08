@@ -25,6 +25,7 @@ from tuntun_contracts.poc.framing import (
     StreamDirection,
     encode_control_frame,
 )
+from tuntun_core.services.poc.ports import PttSendCommit
 
 from .commissioning import (
     ReachyA05CommissioningRepository,
@@ -128,8 +129,15 @@ class SshPttBridge:
     def stderr_summary(self) -> SshStderrSummary:
         return self._process.stderr_summary
 
-    async def send(self, frame: bytes) -> None:
+    async def send(
+        self,
+        frame: bytes,
+        *,
+        priority: bool = False,
+    ) -> PttSendCommit:
         if self._closed:
+            raise SshPttBridgeError()
+        if type(priority) is not bool:
             raise SshPttBridgeError()
         try:
             parsed = _decode_one_frame(frame)
@@ -151,9 +159,13 @@ class SshPttBridge:
                         else PttSessionOutcome.CLEANUP_INCOMPLETE
                     )
             await self._process.write(frame)
+            return PttSendCommit.COMMITTED
         except asyncio.CancelledError as error:
             await self._fail_closed(PttErrorReason.PROTOCOL_REJECTED, primary_error=error)
-            raise
+            # SshForcedCommandProcess.write admits the complete frame synchronously before its
+            # first cancellation point (the drain).  Resolve this cancellation tie as committed
+            # so the supervisor cannot roll back its duplex guard after bytes entered the pipe.
+            return PttSendCommit.COMMITTED
         except (SshPttBridgeError, FrameProtocolError, SshBridgeError):
             bridge_error = SshPttBridgeError()
             await self._fail_closed(

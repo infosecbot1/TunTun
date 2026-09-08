@@ -1,10 +1,20 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import zipfile
 from io import BytesIO
 from pathlib import Path
 
+import pytest
+import tuntun_core.cli.commands.reachy as reachy_commands
+from tuntun_contracts.base import JCS_MAX_SAFE_INTEGER
+from tuntun_core.adapters.reachy.commissioning import ReachyA05StateStatus
+from tuntun_core.adapters.reachy.deploy_a05 import (
+    ReachyA05BundleDescriptor,
+    ReachyA05DeploymentError,
+    ReachyA05DeploymentResult,
+)
 from tuntun_core.cli.main import app
 from typer.testing import CliRunner
 
@@ -102,3 +112,317 @@ def test_reachy_remove_and_decommission_dry_runs_remain_non_effectful() -> None:
     assert decommission.exit_code == 0
     assert decommission.stdout == "physical_decommission=not_run\n"
     assert decommission.stderr == ""
+
+
+def test_reachy_deploy_a05_routes_validated_artifact_stream_to_physical_runtime(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle, bundle_sha256 = _write_bundle(tmp_path)
+    calls: list[tuple[object, bytes]] = []
+
+    class Runtime:
+        async def deploy(self, *, bundle: object, artifact_bytes: bytes):
+            calls.append((bundle, artifact_bytes))
+            return ReachyA05DeploymentResult(
+                status=ReachyA05StateStatus.ACTIVE,
+                state_generation=5,
+                bundle_sha256=bundle_sha256,
+            )
+
+        async def remove(self, *, bundle_sha256: str):
+            raise AssertionError
+
+    monkeypatch.setenv("TUNTUN_ALLOW_REACHY_HARDWARE", "1")
+    monkeypatch.setattr(
+        reachy_commands,
+        "build_reachy_a05_cli_runtime",
+        Runtime,
+    )
+
+    result = CliRunner().invoke(app, ["reachy", "deploy-a05", "--bundle", str(bundle)])
+
+    assert result.exit_code == 0
+    assert result.stdout == (
+        f"bundle_sha256={bundle_sha256}\nstate_generation=5\nphysical_deploy=completed\n"
+    )
+    assert result.stderr == ""
+    assert len(calls) == 1
+    descriptor, artifact_bytes = calls[0]
+    assert descriptor.bundle_sha256 == bundle_sha256
+    assert artifact_bytes == b"".join(
+        zipfile.ZipFile(bundle).read(name) for name in zipfile.ZipFile(bundle).namelist()
+    )
+
+
+def test_reachy_remove_a05_routes_exact_active_digest_to_physical_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    digest = "a" * 64
+    calls: list[str] = []
+
+    class Runtime:
+        async def deploy(self, *, bundle: object, artifact_bytes: bytes):
+            raise AssertionError
+
+        async def remove(self, *, bundle_sha256: str):
+            calls.append(bundle_sha256)
+            return ReachyA05DeploymentResult(
+                status=ReachyA05StateStatus.REMOVED,
+                state_generation=10,
+                bundle_sha256=bundle_sha256,
+            )
+
+    monkeypatch.setenv("TUNTUN_ALLOW_REACHY_HARDWARE", "1")
+    monkeypatch.setattr(
+        reachy_commands,
+        "build_reachy_a05_cli_runtime",
+        Runtime,
+    )
+
+    result = CliRunner().invoke(
+        app,
+        ["reachy", "remove-a05", "--bundle-sha256", digest],
+    )
+
+    assert result.exit_code == 0
+    assert result.stdout == (
+        f"bundle_sha256={digest}\nstate_generation=10\nphysical_removal=completed\n"
+    )
+    assert result.stderr == ""
+    assert calls == [digest]
+
+
+def test_reachy_physical_runtime_rejects_without_exact_opt_in_before_construction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle, _bundle_sha256 = _write_bundle(tmp_path)
+    constructed = False
+
+    def build_runtime():
+        nonlocal constructed
+        constructed = True
+        raise AssertionError
+
+    monkeypatch.setattr(reachy_commands, "build_reachy_a05_cli_runtime", build_runtime)
+
+    result = CliRunner().invoke(app, ["reachy", "deploy-a05", "--bundle", str(bundle)])
+
+    assert result.exit_code == 70
+    assert result.stderr == "reachy-a05-physical-supervision-required\n"
+    assert constructed is False
+
+
+def test_reachy_deploy_rejects_partial_runtime_before_dispatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle, _bundle_sha256 = _write_bundle(tmp_path)
+    called = False
+
+    class Runtime:
+        async def deploy(self, *, bundle: object, artifact_bytes: bytes):
+            nonlocal called
+            called = True
+            raise AssertionError
+
+    monkeypatch.setenv("TUNTUN_ALLOW_REACHY_HARDWARE", "1")
+    monkeypatch.setattr(reachy_commands, "build_reachy_a05_cli_runtime", Runtime)
+
+    result = CliRunner().invoke(app, ["reachy", "deploy-a05", "--bundle", str(bundle)])
+
+    assert result.exit_code == 70
+    assert result.stdout == ""
+    assert result.stderr == "reachy-a05-runtime-unavailable\n"
+    assert called is False
+
+
+def test_reachy_deploy_rejects_wrong_terminal_status_without_partial_success_output(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle, bundle_sha256 = _write_bundle(tmp_path)
+
+    class Runtime:
+        async def deploy(self, *, bundle: object, artifact_bytes: bytes):
+            return ReachyA05DeploymentResult(
+                status=ReachyA05StateStatus.REMOVED,
+                state_generation=5,
+                bundle_sha256=bundle_sha256,
+            )
+
+        async def remove(self, *, bundle_sha256: str):
+            raise AssertionError
+
+    monkeypatch.setenv("TUNTUN_ALLOW_REACHY_HARDWARE", "1")
+    monkeypatch.setattr(reachy_commands, "build_reachy_a05_cli_runtime", Runtime)
+
+    result = CliRunner().invoke(app, ["reachy", "deploy-a05", "--bundle", str(bundle)])
+
+    assert result.exit_code == 70
+    assert result.stdout == ""
+    assert result.stderr == "reachy-a05-runtime-rejected\n"
+
+
+@pytest.mark.parametrize("state_generation", [0, JCS_MAX_SAFE_INTEGER + 1])
+def test_reachy_deploy_rejects_out_of_contract_generation_without_partial_success_output(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    state_generation: int,
+) -> None:
+    bundle, bundle_sha256 = _write_bundle(tmp_path)
+
+    class Runtime:
+        async def deploy(self, *, bundle: object, artifact_bytes: bytes):
+            return ReachyA05DeploymentResult(
+                status=ReachyA05StateStatus.ACTIVE,
+                state_generation=state_generation,
+                bundle_sha256=bundle_sha256,
+            )
+
+        async def remove(self, *, bundle_sha256: str):
+            raise AssertionError
+
+    monkeypatch.setenv("TUNTUN_ALLOW_REACHY_HARDWARE", "1")
+    monkeypatch.setattr(reachy_commands, "build_reachy_a05_cli_runtime", Runtime)
+
+    result = CliRunner().invoke(app, ["reachy", "deploy-a05", "--bundle", str(bundle)])
+
+    assert result.exit_code == 70
+    assert result.stdout == ""
+    assert result.stderr == "reachy-a05-runtime-rejected\n"
+
+
+def test_reachy_remove_rejects_wrong_terminal_status_without_partial_success_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    digest = "a" * 64
+
+    class Runtime:
+        async def deploy(self, *, bundle: object, artifact_bytes: bytes):
+            raise AssertionError
+
+        async def remove(self, *, bundle_sha256: str):
+            return ReachyA05DeploymentResult(
+                status=ReachyA05StateStatus.ACTIVE,
+                state_generation=5,
+                bundle_sha256=bundle_sha256,
+            )
+
+    monkeypatch.setenv("TUNTUN_ALLOW_REACHY_HARDWARE", "1")
+    monkeypatch.setattr(reachy_commands, "build_reachy_a05_cli_runtime", Runtime)
+
+    result = CliRunner().invoke(
+        app,
+        ["reachy", "remove-a05", "--bundle-sha256", digest],
+    )
+
+    assert result.exit_code == 70
+    assert result.stdout == ""
+    assert result.stderr == "reachy-a05-runtime-rejected\n"
+
+
+def test_reachy_deploy_failure_emits_no_partial_bundle_success_output(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle, _bundle_sha256 = _write_bundle(tmp_path)
+
+    class Runtime:
+        async def deploy(self, *, bundle: object, artifact_bytes: bytes):
+            raise ReachyA05DeploymentError
+
+        async def remove(self, *, bundle_sha256: str):
+            raise AssertionError
+
+    monkeypatch.setenv("TUNTUN_ALLOW_REACHY_HARDWARE", "1")
+    monkeypatch.setattr(reachy_commands, "build_reachy_a05_cli_runtime", Runtime)
+
+    result = CliRunner().invoke(app, ["reachy", "deploy-a05", "--bundle", str(bundle)])
+
+    assert result.exit_code == 70
+    assert result.stdout == ""
+    assert result.stderr == "reachy-a05-deploy-rejected\n"
+
+
+def test_reachy_deploy_rejects_archive_above_bounded_input_limit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle, _bundle_sha256 = _write_bundle(tmp_path)
+    monkeypatch.setattr(
+        reachy_commands,
+        "_MAX_BUNDLE_ARCHIVE_BYTES",
+        bundle.stat().st_size - 1,
+        raising=False,
+    )
+
+    result = CliRunner().invoke(app, ["reachy", "deploy-a05", "--bundle", str(bundle), "--dry-run"])
+
+    assert result.exit_code == 70
+    assert result.stdout == ""
+    assert result.stderr == "reachy-a05-bundle-rejected\n"
+
+
+def test_reachy_deploy_rejects_aggregate_artifact_stream_above_limit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle, _bundle_sha256 = _write_bundle(tmp_path)
+    descriptor = ReachyA05BundleDescriptor.model_validate_json(
+        Path(str(bundle) + ".json").read_bytes(),
+        strict=True,
+    )
+    aggregate_size = sum(artifact.size for artifact in descriptor.parsed_stage_payload.artifacts)
+    monkeypatch.setattr(
+        reachy_commands,
+        "_MAX_BUNDLE_ARTIFACT_BYTES",
+        aggregate_size - 1,
+        raising=False,
+    )
+
+    result = CliRunner().invoke(app, ["reachy", "deploy-a05", "--bundle", str(bundle), "--dry-run"])
+
+    assert result.exit_code == 70
+    assert result.stdout == ""
+    assert result.stderr == "reachy-a05-bundle-rejected\n"
+
+
+def test_reachy_deploy_rejects_compressed_archive_even_when_digests_match(
+    tmp_path: Path,
+) -> None:
+    bundle, _bundle_sha256 = _write_bundle(tmp_path)
+    descriptor_path = Path(str(bundle) + ".json")
+    descriptor = json.loads(descriptor_path.read_text(encoding="utf-8"))
+    with zipfile.ZipFile(bundle) as original:
+        members = [(info, original.read(info.filename)) for info in original.infolist()]
+    compressed = BytesIO()
+    with zipfile.ZipFile(compressed, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for info, body in members:
+            replacement = zipfile.ZipInfo(info.filename, date_time=info.date_time)
+            replacement.external_attr = info.external_attr
+            replacement.compress_type = zipfile.ZIP_DEFLATED
+            archive.writestr(replacement, body)
+    bundle.write_bytes(compressed.getvalue())
+    descriptor["archive_sha256"] = hashlib.sha256(compressed.getvalue()).hexdigest()
+    descriptor_path.write_text(json.dumps(descriptor, sort_keys=True), encoding="utf-8")
+
+    result = CliRunner().invoke(app, ["reachy", "deploy-a05", "--bundle", str(bundle), "--dry-run"])
+
+    assert result.exit_code == 70
+    assert result.stdout == ""
+    assert result.stderr == "reachy-a05-bundle-rejected\n"
+
+
+def test_reachy_deploy_rejects_symlinked_bundle_input(tmp_path: Path) -> None:
+    bundle, _bundle_sha256 = _write_bundle(tmp_path)
+    link = tmp_path / "reachy-a05-link.zip"
+    link.symlink_to(bundle)
+    Path(str(link) + ".json").symlink_to(Path(str(bundle) + ".json"))
+
+    result = CliRunner().invoke(app, ["reachy", "deploy-a05", "--bundle", str(link), "--dry-run"])
+
+    assert result.exit_code == 70
+    assert result.stdout == ""
+    assert result.stderr == "reachy-a05-bundle-rejected\n"

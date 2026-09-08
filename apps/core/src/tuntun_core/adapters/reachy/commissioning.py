@@ -503,6 +503,24 @@ class ReachyA05RevokedStateExpectation(ContractModel):
 ReachyA05AnyStateExpectation = ReachyA05StateExpectation | ReachyA05RevokedStateExpectation
 
 
+def state_expectation(state: ReachyA05CommissioningStateV1) -> ReachyA05StateExpectation:
+    """Derive the complete immutable authority commitment for one validated bound state."""
+
+    if type(state) is not ReachyA05CommissioningStateV1:
+        raise TypeError("Reachy bound state is required")
+    deployment = state.deployment
+    return ReachyA05StateExpectation(
+        commissioning_id=deployment.commissioning_id,
+        state_generation=deployment.state_generation,
+        boot_identity_sha256=deployment.boot_identity_sha256,
+        capability_report_sha256=deployment.capability_report_sha256,
+        runtime_inventory_sha256=deployment.runtime.runtime_inventory_sha256,
+        dispatcher_sha256=deployment.dispatcher_sha256,
+        authorized_key_line_sha256=deployment.authorized_key_line_sha256,
+        state_sha256=hashlib.sha256(canonical_bytes(state)).hexdigest(),
+    )
+
+
 def _state_generation(state: ReachyA05OperatorStateV1) -> int:
     if type(state) is ReachyA05CommissioningStateV1:
         return state.deployment.state_generation
@@ -2021,6 +2039,25 @@ class ReachyA05CommissioningRepository:
                 self._require_bound_artifacts(root, state)
             else:
                 self._require_local_artifacts_absent(root)
+            self._require_no_reserved_temporary_state(root)
+            return state
+
+    def observe_current_bound_state(self) -> ReachyA05CommissioningStateV1:
+        """Read a fully validated bound state before deriving spawn authority.
+
+        This observation performs no external effect. Callers must derive an exact expectation
+        and use ``acquire_spawn_lease`` for every SSH process so replacement after observation
+        fails closed.
+        """
+
+        with self._locked_root() as root:
+            self._require_no_reserved_temporary_state(root)
+            observation = self._read_state(root, required=True)
+            if observation is None or type(observation.state) is not ReachyA05CommissioningStateV1:
+                raise ReachyA05RepositoryError("Reachy commissioning bound state is unavailable")
+            state = observation.state
+            self._require_fresh(state, now=self._current_time())
+            self._require_bound_artifacts(root, state)
             self._require_no_reserved_temporary_state(root)
             return state
 

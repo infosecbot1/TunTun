@@ -12,6 +12,7 @@ from tuntun_core.adapters.reachy.commissioning import ReachyA05StateStatus
 from tuntun_core.adapters.reachy.deploy_a05 import (
     ReachyA05BundleDescriptor,
     ReachyA05DeploymentError,
+    ReachyA05DeploymentResult,
     ReachyA05DeploymentService,
 )
 from tuntun_core.adapters.reachy.ssh_forced import (
@@ -114,6 +115,14 @@ class _RecordingBridge:
                 },
             )
         raise AssertionError(f"unexpected verb {verb}")
+
+
+class _RecordingTransition:
+    def __init__(self) -> None:
+        self.results: list[ReachyA05DeploymentResult] = []
+
+    def record(self, result: ReachyA05DeploymentResult) -> None:
+        self.results.append(result)
 
 
 class _WrongOperationIdBridge(_RecordingBridge):
@@ -753,3 +762,259 @@ async def test_uncertain_not_committed_remove_retries_then_verifies_absent() -> 
         DispatchVerb.REMOVE,
         DispatchVerb.VERIFY_ABSENT,
     ]
+
+
+@pytest.mark.asyncio
+async def test_deploy_records_each_validated_remote_transition_before_the_next_dispatch() -> None:
+    state = valid_commissioning_state(
+        deployment=deployment_for_status(
+            generation=3,
+            status=ReachyA05StateStatus.COMMISSIONED,
+            ptt_input_mode=PttInputMode.CORE_TERMINAL_TOGGLE,
+        )
+    )
+    bridge = _RecordingBridge()
+    recorder = _RecordingTransition()
+
+    result = await ReachyA05DeploymentService().deploy(
+        state=state,
+        bundle=_valid_bundle_for(state),
+        bridge=bridge,
+        operation_id=OPERATION_ID,
+        input_mode=PttInputMode.CORE_TERMINAL_TOGGLE,
+        artifact_bytes=b"{}",
+        transition_recorder=recorder,
+    )
+
+    assert result.status is ReachyA05StateStatus.ACTIVE
+    assert [(item.status, item.state_generation) for item in recorder.results] == [
+        (ReachyA05StateStatus.STAGED, 4),
+        (ReachyA05StateStatus.ACTIVE, 5),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_remove_does_not_record_removed_until_verify_absent_is_validated() -> None:
+    state = valid_commissioning_state(
+        deployment=deployment_for_status(
+            generation=9,
+            status=ReachyA05StateStatus.ACTIVE,
+            ptt_input_mode=PttInputMode.REACHY_LOCAL,
+        )
+    )
+    recorder = _RecordingTransition()
+    bridge = _ScriptedBridge(
+        [
+            _ScriptedStep(
+                DispatchVerb.REMOVE,
+                lambda op, gen, payload, _artifact: _response(
+                    op,
+                    generation=gen + 1,
+                    status=ReachyA05StateStatus.REMOVED,
+                    payload={
+                        "active_bundle_sha256": None,
+                        "staged_bundle_sha256": None,
+                        "verified_absent": payload["bundle_sha256"],
+                    },
+                ),
+            ),
+            _ScriptedStep(
+                DispatchVerb.VERIFY_ABSENT,
+                lambda op, gen, payload, _artifact: _response(
+                    UUID("71000000-0000-4000-8000-000000009999"),
+                    generation=gen,
+                    status=ReachyA05StateStatus.REMOVED,
+                    payload={
+                        "active_bundle_sha256": None,
+                        "staged_bundle_sha256": None,
+                        "verified_absent": payload["bundle_sha256"],
+                    },
+                ),
+            ),
+        ]
+    )
+
+    with pytest.raises(ReachyA05DeploymentError, match="^reachy-a05-deploy-rejected$"):
+        await ReachyA05DeploymentService().remove(
+            state=state,
+            bundle_sha256=BUNDLE_SHA256,
+            bridge=bridge,
+            operation_id=OPERATION_ID,
+            transition_recorder=recorder,
+        )
+
+    assert recorder.results == []
+
+
+@pytest.mark.asyncio
+async def test_deploy_rejects_success_response_that_skips_a_remote_generation() -> None:
+    state = valid_commissioning_state(
+        deployment=deployment_for_status(
+            generation=3,
+            status=ReachyA05StateStatus.COMMISSIONED,
+            ptt_input_mode=PttInputMode.CORE_TERMINAL_TOGGLE,
+        )
+    )
+    bridge = _ScriptedBridge(
+        [
+            _ScriptedStep(
+                DispatchVerb.STAGE,
+                lambda op, gen, payload, _artifact: _response(
+                    op,
+                    generation=gen + 2,
+                    status=ReachyA05StateStatus.STAGED,
+                    payload={
+                        "active_bundle_sha256": None,
+                        "staged_bundle_sha256": payload["bundle_sha256"],
+                    },
+                ),
+            )
+        ]
+    )
+
+    with pytest.raises(ReachyA05DeploymentError, match="^reachy-a05-deploy-rejected$"):
+        await ReachyA05DeploymentService().deploy(
+            state=state,
+            bundle=_valid_bundle_for(state),
+            bridge=bridge,
+            operation_id=OPERATION_ID,
+            input_mode=PttInputMode.CORE_TERMINAL_TOGGLE,
+            artifact_bytes=b"{}",
+        )
+
+    assert [call[0] for call in bridge.calls] == [DispatchVerb.STAGE]
+
+
+@pytest.mark.asyncio
+async def test_deploy_rejects_committed_reconciliation_that_skips_a_generation() -> None:
+    state = valid_commissioning_state(
+        deployment=deployment_for_status(
+            generation=4,
+            status=ReachyA05StateStatus.STAGED,
+            ptt_input_mode=PttInputMode.CORE_TERMINAL_TOGGLE,
+        )
+    )
+    bridge = _ScriptedBridge(
+        [
+            _ScriptedStep(
+                DispatchVerb.ACTIVATE,
+                _uncertain(
+                    result=SshDispatchReconciliationResult.COMMITTED,
+                    generation=6,
+                    status=ReachyA05StateStatus.ACTIVE,
+                ),
+            )
+        ]
+    )
+
+    with pytest.raises(ReachyA05DeploymentError, match="^reachy-a05-deploy-rejected$"):
+        await ReachyA05DeploymentService().deploy(
+            state=state,
+            bundle=_valid_bundle_for(state),
+            bridge=bridge,
+            operation_id=OPERATION_ID,
+            input_mode=PttInputMode.CORE_TERMINAL_TOGGLE,
+            artifact_bytes=b"{}",
+        )
+
+
+@pytest.mark.asyncio
+async def test_deploy_rejects_response_with_uncommitted_payload_fields_before_activate() -> None:
+    state = valid_commissioning_state(
+        deployment=deployment_for_status(
+            generation=3,
+            status=ReachyA05StateStatus.COMMISSIONED,
+            ptt_input_mode=PttInputMode.CORE_TERMINAL_TOGGLE,
+        )
+    )
+    bridge = _ScriptedBridge(
+        [
+            _ScriptedStep(
+                DispatchVerb.STAGE,
+                lambda op, gen, payload, _artifact: _response(
+                    op,
+                    generation=gen + 1,
+                    status=ReachyA05StateStatus.STAGED,
+                    payload={
+                        "active_bundle_sha256": None,
+                        "staged_bundle_sha256": payload["bundle_sha256"],
+                        "uncommitted_extension": "must-not-be-accepted",
+                    },
+                ),
+            )
+        ]
+    )
+
+    with pytest.raises(ReachyA05DeploymentError, match="^reachy-a05-deploy-rejected$"):
+        await ReachyA05DeploymentService().deploy(
+            state=state,
+            bundle=_valid_bundle_for(state),
+            bridge=bridge,
+            operation_id=OPERATION_ID,
+            input_mode=PttInputMode.CORE_TERMINAL_TOGGLE,
+            artifact_bytes=b"{}",
+        )
+
+    assert [call[0] for call in bridge.calls] == [DispatchVerb.STAGE]
+
+
+@pytest.mark.parametrize(
+    "artifacts",
+    [
+        [
+            {
+                "path": "manifest.json",
+                "size": 1,
+                "sha256": "1" * 64,
+                "executable": False,
+            },
+            {
+                "path": "manifest.json",
+                "size": 1,
+                "sha256": "2" * 64,
+                "executable": False,
+            },
+        ],
+        [
+            {
+                "path": "manifest.json" if index == 0 else f"artifact-{index}.whl",
+                "size": 32 * 1024 * 1024,
+                "sha256": f"{index + 1:x}" * 64,
+                "executable": False,
+            }
+            for index in range(9)
+        ],
+    ],
+    ids=("duplicate-path", "aggregate-over-256-mib"),
+)
+def test_bundle_descriptor_rejects_ambiguous_or_oversized_artifact_sets(
+    artifacts: list[dict[str, object]],
+) -> None:
+    bundle_sha256 = hashlib.sha256(
+        canonical_mapping_bytes(
+            {
+                "schema_version": "tuntun.reachy-a05-bundle.v1",
+                "manifest_sha256": artifacts[0]["sha256"],
+                "artifacts": artifacts,
+            }
+        )
+    ).hexdigest()
+
+    with pytest.raises(ValueError):
+        ReachyA05BundleDescriptor.model_validate(
+            {
+                "schema_version": "tuntun.reachy-a05-bundle.v1",
+                "bundle_sha256": bundle_sha256,
+                "source_commit": "a" * 40,
+                "capability_report_sha256": "b" * 64,
+                "commissioning_state_sha256": "c" * 64,
+                "runtime_inventory_sha256": "d" * 64,
+                "dispatcher_sha256": "e" * 64,
+                "archive_sha256": "f" * 64,
+                "artifact_bytes_sha256": "1" * 64,
+                "stage_payload": {
+                    "bundle_sha256": bundle_sha256,
+                    "artifacts": artifacts,
+                },
+            }
+        )

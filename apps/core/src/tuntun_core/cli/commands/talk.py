@@ -9,8 +9,13 @@ from pathlib import Path
 from typing import Annotated, Any
 
 import typer
-from tuntun_contracts.poc.framing import PttInputMode
+from tuntun_contracts.poc.framing import PttInputMode, PttSessionOutcome
 from tuntun_core.adapters.poc.fake_voice import FakeVoiceScript, run_fake_simulated_turn
+from tuntun_core.adapters.reachy.production_ptt import (
+    ReachyA05TalkRuntime,
+    ReachyTalkError,
+    ReachyTalkReadiness,
+)
 from tuntun_core.workflows.conversation import (
     SYNTHETIC_NO_PROVIDER_TRANSPORT,
     ContextWorkflowPorts,
@@ -20,6 +25,8 @@ from tuntun_core.workflows.conversation import (
 )
 
 _MAX_SYNTHETIC_WAV_BYTES = 8_388_608
+_HARDWARE_OPT_IN_ENV = "TUNTUN_ALLOW_REACHY_HARDWARE"
+_PHYSICAL_SUPERVISION_REQUIRED = "reachy-a05-physical-supervision-required"
 _READ_FLAGS = os.O_RDONLY | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
 _MODE_MATRIX: dict[tuple[str, str], dict[str, Any]] = {
@@ -298,7 +305,7 @@ def talk(
     ] = "simulated",
     turns: Annotated[
         int,
-        typer.Option("--turns", min=1, max=50, help="Number of fake simulated turns."),
+        typer.Option("--turns", min=1, max=50, help="Number of supervised turns."),
     ] = 1,
 ) -> None:
     """Run the Phase 1 synthetic WAV or Task 5 fake simulated talk flow."""
@@ -307,16 +314,79 @@ def talk(
         data = read_synthetic_wav(wav)
         typer.echo(f"loaded synthetic WAV: {len(data)} bytes")
         return
-    try:
-        validate_talk_mode(mode, transport)
-    except TalkModeError:
-        typer.echo("unsupported-talk-mode", err=True)
-        raise typer.Exit(code=65) from None
-    outcomes = [asyncio.run(run_fake_simulated_turn(FakeVoiceScript())) for _index in range(turns)]
+    if (mode, transport) not in _MODE_MATRIX or mode != "fake":
+        _unsupported_talk_mode()
+    if transport == "simulated":
+        try:
+            validate_talk_mode(mode, transport)
+        except TalkModeError:
+            _unsupported_talk_mode()
+        outcomes = [
+            asyncio.run(run_fake_simulated_turn(FakeVoiceScript())) for _index in range(turns)
+        ]
+    elif transport == "ssh":
+        _require_reachy_hardware_opt_in()
+        runtime = _build_reachy_talk_runtime()
+        try:
+            readiness = runtime.readiness()
+        except (OSError, PermissionError, RuntimeError, TypeError, ValueError):
+            typer.echo("reachy-talk-runtime-unavailable", err=True)
+            raise typer.Exit(code=70) from None
+        if type(readiness) is not ReachyTalkReadiness:
+            typer.echo("reachy-talk-runtime-unavailable", err=True)
+            raise typer.Exit(code=70)
+        try:
+            validate_talk_mode(
+                mode,
+                transport,
+                reachy_deployment_active=readiness.deployment_active,
+                reachy_input_mode=readiness.input_mode,
+            )
+        except TalkModeError:
+            _unsupported_talk_mode()
+        try:
+            outcomes = [asyncio.run(runtime.run_fake_turn()) for _index in range(turns)]
+        except (ReachyTalkError, OSError, PermissionError, RuntimeError, TypeError, ValueError):
+            typer.echo("reachy-talk-rejected", err=True)
+            raise typer.Exit(code=70) from None
+    else:
+        _unsupported_talk_mode()
+    if not outcomes or any(type(outcome) is not PttSessionOutcome for outcome in outcomes):
+        typer.echo("reachy-talk-rejected", err=True)
+        raise typer.Exit(code=70)
     final = (
         "completed"
-        if all(outcome.value == "completed" for outcome in outcomes)
+        if all(outcome is PttSessionOutcome.COMPLETED for outcome in outcomes)
         else "cleanup_incomplete"
     )
     typer.echo(f"turns={turns}")
     typer.echo(f"outcome={final}")
+
+
+def build_reachy_talk_runtime() -> ReachyA05TalkRuntime:
+    return ReachyA05TalkRuntime.from_login_home()
+
+
+def _build_reachy_talk_runtime() -> ReachyA05TalkRuntime:
+    try:
+        runtime = build_reachy_talk_runtime()
+    except (OSError, PermissionError, RuntimeError, TypeError, ValueError):
+        typer.echo("reachy-talk-runtime-unavailable", err=True)
+        raise typer.Exit(code=70) from None
+    if not callable(getattr(runtime, "readiness", None)) or not callable(
+        getattr(runtime, "run_fake_turn", None)
+    ):
+        typer.echo("reachy-talk-runtime-unavailable", err=True)
+        raise typer.Exit(code=70)
+    return runtime
+
+
+def _require_reachy_hardware_opt_in() -> None:
+    if os.environ.get(_HARDWARE_OPT_IN_ENV) != "1":
+        typer.echo(_PHYSICAL_SUPERVISION_REQUIRED, err=True)
+        raise typer.Exit(code=70)
+
+
+def _unsupported_talk_mode() -> None:
+    typer.echo("unsupported-talk-mode", err=True)
+    raise typer.Exit(code=65)

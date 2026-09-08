@@ -4,8 +4,11 @@ import re
 from pathlib import Path
 
 import pytest
+import tuntun_core.cli.commands.talk as talk_commands
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
+from tuntun_contracts.poc.framing import PttInputMode, PttSessionOutcome
+from tuntun_core.adapters.reachy.production_ptt import ReachyTalkReadiness
 from tuntun_core.cli.commands import doctor
 from tuntun_core.cli.commands import recovery as recovery_commands
 from tuntun_core.cli.main import app
@@ -54,6 +57,108 @@ def test_talk_unsupported_cell_fails_before_effectful_adapters() -> None:
     assert result.exit_code == 65
     assert result.stdout == ""
     assert result.stderr == "unsupported-talk-mode\n"
+
+
+def test_talk_fake_ssh_runs_real_active_reachy_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+
+    class Runtime:
+        def readiness(self) -> ReachyTalkReadiness:
+            calls.append("readiness")
+            return ReachyTalkReadiness(
+                deployment_active=True,
+                input_mode=PttInputMode.REACHY_LOCAL,
+            )
+
+        async def run_fake_turn(self) -> PttSessionOutcome:
+            calls.append("run")
+            return PttSessionOutcome.COMPLETED
+
+    monkeypatch.setenv("TUNTUN_ALLOW_REACHY_HARDWARE", "1")
+    monkeypatch.setattr(talk_commands, "build_reachy_talk_runtime", Runtime)
+
+    result = CliRunner().invoke(
+        app,
+        ["talk", "--mode", "fake", "--transport", "ssh", "--turns", "2"],
+    )
+
+    assert result.exit_code == 0
+    assert result.stdout == "turns=2\noutcome=completed\n"
+    assert result.stderr == ""
+    assert calls == ["readiness", "run", "run"]
+
+
+def test_talk_fake_ssh_requires_exact_physical_opt_in_before_runtime_construction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    constructed = False
+
+    def build_runtime():
+        nonlocal constructed
+        constructed = True
+        raise AssertionError
+
+    monkeypatch.setattr(talk_commands, "build_reachy_talk_runtime", build_runtime)
+
+    result = CliRunner().invoke(app, ["talk", "--mode", "fake", "--transport", "ssh"])
+
+    assert result.exit_code == 70
+    assert result.stdout == ""
+    assert result.stderr == "reachy-a05-physical-supervision-required\n"
+    assert constructed is False
+
+
+def test_talk_fake_ssh_rejects_inactive_state_without_starting_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ran = False
+
+    class Runtime:
+        def readiness(self) -> ReachyTalkReadiness:
+            return ReachyTalkReadiness(
+                deployment_active=False,
+                input_mode=None,
+            )
+
+        async def run_fake_turn(self) -> PttSessionOutcome:
+            nonlocal ran
+            ran = True
+            return PttSessionOutcome.COMPLETED
+
+    monkeypatch.setenv("TUNTUN_ALLOW_REACHY_HARDWARE", "1")
+    monkeypatch.setattr(talk_commands, "build_reachy_talk_runtime", Runtime)
+
+    result = CliRunner().invoke(app, ["talk", "--mode", "fake", "--transport", "ssh"])
+
+    assert result.exit_code == 65
+    assert result.stdout == ""
+    assert result.stderr == "unsupported-talk-mode\n"
+    assert ran is False
+
+
+def test_talk_fake_ssh_rejects_non_contract_outcome_without_partial_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Runtime:
+        def readiness(self) -> ReachyTalkReadiness:
+            return ReachyTalkReadiness(
+                deployment_active=True,
+                input_mode=PttInputMode.REACHY_LOCAL,
+            )
+
+        async def run_fake_turn(self) -> object:
+            return "completed"
+
+    monkeypatch.setenv("TUNTUN_ALLOW_REACHY_HARDWARE", "1")
+    monkeypatch.setattr(talk_commands, "build_reachy_talk_runtime", Runtime)
+
+    result = CliRunner().invoke(app, ["talk", "--mode", "fake", "--transport", "ssh"])
+
+    assert result.exit_code == 70
+    assert result.stdout == ""
+    assert result.stderr == "reachy-talk-rejected\n"
 
 
 def test_doctor_preflight_install_mode_is_not_registered_on_installed_cli() -> None:
