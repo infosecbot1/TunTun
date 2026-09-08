@@ -9,9 +9,14 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from tuntun_contracts.poc.framing import PttInputMode, PttSessionOutcome
 from tuntun_core.adapters.reachy.production_ptt import ReachyTalkReadiness
-from tuntun_core.cli.commands import doctor
 from tuntun_core.cli.commands import recovery as recovery_commands
 from tuntun_core.cli.main import app
+from tuntun_core.deploy.installed_authority import (
+    TARGET_KEY_ID,
+    TARGET_KEY_PRIVATE_SERVICE,
+    TARGET_KEY_PUBLIC_SERVICE,
+    MacOSLocalPresenceSigner,
+)
 from tuntun_core.services.data_lifecycle import recovery as recovery_service
 from typer.testing import CliRunner
 
@@ -549,19 +554,19 @@ def test_macos_local_presence_signer_uses_commissioned_keychain_material() -> No
 
     class Provider:
         def get(self, service: str, account: str) -> bytes:
-            assert account == doctor._MacOSLocalPresenceSigner.KEY_ID
-            if service == doctor.TARGET_KEY_PRIVATE_SERVICE:
+            assert account == TARGET_KEY_ID
+            if service == TARGET_KEY_PRIVATE_SERVICE:
                 return private_pem
-            if service == doctor.TARGET_KEY_PUBLIC_SERVICE:
+            if service == TARGET_KEY_PUBLIC_SERVICE:
                 return public_der
             raise RuntimeError("missing key")
 
-    signer = doctor._MacOSLocalPresenceSigner(Provider())
+    signer = MacOSLocalPresenceSigner(Provider())
     payload = b"target proof payload"
 
-    assert signer.public_key_der(doctor._MacOSLocalPresenceSigner.KEY_ID) == public_der
+    assert signer.public_key_der(TARGET_KEY_ID) == public_der
     private.public_key().verify(
-        signer.sign(doctor._MacOSLocalPresenceSigner.KEY_ID, payload),
+        signer.sign(TARGET_KEY_ID, payload),
         payload,
         ec.ECDSA(hashes.SHA256()),
     )

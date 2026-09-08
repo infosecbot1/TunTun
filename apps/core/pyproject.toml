@@ -31,6 +31,10 @@ dependencies = [
 
 [project.scripts]
 tuntunctl = "tuntun_core.cli.main:app"
+tuntun-core-service = "tuntun_core.deploy.lifecycle:service_main"
+tuntun-lifecycle-bootstrap = "tuntun_core.deploy.lifecycle_cli:main"
+tuntun-trusted-command = "tuntun_core.deploy.trusted_command_bootstrap:main"
+tuntun-verified-launcher = "tuntun_core.deploy.verified_launcher:main"
 
 [project.optional-dependencies]
 simulation = ["tuntun-testing"]

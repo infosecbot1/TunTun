@@ -385,6 +385,20 @@ def _kit(tmp_path: Path, *, mutation: str | None = None) -> BootstrapKit:
     runtime_tar_sha256 = "0" * 64 if mutation == "fabricated_zero_closure" else "e" * 64
     candidate = tmp_path / "candidate"
     candidate.mkdir(parents=True)
+    bin_dir = candidate / "bin"
+    bin_dir.mkdir(mode=0o700)
+    runtime_entrypoints: list[dict[str, object]] = []
+    for entrypoint_name in native_bootstrap.REQUIRED_LIFECYCLE_ENTRYPOINTS:
+        entrypoint = candidate / entrypoint_name
+        entrypoint.write_bytes(b"#!/bin/sh\nexit 0\n")
+        entrypoint.chmod(0o500)
+        runtime_entrypoints.append(
+            {
+                "path": entrypoint_name,
+                "sha256": sha256(entrypoint.read_bytes()).hexdigest(),
+                "size": entrypoint.stat().st_size,
+            }
+        )
     native_launcher = candidate / "native/preflight-bootstrap/preflight-bootstrap"
     native_launcher.parent.mkdir(parents=True)
     native_launcher.write_bytes(b"native launcher\n")
@@ -401,6 +415,7 @@ def _kit(tmp_path: Path, *, mutation: str | None = None) -> BootstrapKit:
         "source_policy_sha256": "c" * 64,
         "preflight_runtime_manifest_sha256": runtime_manifest_sha256,
         "preflight_runtime_tar_sha256": runtime_tar_sha256,
+        "runtime_entrypoints": runtime_entrypoints,
     }
     candidate_manifest_bytes = _signed_release_manifest_bytes(candidate_manifest)
     candidate_manifest_path.write_bytes(candidate_manifest_bytes)
@@ -619,6 +634,10 @@ def test_clean_home_uses_descriptor_verified_candidate_and_external_owner_kit(
     assert verified.report.ok is True
     assert verified.authority_kind == "one_use_bootstrap"
     assert verified.approval.one_use_nonce == kit["nonce"]
+    assert verified.owner_public_key_raw == kit["owner_public_key_raw"]
+    assert verified.owner_key_id == "owner:authority:v7"
+    assert verified.authority_generation == 7
+    assert verified.target_public_key_der == kit["target_public_key_der"]
 
 
 def _run_registered_native_handoff(

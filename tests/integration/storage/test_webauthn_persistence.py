@@ -158,10 +158,9 @@ async def test_webauthn_challenge_schema_requires_signed_start_snapshot(
         "snapshot_hmac",
     ):
         assert columns[required]["nullable"] is False
-    assert "purpose='login'" in checks["ck_webauthn_challenge_action_snapshot"]
-    assert (
-        "purpose IN ('registration','step_up')" in checks["ck_webauthn_challenge_action_snapshot"]
-    )
+    action_snapshot_check = checks["ck_webauthn_challenge_action_snapshot"].replace(" ", "")
+    assert "purpose='login'" in action_snapshot_check
+    assert "purposeIN('registration','step_up','restore')" in action_snapshot_check
     assert "credential_id IS NOT NULL" in checks["ck_webauthn_challenge_purpose_binding"]
     assert "uq_webauthn_challenge_credential_reservation" in unique_constraints
 

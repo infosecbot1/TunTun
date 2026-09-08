@@ -15,6 +15,8 @@ from typing import TYPE_CHECKING, Annotated, Any, Protocol
 import typer
 from tuntun_core.config.paths import ApplicationPaths
 
+from ._lifecycle_common import _BACKUP_SERVICE, emit_json, ensure_secret
+
 if TYPE_CHECKING:
     from tuntun_core.services.data_lifecycle.recovery import (
         RecoveryPresenceReceipt,
@@ -30,6 +32,15 @@ _STATE_ROOT_ENV = "TUNTUN_STATE_ROOT"
 _DATABASE_NAME = "tuntun.db"
 _MAX_SECRET_INPUT_BYTES = 65_536
 _SECRET_READ_TIMEOUT_SECONDS = 5.0
+
+
+@recovery_app.command("verify-ceremony")
+def verify_ceremony(
+    json_output: Annotated[bool, typer.Option("--json", help="Emit JSON status.")] = False,
+) -> None:
+    """Ensure recovery material has a local Keychain seed."""
+    ensure_secret(_BACKUP_SERVICE, "local-v1")
+    emit_json({"ok": True}, enabled=json_output)
 
 
 class RecoveryCliRuntime(Protocol):

@@ -2921,6 +2921,9 @@ static int tuntun_verify_candidate_artifacts(
         !strstr(manifest_payload_json, "\"schema_version\":\"tuntun.release-candidate.manifest.v1\"") ||
         !strstr(manifest_payload_json, "\"candidate_version\":\"0.1.0-beta.1\"") ||
         !strstr(manifest_payload_json, "\"release_tag\":\"v0.1.0-beta.1\"") ||
+        !strstr(manifest_payload_json, "\"runtime_entrypoints\":[") ||
+        !strstr(manifest_payload_json, "\"path\":\"bin/tuntun-core-service\"") ||
+        !strstr(manifest_payload_json, "\"path\":\"bin/tuntunctl\"") ||
         !tuntun_extract_json_string(
             manifest_payload_json,
             "native_bootstrap_launcher_path",

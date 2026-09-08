@@ -313,6 +313,8 @@ def test_clean_install_runs_host_checks_without_assuming_initialized_state(tmp_p
         "filevault",
         "keychain_available",
         "resolved_interface",
+        "storage_permissions",
+        "free_space",
         "existing_runtime_absent",
         "ports_available",
     }
@@ -321,7 +323,6 @@ def test_clean_install_runs_host_checks_without_assuming_initialized_state(tmp_p
         "toolchain",
         "config",
         "secrets",
-        "storage",
         "network",
         "find-generic-password",
         "stat",
@@ -331,6 +332,7 @@ def test_clean_install_runs_host_checks_without_assuming_initialized_state(tmp_p
         "installed-preflight",
     }
     assert all(not forbidden.intersection(call) for call in runner.calls)
+    assert ("tuntunctl", "storage", "clean-preflight", "--json") in runner.calls
 
 
 def test_clean_install_rejects_fabricated_zero_closure_before_host_commands(
