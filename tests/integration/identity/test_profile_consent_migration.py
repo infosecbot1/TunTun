@@ -9,6 +9,16 @@ from uuid import UUID, uuid4
 
 import pytest
 import sqlalchemy as sa
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from tuntun_contracts.base import Sensitivity, canonical_bytes
+from tuntun_contracts.commitments import commit_private
+from tuntun_contracts.events import (
+    EventEnvelope,
+    EventType,
+    GuestDisclosurePresentedPayload,
+)
+from tuntun_contracts.reachy_control import sign_envelope, verify_envelope
+from tuntun_core.adapters.reachy.sequence_store import PersistentSequenceStore
 from tuntun_core.adapters.sqlcipher.identity_repositories import _receipt_ids_blob
 from tuntun_core.bootstrap.container import (
     build_task1_identity_container,
@@ -18,6 +28,7 @@ from tuntun_core.domain.profile import (
     ConsentPurpose,
     ConsentReceipt,
     GuestConsentPurpose,
+    GuestDisclosureChallenge,
     Profile,
     ProfileClass,
 )
@@ -28,6 +39,10 @@ from tuntun_core.services.storage_time import utc_storage
 from tuntun_core.services.transactions.identity_uow import IdentityUnitOfWork
 
 from tests.identity_support import task1_test_identity_keys
+
+_REACHY_SIGNING_KEY_ID = "ed25519:reachy-edge:v1"
+_REACHY_HMAC_KEY_ID = "guest-disclosure-hmac-v1"
+_REACHY_HMAC_ROOT = bytes(range(32))
 
 
 def _checks(sync_connection, table: str) -> tuple[str, ...]:
@@ -53,6 +68,7 @@ def _insert_guest_disclosure_presentation(
     purpose: GuestConsentPurpose,
     disclosure_version: str,
     occurred_at: datetime,
+    device_sequence: int = 1,
     decision: str = "accepted",
     event_type: str | None = None,
 ) -> None:
@@ -67,14 +83,43 @@ def _insert_guest_disclosure_presentation(
         (
             str(device_id),
             str(household_id),
-            "simulated-guest",
+            "reachy",
             f"fixture-{device_id}",
             b"public-key",
             "guest-disclosure-test-key",
-            1,
+            device_sequence if device_sequence > 0 else 0,
             utc_storage(occurred_at),
         ),
     )
+    _insert_guest_disclosure_presentation_event(
+        connection,
+        household_id=household_id,
+        device_id=device_id,
+        session_id=session_id,
+        presentation_receipt_id=presentation_receipt_id,
+        purpose=purpose,
+        disclosure_version=disclosure_version,
+        occurred_at=occurred_at,
+        device_sequence=device_sequence,
+        decision=decision,
+        event_type=event_type,
+    )
+
+
+def _insert_guest_disclosure_presentation_event(
+    connection,
+    *,
+    household_id: UUID,
+    device_id: UUID,
+    session_id: UUID,
+    presentation_receipt_id: UUID,
+    purpose: GuestConsentPurpose,
+    disclosure_version: str,
+    occurred_at: datetime,
+    device_sequence: int,
+    decision: str = "accepted",
+    event_type: str | None = None,
+) -> None:
     connection.exec_driver_sql(
         "INSERT INTO event_receipts "
         "(id,household_id,device_id,event_type,correlation_id,device_sequence,"
@@ -90,9 +135,9 @@ def _insert_guest_disclosure_presentation(
                 disclosure_version,
             ),
             str(session_id),
-            1,
+            device_sequence,
             "guest-disclosure-test-key",
-            base64.b64encode(b"presentation-payload-digest").decode("ascii"),
+            base64.b64encode(presentation_receipt_id.bytes * 2).decode("ascii"),
             decision,
             utc_storage(occurred_at),
         ),
@@ -155,6 +200,31 @@ def _insert_guest_device_context(
     )
 
 
+def _insert_guest_device_only(
+    connection,
+    *,
+    household_id: UUID,
+    device_id: UUID,
+    now: datetime,
+    last_sequence: int = 0,
+) -> None:
+    connection.exec_driver_sql(
+        "INSERT INTO devices "
+        "(id,household_id,kind,certificate_fingerprint,signing_public_key,signing_key_id,"
+        "last_sequence,paired_at,revoked_at) VALUES (?,?,?,?,?,?,?,?,NULL)",
+        (
+            str(device_id),
+            str(household_id),
+            "reachy",
+            f"guest-cloud-{device_id}",
+            b"public-key",
+            "guest-cloud-signing-key",
+            last_sequence,
+            utc_storage(now),
+        ),
+    )
+
+
 def _build_sql_uow_factory(migrated_sqlcipher_engine, clock, keys=None):
     return build_task1_sqlcipher_uow_factory(
         migrated_sqlcipher_engine.engine,
@@ -167,6 +237,86 @@ def _build_sql_identity_container(migrated_sqlcipher_engine, clock):
     keys = task1_test_identity_keys()
     uow_factory = _build_sql_uow_factory(migrated_sqlcipher_engine, clock, keys)
     return keys, uow_factory, build_task1_identity_container(uow_factory, clock, keys)
+
+
+def _guest_presentation_refs(
+    presentation_receipt_ids: tuple[UUID, UUID, UUID],
+) -> tuple[tuple[GuestConsentPurpose, UUID], ...]:
+    return (
+        ("cloud_stt", presentation_receipt_ids[0]),
+        ("cloud_reasoning", presentation_receipt_ids[1]),
+        ("cloud_tts", presentation_receipt_ids[2]),
+    )
+
+
+def _make_guest_disclosure_presented_event(
+    *,
+    household_id: UUID,
+    device_id: UUID,
+    session_id: UUID,
+    presentation_receipt_id: UUID,
+    purpose: GuestConsentPurpose,
+    disclosure_version: str,
+    device_sequence: int,
+    occurred_at: datetime,
+) -> EventEnvelope:
+    payload = GuestDisclosurePresentedPayload(
+        kind=EventType.GUEST_DISCLOSURE_PRESENTED.value,
+        purpose=purpose,
+        disclosure_version=disclosure_version,
+    )
+    return EventEnvelope(
+        schema_version="1.0",
+        event_id=presentation_receipt_id,
+        event_type=EventType.GUEST_DISCLOSURE_PRESENTED,
+        household_id=household_id,
+        device_id=device_id,
+        session_id=session_id,
+        correlation_id=session_id,
+        causation_id=None,
+        device_sequence=device_sequence,
+        occurred_at=occurred_at,
+        sensitivity=Sensitivity.HOUSEHOLD,
+        payload_commitment=commit_private(
+            _REACHY_HMAC_ROOT,
+            _REACHY_HMAC_KEY_ID,
+            EventType.GUEST_DISCLOSURE_PRESENTED.value,
+            canonical_bytes(payload),
+        ),
+        payload=payload,
+    )
+
+
+def _verify_reachy_guest_disclosure(
+    signing_key: Ed25519PrivateKey,
+    event: EventEnvelope,
+    now: datetime,
+) -> EventEnvelope:
+    signed = sign_envelope(
+        signing_key,
+        _REACHY_SIGNING_KEY_ID,
+        _REACHY_HMAC_ROOT,
+        event,
+    )
+    return verify_envelope(
+        signing_key.public_key(),
+        _REACHY_SIGNING_KEY_ID,
+        {_REACHY_HMAC_KEY_ID: _REACHY_HMAC_ROOT},
+        signed,
+        event.household_id,
+        event.device_id,
+        now,
+    )
+
+
+class _ChallengeResponder:
+    def __init__(self, response: str = "yes") -> None:
+        self.response = response
+        self.challenges: list[GuestDisclosureChallenge] = []
+
+    async def respond_to_challenge(self, challenge: GuestDisclosureChallenge) -> str:
+        self.challenges.append(challenge)
+        return self.response
 
 
 def _insert_guest_consent_context(
@@ -363,6 +513,13 @@ async def test_sql_guest_presentation_receipt_requires_exact_context_and_validit
             decision=decision,
             event_type=event_type,
         )
+        _insert_active_session(
+            connection,
+            household_id=household_id,
+            device_id=device_id,
+            session_id=session_id,
+            now=observed_now,
+        )
     requested_session_id = uuid4() if changed_field == "session_id" else session_id
     requested_purpose: GuestConsentPurpose = "cloud_tts" if changed_field == "purpose" else purpose
     requested_disclosure_version = (
@@ -411,6 +568,13 @@ async def test_sql_guest_presentation_receipt_accepts_exact_context(
             disclosure_version=disclosure_version,
             occurred_at=now,
         )
+        _insert_active_session(
+            connection,
+            household_id=household_id,
+            device_id=device_id,
+            session_id=session_id,
+            now=now,
+        )
 
     async with uow_factory() as uow:
         await uow.event_receipts.require_exact_guest_disclosure(
@@ -422,6 +586,324 @@ async def test_sql_guest_presentation_receipt_accepts_exact_context(
             now=now,
         )
         await uow.rollback()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    ("missing", "wrong_device", "zero_sequence", "unadvanced_sequence", "stale"),
+)
+async def test_sql_guest_presentation_receipt_requires_reachy_device_sequence_and_live_time(
+    migrated_sqlcipher_engine,
+    clock,
+    case,
+) -> None:
+    keys = task1_test_identity_keys()
+    uow_factory = build_task1_sqlcipher_uow_factory(
+        migrated_sqlcipher_engine.engine,
+        clock,
+        keys,
+    )
+    household_id = uuid4()
+    device_id = uuid4()
+    wrong_device_id = uuid4()
+    session_id = uuid4()
+    presentation_receipt_id = uuid4()
+    purpose: GuestConsentPurpose = "cloud_stt"
+    disclosure_version = "phase1-disclosure-v1"
+    now = clock.now()
+    with migrated_sqlcipher_engine.engine.begin() as connection:
+        _insert_guest_device_context(
+            connection,
+            household_id=household_id,
+            device_id=device_id,
+            now=now,
+            last_sequence=1 if case == "unadvanced_sequence" else 3,
+        )
+        _insert_active_session(
+            connection,
+            household_id=household_id,
+            device_id=device_id,
+            session_id=session_id,
+            now=now,
+        )
+        if case == "wrong_device":
+            _insert_guest_device_only(
+                connection,
+                household_id=household_id,
+                device_id=wrong_device_id,
+                now=now,
+                last_sequence=3,
+            )
+        if case != "missing":
+            _insert_guest_disclosure_presentation_event(
+                connection,
+                household_id=household_id,
+                device_id=wrong_device_id if case == "wrong_device" else device_id,
+                session_id=session_id,
+                presentation_receipt_id=presentation_receipt_id,
+                purpose=purpose,
+                disclosure_version=disclosure_version,
+                occurred_at=now - timedelta(minutes=2, microseconds=1)
+                if case == "stale"
+                else now,
+                device_sequence=0 if case == "zero_sequence" else 3,
+            )
+
+    async with uow_factory() as uow:
+        with pytest.raises(ConsentDenied, match="guest_disclosure_presentation_mismatch"):
+            await uow.event_receipts.require_exact_guest_disclosure(
+                presentation_receipt_id,
+                household_id=household_id,
+                session_id=session_id,
+                purpose=purpose,
+                disclosure_version=disclosure_version,
+                now=now,
+            )
+        await uow.rollback()
+
+
+@pytest.mark.asyncio
+async def test_signed_reachy_guest_disclosure_presentation_persists_and_issues_challenge(
+    migrated_sqlcipher_engine,
+    clock,
+) -> None:
+    _keys, uow_factory, container = _build_sql_identity_container(
+        migrated_sqlcipher_engine,
+        clock,
+    )
+    signing_key = Ed25519PrivateKey.generate()
+    household_id = uuid4()
+    device_id = uuid4()
+    session_id = uuid4()
+    presentation_receipt_id = uuid4()
+    purpose: GuestConsentPurpose = "cloud_stt"
+    disclosure_version = "phase1-disclosure-v1"
+    now = clock.now()
+    try:
+        with migrated_sqlcipher_engine.engine.begin() as connection:
+            _insert_guest_device_context(
+                connection,
+                household_id=household_id,
+                device_id=device_id,
+                now=now,
+                last_sequence=0,
+            )
+            _insert_active_session(
+                connection,
+                household_id=household_id,
+                device_id=device_id,
+                session_id=session_id,
+                now=now,
+            )
+
+        verified = _verify_reachy_guest_disclosure(
+            signing_key,
+            _make_guest_disclosure_presented_event(
+                household_id=household_id,
+                device_id=device_id,
+                session_id=session_id,
+                presentation_receipt_id=presentation_receipt_id,
+                purpose=purpose,
+                disclosure_version=disclosure_version,
+                device_sequence=1,
+                occurred_at=now,
+            ),
+            now,
+        )
+        await PersistentSequenceStore(uow_factory).accept(verified)
+
+        guest_cloud_consents = container.identity_services.guest_cloud_consents
+        challenge = await guest_cloud_consents.issue_presented_challenge(
+            household_id,
+            session_id,
+            purpose,
+            disclosure_version,
+            presentation_receipt_id,
+            now,
+        )
+
+        with migrated_sqlcipher_engine.engine.connect() as connection:
+            row = dict(
+                connection.exec_driver_sql(
+                    "SELECT event_type,correlation_id,device_sequence,payload_hmac_key_id,"
+                    "payload_hmac_b64,decision FROM event_receipts WHERE id=?",
+                    (str(presentation_receipt_id),),
+                )
+                .one()
+                ._mapping
+            )
+            subject_count = connection.exec_driver_sql(
+                "SELECT count(*) FROM subjects"
+            ).scalar_one()
+
+        assert row == {
+            "event_type": _guest_disclosure_event_type(purpose, disclosure_version),
+            "correlation_id": str(session_id),
+            "device_sequence": 1,
+            "payload_hmac_key_id": _REACHY_HMAC_KEY_ID,
+            "payload_hmac_b64": verified.payload_commitment.value_b64,
+            "decision": "accepted",
+        }
+        assert challenge.presentation_receipt_id == presentation_receipt_id
+        assert challenge.purpose == purpose
+        assert subject_count == 0
+    finally:
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_signed_reachy_guest_disclosure_forged_envelope_does_not_authorize_challenge(
+    migrated_sqlcipher_engine,
+    clock,
+) -> None:
+    _keys, uow_factory, container = _build_sql_identity_container(
+        migrated_sqlcipher_engine,
+        clock,
+    )
+    signing_key = Ed25519PrivateKey.generate()
+    household_id = uuid4()
+    device_id = uuid4()
+    session_id = uuid4()
+    presentation_receipt_id = uuid4()
+    purpose: GuestConsentPurpose = "cloud_stt"
+    disclosure_version = "phase1-disclosure-v1"
+    now = clock.now()
+    try:
+        with migrated_sqlcipher_engine.engine.begin() as connection:
+            _insert_guest_device_context(
+                connection,
+                household_id=household_id,
+                device_id=device_id,
+                now=now,
+                last_sequence=0,
+            )
+            _insert_active_session(
+                connection,
+                household_id=household_id,
+                device_id=device_id,
+                session_id=session_id,
+                now=now,
+            )
+
+        event = _make_guest_disclosure_presented_event(
+            household_id=household_id,
+            device_id=device_id,
+            session_id=session_id,
+            presentation_receipt_id=presentation_receipt_id,
+            purpose=purpose,
+            disclosure_version=disclosure_version,
+            device_sequence=1,
+            occurred_at=now,
+        )
+        signed = sign_envelope(
+            signing_key,
+            _REACHY_SIGNING_KEY_ID,
+            _REACHY_HMAC_ROOT,
+            event,
+        )
+        forged = signed.model_copy(
+            update={"signature_b64": base64.b64encode(bytes(64)).decode("ascii")}
+        )
+
+        with pytest.raises(ValueError, match="invalid envelope signature"):
+            verify_envelope(
+                signing_key.public_key(),
+                _REACHY_SIGNING_KEY_ID,
+                {_REACHY_HMAC_KEY_ID: _REACHY_HMAC_ROOT},
+                forged,
+                household_id,
+                device_id,
+                now,
+            )
+        with pytest.raises(ConsentDenied, match="guest_disclosure_presentation_mismatch"):
+            await container.identity_services.guest_cloud_consents.issue_presented_challenge(
+                household_id,
+                session_id,
+                purpose,
+                disclosure_version,
+                presentation_receipt_id,
+                now,
+            )
+
+        with migrated_sqlcipher_engine.engine.connect() as connection:
+            event_count = connection.exec_driver_sql(
+                "SELECT count(*) FROM event_receipts"
+            ).scalar_one()
+        assert event_count == 0
+    finally:
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_signed_reachy_guest_disclosure_wrong_session_device_persists_but_fails_challenge(
+    migrated_sqlcipher_engine,
+    clock,
+) -> None:
+    _keys, uow_factory, container = _build_sql_identity_container(
+        migrated_sqlcipher_engine,
+        clock,
+    )
+    signing_key = Ed25519PrivateKey.generate()
+    household_id = uuid4()
+    session_device_id = uuid4()
+    presenting_device_id = uuid4()
+    session_id = uuid4()
+    presentation_receipt_id = uuid4()
+    purpose: GuestConsentPurpose = "cloud_stt"
+    disclosure_version = "phase1-disclosure-v1"
+    now = clock.now()
+    try:
+        with migrated_sqlcipher_engine.engine.begin() as connection:
+            _insert_guest_device_context(
+                connection,
+                household_id=household_id,
+                device_id=session_device_id,
+                now=now,
+                last_sequence=0,
+            )
+            _insert_guest_device_only(
+                connection,
+                household_id=household_id,
+                device_id=presenting_device_id,
+                now=now,
+                last_sequence=0,
+            )
+            _insert_active_session(
+                connection,
+                household_id=household_id,
+                device_id=session_device_id,
+                session_id=session_id,
+                now=now,
+            )
+
+        verified = _verify_reachy_guest_disclosure(
+            signing_key,
+            _make_guest_disclosure_presented_event(
+                household_id=household_id,
+                device_id=presenting_device_id,
+                session_id=session_id,
+                presentation_receipt_id=presentation_receipt_id,
+                purpose=purpose,
+                disclosure_version=disclosure_version,
+                device_sequence=1,
+                occurred_at=now,
+            ),
+            now,
+        )
+        await PersistentSequenceStore(uow_factory).accept(verified)
+
+        with pytest.raises(ConsentDenied, match="guest_disclosure_presentation_mismatch"):
+            await container.identity_services.guest_cloud_consents.issue_presented_challenge(
+                household_id,
+                session_id,
+                purpose,
+                disclosure_version,
+                presentation_receipt_id,
+                now,
+            )
+    finally:
+        await uow_factory.aclose()
 
 
 @pytest.mark.asyncio
@@ -729,17 +1211,18 @@ async def test_sql_guest_challenge_with_restored_overlong_expiry_fails_before_re
 
 
 @pytest.mark.asyncio
-async def test_sql_guest_cloud_bootstrap_writes_three_prompt_presentations_and_receipts(
+async def test_sql_guest_cloud_bootstrap_consumes_external_presentations_per_live_challenge(
     migrated_sqlcipher_engine,
     clock,
 ) -> None:
-    keys, uow_factory, container = _build_sql_identity_container(
+    _keys, uow_factory, container = _build_sql_identity_container(
         migrated_sqlcipher_engine,
         clock,
     )
     household_id = uuid4()
     device_id = uuid4()
     session_id = uuid4()
+    presentation_receipt_ids = (uuid4(), uuid4(), uuid4())
     disclosure_version = "phase1-disclosure-v1"
     now = clock.now()
     purposes: tuple[GuestConsentPurpose, ...] = (
@@ -754,7 +1237,7 @@ async def test_sql_guest_cloud_bootstrap_writes_three_prompt_presentations_and_r
                 household_id=household_id,
                 device_id=device_id,
                 now=now,
-                last_sequence=41,
+                last_sequence=44,
             )
             _insert_active_session(
                 connection,
@@ -763,29 +1246,43 @@ async def test_sql_guest_cloud_bootstrap_writes_three_prompt_presentations_and_r
                 session_id=session_id,
                 now=now,
             )
+            for device_sequence, purpose, presentation_receipt_id in zip(
+                (42, 43, 44),
+                purposes,
+                presentation_receipt_ids,
+                strict=True,
+            ):
+                _insert_guest_disclosure_presentation_event(
+                    connection,
+                    household_id=household_id,
+                    device_id=device_id,
+                    session_id=session_id,
+                    presentation_receipt_id=presentation_receipt_id,
+                    purpose=purpose,
+                    disclosure_version=disclosure_version,
+                    occurred_at=now,
+                    device_sequence=device_sequence,
+                )
 
+        responder = _ChallengeResponder("haan")
         result = await container.identity_services.guest_cloud_consents.accept_session_cloud(
             household_id,
             session_id,
-            language="hinglish",
             disclosure_version=disclosure_version,
-            responses={
-                "cloud_stt": "haan",
-                "cloud_reasoning": "haan",
-                "cloud_tts": "haan",
-            },
+            presentations=_guest_presentation_refs(presentation_receipt_ids),
+            responder=responder,
             now=now,
         )
 
-        assert tuple(item.purpose for item in result.presentations) == purposes
+        assert tuple(item.purpose for item in responder.challenges) == purposes
+        assert tuple(item.purpose for item in result.challenges) == purposes
         assert tuple(item.purpose for item in result.receipts) == purposes
-        assert all(item.household_id == household_id for item in result.presentations)
-        assert all(item.session_id == session_id for item in result.presentations)
-        assert all(item.prompt_version == "guest-1" for item in result.presentations)
-        assert all(item.prompt_language == "hinglish" for item in result.presentations)
-        assert {item.presentation_receipt_id for item in result.receipts} == {
-            item.receipt_id for item in result.presentations
-        }
+        assert tuple(item.id for item in responder.challenges) == tuple(
+            item.id for item in result.challenges
+        )
+        assert tuple(item.presentation_receipt_id for item in result.receipts) == (
+            presentation_receipt_ids
+        )
 
         for purpose, receipt in zip(purposes, result.receipts, strict=True):
             evidence = await container.identity_services.consent_evidence.require(
@@ -811,6 +1308,10 @@ async def test_sql_guest_cloud_bootstrap_writes_three_prompt_presentations_and_r
                     "payload_hmac_b64,decision FROM event_receipts ORDER BY device_sequence"
                 ).all()
             ]
+            device_last_sequence = connection.exec_driver_sql(
+                "SELECT last_sequence FROM devices WHERE id=?",
+                (str(device_id),),
+            ).scalar_one()
             receipt_rows = [
                 dict(row._mapping)
                 for row in connection.exec_driver_sql(
@@ -825,7 +1326,10 @@ async def test_sql_guest_cloud_bootstrap_writes_three_prompt_presentations_and_r
         ]
         assert [row["correlation_id"] for row in event_rows] == [str(session_id)] * 3
         assert [row["device_sequence"] for row in event_rows] == [42, 43, 44]
-        assert [row["payload_hmac_key_id"] for row in event_rows] == [keys.audit_payload.key_id] * 3
+        assert device_last_sequence == 44
+        assert [row["payload_hmac_key_id"] for row in event_rows] == [
+            "guest-disclosure-test-key"
+        ] * 3
         assert [row["decision"] for row in event_rows] == ["accepted"] * 3
         assert all(
             type(row["payload_hmac_b64"]) is str and len(row["payload_hmac_b64"]) == 44
@@ -868,6 +1372,7 @@ async def test_sql_guest_cloud_bootstrap_decline_fails_closed_before_persistence
     device_id = uuid4()
     session_id = uuid4()
     now = clock.now()
+    presentation_receipt_ids = (uuid4(), uuid4(), uuid4())
     try:
         with migrated_sqlcipher_engine.engine.begin() as connection:
             _insert_guest_device_context(
@@ -875,6 +1380,7 @@ async def test_sql_guest_cloud_bootstrap_decline_fails_closed_before_persistence
                 household_id=household_id,
                 device_id=device_id,
                 now=now,
+                last_sequence=3,
             )
             _insert_active_session(
                 connection,
@@ -883,18 +1389,31 @@ async def test_sql_guest_cloud_bootstrap_decline_fails_closed_before_persistence
                 session_id=session_id,
                 now=now,
             )
+            for device_sequence, purpose, presentation_receipt_id in zip(
+                (1, 2, 3),
+                ("cloud_stt", "cloud_reasoning", "cloud_tts"),
+                presentation_receipt_ids,
+                strict=True,
+            ):
+                _insert_guest_disclosure_presentation_event(
+                    connection,
+                    household_id=household_id,
+                    device_id=device_id,
+                    session_id=session_id,
+                    presentation_receipt_id=presentation_receipt_id,
+                    purpose=purpose,
+                    disclosure_version="phase1-disclosure-v1",
+                    occurred_at=now,
+                    device_sequence=device_sequence,
+                )
 
         with pytest.raises(ConsentDenied, match="^guest_disclosure_declined$") as captured:
             await container.identity_services.guest_cloud_consents.accept_session_cloud(
                 household_id,
                 session_id,
-                language="en",
                 disclosure_version="phase1-disclosure-v1",
-                responses={
-                    "cloud_stt": "yes",
-                    "cloud_reasoning": "raw-family-name",
-                    "cloud_tts": "yes",
-                },
+                presentations=_guest_presentation_refs(presentation_receipt_ids),
+                responder=_ChallengeResponder("raw-family-name"),
                 now=now,
             )
 
@@ -911,7 +1430,263 @@ async def test_sql_guest_cloud_bootstrap_decline_fails_closed_before_persistence
                 "SELECT count(*) FROM guest_session_consent_receipts"
             ).scalar_one()
 
-        assert (event_count, challenge_count, receipt_count) == (0, 0, 0)
+        assert (event_count, challenge_count, receipt_count) == (3, 1, 0)
+    finally:
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_sql_guest_cloud_bootstrap_requires_one_live_challenge_at_a_time(
+    migrated_sqlcipher_engine,
+    clock,
+) -> None:
+    _keys, uow_factory, container = _build_sql_identity_container(
+        migrated_sqlcipher_engine,
+        clock,
+    )
+    household_id = uuid4()
+    device_id = uuid4()
+    session_id = uuid4()
+    first_receipt_id = uuid4()
+    second_receipt_id = uuid4()
+    disclosure_version = "phase1-disclosure-v1"
+    now = clock.now()
+    try:
+        with migrated_sqlcipher_engine.engine.begin() as connection:
+            _insert_guest_device_context(
+                connection,
+                household_id=household_id,
+                device_id=device_id,
+                now=now,
+                last_sequence=2,
+            )
+            _insert_active_session(
+                connection,
+                household_id=household_id,
+                device_id=device_id,
+                session_id=session_id,
+                now=now,
+            )
+            for device_sequence, purpose, presentation_receipt_id in (
+                (1, "cloud_stt", first_receipt_id),
+                (2, "cloud_reasoning", second_receipt_id),
+            ):
+                _insert_guest_disclosure_presentation_event(
+                    connection,
+                    household_id=household_id,
+                    device_id=device_id,
+                    session_id=session_id,
+                    presentation_receipt_id=presentation_receipt_id,
+                    purpose=cast(GuestConsentPurpose, purpose),
+                    disclosure_version=disclosure_version,
+                    occurred_at=now,
+                    device_sequence=device_sequence,
+                )
+
+        first = await container.identity_services.guest_cloud_consents.issue_presented_challenge(
+            household_id,
+            session_id,
+            "cloud_stt",
+            disclosure_version,
+            first_receipt_id,
+            now,
+        )
+        with pytest.raises(ConsentDenied, match="active_guest_disclosure_challenge_required"):
+            await container.identity_services.guest_cloud_consents.issue_presented_challenge(
+                household_id,
+                session_id,
+                "cloud_reasoning",
+                disclosure_version,
+                second_receipt_id,
+                now,
+            )
+
+        await container.identity_services.guest_consents.accept_challenge(first.id, "yes", now)
+        second = await container.identity_services.guest_cloud_consents.issue_presented_challenge(
+            household_id,
+            session_id,
+            "cloud_reasoning",
+            disclosure_version,
+            second_receipt_id,
+            now,
+        )
+        assert second.purpose == "cloud_reasoning"
+    finally:
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_sql_guest_cloud_bootstrap_rejects_presentation_replay(
+    migrated_sqlcipher_engine,
+    clock,
+) -> None:
+    _keys, uow_factory, container = _build_sql_identity_container(
+        migrated_sqlcipher_engine,
+        clock,
+    )
+    household_id = uuid4()
+    device_id = uuid4()
+    session_id = uuid4()
+    presentation_receipt_id = uuid4()
+    disclosure_version = "phase1-disclosure-v1"
+    now = clock.now()
+    try:
+        with migrated_sqlcipher_engine.engine.begin() as connection:
+            _insert_guest_device_context(
+                connection,
+                household_id=household_id,
+                device_id=device_id,
+                now=now,
+                last_sequence=1,
+            )
+            _insert_active_session(
+                connection,
+                household_id=household_id,
+                device_id=device_id,
+                session_id=session_id,
+                now=now,
+            )
+            _insert_guest_disclosure_presentation_event(
+                connection,
+                household_id=household_id,
+                device_id=device_id,
+                session_id=session_id,
+                presentation_receipt_id=presentation_receipt_id,
+                purpose="cloud_stt",
+                disclosure_version=disclosure_version,
+                occurred_at=now,
+                device_sequence=1,
+            )
+
+        first = await container.identity_services.guest_cloud_consents.issue_presented_challenge(
+            household_id,
+            session_id,
+            "cloud_stt",
+            disclosure_version,
+            presentation_receipt_id,
+            now,
+        )
+        await container.identity_services.guest_consents.accept_challenge(first.id, "yes", now)
+
+        with pytest.raises(ConsentDenied, match="guest_disclosure_presentation_replay"):
+            await container.identity_services.guest_cloud_consents.issue_presented_challenge(
+                household_id,
+                session_id,
+                "cloud_stt",
+                disclosure_version,
+                presentation_receipt_id,
+                now + timedelta(seconds=1),
+            )
+    finally:
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_sql_guest_cloud_bootstrap_mid_sequence_failure_keeps_only_prior_receipt(
+    migrated_sqlcipher_engine,
+    clock,
+) -> None:
+    _keys, uow_factory, container = _build_sql_identity_container(
+        migrated_sqlcipher_engine,
+        clock,
+    )
+    household_id = uuid4()
+    device_id = uuid4()
+    wrong_device_id = uuid4()
+    session_id = uuid4()
+    presentation_receipt_ids = (uuid4(), uuid4(), uuid4())
+    disclosure_version = "phase1-disclosure-v1"
+    now = clock.now()
+    try:
+        with migrated_sqlcipher_engine.engine.begin() as connection:
+            _insert_guest_device_context(
+                connection,
+                household_id=household_id,
+                device_id=device_id,
+                now=now,
+                last_sequence=3,
+            )
+            _insert_guest_device_only(
+                connection,
+                household_id=household_id,
+                device_id=wrong_device_id,
+                now=now,
+                last_sequence=3,
+            )
+            _insert_active_session(
+                connection,
+                household_id=household_id,
+                device_id=device_id,
+                session_id=session_id,
+                now=now,
+            )
+            _insert_guest_disclosure_presentation_event(
+                connection,
+                household_id=household_id,
+                device_id=device_id,
+                session_id=session_id,
+                presentation_receipt_id=presentation_receipt_ids[0],
+                purpose="cloud_stt",
+                disclosure_version=disclosure_version,
+                occurred_at=now,
+                device_sequence=1,
+            )
+            _insert_guest_disclosure_presentation_event(
+                connection,
+                household_id=household_id,
+                device_id=wrong_device_id,
+                session_id=session_id,
+                presentation_receipt_id=presentation_receipt_ids[1],
+                purpose="cloud_reasoning",
+                disclosure_version=disclosure_version,
+                occurred_at=now,
+                device_sequence=2,
+            )
+            _insert_guest_disclosure_presentation_event(
+                connection,
+                household_id=household_id,
+                device_id=device_id,
+                session_id=session_id,
+                presentation_receipt_id=presentation_receipt_ids[2],
+                purpose="cloud_tts",
+                disclosure_version=disclosure_version,
+                occurred_at=now,
+                device_sequence=3,
+            )
+
+        with pytest.raises(ConsentDenied, match="guest_disclosure_presentation_mismatch"):
+            await container.identity_services.guest_cloud_consents.accept_session_cloud(
+                household_id,
+                session_id,
+                disclosure_version=disclosure_version,
+                presentations=_guest_presentation_refs(presentation_receipt_ids),
+                responder=_ChallengeResponder("yes"),
+                now=now,
+            )
+
+        with migrated_sqlcipher_engine.engine.connect() as connection:
+            challenges = [
+                dict(row._mapping)
+                for row in connection.exec_driver_sql(
+                    "SELECT purpose,state FROM guest_disclosure_challenges ORDER BY issued_at,id"
+                ).all()
+            ]
+            receipts = [
+                dict(row._mapping)
+                for row in connection.exec_driver_sql(
+                    "SELECT purpose,presentation_receipt_id,granted "
+                    "FROM guest_session_consent_receipts ORDER BY issued_at,id"
+                ).all()
+            ]
+
+        assert challenges == [{"purpose": "cloud_stt", "state": "accepted"}]
+        assert receipts == [
+            {
+                "purpose": "cloud_stt",
+                "presentation_receipt_id": str(presentation_receipt_ids[0]),
+                "granted": 1,
+            }
+        ]
     finally:
         await uow_factory.aclose()
 

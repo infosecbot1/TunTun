@@ -174,7 +174,6 @@ from tuntun_core.services.identity.enrollment import (
 )
 from tuntun_core.services.identity.guest_cloud_consent import (
     GuestCloudConsentBootstrapService,
-    SqlGuestCloudDisclosurePresentationWriter,
 )
 from tuntun_core.services.identity.profiles import ProfileService
 from tuntun_core.services.identity.revocation_handlers import BiometricConsentRevocationHandler
@@ -3220,10 +3219,6 @@ def _build_task1_identity_services(
     )
     guest_cloud_consents = GuestCloudConsentBootstrapService(
         guest_consents=guest_consents,
-        presentations=SqlGuestCloudDisclosurePresentationWriter(
-            identity_uow_factory,
-            audit_commitments,
-        ),
     )
     consent_evidence = ConsentEvidenceService(consents, guest_consents)
     consent_hmac_verifier = ConsentHmacVerifier(receipt_signer, consents, clock)

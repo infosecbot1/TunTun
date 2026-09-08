@@ -383,7 +383,7 @@ async def _issue_guest_consent(
         transaction.exec_driver_sql(
             "INSERT INTO devices("
             "id,household_id,kind,certificate_fingerprint,signing_public_key,"
-            "signing_key_id,last_sequence,paired_at) VALUES(?,?,?,?,?,?,0,?)",
+            "signing_key_id,last_sequence,paired_at) VALUES(?,?,?,?,?,?,1,?)",
             (
                 str(device_id),
                 str(household_id),

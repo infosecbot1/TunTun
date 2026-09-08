@@ -268,6 +268,13 @@ class GuestDisclosureChallengeRepositoryPort(Protocol):
         challenge_hmac: bytes,
     ) -> GuestDisclosureChallenge: ...
 
+    async def require_no_open_for_session(
+        self,
+        household_id: UUID,
+        session_id: UUID,
+        now: object,
+    ) -> None: ...
+
     async def lock_open(self, challenge_id: UUID, now: object) -> GuestDisclosureChallenge: ...
 
     async def consume_denied(self, challenge_id: UUID, now: object) -> None: ...

@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from typing import Literal, Protocol, cast
 from uuid import UUID, uuid4, uuid5
 
+from sqlalchemy.exc import IntegrityError
 from tuntun_contracts.actions import ActionBinding
 from tuntun_contracts.audit import AuditDraft
 from tuntun_contracts.base import Commitment
@@ -47,6 +48,8 @@ _MAX_PROFILE_PERSONA_TRAITS_BYTES = 4096
 _MAX_CURRENT_CONSENT_RECEIPT_IDS_BYTES = 512
 _HMAC_DIGEST_BYTES = 32
 _GUEST_DISCLOSURE_PRESENTATION_PREFIX = "guest_disclosure_presentation"
+_GUEST_DISCLOSURE_PRESENTATION_SECONDS = 2 * 60
+_MAX_DEVICE_SEQUENCE = 9_000_000_000_000_000
 ClockCallable = Callable[[], datetime]
 GuestChallengeState = Literal["open", "accepted", "denied"]
 
@@ -1611,13 +1614,29 @@ class SqlEventReceiptRepository:
         disclosure_version: str,
         now: object,
     ) -> None:
+        timestamp = cast(datetime, now)
         row = await self._uow.run_sync(
             lambda tx: _row_to_dict(
                 tx.exec_driver_sql(
-                    "SELECT occurred_at FROM event_receipts "
-                    "WHERE id=? AND household_id=? AND correlation_id=? "
-                    "AND event_type=? AND decision='accepted'",
+                    "SELECT event_receipts.occurred_at,event_receipts.device_sequence "
+                    "FROM event_receipts "
+                    "JOIN sessions ON sessions.id=? "
+                    "AND sessions.household_id=? "
+                    "AND sessions.device_id=event_receipts.device_id "
+                    "AND sessions.closed_at IS NULL "
+                    "JOIN devices ON devices.id=event_receipts.device_id "
+                    "AND devices.household_id=? "
+                    "AND devices.revoked_at IS NULL "
+                    "AND devices.last_sequence>=event_receipts.device_sequence "
+                    "WHERE event_receipts.id=? "
+                    "AND event_receipts.household_id=? "
+                    "AND event_receipts.correlation_id=? "
+                    "AND event_receipts.event_type=? "
+                    "AND event_receipts.decision='accepted'",
                     (
+                        str(session_id),
+                        str(household_id),
+                        str(household_id),
                         str(presentation_receipt_id),
                         str(household_id),
                         str(session_id),
@@ -1635,7 +1654,17 @@ class SqlEventReceiptRepository:
             occurred_at = parse_utc_storage(str(row["occurred_at"]))
         except ValueError as error:
             raise ConsentDenied("guest_disclosure_presentation_mismatch") from error
-        if occurred_at > cast(datetime, now):
+        device_sequence = row["device_sequence"]
+        if (
+            type(device_sequence) is not int
+            or not 1 <= device_sequence <= _MAX_DEVICE_SEQUENCE
+        ):
+            raise ConsentDenied("guest_disclosure_presentation_mismatch")
+        if (
+            occurred_at > timestamp
+            or timestamp - occurred_at
+            > timedelta(seconds=_GUEST_DISCLOSURE_PRESENTATION_SECONDS)
+        ):
             raise ConsentDenied("guest_disclosure_presentation_mismatch")
 
 
@@ -1656,29 +1685,32 @@ class SqlGuestDisclosureChallengeRepository:
         commitment_key_id: str,
         challenge_hmac: bytes,
     ) -> GuestDisclosureChallenge:
-        await self._uow.run_sync(
-            lambda tx: (
-                tx.exec_driver_sql(
-                    "INSERT INTO guest_disclosure_challenges "
-                    "(id,household_id,session_id,purpose,disclosure_version,"
-                    "presentation_receipt_id,state,issued_at,expires_at,consumed_at,"
-                    "commitment_key_id,challenge_hmac) "
-                    "VALUES (?,?,?,?,?,?,'open',?,?,NULL,?,?)",
-                    (
-                        str(challenge_id),
-                        str(household_id),
-                        str(session_id),
-                        purpose,
-                        disclosure_version,
-                        str(presentation_receipt_id),
-                        utc_storage(cast(datetime, now)),
-                        utc_storage(cast(datetime, expires_at)),
-                        commitment_key_id,
-                        challenge_hmac,
-                    ),
-                ).rowcount
+        try:
+            await self._uow.run_sync(
+                lambda tx: (
+                    tx.exec_driver_sql(
+                        "INSERT INTO guest_disclosure_challenges "
+                        "(id,household_id,session_id,purpose,disclosure_version,"
+                        "presentation_receipt_id,state,issued_at,expires_at,consumed_at,"
+                        "commitment_key_id,challenge_hmac) "
+                        "VALUES (?,?,?,?,?,?,'open',?,?,NULL,?,?)",
+                        (
+                            str(challenge_id),
+                            str(household_id),
+                            str(session_id),
+                            purpose,
+                            disclosure_version,
+                            str(presentation_receipt_id),
+                            utc_storage(cast(datetime, now)),
+                            utc_storage(cast(datetime, expires_at)),
+                            commitment_key_id,
+                            challenge_hmac,
+                        ),
+                    ).rowcount
+                )
             )
-        )
+        except IntegrityError as error:
+            raise ConsentDenied("guest_disclosure_presentation_replay") from error
         return GuestDisclosureChallenge(
             id=challenge_id,
             household_id=household_id,
@@ -1693,6 +1725,32 @@ class SqlGuestDisclosureChallengeRepository:
             commitment_key_id=commitment_key_id,
             challenge_hmac=challenge_hmac,
         )
+
+    async def require_no_open_for_session(
+        self,
+        household_id: UUID,
+        session_id: UUID,
+        now: object,
+    ) -> None:
+        timestamp = utc_storage(cast(datetime, now))
+        row = await self._uow.run_sync(
+            lambda tx: _row_to_dict(
+                tx.exec_driver_sql(
+                    "SELECT id FROM guest_disclosure_challenges "
+                    "WHERE household_id=? AND session_id=? AND state='open' "
+                    "AND issued_at<=? AND expires_at>? "
+                    "LIMIT 1",
+                    (
+                        str(household_id),
+                        str(session_id),
+                        timestamp,
+                        timestamp,
+                    ),
+                ).fetchone()
+            )
+        )
+        if row is not None:
+            raise ConsentDenied("active_guest_disclosure_challenge_required")
 
     async def lock_open(self, challenge_id: UUID, now: object) -> GuestDisclosureChallenge:
         row = await self._uow.run_sync(

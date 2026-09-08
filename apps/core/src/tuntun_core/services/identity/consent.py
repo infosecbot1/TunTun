@@ -614,6 +614,11 @@ class GuestSessionConsentService:
                 disclosure_version=disclosure_version,
                 now=now,
             )
+            await uow.guest_disclosure_challenges.require_no_open_for_session(
+                household_id,
+                session_id,
+                now,
+            )
             challenge_id = uuid4()
             expires_at = min(session.expires_at, now + timedelta(minutes=2))
             fields = (

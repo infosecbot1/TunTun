@@ -1515,6 +1515,11 @@ class FakeGuestDisclosureChallengeRepository:
         commitment_key_id: str,
         challenge_hmac: bytes,
     ) -> GuestDisclosureChallenge:
+        if any(
+            challenge.presentation_receipt_id == presentation_receipt_id
+            for challenge in self.store.guest_challenges.values()
+        ):
+            raise ConsentDenied("guest_disclosure_presentation_replay")
         challenge = GuestDisclosureChallenge(
             id=challenge_id,
             household_id=household_id,
@@ -1531,6 +1536,21 @@ class FakeGuestDisclosureChallengeRepository:
         )
         self.store.guest_challenges[challenge.id] = challenge
         return challenge
+
+    async def require_no_open_for_session(
+        self,
+        household_id: UUID,
+        session_id: UUID,
+        now: datetime,
+    ) -> None:
+        if any(
+            challenge.household_id == household_id
+            and challenge.session_id == session_id
+            and challenge.state == "open"
+            and challenge.issued_at <= now < challenge.expires_at
+            for challenge in self.store.guest_challenges.values()
+        ):
+            raise ConsentDenied("active_guest_disclosure_challenge_required")
 
     async def lock_open(self, challenge_id: UUID, now: datetime) -> GuestDisclosureChallenge:
         challenge = self.store.guest_challenges[challenge_id]

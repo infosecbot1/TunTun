@@ -6,7 +6,12 @@ from typing import Protocol
 from uuid import UUID
 
 from sqlalchemy.exc import IntegrityError
-from tuntun_contracts.events import EventEnvelope, StopRequestedPayload, WakeDetectedPayload
+from tuntun_contracts.events import (
+    EventEnvelope,
+    GuestDisclosurePresentedPayload,
+    StopRequestedPayload,
+    WakeDetectedPayload,
+)
 from tuntun_core.services.storage_time import utc_storage
 from tuntun_core.services.transactions.protocols import AsyncUnitOfWorkProtocol, UnitOfWorkProtocol
 
@@ -45,7 +50,7 @@ class PersistentSequenceStore:
                     str(event.event_id),
                     str(event.household_id),
                     str(event.device_id),
-                    event.event_type.value,
+                    _receipt_event_type(event),
                     str(event.correlation_id),
                     event.device_sequence,
                     event.payload_commitment.key_id,
@@ -78,6 +83,21 @@ def _require_exact_event(event: EventEnvelope) -> None:
         _payload_turn_id(event),
     )
     _require_exact_uuid_identifiers(identifiers)
+    payload = event.payload
+    if type(payload) is GuestDisclosurePresentedPayload and (
+        event.session_id is None or event.correlation_id != event.session_id
+    ):
+        raise ValueError("guest disclosure presentation session mismatch")
+
+
+def _receipt_event_type(event: EventEnvelope) -> str:
+    payload = event.payload
+    if type(payload) is GuestDisclosurePresentedPayload:
+        return (
+            "guest_disclosure_presentation:"
+            f"{payload.purpose}:{payload.disclosure_version}"
+        )
+    return event.event_type.value
 
 
 def _payload_turn_id(event: EventEnvelope) -> UUID | None:

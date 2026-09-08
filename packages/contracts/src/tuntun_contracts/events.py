@@ -19,6 +19,7 @@ from .base import (
 class EventType(StrEnum):
     WAKE_DETECTED = "speech.wake_detected"
     STOP_REQUESTED = "safety.stop_requested"
+    GUEST_DISCLOSURE_PRESENTED = "identity.guest_disclosure_presented"
 
 
 class WakeDetectedPayload(ContractModel):
@@ -38,8 +39,21 @@ class StopRequestedPayload(ContractModel):
     ]
 
 
+class GuestDisclosurePresentedPayload(ContractModel):
+    kind: Literal["identity.guest_disclosure_presented"]
+    purpose: Literal["cloud_stt", "cloud_reasoning", "cloud_tts"]
+    disclosure_version: Annotated[
+        str,
+        Field(
+            min_length=1,
+            max_length=64,
+            pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$",
+        ),
+    ]
+
+
 EventPayload: TypeAlias = Annotated[  # noqa: UP040 -- Python 3.11 compatibility.
-    WakeDetectedPayload | StopRequestedPayload,
+    WakeDetectedPayload | StopRequestedPayload | GuestDisclosurePresentedPayload,
     Field(discriminator="kind"),
 ]
 
