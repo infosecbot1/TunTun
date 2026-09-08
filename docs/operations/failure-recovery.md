@@ -53,3 +53,18 @@ atomic authority-close operation. Python `time.monotonic()` or event-loop absolu
 must never be compared with that native timestamp on macOS. A missing, non-finite, expired, or
 regressed native-domain reading returns a locally blocked degraded receipt and requests the
 global recovery sweep.
+
+## Phase 1 C23 privacy recovery
+
+When production post-response privacy is enabled, the process creates exactly one
+`PrivacyAuthorityStore` before identity and action runtimes are composed. The supervisor and
+worker close that authority during privacy activation, and the same instance is wired into the
+SQL one-time action result store, lifecycle external action provider, lifecycle deletion service,
+and enrollment service.
+
+After authority closure, action result publish, receipt-token recovery, and authenticated result
+consumption fail with `privacy_authority_closed` before SQL result state can be created or read.
+Enrollment request/capture/calibration/completion paths use the same closed authority and stop
+before biometric enrollment state changes. Startup and periodic recovery may still reconcile the
+content-free privacy job/effect ledger, but recovery must not reopen or bypass the authority; only
+the verified owner reopen ceremony can advance the local generation.

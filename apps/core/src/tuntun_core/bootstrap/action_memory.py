@@ -533,6 +533,7 @@ def build_sqlcipher_action_memory_runtime(
     *,
     identity_services: Task1IdentityMutationServices,
     budget_evidence: BudgetEvidenceService,
+    privacy_authority: Any | None = None,
 ) -> ActionMemoryRuntime:
     policy_registry = ActionRegistry.default()
     ids = UuidFactory()
@@ -607,7 +608,11 @@ def build_sqlcipher_action_memory_runtime(
     )
     action_provider_registry = ActionProviderRegistry()
     action_policy_requests = ActionPolicyRequestFactory(policy_registry, binding_verifier)
-    action_results = SqlOneTimeActionResultStore(async_uow_factory, clock=clock)
+    action_results = SqlOneTimeActionResultStore(
+        async_uow_factory,
+        clock=clock,
+        privacy_authority=privacy_authority,
+    )
     async_uow_factory.register_repository_facades(action_result_repository_facades(action_results))
     action_executor = ActionExecutor(
         policy=cast(Any, identity_services.policy),

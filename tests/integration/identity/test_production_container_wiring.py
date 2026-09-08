@@ -7,6 +7,7 @@ import shutil
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 from uuid import UUID, uuid4
 
 import pytest
@@ -16,7 +17,7 @@ from alembic import command
 from alembic.config import Config
 from alembic.operations import Operations
 from alembic.runtime.migration import MigrationContext
-from tuntun_contracts.actions import ActionBinding
+from tuntun_contracts.actions import ActionBinding, ActionReceipt
 from tuntun_contracts.base import Commitment, Sensitivity, canonical_bytes
 from tuntun_contracts.commitments import commit_private
 from tuntun_contracts.policy import AssuranceLevel, AuthContext
@@ -41,6 +42,7 @@ from tuntun_core.bootstrap.timers import (
     TimerRuntime,
     TimerRuntimeSupervisor,
 )
+from tuntun_core.domain.profile import RequestEnrollment
 from tuntun_core.offline.actions import (
     OfflineActionRouter,
     OfflineTurnRequestContextFactory,
@@ -56,6 +58,7 @@ from tuntun_core.services.budget.catalog import FxRecord, PriceCatalog, PriceRec
 from tuntun_core.services.budget.evidence import BudgetEvidenceService
 from tuntun_core.services.data_lifecycle.backup import BackupExternalActionProvider, BackupService
 from tuntun_core.services.data_lifecycle.export import (
+    ActionResult,
     LifecycleExternalActionProvider,
 )
 from tuntun_core.services.data_lifecycle.recovery import (
@@ -70,6 +73,13 @@ from tuntun_core.services.identity.subject_revocation_handlers import (
     ActionAuthorityRevocationHandler,
     MemoryAuthorityRevocationHandler,
 )
+from tuntun_core.services.privacy.authority_store import PrivacyAuthorityStore
+from tuntun_core.services.privacy.component_reconciliation import (
+    ACK_NAMES,
+    PrivacyComponentAckReceipt,
+    PrivacyComponentAckRequest,
+)
+from tuntun_core.services.privacy.post_response_jobs import PrivacyPostResponseEffectReceipt
 from tuntun_core.services.providers.output_pipeline import (
     OutputContext,
     ValidatedAssistantOutput,
@@ -143,6 +153,92 @@ class _RuntimeProviderIdentities:
             credential_kind="project_service_account",
             admin_key_present=False,
         )
+
+
+class _PrivacyAckPort:
+    async def acknowledge_privacy_component(
+        self,
+        request: PrivacyComponentAckRequest,
+    ) -> PrivacyComponentAckReceipt:
+        safety = None
+        if request.component_code == "reachy":
+            safety = SafetyReceipt(
+                turn_id=request.turn_id,
+                playback_stopped=True,
+                motion_stopped=True,
+                buffers_cleared=True,
+            )
+        return PrivacyComponentAckReceipt(
+            job_id=request.job_id,
+            component_code=request.component_code,
+            authority_generation=request.authority_generation,
+            idempotency_key=request.idempotency_key,
+            downstream_receipt_id=uuid4(),
+            reachy_safety_receipt=safety,
+        )
+
+
+class _PrivacyEffectReconciler:
+    def __init__(self, effect_name: str) -> None:
+        self._effect_name = effect_name
+
+    async def reconcile_open_once(
+        self,
+        job,
+        *,
+        idempotency_key: str,
+    ) -> PrivacyPostResponseEffectReceipt:
+        return PrivacyPostResponseEffectReceipt.for_job(
+            job.job_id,
+            self._effect_name,
+            authority_generation=job.authority_generation,
+            downstream_receipt_id=uuid4(),
+        )
+
+    async def reconcile_all_open_once(
+        self,
+        *,
+        authority_generation: int,
+        idempotency_key: str,
+    ) -> PrivacyPostResponseEffectReceipt:
+        return PrivacyPostResponseEffectReceipt(
+            job_id=uuid4(),
+            effect_name=self._effect_name,
+            authority_generation=authority_generation,
+            idempotency_key=idempotency_key,
+            downstream_receipt_id=uuid4(),
+        )
+
+
+class _PrivacyAuditAppender(_PrivacyEffectReconciler):
+    def __init__(self) -> None:
+        super().__init__("audit")
+
+    async def append_privacy_once(
+        self,
+        job,
+        *,
+        idempotency_key: str,
+    ) -> PrivacyPostResponseEffectReceipt:
+        return await self.reconcile_open_once(job, idempotency_key=idempotency_key)
+
+    async def append_global_privacy_recovery_once(
+        self,
+        receipt,
+        *,
+        idempotency_key: str,
+    ) -> PrivacyPostResponseEffectReceipt:
+        return PrivacyPostResponseEffectReceipt(
+            job_id=uuid4(),
+            effect_name="audit",
+            authority_generation=receipt.authority_generation,
+            idempotency_key=idempotency_key,
+            downstream_receipt_id=uuid4(),
+        )
+
+
+def _privacy_component_ports() -> dict[str, _PrivacyAckPort]:
+    return {name: _PrivacyAckPort() for name in ACK_NAMES}
 
 
 class _UnusedTimerPromptPlayer:
@@ -299,6 +395,10 @@ def _build_production_container(
     reachy: _ReachyStartupSafety | None = None,
     timer_prompt_player: _UnusedTimerPromptPlayer | None = None,
     privacy_post_response_enabled: bool = False,
+    privacy_component_ports: dict[str, object] | None = None,
+    privacy_transport_reconciler: object | None = None,
+    privacy_budget_reconciler: object | None = None,
+    privacy_audit_appender: object | None = None,
 ) -> ProductionContainer:
     _ensure_timer_schema(async_uow_factory)
     _ensure_lifecycle_action_result_schema(async_uow_factory)
@@ -317,6 +417,88 @@ def _build_production_container(
         provider_defaults_path=_provider_defaults_path(tmp_path),
         privacy_post_response_enabled=privacy_post_response_enabled,
         secret_provider=_backup_secret_provider(),
+        privacy_component_ports=privacy_component_ports,
+        privacy_transport_reconciler=privacy_transport_reconciler,
+        privacy_budget_reconciler=privacy_budget_reconciler,
+        privacy_audit_appender=privacy_audit_appender,
+    )
+
+
+def _build_privacy_enabled_production_container(
+    *,
+    tmp_path: Path,
+    async_uow_factory: AsyncUnitOfWorkFactory,
+    clock,
+) -> ProductionContainer:
+    return _build_production_container(
+        tmp_path=tmp_path,
+        async_uow_factory=async_uow_factory,
+        clock=clock,
+        privacy_post_response_enabled=True,
+        privacy_component_ports=_privacy_component_ports(),
+        privacy_transport_reconciler=_PrivacyEffectReconciler("transport"),
+        privacy_budget_reconciler=_PrivacyEffectReconciler("budget"),
+        privacy_audit_appender=_PrivacyAuditAppender(),
+    )
+
+
+def _closed_authority_action_result(now: datetime) -> ActionResult:
+    proposal_id = uuid4()
+    idempotency_key = uuid4()
+    subject_id = uuid4()
+    receipt_id = uuid4()
+    receipt = ActionReceipt(
+        receipt_id=receipt_id,
+        proposal_id=proposal_id,
+        household_id=uuid4(),
+        action_name="profile.export",
+        resource_scope=f"profile:{subject_id}",
+        resource_id=subject_id,
+        idempotency_key=idempotency_key,
+        outcome="executed",
+        reason_code="lifecycle_executed",
+        occurred_at=now,
+    )
+    return ActionResult(
+        proposal_id=proposal_id,
+        idempotency_key=idempotency_key,
+        subject_id=subject_id,
+        receipt_id=receipt_id,
+        receipt=receipt,
+        media_type="application/json",
+        cache_control="no-store",
+        document={"profile_id": "opaque-profile"},
+        expires_at=now + timedelta(minutes=10),
+        profile_id=subject_id,
+        filename="profile-export.json",
+    )
+
+
+def _closed_authority_action_auth(result: ActionResult, now: datetime) -> AuthContext:
+    binding = ActionBinding(
+        household_id=uuid4(),
+        proposal_id=result.proposal_id,
+        turn_id=uuid4(),
+        idempotency_key=result.idempotency_key,
+        action_name="profile.export",
+        resource_type="profile",
+        resource_id=result.profile_id,
+        parameter_commitment=Commitment(
+            algorithm="HMAC-SHA-256",
+            key_id="test-key",
+            value_b64="A" * 43 + "=",
+        ),
+        policy_version="phase1-container-test-v1",
+        session_id=uuid4(),
+        subject_id=result.subject_id,
+    )
+    return AuthContext(
+        grant_id=uuid4(),
+        subject_id=result.subject_id,
+        binding=binding,
+        assurance=AssuranceLevel.PASSKEY_VERIFIED,
+        assurance_source="passkey",
+        consumed_at=now,
     )
 
 
@@ -354,6 +536,75 @@ async def test_production_container_privacy_enabled_fails_closed_without_require
             privacy_post_response_enabled=True,
         )
     await async_uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ("publish", "recover", "consume"))
+async def test_production_container_wires_privacy_authority_into_action_result_store(
+    migrated_sqlcipher_engine,
+    clock,
+    tmp_path: Path,
+    operation: str,
+) -> None:
+    async_uow_factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
+    production = _build_privacy_enabled_production_container(
+        tmp_path=tmp_path,
+        async_uow_factory=async_uow_factory,
+        clock=clock,
+    )
+    try:
+        assert production.privacy_post_response is not None
+        authority = production.privacy_post_response.authority
+        assert type(authority) is PrivacyAuthorityStore
+        store = production.action_memory.action_results
+        assert store._privacy_authority is authority
+
+        authority.close_and_capture()
+        result = _closed_authority_action_result(clock.now())
+        auth = _closed_authority_action_auth(result, clock.now())
+
+        with pytest.raises(PermissionError, match="privacy_authority_closed"):
+            if operation == "publish":
+                await store.publish_once(result)
+            elif operation == "recover":
+                assert result.receipt is not None
+                await store.recover_token_for_receipt(result.receipt, auth)
+            else:
+                await store.consume_authenticated_once("closed-authority-token", auth)
+    finally:
+        production.core_process_lease.release_after_shutdown()
+        await async_uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_production_container_wires_privacy_authority_into_enrollment_service(
+    migrated_sqlcipher_engine,
+    clock,
+    tmp_path: Path,
+) -> None:
+    async_uow_factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
+    production = _build_privacy_enabled_production_container(
+        tmp_path=tmp_path,
+        async_uow_factory=async_uow_factory,
+        clock=clock,
+    )
+    try:
+        assert production.privacy_post_response is not None
+        authority = production.privacy_post_response.authority
+        assert type(authority) is PrivacyAuthorityStore
+        enrollments = production.task1_identity.identity_services.enrollments
+        assert enrollments._privacy_authority is authority
+
+        authority.close_and_capture()
+
+        with pytest.raises(PermissionError, match="privacy_authority_closed"):
+            await enrollments.request(
+                cast(RequestEnrollment, object()),
+                cast(AuthContext, object()),
+            )
+    finally:
+        production.core_process_lease.release_after_shutdown()
+        await async_uow_factory.aclose()
 
 
 @pytest.mark.asyncio

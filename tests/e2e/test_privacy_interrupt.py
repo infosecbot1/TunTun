@@ -200,6 +200,47 @@ def _auth(binding: ActionBinding, subject_id: UUID | None) -> AuthContext:
     )
 
 
+def _seed_live_subject(
+    database: _SqlcipherE2EDatabase,
+    *,
+    household_id: UUID,
+    subject_id: UUID,
+) -> None:
+    from tuntun_core.services.storage_time import utc_storage
+
+    now_text = utc_storage(_NOW)
+    with database.engine.begin() as connection:
+        connection.exec_driver_sql(
+            "INSERT OR IGNORE INTO households(id,display_label_ciphertext,timezone,created_at) "
+            "VALUES(?,?,?,?)",
+            (str(household_id), b"privacy-e2e-household", "Asia/Singapore", now_text),
+        )
+        connection.exec_driver_sql(
+            "INSERT OR IGNORE INTO subjects "
+            "(id,household_id,guardian_id,guardian_generation,profile_class,"
+            "encrypted_display_label,encrypted_persona_traits,current_consent_receipt_ids,"
+            "active,authority_generation,version,next_reenrollment_reminder_at,"
+            "created_at,updated_at,revoked_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
+            (
+                str(subject_id),
+                str(household_id),
+                None,
+                0,
+                "adult",
+                b"privacy-e2e-profile-label-ciphertext-has-enough-bytes",
+                None,
+                b"[]",
+                1,
+                1,
+                1,
+                None,
+                now_text,
+                now_text,
+            ),
+        )
+
+
 def _reason(action_name: str) -> str:
     return f"{action_name.replace('.', '_')}_executed"
 
@@ -862,6 +903,11 @@ async def test_privacy_supervisor_outputs_ack_cancels_sqlcipher_export_result(
         parameters={"expected_version": 1, "subject_id": str(subject_id)},
     )
     auth = _auth(binding, subject_id)
+    _seed_live_subject(
+        e2e_sqlcipher_database,
+        household_id=binding.household_id,
+        subject_id=subject_id,
+    )
     store = SqlOneTimeActionResultStore(
         factory,
         clock=FakeClock(_NOW),

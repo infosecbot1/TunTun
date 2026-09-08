@@ -1848,6 +1848,16 @@ class ProductionContainer:
             ):
                 raise TypeError("production reachy transport composition incomplete")
             secrets = MacOSKeychainSecretProvider() if secret_provider is None else secret_provider
+            privacy_authority: Any | None = None
+            if privacy_post_response_enabled:
+                from tuntun_core.services.privacy.authority_store import PrivacyAuthorityStore
+
+                privacy_authority = PrivacyAuthorityStore(
+                    process_epoch=uuid4()
+                    if privacy_process_epoch is None
+                    else privacy_process_epoch,
+                    initial_generation=1,
+                )
             task1_keys = task1_identity_key_provider.current_keys()
             install_task1_sqlcipher_repository_facades(
                 sqlcipher_uow_factory,
@@ -1861,6 +1871,7 @@ class ProductionContainer:
                 capability_stage=task1_capability_stage,
                 search_feature_state=task1_search_feature_state,
                 action_authorities_installed=True,
+                privacy_authority=privacy_authority,
             )
             action_memory = build_sqlcipher_action_memory_runtime(
                 sqlcipher_uow_factory,
@@ -1868,6 +1879,7 @@ class ProductionContainer:
                 task1_keys,
                 identity_services=task1_identity.identity_services,
                 budget_evidence=budget_evidence,
+                privacy_authority=privacy_authority,
             )
             identity_lifecycle = Task1IdentityRuntimeSupervisor(task1_identity)
             timer_runtime = build_sqlcipher_timer_runtime(
@@ -1962,6 +1974,7 @@ class ProductionContainer:
                 subject_revocations=task1_identity.subject_revocation_cascade,
                 destination_root=configured_state_root / "backups",
                 secret_provider=secrets,
+                privacy_authority=privacy_authority,
             )
             data_lifecycle_reconciler = DataLifecycleStartupReconciler(
                 restore_switcher=KeychainRestoreSwitcher(
@@ -1994,7 +2007,7 @@ class ProductionContainer:
             )
             privacy_post_response = cls._build_privacy_post_response_runtime(
                 enabled=privacy_post_response_enabled,
-                process_epoch=privacy_process_epoch,
+                authority=privacy_authority,
                 sqlcipher_uow_factory=sqlcipher_uow_factory,
                 clock=clock,
                 component_ports=privacy_component_ports,
@@ -2371,7 +2384,7 @@ class ProductionContainer:
     def _build_privacy_post_response_runtime(
         *,
         enabled: bool,
-        process_epoch: UUID | None,
+        authority: Any | None,
         sqlcipher_uow_factory: AsyncUnitOfWorkFactory,
         clock: ClockPort,
         component_ports: Mapping[str, object] | None,
@@ -2381,6 +2394,8 @@ class ProductionContainer:
     ) -> PrivacyPostResponseProductionRuntime | None:
         if not enabled:
             return None
+        if authority is None:
+            raise RuntimeError("privacy_post_response_authority_missing")
         missing: list[str] = []
         if component_ports is None:
             missing.append("privacy_component_ports")
@@ -2407,17 +2422,12 @@ class ProductionContainer:
         from tuntun_core.adapters.sqlcipher.privacy_post_response_job_repository import (
             PrivacyPostResponseJobRepository,
         )
-        from tuntun_core.services.privacy.authority_store import PrivacyAuthorityStore
         from tuntun_core.services.privacy.finish_registry import PrivacyFinishRegistry
         from tuntun_core.services.privacy.supervisor import (
             CancellationSafePrivacyActivationLock,
             PrivacySupervisor,
         )
 
-        authority = PrivacyAuthorityStore(
-            process_epoch=uuid4() if process_epoch is None else process_epoch,
-            initial_generation=1,
-        )
         finish_registry = PrivacyFinishRegistry()
         job_repository = PrivacyPostResponseJobRepository(sqlcipher_uow_factory)
         component_reconciler = PrivacyComponentReconciler(
@@ -3094,6 +3104,7 @@ def _build_task1_identity_services(
     search_route_revocation_effects: SearchRouteRevocationAfterCommitPort,
     clock: ClockPort,
     keys: Task1IdentityKeyBundle,
+    privacy_authority: Any | None = None,
 ) -> Task1IdentityMutationServices:
     mutation_scope = SqlIdentityMutationScope(
         cast(IdentityUnitOfWorkContextFactory, async_uow_factory)
@@ -3150,6 +3161,7 @@ def _build_task1_identity_services(
         binding_verifier,
         identity_audit_ledger,
         clock,
+        privacy_authority=privacy_authority,
     )
     profiles = ProfileService(
         identity_uow_factory,
@@ -3231,6 +3243,7 @@ def build_task1_identity_container(
     capability_stage: CapabilityStagePort | None = None,
     search_feature_state: Literal["absent", "present"] = "absent",
     action_authorities_installed: bool = False,
+    privacy_authority: Any | None = None,
 ) -> Task1IdentityContainer:
     if type(action_authorities_installed) is not bool:
         raise TypeError("action authority install state must be boolean")
@@ -3282,6 +3295,7 @@ def build_task1_identity_container(
         SearchRouteRevocationEffects(search_route_revocation_outbox),
         runtime_clock,
         keys,
+        privacy_authority=privacy_authority,
     )
     action_authority_handler: _OnceHandler
     if action_authorities_installed:

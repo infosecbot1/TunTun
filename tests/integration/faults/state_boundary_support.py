@@ -653,6 +653,15 @@ class _BoundarySqlcipherRuntime:
             clock=_Clock(),
             token_factory=lambda: "export-token-00000000000000000000",
         )
+        async with self.factory() as uow:
+            await uow.run_sync(
+                lambda tx: self._ensure_household_session_tx(
+                    tx,
+                    boundary,
+                    subject_id=subject_id,
+                )
+            )
+            await uow.commit()
         first = await store.publish_once(result)
         second = await store.publish_once(result)
         if second.token != first.token:
@@ -1047,7 +1056,13 @@ class _BoundarySqlcipherRuntime:
             consumed_at=NOW,
         )
 
-    def _ensure_household_session_tx(self, tx: object, boundary: BoundaryName) -> None:
+    def _ensure_household_session_tx(
+        self,
+        tx: object,
+        boundary: BoundaryName,
+        *,
+        subject_id: UUID | None = None,
+    ) -> None:
         from tuntun_core.services.storage_time import utc_storage
 
         household_id, device_id, session_id = _scope_ids(boundary)
@@ -1071,6 +1086,31 @@ class _BoundarySqlcipherRuntime:
                 now_text,
             ),
         )
+        if subject_id is not None:
+            tx.exec_driver_sql(
+                "INSERT OR IGNORE INTO subjects "
+                "(id,household_id,guardian_id,guardian_generation,profile_class,"
+                "encrypted_display_label,encrypted_persona_traits,current_consent_receipt_ids,"
+                "active,authority_generation,version,next_reenrollment_reminder_at,"
+                "created_at,updated_at,revoked_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
+                (
+                    str(subject_id),
+                    str(household_id),
+                    None,
+                    0,
+                    "adult",
+                    b"boundary-profile-label-ciphertext-has-enough-bytes",
+                    None,
+                    b"[]",
+                    1,
+                    1,
+                    1,
+                    None,
+                    now_text,
+                    now_text,
+                ),
+            )
         tx.exec_driver_sql(
             "INSERT OR IGNORE INTO sessions "
             "(id,household_id,device_id,state,speaker_subject_id,opened_at,last_activity_at,"
