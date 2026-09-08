@@ -70,13 +70,13 @@ def test_talk_live_simulated_requires_explicit_owner_approval_before_factory(
 ) -> None:
     constructed = False
 
-    def build_factory() -> object:
+    def build_dependencies() -> object:
         nonlocal constructed
         constructed = True
         raise AssertionError
 
     monkeypatch.setattr(talk_commands, "live_cloud_talk_gate_available", lambda: True)
-    monkeypatch.setattr(talk_commands, "build_live_cloud_turn_factory", build_factory)
+    monkeypatch.setattr(talk_commands, "build_live_cloud_dependencies", build_dependencies)
 
     result = CliRunner().invoke(
         app,
@@ -96,34 +96,39 @@ def test_talk_live_simulated_runs_real_factory_path_after_all_gates(
     calls: list[object] = []
     loops: list[asyncio.AbstractEventLoop] = []
 
-    class Factory:
-        async def open(self, **_kwargs: object) -> object:
-            raise AssertionError
-
-    factory = Factory()
+    dependencies = object()
     wav = tmp_path / "synthetic.wav"
     wav.write_bytes(b"synthetic")
 
     monkeypatch.setenv("TUNTUN_ALLOW_LIVE_CLOUD", "1")
     monkeypatch.setattr(talk_commands, "live_cloud_talk_gate_available", lambda: True)
     monkeypatch.setattr(talk_commands, "confirm_live_cloud_disclosure", lambda: True)
+
+    def read_pcm(path: Path) -> bytes:
+        calls.append(("wav", path))
+        return b"\x00\x00" * 160
+
+    def build_dependencies() -> object:
+        calls.append("dependencies")
+        return dependencies
+
     monkeypatch.setattr(
         talk_commands,
         "read_synthetic_pcm16_wav",
-        lambda path: calls.append(("wav", path)) or b"\x00\x00" * 160,
+        read_pcm,
     )
     monkeypatch.setattr(
         talk_commands,
-        "build_live_cloud_turn_factory",
-        lambda: calls.append("factory") or factory,
+        "build_live_cloud_dependencies",
+        build_dependencies,
     )
 
-    async def run(candidate: object, *, capture_pcm: bytes) -> PttSessionOutcome:
+    async def run(candidate: object, *, capture_pcm: bytes, turns: int) -> list[PttSessionOutcome]:
         loops.append(asyncio.get_running_loop())
-        calls.append(("run", candidate, capture_pcm))
-        return PttSessionOutcome.COMPLETED
+        calls.append(("managed", candidate, capture_pcm, turns))
+        return [PttSessionOutcome.COMPLETED for _index in range(turns)]
 
-    monkeypatch.setattr(talk_commands, "run_live_cloud_simulated_turn", run)
+    monkeypatch.setattr(talk_commands, "run_live_cloud_simulated_managed", run)
 
     result = CliRunner().invoke(
         app,
@@ -144,12 +149,68 @@ def test_talk_live_simulated_runs_real_factory_path_after_all_gates(
     assert result.stderr == ""
     assert calls == [
         ("wav", wav),
-        "factory",
-        ("run", factory, b"\x00\x00" * 160),
-        ("run", factory, b"\x00\x00" * 160),
+        "dependencies",
+        ("managed", dependencies, b"\x00\x00" * 160, 2),
     ]
-    assert len(loops) == 2
-    assert loops[0] is loops[1]
+    assert len(loops) == 1
+
+
+def test_talk_live_simulated_managed_rejection_preserves_error_mapping(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[object] = []
+    dependencies = object()
+    wav = tmp_path / "synthetic.wav"
+    wav.write_bytes(b"synthetic")
+
+    monkeypatch.setenv("TUNTUN_ALLOW_LIVE_CLOUD", "1")
+    monkeypatch.setattr(talk_commands, "live_cloud_talk_gate_available", lambda: True)
+    monkeypatch.setattr(talk_commands, "confirm_live_cloud_disclosure", lambda: True)
+
+    def read_pcm(path: Path) -> bytes:
+        calls.append(("wav", path))
+        return b"\x00\x00" * 160
+
+    def build_dependencies() -> object:
+        calls.append("dependencies")
+        return dependencies
+
+    monkeypatch.setattr(
+        talk_commands,
+        "read_synthetic_pcm16_wav",
+        read_pcm,
+    )
+    monkeypatch.setattr(
+        talk_commands,
+        "build_live_cloud_dependencies",
+        build_dependencies,
+    )
+
+    async def reject(
+        candidate: object,
+        *,
+        capture_pcm: bytes,
+        turns: int,
+    ) -> list[PttSessionOutcome]:
+        calls.append(("managed", candidate, capture_pcm, turns))
+        raise TypeError("malformed managed result")
+
+    monkeypatch.setattr(talk_commands, "run_live_cloud_simulated_managed", reject)
+
+    result = CliRunner().invoke(
+        app,
+        ["talk", str(wav), "--mode", "live-cloud", "--transport", "simulated"],
+    )
+
+    assert result.exit_code == 70
+    assert result.stdout == ""
+    assert result.stderr == "live-cloud-talk-rejected\n"
+    assert calls == [
+        ("wav", wav),
+        "dependencies",
+        ("managed", dependencies, b"\x00\x00" * 160, 1),
+    ]
 
 
 def test_talk_live_ssh_intersects_cloud_and_hardware_gates(
@@ -158,32 +219,38 @@ def test_talk_live_ssh_intersects_cloud_and_hardware_gates(
     calls: list[object] = []
     loops: list[asyncio.AbstractEventLoop] = []
 
-    class Factory:
-        async def open(self, **_kwargs: object) -> object:
-            raise AssertionError
-
-    factory = Factory()
+    dependencies = object()
 
     class Runtime:
         def readiness(self) -> ReachyTalkReadiness:
             calls.append("readiness")
             return ReachyTalkReadiness(True, PttInputMode.REACHY_LOCAL)
 
-        async def run_live_cloud_turn(self, candidate: object) -> PttSessionOutcome:
-            loops.append(asyncio.get_running_loop())
-            calls.append(("run", candidate))
-            return PttSessionOutcome.COMPLETED
+        async def run_live_cloud_turn(self, _candidate: object) -> PttSessionOutcome:
+            raise AssertionError
 
     monkeypatch.setenv("TUNTUN_ALLOW_LIVE_CLOUD", "1")
     monkeypatch.setenv("TUNTUN_ALLOW_REACHY_HARDWARE", "1")
     monkeypatch.setattr(talk_commands, "live_cloud_talk_gate_available", lambda: True)
     monkeypatch.setattr(talk_commands, "confirm_live_cloud_disclosure", lambda: True)
     monkeypatch.setattr(talk_commands, "build_reachy_talk_runtime", Runtime)
+
+    def build_dependencies() -> object:
+        calls.append("dependencies")
+        return dependencies
+
     monkeypatch.setattr(
         talk_commands,
-        "build_live_cloud_turn_factory",
-        lambda: calls.append("factory") or factory,
+        "build_live_cloud_dependencies",
+        build_dependencies,
     )
+
+    async def run(candidate: object, *, runtime: object, turns: int) -> list[PttSessionOutcome]:
+        loops.append(asyncio.get_running_loop())
+        calls.append(("managed", candidate, runtime, turns))
+        return [PttSessionOutcome.COMPLETED for _index in range(turns)]
+
+    monkeypatch.setattr(talk_commands, "run_live_cloud_reachy_managed", run)
 
     result = CliRunner().invoke(
         app,
@@ -201,9 +268,67 @@ def test_talk_live_ssh_intersects_cloud_and_hardware_gates(
     assert result.exit_code == 0
     assert result.stdout == "turns=2\noutcome=completed\n"
     assert result.stderr == ""
-    assert calls == ["readiness", "factory", ("run", factory), ("run", factory)]
-    assert len(loops) == 2
-    assert loops[0] is loops[1]
+    assert calls[:2] == ["readiness", "dependencies"]
+    managed = calls[2]
+    assert type(managed) is tuple
+    assert managed[0] == "managed"
+    assert managed[1] is dependencies
+    assert isinstance(managed[2], Runtime)
+    assert managed[3] == 2
+    assert len(loops) == 1
+
+
+def test_talk_live_ssh_managed_rejection_preserves_error_mapping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[object] = []
+    dependencies = object()
+
+    class Runtime:
+        def readiness(self) -> ReachyTalkReadiness:
+            calls.append("readiness")
+            return ReachyTalkReadiness(True, PttInputMode.REACHY_LOCAL)
+
+        async def run_live_cloud_turn(self, _candidate: object) -> PttSessionOutcome:
+            raise AssertionError
+
+    monkeypatch.setenv("TUNTUN_ALLOW_LIVE_CLOUD", "1")
+    monkeypatch.setenv("TUNTUN_ALLOW_REACHY_HARDWARE", "1")
+    monkeypatch.setattr(talk_commands, "live_cloud_talk_gate_available", lambda: True)
+    monkeypatch.setattr(talk_commands, "confirm_live_cloud_disclosure", lambda: True)
+    monkeypatch.setattr(talk_commands, "build_reachy_talk_runtime", Runtime)
+
+    def build_dependencies() -> object:
+        calls.append("dependencies")
+        return dependencies
+
+    monkeypatch.setattr(
+        talk_commands,
+        "build_live_cloud_dependencies",
+        build_dependencies,
+    )
+
+    async def reject(candidate: object, *, runtime: object, turns: int) -> list[PttSessionOutcome]:
+        calls.append(("managed", candidate, runtime, turns))
+        raise TypeError("malformed managed result")
+
+    monkeypatch.setattr(talk_commands, "run_live_cloud_reachy_managed", reject)
+
+    result = CliRunner().invoke(
+        app,
+        ["talk", "--mode", "live-cloud", "--transport", "ssh"],
+    )
+
+    assert result.exit_code == 70
+    assert result.stdout == ""
+    assert result.stderr == "reachy-talk-rejected\n"
+    assert calls[:2] == ["readiness", "dependencies"]
+    managed = calls[2]
+    assert type(managed) is tuple
+    assert managed[0] == "managed"
+    assert managed[1] is dependencies
+    assert isinstance(managed[2], Runtime)
+    assert managed[3] == 1
 
 
 def test_talk_fake_ssh_runs_real_active_reachy_runtime(
@@ -313,7 +438,7 @@ def test_talk_fake_ssh_requires_exact_physical_opt_in_before_runtime_constructio
 ) -> None:
     constructed = False
 
-    def build_runtime():
+    def build_runtime() -> object:
         nonlocal constructed
         constructed = True
         raise AssertionError
@@ -695,6 +820,10 @@ def test_macos_local_presence_signer_uses_commissioned_keychain_material() -> No
     )
 
     class Provider:
+        def exists(self, service: str, account: str) -> bool:
+            assert account == TARGET_KEY_ID
+            return service in {TARGET_KEY_PRIVATE_SERVICE, TARGET_KEY_PUBLIC_SERVICE}
+
         def get(self, service: str, account: str) -> bytes:
             assert account == TARGET_KEY_ID
             if service == TARGET_KEY_PRIVATE_SERVICE:
@@ -702,6 +831,9 @@ def test_macos_local_presence_signer_uses_commissioned_keychain_material() -> No
             if service == TARGET_KEY_PUBLIC_SERVICE:
                 return public_der
             raise RuntimeError("missing key")
+
+        def set(self, service: str, account: str, value: bytes) -> None:
+            raise AssertionError((service, account, value))
 
     signer = MacOSLocalPresenceSigner(Provider())
     payload = b"target proof payload"

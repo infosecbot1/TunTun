@@ -16,14 +16,21 @@ import typer
 from tuntun_contracts.poc.framing import PttInputMode, PttSessionOutcome
 from tuntun_core.adapters.openai.poc_voice import (
     LiveCloudSimulatedTurnError,
-    run_live_cloud_simulated_turn,
 )
 from tuntun_core.adapters.poc.fake_voice import FakeVoiceScript, run_fake_simulated_turn
 from tuntun_core.adapters.reachy.production_ptt import (
     ReachyA05TalkRuntime,
-    ReachyLiveVoiceTurnFactory,
     ReachyTalkError,
     ReachyTalkReadiness,
+)
+from tuntun_core.bootstrap.live_cloud_poc import (
+    LiveCloudPocDependencies,
+    production_live_cloud_dependencies,
+    run_live_cloud_reachy_managed,
+    run_live_cloud_simulated_managed,
+)
+from tuntun_core.bootstrap.live_cloud_poc import (
+    live_cloud_talk_gate_available as managed_live_cloud_talk_gate_available,
 )
 from tuntun_core.workflows.conversation import (
     SYNTHETIC_NO_PROVIDER_TRANSPORT,
@@ -388,10 +395,10 @@ def talk(
             raise typer.Exit(code=65)
         try:
             capture_pcm = read_synthetic_pcm16_wav(wav)
-            live_factory = _build_live_cloud_turn_factory()
+            dependencies = _build_live_cloud_dependencies()
             outcomes = asyncio.run(
-                _run_live_cloud_simulated_turns(
-                    live_factory,
+                run_live_cloud_simulated_managed(
+                    dependencies,
                     capture_pcm=capture_pcm,
                     turns=turns,
                 )
@@ -431,13 +438,11 @@ def talk(
             if mode == "fake":
                 outcomes = [asyncio.run(runtime.run_fake_turn()) for _index in range(turns)]
             else:
-                live_factory = _build_live_cloud_turn_factory()
-                if not callable(getattr(runtime, "run_live_cloud_turn", None)):
-                    raise ReachyTalkError
+                dependencies = _build_live_cloud_dependencies()
                 outcomes = asyncio.run(
-                    _run_live_cloud_reachy_turns(
-                        runtime,
-                        live_factory,
+                    run_live_cloud_reachy_managed(
+                        dependencies,
+                        runtime=runtime,
                         turns=turns,
                     )
                 )
@@ -472,31 +477,12 @@ def build_reachy_talk_runtime() -> ReachyA05TalkRuntime:
     return ReachyA05TalkRuntime.from_login_home()
 
 
-async def _run_live_cloud_simulated_turns(
-    factory: ReachyLiveVoiceTurnFactory,
-    *,
-    capture_pcm: bytes,
-    turns: int,
-) -> list[PttSessionOutcome]:
-    return [
-        await run_live_cloud_simulated_turn(factory, capture_pcm=capture_pcm)
-        for _index in range(turns)
-    ]
-
-
-async def _run_live_cloud_reachy_turns(
-    runtime: ReachyA05TalkRuntime,
-    factory: ReachyLiveVoiceTurnFactory,
-    *,
-    turns: int,
-) -> list[PttSessionOutcome]:
-    return [await runtime.run_live_cloud_turn(factory) for _index in range(turns)]
+def build_live_cloud_dependencies() -> LiveCloudPocDependencies:
+    return production_live_cloud_dependencies()
 
 
 def live_cloud_talk_gate_available() -> bool:
-    """Return false until the production Checkpoint A0 evidence composer is installed."""
-
-    return False
+    return managed_live_cloud_talk_gate_available()
 
 
 def confirm_live_cloud_disclosure() -> bool:
@@ -508,18 +494,11 @@ def confirm_live_cloud_disclosure() -> bool:
     )
 
 
-def build_live_cloud_turn_factory() -> ReachyLiveVoiceTurnFactory:
-    raise RuntimeError("live-cloud-composition-unavailable")
-
-
-def _build_live_cloud_turn_factory() -> ReachyLiveVoiceTurnFactory:
+def _build_live_cloud_dependencies() -> LiveCloudPocDependencies:
     try:
-        factory = build_live_cloud_turn_factory()
+        return build_live_cloud_dependencies()
     except (OSError, PermissionError, RuntimeError, TypeError, ValueError):
         raise ReachyTalkError from None
-    if not isinstance(factory, ReachyLiveVoiceTurnFactory):
-        raise ReachyTalkError
-    return factory
 
 
 def _build_reachy_talk_runtime(*, live: bool = False) -> ReachyA05TalkRuntime:
