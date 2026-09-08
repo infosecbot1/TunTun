@@ -6,6 +6,10 @@ from typing import cast
 
 import httpx
 from tuntun_core.adapters.keychain.provider import SECRET_IDS, SecretProvider, validate_secret_value
+from tuntun_core.services.providers.review import (
+    RuntimeProviderIdentity,
+    RuntimeProviderIdentityReader,
+)
 
 from openai import AsyncOpenAI
 
@@ -38,7 +42,11 @@ _BLOCKED_OPENAI_ENVIRONMENT = frozenset(
 )
 
 
-__all__ = ("build_openai_client_from_secret_provider", "qualify_openai_runtime_environment")
+__all__ = (
+    "build_openai_client_from_runtime_identity",
+    "build_openai_client_from_secret_provider",
+    "qualify_openai_runtime_environment",
+)
 
 
 def qualify_openai_runtime_environment(
@@ -84,6 +92,37 @@ def build_openai_client_from_secret_provider(
     secret_provider = _require_secret_provider(secrets)
     service, account = SECRET_IDS["openai"]
     return _build_openai_client(_decode_project_api_key(secret_provider.get(service, account)))
+
+
+def build_openai_client_from_runtime_identity(
+    secrets: SecretProvider,
+    runtime_identities: RuntimeProviderIdentityReader,
+    environ: Mapping[str, str] | None = None,
+) -> AsyncOpenAI:
+    qualify_openai_runtime_environment(environ)
+    secret_provider = _require_secret_provider(secrets)
+    if not callable(getattr(runtime_identities, "require_current", None)):
+        raise TypeError("openai_runtime_identity_reader_required")
+    try:
+        identity = runtime_identities.require_current("openai")
+    except Exception:
+        raise PermissionError("runtime_provider_identity_unavailable") from None
+    if (
+        type(identity) is not RuntimeProviderIdentity
+        or identity.credential_kind != "project_service_account"
+        or identity.admin_key_present is not False
+        or identity.credential_keychain_service != SECRET_IDS["openai"][0]
+        or identity.credential_keychain_account != SECRET_IDS["openai"][1]
+    ):
+        raise PermissionError("runtime_provider_identity_unavailable")
+    return _build_openai_client(
+        _decode_project_api_key(
+            secret_provider.get(
+                identity.credential_keychain_service,
+                identity.credential_keychain_account,
+            )
+        )
+    )
 
 
 def _build_openai_client(api_key: str) -> AsyncOpenAI:

@@ -40,6 +40,8 @@ class RuntimeProviderIdentity:
     project_id_commitment_sha256: str
     credential_kind: str
     admin_key_present: bool
+    credential_keychain_service: str = "tuntun.provider.openai"
+    credential_keychain_account: str = "api-v1"
 
 
 class RuntimeProviderIdentityReader(Protocol):
@@ -270,6 +272,8 @@ class ProviderReviewStore:
             )
             or type(identity.credential_kind) is not str
             or type(identity.admin_key_present) is not bool
+            or identity.credential_keychain_service != "tuntun.provider.openai"
+            or identity.credential_keychain_account != "api-v1"
         ):
             raise PermissionError("provider_review_not_current")
         hard_limit = review.provider_hard_limit

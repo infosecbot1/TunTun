@@ -24,7 +24,10 @@ from tuntun_contracts.qwen import QWEN_MODEL
 from tuntun_contracts.search import SanitizedSearchRequest, SearchRouteAuthorization
 from tuntun_core.adapters.keychain.macos import MacOSKeychainSecretProvider
 from tuntun_core.adapters.keychain.provider import SecretProvider
-from tuntun_core.adapters.openai.client import build_openai_client_from_secret_provider
+from tuntun_core.adapters.openai.client import (
+    build_openai_client_from_runtime_identity,
+    build_openai_client_from_secret_provider,
+)
 from tuntun_core.adapters.openai.sol import OpenAISol
 from tuntun_core.adapters.qwen.client import (
     KeychainQwenCredentialProvider,
@@ -838,6 +841,7 @@ def _build_production_qwen_fallback_runtime(
     provider_secret_provider: SecretProvider | None,
     commitment_root: bytes,
     commitment_key_id: str,
+    runtime_provider_identities: RuntimeProviderIdentityReader | None = None,
     allow_test_provider_secret_provider: bool = False,
 ) -> ProductionQwenFallbackRuntime:
     enabled = _qwen_runtime_enabled(provider_defaults)
@@ -880,8 +884,16 @@ def _build_production_qwen_fallback_runtime(
             "qwen_fallback_disabled"
         )
     else:
+        openai_client = (
+            build_openai_client_from_secret_provider(provider_secret_provider)
+            if runtime_provider_identities is None
+            else build_openai_client_from_runtime_identity(
+                provider_secret_provider,
+                runtime_provider_identities,
+            )
+        )
         primary_client = OpenAISol(
-            build_openai_client_from_secret_provider(provider_secret_provider),
+            openai_client,
             provider_gateway,
             commitment_root,
             clock,
@@ -972,6 +984,7 @@ class CoreContainer:
         resilience: ProductionResilienceRuntime | None = None,
         allow_test_provider_secret_provider: bool = False,
         privacy_route_receipt_repository: PrivacyRouteReceiptRepository | None = None,
+        runtime_provider_identities: RuntimeProviderIdentityReader | None = None,
     ) -> None:
         if type(route_authorizer) is not RouteAuthorizationService:
             raise TypeError("production route authorization service required")
@@ -1056,6 +1069,7 @@ class CoreContainer:
             activation_store=activation_store,
             provider_circuit_breakers=self.resilience.provider_circuit_breakers,
             provider_secret_provider=provider_secret_provider,
+            runtime_provider_identities=runtime_provider_identities,
             commitment_root=commitment_root,
             commitment_key_id=commitment_key_id,
             allow_test_provider_secret_provider=allow_test_provider_secret_provider,
@@ -1942,6 +1956,7 @@ class ProductionContainer:
                 provider_defaults=provider_defaults,
                 qwen_activation_store=qwen_activation_store,
                 provider_secret_provider=provider_secret_provider,
+                runtime_provider_identities=runtime_provider_identities,
                 qwen_commitment_root=task1_keys.receipt.root_key,
                 qwen_commitment_key_id=task1_keys.receipt.key_id,
                 qwen_action_parameter_root=task1_keys.action_parameters.root_key,

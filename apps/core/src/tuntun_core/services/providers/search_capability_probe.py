@@ -227,6 +227,8 @@ def _current_runtime_identity(
         or identity.project_id_commitment_sha256 == "0" * 64
         or identity.credential_kind != "project_service_account"
         or identity.admin_key_present is not False
+        or identity.credential_keychain_service != "tuntun.provider.openai"
+        or identity.credential_keychain_account != "api-v1"
     ):
         raise PermissionError("runtime_project_identity_unavailable")
     return identity
