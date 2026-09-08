@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Literal
 from uuid import UUID, uuid4
 
 import pytest
@@ -9,10 +10,21 @@ from tuntun_contracts.base import Commitment, Sensitivity
 from tuntun_contracts.budget import TtsUsageUnits
 from tuntun_contracts.provider import ProviderResponse, ProviderResponseReceipt, RouteAuthorization
 from tuntun_contracts.speech import AuthorizedSynthesisRequest, SpeechChunk
-from tuntun_core.services.providers.attempts import AttemptRunner, AttemptTemplate
-from tuntun_core.services.providers.output_pipeline import OutputContext, OutputPipeline
+from tuntun_core.services.providers.attempts import (
+    AttemptAuthorizationContext,
+    AttemptRunner,
+    AttemptTemplate,
+)
+from tuntun_core.services.providers.consent_guard import ConsentEvidence
+from tuntun_core.services.providers.output_pipeline import (
+    OutputContext,
+    OutputPipeline,
+    SanitizedTtsSegment,
+    TtsSegmentAttempt,
+)
 from tuntun_core.services.providers.output_validator import AssistantTurn
 from tuntun_core.services.providers.response_receipts import VerifiedProviderResponseReceipt
+from tuntun_core.services.providers.tts_wire import build_openai_tts_wire_request
 from tuntun_testing.fake_clock import FakeClock
 from tuntun_testing.fake_providers import (
     RecordingBudget,
@@ -21,11 +33,12 @@ from tuntun_testing.fake_providers import (
 )
 
 
-def _commitment() -> Commitment:
+def _commitment(fill: str = "A") -> Commitment:
+    value_b64 = "A" * 43 + "=" if fill == "A" else "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="
     return Commitment(
         algorithm="HMAC-SHA-256",
         key_id="route-hmac-v1",
-        value_b64="A" * 43 + "=",
+        value_b64=value_b64,
     )
 
 
@@ -57,10 +70,20 @@ class Captures:
     output_dlp_calls: int = 0
     tts_consent_checks: int = 0
     provider_response_receipts: int = 0
+    dlp_inputs: list[str] | None = None
+    tts_languages: list[str] | None = None
+    dlp_receipt_ids: list[UUID] | None = None
+    tts_request_ids: list[UUID] | None = None
+    privacy_order: list[str] | None = None
     pcm_chunk_sizes: list[int] | None = None
     pcm_segment_totals: list[int] | None = None
 
     def __post_init__(self) -> None:
+        self.dlp_inputs = []
+        self.tts_languages = []
+        self.dlp_receipt_ids = []
+        self.tts_request_ids = []
+        self.privacy_order = []
         self.pcm_chunk_sizes = []
         self.pcm_segment_totals = []
 
@@ -72,17 +95,43 @@ class Dlp:
     async def sanitize_output(self, text: str, turn_id: UUID):
         del turn_id
         self.captures.output_dlp_calls += 1
-        return text, uuid4()
+        assert self.captures.dlp_inputs is not None
+        assert self.captures.privacy_order is not None
+        self.captures.dlp_inputs.append(text)
+        self.captures.privacy_order.append(f"dlp:{text}")
+        receipt_id = uuid4()
+        assert self.captures.dlp_receipt_ids is not None
+        self.captures.dlp_receipt_ids.append(receipt_id)
+        return SanitizedTtsSegment(
+            text=text,
+            redaction_receipt_id=receipt_id,
+            output_commitment=_commitment(),
+            removed_categories=(),
+            policy_version="test-redaction-v1",
+            maximum_sensitivity=Sensitivity.HOUSEHOLD,
+        )
 
 
 class Consent:
     def __init__(self, captures: Captures) -> None:
         self.captures = captures
 
-    async def require(self, household_id, subject_id, session_id, purposes, now) -> None:
-        del household_id, subject_id, session_id, now
+    async def require(self, household_id, subject_id, session_id, purposes, now):
+        del now
         assert purposes == ("cloud_tts",)
         self.captures.tts_consent_checks += 1
+        assert self.captures.privacy_order is not None
+        self.captures.privacy_order.append("consent")
+        return (
+            ConsentEvidence(
+                receipt_id=uuid4(),
+                household_id=household_id,
+                subject_id=subject_id,
+                session_id=None if subject_id is not None else session_id,
+                purpose="cloud_tts",
+                expires_at=None,
+            ),
+        )
 
 
 class Segmenter:
@@ -126,39 +175,38 @@ class ResponseReceipts:
 
 
 class TemplateFactory:
-    def __init__(self, captures: Captures) -> None:
+    def __init__(
+        self,
+        captures: Captures,
+        *,
+        prepared_contexts: list[AttemptAuthorizationContext] | None = None,
+        bind_consent: bool = True,
+        bind_redaction: bool = True,
+    ) -> None:
         self.captures = captures
+        self.prepared_contexts = prepared_contexts
+        self.bind_consent = bind_consent
+        self.bind_redaction = bind_redaction
 
     def tts_segment(
         self,
         context: OutputContext,
-        text: str,
+        redaction: SanitizedTtsSegment,
         index: int,
         count: int,
-        dlp_receipt_id: UUID,
+        consent_receipt_ids: tuple[UUID, ...],
+        language: Literal["en", "hi", "hinglish"],
     ):
-        commitment = _commitment()
+        assert language in {"en", "hi", "hinglish"}
+        assert self.captures.tts_languages is not None
+        self.captures.tts_languages.append(language)
+        text = redaction.text
+        dlp_receipt_id = redaction.redaction_receipt_id
+        commitment = redaction.output_commitment if self.bind_redaction else _commitment("B")
+        _, provider_body = build_openai_tts_wire_request(text=text, model="tts-1")
         request_id = uuid4()
-        route = RouteAuthorization(
-            authorization_id=uuid4(),
-            request_id=request_id,
-            attempt_id=uuid4(),
-            purpose="cloud_tts",
-            household_id=context.household_id,
-            subject_id=context.subject_id,
-            session_id=context.session_id,
-            turn_id=context.turn_id,
-            provider="openai",
-            model="tts-1",
-            request_commitment=commitment,
-            max_input_bytes=4_096,
-            max_input_units=len(text),
-            privacy_receipt_id=uuid4(),
-            consent_receipt_ids=(uuid4(),),
-            budget_reservation_id=uuid4(),
-            maximum_sensitivity=Sensitivity.HOUSEHOLD,
-            expires_at=datetime(2026, 8, 27, tzinfo=UTC),
-        )
+        assert self.captures.tts_request_ids is not None
+        self.captures.tts_request_ids.append(request_id)
         template = AttemptTemplate(
             request_id=request_id,
             purpose="cloud_tts",
@@ -169,29 +217,33 @@ class TemplateFactory:
             provider="openai",
             model="tts-1",
             request_commitment=commitment,
-            max_input_bytes=4_096,
+            max_input_bytes=len(provider_body),
             max_input_units=len(text),
-            input_bytes=len(text.encode("utf-8")),
+            input_bytes=len(provider_body),
             input_units=len(text),
-            privacy_receipt_id=uuid4(),
-            consent_receipt_ids=(uuid4(),),
+            privacy_receipt_id=(dlp_receipt_id if self.prepared_contexts is not None else uuid4()),
+            consent_receipt_ids=(consent_receipt_ids if self.bind_consent else (uuid4(),)),
             maximum_sensitivity=Sensitivity.HOUSEHOLD,
             month_key="2026-08",
             category="tts",
             usage_ceiling=TtsUsageUnits(category="tts", characters=len(text)),
         )
-        request = AuthorizedSynthesisRequest(
-            request_id=request_id,
-            turn_id=context.turn_id,
+
+        async def prepare(context: AttemptAuthorizationContext) -> UUID:
+            assert self.prepared_contexts is not None
+            self.prepared_contexts.append(context)
+            return uuid4()
+
+        return TtsSegmentAttempt(
+            template=template,
             text=text,
             text_commitment=commitment,
             segment_index=index,
             segment_count=count,
-            language="hinglish",
+            language=language,
             dlp_receipt_id=dlp_receipt_id,
-            route=route,
+            authorization_preparer=(prepare if self.prepared_contexts is not None else None),
         )
-        return template, request
 
 
 class StreamingTts:
@@ -344,13 +396,169 @@ async def test_each_tts_segment_rechecks_dlp_consent_and_gets_fresh_attempt(
     chunks = [chunk async for chunk in pipeline.synthesize(validated, context)]
 
     assert chunks
-    assert captures.output_dlp_calls == 1
+    assert captures.output_dlp_calls == 3
+    assert captures.dlp_inputs == ["One", "Two", "Three"]
+    assert captures.privacy_order == [
+        "consent",
+        "dlp:One",
+        "consent",
+        "dlp:Two",
+        "consent",
+        "dlp:Three",
+    ]
+    assert captures.tts_languages == ["hinglish", "hinglish", "hinglish"]
+    assert captures.dlp_receipt_ids is not None
+    assert len(set(captures.dlp_receipt_ids)) == 3
+    assert captures.tts_request_ids is not None
+    assert len(set(captures.tts_request_ids)) == 3
     assert captures.tts_consent_checks == 3
     assert len(set(budget.reservation_ids)) == 3
     assert len(set(attempt[2] for attempt in attempts.tracked)) == 3
     assert captures.provider_response_receipts == 1
     assert all(chunk_size <= 65_536 for chunk_size in captures.pcm_chunk_sizes)
     assert all(total <= 8_388_608 for total in captures.pcm_segment_totals)
+
+
+@pytest.mark.asyncio
+async def test_tts_segment_prepares_reservation_bound_privacy_route_before_authorization() -> None:
+    captures = Captures()
+    clock = FakeClock(datetime(2026, 8, 27, tzinfo=UTC))
+    budget = RecordingBudget(clock)
+    attempts = RecordingTurnAttempts(budget)
+    authority = RecordingRouteAuthorizer(clock)
+    prepared_contexts: list[AttemptAuthorizationContext] = []
+    pipeline = OutputPipeline(
+        Dlp(captures),
+        Consent(captures),
+        AttemptRunner(authority, budget, attempts, clock),
+        Segmenter(),
+        TemplateFactory(captures, prepared_contexts=prepared_contexts),
+        StreamingTts(captures, budget),
+        ResponseReceipts(captures),
+        clock,
+    )
+    turn_id = uuid4()
+    route = _route(uuid4(), turn_id)
+    response = ProviderResponse(
+        request_id=route.request_id,
+        text=AssistantTurn(
+            answer_text="One segment",
+            answer_language="hinglish",
+            memory_proposals=(),
+            action_proposals=(),
+            uncertainty_micros=0,
+        ).model_dump_json(),
+        language="hinglish",
+        provider_usage_receipt_id=uuid4(),
+    )
+    context = OutputContext(
+        household_id=route.household_id,
+        subject_id=route.subject_id,
+        session_id=route.session_id,
+        turn_id=turn_id,
+    )
+
+    validated = await pipeline.validate(response, route)
+    chunks = [chunk async for chunk in pipeline.synthesize(validated, context)]
+
+    assert chunks[-1].final is True
+    assert len(prepared_contexts) == 1
+    prepared = prepared_contexts[0]
+    assert prepared.budget_reservation_id == budget.reservation_ids[0]
+    assert prepared.attempt_id == attempts.tracked[0][2]
+    assert authority.attempt_ids == [prepared.attempt_id]
+
+
+@pytest.mark.asyncio
+async def test_tts_template_consent_drift_fails_before_reservation_or_provider_io() -> None:
+    captures = Captures()
+    clock = FakeClock(datetime(2026, 8, 27, tzinfo=UTC))
+    budget = RecordingBudget(clock)
+    attempts = RecordingTurnAttempts(budget)
+    pipeline = OutputPipeline(
+        Dlp(captures),
+        Consent(captures),
+        AttemptRunner(RecordingRouteAuthorizer(clock), budget, attempts, clock),
+        Segmenter(),
+        TemplateFactory(captures, bind_consent=False),
+        StreamingTts(captures, budget),
+        ResponseReceipts(captures),
+        clock,
+    )
+    turn_id = uuid4()
+    route = _route(uuid4(), turn_id)
+    context = OutputContext(
+        household_id=route.household_id,
+        subject_id=route.subject_id,
+        session_id=route.session_id,
+        turn_id=turn_id,
+    )
+
+    validated = await pipeline.validate(
+        _proposal_response(route).model_copy(
+            update={
+                "text": AssistantTurn(
+                    answer_text="Safe text",
+                    answer_language="hinglish",
+                    memory_proposals=(),
+                    action_proposals=(),
+                    uncertainty_micros=0,
+                ).model_dump_json(),
+            }
+        ),
+        route,
+    )
+    with pytest.raises(PermissionError, match="^tts_segment_consent_receipt_mismatch$"):
+        _ = [chunk async for chunk in pipeline.synthesize(validated, context)]
+
+    assert budget.reservation_ids == []
+    assert attempts.tracked == []
+    assert captures.pcm_chunk_sizes == []
+
+
+@pytest.mark.asyncio
+async def test_tts_template_redaction_drift_fails_before_reservation_or_provider_io() -> None:
+    captures = Captures()
+    clock = FakeClock(datetime(2026, 8, 27, tzinfo=UTC))
+    budget = RecordingBudget(clock)
+    attempts = RecordingTurnAttempts(budget)
+    pipeline = OutputPipeline(
+        Dlp(captures),
+        Consent(captures),
+        AttemptRunner(RecordingRouteAuthorizer(clock), budget, attempts, clock),
+        Segmenter(),
+        TemplateFactory(captures, bind_redaction=False),
+        StreamingTts(captures, budget),
+        ResponseReceipts(captures),
+        clock,
+    )
+    turn_id = uuid4()
+    route = _route(uuid4(), turn_id)
+    context = OutputContext(
+        household_id=route.household_id,
+        subject_id=route.subject_id,
+        session_id=route.session_id,
+        turn_id=turn_id,
+    )
+    response = _proposal_response(route).model_copy(
+        update={
+            "text": AssistantTurn(
+                answer_text="Safe text",
+                answer_language="hinglish",
+                memory_proposals=(),
+                action_proposals=(),
+                uncertainty_micros=0,
+            ).model_dump_json(),
+        }
+    )
+
+    validated = await pipeline.validate(response, route)
+    with pytest.raises(PermissionError, match="^tts_segment_evidence_mismatch$"):
+        _ = [chunk async for chunk in pipeline.synthesize(validated, context)]
+
+    assert budget.reservation_ids == []
+    assert attempts.tracked == []
+    assert captures.pcm_chunk_sizes == []
 
 
 @pytest.mark.asyncio
@@ -385,10 +593,7 @@ async def test_cross_subject_context_fails_before_dlp_consent_or_tts_reservation
     )
 
     with pytest.raises(PermissionError, match="provider_response_receipt_binding"):
-        _ = [
-            chunk
-            async for chunk in pipeline.synthesize(validated, wrong_subject_context)
-        ]
+        _ = [chunk async for chunk in pipeline.synthesize(validated, wrong_subject_context)]
 
     assert captures.output_dlp_calls == 0
     assert captures.tts_consent_checks == 0

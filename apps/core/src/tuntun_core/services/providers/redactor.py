@@ -16,6 +16,9 @@ from tuntun_contracts.base import (
 )
 from tuntun_contracts.commitments import commit_private
 from tuntun_contracts.provider import RedactionReceipt, SanitizedProviderMessage
+from tuntun_core.services.providers.reasoning_wire import (
+    build_reasoning_sanitized_input_body,
+)
 
 _SECRET = re.compile(r"(?:sk-(?:proj-)?[A-Za-z0-9_-]{20,}|-----BEGIN [A-Z ]+PRIVATE KEY-----)")
 _EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
@@ -175,9 +178,23 @@ class Redactor:
         canonical_provider_body: bytes,
         policy_version: str,
         maximum_sensitivity: Sensitivity,
+        output_binding: Literal[
+            "provider_request",
+            "sanitized_reasoning_input",
+        ] = "provider_request",
     ) -> RedactionReceipt:
         if type(draft) is not RedactionDraft or draft.purpose != purpose:
             raise ValueError("redaction purpose mismatch")
+        if (
+            type(output_binding) is not str
+            or output_binding
+            not in {
+                "provider_request",
+                "sanitized_reasoning_input",
+            }
+            or (output_binding == "sanitized_reasoning_input" and purpose != "cloud_reasoning")
+        ):
+            raise ValueError("redaction output binding mismatch")
         draft_body = canonical_mapping_bytes(
             {
                 "purpose": draft.purpose,
@@ -243,16 +260,30 @@ class Redactor:
                 or draft.session_label in text
             ):
                 raise ValueError("SECOND_PASS_REJECTED")
-        return RedactionReceipt(
-            receipt_id=self._receipt_id_factory(),
-            purpose=purpose,
-            input_commitment=draft.input_commitment,
-            output_commitment=commit_private(
+        output_commitment = (
+            commit_private(
+                self._root_key,
+                self._key_id,
+                "provider.sanitized-input.v1",
+                build_reasoning_sanitized_input_body(
+                    messages=draft.provider_messages,
+                    allowed_tools=(),
+                    store=False,
+                ),
+            )
+            if output_binding == "sanitized_reasoning_input"
+            else commit_private(
                 self._root_key,
                 self._key_id,
                 f"provider.request.{purpose}",
                 canonical_provider_body,
-            ),
+            )
+        )
+        return RedactionReceipt(
+            receipt_id=self._receipt_id_factory(),
+            purpose=purpose,
+            input_commitment=draft.input_commitment,
+            output_commitment=output_commitment,
             removed_categories=draft.removed_categories,
             removed_count=draft.removed_count,
             policy_version=policy_version,

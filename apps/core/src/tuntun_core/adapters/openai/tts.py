@@ -1,24 +1,22 @@
 from __future__ import annotations
 
 import hmac
-import unicodedata
 from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
-from tuntun_contracts.base import canonical_mapping_bytes
 from tuntun_contracts.commitments import commit_private
 from tuntun_contracts.provider import RouteConsumption
 from tuntun_contracts.speech import AudioFormat, AuthorizedSynthesisRequest, SpeechChunk
 from tuntun_core.adapters.openai.errors import translate_openai_error
 from tuntun_core.services.providers.attempts import TransientProviderError
 from tuntun_core.services.providers.gateway import ProviderUsageObservation
+from tuntun_core.services.providers.tts_wire import build_openai_tts_wire_request
 
 from openai import OpenAIError
 
 _MAX_PCM_BYTES = 8_388_608
 _CHUNK_SIZE = 65_536
-_VOICE = "alloy"
 _TTS_TIMEOUT_SECONDS = 30.0
 
 OPENAI_TTS_SOURCE_FORMAT = AudioFormat(
@@ -66,23 +64,16 @@ class OpenAITTS:
             or request.route.model != "tts-1"
         ):
             raise PermissionError("openai_tts_route_required")
-        if (
-            request.text != unicodedata.normalize("NFC", request.text)
-            or not 1 <= len(request.text) <= 4_096
-        ):
-            raise ValueError("tts_text_must_be_bounded_nfc")
+        try:
+            wire_request, body = build_openai_tts_wire_request(
+                text=request.text,
+                model=request.route.model,
+            )
+        except ValueError:
+            raise ValueError("tts_text_must_be_bounded_nfc") from None
         if len(request.text) != request.route.max_input_units:
             raise PermissionError("tts_request_character_binding_mismatch")
-
-        body = canonical_mapping_bytes(
-            {
-                "input": request.text,
-                "model": request.route.model,
-                "response_format": "pcm",
-                "voice": _VOICE,
-            }
-        )
-        if len(body) > request.route.max_input_bytes:
+        if len(body) != request.route.max_input_bytes:
             raise PermissionError("tts_request_byte_binding_mismatch")
         expected = commit_private(
             self._root,
@@ -116,10 +107,10 @@ class OpenAITTS:
 
         def open_response() -> Any:
             return self._client.audio.speech.with_streaming_response.create(
-                model=request.route.model,
-                voice=_VOICE,
-                input=request.text,
-                response_format="pcm",
+                model=wire_request["model"],
+                voice=wire_request["voice"],
+                input=wire_request["input"],
+                response_format=wire_request["response_format"],
                 timeout=_TTS_TIMEOUT_SECONDS,
             )
 

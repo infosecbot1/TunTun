@@ -173,10 +173,14 @@ class RecordingStreamGateway:
         self.receipt_id = receipt_id or uuid4()
         self.observation: ProviderUsageObservation | None = None
         self.finalized = False
+        self.route: RouteAuthorization | None = None
+        self.consumption = None
 
     @asynccontextmanager
     async def open_stream(self, route, consumption, redaction_receipt_id, open_response, observe):
-        del route, consumption, redaction_receipt_id
+        del redaction_receipt_id
+        self.route = route
+        self.consumption = consumption
         async with open_response() as response:
 
             async def finalize() -> UUID:
@@ -227,10 +231,18 @@ def authorized_reasoning_request() -> SanitizedProviderRequest:
 
 
 @pytest.fixture
-def sol_adapter(fake_responses_stream: FakeResponsesStream):
+def recording_stream_gateway() -> RecordingStreamGateway:
+    return RecordingStreamGateway()
+
+
+@pytest.fixture
+def sol_adapter(
+    fake_responses_stream: FakeResponsesStream,
+    recording_stream_gateway: RecordingStreamGateway,
+):
     return OpenAISol(
         FakeResponsesClient(fake_responses_stream),
-        RecordingStreamGateway(),
+        recording_stream_gateway,
         ROOT,
         FixedClock(),
     )

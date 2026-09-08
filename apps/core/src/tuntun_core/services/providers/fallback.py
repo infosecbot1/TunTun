@@ -7,7 +7,7 @@ from types import TracebackType
 from typing import Literal, Protocol, Self, cast
 from uuid import UUID, uuid4
 
-from tuntun_contracts.base import Sensitivity, canonical_mapping_bytes
+from tuntun_contracts.base import Sensitivity
 from tuntun_contracts.budget import LlmUsageUnits
 from tuntun_contracts.commitments import commit_private
 from tuntun_contracts.provider import (
@@ -22,6 +22,7 @@ from tuntun_core.services.providers.output_validator import AssistantTurn
 from tuntun_core.services.providers.reasoning_wire import (
     build_openai_reasoning_wire_request,
     build_qwen_reasoning_wire_request,
+    build_reasoning_sanitized_input_body,
 )
 from tuntun_core.services.storage_time import utc_storage
 from tuntun_core.services.transactions.protocols import AsyncUnitOfWorkProtocol, UnitOfWorkProtocol
@@ -125,7 +126,7 @@ class ProviderRouteClaim:
     expires_at: datetime | None = None
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, repr=False, slots=True)
 class ReasoningRequestDraft:
     request_id: UUID
     household_id: UUID
@@ -242,12 +243,10 @@ class ProductionReasoningTemplateFactory:
             self._root,
             self._key_id,
             "provider.sanitized-input.v1",
-            canonical_mapping_bytes(
-                {
-                    "allowed_tools": list(draft.allowed_tools),
-                    "messages": [message.model_dump(mode="json") for message in messages],
-                    "store": False,
-                }
+            build_reasoning_sanitized_input_body(
+                messages=messages,
+                allowed_tools=(),
+                store=draft.store,
             ),
         )
         if provider == "openai":

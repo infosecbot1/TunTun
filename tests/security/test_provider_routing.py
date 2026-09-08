@@ -27,10 +27,12 @@ from tuntun_core.services.providers.fallback import (
     ReasoningRequestDraft,
     SqlProviderRouteClaimStore,
 )
+from tuntun_core.services.providers.output_validator import AssistantTurn
 from tuntun_core.services.providers.reasoning_wire import (
     build_openai_reasoning_wire_request,
     build_qwen_reasoning_wire_request,
 )
+from tuntun_core.services.providers.redactor import Redactor
 from tuntun_core.services.providers.router import ProviderRouter
 from tuntun_testing.fake_clock import FakeClock
 
@@ -407,6 +409,70 @@ def test_production_reasoning_template_factory_builds_provider_templates() -> No
     assert 0 < fallback.input_bytes <= fallback.max_input_bytes
     assert 0 < primary.input_units <= primary.max_input_units
     assert 0 < fallback.input_units <= fallback.max_input_units
+
+
+def test_provider_independent_redaction_receipt_binds_both_production_templates() -> None:
+    from tuntun_core.services.providers.fallback import ProductionReasoningTemplateFactory
+
+    receipt_id = uuid4()
+    redactor = Redactor(
+        root_key=_ROOT,
+        key_id=_KEY_ID,
+        receipt_id_factory=lambda: receipt_id,
+    )
+    redacted = redactor.sanitize(
+        purpose="cloud_reasoning",
+        session_label="session-1",
+        system_text="Answer briefly",
+        user_text="Synthetic public fallback question.",
+        memory_texts=(),
+    )
+    _, openai_body = build_openai_reasoning_wire_request(
+        model="gpt-5.6-sol",
+        messages=redacted.provider_messages,
+        allowed_tools=(),
+        max_output_tokens=256,
+        store=False,
+        output_schema=AssistantTurn.model_json_schema(),
+    )
+    receipt = redactor.finalize(
+        redacted,
+        purpose="cloud_reasoning",
+        canonical_provider_body=openai_body,
+        policy_version="provider-redaction-v1",
+        maximum_sensitivity=Sensitivity.HOUSEHOLD,
+        output_binding="sanitized_reasoning_input",
+    )
+    request = ReasoningRequestDraft(
+        request_id=uuid4(),
+        household_id=uuid4(),
+        subject_id=uuid4(),
+        session_id=uuid4(),
+        turn_id=uuid4(),
+        messages=tuple((message.role, message.content) for message in redacted.provider_messages),
+        allowed_tools=(),
+        max_output_tokens=256,
+        store=False,
+        redaction_receipt_id=receipt.receipt_id,
+        consent_receipt_ids=(uuid4(),),
+        maximum_sensitivity=Sensitivity.HOUSEHOLD,
+        month_key="2026-09",
+        max_input_bytes=32_000,
+        max_input_units=8_000,
+        timeout_ms=10_000,
+    )
+    factory = ProductionReasoningTemplateFactory(
+        commitment_root=_ROOT,
+        key_id=_KEY_ID,
+    )
+
+    primary = factory.reasoning(request, provider="openai", model="gpt-5.6-sol")
+    fallback = factory.reasoning(request, provider="qwen", model="qwen3.7-plus")
+
+    assert receipt.output_commitment == primary.sanitized_input_commitment
+    assert receipt.output_commitment == fallback.sanitized_input_commitment
+    assert receipt.output_commitment != primary.request_commitment
+    assert receipt.output_commitment != fallback.request_commitment
 
 
 def test_provider_router_route_surface_omits_forgeable_gate_inputs() -> None:

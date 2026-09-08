@@ -26,6 +26,33 @@ _OPENAI_ROLES = {
 _OUTPUT_SCHEMA_NAME = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 
 
+def build_reasoning_sanitized_input_body(
+    *,
+    messages: tuple[SanitizedProviderMessage, ...],
+    allowed_tools: tuple[SanitizedToolReference, ...],
+    store: bool,
+) -> bytes:
+    """Return the provider-independent, already-sanitized reasoning input."""
+
+    if (
+        type(messages) is not tuple
+        or not 1 <= len(messages) <= 32
+        or any(type(message) is not SanitizedProviderMessage for message in messages)
+    ):
+        raise TypeError("reasoning messages must be an exact non-empty sanitized tuple")
+    if type(allowed_tools) is not tuple or allowed_tools:
+        raise ValueError("reasoning tools are disabled in Phase 1")
+    if store is not False:
+        raise ValueError("reasoning store must be false")
+    return canonical_mapping_bytes(
+        {
+            "allowed_tools": [],
+            "messages": [message.model_dump(mode="json") for message in messages],
+            "store": False,
+        }
+    )
+
+
 def build_openai_reasoning_wire_request(
     *,
     model: str,

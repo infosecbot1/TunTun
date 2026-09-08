@@ -81,6 +81,7 @@ class OpenAISol:
             input_bytes=len(body),
             input_units=min(request.route.max_input_units, len(body)),
             consumed_at=self._clock.now(),
+            sanitized_input_commitment=request.route.sanitized_input_commitment,
         )
         output = bytearray()
 

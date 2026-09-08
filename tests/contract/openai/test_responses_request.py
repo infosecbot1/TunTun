@@ -51,6 +51,29 @@ async def test_sol_response_language_comes_from_validated_assistant_turn(
 
 
 @pytest.mark.asyncio
+async def test_sol_consumption_preserves_the_authorized_sanitized_input_commitment(
+    sol_adapter,
+    authorized_reasoning_request,
+    recording_stream_gateway,
+) -> None:
+    shared = authorized_reasoning_request.route.request_commitment.model_copy(
+        update={"value_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}
+    )
+    request = authorized_reasoning_request.model_copy(
+        update={
+            "route": authorized_reasoning_request.route.model_copy(
+                update={"sanitized_input_commitment": shared}
+            )
+        }
+    )
+
+    await sol_adapter.complete(request)
+
+    assert recording_stream_gateway.consumption is not None
+    assert recording_stream_gateway.consumption.sanitized_input_commitment == shared
+
+
+@pytest.mark.asyncio
 async def test_reasoning_timeout_is_capped_to_openai_call_bound_and_not_committed(
     sol_adapter,
     authorized_reasoning_request,

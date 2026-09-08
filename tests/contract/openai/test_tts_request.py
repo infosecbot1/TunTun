@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 from tuntun_contracts.provider import RouteAuthorization
 from tuntun_contracts.speech import AuthorizedSynthesisRequest
+from tuntun_core.services.providers.attempts import TransientProviderError
 
 
 @pytest.mark.asyncio
@@ -90,6 +91,22 @@ async def test_tts_rejects_non_tts_1_model_before_gateway(tts_accounting_case) -
 
     with pytest.raises(PermissionError, match="openai_tts_route_required"):
         _ = [chunk async for chunk in case.adapter.synthesize(request)]
+
+    assert case.sent_body == {}
+    assert case.gateway.finalized is False
+
+
+@pytest.mark.asyncio
+async def test_tts_rejects_same_size_segment_substitution_before_gateway(
+    tts_accounting_case,
+) -> None:
+    case = await tts_accounting_case(text="Alpha")
+    substituted = AuthorizedSynthesisRequest.model_validate(
+        case.request.model_dump(mode="python") | {"text": "Bravo"}
+    )
+
+    with pytest.raises(TransientProviderError, match="^tts_commitment_mismatch$"):
+        _ = [chunk async for chunk in case.adapter.synthesize(substituted)]
 
     assert case.sent_body == {}
     assert case.gateway.finalized is False

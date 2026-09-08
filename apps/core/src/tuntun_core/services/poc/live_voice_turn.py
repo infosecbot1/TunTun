@@ -17,13 +17,19 @@ from tuntun_contracts.poc.framing import (
     TRANSPORT_AUDIO_FORMAT,
 )
 from tuntun_contracts.ports import AudioConverterPort, LanguageModelPort, SpeechToTextPort
-from tuntun_contracts.provider import ProviderResponse, RouteAuthorization, SanitizedProviderRequest
+from tuntun_contracts.provider import (
+    ProviderResponse,
+    RouteAuthorization,
+    RouteConsumption,
+    SanitizedProviderRequest,
+)
 from tuntun_contracts.speech import (
     AudioFormat,
     AuthorizedTranscriptionRequest,
     SpeechChunk,
     TranscriptResult,
 )
+from tuntun_core.services.providers.attempts import AttemptRunner, RetryPolicy
 from tuntun_core.services.providers.output_pipeline import (
     OutputContext,
     OutputPipeline,
@@ -36,7 +42,12 @@ from .deadlines import (
     _detach_exception,
     masks_cleanup_incomplete,
 )
-from .ports import CapturedTurn, MonotonicClock, VoiceAttemptAuthorizerPort
+from .live_attempts import (
+    LiveReasoningAttempt,
+    LiveTranscriptionAttempt,
+    LiveVoiceAttemptFactory,
+)
+from .ports import CapturedTurn, MonotonicClock
 from .voice_turn import (
     _cancellation_pending,
     _claim_owner_cancellation,
@@ -118,6 +129,19 @@ def _context_binds_route(context: OutputContext, route: object) -> bool:
     )
 
 
+def _context_binds_attempt(
+    context: OutputContext,
+    attempt: LiveTranscriptionAttempt | LiveReasoningAttempt,
+) -> bool:
+    template = attempt.template
+    return (
+        context.household_id == template.household_id
+        and context.subject_id == template.subject_id
+        and context.session_id == template.session_id
+        and context.turn_id == template.turn_id
+    )
+
+
 class LiveCloudVoiceTurnPipeline:
     """Run STT/SOL through live-cloud adapters and delegate speech output to OutputPipeline."""
 
@@ -126,7 +150,8 @@ class LiveCloudVoiceTurnPipeline:
         *,
         stt: SpeechToTextPort,
         llm: LanguageModelPort,
-        authorizer: VoiceAttemptAuthorizerPort,
+        attempt_factory: LiveVoiceAttemptFactory,
+        attempt_runner: AttemptRunner,
         output_pipeline: OutputPipeline,
         output_context: OutputContext,
         converter: AudioConverterPort,
@@ -136,7 +161,8 @@ class LiveCloudVoiceTurnPipeline:
         if (
             not isinstance(stt, SpeechToTextPort)
             or not isinstance(llm, LanguageModelPort)
-            or not isinstance(authorizer, VoiceAttemptAuthorizerPort)
+            or not isinstance(attempt_factory, LiveVoiceAttemptFactory)
+            or type(attempt_runner) is not AttemptRunner
             or type(output_pipeline) is not OutputPipeline
             or type(output_context) is not OutputContext
             or not isinstance(converter, AudioConverterPort)
@@ -146,7 +172,8 @@ class LiveCloudVoiceTurnPipeline:
             raise ValueError("invalid-live-cloud-voice-turn-pipeline")
         self._stt = stt
         self._llm = llm
-        self._authorizer = authorizer
+        self._attempt_factory = attempt_factory
+        self._attempt_runner = attempt_runner
         self._output_pipeline = output_pipeline
         self._output_context = output_context
         self._converter = converter
@@ -187,11 +214,14 @@ class LiveCloudVoiceTurnPipeline:
         abandoned = False
         view: memoryview | None = None
         transcription_candidate: object | None = None
+        transcription_attempt: LiveTranscriptionAttempt | None = None
+        transcription_outcome: tuple[AuthorizedTranscriptionRequest, object] | None = None
         transcription_request: AuthorizedTranscriptionRequest | None = None
-        stt_audio: AsyncIterator[bytes] | None = None
         transcript_candidate: object | None = None
         transcript: TranscriptResult | None = None
         reasoning_candidate: object | None = None
+        reasoning_attempt: LiveReasoningAttempt | None = None
+        reasoning_outcome: tuple[SanitizedProviderRequest, object] | None = None
         reasoning_request: SanitizedProviderRequest | None = None
         response_candidate: object | None = None
         response: ProviderResponse | None = None
@@ -213,7 +243,7 @@ class LiveCloudVoiceTurnPipeline:
             view = memoryview(input_pcm).toreadonly()
             try:
                 transcription_candidate = await self._deadlines.run(
-                    self._authorizer.authorize_transcription(
+                    self._attempt_factory.transcription(
                         turn_id=turn_id,
                         audio_format=TRANSPORT_AUDIO_FORMAT,
                         pcm=view,
@@ -226,40 +256,69 @@ class LiveCloudVoiceTurnPipeline:
             finally:
                 view.release()
                 view = None
-            transcription_request = _strict_contract(
-                transcription_candidate,
-                AuthorizedTranscriptionRequest,
-            )
-            if transcription_request is None or not self._valid_transcription_request(
-                transcription_request,
-                turn_id=turn_id,
-                audio_bytes=len(input_pcm),
-                duration_ms=duration_ms,
+            if type(transcription_candidate) is not LiveTranscriptionAttempt:
+                raise LiveCloudVoiceTurnError
+            transcription_attempt = transcription_candidate
+            if (
+                not _context_binds_attempt(self._output_context, transcription_attempt)
+                or transcription_attempt.turn_id != turn_id
+                or transcription_attempt.audio_format != TRANSPORT_AUDIO_FORMAT
+                or transcription_attempt.audio_bytes != len(input_pcm)
+                or transcription_attempt.duration_ms != duration_ms
+                or transcription_attempt.language_hints != _LANGUAGE_HINTS
             ):
                 raise LiveCloudVoiceTurnError
 
-            stt_audio = _one_chunk(input_pcm)
-            stt_cancelled = False
-            try:
-                transcript_candidate = await self._deadlines.run(
-                    self._stt.transcribe(
-                        transcription_request,
-                        stt_audio,
+            async def invoke_transcription(
+                route: RouteAuthorization,
+                consumption: RouteConsumption,
+            ) -> tuple[AuthorizedTranscriptionRequest, object]:
+                del consumption
+                owned_attempt = transcription_attempt
+                if owned_attempt is None:
+                    raise LiveCloudVoiceTurnError
+                request = owned_attempt.bind(route)
+                if not self._valid_transcription_request(
+                    request,
+                    turn_id=turn_id,
+                    audio_bytes=len(input_pcm),
+                    duration_ms=duration_ms,
+                ):
+                    raise LiveCloudVoiceTurnError
+                audio = _one_chunk(input_pcm)
+                cancelled = False
+                try:
+                    candidate = await self._stt.transcribe(request, audio)
+                    _raise_if_cancelling()
+                    return request, candidate
+                except asyncio.CancelledError:
+                    cancelled = True
+                    raise
+                finally:
+                    await _close_all(
+                        audio,
+                        deadlines=self._deadlines,
+                        protected_tasks=(public_owner,) if public_owner is not None else (),
+                        preserve_cancellation=cancelled,
+                    )
+
+            transcription_outcome = await self._deadlines.run(
+                self._attempt_runner.run(
+                    transcription_attempt.template,
+                    RetryPolicy(max_attempts=1, base_delay_ms=0),
+                    invoke_transcription,
+                    prepare_authorization=(
+                        None
+                        if transcription_attempt.authorization_preparer is None
+                        else transcription_attempt.authorization_preparer.prepare
                     ),
-                    deadline=stt_deadline,
-                )
-                _raise_if_cancelling()
-            except asyncio.CancelledError:
-                stt_cancelled = True
-                raise
-            finally:
-                await _close_all(
-                    stt_audio,
-                    deadlines=self._deadlines,
-                    protected_tasks=(public_owner,) if public_owner is not None else (),
-                    preserve_cancellation=stt_cancelled,
-                )
-                stt_audio = None
+                ),
+                deadline=stt_deadline,
+            )
+            _raise_if_cancelling()
+            if transcription_outcome is None:
+                raise LiveCloudVoiceTurnError
+            transcription_request, transcript_candidate = transcription_outcome
             _wipe(input_pcm)
             transcript = _strict_contract(transcript_candidate, TranscriptResult)
             if transcript is None or not self._valid_transcript(
@@ -275,30 +334,57 @@ class LiveCloudVoiceTurnPipeline:
                 provider_deadline,
             )
             reasoning_candidate = await self._deadlines.run(
-                self._authorizer.authorize_reasoning(
+                self._attempt_factory.reasoning(
                     turn_id=turn_id,
                     transcript=transcript,
                 ),
                 deadline=reasoning_deadline,
             )
             _raise_if_cancelling()
-            reasoning_request = _strict_contract(
-                reasoning_candidate,
-                SanitizedProviderRequest,
-            )
-            if reasoning_request is None or not self._valid_reasoning_request(
-                reasoning_request,
-                turn_id=turn_id,
+            if type(reasoning_candidate) is not LiveReasoningAttempt:
+                raise LiveCloudVoiceTurnError
+            reasoning_attempt = reasoning_candidate
+            if (
+                reasoning_attempt.draft.turn_id != turn_id
+                or not _context_binds_attempt(self._output_context, reasoning_attempt)
             ):
                 raise LiveCloudVoiceTurnError
-            if not _context_binds_route(self._output_context, reasoning_request.route):
-                raise LiveCloudVoiceTurnError
 
-            response_candidate = await self._deadlines.run(
-                self._llm.complete(reasoning_request),
+            async def invoke_reasoning(
+                route: RouteAuthorization,
+                consumption: RouteConsumption,
+            ) -> tuple[SanitizedProviderRequest, object]:
+                del consumption
+                owned_attempt = reasoning_attempt
+                if owned_attempt is None:
+                    raise LiveCloudVoiceTurnError
+                request = owned_attempt.bind(route)
+                if (
+                    not self._valid_reasoning_request(request, turn_id=turn_id)
+                    or not _context_binds_route(self._output_context, request.route)
+                ):
+                    raise LiveCloudVoiceTurnError
+                candidate = await self._llm.complete(request)
+                _raise_if_cancelling()
+                return request, candidate
+
+            reasoning_outcome = await self._deadlines.run(
+                self._attempt_runner.run(
+                    reasoning_attempt.template,
+                    RetryPolicy(max_attempts=2, base_delay_ms=1),
+                    invoke_reasoning,
+                    prepare_authorization=(
+                        None
+                        if reasoning_attempt.authorization_preparer is None
+                        else reasoning_attempt.authorization_preparer.prepare
+                    ),
+                ),
                 deadline=reasoning_deadline,
             )
             _raise_if_cancelling()
+            if reasoning_outcome is None:
+                raise LiveCloudVoiceTurnError
+            reasoning_request, response_candidate = reasoning_outcome
             response = _strict_contract(response_candidate, ProviderResponse)
             if response is None or response.request_id != reasoning_request.request_id:
                 raise LiveCloudVoiceTurnError
@@ -403,11 +489,14 @@ class LiveCloudVoiceTurnPipeline:
             _wipe(converted_pcm)
             view = None
             transcription_candidate = None
+            transcription_attempt = None
+            transcription_outcome = None
             transcription_request = None
-            stt_audio = None
             transcript_candidate = None
             transcript = None
             reasoning_candidate = None
+            reasoning_attempt = None
+            reasoning_outcome = None
             reasoning_request = None
             response_candidate = None
             response = None
@@ -467,11 +556,14 @@ class LiveCloudVoiceTurnPipeline:
             response_text.clear()
             view = None
             transcription_candidate = None
+            transcription_attempt = None
+            transcription_outcome = None
             transcription_request = None
-            stt_audio = None
             transcript_candidate = None
             transcript = None
             reasoning_candidate = None
+            reasoning_attempt = None
+            reasoning_outcome = None
             reasoning_request = None
             response_candidate = None
             response = None

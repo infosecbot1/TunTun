@@ -3,21 +3,19 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Iterable
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from typing import Any, NoReturn, cast
+from typing import Any, Literal, NoReturn, cast
 from uuid import UUID, uuid4
 
 import pytest
 from tuntun_contracts.base import Commitment, Sensitivity
-from tuntun_contracts.budget import TtsUsageUnits
+from tuntun_contracts.budget import LlmUsageUnits, SttUsageUnits, TtsUsageUnits
 from tuntun_contracts.poc.framing import MAX_TRANSPORT_PCM_FRAME_BYTES, TRANSPORT_AUDIO_FORMAT
 from tuntun_contracts.provider import (
-    ProviderName,
     ProviderResponse,
     ProviderResponseReceipt,
     RouteAuthorization,
-    SanitizedProviderMessage,
     SanitizedProviderRequest,
 )
 from tuntun_contracts.speech import (
@@ -29,15 +27,31 @@ from tuntun_contracts.speech import (
 )
 from tuntun_core.services.poc import deadlines as deadline_module
 from tuntun_core.services.poc.deadlines import DeadlineCleanupIncomplete
+from tuntun_core.services.poc.live_attempts import (
+    LiveReasoningAttempt,
+    LiveTranscriptionAttempt,
+)
 from tuntun_core.services.poc.live_voice_turn import (
     LiveCloudVoiceTurnError,
     LiveCloudVoiceTurnPipeline,
 )
 from tuntun_core.services.poc.ports import CapturedTurn
-from tuntun_core.services.providers.attempts import AttemptRunner, AttemptTemplate
-from tuntun_core.services.providers.output_pipeline import OutputContext, OutputPipeline
+from tuntun_core.services.providers.attempts import (
+    AttemptRunner,
+    AttemptTemplate,
+    TransientProviderError,
+)
+from tuntun_core.services.providers.consent_guard import ConsentEvidence
+from tuntun_core.services.providers.fallback import ReasoningRequestDraft
+from tuntun_core.services.providers.output_pipeline import (
+    OutputContext,
+    OutputPipeline,
+    SanitizedTtsSegment,
+    TtsSegmentAttempt,
+)
 from tuntun_core.services.providers.output_validator import AssistantTurn
 from tuntun_core.services.providers.response_receipts import VerifiedProviderResponseReceipt
+from tuntun_core.services.providers.tts_wire import build_openai_tts_wire_request
 from tuntun_testing.fake_clock import FakeClock  # type: ignore[import-untyped]
 from tuntun_testing.fake_providers import (  # type: ignore[import-untyped]
     RecordingBudget,
@@ -142,17 +156,39 @@ class _Captures:
     tts_texts: list[str] = field(default_factory=list)
 
 
-class _VoiceAuthorizer:
-    async def authorize_transcription(
+class _AttemptFactory:
+    async def transcription(
         self,
         *,
         turn_id: UUID,
         audio_format: AudioFormat,
         pcm: memoryview,
         duration_ms: int,
-        language_hints: tuple[str, ...],
-    ) -> AuthorizedTranscriptionRequest:
-        return AuthorizedTranscriptionRequest(
+        language_hints: tuple[Literal["en", "hi"], ...],
+    ) -> LiveTranscriptionAttempt:
+        template = AttemptTemplate(
+            request_id=STT_REQUEST_ID,
+            purpose="cloud_stt",
+            household_id=HOUSEHOLD_ID,
+            subject_id=None,
+            session_id=SESSION_ID,
+            turn_id=turn_id,
+            provider="openai",
+            model="gpt-transcribe",
+            request_commitment=COMMITMENT,
+            max_input_bytes=len(pcm),
+            max_input_units=duration_ms,
+            input_bytes=len(pcm),
+            input_units=duration_ms,
+            privacy_receipt_id=PRIVACY_RECEIPT_ID,
+            consent_receipt_ids=(CONSENT_RECEIPT_ID,),
+            maximum_sensitivity=Sensitivity.PERSONAL,
+            month_key="2026-09",
+            category="stt",
+            usage_ceiling=SttUsageUnits(category="stt", audio_millis=duration_ms),
+        )
+        return LiveTranscriptionAttempt(
+            template=template,
             request_id=STT_REQUEST_ID,
             turn_id=turn_id,
             audio_format=audio_format,
@@ -160,35 +196,59 @@ class _VoiceAuthorizer:
             audio_bytes=len(pcm),
             duration_ms=duration_ms,
             language_hints=language_hints,  # type: ignore[arg-type]
-            route=_route(request_id=STT_REQUEST_ID, purpose="cloud_stt", model="gpt-transcribe"),
         )
 
-    async def authorize_reasoning(
+    async def reasoning(
         self,
         *,
         turn_id: UUID,
         transcript: TranscriptResult,
-    ) -> SanitizedProviderRequest:
-        return SanitizedProviderRequest(
+    ) -> LiveReasoningAttempt:
+        draft = ReasoningRequestDraft(
             request_id=LLM_REQUEST_ID,
-            provider=ProviderName.OPENAI,
-            model="gpt-5.6-sol",
-            messages=(SanitizedProviderMessage(role="user", content=transcript.text),),
+            household_id=HOUSEHOLD_ID,
+            subject_id=None,
+            session_id=SESSION_ID,
+            turn_id=turn_id,
+            messages=(("user", transcript.text),),
             allowed_tools=(),
             max_output_tokens=512,
             store=False,
-            redaction_receipt_id=uuid4(),
-            route=_route(request_id=LLM_REQUEST_ID, purpose="cloud_reasoning", model="gpt-5.6-sol"),
+            redaction_receipt_id=PRIVACY_RECEIPT_ID,
+            consent_receipt_ids=(CONSENT_RECEIPT_ID,),
+            maximum_sensitivity=Sensitivity.HOUSEHOLD,
+            month_key="2026-09",
+            max_input_bytes=32_000,
+            max_input_units=8_000,
             timeout_ms=45_000,
         )
-
-    async def authorize_synthesis(
-        self,
-        *,
-        turn_id: UUID,
-        response: ProviderResponse,
-    ) -> AuthorizedSynthesisRequest:
-        raise AssertionError("live cloud must authorize synthesis through OutputPipeline")
+        template = AttemptTemplate(
+            request_id=LLM_REQUEST_ID,
+            purpose="cloud_reasoning",
+            household_id=HOUSEHOLD_ID,
+            subject_id=None,
+            session_id=SESSION_ID,
+            turn_id=turn_id,
+            provider="openai",
+            model="gpt-5.6-sol",
+            request_commitment=COMMITMENT,
+            max_input_bytes=32_000,
+            max_input_units=8_000,
+            input_bytes=len(transcript.text.encode("utf-8")),
+            input_units=len(transcript.text),
+            privacy_receipt_id=PRIVACY_RECEIPT_ID,
+            consent_receipt_ids=(CONSENT_RECEIPT_ID,),
+            maximum_sensitivity=Sensitivity.HOUSEHOLD,
+            month_key="2026-09",
+            category="llm",
+            usage_ceiling=LlmUsageUnits(
+                category="llm",
+                input_tokens=8_000,
+                output_tokens=512,
+            ),
+            sanitized_input_commitment=COMMITMENT,
+        )
+        return LiveReasoningAttempt(template=template, draft=draft)
 
 
 class _Stt:
@@ -235,14 +295,61 @@ class _Sol:
         )
 
 
+class _RetryOnceSol(_Sol):
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls = 0
+
+    async def complete(self, request: SanitizedProviderRequest) -> ProviderResponse:
+        self.calls += 1
+        if self.calls == 1:
+            raise TransientProviderError(503, "never_sent", "test_reasoning_never_sent")
+        return await super().complete(request)
+
+
+class _SentFailureSol(_Sol):
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls = 0
+
+    async def complete(self, request: SanitizedProviderRequest) -> ProviderResponse:
+        del request
+        self.calls += 1
+        raise TransientProviderError(503, "sent", "test_reasoning_sent")
+
+
+class _BlockingStt(_Stt):
+    def __init__(self) -> None:
+        super().__init__()
+        self.entered = asyncio.Event()
+
+    async def transcribe(
+        self,
+        request: AuthorizedTranscriptionRequest,
+        audio: AsyncIterator[bytes],
+    ) -> TranscriptResult:
+        async for _chunk in audio:
+            pass
+        self.entered.set()
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+
 class _Dlp:
     def __init__(self, captures: _Captures) -> None:
         self._captures = captures
 
-    async def sanitize_output(self, text: str, turn_id: UUID) -> tuple[str, UUID]:
+    async def sanitize_output(self, text: str, turn_id: UUID) -> SanitizedTtsSegment:
         assert turn_id == TURN_ID
         self._captures.dlp_inputs.append(text)
-        return text, uuid4()
+        return SanitizedTtsSegment(
+            text=text,
+            redaction_receipt_id=uuid4(),
+            output_commitment=COMMITMENT,
+            removed_categories=(),
+            policy_version="test-redaction-v1",
+            maximum_sensitivity=Sensitivity.HOUSEHOLD,
+        )
 
 
 class _Consent:
@@ -256,12 +363,22 @@ class _Consent:
         session_id: UUID,
         purposes: tuple[str, ...],
         now: datetime,
-    ) -> None:
+    ) -> tuple[ConsentEvidence, ...]:
         assert household_id == HOUSEHOLD_ID
         assert subject_id is None
         assert session_id == SESSION_ID
         assert now == datetime(2026, 9, 4, tzinfo=UTC)
         self._captures.consent_purposes.append(purposes)
+        return (
+            ConsentEvidence(
+                receipt_id=CONSENT_RECEIPT_ID,
+                household_id=household_id,
+                subject_id=subject_id,
+                session_id=session_id,
+                purpose="cloud_tts",
+                expires_at=None,
+            ),
+        )
 
 
 class _Segmenter:
@@ -283,18 +400,24 @@ class _TemplateFactory:
     def tts_segment(
         self,
         context: OutputContext,
-        text: str,
+        redaction: SanitizedTtsSegment,
         index: int,
         count: int,
-        dlp_receipt_id: UUID,
-    ) -> tuple[AttemptTemplate, AuthorizedSynthesisRequest]:
+        consent_receipt_ids: tuple[UUID, ...],
+        language: Literal["en", "hi", "hinglish"],
+    ) -> TtsSegmentAttempt:
         assert context.household_id == HOUSEHOLD_ID
         assert context.subject_id is None
         assert context.session_id == SESSION_ID
         assert context.turn_id == TURN_ID
+        text = redaction.text
+        dlp_receipt_id = redaction.redaction_receipt_id
         assert dlp_receipt_id
+        assert consent_receipt_ids == (CONSENT_RECEIPT_ID,)
+        assert language == "hinglish"
         self._captures.tts_texts.append(text)
         request_id = uuid4()
+        _, provider_body = build_openai_tts_wire_request(text=text, model="tts-1")
         template = AttemptTemplate(
             request_id=request_id,
             purpose="cloud_tts",
@@ -305,30 +428,26 @@ class _TemplateFactory:
             provider="openai",
             model="tts-1",
             request_commitment=COMMITMENT,
-            max_input_bytes=4_096,
+            max_input_bytes=len(provider_body),
             max_input_units=len(text),
-            input_bytes=len(text.encode("utf-8")),
+            input_bytes=len(provider_body),
             input_units=len(text),
             privacy_receipt_id=PRIVACY_RECEIPT_ID,
-            consent_receipt_ids=(CONSENT_RECEIPT_ID,),
+            consent_receipt_ids=consent_receipt_ids,
             maximum_sensitivity=Sensitivity.HOUSEHOLD,
             month_key="2026-09",
             category="tts",
             usage_ceiling=TtsUsageUnits(category="tts", characters=len(text)),
         )
-        route = _route(request_id=request_id, purpose="cloud_tts", model="tts-1")
-        request = AuthorizedSynthesisRequest(
-            request_id=request_id,
-            turn_id=context.turn_id,
+        return TtsSegmentAttempt(
+            template=template,
             text=text,
             text_commitment=COMMITMENT,
             segment_index=index,
             segment_count=count,
-            language="hinglish",
+            language=language,
             dlp_receipt_id=dlp_receipt_id,
-            route=route,
         )
-        return template, request
 
 
 class _Tts:
@@ -545,7 +664,7 @@ def _output_pipeline(
     tts_items: Iterable[object] | None = None,
     tts_override: object | None = None,
     proposal_handler: object | None = None,
-) -> tuple[OutputPipeline, RecordingBudget]:
+) -> tuple[OutputPipeline, RecordingBudget, AttemptRunner, RecordingTurnAttempts]:
     provider_clock = FakeClock(datetime(2026, 9, 4, tzinfo=UTC))
     budget = RecordingBudget(provider_clock)
     attempts = RecordingTurnAttempts(budget)
@@ -565,6 +684,8 @@ def _output_pipeline(
             proposal_handler=cast(Any, proposal_handler),
         ),
         budget,
+        runner,
+        attempts,
     )
 
 
@@ -629,8 +750,13 @@ def _pipeline_case(
     tts_items: Iterable[object] | None = None,
     tts_override: object | None = None,
     proposal_handler: object | None = None,
-) -> tuple[LiveCloudVoiceTurnPipeline, RecordingBudget, _Converter]:
-    output_pipeline, budget = _output_pipeline(
+) -> tuple[
+    LiveCloudVoiceTurnPipeline,
+    RecordingBudget,
+    RecordingTurnAttempts,
+    _Converter,
+]:
+    output_pipeline, budget, runner, attempts = _output_pipeline(
         captures,
         segmenter=segmenter,
         tts_items=tts_items,
@@ -642,7 +768,8 @@ def _pipeline_case(
         LiveCloudVoiceTurnPipeline(
             stt=stt or _Stt(),
             llm=sol or _Sol(),
-            authorizer=_VoiceAuthorizer(),
+            attempt_factory=_AttemptFactory(),
+            attempt_runner=runner,
             output_pipeline=output_pipeline,
             output_context=output_context
             or OutputContext(
@@ -656,6 +783,7 @@ def _pipeline_case(
             clock=cast(_MonotonicClock, clock or _MonotonicClock()),
         ),
         budget,
+        attempts,
         selected_converter,
     )
 
@@ -664,10 +792,74 @@ async def _collect(stream: AsyncIterator[SpeechChunk]) -> tuple[SpeechChunk, ...
     return tuple([chunk async for chunk in stream])
 
 
+def _assert_attempts_terminal(
+    budget: RecordingBudget,
+    attempts: RecordingTurnAttempts,
+    expected: int,
+) -> None:
+    assert len(budget.reservation_ids) == expected
+    assert len(budget.terminal_pairs) == expected
+    assert len(attempts.tracked) == expected
+    assert attempts.completed == attempts.tracked
+    assert attempts.all_completions_after_budget_commit(budget)
+
+
+@pytest.mark.asyncio
+async def test_live_transcription_attempt_rejects_usage_ceiling_mismatch() -> None:
+    captured = _captured_turn()
+    pcm = captured.claim_pcm()
+    view = memoryview(pcm).toreadonly()
+    try:
+        attempt = await _AttemptFactory().transcription(
+            turn_id=TURN_ID,
+            audio_format=TRANSPORT_AUDIO_FORMAT,
+            pcm=view,
+            duration_ms=captured.duration_ms,
+            language_hints=("en", "hi"),
+        )
+    finally:
+        view.release()
+        captured.clear()
+        pcm[:] = b"\x00" * len(pcm)
+        pcm.clear()
+
+    mismatched = SttUsageUnits(
+        category="stt",
+        audio_millis=attempt.duration_ms + 1,
+    )
+    with pytest.raises(ValueError, match="^live_transcription_attempt_invalid$"):
+        replace(
+            attempt,
+            template=replace(attempt.template, usage_ceiling=mismatched),
+        )
+
+
+@pytest.mark.asyncio
+async def test_live_reasoning_attempt_rejects_usage_ceiling_mismatch() -> None:
+    transcript = TranscriptResult(
+        request_id=STT_REQUEST_ID,
+        text="bolo status",
+        language="hinglish",
+        duration_ms=1,
+    )
+    attempt = await _AttemptFactory().reasoning(turn_id=TURN_ID, transcript=transcript)
+    mismatched = LlmUsageUnits(
+        category="llm",
+        input_tokens=attempt.draft.max_input_units,
+        output_tokens=attempt.draft.max_output_tokens - 1,
+    )
+
+    with pytest.raises(ValueError, match="^live_reasoning_attempt_invalid$"):
+        replace(
+            attempt,
+            template=replace(attempt.template, usage_ceiling=mismatched),
+        )
+
+
 @pytest.mark.asyncio
 async def test_live_cloud_pipeline_speaks_answer_text_from_assistant_turn_json() -> None:
     captures = _Captures()
-    pipeline, budget, converter = _pipeline_case(captures=captures)
+    pipeline, budget, attempts, converter = _pipeline_case(captures=captures)
 
     chunks = await _collect(pipeline.run(_captured_turn()))
 
@@ -678,7 +870,7 @@ async def test_live_cloud_pipeline_speaks_answer_text_from_assistant_turn_json()
     assert captures.dlp_inputs == ["Speak this only"]
     assert captures.consent_purposes == [("cloud_tts",)]
     assert captures.tts_texts == ["Speak this only"]
-    assert len(budget.reservation_ids) == 1
+    _assert_attempts_terminal(budget, attempts, 3)
     assert converter.calls == 1
     assert converter.source == TTS_SOURCE_FORMAT
     assert converter.target == TRANSPORT_AUDIO_FORMAT
@@ -686,11 +878,65 @@ async def test_live_cloud_pipeline_speaks_answer_text_from_assistant_turn_json()
 
 
 @pytest.mark.asyncio
+async def test_live_cloud_pipeline_retries_only_proven_unsent_reasoning_attempt() -> None:
+    captures = _Captures()
+    sol = _RetryOnceSol()
+    pipeline, budget, attempts, _converter = _pipeline_case(captures=captures, sol=sol)
+
+    chunks = await _collect(pipeline.run(_captured_turn()))
+
+    assert chunks[-1].final is True
+    assert sol.calls == 2
+    _assert_attempts_terminal(budget, attempts, 4)
+    assert len(budget.released_pairs) == 1
+
+
+@pytest.mark.asyncio
+async def test_live_cloud_pipeline_does_not_retry_sent_reasoning_failure() -> None:
+    captures = _Captures()
+    sol = _SentFailureSol()
+    pipeline, budget, attempts, converter = _pipeline_case(captures=captures, sol=sol)
+
+    with pytest.raises(LiveCloudVoiceTurnError, match="^live-cloud-voice-turn-rejected$"):
+        await _collect(pipeline.run(_captured_turn()))
+
+    assert sol.calls == 1
+    _assert_attempts_terminal(budget, attempts, 2)
+    assert budget.released_pairs == set()
+    assert captures.tts_texts == []
+    assert converter.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_live_cloud_pipeline_cancellation_terminalizes_reserved_stt_attempt() -> None:
+    captures = _Captures()
+    stt = _BlockingStt()
+    owned_pcm = bytearray(b"\x01\x00\x02\x00")
+    captured = CapturedTurn.take_ownership(
+        turn_id=TURN_ID,
+        audio_format=TRANSPORT_AUDIO_FORMAT,
+        pcm=owned_pcm,
+    )
+    pipeline, budget, attempts, converter = _pipeline_case(captures=captures, stt=stt)
+    run = asyncio.create_task(_collect(pipeline.run(captured)))
+
+    await stt.entered.wait()
+    run.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await run
+
+    _assert_attempts_terminal(budget, attempts, 1)
+    assert len(budget.released_pairs) == 1
+    assert owned_pcm == bytearray()
+    assert converter.calls == 0
+
+
+@pytest.mark.asyncio
 async def test_live_cloud_pipeline_rejects_response_request_mismatch_before_output_effects() -> (
     None
 ):
     captures = _Captures()
-    pipeline, budget, _converter = _pipeline_case(
+    pipeline, budget, attempts, _converter = _pipeline_case(
         captures=captures,
         sol=_Sol(_assistant_response(request_id=uuid4())),
     )
@@ -702,13 +948,13 @@ async def test_live_cloud_pipeline_rejects_response_request_mismatch_before_outp
     assert captures.dlp_inputs == []
     assert captures.consent_purposes == []
     assert captures.tts_texts == []
-    assert budget.reservation_ids == []
+    _assert_attempts_terminal(budget, attempts, 2)
 
 
 @pytest.mark.asyncio
 async def test_live_cloud_pipeline_rejects_language_mismatch_before_output_effects() -> None:
     captures = _Captures()
-    pipeline, budget, _converter = _pipeline_case(
+    pipeline, budget, attempts, _converter = _pipeline_case(
         captures=captures,
         stt=_Stt(language="hi"),
         sol=_Sol(_assistant_response(response_language="hinglish", answer_language="hinglish")),
@@ -721,7 +967,7 @@ async def test_live_cloud_pipeline_rejects_language_mismatch_before_output_effec
     assert captures.dlp_inputs == []
     assert captures.consent_purposes == []
     assert captures.tts_texts == []
-    assert budget.reservation_ids == []
+    _assert_attempts_terminal(budget, attempts, 2)
 
 
 @pytest.mark.asyncio
@@ -734,7 +980,7 @@ async def test_live_cloud_pipeline_requires_usage_receipt_before_output_effects(
         language=valid_response.language,
         provider_usage_receipt_id=None,
     )
-    pipeline, budget, _converter = _pipeline_case(
+    pipeline, budget, attempts, _converter = _pipeline_case(
         captures=captures,
         sol=_Sol(response_without_usage),
     )
@@ -746,13 +992,13 @@ async def test_live_cloud_pipeline_requires_usage_receipt_before_output_effects(
     assert captures.dlp_inputs == []
     assert captures.consent_purposes == []
     assert captures.tts_texts == []
-    assert budget.reservation_ids == []
+    _assert_attempts_terminal(budget, attempts, 2)
 
 
 @pytest.mark.asyncio
 async def test_live_cloud_pipeline_rejects_unhandled_proposals_before_output_effects() -> None:
     captures = _Captures()
-    pipeline, budget, converter = _pipeline_case(
+    pipeline, budget, attempts, converter = _pipeline_case(
         captures=captures,
         sol=_Sol(_assistant_response(with_proposals=True)),
     )
@@ -764,14 +1010,14 @@ async def test_live_cloud_pipeline_rejects_unhandled_proposals_before_output_eff
     assert captures.dlp_inputs == []
     assert captures.consent_purposes == []
     assert captures.tts_texts == []
-    assert budget.reservation_ids == []
+    _assert_attempts_terminal(budget, attempts, 2)
     assert converter.calls == 0
 
 
 @pytest.mark.asyncio
 async def test_live_cloud_pipeline_stages_proposals_then_speaks_answer() -> None:
     captures = _Captures()
-    pipeline, budget, converter = _pipeline_case(
+    pipeline, budget, attempts, converter = _pipeline_case(
         captures=captures,
         sol=_Sol(_assistant_response(with_proposals=True)),
         proposal_handler=_ProposalHandler(captures),
@@ -784,14 +1030,14 @@ async def test_live_cloud_pipeline_stages_proposals_then_speaks_answer() -> None
     assert captures.dlp_inputs == ["Speak this only"]
     assert captures.consent_purposes == [("cloud_tts",)]
     assert captures.tts_texts == ["Speak this only"]
-    assert len(budget.reservation_ids) == 1
+    _assert_attempts_terminal(budget, attempts, 3)
     assert converter.calls == 1
 
 
 @pytest.mark.asyncio
 async def test_live_cloud_pipeline_prevalidates_output_scope_before_receipt_effects() -> None:
     captures = _Captures()
-    pipeline, budget, _converter = _pipeline_case(
+    pipeline, budget, attempts, _converter = _pipeline_case(
         captures=captures,
         output_context=OutputContext(
             household_id=HOUSEHOLD_ID,
@@ -808,7 +1054,7 @@ async def test_live_cloud_pipeline_prevalidates_output_scope_before_receipt_effe
     assert captures.dlp_inputs == []
     assert captures.consent_purposes == []
     assert captures.tts_texts == []
-    assert budget.reservation_ids == []
+    _assert_attempts_terminal(budget, attempts, 0)
 
 
 @pytest.mark.asyncio
@@ -818,7 +1064,10 @@ async def test_live_cloud_pipeline_uses_deadline_guard_and_quarantine_for_stt_au
     monkeypatch.setattr(deadline_module, "_CANCEL_OBSERVE_SECONDS", 0.01, raising=False)
     captures = _Captures()
     clock = _DeadlineClock()
-    pipeline, _budget, _converter = _pipeline_case(captures=captures, clock=clock)
+    pipeline, _budget, _attempts, _converter = _pipeline_case(
+        captures=captures,
+        clock=clock,
+    )
     release = asyncio.Event()
     cancelled = asyncio.Event()
 
@@ -833,7 +1082,7 @@ async def test_live_cloud_pipeline_uses_deadline_guard_and_quarantine_for_stt_au
             raise
         raise AssertionError
 
-    pipeline._authorizer.authorize_transcription = (  # type: ignore[method-assign]  # noqa: SLF001
+    pipeline._attempt_factory.transcription = (  # type: ignore[method-assign]  # noqa: SLF001
         cancellation_suppressing_authorization
     )
     run = asyncio.create_task(_collect(pipeline.run(_captured_turn())))
@@ -862,7 +1111,10 @@ async def test_live_cloud_pipeline_uses_deadline_guard_and_quarantine_for_stt_au
 async def test_live_cloud_pipeline_rejects_malformed_source_before_converter_or_yield() -> None:
     captures = _Captures()
     malformed_source = (b"\x03",)
-    pipeline, _budget, converter = _pipeline_case(captures=captures, tts_items=malformed_source)
+    pipeline, _budget, _attempts, converter = _pipeline_case(
+        captures=captures,
+        tts_items=malformed_source,
+    )
     stream = cast(Any, pipeline.run(_captured_turn()))
 
     with pytest.raises(LiveCloudVoiceTurnError, match="^live-cloud-voice-turn-rejected$"):
@@ -877,7 +1129,7 @@ async def test_live_cloud_pipeline_buffers_complete_tts_before_first_playback_yi
     captures = _Captures()
     first = b"\x03\x00"
     malformed_later = SpeechChunk(request_id=uuid4(), sequence=1, pcm=b"\x04\x00", final=False)
-    pipeline, _budget, _converter = _pipeline_case(
+    pipeline, _budget, _attempts, _converter = _pipeline_case(
         captures=captures,
         tts_items=(first, malformed_later),
     )
@@ -889,7 +1141,7 @@ async def test_live_cloud_pipeline_buffers_complete_tts_before_first_playback_yi
 @pytest.mark.asyncio
 async def test_live_cloud_pipeline_flattens_segmented_tts_to_one_stable_playback_request() -> None:
     captures = _Captures()
-    pipeline, _budget, _converter = _pipeline_case(
+    pipeline, _budget, _attempts, _converter = _pipeline_case(
         captures=captures,
         segmenter=_Segmenter(("Speak this only", "Speak this only")),
     )
@@ -908,7 +1160,7 @@ async def test_live_cloud_pipeline_flattens_segmented_tts_to_one_stable_playback
 @pytest.mark.asyncio
 async def test_live_cloud_pipeline_drops_sensitive_refs_before_first_playback_yield() -> None:
     captures = _Captures()
-    pipeline, _budget, _converter = _pipeline_case(captures=captures)
+    pipeline, _budget, _attempts, _converter = _pipeline_case(captures=captures)
     captured = _captured_turn()
     stream = cast(Any, pipeline.run(captured))
 
@@ -953,7 +1205,10 @@ async def test_live_cloud_pipeline_error_traceback_retains_no_private_turn_refs(
             del request
             raise RuntimeError("private-llm-body")
 
-    pipeline, _budget, _converter = _pipeline_case(captures=captures, sol=PrivateFailureSol())
+    pipeline, _budget, _attempts, _converter = _pipeline_case(
+        captures=captures,
+        sol=PrivateFailureSol(),
+    )
 
     with pytest.raises(LiveCloudVoiceTurnError) as error:
         await _collect(pipeline.run(_captured_turn()))
@@ -998,13 +1253,14 @@ async def test_live_cloud_pipeline_retains_blocking_output_close_for_quarantine(
     monkeypatch.setattr(deadline_module, "_CANCEL_OBSERVE_SECONDS", 0.01, raising=False)
     captures = _Captures()
     clock = _DeadlineClock()
-    output_pipeline, budget = _output_pipeline(captures)
+    output_pipeline, budget, runner, _attempts = _output_pipeline(captures)
     blocked_stream = _BlockingCloseTtsStream()
     output_pipeline._tts = _BlockingCloseTts(blocked_stream, budget)  # noqa: SLF001
     pipeline = LiveCloudVoiceTurnPipeline(
         stt=_Stt(),
         llm=_Sol(),
-        authorizer=_VoiceAuthorizer(),
+        attempt_factory=_AttemptFactory(),
+        attempt_runner=runner,
         output_pipeline=output_pipeline,
         output_context=OutputContext(
             household_id=HOUSEHOLD_ID,

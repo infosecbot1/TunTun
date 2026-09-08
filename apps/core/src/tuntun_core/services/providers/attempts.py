@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from inspect import isawaitable
 from typing import Any, Literal, TypeVar, cast
@@ -110,6 +110,32 @@ class AttemptTemplate:
             raise ValueError("attempt_input_outside_route_bounds")
 
 
+@dataclass(frozen=True, slots=True)
+class AttemptAuthorizationContext:
+    """Reservation-bound inputs for durable route prerequisite preparation."""
+
+    template: AttemptTemplate
+    attempt_id: UUID
+    budget_reservation_id: UUID
+    reservation_expires_at: datetime
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.template) is not AttemptTemplate
+            or type(self.attempt_id) is not UUID
+            or self.attempt_id.int == 0
+            or type(self.budget_reservation_id) is not UUID
+            or self.budget_reservation_id.int == 0
+            or type(self.reservation_expires_at) is not datetime
+            or self.reservation_expires_at.tzinfo is None
+            or self.reservation_expires_at.utcoffset() is None
+        ):
+            raise ValueError("invalid_attempt_authorization_context")
+
+
+AuthorizationPreparer = Callable[[AttemptAuthorizationContext], Awaitable[UUID]]
+
+
 @dataclass(slots=True)
 class _AttemptState:
     route: RouteAuthorization
@@ -142,14 +168,23 @@ class AttemptRunner:
         template: AttemptTemplate,
         policy: RetryPolicy,
         invoke: Callable[[RouteAuthorization, RouteConsumption], Awaitable[ResultT]],
+        *,
+        prepare_authorization: AuthorizationPreparer | None = None,
     ) -> ResultT:
         if type(template) is not AttemptTemplate:
             raise TypeError("template must be an exact AttemptTemplate")
         if type(policy) is not RetryPolicy:
             raise TypeError("policy must be an exact RetryPolicy")
+        if prepare_authorization is not None and not callable(prepare_authorization):
+            raise TypeError("prepare_authorization must be callable")
         self._validate_policy(template, policy)
+        prepared_receipt_ids: set[UUID] = set()
         for attempt_index in range(policy.max_attempts):
-            state = await self._prepare_attempt(template)
+            state = await self._prepare_attempt(
+                template,
+                prepare_authorization=prepare_authorization,
+                prepared_receipt_ids=prepared_receipt_ids,
+            )
             try:
                 result = await invoke(state.route, state.consumption)
             except ProviderNotSentCancellation as error:
@@ -184,15 +219,24 @@ class AttemptRunner:
         template: AttemptTemplate,
         policy: RetryPolicy,
         invoke: Callable[[RouteAuthorization, RouteConsumption], AsyncIterator[SpeechChunk]],
+        *,
+        prepare_authorization: AuthorizationPreparer | None = None,
     ) -> AsyncIterator[SpeechChunk]:
         if type(template) is not AttemptTemplate:
             raise TypeError("template must be an exact AttemptTemplate")
         if type(policy) is not RetryPolicy:
             raise TypeError("policy must be an exact RetryPolicy")
+        if prepare_authorization is not None and not callable(prepare_authorization):
+            raise TypeError("prepare_authorization must be callable")
         self._validate_policy(template, policy)
         attempt_index = 0
+        prepared_receipt_ids: set[UUID] = set()
         while attempt_index < policy.max_attempts:
-            state = await self._prepare_attempt(template)
+            state = await self._prepare_attempt(
+                template,
+                prepare_authorization=prepare_authorization,
+                prepared_receipt_ids=prepared_receipt_ids,
+            )
             first_payload_sent = False
             expected_sequence = 0
             try:
@@ -284,7 +328,13 @@ class AttemptRunner:
             continue
         raise RuntimeError("retry policy exhausted")
 
-    async def _prepare_attempt(self, template: AttemptTemplate) -> _AttemptState:
+    async def _prepare_attempt(
+        self,
+        template: AttemptTemplate,
+        *,
+        prepare_authorization: AuthorizationPreparer | None,
+        prepared_receipt_ids: set[UUID],
+    ) -> _AttemptState:
         if self._pre_reservation_authorizer is not None:
             await self._pre_reservation_authorizer(template)
         attempt_id = uuid4()
@@ -304,6 +354,7 @@ class AttemptRunner:
         if reservation.outcome not in {"allow", "allow_soft_warning"}:
             raise PermissionError(reservation.outcome)
         tracked = False
+        effective_template = template
         try:
             self._turn_attempts.track_reservation(
                 template.turn_id,
@@ -311,25 +362,45 @@ class AttemptRunner:
                 attempt_id,
             )
             tracked = True
+            if prepare_authorization is not None:
+                privacy_receipt_id = await prepare_authorization(
+                    AttemptAuthorizationContext(
+                        template=template,
+                        attempt_id=attempt_id,
+                        budget_reservation_id=reservation.reservation_id,
+                        reservation_expires_at=reservation.expires_at,
+                    )
+                )
+                if (
+                    type(privacy_receipt_id) is not UUID
+                    or privacy_receipt_id.int == 0
+                    or privacy_receipt_id in prepared_receipt_ids
+                ):
+                    raise PermissionError("attempt_authorization_preparation_invalid")
+                prepared_receipt_ids.add(privacy_receipt_id)
+                effective_template = replace(
+                    template,
+                    privacy_receipt_id=privacy_receipt_id,
+                )
             authorization_request = RouteAuthorizationRequest(
-                request_id=template.request_id,
+                request_id=effective_template.request_id,
                 attempt_id=attempt_id,
-                purpose=template.purpose,
-                household_id=template.household_id,
-                subject_id=template.subject_id,
-                session_id=template.session_id,
-                turn_id=template.turn_id,
-                provider=template.provider,
-                model=template.model,
-                request_commitment=template.request_commitment,
-                max_input_bytes=template.max_input_bytes,
-                max_input_units=template.max_input_units,
-                privacy_receipt_id=template.privacy_receipt_id,
-                consent_receipt_ids=template.consent_receipt_ids,
+                purpose=effective_template.purpose,
+                household_id=effective_template.household_id,
+                subject_id=effective_template.subject_id,
+                session_id=effective_template.session_id,
+                turn_id=effective_template.turn_id,
+                provider=effective_template.provider,
+                model=effective_template.model,
+                request_commitment=effective_template.request_commitment,
+                max_input_bytes=effective_template.max_input_bytes,
+                max_input_units=effective_template.max_input_units,
+                privacy_receipt_id=effective_template.privacy_receipt_id,
+                consent_receipt_ids=effective_template.consent_receipt_ids,
                 budget_reservation_id=reservation.reservation_id,
-                maximum_sensitivity=template.maximum_sensitivity,
-                sanitized_input_commitment=template.sanitized_input_commitment,
-                qwen_fallback_claim_id=template.qwen_fallback_claim_id,
+                maximum_sensitivity=effective_template.maximum_sensitivity,
+                sanitized_input_commitment=effective_template.sanitized_input_commitment,
+                qwen_fallback_claim_id=effective_template.qwen_fallback_claim_id,
             )
             route = await self._authority.authorize(authorization_request)
             self._require_authorization_binding(
@@ -338,21 +409,21 @@ class AttemptRunner:
                 reservation_expires_at=reservation.expires_at,
             )
             consumption = RouteConsumption(
-                request_id=template.request_id,
+                request_id=effective_template.request_id,
                 attempt_id=attempt_id,
-                purpose=template.purpose,
-                household_id=template.household_id,
-                subject_id=template.subject_id,
-                session_id=template.session_id,
-                turn_id=template.turn_id,
-                provider=template.provider,
-                model=template.model,
-                request_commitment=template.request_commitment,
-                input_bytes=template.input_bytes,
-                input_units=template.input_units,
+                purpose=effective_template.purpose,
+                household_id=effective_template.household_id,
+                subject_id=effective_template.subject_id,
+                session_id=effective_template.session_id,
+                turn_id=effective_template.turn_id,
+                provider=effective_template.provider,
+                model=effective_template.model,
+                request_commitment=effective_template.request_commitment,
+                input_bytes=effective_template.input_bytes,
+                input_units=effective_template.input_units,
                 consumed_at=self._clock.now(),
-                sanitized_input_commitment=template.sanitized_input_commitment,
-                qwen_fallback_claim_id=template.qwen_fallback_claim_id,
+                sanitized_input_commitment=effective_template.sanitized_input_commitment,
+                qwen_fallback_claim_id=effective_template.qwen_fallback_claim_id,
             )
             verify_route_consumption(route, consumption, now=self._clock.now())
             return _AttemptState(
@@ -367,44 +438,44 @@ class AttemptRunner:
             fallback = _AttemptState(
                 route=RouteAuthorization(
                     authorization_id=uuid4(),
-                    request_id=template.request_id,
+                    request_id=effective_template.request_id,
                     attempt_id=attempt_id,
-                    purpose=template.purpose,
-                    household_id=template.household_id,
-                    subject_id=template.subject_id,
-                    session_id=template.session_id,
-                    turn_id=template.turn_id,
-                    provider=template.provider,
-                    model=template.model,
-                    request_commitment=template.request_commitment,
-                    max_input_bytes=template.max_input_bytes,
-                    max_input_units=template.max_input_units,
-                    privacy_receipt_id=template.privacy_receipt_id,
-                    consent_receipt_ids=template.consent_receipt_ids,
+                    purpose=effective_template.purpose,
+                    household_id=effective_template.household_id,
+                    subject_id=effective_template.subject_id,
+                    session_id=effective_template.session_id,
+                    turn_id=effective_template.turn_id,
+                    provider=effective_template.provider,
+                    model=effective_template.model,
+                    request_commitment=effective_template.request_commitment,
+                    max_input_bytes=effective_template.max_input_bytes,
+                    max_input_units=effective_template.max_input_units,
+                    privacy_receipt_id=effective_template.privacy_receipt_id,
+                    consent_receipt_ids=effective_template.consent_receipt_ids,
                     budget_reservation_id=reservation.reservation_id,
-                    maximum_sensitivity=template.maximum_sensitivity,
+                    maximum_sensitivity=effective_template.maximum_sensitivity,
                     expires_at=reservation.expires_at,
-                    sanitized_input_commitment=template.sanitized_input_commitment,
-                    qwen_fallback_claim_id=template.qwen_fallback_claim_id,
+                    sanitized_input_commitment=effective_template.sanitized_input_commitment,
+                    qwen_fallback_claim_id=effective_template.qwen_fallback_claim_id,
                 ),
                 consumption=RouteConsumption(
-                    request_id=template.request_id,
+                    request_id=effective_template.request_id,
                     attempt_id=attempt_id,
-                    purpose=template.purpose,
-                    household_id=template.household_id,
-                    subject_id=template.subject_id,
-                    session_id=template.session_id,
-                    turn_id=template.turn_id,
-                    provider=template.provider,
-                    model=template.model,
-                    request_commitment=template.request_commitment,
-                    input_bytes=template.input_bytes,
-                    input_units=template.input_units,
+                    purpose=effective_template.purpose,
+                    household_id=effective_template.household_id,
+                    subject_id=effective_template.subject_id,
+                    session_id=effective_template.session_id,
+                    turn_id=effective_template.turn_id,
+                    provider=effective_template.provider,
+                    model=effective_template.model,
+                    request_commitment=effective_template.request_commitment,
+                    input_bytes=effective_template.input_bytes,
+                    input_units=effective_template.input_units,
                     consumed_at=self._clock.now(),
-                    sanitized_input_commitment=template.sanitized_input_commitment,
-                    qwen_fallback_claim_id=template.qwen_fallback_claim_id,
+                    sanitized_input_commitment=effective_template.sanitized_input_commitment,
+                    qwen_fallback_claim_id=effective_template.qwen_fallback_claim_id,
                 ),
-                turn_id=template.turn_id,
+                turn_id=effective_template.turn_id,
                 reservation_id=reservation.reservation_id,
                 attempt_id=attempt_id,
                 tracked=tracked,

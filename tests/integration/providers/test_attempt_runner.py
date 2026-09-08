@@ -6,13 +6,14 @@ from collections.abc import AsyncGenerator, AsyncIterator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Literal, cast
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from tuntun_contracts.base import Commitment, Sensitivity
 from tuntun_contracts.budget import LlmUsageUnits, SttUsageUnits, TtsUsageUnits
 from tuntun_contracts.speech import SpeechChunk
 from tuntun_core.services.providers.attempts import (
+    AttemptAuthorizationContext,
     AttemptRunner,
     AttemptTemplate,
     RetryPolicy,
@@ -1122,4 +1123,263 @@ async def test_stream_close_or_cancel_shields_one_terminal_settlement(stop_mode:
         await asyncio.wait_for(stop_task, WAIT_SECONDS)
     assert len(budget.conservative_settlements) == 1
     assert len(budget.reservation_ids) == 1 and not budget.released_pairs
+    assert attempts.completed == attempts.tracked
+
+
+@pytest.mark.asyncio
+async def test_run_prepares_distinct_route_privacy_receipt_after_each_reservation() -> None:
+    clock = FakeClock(datetime(2026, 8, 27, tzinfo=UTC))
+    budget = RecordingBudget(clock)
+    attempts = RecordingTurnAttempts(budget)
+    authority = RecordingRouteAuthorizer(clock)
+    runner = AttemptRunner(authority, budget, attempts, clock)
+    contexts: list[AttemptAuthorizationContext] = []
+    receipt_ids: list[UUID] = []
+    calls = 0
+
+    async def prepare(context: AttemptAuthorizationContext) -> UUID:
+        assert type(context) is AttemptAuthorizationContext
+        assert context.budget_reservation_id == budget.reservation_ids[-1]
+        assert context.attempt_id not in {item.attempt_id for item in contexts}
+        contexts.append(context)
+        receipt_id = uuid4()
+        receipt_ids.append(receipt_id)
+        return receipt_id
+
+    async def invoke(route, _consumption) -> str:
+        nonlocal calls
+        assert contexts
+        assert route.attempt_id == contexts[-1].attempt_id
+        assert route.budget_reservation_id == contexts[-1].budget_reservation_id
+        assert route.privacy_receipt_id == receipt_ids[-1]
+        calls += 1
+        if calls == 1:
+            raise TransientProviderError(503, "never_sent", "connect_failed")
+        return "ok"
+
+    result = await runner.run(
+        _reasoning_template(),
+        RetryPolicy(max_attempts=2, base_delay_ms=0),
+        invoke,
+        prepare_authorization=prepare,
+    )
+
+    assert result == "ok"
+    assert calls == 2
+    assert len(contexts) == len(set(receipt_ids)) == 2
+    assert len(budget.released_pairs) == 1
+    assert attempts.completed == attempts.tracked
+
+
+@pytest.mark.asyncio
+async def test_authorization_preparation_failure_releases_before_route_authorization() -> None:
+    clock = FakeClock(datetime(2026, 8, 27, tzinfo=UTC))
+    budget = RecordingBudget(clock)
+    attempts = RecordingTurnAttempts(budget)
+    authority = RecordingRouteAuthorizer(clock)
+    runner = AttemptRunner(authority, budget, attempts, clock)
+
+    async def reject(_context: AttemptAuthorizationContext) -> UUID:
+        raise PermissionError("privacy_route_receipt_rejected")
+
+    async def unexpected_invoke(_route, _consumption) -> str:
+        raise AssertionError("provider invoke must remain unreachable")
+
+    with pytest.raises(PermissionError, match="^privacy_route_receipt_rejected$"):
+        await runner.run(
+            _reasoning_template(),
+            RetryPolicy(max_attempts=1, base_delay_ms=0),
+            unexpected_invoke,
+            prepare_authorization=reject,
+        )
+
+    assert authority.attempt_ids == []
+    assert budget.released_pairs == budget.terminal_pairs
+    assert len(budget.released_pairs) == 1
+    assert attempts.completed == attempts.tracked
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ("run", "stream"))
+@pytest.mark.parametrize("invalid_receipt", (UUID(int=0), cast(UUID, "not-a-uuid")))
+async def test_invalid_prepared_privacy_receipt_releases_before_route_authorization(
+    mode: Literal["run", "stream"],
+    invalid_receipt: UUID,
+) -> None:
+    clock = FakeClock(datetime(2026, 8, 27, tzinfo=UTC))
+    budget = RecordingBudget(clock)
+    attempts = RecordingTurnAttempts(budget)
+    authority = RecordingRouteAuthorizer(clock)
+    runner = AttemptRunner(authority, budget, attempts, clock)
+    invoked = False
+
+    async def prepare(_context: AttemptAuthorizationContext) -> UUID:
+        return invalid_receipt
+
+    async def invoke_run(_route, _consumption) -> str:
+        nonlocal invoked
+        invoked = True
+        return "unreachable"
+
+    def invoke_stream(_route, _consumption) -> AsyncIterator[SpeechChunk]:
+        nonlocal invoked
+        invoked = True
+
+        async def source() -> AsyncIterator[SpeechChunk]:
+            if False:
+                yield SpeechChunk(request_id=uuid4(), sequence=0, pcm=b"", final=True)
+
+        return source()
+
+    with pytest.raises(
+        PermissionError,
+        match="^attempt_authorization_preparation_invalid$",
+    ):
+        if mode == "run":
+            await runner.run(
+                _reasoning_template(),
+                RetryPolicy(max_attempts=1, base_delay_ms=0),
+                invoke_run,
+                prepare_authorization=prepare,
+            )
+        else:
+            await _collect_speech(
+                runner.stream(
+                    _tts_template(),
+                    RetryPolicy(max_attempts=1, base_delay_ms=0),
+                    invoke_stream,
+                    prepare_authorization=prepare,
+                )
+            )
+
+    assert invoked is False
+    assert authority.attempt_ids == []
+    assert budget.released_pairs == budget.terminal_pairs
+    assert attempts.completed == attempts.tracked
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ("run", "stream"))
+async def test_reused_prepared_privacy_receipt_releases_retry_before_authorization(
+    mode: Literal["run", "stream"],
+) -> None:
+    clock = FakeClock(datetime(2026, 8, 27, tzinfo=UTC))
+    budget = RecordingBudget(clock)
+    attempts = RecordingTurnAttempts(budget)
+    authority = RecordingRouteAuthorizer(clock)
+    runner = AttemptRunner(authority, budget, attempts, clock)
+    receipt_id = uuid4()
+    invoked = 0
+
+    async def prepare(_context: AttemptAuthorizationContext) -> UUID:
+        return receipt_id
+
+    async def invoke_run(_route, _consumption) -> str:
+        nonlocal invoked
+        invoked += 1
+        raise TransientProviderError(503, "never_sent", "connect_failed")
+
+    def invoke_stream(_route, _consumption) -> AsyncIterator[SpeechChunk]:
+        nonlocal invoked
+        invoked += 1
+
+        async def source() -> AsyncIterator[SpeechChunk]:
+            raise TransientProviderError(503, "never_sent", "connect_failed")
+            if False:
+                yield SpeechChunk(request_id=uuid4(), sequence=0, pcm=b"", final=True)
+
+        return source()
+
+    with pytest.raises(
+        PermissionError,
+        match="^attempt_authorization_preparation_invalid$",
+    ):
+        if mode == "run":
+            await runner.run(
+                _reasoning_template(),
+                RetryPolicy(max_attempts=2, base_delay_ms=0),
+                invoke_run,
+                prepare_authorization=prepare,
+            )
+        else:
+            await _collect_speech(
+                runner.stream(
+                    _tts_template(),
+                    RetryPolicy(max_attempts=2, base_delay_ms=0),
+                    invoke_stream,
+                    prepare_authorization=prepare,
+                )
+            )
+
+    assert invoked == 1
+    assert len(authority.attempt_ids) == 1
+    assert len(budget.reservation_ids) == 2
+    assert len(budget.released_pairs) == 2
+    assert budget.released_pairs == budget.terminal_pairs
+    assert attempts.completed == attempts.tracked
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ("run", "stream"))
+async def test_cancellation_during_authorization_preparation_terminalizes_reservation(
+    mode: Literal["run", "stream"],
+) -> None:
+    clock = FakeClock(datetime(2026, 8, 27, tzinfo=UTC))
+    budget = RecordingBudget(clock)
+    attempts = RecordingTurnAttempts(budget)
+    authority = RecordingRouteAuthorizer(clock)
+    runner = AttemptRunner(authority, budget, attempts, clock)
+    preparing = asyncio.Event()
+    never = asyncio.Event()
+    invoked = False
+
+    async def prepare(_context: AttemptAuthorizationContext) -> UUID:
+        preparing.set()
+        await never.wait()
+        return uuid4()
+
+    async def invoke_run(_route, _consumption) -> str:
+        nonlocal invoked
+        invoked = True
+        return "unreachable"
+
+    def invoke_stream(_route, _consumption) -> AsyncIterator[SpeechChunk]:
+        nonlocal invoked
+        invoked = True
+
+        async def source() -> AsyncIterator[SpeechChunk]:
+            if False:
+                yield SpeechChunk(request_id=uuid4(), sequence=0, pcm=b"", final=True)
+
+        return source()
+
+    if mode == "run":
+        task = asyncio.create_task(
+            runner.run(
+                _reasoning_template(),
+                RetryPolicy(max_attempts=1, base_delay_ms=0),
+                invoke_run,
+                prepare_authorization=prepare,
+            )
+        )
+    else:
+        task = asyncio.create_task(
+            _collect_speech(
+                runner.stream(
+                    _tts_template(),
+                    RetryPolicy(max_attempts=1, base_delay_ms=0),
+                    invoke_stream,
+                    prepare_authorization=prepare,
+                )
+            )
+        )
+    await asyncio.wait_for(preparing.wait(), WAIT_SECONDS)
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, WAIT_SECONDS)
+
+    assert invoked is False
+    assert authority.attempt_ids == []
+    assert budget.released_pairs == budget.terminal_pairs
     assert attempts.completed == attempts.tracked
