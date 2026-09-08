@@ -93,6 +93,24 @@ class InboundKeyResolver(Protocol):
     ) -> InboundKeys: ...
 
 
+class SignedEventIngress(Protocol):
+    async def accept(
+        self,
+        payload: bytes,
+        *,
+        household_id: UUID,
+        device_id: UUID,
+        tls_peer_sha256: str,
+        public_key: Any,
+        signing_key_id: str,
+        hmac_root: bytes,
+        hmac_key_id: str,
+        outer_sequence: int,
+        outer_correlation_id: UUID,
+        now: datetime,
+    ) -> None: ...
+
+
 class DuplexState(Protocol):
     async def reserve_outbound(
         self,
@@ -428,7 +446,9 @@ class CoreReachySession:
         outbound_keys: OutboundKeys,
         inbound_key_resolver: InboundKeyResolver,
         tls_peer_sha256: str,
+        household_id: UUID,
         device_id: UUID,
+        event_ingress: SignedEventIngress,
         state: DuplexState,
         handler: ControlHandler,
         safety: DisconnectSafety,
@@ -442,8 +462,16 @@ class CoreReachySession:
     ) -> None:
         if type(connection_nonce) is not bytes or len(connection_nonce) != 32:
             raise ValueError("connection_nonce_or_sequence")
+        if type(household_id) is not UUID:
+            raise TypeError("household_id must be an exact UUID")
+        if household_id.int == 0:
+            raise ValueError("household_id must be nonzero")
         if type(device_id) is not UUID:
             raise TypeError("device_id must be an exact UUID")
+        if device_id.int == 0:
+            raise ValueError("device_id must be nonzero")
+        if not callable(getattr(event_ingress, "accept", None)):
+            raise TypeError("reachy signed event ingress required")
         self._socket = socket
         self._nonce = bytes(connection_nonce)
         self._outbound_signer = _snapshot_outbound_signer(outbound_keys.signer)
@@ -461,7 +489,9 @@ class CoreReachySession:
         )
         self._inbound_keys = inbound_key_resolver
         self._tls_peer_sha256 = tls_peer_sha256
+        self._household_id = household_id
         self._device_id = device_id
+        self._event_ingress = event_ingress
         self._state = state
         self._handler = handler
         self._safety = safety
@@ -548,12 +578,13 @@ class CoreReachySession:
                 max_bytes=MAX_CONTROL_FRAME_JSON_BYTES,
                 require_canonical=True,
             )
+            key_resolution_now = self._clock.now()
             keys = await self._inbound_keys.resolve_inbound(
                 device_id=self._device_id,
                 tls_peer_sha256=self._tls_peer_sha256,
                 signing_key_id=frame.signing_key_id,
                 hmac_key_id=frame.payload_commitment.key_id,
-                now=self._clock.now(),
+                now=key_resolution_now,
             )
             authenticate_control_frame(
                 keys.public_key,
@@ -565,13 +596,29 @@ class CoreReachySession:
                 expected_nonce=self._nonce,
             )
             self._require_legal_inbound(frame)
+            payload = decode_control_payload(frame)
+            if frame.kind == "event":
+                event_verification_now = self._clock.now()
+                await self._event_ingress.accept(
+                    payload,
+                    household_id=self._household_id,
+                    device_id=self._device_id,
+                    tls_peer_sha256=self._tls_peer_sha256,
+                    public_key=keys.public_key,
+                    signing_key_id=keys.signing_key_id,
+                    hmac_root=keys.hmac_root,
+                    hmac_key_id=keys.hmac_key_id,
+                    outer_sequence=frame.sequence,
+                    outer_correlation_id=frame.correlation_id,
+                    now=event_verification_now,
+                )
+                continue
             await self._state.accept_inbound(
                 frame.sequence,
                 frame.correlation_id,
                 frame.purpose,
                 frame.kind,
             )
-            payload = decode_control_payload(frame)
             if frame.kind == "response":
                 await self._handle_response(frame, payload)
                 continue

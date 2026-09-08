@@ -59,6 +59,7 @@ from tuntun_core.adapters.reachy.session import (
 )
 
 NOW = datetime(2026, 9, 3, 12, 0, tzinfo=UTC)
+HOUSEHOLD_ID = UUID("00000000-0000-0000-0000-00000000a001")
 DEVICE_ID = UUID("00000000-0000-0000-0000-00000000b001")
 TLS_PEER_SHA256 = "1" * 64
 CORE_SIGNING_KEY_ID = "ed25519:reachy-core:v1"
@@ -74,6 +75,20 @@ class Clock:
 
     def monotonic(self) -> float:
         return 12.0
+
+
+class MutableClock:
+    def __init__(self, now: datetime) -> None:
+        self._now = now
+
+    def now(self) -> datetime:
+        return self._now
+
+    def monotonic(self) -> float:
+        return self._now.timestamp()
+
+    def advance(self, amount: timedelta) -> None:
+        self._now = self._now + amount
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,6 +164,39 @@ class InboundKeyResolver:
         return self._inbound
 
 
+class AdvancingInboundKeyResolver(InboundKeyResolver):
+    def __init__(
+        self,
+        inbound: KeyBundle,
+        *,
+        clock: MutableClock,
+        advance: timedelta,
+    ) -> None:
+        super().__init__(inbound)
+        self._clock = clock
+        self._advance = advance
+
+    async def resolve_inbound(
+        self,
+        *,
+        device_id: UUID,
+        tls_peer_sha256: str,
+        signing_key_id: str,
+        hmac_key_id: str,
+        now: datetime,
+    ) -> KeyBundle:
+        keys = await super().resolve_inbound(
+            device_id=device_id,
+            tls_peer_sha256=tls_peer_sha256,
+            signing_key_id=signing_key_id,
+            hmac_key_id=hmac_key_id,
+            now=now,
+        )
+        await asyncio.sleep(0)
+        self._clock.advance(self._advance)
+        return keys
+
+
 class RecordingState:
     def __init__(self, events: list[str]) -> None:
         self.events = events
@@ -211,6 +259,66 @@ class RecordingHandler:
     async def media(self, frame: bytes) -> None:
         self.events.append(f"media:{len(frame)}")
         self.media_calls.append(frame)
+
+
+class RecordingEventIngress:
+    def __init__(
+        self,
+        events: list[str],
+        *,
+        error: BaseException | None = None,
+    ) -> None:
+        self.events = events
+        self.error = error
+        self.calls: list[
+            tuple[
+                bytes,
+                UUID,
+                UUID,
+                str,
+                Any,
+                str,
+                bytes,
+                str,
+                int,
+                UUID,
+                datetime,
+            ]
+        ] = []
+
+    async def accept(
+        self,
+        payload: bytes,
+        *,
+        household_id: UUID,
+        device_id: UUID,
+        tls_peer_sha256: str,
+        public_key: Any,
+        signing_key_id: str,
+        hmac_root: bytes,
+        hmac_key_id: str,
+        outer_sequence: int,
+        outer_correlation_id: UUID,
+        now: datetime,
+    ) -> None:
+        self.events.append(f"event_ingress:{len(payload)}")
+        self.calls.append(
+            (
+                payload,
+                household_id,
+                device_id,
+                tls_peer_sha256,
+                public_key,
+                signing_key_id,
+                hmac_root,
+                hmac_key_id,
+                outer_sequence,
+                outer_correlation_id,
+                now,
+            )
+        )
+        if self.error is not None:
+            raise self.error
 
 
 class RecordingSafety:
@@ -416,8 +524,11 @@ def _core_session(
     state: RecordingState,
     handler: RecordingHandler,
     edge_signer: Ed25519PrivateKey | None = None,
+    inbound_key_resolver: InboundKeyResolver | None = None,
+    event_ingress: RecordingEventIngress | None = None,
     safety: RecordingSafety | None = None,
     readiness: RecordingReadiness | None = None,
+    clock: Clock | MutableClock | None = None,
     request_timeout: float = 0.05,
     cleanup_timeout: float = 0.05,
     heartbeat_interval: float = 1.0,
@@ -440,14 +551,16 @@ def _core_session(
         socket=socket,
         connection_nonce=CONNECTION_NONCE,
         outbound_keys=outbound,
-        inbound_key_resolver=InboundKeyResolver(inbound),
+        inbound_key_resolver=inbound_key_resolver or InboundKeyResolver(inbound),
         tls_peer_sha256=TLS_PEER_SHA256,
+        household_id=HOUSEHOLD_ID,
         device_id=DEVICE_ID,
+        event_ingress=event_ingress or RecordingEventIngress(state.events),
         state=state,
         handler=handler,
         safety=safety or RecordingSafety(state.events),
         readiness=readiness or RecordingReadiness(),
-        clock=Clock(),
+        clock=clock or Clock(),
         request_timeout=request_timeout,
         cleanup_timeout=cleanup_timeout,
         heartbeat_interval=heartbeat_interval,
@@ -1045,7 +1158,9 @@ async def test_core_session_freezes_outbound_signing_metadata_at_construction() 
         outbound_keys=outbound,
         inbound_key_resolver=InboundKeyResolver(inbound),
         tls_peer_sha256=TLS_PEER_SHA256,
+        household_id=HOUSEHOLD_ID,
         device_id=DEVICE_ID,
+        event_ingress=RecordingEventIngress(events),
         state=state,
         handler=RecordingHandler(events),
         safety=RecordingSafety(events),
@@ -1108,7 +1223,9 @@ async def test_core_session_snapshots_outbound_signer_from_raw_private_bytes_at_
         outbound_keys=outbound,
         inbound_key_resolver=InboundKeyResolver(inbound),
         tls_peer_sha256=TLS_PEER_SHA256,
+        household_id=HOUSEHOLD_ID,
         device_id=DEVICE_ID,
+        event_ingress=RecordingEventIngress(events),
         state=state,
         handler=RecordingHandler(events),
         safety=RecordingSafety(events),
@@ -1171,7 +1288,9 @@ def test_core_session_rejects_non_exact_outbound_key_material_at_construction() 
                     )
                 ),
                 tls_peer_sha256=TLS_PEER_SHA256,
+                household_id=HOUSEHOLD_ID,
                 device_id=DEVICE_ID,
+                event_ingress=RecordingEventIngress(events),
                 state=RecordingState(events),
                 handler=RecordingHandler(events),
                 safety=RecordingSafety(events),
@@ -1222,6 +1341,173 @@ async def test_core_session_accepts_max_shared_frame_size_before_decoding_or_dis
         f"complete:{frame.correlation_id}",
     ]
     assert handler.control_calls == [("reachy.media_control.v1", b"x" * MAX_CONTROL_PAYLOAD_BYTES)]
+
+
+@pytest.mark.asyncio
+async def test_core_session_routes_signed_events_to_event_ingress_not_generic_handler() -> None:
+    events: list[str] = []
+    edge_signer = Ed25519PrivateKey.generate()
+    state = RecordingState(events)
+    socket = ScriptedSocket(events)
+    handler = RecordingHandler(events)
+    event_ingress = RecordingEventIngress(events)
+    payload = b'{"signed_event":true}'
+    frame = sign_control_frame(
+        edge_signer,
+        HMAC_ROOT,
+        signing_key_id=EDGE_SIGNING_KEY_ID,
+        hmac_key_id=HMAC_KEY_ID,
+        direction="edge_to_core",
+        kind="event",
+        connection_nonce=CONNECTION_NONCE,
+        sequence=1,
+        correlation_id=uuid4(),
+        purpose="reachy.event.v1",
+        payload=payload,
+    )
+    await socket.push(canonical_bytes(frame).decode("utf-8"))
+    await socket.push(None)
+    session = _core_session(
+        socket=socket,
+        state=state,
+        handler=handler,
+        edge_signer=edge_signer,
+        event_ingress=event_ingress,
+    )
+
+    with pytest.raises(ConnectionError, match="reachy websocket closed"):
+        await session._receive_loop()
+
+    assert events == [f"event_ingress:{len(payload)}"]
+    assert len(event_ingress.calls) == 1
+    (
+        observed_payload,
+        household_id,
+        device_id,
+        tls_peer_sha256,
+        public_key,
+        signing_key_id,
+        hmac_root,
+        hmac_key_id,
+        outer_sequence,
+        outer_correlation_id,
+        now,
+    ) = event_ingress.calls[0]
+    assert observed_payload == payload
+    assert household_id == HOUSEHOLD_ID
+    assert device_id == DEVICE_ID
+    assert tls_peer_sha256 == TLS_PEER_SHA256
+    assert isinstance(public_key, Ed25519PublicKey)
+    assert signing_key_id == EDGE_SIGNING_KEY_ID
+    assert hmac_root == HMAC_ROOT
+    assert hmac_key_id == HMAC_KEY_ID
+    assert outer_sequence == frame.sequence
+    assert outer_correlation_id == frame.correlation_id
+    assert now == NOW
+    assert state.accepted == []
+    assert state.completed == []
+    assert handler.control_calls == []
+    assert socket.sent == []
+
+
+@pytest.mark.asyncio
+async def test_core_session_resamples_signed_event_time_after_key_resolution() -> None:
+    events: list[str] = []
+    edge_signer = Ed25519PrivateKey.generate()
+    state = RecordingState(events)
+    socket = ScriptedSocket(events)
+    handler = RecordingHandler(events)
+    event_ingress = RecordingEventIngress(events)
+    clock = MutableClock(NOW)
+    resolver = AdvancingInboundKeyResolver(
+        KeyBundle(
+            signer=edge_signer,
+            hmac_root=HMAC_ROOT,
+            signing_key_id=EDGE_SIGNING_KEY_ID,
+            hmac_key_id=HMAC_KEY_ID,
+        ),
+        clock=clock,
+        advance=timedelta(minutes=3),
+    )
+    payload = b'{"signed_event":true}'
+    frame = sign_control_frame(
+        edge_signer,
+        HMAC_ROOT,
+        signing_key_id=EDGE_SIGNING_KEY_ID,
+        hmac_key_id=HMAC_KEY_ID,
+        direction="edge_to_core",
+        kind="event",
+        connection_nonce=CONNECTION_NONCE,
+        sequence=1,
+        correlation_id=uuid4(),
+        purpose="reachy.event.v1",
+        payload=payload,
+    )
+    await socket.push(canonical_bytes(frame).decode("utf-8"))
+    await socket.push(None)
+    session = _core_session(
+        socket=socket,
+        state=state,
+        handler=handler,
+        edge_signer=edge_signer,
+        inbound_key_resolver=resolver,
+        event_ingress=event_ingress,
+        clock=clock,
+    )
+
+    with pytest.raises(ConnectionError, match="reachy websocket closed"):
+        await session._receive_loop()
+
+    assert len(resolver.calls) == 1
+    assert resolver.calls[0][-1] == NOW
+    assert len(event_ingress.calls) == 1
+    assert event_ingress.calls[0][-1] == NOW + timedelta(minutes=3)
+    assert state.accepted == []
+    assert handler.control_calls == []
+
+
+@pytest.mark.asyncio
+async def test_core_session_event_ingress_failure_cannot_bypass_to_generic_handler() -> None:
+    events: list[str] = []
+    edge_signer = Ed25519PrivateKey.generate()
+    state = RecordingState(events)
+    socket = ScriptedSocket(events)
+    handler = RecordingHandler(events)
+    event_ingress = RecordingEventIngress(
+        events,
+        error=PermissionError("signed_event_ingress_rejected"),
+    )
+    frame = sign_control_frame(
+        edge_signer,
+        HMAC_ROOT,
+        signing_key_id=EDGE_SIGNING_KEY_ID,
+        hmac_key_id=HMAC_KEY_ID,
+        direction="edge_to_core",
+        kind="event",
+        connection_nonce=CONNECTION_NONCE,
+        sequence=1,
+        correlation_id=uuid4(),
+        purpose="reachy.event.v1",
+        payload=b"{}",
+    )
+    await socket.push(canonical_bytes(frame).decode("utf-8"))
+    await socket.push(None)
+    session = _core_session(
+        socket=socket,
+        state=state,
+        handler=handler,
+        edge_signer=edge_signer,
+        event_ingress=event_ingress,
+    )
+
+    with pytest.raises(PermissionError, match="signed_event_ingress_rejected"):
+        await session._receive_loop()
+
+    assert events == ["event_ingress:2"]
+    assert state.accepted == []
+    assert state.completed == []
+    assert handler.control_calls == []
+    assert socket.sent == []
 
 
 @pytest.mark.asyncio

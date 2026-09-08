@@ -150,6 +150,7 @@ _PATTERN_VALUES: Mapping[str, str] = {
     r"^[0-9a-f]{64}$": "0" * 64,
     r"^[A-Za-z0-9+/]{43}=$": "A" * 43 + "=",
     r"^[A-Za-z0-9+/]{86}==$": "A" * 86 + "==",
+    r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$": "phase1-disclosure-v1",
     r"^target:[A-Za-z0-9_-]{8,64}$": "target:opaque-01",
     r"^owner:external:v[1-9][0-9]{0,8}$": "owner:external:v1",
     r"^owner:authority:v[1-9][0-9]{0,8}$": "owner:authority:v7",
@@ -2171,6 +2172,7 @@ SCHEMA_ONLY_MODELS: frozenset[type[ContractModel]] = frozenset(
     {
         events.WakeDetectedPayload,
         events.StopRequestedPayload,
+        events.GuestDisclosurePresentedPayload,
         ports.TurnInput,
         ports.TurnOutput,
         speech.AudioFormat,

@@ -23,7 +23,7 @@ from tuntun_contracts.reachy_wire import (
     DeviceChallengeV1,
     DeviceProofV1,
 )
-from tuntun_core.adapters.reachy.session import ReachyTransportSupervisorState
+from tuntun_core.adapters.reachy.session import ReachyTransportSupervisorState, SignedEventIngress
 from tuntun_core.adapters.reachy.tls import require_client_certificate_sha256
 
 APP_PATH = "/v1/reachy"
@@ -65,6 +65,9 @@ class Endpoint(Protocol):
 class Device(Protocol):
     @property
     def device_id(self) -> UUID: ...
+
+    @property
+    def household_id(self) -> UUID: ...
 
 
 class DeviceRegistry(Protocol):
@@ -177,6 +180,7 @@ class _EndpointSnapshot:
 
 @dataclass(frozen=True, slots=True)
 class _DeviceSnapshot:
+    household_id: UUID
     device_id: UUID
 
 
@@ -229,6 +233,11 @@ class _SingleClientAdmissionGate:
                 self._held_token = None
 
 
+class _RejectingSignedEventIngress:
+    async def accept(self, *_args: object, **_kwargs: object) -> None:
+        raise PermissionError("reachy_signed_event_ingress_unconfigured")
+
+
 class ReachyWssServer:
     def __init__(
         self,
@@ -244,6 +253,7 @@ class ReachyWssServer:
         time_issuer: TimeIssuer,
         clock: Clock,
         session_factory: SessionFactory,
+        event_ingress: SignedEventIngress | None = None,
         serve_factory: ServeFactory | None = None,
         client_certificate_verifier: Callable[[SocketLike, str], tuple[str, bytes]] | None = None,
         nonce_factory: Callable[[int], bytes] = secrets.token_bytes,
@@ -257,6 +267,9 @@ class ReachyWssServer:
         self._pairing_keys = pairing_keys
         self._state = state
         self._handler = handler
+        if event_ingress is not None and not callable(getattr(event_ingress, "accept", None)):
+            raise TypeError("reachy signed event ingress required")
+        self._event_ingress = event_ingress or _RejectingSignedEventIngress()
         self._sessions = sessions
         self._readiness = readiness
         self._time_issuer = time_issuer
@@ -295,6 +308,7 @@ class ReachyWssServer:
             pairing_keys=self._pairing_keys,
             state=self._state,
             handler=self._handler,
+            event_ingress=self._event_ingress,
             sessions=self._sessions,
             readiness=self._readiness,
             time_issuer=self._time_issuer,
@@ -334,9 +348,16 @@ class ReachyWssServer:
     @staticmethod
     def _capture_device(device: Device) -> _DeviceSnapshot:
         device_id = device.device_id
+        household_id = device.household_id
+        if type(household_id) is not UUID:
+            raise PermissionError("reachy_household_id_invalid")
+        if household_id.int == 0:
+            raise PermissionError("reachy_household_id_invalid")
         if type(device_id) is not UUID:
             raise PermissionError("reachy_device_id_invalid")
-        return _DeviceSnapshot(device_id=device_id)
+        if device_id.int == 0:
+            raise PermissionError("reachy_device_id_invalid")
+        return _DeviceSnapshot(household_id=household_id, device_id=device_id)
 
     def _require_unchanged_device(
         self,
@@ -931,9 +952,11 @@ class ReachyWssServer:
             outbound_keys=outbound_keys,
             inbound_key_resolver=self._pairing_keys,
             tls_peer_sha256=client_sha256,
+            household_id=device_snapshot.household_id,
             device_id=device_snapshot.device_id,
             state=self._state,
             handler=self._handler,
+            event_ingress=self._event_ingress,
             safety=self._sessions.safety,
             readiness=self._readiness,
             clock=self._clock,

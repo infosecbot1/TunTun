@@ -37,7 +37,9 @@ from tuntun_core.adapters.reachy.current_session import (
     CurrentReachySessionChannel,
 )
 from tuntun_core.adapters.reachy.gateway import ReachyGateway
+from tuntun_core.adapters.reachy.sequence_store import PersistentSequenceStore
 from tuntun_core.adapters.reachy.session import CoreReachySession, ReachyTransportSupervisorState
+from tuntun_core.adapters.reachy.signed_event_ingress import ProductionReachySignedEventIngress
 from tuntun_core.adapters.reachy.wss_server import (
     DeviceRegistry as ReachyDeviceRegistry,
 )
@@ -2058,6 +2060,9 @@ class ProductionContainer:
                     pairing_keys=cast(ReachyPairingKeys, reachy_pairing_keys),
                     state=cast(ReachyDuplexState, reachy_duplex_state),
                     handler=cast(ReachyHandler, reachy_handler),
+                    event_ingress=ProductionReachySignedEventIngress(
+                        PersistentSequenceStore(sqlcipher_uow_factory)
+                    ),
                     sessions=current_reachy_session,
                     readiness=reachy_transport_supervisor,
                     time_issuer=cast(ReachyTimeIssuer, reachy_time_issuer),
@@ -3219,6 +3224,7 @@ def _build_task1_identity_services(
     )
     guest_cloud_consents = GuestCloudConsentBootstrapService(
         guest_consents=guest_consents,
+        clock=clock,
     )
     consent_evidence = ConsentEvidenceService(consents, guest_consents)
     consent_hmac_verifier = ConsentHmacVerifier(receipt_signer, consents, clock)

@@ -28,6 +28,10 @@ class GuestCloudChallengeResponderPort(Protocol):
     ) -> Awaitable[str]: ...
 
 
+class GuestCloudConsentClock(Protocol):
+    def now(self) -> datetime: ...
+
+
 @dataclass(frozen=True, repr=False, slots=True)
 class GuestCloudConsentBootstrapResult:
     challenges: tuple[GuestDisclosureChallenge, ...]
@@ -36,9 +40,9 @@ class GuestCloudConsentBootstrapResult:
     def __post_init__(self) -> None:
         if type(self.challenges) is not tuple or type(self.receipts) is not tuple:
             raise TypeError("guest_cloud_consent_result_invalid")
-        if len(self.challenges) != len(_GUEST_CLOUD_CONSENT_PURPOSES) or len(
-            self.receipts
-        ) != len(_GUEST_CLOUD_CONSENT_PURPOSES):
+        if len(self.challenges) != len(_GUEST_CLOUD_CONSENT_PURPOSES) or len(self.receipts) != len(
+            _GUEST_CLOUD_CONSENT_PURPOSES
+        ):
             raise ValueError("guest_cloud_consent_result_invalid")
         if tuple(item.purpose for item in self.challenges) != _GUEST_CLOUD_CONSENT_PURPOSES:
             raise ValueError("guest_cloud_consent_result_invalid")
@@ -57,10 +61,14 @@ class GuestCloudConsentBootstrapService:
         self,
         *,
         guest_consents: GuestSessionConsentService,
+        clock: GuestCloudConsentClock,
     ) -> None:
         if type(guest_consents) is not GuestSessionConsentService:
             raise TypeError("guest_session_consent_service_required")
+        if not callable(getattr(clock, "now", None)):
+            raise TypeError("guest_cloud_consent_clock_required")
         self._guest_consents = guest_consents
+        self._clock = clock
 
     async def issue_presented_challenge(
         self,
@@ -105,24 +113,29 @@ class GuestCloudConsentBootstrapService:
         challenges: list[GuestDisclosureChallenge] = []
         receipts: list[GuestSessionConsentReceipt] = []
         for purpose, presentation_receipt_id in presentation_refs:
+            issue_now = self._trusted_now()
             challenge = await self._guest_consents.issue_challenge(
                 household_id,
                 session_id,
                 purpose,
                 disclosure_version,
                 presentation_receipt_id,
-                now,
+                issue_now,
             )
             response = await respond_to_challenge(challenge)
+            accept_now = self._trusted_now()
             receipt = await self._guest_consents.accept_challenge(
                 challenge.id,
                 response,
-                now,
+                accept_now,
             )
             _require_receipt_for_challenge(receipt, challenge)
             challenges.append(challenge)
             receipts.append(receipt)
         return GuestCloudConsentBootstrapResult(tuple(challenges), tuple(receipts))
+
+    def _trusted_now(self) -> datetime:
+        return _require_aware_time(self._clock.now(), "guest_cloud_consent_time_invalid")
 
 
 def _require_receipt_for_challenge(
@@ -145,9 +158,7 @@ def _require_receipt_for_challenge(
 def _require_presentation_refs(
     presentations: object,
 ) -> tuple[GuestCloudPresentationRef, ...]:
-    if type(presentations) is not tuple or len(presentations) != len(
-        _GUEST_CLOUD_CONSENT_PURPOSES
-    ):
+    if type(presentations) is not tuple or len(presentations) != len(_GUEST_CLOUD_CONSENT_PURPOSES):
         raise ConsentDenied("guest_disclosure_presentation_scope_mismatch")
     checked: list[GuestCloudPresentationRef] = []
     seen_receipts: set[UUID] = set()

@@ -8447,8 +8447,35 @@ components:
           enum:
           - speech.wake_detected
           - safety.stop_requested
+          - identity.guest_disclosure_presented
           title: EventType
           type: string
+        GuestDisclosurePresentedPayload:
+          additionalProperties: false
+          properties:
+            kind:
+              const: identity.guest_disclosure_presented
+              title: Kind
+              type: string
+            purpose:
+              enum:
+              - cloud_stt
+              - cloud_reasoning
+              - cloud_tts
+              title: Purpose
+              type: string
+            disclosure_version:
+              maxLength: 64
+              minLength: 1
+              pattern: ^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$
+              title: Disclosure Version
+              type: string
+          required:
+          - kind
+          - purpose
+          - disclosure_version
+          title: GuestDisclosurePresentedPayload
+          type: object
         Sensitivity:
           enum:
           - public
@@ -8559,12 +8586,14 @@ components:
         payload:
           discriminator:
             mapping:
+              identity.guest_disclosure_presented: '#/components/schemas/tuntun_contracts.events.EventEnvelope/$defs/GuestDisclosurePresentedPayload'
               safety.stop_requested: '#/components/schemas/tuntun_contracts.events.EventEnvelope/$defs/StopRequestedPayload'
               speech.wake_detected: '#/components/schemas/tuntun_contracts.events.EventEnvelope/$defs/WakeDetectedPayload'
             propertyName: kind
           oneOf:
           - $ref: '#/components/schemas/tuntun_contracts.events.EventEnvelope/$defs/WakeDetectedPayload'
           - $ref: '#/components/schemas/tuntun_contracts.events.EventEnvelope/$defs/StopRequestedPayload'
+          - $ref: '#/components/schemas/tuntun_contracts.events.EventEnvelope/$defs/GuestDisclosurePresentedPayload'
           title: Payload
       required:
       - schema_version
@@ -8581,6 +8610,32 @@ components:
       - payload_commitment
       - payload
       title: EventEnvelope
+      type: object
+    tuntun_contracts.events.GuestDisclosurePresentedPayload:
+      additionalProperties: false
+      properties:
+        kind:
+          const: identity.guest_disclosure_presented
+          title: Kind
+          type: string
+        purpose:
+          enum:
+          - cloud_stt
+          - cloud_reasoning
+          - cloud_tts
+          title: Purpose
+          type: string
+        disclosure_version:
+          maxLength: 64
+          minLength: 1
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$
+          title: Disclosure Version
+          type: string
+      required:
+      - kind
+      - purpose
+      - disclosure_version
+      title: GuestDisclosurePresentedPayload
       type: object
     tuntun_contracts.events.SignedEventEnvelope:
       $defs:
@@ -8662,12 +8717,14 @@ components:
             payload:
               discriminator:
                 mapping:
+                  identity.guest_disclosure_presented: '#/components/schemas/tuntun_contracts.events.SignedEventEnvelope/$defs/GuestDisclosurePresentedPayload'
                   safety.stop_requested: '#/components/schemas/tuntun_contracts.events.SignedEventEnvelope/$defs/StopRequestedPayload'
                   speech.wake_detected: '#/components/schemas/tuntun_contracts.events.SignedEventEnvelope/$defs/WakeDetectedPayload'
                 propertyName: kind
               oneOf:
               - $ref: '#/components/schemas/tuntun_contracts.events.SignedEventEnvelope/$defs/WakeDetectedPayload'
               - $ref: '#/components/schemas/tuntun_contracts.events.SignedEventEnvelope/$defs/StopRequestedPayload'
+              - $ref: '#/components/schemas/tuntun_contracts.events.SignedEventEnvelope/$defs/GuestDisclosurePresentedPayload'
               title: Payload
           required:
           - schema_version
@@ -8689,8 +8746,35 @@ components:
           enum:
           - speech.wake_detected
           - safety.stop_requested
+          - identity.guest_disclosure_presented
           title: EventType
           type: string
+        GuestDisclosurePresentedPayload:
+          additionalProperties: false
+          properties:
+            kind:
+              const: identity.guest_disclosure_presented
+              title: Kind
+              type: string
+            purpose:
+              enum:
+              - cloud_stt
+              - cloud_reasoning
+              - cloud_tts
+              title: Purpose
+              type: string
+            disclosure_version:
+              maxLength: 64
+              minLength: 1
+              pattern: ^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$
+              title: Disclosure Version
+              type: string
+          required:
+          - kind
+          - purpose
+          - disclosure_version
+          title: GuestDisclosurePresentedPayload
+          type: object
         Sensitivity:
           enum:
           - public

@@ -30,6 +30,7 @@ pytest_plugins = ("tests.fixtures.provider_egress",)
 
 PROJECT_ROOT = Path(__file__).parents[3]
 NOW = datetime(2026, 9, 3, 12, 0, tzinfo=UTC)
+HOUSEHOLD_ID = UUID("00000000-0000-0000-0000-00000000c001")
 DEVICE_ID = UUID("00000000-0000-0000-0000-00000000c010")
 _PRODUCTION_START_DIAGNOSTIC_TIMEOUT_SECONDS = 10.0
 _PRODUCTION_START_CLEANUP_TIMEOUT_SECONDS = 1.0
@@ -811,6 +812,9 @@ def test_production_container_builds_one_shared_core_transport_composition(
     from tuntun_core.adapters.reachy.authenticated_control import AuthenticatedControlClient
     from tuntun_core.adapters.reachy.gateway import ReachyGateway
     from tuntun_core.adapters.reachy.session import CoreReachySession
+    from tuntun_core.adapters.reachy.signed_event_ingress import (
+        ProductionReachySignedEventIngress,
+    )
 
     production = _build_production_container(
         tmp_path,
@@ -837,6 +841,8 @@ def test_production_container_builds_one_shared_core_transport_composition(
         assert production.reachy_gateway._control is production.authenticated_reachy_control
         assert production.startup_turn_recovery._reachy is production.reachy_gateway
         assert production.turn_coordinator._reachy is production.reachy_gateway
+        event_ingress = production.reachy_wss_server._event_ingress
+        assert type(event_ingress) is ProductionReachySignedEventIngress
 
         session = production.reachy_wss_server._session_factory(
             socket=_Socket(),
@@ -844,7 +850,9 @@ def test_production_container_builds_one_shared_core_transport_composition(
             outbound_keys=_Keys(),
             inbound_key_resolver=_PairingKeys(),
             tls_peer_sha256="1" * 64,
+            household_id=HOUSEHOLD_ID,
             device_id=DEVICE_ID,
+            event_ingress=event_ingress,
             state=_DuplexState([]),
             handler=_Handler(),
             safety=safety,
@@ -854,6 +862,7 @@ def test_production_container_builds_one_shared_core_transport_composition(
         assert type(session) is CoreReachySession
         assert session._readiness is state
         assert session._safety is safety
+        assert session._event_ingress is event_ingress
     finally:
         production.core_process_lease.release_after_shutdown()
 

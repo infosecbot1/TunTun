@@ -339,7 +339,7 @@ def test_root_exports_registry_and_public_type_families_are_exact() -> None:
     exports = tuntun_contracts.__all__
     assert type(exports) is tuple
     assert len(exports) == len(set(exports)) == 184
-    assert len(registered_contract_models()) == 131
+    assert len(registered_contract_models()) == 132
 
     enum_names = {
         name

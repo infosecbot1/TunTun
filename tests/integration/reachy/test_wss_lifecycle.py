@@ -34,6 +34,7 @@ from tuntun_contracts.reachy_wire import (
 )
 
 NOW = datetime(2026, 8, 27, 1, 2, 3, 4, tzinfo=UTC)
+HOUSEHOLD_ID = UUID("00000000-0000-0000-0000-00000000a001")
 DEVICE_ID = UUID("00000000-0000-0000-0000-00000000a010")
 OTHER_DEVICE_ID = UUID("00000000-0000-0000-0000-00000000a020")
 SERVER_KEY_ID = "ed25519:reachy-core:v1"
@@ -4338,11 +4339,13 @@ class HangingCloseServerSocket(ServerSocket):
 
 
 class Device:
+    household_id = HOUSEHOLD_ID
     device_id = DEVICE_ID
 
 
 class MutableDevice:
     def __init__(self) -> None:
+        self.household_id = HOUSEHOLD_ID
         self.device_id = DEVICE_ID
 
 
@@ -4614,6 +4617,9 @@ class SessionFactory:
         self.created += 1
         assert kwargs["connection_nonce"]
         assert kwargs["tls_peer_sha256"] == CLIENT_CERTIFICATE_SHA256
+        assert kwargs["household_id"] == HOUSEHOLD_ID
+        assert kwargs["device_id"] == DEVICE_ID
+        assert callable(cast(Any, kwargs["event_ingress"]).accept)
         self.created_event.set()
         return Session(self.release)
 

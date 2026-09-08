@@ -257,6 +257,7 @@ _REGISTERED_CONTRACT_MODELS: Final[tuple[type[ContractModel], ...]] = (
     TtsUsageUnits,
     WebSearchUsageUnits,
     EventEnvelope,
+    GuestDisclosurePresentedPayload,
     SignedEventEnvelope,
     StopRequestedPayload,
     WakeDetectedPayload,

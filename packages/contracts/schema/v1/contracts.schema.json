@@ -8897,10 +8897,44 @@
         "EventType": {
           "enum": [
             "speech.wake_detected",
-            "safety.stop_requested"
+            "safety.stop_requested",
+            "identity.guest_disclosure_presented"
           ],
           "title": "EventType",
           "type": "string"
+        },
+        "GuestDisclosurePresentedPayload": {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "identity.guest_disclosure_presented",
+              "title": "Kind",
+              "type": "string"
+            },
+            "purpose": {
+              "enum": [
+                "cloud_stt",
+                "cloud_reasoning",
+                "cloud_tts"
+              ],
+              "title": "Purpose",
+              "type": "string"
+            },
+            "disclosure_version": {
+              "maxLength": 64,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$",
+              "title": "Disclosure Version",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "purpose",
+            "disclosure_version"
+          ],
+          "title": "GuestDisclosurePresentedPayload",
+          "type": "object"
         },
         "Sensitivity": {
           "enum": [
@@ -9055,6 +9089,7 @@
         "payload": {
           "discriminator": {
             "mapping": {
+              "identity.guest_disclosure_presented": "#/models/tuntun_contracts.events.EventEnvelope/$defs/GuestDisclosurePresentedPayload",
               "safety.stop_requested": "#/models/tuntun_contracts.events.EventEnvelope/$defs/StopRequestedPayload",
               "speech.wake_detected": "#/models/tuntun_contracts.events.EventEnvelope/$defs/WakeDetectedPayload"
             },
@@ -9066,6 +9101,9 @@
             },
             {
               "$ref": "#/models/tuntun_contracts.events.EventEnvelope/$defs/StopRequestedPayload"
+            },
+            {
+              "$ref": "#/models/tuntun_contracts.events.EventEnvelope/$defs/GuestDisclosurePresentedPayload"
             }
           ],
           "title": "Payload"
@@ -9087,6 +9125,39 @@
         "payload"
       ],
       "title": "EventEnvelope",
+      "type": "object"
+    },
+    "tuntun_contracts.events.GuestDisclosurePresentedPayload": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "identity.guest_disclosure_presented",
+          "title": "Kind",
+          "type": "string"
+        },
+        "purpose": {
+          "enum": [
+            "cloud_stt",
+            "cloud_reasoning",
+            "cloud_tts"
+          ],
+          "title": "Purpose",
+          "type": "string"
+        },
+        "disclosure_version": {
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$",
+          "title": "Disclosure Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "purpose",
+        "disclosure_version"
+      ],
+      "title": "GuestDisclosurePresentedPayload",
       "type": "object"
     },
     "tuntun_contracts.events.SignedEventEnvelope": {
@@ -9197,6 +9268,7 @@
             "payload": {
               "discriminator": {
                 "mapping": {
+                  "identity.guest_disclosure_presented": "#/models/tuntun_contracts.events.SignedEventEnvelope/$defs/GuestDisclosurePresentedPayload",
                   "safety.stop_requested": "#/models/tuntun_contracts.events.SignedEventEnvelope/$defs/StopRequestedPayload",
                   "speech.wake_detected": "#/models/tuntun_contracts.events.SignedEventEnvelope/$defs/WakeDetectedPayload"
                 },
@@ -9208,6 +9280,9 @@
                 },
                 {
                   "$ref": "#/models/tuntun_contracts.events.SignedEventEnvelope/$defs/StopRequestedPayload"
+                },
+                {
+                  "$ref": "#/models/tuntun_contracts.events.SignedEventEnvelope/$defs/GuestDisclosurePresentedPayload"
                 }
               ],
               "title": "Payload"
@@ -9234,10 +9309,44 @@
         "EventType": {
           "enum": [
             "speech.wake_detected",
-            "safety.stop_requested"
+            "safety.stop_requested",
+            "identity.guest_disclosure_presented"
           ],
           "title": "EventType",
           "type": "string"
+        },
+        "GuestDisclosurePresentedPayload": {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "identity.guest_disclosure_presented",
+              "title": "Kind",
+              "type": "string"
+            },
+            "purpose": {
+              "enum": [
+                "cloud_stt",
+                "cloud_reasoning",
+                "cloud_tts"
+              ],
+              "title": "Purpose",
+              "type": "string"
+            },
+            "disclosure_version": {
+              "maxLength": 64,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$",
+              "title": "Disclosure Version",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "purpose",
+            "disclosure_version"
+          ],
+          "title": "GuestDisclosurePresentedPayload",
+          "type": "object"
         },
         "Sensitivity": {
           "enum": [
