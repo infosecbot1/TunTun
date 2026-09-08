@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from typing import Any, Literal, Protocol, cast
 from uuid import UUID, uuid4
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Response
 from fastapi.routing import APIRoute
 from platformdirs import user_data_path
 from sqlalchemy import Engine
@@ -142,6 +142,20 @@ from tuntun_core.services.budget.evidence import BudgetEvidenceService
 from tuntun_core.services.budget.guard import BudgetGuard
 from tuntun_core.services.budget.reconciler import ExpiredBudgetReconciler
 from tuntun_core.services.context_builder import ContextBuilder
+from tuntun_core.services.identity.capability_state import (
+    CAPABILITY_FACADE_NAMES as _CAPABILITY_FACADE_NAMES,
+)
+from tuntun_core.services.identity.capability_state import (
+    CAPABILITY_SCHEMA_NAMES as _CAPABILITY_SCHEMA_NAMES,
+)
+from tuntun_core.services.identity.capability_state import (
+    PRECREATED_CAPABILITY_SCHEMA_FAMILIES as _PRECREATED_CAPABILITY_SCHEMA_FAMILIES,
+)
+from tuntun_core.services.identity.capability_state import (
+    SEARCH_FEATURE_HEAD,
+    SEARCH_VERSION_TABLE,
+    require_capability_schema_and_facade_absent,
+)
 from tuntun_core.services.identity.consent import (
     CloudRouteConsentRevocationHandler,
     ConsentRevocationCascade,
@@ -332,8 +346,6 @@ _LOOPBACK_LISTENER_BINDINGS = frozenset({"loopback"})
 _REPOSITORY_MODEL_MANIFEST = Path(__file__).parents[5] / "models" / "manifest.yaml"
 _PACKAGED_MODEL_MANIFEST = Path(__file__).parents[1] / "resources" / "model-manifest.yaml"
 _DEFAULT_MODEL_ROOT = Path(user_data_path("Tuntun", appauthor=False)) / "models"
-SEARCH_FEATURE_HEAD = "search_0001_experimental_search"
-SEARCH_VERSION_TABLE = "alembic_version_experimental_search"
 TASK1_REQUIRED_IDENTITY_REPOSITORY_FACADES = frozenset(
     {
         "profiles",
@@ -353,33 +365,6 @@ TASK1_REQUIRED_IDENTITY_REPOSITORY_FACADES = frozenset(
         "budget_reservations",
     }
 )
-_CAPABILITY_OWNER_REVISIONS = {
-    "search_capabilities": SEARCH_FEATURE_HEAD,
-    "action_authorities": "0004_authentication",
-    "memory_authorities": "0005_memory",
-}
-_CAPABILITY_FACADE_NAMES = {
-    "search_capabilities": ("search_capabilities", "experimental_search_attempts"),
-    "action_authorities": (
-        "action_proposals",
-        "action_execution_claims",
-        "action_receipts",
-    ),
-    "memory_authorities": (),
-}
-_CAPABILITY_SCHEMA_NAMES = {
-    "search_capabilities": (
-        SEARCH_VERSION_TABLE,
-        "search_capabilities",
-        "experimental_search_attempts",
-    ),
-    "action_authorities": (
-        "action_proposals",
-        "action_execution_claims",
-        "action_receipts",
-    ),
-    "memory_authorities": ("memory_authorities", "memory_proposals"),
-}
 
 
 class OfflineConfirmationPromptPlayerPort(Protocol):
@@ -417,9 +402,6 @@ def _offline_model_manifest_path() -> Path:
 
 def _default_offline_model_registry() -> ModelRegistry:
     return ModelRegistry.load(_offline_model_manifest_path(), model_root=_DEFAULT_MODEL_ROOT)
-
-
-_PRECREATED_CAPABILITY_SCHEMA_FAMILIES = frozenset({"action_authorities"})
 
 
 class CurrentProviderReviews(Protocol):
@@ -2744,6 +2726,27 @@ class ProductionContainer:
         return installed
 
 
+def production_installed_phase1_application(
+    layout: object,
+    settings: object,
+    status: object,
+) -> FastAPI:
+    """Build the installed Phase 1 ASGI application used by the macOS runtime."""
+    _ = (layout, settings)
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+    async def ready(response: Response) -> dict[str, str]:
+        response.headers["Cache-Control"] = "no-store"
+        probes = getattr(status, "probes", {})
+        if not isinstance(probes, Mapping) or any(value is not True for value in probes.values()):
+            response.status_code = 503
+            return {"status": "unavailable"}
+        return {"status": "ok"}
+
+    app.add_api_route("/health/ready", ready, methods=["GET"], name="health.ready")
+    return app
+
+
 def build_workflow(
     ports: WorkflowPorts | ContextWorkflowPorts,
     completed_audio: CompletedTurnAudioPort,
@@ -2837,21 +2840,13 @@ class Task1CapabilityStage:
         )
 
     def require_schema_and_facade_absent(self, family: str, owning_revision: str) -> None:
-        if _CAPABILITY_OWNER_REVISIONS.get(family) != owning_revision:
-            raise RuntimeError("capability_owning_revision_mismatch")
-        revision_installed = owning_revision in self._installed_revisions
-        schema_installed = bool(
-            self._installed_schema_names.intersection(_CAPABILITY_SCHEMA_NAMES[family])
+        require_capability_schema_and_facade_absent(
+            family,
+            owning_revision,
+            installed_revisions=self._installed_revisions,
+            installed_facades=self._installed_facades,
+            installed_schema_names=self._installed_schema_names,
         )
-        if family in _PRECREATED_CAPABILITY_SCHEMA_FAMILIES:
-            revision_installed = False
-            schema_installed = False
-        if (
-            revision_installed
-            or self._installed_facades.intersection(_CAPABILITY_FACADE_NAMES[family])
-            or schema_installed
-        ):
-            raise RuntimeError("not_installed_authority_handler_stale")
 
     async def require_schema_and_facade_absent_in_uow(
         self,

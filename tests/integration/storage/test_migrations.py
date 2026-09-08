@@ -24,6 +24,7 @@ from tuntun_core.adapters.sqlcipher.foundation_0001 import (
 )
 from tuntun_core.adapters.sqlcipher.migrations import encrypted_backup, upgrade_encrypted
 from tuntun_core.adapters.sqlcipher.models import metadata
+from tuntun_core.cli.commands import storage_probe as storage_commands
 
 KEY = bytes(range(32))
 WRONG_KEY = bytes(reversed(range(32)))
@@ -1327,6 +1328,199 @@ def test_foundation_upgrade_downgrade_upgrade(tmp_path: Path) -> None:
     assert _non_sqlite_tables(db) == EXPECTED_HEAD_TABLES
     assert _triggers(db) == EXPECTED_TRIGGERS
     db.close()
+
+
+def test_lifecycle_migration_state_verifier_accepts_exact_main_head_and_absent_search(
+    tmp_path: Path,
+) -> None:
+    path = _private_path(tmp_path, "lifecycle-state.db")
+    command.upgrade(_config(path), "head")
+
+    assert storage_commands._verify_installed_migration_state(
+        path,
+        KEY,
+        "0013_restore_webauthn_challenge_compat",
+    ) == {
+        "database_head": "0013_restore_webauthn_challenge_compat",
+        "search_feature": "absent",
+    }
+
+
+def test_lifecycle_migration_state_verifier_rejects_arbitrary_main_head(
+    tmp_path: Path,
+) -> None:
+    path = _private_path(tmp_path, "lifecycle-main-drift.db")
+    command.upgrade(_config(path), "head")
+    db = open_sqlcipher(path, KEY)
+    db.execute("DELETE FROM alembic_version")
+    db.execute("INSERT INTO alembic_version (version_num) VALUES (?)", ("9999_backdoor",))
+    db.commit()
+    db.close()
+
+    with pytest.raises(storage_commands.InstallationError, match="phase1 migration graph mismatch"):
+        storage_commands._verify_installed_migration_state(
+            path,
+            KEY,
+            "0013_restore_webauthn_challenge_compat",
+        )
+
+
+def test_lifecycle_migration_state_verifier_rejects_arbitrary_search_namespace(
+    tmp_path: Path,
+) -> None:
+    path = _private_path(tmp_path, "lifecycle-search-drift.db")
+    command.upgrade(_config(path), "head")
+    db = open_sqlcipher(path, KEY)
+    db.execute(
+        "CREATE TABLE alembic_version_experimental_search (version_num VARCHAR(64) NOT NULL)"
+    )
+    db.execute(
+        "INSERT INTO alembic_version_experimental_search (version_num) VALUES (?)",
+        ("search_9999_backdoor",),
+    )
+    db.commit()
+    db.close()
+
+    with pytest.raises(storage_commands.InstallationError, match="phase1 migration graph mismatch"):
+        storage_commands._verify_installed_migration_state(
+            path,
+            KEY,
+            "0013_restore_webauthn_challenge_compat",
+        )
+
+
+def test_lifecycle_migration_state_verifier_rejects_search_tables_without_namespace(
+    tmp_path: Path,
+) -> None:
+    path = _private_path(tmp_path, "lifecycle-search-table-without-namespace.db")
+    command.upgrade(_config(path), "head")
+    db = open_sqlcipher(path, KEY)
+    db.execute("CREATE TABLE search_capabilities (id TEXT PRIMARY KEY)")
+    db.commit()
+    db.close()
+
+    with pytest.raises(storage_commands.InstallationError, match="phase1 migration graph mismatch"):
+        storage_commands._verify_installed_migration_state(
+            path,
+            KEY,
+            "0013_restore_webauthn_challenge_compat",
+        )
+
+
+def test_lifecycle_migration_state_verifier_accepts_exact_search_namespace(
+    tmp_path: Path,
+) -> None:
+    path = _private_path(tmp_path, "lifecycle-search-exact.db")
+    command.upgrade(_config(path), "head")
+    db = open_sqlcipher(path, KEY)
+    db.execute(
+        "CREATE TABLE alembic_version_experimental_search (version_num VARCHAR(64) NOT NULL)"
+    )
+    db.execute(
+        "INSERT INTO alembic_version_experimental_search (version_num) VALUES (?)",
+        ("search_0001_experimental_search",),
+    )
+    db.execute("CREATE TABLE search_capabilities (id TEXT PRIMARY KEY)")
+    db.execute("CREATE TABLE experimental_search_attempts (id TEXT PRIMARY KEY)")
+    db.commit()
+    db.close()
+
+    assert storage_commands._verify_installed_migration_state(
+        path,
+        KEY,
+        "0013_restore_webauthn_challenge_compat",
+    ) == {
+        "database_head": "0013_restore_webauthn_challenge_compat",
+        "search_feature": "present",
+    }
+
+
+def test_lifecycle_migration_state_verifier_rejects_search_namespace_missing_table(
+    tmp_path: Path,
+) -> None:
+    path = _private_path(tmp_path, "lifecycle-search-missing-table.db")
+    command.upgrade(_config(path), "head")
+    db = open_sqlcipher(path, KEY)
+    db.execute(
+        "CREATE TABLE alembic_version_experimental_search (version_num VARCHAR(64) NOT NULL)"
+    )
+    db.execute(
+        "INSERT INTO alembic_version_experimental_search (version_num) VALUES (?)",
+        ("search_0001_experimental_search",),
+    )
+    db.execute("CREATE TABLE search_capabilities (id TEXT PRIMARY KEY)")
+    db.commit()
+    db.close()
+
+    with pytest.raises(storage_commands.InstallationError, match="phase1 migration graph mismatch"):
+        storage_commands._verify_installed_migration_state(
+            path,
+            KEY,
+            "0013_restore_webauthn_challenge_compat",
+        )
+
+
+@pytest.mark.parametrize(
+    "extra_table",
+    (
+        "alembic_version_experimental_search_shadow",
+        "experimental_search_shadow",
+        "search_capabilities_shadow",
+    ),
+)
+def test_lifecycle_migration_state_verifier_rejects_unexpected_search_feature_table(
+    tmp_path: Path,
+    extra_table: str,
+) -> None:
+    path = _private_path(tmp_path, "lifecycle-search-extra-table.db")
+    command.upgrade(_config(path), "head")
+    db = open_sqlcipher(path, KEY)
+    db.execute(
+        "CREATE TABLE alembic_version_experimental_search (version_num VARCHAR(64) NOT NULL)"
+    )
+    db.execute(
+        "INSERT INTO alembic_version_experimental_search (version_num) VALUES (?)",
+        ("search_0001_experimental_search",),
+    )
+    db.execute("CREATE TABLE search_capabilities (id TEXT PRIMARY KEY)")
+    db.execute("CREATE TABLE experimental_search_attempts (id TEXT PRIMARY KEY)")
+    db.execute(f"CREATE TABLE {extra_table} (id TEXT PRIMARY KEY)")
+    db.commit()
+    db.close()
+
+    with pytest.raises(storage_commands.InstallationError, match="phase1 migration graph mismatch"):
+        storage_commands._verify_installed_migration_state(
+            path,
+            KEY,
+            "0013_restore_webauthn_challenge_compat",
+        )
+
+
+def test_lifecycle_migration_state_verifier_rejects_unexpected_search_feature_view(
+    tmp_path: Path,
+) -> None:
+    path = _private_path(tmp_path, "lifecycle-search-extra-view.db")
+    command.upgrade(_config(path), "head")
+    db = open_sqlcipher(path, KEY)
+    db.execute(
+        "CREATE TABLE alembic_version_experimental_search (version_num VARCHAR(64) NOT NULL)"
+    )
+    db.execute(
+        "INSERT INTO alembic_version_experimental_search (version_num) VALUES (?)",
+        ("search_0001_experimental_search",),
+    )
+    db.execute("CREATE TABLE search_capabilities (id TEXT PRIMARY KEY)")
+    db.execute("CREATE TABLE experimental_search_attempts (id TEXT PRIMARY KEY)")
+    db.execute("CREATE VIEW experimental_search_shadow AS SELECT id FROM search_capabilities")
+    db.commit()
+    db.close()
+
+    with pytest.raises(storage_commands.InstallationError, match="phase1 migration graph mismatch"):
+        storage_commands._verify_installed_migration_state(
+            path,
+            KEY,
+            "0013_restore_webauthn_challenge_compat",
+        )
 
 
 def test_revision_0001_ignores_tables_added_to_future_application_metadata(

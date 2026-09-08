@@ -1180,6 +1180,12 @@ class _TestOnlyCleanBootstrapRunner:
                 "-iTCP:8443",
                 "-sTCP:LISTEN",
             ): "",
+            (
+                "tuntunctl",
+                "storage",
+                "clean-preflight",
+                "--json",
+            ): '{"free_bytes":1073741824,"owner_roots":true}\n',
         }
         try:
             return command_result(0, values[argv], "")

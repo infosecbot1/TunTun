@@ -459,6 +459,7 @@ def run_clean_bootstrap_preflight(
     checks: list[Check] = []
     interface, base_checks = _base_host_checks(runner, expected_machine)
     checks.extend(base_checks)
+    checks.extend(_storage_checks(runner, "install"))
     current = home / "Library/Application Support/Tuntun/runtime/current"
     runtime_absent = not (current.exists() or current.is_symlink())
     checks.append(

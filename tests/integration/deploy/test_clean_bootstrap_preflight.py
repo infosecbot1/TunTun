@@ -619,6 +619,10 @@ def test_clean_home_uses_descriptor_verified_candidate_and_external_owner_kit(
     assert verified.report.ok is True
     assert verified.authority_kind == "one_use_bootstrap"
     assert verified.approval.one_use_nonce == kit["nonce"]
+    assert verified.owner_public_key_raw == kit["owner_public_key_raw"]
+    assert verified.owner_key_id == "owner:authority:v7"
+    assert verified.authority_generation == 7
+    assert verified.target_public_key_der == kit["target_public_key_der"]
 
 
 def _run_registered_native_handoff(

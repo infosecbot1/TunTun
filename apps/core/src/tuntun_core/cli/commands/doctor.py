@@ -6,11 +6,12 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 import typer
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
-from tuntun_contracts.base import parse_bounded_json_value
 from tuntun_core.adapters.keychain.macos import MacOSKeychainSecretProvider
 from tuntun_core.deploy.host_approval import production_installed_approval
+from tuntun_core.deploy.installed_authority import (
+    MacOSCommissioningTrustStore,
+    MacOSLocalPresenceSigner,
+)
 from tuntun_core.deploy.preflight import (
     Check,
     PreflightReport,
@@ -19,100 +20,7 @@ from tuntun_core.deploy.preflight import (
 )
 from tuntun_core.deploy.trusted_commands import CommandRunner, TrustedCommandRegistry
 
-doctor_app = typer.Typer(no_args_is_help=True)
-OWNER_PIN_SERVICE = "tuntun.trust.owner-authority"
-OWNER_PIN_ACCOUNT = "current-v1"
-TARGET_KEY_PRIVATE_SERVICE = "tuntun.local-presence.target-private-key"
-TARGET_KEY_PUBLIC_SERVICE = "tuntun.local-presence.target-public-key"
-
-
-@dataclass(frozen=True, slots=True)
-class _CommissioningTrustPin:
-    owner_public_key_b64: str
-    owner_key_id: str
-    authority_generation: int
-    opaque_target_id: str
-
-
-class _MacOSCommissioningTrustStore:
-    def __init__(self, provider: object) -> None:
-        self._provider = provider
-
-    def open_current(self, *, service: str, account: str) -> _CommissioningTrustPin:
-        if service != OWNER_PIN_SERVICE or account != OWNER_PIN_ACCOUNT:
-            raise RuntimeError("trusted owner target unavailable")
-        getter = getattr(self._provider, "get", None)
-        if not callable(getter):
-            raise RuntimeError("trusted owner target unavailable")
-        value = parse_bounded_json_value(
-            getter(service, account),
-            max_bytes=4096,
-            max_depth=4,
-            max_containers=16,
-            max_structure_tokens=128,
-        )
-        if not isinstance(value, dict) or set(value) != {
-            "owner_public_key_b64",
-            "owner_key_id",
-            "authority_generation",
-            "opaque_target_id",
-        }:
-            raise RuntimeError("trusted owner target unavailable")
-        generation = value["authority_generation"]
-        if isinstance(generation, bool) or not isinstance(generation, int):
-            raise RuntimeError("trusted owner target unavailable")
-        return _CommissioningTrustPin(
-            owner_public_key_b64=str(value["owner_public_key_b64"]),
-            owner_key_id=str(value["owner_key_id"]),
-            authority_generation=generation,
-            opaque_target_id=str(value["opaque_target_id"]),
-        )
-
-
-class _MacOSLocalPresenceSigner:
-    KEY_ID = "tuntun.local-presence.target-signing.v1"
-
-    def __init__(self, provider: object) -> None:
-        self._provider = provider
-
-    def _get_bytes(self, service: str, account: str) -> bytes:
-        getter = getattr(self._provider, "get", None)
-        if not callable(getter):
-            raise RuntimeError("trusted target key unavailable")
-        value = getter(service, account)
-        if type(value) is not bytes:
-            raise RuntimeError("trusted target key unavailable")
-        return value
-
-    def public_key_der(self, key_id: str) -> bytes:
-        if key_id != self.KEY_ID:
-            raise RuntimeError("trusted target key unavailable")
-        try:
-            raw = self._get_bytes(TARGET_KEY_PUBLIC_SERVICE, key_id)
-            public = serialization.load_der_public_key(raw)
-            if not isinstance(public, ec.EllipticCurvePublicKey) or not isinstance(
-                public.curve,
-                ec.SECP256R1,
-            ):
-                raise RuntimeError
-            return raw
-        except Exception:
-            raise RuntimeError("trusted target key unavailable") from None
-
-    def sign(self, key_id: str, payload: bytes) -> bytes:
-        if key_id != self.KEY_ID or type(payload) is not bytes:
-            raise RuntimeError("trusted target key unavailable")
-        try:
-            raw = self._get_bytes(TARGET_KEY_PRIVATE_SERVICE, key_id)
-            private = serialization.load_pem_private_key(raw, password=None)
-            if not isinstance(private, ec.EllipticCurvePrivateKey) or not isinstance(
-                private.curve,
-                ec.SECP256R1,
-            ):
-                raise RuntimeError
-            return private.sign(payload, ec.ECDSA(hashes.SHA256()))
-        except Exception:
-            raise RuntimeError("trusted target key unavailable") from None
+doctor_app = typer.Typer(no_args_is_help=True, help="Run installed lifecycle diagnostics.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,16 +41,16 @@ class _InstalledReleaseManifestStore:
 
 @dataclass(frozen=True, slots=True)
 class _PreflightProductionContainer:
-    commissioning_trust_store: _MacOSCommissioningTrustStore
-    local_presence_keychain_signer: _MacOSLocalPresenceSigner
+    commissioning_trust_store: MacOSCommissioningTrustStore
+    local_presence_keychain_signer: MacOSLocalPresenceSigner
     installed_release_manifest: _InstalledReleaseManifestStore
 
 
 def _production_container(home: Path) -> _PreflightProductionContainer:
     provider = MacOSKeychainSecretProvider()
     return _PreflightProductionContainer(
-        commissioning_trust_store=_MacOSCommissioningTrustStore(provider),
-        local_presence_keychain_signer=_MacOSLocalPresenceSigner(provider),
+        commissioning_trust_store=MacOSCommissioningTrustStore(provider),
+        local_presence_keychain_signer=MacOSLocalPresenceSigner(provider),
         installed_release_manifest=_InstalledReleaseManifestStore(home),
     )
 
@@ -184,9 +92,11 @@ def preflight(
     ] = "verify-installed",
     home: Annotated[Path | None, typer.Option("--home", exists=False, file_okay=False)] = None,
     lan_console: Annotated[bool, typer.Option("--lan-console/--no-lan-console")] = False,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit JSON status.")] = False,
 ) -> None:
     """Run the Phase 1 production qualification preflight."""
 
+    _ = json_output
     selected_home = home or Path.home()
     try:
         container = _production_container(selected_home)

@@ -1,1 +1,3 @@
-__version__: str = "0.1.0-beta.1"
+from .release_identity import RELEASE_CANDIDATE_VERSION
+
+__version__: str = RELEASE_CANDIDATE_VERSION

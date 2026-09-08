@@ -101,6 +101,10 @@ class VerifiedBootstrapPreflight:
     approval: VerifiedBootstrapApproval
     candidate: CandidateContext
     verification_seal: VerificationSeal
+    owner_public_key_raw: bytes
+    owner_key_id: str
+    authority_generation: int
+    target_public_key_der: bytes
     authority_kind: Literal["one_use_bootstrap"] = "one_use_bootstrap"
 
     def __init__(self, *_args: object, **_kwargs: object) -> None:
@@ -926,6 +930,14 @@ def production_clean_bootstrap_preflight(
     object.__setattr__(value, "approval", approval)
     object.__setattr__(value, "candidate", candidate)
     object.__setattr__(value, "verification_seal", seal)
+    object.__setattr__(value, "owner_public_key_raw", owner_trust.owner_public_key_raw)
+    object.__setattr__(
+        value,
+        "owner_key_id",
+        f"owner:authority:v{envelope.record.authority_generation}",
+    )
+    object.__setattr__(value, "authority_generation", envelope.record.authority_generation)
+    object.__setattr__(value, "target_public_key_der", owner_trust.target_public_key_der)
     object.__setattr__(value, "authority_kind", "one_use_bootstrap")
     _ISSUED_BOOTSTRAP_PREFLIGHTS.add(value)
     return value
