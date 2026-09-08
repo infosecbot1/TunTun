@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Sequence
+from contextlib import AbstractAsyncContextManager
 from inspect import isawaitable
 from types import MappingProxyType
 from typing import Any, cast
@@ -20,6 +21,8 @@ from tuntun_core.adapters.openai.tts import OPENAI_TTS_SOURCE_FORMAT, OpenAITTS
 from tuntun_core.adapters.poc.fake_voice import ScriptedPttInput, SimulatedEdgeBridge
 from tuntun_core.adapters.poc.pcm16_converter import Pcm16Converter
 from tuntun_core.adapters.reachy.production_ptt import (
+    ReachyLivePttSafetyAuthority,
+    ReachyLivePttSafetyBridge,
     ReachyLiveVoiceTurn,
     ReachyLiveVoiceTurnFactory,
 )
@@ -187,6 +190,7 @@ class OpenAILiveVoiceTurnFactory:
         commitment_key_id: str,
         policy: LiveVoicePolicySnapshot,
         resilience: ProductionResilienceRuntime,
+        ptt_safety_authority: ReachyLivePttSafetyAuthority | None = None,
     ) -> None:
         if type(household_id) is not UUID or household_id.int == 0:
             raise ValueError("openai_live_household_invalid")
@@ -253,6 +257,11 @@ class OpenAILiveVoiceTurnFactory:
             raise TypeError("openai_live_policy_required")
         if type(resilience) is not ProductionResilienceRuntime:
             raise TypeError("openai_live_resilience_required")
+        if (
+            ptt_safety_authority is not None
+            and type(ptt_safety_authority) is not ReachyLivePttSafetyAuthority
+        ):
+            raise TypeError("openai_live_ptt_safety_required")
         self._household_id = household_id
         self._subject_id = subject_id
         self._context_session_id = context_session_id
@@ -285,6 +294,17 @@ class OpenAILiveVoiceTurnFactory:
                 _TTS_CIRCUIT_KEY: resilience.provider_circuit_breakers[_TTS_CIRCUIT_KEY],
             }
         )
+        self._ptt_safety_authority = ptt_safety_authority
+
+    def bind_live_ptt_bridge(
+        self,
+        *,
+        turn_id: UUID,
+        bridge: ReachyLivePttSafetyBridge,
+    ) -> AbstractAsyncContextManager[None]:
+        if self._ptt_safety_authority is None:
+            raise PermissionError("openai_live_ptt_safety_unavailable")
+        return self._ptt_safety_authority.bind(turn_id=turn_id, bridge=bridge)
 
     async def open(
         self,

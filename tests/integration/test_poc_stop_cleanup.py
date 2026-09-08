@@ -116,21 +116,22 @@ def _ready_response(*, state_generation: int) -> bytes:
     ).to_wire_bytes()
 
 
+def _safety_receipt(*, complete: bool = True) -> PttSafetyReceipt:
+    return PttSafetyReceipt(
+        turn_id=TURN_ID,
+        new_capture_rejected=True,
+        recording_stopped=True,
+        playback_stopped=True,
+        motion_stopped=complete,
+        audio_reactive_disabled=True,
+        owned_buffers_cleared=True,
+    )
+
+
 def _receipt(*, complete: bool = True) -> bytes:
     return encode_control_frame(
         sequence=0,
-        control=PttControl.safety_receipt(
-            TURN_ID,
-            PttSafetyReceipt(
-                turn_id=TURN_ID,
-                new_capture_rejected=True,
-                recording_stopped=True,
-                playback_stopped=True,
-                motion_stopped=complete,
-                audio_reactive_disabled=True,
-                owned_buffers_cleared=True,
-            ),
-        ),
+        control=PttControl.safety_receipt(TURN_ID, _safety_receipt(complete=complete)),
     )
 
 
@@ -185,6 +186,7 @@ async def test_stop_cleanup_precedes_stdin_close_and_process_group_escalation(
     )
     assert signals == [signal.SIGTERM, signal.SIGKILL]
     assert bridge.final_outcome is PttSessionOutcome.CANCELLED
+    assert bridge.final_safety_receipt == _safety_receipt()
 
 
 @pytest.mark.asyncio
@@ -218,6 +220,7 @@ async def test_missing_cleanup_receipt_fails_closed_without_stderr_content(
     await bridge.close(reason=PttErrorReason.TURN_CANCELLED)
 
     assert bridge.final_outcome is PttSessionOutcome.CLEANUP_INCOMPLETE
+    assert bridge.final_safety_receipt is None
     assert "cleanup stderr secret" not in repr(bridge.stderr_summary)
 
 

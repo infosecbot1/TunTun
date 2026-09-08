@@ -20,6 +20,7 @@ from tuntun_contracts.poc.framing import (
     PttDuplexGuard,
     PttErrorReason,
     PttInputMode,
+    PttSafetyReceipt,
     PttSessionOutcome,
     SafetyPayload,
     StreamDirection,
@@ -71,6 +72,7 @@ class SshPttBridge:
         self._closed = False
         self._cleanup_started = False
         self._final_outcome: PttSessionOutcome | None = None
+        self._final_safety_receipt: PttSafetyReceipt | None = None
         self._next_core_sequence = 0
         self._next_edge_sequence = 0
         self._now = 0.0
@@ -124,6 +126,10 @@ class SshPttBridge:
     @property
     def final_outcome(self) -> PttSessionOutcome | None:
         return self._final_outcome
+
+    @property
+    def final_safety_receipt(self) -> PttSafetyReceipt | None:
+        return self._final_safety_receipt
 
     @property
     def stderr_summary(self) -> SshStderrSummary:
@@ -317,9 +323,10 @@ class SshPttBridge:
         if (
             control.kind is ControlKind.SAFETY_RECEIPT
             and isinstance(control.payload, SafetyPayload)
-            and not control.payload.receipt.is_complete()
         ):
-            self._final_outcome = PttSessionOutcome.CLEANUP_INCOMPLETE
+            self._final_safety_receipt = control.payload.receipt
+            if not control.payload.receipt.is_complete():
+                self._final_outcome = PttSessionOutcome.CLEANUP_INCOMPLETE
 
     def _tick(self) -> float:
         self._now += 0.001

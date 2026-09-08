@@ -3,12 +3,20 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 from uuid import UUID, uuid4, uuid5
+from weakref import WeakSet, ref
 
-from tuntun_contracts.poc.framing import PttInputMode, PttSessionOutcome
+from tuntun_contracts.poc.framing import (
+    PttErrorReason,
+    PttInputMode,
+    PttSafetyReceipt,
+    PttSessionOutcome,
+)
+from tuntun_contracts.reachy import ReachyCommand, ReachyHealth, ReachyReceipt, SafetyReceipt
 from tuntun_core.adapters.poc.fake_voice import FakeVoiceScript, fake_voice_pipeline
 from tuntun_core.adapters.poc.terminal_ptt import TerminalPttInput
 from tuntun_core.adapters.reachy.commissioning import (
@@ -71,6 +79,130 @@ class ReachyLiveVoiceTurn:
         await self.finalizer(outcome)
 
 
+class ReachyLivePttSafetyError(PermissionError):
+    def __init__(self) -> None:
+        super().__init__("reachy-live-ptt-safety-rejected")
+
+    def __repr__(self) -> str:
+        return "ReachyLivePttSafetyError()"
+
+
+@runtime_checkable
+class ReachyLivePttSafetyBridge(Protocol):
+    @property
+    def final_outcome(self) -> PttSessionOutcome | None: ...
+
+    @property
+    def final_safety_receipt(self) -> PttSafetyReceipt | None: ...
+
+    async def close(
+        self,
+        *,
+        reason: PttErrorReason = PttErrorReason.TURN_CANCELLED,
+    ) -> None: ...
+
+
+class ReachyLivePttSafetyAuthority:
+    """Single-turn ReachyPort that delegates safety to the authenticated PTT bridge."""
+
+    __slots__ = (
+        "_active_bridge",
+        "_active_turn_id",
+        "_lock",
+        "_retired_bridges",
+        "_stop_started",
+    )
+
+    def __init__(self) -> None:
+        self._active_bridge: ReachyLivePttSafetyBridge | None = None
+        self._active_turn_id: UUID | None = None
+        self._stop_started = False
+        self._retired_bridges: WeakSet[object] = WeakSet()
+        self._lock = asyncio.Lock()
+
+    async def send(self, command: ReachyCommand) -> ReachyReceipt:
+        del command
+        raise ReachyLivePttSafetyError
+
+    async def health(self) -> ReachyHealth:
+        raise ReachyLivePttSafetyError
+
+    @asynccontextmanager
+    async def bind(
+        self,
+        *,
+        turn_id: UUID,
+        bridge: ReachyLivePttSafetyBridge,
+    ) -> AsyncIterator[None]:
+        await self._bind(turn_id=turn_id, bridge=bridge)
+        try:
+            yield
+        finally:
+            await self._release(turn_id=turn_id, bridge=bridge)
+
+    async def stop_all(self, turn_id: UUID | None) -> SafetyReceipt:
+        if type(turn_id) is not UUID or turn_id.int == 0:
+            raise ReachyLivePttSafetyError
+        async with self._lock:
+            if (
+                self._active_turn_id != turn_id
+                or self._active_bridge is None
+                or self._stop_started
+            ):
+                raise ReachyLivePttSafetyError
+            bridge = self._active_bridge
+            self._stop_started = True
+        try:
+            await bridge.close(reason=PttErrorReason.TURN_CANCELLED)
+        except asyncio.CancelledError:
+            raise
+        except BaseException:
+            raise ReachyLivePttSafetyError from None
+        return _safety_receipt_from_ptt(turn_id=turn_id, bridge=bridge)
+
+    async def _bind(
+        self,
+        *,
+        turn_id: UUID,
+        bridge: ReachyLivePttSafetyBridge,
+    ) -> None:
+        if (
+            type(turn_id) is not UUID
+            or turn_id.int == 0
+            or not isinstance(bridge, ReachyLivePttSafetyBridge)
+        ):
+            raise ReachyLivePttSafetyError
+        try:
+            ref(bridge)
+        except TypeError:
+            raise ReachyLivePttSafetyError from None
+        async with self._lock:
+            try:
+                if self._active_turn_id is not None or bridge in self._retired_bridges:
+                    raise ReachyLivePttSafetyError
+            except TypeError:
+                raise ReachyLivePttSafetyError from None
+            self._active_turn_id = turn_id
+            self._active_bridge = bridge
+            self._stop_started = False
+
+    async def _release(
+        self,
+        *,
+        turn_id: UUID,
+        bridge: ReachyLivePttSafetyBridge,
+    ) -> None:
+        async with self._lock:
+            if self._active_turn_id == turn_id and self._active_bridge is bridge:
+                self._retired_bridges.add(bridge)
+                self._active_turn_id = None
+                self._active_bridge = None
+                self._stop_started = False
+
+    def __repr__(self) -> str:
+        return "ReachyLivePttSafetyAuthority()"
+
+
 @runtime_checkable
 class ReachyLiveVoiceTurnFactory(Protocol):
     async def open(
@@ -79,6 +211,16 @@ class ReachyLiveVoiceTurnFactory(Protocol):
         turn_id: UUID,
         clock: MonotonicClock,
     ) -> ReachyLiveVoiceTurn: ...
+
+
+@runtime_checkable
+class ReachyLivePttSafetyBindingFactory(ReachyLiveVoiceTurnFactory, Protocol):
+    def bind_live_ptt_bridge(
+        self,
+        *,
+        turn_id: UUID,
+        bridge: ReachyLivePttSafetyBridge,
+    ) -> AbstractAsyncContextManager[None]: ...
 
 
 class _SystemMonotonicClock:
@@ -138,6 +280,8 @@ class ReachyA05TalkRuntime:
     ) -> PttSessionOutcome:
         bridge: SshPttBridge | None = None
         live_voice: ReachyLiveVoiceTurn | None = None
+        safety_binding: AbstractAsyncContextManager[None] | None = None
+        safety_binding_entered = False
         outcome: PttSessionOutcome | None = None
         failure: BaseException | None = None
         try:
@@ -172,6 +316,14 @@ class ReachyA05TalkRuntime:
                 pipeline = fake_pipeline
                 provider_cancellation = fake_cancellation
             else:
+                if not isinstance(live_factory, ReachyLivePttSafetyBindingFactory):
+                    raise ReachyTalkError
+                safety_binding = live_factory.bind_live_ptt_bridge(
+                    turn_id=turn_id,
+                    bridge=bridge,
+                )
+                await safety_binding.__aenter__()
+                safety_binding_entered = True
                 candidate = await live_factory.open(turn_id=turn_id, clock=clock)
                 if (
                     type(candidate) is not ReachyLiveVoiceTurn
@@ -249,6 +401,24 @@ class ReachyA05TalkRuntime:
                         failure = error
                     else:
                         failure.add_note("additional Reachy SSH cleanup failure")
+            if safety_binding_entered and safety_binding is not None:
+                try:
+                    await safety_binding.__aexit__(None, None, None)
+                except asyncio.CancelledError as error:
+                    if failure is None:
+                        failure = error
+                    else:
+                        failure.add_note("additional live PTT safety release cancellation")
+                except (OSError, PermissionError, RuntimeError, TypeError, ValueError):
+                    if failure is None:
+                        failure = ReachyTalkError()
+                    else:
+                        failure.add_note("additional live PTT safety release failure")
+                except BaseException as error:
+                    if failure is None:
+                        failure = error
+                    else:
+                        failure.add_note("additional live PTT safety release failure")
         if failure is not None:
             raise failure from None
         if type(outcome) is not PttSessionOutcome:
@@ -267,8 +437,35 @@ def _run_operation_id(
     )
 
 
+def _safety_receipt_from_ptt(
+    *,
+    turn_id: UUID,
+    bridge: ReachyLivePttSafetyBridge,
+) -> SafetyReceipt:
+    outcome = bridge.final_outcome
+    receipt = bridge.final_safety_receipt
+    if (
+        type(outcome) is not PttSessionOutcome
+        or outcome is PttSessionOutcome.CLEANUP_INCOMPLETE
+        or type(receipt) is not PttSafetyReceipt
+        or receipt.turn_id != turn_id
+        or not receipt.is_complete()
+    ):
+        raise ReachyLivePttSafetyError
+    return SafetyReceipt(
+        turn_id=turn_id,
+        playback_stopped=receipt.playback_stopped,
+        motion_stopped=receipt.motion_stopped,
+        buffers_cleared=receipt.owned_buffers_cleared,
+    )
+
+
 __all__ = [
     "ReachyA05TalkRuntime",
+    "ReachyLivePttSafetyAuthority",
+    "ReachyLivePttSafetyBindingFactory",
+    "ReachyLivePttSafetyBridge",
+    "ReachyLivePttSafetyError",
     "ReachyLiveVoiceTurn",
     "ReachyLiveVoiceTurnFactory",
     "ReachyTalkError",

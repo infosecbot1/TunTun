@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import pytest
@@ -168,6 +170,21 @@ async def test_talk_runtime_binds_live_factory_to_same_turn_and_closes_before_ss
         events.append("live.close")
 
     class Factory:
+        @asynccontextmanager
+        async def bind_live_ptt_bridge(
+            self,
+            *,
+            turn_id: object,
+            bridge: object,
+        ) -> AsyncIterator[None]:
+            events.append("safety.bind")
+            captured["safety_bind_turn_id"] = turn_id
+            captured["safety_bind_bridge"] = bridge
+            try:
+                yield
+            finally:
+                events.append("safety.release")
+
         async def open(self, *, turn_id: object, clock: object) -> ReachyLiveVoiceTurn:
             events.append("live.open")
             captured["factory_turn_id"] = turn_id
@@ -199,6 +216,8 @@ async def test_talk_runtime_binds_live_factory_to_same_turn_and_closes_before_ss
     lease = captured["lease"]
     supervisor = captured["supervisor"]
     assert captured["factory_turn_id"] == captured["supervisor_turn_id"]
+    assert captured["safety_bind_turn_id"] == captured["supervisor_turn_id"]
+    assert captured["safety_bind_bridge"] is bridge
     assert supervisor["pipeline"] is lease.pipeline
     assert supervisor["provider_cancellation"] is lease.provider_cancellation
     assert supervisor["clock"] is captured["factory_clock"]
@@ -206,11 +225,13 @@ async def test_talk_runtime_binds_live_factory_to_same_turn_and_closes_before_ss
     assert captured["finalized_outcome"] is PttSessionOutcome.COMPLETED
     assert events == [
         "bridge.connect",
+        "safety.bind",
         "live.open",
         "supervisor.init",
         "supervisor.run",
         "live.close",
         "bridge.close",
+        "safety.release",
     ]
 
 
@@ -245,6 +266,16 @@ async def test_live_talk_runtime_never_reports_success_when_live_cleanup_fails(
         raise RuntimeError("sensitive provider cleanup detail")
 
     class Factory:
+        @asynccontextmanager
+        async def bind_live_ptt_bridge(
+            self,
+            *,
+            turn_id: object,
+            bridge: object,
+        ) -> AsyncIterator[None]:
+            del turn_id, bridge
+            yield
+
         async def open(self, *, turn_id: object, clock: object) -> ReachyLiveVoiceTurn:
             del turn_id
             return ReachyLiveVoiceTurn(
@@ -268,6 +299,130 @@ async def test_live_talk_runtime_never_reports_success_when_live_cleanup_fails(
 
     assert "sensitive provider cleanup detail" not in repr(captured.value)
     assert bridge.close_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_live_talk_runtime_rejects_factory_without_ptt_safety_binding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repository = private_repository(tmp_path)
+    publish_state_with_status(repository, production_ptt.ReachyA05StateStatus.ACTIVE)
+    events: list[str] = []
+
+    class Bridge(_Bridge):
+        async def close(self) -> None:
+            events.append("bridge.close")
+            await super().close()
+
+    bridge = Bridge()
+
+    async def connect(*_args: object, **_kwargs: object) -> _Bridge:
+        events.append("bridge.connect")
+        return bridge
+
+    class Factory:
+        async def open(self, *, turn_id: object, clock: object) -> ReachyLiveVoiceTurn:
+            del turn_id, clock
+            raise AssertionError("factory open must not run without safety binding")
+
+    monkeypatch.setattr(production_ptt.SshPttBridge, "connect", connect)
+
+    with pytest.raises(ReachyTalkError, match="^reachy-talk-rejected$"):
+        await ReachyA05TalkRuntime(repository).run_live_cloud_turn(Factory())
+
+    assert events == ["bridge.connect", "bridge.close"]
+
+
+@pytest.mark.asyncio
+async def test_live_talk_runtime_safety_binding_release_failure_is_fail_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repository = private_repository(tmp_path)
+    publish_state_with_status(repository, production_ptt.ReachyA05StateStatus.ACTIVE)
+    events: list[str] = []
+
+    class Bridge(_Bridge):
+        async def close(self) -> None:
+            events.append("bridge.close")
+            await super().close()
+
+    bridge = Bridge()
+
+    async def connect(*_args: object, **_kwargs: object) -> _Bridge:
+        events.append("bridge.connect")
+        return bridge
+
+    class Pipeline:
+        def __init__(self, clock: object) -> None:
+            self.clock = clock
+
+        def run(self, _captured: object) -> object:
+            raise AssertionError
+
+        async def observe_quarantine(self, *, deadline: float) -> bool:
+            del deadline
+            return True
+
+    class Cancellation:
+        async def close_active_transport(self, *, turn_id: object) -> None:
+            del turn_id
+
+    async def finalize(outcome: PttSessionOutcome | None) -> None:
+        assert outcome is PttSessionOutcome.COMPLETED
+        events.append("live.close")
+
+    class Factory:
+        @asynccontextmanager
+        async def bind_live_ptt_bridge(
+            self,
+            *,
+            turn_id: object,
+            bridge: object,
+        ) -> AsyncIterator[None]:
+            del turn_id, bridge
+            events.append("safety.bind")
+            try:
+                yield
+            finally:
+                events.append("safety.release")
+                raise RuntimeError("private release detail")
+
+        async def open(self, *, turn_id: object, clock: object) -> ReachyLiveVoiceTurn:
+            del turn_id
+            events.append("live.open")
+            return ReachyLiveVoiceTurn(
+                pipeline=Pipeline(clock),  # type: ignore[arg-type]
+                provider_cancellation=Cancellation(),  # type: ignore[arg-type]
+                finalizer=finalize,
+            )
+
+    class Supervisor:
+        def __init__(self, **_kwargs: object) -> None:
+            events.append("supervisor.init")
+
+        async def run(self, _turn_id: object) -> PttSessionOutcome:
+            events.append("supervisor.run")
+            return PttSessionOutcome.COMPLETED
+
+    monkeypatch.setattr(production_ptt.SshPttBridge, "connect", connect)
+    monkeypatch.setattr(production_ptt, "CorePttSessionSupervisor", Supervisor)
+
+    with pytest.raises(ReachyTalkError, match="^reachy-talk-rejected$") as captured:
+        await ReachyA05TalkRuntime(repository).run_live_cloud_turn(Factory())
+
+    assert "private release detail" not in repr(captured.value)
+    assert events == [
+        "bridge.connect",
+        "safety.bind",
+        "live.open",
+        "supervisor.init",
+        "supervisor.run",
+        "live.close",
+        "bridge.close",
+        "safety.release",
+    ]
 
 
 @pytest.mark.asyncio
@@ -302,6 +457,16 @@ async def test_live_talk_runtime_finalizes_noncompleted_outcome_as_noncompleted(
         finalized.append(outcome)
 
     class Factory:
+        @asynccontextmanager
+        async def bind_live_ptt_bridge(
+            self,
+            *,
+            turn_id: object,
+            bridge: object,
+        ) -> AsyncIterator[None]:
+            del turn_id, bridge
+            yield
+
         async def open(self, *, turn_id: object, clock: object) -> ReachyLiveVoiceTurn:
             del turn_id
             return ReachyLiveVoiceTurn(
