@@ -223,6 +223,7 @@ def _memory_export_result(
         expires_at=receipt.occurred_at + timedelta(minutes=10),
         memory_id=draft.memory_id,
         memory_version=draft.expected_version,
+        profile_id=draft.subject_id,
         filename="memory-export.json",
     )
 
@@ -819,7 +820,7 @@ async def test_lifecycle_result_completion_publishes_exact_metadata_once_in_fina
     assert state.published_result.receipt == receipt
     assert state.published_result.memory_id == draft.memory_id
     assert state.published_result.memory_version == draft.expected_version
-    assert state.published_result.profile_id is None
+    assert state.published_result.profile_id == draft.subject_id
     assert state.published_result.token == "unit-result-token-0000000000000"
     assert state.transactional_events.count("result_published") == 1
     assert state.transactional_events[-5:] == [
@@ -829,6 +830,37 @@ async def test_lifecycle_result_completion_publishes_exact_metadata_once_in_fina
         "receipt_audit",
         "result_published",
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mutate",
+    (
+        lambda result: replace(result, profile_id=None),
+        lambda result: replace(result, profile_id=uuid4()),
+    ),
+)
+async def test_lifecycle_memory_result_completion_requires_exact_target_profile(
+    mutate: object,
+) -> None:
+    proposal = _memory_export_proposal()
+    state, _scope, provider, _executor, _claim_audits, _audit, _locks, coordinator = _environment(
+        proposal=proposal,
+        provider_name="lifecycle",
+        replay_policy="idempotent_resume",
+    )
+    result = _memory_export_result(proposal, state.auth, state.provider_receipt)
+    state.provider_result = cast(Callable[[ActionResult], ActionResult], mutate)(result)
+
+    with pytest.raises(PermissionError, match="execution_ambiguous_requires_reconciliation"):
+        await coordinator.complete_post_commit(state.claim.claim_id)
+
+    assert len(provider.calls) == 1
+    assert state.stored_receipt is None
+    assert state.published_result is None
+    assert state.proposal.status == "pending"
+    assert state.claim.state == "ambiguous"
+    assert "result_published" not in state.transactional_events
 
 
 @pytest.mark.asyncio

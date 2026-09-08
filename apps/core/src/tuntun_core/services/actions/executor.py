@@ -1172,7 +1172,7 @@ class ActionMutationCoordinator:
                 or result.memory_id != draft.memory_id
                 or result.memory_id != draft.resource_id
                 or result.memory_version != draft.expected_version
-                or result.profile_id is not None
+                or result.profile_id != draft.subject_id
             ):
                 raise PermissionError("action_result_binding_mismatch")
             return

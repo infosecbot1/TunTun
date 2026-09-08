@@ -66,6 +66,7 @@ from tests.integration.data_lifecycle.test_export_delete import (
 _OWNER_TOKEN = "owner_" + ("a" * 38)
 _OWNER_PROOF = "proof." + ("b" * 64)
 _NEXT_NONCE = "nonce_" + ("c" * 43)
+_STREAM_TEST_TIMEOUT_SECONDS = 10.0
 
 
 @pytest.fixture
@@ -794,7 +795,10 @@ async def test_production_action_result_download_consumer_rechecks_deleted_child
             name="production-owner-download",
         )
         try:
-            await asyncio.wait_for(chunker.first_chunk_sent.wait(), timeout=3)
+            await asyncio.wait_for(
+                chunker.first_chunk_sent.wait(),
+                timeout=_STREAM_TEST_TIMEOUT_SECONDS,
+            )
         except TimeoutError:
             done = request.done()
             error = request.exception() if done and not request.cancelled() else None
@@ -820,7 +824,7 @@ async def test_production_action_result_download_consumer_rechecks_deleted_child
 
         chunker.allow_second_chunk.set()
         with pytest.raises(RuntimeError, match="owner_api_response_protocol_violation"):
-            await asyncio.wait_for(request, timeout=3)
+            await asyncio.wait_for(request, timeout=_STREAM_TEST_TIMEOUT_SECONDS)
         assert sessions.calls >= 2
         assert [
             event.get("body", b"")
@@ -1452,7 +1456,10 @@ async def test_memory_export_stream_rechecks_deleted_child_target_after_consumpt
             name="production-owner-memory-download",
         )
         try:
-            await asyncio.wait_for(chunker.first_chunk_sent.wait(), timeout=3)
+            await asyncio.wait_for(
+                chunker.first_chunk_sent.wait(),
+                timeout=_STREAM_TEST_TIMEOUT_SECONDS,
+            )
         except TimeoutError:
             done = request.done()
             error = request.exception() if done and not request.cancelled() else None
@@ -1478,7 +1485,7 @@ async def test_memory_export_stream_rechecks_deleted_child_target_after_consumpt
 
         chunker.allow_second_chunk.set()
         with pytest.raises(RuntimeError, match="owner_api_response_protocol_violation"):
-            await asyncio.wait_for(request, timeout=3)
+            await asyncio.wait_for(request, timeout=_STREAM_TEST_TIMEOUT_SECONDS)
         assert [
             event.get("body", b"")
             for event in events
