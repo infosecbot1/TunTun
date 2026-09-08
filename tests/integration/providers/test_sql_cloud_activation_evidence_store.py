@@ -63,9 +63,14 @@ class DerivedCloudTtsActivationEvidenceVerifier(ProductionCloudTtsActivationEvid
     pass
 
 
-def _store(engine: Engine, *, clock: FixedClock | None = None) -> SqlCloudActivationEvidenceStore:
+def _store(
+    engine: Engine,
+    *,
+    clock: FixedClock | None = None,
+    uow_factory: AsyncUnitOfWorkFactory | None = None,
+) -> SqlCloudActivationEvidenceStore:
     return SqlCloudActivationEvidenceStore(
-        AsyncUnitOfWorkFactory(engine),
+        uow_factory or AsyncUnitOfWorkFactory(engine),
         stt_verifier=ProductionCloudSttActivationEvidenceVerifier(
             commitment_root=ROOT,
             key_id=KEY_ID,
@@ -280,6 +285,33 @@ async def _assert_fails_closed(operation: Callable[[], Awaitable[object]]) -> No
     assert "req_tts_activation_probe" not in str(caught.value)
 
 
+async def _hold_serialized_boundary(
+    uow_factory: AsyncUnitOfWorkFactory,
+) -> tuple[asyncio.Event, asyncio.Task[None]]:
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hold() -> None:
+        async with uow_factory() as uow:
+            entered.set()
+            await release.wait()
+            await uow.rollback()
+
+    task = asyncio.create_task(hold())
+    await entered.wait()
+    return release, task
+
+
+async def _wait_for_boundary_waiter(uow_factory: AsyncUnitOfWorkFactory) -> None:
+    lock = cast(Any, uow_factory)._transaction_lock
+    for _ in range(100):
+        waiters = getattr(lock, "_waiters", None)
+        if waiters is not None and any(not waiter.done() for waiter in waiters):
+            return
+        await asyncio.sleep(0)
+    raise AssertionError("operation did not queue behind serialized UOW boundary")
+
+
 @pytest.mark.asyncio
 async def test_sql_cloud_activation_source_fails_closed_for_missing_or_unknown_key(
     migrated_sqlcipher_engine: EngineFixture,
@@ -364,6 +396,92 @@ async def test_sql_cloud_activation_store_rejects_wrong_key_and_cross_kind_subst
 
     assert _row(migrated_sqlcipher_engine.engine, STT_KEY) is None
     assert _row(migrated_sqlcipher_engine.engine, TTS_KEY) is None
+
+
+@pytest.mark.asyncio
+async def test_sql_cloud_activation_read_samples_clock_after_serialized_boundary(
+    migrated_sqlcipher_engine: EngineFixture,
+) -> None:
+    uow_factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
+    clock = FixedClock()
+    store = _store(
+        migrated_sqlcipher_engine.engine,
+        clock=clock,
+        uow_factory=uow_factory,
+    )
+    raw = _stt_raw(expires_at=NOW + timedelta(seconds=1))
+    with migrated_sqlcipher_engine.engine.begin() as connection:
+        connection.exec_driver_sql(
+            "INSERT INTO runtime_settings(key,value_json,version,updated_at) VALUES(?,?,1,?)",
+            (STT_KEY, raw.decode("utf-8"), utc_storage(NOW)),
+        )
+    release, holder = await _hold_serialized_boundary(uow_factory)
+    read_task = asyncio.create_task(store.read_current(STT_KEY))
+
+    try:
+        await _wait_for_boundary_waiter(uow_factory)
+        clock.set(NOW + timedelta(seconds=2))
+        release.set()
+        await _assert_fails_closed(lambda: read_task)
+    finally:
+        release.set()
+        await holder
+
+
+@pytest.mark.asyncio
+async def test_sql_cloud_activation_upsert_samples_clock_after_serialized_boundary(
+    migrated_sqlcipher_engine: EngineFixture,
+) -> None:
+    uow_factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
+    clock = FixedClock()
+    store = _store(
+        migrated_sqlcipher_engine.engine,
+        clock=clock,
+        uow_factory=uow_factory,
+    )
+    raw = _stt_raw(expires_at=NOW + timedelta(seconds=1))
+    release, holder = await _hold_serialized_boundary(uow_factory)
+    write_task = asyncio.create_task(store.upsert_current(STT_KEY, raw))
+
+    try:
+        await _wait_for_boundary_waiter(uow_factory)
+        clock.set(NOW + timedelta(seconds=2))
+        release.set()
+        await _assert_fails_closed(lambda: write_task)
+    finally:
+        release.set()
+        await holder
+    assert _row(migrated_sqlcipher_engine.engine, STT_KEY) is None
+
+
+@pytest.mark.asyncio
+async def test_sql_cloud_activation_upsert_stamps_post_boundary_clock(
+    migrated_sqlcipher_engine: EngineFixture,
+) -> None:
+    uow_factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
+    clock = FixedClock()
+    store = _store(
+        migrated_sqlcipher_engine.engine,
+        clock=clock,
+        uow_factory=uow_factory,
+    )
+    raw = _stt_raw(expires_at=NOW + timedelta(seconds=10))
+    release, holder = await _hold_serialized_boundary(uow_factory)
+    write_task = asyncio.create_task(store.upsert_current(STT_KEY, raw))
+
+    try:
+        await _wait_for_boundary_waiter(uow_factory)
+        clock.set(NOW + timedelta(seconds=2))
+        release.set()
+        await write_task
+    finally:
+        release.set()
+        await holder
+    assert _row(migrated_sqlcipher_engine.engine, STT_KEY) == (
+        raw.decode("utf-8"),
+        1,
+        utc_storage(NOW + timedelta(seconds=2)),
+    )
 
 
 @pytest.mark.asyncio

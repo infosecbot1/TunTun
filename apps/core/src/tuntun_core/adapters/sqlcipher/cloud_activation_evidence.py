@@ -58,8 +58,8 @@ class SqlCloudActivationEvidenceStore:
     async def read_current(self, key: str) -> bytes:
         try:
             kind = _require_key(key)
-            now = _trusted_now(self._clock)
             async with self._uow_factory() as uow:
+                now = _trusted_now(self._clock)
                 value = await uow.run_sync(lambda tx: _select_current(tx, key))
                 await uow.rollback()
             if value is None:
@@ -71,11 +71,11 @@ class SqlCloudActivationEvidenceStore:
     async def upsert_current(self, key: str, evidence: object) -> None:
         try:
             kind = _require_key(key)
-            now = _trusted_now(self._clock)
-            canonical = self._verified_canonical_bytes(kind, evidence, now=now)
-            updated_at = utc_storage(now)
-            value = canonical.decode("utf-8", errors="strict")
             async with self._uow_factory() as uow:
+                now = _trusted_now(self._clock)
+                canonical = self._verified_canonical_bytes(kind, evidence, now=now)
+                updated_at = utc_storage(now)
+                value = canonical.decode("utf-8", errors="strict")
                 changed = await uow.run_sync(
                     lambda tx: _upsert_current(tx, key=key, value=value, updated_at=updated_at)
                 )
