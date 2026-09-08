@@ -7,7 +7,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from typing import Any, cast
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from tuntun_contracts.base import Commitment, Sensitivity, canonical_mapping_bytes
@@ -53,12 +53,26 @@ def _sha(byte: int) -> str:
     return base64.b64encode(bytes([byte]) * 32).decode("ascii")
 
 
+def _commitment(byte: int) -> Commitment:
+    return Commitment(
+        algorithm="HMAC-SHA-256",
+        key_id="route-hmac-v1",
+        value_b64=_sha(byte),
+    )
+
+
 def _commitment_values(commitment: Commitment) -> dict[str, str]:
     return {
         "algorithm": commitment.algorithm,
         "key_id": commitment.key_id,
         "value_b64": commitment.value_b64,
     }
+
+
+def _optional_commitment_values(commitment: Commitment | None) -> dict[str, str] | None:
+    if commitment is None:
+        return None
+    return _commitment_values(commitment)
 
 
 def _stt_request_binding_values(request: AuthorizedTranscriptionRequest) -> dict[str, object]:
@@ -95,6 +109,10 @@ def _stt_request_binding_values(request: AuthorizedTranscriptionRequest) -> dict
             "consent_receipt_ids": request.route.consent_receipt_ids,
             "budget_reservation_id": request.route.budget_reservation_id,
             "maximum_sensitivity": request.route.maximum_sensitivity,
+            "sanitized_input_commitment": _optional_commitment_values(
+                request.route.sanitized_input_commitment
+            ),
+            "qwen_fallback_claim_id": request.route.qwen_fallback_claim_id,
             "expires_at": request.route.expires_at,
         },
     }
@@ -174,11 +192,7 @@ def _cloud_stt_evidence(**overrides: object) -> CloudRequestBoundSttEvidence:
 
 
 def _request() -> AuthorizedTranscriptionRequest:
-    commitment = Commitment(
-        algorithm="HMAC-SHA-256",
-        key_id="route-hmac-v1",
-        value_b64=_sha(5),
-    )
+    commitment = _commitment(5)
     route = RouteAuthorization(
         authorization_id=uuid4(),
         request_id=uuid4(),
@@ -364,11 +378,7 @@ def _with_authorization_id_substitution(
 def _with_audio_commitment_substitution(
     request: AuthorizedTranscriptionRequest,
 ) -> AuthorizedTranscriptionRequest:
-    commitment = Commitment(
-        algorithm="HMAC-SHA-256",
-        key_id="route-hmac-v1",
-        value_b64=_sha(6),
-    )
+    commitment = _commitment(6)
     route = RouteAuthorization.model_validate(
         request.route.model_dump(mode="python") | {"request_commitment": commitment}
     )
@@ -376,6 +386,56 @@ def _with_audio_commitment_substitution(
         request.model_dump(mode="python")
         | {"audio_commitment": commitment, "route": route}
     )
+
+
+def _with_sanitized_input_commitment(
+    request: AuthorizedTranscriptionRequest,
+    commitment: Commitment,
+) -> AuthorizedTranscriptionRequest:
+    route = RouteAuthorization.model_validate(
+        request.route.model_dump(mode="python") | {"sanitized_input_commitment": commitment}
+    )
+    return AuthorizedTranscriptionRequest.model_validate(
+        request.model_dump(mode="python") | {"route": route}
+    )
+
+
+def _with_sanitized_input_commitment_substitution(
+    request: AuthorizedTranscriptionRequest,
+) -> AuthorizedTranscriptionRequest:
+    return _with_sanitized_input_commitment(request, _commitment(7))
+
+
+def _without_sanitized_input_commitment(
+    request: AuthorizedTranscriptionRequest,
+) -> AuthorizedTranscriptionRequest:
+    route = RouteAuthorization.model_validate(
+        request.route.model_dump(mode="python") | {"sanitized_input_commitment": None}
+    )
+    return AuthorizedTranscriptionRequest.model_validate(
+        request.model_dump(mode="python") | {"route": route}
+    )
+
+
+def _with_constructed_qwen_fallback_claim_id(
+    request: AuthorizedTranscriptionRequest,
+    fallback_claim_id: UUID,
+) -> AuthorizedTranscriptionRequest:
+    route = request.route.model_copy(update={"qwen_fallback_claim_id": fallback_claim_id})
+    return request.model_copy(update={"route": route})
+
+
+def _with_qwen_fallback_claim_id_substitution(
+    request: AuthorizedTranscriptionRequest,
+) -> AuthorizedTranscriptionRequest:
+    return _with_constructed_qwen_fallback_claim_id(request, uuid4())
+
+
+def _without_constructed_qwen_fallback_claim_id(
+    request: AuthorizedTranscriptionRequest,
+) -> AuthorizedTranscriptionRequest:
+    route = request.route.model_copy(update={"qwen_fallback_claim_id": None})
+    return request.model_copy(update={"route": route})
 
 
 @pytest.mark.parametrize(
@@ -386,6 +446,8 @@ def _with_audio_commitment_substitution(
         _with_attempt_id_substitution,
         _with_authorization_id_substitution,
         _with_audio_commitment_substitution,
+        _with_sanitized_input_commitment_substitution,
+        _with_qwen_fallback_claim_id_substitution,
     ),
 )
 def test_stt_verifier_rejects_same_shape_authorized_request_replay(
@@ -405,6 +467,78 @@ def test_stt_verifier_rejects_same_shape_authorized_request_replay(
             now=NOW,
             max_age_seconds=86_400,
         )
+
+
+def test_stt_verifier_rejects_distinct_sanitized_input_commitment_replay() -> None:
+    verifier = ProductionCloudSttActivationEvidenceVerifier(
+        commitment_root=ROOT,
+        key_id=KEY_ID,
+    )
+    request = _with_sanitized_input_commitment(_request(), _commitment(8))
+    signed = _bind_stt(_cloud_stt_evidence(), request)
+    replay = _with_sanitized_input_commitment(request, _commitment(9))
+
+    receipt = verifier.require_bound_receipt(signed, request, now=NOW, max_age_seconds=86_400)
+    assert receipt.request_capture_sha256_b64 == signed.request_capture_sha256_b64
+    with pytest.raises(PermissionError, match="cloud_stt_activation_evidence_unavailable"):
+        verifier.require_bound_receipt(
+            signed,
+            replay,
+            now=NOW,
+            max_age_seconds=86_400,
+        )
+
+
+@pytest.mark.parametrize(
+    ("authorized_request", "replay"),
+    (
+        (
+            _with_sanitized_input_commitment(_request(), _commitment(10)),
+            _without_sanitized_input_commitment,
+        ),
+        (
+            _with_constructed_qwen_fallback_claim_id(_request(), uuid4()),
+            _without_constructed_qwen_fallback_claim_id,
+        ),
+    ),
+)
+def test_stt_verifier_rejects_optional_route_field_removal_replay(
+    authorized_request: AuthorizedTranscriptionRequest,
+    replay: Callable[[AuthorizedTranscriptionRequest], AuthorizedTranscriptionRequest],
+) -> None:
+    verifier = ProductionCloudSttActivationEvidenceVerifier(
+        commitment_root=ROOT,
+        key_id=KEY_ID,
+    )
+    signed = _bind_stt(_cloud_stt_evidence(), authorized_request)
+
+    with pytest.raises(PermissionError, match="cloud_stt_activation_evidence_unavailable"):
+        verifier.require_bound_receipt(
+            signed,
+            replay(authorized_request),
+            now=NOW,
+            max_age_seconds=86_400,
+        )
+
+
+def test_stt_request_binding_tracks_every_authorized_request_field() -> None:
+    request_binding = _stt_request_binding_values(_request())
+    route_binding = request_binding["route"]
+    audio_format_binding = request_binding["audio_format"]
+    audio_commitment_binding = request_binding["audio_commitment"]
+
+    assert set(request_binding) == set(AuthorizedTranscriptionRequest.model_fields) | {
+        "schema_version",
+    }
+    assert isinstance(route_binding, dict)
+    assert set(route_binding) == set(RouteAuthorization.model_fields)
+    assert isinstance(audio_format_binding, dict)
+    assert set(audio_format_binding) == set(AudioFormat.model_fields)
+    assert isinstance(audio_commitment_binding, dict)
+    assert set(audio_commitment_binding) == set(Commitment.model_fields)
+    route_commitment_binding = route_binding["request_commitment"]
+    assert isinstance(route_commitment_binding, dict)
+    assert set(route_commitment_binding) == set(Commitment.model_fields)
 
 
 def test_production_verifiers_require_exact_runtime_schema_version() -> None:

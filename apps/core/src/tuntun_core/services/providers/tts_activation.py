@@ -895,6 +895,10 @@ def _stt_request_binding_body_values(
             "consent_receipt_ids": request.route.consent_receipt_ids,
             "budget_reservation_id": request.route.budget_reservation_id,
             "maximum_sensitivity": request.route.maximum_sensitivity,
+            "sanitized_input_commitment": _optional_commitment_body_values(
+                request.route.sanitized_input_commitment
+            ),
+            "qwen_fallback_claim_id": request.route.qwen_fallback_claim_id,
             "expires_at": request.route.expires_at,
         },
     }
@@ -906,6 +910,12 @@ def _commitment_body_values(value: Commitment) -> dict[str, str]:
         "key_id": value.key_id,
         "value_b64": value.value_b64,
     }
+
+
+def _optional_commitment_body_values(value: Commitment | None) -> dict[str, str] | None:
+    if value is None:
+        return None
+    return _commitment_body_values(value)
 
 
 def _valid_cloud_tts_evidence_shape(
