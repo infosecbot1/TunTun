@@ -14,11 +14,18 @@ from typing import Annotated
 
 import typer
 from tuntun_contracts.base import JCS_MAX_SAFE_INTEGER
-from tuntun_core.adapters.reachy.commissioning import ReachyA05StateStatus
+from tuntun_core.adapters.reachy.commissioning import (
+    ReachyA05CommissioningRepository,
+    ReachyA05StateStatus,
+)
 from tuntun_core.adapters.reachy.deploy_a05 import (
     ReachyA05BundleDescriptor,
     ReachyA05DeploymentError,
     ReachyA05DeploymentResult,
+)
+from tuntun_core.adapters.reachy.materializer import (
+    ReachyA05CommissioningMaterializationError,
+    materialize_reachy_a05_commissioning,
 )
 from tuntun_core.adapters.reachy.production_a05 import ReachyA05PhysicalRuntime
 from tuntun_core.services.reachy.operator import (
@@ -36,6 +43,7 @@ _HARDWARE_OPT_IN_ENV = "TUNTUN_ALLOW_REACHY_HARDWARE"
 _MAX_BUNDLE_DESCRIPTOR_BYTES = 256 * 1024
 _MAX_BUNDLE_ARTIFACT_BYTES = 256 * 1024 * 1024
 _MAX_BUNDLE_ARCHIVE_BYTES = _MAX_BUNDLE_ARTIFACT_BYTES + 1024 * 1024
+_MAX_COMMISSIONING_INPUT_BYTES = 65_536
 _READ_FLAGS = os.O_RDONLY | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
 
 
@@ -95,6 +103,53 @@ def commissioned_ssh_target(
         raise typer.BadParameter("--numeric and --plain are required")
     reader = ReachyOperatorReader.from_fixed_owner_file()
     _emit_value(reader.commissioned_numeric_ssh_target)
+
+
+@reachy_app.command("commission-a05")
+def commission_a05(
+    input_path: Annotated[
+        Path,
+        typer.Option(
+            "--input",
+            help="Owner-prepared offline A0.5 commissioning descriptor.",
+        ),
+    ],
+    repository_root: Annotated[
+        Path | None,
+        typer.Option(
+            "--repository-root",
+            help="Explicit private repository root; omit to use the login-home A0.5 root.",
+        ),
+    ] = None,
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run",
+            help="Validate descriptor and source artifacts without publishing private state.",
+        ),
+    ] = False,
+) -> None:
+    """Materialize offline A0.5 commissioning state without hardware or network I/O."""
+
+    try:
+        raw = _read_private_commissioning_input_file(input_path)
+        repository = build_reachy_a05_commissioning_repository(repository_root)
+        result = materialize_reachy_a05_commissioning(
+            raw,
+            repository=repository,
+            dry_run=dry_run,
+        )
+    except (
+        OSError,
+        PermissionError,
+        ReachyA05CommissioningMaterializationError,
+        TypeError,
+        ValueError,
+    ):
+        typer.echo("reachy-a05-commissioning-rejected", err=True)
+        raise typer.Exit(code=70) from None
+    for line in result.public_lines():
+        typer.echo(line)
 
 
 @reachy_app.command("deploy-a05")
@@ -309,6 +364,36 @@ def _file_identity(value: os.stat_result) -> tuple[int, int, int, int, int]:
     )
 
 
+def _read_private_commissioning_input_file(path: Path) -> bytes:
+    _require_no_symlinked_commissioning_input_ancestors(path)
+    before = path.stat(follow_symlinks=False)
+    _require_owner_private_commissioning_input(before)
+    raw = _read_stable_regular_file(path, _MAX_COMMISSIONING_INPUT_BYTES)
+    after = path.stat(follow_symlinks=False)
+    _require_owner_private_commissioning_input(after)
+    return raw
+
+
+def _require_no_symlinked_commissioning_input_ancestors(path: Path) -> None:
+    if not path.is_absolute():
+        raise PermissionError("unsafe Reachy A0.5 commissioning input path")
+    for parent in path.parents:
+        observed = parent.stat(follow_symlinks=False)
+        if not stat.S_ISDIR(observed.st_mode):
+            raise PermissionError("unsafe Reachy A0.5 commissioning input parent")
+
+
+def _require_owner_private_commissioning_input(value: os.stat_result) -> None:
+    if (
+        not stat.S_ISREG(value.st_mode)
+        or value.st_uid != os.geteuid()
+        or stat.S_IMODE(value.st_mode) != 0o600
+        or value.st_nlink != 1
+        or not 1 <= value.st_size <= _MAX_COMMISSIONING_INPUT_BYTES
+    ):
+        raise PermissionError("unsafe Reachy A0.5 commissioning input")
+
+
 def _physical_supervision_required() -> None:
     typer.echo(_PHYSICAL_SUPERVISION_REQUIRED, err=True)
     raise typer.Exit(code=70)
@@ -321,6 +406,16 @@ def _require_physical_supervision() -> None:
 
 def build_reachy_a05_cli_runtime() -> ReachyA05PhysicalRuntime:
     return ReachyA05PhysicalRuntime.from_login_home()
+
+
+def build_reachy_a05_commissioning_repository(
+    repository_root: Path | None = None,
+) -> ReachyA05CommissioningRepository:
+    if repository_root is None:
+        return ReachyA05CommissioningRepository.from_login_home()
+    if not repository_root.is_absolute():
+        raise ValueError("Reachy A0.5 repository root must be absolute")
+    return ReachyA05CommissioningRepository(repository_root)
 
 
 def _build_physical_runtime() -> ReachyA05PhysicalRuntime:
