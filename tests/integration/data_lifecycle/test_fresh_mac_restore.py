@@ -34,6 +34,7 @@ from tuntun_core.services.data_lifecycle.backup_format import (
     BackupWriter,
     RecoveryKeyBundle,
     VerifiedBackup,
+    VerifiedBackupStagedSnapshot,
 )
 from tuntun_core.services.data_lifecycle.recovery import (
     BackupArchiveLabelVerifier,
@@ -1226,6 +1227,66 @@ async def test_keychain_restore_switcher_replays_crash_journal_and_wipes_partial
     assert not provider.exists(*SECRET_IDS["database"])
     assert not provider.exists(*SECRET_IDS["audit"])
     assert not provider.exists(*SECRET_IDS["records"])
+
+
+@pytest.mark.asyncio
+async def test_keychain_restore_switcher_recovers_crash_after_staging_unlink_before_journal_delete(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source_db = tmp_path / "source.sqlcipher"
+    _write_sqlcipher_fixture(source_db)
+    provider = InMemorySecretProvider()
+    temp = await KeychainRecoveryStager(secret_provider=provider).decrypt_private(
+        _verified_restore(source_db, _bundle())
+    )
+    target_db = tmp_path / "fresh" / "database.sqlcipher"
+    journal = tmp_path / "fresh" / "restore-journal.json"
+    switcher = KeychainRestoreSwitcher(
+        secret_provider=provider,
+        database_path=target_db,
+        journal_path=journal,
+        local_backup_slot_key_source=lambda: b"L" * 32,
+    )
+    real_unlink_if_named = VerifiedBackupStagedSnapshot.unlink_if_named
+
+    def crash_after_staging_unlink(
+        staging_database: VerifiedBackupStagedSnapshot,
+    ) -> None:
+        real_unlink_if_named(staging_database)
+        assert not staging_database.path.exists()
+        raise recovery_module._InjectedRestoreCrash("injected_restore_crash")
+
+    monkeypatch.setattr(
+        VerifiedBackupStagedSnapshot,
+        "unlink_if_named",
+        crash_after_staging_unlink,
+    )
+
+    with pytest.raises(RuntimeError, match="injected_restore_crash"):
+        await switcher.atomic_import_without_provider_or_tls(temp)
+
+    payload = json.loads(journal.read_text(encoding="utf-8"))
+    staging_database = Path(str(payload["staging_database"]))
+    assert payload["phase"] == "secrets_imported"
+    assert not staging_database.exists()
+    assert target_db.stat().st_nlink == 1
+    assert provider.exists(*SECRET_IDS["database"])
+
+    restarted = KeychainRestoreSwitcher(
+        secret_provider=provider,
+        database_path=target_db,
+        journal_path=journal,
+        local_backup_slot_key_source=lambda: b"L" * 32,
+    )
+    await restarted.rollback_incomplete_restore()
+
+    assert not journal.exists()
+    assert not target_db.exists()
+    assert not provider.exists(*SECRET_IDS["database"])
+    assert not provider.exists(*SECRET_IDS["audit"])
+    assert not provider.exists(*SECRET_IDS["records"])
+    assert not provider.exists(*SECRET_IDS["backup"])
 
 
 @pytest.mark.asyncio

@@ -2574,9 +2574,15 @@ def _journal_database_owned_for_phase(
         "database_restored",
         "target_secrets_importing",
         "local_backup_slot_generated",
-        "secrets_imported",
     }:
         return _journal_identity_matches(database_path, journal.get("database_identity"))
+    if phase == "secrets_imported":
+        if _journal_identity_matches(database_path, journal.get("database_identity")):
+            return True
+        return _journal_finalized_database_identity_matches_after_staging_unlink(
+            database_path,
+            journal,
+        )
     if phase == "database_publishing":
         return _journal_database_published_from_staging(database_path, journal)
     return False
@@ -2592,6 +2598,43 @@ def _journal_identity_matches(path: Path, expected: object) -> bool:
     if current is None:
         return False
     return all(current[key] == expected_identity[key] for key in _RECOVERY_JOURNAL_IDENTITY_FIELDS)
+
+
+def _journal_finalized_database_identity_matches_after_staging_unlink(
+    database_path: Path,
+    journal: Mapping[str, object],
+) -> bool:
+    staging_database = _journal_path(journal, "staging_database")
+    if staging_database is None or _path_entry_exists(staging_database):
+        return False
+    expected_database = _journal_identity(journal.get("database_identity"), allow_none=False)
+    expected_staging = _journal_identity(
+        journal.get("staging_database_identity"),
+        allow_none=False,
+    )
+    if (
+        expected_database is None
+        or expected_staging is None
+        or expected_database != expected_staging
+    ):
+        return False
+    if expected_database["nlink"] != 2:
+        return False
+    current = _file_identity(database_path)
+    if current is None or current["nlink"] != 1:
+        return False
+    identity_fields = _RECOVERY_JOURNAL_IDENTITY_FIELDS - {"nlink"}
+    return all(current[key] == expected_database[key] for key in identity_fields)
+
+
+def _path_entry_exists(path: Path) -> bool:
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
 
 
 def _journal_database_published_from_staging(
