@@ -1881,6 +1881,63 @@ async def test_keychain_restore_switcher_rejects_verified_source_change_during_c
 
 
 @pytest.mark.asyncio
+async def test_keychain_restore_switcher_rejects_staging_swap_before_publish(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source_db = tmp_path / "source.sqlcipher"
+    foreign_db = tmp_path / "foreign.sqlcipher"
+    _write_sqlcipher_fixture(source_db, proof_value="restored")
+    _write_sqlcipher_fixture(foreign_db, proof_value="foreign")
+    provider = InMemorySecretProvider()
+    temp = await KeychainRecoveryStager(secret_provider=provider).decrypt_private(
+        _verified_restore(source_db, _bundle())
+    )
+    target_db = tmp_path / "fresh" / "database.sqlcipher"
+    journal = tmp_path / "fresh" / "restore-journal.json"
+    switcher = KeychainRestoreSwitcher(
+        secret_provider=provider,
+        database_path=target_db,
+        journal_path=journal,
+        local_backup_slot_key_source=lambda: b"L" * 32,
+    )
+    real_link = os.link
+    real_replace = os.replace
+    swapped = False
+
+    def swap_staging_before_target_publish(
+        src: str | os.PathLike[str],
+        dst: str | os.PathLike[str],
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+        follow_symlinks: bool = True,
+    ) -> None:
+        nonlocal swapped
+        source_path = Path(src)
+        if not swapped and Path(dst) == target_db and source_path.name.endswith(".tmp"):
+            real_replace(foreign_db, source_path)
+            swapped = True
+        real_link(
+            src,
+            dst,
+            src_dir_fd=src_dir_fd,
+            dst_dir_fd=dst_dir_fd,
+            follow_symlinks=follow_symlinks,
+        )
+
+    monkeypatch.setattr(os, "link", swap_staging_before_target_publish)
+
+    with pytest.raises(PermissionError, match="restore_target_invalid"):
+        await switcher.atomic_import_without_provider_or_tls(temp)
+
+    assert swapped
+    assert not target_db.exists()
+    assert not journal.exists()
+    assert list(target_db.parent.glob(f".{target_db.name}.*.tmp")) == []
+
+
+@pytest.mark.asyncio
 async def test_production_adapters_restore_fresh_mac_and_reopen_db_audit_records(
     tmp_path: Path,
 ) -> None:

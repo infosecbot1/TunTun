@@ -39,8 +39,9 @@ from .backup_format import (
     BackupReader,
     RecoveryKeyBundle,
     VerifiedBackup,
+    VerifiedBackupStagedSnapshot,
     _parse_header,
-    copy_current_verified_backup_snapshot,
+    stage_current_verified_backup_snapshot,
 )
 
 _BACKUP_LABEL = re.compile(r"^backup-[A-Za-z0-9][A-Za-z0-9._-]{0,120}$", flags=re.ASCII)
@@ -914,7 +915,7 @@ class KeychainRestoreSwitcher:
             raise TypeError("keychain staged restore must be exact")
         self._require_no_prohibited_credentials()
         imported: list[tuple[str, str, str]] = []
-        staging_database: Path | None = None
+        staging_database: VerifiedBackupStagedSnapshot | None = None
         try:
             self._write_journal(
                 phase="prepared",
@@ -926,20 +927,20 @@ class KeychainRestoreSwitcher:
             self._write_journal(
                 phase="database_staged",
                 temp=temp,
-                staging_database=staging_database,
+                staging_database=staging_database.path,
                 imported=imported,
             )
             self._write_journal(
                 phase="database_publishing",
                 temp=temp,
-                staging_database=staging_database,
+                staging_database=staging_database.path,
                 imported=imported,
             )
             self._publish_database_noreplace(staging_database)
             self._write_journal(
                 phase="database_restored",
                 temp=temp,
-                staging_database=staging_database,
+                staging_database=staging_database.path,
                 imported=imported,
             )
             for secret in temp.staged_secrets:
@@ -962,7 +963,7 @@ class KeychainRestoreSwitcher:
                 self._write_journal(
                     phase="target_secrets_importing",
                     temp=temp,
-                    staging_database=staging_database,
+                    staging_database=staging_database.path,
                     imported=(*imported, planned_import),
                 )
                 self._secrets.set(secret.target_service, secret.target_account, value)
@@ -971,7 +972,7 @@ class KeychainRestoreSwitcher:
                 self._write_journal(
                     phase="target_secrets_importing",
                     temp=temp,
-                    staging_database=staging_database,
+                    staging_database=staging_database.path,
                     imported=imported,
                 )
             if not self._secrets.exists(*SECRET_IDS["backup"]):
@@ -987,7 +988,7 @@ class KeychainRestoreSwitcher:
                 self._write_journal(
                     phase="local_backup_slot_generated",
                     temp=temp,
-                    staging_database=staging_database,
+                    staging_database=staging_database.path,
                     imported=(*imported, planned_import),
                 )
                 self._secrets.set(*SECRET_IDS["backup"], local_slot)
@@ -996,20 +997,19 @@ class KeychainRestoreSwitcher:
                 self._write_journal(
                     phase="local_backup_slot_generated",
                     temp=temp,
-                    staging_database=staging_database,
+                    staging_database=staging_database.path,
                     imported=imported,
                 )
             self._require_no_prohibited_credentials()
             self._write_journal(
                 phase="secrets_imported",
                 temp=temp,
-                staging_database=staging_database,
+                staging_database=staging_database.path,
                 imported=imported,
             )
             for secret in temp.staged_secrets:
                 self._secrets.delete(secret.staging_service, secret.staging_account)
-            with suppress(OSError):
-                staging_database.unlink()
+            staging_database.unlink_if_named()
             _fsync_parent(self._database_path)
             self._delete_journal()
             return RestoreReceipt(
@@ -1023,6 +1023,10 @@ class KeychainRestoreSwitcher:
             with suppress(BaseException):
                 await self.rollback_incomplete_restore()
             raise
+        finally:
+            if staging_database is not None:
+                with suppress(OSError):
+                    staging_database.close()
 
     async def rollback_temp_keys_and_data(self, temp: object) -> None:
         if type(temp) is not KeychainStagedRestore:
@@ -1091,30 +1095,47 @@ class KeychainRestoreSwitcher:
         self._delete_journal()
         _fsync_parent(self._database_path)
 
-    def _copy_database_to_staging(self, verified: VerifiedBackup) -> Path:
+    def _copy_database_to_staging(self, verified: VerifiedBackup) -> VerifiedBackupStagedSnapshot:
         ensure_private_directory(self._database_path.parent)
         if self._database_path.exists():
             raise PermissionError("restore_database_exists")
         temporary = self._database_path.with_name(f".{self._database_path.name}.{uuid4().hex}.tmp")
+        staged: VerifiedBackupStagedSnapshot | None = None
         try:
-            copy_current_verified_backup_snapshot(
+            staged = stage_current_verified_backup_snapshot(
                 verified,
                 temporary,
                 invalid_code="restore_verified_snapshot_invalid",
             )
-            _fsync_file_and_parent(temporary)
-            return temporary
+            _fsync_parent(temporary)
+            return staged
         except BaseException:
+            if staged is not None:
+                with suppress(OSError):
+                    staged.close()
             with suppress(OSError):
                 temporary.unlink()
             raise
 
-    def _publish_database_noreplace(self, source: Path) -> None:
+    def _publish_database_noreplace(self, source: VerifiedBackupStagedSnapshot) -> None:
         if self._database_path.exists():
             raise PermissionError("restore_database_exists")
-        os.link(source, self._database_path)
-        os.chmod(self._database_path, 0o600)
-        _fsync_file_and_parent(self._database_path)
+        source.require_named()
+        published_identity: Mapping[str, object] | None = None
+        try:
+            os.link(source.path, self._database_path)
+            published_identity = _file_identity(self._database_path)
+            source.require_published_at(self._database_path)
+            os.fsync(source.descriptor)
+            _fsync_parent(self._database_path)
+        except BaseException:
+            if published_identity is not None and _journal_identity_matches(
+                self._database_path,
+                published_identity,
+            ):
+                with suppress(OSError):
+                    self._database_path.unlink()
+            raise
 
     def _require_no_prohibited_credentials(self) -> None:
         if any(

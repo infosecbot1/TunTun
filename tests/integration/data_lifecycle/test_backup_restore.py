@@ -775,6 +775,49 @@ async def test_sql_backup_restore_switcher_rejects_verified_source_mutation_duri
 
 
 @pytest.mark.asyncio
+async def test_sql_backup_restore_switcher_rejects_staging_swap_before_publish(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = tmp_path / "live" / "app.db"
+    source = tmp_path / "backup" / "app.db"
+    foreign = tmp_path / "foreign" / "app.db"
+    _write_sqlcipher_probe(target, "target")
+    _write_sqlcipher_probe(source, "restored")
+    _write_sqlcipher_probe(foreign, "foreign")
+    verified = _verified_sqlcipher_backup(source)
+    factory = AsyncUnitOfWorkFactory(create_sqlcipher_engine(target, SQLCIPHER_DB_KEY))
+    switcher = SqlBackupRestoreSwitcher(factory, database_path=target)
+    real_replace = os.replace
+    swapped = False
+
+    def swap_staging_before_target_publish(
+        src: str | os.PathLike[str],
+        dst: str | os.PathLike[str],
+    ) -> None:
+        nonlocal swapped
+        source_path = Path(src)
+        if not swapped and Path(dst) == target and source_path.name.endswith(".restore"):
+            real_replace(foreign, source_path)
+            swapped = True
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", swap_staging_before_target_publish)
+
+    try:
+        with pytest.raises(PermissionError, match="restore_target_invalid"):
+            await switcher.atomic_restore(uuid4(), verified)
+    finally:
+        with suppress(BaseException):
+            await factory.aclose()
+
+    assert swapped
+    assert _read_sqlcipher_probe(target) == ("target",)
+    assert list(target.parent.glob(f".{target.name}.*.rollback")) == []
+    assert list(target.parent.glob(f".{target.name}.*.restore")) == []
+
+
+@pytest.mark.asyncio
 async def test_create_verify_restore_managed_backup_round_trip(tmp_path: Path) -> None:
     snapshot = tmp_path / "snapshot.sqlcipher"
     plaintext = b"synthetic encrypted sqlcipher pages" * 4

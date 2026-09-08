@@ -43,7 +43,7 @@ from tuntun_core.services.data_lifecycle.backup_format import (
     BackupManifest,
     BackupRecipient,
     VerifiedBackup,
-    copy_verified_backup_snapshot,
+    stage_verified_backup_snapshot,
 )
 from tuntun_core.services.data_lifecycle.deletion import (
     BackupReconciliationResult,
@@ -2564,64 +2564,79 @@ class SqlBackupRestoreSwitcher:
         cleanup_target_sidecars = True
         discard_rollback_backup = True
         self._prepare_target_for_restore(engine, target)
-        copy_verified_backup_snapshot(
+        staged = stage_verified_backup_snapshot(
             verified,
             staging,
             invalid_code="restore_verified_snapshot_invalid",
         )
-        _fsync_file_and_parent(staging)
-        if target.exists():
-            os.replace(target, backup)
-            backup_identity = _restore_database_identity(
-                backup,
-                invalid_code="restore_rollback_invalid",
-            )
         try:
-            os.replace(staging, target)
-            os.chmod(target, 0o600)
-            published_identity = _restore_database_identity(
-                target,
-                invalid_code="restore_target_invalid",
-            )
-            _fsync_file_and_parent(target)
-            self._verify_restored_target(engine, target)
-            with suppress(OSError):
-                backup.unlink()
-            backup_identity = None
-        except BaseException as error:
-            with suppress(OSError):
-                staging.unlink()
-            if backup_identity is not None and backup.exists():
-                try:
-                    if _restore_target_replaced(target, published_identity):
-                        cleanup_target_sidecars = False
-                        discard_rollback_backup = False
-                        error.add_note("restore rollback skipped because target identity changed")
-                    elif _restore_database_identity_matches(backup, backup_identity):
-                        with suppress(FileNotFoundError):
-                            target.unlink()
-                        os.replace(backup, target)
-                        backup_identity = None
-                    else:
-                        cleanup_target_sidecars = False
-                        discard_rollback_backup = False
-                        error.add_note("restore rollback skipped because rollback identity changed")
-                except BaseException as rollback_error:
-                    cleanup_target_sidecars = False
-                    discard_rollback_backup = False
-                    error.add_note(
-                        "restore rollback failed before deleting target: "
-                        f"{type(rollback_error).__name__}: {rollback_error}"
-                    )
-            raise
-        finally:
-            if cleanup_target_sidecars:
-                _unlink_sqlcipher_sidecars(target)
-            if discard_rollback_backup and backup_identity is not None:
+            _fsync_parent_directory(staging.parent)
+            if target.exists():
+                os.replace(target, backup)
+                backup_identity = _restore_database_identity(
+                    backup,
+                    invalid_code="restore_rollback_invalid",
+                )
+            try:
+                staged.require_named(staging)
+                os.replace(staging, target)
+                published_identity = _restore_database_identity(
+                    target,
+                    invalid_code="restore_target_invalid",
+                )
+                staged.require_published_at(target)
+                _fsync_file_and_parent(target)
+                self._verify_restored_target(engine, target)
+                staged.require_published_at(target)
                 with suppress(OSError):
-                    if _restore_database_identity_matches(backup, backup_identity):
-                        backup.unlink()
-            _fsync_parent_directory(target.parent)
+                    backup.unlink()
+                backup_identity = None
+            except BaseException as error:
+                staged.unlink_if_named()
+                if backup_identity is not None and backup.exists():
+                    try:
+                        if _restore_target_replaced(target, published_identity):
+                            cleanup_target_sidecars = False
+                            discard_rollback_backup = False
+                            error.add_note(
+                                "restore rollback skipped because target identity changed"
+                            )
+                        elif _restore_database_identity_matches(backup, backup_identity):
+                            with suppress(FileNotFoundError):
+                                target.unlink()
+                            os.replace(backup, target)
+                            backup_identity = None
+                        else:
+                            cleanup_target_sidecars = False
+                            discard_rollback_backup = False
+                            error.add_note(
+                                "restore rollback skipped because rollback identity changed"
+                            )
+                    except BaseException as rollback_error:
+                        cleanup_target_sidecars = False
+                        discard_rollback_backup = False
+                        error.add_note(
+                            "restore rollback failed before deleting target: "
+                            f"{type(rollback_error).__name__}: {rollback_error}"
+                        )
+                elif published_identity is not None and not _restore_target_replaced(
+                    target,
+                    published_identity,
+                ):
+                    with suppress(FileNotFoundError):
+                        target.unlink()
+                raise
+            finally:
+                if cleanup_target_sidecars:
+                    _unlink_sqlcipher_sidecars(target)
+                if discard_rollback_backup and backup_identity is not None:
+                    with suppress(OSError):
+                        if _restore_database_identity_matches(backup, backup_identity):
+                            backup.unlink()
+                _fsync_parent_directory(target.parent)
+        finally:
+            with suppress(OSError):
+                staged.close()
 
     def _prepare_target_for_restore(self, engine: Engine, target: Path) -> None:
         _reject_active_sqlcipher_connections(target)
