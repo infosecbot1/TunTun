@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 from uuid import UUID, uuid4, uuid5
 from weakref import WeakSet, ref
 
@@ -108,15 +108,17 @@ class ReachyLivePttSafetyAuthority:
     __slots__ = (
         "_active_bridge",
         "_active_turn_id",
+        "_close_task",
+        "_close_task_failed",
         "_lock",
         "_retired_bridges",
-        "_stop_started",
     )
 
     def __init__(self) -> None:
         self._active_bridge: ReachyLivePttSafetyBridge | None = None
         self._active_turn_id: UUID | None = None
-        self._stop_started = False
+        self._close_task: asyncio.Task[None] | None = None
+        self._close_task_failed = False
         self._retired_bridges: WeakSet[object] = WeakSet()
         self._lock = asyncio.Lock()
 
@@ -144,21 +146,46 @@ class ReachyLivePttSafetyAuthority:
         if type(turn_id) is not UUID or turn_id.int == 0:
             raise ReachyLivePttSafetyError
         async with self._lock:
-            if (
-                self._active_turn_id != turn_id
-                or self._active_bridge is None
-                or self._stop_started
-            ):
+            if self._active_turn_id != turn_id or self._active_bridge is None:
                 raise ReachyLivePttSafetyError
             bridge = self._active_bridge
-            self._stop_started = True
+            close_task = self._close_task
+            if close_task is None:
+                if self._close_task_failed:
+                    raise ReachyLivePttSafetyError
+                try:
+                    close_task = self._create_close_task(turn_id=turn_id, bridge=bridge)
+                except ReachyLivePttSafetyError:
+                    self._close_task_failed = True
+                    raise
+                self._close_task = close_task
         try:
-            await bridge.close(reason=PttErrorReason.TURN_CANCELLED)
+            await asyncio.shield(close_task)
         except asyncio.CancelledError:
             raise
         except BaseException:
             raise ReachyLivePttSafetyError from None
         return _safety_receipt_from_ptt(turn_id=turn_id, bridge=bridge)
+
+    def _create_close_task(
+        self,
+        *,
+        turn_id: UUID,
+        bridge: ReachyLivePttSafetyBridge,
+    ) -> asyncio.Task[None]:
+        try:
+            coroutine: Coroutine[Any, Any, None] = bridge.close(
+                reason=PttErrorReason.TURN_CANCELLED,
+            )
+        except BaseException:
+            raise ReachyLivePttSafetyError from None
+        try:
+            task = asyncio.create_task(coroutine, name=f"reachy_live_ptt_close:{turn_id}")
+        except BaseException:
+            coroutine.close()
+            raise ReachyLivePttSafetyError from None
+        task.add_done_callback(_observe_live_ptt_close_task)
+        return task
 
     async def _bind(
         self,
@@ -174,6 +201,7 @@ class ReachyLivePttSafetyAuthority:
             raise ReachyLivePttSafetyError
         try:
             ref(bridge)
+            hash(bridge)
         except TypeError:
             raise ReachyLivePttSafetyError from None
         async with self._lock:
@@ -184,7 +212,8 @@ class ReachyLivePttSafetyAuthority:
                 raise ReachyLivePttSafetyError from None
             self._active_turn_id = turn_id
             self._active_bridge = bridge
-            self._stop_started = False
+            self._close_task = None
+            self._close_task_failed = False
 
     async def _release(
         self,
@@ -192,12 +221,45 @@ class ReachyLivePttSafetyAuthority:
         turn_id: UUID,
         bridge: ReachyLivePttSafetyBridge,
     ) -> None:
+        close_task: asyncio.Task[None] | None = None
+        close_task_failed = False
         async with self._lock:
             if self._active_turn_id == turn_id and self._active_bridge is bridge:
-                self._retired_bridges.add(bridge)
+                close_task = self._close_task
+                close_task_failed = self._close_task_failed
+
+        release_error: BaseException | None = (
+            ReachyLivePttSafetyError() if close_task_failed else None
+        )
+        if close_task is not None:
+            try:
+                await asyncio.shield(close_task)
+            except asyncio.CancelledError:
+                if close_task.cancelled():
+                    release_error = ReachyLivePttSafetyError()
+                else:
+                    raise
+            except BaseException:
+                release_error = ReachyLivePttSafetyError()
+            if release_error is None:
+                try:
+                    _safety_receipt_from_ptt(turn_id=turn_id, bridge=bridge)
+                except ReachyLivePttSafetyError as error:
+                    release_error = error
+
+        async with self._lock:
+            if self._active_turn_id == turn_id and self._active_bridge is bridge:
+                try:
+                    self._retired_bridges.add(bridge)
+                except TypeError:
+                    if release_error is None:
+                        release_error = ReachyLivePttSafetyError()
                 self._active_turn_id = None
                 self._active_bridge = None
-                self._stop_started = False
+                self._close_task = None
+                self._close_task_failed = False
+        if release_error is not None:
+            raise release_error
 
     def __repr__(self) -> str:
         return "ReachyLivePttSafetyAuthority()"
@@ -325,12 +387,11 @@ class ReachyA05TalkRuntime:
                 await safety_binding.__aenter__()
                 safety_binding_entered = True
                 candidate = await live_factory.open(turn_id=turn_id, clock=clock)
-                if (
-                    type(candidate) is not ReachyLiveVoiceTurn
-                    or candidate.pipeline.clock is not clock
-                ):
+                if type(candidate) is not ReachyLiveVoiceTurn:
                     raise ReachyTalkError
                 live_voice = candidate
+                if live_voice.pipeline.clock is not clock:
+                    raise ReachyTalkError
                 pipeline = live_voice.pipeline
                 provider_cancellation = live_voice.provider_cancellation
             input_port = (
@@ -458,6 +519,15 @@ def _safety_receipt_from_ptt(
         motion_stopped=receipt.motion_stopped,
         buffers_cleared=receipt.owned_buffers_cleared,
     )
+
+
+def _observe_live_ptt_close_task(task: asyncio.Task[None]) -> None:
+    try:
+        task.result()
+    except asyncio.CancelledError:
+        pass
+    except BaseException:
+        pass
 
 
 __all__ = [

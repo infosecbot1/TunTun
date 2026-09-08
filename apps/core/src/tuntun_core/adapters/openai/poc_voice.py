@@ -466,9 +466,11 @@ async def run_live_cloud_simulated_turn(
     failure: BaseException | None = None
     try:
         candidate = await factory.open(turn_id=turn_id, clock=clock)
-        if type(candidate) is not ReachyLiveVoiceTurn or candidate.pipeline.clock is not clock:
+        if type(candidate) is not ReachyLiveVoiceTurn:
             raise LiveCloudSimulatedTurnError
         lease = candidate
+        if lease.pipeline.clock is not clock:
+            raise LiveCloudSimulatedTurnError
         bridge = await SimulatedEdgeBridge.spawn(
             turn_id=turn_id,
             input_mode=PttInputMode.CORE_TERMINAL_TOGGLE,

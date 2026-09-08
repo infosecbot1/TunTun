@@ -230,6 +230,32 @@ class _SafetyBridge:
             raise self._close_error
 
 
+class _SlowSafetyBridge(_SafetyBridge):
+    def __init__(
+        self,
+        *,
+        receipt: PttSafetyReceipt | None,
+        outcome: PttSessionOutcome | None,
+    ) -> None:
+        super().__init__(receipt=receipt, outcome=outcome)
+        self.close_started = asyncio.Event()
+        self.close_released = asyncio.Event()
+        self.close_cancelled = 0
+
+    async def close(
+        self,
+        *,
+        reason: PttErrorReason = PttErrorReason.TURN_CANCELLED,
+    ) -> None:
+        self.close_reasons.append(reason)
+        self.close_started.set()
+        try:
+            await self.close_released.wait()
+        except asyncio.CancelledError:
+            self.close_cancelled += 1
+            raise
+
+
 def _policy() -> LiveVoicePolicySnapshot:
     return LiveVoicePolicySnapshot(
         identity_mode="verified_subject",
@@ -332,7 +358,7 @@ async def test_live_ptt_safety_authority_returns_exact_complete_receipt() -> Non
 
 
 @pytest.mark.asyncio
-async def test_live_ptt_safety_authority_rejects_second_replay_and_stale_bridge() -> None:
+async def test_live_ptt_safety_authority_allows_same_turn_retry_and_rejects_stale() -> None:
     authority = production_ptt.ReachyLivePttSafetyAuthority()
     bridge = _SafetyBridge(
         receipt=_complete_ptt_receipt(),
@@ -340,9 +366,12 @@ async def test_live_ptt_safety_authority_rejects_second_replay_and_stale_bridge(
     )
 
     async with authority.bind(turn_id=TURN_ID, bridge=bridge):
-        assert await authority.stop_all(TURN_ID) == _expected_safety_receipt()
         with pytest.raises(PermissionError, match="^reachy-live-ptt-safety-rejected$"):
-            await authority.stop_all(TURN_ID)
+            await authority.stop_all(uuid4())
+        assert bridge.close_reasons == []
+        assert await authority.stop_all(TURN_ID) == _expected_safety_receipt()
+        assert await authority.stop_all(TURN_ID) == _expected_safety_receipt()
+        assert bridge.close_reasons == [PttErrorReason.TURN_CANCELLED]
         with pytest.raises(PermissionError, match="^reachy-live-ptt-safety-rejected$"):
             async with authority.bind(
                 turn_id=uuid4(),
@@ -420,18 +449,159 @@ async def test_live_ptt_safety_authority_cancelled_stop_retry_does_not_close_twi
     )
 
     await coordinator.start(TURN_ID)
-    async with authority.bind(turn_id=TURN_ID, bridge=bridge):
+    binding = authority.bind(turn_id=TURN_ID, bridge=bridge)
+    await binding.__aenter__()
+    try:
         with pytest.raises(SafetyBlockedError, match="owner_recovery_required"):
             await coordinator.finish(TURN_ID)
+    finally:
+        with pytest.raises(PermissionError, match="^reachy-live-ptt-safety-rejected$"):
+            await binding.__aexit__(None, None, None)
 
     assert bridge.close_reasons == [PttErrorReason.TURN_CANCELLED]
     assert coordinator.state is CoordinatorState.SAFETY_BLOCKED
     assert coordinator.safety_blocked_record is not None
     assert coordinator.safety_blocked_record.failure_codes == (
         "reachy:error:CancelledError:1",
-        "reachy:error:ReachyLivePttSafetyError:2",
-        "reachy:error:ReachyLivePttSafetyError:3",
+        "reachy:error:CancelledError:2",
+        "reachy:error:CancelledError:3",
     )
+
+
+@pytest.mark.asyncio
+async def test_live_ptt_safety_authority_retry_joins_slow_close_after_coordinator_timeout() -> None:
+    authority = production_ptt.ReachyLivePttSafetyAuthority()
+    coordinator = TurnCoordinator(
+        _ReconcileBudget(),  # type: ignore[arg-type]
+        authority,
+        _CoordinatorClock(),
+        safety_retry_limit=3,
+        safety_attempt_timeout=0.05,
+    )
+    bridge = _SlowSafetyBridge(
+        receipt=_complete_ptt_receipt(),
+        outcome=PttSessionOutcome.CANCELLED,
+    )
+
+    await coordinator.start(TURN_ID)
+    async with authority.bind(turn_id=TURN_ID, bridge=bridge):
+        finish = asyncio.create_task(coordinator.finish(TURN_ID))
+        await asyncio.wait_for(bridge.close_started.wait(), timeout=1)
+        await asyncio.sleep(0.06)
+        bridge.close_released.set()
+        assert await finish is True
+
+    assert bridge.close_reasons == [PttErrorReason.TURN_CANCELLED]
+    assert bridge.close_cancelled == 0
+    assert coordinator.state is CoordinatorState.IDLE
+
+
+@pytest.mark.asyncio
+async def test_live_ptt_safety_authority_cancelled_caller_retry_joins_owned_close() -> None:
+    authority = production_ptt.ReachyLivePttSafetyAuthority()
+    bridge = _SlowSafetyBridge(
+        receipt=_complete_ptt_receipt(),
+        outcome=PttSessionOutcome.CANCELLED,
+    )
+
+    async with authority.bind(turn_id=TURN_ID, bridge=bridge):
+        first_stop = asyncio.create_task(authority.stop_all(TURN_ID))
+        await asyncio.wait_for(bridge.close_started.wait(), timeout=1)
+        first_stop.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first_stop
+        bridge.close_released.set()
+        assert await authority.stop_all(TURN_ID) == _expected_safety_receipt()
+
+    assert bridge.close_reasons == [PttErrorReason.TURN_CANCELLED]
+    assert bridge.close_cancelled == 0
+
+
+@pytest.mark.asyncio
+async def test_live_ptt_safety_authority_release_observes_pending_owned_close() -> None:
+    authority = production_ptt.ReachyLivePttSafetyAuthority()
+    bridge = _SlowSafetyBridge(
+        receipt=_complete_ptt_receipt(),
+        outcome=PttSessionOutcome.CANCELLED,
+    )
+    binding = authority.bind(turn_id=TURN_ID, bridge=bridge)
+    await binding.__aenter__()
+    try:
+        first_stop = asyncio.create_task(authority.stop_all(TURN_ID))
+        await asyncio.wait_for(bridge.close_started.wait(), timeout=1)
+        first_stop.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first_stop
+
+        release = asyncio.create_task(binding.__aexit__(None, None, None))
+        await asyncio.sleep(0)
+        assert not release.done()
+        bridge.close_released.set()
+        await release
+    finally:
+        if bridge.close_released.is_set() is False:
+            bridge.close_released.set()
+
+    assert bridge.close_reasons == [PttErrorReason.TURN_CANCELLED]
+    assert bridge.close_cancelled == 0
+    with pytest.raises(PermissionError, match="^reachy-live-ptt-safety-rejected$"):
+        await authority.stop_all(TURN_ID)
+
+
+@pytest.mark.asyncio
+async def test_live_ptt_safety_authority_release_rejects_incomplete_owned_cleanup() -> None:
+    authority = production_ptt.ReachyLivePttSafetyAuthority()
+    bridge = _SafetyBridge(
+        receipt=_complete_ptt_receipt(motion_stopped=False),
+        outcome=PttSessionOutcome.CLEANUP_INCOMPLETE,
+    )
+    binding = authority.bind(turn_id=TURN_ID, bridge=bridge)
+    await binding.__aenter__()
+    with pytest.raises(PermissionError, match="^reachy-live-ptt-safety-rejected$"):
+        await authority.stop_all(TURN_ID)
+    with pytest.raises(PermissionError, match="^reachy-live-ptt-safety-rejected$"):
+        await binding.__aexit__(None, None, None)
+
+    with pytest.raises(PermissionError, match="^reachy-live-ptt-safety-rejected$"):
+        await authority.stop_all(TURN_ID)
+    assert bridge.close_reasons == [PttErrorReason.TURN_CANCELLED]
+
+
+@pytest.mark.asyncio
+async def test_live_ptt_safety_authority_latches_close_task_factory_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    authority = production_ptt.ReachyLivePttSafetyAuthority()
+    bridge = _SafetyBridge(
+        receipt=_complete_ptt_receipt(),
+        outcome=PttSessionOutcome.CANCELLED,
+    )
+    create_calls = 0
+
+    def fail_create_task(
+        coroutine: object,
+        *,
+        name: str | None = None,
+    ) -> asyncio.Task[None]:
+        nonlocal create_calls
+        del coroutine, name
+        create_calls += 1
+        raise RuntimeError("task factory unavailable")
+
+    monkeypatch.setattr(production_ptt.asyncio, "create_task", fail_create_task)
+    binding = authority.bind(turn_id=TURN_ID, bridge=bridge)
+    await binding.__aenter__()
+    try:
+        with pytest.raises(PermissionError, match="^reachy-live-ptt-safety-rejected$"):
+            await authority.stop_all(TURN_ID)
+        with pytest.raises(PermissionError, match="^reachy-live-ptt-safety-rejected$"):
+            await authority.stop_all(TURN_ID)
+    finally:
+        with pytest.raises(PermissionError, match="^reachy-live-ptt-safety-rejected$"):
+            await binding.__aexit__(None, None, None)
+
+    assert create_calls == 1
+    assert bridge.close_reasons == []
 
 
 @pytest.mark.asyncio
@@ -498,9 +668,14 @@ async def test_live_ptt_safety_authority_failures_block_turn_coordinator(
     bridge = _SafetyBridge(receipt=receipt, outcome=outcome, close_error=close_error)
 
     await coordinator.start(TURN_ID)
-    async with authority.bind(turn_id=TURN_ID, bridge=bridge):
+    binding = authority.bind(turn_id=TURN_ID, bridge=bridge)
+    await binding.__aenter__()
+    try:
         with pytest.raises(SafetyBlockedError, match="owner_recovery_required"):
             await coordinator.finish(TURN_ID)
+    finally:
+        with pytest.raises(PermissionError, match="^reachy-live-ptt-safety-rejected$"):
+            await binding.__aexit__(None, None, None)
 
     assert coordinator.state is CoordinatorState.SAFETY_BLOCKED
 
@@ -928,3 +1103,44 @@ async def test_live_simulated_runner_cancels_live_lease_and_sanitizes_failure(
 
     assert finalized == [None]
     assert "PRIVATE_AUDIO_DETAIL" not in repr(captured.value)
+
+
+@pytest.mark.asyncio
+async def test_live_simulated_runner_finalizes_exact_lease_when_clock_validation_fails() -> None:
+    finalized: list[PttSessionOutcome | None] = []
+
+    class Pipeline:
+        def __init__(self) -> None:
+            self.clock = object()
+
+        def run(self, _captured: object) -> object:
+            raise AssertionError
+
+        async def observe_quarantine(self, *, deadline: float) -> bool:
+            del deadline
+            return True
+
+    class Cancellation:
+        async def close_active_transport(self, *, turn_id: UUID) -> None:
+            del turn_id
+
+    class Factory:
+        async def open(self, *, turn_id: UUID, clock: object) -> ReachyLiveVoiceTurn:
+            del turn_id, clock
+
+            async def finalize(outcome: PttSessionOutcome | None) -> None:
+                finalized.append(outcome)
+
+            return ReachyLiveVoiceTurn(
+                pipeline=Pipeline(),  # type: ignore[arg-type]
+                provider_cancellation=Cancellation(),
+                finalizer=finalize,
+            )
+
+    with pytest.raises(LiveCloudSimulatedTurnError):
+        await run_live_cloud_simulated_turn(
+            Factory(),
+            capture_pcm=b"\x00\x00" * 160,
+        )
+
+    assert finalized == [None]
