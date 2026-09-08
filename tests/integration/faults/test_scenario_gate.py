@@ -9,6 +9,7 @@ import sys
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import UUID
 
 import pytest
 from tuntun_testing.scenario import (
@@ -220,6 +221,24 @@ async def test_foundation_resource_gate_checks_fd_and_task_leaks_independently(
 
 
 @pytest.mark.asyncio
+async def test_b2_privacy_probe_uses_supervisor_path_not_fake_reachy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tuntun_testing.fake_reachy import FakeReachy
+
+    async def forbidden_stop_all(self: FakeReachy, turn_id: UUID | None) -> object:
+        del self, turn_id
+        raise AssertionError("legacy FakeReachy.stop_all path used")
+
+    monkeypatch.setattr(FakeReachy, "stop_all", forbidden_stop_all)
+
+    latency = await scenario_gate._measure_privacy_block_ms(0)
+
+    assert type(latency) is int
+    assert 0 <= latency <= _PRIVACY_BLOCK_P95_LIMIT_MS
+
+
+@pytest.mark.asyncio
 async def test_b2_campaign_excludes_exactly_fifty_warmup_turns(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -300,14 +319,8 @@ def test_real_child_b2_gate_uses_only_manifested_runtime_imports() -> None:
 @pytest.mark.parametrize(
     "setup",
     (
-        (
-            "rss = iter((0, 32 * 1024 * 1024 + 1))\n"
-            "gate._current_rss_bytes = lambda: next(rss)"
-        ),
-        (
-            "peak = iter((0, 128 * 1024 * 1024 + 1))\n"
-            "gate._peak_rss_bytes = lambda: next(peak)"
-        ),
+        ("rss = iter((0, 32 * 1024 * 1024 + 1))\ngate._current_rss_bytes = lambda: next(rss)"),
+        ("peak = iter((0, 128 * 1024 * 1024 + 1))\ngate._peak_rss_bytes = lambda: next(peak)"),
         "gate._measure_privacy_block_ms = lambda _index: 251",
         (
             "original_capture = gate._run_captured_turn\n"

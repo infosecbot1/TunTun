@@ -432,6 +432,9 @@ def _workspace_source(fullname: str) -> tuple[bytes, str, bool]:
             source_fd = os.open(
                 "__init__.py", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=package_directory
             )
+        except FileNotFoundError:
+            return b"", "workspace:/" + "/".join(parts) + "/", True
+        else:
             try:
                 return (
                     _read_source(source_fd),
@@ -665,41 +668,14 @@ def _peak_rss_bytes() -> int:
 
 
 async def _measure_privacy_block_ms(turn_index: int) -> int:
-    from uuid import NAMESPACE_URL, uuid5
-
-    from tuntun_contracts.reachy import SafetyReceipt
-    from tuntun_testing.fake_providers import ExpectedCall, ReturnValue
-    from tuntun_testing.fake_reachy import FakeReachy
+    from tuntun_testing.privacy_supervisor_probe import measure_privacy_supervisor_block_ms
 
     if type(turn_index) is not int or turn_index < 0:
         raise ValueError("invalid-b2-evidence")
-    process_epoch = uuid5(NAMESPACE_URL, f"tuntun-b2-privacy:{turn_index}")
-    turn_id = uuid5(process_epoch, "turn")
-    safety = SafetyReceipt(
-        turn_id=turn_id,
-        playback_stopped=True,
-        motion_stopped=True,
-        buffers_cleared=True,
-    )
-    reachy = FakeReachy(
-        (ExpectedCall("reachy.stop_all", (turn_id,), ReturnValue(safety)),)
-    )
-    started = time.monotonic_ns()
-    receipt = await reachy.stop_all(turn_id)
-    elapsed_ns = time.monotonic_ns() - started
-    reachy.assert_exhausted()
-    if (
-        type(receipt) is not SafetyReceipt
-        or receipt.turn_id != turn_id
-        or not (
-            receipt.playback_stopped
-            and receipt.motion_stopped
-            and receipt.buffers_cleared
-        )
-        or elapsed_ns < 0
-    ):
-        raise AssertionError("privacy-block-failed")
-    return (elapsed_ns + 999_999) // 1_000_000
+    elapsed_ms = await measure_privacy_supervisor_block_ms(turn_index)
+    if type(elapsed_ms) is not int or elapsed_ms < 0:
+        raise ValueError("invalid-b2-evidence")
+    return elapsed_ms
 
 
 async def _run_captured_turn(runner: Any, value: Any, turn_index: int) -> tuple[Any, bytes]:
@@ -1351,8 +1327,7 @@ def _valid_b2(value: Any) -> bool:
         value["status"] == "pass"
         and value["warmup_turns"] == _B2_WARMUP_TURNS
         and all(type(item) is int and item >= 0 for item in metrics)
-        and value["terminal_rss_growth_bytes"]
-        <= _B2_TERMINAL_RSS_GROWTH_LIMIT_BYTES
+        and value["terminal_rss_growth_bytes"] <= _B2_TERMINAL_RSS_GROWTH_LIMIT_BYTES
         and value["peak_rss_growth_bytes"] <= _B2_PEAK_RSS_GROWTH_LIMIT_BYTES
         and value["privacy_block_p95_ms"] <= _B2_PRIVACY_BLOCK_P95_LIMIT_MS
         and value["private_sentinel_count"] == 0
@@ -1415,8 +1390,7 @@ def _valid_gate_document(value: Any, prepared: _PreparedGateInvocation) -> bool:
     if type(value) is not dict:
         return False
     b2_required = (
-        prepared.values.assert_resource_bounds
-        and prepared.values.turns >= _B2_MIN_MEASURED_TURNS
+        prepared.values.assert_resource_bounds and prepared.values.turns >= _B2_MIN_MEASURED_TURNS
     )
     expected_b2_status = "pass" if b2_required else "not_measured"
     return not (
@@ -1775,10 +1749,7 @@ async def _execute(
     terminal_rss_before = _current_rss_bytes() if measure_b2 else None
     peak_rss_before = _peak_rss_bytes() if measure_b2 else None
     private_sentinels = (
-        tuple(
-            sentinel.encode("utf-8")
-            for sentinel in (spec.transcript, spec.response)
-        )
+        tuple(sentinel.encode("utf-8") for sentinel in (spec.transcript, spec.response))
         for spec in (parse_scenario(value) for value in inputs)
     )
     sentinels_by_input = tuple(private_sentinels) if measure_b2 else ()
@@ -1794,8 +1765,7 @@ async def _execute(
             if measure_b2:
                 result, public_sinks = await _run_captured_turn(runner, value, turn_index)
                 private_sentinel_count += sum(
-                    public_sinks.count(sentinel)
-                    for sentinel in sentinels_by_input[input_index]
+                    public_sinks.count(sentinel) for sentinel in sentinels_by_input[input_index]
                 )
                 effect_ids.extend(_effect_ids_for_result(result))
                 measured: object = _measure_privacy_block_ms(global_turn)

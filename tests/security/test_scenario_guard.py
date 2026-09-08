@@ -1042,7 +1042,7 @@ def test_isolated_launcher_owns_mypy_path_instead_of_trusting_the_caller(
     )
 
     assert result.returncode == 0, result.stdout.decode("utf-8", errors="replace")
-    assert b"Success: no issues found in 13 source files" in result.stdout
+    assert b"Success: no issues found in 14 source files" in result.stdout
     assert result.stderr == b""
 
 
