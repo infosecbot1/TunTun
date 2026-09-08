@@ -320,9 +320,8 @@ class SshPttBridge:
     def _observe_edge_control(self, control: PttControl) -> None:
         if control.kind in {ControlKind.STOP, ControlKind.CANCEL, ControlKind.ERROR}:
             self._cleanup_started = True
-        if (
-            control.kind is ControlKind.SAFETY_RECEIPT
-            and isinstance(control.payload, SafetyPayload)
+        if control.kind is ControlKind.SAFETY_RECEIPT and isinstance(
+            control.payload, SafetyPayload
         ):
             self._final_safety_receipt = control.payload.receipt
             if not control.payload.receipt.is_complete():
