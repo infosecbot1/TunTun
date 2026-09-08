@@ -29,6 +29,7 @@ from tuntun_core.services.identity.enrollment import (
     EnrollmentMutationCoordinator,
     EnrollmentService,
 )
+from tuntun_core.services.identity.guest_cloud_consent import GuestCloudConsentBootstrapService
 from tuntun_core.services.identity.profiles import ProfileService
 from tuntun_core.services.providers.consent_guard import (
     ConsentEvidenceService,
@@ -166,6 +167,7 @@ class Task1IdentityMutationServices:
     profiles: ProfileService
     consents: ConsentService
     guest_consents: GuestSessionConsentService
+    guest_cloud_consents: GuestCloudConsentBootstrapService
     enrollments: EnrollmentService
     mutations: IdentityMutationCoordinator
     enrollment_mutations: EnrollmentMutationCoordinator
