@@ -1,0 +1,668 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime, timedelta
+from threading import Event
+from typing import Any, Protocol, cast
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import event
+from sqlalchemy.engine import Engine
+from tuntun_contracts.base import Commitment, Sensitivity, canonical_mapping_bytes
+from tuntun_contracts.provider import RouteAuthorization
+from tuntun_contracts.speech import AudioFormat, AuthorizedTranscriptionRequest
+from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
+from tuntun_core.adapters.sqlcipher.cloud_activation_evidence import (
+    SqlCloudActivationEvidenceStore,
+)
+from tuntun_core.services.providers.tts_activation import (
+    CloudRequestBoundSttEvidence,
+    CloudRequestBoundTtsEvidence,
+    LocalCloudSttActivationEvidenceProbe,
+    LocalCloudTtsActivationEvidenceProbe,
+    ProductionCloudSttActivationEvidenceVerifier,
+    ProductionCloudTtsActivationEvidenceVerifier,
+    bind_cloud_stt_activation_evidence,
+    bind_cloud_tts_activation_evidence,
+    encode_cloud_stt_activation_evidence,
+    encode_cloud_tts_activation_evidence,
+)
+from tuntun_core.services.storage_time import utc_storage
+
+NOW = datetime(2026, 8, 27, 12, tzinfo=UTC)
+ROOT = b"K" * 32
+KEY_ID = "cloud-activation-hmac-v1"
+STT_KEY = "provider.openai.cloud_stt.activation.current"
+TTS_KEY = "provider.openai.cloud_tts.activation.current"
+
+
+class EngineFixture(Protocol):
+    engine: Engine
+
+
+class FixedClock:
+    def __init__(self, now: datetime = NOW) -> None:
+        self._now = now
+
+    def now(self) -> datetime:
+        return self._now
+
+    def set(self, now: datetime) -> None:
+        self._now = now
+
+
+class DerivedCloudSttActivationEvidenceVerifier(ProductionCloudSttActivationEvidenceVerifier):
+    pass
+
+
+class DerivedCloudTtsActivationEvidenceVerifier(ProductionCloudTtsActivationEvidenceVerifier):
+    pass
+
+
+def _store(engine: Engine, *, clock: FixedClock | None = None) -> SqlCloudActivationEvidenceStore:
+    return SqlCloudActivationEvidenceStore(
+        AsyncUnitOfWorkFactory(engine),
+        stt_verifier=ProductionCloudSttActivationEvidenceVerifier(
+            commitment_root=ROOT,
+            key_id=KEY_ID,
+        ),
+        tts_verifier=ProductionCloudTtsActivationEvidenceVerifier(
+            commitment_root=ROOT,
+            key_id=KEY_ID,
+        ),
+        clock=clock or FixedClock(),
+    )
+
+
+def _sha(byte: int) -> str:
+    return base64.b64encode(bytes([byte]) * 32).decode("ascii")
+
+
+def _commitment(byte: int) -> Commitment:
+    return Commitment(
+        algorithm="HMAC-SHA-256",
+        key_id="route-hmac-v1",
+        value_b64=_sha(byte),
+    )
+
+
+def _cloud_tts_evidence(**overrides: object) -> CloudRequestBoundTtsEvidence:
+    values: dict[str, object] = {
+        "review_receipt_id": uuid4(),
+        "provenance_receipt_id": uuid4(),
+        "measured_at": NOW,
+        "provider": "openai",
+        "model": "tts-1",
+        "provider_request_id": "req_tts_activation_probe",
+        "accounting_basis": "request_bound_exact",
+        "binary_response_has_usage": False,
+        "character_limit": 4_096,
+        "response_format": "pcm",
+        "pcm_evidence_kind": "owner_retained_binary_capture",
+        "pcm_sample_format": "s16le",
+        "pcm_sample_rate_hz": 24_000,
+        "pcm_channels": 1,
+        "pcm_interleaved": False,
+        "pcm_container": "raw",
+        "request_capture_sha256_b64": _sha(1),
+        "pcm_capture_sha256_b64": _sha(2),
+    }
+    values.update(overrides)
+    return CloudRequestBoundTtsEvidence(**cast(Any, values))
+
+
+def _cloud_stt_evidence(**overrides: object) -> CloudRequestBoundSttEvidence:
+    values: dict[str, object] = {
+        "review_receipt_id": uuid4(),
+        "provenance_receipt_id": uuid4(),
+        "measured_at": NOW,
+        "provider": "openai",
+        "model": "gpt-transcribe",
+        "purpose": "cloud_stt",
+        "endpoint_path": "/audio/transcriptions",
+        "method": "POST",
+        "provider_request_id": "req_stt_activation_probe",
+        "request_transport": "multipart/form-data",
+        "request_file_container": "wav",
+        "request_file_content_type": "audio/wav",
+        "request_file_name": "turn.wav",
+        "source_sample_format": "s16le",
+        "source_sample_rate_hz": 16_000,
+        "source_channels": 1,
+        "source_interleaved": False,
+        "source_channel_layout": "mono",
+        "max_audio_bytes": 8_388_608,
+        "max_audio_millis": 90_000,
+        "language_hints_parameter": "languages",
+        "language_hints_max_count": 2,
+        "chunking_strategy_parameter_sent": False,
+        "keywords_parameter_sent": False,
+        "known_speaker_names_parameter_sent": False,
+        "known_speaker_references_parameter_sent": False,
+        "language_parameter_sent": False,
+        "response_format": "json",
+        "stream_parameter_sent": False,
+        "include_parameter_sent": False,
+        "prompt_parameter_sent": False,
+        "timestamp_granularities_parameter_sent": False,
+        "response_usage_basis": "duration",
+        "response_max_bytes": 1_048_576,
+        "request_capture_sha256_b64": _sha(3),
+        "response_capture_sha256_b64": _sha(4),
+    }
+    values.update(overrides)
+    return CloudRequestBoundSttEvidence(**cast(Any, values))
+
+
+def _bind_tts(
+    evidence: CloudRequestBoundTtsEvidence,
+    *,
+    issued_at: datetime = NOW,
+    expires_at: datetime | None = None,
+) -> CloudRequestBoundTtsEvidence:
+    return bind_cloud_tts_activation_evidence(
+        evidence,
+        receipt_id=uuid4(),
+        issued_at=issued_at,
+        expires_at=expires_at or issued_at + timedelta(minutes=5),
+        commitment_root=ROOT,
+        key_id=KEY_ID,
+    )
+
+
+def _bind_stt(
+    evidence: CloudRequestBoundSttEvidence,
+    *,
+    issued_at: datetime = NOW,
+    expires_at: datetime | None = None,
+) -> CloudRequestBoundSttEvidence:
+    return bind_cloud_stt_activation_evidence(
+        evidence,
+        receipt_id=uuid4(),
+        issued_at=issued_at,
+        expires_at=expires_at or issued_at + timedelta(minutes=5),
+        commitment_root=ROOT,
+        key_id=KEY_ID,
+    )
+
+
+def _request() -> AuthorizedTranscriptionRequest:
+    commitment = _commitment(5)
+    route = RouteAuthorization(
+        authorization_id=uuid4(),
+        request_id=uuid4(),
+        attempt_id=uuid4(),
+        purpose="cloud_stt",
+        household_id=uuid4(),
+        subject_id=uuid4(),
+        session_id=uuid4(),
+        turn_id=uuid4(),
+        provider="openai",
+        model="gpt-transcribe",
+        request_commitment=commitment,
+        max_input_bytes=8,
+        max_input_units=1_000,
+        privacy_receipt_id=uuid4(),
+        consent_receipt_ids=(uuid4(),),
+        budget_reservation_id=uuid4(),
+        maximum_sensitivity=Sensitivity.PERSONAL,
+        expires_at=NOW + timedelta(seconds=30),
+    )
+    return AuthorizedTranscriptionRequest(
+        request_id=route.request_id,
+        turn_id=route.turn_id,
+        audio_format=AudioFormat(
+            sample_format="s16le",
+            sample_rate_hz=16_000,
+            channels=1,
+            interleaved=False,
+            channel_layout="mono",
+        ),
+        audio_commitment=commitment,
+        audio_bytes=8,
+        duration_ms=1_000,
+        language_hints=("en", "hi"),
+        route=route,
+    )
+
+
+def _stt_raw(
+    evidence: CloudRequestBoundSttEvidence | None = None,
+    *,
+    issued_at: datetime = NOW,
+    expires_at: datetime | None = None,
+) -> bytes:
+    return encode_cloud_stt_activation_evidence(
+        _bind_stt(
+            evidence or _cloud_stt_evidence(),
+            issued_at=issued_at,
+            expires_at=expires_at,
+        )
+    )
+
+
+def _tts_raw(
+    evidence: CloudRequestBoundTtsEvidence | None = None,
+    *,
+    issued_at: datetime = NOW,
+    expires_at: datetime | None = None,
+) -> bytes:
+    return encode_cloud_tts_activation_evidence(
+        _bind_tts(
+            evidence or _cloud_tts_evidence(),
+            issued_at=issued_at,
+            expires_at=expires_at,
+        )
+    )
+
+
+def _row(engine: Engine, key: str) -> tuple[str, int, str] | None:
+    with engine.connect() as connection:
+        row = connection.exec_driver_sql(
+            "SELECT value_json,version,updated_at FROM runtime_settings WHERE key=?",
+            (key,),
+        ).fetchone()
+    if row is None:
+        return None
+    return (str(row[0]), int(row[1]), str(row[2]))
+
+
+async def _assert_fails_closed(operation: Callable[[], Awaitable[object]]) -> None:
+    with pytest.raises(PermissionError) as caught:
+        await operation()
+    assert caught.value.__cause__ is None
+    assert "private child phrase" not in str(caught.value)
+    assert "req_stt_activation_probe" not in str(caught.value)
+    assert "req_tts_activation_probe" not in str(caught.value)
+
+
+@pytest.mark.asyncio
+async def test_sql_cloud_activation_source_fails_closed_for_missing_or_unknown_key(
+    migrated_sqlcipher_engine: EngineFixture,
+) -> None:
+    store = _store(migrated_sqlcipher_engine.engine)
+
+    for key in (STT_KEY, TTS_KEY, "provider.openai.cloud_reasoning.activation.current"):
+        with pytest.raises(PermissionError) as caught:
+            await store.read_current(key)
+        assert caught.value.__cause__ is None
+        assert "provider_request_id" not in str(caught.value)
+
+
+@pytest.mark.asyncio
+async def test_sql_cloud_activation_store_installs_signed_canonical_evidence_and_reads_exact_bytes(
+    migrated_sqlcipher_engine: EngineFixture,
+) -> None:
+    store = _store(migrated_sqlcipher_engine.engine)
+    stt = _stt_raw()
+    tts = _tts_raw()
+
+    await store.upsert_current(STT_KEY, stt)
+    await store.upsert_current(TTS_KEY, tts.decode("utf-8"))
+
+    assert await store.read_current(STT_KEY) == stt
+    assert await store.read_current(TTS_KEY) == tts
+    assert _row(migrated_sqlcipher_engine.engine, STT_KEY) == (
+        stt.decode("utf-8"),
+        1,
+        utc_storage(NOW),
+    )
+    assert _row(migrated_sqlcipher_engine.engine, TTS_KEY) == (
+        tts.decode("utf-8"),
+        1,
+        utc_storage(NOW),
+    )
+
+
+@pytest.mark.asyncio
+async def test_sql_cloud_activation_store_overwrites_exact_key_with_version_increment(
+    migrated_sqlcipher_engine: EngineFixture,
+) -> None:
+    clock = FixedClock()
+    store = _store(migrated_sqlcipher_engine.engine, clock=clock)
+    first = _stt_raw()
+    second = _stt_raw(
+        _cloud_stt_evidence(
+            provider_request_id="req_stt_activation_probe_second",
+            response_capture_sha256_b64=_sha(6),
+        )
+    )
+
+    await store.upsert_current(STT_KEY, first)
+    clock.set(NOW + timedelta(seconds=1))
+    await store.upsert_current(STT_KEY, second)
+
+    assert await store.read_current(STT_KEY) == second
+    assert _row(migrated_sqlcipher_engine.engine, STT_KEY) == (
+        second.decode("utf-8"),
+        2,
+        utc_storage(NOW + timedelta(seconds=1)),
+    )
+
+
+@pytest.mark.asyncio
+async def test_sql_cloud_activation_store_rejects_wrong_key_and_cross_kind_substitution(
+    migrated_sqlcipher_engine: EngineFixture,
+) -> None:
+    store = _store(migrated_sqlcipher_engine.engine)
+    unknown_key = "provider.openai.cloud_reasoning.activation.current"
+
+    await _assert_fails_closed(lambda: store.read_current(cast(Any, b"not-a-str-key")))
+    await _assert_fails_closed(
+        lambda: store.upsert_current(cast(Any, b"not-a-str-key"), _stt_raw())
+    )
+    await _assert_fails_closed(lambda: store.upsert_current(unknown_key, _stt_raw()))
+    await _assert_fails_closed(lambda: store.upsert_current(STT_KEY, _tts_raw()))
+    await _assert_fails_closed(lambda: store.upsert_current(TTS_KEY, _stt_raw()))
+    await _assert_fails_closed(
+        lambda: store.upsert_current(STT_KEY, _bind_stt(_cloud_stt_evidence()))
+    )
+
+    assert _row(migrated_sqlcipher_engine.engine, STT_KEY) is None
+    assert _row(migrated_sqlcipher_engine.engine, TTS_KEY) is None
+
+
+@pytest.mark.asyncio
+async def test_sql_cloud_activation_read_rejects_cross_kind_rows(
+    migrated_sqlcipher_engine: EngineFixture,
+) -> None:
+    store = _store(migrated_sqlcipher_engine.engine)
+    with migrated_sqlcipher_engine.engine.begin() as connection:
+        connection.exec_driver_sql(
+            "INSERT INTO runtime_settings(key,value_json,version,updated_at) VALUES(?,?,1,?)",
+            (STT_KEY, _tts_raw().decode("utf-8"), utc_storage(NOW)),
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO runtime_settings(key,value_json,version,updated_at) VALUES(?,?,1,?)",
+            (TTS_KEY, _stt_raw().decode("utf-8"), utc_storage(NOW)),
+        )
+
+    await _assert_fails_closed(lambda: store.read_current(STT_KEY))
+    await _assert_fails_closed(lambda: store.read_current(TTS_KEY))
+
+
+def test_sql_cloud_activation_store_requires_exact_production_dependencies_and_safe_repr(
+    migrated_sqlcipher_engine: EngineFixture,
+) -> None:
+    stt_verifier = ProductionCloudSttActivationEvidenceVerifier(
+        commitment_root=ROOT,
+        key_id=KEY_ID,
+    )
+    tts_verifier = ProductionCloudTtsActivationEvidenceVerifier(
+        commitment_root=ROOT,
+        key_id=KEY_ID,
+    )
+    store = SqlCloudActivationEvidenceStore(
+        AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine),
+        stt_verifier=stt_verifier,
+        tts_verifier=tts_verifier,
+        clock=FixedClock(),
+    )
+
+    assert repr(store) == "SqlCloudActivationEvidenceStore()"
+    assert "activation.current" not in repr(store)
+    assert "req_stt_activation_probe" not in repr(store)
+    assert "req_tts_activation_probe" not in repr(store)
+    with pytest.raises(TypeError):
+        SqlCloudActivationEvidenceStore(
+            cast(Any, object()),
+            stt_verifier=stt_verifier,
+            tts_verifier=tts_verifier,
+            clock=FixedClock(),
+        )
+    with pytest.raises(TypeError):
+        SqlCloudActivationEvidenceStore(
+            AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine),
+            stt_verifier=DerivedCloudSttActivationEvidenceVerifier(
+                commitment_root=ROOT,
+                key_id=KEY_ID,
+            ),
+            tts_verifier=tts_verifier,
+            clock=FixedClock(),
+        )
+    with pytest.raises(TypeError):
+        SqlCloudActivationEvidenceStore(
+            AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine),
+            stt_verifier=stt_verifier,
+            tts_verifier=DerivedCloudTtsActivationEvidenceVerifier(
+                commitment_root=ROOT,
+                key_id=KEY_ID,
+            ),
+            clock=FixedClock(),
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "raw",
+    (
+        b"{",
+        b'{"padding":' + b'"x"' * 8_200 + b"}",
+        _stt_raw().replace(b'":"', b'": "'),
+        _stt_raw().replace(_sha(3).encode("ascii"), _sha(7).encode("ascii")),
+        _stt_raw(
+            _cloud_stt_evidence(measured_at=NOW - timedelta(days=2)),
+            issued_at=NOW - timedelta(days=2),
+            expires_at=NOW - timedelta(days=2) + timedelta(minutes=5),
+        ),
+        _stt_raw(
+            _cloud_stt_evidence(measured_at=NOW - timedelta(minutes=10)),
+            issued_at=NOW - timedelta(minutes=10),
+            expires_at=NOW - timedelta(seconds=1),
+        ),
+        _stt_raw(
+            _cloud_stt_evidence(measured_at=NOW + timedelta(minutes=1)),
+            issued_at=NOW + timedelta(minutes=1),
+            expires_at=NOW + timedelta(minutes=6),
+        ),
+    ),
+)
+async def test_sql_cloud_activation_store_rejects_bad_stt_evidence_and_preserves_existing_row(
+    migrated_sqlcipher_engine: EngineFixture,
+    raw: bytes,
+) -> None:
+    store = _store(migrated_sqlcipher_engine.engine)
+    existing = _stt_raw()
+    await store.upsert_current(STT_KEY, existing)
+
+    await _assert_fails_closed(lambda: store.upsert_current(STT_KEY, raw))
+
+    assert _row(migrated_sqlcipher_engine.engine, STT_KEY) == (
+        existing.decode("utf-8"),
+        1,
+        utc_storage(NOW),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "raw",
+    (
+        b"{",
+        b'{"padding":' + b'"x"' * 8_200 + b"}",
+        _tts_raw().replace(b'":"', b'": "'),
+        _tts_raw().replace(_sha(1).encode("ascii"), _sha(8).encode("ascii")),
+        _tts_raw(
+            _cloud_tts_evidence(measured_at=NOW - timedelta(days=2)),
+            issued_at=NOW - timedelta(days=2),
+            expires_at=NOW - timedelta(days=2) + timedelta(minutes=5),
+        ),
+        _tts_raw(
+            _cloud_tts_evidence(measured_at=NOW - timedelta(minutes=10)),
+            issued_at=NOW - timedelta(minutes=10),
+            expires_at=NOW - timedelta(seconds=1),
+        ),
+        _tts_raw(
+            _cloud_tts_evidence(measured_at=NOW + timedelta(minutes=1)),
+            issued_at=NOW + timedelta(minutes=1),
+            expires_at=NOW + timedelta(minutes=6),
+        ),
+    ),
+)
+async def test_sql_cloud_activation_store_rejects_bad_tts_evidence_and_preserves_existing_row(
+    migrated_sqlcipher_engine: EngineFixture,
+    raw: bytes,
+) -> None:
+    store = _store(migrated_sqlcipher_engine.engine)
+    existing = _tts_raw()
+    await store.upsert_current(TTS_KEY, existing)
+
+    await _assert_fails_closed(lambda: store.upsert_current(TTS_KEY, raw))
+
+    assert _row(migrated_sqlcipher_engine.engine, TTS_KEY) == (
+        existing.decode("utf-8"),
+        1,
+        utc_storage(NOW),
+    )
+
+
+@pytest.mark.asyncio
+async def test_sql_cloud_activation_read_fails_closed_for_manually_corrupted_rows(
+    migrated_sqlcipher_engine: EngineFixture,
+) -> None:
+    store = _store(migrated_sqlcipher_engine.engine)
+    contentful = json.loads(_stt_raw())
+    contentful["transcript"] = "private child phrase"
+    with migrated_sqlcipher_engine.engine.begin() as connection:
+        connection.exec_driver_sql(
+            "INSERT INTO runtime_settings(key,value_json,version,updated_at) VALUES(?,?,1,?)",
+            (STT_KEY, canonical_mapping_bytes(contentful).decode("utf-8"), utc_storage(NOW)),
+        )
+
+    await _assert_fails_closed(lambda: store.read_current(STT_KEY))
+
+
+@pytest.mark.asyncio
+async def test_sql_cloud_activation_read_fails_closed_for_oversized_rows(
+    migrated_sqlcipher_engine: EngineFixture,
+) -> None:
+    store = _store(migrated_sqlcipher_engine.engine)
+    oversized_json = canonical_mapping_bytes({"padding": "x" * 9_000}).decode("utf-8")
+    with migrated_sqlcipher_engine.engine.begin() as connection:
+        connection.exec_driver_sql(
+            "INSERT INTO runtime_settings(key,value_json,version,updated_at) VALUES(?,?,1,?)",
+            (STT_KEY, oversized_json, utc_storage(NOW)),
+        )
+
+    await _assert_fails_closed(lambda: store.read_current(STT_KEY))
+
+
+@pytest.mark.asyncio
+async def test_sql_cloud_activation_sql_failure_rolls_back_without_content_leak(
+    migrated_sqlcipher_engine: EngineFixture,
+) -> None:
+    store = _store(migrated_sqlcipher_engine.engine)
+    original = _stt_raw()
+    replacement = _stt_raw(
+        _cloud_stt_evidence(
+            provider_request_id="req_stt_activation_probe_second",
+            response_capture_sha256_b64=_sha(9),
+        )
+    )
+    await store.upsert_current(STT_KEY, original)
+    with migrated_sqlcipher_engine.engine.begin() as connection:
+        connection.exec_driver_sql(
+            "CREATE TRIGGER fail_cloud_activation_update "
+            "BEFORE UPDATE ON runtime_settings WHEN NEW.key = "
+            "'provider.openai.cloud_stt.activation.current' "
+            "BEGIN SELECT RAISE(ABORT, 'private child phrase db failure'); END"
+        )
+
+    await _assert_fails_closed(lambda: store.upsert_current(STT_KEY, replacement))
+
+    assert _row(migrated_sqlcipher_engine.engine, STT_KEY) == (
+        original.decode("utf-8"),
+        1,
+        utc_storage(NOW),
+    )
+
+
+@pytest.mark.asyncio
+async def test_sql_cloud_activation_install_cancellation_rolls_back_pending_write(
+    migrated_sqlcipher_engine: EngineFixture,
+) -> None:
+    started = Event()
+    release = Event()
+
+    def block_once() -> int:
+        started.set()
+        release.wait(timeout=5)
+        return 0
+
+    event.listen(
+        migrated_sqlcipher_engine.engine,
+        "connect",
+        lambda dbapi_connection, _record: dbapi_connection.create_function(
+            "block_cloud_activation_insert",
+            0,
+            block_once,
+        ),
+    )
+    migrated_sqlcipher_engine.engine.dispose()
+    with migrated_sqlcipher_engine.engine.begin() as connection:
+        connection.exec_driver_sql(
+            "CREATE TRIGGER block_cloud_activation_insert "
+            "BEFORE INSERT ON runtime_settings WHEN NEW.key = "
+            "'provider.openai.cloud_stt.activation.current' "
+            "BEGIN SELECT block_cloud_activation_insert(); END"
+        )
+    store = _store(migrated_sqlcipher_engine.engine)
+    task = asyncio.create_task(store.upsert_current(STT_KEY, _stt_raw()))
+
+    assert await asyncio.to_thread(started.wait, 2)
+    task.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert _row(migrated_sqlcipher_engine.engine, STT_KEY) is None
+
+
+@pytest.mark.asyncio
+async def test_sql_cloud_activation_store_interoperates_with_production_probes(
+    migrated_sqlcipher_engine: EngineFixture,
+) -> None:
+    clock = FixedClock()
+    stt_verifier = ProductionCloudSttActivationEvidenceVerifier(
+        commitment_root=ROOT,
+        key_id=KEY_ID,
+    )
+    tts_verifier = ProductionCloudTtsActivationEvidenceVerifier(
+        commitment_root=ROOT,
+        key_id=KEY_ID,
+    )
+    store = SqlCloudActivationEvidenceStore(
+        AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine),
+        stt_verifier=stt_verifier,
+        tts_verifier=tts_verifier,
+        clock=clock,
+    )
+    stt = _bind_stt(_cloud_stt_evidence())
+    tts = _bind_tts(_cloud_tts_evidence())
+
+    await store.upsert_current(STT_KEY, encode_cloud_stt_activation_evidence(stt))
+    await store.upsert_current(TTS_KEY, encode_cloud_tts_activation_evidence(tts))
+
+    observed_stt = await LocalCloudSttActivationEvidenceProbe(
+        store,
+        stt_verifier,
+        clock,
+    ).current_request_bound_receipt()
+    observed_tts = await LocalCloudTtsActivationEvidenceProbe(
+        store,
+        tts_verifier,
+        clock,
+    ).current_request_bound_receipt()
+
+    assert observed_stt == stt
+    assert observed_tts == tts
+    assert stt_verifier.require_bound_receipt(
+        observed_stt,
+        _request(),
+        now=NOW,
+        max_age_seconds=86_400,
+    ).receipt_id == stt.receipt_id
