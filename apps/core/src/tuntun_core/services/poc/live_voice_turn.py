@@ -29,7 +29,7 @@ from tuntun_contracts.speech import (
     SpeechChunk,
     TranscriptResult,
 )
-from tuntun_core.services.providers.attempts import AttemptRunner, RetryPolicy
+from tuntun_core.services.providers.attempts import RetryPolicy
 from tuntun_core.services.providers.output_pipeline import (
     OutputContext,
     OutputPipeline,
@@ -43,6 +43,7 @@ from .deadlines import (
     masks_cleanup_incomplete,
 )
 from .live_attempts import (
+    LiveAttemptExecutor,
     LiveReasoningAttempt,
     LiveTranscriptionAttempt,
     LiveVoiceAttemptFactory,
@@ -151,7 +152,7 @@ class LiveCloudVoiceTurnPipeline:
         stt: SpeechToTextPort,
         llm: LanguageModelPort,
         attempt_factory: LiveVoiceAttemptFactory,
-        attempt_runner: AttemptRunner,
+        attempt_runner: LiveAttemptExecutor,
         output_pipeline: OutputPipeline,
         output_context: OutputContext,
         converter: AudioConverterPort,
@@ -162,7 +163,7 @@ class LiveCloudVoiceTurnPipeline:
             not isinstance(stt, SpeechToTextPort)
             or not isinstance(llm, LanguageModelPort)
             or not isinstance(attempt_factory, LiveVoiceAttemptFactory)
-            or type(attempt_runner) is not AttemptRunner
+            or not isinstance(attempt_runner, LiveAttemptExecutor)
             or type(output_pipeline) is not OutputPipeline
             or type(output_context) is not OutputContext
             or not isinstance(converter, AudioConverterPort)

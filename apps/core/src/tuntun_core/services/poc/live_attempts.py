@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Literal, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 from uuid import UUID
 
 from tuntun_contracts.base import Commitment
 from tuntun_contracts.budget import LlmUsageUnits, SttUsageUnits
-from tuntun_contracts.provider import RouteAuthorization, SanitizedProviderRequest
+from tuntun_contracts.provider import (
+    RouteAuthorization,
+    RouteConsumption,
+    SanitizedProviderRequest,
+)
 from tuntun_contracts.speech import (
     AudioFormat,
     AuthorizedTranscriptionRequest,
@@ -17,6 +22,8 @@ from tuntun_contracts.speech import (
 from tuntun_core.services.providers.attempts import (
     AttemptAuthorizationContext,
     AttemptTemplate,
+    AuthorizationPreparer,
+    RetryPolicy,
 )
 from tuntun_core.services.providers.fallback import ReasoningRequestDraft
 
@@ -24,6 +31,20 @@ from tuntun_core.services.providers.fallback import ReasoningRequestDraft
 @runtime_checkable
 class LiveAttemptAuthorizationPreparer(Protocol):
     async def prepare(self, context: AttemptAuthorizationContext) -> UUID: ...
+
+
+@runtime_checkable
+class LiveAttemptExecutor(Protocol):
+    """Core-facing attempt seam; production policy stays outside the POC service."""
+
+    def run(
+        self,
+        template: AttemptTemplate,
+        policy: RetryPolicy,
+        invoke: Callable[[RouteAuthorization, RouteConsumption], Awaitable[Any]],
+        *,
+        prepare_authorization: AuthorizationPreparer | None = None,
+    ) -> Awaitable[Any]: ...
 
 
 def _route_matches_template(
