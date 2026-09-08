@@ -284,6 +284,19 @@ class AttemptRunner:
                 finally:
                     await self._record_provider_abort(permit)
                 raise error.cause from None
+            except TransientProviderError as error:
+                terminal = await self._terminalize_transient(state, error)
+                await self._record_provider_transient_failure(permit)
+                if (
+                    error.disposition == "never_sent"
+                    and terminal == "released"
+                    and self._retryable(error)
+                    and attempt_index + 1 < policy.max_attempts
+                ):
+                    await self._delay(policy, attempt_index)
+                    attempt_index += 1
+                    continue
+                raise
             except BaseException as error:
                 await self._release_or_settle(state, type(error).__name__)
                 await self._record_provider_non_transient(permit)

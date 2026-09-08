@@ -8,6 +8,7 @@ import pytest
 from tuntun_contracts.search import SanitizedSearchRequest, SearchRouteConsumptionClaim
 from tuntun_core.services.resilience.circuit_breaker import (
     CircuitBreaker,
+    CircuitClockError,
     CircuitOpenError,
     CircuitState,
 )
@@ -274,6 +275,37 @@ async def test_half_open_cancellation_releases_probe_and_reopens() -> None:
 
     assert breaker.snapshot().state is CircuitState.OPEN
     assert breaker.snapshot().half_open_probe_in_flight is False
+
+
+@pytest.mark.asyncio
+async def test_initial_invalid_monotonic_read_latches_open_until_controlled_reset() -> None:
+    clock = Clock()
+    clock.value = float("nan")
+    breaker = CircuitBreaker(
+        clock=clock,
+        transient_errors=(TransientProviderError,),
+        failure_threshold=1,
+        recovery_timeout_seconds=1.0,
+    )
+    calls = 0
+
+    async def operation() -> str:
+        nonlocal calls
+        calls += 1
+        return "must-not-run"
+
+    with pytest.raises(CircuitClockError, match="monotonic_clock_invalid"):
+        await breaker.call(operation)
+
+    assert calls == 0
+    assert breaker.snapshot().state is CircuitState.OPEN
+
+    clock.value = 10.0
+    with pytest.raises(CircuitOpenError, match="circuit_open"):
+        await breaker.call(operation)
+
+    assert calls == 0
+    assert breaker.snapshot().state is CircuitState.OPEN
 
 
 @pytest.mark.asyncio

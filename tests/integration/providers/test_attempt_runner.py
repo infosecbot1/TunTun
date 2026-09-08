@@ -749,6 +749,82 @@ async def test_stream_retries_only_never_sent_before_first_chunk() -> None:
 
 
 @pytest.mark.asyncio
+async def test_stream_synchronous_never_sent_transient_failure_retries_before_first_chunk() -> None:
+    clock = FakeClock(datetime(2026, 8, 27, tzinfo=UTC))
+    budget = RecordingBudget(clock)
+    attempts = RecordingTurnAttempts(budget)
+    authority = RecordingRouteAuthorizer(clock)
+    runner = AttemptRunner(authority, budget, attempts, clock)
+    template = _tts_template()
+    calls = 0
+
+    def invoke(route, _consumption) -> AsyncIterator[SpeechChunk]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise TransientProviderError(503, "never_sent", "connect_failed")
+
+        async def source() -> AsyncIterator[SpeechChunk]:
+            await budget.mark_sent(route.budget_reservation_id, route.attempt_id)
+            yield SpeechChunk(request_id=template.request_id, sequence=0, pcm=b"pcm", final=False)
+            budget.record_exact_usage(route.attempt_id)
+            yield SpeechChunk(request_id=template.request_id, sequence=1, pcm=b"", final=True)
+
+        return source()
+
+    chunks = await asyncio.wait_for(
+        _collect_speech(
+            runner.stream(template, RetryPolicy(max_attempts=2, base_delay_ms=1), invoke)
+        ),
+        WAIT_SECONDS,
+    )
+
+    assert calls == 2 and chunks[-1].final
+    assert len(set(authority.attempt_ids)) == len(set(budget.reservation_ids)) == 2
+    assert len(budget.released_pairs) == 1
+    assert budget.conservative_settlements == []
+    assert attempts.completed == attempts.tracked
+
+
+@pytest.mark.asyncio
+async def test_stream_synchronous_transient_failure_records_provider_breaker_transient() -> None:
+    clock = FakeClock(datetime(2026, 8, 27, tzinfo=UTC))
+    budget = RecordingBudget(clock)
+    attempts = RecordingTurnAttempts(budget)
+    breaker = CircuitBreaker(
+        clock=clock,
+        transient_errors=(TransientProviderError,),
+        failure_threshold=1,
+        recovery_timeout_seconds=60.0,
+    )
+    runner = AttemptRunner(
+        RecordingRouteAuthorizer(clock),
+        budget,
+        attempts,
+        clock,
+        provider_circuit_breakers={
+            ProviderCircuitKey(provider="openai", purpose="cloud_tts"): breaker,
+        },
+    )
+
+    def invoke(_route, _consumption) -> AsyncIterator[SpeechChunk]:
+        raise TransientProviderError(503, "sent", "http_503")
+
+    with pytest.raises(TransientProviderError, match="http_503"):
+        await _collect_speech(
+            runner.stream(
+                _tts_template(),
+                RetryPolicy(max_attempts=1, base_delay_ms=0),
+                invoke,
+            )
+        )
+
+    assert breaker.snapshot().state is CircuitState.OPEN
+    assert len(budget.conservative_settlements) == 1
+    assert attempts.completed == attempts.tracked
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("disposition", ("sent", "unknown"))
 async def test_stream_sent_or_unknown_failure_before_pcm_never_retries(
     disposition: Literal["sent", "unknown"],

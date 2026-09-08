@@ -278,6 +278,68 @@ async def test_hung_cleanup_is_bounded_and_does_not_prevent_other_cleanup() -> N
 
 
 @pytest.mark.asyncio
+async def test_cancellation_suppressing_cleanup_is_bounded_observed_and_continues() -> None:
+    events: list[str] = []
+    cancelled = asyncio.Event()
+    release_suppressed_cleanup = asyncio.Event()
+    late_cleanup_finished = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    loop_errors: list[object] = []
+    previous_exception_handler = loop.get_exception_handler()
+
+    def capture_loop_error(_loop: asyncio.AbstractEventLoop, context: dict[str, object]) -> None:
+        loop_errors.append(context.get("exception") or context.get("message"))
+
+    async def suppressing_cleanup() -> None:
+        events.append("settle")
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            events.append("settle-cancel-suppressed")
+            cancelled.set()
+            await release_suppressed_cleanup.wait()
+            late_cleanup_finished.set()
+            raise RuntimeError("late cleanup failure must be observed") from None
+
+    loop.set_exception_handler(capture_loop_error)
+    recovery = RestartRecovery(
+        settle_ambiguous=suppressing_cleanup,
+        reconcile_idempotency=Step("idempotency", events).run,
+        discard_stale_media=Step("media", events).run,
+        preserve_unapproved_proposals=Step("proposals", events).run,
+        error_safe=ErrorSafe(events),
+        step_timeout_seconds=0.01,
+    )
+    reconcile_task = asyncio.create_task(recovery.reconcile())
+
+    try:
+        await asyncio.wait_for(cancelled.wait(), 1.0)
+        await asyncio.sleep(0.05)
+        assert reconcile_task.done()
+        with pytest.raises(RestartRecoveryError) as captured:
+            await reconcile_task
+        assert captured.value.failed_steps == ("settle_ambiguous",)
+        assert events == [
+            "settle",
+            "settle-cancel-suppressed",
+            "idempotency",
+            "media",
+            "proposals",
+            "error_safe",
+        ]
+        release_suppressed_cleanup.set()
+        await asyncio.wait_for(late_cleanup_finished.wait(), 1.0)
+        await asyncio.sleep(0)
+        assert loop_errors == []
+    finally:
+        loop.set_exception_handler(previous_exception_handler)
+        release_suppressed_cleanup.set()
+        if not reconcile_task.done():
+            reconcile_task.cancel()
+        await asyncio.gather(reconcile_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_cancellation_still_attempts_cleanup_and_latches_error_safe() -> None:
     events: list[str] = []
     error_safe = ErrorSafe(events)

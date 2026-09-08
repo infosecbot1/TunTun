@@ -82,6 +82,7 @@ class RestartRecovery:
         self._attempt_token = 0
         self._last_failed_attempt_token: int | None = None
         self._last_failed_attempt_error: BaseException | None = None
+        self._detached_observations: set[asyncio.Future[None]] = set()
         self._lock = asyncio.Lock()
 
     async def reconcile(self) -> RestartRecoveryReport:
@@ -114,7 +115,7 @@ class RestartRecovery:
         cancellation: asyncio.CancelledError | None = None
         for name, operation in self._operations:
             try:
-                await asyncio.wait_for(operation(), timeout=self._step_timeout_seconds)
+                await self._run_bounded(operation())
             except asyncio.CancelledError as error:
                 failed.append(name)
                 if cancellation is None:
@@ -126,10 +127,7 @@ class RestartRecovery:
 
         if failed:
             try:
-                await asyncio.wait_for(
-                    self._error_safe.enter_error_safe(self._REASON),
-                    timeout=self._step_timeout_seconds,
-                )
+                await self._run_bounded(self._error_safe.enter_error_safe(self._REASON))
             except asyncio.CancelledError as error:
                 failed.append("enter_error_safe")
                 if cancellation is None:
@@ -145,3 +143,29 @@ class RestartRecovery:
             failed_steps=(),
             error_safe_latched=False,
         )
+
+    async def _run_bounded(self, awaitable: Awaitable[None]) -> None:
+        task = asyncio.ensure_future(awaitable)
+        try:
+            done, _ = await asyncio.wait({task}, timeout=self._step_timeout_seconds)
+        except asyncio.CancelledError:
+            if not task.done():
+                task.cancel()
+                self._observe_detached(task)
+            raise
+        if not done:
+            task.cancel()
+            self._observe_detached(task)
+            raise TimeoutError
+        await task
+
+    def _observe_detached(self, task: asyncio.Future[None]) -> None:
+        self._detached_observations.add(task)
+        task.add_done_callback(self._finish_detached_observation)
+
+    def _finish_detached_observation(self, task: asyncio.Future[None]) -> None:
+        self._detached_observations.discard(task)
+        try:
+            task.exception()
+        except asyncio.CancelledError:
+            return

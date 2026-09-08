@@ -251,9 +251,11 @@ class CircuitBreaker:
         return now
 
     def _open_after_clock_failure_locked(self) -> None:
-        if self._last_monotonic is None:
-            return
         self._state = CircuitState.OPEN
-        self._open_until = self._last_monotonic + self._recovery_timeout_seconds
+        self._open_until = (
+            math.inf
+            if self._last_monotonic is None
+            else self._last_monotonic + self._recovery_timeout_seconds
+        )
         self._half_open_probe_in_flight = False
         self._generation += 1
