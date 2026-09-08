@@ -1,15 +1,18 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import importlib
 import importlib.metadata
+import math
 import re
 import socket
 import sys
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
-from typing import Annotated, Any, Literal, Protocol, Self
+from typing import Annotated, Any, Literal, Protocol, Self, cast
 
 from pydantic import Field, field_validator, model_validator
 from tuntun_contracts.base import (
@@ -20,6 +23,11 @@ from tuntun_contracts.base import (
 from tuntun_contracts.poc.framing import TRANSPORT_AUDIO_FORMAT as TUNTUN_TRANSPORT_AUDIO_FORMAT
 
 from tuntun_edge.config import load_edge_config
+from tuntun_edge.reachy.daemon_rest import (
+    ReachyDaemonRestHttpTransport,
+    ReachyDaemonRestMotion,
+    ReachyDaemonRestPolicy,
+)
 from tuntun_edge.reachy.native_media import REACHY_SDK_DECLARED_NATIVE_AUDIO_FORMAT
 
 _STABLE_SEMVER_PATTERN = r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$"
@@ -28,6 +36,11 @@ _PROBE_VERSION = "0.1.0"
 _SYNTHETIC_VERSION = "0.0.0"
 _REACHY_HARDWARE_FLAG = "TUNTUN_ALLOW_REACHY_HARDWARE"
 _RUNTIME_ERROR_MESSAGE = "unsafe Reachy runtime compatibility"
+_HARDWARE_PROBE_ERROR_MESSAGE = "Reachy hardware capability probing failed closed"
+_HARDWARE_PROBE_TIMEOUT_SECONDS = 5.0
+_HARDWARE_MAX_AUDIO_SAMPLE_BYTES = 65_536
+_HARDWARE_MAX_CAMERA_FRAME_BYTES = 8_388_608
+_HARDWARE_LOCAL_DAEMON_PORT = 8000
 _DAEMON_STATUS_HOST = "127.0.0.1"
 _DAEMON_STATUS_PORT = 8000
 _DAEMON_STATUS_PATH = "/api/daemon/status"
@@ -1041,6 +1054,40 @@ class _SyntheticProbeSource:
     rtc_max_drift_seconds_30d: float | None = None
 
 
+@dataclass(slots=True)
+class _CollectedReachyHardwareSource:
+    sdk_version: str
+    daemon_version: str
+    native_capture_media: ReachyMediaFacts
+    native_playback_media: ReachyMediaFacts
+    aec_available: bool
+    doa_available: bool
+    daemon_ports: tuple[int, ...]
+    secure_key_storage_available: bool
+    managed_app_lock_available: bool
+    competing_controller_detectable: bool
+    stop_during_playback_tested: bool
+    rtc_available: bool
+    rtc_cold_boot_retains_utc: bool
+    rtc_max_drift_seconds_30d: float | None
+
+
+class _ReachyHardwareMotionPort(Protocol):
+    async def preflight(self) -> None: ...
+
+    async def running_ids(self) -> Sequence[str]: ...
+
+    async def stop_playback(self) -> None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _ReachyHardwareProbeSeams:
+    reachy_mini_class: Callable[..., object] | None = None
+    runtime_probe: Callable[[], LocalRuntimeCompatibility] | None = None
+    motion_factory: Callable[[], _ReachyHardwareMotionPort] | None = None
+    monotonic: Callable[[], float] = time.monotonic
+
+
 def synthetic_reachy_capabilities() -> CapabilityReport:
     return _build_capability_report(_SyntheticProbeSource(), report_source="synthetic")
 
@@ -1064,6 +1111,417 @@ def _load_reachy_sdk() -> Any:
         raise ReachyHardwareProbeUnavailableError("Reachy hardware SDK is unavailable") from error
 
 
+def _load_reachy_mini_class() -> Callable[..., object]:
+    module = _load_reachy_sdk()
+    reachy_mini = getattr(module, "ReachyMini", None)
+    if not callable(reachy_mini):
+        raise ReachyHardwareProbeUnavailableError(_HARDWARE_PROBE_ERROR_MESSAGE)
+    return cast(Callable[..., object], reachy_mini)
+
+
+def _production_runtime_probe() -> LocalRuntimeCompatibility:
+    return probe_local_runtime_compatibility(timeout_seconds=5, network=False)
+
+
+def _production_motion_factory() -> _ReachyHardwareMotionPort:
+    return ReachyDaemonRestMotion(
+        ReachyDaemonRestHttpTransport(),
+        policy=ReachyDaemonRestPolicy(
+            operation_timeout_seconds=0.2,
+        ),
+    )
+
+
+def _probe_reachy_hardware_capabilities(seams: _ReachyHardwareProbeSeams) -> CapabilityReport:
+    if type(seams) is not _ReachyHardwareProbeSeams:
+        raise TypeError("Reachy hardware probe seams are internal")
+    mini: object | None = None
+    media: object | None = None
+    deadline = _probe_deadline(seams)
+    try:
+        runtime = _observe_hardware_runtime(seams, deadline=deadline)
+        motion = _observe_controller_clear(seams, deadline=deadline)
+        mini_class = (
+            seams.reachy_mini_class
+            if seams.reachy_mini_class is not None
+            else _load_reachy_mini_class()
+        )
+        mini = _bounded_call(
+            lambda: mini_class(connection_mode="localhost_only", media_backend="local"),
+            deadline=deadline,
+            monotonic=seams.monotonic,
+        )
+        _require_local_reachy_mini(
+            mini,
+            runtime=runtime,
+            deadline=deadline,
+            monotonic=seams.monotonic,
+        )
+        media = _require_hardware_media(mini)
+        _observe_native_media_formats(media, deadline=deadline, monotonic=seams.monotonic)
+        _observe_microphone_capture(media, deadline=deadline, monotonic=seams.monotonic)
+        _observe_camera_frame(media, deadline=deadline, monotonic=seams.monotonic)
+        _observe_playback_stop(
+            media,
+            motion,
+            deadline=deadline,
+            monotonic=seams.monotonic,
+        )
+        return _build_capability_report(
+            _CollectedReachyHardwareSource(
+                sdk_version=runtime.sdk,
+                daemon_version=runtime.daemon,
+                native_capture_media=_physical_reachy_native_media(),
+                native_playback_media=_physical_reachy_native_media(),
+                aec_available=False,
+                doa_available=_observe_doa(media, deadline=deadline, monotonic=seams.monotonic),
+                daemon_ports=(_HARDWARE_LOCAL_DAEMON_PORT,),
+                secure_key_storage_available=False,
+                managed_app_lock_available=True,
+                competing_controller_detectable=True,
+                stop_during_playback_tested=True,
+                rtc_available=False,
+                rtc_cold_boot_retains_utc=False,
+                rtc_max_drift_seconds_30d=None,
+            ),
+            report_source="hardware",
+        )
+    except asyncio.CancelledError:
+        raise
+    except ReachyHardwareProbeUnavailableError:
+        raise
+    except BaseException:
+        raise ReachyHardwareProbeUnavailableError(_HARDWARE_PROBE_ERROR_MESSAGE) from None
+    finally:
+        _cleanup_hardware_probe(media=media, mini=mini)
+
+
+def _collect_production_reachy_hardware_capabilities() -> CapabilityReport:
+    return _probe_reachy_hardware_capabilities(_ReachyHardwareProbeSeams())
+
+
+def _probe_deadline(seams: _ReachyHardwareProbeSeams) -> float:
+    start = seams.monotonic()
+    if type(start) not in {int, float} or not math.isfinite(float(start)):
+        raise ReachyHardwareProbeUnavailableError(_HARDWARE_PROBE_ERROR_MESSAGE)
+    return float(start) + _HARDWARE_PROBE_TIMEOUT_SECONDS
+
+
+def _observe_hardware_runtime(
+    seams: _ReachyHardwareProbeSeams,
+    *,
+    deadline: float,
+) -> LocalRuntimeCompatibility:
+    runtime_probe = seams.runtime_probe or _production_runtime_probe
+    runtime = _bounded_call(runtime_probe, deadline=deadline, monotonic=seams.monotonic)
+    if type(runtime) is not LocalRuntimeCompatibility:
+        raise ReachyHardwareProbeUnavailableError(_HARDWARE_PROBE_ERROR_MESSAGE)
+    if runtime.sdk != runtime.daemon:
+        raise ReachyHardwareProbeUnavailableError(_HARDWARE_PROBE_ERROR_MESSAGE)
+    if not _runtime_python_is_supported(runtime.python_version, runtime.python_abi):
+        raise ReachyHardwareProbeUnavailableError(_HARDWARE_PROBE_ERROR_MESSAGE)
+    return runtime
+
+
+def _runtime_python_is_supported(version: str, abi: str) -> bool:
+    if type(version) is not str or type(abi) is not str:
+        return False
+    parts = version.split(".")
+    if len(parts) not in {2, 3} or any(not part.isdecimal() for part in parts):
+        return False
+    major, minor = int(parts[0]), int(parts[1])
+    return (major, minor, abi) in {(3, 11, "cp311"), (3, 12, "cp312")}
+
+
+def _observe_controller_clear(
+    seams: _ReachyHardwareProbeSeams,
+    *,
+    deadline: float,
+) -> _ReachyHardwareMotionPort:
+    motion_factory = seams.motion_factory or _production_motion_factory
+    motion = cast(
+        _ReachyHardwareMotionPort,
+        _bounded_call(motion_factory, deadline=deadline, monotonic=seams.monotonic),
+    )
+    _run_bounded_async(
+        motion.preflight(),
+        deadline=deadline,
+        monotonic=seams.monotonic,
+    )
+    running = tuple(
+        cast(
+            Sequence[str],
+            _run_bounded_async(
+                motion.running_ids(),
+                deadline=deadline,
+                monotonic=seams.monotonic,
+            ),
+        )
+    )
+    if any(type(movement_id) is not str or not movement_id for movement_id in running) or running:
+        raise ReachyHardwareProbeUnavailableError(_HARDWARE_PROBE_ERROR_MESSAGE)
+    return motion
+
+
+def _require_local_reachy_mini(
+    mini: object,
+    *,
+    runtime: LocalRuntimeCompatibility,
+    deadline: float,
+    monotonic: Callable[[], float],
+) -> None:
+    if getattr(mini, "connection_mode", None) != "localhost_only":
+        raise ReachyHardwareProbeUnavailableError(_HARDWARE_PROBE_ERROR_MESSAGE)
+    client = getattr(mini, "client", None)
+    get_status = getattr(client, "get_status", None)
+    if not callable(get_status):
+        raise ReachyHardwareProbeUnavailableError(_HARDWARE_PROBE_ERROR_MESSAGE)
+    status = _bounded_call(get_status, deadline=deadline, monotonic=monotonic)
+    daemon_version = getattr(status, "version", None)
+    if daemon_version != runtime.daemon:
+        raise ReachyHardwareProbeUnavailableError(_HARDWARE_PROBE_ERROR_MESSAGE)
+
+
+def _require_hardware_media(mini: object) -> object:
+    media = getattr(mini, "media", None)
+    if media is None:
+        raise ReachyHardwareProbeUnavailableError(_HARDWARE_PROBE_ERROR_MESSAGE)
+    for method_name in (
+        "start_recording",
+        "get_audio_sample",
+        "stop_recording",
+        "get_frame",
+        "start_playing",
+        "stop_playing",
+        "get_input_audio_samplerate",
+        "get_input_channels",
+        "get_output_audio_samplerate",
+        "get_output_channels",
+    ):
+        if not callable(getattr(media, method_name, None)):
+            raise ReachyHardwareProbeUnavailableError(_HARDWARE_PROBE_ERROR_MESSAGE)
+    return media
+
+
+def _observe_native_media_formats(
+    media: object,
+    *,
+    deadline: float,
+    monotonic: Callable[[], float],
+) -> None:
+    input_rate = _strict_int_media_fact(
+        _bounded_method(media, "get_input_audio_samplerate", deadline=deadline, monotonic=monotonic)
+    )
+    input_channels = _strict_int_media_fact(
+        _bounded_method(media, "get_input_channels", deadline=deadline, monotonic=monotonic)
+    )
+    output_rate = _strict_int_media_fact(
+        _bounded_method(
+            media,
+            "get_output_audio_samplerate",
+            deadline=deadline,
+            monotonic=monotonic,
+        )
+    )
+    output_channels = _strict_int_media_fact(
+        _bounded_method(media, "get_output_channels", deadline=deadline, monotonic=monotonic)
+    )
+    if (input_rate, input_channels, output_rate, output_channels) != (16_000, 2, 16_000, 2):
+        raise ReachyHardwareProbeUnavailableError(_HARDWARE_PROBE_ERROR_MESSAGE)
+
+
+def _observe_microphone_capture(
+    media: object,
+    *,
+    deadline: float,
+    monotonic: Callable[[], float],
+) -> None:
+    _bounded_method(media, "start_recording", deadline=deadline, monotonic=monotonic)
+    sample: object | None = None
+    try:
+        sample = _bounded_method(media, "get_audio_sample", deadline=deadline, monotonic=monotonic)
+        _require_audio_sample(sample)
+    finally:
+        sample = None
+        _cleanup_method(media, "stop_recording")
+
+
+def _observe_camera_frame(
+    media: object,
+    *,
+    deadline: float,
+    monotonic: Callable[[], float],
+) -> None:
+    frame = _bounded_method(media, "get_frame", deadline=deadline, monotonic=monotonic)
+    try:
+        _require_sized_sample(frame, max_bytes=_HARDWARE_MAX_CAMERA_FRAME_BYTES)
+    finally:
+        frame = None
+
+
+def _observe_playback_stop(
+    media: object,
+    motion: _ReachyHardwareMotionPort,
+    *,
+    deadline: float,
+    monotonic: Callable[[], float],
+) -> None:
+    _bounded_method(media, "start_playing", deadline=deadline, monotonic=monotonic)
+    try:
+        _run_bounded_async(motion.stop_playback(), deadline=deadline, monotonic=monotonic)
+    finally:
+        _bounded_method(media, "stop_playing", deadline=deadline, monotonic=monotonic)
+
+
+def _observe_doa(
+    media: object,
+    *,
+    deadline: float,
+    monotonic: Callable[[], float],
+) -> bool:
+    get_doa = getattr(media, "get_DoA", None)
+    if not callable(get_doa):
+        return False
+    try:
+        value = _bounded_call(get_doa, deadline=deadline, monotonic=monotonic)
+    except ReachyHardwareProbeUnavailableError:
+        return False
+    if not isinstance(value, tuple) or len(value) != 2:
+        return False
+    angle, speech_detected = value
+    return (
+        type(angle) in {int, float}
+        and math.isfinite(float(angle))
+        and type(speech_detected) is bool
+    )
+
+
+def _physical_reachy_native_media() -> ReachyMediaFacts:
+    return ReachyMediaFacts(
+        **REACHY_SDK_DECLARED_NATIVE_AUDIO_FORMAT.model_dump(),
+        evidence_basis="physical_observed",
+    )
+
+
+def _strict_int_media_fact(value: object) -> int:
+    if type(value) is not int:
+        raise ReachyHardwareProbeUnavailableError(_HARDWARE_PROBE_ERROR_MESSAGE)
+    return value
+
+
+def _require_audio_sample(sample: object) -> None:
+    _require_sized_sample(sample, max_bytes=_HARDWARE_MAX_AUDIO_SAMPLE_BYTES)
+    ndim = getattr(sample, "ndim", None)
+    shape = getattr(sample, "shape", None)
+    dtype = getattr(sample, "dtype", None)
+    if (
+        type(ndim) is not int
+        or ndim != 2
+        or not isinstance(shape, (list, tuple))
+        or len(shape) != 2
+        or shape[1] != 2
+        or not _is_float32_media_dtype(dtype)
+    ):
+        raise ReachyHardwareProbeUnavailableError(_HARDWARE_PROBE_ERROR_MESSAGE)
+
+
+def _require_sized_sample(sample: object, *, max_bytes: int) -> None:
+    nbytes = getattr(sample, "nbytes", None)
+    if type(nbytes) is not int or not 1 <= nbytes <= max_bytes:
+        raise ReachyHardwareProbeUnavailableError(_HARDWARE_PROBE_ERROR_MESSAGE)
+
+
+def _is_float32_media_dtype(value: object) -> bool:
+    name = getattr(value, "name", None)
+    byteorder = getattr(value, "byteorder", None)
+    itemsize = getattr(value, "itemsize", None)
+    if itemsize is not None and itemsize != 4:
+        return False
+    if byteorder in {">", "!"}:
+        return False
+    return name == "float32" or str(value) in {"float32", "<f4"}
+
+
+def _bounded_method(
+    source: object,
+    method_name: str,
+    *,
+    deadline: float,
+    monotonic: Callable[[], float],
+) -> object:
+    method = getattr(source, method_name, None)
+    if not callable(method):
+        raise ReachyHardwareProbeUnavailableError(_HARDWARE_PROBE_ERROR_MESSAGE)
+    return _bounded_call(method, deadline=deadline, monotonic=monotonic)
+
+
+def _bounded_call(
+    operation: Callable[[], object],
+    *,
+    deadline: float,
+    monotonic: Callable[[], float],
+) -> object:
+    _require_hardware_probe_budget(deadline, monotonic=monotonic)
+    try:
+        result = operation()
+    except asyncio.CancelledError:
+        raise
+    except ReachyHardwareProbeUnavailableError:
+        raise
+    except BaseException:
+        raise ReachyHardwareProbeUnavailableError(_HARDWARE_PROBE_ERROR_MESSAGE) from None
+    _require_hardware_probe_budget(deadline, monotonic=monotonic)
+    return result
+
+
+def _run_bounded_async(
+    awaitable: Awaitable[object],
+    *,
+    deadline: float,
+    monotonic: Callable[[], float],
+) -> object:
+    _require_hardware_probe_budget(deadline, monotonic=monotonic)
+    timeout = max(0.0, deadline - float(monotonic()))
+    try:
+        result = asyncio.run(asyncio.wait_for(awaitable, timeout=timeout))
+    except asyncio.CancelledError:
+        raise
+    except ReachyHardwareProbeUnavailableError:
+        raise
+    except BaseException:
+        raise ReachyHardwareProbeUnavailableError(_HARDWARE_PROBE_ERROR_MESSAGE) from None
+    _require_hardware_probe_budget(deadline, monotonic=monotonic)
+    return result
+
+
+def _require_hardware_probe_budget(
+    deadline: float,
+    *,
+    monotonic: Callable[[], float],
+) -> None:
+    now = monotonic()
+    if type(now) not in {int, float} or not math.isfinite(float(now)) or float(now) >= deadline:
+        raise ReachyHardwareProbeUnavailableError(_HARDWARE_PROBE_ERROR_MESSAGE)
+
+
+def _cleanup_hardware_probe(*, media: object | None, mini: object | None) -> None:
+    if media is not None:
+        _cleanup_method(media, "stop_recording")
+        _cleanup_method(media, "stop_playing")
+    if mini is not None:
+        exit_method = getattr(mini, "__exit__", None)
+        if callable(exit_method):
+            with suppress(BaseException):
+                exit_method(None, None, None)
+
+
+def _cleanup_method(source: object, method_name: str) -> None:
+    method = getattr(source, method_name, None)
+    if callable(method):
+        with suppress(BaseException):
+            method()
+
+
 def probe_reachy_hardware_capabilities(
     *,
     environ: Mapping[str, str] | None = None,
@@ -1072,10 +1530,7 @@ def probe_reachy_hardware_capabilities(
         raise ReachyHardwareNotAllowedError(
             f"{_REACHY_HARDWARE_FLAG}=1 is required for Reachy hardware probing"
         )
-    _load_reachy_sdk()
-    raise ReachyHardwareProbeUnavailableError(
-        "Reachy hardware capability probing needs the future supervised physical procedure"
-    )
+    return _collect_production_reachy_hardware_capabilities()
 
 
 __all__ = [
