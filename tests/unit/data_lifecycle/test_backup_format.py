@@ -25,11 +25,14 @@ from tuntun_core.services.data_lifecycle.backup_format import (
     BackupIdentity,
     BackupKeyBundle,
     BackupKeyMaterial,
+    BackupManifest,
     BackupPublishContext,
     BackupReader,
     BackupRecipient,
     BackupWriter,
     RecoveryKeyBundle,
+    VerifiedBackup,
+    stage_verified_backup_snapshot,
 )
 
 LOCAL_SLOT_KEY = b"L" * 32
@@ -311,6 +314,55 @@ def rewrite_header(raw: bytes, mutator: Callable[[dict[str, Any]], None]) -> byt
 
 def assert_no_quarantine_plaintext(quarantine: Path) -> None:
     assert list(quarantine.iterdir()) == []
+
+
+def verified_plaintext_snapshot(path: Path) -> VerifiedBackup:
+    raw = path.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    identity = path.stat()
+    return VerifiedBackup(
+        manifest=BackupManifest(
+            archive_id="a" * 32,
+            chunk_count=1,
+            manifest_sha256="b" * 64,
+            plaintext_sha256=digest,
+            total_plaintext_bytes=len(raw),
+        ),
+        path=path,
+        device=identity.st_dev,
+        inode=identity.st_ino,
+        plaintext_bytes=len(raw),
+        plaintext_sha256=digest,
+        recovery_key_bundle=None,
+    )
+
+
+def test_staged_verified_snapshot_rejects_hardlink_and_closes_retained_fd(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source.db"
+    staging = tmp_path / "staging.db"
+    hardlink = tmp_path / "staging-hardlink.db"
+    source.write_bytes(SMALL_PLAINTEXT)
+    os.chmod(source, 0o600)
+    staged = stage_verified_backup_snapshot(
+        verified_plaintext_snapshot(source),
+        staging,
+    )
+    descriptor = staged.descriptor
+
+    try:
+        os.link(staging, hardlink)
+
+        with pytest.raises(PermissionError, match="restore_verified_snapshot_invalid"):
+            staged.require_named()
+    finally:
+        hardlink.unlink(missing_ok=True)
+        staged.close()
+        staging.unlink(missing_ok=True)
+
+    with pytest.raises(OSError):
+        os.fstat(descriptor)
 
 
 def assert_backup_error(

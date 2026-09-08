@@ -1889,6 +1889,7 @@ async def test_keychain_restore_switcher_rejects_staging_swap_before_publish(
     foreign_db = tmp_path / "foreign.sqlcipher"
     _write_sqlcipher_fixture(source_db, proof_value="restored")
     _write_sqlcipher_fixture(foreign_db, proof_value="foreign")
+    foreign_digest = hashlib.sha256(foreign_db.read_bytes()).hexdigest()
     provider = InMemorySecretProvider()
     temp = await KeychainRecoveryStager(secret_provider=provider).decrypt_private(
         _verified_restore(source_db, _bundle())
@@ -1932,9 +1933,53 @@ async def test_keychain_restore_switcher_rejects_staging_swap_before_publish(
         await switcher.atomic_import_without_provider_or_tls(temp)
 
     assert swapped
+    assert hashlib.sha256(target_db.read_bytes()).hexdigest() == foreign_digest
+    assert journal.exists()
+    staging_databases = list(target_db.parent.glob(f".{target_db.name}.*.tmp"))
+    assert len(staging_databases) == 1
+    assert hashlib.sha256(staging_databases[0].read_bytes()).hexdigest() == foreign_digest
+
+
+@pytest.mark.asyncio
+async def test_rollback_incomplete_restore_preserves_staging_identity_mismatch(
+    tmp_path: Path,
+) -> None:
+    source_db = tmp_path / "source.sqlcipher"
+    foreign_db = tmp_path / "foreign.sqlcipher"
+    _write_sqlcipher_fixture(source_db, proof_value="restored")
+    _write_sqlcipher_fixture(foreign_db, proof_value="foreign")
+    provider = InMemorySecretProvider()
+    temp = await KeychainRecoveryStager(secret_provider=provider).decrypt_private(
+        _verified_restore(source_db, _bundle())
+    )
+    target_db = tmp_path / "fresh" / "database.sqlcipher"
+    journal = tmp_path / "fresh" / "restore-journal.json"
+    switcher = KeychainRestoreSwitcher(
+        secret_provider=provider,
+        database_path=target_db,
+        journal_path=journal,
+        crash_after_phase="database_staged",
+        local_backup_slot_key_source=lambda: b"L" * 32,
+    )
+
+    with pytest.raises(RuntimeError, match="injected_restore_crash"):
+        await switcher.atomic_import_without_provider_or_tls(temp)
+
+    payload = json.loads(journal.read_text(encoding="utf-8"))
+    staging_database = Path(str(payload["staging_database"]))
+    os.replace(foreign_db, staging_database)
+    restarted = KeychainRestoreSwitcher(
+        secret_provider=provider,
+        database_path=target_db,
+        journal_path=journal,
+        local_backup_slot_key_source=lambda: b"L" * 32,
+    )
+
+    await restarted.rollback_incomplete_restore()
+
+    assert _read_sqlcipher_fixture_proof(staging_database) == ("foreign",)
+    assert journal.exists()
     assert not target_db.exists()
-    assert not journal.exists()
-    assert list(target_db.parent.glob(f".{target_db.name}.*.tmp")) == []
 
 
 @pytest.mark.asyncio

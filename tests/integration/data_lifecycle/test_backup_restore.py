@@ -812,8 +812,10 @@ async def test_sql_backup_restore_switcher_rejects_staging_swap_before_publish(
             await factory.aclose()
 
     assert swapped
-    assert _read_sqlcipher_probe(target) == ("target",)
-    assert list(target.parent.glob(f".{target.name}.*.rollback")) == []
+    assert _read_sqlcipher_probe(target) == ("foreign",)
+    rollback_backups = list(target.parent.glob(f".{target.name}.*.rollback"))
+    assert len(rollback_backups) == 1
+    assert _read_sqlcipher_probe(rollback_backups[0]) == ("target",)
     assert list(target.parent.glob(f".{target.name}.*.restore")) == []
 
 

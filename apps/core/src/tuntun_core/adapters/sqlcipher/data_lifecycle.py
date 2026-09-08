@@ -2580,11 +2580,11 @@ class SqlBackupRestoreSwitcher:
             try:
                 staged.require_named(staging)
                 os.replace(staging, target)
+                staged.require_published_at(target)
                 published_identity = _restore_database_identity(
                     target,
                     invalid_code="restore_target_invalid",
                 )
-                staged.require_published_at(target)
                 _fsync_file_and_parent(target)
                 self._verify_restored_target(engine, target)
                 staged.require_published_at(target)

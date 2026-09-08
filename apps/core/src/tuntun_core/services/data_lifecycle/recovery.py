@@ -1046,7 +1046,7 @@ class KeychainRestoreSwitcher:
             return
         phase = _journal_phase(journal)
         database_path = _journal_path(journal, "database_path")
-        if database_path != self._database_path:
+        if database_path is None or database_path != self._database_path:
             raise PermissionError("restore_journal_invalid")
         journal_hmac_key = _journal_hmac_key(journal, self._secrets)
         owned_imports: list[tuple[str, str]] = []
@@ -1060,30 +1060,57 @@ class KeychainRestoreSwitcher:
             ):
                 owned_imports.append((service, account))
         errors: list[BaseException] = []
-        for service, account in owned_imports:
-            try:
-                self._secrets.delete(service, account)
-            except BaseException as error:
-                errors.append(error)
-        if _journal_database_owned_for_phase(
+        unsafe_recovery_state = False
+        database_owned = _journal_database_owned_for_phase(
             phase=phase,
             database_path=database_path,
             journal=journal,
-        ):
+        )
+        if database_path.exists() and not database_owned:
+            unsafe_recovery_state = True
+        staging_database = _journal_path(journal, "staging_database")
+        staging_deleted = False
+        if staging_database is not None:
+            _require_staging_database_path(staging_database, self._database_path.parent)
+            if _journal_identity_matches(
+                staging_database,
+                journal.get("staging_database_identity"),
+            ):
+                try:
+                    staging_database.unlink()
+                    staging_deleted = True
+                except FileNotFoundError:
+                    staging_deleted = True
+                except OSError as error:
+                    errors.append(error)
+        if database_owned:
             try:
                 database_path.unlink()
             except FileNotFoundError:
                 pass
             except OSError as error:
                 errors.append(error)
-        staging_database = _journal_path(journal, "staging_database")
-        if staging_database is not None:
-            _require_staging_database_path(staging_database, self._database_path.parent)
+        if staging_database is not None and not staging_deleted:
+            if _journal_identity_matches(
+                staging_database,
+                journal.get("staging_database_identity"),
+            ):
+                try:
+                    staging_database.unlink()
+                    staging_deleted = True
+                except FileNotFoundError:
+                    staging_deleted = True
+                except OSError as error:
+                    errors.append(error)
+            elif staging_database.exists():
+                unsafe_recovery_state = True
+        if unsafe_recovery_state:
+            _fsync_parent(self._database_path)
+            return
+        for service, account in owned_imports:
             try:
-                staging_database.unlink()
-            except FileNotFoundError:
-                pass
-            except OSError as error:
+                self._secrets.delete(service, account)
+            except BaseException as error:
                 errors.append(error)
         for secret in _journal_staged_secrets(journal):
             try:
@@ -1124,8 +1151,8 @@ class KeychainRestoreSwitcher:
         published_identity: Mapping[str, object] | None = None
         try:
             os.link(source.path, self._database_path)
-            published_identity = _file_identity(self._database_path)
             source.require_published_at(self._database_path)
+            published_identity = _file_identity(self._database_path)
             os.fsync(source.descriptor)
             _fsync_parent(self._database_path)
         except BaseException:
