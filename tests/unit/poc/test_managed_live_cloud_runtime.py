@@ -2,9 +2,19 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager
 from typing import Any
+from uuid import UUID
 
 import pytest
+from tuntun_contracts.poc.framing import (
+    PttErrorReason,
+    PttSafetyReceipt,
+    PttSessionOutcome,
+)
+from tuntun_core.adapters.reachy.production_ptt import (
+    ReachyLivePttSafetyBindingFactory,
+)
 from tuntun_core.bootstrap.managed_live_cloud import (
     LiveCloudAdmission,
     ManagedLiveCloudComposition,
@@ -106,6 +116,40 @@ class _Factory:
         if self._events is not None:
             self._events.append("delegate_open")
         raise AssertionError((turn_id, clock))
+
+
+class _SafetyFactory(_Factory):
+    @asynccontextmanager
+    async def bind_live_ptt_bridge(
+        self,
+        *,
+        turn_id: UUID,
+        bridge: Any,
+    ) -> Any:
+        if self._events is not None:
+            self._events.append("delegate_bind_enter")
+        try:
+            yield
+        finally:
+            if self._events is not None:
+                self._events.append("delegate_bind_exit")
+
+
+class _SafetyBridge:
+    @property
+    def final_outcome(self) -> PttSessionOutcome | None:
+        return None
+
+    @property
+    def final_safety_receipt(self) -> PttSafetyReceipt | None:
+        return None
+
+    async def close(
+        self,
+        *,
+        reason: PttErrorReason = PttErrorReason.TURN_CANCELLED,
+    ) -> None:
+        del reason
 
 
 def _callbacks(
@@ -333,6 +377,166 @@ async def test_managed_runtime_rechecks_readiness_before_every_turn_open() -> No
         "close_context",
         "stop",
     ]
+
+
+@pytest.mark.asyncio
+async def test_managed_runtime_preserves_reachy_ptt_safety_binding_interface() -> None:
+    events: list[str] = []
+    production = _Production(events)
+    sessions = _Sessions(events)
+    build, admit, _compose = _callbacks(events, production, sessions)
+
+    async def compose(
+        candidate: _Production,
+        admission: LiveCloudAdmission,
+    ) -> ManagedLiveCloudComposition:
+        assert candidate is production
+        assert admission.sessions is sessions
+        events.append("compose_provider")
+        return ManagedLiveCloudComposition(factory=_SafetyFactory(events))
+
+    async def operation(factory: Any) -> str:
+        assert isinstance(factory, ReachyLivePttSafetyBindingFactory)
+        events.append("turns")
+        async with factory.bind_live_ptt_bridge(
+            turn_id=UUID(int=1),
+            bridge=_SafetyBridge(),
+        ):
+            events.append("bound")
+        return "complete"
+
+    assert (
+        await run_managed_live_cloud(
+            build_provider_free_container=build,
+            admit_before_provider=admit,
+            compose_after_admission=compose,
+            operation=operation,
+        )
+        == "complete"
+    )
+    assert events == [
+        "build_provider_free",
+        "start",
+        "ready",
+        "admit",
+        "ready",
+        "compose_provider",
+        "ready",
+        "turns",
+        "ready",
+        "ready",
+        "delegate_bind_enter",
+        "ready",
+        "bound",
+        "delegate_bind_exit",
+        "close_context",
+        "stop",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_managed_runtime_rejects_missing_delegate_ptt_safety_interface() -> None:
+    events: list[str] = []
+    production = _Production(events)
+    sessions = _Sessions(events)
+    build, admit, compose = _callbacks(events, production, sessions)
+
+    async def operation(factory: Any) -> None:
+        assert isinstance(factory, ReachyLivePttSafetyBindingFactory)
+        with pytest.raises(RuntimeError, match="ptt safety unavailable"):
+            factory.bind_live_ptt_bridge(
+                turn_id=UUID(int=1),
+                bridge=_SafetyBridge(),
+            )
+
+    await run_managed_live_cloud(
+        build_provider_free_container=build,
+        admit_before_provider=admit,
+        compose_after_admission=compose,
+        operation=operation,
+    )
+    assert "delegate_bind_enter" not in events
+
+
+@pytest.mark.asyncio
+async def test_managed_runtime_invalidates_unentered_ptt_binding_before_cleanup() -> None:
+    events: list[str] = []
+    release_cleanup = asyncio.Event()
+    production = _Production(events)
+    sessions = _Sessions(events, close_release=release_cleanup)
+    build, admit, _compose = _callbacks(events, production, sessions)
+    escaped: list[Any] = []
+
+    async def compose(
+        candidate: _Production,
+        admission: LiveCloudAdmission,
+    ) -> ManagedLiveCloudComposition:
+        assert candidate is production
+        assert admission.sessions is sessions
+        events.append("compose_provider")
+        return ManagedLiveCloudComposition(factory=_SafetyFactory(events))
+
+    async def operation(factory: Any) -> str:
+        escaped.append(
+            factory.bind_live_ptt_bridge(
+                turn_id=UUID(int=1),
+                bridge=_SafetyBridge(),
+            )
+        )
+        return "complete"
+
+    task = asyncio.create_task(
+        run_managed_live_cloud(
+            build_provider_free_container=build,
+            admit_before_provider=admit,
+            compose_after_admission=compose,
+            operation=operation,
+        )
+    )
+    await sessions.close_entered.wait()
+    try:
+        with pytest.raises(RuntimeError, match="factory closed"):
+            await escaped[0].__aenter__()
+    finally:
+        release_cleanup.set()
+    assert await task == "complete"
+    assert "delegate_bind_enter" not in events
+
+
+@pytest.mark.asyncio
+async def test_managed_runtime_exits_ptt_binding_if_readiness_withdraws_after_enter() -> None:
+    events: list[str] = []
+    production = _Production(events)
+    production.readiness_dependencies = (_FailOnReadyCall(events, fail_on=6),)
+    sessions = _Sessions(events)
+    build, admit, _compose = _callbacks(events, production, sessions)
+
+    async def compose(
+        candidate: _Production,
+        admission: LiveCloudAdmission,
+    ) -> ManagedLiveCloudComposition:
+        assert candidate is production
+        assert admission.sessions is sessions
+        events.append("compose_provider")
+        return ManagedLiveCloudComposition(factory=_SafetyFactory(events))
+
+    async def operation(factory: Any) -> None:
+        async with factory.bind_live_ptt_bridge(
+            turn_id=UUID(int=1),
+            bridge=_SafetyBridge(),
+        ):
+            raise AssertionError("withdrawn readiness must prevent bound operation")
+
+    with pytest.raises(RuntimeError, match="readiness withdrawn"):
+        await run_managed_live_cloud(
+            build_provider_free_container=build,
+            admit_before_provider=admit,
+            compose_after_admission=compose,
+            operation=operation,
+        )
+    assert "delegate_bind_enter" in events
+    assert "delegate_bind_exit" in events
+    assert "bound" not in events
 
 
 @pytest.mark.asyncio

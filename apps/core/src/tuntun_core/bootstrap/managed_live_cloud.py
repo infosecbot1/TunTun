@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from typing import Protocol, cast
 from uuid import UUID
 
 from tuntun_core.adapters.reachy.production_ptt import (
+    ReachyLivePttSafetyBindingFactory,
+    ReachyLivePttSafetyBridge,
     ReachyLiveVoiceTurn,
     ReachyLiveVoiceTurnFactory,
 )
@@ -76,16 +79,45 @@ class _ReadinessCheckedLiveVoiceTurnFactory:
     def invalidate(self) -> None:
         self._active = False
 
+    def _require_active_ready(self) -> None:
+        if not self._active:
+            raise RuntimeError("managed live cloud factory closed")
+        _require_readiness(self._production)
+
     async def open(
         self,
         *,
         turn_id: UUID,
         clock: MonotonicClock,
     ) -> ReachyLiveVoiceTurn:
-        if not self._active:
-            raise RuntimeError("managed live cloud factory closed")
-        _require_readiness(self._production)
+        self._require_active_ready()
         return await self._delegate.open(turn_id=turn_id, clock=clock)
+
+    def bind_live_ptt_bridge(
+        self,
+        *,
+        turn_id: UUID,
+        bridge: ReachyLivePttSafetyBridge,
+    ) -> AbstractAsyncContextManager[None]:
+        self._require_active_ready()
+        if not isinstance(self._delegate, ReachyLivePttSafetyBindingFactory):
+            raise RuntimeError("managed live cloud ptt safety unavailable")
+        return self._bind_live_ptt_bridge(turn_id=turn_id, bridge=bridge)
+
+    @asynccontextmanager
+    async def _bind_live_ptt_bridge(
+        self,
+        *,
+        turn_id: UUID,
+        bridge: ReachyLivePttSafetyBridge,
+    ) -> AsyncIterator[None]:
+        self._require_active_ready()
+        delegate = self._delegate
+        if not isinstance(delegate, ReachyLivePttSafetyBindingFactory):
+            raise RuntimeError("managed live cloud ptt safety unavailable")
+        async with delegate.bind_live_ptt_bridge(turn_id=turn_id, bridge=bridge):
+            self._require_active_ready()
+            yield
 
 
 async def run_managed_live_cloud[ContainerT: _ProductionRuntime, ResultT](
