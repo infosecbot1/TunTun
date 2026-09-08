@@ -1513,6 +1513,9 @@ class StaticAuthority:
             closed_monotonic=self.clock.monotonic(),
         )
 
+    def monotonic(self) -> float:
+        return self.clock.monotonic()
+
     def state_snapshot(self) -> object:
         return type(
             "Observation",
@@ -1527,6 +1530,24 @@ class StaticAuthority:
     @property
     def is_closed(self) -> bool:
         return self.closed
+
+
+class NativeDomainAuthority(StaticAuthority):
+    """Authority whose native CLOCK_MONOTONIC domain differs from loop.time()."""
+
+    def __init__(self, clock: ManualClock) -> None:
+        super().__init__(clock)
+        self.native_monotonic = 12.5
+
+    def close_and_capture(self) -> NativeClose:
+        self.close_count += 1
+        return NativeClose(
+            seed=self.seed,
+            closed_monotonic=self.native_monotonic,
+        )
+
+    def monotonic(self) -> float:
+        return self.native_monotonic
 
 
 @pytest.mark.asyncio
@@ -2115,6 +2136,29 @@ class FailingStartRegistry(PrivacyFinishRegistry):
 
 
 @pytest.mark.asyncio
+async def test_supervisor_uses_authority_native_monotonic_domain_for_deadline() -> None:
+    clock = ManualClock()
+    authority = NativeDomainAuthority(clock)
+    repository = MemoryPrivacyJobRepository()
+    worker = worker_with(repository, clock)
+    components, _ports = component_reconciler_with()
+    supervisor = PrivacySupervisor(
+        authority=authority,
+        finish_registry=PrivacyFinishRegistry(),
+        post_response=worker,
+        components=components,
+        activation_lock=CancellationSafePrivacyActivationLock(),
+    )
+
+    receipt = await supervisor.activate(activation(19))
+
+    assert receipt.state == "active"
+    assert receipt.missing_acknowledgements == ()
+    assert supervisor.last_closed_at == 12.5
+    assert supervisor.last_deadline == 13.0
+
+
+@pytest.mark.asyncio
 async def test_supervisor_deadline_tail_adopts_hung_ack_without_cancelling_it() -> None:
     clock = ManualClock()
     authority = StaticAuthority(clock)
@@ -2126,8 +2170,7 @@ async def test_supervisor_deadline_tail_adopts_hung_ack_without_cancelling_it() 
         finish_registry=PrivacyFinishRegistry(),
         post_response=worker,
         components=components,
-        activation_lock=CancellationSafePrivacyActivationLock(clock.monotonic),
-        clock=clock,
+        activation_lock=CancellationSafePrivacyActivationLock(),
     )
 
     receipt = await asyncio.wait_for(supervisor.activate(activation(20)), timeout=0.8)
@@ -2153,8 +2196,7 @@ async def test_supervisor_registry_start_failure_runs_inline_finish_and_offers_j
         finish_registry=FailingStartRegistry(),
         post_response=worker,
         components=components,
-        activation_lock=CancellationSafePrivacyActivationLock(clock.monotonic),
-        clock=clock,
+        activation_lock=CancellationSafePrivacyActivationLock(),
     )
 
     receipt = await supervisor.activate(activation(25))
@@ -2187,8 +2229,7 @@ async def test_supervisor_task_factory_failure_still_signals_recovery_without_le
         finish_registry=PrivacyFinishRegistry(),
         post_response=worker,
         components=components,
-        activation_lock=CancellationSafePrivacyActivationLock(clock.monotonic),
-        clock=clock,
+        activation_lock=CancellationSafePrivacyActivationLock(),
     )
 
     receipt = await supervisor.activate(activation(250))
@@ -2212,8 +2253,7 @@ async def test_supervisor_registry_fallback_restores_repeated_caller_cancellatio
         finish_registry=FailingStartRegistry(),
         post_response=worker,
         components=components,
-        activation_lock=CancellationSafePrivacyActivationLock(clock.monotonic),
-        clock=clock,
+        activation_lock=CancellationSafePrivacyActivationLock(),
     )
     request = asyncio.create_task(supervisor.activate(activation(251)))
     await ports["identity_buffers"].started.wait()
@@ -2252,8 +2292,7 @@ async def test_supervisor_owned_barrier_cancellation_degrades_without_cancelling
         finish_registry=CancelledBarrierRegistry(),
         post_response=worker,
         components=components,
-        activation_lock=CancellationSafePrivacyActivationLock(clock.monotonic),
-        clock=clock,
+        activation_lock=CancellationSafePrivacyActivationLock(),
     )
 
     receipt = await supervisor.activate(activation(252))
@@ -2277,8 +2316,7 @@ async def test_supervisor_caller_cancel_wins_same_tick_as_barrier_completion() -
         finish_registry=PrivacyFinishRegistry(),
         post_response=worker,
         components=components,
-        activation_lock=CancellationSafePrivacyActivationLock(clock.monotonic),
-        clock=clock,
+        activation_lock=CancellationSafePrivacyActivationLock(),
     )
     expected = PrivacyActivationReceipt(
         receipt_id=authority.seed.receipt_id,
@@ -2446,8 +2484,7 @@ async def test_supervisor_ack_task_start_failure_adopts_already_started_ack(
         finish_registry=PrivacyFinishRegistry(),
         post_response=worker,
         components=components,
-        activation_lock=CancellationSafePrivacyActivationLock(clock.monotonic),
-        clock=clock,
+        activation_lock=CancellationSafePrivacyActivationLock(),
     )
 
     receipt = await supervisor.activate(activation(26))
@@ -2474,8 +2511,7 @@ async def test_supervisor_failed_offer_prunes_terminal_orphaned_ack() -> None:
         finish_registry=PrivacyFinishRegistry(),
         post_response=worker,
         components=components,
-        activation_lock=CancellationSafePrivacyActivationLock(clock.monotonic),
-        clock=clock,
+        activation_lock=CancellationSafePrivacyActivationLock(),
     )
 
     receipt = await supervisor.activate(activation(29))
@@ -2504,8 +2540,7 @@ async def test_supervisor_reachy_mismatch_never_counts_as_edge_ack(mode: str) ->
         finish_registry=PrivacyFinishRegistry(),
         post_response=worker,
         components=components,
-        activation_lock=CancellationSafePrivacyActivationLock(clock.monotonic),
-        clock=clock,
+        activation_lock=CancellationSafePrivacyActivationLock(),
     )
 
     receipt = await supervisor.activate(activation(30))
@@ -2528,8 +2563,7 @@ async def test_supervisor_caller_cancellation_preserves_queryable_finish_and_sin
         finish_registry=registry,
         post_response=worker,
         components=components,
-        activation_lock=CancellationSafePrivacyActivationLock(clock.monotonic),
-        clock=clock,
+        activation_lock=CancellationSafePrivacyActivationLock(),
     )
     request = asyncio.create_task(supervisor.activate(activation(40)))
     await ports["identity_buffers"].started.wait()

@@ -52,6 +52,10 @@ from .scenario_io import MAX_SCENARIO_BYTES, ScenarioInput
 MAX_YAML_TOKENS = 256
 MAX_YAML_NODES = 128
 MAX_YAML_DEPTH = 8
+B2_WARMUP_TURNS = 50
+B2_TERMINAL_RSS_GROWTH_LIMIT_BYTES = 32 * 1024 * 1024
+B2_PEAK_RSS_GROWTH_LIMIT_BYTES = 128 * 1024 * 1024
+B2_PRIVACY_BLOCK_P95_LIMIT_MS = 250
 _SCENARIO_KEYS = frozenset(
     {"schema_version", "name", "identity", "transcript", "response", "language", "outcome"}
 )
@@ -203,8 +207,21 @@ class B2Evidence:
             return
         if (
             self.status != "pass"
-            or self.warmup_turns != 50
+            or self.warmup_turns != B2_WARMUP_TURNS
             or any(value is None or type(value) is not int or value < 0 for value in values)
+        ):
+            raise ValueError("invalid-b2-evidence")
+        assert self.terminal_rss_growth_bytes is not None
+        assert self.peak_rss_growth_bytes is not None
+        assert self.privacy_block_p95_ms is not None
+        assert self.private_sentinel_count is not None
+        assert self.duplicate_effect_count is not None
+        if (
+            self.terminal_rss_growth_bytes > B2_TERMINAL_RSS_GROWTH_LIMIT_BYTES
+            or self.peak_rss_growth_bytes > B2_PEAK_RSS_GROWTH_LIMIT_BYTES
+            or self.privacy_block_p95_ms > B2_PRIVACY_BLOCK_P95_LIMIT_MS
+            or self.private_sentinel_count != 0
+            or self.duplicate_effect_count != 0
         ):
             raise ValueError("invalid-b2-evidence")
 

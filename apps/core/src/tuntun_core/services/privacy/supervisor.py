@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import math
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
@@ -61,18 +63,28 @@ class CancellationSafePrivacyActivationLock:
     def late_ticket_count(self) -> int:
         return self._late_ticket_count
 
-    def _now(self) -> float:
-        if callable(self._monotonic):
-            return float(self._monotonic())
+    def _now(self, monotonic: Callable[[], float] | None = None) -> float:
+        selected = monotonic if monotonic is not None else self._monotonic
+        if callable(selected):
+            return float(selected())
         return asyncio.get_running_loop().time()
 
     async def _acquire_ticket(self) -> PrivacyActivationLockTicket:
         await self._lock.acquire()
         return PrivacyActivationLockTicket(self._lock)
 
-    async def acquire_until(self, deadline: float) -> PrivacyActivationLockTicket:
-        remaining = deadline - self._now()
-        if remaining <= 0:
+    async def acquire_until(
+        self,
+        deadline: float,
+        *,
+        monotonic: Callable[[], float] | None = None,
+    ) -> PrivacyActivationLockTicket:
+        remaining = deadline - self._now(monotonic)
+        if (
+            not math.isfinite(remaining)
+            or remaining <= 0
+            or (monotonic is not None and remaining > PRIVACY_RESPONSE_DEADLINE_SECONDS)
+        ):
             raise TimeoutError("privacy_activation_lock_deadline_elapsed")
         coroutine = self._acquire_ticket()
         try:
@@ -111,14 +123,16 @@ class PrivacySupervisor:
         post_response: Any,
         components: Any,
         activation_lock: CancellationSafePrivacyActivationLock,
-        clock: Any,
     ) -> None:
         self._authority = authority
         self._finish_registry = finish_registry
         self._post_response = post_response
         self._components = components
         self._activation_lock = activation_lock
-        self._clock = clock
+        monotonic = getattr(authority, "monotonic", None)
+        if not callable(monotonic):
+            raise TypeError("privacy_authority_monotonic_required")
+        self._monotonic = monotonic
         self.last_closed_at: float | None = None
         self.last_deadline: float | None = None
 
@@ -129,7 +143,20 @@ class PrivacySupervisor:
         closed_at = native_close.closed_monotonic
         if closed_at is None:
             return self._last_resort(seed, source)
+        try:
+            observed_at = float(self._monotonic())
+        except BaseException:
+            return self._last_resort(seed, source)
+        if (
+            not math.isfinite(closed_at)
+            or not math.isfinite(observed_at)
+            or closed_at < 0
+            or observed_at < closed_at
+        ):
+            return self._last_resort(seed, source)
         deadline = closed_at + PRIVACY_RESPONSE_DEADLINE_SECONDS
+        if observed_at >= deadline:
+            return self._last_resort(seed, source)
         self.last_closed_at = closed_at
         self.last_deadline = deadline
         try:
@@ -181,8 +208,15 @@ class PrivacySupervisor:
         return "invalid"
 
     def _remaining(self, deadline: float) -> float:
-        now = self._clock.monotonic()
-        return max(0.0, deadline - float(now))
+        now = float(self._monotonic())
+        remaining = deadline - now
+        if (
+            not math.isfinite(remaining)
+            or remaining <= 0
+            or remaining > PRIVACY_RESPONSE_DEADLINE_SECONDS
+        ):
+            return 0.0
+        return remaining
 
     async def _await_finish(
         self,
@@ -237,7 +271,10 @@ class PrivacySupervisor:
         adopted: set[PrivacyAckName] = set()
         acknowledged: dict[PrivacyAckName, bool] = {name: False for name in ACK_NAMES}
         try:
-            ticket = await self._activation_lock.acquire_until(tail_deadline)
+            ticket = await self._activation_lock.acquire_until(
+                tail_deadline,
+                monotonic=self._monotonic,
+            )
             for name in ACK_NAMES:
                 if self._remaining(tail_deadline) <= 0:
                     break

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from contextlib import suppress
 from dataclasses import dataclass
 from uuid import UUID, uuid5
@@ -152,6 +153,11 @@ class PrivacyAuthorityStore:
     @property
     def native_close_count(self) -> int:
         return self._native_close_count
+
+    def monotonic(self) -> float:
+        """Read the same CLOCK_MONOTONIC domain used by the native close CAS."""
+
+        return time.clock_gettime_ns(time.CLOCK_MONOTONIC) / 1_000_000_000
 
     def state_snapshot(self) -> PrivacyAuthorityObservation:
         raw = self._word.load()

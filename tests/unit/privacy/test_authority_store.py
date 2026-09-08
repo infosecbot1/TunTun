@@ -104,6 +104,7 @@ def test_production_store_boots_closed_and_returns_generation_seed_without_io() 
 
     observed = store.observe_closed_for_verified_owner()
     store.reopen_after_verified_owner(observed)
+    before_close_monotonic = store.monotonic()
     native_close = store.close_and_capture()
     seed = native_close.seed
 
@@ -114,6 +115,9 @@ def test_production_store_boots_closed_and_returns_generation_seed_without_io() 
     assert seed.job_id == store.job_id_for(8)
     assert native_close.closed_monotonic_ns is not None
     assert native_close.closed_monotonic is not None
+    observed_monotonic = store.monotonic()
+    assert before_close_monotonic <= native_close.closed_monotonic
+    assert observed_monotonic >= native_close.closed_monotonic
     assert native_close.tick_failure_code is None
     assert store.database_calls == 0
     assert store.filesystem_calls == 0

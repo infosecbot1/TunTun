@@ -2439,7 +2439,6 @@ class ProductionContainer:
             post_response=worker,
             components=component_reconciler,
             activation_lock=CancellationSafePrivacyActivationLock(),
-            clock=clock,
         )
         lifecycle = PrivacyPostResponseLifecycle(worker=worker)
         return PrivacyPostResponseProductionRuntime(

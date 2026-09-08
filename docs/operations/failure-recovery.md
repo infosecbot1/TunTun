@@ -28,3 +28,28 @@ Database, Keychain, or audit-integrity failure enters `error_safe`: edge privacy
 offline essentials remain available, while cloud use and memory or authentication mutations
 stop. Tuntun never creates a plaintext substitute database. Reconnect never resumes old
 speech, gestures, enrollment media, or proposals.
+
+## Phase 1 B2 validation
+
+The B2 scenario gate performs exactly 50 unmeasured warm-up turns before a campaign of at
+least 500 measured turns. It fails unless file-descriptor and pending-task deltas are zero,
+terminal RSS growth is at most 32 MiB, peak RSS growth is at most 128 MiB, the synthetic edge
+privacy-stop P95 is at most 250 ms, and duplicate effects and private sentinels are both zero.
+Current RSS is sampled from the running process, with macOS and Linux peak-RSS units normalized
+to bytes; an unsupported sampler fails the gate. The parent process independently validates
+the child evidence and rejects a missing B2 result or any threshold exceeded by one unit.
+
+The deterministic crash matrix injects immediately before and after each of the 20 Phase 1
+state-boundary names: `wake`, `session`, `audio`, `stt`, `identity`, `policy`, `recall`,
+`redaction`, `budget`, `llm`, `validation`, `tts`, `playback`, `proposal`, `audit`, `timer`,
+`export`, `backup`, `restore`, and `privacy_ack`. Its content-free SQLite ledger verifies the
+shared fault policy and restart-recovery ordering—settle ambiguous work, reconcile idempotency,
+discard stale media, then preserve unapproved proposals—without persisting the private test
+sentinel. This matrix is a synthetic deterministic recovery oracle; it does not substitute for
+the separate production-path privacy tests or physical Reachy commissioning evidence.
+
+Privacy activation deadlines use the same native `CLOCK_MONOTONIC` domain that timestamps the
+atomic authority-close operation. Python `time.monotonic()` or event-loop absolute timestamps
+must never be compared with that native timestamp on macOS. A missing, non-finite, expired, or
+regressed native-domain reading returns a locally blocked degraded receipt and requests the
+global recovery sweep.

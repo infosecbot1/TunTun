@@ -6,7 +6,9 @@ import base64
 import errno
 import gc
 import inspect
+import io
 import json
+import logging
 import os
 import re
 import secrets
@@ -19,7 +21,7 @@ import tempfile
 import time
 import unicodedata
 from collections.abc import Callable, Sequence
-from contextlib import suppress
+from contextlib import redirect_stderr, redirect_stdout, suppress
 from dataclasses import dataclass
 from hashlib import sha256
 from itertools import islice
@@ -37,6 +39,11 @@ _MAX_CHILD_OUTPUT_BYTES = 65_536
 _MAX_CHILD_CONFIGURATION_BYTES = 4_194_304
 _MAX_SCENARIO_BYTES = 65_536
 _MAX_SCENARIOS = 32
+_B2_WARMUP_TURNS = 50
+_B2_MIN_MEASURED_TURNS = 500
+_B2_TERMINAL_RSS_GROWTH_LIMIT_BYTES = 32 * 1024 * 1024
+_B2_PEAK_RSS_GROWTH_LIMIT_BYTES = 128 * 1024 * 1024
+_B2_PRIVACY_BLOCK_P95_LIMIT_MS = 250
 _SCENARIO_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9-]{1,63}$")
 _DIGEST_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 _CHILD_BOOTSTRAP = """
@@ -566,6 +573,207 @@ def _fd_count() -> int:
 def _pending_task_count() -> int:
     current = asyncio.current_task()
     return sum(1 for task in asyncio.all_tasks() if task is not current and not task.done())
+
+
+def _normalize_peak_rss_bytes(raw: int, *, platform: str) -> int:
+    if type(raw) is not int or raw < 0:
+        raise RuntimeError("rss-measurement-unavailable")
+    if platform == "darwin":
+        return raw
+    if platform == "linux":
+        return raw * 1024
+    raise RuntimeError("rss-measurement-unavailable")
+
+
+def _current_rss_bytes() -> int:
+    if sys.platform == "linux":
+        descriptor = -1
+        try:
+            descriptor = os.open("/proc/self/statm", os.O_RDONLY | os.O_CLOEXEC)
+            raw = os.read(descriptor, 256)
+            if len(raw) == 256 or os.read(descriptor, 1):
+                raise RuntimeError("rss-measurement-unavailable")
+            fields = raw.split()
+            if len(fields) < 2 or not fields[1].isascii() or not fields[1].isdigit():
+                raise RuntimeError("rss-measurement-unavailable")
+            page_size = os.sysconf("SC_PAGE_SIZE")
+            if type(page_size) is not int or page_size <= 0:
+                raise RuntimeError("rss-measurement-unavailable")
+            return int(fields[1]) * page_size
+        except (OSError, ValueError, OverflowError) as error:
+            raise RuntimeError("rss-measurement-unavailable") from error
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
+    if sys.platform == "darwin":
+        import ctypes
+
+        class _ProcTaskInfo(ctypes.Structure):
+            _fields_ = (
+                ("virtual_size", ctypes.c_uint64),
+                ("resident_size", ctypes.c_uint64),
+                ("total_user", ctypes.c_uint64),
+                ("total_system", ctypes.c_uint64),
+                ("threads_user", ctypes.c_uint64),
+                ("threads_system", ctypes.c_uint64),
+                ("policy", ctypes.c_int32),
+                ("faults", ctypes.c_int32),
+                ("pageins", ctypes.c_int32),
+                ("copy_on_write_faults", ctypes.c_int32),
+                ("messages_sent", ctypes.c_int32),
+                ("messages_received", ctypes.c_int32),
+                ("mach_syscalls", ctypes.c_int32),
+                ("unix_syscalls", ctypes.c_int32),
+                ("context_switches", ctypes.c_int32),
+                ("thread_count", ctypes.c_int32),
+                ("running_threads", ctypes.c_int32),
+                ("priority", ctypes.c_int32),
+            )
+
+        try:
+            library = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+            proc_pidinfo = library.proc_pidinfo
+            proc_pidinfo.argtypes = (
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_uint64,
+                ctypes.c_void_p,
+                ctypes.c_int,
+            )
+            proc_pidinfo.restype = ctypes.c_int
+            info = _ProcTaskInfo()
+            size = ctypes.sizeof(info)
+            received = proc_pidinfo(os.getpid(), 4, 0, ctypes.byref(info), size)
+            if received != size or info.resident_size <= 0:
+                raise RuntimeError("rss-measurement-unavailable")
+            return int(info.resident_size)
+        except (AttributeError, OSError, OverflowError) as error:
+            raise RuntimeError("rss-measurement-unavailable") from error
+    raise RuntimeError("rss-measurement-unavailable")
+
+
+def _peak_rss_bytes() -> int:
+    try:
+        import resource
+
+        raw = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        if type(raw) is not int:
+            raise RuntimeError("rss-measurement-unavailable")
+        return _normalize_peak_rss_bytes(raw, platform=sys.platform)
+    except (OSError, ValueError, OverflowError) as error:
+        raise RuntimeError("rss-measurement-unavailable") from error
+
+
+async def _measure_privacy_block_ms(turn_index: int) -> int:
+    from uuid import NAMESPACE_URL, uuid5
+
+    from tuntun_contracts.reachy import SafetyReceipt
+    from tuntun_testing.fake_providers import ExpectedCall, ReturnValue
+    from tuntun_testing.fake_reachy import FakeReachy
+
+    if type(turn_index) is not int or turn_index < 0:
+        raise ValueError("invalid-b2-evidence")
+    process_epoch = uuid5(NAMESPACE_URL, f"tuntun-b2-privacy:{turn_index}")
+    turn_id = uuid5(process_epoch, "turn")
+    safety = SafetyReceipt(
+        turn_id=turn_id,
+        playback_stopped=True,
+        motion_stopped=True,
+        buffers_cleared=True,
+    )
+    reachy = FakeReachy(
+        (ExpectedCall("reachy.stop_all", (turn_id,), ReturnValue(safety)),)
+    )
+    started = time.monotonic_ns()
+    receipt = await reachy.stop_all(turn_id)
+    elapsed_ns = time.monotonic_ns() - started
+    reachy.assert_exhausted()
+    if (
+        type(receipt) is not SafetyReceipt
+        or receipt.turn_id != turn_id
+        or not (
+            receipt.playback_stopped
+            and receipt.motion_stopped
+            and receipt.buffers_cleared
+        )
+        or elapsed_ns < 0
+    ):
+        raise AssertionError("privacy-block-failed")
+    return (elapsed_ns + 999_999) // 1_000_000
+
+
+async def _run_captured_turn(runner: Any, value: Any, turn_index: int) -> tuple[Any, bytes]:
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    logs = io.StringIO()
+    handler = logging.StreamHandler(logs)
+    root_logger = logging.getLogger()
+    root_logger.addHandler(handler)
+    try:
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            result = await runner.run_async(value, turn_index=turn_index)
+    finally:
+        root_logger.removeHandler(handler)
+        handler.close()
+    trace = "\n".join(str(event) for event in result.events)
+    captured = "\n".join((stdout.getvalue(), stderr.getvalue(), logs.getvalue(), trace))
+    return result, captured.encode("utf-8", errors="backslashreplace")
+
+
+def _effect_ids_for_result(result: Any) -> tuple[str, ...]:
+    turn_id = str(result.turn_id)
+    audit_ids = tuple(str(value) for value in result.audit_receipt_ids)
+    if not turn_id or not audit_ids or any(not value for value in audit_ids):
+        raise ValueError("invalid-b2-evidence")
+    return (
+        f"turn:{turn_id}",
+        f"playback:{turn_id}",
+        f"settlement:stt:{turn_id}",
+        f"settlement:llm:{turn_id}",
+        f"settlement:tts:{turn_id}",
+        *(f"audit:{value}" for value in audit_ids),
+    )
+
+
+def _build_b2_evidence(
+    *,
+    terminal_rss_before: int,
+    terminal_rss_after: int,
+    peak_rss_before: int,
+    peak_rss_after: int,
+    privacy_block_samples_ms: tuple[int, ...],
+    private_sentinel_count: int,
+    effect_ids: tuple[str, ...],
+) -> Any:
+    from tuntun_testing.scenario import B2Evidence
+
+    rss_values = (
+        terminal_rss_before,
+        terminal_rss_after,
+        peak_rss_before,
+        peak_rss_after,
+    )
+    if (
+        any(type(value) is not int or value < 0 for value in rss_values)
+        or not privacy_block_samples_ms
+        or any(type(value) is not int or value < 0 for value in privacy_block_samples_ms)
+        or type(private_sentinel_count) is not int
+        or private_sentinel_count < 0
+        or any(type(value) is not str or not value for value in effect_ids)
+    ):
+        raise ValueError("invalid-b2-evidence")
+    ordered_latency = sorted(privacy_block_samples_ms)
+    nearest_rank_index = ((95 * len(ordered_latency) + 99) // 100) - 1
+    duplicate_effect_count = len(effect_ids) - len(set(effect_ids))
+    return B2Evidence(
+        status="pass",
+        warmup_turns=50,
+        terminal_rss_growth_bytes=max(0, terminal_rss_after - terminal_rss_before),
+        peak_rss_growth_bytes=max(0, peak_rss_after - peak_rss_before),
+        privacy_block_p95_ms=ordered_latency[nearest_rank_index],
+        private_sentinel_count=private_sentinel_count,
+        duplicate_effect_count=duplicate_effect_count,
+    )
 
 
 def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -1139,10 +1347,16 @@ def _valid_b2(value: Any) -> bool:
     metrics = tuple(value[key] for key in keys - {"status"})
     if value["status"] == "not_measured":
         return all(item is None for item in metrics)
-    return (
+    return bool(
         value["status"] == "pass"
-        and value["warmup_turns"] == 50
+        and value["warmup_turns"] == _B2_WARMUP_TURNS
         and all(type(item) is int and item >= 0 for item in metrics)
+        and value["terminal_rss_growth_bytes"]
+        <= _B2_TERMINAL_RSS_GROWTH_LIMIT_BYTES
+        and value["peak_rss_growth_bytes"] <= _B2_PEAK_RSS_GROWTH_LIMIT_BYTES
+        and value["privacy_block_p95_ms"] <= _B2_PRIVACY_BLOCK_P95_LIMIT_MS
+        and value["private_sentinel_count"] == 0
+        and value["duplicate_effect_count"] == 0
     )
 
 
@@ -1200,11 +1414,17 @@ def _valid_scenario_records(
 def _valid_gate_document(value: Any, prepared: _PreparedGateInvocation) -> bool:
     if type(value) is not dict:
         return False
+    b2_required = (
+        prepared.values.assert_resource_bounds
+        and prepared.values.turns >= _B2_MIN_MEASURED_TURNS
+    )
+    expected_b2_status = "pass" if b2_required else "not_measured"
     return not (
         set(value) != {"b2", "foundation_resources", "scenarios", "schema_version", "status"}
         or value["schema_version"] != "scenario_gate.v1"
         or value["status"] != "pass"
         or not _valid_b2(value["b2"])
+        or value["b2"]["status"] != expected_b2_status
         or not _valid_foundation_resources(
             value["foundation_resources"],
             measured=prepared.values.assert_resource_bounds,
@@ -1523,11 +1743,13 @@ async def _execute(
     turns: int,
     assert_resource_bounds: bool,
     turn_observer: Callable[[int], object] | None,
-) -> tuple[tuple[Any, ...], Any]:
+) -> tuple[tuple[Any, ...], Any, Any]:
     from tuntun_testing.scenario import (
+        B2Evidence,
         FoundationResourceEvidence,
         ScenarioGateRecord,
         ScenarioRunner,
+        parse_scenario,
         result_chain,
     )
 
@@ -1535,8 +1757,14 @@ async def _execute(
     gc.collect()
     fd_baseline = _fd_count() if assert_resource_bounds else None
     task_baseline = _pending_task_count() if assert_resource_bounds else None
-    for value in inputs:
-        await ScenarioRunner().run_async(value, turn_index=0)
+    measure_b2 = assert_resource_bounds and turns >= _B2_MIN_MEASURED_TURNS
+    warmup_turns = _B2_WARMUP_TURNS if measure_b2 else len(inputs)
+    for warmup_index in range(warmup_turns):
+        value = inputs[warmup_index % len(inputs)]
+        await ScenarioRunner().run_async(
+            value,
+            turn_index=warmup_index if measure_b2 else 0,
+        )
     await asyncio.sleep(0)
     gc.collect()
     if assert_resource_bounds:
@@ -1544,12 +1772,41 @@ async def _execute(
             raise AssertionError("resource-measurement-missing")
         if _fd_count() != fd_baseline or _pending_task_count() != task_baseline:
             raise AssertionError("resource-bound-failed")
+    terminal_rss_before = _current_rss_bytes() if measure_b2 else None
+    peak_rss_before = _peak_rss_bytes() if measure_b2 else None
+    private_sentinels = (
+        tuple(
+            sentinel.encode("utf-8")
+            for sentinel in (spec.transcript, spec.response)
+        )
+        for spec in (parse_scenario(value) for value in inputs)
+    )
+    sentinels_by_input = tuple(private_sentinels) if measure_b2 else ()
+    private_sentinel_count = 0
+    effect_ids: list[str] = []
+    privacy_samples: list[int] = []
     records: list[Any] = []
     global_turn = 0
-    for value in inputs:
+    for input_index, value in enumerate(inputs):
         results = []
         for turn_index in range(turns):
-            results.append(await ScenarioRunner().run_async(value, turn_index=turn_index))
+            runner = ScenarioRunner()
+            if measure_b2:
+                result, public_sinks = await _run_captured_turn(runner, value, turn_index)
+                private_sentinel_count += sum(
+                    public_sinks.count(sentinel)
+                    for sentinel in sentinels_by_input[input_index]
+                )
+                effect_ids.extend(_effect_ids_for_result(result))
+                measured: object = _measure_privacy_block_ms(global_turn)
+                if inspect.isawaitable(measured):
+                    measured = await measured
+                if type(measured) is not int or measured < 0:
+                    raise ValueError("invalid-b2-evidence")
+                privacy_samples.append(measured)
+            else:
+                result = await runner.run_async(value, turn_index=turn_index)
+            results.append(result)
             if turn_observer is not None:
                 observed = turn_observer(global_turn)
                 if inspect.isawaitable(observed):
@@ -1564,6 +1821,20 @@ async def _execute(
         )
     await asyncio.sleep(0)
     gc.collect()
+    if measure_b2:
+        if terminal_rss_before is None or peak_rss_before is None:
+            raise AssertionError("resource-measurement-missing")
+        b2 = _build_b2_evidence(
+            terminal_rss_before=terminal_rss_before,
+            terminal_rss_after=_current_rss_bytes(),
+            peak_rss_before=peak_rss_before,
+            peak_rss_after=_peak_rss_bytes(),
+            privacy_block_samples_ms=tuple(privacy_samples),
+            private_sentinel_count=private_sentinel_count,
+            effect_ids=tuple(effect_ids),
+        )
+    else:
+        b2 = B2Evidence()
     if assert_resource_bounds:
         fd_after = _fd_count()
         task_after = _pending_task_count()
@@ -1582,7 +1853,7 @@ async def _execute(
             raise AssertionError("resource-bound-failed")
     else:
         evidence = FoundationResourceEvidence.not_measured()
-    return tuple(records), evidence
+    return tuple(records), evidence, b2
 
 
 def _build_gate_document(
@@ -1592,7 +1863,7 @@ def _build_gate_document(
 ) -> Any:
     from tuntun_testing.scenario import ScenarioGateDocument
 
-    records, evidence = asyncio.run(
+    records, evidence, b2 = asyncio.run(
         _execute(
             inputs,
             values.turns,
@@ -1600,7 +1871,11 @@ def _build_gate_document(
             turn_observer,
         )
     )
-    return ScenarioGateDocument(scenarios=records, foundation_resources=evidence)
+    return ScenarioGateDocument(
+        scenarios=records,
+        foundation_resources=evidence,
+        b2=b2,
+    )
 
 
 def _run_gate_in_process(
