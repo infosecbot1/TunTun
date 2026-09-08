@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import hashlib
-from collections.abc import Mapping
+from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass
 from typing import Annotated, Literal, Protocol
 from uuid import UUID, uuid5
@@ -31,6 +33,7 @@ Sha256 = Annotated[str, Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{
 CommitSha = Annotated[str, Field(min_length=40, max_length=40, pattern=r"^[0-9a-f]{40}$")]
 _OPERATION_NAMESPACE = UUID("2c3347ab-ed30-5602-b672-8958fe6ba057")
 _MAX_MUTATING_DISPATCH_ATTEMPTS = 2
+_CANCELLED_RECONCILIATION_TIMEOUT_SECONDS = 25.0
 _BUNDLE_DESCRIPTOR_SCHEMA_VERSION = "tuntun.reachy-a05-bundle.v1"
 _MAX_BUNDLE_ARTIFACT_BYTES = 256 * 1024 * 1024
 
@@ -155,6 +158,7 @@ class ReachyA05DeploymentResult:
 class _MutationDispatchOutcome:
     result: ReachyA05DeploymentResult
     committed_reconciliation: bool
+    cancelled_error: asyncio.CancelledError | None = None
 
 
 class ReachyA05DispatcherBridge(Protocol):
@@ -167,6 +171,15 @@ class ReachyA05DispatcherBridge(Protocol):
         payload: Mapping[str, object],
         artifact_bytes: bytes = b"",
     ) -> SshDispatcherResponse: ...
+
+    async def reconcile_uncertain_dispatch(
+        self,
+        verb: DispatchVerb,
+        *,
+        operation_id: UUID,
+        expected_generation: int,
+        payload: Mapping[str, object],
+    ) -> SshDispatchReconciliation: ...
 
 
 class ReachyA05TransitionRecorder(Protocol):
@@ -219,38 +232,38 @@ class ReachyA05DeploymentService:
                 bundle_sha256=bundle.bundle_sha256,
             )
         elif state.deployment.status is ReachyA05StateStatus.COMMISSIONED:
-            staged = (
-                await self._dispatch_mutation(
-                    bridge=bridge,
-                    verb=DispatchVerb.STAGE,
-                    operation_id=operation_id,
-                    expected_generation=state.deployment.state_generation,
-                    payload=bundle.stage_payload,
-                    artifact_bytes=artifact_bytes,
-                    expected_status=ReachyA05StateStatus.STAGED,
-                    original_status=ReachyA05StateStatus.COMMISSIONED,
-                    bundle_sha256=bundle.bundle_sha256,
-                    transition_recorder=transition_recorder,
-                )
-            ).result
+            staged_outcome = await self._dispatch_mutation(
+                bridge=bridge,
+                verb=DispatchVerb.STAGE,
+                operation_id=operation_id,
+                expected_generation=state.deployment.state_generation,
+                payload=bundle.stage_payload,
+                artifact_bytes=artifact_bytes,
+                expected_status=ReachyA05StateStatus.STAGED,
+                original_status=ReachyA05StateStatus.COMMISSIONED,
+                bundle_sha256=bundle.bundle_sha256,
+                transition_recorder=transition_recorder,
+            )
+            staged = staged_outcome.result
+            self._raise_deferred_cancellation(staged_outcome)
         else:
             raise ReachyA05DeploymentError
         activate_operation_id = _child_operation_id(
             operation_id, DispatchVerb.ACTIVATE, bundle.bundle_sha256
         )
-        return (
-            await self._dispatch_mutation(
-                bridge=bridge,
-                verb=DispatchVerb.ACTIVATE,
-                operation_id=activate_operation_id,
-                expected_generation=staged.state_generation,
-                payload={"bundle_sha256": bundle.bundle_sha256},
-                expected_status=ReachyA05StateStatus.ACTIVE,
-                original_status=ReachyA05StateStatus.STAGED,
-                bundle_sha256=bundle.bundle_sha256,
-                transition_recorder=transition_recorder,
-            )
-        ).result
+        activated = await self._dispatch_mutation(
+            bridge=bridge,
+            verb=DispatchVerb.ACTIVATE,
+            operation_id=activate_operation_id,
+            expected_generation=staged.state_generation,
+            payload={"bundle_sha256": bundle.bundle_sha256},
+            expected_status=ReachyA05StateStatus.ACTIVE,
+            original_status=ReachyA05StateStatus.STAGED,
+            bundle_sha256=bundle.bundle_sha256,
+            transition_recorder=transition_recorder,
+        )
+        self._raise_deferred_cancellation(activated)
+        return activated.result
 
     def validate_deploy_inputs(
         self,
@@ -327,6 +340,7 @@ class ReachyA05DeploymentService:
         )
         if removed.committed_reconciliation:
             self._record_transition(transition_recorder, removed.result)
+            self._raise_deferred_cancellation(removed)
             return removed.result
         verify_operation_id = _child_operation_id(
             operation_id, DispatchVerb.VERIFY_ABSENT, bundle_sha256
@@ -413,6 +427,27 @@ class ReachyA05DeploymentService:
                     result=reconciled,
                     committed_reconciliation=True,
                 )
+            except asyncio.CancelledError as cancellation:
+                reconciled, deferred_cancellation = await self._reconcile_cancelled_dispatch(
+                    bridge=bridge,
+                    verb=verb,
+                    operation_id=operation_id,
+                    expected_generation=expected_generation,
+                    payload=payload,
+                    expected_status=expected_status,
+                    original_status=original_status,
+                    bundle_sha256=bundle_sha256,
+                    cancellation=cancellation,
+                )
+                if reconciled is None:
+                    raise deferred_cancellation from None
+                if record_transition:
+                    self._record_transition(transition_recorder, reconciled)
+                return _MutationDispatchOutcome(
+                    result=reconciled,
+                    committed_reconciliation=True,
+                    cancelled_error=deferred_cancellation,
+                )
             except BaseException:
                 raise ReachyA05DeploymentError from None
             result = self._require_response(
@@ -430,6 +465,89 @@ class ReachyA05DeploymentService:
                 committed_reconciliation=False,
             )
         raise ReachyA05DeploymentError
+
+    @staticmethod
+    def _raise_deferred_cancellation(outcome: _MutationDispatchOutcome) -> None:
+        if outcome.cancelled_error is not None:
+            raise outcome.cancelled_error
+
+    async def _reconcile_cancelled_dispatch(
+        self,
+        *,
+        bridge: ReachyA05DispatcherBridge,
+        verb: DispatchVerb,
+        operation_id: UUID,
+        expected_generation: int,
+        payload: Mapping[str, object],
+        expected_status: ReachyA05StateStatus,
+        original_status: ReachyA05StateStatus,
+        bundle_sha256: str,
+        cancellation: asyncio.CancelledError,
+    ) -> tuple[ReachyA05DeploymentResult | None, asyncio.CancelledError]:
+        reconciler = getattr(bridge, "reconcile_uncertain_dispatch", None)
+        if not callable(reconciler):
+            raise ReachyA05DeploymentError
+        try:
+            reconciliation, deferred_cancellation = await self._await_cancel_shielded(
+                reconciler(
+                    verb,
+                    operation_id=operation_id,
+                    expected_generation=expected_generation,
+                    payload=payload,
+                ),
+                cancellation=cancellation,
+            )
+        except Exception:
+            raise ReachyA05DeploymentError from None
+        return (
+            self._reconcile_uncertain_result(
+                reconciliation,
+                expected_generation=expected_generation,
+                expected_status=expected_status,
+                original_status=original_status,
+                bundle_sha256=bundle_sha256,
+            ),
+            deferred_cancellation,
+        )
+
+    @staticmethod
+    async def _await_cancel_shielded(
+        reconciliation: Awaitable[SshDispatchReconciliation],
+        *,
+        cancellation: asyncio.CancelledError,
+    ) -> tuple[SshDispatchReconciliation, asyncio.CancelledError]:
+        task = asyncio.create_task(
+            asyncio.wait_for(
+                reconciliation,
+                timeout=_CANCELLED_RECONCILIATION_TIMEOUT_SECONDS,
+            )
+        )
+        deferred_cancellation = cancellation
+        try:
+            while True:
+                try:
+                    result = await asyncio.shield(task)
+                except asyncio.CancelledError as error:
+                    deferred_cancellation = error
+                    if task.done():
+                        try:
+                            result = task.result()
+                        except asyncio.CancelledError:
+                            raise ReachyA05DeploymentError from None
+                        except Exception:
+                            raise ReachyA05DeploymentError from None
+                        if type(result) is not SshDispatchReconciliation:
+                            raise ReachyA05DeploymentError from None
+                        return result, deferred_cancellation
+                    continue
+                if type(result) is not SshDispatchReconciliation:
+                    raise ReachyA05DeploymentError
+                return result, deferred_cancellation
+        finally:
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
 
     @staticmethod
     def _record_transition(
@@ -457,6 +575,23 @@ class ReachyA05DeploymentService:
         if error.code is not SshBridgeErrorCode.UNCERTAIN_DISPATCH:
             raise ReachyA05DeploymentError
         reconciliation = error.reconciliation
+        return self._reconcile_uncertain_result(
+            reconciliation,
+            expected_generation=expected_generation,
+            expected_status=expected_status,
+            original_status=original_status,
+            bundle_sha256=bundle_sha256,
+        )
+
+    def _reconcile_uncertain_result(
+        self,
+        reconciliation: SshDispatchReconciliation | None,
+        *,
+        expected_generation: int,
+        expected_status: ReachyA05StateStatus,
+        original_status: ReachyA05StateStatus,
+        bundle_sha256: str,
+    ) -> ReachyA05DeploymentResult | None:
         if type(reconciliation) is not SshDispatchReconciliation:
             raise ReachyA05DeploymentError
         if reconciliation.result is SshDispatchReconciliationResult.COMMITTED:

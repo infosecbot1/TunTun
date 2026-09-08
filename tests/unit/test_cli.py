@@ -90,6 +90,77 @@ def test_talk_fake_ssh_runs_real_active_reachy_runtime(
     assert calls == ["readiness", "run", "run"]
 
 
+@pytest.mark.parametrize(
+    "outcome",
+    (
+        PttSessionOutcome.CANCELLED,
+        PttSessionOutcome.PEER_CLOSED,
+        PttSessionOutcome.PROTOCOL_REJECTED,
+        PttSessionOutcome.CLEANUP_INCOMPLETE,
+    ),
+)
+def test_talk_fake_ssh_single_turn_reports_exact_physical_outcome_and_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: PttSessionOutcome,
+) -> None:
+    class Runtime:
+        def readiness(self) -> ReachyTalkReadiness:
+            return ReachyTalkReadiness(
+                deployment_active=True,
+                input_mode=PttInputMode.REACHY_LOCAL,
+            )
+
+        async def run_fake_turn(self) -> PttSessionOutcome:
+            return outcome
+
+    monkeypatch.setenv("TUNTUN_ALLOW_REACHY_HARDWARE", "1")
+    monkeypatch.setattr(talk_commands, "build_reachy_talk_runtime", Runtime)
+
+    result = CliRunner().invoke(app, ["talk", "--mode", "fake", "--transport", "ssh"])
+
+    assert result.exit_code == 70
+    assert result.stdout == f"turns=1\noutcome={outcome.value}\n"
+    assert result.stderr == ""
+
+
+def test_talk_fake_ssh_multiple_turns_report_per_outcome_counts_and_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    outcomes = [
+        PttSessionOutcome.COMPLETED,
+        PttSessionOutcome.CANCELLED,
+        PttSessionOutcome.PEER_CLOSED,
+    ]
+
+    class Runtime:
+        def readiness(self) -> ReachyTalkReadiness:
+            return ReachyTalkReadiness(
+                deployment_active=True,
+                input_mode=PttInputMode.REACHY_LOCAL,
+            )
+
+        async def run_fake_turn(self) -> PttSessionOutcome:
+            return outcomes.pop(0)
+
+    monkeypatch.setenv("TUNTUN_ALLOW_REACHY_HARDWARE", "1")
+    monkeypatch.setattr(talk_commands, "build_reachy_talk_runtime", Runtime)
+
+    result = CliRunner().invoke(
+        app,
+        ["talk", "--mode", "fake", "--transport", "ssh", "--turns", "3"],
+    )
+
+    assert result.exit_code == 70
+    assert result.stdout == (
+        "turns=3\n"
+        "outcome=mixed\n"
+        "outcome_completed=1\n"
+        "outcome_cancelled=1\n"
+        "outcome_peer_closed=1\n"
+    )
+    assert result.stderr == ""
+
+
 def test_talk_fake_ssh_requires_exact_physical_opt_in_before_runtime_construction(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 from collections.abc import Mapping
 from uuid import UUID
@@ -14,7 +15,12 @@ from tuntun_core.adapters.reachy.deploy_a05 import (
     ReachyA05DeploymentError,
 )
 from tuntun_core.adapters.reachy.production_a05 import ReachyA05PhysicalRuntime
-from tuntun_core.adapters.reachy.ssh_forced import DispatchVerb, SshDispatcherResponse
+from tuntun_core.adapters.reachy.ssh_forced import (
+    DispatchVerb,
+    SshDispatcherResponse,
+    SshDispatchReconciliation,
+    SshDispatchReconciliationResult,
+)
 
 from tests.fixtures.reachy_a05_commissioning import (
     private_repository,
@@ -203,3 +209,65 @@ async def test_physical_runtime_does_not_activate_after_stage_process_cleanup_fa
     assert observed.deployment.status is ReachyA05StateStatus.STAGED
     assert observed.deployment.state_generation == commissioned.deployment.state_generation + 1
     assert spawned == [DispatchVerb.STAGE]
+
+
+@pytest.mark.asyncio
+async def test_physical_runtime_reconciles_cancelled_stage_before_propagating_cancellation(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repository = private_repository(tmp_path)
+    commissioned = publish_initial_state(repository)
+    calls: list[tuple[DispatchVerb | str, int]] = []
+
+    class Process:
+        async def dispatch(
+            self,
+            verb: DispatchVerb,
+            *,
+            operation_id: UUID,
+            expected_generation: int,
+            payload: Mapping[str, object],
+            artifact_bytes: bytes = b"",
+        ) -> SshDispatcherResponse:
+            calls.append((verb, expected_generation))
+            raise asyncio.CancelledError
+
+        async def close(self) -> None:
+            calls.append(("close", 0))
+
+    async def spawn(*_args: object, **_kwargs: object) -> Process:
+        return Process()
+
+    async def reconcile_spawned(*_args: object, **kwargs: object) -> SshDispatchReconciliation:
+        assert kwargs["verb"] is DispatchVerb.STAGE
+        assert kwargs["expected_generation"] == commissioned.deployment.state_generation
+        calls.append(("reconcile", commissioned.deployment.state_generation))
+        return SshDispatchReconciliation(
+            status_operation_id=UUID("71000000-0000-4000-8000-00000000f00d"),
+            result=SshDispatchReconciliationResult.COMMITTED,
+            state_generation=commissioned.deployment.state_generation + 1,
+            status=ReachyA05StateStatus.STAGED,
+        )
+
+    monkeypatch.setattr(production_a05.SshForcedCommandProcess, "spawn", spawn)
+    monkeypatch.setattr(
+        production_a05.SshForcedCommandProcess,
+        "reconcile_spawned",
+        staticmethod(reconcile_spawned),
+        raising=False,
+    )
+    runtime = ReachyA05PhysicalRuntime(repository)
+
+    with pytest.raises(asyncio.CancelledError):
+        await runtime.deploy(bundle=_bundle(commissioned), artifact_bytes=_MANIFEST)
+
+    observed = repository.observe_current_bound_state()
+    assert observed.deployment.status is ReachyA05StateStatus.STAGED
+    assert observed.deployment.state_generation == commissioned.deployment.state_generation + 1
+    assert observed.deployment.staged_bundle_sha256 == _BUNDLE_SHA256
+    assert calls == [
+        (DispatchVerb.STAGE, commissioned.deployment.state_generation),
+        ("close", 0),
+        ("reconcile", commissioned.deployment.state_generation),
+    ]

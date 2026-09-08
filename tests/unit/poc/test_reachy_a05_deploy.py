@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import traceback
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from uuid import UUID
@@ -184,6 +186,107 @@ class _ScriptedBridge:
         if isinstance(response, SshDispatcherResponse):
             return response
         return await response
+
+
+class _CancellingAfterAdmissionBridge(_RecordingBridge):
+    def __init__(
+        self,
+        cancelled_verb: DispatchVerb,
+        reconciliation: SshDispatchReconciliation,
+    ) -> None:
+        super().__init__()
+        self.cancelled_verb = cancelled_verb
+        self.reconciliation = reconciliation
+        self.reconciliation_calls: list[tuple[DispatchVerb, UUID, int, dict[str, object]]] = []
+
+    async def dispatch(
+        self,
+        verb: DispatchVerb,
+        *,
+        operation_id: UUID,
+        expected_generation: int,
+        payload: dict[str, object],
+        artifact_bytes: bytes = b"",
+    ) -> SshDispatcherResponse:
+        if verb is self.cancelled_verb:
+            self.calls.append((verb, expected_generation, dict(payload), artifact_bytes))
+            raise asyncio.CancelledError
+        return await super().dispatch(
+            verb,
+            operation_id=operation_id,
+            expected_generation=expected_generation,
+            payload=payload,
+            artifact_bytes=artifact_bytes,
+        )
+
+    async def reconcile_uncertain_dispatch(
+        self,
+        verb: DispatchVerb,
+        *,
+        operation_id: UUID,
+        expected_generation: int,
+        payload: Mapping[str, object],
+    ) -> SshDispatchReconciliation:
+        self.reconciliation_calls.append(
+            (verb, operation_id, expected_generation, dict(payload))
+        )
+        return self.reconciliation
+
+
+class _CancellingAtReconciliationCompletionBridge(_CancellingAfterAdmissionBridge):
+    def __init__(
+        self,
+        cancelled_verb: DispatchVerb,
+        reconciliation: SshDispatchReconciliation,
+        task_to_cancel: asyncio.Task[object],
+    ) -> None:
+        super().__init__(cancelled_verb, reconciliation)
+        self.task_to_cancel = task_to_cancel
+
+    async def reconcile_uncertain_dispatch(
+        self,
+        verb: DispatchVerb,
+        *,
+        operation_id: UUID,
+        expected_generation: int,
+        payload: Mapping[str, object],
+    ) -> SshDispatchReconciliation:
+        self.reconciliation_calls.append(
+            (verb, operation_id, expected_generation, dict(payload))
+        )
+        self.task_to_cancel.cancel()
+        return self.reconciliation
+
+
+class _FailingCancelledReconciliationBridge(_CancellingAfterAdmissionBridge):
+    def __init__(
+        self,
+        cancelled_verb: DispatchVerb,
+        exception: Exception,
+    ) -> None:
+        super().__init__(
+            cancelled_verb,
+            SshDispatchReconciliation(
+                status_operation_id=UUID("71000000-0000-4000-8000-00000000f00d"),
+                result=SshDispatchReconciliationResult.COMMITTED,
+                state_generation=4,
+                status=ReachyA05StateStatus.STAGED,
+            ),
+        )
+        self.exception = exception
+
+    async def reconcile_uncertain_dispatch(
+        self,
+        verb: DispatchVerb,
+        *,
+        operation_id: UUID,
+        expected_generation: int,
+        payload: Mapping[str, object],
+    ) -> SshDispatchReconciliation:
+        self.reconciliation_calls.append(
+            (verb, operation_id, expected_generation, dict(payload))
+        )
+        raise self.exception
 
 
 def _response(
@@ -761,6 +864,207 @@ async def test_uncertain_not_committed_remove_retries_then_verifies_absent() -> 
         DispatchVerb.REMOVE,
         DispatchVerb.REMOVE,
         DispatchVerb.VERIFY_ABSENT,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_stage_after_admission_records_reconciled_stage_before_cancelling() -> None:
+    state = valid_commissioning_state(
+        deployment=deployment_for_status(
+            generation=3,
+            status=ReachyA05StateStatus.COMMISSIONED,
+            ptt_input_mode=PttInputMode.CORE_TERMINAL_TOGGLE,
+        )
+    )
+    recorder = _RecordingTransition()
+    bridge = _CancellingAfterAdmissionBridge(
+        DispatchVerb.STAGE,
+        SshDispatchReconciliation(
+            status_operation_id=UUID("71000000-0000-4000-8000-00000000f00d"),
+            result=SshDispatchReconciliationResult.COMMITTED,
+            state_generation=4,
+            status=ReachyA05StateStatus.STAGED,
+        ),
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await ReachyA05DeploymentService().deploy(
+            state=state,
+            bundle=_valid_bundle_for(state),
+            bridge=bridge,
+            operation_id=OPERATION_ID,
+            input_mode=PttInputMode.CORE_TERMINAL_TOGGLE,
+            artifact_bytes=b"{}",
+            transition_recorder=recorder,
+        )
+
+    assert [(item.status, item.state_generation) for item in recorder.results] == [
+        (ReachyA05StateStatus.STAGED, 4)
+    ]
+    assert [call[0] for call in bridge.calls] == [DispatchVerb.STAGE]
+    assert [(call[0], call[2]) for call in bridge.reconciliation_calls] == [
+        (DispatchVerb.STAGE, 3)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_second_cancel_at_reconciliation_completion_still_records_stage() -> None:
+    state = valid_commissioning_state(
+        deployment=deployment_for_status(
+            generation=3,
+            status=ReachyA05StateStatus.COMMISSIONED,
+            ptt_input_mode=PttInputMode.CORE_TERMINAL_TOGGLE,
+        )
+    )
+    parent_task = asyncio.current_task()
+    assert parent_task is not None
+    recorder = _RecordingTransition()
+    bridge = _CancellingAtReconciliationCompletionBridge(
+        DispatchVerb.STAGE,
+        SshDispatchReconciliation(
+            status_operation_id=UUID("71000000-0000-4000-8000-00000000f00d"),
+            result=SshDispatchReconciliationResult.COMMITTED,
+            state_generation=4,
+            status=ReachyA05StateStatus.STAGED,
+        ),
+        parent_task,
+    )
+
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await ReachyA05DeploymentService().deploy(
+                state=state,
+                bundle=_valid_bundle_for(state),
+                bridge=bridge,
+                operation_id=OPERATION_ID,
+                input_mode=PttInputMode.CORE_TERMINAL_TOGGLE,
+                artifact_bytes=b"{}",
+                transition_recorder=recorder,
+            )
+    finally:
+        while parent_task.cancelling():
+            parent_task.uncancel()
+
+    assert [(item.status, item.state_generation) for item in recorder.results] == [
+        (ReachyA05StateStatus.STAGED, 4)
+    ]
+    assert [call[0] for call in bridge.calls] == [DispatchVerb.STAGE]
+    assert [(call[0], call[2]) for call in bridge.reconciliation_calls] == [
+        (DispatchVerb.STAGE, 3)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_reconciliation_hook_failure_is_content_free() -> None:
+    state = valid_commissioning_state(
+        deployment=deployment_for_status(
+            generation=3,
+            status=ReachyA05StateStatus.COMMISSIONED,
+            ptt_input_mode=PttInputMode.CORE_TERMINAL_TOGGLE,
+        )
+    )
+    private_detail = "private-reconciliation-secret"
+    bridge = _FailingCancelledReconciliationBridge(
+        DispatchVerb.STAGE,
+        KeyError(private_detail),
+    )
+
+    with pytest.raises(ReachyA05DeploymentError, match="^reachy-a05-deploy-rejected$") as error:
+        await ReachyA05DeploymentService().deploy(
+            state=state,
+            bundle=_valid_bundle_for(state),
+            bridge=bridge,
+            operation_id=OPERATION_ID,
+            input_mode=PttInputMode.CORE_TERMINAL_TOGGLE,
+            artifact_bytes=b"{}",
+        )
+
+    rendered = "".join(
+        traceback.format_exception(
+            type(error.value),
+            error.value,
+            error.value.__traceback__,
+        )
+    )
+    assert private_detail not in rendered
+    assert str(error.value) == "reachy-a05-deploy-rejected"
+
+
+@pytest.mark.asyncio
+async def test_cancelled_activate_after_admission_records_active_before_cancelling() -> None:
+    state = valid_commissioning_state(
+        deployment=deployment_for_status(
+            generation=4,
+            status=ReachyA05StateStatus.STAGED,
+            ptt_input_mode=PttInputMode.CORE_TERMINAL_TOGGLE,
+        )
+    )
+    recorder = _RecordingTransition()
+    bridge = _CancellingAfterAdmissionBridge(
+        DispatchVerb.ACTIVATE,
+        SshDispatchReconciliation(
+            status_operation_id=UUID("71000000-0000-4000-8000-00000000f00d"),
+            result=SshDispatchReconciliationResult.COMMITTED,
+            state_generation=5,
+            status=ReachyA05StateStatus.ACTIVE,
+        ),
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await ReachyA05DeploymentService().deploy(
+            state=state,
+            bundle=_valid_bundle_for(state),
+            bridge=bridge,
+            operation_id=OPERATION_ID,
+            input_mode=PttInputMode.CORE_TERMINAL_TOGGLE,
+            artifact_bytes=b"{}",
+            transition_recorder=recorder,
+        )
+
+    assert [(item.status, item.state_generation) for item in recorder.results] == [
+        (ReachyA05StateStatus.ACTIVE, 5)
+    ]
+    assert [call[0] for call in bridge.calls] == [DispatchVerb.ACTIVATE]
+    assert [(call[0], call[2]) for call in bridge.reconciliation_calls] == [
+        (DispatchVerb.ACTIVATE, 4)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_remove_after_admission_records_removal_before_cancelling() -> None:
+    state = valid_commissioning_state(
+        deployment=deployment_for_status(
+            generation=9,
+            status=ReachyA05StateStatus.ACTIVE,
+            ptt_input_mode=PttInputMode.REACHY_LOCAL,
+        )
+    )
+    recorder = _RecordingTransition()
+    bridge = _CancellingAfterAdmissionBridge(
+        DispatchVerb.REMOVE,
+        SshDispatchReconciliation(
+            status_operation_id=UUID("71000000-0000-4000-8000-00000000f00d"),
+            result=SshDispatchReconciliationResult.COMMITTED,
+            state_generation=10,
+            status=ReachyA05StateStatus.REMOVED,
+        ),
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await ReachyA05DeploymentService().remove(
+            state=state,
+            bundle_sha256=BUNDLE_SHA256,
+            bridge=bridge,
+            operation_id=OPERATION_ID,
+            transition_recorder=recorder,
+        )
+
+    assert [(item.status, item.state_generation) for item in recorder.results] == [
+        (ReachyA05StateStatus.REMOVED, 10)
+    ]
+    assert [call[0] for call in bridge.calls] == [DispatchVerb.REMOVE]
+    assert [(call[0], call[2]) for call in bridge.reconciliation_calls] == [
+        (DispatchVerb.REMOVE, 9)
     ]
 
 

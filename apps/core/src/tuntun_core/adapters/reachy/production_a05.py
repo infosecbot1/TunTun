@@ -28,6 +28,7 @@ from tuntun_core.adapters.reachy.ssh_forced import (
     DispatchVerb,
     ProcessFactory,
     SshDispatcherResponse,
+    SshDispatchReconciliation,
     SshForcedCommandProcess,
 )
 
@@ -200,6 +201,26 @@ class _SpawnPerDispatchSshBridge:
         except BaseException:
             self.cleanup_failed = True
         return response
+
+    async def reconcile_uncertain_dispatch(
+        self,
+        verb: DispatchVerb,
+        *,
+        operation_id: UUID,
+        expected_generation: int,
+        payload: Mapping[str, object],
+    ) -> SshDispatchReconciliation:
+        if self.cleanup_failed:
+            raise ReachyA05DeploymentError
+        return await SshForcedCommandProcess.reconcile_spawned(
+            self._repository,
+            expectation=state_expectation(self._recorder.current_state),
+            process_factory=self._process_factory,
+            verb=verb,
+            operation_id=operation_id,
+            expected_generation=expected_generation,
+            payload=payload,
+        )
 
 
 BridgeFactory = Callable[

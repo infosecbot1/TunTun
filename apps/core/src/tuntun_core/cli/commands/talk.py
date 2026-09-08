@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import os
 import stat
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -354,13 +355,23 @@ def talk(
     if not outcomes or any(type(outcome) is not PttSessionOutcome for outcome in outcomes):
         typer.echo("reachy-talk-rejected", err=True)
         raise typer.Exit(code=70)
-    final = (
-        "completed"
-        if all(outcome is PttSessionOutcome.COMPLETED for outcome in outcomes)
-        else "cleanup_incomplete"
-    )
-    typer.echo(f"turns={turns}")
-    typer.echo(f"outcome={final}")
+    final = _emit_talk_outcome(outcomes)
+    if final is not PttSessionOutcome.COMPLETED:
+        raise typer.Exit(code=70)
+
+
+def _emit_talk_outcome(outcomes: list[PttSessionOutcome]) -> PttSessionOutcome | None:
+    counts = Counter(outcomes)
+    nonzero = tuple(outcome for outcome in PttSessionOutcome if counts[outcome] > 0)
+    typer.echo(f"turns={len(outcomes)}")
+    if len(nonzero) == 1:
+        outcome = nonzero[0]
+        typer.echo(f"outcome={outcome.value}")
+        return outcome
+    typer.echo("outcome=mixed")
+    for outcome in nonzero:
+        typer.echo(f"outcome_{outcome.value}={counts[outcome]}")
+    return None
 
 
 def build_reachy_talk_runtime() -> ReachyA05TalkRuntime:

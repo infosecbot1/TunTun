@@ -834,6 +834,49 @@ async def test_uncertain_mutation_attempts_status_reconciliation_before_failing_
 
 
 @pytest.mark.asyncio
+async def test_reconcile_spawned_opens_only_status_reconciliation_process(
+    tmp_path: Path,
+) -> None:
+    repository = private_repository(tmp_path)
+    state = publish_state_with_status(repository, ReachyA05StateStatus.STAGED)
+    generation = state.deployment.state_generation
+    status_operation_id = ssh_forced_module.derive_status_reconciliation_operation_id(
+        OPERATION_ID,
+        DispatchVerb.ACTIVATE,
+    )
+    status_response = _status_response(
+        operation_id=status_operation_id,
+        status=ReachyA05StateStatus.ACTIVE,
+        generation=generation + 1,
+        active_bundle_sha256=state.deployment.staged_bundle_sha256,
+    )
+    status_process = _FakeProcess(_BytesStdout(status_response))
+    processes = [status_process]
+
+    async def factory(*_argv: str, **_kwargs: object) -> _FakeProcess:
+        if not processes:
+            raise AssertionError("unexpected extra reconciliation process")
+        return processes.pop(0)
+
+    reconciliation = await SshForcedCommandProcess.reconcile_spawned(
+        repository,
+        expectation=valid_expectation(state),
+        process_factory=factory,
+        verb=DispatchVerb.ACTIVATE,
+        operation_id=OPERATION_ID,
+        expected_generation=generation,
+        payload={"active_bundle_sha256": state.deployment.staged_bundle_sha256},
+    )
+
+    assert reconciliation.result is ssh_forced_module.SshDispatchReconciliationResult.COMMITTED
+    assert reconciliation.status is ReachyA05StateStatus.ACTIVE
+    assert reconciliation.state_generation == generation + 1
+    assert not processes
+    assert len(status_process.stdin.writes) == 1
+    assert b'"verb":"status"' in status_process.stdin.writes[0]
+
+
+@pytest.mark.asyncio
 async def test_uncertain_remove_status_removed_without_verify_absent_is_indeterminate(
     tmp_path: Path,
 ) -> None:

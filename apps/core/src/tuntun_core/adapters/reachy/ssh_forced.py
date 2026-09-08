@@ -781,6 +781,58 @@ class SshForcedCommandProcess:
             raise bridge_error from None
 
     @classmethod
+    async def reconcile_spawned(
+        cls,
+        repository: ReachyA05CommissioningRepository,
+        *,
+        expectation: ReachyA05StateExpectation,
+        process_factory: ProcessFactory | None = None,
+        verb: DispatchVerb,
+        operation_id: UUID,
+        expected_generation: int,
+        payload: Mapping[str, Any],
+    ) -> SshDispatchReconciliation:
+        if (
+            type(repository) is not ReachyA05CommissioningRepository
+            or type(expectation) is not ReachyA05StateExpectation
+        ):
+            raise SshBridgeError(SshBridgeErrorCode.UNSAFE_STATE)
+        lease_context = repository.acquire_spawn_lease(expectation=expectation)
+        entered = False
+        primary_error: BaseException | None = None
+        try:
+            lease = lease_context.__enter__()
+            entered = True
+            target = _target_from_spawn_lease(lease)
+            return await cls._attempt_status_reconciliation_for_target(
+                target=target,
+                process_factory=process_factory,
+                spawn_lease=lease,
+                verb=verb,
+                operation_id=operation_id,
+                expected_generation=expected_generation,
+                payload=payload,
+            )
+        except SshBridgeError as error:
+            primary_error = error
+            raise
+        except (
+            OSError,
+            PermissionError,
+            ReachyA05RepositoryError,
+            RecursionError,
+            RuntimeError,
+            TypeError,
+            ValueError,
+            ValidationError,
+        ):
+            primary_error = SshBridgeError(SshBridgeErrorCode.UNSAFE_STATE)
+            raise primary_error from None
+        finally:
+            if entered:
+                _exit_spawn_lease_context(lease_context, primary_error=primary_error)
+
+    @classmethod
     async def spawn_target(
         cls,
         target: ValidatedSshTarget,
@@ -1069,6 +1121,28 @@ class SshForcedCommandProcess:
         expected_generation: int,
         payload: Mapping[str, Any],
     ) -> SshDispatchReconciliation:
+        return await type(self)._attempt_status_reconciliation_for_target(
+            target=self.target,
+            process_factory=self._process_factory,
+            spawn_lease=self._spawn_lease,
+            verb=verb,
+            operation_id=operation_id,
+            expected_generation=expected_generation,
+            payload=payload,
+        )
+
+    @classmethod
+    async def _attempt_status_reconciliation_for_target(
+        cls,
+        *,
+        target: ValidatedSshTarget,
+        process_factory: ProcessFactory | None,
+        spawn_lease: ReachyA05SpawnLease | None,
+        verb: DispatchVerb,
+        operation_id: UUID,
+        expected_generation: int,
+        payload: Mapping[str, Any],
+    ) -> SshDispatchReconciliation:
         status_operation_id = derive_status_reconciliation_operation_id(operation_id, verb)
         if verb is DispatchVerb.RUN_PTT:
             fallback_result = SshDispatchReconciliationResult.NOT_RESUMABLE
@@ -1076,12 +1150,12 @@ class SshForcedCommandProcess:
             fallback_result = SshDispatchReconciliationResult.INDETERMINATE
         status_process: SshForcedCommandProcess | None = None
         try:
-            if self._spawn_lease is not None:
-                _target_from_spawn_lease(self._spawn_lease)
-            status_process = await type(self)._spawn_validated_target(
-                self.target,
-                process_factory=self._process_factory,
-                revalidate_files=self._spawn_lease is None,
+            if spawn_lease is not None:
+                _target_from_spawn_lease(spawn_lease)
+            status_process = await cls._spawn_validated_target(
+                target,
+                process_factory=process_factory,
+                revalidate_files=spawn_lease is None,
                 spawn_lease_context=None,
                 spawn_lease=None,
             )
@@ -1093,7 +1167,7 @@ class SshForcedCommandProcess:
                 accepted_generations=frozenset({expected_generation, expected_generation + 1}),
             )
             reconciliation = _reconcile_status_response(
-                target=self.target,
+                target=target,
                 verb=verb,
                 expected_generation=expected_generation,
                 mutating_payload=payload,
@@ -1101,7 +1175,10 @@ class SshForcedCommandProcess:
                 response=response,
             )
             if verb is DispatchVerb.REMOVE:
-                verified_reconciliation = await self._attempt_remove_verify_absent_reconciliation(
+                verified_reconciliation = await cls._attempt_remove_verify_absent_for_target(
+                    target=target,
+                    process_factory=process_factory,
+                    spawn_lease=spawn_lease,
                     operation_id=operation_id,
                     status_operation_id=status_operation_id,
                     expected_generation=expected_generation,
@@ -1138,6 +1215,30 @@ class SshForcedCommandProcess:
         mutating_payload: Mapping[str, Any],
         status_response: SshDispatcherResponse,
     ) -> SshDispatchReconciliation | None:
+        return await type(self)._attempt_remove_verify_absent_for_target(
+            target=self.target,
+            process_factory=self._process_factory,
+            spawn_lease=self._spawn_lease,
+            operation_id=operation_id,
+            status_operation_id=status_operation_id,
+            expected_generation=expected_generation,
+            mutating_payload=mutating_payload,
+            status_response=status_response,
+        )
+
+    @classmethod
+    async def _attempt_remove_verify_absent_for_target(
+        cls,
+        *,
+        target: ValidatedSshTarget,
+        process_factory: ProcessFactory | None,
+        spawn_lease: ReachyA05SpawnLease | None,
+        operation_id: UUID,
+        status_operation_id: UUID,
+        expected_generation: int,
+        mutating_payload: Mapping[str, Any],
+        status_response: SshDispatcherResponse,
+    ) -> SshDispatchReconciliation | None:
         bundle_sha256 = _payload_sha256(
             mutating_payload,
             preferred="bundle_sha256",
@@ -1153,9 +1254,9 @@ class SshForcedCommandProcess:
         if (
             status_response.state_generation not in {expected_generation, expected_generation + 1}
             or not _status_payload_is_self_consistent(status, status_payload)
-            or not _status_payload_matches_target_identity(self.target, status_payload)
+            or not _status_payload_matches_target_identity(target, status_payload)
             or _status_observes_original_target(
-                target=self.target,
+                target=target,
                 response=status_response,
                 status=status,
                 payload=status_payload,
@@ -1174,12 +1275,12 @@ class SshForcedCommandProcess:
         )
         verify_process: SshForcedCommandProcess | None = None
         try:
-            if self._spawn_lease is not None:
-                _target_from_spawn_lease(self._spawn_lease)
-            verify_process = await type(self)._spawn_validated_target(
-                self.target,
-                process_factory=self._process_factory,
-                revalidate_files=self._spawn_lease is None,
+            if spawn_lease is not None:
+                _target_from_spawn_lease(spawn_lease)
+            verify_process = await cls._spawn_validated_target(
+                target,
+                process_factory=process_factory,
+                revalidate_files=spawn_lease is None,
                 spawn_lease_context=None,
                 spawn_lease=None,
             )
