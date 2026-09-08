@@ -52,6 +52,7 @@ PREFLIGHT_RUNTIME_PYTHON_RELATIVE_PATH = Path("bin/python3.12")
 MAX_RUNTIME_MANIFEST_BYTES = 512 * 1024
 MAX_SOURCE_POLICY_BYTES = 256 * 1024
 MAX_RUNTIME_EXECUTABLE_BYTES = 256 * 1024 * 1024
+REQUIRED_LIFECYCLE_ENTRYPOINTS = ("bin/tuntunctl", "bin/tuntun-core-service")
 MAX_EXTERNAL_CREDENTIAL_FRAME_BYTES = 7609
 EXTERNAL_CREDENTIAL_IO_TIMEOUT_SECONDS = 5.0
 EXTERNAL_CREDENTIAL_TRANSACTION_TIMEOUT_SECONDS = 45.0
@@ -75,6 +76,13 @@ WEBAUTHN_EXTENSION_DATA_FLAG = 0x80
 
 
 @dataclass(frozen=True, slots=True)
+class ReleaseRuntimeEntrypoint:
+    path: str
+    sha256: str
+    size: int
+
+
+@dataclass(frozen=True, slots=True)
 class ReleaseCandidateManifest:
     schema_version: Literal["tuntun.release-candidate.manifest.v1"]
     candidate_version: Literal["0.1.0-beta.1"]
@@ -83,6 +91,7 @@ class ReleaseCandidateManifest:
     candidate_tree: str
     native_bootstrap_launcher_path: str
     native_bootstrap_launcher_sha256: str
+    runtime_entrypoints: tuple[ReleaseRuntimeEntrypoint, ...]
     source_policy_sha256: str
     preflight_runtime_manifest_sha256: str
     preflight_runtime_tar_sha256: str
@@ -906,9 +915,9 @@ def _signed_release_manifest_payload_from_bytes(raw: bytes) -> dict[object, obje
         value = parse_bounded_json_value(
             raw,
             max_bytes=MAX_BOOTSTRAP_JSON_BYTES,
-            max_depth=5,
-            max_containers=24,
-            max_structure_tokens=160,
+            max_depth=6,
+            max_containers=48,
+            max_structure_tokens=256,
         )
         if not isinstance(value, dict) or set(value) != {
             "payload",
@@ -957,11 +966,13 @@ def _candidate_manifest_from_bytes(
             "candidate_tree",
             "native_bootstrap_launcher_path",
             "native_bootstrap_launcher_sha256",
+            "runtime_entrypoints",
             "source_policy_sha256",
             "preflight_runtime_manifest_sha256",
             "preflight_runtime_tar_sha256",
         }:
             raise RuntimeError
+        runtime_entrypoints = _parse_runtime_entrypoints(value["runtime_entrypoints"])
         manifest = ReleaseCandidateManifest(
             schema_version=value["schema_version"],  # type: ignore[arg-type]
             candidate_version=value["candidate_version"],  # type: ignore[arg-type]
@@ -970,6 +981,7 @@ def _candidate_manifest_from_bytes(
             candidate_tree=value["candidate_tree"],  # type: ignore[arg-type]
             native_bootstrap_launcher_path=value["native_bootstrap_launcher_path"],  # type: ignore[arg-type]
             native_bootstrap_launcher_sha256=value["native_bootstrap_launcher_sha256"],  # type: ignore[arg-type]
+            runtime_entrypoints=runtime_entrypoints,
             source_policy_sha256=value["source_policy_sha256"],  # type: ignore[arg-type]
             preflight_runtime_manifest_sha256=value["preflight_runtime_manifest_sha256"],  # type: ignore[arg-type]
             preflight_runtime_tar_sha256=value["preflight_runtime_tar_sha256"],  # type: ignore[arg-type]
@@ -992,12 +1004,54 @@ def _candidate_manifest_from_bytes(
         raise RuntimeError("trusted bootstrap unavailable") from None
 
 
+def _parse_runtime_entrypoints(value: object) -> tuple[ReleaseRuntimeEntrypoint, ...]:
+    if not isinstance(value, list) or len(value) != len(REQUIRED_LIFECYCLE_ENTRYPOINTS):
+        raise RuntimeError("trusted bootstrap unavailable")
+    parsed: list[ReleaseRuntimeEntrypoint] = []
+    for expected_path, item in zip(REQUIRED_LIFECYCLE_ENTRYPOINTS, value, strict=True):
+        if not isinstance(item, dict) or set(item) != {"path", "sha256", "size"}:
+            raise RuntimeError("trusted bootstrap unavailable")
+        path = item["path"]
+        sha256 = item["sha256"]
+        size = item["size"]
+        if (
+            path != expected_path
+            or not _is_relative_posix_path(path)
+            or not _is_digest(sha256)
+            or type(size) is not int
+            or size <= 0
+            or size > MAX_RUNTIME_EXECUTABLE_BYTES
+        ):
+            raise RuntimeError("trusted bootstrap unavailable")
+        parsed.append(ReleaseRuntimeEntrypoint(path=path, sha256=sha256, size=size))
+    return tuple(parsed)
+
+
 def read_candidate_manifest(candidate_dir: Path) -> CandidateContext:
     root = Path(candidate_dir)
     manifest_path = root / RELEASE_MANIFEST_NAME
     try:
         raw = manifest_path.read_bytes()
     except OSError:
+        raise RuntimeError("trusted bootstrap unavailable") from None
+    return _candidate_manifest_from_bytes(root=root, manifest_path=manifest_path, raw=raw)
+
+
+def read_candidate_manifest_descriptor(candidate_dir: Path, manifest_fd: int) -> CandidateContext:
+    root = Path(candidate_dir)
+    manifest_path = root / RELEASE_MANIFEST_NAME
+    try:
+        metadata = os.fstat(manifest_fd)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_nlink != 1
+            or metadata.st_uid != os.getuid()
+            or stat.S_IMODE(metadata.st_mode) & 0o077
+            or metadata.st_size > MAX_BOOTSTRAP_JSON_BYTES
+        ):
+            raise RuntimeError
+        raw = _read_fd_bounded(manifest_fd, MAX_BOOTSTRAP_JSON_BYTES)
+    except Exception:
         raise RuntimeError("trusted bootstrap unavailable") from None
     return _candidate_manifest_from_bytes(root=root, manifest_path=manifest_path, raw=raw)
 
@@ -1567,12 +1621,15 @@ __all__ = (
     "RELEASE_MANIFEST_SIGNATURE_DOMAIN",
     "RELEASE_MANIFEST_SIGNER_KEY_ID",
     "RELEASE_MANIFEST_SIGNER_PUBLIC_KEY_SHA256",
+    "REQUIRED_LIFECYCLE_ENTRYPOINTS",
     "ReleaseCandidateManifest",
+    "ReleaseRuntimeEntrypoint",
     "VerificationSeal",
     "claim_verified_candidate_context",
     "consume_verified_preflight_seal",
     "read_bootstrap_kit_file",
     "read_candidate_manifest",
+    "read_candidate_manifest_descriptor",
     "reap_native_ctap2_proxy",
     "seal_verified_candidate_context",
     "open_production_clean_bootstrap_runner",

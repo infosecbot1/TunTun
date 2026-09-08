@@ -1933,11 +1933,13 @@ async def test_running_concurrent_future_never_holds_transaction_cleanup_open(
         return 42
 
     external_future = external_executor.submit(blocking_result)
+    entered_transaction = asyncio.Event()
     notes: tuple[str, ...] = ()
 
     async def mutation() -> None:
         nonlocal notes
         async with factory() as uow:
+            entered_transaction.set()
             with pytest.raises(TypeError, match="synchronous data value") as raised:
                 await uow.run_sync(lambda _transaction: external_future)
             notes = tuple(getattr(raised.value, "__notes__", ()))
@@ -1946,6 +1948,7 @@ async def test_running_concurrent_future_never_holds_transaction_cleanup_open(
     mutation_task = asyncio.create_task(mutation())
     try:
         assert await asyncio.to_thread(started.wait, 5)
+        await asyncio.wait_for(entered_transaction.wait(), timeout=5)
         done, _ = await asyncio.wait((mutation_task,), timeout=0.5)
         assert done == {mutation_task}
         await mutation_task

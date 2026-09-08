@@ -15,6 +15,7 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from tuntun_contracts.base import canonical_mapping_bytes
+from tuntun_core.cli.commands import _lifecycle_common as lifecycle_common
 from tuntun_core.cli.commands import audit as audit_commands
 from tuntun_core.cli.commands import providers as providers_commands
 from tuntun_core.cli.commands import service as service_commands
@@ -157,6 +158,21 @@ def _release(layout: ReleaseLayout, version: str) -> Path:
     return release
 
 
+def _runtime_entrypoint_manifest_records(root: Path) -> list[dict[str, object]]:
+    records: list[dict[str, object]] = []
+    for relative in native_bootstrap.REQUIRED_LIFECYCLE_ENTRYPOINTS:
+        path = root / relative
+        payload = path.read_bytes()
+        records.append(
+            {
+                "path": relative,
+                "sha256": hashlib.sha256(payload).hexdigest(),
+                "size": len(payload),
+            }
+        )
+    return records
+
+
 def _candidate_bundle(tmp_path: Path, *, executable: bool = False) -> Path:
     bundle = tmp_path / f"candidate-{secretsafe_name(tmp_path)}"
     bundle.mkdir()
@@ -213,6 +229,9 @@ esac
         encoding="utf-8",
     )
     tuntunctl.chmod(0o500)
+    service = bin_dir / "tuntun-core-service"
+    service.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    service.chmod(0o500)
     launcher = bundle / "native/preflight-bootstrap/preflight-bootstrap"
     launcher.parent.mkdir(parents=True, mode=0o700)
     launcher.write_bytes(b"current-aware native launcher\n")
@@ -230,6 +249,7 @@ esac
         "preflight_runtime_manifest_sha256": "4" * 64,
         "preflight_runtime_tar_sha256": "5" * 64,
         "release_tag": "v0.1.0-beta.1",
+        "runtime_entrypoints": _runtime_entrypoint_manifest_records(bundle),
         "schema_version": "tuntun.release-candidate.manifest.v1",
         "source_policy_sha256": hashlib.sha256(source_policy.read_bytes()).hexdigest(),
     }
@@ -253,10 +273,181 @@ esac
             ).encode("utf-8")
         )
         sbom.chmod(0o400)
+    return bundle
+
+
+def _real_authority_cli_candidate_bundle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    fail_authority_publish: bool = False,
+) -> Path:
+    monkeypatch.setattr(
+        native_bootstrap,
+        "RELEASE_MANIFEST_SIGNER_PUBLIC_KEY_SHA256",
+        RELEASE_MANIFEST_TEST_PUBLIC_KEY_SHA256,
+    )
+    bundle = tmp_path / f"candidate-real-authority-{secretsafe_name(tmp_path)}"
+    bundle.mkdir()
+    bin_dir = bundle / "bin"
+    bin_dir.mkdir(mode=0o700)
+    repo_root = Path(__file__).resolve().parents[3]
+    tuntunctl = bin_dir / "tuntunctl"
+    tuntunctl.write_text(
+        f"""#!{sys.executable}
+from pathlib import Path
+from types import SimpleNamespace
+import sys
+
+for item in ({str(repo_root / "apps/core/src")!r}, {str(repo_root / "packages/contracts/src")!r}):
+    if item not in sys.path:
+        sys.path.insert(0, item)
+
+Path.home().joinpath("lifecycle-commands.log").open("a", encoding="utf-8").write(
+    " ".join(sys.argv[1:]) + "\\n"
+)
+if sys.argv[1:3] not in (["authority", "publish-installed"], ["authority", "reopen-installed"]):
+    print('{{"ok":true}}')
+    raise SystemExit(0)
+
+from tuntun_core.cli.commands import authority as authority_commands
+from tuntun_core.deploy import native_bootstrap as candidate_native_bootstrap
+from typer.main import get_command
+
+
+candidate_native_bootstrap.RELEASE_MANIFEST_SIGNER_PUBLIC_KEY_SHA256 = (
+    {RELEASE_MANIFEST_TEST_PUBLIC_KEY_SHA256!r}
+)
+
+
+def fake_installed_approval(*, mode, home, container=None):
+    if container is None:
+        raise RuntimeError("container required")
+    if {fail_authority_publish!r}:
+        raise RuntimeError("forced authority publish failure")
+    current = home / "Library/Application Support/Tuntun/runtime/current"
+    if current.exists() or current.is_symlink():
+        raise RuntimeError("current must be absent during candidate authority bootstrap")
+    return SimpleNamespace(
+        target_id="target:approved01",
+        approval_commitment_sha256="7" * 64,
+        source_policy_sha256="8" * 64,
+        execution_closure={{"platform_id": "darwin-arm64", "python_sha256": "9" * 64}},
+    )
+
+
+authority_commands._production_installed_approval = fake_installed_approval
+raise SystemExit(
+    get_command(authority_commands.authority_app).main(
+        args=sys.argv[2:],
+        prog_name="tuntunctl authority",
+    )
+)
+""",
+        encoding="utf-8",
+    )
+    tuntunctl.chmod(0o500)
     service = bin_dir / "tuntun-core-service"
     service.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     service.chmod(0o500)
+    launcher = bundle / "native/preflight-bootstrap/preflight-bootstrap"
+    launcher.parent.mkdir(parents=True, mode=0o700)
+    launcher.write_bytes(b"real authority native launcher\n")
+    launcher.chmod(0o500)
+    source_policy = bundle / native_bootstrap.PREFLIGHT_SOURCE_POLICY_RELATIVE_PATH
+    source_policy.parent.mkdir(parents=True, mode=0o700)
+    source_policy.write_bytes(b'{"schema_version":"tuntun.preflight-source-policy.v1"}\n')
+    source_policy.chmod(0o400)
+    manifest_payload = {
+        "candidate_commit": "1" * 40,
+        "candidate_tree": "2" * 40,
+        "candidate_version": "0.1.0-beta.1",
+        "native_bootstrap_launcher_path": launcher.relative_to(bundle).as_posix(),
+        "native_bootstrap_launcher_sha256": hashlib.sha256(launcher.read_bytes()).hexdigest(),
+        "preflight_runtime_manifest_sha256": "4" * 64,
+        "preflight_runtime_tar_sha256": "5" * 64,
+        "release_tag": "v0.1.0-beta.1",
+        "runtime_entrypoints": _runtime_entrypoint_manifest_records(bundle),
+        "schema_version": "tuntun.release-candidate.manifest.v1",
+        "source_policy_sha256": hashlib.sha256(source_policy.read_bytes()).hexdigest(),
+    }
+    (bundle / native_bootstrap.RELEASE_MANIFEST_NAME).write_bytes(
+        _signed_release_manifest_bytes(manifest_payload)
+    )
+    dist = bundle / "dist"
+    dist.mkdir(mode=0o700)
+    for filename in ("python_sbom.cdx.json", "npm_sbom.cdx.json"):
+        sbom = dist / filename
+        sbom.write_bytes(
+            json.dumps(
+                {
+                    "bomFormat": "CycloneDX",
+                    "components": [],
+                    "specVersion": "1.5",
+                    "version": 1,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        )
+        sbom.chmod(0o400)
     return bundle
+
+
+def _run_candidate_authority_command_with_bootstrap_context(
+    candidate: Path,
+    argv: tuple[str, ...],
+    *,
+    candidate_context_path: Path | None = None,
+    executable_path: Path | None = None,
+    manifest_sha256: str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    runtime_path = candidate if candidate_context_path is None else candidate_context_path
+    manifest_digest = (
+        hashlib.sha256(
+            (candidate / native_bootstrap.RELEASE_MANIFEST_NAME).read_bytes()
+        ).hexdigest()
+        if manifest_sha256 is None
+        else manifest_sha256
+    )
+    root_fd = os.open(candidate, os.O_RDONLY | os.O_DIRECTORY)
+    executable_fd = _open_verified_runtime_test_executable(
+        candidate / "bin/tuntunctl" if executable_path is None else executable_path
+    )
+    try:
+        os.set_inheritable(root_fd, True)
+        os.set_inheritable(executable_fd, True)
+        descriptor_path = f"/dev/fd/{executable_fd}"
+        command = lifecycle_module._descriptor_execution_argv(
+            executable_fd,
+            descriptor_path,
+            (
+                *argv,
+                "--bootstrap-candidate-runtime",
+                str(runtime_path),
+                "--bootstrap-candidate-runtime-fd",
+                str(root_fd),
+                "--bootstrap-candidate-manifest-sha256",
+                manifest_digest,
+                "--json",
+            ),
+        )
+        return subprocess.run(
+            command,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            pass_fds=(root_fd, executable_fd),
+            env={"HOME": str(candidate.parents[5]), "LANG": "C.UTF-8", "PATH": "/usr/bin:/bin"},
+        )
+    finally:
+        os.close(root_fd)
+        os.close(executable_fd)
+
+
+def _open_verified_runtime_test_executable(path: Path) -> int:
+    return lifecycle_module._open_verified_regular_file(path, executable=True, owner_only=True)
 
 
 def secretsafe_name(path: Path) -> str:
@@ -293,6 +484,15 @@ def _signed_candidate_bundle(
     )
     bundle = tmp_path / f"signed-candidate-{secretsafe_name(tmp_path)}"
     bundle.mkdir()
+    bin_dir = bundle / "bin"
+    bin_dir.mkdir(mode=0o700)
+    for name, body in (
+        ("tuntunctl", b"#!/bin/sh\nexit 0\n"),
+        ("tuntun-core-service", b"#!/bin/sh\nexit 0\n"),
+    ):
+        entrypoint = bin_dir / name
+        entrypoint.write_bytes(body)
+        entrypoint.chmod(0o500)
     launcher = bundle / "native/preflight-bootstrap/preflight-bootstrap"
     launcher.parent.mkdir(parents=True, mode=0o700)
     launcher.write_bytes(b"manifest-bound native launcher\n")
@@ -310,6 +510,7 @@ def _signed_candidate_bundle(
         "preflight_runtime_manifest_sha256": "4" * 64,
         "preflight_runtime_tar_sha256": "5" * 64,
         "release_tag": "v0.1.0-beta.1",
+        "runtime_entrypoints": _runtime_entrypoint_manifest_records(bundle),
         "schema_version": "tuntun.release-candidate.manifest.v1",
         "source_policy_sha256": hashlib.sha256(source_policy.read_bytes()).hexdigest(),
     }
@@ -551,6 +752,92 @@ def test_production_candidate_bundle_rejects_manifest_hash_drift_before_material
     assert materialized == []
 
 
+def test_production_candidate_bundle_rejects_tuntunctl_tamper_before_materialization(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    layout = ReleaseLayout.for_home(tmp_path)
+    bundle = _signed_candidate_bundle(tmp_path, monkeypatch)
+    tuntunctl = bundle / "bin/tuntunctl"
+    tuntunctl.chmod(0o600)
+    tuntunctl.write_bytes(b"#!/bin/sh\nexit 42\n")
+    tuntunctl.chmod(0o500)
+    materialized: list[tuple[Path, Path]] = []
+
+    def materialize(bundle_path: Path, release_path: Path) -> None:
+        materialized.append((bundle_path, release_path))
+        raise AssertionError("entrypoint-tampered bundle was materialized")
+
+    monkeypatch.setattr(lifecycle_module, "_materialize_bundle", materialize)
+
+    with pytest.raises(InstallationError, match="candidate verification failed"):
+        ProductionLifecycleOps(layout).verify_candidate_bundle(
+            bundle,
+            "0.1.0-beta.1",
+            layout.release_path("0.1.0-beta.1"),
+        )
+
+    assert materialized == []
+
+
+def test_production_candidate_bundle_rejects_symlinked_entrypoint_directory_before_materialization(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    layout = ReleaseLayout.for_home(tmp_path)
+    bundle = _signed_candidate_bundle(tmp_path, monkeypatch)
+    outside_bin = tmp_path / "outside-bin"
+    outside_bin.mkdir(mode=0o700)
+    for name in native_bootstrap.REQUIRED_LIFECYCLE_ENTRYPOINTS:
+        source = bundle / name
+        target = outside_bin / Path(name).name
+        shutil.copy2(source, target)
+        target.chmod(0o500)
+    shutil.rmtree(bundle / "bin")
+    (bundle / "bin").symlink_to(outside_bin, target_is_directory=True)
+    materialized: list[tuple[Path, Path]] = []
+
+    def materialize(bundle_path: Path, release_path: Path) -> None:
+        materialized.append((bundle_path, release_path))
+        raise AssertionError("symlinked entrypoint directory was materialized")
+
+    monkeypatch.setattr(lifecycle_module, "_materialize_bundle", materialize)
+
+    with pytest.raises(InstallationError, match="candidate verification failed"):
+        ProductionLifecycleOps(layout).verify_candidate_bundle(
+            bundle,
+            "0.1.0-beta.1",
+            layout.release_path("0.1.0-beta.1"),
+        )
+
+    assert materialized == []
+
+
+def test_production_candidate_bundle_rejects_core_service_tamper_after_materialization(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    layout = ReleaseLayout.for_home(tmp_path)
+    bundle = _signed_candidate_bundle(tmp_path, monkeypatch)
+    release = layout.release_path("0.1.0-beta.1")
+
+    def materialize(bundle_path: Path, release_path: Path) -> None:
+        lifecycle_module._copy_bundle_directory(bundle_path, release_path)
+        service = release_path / "bin/tuntun-core-service"
+        service.chmod(0o600)
+        service.write_bytes(b"#!/bin/sh\nexit 43\n")
+        service.chmod(0o500)
+
+    monkeypatch.setattr(lifecycle_module, "_materialize_bundle", materialize)
+
+    with pytest.raises(InstallationError, match="candidate verification failed"):
+        ProductionLifecycleOps(layout).verify_candidate_bundle(
+            bundle,
+            "0.1.0-beta.1",
+            release,
+        )
+
+
 def test_production_candidate_bundle_rejects_missing_sbom_before_materialization(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -657,8 +944,16 @@ def test_clean_install_publishes_and_reopens_installed_authority_before_side_eff
 
     assert installed == layout.current.resolve(strict=True)
     commands = commands_log.read_text(encoding="utf-8").splitlines()
-    assert "authority publish-installed --json" in commands
-    assert "authority reopen-installed --json" in commands
+    assert any(
+        command.startswith("authority publish-installed --bootstrap-candidate-runtime ")
+        and command.endswith(" --json")
+        for command in commands
+    )
+    assert any(
+        command.startswith("authority reopen-installed --bootstrap-candidate-runtime ")
+        and command.endswith(" --json")
+        for command in commands
+    )
     record = LifecycleJournal(layout).latest()
     assert record is not None
     completed = [item["name"] for item in record.steps if item["state"] == "completed"]
@@ -679,6 +974,251 @@ def test_clean_install_publishes_and_reopens_installed_authority_before_side_eff
         "service:load",
     ):
         assert reopen < completed.index(side_effect)
+
+
+def test_clean_install_authority_bootstrap_uses_candidate_runtime_before_current_exists(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(lifecycle_module, "owner_home", lambda: tmp_path)
+    layout = ReleaseLayout.for_home(tmp_path)
+    bundle = _real_authority_cli_candidate_bundle(tmp_path, monkeypatch)
+    ops = ProductionLifecycleOps(layout)
+    monkeypatch.setattr(ops, "start_service", lambda: None)
+    monkeypatch.setattr(ops, "stop_service", lambda: None)
+    monkeypatch.setattr(ops, "check_readiness", lambda: True)
+    monkeypatch.setattr(ops, "verify_installed_preflight", lambda: None)
+    preflight = _verified_preflight(bundle)
+    assert not os.path.lexists(layout.current)
+
+    installed = Installer(layout, ops).install_verified(bundle, "0.1.0-beta.1", preflight)
+
+    assert installed == layout.current.resolve(strict=True)
+    assert layout.current.is_symlink()
+    commands = (tmp_path / "lifecycle-commands.log").read_text(encoding="utf-8").splitlines()
+    assert any(
+        command.startswith("authority publish-installed --bootstrap-candidate-runtime ")
+        and command.endswith(" --json")
+        for command in commands
+    )
+    assert any(
+        command.startswith("authority reopen-installed --bootstrap-candidate-runtime ")
+        and command.endswith(" --json")
+        for command in commands
+    )
+
+
+def test_clean_install_authority_publish_failure_rolls_back_before_current_exists(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(lifecycle_module, "owner_home", lambda: tmp_path)
+    layout = ReleaseLayout.for_home(tmp_path)
+    bundle = _real_authority_cli_candidate_bundle(
+        tmp_path,
+        monkeypatch,
+        fail_authority_publish=True,
+    )
+    ops = ProductionLifecycleOps(layout)
+    monkeypatch.setattr(ops, "start_service", lambda: None)
+    monkeypatch.setattr(ops, "stop_service", lambda: None)
+    monkeypatch.setattr(ops, "check_readiness", lambda: True)
+    monkeypatch.setattr(ops, "verify_installed_preflight", lambda: None)
+    preflight = _verified_preflight(bundle)
+    assert not os.path.lexists(layout.current)
+
+    with pytest.raises(InstallationError, match="candidate lifecycle command failed"):
+        Installer(layout, ops).install_verified(bundle, "0.1.0-beta.1", preflight)
+
+    assert not os.path.lexists(layout.current)
+    assert not layout.release_path("0.1.0-beta.1").exists()
+    commands = (tmp_path / "lifecycle-commands.log").read_text(encoding="utf-8").splitlines()
+    assert any(
+        command.startswith("authority publish-installed --bootstrap-candidate-runtime ")
+        and command.endswith(" --json")
+        for command in commands
+    )
+    record = LifecycleJournal(layout).latest()
+    assert record is not None
+    assert record.state == "recovered"
+    failed = [item["name"] for item in record.steps if item["state"] == "failed"]
+    assert failed == ["installed_authority:publish"]
+    completed = [item["name"] for item in record.steps if item["state"] == "completed"]
+    assert completed == ["roots:init", "bundle:verify", "installed_authority:material"]
+    assert "link:switch" not in completed
+    assert "keychain:init" not in completed
+
+
+def test_authority_publish_rejects_bootstrap_candidate_path_without_fd_execution(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(lifecycle_module, "owner_home", lambda: tmp_path)
+    layout = ReleaseLayout.for_home(tmp_path)
+    bundle = _real_authority_cli_candidate_bundle(tmp_path, monkeypatch)
+    lifecycle_module._copy_bundle_directory(bundle, layout.release_path("0.1.0-beta.1"))
+    candidate = layout.release_path("0.1.0-beta.1")
+    manifest_sha256 = hashlib.sha256(
+        (candidate / native_bootstrap.RELEASE_MANIFEST_NAME).read_bytes()
+    ).hexdigest()
+    root_fd = os.open(candidate, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        result = CliRunner().invoke(
+            app,
+            [
+                "authority",
+                "publish-installed",
+                "--bootstrap-candidate-runtime",
+                str(candidate),
+                "--bootstrap-candidate-runtime-fd",
+                str(root_fd),
+                "--bootstrap-candidate-manifest-sha256",
+                manifest_sha256,
+                "--json",
+            ],
+            env={"HOME": str(tmp_path)},
+        )
+    finally:
+        os.close(root_fd)
+
+    assert result.exit_code == 70, result.output
+    assert "trusted bootstrap unavailable" in result.output
+
+
+def test_authority_publish_without_bootstrap_still_requires_current_runtime(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(lifecycle_common, "owner_home", lambda: tmp_path)
+
+    result = CliRunner().invoke(
+        app,
+        ["authority", "publish-installed", "--json"],
+        env={"HOME": str(tmp_path)},
+    )
+
+    assert result.exit_code == 70, result.output
+    assert "installed runtime unavailable" in result.output
+
+
+def test_authority_publish_rejects_arbitrary_bootstrap_candidate_runtime_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(lifecycle_module, "owner_home", lambda: tmp_path)
+    layout = ReleaseLayout.for_home(tmp_path)
+    bundle = _real_authority_cli_candidate_bundle(tmp_path, monkeypatch)
+    lifecycle_module._copy_bundle_directory(bundle, layout.release_path("0.1.0-beta.1"))
+    candidate = layout.release_path("0.1.0-beta.1")
+    arbitrary = tmp_path / "unrelated-runtime"
+    arbitrary.mkdir(mode=0o700)
+
+    result = _run_candidate_authority_command_with_bootstrap_context(
+        candidate,
+        ("authority", "publish-installed"),
+        candidate_context_path=arbitrary,
+    )
+
+    assert result.returncode == 70, result.stderr + result.stdout
+    assert "trusted bootstrap unavailable" in result.stderr
+
+
+def test_authority_publish_rejects_symlink_bootstrap_candidate_runtime(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(lifecycle_module, "owner_home", lambda: tmp_path)
+    layout = ReleaseLayout.for_home(tmp_path)
+    bundle = _real_authority_cli_candidate_bundle(tmp_path, monkeypatch)
+    lifecycle_module._copy_bundle_directory(bundle, layout.release_path("0.1.0-beta.1"))
+    candidate = layout.release_path("0.1.0-beta.1")
+    symlink = tmp_path / "candidate-link"
+    symlink.symlink_to(candidate)
+
+    result = _run_candidate_authority_command_with_bootstrap_context(
+        candidate,
+        ("authority", "publish-installed"),
+        candidate_context_path=symlink,
+    )
+
+    assert result.returncode == 70, result.stderr + result.stdout
+    assert "trusted bootstrap unavailable" in result.stderr
+
+
+def test_authority_publish_rejects_symlinked_bootstrap_entrypoint_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(lifecycle_module, "owner_home", lambda: tmp_path)
+    layout = ReleaseLayout.for_home(tmp_path)
+    bundle = _real_authority_cli_candidate_bundle(tmp_path, monkeypatch)
+    lifecycle_module._copy_bundle_directory(bundle, layout.release_path("0.1.0-beta.1"))
+    candidate = layout.release_path("0.1.0-beta.1")
+    outside_bin = tmp_path / "outside-bootstrap-bin"
+    outside_bin.mkdir(mode=0o700)
+    for name in native_bootstrap.REQUIRED_LIFECYCLE_ENTRYPOINTS:
+        source = candidate / name
+        target = outside_bin / Path(name).name
+        shutil.copy2(source, target)
+        target.chmod(0o500)
+    shutil.rmtree(candidate / "bin")
+    (candidate / "bin").symlink_to(outside_bin, target_is_directory=True)
+
+    result = _run_candidate_authority_command_with_bootstrap_context(
+        candidate,
+        ("authority", "publish-installed"),
+        executable_path=outside_bin / "tuntunctl",
+    )
+
+    assert result.returncode == 70, result.stderr + result.stdout
+    assert "trusted bootstrap unavailable" in result.stderr
+
+
+def test_authority_publish_rejects_swapped_bootstrap_candidate_runtime(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(lifecycle_module, "owner_home", lambda: tmp_path)
+    layout = ReleaseLayout.for_home(tmp_path)
+    bundle = _real_authority_cli_candidate_bundle(tmp_path, monkeypatch)
+    lifecycle_module._copy_bundle_directory(bundle, layout.release_path("0.1.0-beta.1"))
+    candidate = layout.release_path("0.1.0-beta.1")
+    original = candidate.with_name("original-candidate")
+    candidate.rename(original)
+    lifecycle_module._copy_bundle_directory(bundle, candidate)
+    swapped_tuntunctl = candidate / "bin/tuntunctl"
+    swapped_tuntunctl.chmod(0o600)
+    swapped_tuntunctl.write_bytes(b"#!/bin/sh\nexit 66\n")
+    swapped_tuntunctl.chmod(0o500)
+
+    result = _run_candidate_authority_command_with_bootstrap_context(
+        original,
+        ("authority", "publish-installed"),
+        candidate_context_path=candidate,
+    )
+
+    assert result.returncode == 70, result.stderr + result.stdout
+    assert "trusted bootstrap unavailable" in result.stderr
+
+
+def test_authority_publish_rejects_wrong_bootstrap_candidate_manifest_digest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(lifecycle_module, "owner_home", lambda: tmp_path)
+    layout = ReleaseLayout.for_home(tmp_path)
+    bundle = _real_authority_cli_candidate_bundle(tmp_path, monkeypatch)
+    lifecycle_module._copy_bundle_directory(bundle, layout.release_path("0.1.0-beta.1"))
+    candidate = layout.release_path("0.1.0-beta.1")
+
+    result = _run_candidate_authority_command_with_bootstrap_context(
+        candidate,
+        ("authority", "publish-installed"),
+        manifest_sha256="0" * 64,
+    )
+
+    assert result.returncode == 70, result.stderr + result.stdout
+    assert "trusted bootstrap unavailable" in result.stderr
 
 
 def test_deployment_cli_runtime_surfaces_bind_production_runtime_control(

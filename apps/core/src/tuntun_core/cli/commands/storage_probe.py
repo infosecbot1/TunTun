@@ -3,8 +3,11 @@ from __future__ import annotations
 import ast
 import json
 import os
+import secrets
 import shutil
 import stat
+from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated
 
@@ -222,16 +225,328 @@ def restore(
     key = _read_lifecycle_database_key()
     database = layout().database
     try:
-        _verify_sqlcipher_file(backup_path, key)
-        database.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-        temporary = database.with_name(f".{database.name}.restore.tmp")
-        shutil.copy2(backup_path, temporary)
-        temporary.chmod(0o600)
-        _verify_sqlcipher_file(temporary, key)
-        temporary.replace(database)
+        _restore_verified_sqlcipher_backup(backup_path, database, key)
     except (RuntimeError, PermissionError, OSError) as error:
         fail_closed(f"storage restore failed: {error}")
     emit_json({"ok": True}, enabled=json_output)
+
+
+@dataclass(frozen=True, slots=True)
+class _RestoreFileIdentity:
+    device: int
+    inode: int
+    mode: int
+    size: int
+    links: int
+    uid: int
+
+
+def _restore_verified_sqlcipher_backup(backup_path: Path, database: Path, key: bytes) -> None:
+    parent = database.parent
+    parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    parent_fd = _open_restore_directory(parent)
+    backup_fd = -1
+    prior_fd = -1
+    staging_fd = -1
+    rollback_fd = -1
+    staging_name: str | None = None
+    staging_identity: _RestoreFileIdentity | None = None
+    rollback_name: str | None = None
+    rollback_identity: _RestoreFileIdentity | None = None
+    published = False
+    try:
+        prior_fd, prior_identity = _open_optional_restore_file(parent_fd, database.name)
+        backup_fd, backup_identity = _open_restore_source(backup_path)
+        _verify_sqlcipher_file(backup_path, key)
+        _require_path_identity(backup_path, backup_identity)
+        staging_name, staging_fd = _create_restore_temp(parent_fd, database.name, "restore.tmp")
+        _copy_regular_fd(backup_fd, staging_fd, backup_identity.size)
+        os.fsync(staging_fd)
+        staging_identity = _identity_from_fd(staging_fd)
+        _require_named_identity(parent_fd, staging_name, staging_identity)
+        _close_fd(staging_fd)
+        staging_fd = -1
+        _require_path_identity(backup_path, backup_identity)
+        _verify_sqlcipher_file(parent / staging_name, key)
+        _require_named_identity(parent_fd, staging_name, staging_identity)
+        if prior_fd >= 0 and prior_identity is not None:
+            rollback_name, rollback_fd = _create_restore_temp(parent_fd, database.name, "rollback")
+            _copy_regular_fd(prior_fd, rollback_fd, prior_identity.size)
+            os.fsync(rollback_fd)
+            rollback_identity = _identity_from_fd(rollback_fd)
+            _require_named_identity(parent_fd, rollback_name, rollback_identity)
+            _close_fd(rollback_fd)
+            rollback_fd = -1
+        _require_optional_existing_identity(parent_fd, database.name, prior_identity)
+        os.replace(staging_name, database.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        published = True
+        staging_name = None
+        _require_named_identity(parent_fd, database.name, staging_identity)
+        _fsync_named_restore_file(parent_fd, database.name)
+        os.fsync(parent_fd)
+        if rollback_name is not None and rollback_identity is not None:
+            with suppress(OSError):
+                _unlink_named_if_identity(parent_fd, rollback_name, rollback_identity)
+                rollback_name = None
+                rollback_identity = None
+                os.fsync(parent_fd)
+    except BaseException:
+        if staging_fd >= 0:
+            _close_fd(staging_fd)
+        if rollback_fd >= 0:
+            _close_fd(rollback_fd)
+        if staging_name is not None and staging_identity is not None:
+            with suppress(OSError):
+                _unlink_named_if_identity(parent_fd, staging_name, staging_identity)
+        if published and staging_identity is not None:
+            if rollback_name is not None and rollback_identity is not None:
+                if _named_identity_matches(
+                    parent_fd,
+                    database.name,
+                    staging_identity,
+                ) and _named_identity_matches(parent_fd, rollback_name, rollback_identity):
+                    with suppress(OSError):
+                        os.replace(
+                            rollback_name,
+                            database.name,
+                            src_dir_fd=parent_fd,
+                            dst_dir_fd=parent_fd,
+                        )
+                        rollback_name = None
+                        rollback_identity = None
+            else:
+                with suppress(OSError):
+                    _unlink_named_if_identity(parent_fd, database.name, staging_identity)
+        if not published and rollback_name is not None and rollback_identity is not None:
+            with suppress(OSError):
+                _unlink_named_if_identity(parent_fd, rollback_name, rollback_identity)
+        with suppress(OSError):
+            os.fsync(parent_fd)
+        raise
+    finally:
+        for fd in (rollback_fd, staging_fd, prior_fd, backup_fd, parent_fd):
+            _close_fd(fd)
+
+
+def _open_restore_directory(path: Path) -> int:
+    flags = os.O_RDONLY
+    if hasattr(os, "O_DIRECTORY"):
+        flags |= os.O_DIRECTORY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags)
+    try:
+        fd_stat = os.fstat(fd)
+        named = os.stat(path, follow_symlinks=False)
+        if (
+            not stat.S_ISDIR(fd_stat.st_mode)
+            or not _same_identity(fd_stat, named)
+            or fd_stat.st_mode != named.st_mode
+            or fd_stat.st_uid != os.getuid()
+            or stat.S_IMODE(fd_stat.st_mode) & 0o077
+        ):
+            raise PermissionError("restore directory unsafe")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _open_restore_source(path: Path) -> tuple[int, _RestoreFileIdentity]:
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags)
+    try:
+        identity = _validated_restore_identity(fd)
+        _require_path_identity(path, identity)
+        return fd, identity
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _open_optional_restore_file(
+    parent_fd: int,
+    name: str,
+) -> tuple[int, _RestoreFileIdentity | None]:
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(name, flags, dir_fd=parent_fd)
+    except FileNotFoundError:
+        return -1, None
+    try:
+        identity = _validated_restore_identity(fd)
+        _require_named_identity(parent_fd, name, identity)
+        return fd, identity
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _create_restore_temp(parent_fd: int, database_name: str, suffix: str) -> tuple[str, int]:
+    flags = os.O_RDWR | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    for _attempt in range(32):
+        name = f".{database_name}.{secrets.token_hex(16)}.{suffix}"
+        try:
+            fd = os.open(name, flags, 0o600, dir_fd=parent_fd)
+        except FileExistsError:
+            continue
+        try:
+            _validated_restore_identity(fd)
+            return name, fd
+        except BaseException:
+            os.close(fd)
+            raise
+    raise FileExistsError("restore staging name collision")
+
+
+def _validated_restore_identity(fd: int) -> _RestoreFileIdentity:
+    metadata = os.fstat(fd)
+    if (
+        not stat.S_ISREG(metadata.st_mode)
+        or metadata.st_nlink != 1
+        or metadata.st_uid != os.getuid()
+        or stat.S_IMODE(metadata.st_mode) & 0o077
+    ):
+        raise PermissionError("restore file unsafe")
+    return _identity_from_stat(metadata)
+
+
+def _identity_from_fd(fd: int) -> _RestoreFileIdentity:
+    return _identity_from_stat(os.fstat(fd))
+
+
+def _identity_from_stat(metadata: os.stat_result) -> _RestoreFileIdentity:
+    return _RestoreFileIdentity(
+        device=metadata.st_dev,
+        inode=metadata.st_ino,
+        mode=metadata.st_mode,
+        size=metadata.st_size,
+        links=metadata.st_nlink,
+        uid=metadata.st_uid,
+    )
+
+
+def _require_path_identity(path: Path, identity: _RestoreFileIdentity) -> None:
+    try:
+        metadata = os.stat(path, follow_symlinks=False)
+    except OSError as error:
+        raise PermissionError("restore file changed during operation") from error
+    if not _identity_matches_stat(identity, metadata):
+        raise PermissionError("restore file changed during operation")
+
+
+def _require_named_identity(
+    parent_fd: int,
+    name: str,
+    identity: _RestoreFileIdentity,
+) -> None:
+    try:
+        metadata = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    except OSError as error:
+        raise PermissionError("restore file changed during operation") from error
+    if not _identity_matches_stat(identity, metadata):
+        raise PermissionError("restore file changed during operation")
+
+
+def _require_optional_existing_identity(
+    parent_fd: int,
+    name: str,
+    identity: _RestoreFileIdentity | None,
+) -> None:
+    if identity is None:
+        try:
+            os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        raise PermissionError("restore target changed during operation")
+    _require_named_identity(parent_fd, name, identity)
+
+
+def _named_identity_matches(
+    parent_fd: int,
+    name: str,
+    identity: _RestoreFileIdentity,
+) -> bool:
+    try:
+        metadata = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    except OSError:
+        return False
+    return _identity_matches_stat(identity, metadata)
+
+
+def _identity_matches_stat(identity: _RestoreFileIdentity, metadata: os.stat_result) -> bool:
+    return (
+        identity.device == metadata.st_dev
+        and identity.inode == metadata.st_ino
+        and identity.mode == metadata.st_mode
+        and identity.size == metadata.st_size
+        and identity.links == metadata.st_nlink
+        and identity.uid == metadata.st_uid
+        and stat.S_ISREG(metadata.st_mode)
+        and metadata.st_nlink == 1
+        and metadata.st_uid == os.getuid()
+        and stat.S_IMODE(metadata.st_mode) & 0o077 == 0
+    )
+
+
+def _same_identity(left: os.stat_result, right: os.stat_result) -> bool:
+    return left.st_dev == right.st_dev and left.st_ino == right.st_ino
+
+
+def _copy_regular_fd(source_fd: int, destination_fd: int, size: int) -> None:
+    offset = 0
+    remaining = size
+    while remaining:
+        chunk = os.pread(source_fd, min(remaining, 1024 * 1024), offset)
+        if not chunk:
+            raise OSError("restore source truncated")
+        _write_all(destination_fd, chunk)
+        offset += len(chunk)
+        remaining -= len(chunk)
+    if os.pread(source_fd, 1, offset):
+        raise OSError("restore source changed during operation")
+
+
+def _write_all(fd: int, payload: bytes) -> None:
+    view = memoryview(payload)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError("restore write failed")
+        view = view[written:]
+
+
+def _fsync_named_restore_file(parent_fd: int, name: str) -> None:
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(name, flags, dir_fd=parent_fd)
+    try:
+        _validated_restore_identity(fd)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _unlink_named_if_identity(
+    parent_fd: int,
+    name: str,
+    identity: _RestoreFileIdentity,
+) -> None:
+    if _named_identity_matches(parent_fd, name, identity):
+        os.unlink(name, dir_fd=parent_fd)
+
+
+def _close_fd(fd: int) -> None:
+    if fd >= 0:
+        with suppress(OSError):
+            os.close(fd)
 
 
 @storage_app.command("migrate")

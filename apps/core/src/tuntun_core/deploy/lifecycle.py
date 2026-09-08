@@ -1309,10 +1309,37 @@ class ProductionLifecycleOps:
     def _run_candidate_tuntunctl(self, *argv: str) -> None:
         if self._candidate_release is None:
             raise InstallationError("candidate lifecycle command unavailable")
-        result = _run_verified_runtime_command(
-            _open_verified_regular_file(self._candidate_release / "bin/tuntunctl", executable=True),
-            argv,
+        executable_fd = _open_verified_relative_regular_file(
+            self._candidate_release,
+            PurePosixPath("bin/tuntunctl"),
+            executable=True,
+            owner_only=True,
         )
+        extra_fds: tuple[int, ...] = ()
+        command_argv = argv
+        handed_off = False
+        try:
+            if _candidate_authority_bootstrap_required(argv):
+                candidate_root_fd = _open_verified_directory(self._candidate_release)
+                extra_fds = (candidate_root_fd,)
+                command_argv = _candidate_authority_bootstrap_argv(
+                    self._candidate_release,
+                    candidate_root_fd=candidate_root_fd,
+                    argv=argv,
+                )
+            handed_off = True
+            result = _run_verified_runtime_command(
+                executable_fd,
+                command_argv,
+                extra_fds=extra_fds,
+            )
+        finally:
+            if not handed_off:
+                with suppress(OSError):
+                    os.close(executable_fd)
+                for fd in extra_fds:
+                    with suppress(OSError):
+                        os.close(fd)
         if result.returncode != 0:
             raise InstallationError("candidate lifecycle command failed")
 
@@ -2073,8 +2100,30 @@ def _verify_release_candidate_directory(root: Path, version: str) -> None:
     _require_child(source_policy, root)
     if _digest_file(source_policy) != candidate.manifest.source_policy_sha256:
         raise RuntimeError("candidate source policy hash mismatch")
+    _verify_manifest_bound_runtime_entrypoints(root, candidate.manifest.runtime_entrypoints)
     for relative in _REQUIRED_CANDIDATE_SBOMS:
         _verify_candidate_sbom(_candidate_child(root, PurePosixPath(relative)))
+
+
+def _verify_manifest_bound_runtime_entrypoints(
+    root: Path,
+    entrypoints: Sequence[native_bootstrap.ReleaseRuntimeEntrypoint],
+) -> None:
+    for entrypoint in entrypoints:
+        fd = _open_verified_relative_regular_file(
+            root,
+            PurePosixPath(entrypoint.path),
+            executable=True,
+            owner_only=False,
+        )
+        try:
+            stat_result = os.fstat(fd)
+            if stat_result.st_size != entrypoint.size:
+                raise RuntimeError("candidate entrypoint unavailable")
+            if _digest_fd_exact(fd, entrypoint.size) != entrypoint.sha256:
+                raise RuntimeError("candidate entrypoint hash mismatch")
+        finally:
+            os.close(fd)
 
 
 def _candidate_child(root: Path, relative: PurePosixPath) -> Path:
@@ -2083,6 +2132,142 @@ def _candidate_child(root: Path, relative: PurePosixPath) -> Path:
     child = root / Path(*relative.parts)
     _require_child(child, root)
     return child
+
+
+def _open_verified_relative_regular_file(
+    root: Path,
+    relative: PurePosixPath,
+    *,
+    executable: bool,
+    owner_only: bool,
+) -> int:
+    if (
+        relative.is_absolute()
+        or not relative.parts
+        or ".." in relative.parts
+        or "." in relative.parts
+    ):
+        raise PathSecurityError("candidate archive path escaped root")
+    root_fd = _open_verified_directory(root, owner_only=owner_only)
+    try:
+        return _open_verified_relative_regular_file_from_dir_fd(
+            root_fd,
+            relative.parts,
+            executable=executable,
+            owner_only=owner_only,
+        )
+    finally:
+        os.close(root_fd)
+
+
+def _open_verified_relative_regular_file_from_dir_fd(
+    root_fd: int,
+    parts: Sequence[str],
+    *,
+    executable: bool,
+    owner_only: bool,
+) -> int:
+    if not parts or any(part in {"", ".", ".."} or "/" in part for part in parts):
+        raise PathSecurityError("candidate archive path escaped root")
+    parent_fd = os.dup(root_fd)
+    try:
+        for directory_name in parts[:-1]:
+            child_fd = _open_verified_child_directory(
+                parent_fd,
+                directory_name,
+                owner_only=owner_only,
+            )
+            os.close(parent_fd)
+            parent_fd = child_fd
+        fd = _open_verified_child_regular_file(
+            parent_fd,
+            parts[-1],
+            executable=executable,
+            owner_only=owner_only,
+        )
+    finally:
+        os.close(parent_fd)
+    return fd
+
+
+def _open_verified_child_directory(parent_fd: int, name: str, *, owner_only: bool) -> int:
+    flags = os.O_RDONLY
+    if hasattr(os, "O_DIRECTORY"):
+        flags |= os.O_DIRECTORY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(name, flags, dir_fd=parent_fd)
+    try:
+        stat_result = os.fstat(fd)
+        named = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        if (
+            stat_result.st_dev != named.st_dev
+            or stat_result.st_ino != named.st_ino
+            or stat_result.st_mode != named.st_mode
+        ):
+            raise PathSecurityError("managed path changed during operation")
+        if not stat.S_ISDIR(stat_result.st_mode):
+            raise PathSecurityError("managed path is not a directory")
+        if stat_result.st_uid != os.getuid():
+            raise PathSecurityError("managed path owner mismatch")
+        if owner_only and stat.S_IMODE(stat_result.st_mode) & 0o077:
+            raise PathSecurityError("managed path is not owner-only")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _open_verified_child_regular_file(
+    parent_fd: int,
+    name: str,
+    *,
+    executable: bool,
+    owner_only: bool,
+) -> int:
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(name, flags, dir_fd=parent_fd)
+    try:
+        stat_result = os.fstat(fd)
+        named = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        if (
+            stat_result.st_dev != named.st_dev
+            or stat_result.st_ino != named.st_ino
+            or stat_result.st_mode != named.st_mode
+        ):
+            raise PathSecurityError("managed path changed during operation")
+        if not stat.S_ISREG(stat_result.st_mode) or stat_result.st_nlink != 1:
+            raise PathSecurityError("managed file is not a single-link regular file")
+        if stat_result.st_uid != os.getuid():
+            raise PathSecurityError("managed path owner mismatch")
+        if owner_only and stat.S_IMODE(stat_result.st_mode) & 0o077:
+            raise PathSecurityError("managed path is not owner-only")
+        if executable and stat.S_IMODE(stat_result.st_mode) & 0o111 == 0:
+            raise InstallationError("installed runtime unavailable")
+        if stat_result.st_size > _MAX_BUNDLE_FILE_BYTES:
+            raise InstallationError("candidate bundle exceeds size limit")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _digest_fd_exact(fd: int, expected_size: int) -> str:
+    digest = hashlib.sha256()
+    offset = 0
+    remaining = expected_size
+    while remaining:
+        chunk = os.pread(fd, min(remaining, 1024 * 1024), offset)
+        if not chunk:
+            raise PathSecurityError("managed file changed during operation")
+        digest.update(chunk)
+        offset += len(chunk)
+        remaining -= len(chunk)
+    if os.pread(fd, 1, offset):
+        raise PathSecurityError("managed file changed during operation")
+    return digest.hexdigest()
 
 
 def _verify_candidate_sbom(path: Path) -> None:
@@ -2385,6 +2570,61 @@ def _require_safe_current_link_target(link: str) -> None:
         raise PathSecurityError("managed current link invalid")
 
 
+def _candidate_authority_bootstrap_required(argv: Sequence[str]) -> bool:
+    return (
+        len(argv) >= 2
+        and argv[0] == "authority"
+        and argv[1] in {"publish-installed", "reopen-installed"}
+    )
+
+
+def _candidate_authority_bootstrap_argv(
+    candidate: Path,
+    *,
+    candidate_root_fd: int,
+    argv: Sequence[str],
+) -> tuple[str, ...]:
+    manifest = native_bootstrap.read_candidate_manifest(candidate)
+    return (
+        *argv[:2],
+        "--bootstrap-candidate-runtime",
+        os.fspath(candidate),
+        "--bootstrap-candidate-runtime-fd",
+        str(candidate_root_fd),
+        "--bootstrap-candidate-manifest-sha256",
+        manifest.manifest_file_sha256,
+        *argv[2:],
+    )
+
+
+def _open_verified_directory(path: Path, *, owner_only: bool = True) -> int:
+    flags = os.O_RDONLY
+    if hasattr(os, "O_DIRECTORY"):
+        flags |= os.O_DIRECTORY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags)
+    try:
+        stat_result = os.fstat(fd)
+        named = os.stat(path, follow_symlinks=False)
+        if (
+            stat_result.st_dev != named.st_dev
+            or stat_result.st_ino != named.st_ino
+            or stat_result.st_mode != named.st_mode
+        ):
+            raise PathSecurityError("managed path changed during operation")
+        if not stat.S_ISDIR(stat_result.st_mode):
+            raise PathSecurityError("managed path is not a directory")
+        if stat_result.st_uid != os.getuid():
+            raise PathSecurityError("managed path owner mismatch")
+        if owner_only and stat.S_IMODE(stat_result.st_mode) & 0o077:
+            raise PathSecurityError("managed path is not owner-only")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 def _open_verified_regular_file(
     path: Path,
     *,
@@ -2435,9 +2675,13 @@ def _open_verified_regular_file(
 def _run_verified_runtime_command(
     executable_fd: int,
     argv: Sequence[str],
+    *,
+    extra_fds: Sequence[int] = (),
 ) -> subprocess.CompletedProcess[str]:
+    pass_fds = tuple(dict.fromkeys((executable_fd, *extra_fds)))
     try:
-        os.set_inheritable(executable_fd, True)
+        for fd in pass_fds:
+            os.set_inheritable(fd, True)
         descriptor_path = f"/dev/fd/{executable_fd}"
         command = _descriptor_execution_argv(executable_fd, descriptor_path, argv)
         return subprocess.run(
@@ -2446,11 +2690,13 @@ def _run_verified_runtime_command(
             capture_output=True,
             text=True,
             timeout=30,
-            pass_fds=(executable_fd,),
+            pass_fds=pass_fds,
             env=_runtime_environment(),
         )
     finally:
-        os.close(executable_fd)
+        for fd in pass_fds:
+            with suppress(OSError):
+                os.close(fd)
 
 
 def _installed_authority_container(

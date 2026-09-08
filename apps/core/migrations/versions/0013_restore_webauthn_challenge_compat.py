@@ -125,8 +125,8 @@ def upgrade() -> None:
                 AND admin_session_id IS NULL AND idempotency_key IS NOT NULL
                 AND capability='owner_admin' AND session_version IS NULL)
             ),
-            UNIQUE (purpose, challenge_sha256),
-            UNIQUE (credential_id)
+            CONSTRAINT uq_webauthn_challenge_hash UNIQUE (purpose, challenge_sha256),
+            CONSTRAINT uq_webauthn_challenge_credential_reservation UNIQUE (credential_id)
         )
         """
     )

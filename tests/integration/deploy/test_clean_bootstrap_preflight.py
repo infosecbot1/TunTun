@@ -385,6 +385,20 @@ def _kit(tmp_path: Path, *, mutation: str | None = None) -> BootstrapKit:
     runtime_tar_sha256 = "0" * 64 if mutation == "fabricated_zero_closure" else "e" * 64
     candidate = tmp_path / "candidate"
     candidate.mkdir(parents=True)
+    bin_dir = candidate / "bin"
+    bin_dir.mkdir(mode=0o700)
+    runtime_entrypoints: list[dict[str, object]] = []
+    for entrypoint_name in native_bootstrap.REQUIRED_LIFECYCLE_ENTRYPOINTS:
+        entrypoint = candidate / entrypoint_name
+        entrypoint.write_bytes(b"#!/bin/sh\nexit 0\n")
+        entrypoint.chmod(0o500)
+        runtime_entrypoints.append(
+            {
+                "path": entrypoint_name,
+                "sha256": sha256(entrypoint.read_bytes()).hexdigest(),
+                "size": entrypoint.stat().st_size,
+            }
+        )
     native_launcher = candidate / "native/preflight-bootstrap/preflight-bootstrap"
     native_launcher.parent.mkdir(parents=True)
     native_launcher.write_bytes(b"native launcher\n")
@@ -401,6 +415,7 @@ def _kit(tmp_path: Path, *, mutation: str | None = None) -> BootstrapKit:
         "source_policy_sha256": "c" * 64,
         "preflight_runtime_manifest_sha256": runtime_manifest_sha256,
         "preflight_runtime_tar_sha256": runtime_tar_sha256,
+        "runtime_entrypoints": runtime_entrypoints,
     }
     candidate_manifest_bytes = _signed_release_manifest_bytes(candidate_manifest)
     candidate_manifest_path.write_bytes(candidate_manifest_bytes)

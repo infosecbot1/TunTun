@@ -38,6 +38,7 @@ from tuntun_core.deploy.native_bootstrap import (
     CandidateContext,
     NativeBootstrapContext,
     ReleaseCandidateManifest,
+    ReleaseRuntimeEntrypoint,
     consume_verified_preflight_seal,
     seal_verified_candidate_context,
 )
@@ -73,6 +74,10 @@ def _candidate(tmp_path: Path) -> CandidateContext:
         candidate_tree="2" * 40,
         native_bootstrap_launcher_path="native/preflight-bootstrap/preflight-bootstrap",
         native_bootstrap_launcher_sha256="7" * 64,
+        runtime_entrypoints=(
+            ReleaseRuntimeEntrypoint(path="bin/tuntunctl", sha256="8" * 64, size=17),
+            ReleaseRuntimeEntrypoint(path="bin/tuntun-core-service", sha256="9" * 64, size=17),
+        ),
         source_policy_sha256="3" * 64,
         preflight_runtime_manifest_sha256="4" * 64,
         preflight_runtime_tar_sha256="5" * 64,
@@ -118,6 +123,7 @@ def _write_launcher_bound_manifest(
                 "preflight_runtime_manifest_sha256": "4" * 64,
                 "preflight_runtime_tar_sha256": "5" * 64,
                 "release_tag": "v0.1.0-beta.1",
+                "runtime_entrypoints": _release_manifest_entrypoints(),
                 "schema_version": "tuntun.release-candidate.manifest.v1",
                 "source_policy_sha256": "3" * 64,
             }
@@ -145,6 +151,13 @@ def _signed_release_manifest_bytes(
     )
 
 
+def _release_manifest_entrypoints() -> list[dict[str, object]]:
+    return [
+        {"path": "bin/tuntunctl", "sha256": "8" * 64, "size": 17},
+        {"path": "bin/tuntun-core-service", "sha256": "9" * 64, "size": 17},
+    ]
+
+
 def _release_manifest_payload(
     *,
     native_launcher: Path,
@@ -163,6 +176,7 @@ def _release_manifest_payload(
         "preflight_runtime_manifest_sha256": hashlib.sha256(runtime_manifest).hexdigest(),
         "preflight_runtime_tar_sha256": hashlib.sha256(runtime_tar).hexdigest(),
         "release_tag": "v0.1.0-beta.1",
+        "runtime_entrypoints": _release_manifest_entrypoints(),
         "schema_version": "tuntun.release-candidate.manifest.v1",
         "source_policy_sha256": hashlib.sha256(source_policy).hexdigest(),
     }
@@ -1204,7 +1218,7 @@ def test_candidate_manifest_requires_signed_native_launcher_binding(tmp_path: Pa
         native_bootstrap.read_candidate_manifest(candidate)
 
 
-def test_candidate_manifest_accepts_exact_native_launcher_binding(tmp_path: Path) -> None:
+def test_candidate_manifest_requires_signed_lifecycle_entrypoint_inventory(tmp_path: Path) -> None:
     candidate = tmp_path / "candidate"
     candidate.mkdir()
     (candidate / "release-manifest.json").write_bytes(
@@ -1226,6 +1240,94 @@ def test_candidate_manifest_accepts_exact_native_launcher_binding(tmp_path: Path
         )
     )
 
+    with pytest.raises(RuntimeError, match="^trusted bootstrap unavailable$"):
+        native_bootstrap.read_candidate_manifest(candidate)
+
+
+@pytest.mark.parametrize(
+    "runtime_entrypoints",
+    [
+        pytest.param(
+            [{"path": "bin/tuntunctl", "sha256": "8" * 64, "size": 17}],
+            id="missing-core-service",
+        ),
+        pytest.param(
+            [
+                {"path": "bin/tuntunctl", "sha256": "8" * 64, "size": 17},
+                {"path": "bin/tuntun-core-service", "sha256": "9" * 64, "size": 17},
+                {"path": "bin/other-tool", "sha256": "a" * 64, "size": 17},
+            ],
+            id="extra-entrypoint",
+        ),
+        pytest.param(
+            [
+                {"path": "bin/tuntunctl", "sha256": "8" * 64, "size": 17},
+                {"path": "bin/other-service", "sha256": "9" * 64, "size": 17},
+            ],
+            id="substituted-core-service",
+        ),
+        pytest.param(
+            [
+                {"path": "bin/tuntun-core-service", "sha256": "9" * 64, "size": 17},
+                {"path": "bin/tuntunctl", "sha256": "8" * 64, "size": 17},
+            ],
+            id="wrong-order",
+        ),
+    ],
+)
+def test_candidate_manifest_rejects_non_exact_lifecycle_entrypoint_inventory(
+    tmp_path: Path,
+    runtime_entrypoints: list[dict[str, object]],
+) -> None:
+    candidate = tmp_path / "candidate"
+    candidate.mkdir()
+    (candidate / "release-manifest.json").write_bytes(
+        _signed_release_manifest_bytes(
+            {
+                "candidate_commit": "1" * 40,
+                "candidate_tree": "2" * 40,
+                "candidate_version": "0.1.0-beta.1",
+                "native_bootstrap_launcher_path": (
+                    "native/preflight-bootstrap/preflight-bootstrap"
+                ),
+                "native_bootstrap_launcher_sha256": "6" * 64,
+                "preflight_runtime_manifest_sha256": "4" * 64,
+                "preflight_runtime_tar_sha256": "5" * 64,
+                "release_tag": "v0.1.0-beta.1",
+                "runtime_entrypoints": runtime_entrypoints,
+                "schema_version": "tuntun.release-candidate.manifest.v1",
+                "source_policy_sha256": "3" * 64,
+            }
+        )
+    )
+
+    with pytest.raises(RuntimeError, match="^trusted bootstrap unavailable$"):
+        native_bootstrap.read_candidate_manifest(candidate)
+
+
+def test_candidate_manifest_accepts_exact_native_launcher_binding(tmp_path: Path) -> None:
+    candidate = tmp_path / "candidate"
+    candidate.mkdir()
+    (candidate / "release-manifest.json").write_bytes(
+        _signed_release_manifest_bytes(
+            {
+                "candidate_commit": "1" * 40,
+                "candidate_tree": "2" * 40,
+                "candidate_version": "0.1.0-beta.1",
+                "native_bootstrap_launcher_path": (
+                    "native/preflight-bootstrap/preflight-bootstrap"
+                ),
+                "native_bootstrap_launcher_sha256": "6" * 64,
+                "preflight_runtime_manifest_sha256": "4" * 64,
+                "preflight_runtime_tar_sha256": "5" * 64,
+                "release_tag": "v0.1.0-beta.1",
+                "runtime_entrypoints": _release_manifest_entrypoints(),
+                "schema_version": "tuntun.release-candidate.manifest.v1",
+                "source_policy_sha256": "3" * 64,
+            }
+        )
+    )
+
     context = native_bootstrap.read_candidate_manifest(candidate)
 
     assert (
@@ -1233,6 +1335,10 @@ def test_candidate_manifest_accepts_exact_native_launcher_binding(tmp_path: Path
         == "native/preflight-bootstrap/preflight-bootstrap"
     )
     assert context.manifest.native_bootstrap_launcher_sha256 == "6" * 64
+    assert [entrypoint.path for entrypoint in context.manifest.runtime_entrypoints] == [
+        "bin/tuntunctl",
+        "bin/tuntun-core-service",
+    ]
 
 
 def test_candidate_manifest_rejects_unsigned_release_manifest(tmp_path: Path) -> None:
@@ -1278,6 +1384,7 @@ def test_candidate_manifest_rejects_release_signature_or_key_substitution(
             "preflight_runtime_manifest_sha256": "4" * 64,
             "preflight_runtime_tar_sha256": "5" * 64,
             "release_tag": "v0.1.0-beta.1",
+            "runtime_entrypoints": _release_manifest_entrypoints(),
             "schema_version": "tuntun.release-candidate.manifest.v1",
             "source_policy_sha256": "3" * 64,
         }
