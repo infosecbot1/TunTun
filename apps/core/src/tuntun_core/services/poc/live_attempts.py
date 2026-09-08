@@ -66,10 +66,7 @@ def _route_matches_template(
         and route.max_input_bytes == template.max_input_bytes
         and route.max_input_units == template.max_input_units
         and (
-            (
-                type(route.privacy_receipt_id) is UUID
-                and route.privacy_receipt_id.int != 0
-            )
+            (type(route.privacy_receipt_id) is UUID and route.privacy_receipt_id.int != 0)
             if dynamic_privacy_receipt
             else route.privacy_receipt_id == template.privacy_receipt_id
         )

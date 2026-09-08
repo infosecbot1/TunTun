@@ -345,9 +345,8 @@ class LiveCloudVoiceTurnPipeline:
             if type(reasoning_candidate) is not LiveReasoningAttempt:
                 raise LiveCloudVoiceTurnError
             reasoning_attempt = reasoning_candidate
-            if (
-                reasoning_attempt.draft.turn_id != turn_id
-                or not _context_binds_attempt(self._output_context, reasoning_attempt)
+            if reasoning_attempt.draft.turn_id != turn_id or not _context_binds_attempt(
+                self._output_context, reasoning_attempt
             ):
                 raise LiveCloudVoiceTurnError
 
@@ -360,10 +359,9 @@ class LiveCloudVoiceTurnPipeline:
                 if owned_attempt is None:
                     raise LiveCloudVoiceTurnError
                 request = owned_attempt.bind(route)
-                if (
-                    not self._valid_reasoning_request(request, turn_id=turn_id)
-                    or not _context_binds_route(self._output_context, request.route)
-                ):
+                if not self._valid_reasoning_request(
+                    request, turn_id=turn_id
+                ) or not _context_binds_route(self._output_context, request.route):
                     raise LiveCloudVoiceTurnError
                 candidate = await self._llm.complete(request)
                 _raise_if_cancelling()
