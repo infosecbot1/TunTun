@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -182,6 +183,27 @@ def test_materializer_dry_run_validates_without_creating_private_repository(
 
     assert result.public_lines()[0] == "reachy-a05-preparation=validated"
     assert not repository.root.exists()
+
+
+def test_materializer_dry_run_existing_empty_repository_has_zero_filesystem_mutations(
+    tmp_path: Path,
+) -> None:
+    now = datetime(2026, 9, 9, 4, 0, tzinfo=UTC)
+    repository = ReachyA05CommissioningRepository(tmp_path / "private-state", clock=lambda: now)
+    repository.root.mkdir(mode=0o700)
+    os.chmod(repository.root, 0o700)
+    descriptor = _descriptor_bytes(tmp_path, issued_at=now - timedelta(minutes=1))
+    before = _directory_snapshot(repository.root)
+
+    result = materialize_reachy_a05_commissioning(
+        descriptor,
+        repository=repository,
+        dry_run=True,
+    )
+
+    assert result.public_lines()[0] == "reachy-a05-preparation=validated"
+    assert _directory_snapshot(repository.root) == before
+    assert not tuple(repository.root.iterdir())
 
 
 def test_materializer_rejects_unknown_and_missing_descriptor_facts(tmp_path: Path) -> None:
@@ -497,6 +519,99 @@ def test_materializer_preserves_preexisting_artifacts_without_operator_state(
     assert not (repository.root / "known_hosts").exists()
     assert (repository.root / "preparation-intent.json").exists()
     assert not (repository.root / "operator-state.json").exists()
+
+
+def test_materializer_creates_missing_nested_repository_parents_on_first_prepare(
+    tmp_path: Path,
+) -> None:
+    now = datetime(2026, 9, 9, 4, 0, tzinfo=UTC)
+    login_home = tmp_path / "login-home"
+    login_home.mkdir(mode=0o700)
+    os.chmod(login_home, 0o700)
+    root = login_home / ".local" / "share" / "tuntun" / "reachy-a05"
+    repository = ReachyA05CommissioningRepository(root, clock=lambda: now)
+    descriptor = _descriptor_bytes(tmp_path, issued_at=now - timedelta(minutes=1))
+
+    result = materialize_reachy_a05_commissioning(descriptor, repository=repository)
+
+    assert result.public_lines()[0] == "reachy-a05-preparation=prepared"
+    assert (root / "preparation-intent.json").exists()
+    assert not (root / "identity").exists()
+    assert not (root / "known_hosts").exists()
+    assert not (root / "operator-state.json").exists()
+    for created in (
+        login_home / ".local",
+        login_home / ".local" / "share",
+        login_home / ".local" / "share" / "tuntun",
+        root,
+    ):
+        assert created.is_dir()
+        assert stat.S_IMODE(created.stat(follow_symlinks=False).st_mode) == 0o700
+
+
+def test_materializer_rejects_unsafe_existing_repository_parent_permissions(
+    tmp_path: Path,
+) -> None:
+    now = datetime(2026, 9, 9, 4, 0, tzinfo=UTC)
+    login_home = tmp_path / "login-home"
+    unsafe_parent = login_home / ".local"
+    root_parent = unsafe_parent / "share" / "tuntun"
+    root_parent.mkdir(mode=0o700, parents=True)
+    os.chmod(login_home, 0o700)
+    os.chmod(unsafe_parent, 0o777)
+    os.chmod(unsafe_parent / "share", 0o700)
+    os.chmod(root_parent, 0o700)
+    root = root_parent / "reachy-a05"
+    repository = ReachyA05CommissioningRepository(root, clock=lambda: now)
+    descriptor = _descriptor_bytes(tmp_path, issued_at=now - timedelta(minutes=1))
+
+    with pytest.raises(ReachyA05CommissioningMaterializationError):
+        materialize_reachy_a05_commissioning(descriptor, repository=repository)
+
+    assert not root.exists()
+    assert not (root / "preparation-intent.json").exists()
+    assert not (root / "operator-state.json").exists()
+
+
+def test_materializer_rejects_symlink_inserted_for_missing_repository_parent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime(2026, 9, 9, 4, 0, tzinfo=UTC)
+    login_home = tmp_path / "login-home"
+    login_home.mkdir(mode=0o700)
+    os.chmod(login_home, 0o700)
+    attacker_target = tmp_path / "attacker-target"
+    attacker_target.mkdir(mode=0o700)
+    os.chmod(attacker_target, 0o700)
+    root = login_home / ".local" / "share" / "tuntun" / "reachy-a05"
+    repository = ReachyA05CommissioningRepository(root, clock=lambda: now)
+    descriptor = _descriptor_bytes(tmp_path, issued_at=now - timedelta(minutes=1))
+    real_mkdir_at = secure_paths_module._mkdir_directory_at
+    race_triggered = False
+
+    def insert_symlink_instead_of_missing_parent(name: str, parent_fd: int) -> None:
+        nonlocal race_triggered
+        if not race_triggered and name == ".local":
+            race_triggered = True
+            os.symlink(attacker_target, name, dir_fd=parent_fd)
+            raise FileExistsError("synthetic symlink race")
+        real_mkdir_at(name, parent_fd)
+
+    monkeypatch.setattr(
+        secure_paths_module,
+        "_mkdir_directory_at",
+        insert_symlink_instead_of_missing_parent,
+    )
+
+    with pytest.raises(ReachyA05CommissioningMaterializationError):
+        materialize_reachy_a05_commissioning(descriptor, repository=repository)
+
+    assert race_triggered is True
+    assert (login_home / ".local").is_symlink()
+    assert not (attacker_target / "share").exists()
+    assert not (root / "preparation-intent.json").exists()
+    assert not (root / "operator-state.json").exists()
 
 
 def test_materializer_rejects_artifact_semantic_commitment_mismatch_without_publishing_intent(
@@ -1176,6 +1291,21 @@ def _replace_with_private_copy(path: Path, raw: bytes) -> None:
     replacement.write_bytes(raw)
     os.chmod(replacement, 0o600)
     os.replace(replacement, path)
+
+
+def _directory_snapshot(path: Path) -> tuple[tuple[int, int, int, int, int, int], tuple[str, ...]]:
+    metadata = path.stat(follow_symlinks=False)
+    return (
+        (
+            stat.S_IMODE(metadata.st_mode),
+            metadata.st_uid,
+            metadata.st_gid,
+            metadata.st_size,
+            metadata.st_mtime_ns,
+            metadata.st_ctime_ns,
+        ),
+        tuple(sorted(child.name for child in path.iterdir())),
+    )
 
 
 def _descriptor_bytes(

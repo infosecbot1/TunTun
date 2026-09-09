@@ -19,7 +19,13 @@ from tuntun_contracts.base import (
     parse_contract_json,
 )
 from tuntun_contracts.poc.framing import PttInputMode
-from tuntun_core.config.secure_paths import OwnedDirectory, require_no_unsafe_acl
+from tuntun_core.config.secure_paths import (
+    OwnedDirectory,
+    ensure_private_directory,
+    open_owned_directory,
+    open_trusted_directory,
+    require_no_unsafe_acl,
+)
 
 from .commissioning import (
     AbsolutePosixPath,
@@ -401,12 +407,13 @@ def _finalize_preparation_intent(
         raise ValueError("preparation intent is outside bounds")
     status: Literal["prepared", "validated"] = "validated" if dry_run else "prepared"
     if dry_run:
-        _require_no_symlinked_ancestors(repository.root)
-        try:
-            repository.root.stat(follow_symlinks=False)
-        except FileNotFoundError:
-            _require_descriptor_current(descriptor, repository._current_time())
-            return _result_from_intent(intent, status=status)
+        return _validate_preparation_intent_without_publishing(
+            descriptor,
+            repository=repository,
+            raw=raw,
+            intent=intent,
+            status=status,
+        )
     else:
         _prepare_repository_root(repository.root)
     with repository._locked_root() as root:
@@ -417,6 +424,47 @@ def _finalize_preparation_intent(
         _publish_preparation_intent(root, raw)
         _require_published_preparation_intent(root, raw)
         return _result_from_intent(intent, status=status)
+
+
+def _validate_preparation_intent_without_publishing(
+    descriptor: ReachyA05CommissioningMaterializerInputV1,
+    *,
+    repository: ReachyA05CommissioningRepository,
+    raw: bytes,
+    intent: ReachyA05PreparationIntentV1,
+    status: Literal["prepared", "validated"],
+) -> ReachyA05CommissioningMaterializationResult:
+    try:
+        with open_owned_directory(repository.root) as root:
+            _require_descriptor_current(descriptor, repository._current_time())
+            _require_preparation_cas(root, raw)
+    except PermissionError:
+        if not _repository_root_missing_beneath_safe_existing_parent(repository.root):
+            raise
+        _require_descriptor_current(descriptor, repository._current_time())
+    return _result_from_intent(intent, status=status)
+
+
+def _repository_root_missing_beneath_safe_existing_parent(path: Path) -> bool:
+    candidate = path
+    missing = False
+    while True:
+        try:
+            observed = candidate.stat(follow_symlinks=False)
+        except FileNotFoundError:
+            missing = True
+            parent_path = candidate.parent
+            if parent_path == candidate:
+                raise PermissionError("unsafe Reachy A0.5 repository root") from None
+            candidate = parent_path
+            continue
+        if not stat.S_ISDIR(observed.st_mode):
+            raise PermissionError("unsafe Reachy A0.5 repository root")
+        if not missing:
+            return False
+        with open_trusted_directory(candidate) as existing_parent:
+            existing_parent.revalidate()
+        return True
 
 
 def _publish_preparation_intent(root: OwnedDirectory, raw: bytes) -> None:
@@ -474,10 +522,12 @@ def _require_preparation_cas(root: OwnedDirectory, raw: bytes) -> None:
 
 
 def _prepare_repository_root(root: Path) -> None:
-    _require_no_symlinked_ancestors(root)
-    root.mkdir(mode=_PRIVATE_DIR_MODE, parents=True, exist_ok=True)
+    identity = ensure_private_directory(root)
+    identity.revalidate()
     observed = root.stat(follow_symlinks=False)
     _require_private_directory(observed)
+    if (observed.st_dev, observed.st_ino) != (identity.device, identity.inode):
+        raise PermissionError("unsafe Reachy A0.5 repository root")
 
 
 def _require_private_directory(value: os.stat_result) -> None:
