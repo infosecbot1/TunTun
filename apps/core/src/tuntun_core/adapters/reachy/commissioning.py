@@ -329,6 +329,14 @@ def _address_text(value: object) -> str:
     return str(address)
 
 
+def _is_sha256(value: object) -> bool:
+    return (
+        type(value) is str
+        and len(value) == 64
+        and all(character in "0123456789abcdef" for character in value)
+    )
+
+
 ReachyIPv4 = Annotated[
     str,
     Field(
@@ -2060,6 +2068,133 @@ class ReachyA05CommissioningRepository:
             self._require_bound_artifacts(root, state)
             self._require_no_reserved_temporary_state(root)
             return state
+
+    def observe_current_decommission_state(self) -> ReachyA05OperatorStateV1:
+        """Read the current state for the attended decommission ceremony.
+
+        Unlike SSH spawn authority, decommission must remain retryable after local
+        credential deletion has begun. A removed bound state is therefore accepted
+        even when its local SSH artifacts are already absent; artifact validation
+        and idempotent deletion are owned by
+        :meth:`remove_local_artifacts_for_revocation`.
+        """
+
+        with self._locked_root() as root:
+            self._require_no_reserved_temporary_state(root)
+            observation = self._read_state(root, required=True)
+            if observation is None:
+                raise AssertionError("required decommission state is absent")
+            state = observation.state
+            if type(state) is ReachyA05CommissioningStateV1:
+                self._require_fresh(state, now=self._current_time())
+                if state.deployment.status is not ReachyA05StateStatus.REMOVED:
+                    raise ReachyA05RepositoryError(
+                        "Reachy decommission requires removed commissioning state"
+                    )
+            else:
+                self._require_local_artifacts_absent(root)
+            self._require_no_reserved_temporary_state(root)
+            return state
+
+    def remove_local_artifacts_for_revocation(
+        self,
+        *,
+        expected_current: ReachyA05StateExpectation,
+    ) -> None:
+        """Idempotently remove the exact local SSH artifacts before tombstoning state."""
+
+        if type(expected_current) is not ReachyA05StateExpectation:
+            raise TypeError("revocation artifact cleanup requires a bound-state expectation")
+        with self._locked_root() as root:
+            self._require_no_reserved_temporary_state(root)
+            observation = self._read_state(root, required=True)
+            if observation is None or type(observation.state) is not ReachyA05CommissioningStateV1:
+                raise ReachyA05RepositoryError("Reachy revocation cleanup requires a bound state")
+            state = observation.state
+            self._require_fresh(state, now=self._current_time())
+            self._require_expectation(state, expected_current)
+            if state.deployment.status is not ReachyA05StateStatus.REMOVED:
+                raise ReachyA05RepositoryError(
+                    "Reachy revocation cleanup requires removed commissioning state"
+                )
+            self._remove_local_artifact_for_revocation(
+                root,
+                name="identity",
+                expected_sha256=state.identity_file_sha256,
+            )
+            self._remove_local_artifact_for_revocation(
+                root,
+                name="known_hosts",
+                expected_sha256=state.known_hosts_file_sha256,
+            )
+            os.fsync(root.fd)
+            self._require_local_artifacts_absent(root)
+            self._require_no_reserved_temporary_state(root)
+
+    def _remove_local_artifact_for_revocation(
+        self,
+        root: OwnedDirectory,
+        *,
+        name: str,
+        expected_sha256: str,
+    ) -> None:
+        if name not in {"identity", "known_hosts"} or not _is_sha256(expected_sha256):
+            raise ValueError("Reachy revocation artifact inputs are invalid")
+        try:
+            descriptor = os.open(name, _READ_FLAGS, dir_fd=root.fd)
+        except FileNotFoundError:
+            return
+        except OSError:
+            raise PermissionError("unsafe Reachy commissioning artifact") from None
+        try:
+            before = _require_private_regular_file(
+                descriptor,
+                name=name,
+                parent_descriptor=root.fd,
+                expected_uid=self._owner_uid,
+            )
+            if not 1 <= before.st_size <= _MAX_ARTIFACT_BYTES:
+                raise ReachyA05RepositoryError("Reachy commissioning artifact size is invalid")
+            chunks: list[bytes] = []
+            remaining = _MAX_ARTIFACT_BYTES + 1
+            while remaining:
+                chunk = os.read(descriptor, remaining)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            raw = b"".join(chunks)
+            after = _require_private_regular_file(
+                descriptor,
+                name=name,
+                parent_descriptor=root.fd,
+                expected_uid=self._owner_uid,
+            )
+            if (
+                not _same_file_observation(before, after)
+                or len(raw) != before.st_size
+                or hashlib.sha256(raw).hexdigest() != expected_sha256
+            ):
+                raise ReachyA05RepositoryError("Reachy commissioning artifact commitment mismatch")
+            named_before_unlink = os.stat(name, dir_fd=root.fd, follow_symlinks=False)
+            if not _same_file_observation(after, named_before_unlink):
+                raise PermissionError("Reachy commissioning artifact changed before unlink")
+        finally:
+            os.close(descriptor)
+        try:
+            os.unlink(name, dir_fd=root.fd)
+        except FileNotFoundError:
+            return
+        except OSError:
+            raise PermissionError("unsafe Reachy commissioning artifact cleanup") from None
+        try:
+            os.stat(name, dir_fd=root.fd, follow_symlinks=False)
+        except FileNotFoundError:
+            root.revalidate()
+            return
+        except OSError:
+            raise PermissionError("unsafe Reachy commissioning artifact cleanup") from None
+        raise PermissionError("unsafe Reachy commissioning artifact cleanup")
 
     @staticmethod
     def _remove_spawn_snapshot(

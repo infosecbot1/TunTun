@@ -64,7 +64,9 @@ def openssh_ed25519_identity(private_seed: bytes) -> tuple[bytes, bytes]:
 
 
 IDENTITY_ARTIFACT, IDENTITY_PUBLIC_KEY_BLOB = openssh_ed25519_identity(b"I" * 32)
-PINNED_HOST_KEY_BLOB = ssh_string(b"ssh-ed25519") + ssh_string(b"H" * 32)
+HOST_PRIVATE_KEY = Ed25519PrivateKey.from_private_bytes(b"H" * 32)
+HOST_PUBLIC_KEY = HOST_PRIVATE_KEY.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+PINNED_HOST_KEY_BLOB = ssh_string(b"ssh-ed25519") + ssh_string(HOST_PUBLIC_KEY)
 
 
 def known_hosts_artifact(ipv4: str, public_blob: bytes = PINNED_HOST_KEY_BLOB) -> bytes:

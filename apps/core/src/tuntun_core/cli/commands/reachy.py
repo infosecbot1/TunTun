@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Annotated
 
 import typer
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from tuntun_contracts.base import JCS_MAX_SAFE_INTEGER
 from tuntun_core.adapters.reachy.commissioning import (
     ReachyA05CommissioningRepository,
@@ -27,7 +28,13 @@ from tuntun_core.adapters.reachy.materializer import (
     ReachyA05CommissioningMaterializationError,
     materialize_reachy_a05_commissioning,
 )
-from tuntun_core.adapters.reachy.production_a05 import ReachyA05PhysicalRuntime
+from tuntun_core.adapters.reachy.production_a05 import (
+    ReachyA05DecommissionResult,
+    ReachyA05LocalCeremonyCommandObserver,
+    ReachyA05PhysicalRuntime,
+    ReachyA05ProofFileDecommissioner,
+    ReachyA05SignedCeremonyDecommissioner,
+)
 from tuntun_core.config.secure_paths import require_no_unsafe_acl
 from tuntun_core.services.reachy.operator import (
     ReachyOperatorReader,
@@ -45,6 +52,8 @@ _MAX_BUNDLE_DESCRIPTOR_BYTES = 256 * 1024
 _MAX_BUNDLE_ARTIFACT_BYTES = 256 * 1024 * 1024
 _MAX_BUNDLE_ARCHIVE_BYTES = _MAX_BUNDLE_ARTIFACT_BYTES + 1024 * 1024
 _MAX_COMMISSIONING_INPUT_BYTES = 65_536
+_MAX_DECOMMISSION_PROOF_BYTES = 4096
+_DECOMMISSION_CEREMONY_VERIFIER_KEY_ID = "ed25519:reachy-a05-host:v1"
 _READ_FLAGS = os.O_RDONLY | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
 
 
@@ -228,15 +237,109 @@ def remove_a05(
 
 @reachy_app.command("decommission-a05")
 def decommission_a05(
+    proof: Annotated[
+        Path | None,
+        typer.Option(
+            "--proof",
+            help=(
+                "Owner-private canonical decommission proof from the attended "
+                "vendor/local ceremony."
+            ),
+        ),
+    ] = None,
+    verifier_public_key: Annotated[
+        Path | None,
+        typer.Option(
+            "--verifier-public-key",
+            help=(
+                "Owner-controlled raw Ed25519 public key for the trusted attended "
+                "decommission verifier."
+            ),
+        ),
+    ] = None,
+    ceremony_runner: Annotated[
+        Path | None,
+        typer.Option(
+            "--ceremony-runner",
+            help=(
+                "Absolute local attended ceremony command that performs and observes "
+                "Reachy-side decommission before signing."
+            ),
+        ),
+    ] = None,
+    verifier_private_key: Annotated[
+        Path | None,
+        typer.Option(
+            "--verifier-private-key",
+            help=(
+                "Owner-private raw Ed25519 signing key whose public key is pinned in "
+                "commissioning state."
+            ),
+        ),
+    ] = None,
     dry_run: Annotated[
         bool,
         typer.Option("--dry-run", help="Print the non-effectful decommission gate status."),
     ] = False,
 ) -> None:
-    """Report the A0.5 decommission gate without weakening SSH settings."""
+    """Finalize the attended A0.5 decommission after remote absence was proved."""
     if not dry_run:
-        _physical_supervision_required()
-    typer.echo("physical_decommission=not_run")
+        _require_physical_supervision()
+    if dry_run:
+        typer.echo("physical_decommission=not_run")
+        return
+    proof_mode = proof is not None or verifier_public_key is not None
+    ceremony_mode = ceremony_runner is not None or verifier_private_key is not None
+    if proof_mode and ceremony_mode:
+        typer.echo("reachy-a05-decommission-mode-rejected", err=True)
+        raise typer.Exit(code=70)
+    if ceremony_mode:
+        if ceremony_runner is None:
+            typer.echo("reachy-a05-decommission-ceremony-runner-required", err=True)
+            raise typer.Exit(code=70)
+        if verifier_private_key is None:
+            typer.echo("reachy-a05-decommission-signer-key-required", err=True)
+            raise typer.Exit(code=70)
+        try:
+            verifier_private_key_bytes = _read_private_decommission_verifier_key_file(
+                verifier_private_key
+            )
+        except (OSError, PermissionError, RuntimeError, TypeError, ValueError):
+            typer.echo("reachy-a05-decommission-signer-key-rejected", err=True)
+            raise typer.Exit(code=70) from None
+        runtime = _build_ceremony_decommission_runtime(
+            ceremony_runner=ceremony_runner,
+            verifier_private_key_bytes=verifier_private_key_bytes,
+        )
+    elif proof is None:
+        typer.echo("reachy-a05-decommission-proof-required", err=True)
+        raise typer.Exit(code=70)
+    elif verifier_public_key is None:
+        typer.echo("reachy-a05-decommission-verifier-key-required", err=True)
+        raise typer.Exit(code=70)
+    else:
+        try:
+            decommission_proof = _read_private_decommission_proof_file(proof)
+            verifier_public_key_bytes = _read_private_decommission_verifier_key_file(
+                verifier_public_key
+            )
+        except (OSError, PermissionError, RuntimeError, TypeError, ValueError):
+            typer.echo("reachy-a05-decommission-proof-rejected", err=True)
+            raise typer.Exit(code=70) from None
+        runtime = _build_decommission_runtime(
+            decommission_proof=decommission_proof,
+            verifier_public_key_bytes=verifier_public_key_bytes,
+        )
+    try:
+        result = asyncio.run(runtime.decommission())
+    except (ReachyA05DeploymentError, OSError, PermissionError, RuntimeError, ValueError):
+        typer.echo("reachy-a05-decommission-rejected", err=True)
+        raise typer.Exit(code=70) from None
+    _require_decommission_result(result)
+    typer.echo(f"state_generation={result.state_generation}")
+    typer.echo(f"decommission={result.decommission}")
+    typer.echo("physical_decommission=completed")
+    typer.echo(f"daemon_health={result.daemon_health}")
 
 
 def _load_bundle(bundle: Path) -> _LoadedBundle:
@@ -381,6 +484,36 @@ def _read_private_commissioning_input_file(path: Path) -> bytes:
     return raw
 
 
+def _read_private_decommission_proof_file(path: Path) -> bytes:
+    _require_no_symlinked_commissioning_input_ancestors(path)
+    before = path.stat(follow_symlinks=False)
+    _require_owner_private_commissioning_input(before)
+    raw = _read_stable_regular_file(
+        path,
+        _MAX_DECOMMISSION_PROOF_BYTES,
+        acl_error_message="unsafe Reachy A0.5 decommission proof",
+    )
+    after = path.stat(follow_symlinks=False)
+    _require_owner_private_commissioning_input(after)
+    return raw
+
+
+def _read_private_decommission_verifier_key_file(path: Path) -> bytes:
+    _require_no_symlinked_commissioning_input_ancestors(path)
+    before = path.stat(follow_symlinks=False)
+    _require_owner_private_commissioning_input(before)
+    raw = _read_stable_regular_file(
+        path,
+        32,
+        acl_error_message="unsafe Reachy A0.5 decommission verifier key",
+    )
+    after = path.stat(follow_symlinks=False)
+    _require_owner_private_commissioning_input(after)
+    if len(raw) != 32:
+        raise PermissionError("unsafe Reachy A0.5 decommission verifier key")
+    return raw
+
+
 def _require_no_symlinked_commissioning_input_ancestors(path: Path) -> None:
     if not path.is_absolute():
         raise PermissionError("unsafe Reachy A0.5 commissioning input path")
@@ -415,6 +548,36 @@ def build_reachy_a05_cli_runtime() -> ReachyA05PhysicalRuntime:
     return ReachyA05PhysicalRuntime.from_login_home()
 
 
+def build_reachy_a05_decommission_runtime(
+    *,
+    decommission_proof: bytes,
+    verifier_public_key_bytes: bytes,
+) -> ReachyA05PhysicalRuntime:
+    return ReachyA05PhysicalRuntime(
+        ReachyA05CommissioningRepository.from_login_home(),
+        decommissioner_factory=lambda _repository: ReachyA05ProofFileDecommissioner(
+            decommission_proof,
+            verifier_public_key_bytes=verifier_public_key_bytes,
+        ),
+    )
+
+
+def build_reachy_a05_ceremony_decommission_runtime(
+    *,
+    ceremony_runner: Path,
+    verifier_private_key_bytes: bytes,
+) -> ReachyA05PhysicalRuntime:
+    signer = Ed25519PrivateKey.from_private_bytes(verifier_private_key_bytes)
+    return ReachyA05PhysicalRuntime(
+        ReachyA05CommissioningRepository.from_login_home(),
+        decommissioner_factory=lambda _repository: ReachyA05SignedCeremonyDecommissioner(
+            observer=ReachyA05LocalCeremonyCommandObserver((str(ceremony_runner),)),
+            signer=signer,
+            verifier_key_id=_DECOMMISSION_CEREMONY_VERIFIER_KEY_ID,
+        ),
+    )
+
+
 def build_reachy_a05_commissioning_repository() -> ReachyA05CommissioningRepository:
     return ReachyA05CommissioningRepository.from_login_home()
 
@@ -433,6 +596,44 @@ def _build_physical_runtime() -> ReachyA05PhysicalRuntime:
     return runtime
 
 
+def _build_decommission_runtime(
+    *,
+    decommission_proof: bytes,
+    verifier_public_key_bytes: bytes,
+) -> ReachyA05PhysicalRuntime:
+    try:
+        runtime = build_reachy_a05_decommission_runtime(
+            decommission_proof=decommission_proof,
+            verifier_public_key_bytes=verifier_public_key_bytes,
+        )
+    except (OSError, PermissionError, RuntimeError, TypeError, ValueError):
+        typer.echo("reachy-a05-runtime-unavailable", err=True)
+        raise typer.Exit(code=70) from None
+    if not callable(getattr(runtime, "decommission", None)):
+        typer.echo("reachy-a05-runtime-unavailable", err=True)
+        raise typer.Exit(code=70)
+    return runtime
+
+
+def _build_ceremony_decommission_runtime(
+    *,
+    ceremony_runner: Path,
+    verifier_private_key_bytes: bytes,
+) -> ReachyA05PhysicalRuntime:
+    try:
+        runtime = build_reachy_a05_ceremony_decommission_runtime(
+            ceremony_runner=ceremony_runner,
+            verifier_private_key_bytes=verifier_private_key_bytes,
+        )
+    except (OSError, PermissionError, RuntimeError, TypeError, ValueError):
+        typer.echo("reachy-a05-runtime-unavailable", err=True)
+        raise typer.Exit(code=70) from None
+    if not callable(getattr(runtime, "decommission", None)):
+        typer.echo("reachy-a05-runtime-unavailable", err=True)
+        raise typer.Exit(code=70)
+    return runtime
+
+
 def _require_physical_result(
     result: ReachyA05DeploymentResult,
     *,
@@ -446,6 +647,19 @@ def _require_physical_result(
         or result.bundle_sha256 != expected_bundle_sha256
         or type(result.state_generation) is not int
         or not 1 <= result.state_generation <= JCS_MAX_SAFE_INTEGER
+    ):
+        typer.echo("reachy-a05-runtime-rejected", err=True)
+        raise typer.Exit(code=70)
+
+
+def _require_decommission_result(result: ReachyA05DecommissionResult) -> None:
+    if (
+        type(result) is not ReachyA05DecommissionResult
+        or result.status is not ReachyA05StateStatus.REVOKED
+        or type(result.state_generation) is not int
+        or not 2 <= result.state_generation <= JCS_MAX_SAFE_INTEGER
+        or result.decommission != "passed"
+        or result.daemon_health != "passed"
     ):
         typer.echo("reachy-a05-runtime-rejected", err=True)
         raise typer.Exit(code=70)
