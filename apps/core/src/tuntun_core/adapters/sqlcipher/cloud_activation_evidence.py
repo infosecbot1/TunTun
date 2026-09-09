@@ -68,6 +68,21 @@ class SqlCloudActivationEvidenceStore:
         except Exception:
             raise PermissionError(_ERROR) from None
 
+    async def read_current_openai_speech_pair(self) -> tuple[bytes, bytes]:
+        try:
+            async with self._uow_factory() as uow:
+                now = _trusted_now(self._clock)
+                values = await uow.run_sync(_select_current_openai_speech_pair)
+                await uow.rollback()
+            if values is None:
+                raise PermissionError(_ERROR)
+            stt_value, tts_value = values
+            stt = self._verified_canonical_bytes("stt", stt_value, now=now)
+            tts = self._verified_canonical_bytes("tts", tts_value, now=now)
+            return (stt, tts)
+        except Exception:
+            raise PermissionError(_ERROR) from None
+
     async def upsert_current(self, key: str, evidence: object) -> None:
         try:
             kind = _require_key(key)
@@ -176,6 +191,31 @@ def _select_current(transaction: UnitOfWorkProtocol, key: str) -> str | None:
     return row[0]
 
 
+def _select_current_openai_speech_pair(
+    transaction: UnitOfWorkProtocol,
+) -> tuple[str, str] | None:
+    rows = transaction.exec_driver_sql(
+        "SELECT key,value_json FROM runtime_settings "
+        "WHERE key IN (?,?) AND length(CAST(value_json AS BLOB)) BETWEEN 1 AND ?",
+        (_STT_KEY, _TTS_KEY, _MAX_EVIDENCE_BYTES),
+    ).fetchall()
+    values: dict[str, str] = {}
+    for row in rows:
+        key_value = row[0]
+        value = row[1]
+        if (
+            type(key_value) is not str
+            or key_value not in (_STT_KEY, _TTS_KEY)
+            or key_value in values
+            or type(value) is not str
+        ):
+            raise PermissionError(_ERROR)
+        values[key_value] = value
+    if len(values) != 2:
+        return None
+    return (values[_STT_KEY], values[_TTS_KEY])
+
+
 def _upsert_current(
     transaction: UnitOfWorkProtocol,
     *,
@@ -199,19 +239,16 @@ def _upsert_openai_speech_pair(
     tts_value: str,
     updated_at: str,
 ) -> bool:
-    return (
-        _upsert_current(
-            transaction,
-            key=_STT_KEY,
-            value=stt_value,
-            updated_at=updated_at,
-        )
-        and _upsert_current(
-            transaction,
-            key=_TTS_KEY,
-            value=tts_value,
-            updated_at=updated_at,
-        )
+    return _upsert_current(
+        transaction,
+        key=_STT_KEY,
+        value=stt_value,
+        updated_at=updated_at,
+    ) and _upsert_current(
+        transaction,
+        key=_TTS_KEY,
+        value=tts_value,
+        updated_at=updated_at,
     )
 
 

@@ -5,7 +5,7 @@ import base64
 import json
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
-from threading import Event
+from threading import Event, Thread
 from typing import Any, Protocol, cast
 from uuid import uuid4
 
@@ -45,6 +45,10 @@ class EngineFixture(Protocol):
     engine: Engine
 
 
+class ClockFixture(Protocol):
+    def now(self) -> datetime: ...
+
+
 class FixedClock:
     def __init__(self, now: datetime = NOW) -> None:
         self._now = now
@@ -54,6 +58,18 @@ class FixedClock:
 
     def set(self, now: datetime) -> None:
         self._now = now
+
+
+class SingleSampleClock:
+    def __init__(self, now: datetime = NOW) -> None:
+        self._now = now
+        self.calls = 0
+
+    def now(self) -> datetime:
+        self.calls += 1
+        if self.calls > 1:
+            raise AssertionError("clock sampled more than once")
+        return self._now
 
 
 class DerivedCloudSttActivationEvidenceVerifier(ProductionCloudSttActivationEvidenceVerifier):
@@ -67,7 +83,7 @@ class DerivedCloudTtsActivationEvidenceVerifier(ProductionCloudTtsActivationEvid
 def _store(
     engine: Engine,
     *,
-    clock: FixedClock | None = None,
+    clock: ClockFixture | None = None,
     uow_factory: AsyncUnitOfWorkFactory | None = None,
 ) -> SqlCloudActivationEvidenceStore:
     return SqlCloudActivationEvidenceStore(
@@ -779,12 +795,15 @@ async def test_sql_cloud_activation_store_interoperates_with_production_probes(
 
     assert observed_stt == stt
     assert observed_tts == tts
-    assert stt_verifier.require_bound_receipt(
-        observed_stt,
-        _request(),
-        now=NOW,
-        max_age_seconds=86_400,
-    ).receipt_id == stt.receipt_id
+    assert (
+        stt_verifier.require_bound_receipt(
+            observed_stt,
+            _request(),
+            now=NOW,
+            max_age_seconds=86_400,
+        ).receipt_id
+        == stt.receipt_id
+    )
 
 
 @pytest.mark.asyncio
@@ -807,6 +826,151 @@ async def test_sql_cloud_activation_store_upserts_openai_speech_pair_atomically(
         1,
         utc_storage(NOW),
     )
+
+
+@pytest.mark.asyncio
+async def test_sql_cloud_activation_store_reads_openai_speech_pair_as_exact_tuple(
+    migrated_sqlcipher_engine: EngineFixture,
+) -> None:
+    clock = SingleSampleClock()
+    store = _store(migrated_sqlcipher_engine.engine, clock=clock)
+    stt = _stt_raw()
+    tts = _tts_raw()
+    with migrated_sqlcipher_engine.engine.begin() as connection:
+        connection.exec_driver_sql(
+            "INSERT INTO runtime_settings(key,value_json,version,updated_at) VALUES(?,?,1,?)",
+            (STT_KEY, stt.decode("utf-8"), utc_storage(NOW)),
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO runtime_settings(key,value_json,version,updated_at) VALUES(?,?,1,?)",
+            (TTS_KEY, tts.decode("utf-8"), utc_storage(NOW)),
+        )
+
+    assert await store.read_current_openai_speech_pair() == (stt, tts)
+    assert clock.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_sql_cloud_activation_store_pair_read_uses_one_transaction_snapshot(
+    migrated_sqlcipher_engine: EngineFixture,
+) -> None:
+    engine = migrated_sqlcipher_engine.engine
+    store = _store(engine)
+    original_stt = _stt_raw()
+    original_tts = _tts_raw()
+    replacement_tts = _tts_raw(
+        _cloud_tts_evidence(
+            provider_request_id="req_tts_activation_probe_replacement",
+            pcm_capture_sha256_b64=_sha(8),
+        )
+    )
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "INSERT INTO runtime_settings(key,value_json,version,updated_at) VALUES(?,?,1,?)",
+            (STT_KEY, original_stt.decode("utf-8"), utc_storage(NOW)),
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO runtime_settings(key,value_json,version,updated_at) VALUES(?,?,1,?)",
+            (TTS_KEY, original_tts.decode("utf-8"), utc_storage(NOW)),
+        )
+
+    update_started = Event()
+    update_committed = Event()
+    update_errors: list[BaseException] = []
+    update_thread: Thread | None = None
+
+    def is_single_key_select(statement: str, parameters: Any, key: str) -> bool:
+        return (
+            statement
+            == "SELECT value_json FROM runtime_settings "
+            "WHERE key = ? AND length(CAST(value_json AS BLOB)) BETWEEN 1 AND ?"
+            and type(parameters) is tuple
+            and len(parameters) == 2
+            and parameters[0] == key
+        )
+
+    def update_tts_after_stt_read() -> None:
+        update_started.set()
+        try:
+            with engine.begin() as connection:
+                connection.exec_driver_sql(
+                    "UPDATE runtime_settings "
+                    "SET value_json=?,version=version+1,updated_at=? WHERE key=?",
+                    (
+                        replacement_tts.decode("utf-8"),
+                        utc_storage(NOW + timedelta(seconds=1)),
+                        TTS_KEY,
+                    ),
+                )
+        except BaseException as error:
+            update_errors.append(error)
+        finally:
+            update_committed.set()
+
+    def start_update_after_stt_select(
+        _connection: Any,
+        _cursor: Any,
+        statement: str,
+        parameters: Any,
+        _context: Any,
+        _executemany: bool,
+    ) -> None:
+        nonlocal update_thread
+        if update_thread is None and is_single_key_select(statement, parameters, STT_KEY):
+            update_thread = Thread(target=update_tts_after_stt_read)
+            update_thread.start()
+
+    def wait_for_update_before_tts_select(
+        _connection: Any,
+        _cursor: Any,
+        statement: str,
+        parameters: Any,
+        _context: Any,
+        _executemany: bool,
+    ) -> None:
+        if update_started.is_set() and is_single_key_select(statement, parameters, TTS_KEY):
+            update_committed.wait(timeout=0.5)
+
+    event.listen(engine, "after_cursor_execute", start_update_after_stt_select)
+    event.listen(engine, "before_cursor_execute", wait_for_update_before_tts_select)
+    try:
+        assert await store.read_current_openai_speech_pair() == (original_stt, original_tts)
+    finally:
+        event.remove(engine, "after_cursor_execute", start_update_after_stt_select)
+        event.remove(engine, "before_cursor_execute", wait_for_update_before_tts_select)
+        if update_thread is not None:
+            update_thread.join(timeout=2)
+
+    assert update_errors == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stt", "tts"),
+    (
+        (_stt_raw().replace(b'":"', b'": "'), _tts_raw()),
+        (_stt_raw(), _tts_raw().replace(b'":"', b'": "')),
+        (_tts_raw(), _tts_raw()),
+        (_stt_raw(), _stt_raw()),
+    ),
+)
+async def test_sql_cloud_activation_store_pair_read_verifies_both_rows_fail_closed(
+    migrated_sqlcipher_engine: EngineFixture,
+    stt: bytes,
+    tts: bytes,
+) -> None:
+    store = _store(migrated_sqlcipher_engine.engine)
+    with migrated_sqlcipher_engine.engine.begin() as connection:
+        connection.exec_driver_sql(
+            "INSERT INTO runtime_settings(key,value_json,version,updated_at) VALUES(?,?,1,?)",
+            (STT_KEY, stt.decode("utf-8"), utc_storage(NOW)),
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO runtime_settings(key,value_json,version,updated_at) VALUES(?,?,1,?)",
+            (TTS_KEY, tts.decode("utf-8"), utc_storage(NOW)),
+        )
+
+    await _assert_fails_closed(lambda: store.read_current_openai_speech_pair())
 
 
 @pytest.mark.asyncio
