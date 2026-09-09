@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
@@ -223,7 +224,7 @@ def _commissioner(
     return commissioner, selected_guard, selected_client, selected_store
 
 
-def _receipt_ids():
+def _receipt_ids() -> Callable[[], UUID]:
     value = 10
 
     def next_id() -> UUID:

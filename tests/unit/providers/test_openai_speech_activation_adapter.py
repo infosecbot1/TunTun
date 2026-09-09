@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import base64
 import hashlib
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 import pytest
@@ -30,7 +31,7 @@ class _StreamingResponse:
     async def __aexit__(self, *_args: object) -> None:
         return None
 
-    async def iter_bytes(self, *, chunk_size: int | None = None):
+    async def iter_bytes(self, *, chunk_size: int | None = None) -> AsyncIterator[bytes]:
         del chunk_size
         yield self._body
 
@@ -85,7 +86,28 @@ class _OpenAIClient:
 
 
 class _DenyingGateway:
-    async def run_probe(self, **_kwargs: object) -> object:
+    async def run_probe(
+        self,
+        *,
+        policy: OpenAISpeechActivationPolicySnapshot,
+        purpose: Literal["cloud_stt", "cloud_tts"],
+        model: Literal["gpt-transcribe", "tts-1"],
+        request_capture: bytes,
+        input_bytes: int,
+        input_units: int,
+        usage_ceiling_units: int,
+        invoke: Callable[[], Awaitable[OpenAISpeechActivationProviderResponse]],
+    ) -> OpenAIProviderProbeCapture:
+        del (
+            policy,
+            purpose,
+            model,
+            request_capture,
+            input_bytes,
+            input_units,
+            usage_ceiling_units,
+            invoke,
+        )
         raise PermissionError("governance denied before network")
 
 
@@ -93,25 +115,22 @@ class _RecordingGateway:
     def __init__(self) -> None:
         self.calls: list[dict[str, object]] = []
 
-    async def run_probe(self, **kwargs: object) -> OpenAIProviderProbeCapture:
-        self.calls.append(dict(kwargs))
-        invoke = kwargs["invoke"]
-        if not callable(invoke):
-            raise TypeError("invoke required")
+    async def run_probe(
+        self,
+        *,
+        policy: OpenAISpeechActivationPolicySnapshot,
+        purpose: Literal["cloud_stt", "cloud_tts"],
+        model: Literal["gpt-transcribe", "tts-1"],
+        request_capture: bytes,
+        input_bytes: int,
+        input_units: int,
+        usage_ceiling_units: int,
+        invoke: Callable[[], Awaitable[OpenAISpeechActivationProviderResponse]],
+    ) -> OpenAIProviderProbeCapture:
+        del model, input_bytes, usage_ceiling_units
+        self.calls.append({"purpose": purpose})
         response = await invoke()
-        if type(response) is not OpenAISpeechActivationProviderResponse:
-            raise TypeError("provider response required")
-        policy = kwargs["policy"]
-        if type(policy) is not OpenAISpeechActivationPolicySnapshot:
-            raise TypeError("policy required")
-        request_capture = kwargs["request_capture"]
-        if type(request_capture) is not bytes:
-            raise TypeError("request capture required")
-        purpose = kwargs["purpose"]
         is_tts = purpose == "cloud_tts"
-        input_units = kwargs["input_units"]
-        if type(input_units) is not int:
-            raise TypeError("input units required")
         billable_units = input_units if is_tts else response.reported_usage_units
         if type(billable_units) is not int:
             raise TypeError("billable units required")

@@ -885,7 +885,7 @@ async def test_sql_openai_speech_activation_gateway_persists_typed_governance_re
         clock=FixedClock(),
     )
 
-    async def invoke() -> object:
+    async def invoke() -> speech_commissioning.OpenAISpeechActivationProviderResponse:
         return response_type(
             provider_request_id="req_tts_governed",
             response_body=b"\x01\x00" * 12,
@@ -919,9 +919,220 @@ async def test_sql_openai_speech_activation_gateway_persists_typed_governance_re
     assert len(rows) == 2
 
 
+@pytest.mark.asyncio
+async def test_sql_openai_speech_activation_gateway_settles_cancelled_probe_uncertain(
+    migrated_sqlcipher_engine: EngineFixture,
+) -> None:
+    policy = _openai_speech_policy()
+    gateway = speech_commissioning.SqlOpenAISpeechActivationCommissioningGateway(
+        AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine),
+        policy_guard=_AlwaysCurrentPolicyGuard(policy),
+        clock=FixedClock(),
+    )
+
+    async def invoke() -> speech_commissioning.OpenAISpeechActivationProviderResponse:
+        raise asyncio.CancelledError("owner cancelled activation")
+
+    with pytest.raises(asyncio.CancelledError):
+        await _run_tts_probe(gateway, policy, invoke)
+
+    rows = await _speech_activation_rows(migrated_sqlcipher_engine.engine)
+    authority_rows = [row for row in rows if ".authority." in row[0]]
+    usage_rows = [row for row in rows if ".usage." in row[0]]
+    assert len(authority_rows) == 1
+    assert authority_rows[0][1]["state"] == "cancelled_uncertain"
+    assert "provider_usage_receipt_id" not in authority_rows[0][1]
+    assert usage_rows == []
+
+
+@pytest.mark.asyncio
+async def test_sql_openai_speech_activation_gateway_preserves_cancellation_on_cleanup_failure(
+    migrated_sqlcipher_engine: EngineFixture,
+) -> None:
+    with migrated_sqlcipher_engine.engine.begin() as connection:
+        connection.exec_driver_sql(
+            "CREATE TRIGGER fail_speech_activation_cancel_settlement "
+            "BEFORE UPDATE ON runtime_settings WHEN OLD.key LIKE "
+            "'provider.openai.speech_activation.authority.%' "
+            "BEGIN SELECT RAISE(ABORT, 'cancel settle failure'); END"
+        )
+    policy = _openai_speech_policy()
+    gateway = speech_commissioning.SqlOpenAISpeechActivationCommissioningGateway(
+        AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine),
+        policy_guard=_AlwaysCurrentPolicyGuard(policy),
+        clock=FixedClock(),
+    )
+
+    async def invoke() -> speech_commissioning.OpenAISpeechActivationProviderResponse:
+        raise asyncio.CancelledError("owner cancelled activation")
+
+    with pytest.raises(asyncio.CancelledError) as caught:
+        await _run_tts_probe(gateway, policy, invoke)
+
+    assert any("settlement failed" in note for note in getattr(caught.value, "__notes__", ()))
+    rows = await _speech_activation_rows(migrated_sqlcipher_engine.engine)
+    authority_rows = [row for row in rows if ".authority." in row[0]]
+    usage_rows = [row for row in rows if ".usage." in row[0]]
+    assert len(authority_rows) == 1
+    assert authority_rows[0][1]["state"] == "authorized"
+    assert usage_rows == []
+
+
+@pytest.mark.asyncio
+async def test_sql_openai_speech_activation_gateway_fences_success_from_tampered_authority(
+    migrated_sqlcipher_engine: EngineFixture,
+) -> None:
+    policy = _openai_speech_policy()
+    gateway = speech_commissioning.SqlOpenAISpeechActivationCommissioningGateway(
+        AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine),
+        policy_guard=_AlwaysCurrentPolicyGuard(policy),
+        clock=FixedClock(),
+    )
+
+    async def invoke() -> speech_commissioning.OpenAISpeechActivationProviderResponse:
+        await _mutate_speech_authority(
+            migrated_sqlcipher_engine.engine,
+            lambda record: record | {"state": "tampered-by-test"},
+        )
+        return speech_commissioning.OpenAISpeechActivationProviderResponse(
+            provider_request_id="req_tts_tampered",
+            response_body=b"\x01\x00" * 12,
+            reported_usage_units=None,
+        )
+
+    with pytest.raises(PermissionError):
+        await _run_tts_probe(gateway, policy, invoke)
+
+    rows = await _speech_activation_rows(migrated_sqlcipher_engine.engine)
+    authority_rows = [row for row in rows if ".authority." in row[0]]
+    usage_rows = [row for row in rows if ".usage." in row[0]]
+    assert len(authority_rows) == 1
+    assert authority_rows[0][1]["state"] == "tampered-by-test"
+    assert usage_rows == []
+
+
+@pytest.mark.asyncio
+async def test_sql_openai_speech_activation_gateway_fences_failure_from_concurrent_settlement(
+    migrated_sqlcipher_engine: EngineFixture,
+) -> None:
+    policy = _openai_speech_policy()
+    gateway = speech_commissioning.SqlOpenAISpeechActivationCommissioningGateway(
+        AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine),
+        policy_guard=_AlwaysCurrentPolicyGuard(policy),
+        clock=FixedClock(),
+    )
+
+    async def invoke() -> speech_commissioning.OpenAISpeechActivationProviderResponse:
+        await _mutate_speech_authority(
+            migrated_sqlcipher_engine.engine,
+            lambda record: record | {"settled_at": utc_storage(NOW), "state": "failed_uncertain"},
+        )
+        raise RuntimeError("provider failed")
+
+    with pytest.raises(RuntimeError) as caught:
+        await _run_tts_probe(gateway, policy, invoke)
+
+    assert any("settlement failed" in note for note in getattr(caught.value, "__notes__", ()))
+    rows = await _speech_activation_rows(migrated_sqlcipher_engine.engine)
+    authority_rows = [row for row in rows if ".authority." in row[0]]
+    usage_rows = [row for row in rows if ".usage." in row[0]]
+    assert len(authority_rows) == 1
+    assert authority_rows[0][1]["state"] == "failed_uncertain"
+    assert usage_rows == []
+
+
+def _openai_speech_policy() -> speech_commissioning.OpenAISpeechActivationPolicySnapshot:
+    return speech_commissioning.OpenAISpeechActivationPolicySnapshot(
+        provider="openai",
+        endpoint="https://api.openai.com/v1",
+        region="global",
+        review_version=7,
+        project_id_commitment_sha256="a" * 64,
+        provider_review_canonical_sha256="b" * 64,
+        provider_review_source_sha256="c" * 64,
+        provider_review_expires_at=NOW + timedelta(days=1),
+        hard_limit_settings_commitment_sha256="d" * 64,
+        hard_limit_dashboard_evidence_sha256="e" * 64,
+        hard_limit_threshold_micros_usd=100_000_000,
+        hard_limit_currency="USD",
+        hard_limit_interval="provider_month",
+        hard_limit_enforcement_status="enforcing",
+        runtime_credential_kind="project_service_account",
+        runtime_admin_key_present=False,
+        stt_model="gpt-transcribe",
+        tts_model="tts-1",
+    )
+
+
+async def _run_tts_probe(
+    gateway: speech_commissioning.SqlOpenAISpeechActivationCommissioningGateway,
+    policy: speech_commissioning.OpenAISpeechActivationPolicySnapshot,
+    invoke: Callable[[], Awaitable[speech_commissioning.OpenAISpeechActivationProviderResponse]],
+) -> speech_commissioning.OpenAIProviderProbeCapture:
+    return await gateway.run_probe(
+        policy=policy,
+        purpose="cloud_tts",
+        model="tts-1",
+        request_capture=b"governed request",
+        input_bytes=len(b"governed request"),
+        input_units=23,
+        usage_ceiling_units=23,
+        invoke=invoke,
+    )
+
+
+async def _speech_activation_rows(
+    engine: Engine,
+) -> list[tuple[str, dict[str, Any], int]]:
+    async with AsyncUnitOfWorkFactory(engine)() as uow:
+        rows = await uow.run_sync(
+            lambda tx: [
+                (str(row[0]), cast(dict[str, Any], json.loads(str(row[1]))), int(row[2]))
+                for row in tx.exec_driver_sql(
+                    "SELECT key,value_json,version FROM runtime_settings "
+                    "WHERE key LIKE 'provider.openai.speech_activation.%' ORDER BY key"
+                ).fetchall()
+            ]
+        )
+        await uow.rollback()
+    return rows
+
+
+async def _mutate_speech_authority(
+    engine: Engine,
+    mutator: Callable[[dict[str, Any]], dict[str, Any]],
+) -> None:
+    async with AsyncUnitOfWorkFactory(engine)() as uow:
+        await uow.run_sync(lambda tx: _mutate_speech_authority_sync(tx, mutator))
+        await uow.commit()
+
+
+def _mutate_speech_authority_sync(
+    transaction: Any,
+    mutator: Callable[[dict[str, Any]], dict[str, Any]],
+) -> None:
+    row = transaction.exec_driver_sql(
+        "SELECT key,value_json FROM runtime_settings "
+        "WHERE key LIKE 'provider.openai.speech_activation.authority.%'"
+    ).fetchone()
+    if row is None:
+        raise AssertionError("missing authority row")
+    key = str(row[0])
+    current = cast(dict[str, Any], json.loads(str(row[1])))
+    updated = mutator(current)
+    changed = transaction.exec_driver_sql(
+        "UPDATE runtime_settings SET value_json=?,version=version+1,updated_at=? WHERE key=?",
+        (canonical_mapping_bytes(updated).decode("utf-8"), utc_storage(NOW), key),
+    )
+    if changed.rowcount != 1:
+        raise AssertionError("authority mutation failed")
+
+
 class _AlwaysCurrentPolicyGuard:
-    def __init__(self, policy: object) -> None:
+    def __init__(self, policy: speech_commissioning.OpenAISpeechActivationPolicySnapshot) -> None:
         self._policy = policy
 
-    async def require_current(self) -> object:
+    async def require_current(
+        self,
+    ) -> speech_commissioning.OpenAISpeechActivationPolicySnapshot:
         return self._policy

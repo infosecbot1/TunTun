@@ -47,6 +47,8 @@ _MAX_TTS_PCM_MILLIS = 90_000
 _TTS_SAMPLE_RATE_HZ = 24_000
 _FIXED_PROBE_TRANSCRIPT = "tuntun activation probe"
 _COMMISSIONING_AUTHORITY_TTL_SECONDS = 300
+_SETTLEMENT_TIMEOUT_SECONDS = 5.0
+_SETTLEMENT_FAILURE_NOTE = "openai speech activation governance settlement failed"
 
 
 class Clock(Protocol):
@@ -481,6 +483,7 @@ class SqlOpenAISpeechActivationCommissioningGateway:
             expires_at=expires_at,
             state="authorized",
         )
+        authorized_value_json = _canonical_json_text(authority_record)
         await self._insert_runtime_setting(authority_key, authority_record, issued_at)
         try:
             provider_response = _require_provider_response(await invoke())
@@ -515,6 +518,7 @@ class SqlOpenAISpeechActivationCommissioningGateway:
             await self._persist_success(
                 authority_key=authority_key,
                 authority_record=authority_record,
+                authorized_value_json=authorized_value_json,
                 receipt=receipt,
                 finished_at=finished_at,
             )
@@ -524,10 +528,21 @@ class SqlOpenAISpeechActivationCommissioningGateway:
                 response_body=provider_response.response_body,
                 governance_receipt=receipt,
             )
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as error:
+            await self._settle_cancelled_authority(
+                authority_key=authority_key,
+                authority_record=authority_record,
+                authorized_value_json=authorized_value_json,
+                cancellation=error,
+            )
             raise
-        except Exception:
-            await self._try_mark_failed(authority_key, authority_record)
+        except Exception as error:
+            await self._settle_failed_authority(
+                authority_key=authority_key,
+                authority_record=authority_record,
+                authorized_value_json=authorized_value_json,
+                primary_error=error,
+            )
             raise
 
     async def _require_matching_current(
@@ -565,6 +580,7 @@ class SqlOpenAISpeechActivationCommissioningGateway:
         *,
         authority_key: str,
         authority_record: dict[str, object],
+        authorized_value_json: str,
         receipt: OpenAISpeechActivationGovernanceReceipt,
         finished_at: datetime,
     ) -> None:
@@ -583,55 +599,103 @@ class SqlOpenAISpeechActivationCommissioningGateway:
         def persist(transaction: UnitOfWorkProtocol) -> None:
             updated = transaction.exec_driver_sql(
                 "UPDATE runtime_settings SET value_json=?,version=version+1,updated_at=? "
-                "WHERE key=?",
+                "WHERE key=? AND version=1 AND value_json=?",
                 (
-                    canonical_mapping_bytes(used_authority).decode("utf-8"),
+                    _canonical_json_text(used_authority),
                     _utc_storage(finished_at),
                     authority_key,
+                    authorized_value_json,
                 ),
             )
+            if updated.rowcount != 1:
+                raise PermissionError(_ERROR)
             inserted = transaction.exec_driver_sql(
                 "INSERT INTO runtime_settings(key,value_json,version,updated_at) "
                 "VALUES(?,?,1,?)",
                 (
                     usage_key,
-                    canonical_mapping_bytes(usage_record).decode("utf-8"),
+                    _canonical_json_text(usage_record),
                     _utc_storage(finished_at),
                 ),
             )
-            if updated.rowcount != 1 or inserted.rowcount != 1:
+            if inserted.rowcount != 1:
                 raise PermissionError(_ERROR)
 
         async with self._uow_factory() as uow:
             await uow.run_sync(persist)
             await uow.commit()
 
-    async def _try_mark_failed(
+    async def _settle_cancelled_authority(
         self,
+        *,
         authority_key: str,
         authority_record: dict[str, object],
+        authorized_value_json: str,
+        cancellation: asyncio.CancelledError,
     ) -> None:
-        failed_at = _trusted_now(self._clock.now())
-        failed_authority = dict(authority_record)
-        failed_authority.update({"state": "failed", "failed_at": failed_at})
+        cleanup = asyncio.create_task(
+            self._settle_authority_terminal(
+                authority_key=authority_key,
+                authority_record=authority_record,
+                authorized_value_json=authorized_value_json,
+                state="cancelled_uncertain",
+            )
+        )
+        try:
+            await asyncio.wait_for(
+                asyncio.shield(cleanup),
+                timeout=_SETTLEMENT_TIMEOUT_SECONDS,
+            )
+        except Exception as error:
+            cancellation.add_note(f"{_SETTLEMENT_FAILURE_NOTE}: {type(error).__name__}")
+
+    async def _settle_failed_authority(
+        self,
+        *,
+        authority_key: str,
+        authority_record: dict[str, object],
+        authorized_value_json: str,
+        primary_error: Exception,
+    ) -> None:
+        try:
+            await self._settle_authority_terminal(
+                authority_key=authority_key,
+                authority_record=authority_record,
+                authorized_value_json=authorized_value_json,
+                state="failed_uncertain",
+            )
+        except Exception as error:
+            primary_error.add_note(f"{_SETTLEMENT_FAILURE_NOTE}: {type(error).__name__}")
+
+    async def _settle_authority_terminal(
+        self,
+        *,
+        authority_key: str,
+        authority_record: dict[str, object],
+        authorized_value_json: str,
+        state: Literal["cancelled_uncertain", "failed_uncertain"],
+    ) -> None:
+        settled_at = _trusted_now(self._clock.now())
+        terminal_authority = dict(authority_record)
+        terminal_authority.update({"settled_at": settled_at, "state": state})
 
         def update(transaction: UnitOfWorkProtocol) -> None:
-            transaction.exec_driver_sql(
+            changed = transaction.exec_driver_sql(
                 "UPDATE runtime_settings SET value_json=?,version=version+1,updated_at=? "
-                "WHERE key=?",
+                "WHERE key=? AND version=1 AND value_json=?",
                 (
-                    canonical_mapping_bytes(failed_authority).decode("utf-8"),
-                    _utc_storage(failed_at),
+                    _canonical_json_text(terminal_authority),
+                    _utc_storage(settled_at),
                     authority_key,
+                    authorized_value_json,
                 ),
             )
+            if changed.rowcount != 1:
+                raise PermissionError(_ERROR)
 
-        try:
-            async with self._uow_factory() as uow:
-                await uow.run_sync(update)
-                await uow.commit()
-        except Exception:
-            return
+        async with self._uow_factory() as uow:
+            await uow.run_sync(update)
+            await uow.commit()
 
 
 class OpenAISpeechActivationCommissioner:
@@ -1006,6 +1070,10 @@ def _hex_sha256(value: object) -> bool:
 
 def _sha256_b64(value: bytes) -> str:
     return base64.b64encode(hashlib.sha256(value).digest()).decode("ascii")
+
+
+def _canonical_json_text(value: dict[str, object]) -> str:
+    return canonical_mapping_bytes(value).decode("utf-8")
 
 
 def _require_sha256_b64(value: object, *, label: str) -> str:
