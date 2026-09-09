@@ -9,6 +9,7 @@ from tuntun_core.services.reachy.operator import (
     ReachyOperatorReader,
     ReachyOperatorStateUnavailable,
 )
+from tuntun_core.services.reachy.stop_loop import ReachyStopLoop, ReachyStopLoopError
 
 __all__ = [
     "MAX_OPERATOR_JSON_CONTAINERS",
@@ -18,4 +19,6 @@ __all__ = [
     "OPERATOR_STATE_PATH",
     "ReachyOperatorReader",
     "ReachyOperatorStateUnavailable",
+    "ReachyStopLoop",
+    "ReachyStopLoopError",
 ]

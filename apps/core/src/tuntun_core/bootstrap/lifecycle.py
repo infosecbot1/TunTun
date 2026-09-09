@@ -682,6 +682,7 @@ class ProductionReachyLifecycle:
         budget_lifecycle: BudgetReconciliationSupervisor,
         process_lease: CoreProcessLease,
         session_ready_timeout: float,
+        stop_loop: Any | None = None,
     ) -> None:
         self._wss_server = wss_server
         self._current_session = current_session
@@ -689,6 +690,11 @@ class ProductionReachyLifecycle:
         self._budget_lifecycle = budget_lifecycle
         self._process_lease = process_lease
         self._session_ready_timeout = _bounded_session_ready_timeout(session_ready_timeout)
+        self._stop_loop = stop_loop
+        self._stop_loop_task: asyncio.Task[Any] | None = None
+        self._stop_loop_failure: BaseException | None = None
+        self._stop_loop_failure_cleanup_complete = False
+        self._stop_loop_shutdown_task: asyncio.Task[Any] | None = None
         self._start_task: asyncio.Task[Any] | None = None
         self._started = False
         self._state_lock = asyncio.Lock()
@@ -715,6 +721,7 @@ class ProductionReachyLifecycle:
             await self._open_publication_generation()
             await self._wss_server.start()
             await self._current_session.wait_authenticated(self._session_ready_timeout)
+            await self._start_stop_loop()
             await self._budget_lifecycle.start()
             async with self._state_lock:
                 self._started = True
@@ -738,20 +745,54 @@ class ProductionReachyLifecycle:
                     self._start_task = None
 
     async def stop(self) -> None:
+        await self._stop(surface_stop_loop_failure=True)
+
+    async def _stop(self, *, surface_stop_loop_failure: bool) -> None:
         async with self._state_lock:
             if self._stopping:
                 raise RuntimeError("reachy_production_lifecycle_stop_in_progress")
+            if (
+                surface_stop_loop_failure
+                and self._stop_loop_failure is not None
+                and not self._started
+                and (
+                    not self._cleanup_pending
+                    or self._stop_loop_failure_cleanup_complete
+                )
+            ):
+                failure = self._stop_loop_failure
+                self._stop_loop_failure = None
+                self._stop_loop_failure_cleanup_complete = False
+                self._cleanup_pending = False
+                raise failure
             self._stopping = True
         async with self._stop_lock:
             try:
                 caller_task = asyncio.current_task()
                 if self._start_task is caller_task:
                     raise RuntimeError("reachy_production_lifecycle_stop_from_start_task")
-                primary, cleanup_cancelled = await self._stop_cleanup_uninterrupted(caller_task)
-                if primary is None:
+                primary, cleanup_cancelled, cleanup_completed = (
+                    await self._stop_cleanup_uninterrupted(
+                        caller_task,
+                        surface_stop_loop_failure=surface_stop_loop_failure,
+                    )
+                )
+                stop_loop_failure_reported = (
+                    surface_stop_loop_failure
+                    and primary is not None
+                    and primary is self._stop_loop_failure
+                )
+                if cleanup_completed:
                     async with self._state_lock:
                         self._started = False
-                        self._cleanup_pending = False
+                        self._cleanup_pending = (
+                            not surface_stop_loop_failure
+                            and self._stop_loop_failure is not None
+                        )
+                        self._stop_loop_failure_cleanup_complete = self._cleanup_pending
+                        if stop_loop_failure_reported:
+                            self._stop_loop_failure = None
+                            self._stop_loop_failure_cleanup_complete = False
                 else:
                     async with self._state_lock:
                         self._cleanup_pending = True
@@ -780,6 +821,112 @@ class ProductionReachyLifecycle:
             await begin_shutdown_drain()
             return
         self._current_session.withdraw_readiness()
+
+    async def _start_stop_loop(self) -> None:
+        if self._stop_loop is None:
+            return
+        if self._stop_loop_task is not None and not self._stop_loop_task.done():
+            raise RuntimeError("reachy_stop_loop_already_started")
+        run = getattr(self._stop_loop, "run", None)
+        if not callable(run):
+            raise TypeError("reachy stop loop required")
+        task = self._budget_lifecycle.startup_recovery._spawn_owned(
+            run,
+            "reachy-stop-input-loop",
+        )
+        self._stop_loop_task = task
+        task.add_done_callback(self._observe_stop_loop_done)
+        await asyncio.sleep(0)
+        if not task.done():
+            return
+        try:
+            task.result()
+        except asyncio.CancelledError as error:
+            raise RuntimeError("reachy_stop_loop_unavailable") from error
+        except BaseException:
+            raise
+        raise RuntimeError("reachy_stop_loop_exited")
+
+    def _observe_stop_loop_done(self, task: asyncio.Task[Any]) -> None:
+        if self._stop_loop_task is not task:
+            with suppress(BaseException):
+                task.result()
+            return
+        failure: BaseException
+        try:
+            task.result()
+        except asyncio.CancelledError as error:
+            if self._stopping:
+                return
+            failure = _normalized_unexpected_stop_loop_cancellation(error)
+        except BaseException as error:
+            if self._stopping:
+                return
+            failure = error
+        else:
+            if self._stopping:
+                return
+            failure = RuntimeError("reachy_stop_loop_exited")
+        self._remember_stop_loop_failure(failure)
+        self._withdraw_readiness_after_stop_loop_failure(failure)
+        self._schedule_stop_loop_failure_cleanup(failure)
+
+    def _remember_stop_loop_failure(self, failure: BaseException) -> None:
+        if self._stop_loop_failure is None:
+            self._stop_loop_failure = failure
+            self._stop_loop_failure_cleanup_complete = False
+
+    def _withdraw_readiness_after_stop_loop_failure(self, failure: BaseException) -> None:
+        withdraw_readiness = getattr(self._current_session, "withdraw_readiness", None)
+        if not callable(withdraw_readiness):
+            return
+        try:
+            withdraw_readiness()
+        except BaseException as error:
+            failure.add_note(f"reachy_stop_loop_readiness_withdrawal:{type(error).__name__}")
+
+    def _schedule_stop_loop_failure_cleanup(self, failure: BaseException) -> None:
+        shutdown_task = self._stop_loop_shutdown_task
+        if shutdown_task is not None and not shutdown_task.done():
+            return
+        try:
+            cleanup = self._budget_lifecycle.startup_recovery._spawn_owned(
+                lambda: self._stop(surface_stop_loop_failure=False),
+                "reachy-stop-loop-failure-cleanup",
+            )
+        except BaseException as error:
+            failure.add_note(f"reachy_stop_loop_cleanup_spawn:{type(error).__name__}")
+            return
+        self._stop_loop_shutdown_task = cleanup
+        cleanup.add_done_callback(self._observe_stop_loop_failure_cleanup_done)
+
+    def _observe_stop_loop_failure_cleanup_done(self, task: asyncio.Task[Any]) -> None:
+        if self._stop_loop_shutdown_task is task:
+            self._stop_loop_shutdown_task = None
+        try:
+            task.result()
+        except BaseException as error:
+            failure = self._stop_loop_failure
+            if failure is not None and error is not failure:
+                failure.add_note(f"reachy_stop_loop_cleanup:{type(error).__name__}")
+
+    async def _cancel_stop_loop(self) -> None:
+        task = self._stop_loop_task
+        if task is None:
+            return
+        if not task.done():
+            task.cancel()
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if not task.cancelled() and self._stop_loop_failure is None:
+                raise
+        except BaseException:
+            if self._stop_loop_failure is None:
+                raise
+        finally:
+            if self._stop_loop_task is task:
+                self._stop_loop_task = None
 
     async def _cancel_and_observe_start(
         self,
@@ -824,6 +971,7 @@ class ProductionReachyLifecycle:
             self._disconnect_safety.close_media_stop_playback_motion_and_forget_turn,
         )
         primary = await _record_async_cleanup_error(primary, self._wss_server.close)
+        primary = await _record_async_cleanup_error(primary, self._cancel_stop_loop)
         if primary is not None:
             return primary
         primary = await _record_async_cleanup_error(
@@ -855,30 +1003,56 @@ class ProductionReachyLifecycle:
     async def _stop_cleanup(
         self,
         caller_task: asyncio.Task[Any] | None,
-    ) -> BaseException | None:
+        *,
+        surface_stop_loop_failure: bool,
+    ) -> tuple[BaseException | None, bool]:
+        stop_loop_failure = (
+            self._stop_loop_failure if surface_stop_loop_failure else None
+        )
         primary = await self._cancel_and_observe_start(caller_task)
-        primary = await _record_async_cleanup_error(primary, self._begin_shutdown_drain)
-        primary = await _record_async_cleanup_error(
-            primary,
+        if primary is None and stop_loop_failure is not None:
+            primary = stop_loop_failure
+        pre_authority_failed = False
+        for operation in (
+            self._begin_shutdown_drain,
             self._disconnect_safety.close_media_stop_playback_motion_and_forget_turn,
-        )
-        primary = await _record_async_cleanup_error(primary, self._wss_server.close)
-        if primary is not None:
-            return primary
-        primary = await _record_async_cleanup_error(
-            primary, self._current_session.withdraw_authority
-        )
-        primary = await _record_async_cleanup_error(primary, self._budget_lifecycle.stop)
-        return primary
+            self._wss_server.close,
+            self._cancel_stop_loop,
+        ):
+            cleanup_error = await _capture_async_cleanup_error(operation)
+            if cleanup_error is not None:
+                if primary is None:
+                    primary = cleanup_error
+                pre_authority_failed = True
+        if pre_authority_failed or (
+            primary is not None and primary is not stop_loop_failure
+        ):
+            return primary, False
+        cleanup_completed = True
+        for operation in (
+            self._current_session.withdraw_authority,
+            self._budget_lifecycle.stop,
+        ):
+            cleanup_error = await _capture_async_cleanup_error(operation)
+            if cleanup_error is not None:
+                if primary is None:
+                    primary = cleanup_error
+                cleanup_completed = False
+        return primary, cleanup_completed
 
     async def _stop_cleanup_uninterrupted(
         self,
         caller_task: asyncio.Task[Any] | None,
-    ) -> tuple[BaseException | None, bool]:
+        *,
+        surface_stop_loop_failure: bool,
+    ) -> tuple[BaseException | None, bool, bool]:
         cleanup = cast(
-            asyncio.Task[BaseException | None],
+            asyncio.Task[tuple[BaseException | None, bool]],
             self._budget_lifecycle.startup_recovery._spawn_owned(
-                lambda: self._stop_cleanup(caller_task),
+                lambda: self._stop_cleanup(
+                    caller_task,
+                    surface_stop_loop_failure=surface_stop_loop_failure,
+                ),
                 "reachy-production-stop-cleanup",
             ),
         )
@@ -889,10 +1063,11 @@ class ProductionReachyLifecycle:
             except asyncio.CancelledError:
                 cancelled = True
         try:
-            primary = cleanup.result()
+            primary, cleanup_completed = cleanup.result()
         except BaseException as error:
             primary = error
-        return primary, cancelled
+            cleanup_completed = False
+        return primary, cancelled, cleanup_completed
 
 
 async def _record_async_cleanup_error(
@@ -908,6 +1083,18 @@ async def _record_async_cleanup_error(
         if primary is None:
             return error
     return primary
+
+
+async def _capture_async_cleanup_error(
+    operation: Callable[[], Coroutine[Any, Any, Any]],
+) -> BaseException | None:
+    try:
+        await operation()
+    except asyncio.CancelledError:
+        return asyncio.CancelledError()
+    except BaseException as error:
+        return error
+    return None
 
 
 def _raise_start_failure_with_cleanup_error(
@@ -950,6 +1137,14 @@ def _bounded_session_ready_timeout(value: float) -> float:
     if not math.isfinite(timeout) or timeout <= 0 or timeout > 30:
         raise ValueError("reachy_session_ready_timeout_invalid")
     return timeout
+
+
+def _normalized_unexpected_stop_loop_cancellation(
+    error: asyncio.CancelledError,
+) -> RuntimeError:
+    normalized = RuntimeError("reachy_stop_loop_unavailable")
+    normalized.add_note(f"reachy_stop_loop_failure:{type(error).__name__}")
+    return normalized
 
 
 class _IdentityStopEventPort(Protocol):

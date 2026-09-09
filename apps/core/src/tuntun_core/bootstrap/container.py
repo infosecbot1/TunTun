@@ -49,6 +49,7 @@ from tuntun_core.adapters.reachy.gateway import ReachyGateway
 from tuntun_core.adapters.reachy.sequence_store import PersistentSequenceStore
 from tuntun_core.adapters.reachy.session import CoreReachySession, ReachyTransportSupervisorState
 from tuntun_core.adapters.reachy.signed_event_ingress import ProductionReachySignedEventIngress
+from tuntun_core.adapters.reachy.stop_input import ReachySignedStopInputPort
 from tuntun_core.adapters.reachy.wss_server import (
     DeviceRegistry as ReachyDeviceRegistry,
 )
@@ -293,6 +294,7 @@ from tuntun_core.services.providers.route_authorization import (
 from tuntun_core.services.providers.router import ProviderRouter
 from tuntun_core.services.providers.search_capability_probe import SearchCapabilityProbeRecord
 from tuntun_core.services.providers.search_output_validator import SearchOutputValidator
+from tuntun_core.services.reachy.stop_loop import ReachyStopLoop
 from tuntun_core.services.resilience import (
     CircuitBreaker,
     ProductionResilienceRuntime,
@@ -1889,6 +1891,8 @@ class ProductionContainer:
         "current_reachy_session",
         "authenticated_reachy_control",
         "reachy_gateway",
+        "reachy_stop_input",
+        "reachy_stop_loop",
         "reachy_wss_server",
         "reachy_transport_lifecycle",
         "task1_identity",
@@ -1920,6 +1924,8 @@ class ProductionContainer:
         current_reachy_session: CurrentReachySessionChannel | None = None,
         authenticated_reachy_control: AuthenticatedControlClient | None = None,
         reachy_gateway: ReachyGateway | None = None,
+        reachy_stop_input: ReachySignedStopInputPort | None = None,
+        reachy_stop_loop: ReachyStopLoop | None = None,
         reachy_wss_server: ReachyWssServer | None = None,
         reachy_transport_lifecycle: ProductionReachyLifecycle | None = None,
         task1_identity: Task1IdentityContainer | None = None,
@@ -1949,6 +1955,8 @@ class ProductionContainer:
         self.current_reachy_session = current_reachy_session
         self.authenticated_reachy_control = authenticated_reachy_control
         self.reachy_gateway = reachy_gateway
+        self.reachy_stop_input = reachy_stop_input
+        self.reachy_stop_loop = reachy_stop_loop
         self.reachy_wss_server = reachy_wss_server
         self.reachy_transport_lifecycle = reachy_transport_lifecycle
         self.task1_identity = task1_identity
@@ -1982,6 +1990,8 @@ class ProductionContainer:
             current_reachy_session,
             authenticated_reachy_control,
             reachy_gateway,
+            reachy_stop_input,
+            reachy_stop_loop,
             reachy_wss_server,
             reachy_transport_lifecycle,
         )
@@ -2166,6 +2176,8 @@ class ProductionContainer:
                 privacy_route_receipt_repository=privacy_route_receipts,
             )
             turn_coordinator: TurnCoordinator | None = None
+            reachy_stop_input: ReachySignedStopInputPort | None = None
+            reachy_stop_loop: ReachyStopLoop | None = None
             if owns_reachy_transport:
 
                 def active_turn_id() -> UUID | None:
@@ -2267,8 +2279,15 @@ class ProductionContainer:
                     or reachy_transport_supervisor is None
                     or current_reachy_session is None
                     or disconnect_safety is None
+                    or reachy_gateway is None
                 ):
                     raise TypeError("production reachy transport composition incomplete")
+                reachy_stop_input = ReachySignedStopInputPort()
+                reachy_stop_loop = ReachyStopLoop(
+                    stop_input=reachy_stop_input,
+                    coordinator=turn_coordinator,
+                    reachy=reachy_gateway,
+                )
                 reachy_wss_server = ReachyWssServer(
                     cast(ReachyEndpoint, reachy_endpoint),
                     tls_context=reachy_tls_context,
@@ -2277,7 +2296,8 @@ class ProductionContainer:
                     state=cast(ReachyDuplexState, reachy_duplex_state),
                     handler=cast(ReachyHandler, reachy_handler),
                     event_ingress=ProductionReachySignedEventIngress(
-                        PersistentSequenceStore(sqlcipher_uow_factory)
+                        PersistentSequenceStore(sqlcipher_uow_factory),
+                        stop_input=reachy_stop_input,
                     ),
                     sessions=current_reachy_session,
                     readiness=reachy_transport_supervisor,
@@ -2294,6 +2314,7 @@ class ProductionContainer:
                     budget_lifecycle=lifecycle,
                     process_lease=lease,
                     session_ready_timeout=reachy_session_ready_timeout,
+                    stop_loop=reachy_stop_loop,
                 )
             else:
                 reachy_wss_server = None
@@ -2339,6 +2360,8 @@ class ProductionContainer:
                 current_reachy_session=current_reachy_session,
                 authenticated_reachy_control=authenticated_reachy_control,
                 reachy_gateway=reachy_gateway,
+                reachy_stop_input=reachy_stop_input,
+                reachy_stop_loop=reachy_stop_loop,
                 reachy_wss_server=reachy_wss_server,
                 reachy_transport_lifecycle=reachy_transport_lifecycle,
                 task1_identity=task1_identity,

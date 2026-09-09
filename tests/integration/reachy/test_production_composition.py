@@ -80,6 +80,26 @@ async def _await_production_start_event(
             await asyncio.gather(event_wait, return_exceptions=True)
 
 
+async def _await_event_marker(events: list[str], marker: str) -> None:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 1.0
+    while loop.time() < deadline:
+        if marker in events:
+            return
+        await asyncio.sleep(0)
+    pytest.fail(f"{marker} did not occur; events={events!r}")
+
+
+async def _await_lifecycle_not_stopping(lifecycle: object) -> None:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 1.0
+    while loop.time() < deadline:
+        if lifecycle._stopping is False:
+            return
+        await asyncio.sleep(0)
+    pytest.fail("lifecycle remained in stop-in-progress state")
+
+
 class _TimerActionProviderRegistry:
     def __init__(self) -> None:
         self.providers: list[object] = []
@@ -597,6 +617,50 @@ class _BlockingLifecycleWss(_LifecycleWss):
             raise self.close_error
 
 
+class _LifecycleStopLoop:
+    def __init__(self, events: list[str]) -> None:
+        self.events = events
+        self.started = asyncio.Event()
+
+    async def run(self) -> None:
+        self.events.append("stop_loop.run")
+        self.started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self.events.append("stop_loop.cancelled")
+            raise
+
+
+class _FailingLifecycleStopLoop:
+    def __init__(self, events: list[str], failure: BaseException) -> None:
+        self.events = events
+        self.failure = failure
+        self.started = asyncio.Event()
+        self.release_failure = asyncio.Event()
+
+    async def run(self) -> None:
+        self.events.append("stop_loop.run")
+        self.started.set()
+        await self.release_failure.wait()
+        self.events.append("stop_loop.fail")
+        raise self.failure
+
+
+class _CancellingLifecycleStopLoop:
+    def __init__(self, events: list[str]) -> None:
+        self.events = events
+        self.started = asyncio.Event()
+        self.release_cancellation = asyncio.Event()
+
+    async def run(self) -> None:
+        self.events.append("stop_loop.run")
+        self.started.set()
+        await self.release_cancellation.wait()
+        self.events.append("stop_loop.cancel")
+        raise asyncio.CancelledError("private-stop-loop-cancel")
+
+
 def test_wss_uses_the_session_owned_transport_supervisor_definition() -> None:
     from tuntun_core.adapters.reachy import session as session_module
     from tuntun_core.adapters.reachy import wss_server
@@ -818,6 +882,8 @@ def test_production_container_builds_one_shared_core_transport_composition(
     from tuntun_core.adapters.reachy.signed_event_ingress import (
         ProductionReachySignedEventIngress,
     )
+    from tuntun_core.adapters.reachy.stop_input import ReachySignedStopInputPort
+    from tuntun_core.services.reachy.stop_loop import ReachyStopLoop
 
     production = _build_production_container(
         tmp_path,
@@ -844,8 +910,14 @@ def test_production_container_builds_one_shared_core_transport_composition(
         assert production.reachy_gateway._control is production.authenticated_reachy_control
         assert production.startup_turn_recovery._reachy is production.reachy_gateway
         assert production.turn_coordinator._reachy is production.reachy_gateway
+        assert type(production.reachy_stop_input) is ReachySignedStopInputPort
+        assert type(production.reachy_stop_loop) is ReachyStopLoop
+        assert production.reachy_stop_loop._coordinator is production.turn_coordinator
+        assert production.reachy_stop_loop._reachy is production.reachy_gateway
+        assert production.reachy_transport_lifecycle._stop_loop is production.reachy_stop_loop
         event_ingress = production.reachy_wss_server._event_ingress
         assert type(event_ingress) is ProductionReachySignedEventIngress
+        assert event_ingress._stop_input is production.reachy_stop_input
 
         session = production.reachy_wss_server._session_factory(
             socket=_Socket(),
@@ -868,6 +940,103 @@ def test_production_container_builds_one_shared_core_transport_composition(
         assert session._event_ingress is event_ingress
     finally:
         production.core_process_lease.release_after_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_production_reachy_lifecycle_owns_stop_loop_until_authority_withdrawal() -> None:
+    from tuntun_core.bootstrap.lifecycle import ProductionReachyLifecycle
+
+    events: list[str] = []
+    lease = _LifecycleProcessLease(events)
+    stop_loop = _LifecycleStopLoop(events)
+    lifecycle = ProductionReachyLifecycle(
+        wss_server=_LifecycleWss(events),
+        current_session=_LifecycleCurrentSession(events),
+        disconnect_safety=_LifecycleSafety(events),
+        budget_lifecycle=_LifecycleBudget(events, lease),
+        process_lease=lease,
+        session_ready_timeout=0.05,
+        stop_loop=stop_loop,
+    )
+
+    await lifecycle.start()
+    await asyncio.wait_for(stop_loop.started.wait(), timeout=1)
+    await lifecycle.stop()
+
+    assert events.index("stop_loop.run") < events.index("budget.start")
+    assert events.index("stop_loop.cancelled") < events.index("current.withdraw_authority")
+    assert events.index("stop_loop.cancelled") < events.index("lease.release")
+
+
+@pytest.mark.asyncio
+async def test_production_reachy_lifecycle_fails_closed_when_stop_loop_dies_after_start() -> (
+    None
+):
+    from tuntun_core.bootstrap.lifecycle import ProductionReachyLifecycle
+
+    events: list[str] = []
+    lease = _LifecycleProcessLease(events)
+    failure = RuntimeError("synthetic_stop_loop_failed")
+    stop_loop = _FailingLifecycleStopLoop(events, failure)
+    lifecycle = ProductionReachyLifecycle(
+        wss_server=_LifecycleWss(events),
+        current_session=_LifecycleCurrentSession(events),
+        disconnect_safety=_LifecycleSafety(events),
+        budget_lifecycle=_LifecycleBudget(events, lease),
+        process_lease=lease,
+        session_ready_timeout=0.05,
+        stop_loop=stop_loop,
+    )
+
+    await lifecycle.start()
+    await asyncio.wait_for(stop_loop.started.wait(), timeout=1)
+    stop_loop.release_failure.set()
+
+    await _await_event_marker(events, "current.withdraw_readiness")
+    await _await_event_marker(events, "lease.release")
+    await _await_lifecycle_not_stopping(lifecycle)
+
+    assert events.index("current.withdraw_readiness") < events.index("safety.close")
+    assert events.index("safety.close") < events.index("current.withdraw_authority")
+    assert events.index("wss.close") < events.index("current.withdraw_authority")
+    assert events[-2:] == ["budget.stop", "lease.release"]
+    with pytest.raises(RuntimeError, match="synthetic_stop_loop_failed") as raised:
+        await lifecycle.stop()
+    assert raised.value is failure
+
+
+@pytest.mark.asyncio
+async def test_production_reachy_lifecycle_normalizes_unexpected_stop_loop_cancellation() -> (
+    None
+):
+    from tuntun_core.bootstrap.lifecycle import ProductionReachyLifecycle
+
+    events: list[str] = []
+    lease = _LifecycleProcessLease(events)
+    stop_loop = _CancellingLifecycleStopLoop(events)
+    lifecycle = ProductionReachyLifecycle(
+        wss_server=_LifecycleWss(events),
+        current_session=_LifecycleCurrentSession(events),
+        disconnect_safety=_LifecycleSafety(events),
+        budget_lifecycle=_LifecycleBudget(events, lease),
+        process_lease=lease,
+        session_ready_timeout=0.05,
+        stop_loop=stop_loop,
+    )
+
+    await lifecycle.start()
+    await asyncio.wait_for(stop_loop.started.wait(), timeout=1)
+    stop_loop.release_cancellation.set()
+
+    await _await_event_marker(events, "current.withdraw_readiness")
+    await _await_event_marker(events, "lease.release")
+    await _await_lifecycle_not_stopping(lifecycle)
+
+    with pytest.raises(RuntimeError, match="reachy_stop_loop_unavailable") as raised:
+        await lifecycle.stop()
+    assert type(raised.value) is RuntimeError
+    assert "private-stop-loop-cancel" not in str(raised.value)
+    assert "private-stop-loop-cancel" not in repr(getattr(raised.value, "__notes__", ()))
 
 
 @pytest.mark.asyncio

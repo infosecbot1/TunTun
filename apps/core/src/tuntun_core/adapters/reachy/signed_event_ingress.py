@@ -10,19 +10,29 @@ from tuntun_contracts.events import (
     EventEnvelope,
     GuestDisclosurePresentedPayload,
     SignedEventEnvelope,
+    StopRequestedPayload,
 )
 from tuntun_contracts.reachy_control import verify_envelope
 from tuntun_contracts.reachy_wire import MAX_CONTROL_PAYLOAD_BYTES
 from tuntun_core.adapters.reachy.sequence_store import PersistentSequenceStore
+from tuntun_core.adapters.reachy.stop_input import ReachySignedStopInputPort
 
 
 class ProductionReachySignedEventIngress:
-    """Persist guest disclosure evidence after WSS and inner event authentication."""
+    """Persist verified Reachy events and publish accepted stop input."""
 
-    def __init__(self, sequence_store: PersistentSequenceStore) -> None:
+    def __init__(
+        self,
+        sequence_store: PersistentSequenceStore,
+        *,
+        stop_input: ReachySignedStopInputPort | None = None,
+    ) -> None:
         if type(sequence_store) is not PersistentSequenceStore:
             raise TypeError("production reachy sequence store required")
+        if stop_input is not None and type(stop_input) is not ReachySignedStopInputPort:
+            raise TypeError("production reachy stop input required")
         self._sequence_store = sequence_store
+        self._stop_input = stop_input
 
     async def accept(
         self,
@@ -74,9 +84,16 @@ class ProductionReachySignedEventIngress:
             outer_correlation_id=outer_correlation_id,
         )
         _require_nonzero_event_ids(event)
-        if type(event.payload) is not GuestDisclosurePresentedPayload:
-            raise PermissionError("unsupported_verified_reachy_event")
-        await self._sequence_store.accept(event)
+        payload_type = type(event.payload)
+        if payload_type is GuestDisclosurePresentedPayload:
+            await self._sequence_store.accept(event)
+            return
+        if payload_type is StopRequestedPayload and self._stop_input is not None:
+            await self._sequence_store.accept(event)
+            publish_verified_stop = self._stop_input.publish_verified_stop
+            publish_verified_stop(event)
+            return
+        raise PermissionError("unsupported_verified_reachy_event")
 
 
 def _require_outer_binding(

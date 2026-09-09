@@ -19,6 +19,7 @@ from tuntun_contracts.events import (
     StopRequestedPayload,
     WakeDetectedPayload,
 )
+from tuntun_contracts.reachy import StopSignal
 from tuntun_contracts.reachy_control import sign_envelope
 from tuntun_contracts.reachy_wire import MAX_CONTROL_PAYLOAD_BYTES, FrameKind, sign_control_frame
 from tuntun_core.adapters.reachy.sequence_store import PersistentSequenceStore
@@ -323,6 +324,7 @@ async def _receive_signed_event_frame(
     raw_frame: str,
     clock: object | None = None,
     inbound_key_resolver: object | None = None,
+    stop_input: object | None = None,
     expect_closed: bool = True,
 ) -> _NoGenericHandler:
     handler = _NoGenericHandler()
@@ -347,7 +349,8 @@ async def _receive_signed_event_frame(
         household_id=household_id,
         device_id=device_id,
         event_ingress=ProductionReachySignedEventIngress(
-            PersistentSequenceStore(cast(Any, uow_factory))
+            PersistentSequenceStore(cast(Any, uow_factory)),
+            stop_input=stop_input,
         ),
         state=_NoGenericDuplexState(),
         handler=handler,
@@ -371,6 +374,7 @@ async def _persist_verified_event_via_core_session(
     signing_key: Ed25519PrivateKey,
     event: EventEnvelope,
     now: datetime,
+    stop_input: object | None = None,
     expect_closed: bool = True,
 ) -> _NoGenericHandler:
     return await _receive_signed_event_frame(
@@ -385,6 +389,7 @@ async def _persist_verified_event_via_core_session(
             correlation_id=event.correlation_id,
             payload=_signed_event_payload(signing_key=signing_key, event=event),
         ),
+        stop_input=stop_input,
         expect_closed=expect_closed,
     )
 
@@ -555,6 +560,26 @@ def _stop_event(
         device_sequence=device_sequence,
         occurred_at=occurred_at,
     )
+
+
+def _new_reachy_stop_input() -> Any:
+    try:
+        from tuntun_core.adapters.reachy.stop_input import ReachySignedStopInputPort
+    except ModuleNotFoundError:
+        pytest.fail("ReachySignedStopInputPort is missing")
+    return ReachySignedStopInputPort()
+
+
+async def _receive_stop_signal(stop_input: Any) -> StopSignal:
+    signal = await asyncio.wait_for(stop_input.receive(), timeout=1)
+    assert type(signal) is StopSignal
+    return signal
+
+
+def _pending_stop_signal_count(stop_input: Any) -> int:
+    count = stop_input.pending_count
+    assert type(count) is int
+    return count
 
 
 @pytest.mark.asyncio
@@ -855,6 +880,307 @@ async def test_core_session_signed_wake_and_stop_events_fail_closed_without_rece
                 == 0
             )
 
+    finally:
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_core_session_signed_wake_with_stop_sink_fails_closed_without_signal_or_sequence(
+    migrated_sqlcipher_engine,
+    clock,
+) -> None:
+    _keys, uow_factory, _container = _build_sql_identity_container(
+        migrated_sqlcipher_engine,
+        clock,
+    )
+    signing_key = Ed25519PrivateKey.generate()
+    household_id = uuid4()
+    device_id = uuid4()
+    turn_id = uuid4()
+    now = clock.now()
+    stop_input = _new_reachy_stop_input()
+    try:
+        with migrated_sqlcipher_engine.engine.begin() as connection:
+            _insert_guest_device_context(
+                connection,
+                household_id=household_id,
+                device_id=device_id,
+                now=now,
+                last_sequence=0,
+            )
+        wake = _wake_event(
+            household_id=household_id,
+            device_id=device_id,
+            turn_id=turn_id,
+            device_sequence=1,
+            occurred_at=now,
+        )
+
+        with pytest.raises(PermissionError, match="unsupported_verified_reachy_event"):
+            await _persist_verified_event_via_core_session(
+                uow_factory=uow_factory,
+                household_id=household_id,
+                device_id=device_id,
+                signing_key=signing_key,
+                event=wake,
+                now=now,
+                stop_input=stop_input,
+                expect_closed=False,
+            )
+
+        assert _pending_stop_signal_count(stop_input) == 0
+        with migrated_sqlcipher_engine.engine.connect() as connection:
+            receipt_count = connection.exec_driver_sql(
+                "SELECT count(*) FROM event_receipts"
+            ).scalar_one()
+            assert receipt_count == 0
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT last_sequence FROM devices WHERE id=?",
+                    (str(device_id),),
+                ).scalar_one()
+                == 0
+            )
+    finally:
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_core_session_signed_stop_event_persists_and_emits_stop_signal(
+    migrated_sqlcipher_engine,
+    clock,
+) -> None:
+    _keys, uow_factory, _container = _build_sql_identity_container(
+        migrated_sqlcipher_engine,
+        clock,
+    )
+    signing_key = Ed25519PrivateKey.generate()
+    household_id = uuid4()
+    device_id = uuid4()
+    turn_id = uuid4()
+    now = clock.now()
+    stop_input = _new_reachy_stop_input()
+    try:
+        with migrated_sqlcipher_engine.engine.begin() as connection:
+            _insert_guest_device_context(
+                connection,
+                household_id=household_id,
+                device_id=device_id,
+                now=now,
+                last_sequence=0,
+            )
+        event = _stop_event(
+            household_id=household_id,
+            device_id=device_id,
+            turn_id=turn_id,
+            device_sequence=1,
+            occurred_at=now,
+        )
+
+        handler = await _persist_verified_event_via_core_session(
+            uow_factory=uow_factory,
+            household_id=household_id,
+            device_id=device_id,
+            signing_key=signing_key,
+            event=event,
+            now=now,
+            stop_input=stop_input,
+        )
+
+        signal = await _receive_stop_signal(stop_input)
+        assert signal == StopSignal(
+            signal_id=event.event_id,
+            source="physical_input",
+            occurred_at=now,
+        )
+        assert handler.control_calls == 0
+        with migrated_sqlcipher_engine.engine.connect() as connection:
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT last_sequence FROM devices WHERE id=?",
+                    (str(device_id),),
+                ).scalar_one()
+                == 1
+            )
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT event_type FROM event_receipts WHERE id=?",
+                    (str(event.event_id),),
+                ).scalar_one()
+                == EventType.STOP_REQUESTED.value
+            )
+    finally:
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_core_session_signed_stop_replay_does_not_emit_duplicate_signal(
+    migrated_sqlcipher_engine,
+    clock,
+) -> None:
+    _keys, uow_factory, _container = _build_sql_identity_container(
+        migrated_sqlcipher_engine,
+        clock,
+    )
+    signing_key = Ed25519PrivateKey.generate()
+    household_id = uuid4()
+    device_id = uuid4()
+    turn_id = uuid4()
+    now = clock.now()
+    stop_input = _new_reachy_stop_input()
+    try:
+        with migrated_sqlcipher_engine.engine.begin() as connection:
+            _insert_guest_device_context(
+                connection,
+                household_id=household_id,
+                device_id=device_id,
+                now=now,
+                last_sequence=0,
+            )
+        event = _stop_event(
+            household_id=household_id,
+            device_id=device_id,
+            turn_id=turn_id,
+            device_sequence=1,
+            occurred_at=now,
+        )
+        await _persist_verified_event_via_core_session(
+            uow_factory=uow_factory,
+            household_id=household_id,
+            device_id=device_id,
+            signing_key=signing_key,
+            event=event,
+            now=now,
+            stop_input=stop_input,
+        )
+        await _receive_stop_signal(stop_input)
+
+        with pytest.raises(ValueError, match="replayed device sequence"):
+            await _persist_verified_event_via_core_session(
+                uow_factory=uow_factory,
+                household_id=household_id,
+                device_id=device_id,
+                signing_key=signing_key,
+                event=event,
+                now=now,
+                stop_input=stop_input,
+                expect_closed=False,
+            )
+
+        assert _pending_stop_signal_count(stop_input) == 0
+        with migrated_sqlcipher_engine.engine.connect() as connection:
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT last_sequence FROM devices WHERE id=?",
+                    (str(device_id),),
+                ).scalar_one()
+                == 1
+            )
+            receipt_count = connection.exec_driver_sql(
+                "SELECT count(*) FROM event_receipts"
+            ).scalar_one()
+            assert receipt_count == 1
+    finally:
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mutation", ("malformed", "bad_signature", "wrong_inner_device"))
+async def test_core_session_signed_stop_invalid_input_preserves_sequence_before_retry(
+    migrated_sqlcipher_engine,
+    clock,
+    mutation: str,
+) -> None:
+    _keys, uow_factory, _container = _build_sql_identity_container(
+        migrated_sqlcipher_engine,
+        clock,
+    )
+    signing_key = Ed25519PrivateKey.generate()
+    household_id = uuid4()
+    device_id = uuid4()
+    turn_id = uuid4()
+    now = clock.now()
+    stop_input = _new_reachy_stop_input()
+    try:
+        with migrated_sqlcipher_engine.engine.begin() as connection:
+            _insert_guest_device_context(
+                connection,
+                household_id=household_id,
+                device_id=device_id,
+                now=now,
+                last_sequence=0,
+            )
+        event = _stop_event(
+            household_id=household_id,
+            device_id=device_id if mutation != "wrong_inner_device" else uuid4(),
+            turn_id=turn_id,
+            device_sequence=1,
+            occurred_at=now,
+        )
+        if mutation == "malformed":
+            payload = b'{"not":"a signed event"}'
+        else:
+            signed = sign_envelope(
+                signing_key,
+                _REACHY_SIGNING_KEY_ID,
+                _REACHY_HMAC_ROOT,
+                event,
+            )
+            if mutation == "bad_signature":
+                signed = signed.model_copy(
+                    update={"signature_b64": base64.b64encode(b"\x00" * 64).decode("ascii")}
+                )
+            payload = canonical_bytes(signed)
+
+        with pytest.raises((PermissionError, ValueError)):
+            await _receive_signed_event_frame(
+                uow_factory=uow_factory,
+                household_id=household_id,
+                device_id=device_id,
+                signing_key=signing_key,
+                now=now,
+                raw_frame=_outer_event_frame(
+                    signing_key=signing_key,
+                    sequence=1,
+                    correlation_id=event.correlation_id,
+                    payload=payload,
+                ),
+                stop_input=stop_input,
+                expect_closed=False,
+            )
+
+        assert _pending_stop_signal_count(stop_input) == 0
+        with migrated_sqlcipher_engine.engine.connect() as connection:
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT last_sequence FROM devices WHERE id=?",
+                    (str(device_id),),
+                ).scalar_one()
+                == 0
+            )
+            receipt_count = connection.exec_driver_sql(
+                "SELECT count(*) FROM event_receipts"
+            ).scalar_one()
+            assert receipt_count == 0
+
+        retry = _stop_event(
+            household_id=household_id,
+            device_id=device_id,
+            turn_id=turn_id,
+            device_sequence=1,
+            occurred_at=now,
+        )
+        await _persist_verified_event_via_core_session(
+            uow_factory=uow_factory,
+            household_id=household_id,
+            device_id=device_id,
+            signing_key=signing_key,
+            event=retry,
+            now=now,
+            stop_input=stop_input,
+        )
+        signal = await _receive_stop_signal(stop_input)
+        assert signal.signal_id == retry.event_id
     finally:
         await uow_factory.aclose()
 
