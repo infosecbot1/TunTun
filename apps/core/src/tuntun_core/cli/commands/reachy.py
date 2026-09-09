@@ -105,35 +105,28 @@ def commissioned_ssh_target(
     _emit_value(reader.commissioned_numeric_ssh_target)
 
 
-@reachy_app.command("commission-a05")
-def commission_a05(
+@reachy_app.command("prepare-a05")
+def prepare_a05(
     input_path: Annotated[
         Path,
         typer.Option(
             "--input",
-            help="Owner-prepared offline A0.5 commissioning descriptor.",
+            help="Owner-prepared offline A0.5 preparation descriptor.",
         ),
     ],
-    repository_root: Annotated[
-        Path | None,
-        typer.Option(
-            "--repository-root",
-            help="Explicit private repository root; omit to use the login-home A0.5 root.",
-        ),
-    ] = None,
     dry_run: Annotated[
         bool,
         typer.Option(
             "--dry-run",
-            help="Validate descriptor and source artifacts without publishing private state.",
+            help="Validate descriptor and source artifacts without publishing preparation intent.",
         ),
     ] = False,
 ) -> None:
-    """Materialize offline A0.5 commissioning state without hardware or network I/O."""
+    """Materialize offline A0.5 preparation intent without hardware or network I/O."""
 
     try:
         raw = _read_private_commissioning_input_file(input_path)
-        repository = build_reachy_a05_commissioning_repository(repository_root)
+        repository = build_reachy_a05_commissioning_repository()
         result = materialize_reachy_a05_commissioning(
             raw,
             repository=repository,
@@ -146,7 +139,7 @@ def commission_a05(
         TypeError,
         ValueError,
     ):
-        typer.echo("reachy-a05-commissioning-rejected", err=True)
+        typer.echo("reachy-a05-preparation-rejected", err=True)
         raise typer.Exit(code=70) from None
     for line in result.public_lines():
         typer.echo(line)
@@ -408,14 +401,8 @@ def build_reachy_a05_cli_runtime() -> ReachyA05PhysicalRuntime:
     return ReachyA05PhysicalRuntime.from_login_home()
 
 
-def build_reachy_a05_commissioning_repository(
-    repository_root: Path | None = None,
-) -> ReachyA05CommissioningRepository:
-    if repository_root is None:
-        return ReachyA05CommissioningRepository.from_login_home()
-    if not repository_root.is_absolute():
-        raise ValueError("Reachy A0.5 repository root must be absolute")
-    return ReachyA05CommissioningRepository(repository_root)
+def build_reachy_a05_commissioning_repository() -> ReachyA05CommissioningRepository:
+    return ReachyA05CommissioningRepository.from_login_home()
 
 
 def _build_physical_runtime() -> ReachyA05PhysicalRuntime:

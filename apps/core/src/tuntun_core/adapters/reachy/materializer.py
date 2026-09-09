@@ -1,12 +1,12 @@
-"""Offline Reachy A0.5 commissioning-state materialization."""
+"""Offline Reachy A0.5 owner-preparation intent materialization."""
 
 from __future__ import annotations
 
 import hashlib
 import os
 import stat
-from contextlib import suppress
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Literal
 from uuid import UUID
@@ -25,35 +25,30 @@ from .commissioning import (
     CommandPosixPath,
     PosixPrincipal,
     ReachyA05CommissioningRepository,
-    ReachyA05CommissioningStateV1,
-    ReachyA05DeploymentBinding,
-    ReachyA05RemoteStateV1,
-    ReachyA05RepositoryError,
     ReachyA05RuntimeBinding,
-    ReachyA05StateStatus,
     ReachyIPv4,
     Sha256,
+    _parse_known_hosts_pin,
+    _parse_openssh_ed25519_identity,
 )
 
 _MAX_DESCRIPTOR_BYTES = 65_536
+_MAX_INTENT_BYTES = 65_536
 _MAX_ARTIFACT_BYTES = 1_048_576
 _PRIVATE_FILE_MODE = 0o600
 _PRIVATE_DIR_MODE = 0o700
 _READ_FLAGS = os.O_RDONLY | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
 _WRITE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
+_DIR_FLAGS = (
+    os.O_RDONLY | os.O_CLOEXEC | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+)
+_INTENT_FILENAME = "preparation-intent.json"
+_AUTHORITATIVE_STATE_FILENAME = "operator-state.json"
 _SECRET_MARKERS = (
     b"-----BEGIN OPENSSH PRIVATE KEY-----",
     b"-----BEGIN RSA PRIVATE KEY-----",
     b"-----BEGIN EC PRIVATE KEY-----",
     b"-----BEGIN PRIVATE KEY-----",
-)
-_CHECKLIST_CODES = (
-    "prove_recovery_before_ssh_hardening",
-    "install_reviewed_dispatcher_without_forced_key",
-    "seed_remote_state_v1_before_forced_key",
-    "append_exact_forced_key_line",
-    "prove_key_only_forced_command_boundary",
-    "record_physical_success_only_after_supervised_tests",
 )
 _CapabilityDecision = Literal["accepted", "conditional_mac_key"]
 _CapabilityLimitation = Literal[
@@ -62,13 +57,35 @@ _CapabilityLimitation = Literal[
     "local_input_unavailable",
     "rtc_unqualified",
 ]
+_ChecklistCode = Literal[
+    "prove_recovery_before_ssh_hardening",
+    "install_reviewed_dispatcher_without_forced_key",
+    "seed_remote_state_v1_before_forced_key",
+    "append_exact_forced_key_line",
+    "prove_key_only_forced_command_boundary",
+    "record_physical_success_only_after_supervised_tests",
+]
+_CHECKLIST_CODES: tuple[_ChecklistCode, ...] = (
+    "prove_recovery_before_ssh_hardening",
+    "install_reviewed_dispatcher_without_forced_key",
+    "seed_remote_state_v1_before_forced_key",
+    "append_exact_forced_key_line",
+    "prove_key_only_forced_command_boundary",
+    "record_physical_success_only_after_supervised_tests",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _PrivateChildIdentity:
+    device: int
+    inode: int
 
 
 class ReachyA05CommissioningMaterializationError(ValueError):
-    """A0.5 commissioning materialization failed closed."""
+    """A0.5 owner-preparation materialization failed closed."""
 
     def __init__(self) -> None:
-        super().__init__("reachy-a05-commissioning-rejected")
+        super().__init__("reachy-a05-preparation-rejected")
 
 
 class ReachyA05CommissioningMaterializerInputV1(ContractModel):
@@ -121,12 +138,85 @@ class ReachyA05CommissioningMaterializerInputV1(ContractModel):
         return self
 
 
+class ReachyA05PreparationIntentV1(ContractModel):
+    schema_version: Literal["tuntun.reachy-a05-preparation-intent.v1"]
+    record_kind: Literal["owner_preparation_intent"]
+    commissioning_id: UUID
+    preparation_generation: Literal[1]
+    issued_at: AwareDatetime
+    expires_at: AwareDatetime
+    boot_identity_sha256: Sha256
+    capability_report_sha256: Sha256
+    capability_decision: _CapabilityDecision
+    capability_limitations: tuple[_CapabilityLimitation, ...]
+    ptt_input_mode: PttInputMode
+    runtime: ReachyA05RuntimeBinding
+    reachy_ipv4: ReachyIPv4
+    ssh_port: Literal[22]
+    ssh_principal: PosixPrincipal
+    remote_home: CommandPosixPath
+    remote_root: CommandPosixPath
+    dispatcher_path: CommandPosixPath
+    dispatcher_protocol_version: Literal["tuntun.reachy-a05-dispatcher.v1"]
+    dispatcher_sha256: Sha256
+    authorized_key_line_sha256: Sha256
+    identity_path: AbsolutePosixPath
+    known_hosts_path: AbsolutePosixPath
+    identity_public_key_type: Literal["ssh-ed25519"]
+    pinned_host_key_type: Literal["ssh-ed25519"]
+    identity_public_key_sha256: Sha256
+    pinned_host_key_sha256: Sha256
+    identity_file_sha256: Sha256
+    known_hosts_file_sha256: Sha256
+    authority_state: Literal["preparatory"]
+    remote_state_observed: Literal[False]
+    recovery_proof_observed: Literal[False]
+    forced_command_proof_observed: Literal[False]
+    deploy_unlock: Literal[False]
+    attended_ceremony_checklist: tuple[_ChecklistCode, ...]
+
+    @field_validator("capability_limitations", mode="before")
+    @classmethod
+    def tuple_capability_limitations(cls, value: object) -> object:
+        if type(value) is list:
+            return tuple(value)
+        return value
+
+    @field_validator("attended_ceremony_checklist", mode="before")
+    @classmethod
+    def tuple_attended_ceremony_checklist(cls, value: object) -> object:
+        if type(value) is list:
+            return tuple(value)
+        return value
+
+    @model_validator(mode="after")
+    def fixed_remote_layout(self) -> ReachyA05PreparationIntentV1:
+        expected_root = f"{self.remote_home}/.local/share/tuntun/reachy-a05"
+        expected_dispatcher = f"{expected_root}/bootstrap/reachy_a05_forced_dispatcher.py"
+        if self.remote_root != expected_root or self.dispatcher_path != expected_dispatcher:
+            raise ValueError("remote root or dispatcher path is not fixed")
+        return self
+
+    @model_validator(mode="after")
+    def exact_checklist(self) -> ReachyA05PreparationIntentV1:
+        if self.attended_ceremony_checklist != _CHECKLIST_CODES:
+            raise ValueError("attended ceremony checklist is not fixed")
+        return self
+
+    @model_validator(mode="after")
+    def distinct_artifact_commitments(self) -> ReachyA05PreparationIntentV1:
+        if (
+            self.identity_path == self.known_hosts_path
+            or self.identity_public_key_sha256 == self.pinned_host_key_sha256
+        ):
+            raise ValueError("preparation artifact commitments are not distinct")
+        return self
+
+
 @dataclass(frozen=True, slots=True)
 class ReachyA05CommissioningMaterializationResult:
-    status: Literal["published", "validated"]
-    state_generation: int
-    state_sha256: str
-    remote_state_sha256: str
+    status: Literal["prepared", "validated"]
+    preparation_intent_sha256: str
     capability_report_sha256: str
     runtime_inventory_sha256: str
     dispatcher_sha256: str
@@ -134,10 +224,10 @@ class ReachyA05CommissioningMaterializationResult:
 
     def public_lines(self) -> tuple[str, ...]:
         return (
-            f"reachy-a05-commissioning={self.status}",
-            f"state_generation={self.state_generation}",
-            f"state_sha256={self.state_sha256}",
-            f"remote_state_sha256={self.remote_state_sha256}",
+            f"reachy-a05-preparation={self.status}",
+            "authority=preparatory",
+            "deploy_unlock=denied",
+            f"preparation_intent_sha256={self.preparation_intent_sha256}",
             f"capability_report_sha256={self.capability_report_sha256}",
             f"runtime_inventory_sha256={self.runtime_inventory_sha256}",
             f"dispatcher_sha256={self.dispatcher_sha256}",
@@ -154,60 +244,46 @@ def materialize_reachy_a05_commissioning(
     repository: ReachyA05CommissioningRepository,
     dry_run: bool = False,
 ) -> ReachyA05CommissioningMaterializationResult:
+    identity_bytes: bytearray | None = None
+    known_hosts_bytes: bytearray | None = None
     try:
         if type(repository) is not ReachyA05CommissioningRepository:
             raise ReachyA05CommissioningMaterializationError
         descriptor = _parse_descriptor(raw_descriptor)
+        _require_descriptor_current(descriptor, repository._current_time())
         identity_bytes = _read_private_source_file(Path(descriptor.identity_source_path))
         known_hosts_bytes = _read_private_source_file(Path(descriptor.known_hosts_source_path))
-        deployment = _deployment_from_descriptor(descriptor)
-        state = ReachyA05CommissioningStateV1(
-            schema_version="tuntun.reachy-a05-operator-state.v1",
-            record_kind="bound",
-            deployment=deployment,
-            reachy_ipv4=descriptor.reachy_ipv4,
-            ssh_port=22,
-            identity_path=str(repository.root / "identity"),
-            known_hosts_path=str(repository.root / "known_hosts"),
-            identity_public_key_type="ssh-ed25519",
-            pinned_host_key_type="ssh-ed25519",
-            identity_public_key_sha256=descriptor.identity_public_key_sha256,
-            pinned_host_key_sha256=descriptor.pinned_host_key_sha256,
-            identity_file_sha256=hashlib.sha256(identity_bytes).hexdigest(),
-            known_hosts_file_sha256=hashlib.sha256(known_hosts_bytes).hexdigest(),
+        _require_artifact_semantics(
+            descriptor,
+            identity_bytes=identity_bytes,
+            known_hosts_bytes=known_hosts_bytes,
         )
-        remote_state = ReachyA05RemoteStateV1(
-            schema_version="tuntun.reachy-a05-remote-state.v1",
-            deployment=deployment,
+        intent = _intent_from_descriptor(
+            descriptor,
+            repository=repository,
+            identity_bytes=identity_bytes,
+            known_hosts_bytes=known_hosts_bytes,
         )
-        if dry_run:
-            return _result_from_state(state, remote_state, status="validated")
-        _prepare_repository_root(repository.root)
-        _require_no_existing_operator_state(repository.root)
-        _require_no_existing_private_artifacts(repository.root)
-        try:
-            _write_private_artifact(repository.root / "identity", identity_bytes)
-            _write_private_artifact(repository.root / "known_hosts", known_hosts_bytes)
-            repository.replace_atomic(
-                state,
-                expected_generation=descriptor.expected_generation,
-                matching_remote_state=remote_state,
-            )
-        except BaseException:
-            _remove_artifacts_if_state_absent(repository.root)
-            raise
-        return _result_from_state(state, remote_state, status="published")
+        _require_preparation_cas(repository.root, intent)
+        result = _result_from_intent(intent, status="validated" if dry_run else "prepared")
+        if not dry_run:
+            _publish_preparation_intent(repository.root, intent)
+        return result
     except ReachyA05CommissioningMaterializationError:
         raise
     except (
         ContractParseError,
         OSError,
         PermissionError,
-        ReachyA05RepositoryError,
         TypeError,
         ValueError,
     ):
         raise ReachyA05CommissioningMaterializationError from None
+    finally:
+        if identity_bytes is not None:
+            _zero_bytearray(identity_bytes)
+        if known_hosts_bytes is not None:
+            _zero_bytearray(known_hosts_bytes)
 
 
 def _parse_descriptor(raw_descriptor: bytes) -> ReachyA05CommissioningMaterializerInputV1:
@@ -222,20 +298,58 @@ def _parse_descriptor(raw_descriptor: bytes) -> ReachyA05CommissioningMaterializ
     )
 
 
-def _deployment_from_descriptor(
+def _require_descriptor_current(
     descriptor: ReachyA05CommissioningMaterializerInputV1,
-) -> ReachyA05DeploymentBinding:
+    observed_at: datetime,
+) -> None:
+    if not descriptor.issued_at <= observed_at < descriptor.expires_at:
+        raise ReachyA05CommissioningMaterializationError
+
+
+def _require_artifact_semantics(
+    descriptor: ReachyA05CommissioningMaterializerInputV1,
+    *,
+    identity_bytes: bytearray,
+    known_hosts_bytes: bytearray,
+) -> None:
+    identity_type, identity_sha256 = _parse_openssh_ed25519_identity(bytes(identity_bytes))
+    host_key_type, host_key_sha256 = _parse_known_hosts_pin(
+        bytes(known_hosts_bytes),
+        expected_ipv4=descriptor.reachy_ipv4,
+    )
+    if (
+        identity_type != "ssh-ed25519"
+        or identity_sha256 != descriptor.identity_public_key_sha256
+        or host_key_type != "ssh-ed25519"
+        or host_key_sha256 != descriptor.pinned_host_key_sha256
+        or identity_sha256 == host_key_sha256
+    ):
+        raise ValueError("source artifact commitment mismatch")
+
+
+def _intent_from_descriptor(
+    descriptor: ReachyA05CommissioningMaterializerInputV1,
+    *,
+    repository: ReachyA05CommissioningRepository,
+    identity_bytes: bytearray,
+    known_hosts_bytes: bytearray,
+) -> ReachyA05PreparationIntentV1:
     remote_root = f"{descriptor.remote_home}/.local/share/tuntun/reachy-a05"
-    return ReachyA05DeploymentBinding(
+    return ReachyA05PreparationIntentV1(
+        schema_version="tuntun.reachy-a05-preparation-intent.v1",
+        record_kind="owner_preparation_intent",
         commissioning_id=descriptor.commissioning_id,
-        state_generation=descriptor.expected_generation + 1,
-        status=ReachyA05StateStatus.COMMISSIONED,
+        preparation_generation=1,
         issued_at=descriptor.issued_at,
         expires_at=descriptor.expires_at,
         boot_identity_sha256=descriptor.boot_identity_sha256,
         capability_report_sha256=descriptor.capability_report_sha256,
+        capability_decision=descriptor.capability_decision,
+        capability_limitations=descriptor.capability_limitations,
         ptt_input_mode=descriptor.ptt_input_mode,
         runtime=descriptor.runtime,
+        reachy_ipv4=descriptor.reachy_ipv4,
+        ssh_port=22,
         ssh_principal=descriptor.ssh_principal,
         remote_home=descriptor.remote_home,
         remote_root=remote_root,
@@ -243,90 +357,251 @@ def _deployment_from_descriptor(
         dispatcher_protocol_version="tuntun.reachy-a05-dispatcher.v1",
         dispatcher_sha256=descriptor.dispatcher_sha256,
         authorized_key_line_sha256=descriptor.authorized_key_line_sha256,
-        staged_bundle_sha256=None,
-        active_bundle_sha256=None,
+        identity_path=str(repository.root / "identity"),
+        known_hosts_path=str(repository.root / "known_hosts"),
+        identity_public_key_type="ssh-ed25519",
+        pinned_host_key_type="ssh-ed25519",
+        identity_public_key_sha256=descriptor.identity_public_key_sha256,
+        pinned_host_key_sha256=descriptor.pinned_host_key_sha256,
+        identity_file_sha256=hashlib.sha256(identity_bytes).hexdigest(),
+        known_hosts_file_sha256=hashlib.sha256(known_hosts_bytes).hexdigest(),
+        authority_state="preparatory",
+        remote_state_observed=False,
+        recovery_proof_observed=False,
+        forced_command_proof_observed=False,
+        deploy_unlock=False,
+        attended_ceremony_checklist=_CHECKLIST_CODES,
     )
 
 
-def _result_from_state(
-    state: ReachyA05CommissioningStateV1,
-    remote_state: ReachyA05RemoteStateV1,
+def _result_from_intent(
+    intent: ReachyA05PreparationIntentV1,
     *,
-    status: Literal["published", "validated"],
+    status: Literal["prepared", "validated"],
 ) -> ReachyA05CommissioningMaterializationResult:
     return ReachyA05CommissioningMaterializationResult(
         status=status,
-        state_generation=state.deployment.state_generation,
-        state_sha256=hashlib.sha256(canonical_bytes(state)).hexdigest(),
-        remote_state_sha256=hashlib.sha256(canonical_bytes(remote_state)).hexdigest(),
-        capability_report_sha256=state.deployment.capability_report_sha256,
-        runtime_inventory_sha256=state.deployment.runtime.runtime_inventory_sha256,
-        dispatcher_sha256=state.deployment.dispatcher_sha256,
-        authorized_key_line_sha256=state.deployment.authorized_key_line_sha256,
+        preparation_intent_sha256=hashlib.sha256(canonical_bytes(intent)).hexdigest(),
+        capability_report_sha256=intent.capability_report_sha256,
+        runtime_inventory_sha256=intent.runtime.runtime_inventory_sha256,
+        dispatcher_sha256=intent.dispatcher_sha256,
+        authorized_key_line_sha256=intent.authorized_key_line_sha256,
     )
 
 
+def _publish_preparation_intent(root: Path, intent: ReachyA05PreparationIntentV1) -> None:
+    raw = canonical_bytes(intent)
+    if not 1 <= len(raw) <= _MAX_INTENT_BYTES:
+        raise ValueError("preparation intent is outside bounds")
+    _prepare_repository_root(root)
+    descriptor = _open_private_repository_root(root)
+    try:
+        if _child_exists(descriptor, _AUTHORITATIVE_STATE_FILENAME):
+            raise PermissionError("authoritative Reachy A0.5 state already exists")
+        if _child_matches(descriptor, _INTENT_FILENAME, raw):
+            return
+        sha256 = hashlib.sha256(raw).hexdigest()
+        temporary_name = f".{_INTENT_FILENAME}.{sha256}.tmp"
+        created_identity: _PrivateChildIdentity | None = None
+        try:
+            created_identity = _write_or_reuse_temporary_child(descriptor, temporary_name, raw)
+            if created_identity is not None:
+                _require_child_same_file(
+                    descriptor,
+                    temporary_name,
+                    created_identity,
+                    maximum_bytes=_MAX_INTENT_BYTES,
+                )
+            if not _child_matches(descriptor, temporary_name, raw):
+                raise PermissionError("Reachy A0.5 preparation child disappeared")
+            os.replace(
+                temporary_name,
+                _INTENT_FILENAME,
+                src_dir_fd=descriptor,
+                dst_dir_fd=descriptor,
+            )
+            created_identity = None
+        except BaseException:
+            if created_identity is not None:
+                _unlink_child_if_same_file(descriptor, temporary_name, created_identity)
+            raise
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _require_preparation_cas(root: Path, intent: ReachyA05PreparationIntentV1) -> None:
+    _require_no_symlinked_ancestors(root)
+    try:
+        root_stat = root.stat(follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    _require_private_directory(root_stat)
+    descriptor = _open_private_repository_root(root)
+    try:
+        if _child_exists(descriptor, _AUTHORITATIVE_STATE_FILENAME):
+            raise PermissionError("authoritative Reachy A0.5 state already exists")
+        raw = canonical_bytes(intent)
+        if _child_exists(descriptor, _INTENT_FILENAME) and not _child_matches(
+            descriptor,
+            _INTENT_FILENAME,
+            raw,
+        ):
+            raise PermissionError("preparation intent CAS mismatch")
+    finally:
+        os.close(descriptor)
+
+
 def _prepare_repository_root(root: Path) -> None:
+    _require_no_symlinked_ancestors(root)
     root.mkdir(mode=_PRIVATE_DIR_MODE, parents=True, exist_ok=True)
     observed = root.stat(follow_symlinks=False)
+    _require_private_directory(observed)
+
+
+def _open_private_repository_root(root: Path) -> int:
+    named = root.stat(follow_symlinks=False)
+    _require_private_directory(named)
+    descriptor = os.open(root, _DIR_FLAGS)
+    try:
+        opened = os.fstat(descriptor)
+        _require_private_directory(opened)
+        if (named.st_dev, named.st_ino) != (opened.st_dev, opened.st_ino):
+            raise PermissionError("Reachy A0.5 repository root changed")
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def _require_private_directory(value: os.stat_result) -> None:
     if (
-        not stat.S_ISDIR(observed.st_mode)
-        or observed.st_uid != os.geteuid()
-        or stat.S_IMODE(observed.st_mode) != _PRIVATE_DIR_MODE
+        not stat.S_ISDIR(value.st_mode)
+        or value.st_uid != os.geteuid()
+        or stat.S_IMODE(value.st_mode) != _PRIVATE_DIR_MODE
     ):
         raise PermissionError("unsafe Reachy A0.5 repository root")
 
 
-def _require_no_existing_operator_state(root: Path) -> None:
+def _child_exists(directory_descriptor: int, name: str) -> bool:
     try:
-        (root / "operator-state.json").stat(follow_symlinks=False)
+        os.stat(name, dir_fd=directory_descriptor, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _child_matches(directory_descriptor: int, name: str, expected: bytes) -> bool:
+    try:
+        observed = _read_private_child(
+            directory_descriptor,
+            name,
+            maximum_bytes=max(len(expected), 1),
+        )
+    except FileNotFoundError:
+        return False
+    if observed == expected:
+        return True
+    raise PermissionError("Reachy A0.5 preparation child mismatch")
+
+
+def _write_or_reuse_temporary_child(
+    directory_descriptor: int,
+    name: str,
+    raw: bytes,
+) -> _PrivateChildIdentity | None:
+    if _child_matches(directory_descriptor, name, raw):
+        return None
+    fd: int | None = None
+    created_identity: _PrivateChildIdentity | None = None
+    try:
+        fd = os.open(name, _WRITE_FLAGS, _PRIVATE_FILE_MODE, dir_fd=directory_descriptor)
+        created_identity = _private_child_identity(os.fstat(fd))
+        _write_all(fd, raw)
+        os.fsync(fd)
+        return created_identity
+    except BaseException:
+        if created_identity is not None:
+            _unlink_child_if_same_file(directory_descriptor, name, created_identity)
+        raise
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _private_child_identity(value: os.stat_result) -> _PrivateChildIdentity:
+    return _PrivateChildIdentity(device=value.st_dev, inode=value.st_ino)
+
+
+def _unlink_child_if_same_file(
+    directory_descriptor: int,
+    name: str,
+    expected: _PrivateChildIdentity,
+) -> None:
+    try:
+        observed = os.stat(name, dir_fd=directory_descriptor, follow_symlinks=False)
     except FileNotFoundError:
         return
-    raise ReachyA05CommissioningMaterializationError
-
-
-def _require_no_existing_private_artifacts(root: Path) -> None:
-    for name in ("identity", "known_hosts"):
-        try:
-            (root / name).stat(follow_symlinks=False)
-        except FileNotFoundError:
-            continue
-        raise ReachyA05CommissioningMaterializationError
-
-
-def _remove_artifacts_if_state_absent(root: Path) -> None:
-    try:
-        (root / "operator-state.json").stat(follow_symlinks=False)
+    if _private_child_identity(observed) != expected:
         return
-    except FileNotFoundError:
-        pass
-    for name in ("identity", "known_hosts"):
-        with suppress(FileNotFoundError):
-            (root / name).unlink()
+    os.unlink(name, dir_fd=directory_descriptor)
+    os.fsync(directory_descriptor)
 
 
-def _read_private_source_file(path: Path) -> bytes:
+def _require_child_same_file(
+    directory_descriptor: int,
+    name: str,
+    expected: _PrivateChildIdentity,
+    *,
+    maximum_bytes: int,
+) -> None:
+    observed = os.stat(name, dir_fd=directory_descriptor, follow_symlinks=False)
+    _require_private_regular_file(observed, maximum_bytes=maximum_bytes)
+    if _private_child_identity(observed) != expected:
+        raise PermissionError("Reachy A0.5 preparation child changed")
+
+
+def _read_private_child(
+    directory_descriptor: int,
+    name: str,
+    *,
+    maximum_bytes: int,
+) -> bytes:
+    fd = os.open(name, _READ_FLAGS, dir_fd=directory_descriptor)
+    try:
+        before = os.fstat(fd)
+        _require_private_regular_file(before, maximum_bytes=maximum_bytes)
+        raw = _read_fd(fd, maximum_bytes=maximum_bytes)
+        after = os.fstat(fd)
+        if (
+            before.st_dev,
+            before.st_ino,
+            before.st_size,
+            before.st_mtime_ns,
+            before.st_ctime_ns,
+        ) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+            raise PermissionError("unstable Reachy A0.5 preparation child")
+        if len(raw) != before.st_size:
+            raise PermissionError("unstable Reachy A0.5 preparation child")
+        return bytes(raw)
+    finally:
+        os.close(fd)
+
+
+def _read_private_source_file(path: Path) -> bytearray:
     fd: int | None = None
     try:
-        _require_no_symlinked_ancestors(path)
+        ancestors = _capture_ancestor_identities(path)
         before = path.stat(follow_symlinks=False)
-        _require_private_regular_file(before)
+        _require_private_regular_file(before, maximum_bytes=_MAX_ARTIFACT_BYTES)
         fd = os.open(path, _READ_FLAGS)
         opened = os.fstat(fd)
-        _require_private_regular_file(opened)
+        _require_private_regular_file(opened, maximum_bytes=_MAX_ARTIFACT_BYTES)
         if (before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino):
             raise PermissionError("unstable Reachy A0.5 source artifact")
-        chunks: list[bytes] = []
-        remaining = _MAX_ARTIFACT_BYTES + 1
-        while remaining:
-            chunk = os.read(fd, min(remaining, 65_536))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            remaining -= len(chunk)
-            if remaining <= 0:
-                raise PermissionError("oversized Reachy A0.5 source artifact")
+        raw = _read_fd(fd, maximum_bytes=_MAX_ARTIFACT_BYTES)
         after = os.fstat(fd)
+        _require_ancestor_identities(ancestors)
         named_after = path.stat(follow_symlinks=False)
         if (
             opened.st_dev,
@@ -339,7 +614,6 @@ def _read_private_source_file(path: Path) -> bytes:
             opened.st_ino,
         ) != (named_after.st_dev, named_after.st_ino):
             raise PermissionError("unstable Reachy A0.5 source artifact")
-        raw = b"".join(chunks)
         if len(raw) != opened.st_size:
             raise PermissionError("unstable Reachy A0.5 source artifact")
         return raw
@@ -348,48 +622,60 @@ def _read_private_source_file(path: Path) -> bytes:
             os.close(fd)
 
 
-def _require_no_symlinked_ancestors(path: Path) -> None:
+def _capture_ancestor_identities(path: Path) -> tuple[tuple[Path, int, int], ...]:
     if not path.is_absolute():
-        raise PermissionError("unsafe Reachy A0.5 source artifact path")
+        raise PermissionError("unsafe Reachy A0.5 path")
+    identities: list[tuple[Path, int, int]] = []
     for parent in path.parents:
         observed = parent.stat(follow_symlinks=False)
         if not stat.S_ISDIR(observed.st_mode):
-            raise PermissionError("unsafe Reachy A0.5 source artifact parent")
+            raise PermissionError("unsafe Reachy A0.5 parent")
+        identities.append((parent, observed.st_dev, observed.st_ino))
+    return tuple(identities)
 
 
-def _require_private_regular_file(value: os.stat_result) -> None:
+def _require_ancestor_identities(ancestors: tuple[tuple[Path, int, int], ...]) -> None:
+    for parent, expected_device, expected_inode in ancestors:
+        observed = parent.stat(follow_symlinks=False)
+        if (
+            not stat.S_ISDIR(observed.st_mode)
+            or observed.st_dev != expected_device
+            or observed.st_ino != expected_inode
+        ):
+            raise PermissionError("unsafe Reachy A0.5 parent changed")
+
+
+def _require_no_symlinked_ancestors(path: Path) -> None:
+    _capture_ancestor_identities(path)
+
+
+def _require_private_regular_file(
+    value: os.stat_result,
+    *,
+    maximum_bytes: int,
+) -> None:
     if (
         not stat.S_ISREG(value.st_mode)
         or value.st_uid != os.geteuid()
         or stat.S_IMODE(value.st_mode) != _PRIVATE_FILE_MODE
         or value.st_nlink != 1
-        or not 1 <= value.st_size <= _MAX_ARTIFACT_BYTES
+        or not 1 <= value.st_size <= maximum_bytes
     ):
-        raise PermissionError("unsafe Reachy A0.5 source artifact")
+        raise PermissionError("unsafe Reachy A0.5 private file")
 
 
-def _write_private_artifact(path: Path, raw: bytes) -> None:
-    if path.name not in {"identity", "known_hosts"}:
-        raise PermissionError("unsafe Reachy A0.5 artifact name")
-    temporary = path.with_name(f".{path.name}.materializer.tmp")
-    parent_fd = os.open(path.parent, os.O_RDONLY | os.O_CLOEXEC)
-    fd: int | None = None
-    try:
-        with suppress(FileNotFoundError):
-            temporary.unlink()
-        fd = os.open(temporary, _WRITE_FLAGS, _PRIVATE_FILE_MODE)
-        _write_all(fd, raw)
-        os.fsync(fd)
-        os.close(fd)
-        fd = None
-        os.replace(temporary, path)
-        os.fsync(parent_fd)
-    finally:
-        if fd is not None:
-            os.close(fd)
-        os.close(parent_fd)
-        with suppress(FileNotFoundError):
-            temporary.unlink()
+def _read_fd(fd: int, *, maximum_bytes: int) -> bytearray:
+    raw = bytearray()
+    remaining = maximum_bytes + 1
+    while remaining:
+        chunk = os.read(fd, min(remaining, 65_536))
+        if not chunk:
+            break
+        raw.extend(chunk)
+        remaining -= len(chunk)
+        if remaining <= 0:
+            raise PermissionError("oversized Reachy A0.5 private file")
+    return raw
 
 
 def _write_all(fd: int, raw: bytes) -> None:
@@ -398,13 +684,18 @@ def _write_all(fd: int, raw: bytes) -> None:
     while written < len(raw):
         count = os.write(fd, view[written:])
         if count <= 0:
-            raise OSError("short Reachy A0.5 artifact write")
+            raise OSError("short Reachy A0.5 preparation write")
         written += count
+
+
+def _zero_bytearray(raw: bytearray) -> None:
+    raw[:] = b"\x00" * len(raw)
 
 
 __all__ = [
     "ReachyA05CommissioningMaterializationError",
     "ReachyA05CommissioningMaterializationResult",
     "ReachyA05CommissioningMaterializerInputV1",
+    "ReachyA05PreparationIntentV1",
     "materialize_reachy_a05_commissioning",
 ]

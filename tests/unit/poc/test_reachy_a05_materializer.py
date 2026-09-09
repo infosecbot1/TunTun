@@ -6,17 +6,23 @@ import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 import pytest
 from tuntun_contracts.base import canonical_bytes, canonical_mapping_bytes
 from tuntun_contracts.poc.framing import PttInputMode
 from tuntun_core.adapters.reachy.commissioning import (
     ReachyA05CommissioningRepository,
-    ReachyA05RemoteStateV1,
-    ReachyA05StateStatus,
+    ReachyA05RepositoryError,
+)
+from tuntun_core.adapters.reachy.deploy_a05 import (
+    ReachyA05BundleDescriptor,
+    ReachyA05DeploymentError,
+    ReachyA05DeploymentService,
 )
 from tuntun_core.adapters.reachy.materializer import (
     ReachyA05CommissioningMaterializationError,
+    ReachyA05PreparationIntentV1,
     materialize_reachy_a05_commissioning,
 )
 from tuntun_core.cli.main import app
@@ -33,32 +39,36 @@ from tests.fixtures.reachy_a05_commissioning import (
 )
 
 
-def test_materializer_publishes_initial_state_without_private_output(tmp_path: Path) -> None:
+def test_materializer_publishes_preparation_intent_without_authoritative_state_or_private_output(
+    tmp_path: Path,
+) -> None:
     now = datetime(2026, 9, 9, 4, 0, tzinfo=UTC)
     repository = ReachyA05CommissioningRepository(tmp_path / "private-state", clock=lambda: now)
     descriptor = _descriptor_bytes(tmp_path, issued_at=now - timedelta(minutes=1))
 
     result = materialize_reachy_a05_commissioning(descriptor, repository=repository)
 
-    state = repository.observe_current_bound_state()
-    remote_state = ReachyA05RemoteStateV1(
-        schema_version="tuntun.reachy-a05-remote-state.v1",
-        deployment=state.deployment,
-    )
-    assert state.deployment.status is ReachyA05StateStatus.COMMISSIONED
-    assert state.deployment.state_generation == 1
-    assert state.deployment.ptt_input_mode is PttInputMode.CORE_TERMINAL_TOGGLE
-    assert state.identity_path == str(repository.root / "identity")
-    assert state.known_hosts_path == str(repository.root / "known_hosts")
-    assert (repository.root / "identity").read_bytes() == IDENTITY_ARTIFACT
-    assert (repository.root / "known_hosts").read_bytes() == KNOWN_HOSTS_ARTIFACT
-    assert result.state_sha256 == hashlib.sha256(canonical_bytes(state)).hexdigest()
-    assert result.remote_state_sha256 == hashlib.sha256(canonical_bytes(remote_state)).hexdigest()
+    with pytest.raises(ReachyA05RepositoryError):
+        repository.observe_current_bound_state()
+    intent = _read_preparation_intent(repository)
+    assert intent.authority_state == "preparatory"
+    assert intent.deploy_unlock is False
+    assert intent.remote_state_observed is False
+    assert intent.recovery_proof_observed is False
+    assert intent.forced_command_proof_observed is False
+    assert intent.ptt_input_mode is PttInputMode.CORE_TERMINAL_TOGGLE
+    assert intent.identity_path == str(repository.root / "identity")
+    assert intent.known_hosts_path == str(repository.root / "known_hosts")
+    assert not (repository.root / "identity").exists()
+    assert not (repository.root / "known_hosts").exists()
+    assert not (repository.root / "operator-state.json").exists()
+    assert (repository.root / "preparation-intent.json").read_bytes() == canonical_bytes(intent)
+    assert result.preparation_intent_sha256 == hashlib.sha256(canonical_bytes(intent)).hexdigest()
     assert result.public_lines() == (
-        "reachy-a05-commissioning=published",
-        "state_generation=1",
-        f"state_sha256={result.state_sha256}",
-        f"remote_state_sha256={result.remote_state_sha256}",
+        "reachy-a05-preparation=prepared",
+        "authority=preparatory",
+        "deploy_unlock=denied",
+        f"preparation_intent_sha256={result.preparation_intent_sha256}",
         "capability_report_sha256=6666666666666666666666666666666666666666666666666666666666666666",
         "runtime_inventory_sha256=4444444444444444444444444444444444444444444444444444444444444444",
         "dispatcher_sha256=7777777777777777777777777777777777777777777777777777777777777777",
@@ -81,10 +91,36 @@ def test_materializer_publishes_initial_state_without_private_output(tmp_path: P
         str(repository.root),
         "identity",
         "known_hosts",
+        "remote_state_sha256",
+        "commissioned",
         "ssh-ed25519",
         "PRIVATE",
     ):
         assert forbidden not in public_text
+
+
+@pytest.mark.asyncio
+async def test_deploy_rejects_materialized_preparation_intent_before_ssh(
+    tmp_path: Path,
+) -> None:
+    now = datetime(2026, 9, 9, 4, 0, tzinfo=UTC)
+    repository = ReachyA05CommissioningRepository(tmp_path / "private-state", clock=lambda: now)
+    descriptor = _descriptor_bytes(tmp_path, issued_at=now - timedelta(minutes=1))
+    materialize_reachy_a05_commissioning(descriptor, repository=repository)
+    intent = _read_preparation_intent(repository)
+    bridge = _FailIfDispatchCalledBridge()
+
+    with pytest.raises(ReachyA05DeploymentError, match="^reachy-a05-deploy-rejected$"):
+        await ReachyA05DeploymentService().deploy(
+            state=intent,  # type: ignore[arg-type]
+            bundle=_deploy_bundle_descriptor(),
+            bridge=bridge,  # type: ignore[arg-type]
+            operation_id=UUID("71000000-0000-4000-8000-000000000001"),
+            input_mode=PttInputMode.CORE_TERMINAL_TOGGLE,
+            artifact_bytes=b"{}",
+        )
+
+    assert bridge.calls == 0
 
 
 def test_materializer_rejects_stale_initial_cas_without_replacing_artifacts(
@@ -122,10 +158,9 @@ def test_materializer_accepts_accepted_capability_only_with_reachy_local_input(
 
     materialize_reachy_a05_commissioning(descriptor, repository=repository)
 
-    assert (
-        repository.observe_current_bound_state().deployment.ptt_input_mode
-        is PttInputMode.REACHY_LOCAL
-    )
+    assert _read_preparation_intent(repository).ptt_input_mode is PttInputMode.REACHY_LOCAL
+    with pytest.raises(ReachyA05RepositoryError):
+        repository.observe_current_bound_state()
 
 
 def test_materializer_dry_run_validates_without_creating_private_repository(
@@ -141,7 +176,7 @@ def test_materializer_dry_run_validates_without_creating_private_repository(
         dry_run=True,
     )
 
-    assert result.public_lines()[0] == "reachy-a05-commissioning=validated"
+    assert result.public_lines()[0] == "reachy-a05-preparation=validated"
     assert not repository.root.exists()
 
 
@@ -185,30 +220,69 @@ def test_materializer_rejects_contradictory_capability_decision_and_input_mode(
     assert not repository.root.exists()
 
 
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_materializer_rejects_future_or_expired_descriptor_without_side_effects(
+    tmp_path: Path,
+    dry_run: bool,
+) -> None:
+    now = datetime(2026, 9, 9, 4, 0, tzinfo=UTC)
+    future_root = tmp_path / "future"
+    expired_root = tmp_path / "expired"
+    future_root.mkdir()
+    expired_root.mkdir()
+    descriptors = (
+        _descriptor_bytes(future_root, issued_at=now + timedelta(minutes=1)),
+        _descriptor_bytes(expired_root, issued_at=now - timedelta(hours=3)),
+    )
+
+    for index, descriptor in enumerate(descriptors):
+        repository = ReachyA05CommissioningRepository(
+            tmp_path / f"private-state-{index}-{dry_run}",
+            clock=lambda: now,
+        )
+        with pytest.raises(ReachyA05CommissioningMaterializationError):
+            materialize_reachy_a05_commissioning(
+                descriptor,
+                repository=repository,
+                dry_run=dry_run,
+            )
+
+        assert not (repository.root / "preparation-intent.json").exists()
+        assert not (repository.root / "operator-state.json").exists()
+        assert not (repository.root / "identity").exists()
+        assert not (repository.root / "known_hosts").exists()
+
+
 def test_reachy_cli_commission_a05_dry_run_has_no_filesystem_effects_or_private_output(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     descriptor_path = tmp_path / "commissioning-input.json"
     descriptor_path.write_bytes(_descriptor_bytes(tmp_path, issued_at=datetime.now(UTC)))
     os.chmod(descriptor_path, 0o600)
     repository_root = tmp_path / "private-state"
+    repository = ReachyA05CommissioningRepository(repository_root)
+    monkeypatch.setattr(
+        "tuntun_core.cli.commands.reachy.build_reachy_a05_commissioning_repository",
+        lambda repository_root=None: repository,
+    )
 
     result = CliRunner().invoke(
         app,
         [
             "reachy",
-            "commission-a05",
+            "prepare-a05",
             "--input",
             str(descriptor_path),
-            "--repository-root",
-            str(repository_root),
             "--dry-run",
         ],
     )
 
     assert result.exit_code == 0
     assert result.stderr == ""
-    assert result.stdout.startswith("reachy-a05-commissioning=validated\n")
+    assert result.stdout.startswith("reachy-a05-preparation=validated\n")
+    assert "authority=preparatory\n" in result.stdout
+    assert "deploy_unlock=denied\n" in result.stdout
     assert "physical_success=not_claimed\n" in result.stdout
     assert not repository_root.exists()
     for forbidden in (
@@ -226,6 +300,7 @@ def test_reachy_cli_commission_a05_dry_run_has_no_filesystem_effects_or_private_
 
 def test_reachy_cli_commission_a05_publishes_offline_state_with_public_commitments(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     descriptor_path = tmp_path / "commissioning-input.json"
     descriptor_path.write_bytes(
@@ -233,27 +308,36 @@ def test_reachy_cli_commission_a05_publishes_offline_state_with_public_commitmen
     )
     os.chmod(descriptor_path, 0o600)
     repository_root = tmp_path / "private-state"
+    repository = ReachyA05CommissioningRepository(repository_root)
+    monkeypatch.setattr(
+        "tuntun_core.cli.commands.reachy.build_reachy_a05_commissioning_repository",
+        lambda repository_root=None: repository,
+    )
 
     result = CliRunner().invoke(
         app,
         [
             "reachy",
-            "commission-a05",
+            "prepare-a05",
             "--input",
             str(descriptor_path),
-            "--repository-root",
-            str(repository_root),
         ],
     )
 
-    repository = ReachyA05CommissioningRepository(repository_root)
-    state = repository.observe_current_bound_state()
     assert result.exit_code == 0
     assert result.stderr == ""
-    assert result.stdout.startswith("reachy-a05-commissioning=published\n")
-    assert state.deployment.status is ReachyA05StateStatus.COMMISSIONED
-    assert state.deployment.ptt_input_mode is PttInputMode.CORE_TERMINAL_TOGGLE
-    assert (repository_root / "operator-state.json").exists()
+    assert result.stdout.startswith("reachy-a05-preparation=prepared\n")
+    assert "authority=preparatory\n" in result.stdout
+    assert "deploy_unlock=denied\n" in result.stdout
+    with pytest.raises(ReachyA05RepositoryError):
+        repository.observe_current_bound_state()
+    intent = _read_preparation_intent(repository)
+    assert intent.ptt_input_mode is PttInputMode.CORE_TERMINAL_TOGGLE
+    assert intent.deploy_unlock is False
+    assert (repository_root / "preparation-intent.json").exists()
+    assert not (repository_root / "identity").exists()
+    assert not (repository_root / "known_hosts").exists()
+    assert not (repository_root / "operator-state.json").exists()
     for forbidden in (
         "192.168.50.22",
         "owner",
@@ -269,6 +353,7 @@ def test_reachy_cli_commission_a05_publishes_offline_state_with_public_commitmen
 
 def test_reachy_cli_commission_a05_rejects_world_readable_descriptor(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     descriptor_path = tmp_path / "commissioning-input.json"
     descriptor_path.write_bytes(
@@ -276,28 +361,32 @@ def test_reachy_cli_commission_a05_rejects_world_readable_descriptor(
     )
     os.chmod(descriptor_path, 0o644)
     repository_root = tmp_path / "private-state"
+    repository = ReachyA05CommissioningRepository(repository_root)
+    monkeypatch.setattr(
+        "tuntun_core.cli.commands.reachy.build_reachy_a05_commissioning_repository",
+        lambda repository_root=None: repository,
+    )
 
     result = CliRunner().invoke(
         app,
         [
             "reachy",
-            "commission-a05",
+            "prepare-a05",
             "--input",
             str(descriptor_path),
-            "--repository-root",
-            str(repository_root),
             "--dry-run",
         ],
     )
 
     assert result.exit_code == 70
     assert result.stdout == ""
-    assert result.stderr == "reachy-a05-commissioning-rejected\n"
+    assert result.stderr == "reachy-a05-preparation-rejected\n"
     assert not repository_root.exists()
 
 
 def test_reachy_cli_commission_a05_rejects_descriptor_beneath_symlinked_parent(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     descriptor_parent = tmp_path / "descriptor-parent"
     descriptor_parent.mkdir()
@@ -309,27 +398,44 @@ def test_reachy_cli_commission_a05_rejects_descriptor_beneath_symlinked_parent(
     link_parent = tmp_path / "descriptor-link"
     link_parent.symlink_to(descriptor_parent, target_is_directory=True)
     repository_root = tmp_path / "private-state"
+    repository = ReachyA05CommissioningRepository(repository_root)
+    monkeypatch.setattr(
+        "tuntun_core.cli.commands.reachy.build_reachy_a05_commissioning_repository",
+        lambda repository_root=None: repository,
+    )
 
     result = CliRunner().invoke(
         app,
         [
             "reachy",
-            "commission-a05",
+            "prepare-a05",
             "--input",
             str(link_parent / "commissioning-input.json"),
-            "--repository-root",
-            str(repository_root),
             "--dry-run",
         ],
     )
 
     assert result.exit_code == 70
     assert result.stdout == ""
-    assert result.stderr == "reachy-a05-commissioning-rejected\n"
+    assert result.stderr == "reachy-a05-preparation-rejected\n"
     assert not repository_root.exists()
 
 
-def test_materializer_rejects_preexisting_artifacts_without_operator_state(
+def test_reachy_cli_prepare_a05_does_not_expose_repository_root_option() -> None:
+    result = CliRunner().invoke(app, ["reachy", "prepare-a05", "--help"])
+
+    assert result.exit_code == 0
+    assert "--repository-root" not in result.stdout
+
+
+def test_reachy_cli_commission_a05_is_absent_until_attended_promotion_exists() -> None:
+    result = CliRunner().invoke(app, ["reachy", "commission-a05", "--help"])
+
+    assert result.exit_code != 0
+    assert "commission-a05" not in result.stdout
+
+
+def test_materializer_preserves_preexisting_artifacts_without_operator_state(
     tmp_path: Path,
 ) -> None:
     now = datetime(2026, 9, 9, 4, 0, tzinfo=UTC)
@@ -340,15 +446,16 @@ def test_materializer_rejects_preexisting_artifacts_without_operator_state(
     os.chmod(repository.root / "identity", 0o600)
     descriptor = _descriptor_bytes(tmp_path, issued_at=now - timedelta(minutes=1))
 
-    with pytest.raises(ReachyA05CommissioningMaterializationError):
-        materialize_reachy_a05_commissioning(descriptor, repository=repository)
+    result = materialize_reachy_a05_commissioning(descriptor, repository=repository)
 
+    assert result.public_lines()[0] == "reachy-a05-preparation=prepared"
     assert (repository.root / "identity").read_bytes() == existing_identity
     assert not (repository.root / "known_hosts").exists()
+    assert (repository.root / "preparation-intent.json").exists()
     assert not (repository.root / "operator-state.json").exists()
 
 
-def test_materializer_rolls_back_artifacts_when_commit_validation_rejects_digest(
+def test_materializer_rejects_artifact_semantic_commitment_mismatch_without_publishing_intent(
     tmp_path: Path,
 ) -> None:
     now = datetime(2026, 9, 9, 4, 0, tzinfo=UTC)
@@ -364,11 +471,12 @@ def test_materializer_rolls_back_artifacts_when_commit_validation_rejects_digest
 
     assert not (repository.root / "identity").exists()
     assert not (repository.root / "known_hosts").exists()
+    assert not (repository.root / "preparation-intent.json").exists()
     assert not (repository.root / "operator-state.json").exists()
     assert not tuple(repository.root.glob(".*materializer*.tmp"))
 
 
-def test_materializer_rolls_back_first_artifact_when_second_replace_fails(
+def test_materializer_retries_exact_candidate_after_preparation_intent_replace_unknown(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -376,24 +484,142 @@ def test_materializer_rolls_back_first_artifact_when_second_replace_fails(
     repository = ReachyA05CommissioningRepository(tmp_path / "private-state", clock=lambda: now)
     descriptor = _descriptor_bytes(tmp_path, issued_at=now - timedelta(minutes=1))
     real_replace = os.replace
+    crashed = False
 
-    def fail_known_hosts_replace(source: Any, destination: Any) -> None:
-        if Path(os.fspath(destination)).name == "known_hosts":
-            raise OSError("synthetic interrupted replace")
-        real_replace(source, destination)
+    def replace_then_fail_intent(source: Any, destination: Any, **kwargs: Any) -> None:
+        nonlocal crashed
+        real_replace(source, destination, **kwargs)
+        if not crashed and Path(os.fspath(destination)).name == "preparation-intent.json":
+            crashed = True
+            raise OSError("synthetic post-commit unknown")
 
-    monkeypatch.setattr(os, "replace", fail_known_hosts_replace)
+    monkeypatch.setattr(os, "replace", replace_then_fail_intent)
 
     with pytest.raises(ReachyA05CommissioningMaterializationError):
         materialize_reachy_a05_commissioning(descriptor, repository=repository)
 
+    monkeypatch.setattr(os, "replace", real_replace)
+    result = materialize_reachy_a05_commissioning(descriptor, repository=repository)
+
+    assert crashed is True
+    assert result.public_lines()[0] == "reachy-a05-preparation=prepared"
+    assert (repository.root / "preparation-intent.json").exists()
     assert not (repository.root / "identity").exists()
     assert not (repository.root / "known_hosts").exists()
     assert not (repository.root / "operator-state.json").exists()
     assert not tuple(repository.root.glob(".*materializer*.tmp"))
 
 
-def test_materializer_completes_short_artifact_writes(
+@pytest.mark.parametrize("fsync_call_index", [1, 2])
+def test_materializer_retries_exact_candidate_after_preparation_intent_fsync_unknown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fsync_call_index: int,
+) -> None:
+    now = datetime(2026, 9, 9, 4, 0, tzinfo=UTC)
+    repository = ReachyA05CommissioningRepository(tmp_path / "private-state", clock=lambda: now)
+    descriptor = _descriptor_bytes(tmp_path, issued_at=now - timedelta(minutes=1))
+    real_fsync = os.fsync
+    fsync_calls = 0
+    crashed = False
+
+    def crash_once_at_index(fd: int) -> None:
+        nonlocal fsync_calls, crashed
+        fsync_calls += 1
+        if fsync_calls == fsync_call_index and not crashed:
+            crashed = True
+            raise OSError("synthetic fsync uncertainty")
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", crash_once_at_index)
+
+    with pytest.raises(ReachyA05CommissioningMaterializationError):
+        materialize_reachy_a05_commissioning(descriptor, repository=repository)
+
+    assert not tuple(repository.root.glob(".preparation-intent.*.tmp"))
+    monkeypatch.setattr(os, "fsync", real_fsync)
+    result = materialize_reachy_a05_commissioning(descriptor, repository=repository)
+
+    assert crashed is True
+    assert result.public_lines()[0] == "reachy-a05-preparation=prepared"
+    assert (repository.root / "preparation-intent.json").exists()
+    assert not (repository.root / "identity").exists()
+    assert not (repository.root / "known_hosts").exists()
+    assert not (repository.root / "operator-state.json").exists()
+
+
+def test_materializer_rejects_replaced_preparation_temp_before_publish(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime(2026, 9, 9, 4, 0, tzinfo=UTC)
+    repository = ReachyA05CommissioningRepository(tmp_path / "private-state", clock=lambda: now)
+    descriptor = _descriptor_bytes(tmp_path, issued_at=now - timedelta(minutes=1))
+    real_fsync = os.fsync
+    replaced = False
+
+    def replace_temp_after_file_fsync(fd: int) -> None:
+        nonlocal replaced
+        real_fsync(fd)
+        if replaced:
+            return
+        candidates = tuple(repository.root.glob(".preparation-intent.*.tmp"))
+        if not candidates:
+            return
+        candidates[0].unlink()
+        candidates[0].write_bytes(b'{"schema_version":"foreign"}')
+        os.chmod(candidates[0], 0o600)
+        replaced = True
+
+    monkeypatch.setattr(os, "fsync", replace_temp_after_file_fsync)
+
+    with pytest.raises(ReachyA05CommissioningMaterializationError):
+        materialize_reachy_a05_commissioning(descriptor, repository=repository)
+
+    assert replaced is True
+    assert not (repository.root / "preparation-intent.json").exists()
+    assert tuple(repository.root.glob(".preparation-intent.*.tmp"))
+    assert not (repository.root / "identity").exists()
+    assert not (repository.root / "known_hosts").exists()
+    assert not (repository.root / "operator-state.json").exists()
+
+
+def test_materializer_rejects_mutated_preparation_temp_before_publish(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime(2026, 9, 9, 4, 0, tzinfo=UTC)
+    repository = ReachyA05CommissioningRepository(tmp_path / "private-state", clock=lambda: now)
+    descriptor = _descriptor_bytes(tmp_path, issued_at=now - timedelta(minutes=1))
+    real_fsync = os.fsync
+    mutated = False
+
+    def mutate_temp_after_file_fsync(fd: int) -> None:
+        nonlocal mutated
+        real_fsync(fd)
+        if mutated:
+            return
+        candidates = tuple(repository.root.glob(".preparation-intent.*.tmp"))
+        if not candidates:
+            return
+        candidates[0].write_bytes(b'{"schema_version":"foreign"}')
+        os.chmod(candidates[0], 0o600)
+        mutated = True
+
+    monkeypatch.setattr(os, "fsync", mutate_temp_after_file_fsync)
+
+    with pytest.raises(ReachyA05CommissioningMaterializationError):
+        materialize_reachy_a05_commissioning(descriptor, repository=repository)
+
+    assert mutated is True
+    assert not (repository.root / "preparation-intent.json").exists()
+    assert not tuple(repository.root.glob(".preparation-intent.*.tmp"))
+    assert not (repository.root / "identity").exists()
+    assert not (repository.root / "known_hosts").exists()
+    assert not (repository.root / "operator-state.json").exists()
+
+
+def test_materializer_completes_short_preparation_intent_writes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -415,11 +641,9 @@ def test_materializer_completes_short_artifact_writes(
     materialize_reachy_a05_commissioning(descriptor, repository=repository)
 
     assert short_write_count == 1
-    assert (repository.root / "identity").read_bytes() == IDENTITY_ARTIFACT
-    assert (
-        repository.observe_current_bound_state().deployment.status
-        is ReachyA05StateStatus.COMMISSIONED
-    )
+    assert (repository.root / "preparation-intent.json").exists()
+    assert not (repository.root / "identity").exists()
+    assert not (repository.root / "known_hosts").exists()
 
 
 def test_materializer_rejects_descriptor_embedded_private_key_content(
@@ -474,6 +698,59 @@ def test_materializer_rejects_repository_root_beneath_symlinked_parent_before_ar
     assert not (real_parent / "private-state" / "identity").exists()
     assert not (real_parent / "private-state" / "known_hosts").exists()
     assert not (real_parent / "private-state" / "operator-state.json").exists()
+
+
+def _read_preparation_intent(
+    repository: ReachyA05CommissioningRepository,
+) -> ReachyA05PreparationIntentV1:
+    return ReachyA05PreparationIntentV1.model_validate_json(
+        (repository.root / "preparation-intent.json").read_bytes()
+    )
+
+
+class _FailIfDispatchCalledBridge:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def dispatch(self, *args: object, **kwargs: object) -> object:
+        self.calls += 1
+        raise AssertionError("preparation intent must not reach dispatcher")
+
+
+def _deploy_bundle_descriptor() -> ReachyA05BundleDescriptor:
+    artifact_bytes = b"{}"
+    artifact_record: dict[str, object] = {
+        "path": "manifest.json",
+        "size": len(artifact_bytes),
+        "sha256": hashlib.sha256(artifact_bytes).hexdigest(),
+        "executable": False,
+    }
+    bundle_sha256 = hashlib.sha256(
+        canonical_mapping_bytes(
+            {
+                "schema_version": "tuntun.reachy-a05-bundle.v1",
+                "manifest_sha256": artifact_record["sha256"],
+                "artifacts": [artifact_record],
+            }
+        )
+    ).hexdigest()
+    return ReachyA05BundleDescriptor.model_validate(
+        {
+            "schema_version": "tuntun.reachy-a05-bundle.v1",
+            "bundle_sha256": bundle_sha256,
+            "source_commit": "a" * 40,
+            "capability_report_sha256": "6" * 64,
+            "commissioning_state_sha256": "d" * 64,
+            "runtime_inventory_sha256": "4" * 64,
+            "dispatcher_sha256": "7" * 64,
+            "archive_sha256": hashlib.sha256(artifact_bytes).hexdigest(),
+            "artifact_bytes_sha256": hashlib.sha256(artifact_bytes).hexdigest(),
+            "stage_payload": {
+                "bundle_sha256": bundle_sha256,
+                "artifacts": [artifact_record],
+            },
+        }
+    )
 
 
 def _descriptor_bytes(
