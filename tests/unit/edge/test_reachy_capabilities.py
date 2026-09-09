@@ -4,6 +4,7 @@ import builtins
 import importlib
 import os
 import sys
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -406,29 +407,136 @@ class _FakeDistribution:
         return self._root / rendered
 
 
-def _recorded_builtin_opens(
+def _recorded_sensitive_file_accesses(
     monkeypatch: pytest.MonkeyPatch,
     *sensitive_paths: Path,
 ) -> list[Path]:
-    opened: list[Path] = []
-    sensitive = {path.resolve() for path in sensitive_paths}
+    accessed: list[Path] = []
+    sensitive = {(path.stat().st_dev, path.stat().st_ino): path for path in sensitive_paths}
     real_open = builtins.open
+    real_os_read = cast(Callable[[int, int], bytes], probe_module.os.read)
+
+    def record_if_sensitive_path(path: Path) -> None:
+        try:
+            status = path.stat()
+        except OSError:
+            return
+        sensitive_path = sensitive.get((status.st_dev, status.st_ino))
+        if sensitive_path is not None:
+            accessed.append(sensitive_path)
+
+    def record_if_sensitive_fd(file_descriptor: int) -> None:
+        try:
+            status = probe_module.os.fstat(file_descriptor)
+        except OSError:
+            return
+        sensitive_path = sensitive.get((status.st_dev, status.st_ino))
+        if sensitive_path is not None:
+            accessed.append(sensitive_path)
 
     def recording_open(file: _FileArgument, *args: Any, **kwargs: Any) -> Any:
         if isinstance(file, int):
+            record_if_sensitive_fd(file)
             return real_open(file, *args, **kwargs)
         rendered = os.fsdecode(os.fspath(file))
         opened_path = Path(rendered)
-        try:
-            resolved = opened_path.resolve()
-        except OSError:
-            resolved = opened_path
-        if resolved in sensitive:
-            opened.append(opened_path)
+        record_if_sensitive_path(opened_path)
         return real_open(file, *args, **kwargs)
 
+    def recording_read(file_descriptor: int, length: int, /) -> bytes:
+        record_if_sensitive_fd(file_descriptor)
+        return real_os_read(file_descriptor, length)
+
     monkeypatch.setattr(builtins, "open", recording_open)
-    return opened
+    monkeypatch.setattr(probe_module.os, "read", recording_read)
+    return accessed
+
+
+def test_distribution_metadata_accepts_installed_websockets_console_script() -> None:
+    distribution = probe_module.importlib.metadata.distribution("websockets")
+    files = tuple(str(path) for path in distribution.files or ())
+    assert "../../../bin/websockets" in files
+
+    artifact = probe_module._distribution_metadata_artifact("websockets")
+
+    assert b"../../../bin/websockets" in artifact
+
+
+def test_distribution_metadata_accepts_declared_console_script_inside_environment_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    environment_root = tmp_path / "venv"
+    distribution_root = environment_root / "lib" / "python3.12" / "site-packages"
+    scripts_dir = environment_root / "bin"
+    distribution_root.mkdir(parents=True)
+    scripts_dir.mkdir()
+    console_script = scripts_dir / "websockets"
+    console_script.write_text("#!/usr/bin/env python\n", encoding="utf-8")
+    fake_distribution = _FakeDistribution(
+        distribution_root,
+        (_FakeDistributionPackagePath("../../../bin/websockets", console_script),),
+    )
+    monkeypatch.setattr(probe_module.sys, "prefix", str(environment_root))
+    monkeypatch.setattr(
+        probe_module.importlib.metadata,
+        "distribution",
+        lambda distribution_name: fake_distribution,
+    )
+
+    artifact = probe_module._distribution_metadata_artifact("websockets")
+
+    assert b"../../../bin/websockets" in artifact
+
+
+def test_distribution_metadata_rejects_parent_traversal_outside_environment_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    environment_root = tmp_path / "venv"
+    distribution_root = environment_root / "lib" / "python3.12" / "site-packages"
+    distribution_root.mkdir(parents=True)
+    private_file = tmp_path / "private-outside-prefix.txt"
+    private_file.write_text("private hostname\n", encoding="utf-8")
+    fake_distribution = _FakeDistribution(
+        distribution_root,
+        (_FakeDistributionPackagePath("../../../../private-outside-prefix.txt", private_file),),
+    )
+    monkeypatch.setattr(probe_module.sys, "prefix", str(environment_root))
+    monkeypatch.setattr(
+        probe_module.importlib.metadata,
+        "distribution",
+        lambda distribution_name: fake_distribution,
+    )
+    private_accesses = _recorded_sensitive_file_accesses(monkeypatch, private_file)
+
+    with pytest.raises(
+        probe_module.ReachyRuntimeCompatibilityError,
+        match="unsafe Reachy runtime compatibility",
+    ):
+        probe_module._distribution_metadata_artifact("websockets")
+
+    assert private_accesses == []
+
+
+def test_hash_distribution_file_rejects_noncanonical_parent_components(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "venv"
+    package_dir = root / "pkg"
+    package_dir.mkdir(parents=True)
+    private_file = root / "secret"
+    private_file.write_text("private token\n", encoding="utf-8")
+    private_accesses = _recorded_sensitive_file_accesses(monkeypatch, private_file)
+
+    with pytest.raises(
+        probe_module.ReachyRuntimeCompatibilityError,
+        match="unsafe Reachy runtime compatibility",
+    ):
+        probe_module._hash_distribution_file(root, "pkg/../secret")
+
+    assert private_accesses == []
 
 
 def test_distribution_metadata_rejects_parent_traversal_before_private_file_open(
@@ -448,7 +556,7 @@ def test_distribution_metadata_rejects_parent_traversal_before_private_file_open
         "distribution",
         lambda distribution_name: fake_distribution,
     )
-    private_opens = _recorded_builtin_opens(monkeypatch, private_file)
+    private_accesses = _recorded_sensitive_file_accesses(monkeypatch, private_file)
 
     with pytest.raises(
         probe_module.ReachyRuntimeCompatibilityError,
@@ -456,7 +564,7 @@ def test_distribution_metadata_rejects_parent_traversal_before_private_file_open
     ):
         probe_module._distribution_metadata_artifact("reachy-mini")
 
-    assert private_opens == []
+    assert private_accesses == []
 
 
 def test_distribution_metadata_rejects_symlinked_package_file_before_private_file_open(
@@ -478,7 +586,7 @@ def test_distribution_metadata_rejects_symlinked_package_file_before_private_fil
         "distribution",
         lambda distribution_name: fake_distribution,
     )
-    private_opens = _recorded_builtin_opens(monkeypatch, private_file)
+    private_accesses = _recorded_sensitive_file_accesses(monkeypatch, private_file)
 
     with pytest.raises(
         probe_module.ReachyRuntimeCompatibilityError,
@@ -486,7 +594,7 @@ def test_distribution_metadata_rejects_symlinked_package_file_before_private_fil
     ):
         probe_module._distribution_metadata_artifact("reachy-mini")
 
-    assert private_opens == []
+    assert private_accesses == []
 
 
 def test_legacy_v1_capability_report_is_explicitly_not_the_current_schema() -> None:

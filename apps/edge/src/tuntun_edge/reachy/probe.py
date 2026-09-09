@@ -1131,7 +1131,8 @@ def _distribution_metadata_artifact(distribution_name: str) -> bytes:
         raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE) from None
     if files is None:
         raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE)
-    distribution_root = _distribution_root(distribution)
+    environment_root = _python_environment_root()
+    distribution_root = _distribution_root(distribution, environment_root=environment_root)
     file_records: list[dict[str, object]] = []
     total_bytes = 0
     seen_paths: set[str] = set()
@@ -1141,12 +1142,13 @@ def _distribution_metadata_artifact(distribution_name: str) -> bytes:
         relative_path = _distribution_relative_path(str(package_path))
         if relative_path in seen_paths:
             raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE)
-        _require_located_distribution_file_inside_root(
+        environment_relative_path = _environment_relative_distribution_path(
             distribution=distribution,
+            environment_root=environment_root,
             distribution_root=distribution_root,
             relative_path=relative_path,
         )
-        size, sha256 = _hash_distribution_file(distribution_root, relative_path)
+        size, sha256 = _hash_distribution_file(environment_root, environment_relative_path)
         total_bytes += size
         if total_bytes > _MAX_RUNTIME_METADATA_TOTAL_BYTES:
             raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE)
@@ -1163,10 +1165,29 @@ def _distribution_metadata_artifact(distribution_name: str) -> bytes:
     )
 
 
-def _distribution_root(distribution: importlib.metadata.Distribution) -> Path:
+def _python_environment_root() -> Path:
+    try:
+        root = Path(sys.prefix).resolve(strict=True)
+    except (TypeError, ValueError, OSError):
+        raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE) from None
+    try:
+        root_status = os.stat(root, follow_symlinks=False)
+    except OSError:
+        raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE) from None
+    if not stat.S_ISDIR(root_status.st_mode):
+        raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE)
+    return root
+
+
+def _distribution_root(
+    distribution: importlib.metadata.Distribution,
+    *,
+    environment_root: Path,
+) -> Path:
     try:
         root_path = cast(str | os.PathLike[str], distribution.locate_file(""))
         root = Path(root_path).resolve(strict=True)
+        root.relative_to(environment_root)
     except (TypeError, ValueError, OSError):
         raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE) from None
     try:
@@ -1188,23 +1209,40 @@ def _distribution_relative_path(relative_path: str) -> str:
     ):
         raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE)
     path = PurePosixPath(relative_path)
-    if str(path) != relative_path or any(part in {"", ".", ".."} for part in path.parts):
+    if str(path) != relative_path:
+        raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE)
+    concrete_seen = False
+    for part in path.parts:
+        if part in {"", "."}:
+            raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE)
+        if part == "..":
+            if concrete_seen:
+                raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE)
+            continue
+        concrete_seen = True
+    if not concrete_seen:
         raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE)
     return relative_path
 
 
-def _require_located_distribution_file_inside_root(
+def _environment_relative_distribution_path(
     *,
     distribution: importlib.metadata.Distribution,
+    environment_root: Path,
     distribution_root: Path,
     relative_path: str,
-) -> None:
+) -> str:
+    relative_path = _distribution_relative_path(relative_path)
+    path_parts = PurePosixPath(relative_path).parts
     try:
         located_path = cast(str | os.PathLike[str], distribution.locate_file(relative_path))
         located = Path(located_path).resolve(strict=True)
-        located.relative_to(distribution_root)
+        environment_relative = located.relative_to(environment_root)
+        if path_parts[0] != "..":
+            located.relative_to(distribution_root)
     except (TypeError, ValueError, OSError):
         raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE) from None
+    return environment_relative.as_posix()
 
 
 def _required_no_symlink_open_flags() -> tuple[int, int]:
@@ -1213,14 +1251,14 @@ def _required_no_symlink_open_flags() -> tuple[int, int]:
     return _REQUIRED_NOFOLLOW_FLAG, _REQUIRED_DIRECTORY_FLAG
 
 
-def _hash_distribution_file(distribution_root: Path, relative_path: str) -> tuple[int, str]:
+def _hash_distribution_file(environment_root: Path, relative_path: str) -> tuple[int, str]:
     nofollow, directory = _required_no_symlink_open_flags()
-    path_parts = PurePosixPath(relative_path).parts
+    path_parts = _hashable_distribution_path_parts(relative_path)
     if not path_parts:
         raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE)
     root_fd: int | None = None
     try:
-        root_fd = os.open(distribution_root, os.O_RDONLY | directory | nofollow)
+        root_fd = os.open(environment_root, os.O_RDONLY | directory | nofollow)
         root_status = os.fstat(root_fd)
     except OSError:
         if root_fd is not None:
@@ -1313,6 +1351,21 @@ def _hash_open_distribution_file(file_fd: int, *, expected_size: int) -> tuple[i
     if read_bytes != expected_size:
         raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE)
     return read_bytes, digest.hexdigest()
+
+
+def _hashable_distribution_path_parts(relative_path: str) -> tuple[str, ...]:
+    if (
+        not relative_path
+        or relative_path.startswith("/")
+        or "\\" in relative_path
+        or "\n" in relative_path
+        or "\r" in relative_path
+    ):
+        raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE)
+    path = PurePosixPath(relative_path)
+    if str(path) != relative_path or any(part in {"", ".", ".."} for part in path.parts):
+        raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE)
+    return path.parts
 
 
 def _canonical_python_version_tuple(value: str) -> tuple[int, int, int]:
