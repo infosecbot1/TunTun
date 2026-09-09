@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import hashlib
 from collections.abc import Mapping
 from uuid import UUID
@@ -23,11 +22,8 @@ from tuntun_core.adapters.reachy.deploy_a05 import (
     ReachyA05DeploymentError,
 )
 from tuntun_core.adapters.reachy.production_a05 import (
-    ReachyA05DecommissionCeremonyRequestV1,
     ReachyA05DecommissionObservation,
-    ReachyA05DecommissionObservationV1,
     ReachyA05DecommissionProof,
-    ReachyA05DecommissionProofFile,
     ReachyA05LocalCeremonyCommandObserver,
     ReachyA05PhysicalRuntime,
     ReachyA05ProofFileDecommissioner,
@@ -67,7 +63,6 @@ _BUNDLE_SHA256 = hashlib.sha256(
     )
 ).hexdigest()
 _CEREMONY_PRIVATE_KEY = Ed25519PrivateKey.from_private_bytes(b"H" * 32)
-_OTHER_CEREMONY_PRIVATE_KEY = Ed25519PrivateKey.from_private_bytes(b"E" * 32)
 _CEREMONY_KEY_ID = "ed25519:reachy-a05-ceremony:v1"
 
 
@@ -145,6 +140,7 @@ class _RecordingDecommissioner:
         remote_root_removed: bool = True,
         dispatcher_absent: bool = True,
         official_daemon_healthy: bool = True,
+        wrong_operation_id: bool = False,
         proof_sha256: str = "d" * 64,
     ) -> None:
         self.authorized_key_removed = authorized_key_removed
@@ -152,6 +148,7 @@ class _RecordingDecommissioner:
         self.remote_root_removed = remote_root_removed
         self.dispatcher_absent = dispatcher_absent
         self.official_daemon_healthy = official_daemon_healthy
+        self.wrong_operation_id = wrong_operation_id
         self.proof_sha256 = proof_sha256
         self.calls: list[tuple[ReachyA05CommissioningStateV1, UUID]] = []
 
@@ -162,10 +159,15 @@ class _RecordingDecommissioner:
         operation_id: UUID,
     ) -> ReachyA05DecommissionProof:
         self.calls.append((state, operation_id))
+        observed_operation_id = (
+            UUID("71000000-0000-4000-8000-000000000077")
+            if self.wrong_operation_id
+            else operation_id
+        )
         return ReachyA05DecommissionProof(
             commissioning_id=state.deployment.commissioning_id,
             state_generation=state.deployment.state_generation,
-            operation_id=operation_id,
+            operation_id=observed_operation_id,
             revocation_proof_sha256=self.proof_sha256,
             remote_absence_proof_sha256=self.proof_sha256,
             transcript_sha256=self.proof_sha256,
@@ -261,41 +263,6 @@ class _CeremonyProcessFactory:
         self.kwargs = kwargs
         return self.process
 
-
-def _proof_file_bytes(
-    state: ReachyA05CommissioningStateV1,
-    *,
-    prior_deployment_sha256: str | None = None,
-    signer: Ed25519PrivateKey = _CEREMONY_PRIVATE_KEY,
-) -> bytes:
-    statement = build_reachy_a05_decommission_statement(
-        state,
-        remote_absence_proof_sha256="d" * 64,
-        transcript_sha256="e" * 64,
-    )
-    if prior_deployment_sha256 is not None:
-        statement = statement.model_copy(
-            update={"prior_deployment_sha256": prior_deployment_sha256}
-        )
-    proof = sign_reachy_a05_decommission_proof_file(
-        statement,
-        signer=signer,
-        verifier_key_id=_CEREMONY_KEY_ID,
-    )
-    return canonical_bytes(proof)
-
-
-def _proof_file(
-    state: ReachyA05CommissioningStateV1,
-    *,
-    signer: Ed25519PrivateKey = _CEREMONY_PRIVATE_KEY,
-) -> ReachyA05DecommissionProofFile:
-    return ReachyA05DecommissionProofFile.model_validate_json(
-        _proof_file_bytes(state, signer=signer),
-        strict=True,
-    )
-
-
 def _revoked_expectation(
     tombstone: ReachyA05RevokedTombstoneV1,
 ) -> ReachyA05RevokedStateExpectation:
@@ -380,70 +347,12 @@ async def test_physical_runtime_decommissions_removed_state_and_publishes_tombst
     assert repository.require_current(expectation=_revoked_expectation(tombstone)) == tombstone
 
 
-@pytest.mark.asyncio
-async def test_proof_file_decommissioner_accepts_canonical_sanitized_removed_state_proof(
+def test_proof_file_decommissioner_is_intentionally_unavailable_even_for_private_input(
     tmp_path,
 ) -> None:
     repository = private_repository(tmp_path)
     removed = publish_state_with_status(repository, ReachyA05StateStatus.REMOVED)
-    proof_bytes = _proof_file_bytes(removed)
-    decommissioner = ReachyA05ProofFileDecommissioner(
-        proof_bytes,
-        verifier_public_key_bytes=_ceremony_public_key_bytes(),
-    )
-
-    proof = await decommissioner.decommission(
-        state=removed,
-        operation_id=build_reachy_a05_decommission_statement(
-            removed,
-            remote_absence_proof_sha256="d" * 64,
-            transcript_sha256="e" * 64,
-        ).operation_id,
-    )
-
-    assert proof.commissioning_id == removed.deployment.commissioning_id
-    assert proof.state_generation == removed.deployment.state_generation
-    assert proof.revocation_proof_sha256 == hashlib.sha256(proof_bytes).hexdigest()
-    assert proof.remote_absence_proof_sha256 == "d" * 64
-    assert proof.transcript_sha256 == "e" * 64
-    assert proof.verifier_key_id == _CEREMONY_KEY_ID
-    assert proof.verifier_public_key_sha256 == hashlib.sha256(PINNED_HOST_KEY_BLOB).hexdigest()
-    assert proof.authorized_key_removed is True
-    assert proof.dedicated_key_rejected is True
-    assert proof.remote_root_removed is True
-    assert proof.dispatcher_absent is True
-    assert proof.official_daemon_healthy is True
-
-
-@pytest.mark.asyncio
-async def test_proof_file_decommissioner_rejects_proof_for_different_removed_state(
-    tmp_path,
-) -> None:
-    repository = private_repository(tmp_path)
-    removed = publish_state_with_status(repository, ReachyA05StateStatus.REMOVED)
-    decommissioner = ReachyA05ProofFileDecommissioner(
-        _proof_file_bytes(removed, prior_deployment_sha256="f" * 64),
-        verifier_public_key_bytes=_ceremony_public_key_bytes(),
-    )
-
-    with pytest.raises(ReachyA05DeploymentError, match="^reachy-a05-deploy-rejected$"):
-        await decommissioner.decommission(
-            state=removed,
-            operation_id=build_reachy_a05_decommission_statement(
-                removed,
-                remote_absence_proof_sha256="d" * 64,
-                transcript_sha256="e" * 64,
-            ).operation_id,
-        )
-
-
-@pytest.mark.asyncio
-async def test_proof_file_decommissioner_rejects_unsigned_self_attested_json(
-    tmp_path,
-) -> None:
-    repository = private_repository(tmp_path)
-    removed = publish_state_with_status(repository, ReachyA05StateStatus.REMOVED)
-    raw = canonical_mapping_bytes(
+    self_attested = canonical_mapping_bytes(
         {
             "schema_version": "tuntun.reachy-a05-decommission-proof.v1",
             "commissioning_id": str(removed.deployment.commissioning_id),
@@ -461,361 +370,61 @@ async def test_proof_file_decommissioner_rejects_unsigned_self_attested_json(
             "official_daemon_healthy": True,
         }
     )
-    decommissioner = ReachyA05ProofFileDecommissioner(
-        raw,
-        verifier_public_key_bytes=_ceremony_public_key_bytes(),
-    )
 
     with pytest.raises(ReachyA05DeploymentError, match="^reachy-a05-deploy-rejected$"):
-        await decommissioner.decommission(
-            state=removed,
-            operation_id=build_reachy_a05_decommission_statement(
-                removed,
-                remote_absence_proof_sha256="d" * 64,
-                transcript_sha256="e" * 64,
-            ).operation_id,
+        ReachyA05ProofFileDecommissioner(
+            self_attested,
+            verifier_public_key_bytes=_ceremony_public_key_bytes(),
         )
 
 
-@pytest.mark.asyncio
-async def test_proof_file_decommissioner_rejects_tampered_signed_payload(
+def test_decommission_proof_signing_helper_is_intentionally_unavailable(
     tmp_path,
 ) -> None:
     repository = private_repository(tmp_path)
     removed = publish_state_with_status(repository, ReachyA05StateStatus.REMOVED)
-    signed = _proof_file(removed)
-    tampered_statement = signed.statement.model_copy(
-        update={"remote_absence_proof_sha256": "f" * 64}
-    )
-    tampered = signed.model_copy(update={"statement": tampered_statement})
-    decommissioner = ReachyA05ProofFileDecommissioner(
-        canonical_bytes(tampered),
-        verifier_public_key_bytes=_ceremony_public_key_bytes(),
+    statement = build_reachy_a05_decommission_statement(
+        removed,
+        remote_absence_proof_sha256="d" * 64,
+        transcript_sha256="e" * 64,
     )
 
     with pytest.raises(ReachyA05DeploymentError, match="^reachy-a05-deploy-rejected$"):
-        await decommissioner.decommission(
-            state=removed,
-            operation_id=signed.statement.operation_id,
+        sign_reachy_a05_decommission_proof_file(
+            statement,
+            signer=_CEREMONY_PRIVATE_KEY,
+            verifier_key_id=_CEREMONY_KEY_ID,
         )
 
 
-@pytest.mark.asyncio
-async def test_proof_file_decommissioner_rejects_forged_signature_from_other_key(
+def test_signed_ceremony_decommissioner_is_intentionally_unavailable_before_observing(
     tmp_path,
 ) -> None:
     repository = private_repository(tmp_path)
-    removed = publish_state_with_status(repository, ReachyA05StateStatus.REMOVED)
-    signed = _proof_file(removed)
-    bad_signature_b64 = base64.b64encode(
-        _OTHER_CEREMONY_PRIVATE_KEY.sign(signed.signing_bytes())
-    ).decode("ascii")
-    forged = signed.model_copy(update={"signature_b64": bad_signature_b64})
-    decommissioner = ReachyA05ProofFileDecommissioner(
-        canonical_bytes(forged),
-        verifier_public_key_bytes=_ceremony_public_key_bytes(),
-    )
-
-    with pytest.raises(ReachyA05DeploymentError, match="^reachy-a05-deploy-rejected$"):
-        await decommissioner.decommission(
-            state=removed,
-            operation_id=signed.statement.operation_id,
-        )
-
-
-@pytest.mark.asyncio
-async def test_proof_file_decommissioner_rejects_untrusted_signing_key(
-    tmp_path,
-) -> None:
-    repository = private_repository(tmp_path)
-    removed = publish_state_with_status(repository, ReachyA05StateStatus.REMOVED)
-    decommissioner = ReachyA05ProofFileDecommissioner(
-        _proof_file_bytes(removed, signer=_OTHER_CEREMONY_PRIVATE_KEY),
-        verifier_public_key_bytes=_ceremony_public_key_bytes(),
-    )
-
-    with pytest.raises(ReachyA05DeploymentError, match="^reachy-a05-deploy-rejected$"):
-        await decommissioner.decommission(
-            state=removed,
-            operation_id=build_reachy_a05_decommission_statement(
-                removed,
-                remote_absence_proof_sha256="d" * 64,
-                transcript_sha256="e" * 64,
-            ).operation_id,
-        )
-
-
-@pytest.mark.asyncio
-async def test_proof_file_decommissioner_rejects_caller_supplied_self_signed_key(
-    tmp_path,
-) -> None:
-    repository = private_repository(tmp_path)
-    removed = publish_state_with_status(repository, ReachyA05StateStatus.REMOVED)
-    decommissioner = ReachyA05ProofFileDecommissioner(
-        _proof_file_bytes(removed, signer=_OTHER_CEREMONY_PRIVATE_KEY),
-        verifier_public_key_bytes=_ceremony_public_key_bytes(_OTHER_CEREMONY_PRIVATE_KEY),
-    )
-
-    with pytest.raises(ReachyA05DeploymentError, match="^reachy-a05-deploy-rejected$"):
-        await decommissioner.decommission(
-            state=removed,
-            operation_id=build_reachy_a05_decommission_statement(
-                removed,
-                remote_absence_proof_sha256="d" * 64,
-                transcript_sha256="e" * 64,
-            ).operation_id,
-        )
-
-
-@pytest.mark.asyncio
-async def test_proof_file_decommissioner_rejects_replay_for_other_removed_state(
-    tmp_path,
-) -> None:
-    first_root = tmp_path / "first"
-    first_root.mkdir()
-    second_root = tmp_path / "second"
-    second_root.mkdir()
-    first_repository = private_repository(first_root)
-    first_removed = publish_state_with_status(first_repository, ReachyA05StateStatus.REMOVED)
-    replayed_proof = _proof_file_bytes(first_removed)
-    second_repository = private_repository(second_root)
-    second_removed = publish_state_with_status(second_repository, ReachyA05StateStatus.REMOVED)
-    decommissioner = ReachyA05ProofFileDecommissioner(
-        replayed_proof,
-        verifier_public_key_bytes=_ceremony_public_key_bytes(),
-    )
-
-    with pytest.raises(ReachyA05DeploymentError, match="^reachy-a05-deploy-rejected$"):
-        await decommissioner.decommission(
-            state=second_removed,
-            operation_id=build_reachy_a05_decommission_statement(
-                second_removed,
-                remote_absence_proof_sha256="d" * 64,
-                transcript_sha256="e" * 64,
-            ).operation_id,
-        )
-
-
-@pytest.mark.asyncio
-async def test_signed_ceremony_decommissioner_signs_observed_decommission_with_pinned_key(
-    tmp_path,
-) -> None:
-    repository = private_repository(tmp_path)
-    removed = publish_state_with_status(repository, ReachyA05StateStatus.REMOVED)
+    publish_state_with_status(repository, ReachyA05StateStatus.REMOVED)
     observer = _RecordingCeremonyObserver()
-    decommissioner = ReachyA05SignedCeremonyDecommissioner(
-        observer=observer,
-        signer=_CEREMONY_PRIVATE_KEY,
-        verifier_key_id=_CEREMONY_KEY_ID,
-    )
-    operation_id = build_reachy_a05_decommission_statement(
-        removed,
-        remote_absence_proof_sha256="d" * 64,
-        transcript_sha256="e" * 64,
-    ).operation_id
-
-    proof = await decommissioner.decommission(state=removed, operation_id=operation_id)
-
-    assert proof.commissioning_id == removed.deployment.commissioning_id
-    assert proof.operation_id == operation_id
-    assert proof.revocation_proof_sha256 != proof.remote_absence_proof_sha256
-    assert proof.remote_absence_proof_sha256 == "d" * 64
-    assert proof.transcript_sha256 == "e" * 64
-    assert proof.verifier_public_key_sha256 == removed.pinned_host_key_sha256
-    assert proof.official_daemon_healthy is True
-    assert observer.calls == [(removed, operation_id)]
-
-
-@pytest.mark.parametrize(
-    "failed_observation",
-    (
-        "authorized_key_removed",
-        "dedicated_key_rejected",
-        "remote_root_removed",
-        "dispatcher_absent",
-        "official_daemon_healthy",
-        "wrong_operation_id",
-    ),
-)
-@pytest.mark.asyncio
-async def test_signed_ceremony_decommissioner_rejects_failed_observation_before_proof(
-    tmp_path,
-    failed_observation: str,
-) -> None:
-    repository = private_repository(tmp_path)
-    removed = publish_state_with_status(repository, ReachyA05StateStatus.REMOVED)
-    observer = _RecordingCeremonyObserver(**{failed_observation: True})
-    if failed_observation != "wrong_operation_id":
-        observer = _RecordingCeremonyObserver(**{failed_observation: False})
-    decommissioner = ReachyA05SignedCeremonyDecommissioner(
-        observer=observer,
-        signer=_CEREMONY_PRIVATE_KEY,
-        verifier_key_id=_CEREMONY_KEY_ID,
-    )
-    operation_id = build_reachy_a05_decommission_statement(
-        removed,
-        remote_absence_proof_sha256="d" * 64,
-        transcript_sha256="e" * 64,
-    ).operation_id
 
     with pytest.raises(ReachyA05DeploymentError, match="^reachy-a05-deploy-rejected$"):
-        await decommissioner.decommission(state=removed, operation_id=operation_id)
+        ReachyA05SignedCeremonyDecommissioner(
+            observer=observer,
+            signer=_CEREMONY_PRIVATE_KEY,
+            verifier_key_id=_CEREMONY_KEY_ID,
+        )
 
-
-@pytest.mark.asyncio
-async def test_signed_ceremony_decommissioner_requires_pinned_host_key_signer(
-    tmp_path,
-) -> None:
-    repository = private_repository(tmp_path)
-    removed = publish_state_with_status(repository, ReachyA05StateStatus.REMOVED)
-    observer = _RecordingCeremonyObserver()
-    decommissioner = ReachyA05SignedCeremonyDecommissioner(
-        observer=observer,
-        signer=_OTHER_CEREMONY_PRIVATE_KEY,
-        verifier_key_id=_CEREMONY_KEY_ID,
-    )
-    operation_id = build_reachy_a05_decommission_statement(
-        removed,
-        remote_absence_proof_sha256="d" * 64,
-        transcript_sha256="e" * 64,
-    ).operation_id
-
-    with pytest.raises(ReachyA05DeploymentError, match="^reachy-a05-deploy-rejected$"):
-        await decommissioner.decommission(state=removed, operation_id=operation_id)
     assert observer.calls == []
 
 
-@pytest.mark.asyncio
-async def test_local_ceremony_command_observer_sends_bound_request_and_parses_observation(
-    tmp_path,
-) -> None:
-    repository = private_repository(tmp_path)
-    removed = publish_state_with_status(repository, ReachyA05StateStatus.REMOVED)
-    operation_id = build_reachy_a05_decommission_statement(
-        removed,
-        remote_absence_proof_sha256="d" * 64,
-        transcript_sha256="e" * 64,
-    ).operation_id
-    observation = ReachyA05DecommissionObservationV1(
-        schema_version="tuntun.reachy-a05-decommission-observation.v1",
-        operation_id=operation_id,
-        remote_absence_proof_sha256="d" * 64,
-        transcript_sha256="e" * 64,
-        authorized_key_removed=True,
-        dedicated_key_rejected=True,
-        remote_root_removed=True,
-        dispatcher_absent=True,
-        official_daemon_healthy=True,
-    )
-    factory = _CeremonyProcessFactory(stdout=canonical_bytes(observation))
-    observer = ReachyA05LocalCeremonyCommandObserver(
-        ("/usr/local/bin/reachy-a05-decommission-ceremony", "--json"),
-        process_factory=factory,
-        timeout_seconds=1.0,
-    )
-
-    result = await observer.observe_decommission(state=removed, operation_id=operation_id)
-
-    assert result == observation.as_runtime_observation()
-    assert factory.argv == ("/usr/local/bin/reachy-a05-decommission-ceremony", "--json")
-    assert factory.kwargs is not None
-    assert factory.kwargs["stdin"] == production_a05.subprocess.PIPE
-    assert factory.kwargs["stdout"] == production_a05.subprocess.PIPE
-    assert factory.kwargs["stderr"] == production_a05.subprocess.PIPE
-    assert factory.kwargs["env"] == {"LANG": "C", "LC_ALL": "C"}
-    assert factory.process.input is not None
-    request = ReachyA05DecommissionCeremonyRequestV1.model_validate_json(
-        factory.process.input,
-        strict=True,
-    )
-    assert request.schema_version == "tuntun.reachy-a05-decommission-request.v1"
-    assert request.commissioning_id == removed.deployment.commissioning_id
-    assert request.state_generation == removed.deployment.state_generation
-    assert request.operation_id == operation_id
-    assert (
-        request.removed_operator_state_sha256
-        == hashlib.sha256(canonical_bytes(removed)).hexdigest()
-    )
-    assert (
-        request.prior_deployment_sha256
-        == hashlib.sha256(canonical_bytes(removed.deployment)).hexdigest()
-    )
-    assert request.reachy_ipv4 == removed.reachy_ipv4
-    assert request.ssh_principal == removed.deployment.ssh_principal
-    assert request.remote_root == removed.deployment.remote_root
-    assert request.dispatcher_path == removed.deployment.dispatcher_path
-    assert request.identity_public_key_sha256 == removed.identity_public_key_sha256
-    assert request.pinned_host_key_sha256 == removed.pinned_host_key_sha256
-    assert request.authorized_key_line_sha256 == removed.deployment.authorized_key_line_sha256
-    assert request.dispatcher_sha256 == removed.deployment.dispatcher_sha256
-
-
-@pytest.mark.asyncio
-async def test_local_ceremony_command_observer_rejects_unbound_observation_output(
-    tmp_path,
-) -> None:
-    repository = private_repository(tmp_path)
-    removed = publish_state_with_status(repository, ReachyA05StateStatus.REMOVED)
-    operation_id = build_reachy_a05_decommission_statement(
-        removed,
-        remote_absence_proof_sha256="d" * 64,
-        transcript_sha256="e" * 64,
-    ).operation_id
-    wrong_observation = ReachyA05DecommissionObservationV1(
-        schema_version="tuntun.reachy-a05-decommission-observation.v1",
-        operation_id=UUID("71000000-0000-4000-8000-000000000077"),
-        remote_absence_proof_sha256="d" * 64,
-        transcript_sha256="e" * 64,
-        authorized_key_removed=True,
-        dedicated_key_rejected=True,
-        remote_root_removed=True,
-        dispatcher_absent=True,
-        official_daemon_healthy=True,
-    )
-    observer = ReachyA05LocalCeremonyCommandObserver(
-        ("/usr/local/bin/reachy-a05-decommission-ceremony",),
-        process_factory=_CeremonyProcessFactory(stdout=canonical_bytes(wrong_observation)),
-        timeout_seconds=1.0,
-    )
+def test_local_ceremony_command_observer_rejects_arbitrary_runner_before_spawn() -> None:
+    factory = _CeremonyProcessFactory(stdout=b"{}")
 
     with pytest.raises(ReachyA05DeploymentError, match="^reachy-a05-deploy-rejected$"):
-        await observer.observe_decommission(state=removed, operation_id=operation_id)
+        ReachyA05LocalCeremonyCommandObserver(
+            ("/usr/local/bin/reachy-a05-decommission-ceremony", "--json"),
+            process_factory=factory,
+            timeout_seconds=1.0,
+        )
 
-
-@pytest.mark.parametrize(
-    ("returncode", "stderr", "stdout"),
-    (
-        (1, b"", b"{}"),
-        (0, b"remote warning", b"{}"),
-        (0, b"", b'{"schema_version":"not-canonical"}'),
-    ),
-)
-@pytest.mark.asyncio
-async def test_local_ceremony_command_observer_rejects_failed_or_uncanonical_runner(
-    tmp_path,
-    returncode: int,
-    stderr: bytes,
-    stdout: bytes,
-) -> None:
-    repository = private_repository(tmp_path)
-    removed = publish_state_with_status(repository, ReachyA05StateStatus.REMOVED)
-    operation_id = build_reachy_a05_decommission_statement(
-        removed,
-        remote_absence_proof_sha256="d" * 64,
-        transcript_sha256="e" * 64,
-    ).operation_id
-    observer = ReachyA05LocalCeremonyCommandObserver(
-        ("/usr/local/bin/reachy-a05-decommission-ceremony",),
-        process_factory=_CeremonyProcessFactory(
-            stdout=stdout,
-            stderr=stderr,
-            returncode=returncode,
-        ),
-        timeout_seconds=1.0,
-    )
-
-    with pytest.raises(ReachyA05DeploymentError, match="^reachy-a05-deploy-rejected$"):
-        await observer.observe_decommission(state=removed, operation_id=operation_id)
+    assert factory.argv is None
 
 
 @pytest.mark.asyncio
@@ -881,13 +490,33 @@ async def test_physical_runtime_decommission_rejects_active_state_before_remote_
     assert repository.observe_current_bound_state() == active
 
 
+@pytest.mark.parametrize(
+    "missing_observation",
+    (
+        "authorized_key_removed",
+        "dedicated_key_rejected",
+        "remote_root_removed",
+        "dispatcher_absent",
+        "official_daemon_healthy",
+        "wrong_operation_id",
+    ),
+)
 @pytest.mark.asyncio
-async def test_physical_runtime_decommission_rejects_incomplete_proof_without_local_deletion(
+async def test_physical_runtime_decommission_rejects_missing_observation_without_local_delete(
     tmp_path,
+    missing_observation: str,
 ) -> None:
     repository = private_repository(tmp_path)
     removed = publish_state_with_status(repository, ReachyA05StateStatus.REMOVED)
-    decommissioner = _RecordingDecommissioner(dedicated_key_rejected=False)
+    decommissioners = {
+        "authorized_key_removed": _RecordingDecommissioner(authorized_key_removed=False),
+        "dedicated_key_rejected": _RecordingDecommissioner(dedicated_key_rejected=False),
+        "remote_root_removed": _RecordingDecommissioner(remote_root_removed=False),
+        "dispatcher_absent": _RecordingDecommissioner(dispatcher_absent=False),
+        "official_daemon_healthy": _RecordingDecommissioner(official_daemon_healthy=False),
+        "wrong_operation_id": _RecordingDecommissioner(wrong_operation_id=True),
+    }
+    decommissioner = decommissioners[missing_observation]
     runtime = ReachyA05PhysicalRuntime(
         repository,
         decommissioner_factory=lambda _repository: decommissioner,

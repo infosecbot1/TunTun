@@ -348,17 +348,8 @@ def sign_reachy_a05_decommission_proof_file(
     signer: Ed25519PrivateKey,
     verifier_key_id: str,
 ) -> ReachyA05DecommissionProofFile:
-    trusted_signer = _require_ed25519_private_key(signer)
-    raw_public = trusted_signer.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
-    unsigned = ReachyA05DecommissionProofFile(
-        schema_version="tuntun.reachy-a05-signed-decommission-proof.v1",
-        statement=statement,
-        verifier_key_id=verifier_key_id,
-        verifier_public_key_sha256=hashlib.sha256(_ssh_ed25519_public_blob(raw_public)).hexdigest(),
-        signature_b64=_EMPTY_SIGNATURE_B64,
-    )
-    signature_b64 = base64.b64encode(trusted_signer.sign(unsigned.signing_bytes())).decode("ascii")
-    return unsigned.model_copy(update={"signature_b64": signature_b64})
+    del statement, signer, verifier_key_id
+    raise ReachyA05DeploymentError
 
 
 @dataclass(frozen=True, slots=True)
@@ -407,7 +398,7 @@ class _UnavailablePhysicalDecommissioner:
 
 
 class ReachyA05LocalCeremonyCommandObserver:
-    """Run an explicitly supplied attended local decommission ceremony command."""
+    """Disabled until a committed, pinned Reachy-local ceremony implementation ships."""
 
     def __init__(
         self,
@@ -416,13 +407,11 @@ class ReachyA05LocalCeremonyCommandObserver:
         process_factory: CeremonyProcessFactory | None = None,
         timeout_seconds: float = _CEREMONY_TIMEOUT_SECONDS,
     ) -> None:
-        self._argv = _require_ceremony_argv(argv)
-        if process_factory is not None and not callable(process_factory):
-            raise ReachyA05DeploymentError
-        if type(timeout_seconds) not in {float, int} or not 0 < timeout_seconds <= 600:
-            raise ReachyA05DeploymentError
-        self._process_factory = process_factory or _create_ceremony_process
-        self._timeout_seconds = float(timeout_seconds)
+        del argv, process_factory, timeout_seconds
+        self._argv = ()
+        self._process_factory = _create_ceremony_process
+        self._timeout_seconds = _CEREMONY_TIMEOUT_SECONDS
+        raise ReachyA05DeploymentError
 
     async def observe_decommission(
         self,
@@ -473,7 +462,7 @@ class ReachyA05LocalCeremonyCommandObserver:
 
 
 class ReachyA05SignedCeremonyDecommissioner:
-    """Generate a signed proof only after a concrete attended observer reports success."""
+    """Disabled until observations come from a trusted Reachy-local ceremony."""
 
     def __init__(
         self,
@@ -482,17 +471,12 @@ class ReachyA05SignedCeremonyDecommissioner:
         signer: Ed25519PrivateKey,
         verifier_key_id: str,
     ) -> None:
-        if not callable(getattr(observer, "observe_decommission", None)):
-            raise ReachyA05DeploymentError
-        if not _is_ed25519_key_id(verifier_key_id):
-            raise ReachyA05DeploymentError
-        self._observer = observer
-        self._signer = _require_ed25519_private_key(signer)
-        self._verifier_key_id = verifier_key_id
-        self._verifier_public_key_bytes = self._signer.public_key().public_bytes(
-            Encoding.Raw,
-            PublicFormat.Raw,
-        )
+        del observer, signer, verifier_key_id
+        self._observer = cast(ReachyA05DecommissionCeremonyObserver, None)
+        self._signer = cast(Ed25519PrivateKey, None)
+        self._verifier_key_id = ""
+        self._verifier_public_key_bytes = b""
+        raise ReachyA05DeploymentError
 
     async def decommission(
         self,
@@ -539,7 +523,7 @@ class ReachyA05SignedCeremonyDecommissioner:
 
 
 class ReachyA05ProofFileDecommissioner:
-    """Validate an attended, sanitized decommission proof captured outside this process."""
+    """Disabled until proof issuance is bound to a trusted Reachy-local ceremony."""
 
     def __init__(
         self,
@@ -547,14 +531,10 @@ class ReachyA05ProofFileDecommissioner:
         *,
         verifier_public_key_bytes: bytes,
     ) -> None:
-        if (
-            type(proof_bytes) is not bytes
-            or not 1 <= len(proof_bytes) <= _MAX_DECOMMISSION_PROOF_BYTES
-        ):
-            raise ReachyA05DeploymentError
-        _ed25519_public_key_from_raw(verifier_public_key_bytes)
-        self._proof_bytes = proof_bytes
-        self._verifier_public_key_bytes = verifier_public_key_bytes
+        del proof_bytes, verifier_public_key_bytes
+        self._proof_bytes = b""
+        self._verifier_public_key_bytes = b""
+        raise ReachyA05DeploymentError
 
     async def decommission(
         self,
@@ -1183,9 +1163,5 @@ __all__ = [
     "ReachyA05DecommissionResult",
     "ReachyA05DecommissionStatementV1",
     "ReachyA05Decommissioner",
-    "ReachyA05LocalCeremonyCommandObserver",
     "ReachyA05PhysicalRuntime",
-    "ReachyA05ProofFileDecommissioner",
-    "ReachyA05SignedCeremonyDecommissioner",
-    "sign_reachy_a05_decommission_proof_file",
 ]

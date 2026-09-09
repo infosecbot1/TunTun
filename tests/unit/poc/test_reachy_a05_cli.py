@@ -15,15 +15,10 @@ from tuntun_core.adapters.reachy.deploy_a05 import (
     ReachyA05DeploymentError,
     ReachyA05DeploymentResult,
 )
-from tuntun_core.adapters.reachy.production_a05 import (
-    ReachyA05DecommissionResult,
-    ReachyA05PhysicalRuntime,
-)
 from tuntun_core.cli.main import app
 from typer.testing import CliRunner
 
 from scripts.build_reachy_a05_bundle import build_reachy_a05_bundle
-from tests.fixtures.reachy_a05_commissioning import private_repository
 
 
 def _wheel_bytes(distribution: str) -> bytes:
@@ -498,9 +493,33 @@ def test_reachy_decommission_without_dry_run_refuses_before_runtime_construction
     assert constructed is False
 
 
-def test_reachy_decommission_requires_private_proof_before_runtime_construction(
+def test_reachy_decommission_is_unavailable_after_opt_in_before_runtime_construction(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    constructed = False
+
+    def build_runtime():
+        nonlocal constructed
+        constructed = True
+        raise AssertionError
+
+    monkeypatch.setenv("TUNTUN_ALLOW_REACHY_HARDWARE", "1")
+    monkeypatch.setattr(reachy_commands, "build_reachy_a05_cli_runtime", build_runtime)
+
+    result = CliRunner().invoke(app, ["reachy", "decommission-a05"])
+
+    assert result.exit_code == 70
+    assert result.stdout == ""
+    assert result.stderr == "reachy-a05-decommission-unavailable\n"
+    assert constructed is False
+
+
+def test_reachy_decommission_rejects_external_proof_completion_path_before_runtime_construction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proof_path, _expected_proof = _write_decommission_proof(tmp_path)
+    verifier_key_path, _expected_verifier_key = _write_decommission_verifier_key(tmp_path)
     constructed = False
 
     def build_runtime(*, decommission_proof: bytes, verifier_public_key_bytes: bytes):
@@ -512,20 +531,68 @@ def test_reachy_decommission_requires_private_proof_before_runtime_construction(
     monkeypatch.setenv("TUNTUN_ALLOW_REACHY_HARDWARE", "1")
     monkeypatch.setattr(reachy_commands, "build_reachy_a05_decommission_runtime", build_runtime)
 
-    result = CliRunner().invoke(app, ["reachy", "decommission-a05"])
+    result = CliRunner().invoke(
+        app,
+        [
+            "reachy",
+            "decommission-a05",
+            "--proof",
+            str(proof_path),
+            "--verifier-public-key",
+            str(verifier_key_path),
+        ],
+    )
 
     assert result.exit_code == 70
     assert result.stdout == ""
-    assert result.stderr == "reachy-a05-decommission-proof-required\n"
+    assert result.stderr == "reachy-a05-decommission-unavailable\n"
     assert constructed is False
 
 
-def test_reachy_decommission_requires_trusted_verifier_key_before_runtime_construction(
+def test_reachy_decommission_rejects_external_runner_completion_path_before_runtime_construction(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    signer_path, _signer_key = _write_decommission_signer_key(tmp_path)
     constructed = False
+
+    def build_runtime(*, ceremony_runner: Path, verifier_private_key_bytes: bytes):
+        del ceremony_runner, verifier_private_key_bytes
+        nonlocal constructed
+        constructed = True
+        raise AssertionError
+
+    monkeypatch.setenv("TUNTUN_ALLOW_REACHY_HARDWARE", "1")
+    monkeypatch.setattr(
+        reachy_commands,
+        "build_reachy_a05_ceremony_decommission_runtime",
+        build_runtime,
+    )
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "reachy",
+            "decommission-a05",
+            "--ceremony-runner",
+            "/usr/local/bin/reachy-a05-decommission-ceremony",
+            "--verifier-private-key",
+            str(signer_path),
+        ],
+    )
+
+    assert result.exit_code == 70
+    assert result.stdout == ""
+    assert result.stderr == "reachy-a05-decommission-unavailable\n"
+    assert constructed is False
+
+
+def test_reachy_decommission_rejects_partial_external_proof_path_before_runtime_construction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     proof_path, _expected_proof = _write_decommission_proof(tmp_path)
+    constructed = False
 
     def build_runtime(*, decommission_proof: bytes, verifier_public_key_bytes: bytes):
         del decommission_proof, verifier_public_key_bytes
@@ -543,238 +610,24 @@ def test_reachy_decommission_requires_trusted_verifier_key_before_runtime_constr
 
     assert result.exit_code == 70
     assert result.stdout == ""
-    assert result.stderr == "reachy-a05-decommission-verifier-key-required\n"
+    assert result.stderr == "reachy-a05-decommission-unavailable\n"
     assert constructed is False
 
 
-def test_build_reachy_decommission_runtime_injects_signed_proof_boundary(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    repository = private_repository(tmp_path)
-    proof = b'{"fixture":"signed-proof"}'
-    verifier_key = b"K" * 32
-    constructed: list[tuple[bytes, bytes]] = []
-
-    class Decommissioner:
-        def __init__(
-            self,
-            proof_bytes: bytes,
-            *,
-            verifier_public_key_bytes: bytes,
-        ) -> None:
-            constructed.append((proof_bytes, verifier_public_key_bytes))
-
-        async def decommission(self, *, state: object, operation_id: object):
-            raise AssertionError
-
-    monkeypatch.setattr(
-        reachy_commands.ReachyA05CommissioningRepository,
-        "from_login_home",
-        lambda: repository,
-    )
-    monkeypatch.setattr(
-        reachy_commands,
-        "ReachyA05ProofFileDecommissioner",
-        Decommissioner,
-    )
-
-    runtime = reachy_commands.build_reachy_a05_decommission_runtime(
-        decommission_proof=proof,
-        verifier_public_key_bytes=verifier_key,
-    )
-
-    assert type(runtime) is ReachyA05PhysicalRuntime
-    assert callable(getattr(runtime._make_decommissioner(), "decommission", None))
-    assert constructed == [(proof, verifier_key)]
+def test_build_reachy_decommission_runtime_is_intentionally_unavailable() -> None:
+    with pytest.raises(ReachyA05DeploymentError, match="^reachy-a05-deploy-rejected$"):
+        reachy_commands.build_reachy_a05_decommission_runtime(
+            decommission_proof=b'{"fixture":"self-attested"}',
+            verifier_public_key_bytes=b"K" * 32,
+        )
 
 
-def test_build_reachy_decommission_runtime_injects_local_ceremony_boundary(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    repository = private_repository(tmp_path)
-    verifier_private_key = b"H" * 32
-    runner = Path("/usr/local/bin/reachy-a05-decommission-ceremony")
-    constructed_observers: list[tuple[str, ...]] = []
-    constructed_decommissioners: list[tuple[object, object, str]] = []
-
-    class Observer:
-        def __init__(self, argv: tuple[str, ...]) -> None:
-            constructed_observers.append(argv)
-
-    class Decommissioner:
-        def __init__(
-            self,
-            *,
-            observer: object,
-            signer: object,
-            verifier_key_id: str,
-        ) -> None:
-            constructed_decommissioners.append((observer, signer, verifier_key_id))
-
-        async def decommission(self, *, state: object, operation_id: object):
-            raise AssertionError
-
-    monkeypatch.setattr(
-        reachy_commands.ReachyA05CommissioningRepository,
-        "from_login_home",
-        lambda: repository,
-    )
-    monkeypatch.setattr(
-        reachy_commands,
-        "ReachyA05LocalCeremonyCommandObserver",
-        Observer,
-    )
-    monkeypatch.setattr(
-        reachy_commands,
-        "ReachyA05SignedCeremonyDecommissioner",
-        Decommissioner,
-    )
-
-    runtime = reachy_commands.build_reachy_a05_ceremony_decommission_runtime(
-        ceremony_runner=runner,
-        verifier_private_key_bytes=verifier_private_key,
-    )
-
-    assert type(runtime) is ReachyA05PhysicalRuntime
-    assert callable(getattr(runtime._make_decommissioner(), "decommission", None))
-    assert constructed_observers == [(str(runner),)]
-    assert len(constructed_decommissioners) == 1
-    assert constructed_decommissioners[0][2] == "ed25519:reachy-a05-host:v1"
-
-
-def test_reachy_decommission_routes_to_physical_runtime_after_opt_in(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls = 0
-    proof_payloads: list[bytes] = []
-    verifier_key_payloads: list[bytes] = []
-    proof_path, expected_proof = _write_decommission_proof(tmp_path)
-    verifier_key_path, expected_verifier_key = _write_decommission_verifier_key(tmp_path)
-
-    class Runtime:
-        async def deploy(self, *, bundle: object, artifact_bytes: bytes):
-            raise AssertionError
-
-        async def remove(self, *, bundle_sha256: str):
-            raise AssertionError
-
-        async def decommission(self):
-            nonlocal calls
-            calls += 1
-            return ReachyA05DecommissionResult(
-                status=ReachyA05StateStatus.REVOKED,
-                state_generation=11,
-                revocation_proof_sha256="d" * 64,
-                decommission="passed",
-                daemon_health="passed",
-                already_decommissioned=False,
-            )
-
-    def build_runtime(
-        *,
-        decommission_proof: bytes,
-        verifier_public_key_bytes: bytes,
-    ) -> Runtime:
-        proof_payloads.append(decommission_proof)
-        verifier_key_payloads.append(verifier_public_key_bytes)
-        return Runtime()
-
-    monkeypatch.setenv("TUNTUN_ALLOW_REACHY_HARDWARE", "1")
-    monkeypatch.setattr(reachy_commands, "build_reachy_a05_decommission_runtime", build_runtime)
-
-    result = CliRunner().invoke(
-        app,
-        [
-            "reachy",
-            "decommission-a05",
-            "--proof",
-            str(proof_path),
-            "--verifier-public-key",
-            str(verifier_key_path),
-        ],
-    )
-
-    assert result.exit_code == 0
-    assert result.stdout == (
-        "state_generation=11\n"
-        "decommission=passed\n"
-        "physical_decommission=completed\n"
-        "daemon_health=passed\n"
-    )
-    assert result.stderr == ""
-    assert calls == 1
-    assert proof_payloads == [expected_proof]
-    assert verifier_key_payloads == [expected_verifier_key]
-
-
-def test_reachy_decommission_routes_installed_ceremony_runtime_after_opt_in(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls = 0
-    ceremony_requests: list[tuple[Path, bytes]] = []
-    runner_path = Path("/usr/local/bin/reachy-a05-decommission-ceremony")
-    signer_path, signer_key = _write_decommission_signer_key(tmp_path)
-
-    class Runtime:
-        async def deploy(self, *, bundle: object, artifact_bytes: bytes):
-            raise AssertionError
-
-        async def remove(self, *, bundle_sha256: str):
-            raise AssertionError
-
-        async def decommission(self):
-            nonlocal calls
-            calls += 1
-            return ReachyA05DecommissionResult(
-                status=ReachyA05StateStatus.REVOKED,
-                state_generation=11,
-                revocation_proof_sha256="d" * 64,
-                decommission="passed",
-                daemon_health="passed",
-                already_decommissioned=False,
-            )
-
-    def build_runtime(
-        *,
-        ceremony_runner: Path,
-        verifier_private_key_bytes: bytes,
-    ) -> Runtime:
-        ceremony_requests.append((ceremony_runner, verifier_private_key_bytes))
-        return Runtime()
-
-    monkeypatch.setenv("TUNTUN_ALLOW_REACHY_HARDWARE", "1")
-    monkeypatch.setattr(
-        reachy_commands,
-        "build_reachy_a05_ceremony_decommission_runtime",
-        build_runtime,
-    )
-
-    result = CliRunner().invoke(
-        app,
-        [
-            "reachy",
-            "decommission-a05",
-            "--ceremony-runner",
-            str(runner_path),
-            "--verifier-private-key",
-            str(signer_path),
-        ],
-    )
-
-    assert result.exit_code == 0
-    assert result.stdout == (
-        "state_generation=11\n"
-        "decommission=passed\n"
-        "physical_decommission=completed\n"
-        "daemon_health=passed\n"
-    )
-    assert result.stderr == ""
-    assert calls == 1
-    assert ceremony_requests == [(runner_path, signer_key)]
+def test_build_reachy_ceremony_decommission_runtime_is_intentionally_unavailable() -> None:
+    with pytest.raises(ReachyA05DeploymentError, match="^reachy-a05-deploy-rejected$"):
+        reachy_commands.build_reachy_a05_ceremony_decommission_runtime(
+            ceremony_runner=Path("/usr/local/bin/reachy-a05-decommission-ceremony"),
+            verifier_private_key_bytes=b"H" * 32,
+        )
 
 
 def test_reachy_decommission_rejects_mixed_proof_and_ceremony_modes(
@@ -817,11 +670,11 @@ def test_reachy_decommission_rejects_mixed_proof_and_ceremony_modes(
 
     assert result.exit_code == 70
     assert result.stdout == ""
-    assert result.stderr == "reachy-a05-decommission-mode-rejected\n"
+    assert result.stderr == "reachy-a05-decommission-unavailable\n"
     assert constructed is False
 
 
-def test_reachy_decommission_rejects_partial_runtime_before_dispatch(
+def test_reachy_decommission_rejects_monkeypatched_runtime_before_dispatch(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -860,7 +713,7 @@ def test_reachy_decommission_rejects_partial_runtime_before_dispatch(
 
     assert result.exit_code == 70
     assert result.stdout == ""
-    assert result.stderr == "reachy-a05-runtime-unavailable\n"
+    assert result.stderr == "reachy-a05-decommission-unavailable\n"
 
 
 def test_reachy_decommission_failure_emits_no_partial_success_output(
@@ -905,4 +758,6 @@ def test_reachy_decommission_failure_emits_no_partial_success_output(
 
     assert result.exit_code == 70
     assert result.stdout == ""
-    assert result.stderr == "reachy-a05-decommission-rejected\n"
+    assert result.stderr == "reachy-a05-decommission-unavailable\n"
+    assert "passed" not in result.stdout
+    assert "physical_decommission=completed" not in result.stdout
