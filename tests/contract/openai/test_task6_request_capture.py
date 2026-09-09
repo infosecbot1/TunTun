@@ -16,6 +16,7 @@ from tuntun_core.adapters.openai import tts as tts_module
 from tuntun_core.adapters.openai.errors import translate_openai_error
 from tuntun_core.services.providers.output_validator import AssistantTurn
 from tuntun_core.services.providers.reasoning_wire import build_openai_reasoning_wire_request
+from tuntun_testing.openai_client import build_openai_client_from_test_secret_provider
 
 
 class RecordingSecretProvider:
@@ -51,7 +52,7 @@ class ForgedOpenAIProjectCredential:
 @pytest.mark.asyncio
 async def test_openai_client_loads_only_dedicated_injected_keychain_secret() -> None:
     secrets = RecordingSecretProvider(SYNTHETIC_PROJECT_API_KEY.encode("ascii"))
-    build_from_secrets = client_module.build_openai_client_from_test_secret_provider
+    build_from_secrets = build_openai_client_from_test_secret_provider
 
     client = build_from_secrets(secrets, allow_test_secret_provider=True)
 
@@ -71,6 +72,7 @@ def test_openai_client_exposes_no_public_raw_credential_construction_surface() -
     assert "OpenAIProjectCredential" not in vars(client_module)
     assert "build_openai_client" not in vars(client_module)
     assert "build_openai_client_from_secret_provider" not in vars(client_module)
+    assert "build_openai_client_from_test_secret_provider" not in vars(client_module)
 
 
 @pytest.mark.parametrize(
@@ -84,7 +86,7 @@ def test_openai_client_rejects_raw_key_or_forged_credential_shape_without_keycha
     forgery: object,
 ) -> None:
     with pytest.raises(TypeError, match="openai_secret_provider_required"):
-        client_module.build_openai_client_from_test_secret_provider(  # type: ignore[arg-type]
+        build_openai_client_from_test_secret_provider(  # type: ignore[arg-type]
             forgery,
             allow_test_secret_provider=True,
         )
@@ -100,7 +102,7 @@ def test_openai_client_rejects_project_key_without_dedicated_keychain_slot_evide
 
 @pytest.mark.asyncio
 async def test_openai_client_configures_bounded_sdk_and_httpx_timeouts() -> None:
-    client = client_module.build_openai_client_from_test_secret_provider(
+    client = build_openai_client_from_test_secret_provider(
         RecordingSecretProvider(SYNTHETIC_PROJECT_API_KEY.encode("ascii")),
         allow_test_secret_provider=True,
     )
@@ -154,7 +156,7 @@ def test_openai_runtime_rejects_ambient_credentials_hosts_proxies_and_logging(na
 
 def test_openai_runtime_rejects_ambient_configuration_before_keychain_read() -> None:
     secrets = RecordingSecretProvider(SYNTHETIC_PROJECT_API_KEY.encode("ascii"))
-    build_from_secrets = client_module.build_openai_client_from_test_secret_provider
+    build_from_secrets = build_openai_client_from_test_secret_provider
 
     with pytest.raises(PermissionError, match="openai_runtime_environment_unsafe"):
         build_from_secrets(
@@ -168,7 +170,7 @@ def test_openai_runtime_rejects_ambient_configuration_before_keychain_read() -> 
 
 def test_openai_client_rejects_non_project_scoped_synthetic_key_without_leaking_it() -> None:
     sentinel = "sk-admin-sensitive-sentinel"
-    build_from_secrets = client_module.build_openai_client_from_test_secret_provider
+    build_from_secrets = build_openai_client_from_test_secret_provider
 
     with pytest.raises(PermissionError) as captured:
         build_from_secrets(

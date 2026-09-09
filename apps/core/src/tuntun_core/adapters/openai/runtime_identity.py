@@ -19,7 +19,10 @@ from tuntun_core.adapters.keychain.macos import MacOSKeychainSecretProvider
 from tuntun_core.adapters.keychain.provider import SECRET_IDS, SecretProvider
 from tuntun_core.config.paths import ApplicationPaths
 from tuntun_core.deploy.host_approval import read_owner_only_nofollow_bounded
-from tuntun_core.services.providers.review import RuntimeProviderIdentity
+from tuntun_core.services.providers.review import (
+    RuntimeProviderIdentity,
+    RuntimeProviderIdentityReader,
+)
 
 OPENAI_RUNTIME_IDENTITY_RECEIPT_RELATIVE_PATH = Path(
     "providers/openai/runtime-provider-identity.json"
@@ -106,7 +109,7 @@ class _OpenAIRuntimeProviderIdentityReceiptV1(ContractModel):
         return self
 
 
-class FixedPathKeychainRuntimeProviderIdentityReader:
+class _FixedPathKeychainRuntimeProviderIdentityReader:
     """Read the fixed OpenAI runtime account registration without exposing secrets."""
 
     __slots__ = ("_now", "_provider", "_receipt_path")
@@ -155,7 +158,7 @@ class FixedPathKeychainRuntimeProviderIdentityReader:
         )
 
     def __repr__(self) -> str:
-        return "FixedPathKeychainRuntimeProviderIdentityReader()"
+        return "_FixedPathKeychainRuntimeProviderIdentityReader()"
 
 
 def promote_openai_runtime_provider_identity_anchor_for_commissioning(
@@ -233,13 +236,10 @@ def initialize_openai_runtime_provider_identity_anchor_for_commissioning(
         raise PermissionError("runtime_provider_identity_unavailable") from None
 
 
-def production_openai_runtime_provider_identities(
-    paths: ApplicationPaths,
-) -> FixedPathKeychainRuntimeProviderIdentityReader:
-    if type(paths) is not ApplicationPaths:
-        raise TypeError("runtime identity application paths required")
+def production_openai_runtime_provider_identities() -> RuntimeProviderIdentityReader:
+    paths = ApplicationPaths.create()
     paths.revalidate()
-    return FixedPathKeychainRuntimeProviderIdentityReader(
+    return _FixedPathKeychainRuntimeProviderIdentityReader(
         paths.data / OPENAI_RUNTIME_IDENTITY_RECEIPT_RELATIVE_PATH,
         MacOSKeychainSecretProvider(),
     )
@@ -433,7 +433,6 @@ __all__ = (
     "OPENAI_RUNTIME_IDENTITY_RECEIPT_RELATIVE_PATH",
     "OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT",
     "OPENAI_RUNTIME_IDENTITY_REGISTRATION_SERVICE",
-    "FixedPathKeychainRuntimeProviderIdentityReader",
     "initialize_openai_runtime_provider_identity_anchor_for_commissioning",
     "promote_openai_runtime_provider_identity_anchor_for_commissioning",
     "production_openai_runtime_provider_identities",

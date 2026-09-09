@@ -716,6 +716,7 @@ def test_production_composition_requires_explicit_provider_defaults_contract() -
     assert "soft_limit" not in core_signature.parameters
     assert "provider_secret_provider" not in core_signature.parameters
     assert "allow_test_provider_secret_provider" not in core_signature.parameters
+    assert "runtime_provider_identities" not in core_signature.parameters
 
     container_signature = inspect.signature(ProductionContainer)
     assert "provider_secret_provider" not in container_signature.parameters

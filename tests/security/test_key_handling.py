@@ -11,8 +11,10 @@ import subprocess
 import sys
 import traceback
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 from uuid import UUID
 
@@ -189,6 +191,61 @@ class FakeMacOSBackend:
             self.values.pop(key, None)
 
 
+class FakeSecurityApiError(Exception):
+    @staticmethod
+    def raise_for_status(status: int) -> None:
+        if status != 0:
+            raise FakeSecurityApiError("synthetic security api failure")
+
+
+class FakeSecItemUpdate:
+    restype: object
+    argtypes: tuple[object, object] | None
+
+    def __init__(self, api: FakeSecurityApi, backend: FakeMacOSBackend) -> None:
+        self._api = api
+        self._backend = backend
+        self.argtypes = None
+
+    def __call__(
+        self,
+        query: dict[str, object],
+        attributes: dict[str, object],
+    ) -> int:
+        self._api.update_queries.append(dict(query))
+        service = query.get("kSecAttrService")
+        account = query.get("kSecAttrAccount")
+        new_value = attributes.get("kSecValueData")
+        if type(service) is not str or type(account) is not str or type(new_value) is not str:
+            return -50
+        key = (service, account)
+        if key not in self._backend.values:
+            return self._api.error.item_not_found
+        expected = query.get("kSecValueData")
+        if type(expected) is str and self._backend.values[key] != expected:
+            return self._api.error.item_not_found
+        self._backend.values[key] = new_value
+        return 0
+
+
+class FakeSecurityApi:
+    OS_status = int
+    c_void_p = object
+    Error = FakeSecurityApiError
+    KeychainDenied = RuntimeError
+
+    def __init__(self, backend: FakeMacOSBackend) -> None:
+        self.error = SimpleNamespace(item_not_found=-25300)
+        self.update_queries: list[dict[str, object]] = []
+        self._sec = SimpleNamespace(SecItemUpdate=FakeSecItemUpdate(self, backend))
+
+    def k_(self, name: str) -> str:
+        return name
+
+    def create_query(self, **kwargs: object) -> dict[str, object]:
+        return dict(kwargs)
+
+
 def _mac_provider(
     monkeypatch: pytest.MonkeyPatch,
     backend: FakeMacOSBackend,
@@ -197,6 +254,23 @@ def _mac_provider(
     monkeypatch.setattr(macos, "_load_macos_keyring_type", lambda: FakeMacOSBackend)
     monkeypatch.setattr(macos.keyring, "get_keyring", lambda: backend)
     return MacOSKeychainSecretProvider()
+
+
+def _mac_provider_with_replace_api(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    backend: FakeMacOSBackend,
+) -> tuple[MacOSKeychainSecretProvider, FakeSecurityApi]:
+    provider = _mac_provider(monkeypatch, backend)
+    api = FakeSecurityApi(backend)
+    monkeypatch.setattr(macos, "_load_macos_keyring_api", lambda: api)
+    monkeypatch.setattr(
+        macos,
+        "_keychain_lock_root",
+        lambda: tmp_path / "keychain-locks",
+        raising=False,
+    )
+    return provider, api
 
 
 def _complete_required_provider() -> InMemorySecretProvider:
@@ -633,6 +707,123 @@ def test_macos_provider_surfaces_write_failure_and_readback_mismatch(
     monkeypatch.setattr(backend, "set_password", corrupt_write)
     with pytest.raises(RuntimeError, match="write verification failed"):
         provider.set("tuntun.database", "root-v1", b"value")
+
+
+def test_macos_replace_if_current_does_not_use_unsupported_value_cas_query(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    backend = FakeMacOSBackend()
+    provider, api = _mac_provider_with_replace_api(monkeypatch, tmp_path, backend)
+    service = "tuntun.provider.openai.identity.anchor"
+    account = "highest-generation-v1"
+    provider.set(service, account, b"anchor-old")
+
+    assert provider.replace_if_current(service, account, b"anchor-old", b"anchor-new")
+
+    assert provider.get(service, account) == b"anchor-new"
+    assert all("kSecValueData" not in query for query in api.update_queries)
+
+
+def test_macos_replace_if_current_mismatch_preserves_existing_anchor(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    backend = FakeMacOSBackend()
+    provider, api = _mac_provider_with_replace_api(monkeypatch, tmp_path, backend)
+    service = "tuntun.provider.openai.identity.anchor"
+    account = "highest-generation-v1"
+    provider.set(service, account, b"anchor-old")
+
+    assert not provider.replace_if_current(service, account, b"other-anchor", b"anchor-new")
+
+    assert provider.get(service, account) == b"anchor-old"
+    assert api.update_queries == []
+
+
+def test_macos_replace_if_current_serializes_concurrent_contenders(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    backend = FakeMacOSBackend()
+    provider, api = _mac_provider_with_replace_api(monkeypatch, tmp_path, backend)
+    service = "tuntun.provider.openai.identity.anchor"
+    account = "highest-generation-v1"
+    provider.set(service, account, b"anchor-old")
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = tuple(
+            executor.map(
+                lambda value: provider.replace_if_current(
+                    service,
+                    account,
+                    b"anchor-old",
+                    value,
+                ),
+                (b"anchor-new-a", b"anchor-new-b"),
+            )
+        )
+
+    assert sorted(results) == [False, True]
+    assert provider.get(service, account) in (b"anchor-new-a", b"anchor-new-b")
+    assert api.update_queries == []
+
+
+def test_macos_replace_if_current_readback_failure_restores_previous_anchor(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    backend = FakeMacOSBackend()
+    provider, api = _mac_provider_with_replace_api(monkeypatch, tmp_path, backend)
+    service = "tuntun.provider.openai.identity.anchor"
+    account = "highest-generation-v1"
+    provider.set(service, account, b"anchor-old")
+    encoded_new = base64.b64encode(b"anchor-new").decode("ascii")
+    original_set_password = backend.set_password
+
+    def corrupt_new_anchor_write(service_: str, account_: str, value: str) -> None:
+        if service_ == service and account_ == account and value == encoded_new:
+            backend.values[(service_, account_)] = base64.b64encode(b"anchor-corrupt").decode(
+                "ascii"
+            )
+            return
+        original_set_password(service_, account_, value)
+
+    monkeypatch.setattr(backend, "set_password", corrupt_new_anchor_write)
+
+    with pytest.raises(RuntimeError, match="secret write verification failed"):
+        provider.replace_if_current(service, account, b"anchor-old", b"anchor-new")
+
+    assert provider.get(service, account) == b"anchor-old"
+    assert api.update_queries == []
+
+
+def test_macos_replace_if_current_fails_closed_when_lock_cannot_be_established(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    backend = FakeMacOSBackend()
+    provider, api = _mac_provider_with_replace_api(monkeypatch, tmp_path, backend)
+    service = "tuntun.provider.openai.identity.anchor"
+    account = "highest-generation-v1"
+    provider.set(service, account, b"anchor-old")
+
+    def fail_flock(fd: int, operation: int) -> None:
+        del fd, operation
+        raise OSError("synthetic lock failure")
+
+    monkeypatch.setattr(
+        macos,
+        "fcntl",
+        SimpleNamespace(LOCK_EX=1, LOCK_UN=2, flock=fail_flock),
+        raising=False,
+    )
+
+    with pytest.raises(RuntimeError, match="secret write failed"):
+        provider.replace_if_current(service, account, b"anchor-old", b"anchor-new")
+
+    assert provider.get(service, account) == b"anchor-old"
+    assert api.update_queries == []
 
 
 def test_macos_provider_delete_is_idempotent_and_verified(

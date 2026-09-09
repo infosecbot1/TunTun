@@ -24,7 +24,7 @@ from tuntun_core.adapters.openai.runtime_identity import (
     OPENAI_RUNTIME_IDENTITY_RECEIPT_RELATIVE_PATH,
     OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT,
     OPENAI_RUNTIME_IDENTITY_REGISTRATION_SERVICE,
-    FixedPathKeychainRuntimeProviderIdentityReader,
+    _FixedPathKeychainRuntimeProviderIdentityReader,
 )
 from tuntun_core.config.paths import ApplicationPaths
 from tuntun_core.services.storage_time import utc_storage
@@ -83,7 +83,7 @@ class TestProductionMacOSKeychainSecretProvider:
 
 @dataclass(frozen=True, slots=True)
 class TestOpenAIRuntimeIdentity:
-    reader: FixedPathKeychainRuntimeProviderIdentityReader
+    reader: _FixedPathKeychainRuntimeProviderIdentityReader
     keychain: SecretProvider
     receipt_path: Path
 
@@ -156,7 +156,7 @@ def install_test_openai_runtime_identity(
     keychain.set(*SECRET_IDS["openai"], TEST_OPENAI_API_SECRET)
     keychain.set(*SECRET_IDS["qwen"], TEST_QWEN_API_SECRET)
     return TestOpenAIRuntimeIdentity(
-        reader=FixedPathKeychainRuntimeProviderIdentityReader(
+        reader=_FixedPathKeychainRuntimeProviderIdentityReader(
             receipt_path,
             keychain,
             now=lambda: now,

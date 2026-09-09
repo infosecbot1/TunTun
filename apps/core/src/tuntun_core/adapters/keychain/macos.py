@@ -2,13 +2,22 @@ from __future__ import annotations
 
 import base64
 import binascii
+import fcntl
+import hashlib
 import hmac
 import math
+import os
 import platform
+import stat
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
+from pathlib import Path
 from typing import Any
 
 import keyring
 from keyring.backend import KeyringBackend
+from tuntun_core.config.paths import ApplicationPaths
 
 from .provider import (
     MAX_SECRET_BYTES,
@@ -19,6 +28,9 @@ from .provider import (
 
 MAX_ENCODED_SECRET_CHARS = ((MAX_SECRET_BYTES + 2) // 3) * 4
 _ERR_SEC_DUPLICATE_ITEM = -25299
+_KEYCHAIN_LOCK_DIRECTORY = "keychain-locks"
+_KEYCHAIN_LOCKS_GUARD = threading.Lock()
+_KEYCHAIN_LOCKS: dict[str, threading.Lock] = {}
 
 
 def _load_macos_keyring_type() -> type[KeyringBackend]:
@@ -59,6 +71,81 @@ def _bind_macos_backend(
     if not math.isfinite(priority) or priority < 1:
         raise RuntimeError("macOS Keychain backend is unavailable")
     return backend
+
+
+def _keychain_lock_root() -> Path:
+    return ApplicationPaths.create().data / _KEYCHAIN_LOCK_DIRECTORY
+
+
+def _keychain_lock_name(service: str, account: str) -> str:
+    return hashlib.sha256(f"{service}\0{account}".encode()).hexdigest()
+
+
+def _process_keychain_lock(lock_name: str) -> threading.Lock:
+    with _KEYCHAIN_LOCKS_GUARD:
+        lock = _KEYCHAIN_LOCKS.get(lock_name)
+        if lock is None:
+            lock = threading.Lock()
+            _KEYCHAIN_LOCKS[lock_name] = lock
+        return lock
+
+
+@contextmanager
+def _exclusive_keychain_lock(service: str, account: str) -> Iterator[None]:
+    lock_name = _keychain_lock_name(service, account)
+    process_lock = _process_keychain_lock(lock_name)
+    lock_file: Any | None = None
+    process_locked = False
+    try:
+        process_lock.acquire()
+        process_locked = True
+        lock_root = _keychain_lock_root()
+        lock_root.mkdir(parents=True, mode=0o700, exist_ok=True)
+        root_metadata = lock_root.lstat()
+        if not stat.S_ISDIR(root_metadata.st_mode) or root_metadata.st_uid != os.geteuid():
+            raise RuntimeError("invalid keychain lock root")
+        lock_root.chmod(0o700)
+        root_metadata = lock_root.lstat()
+        if stat.S_IMODE(root_metadata.st_mode) != 0o700:
+            raise RuntimeError("invalid keychain lock root")
+        lock_path = lock_root / f"{lock_name}.lock"
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0)
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(lock_path, flags, 0o600)
+        try:
+            lock_metadata = os.fstat(fd)
+            if not stat.S_ISREG(lock_metadata.st_mode) or lock_metadata.st_uid != os.geteuid():
+                raise RuntimeError("invalid keychain lock file")
+            os.fchmod(fd, 0o600)
+            lock_metadata = os.fstat(fd)
+            if stat.S_IMODE(lock_metadata.st_mode) != 0o600:
+                raise RuntimeError("invalid keychain lock file")
+            lock_file = os.fdopen(fd, "r+b", closefd=True)
+        except Exception:
+            with suppress(OSError):
+                os.close(fd)
+            raise
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+    except Exception:
+        if lock_file is not None:
+            with suppress(Exception):
+                lock_file.close()
+        if process_locked:
+            with suppress(RuntimeError):
+                process_lock.release()
+        raise RuntimeError("secret write failed") from None
+    try:
+        yield
+    finally:
+        if lock_file is not None:
+            with suppress(Exception):
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            with suppress(Exception):
+                lock_file.close()
+        if process_locked:
+            with suppress(RuntimeError):
+                process_lock.release()
 
 
 class MacOSKeychainSecretProvider(SecretProvider):
@@ -144,34 +231,48 @@ class MacOSKeychainSecretProvider(SecretProvider):
         expected: bytes,
         value: bytes,
     ) -> bool:
+        """Replace a secret only after a serialized re-read verifies the expected value.
+
+        macOS Keychain has no supported value compare-and-swap query for generic
+        passwords. This lock serializes cooperating TunTun processes, then
+        re-reads, writes, and verifies readback. Non-cooperating writers remain
+        outside this lock, so any mismatch or readback failure is treated as
+        failure instead of success.
+        """
         service, account = validate_secret_identifier(service, account)
         expected = validate_secret_value(expected)
         value = validate_secret_value(value)
-        encoded_expected = base64.b64encode(expected).decode("ascii")
-        encoded_value = base64.b64encode(value).decode("ascii")
-        api = _load_macos_keyring_api()
-        sec_item_update = api._sec.SecItemUpdate
-        sec_item_update.restype = api.OS_status
-        sec_item_update.argtypes = (api.c_void_p, api.c_void_p)
-        try:
-            query = api.create_query(
-                kSecClass=api.k_("kSecClassGenericPassword"),
-                kSecAttrService=service,
-                kSecAttrAccount=account,
-                kSecValueData=encoded_expected,
-            )
-            attributes = api.create_query(kSecValueData=encoded_value)
-            status = sec_item_update(query, attributes)
-            if status == api.error.item_not_found:
+        with _exclusive_keychain_lock(service, account):
+            encoded = self._read_encoded(service, account)
+            if encoded is None:
                 return False
-            api.Error.raise_for_status(status)
-        except api.KeychainDenied as error:
-            raise RuntimeError("secret write failed") from error
-        except api.Error:
-            raise RuntimeError("secret write failed") from None
-        if not hmac.compare_digest(self.get(service, account), value):
-            raise RuntimeError("secret write verification failed")
-        return True
+            if not hmac.compare_digest(self._decode(encoded), expected):
+                return False
+            try:
+                self.set(service, account, value)
+            except RuntimeError as error:
+                if str(error) == "secret write failed":
+                    raise RuntimeError("secret write failed") from None
+                self._restore_after_failed_replace(service, account, expected)
+                raise RuntimeError("secret write verification failed") from None
+            try:
+                current = self.get(service, account)
+            except RuntimeError:
+                self._restore_after_failed_replace(service, account, expected)
+                raise RuntimeError("secret write verification failed") from None
+            if not hmac.compare_digest(current, value):
+                self._restore_after_failed_replace(service, account, expected)
+                raise RuntimeError("secret write verification failed")
+            return True
+
+    def _restore_after_failed_replace(
+        self,
+        service: str,
+        account: str,
+        expected: bytes,
+    ) -> None:
+        with suppress(Exception):
+            self.set(service, account, expected)
 
     def delete(self, service: str, account: str) -> None:
         service, account = validate_secret_identifier(service, account)

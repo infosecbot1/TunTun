@@ -17,7 +17,7 @@ from tuntun_core.adapters.openai.runtime_identity import (
     OPENAI_RUNTIME_IDENTITY_RECEIPT_RELATIVE_PATH,
     OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT,
     OPENAI_RUNTIME_IDENTITY_REGISTRATION_SERVICE,
-    FixedPathKeychainRuntimeProviderIdentityReader,
+    _FixedPathKeychainRuntimeProviderIdentityReader,
     initialize_openai_runtime_provider_identity_anchor_for_commissioning,
     production_openai_runtime_provider_identities,
     promote_openai_runtime_provider_identity_anchor_for_commissioning,
@@ -298,8 +298,8 @@ def _reader(
     keychain: CountingSecretProvider,
     *,
     now: datetime = NOW,
-) -> FixedPathKeychainRuntimeProviderIdentityReader:
-    return FixedPathKeychainRuntimeProviderIdentityReader(
+) -> _FixedPathKeychainRuntimeProviderIdentityReader:
+    return _FixedPathKeychainRuntimeProviderIdentityReader(
         path,
         keychain,
         now=lambda: now,
@@ -336,7 +336,7 @@ def test_fixed_path_keychain_reader_returns_sanitized_openai_identity(tmp_path: 
 
 
 def test_runtime_identity_reader_has_no_raw_or_ambient_construction_inputs() -> None:
-    signature = inspect.signature(FixedPathKeychainRuntimeProviderIdentityReader)
+    signature = inspect.signature(_FixedPathKeychainRuntimeProviderIdentityReader)
     assert not {
         "api_key",
         "project_id",
@@ -345,6 +345,16 @@ def test_runtime_identity_reader_has_no_raw_or_ambient_construction_inputs() -> 
         "request",
         "http",
     } & set(signature.parameters)
+
+
+def test_production_runtime_identity_helper_exposes_no_arbitrary_reader_inputs() -> None:
+    signature = inspect.signature(production_openai_runtime_provider_identities)
+
+    assert tuple(signature.parameters) == ()
+    assert "FixedPathKeychainRuntimeProviderIdentityReader" not in vars(
+        runtime_identity_module
+    )
+    assert "FixedPathKeychainRuntimeProviderIdentityReader" not in runtime_identity_module.__all__
 
 
 @pytest.mark.asyncio
@@ -1097,30 +1107,46 @@ def test_openai_client_runtime_identity_failure_is_content_free(tmp_path: Path) 
 
 
 def test_production_helper_uses_application_paths_fixed_receipt_and_keychain(
+    monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     app_paths = ApplicationPaths.create(tmp_path / "Tuntun")
-    reader = production_openai_runtime_provider_identities(app_paths)
+    monkeypatch.setattr(
+        runtime_identity_module.ApplicationPaths,
+        "create",
+        classmethod(lambda cls: app_paths),
+    )
+    monkeypatch.setattr(
+        runtime_identity_module,
+        "MacOSKeychainSecretProvider",
+        CountingSecretProvider,
+    )
 
-    assert type(reader) is FixedPathKeychainRuntimeProviderIdentityReader
+    reader = production_openai_runtime_provider_identities()
+
+    assert type(reader) is _FixedPathKeychainRuntimeProviderIdentityReader
     assert reader.receipt_path == app_paths.data / OPENAI_RUNTIME_IDENTITY_RECEIPT_RELATIVE_PATH
+    assert type(reader._provider) is CountingSecretProvider
 
 
-def test_production_helper_rejects_injected_secret_provider(tmp_path: Path) -> None:
+def test_production_helper_rejects_injected_application_paths(tmp_path: Path) -> None:
     app_paths = ApplicationPaths.create(tmp_path / "Tuntun")
 
     with pytest.raises(TypeError):
         production_openai_runtime_provider_identities(  # type: ignore[call-arg]
             app_paths,
+        )
+
+
+def test_production_helper_rejects_injected_secret_provider() -> None:
+    with pytest.raises(TypeError):
+        production_openai_runtime_provider_identities(  # type: ignore[call-arg]
             provider=_keychain(),
         )
 
 
-def test_production_helper_rejects_injected_clock(tmp_path: Path) -> None:
-    app_paths = ApplicationPaths.create(tmp_path / "Tuntun")
-
+def test_production_helper_rejects_injected_clock() -> None:
     with pytest.raises(TypeError):
         production_openai_runtime_provider_identities(  # type: ignore[call-arg]
-            app_paths,
             now=lambda: NOW,
         )

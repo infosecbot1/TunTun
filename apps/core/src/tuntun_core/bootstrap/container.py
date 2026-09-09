@@ -31,7 +31,7 @@ from tuntun_core.adapters.keychain.macos import MacOSKeychainSecretProvider
 from tuntun_core.adapters.keychain.provider import SecretProvider
 from tuntun_core.adapters.openai.client import build_openai_client_from_runtime_identity
 from tuntun_core.adapters.openai.runtime_identity import (
-    FixedPathKeychainRuntimeProviderIdentityReader,
+    _FixedPathKeychainRuntimeProviderIdentityReader,
     production_openai_runtime_provider_identities,
 )
 from tuntun_core.adapters.openai.sol import OpenAISol
@@ -485,12 +485,12 @@ class _ManagedOpenAIReasoningClient:
         self,
         *,
         credentials: SecretProvider,
-        runtime_identities: FixedPathKeychainRuntimeProviderIdentityReader,
+        runtime_identities: _FixedPathKeychainRuntimeProviderIdentityReader,
         gateway: ProviderGateway,
         commitment_root: bytes,
         clock: ClockPort,
     ) -> None:
-        if type(runtime_identities) is not FixedPathKeychainRuntimeProviderIdentityReader:
+        if type(runtime_identities) is not _FixedPathKeychainRuntimeProviderIdentityReader:
             raise TypeError("production runtime provider identity reader exact type required")
         if type(commitment_root) is not bytes or len(commitment_root) != 32:
             raise ValueError("OpenAI route commitment root must be 32 bytes")
@@ -528,7 +528,7 @@ class _DeferredOpenAIResponses:
         self,
         *,
         credentials: SecretProvider,
-        runtime_identities: FixedPathKeychainRuntimeProviderIdentityReader,
+        runtime_identities: _FixedPathKeychainRuntimeProviderIdentityReader,
         options: Mapping[str, Any],
     ) -> None:
         self._credentials = credentials
@@ -552,7 +552,7 @@ class _DeferredOpenAIConfiguredClient:
         self,
         *,
         credentials: SecretProvider,
-        runtime_identities: FixedPathKeychainRuntimeProviderIdentityReader,
+        runtime_identities: _FixedPathKeychainRuntimeProviderIdentityReader,
         options: Mapping[str, Any],
     ) -> None:
         self.responses = _DeferredOpenAIResponses(
@@ -567,9 +567,9 @@ class _DeferredOpenAIClient:
         self,
         *,
         credentials: SecretProvider,
-        runtime_identities: FixedPathKeychainRuntimeProviderIdentityReader,
+        runtime_identities: _FixedPathKeychainRuntimeProviderIdentityReader,
     ) -> None:
-        if type(runtime_identities) is not FixedPathKeychainRuntimeProviderIdentityReader:
+        if type(runtime_identities) is not _FixedPathKeychainRuntimeProviderIdentityReader:
             raise TypeError("production runtime provider identity reader exact type required")
         self._credentials = credentials
         self._runtime_identities = runtime_identities
@@ -590,11 +590,11 @@ class _ManagedOpenAISearch:
         self,
         *,
         credentials: SecretProvider,
-        runtime_identities: FixedPathKeychainRuntimeProviderIdentityReader,
+        runtime_identities: _FixedPathKeychainRuntimeProviderIdentityReader,
         execution: SearchExecutionPort,
         validator: SearchOutputValidator,
     ) -> None:
-        if type(runtime_identities) is not FixedPathKeychainRuntimeProviderIdentityReader:
+        if type(runtime_identities) is not _FixedPathKeychainRuntimeProviderIdentityReader:
             raise TypeError("production runtime provider identity reader exact type required")
         self._credentials = credentials
         self._runtime_identities = runtime_identities
@@ -622,10 +622,10 @@ class _ManagedOpenAISearchReasoner:
         self,
         *,
         credentials: SecretProvider,
-        runtime_identities: FixedPathKeychainRuntimeProviderIdentityReader,
+        runtime_identities: _FixedPathKeychainRuntimeProviderIdentityReader,
         execution: SearchReasoningAttemptExecutionAuthority,
     ) -> None:
-        if type(runtime_identities) is not FixedPathKeychainRuntimeProviderIdentityReader:
+        if type(runtime_identities) is not _FixedPathKeychainRuntimeProviderIdentityReader:
             raise TypeError("production runtime provider identity reader exact type required")
         self._credentials = credentials
         self._runtime_identities = runtime_identities
@@ -1012,14 +1012,9 @@ def _production_provider_secret_provider(
     return provider_secret_provider
 
 
-def _production_runtime_provider_identities(
-    application_paths: ApplicationPaths,
-) -> FixedPathKeychainRuntimeProviderIdentityReader:
-    if type(application_paths) is not ApplicationPaths:
-        raise TypeError("production_application_paths_required")
-    application_paths.revalidate()
-    reader = production_openai_runtime_provider_identities(application_paths)
-    if type(reader) is not FixedPathKeychainRuntimeProviderIdentityReader:
+def _production_runtime_provider_identities() -> _FixedPathKeychainRuntimeProviderIdentityReader:
+    reader = production_openai_runtime_provider_identities()
+    if type(reader) is not _FixedPathKeychainRuntimeProviderIdentityReader:
         raise RuntimeError("production_runtime_provider_identity_reader_exact_type_required")
     return reader
 
@@ -1083,7 +1078,7 @@ def _build_production_qwen_fallback_runtime(
     else:
         if runtime_provider_identities is None:
             raise RuntimeError("production_runtime_provider_identity_required")
-        if type(runtime_provider_identities) is not FixedPathKeychainRuntimeProviderIdentityReader:
+        if type(runtime_provider_identities) is not _FixedPathKeychainRuntimeProviderIdentityReader:
             raise RuntimeError("production_runtime_provider_identity_reader_exact_type_required")
         primary_client = _ManagedOpenAIReasoningClient(
             credentials=provider_secret_provider,
@@ -1176,7 +1171,6 @@ class CoreContainer:
         qwen_action_parameter_root: bytes | None = None,
         resilience: ProductionResilienceRuntime | None = None,
         privacy_route_receipt_repository: PrivacyRouteReceiptRepository | None = None,
-        runtime_provider_identities: FixedPathKeychainRuntimeProviderIdentityReader | None = None,
     ) -> None:
         if type(route_authorizer) is not RouteAuthorizationService:
             raise TypeError("production route authorization service required")
@@ -1249,6 +1243,11 @@ class CoreContainer:
                 catalog=price_catalog,
                 action_parameter_root=qwen_action_parameter_root,
             )
+        )
+        runtime_provider_identities = (
+            _production_runtime_provider_identities()
+            if _qwen_runtime_enabled(provider_defaults)
+            else None
         )
         self.qwen_fallback = _build_production_qwen_fallback_runtime(
             sqlcipher_uow_factory=sqlcipher_uow_factory,
@@ -1471,13 +1470,13 @@ def _build_production_route_authorizer(
     sqlcipher_uow_factory: AsyncUnitOfWorkFactory,
     clock: ClockPort,
     task1_identity: Task1IdentityContainer,
-    runtime_provider_identities: FixedPathKeychainRuntimeProviderIdentityReader,
+    runtime_provider_identities: _FixedPathKeychainRuntimeProviderIdentityReader,
     privacy_receipts: PrivacyRouteReceiptRepository,
     qwen_activation_store: RouteQwenActivationStore | None = None,
 ) -> RouteAuthorizationService:
     if type(privacy_receipts) is not PrivacyRouteReceiptRepository:
         raise TypeError("production privacy route receipt repository required")
-    if type(runtime_provider_identities) is not FixedPathKeychainRuntimeProviderIdentityReader:
+    if type(runtime_provider_identities) is not _FixedPathKeychainRuntimeProviderIdentityReader:
         raise TypeError("production runtime provider identity reader exact type required")
     prerequisites = SqlRoutePrerequisites(
         clock,
@@ -2123,7 +2122,7 @@ class ProductionContainer:
                 timer_prompt_player,
                 tick_seconds=timer_tick_seconds,
             )
-            runtime_provider_identities = _production_runtime_provider_identities(application_paths)
+            runtime_provider_identities = _production_runtime_provider_identities()
             provider_reviews = SqlcipherCurrentProviderReviews(
                 runtime_provider_identities,
             )
@@ -2160,7 +2159,6 @@ class ProductionContainer:
                 budget_evidence=budget_evidence,
                 provider_defaults=provider_defaults,
                 qwen_activation_store=qwen_activation_store,
-                runtime_provider_identities=runtime_provider_identities,
                 qwen_commitment_root=task1_keys.receipt.root_key,
                 qwen_commitment_key_id=task1_keys.receipt.key_id,
                 qwen_action_parameter_root=task1_keys.action_parameters.root_key,
@@ -2387,7 +2385,7 @@ class ProductionContainer:
             runtime_provider_identities is None
             or provider_secret_provider is None
             or type(runtime_provider_identities)
-            is not FixedPathKeychainRuntimeProviderIdentityReader
+            is not _FixedPathKeychainRuntimeProviderIdentityReader
         ):
             raise RuntimeError("controlled_search_provider_runtime_required")
         if type(commitment_root) is not bytes or len(commitment_root) != 32:

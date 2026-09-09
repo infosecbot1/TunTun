@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import httpx
 import pytest
-from tuntun_core.adapters.openai.client import build_openai_client_from_test_secret_provider
+from tuntun_testing.openai_client import build_openai_client_from_test_secret_provider
 
 
 class RecordingSecretProvider:
