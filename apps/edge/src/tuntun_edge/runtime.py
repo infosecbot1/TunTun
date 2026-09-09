@@ -8,6 +8,8 @@ from typing import Any, Protocol, TypeVar
 
 from tuntun_contracts.reachy import SafetyReceipt
 
+from tuntun_edge.safety.watchdog import CoreWatchdog
+
 _ResultT = TypeVar("_ResultT")
 
 
@@ -27,6 +29,16 @@ class ReachyWssClient(Protocol):
     async def run(self, stop: asyncio.Event) -> None: ...
 
 
+class WatchdogSafety(Protocol):
+    async def close_media(self) -> None: ...
+
+    async def stop_playback(self) -> None: ...
+
+    async def stop_motion(self) -> None: ...
+
+    async def enter_offline_essential(self, reason: str) -> None: ...
+
+
 class Readiness(Protocol):
     def latch_disconnect_degraded(
         self,
@@ -34,6 +46,55 @@ class Readiness(Protocol):
         *,
         restart_required: bool = False,
     ) -> None: ...
+
+
+async def safety_tick(
+    guard: ControllerGuard,
+    watchdog: CoreWatchdog,
+    safety: WatchdogSafety,
+    now_mono: float,
+) -> str:
+    try:
+        controller_ready = await guard.poll()
+    except (asyncio.CancelledError, KeyboardInterrupt, SystemExit, GeneratorExit):
+        raise
+    except BaseException:
+        return "error_safe"
+    if controller_ready is not True:
+        return "error_safe"
+    if not watchdog.expired(now_mono):
+        return "ready"
+
+    failures: list[Exception] = []
+    primary: BaseException | None = None
+    operations = (
+        safety.close_media,
+        safety.stop_playback,
+        safety.stop_motion,
+        lambda: safety.enter_offline_essential("core_watchdog_expired"),
+    )
+    for operation in operations:
+        try:
+            await operation()
+        except asyncio.CancelledError as error:
+            if primary is None:
+                primary = error
+            else:
+                primary.add_note("additional watchdog safety cancellation")
+        except (KeyboardInterrupt, SystemExit, GeneratorExit) as error:
+            if primary is None:
+                primary = error
+            else:
+                primary.add_note("additional watchdog safety control-flow failure")
+        except Exception:
+            failures.append(RuntimeError("watchdog_safety_action_failed"))
+    if primary is not None:
+        for _failure in failures:
+            primary.add_note("additional watchdog safety action failure")
+        raise primary
+    if failures:
+        raise ExceptionGroup("watchdog_safety_degraded", failures)
+    return "offline_essential"
 
 
 class ManagedEdgeRuntime:
