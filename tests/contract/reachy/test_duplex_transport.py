@@ -55,6 +55,7 @@ HMAC_KEY_ID = "reachy-frame-hmac:v1"
 CONTROL_PURPOSE: FramePurpose = "reachy.health.v1"
 COMMAND_PURPOSE: FramePurpose = "reachy.command.v1"
 EVENT_PURPOSE: FramePurpose = "reachy.event.v1"
+DISCLOSURE_PURPOSE: FramePurpose = "reachy.guest_disclosure.v1"
 PAYLOAD = b'{"request":"health"}'
 TERMINAL_CORRELATION_RETENTION_LIMIT = 4_096
 PENDING_CORRELATION_LIMIT = 256
@@ -680,6 +681,21 @@ async def test_core_duplex_rolls_back_failed_correlation_transitions(
 
 
 @pytest.mark.asyncio
+async def test_core_duplex_accepts_guest_disclosure_exchange_purpose(
+    async_uow_factory: UnitOfWorkFactory,
+    clock: Clock,
+) -> None:
+    await _seed_core_device(async_uow_factory, clock)
+    core = CoreDuplexState(async_uow_factory, DEVICE_ID, clock)
+    correlation_id = uuid4()
+
+    assert await core.reserve_outbound(correlation_id, DISCLOSURE_PURPOSE, "request") == 1
+    await core.accept_inbound(1, correlation_id, DISCLOSURE_PURPOSE, "response")
+    await core.accept_response(correlation_id, DISCLOSURE_PURPOSE, b"receipt")
+    await core.complete(correlation_id)
+
+
+@pytest.mark.asyncio
 async def test_core_duplex_serializes_concurrent_sequence_allocation(
     async_uow_factory: UnitOfWorkFactory,
     clock: Clock,
@@ -963,6 +979,41 @@ async def test_edge_duplex_sequences_correlations_survive_restart_and_reject_rep
     with pytest.raises(PermissionError, match="sequence_gap"):
         await restarted.accept_inbound(3, uuid4(), CONTROL_PURPOSE, "request")
     await restarted.accept_inbound(2, uuid4(), EVENT_PURPOSE, "event")
+
+
+@pytest.mark.asyncio
+async def test_edge_event_sequence_allows_multiple_session_bound_disclosures_without_pending_rows(
+    tmp_path: Path,
+    clock: Clock,
+) -> None:
+    path = _edge_path(tmp_path)
+    edge = EdgeDuplexState(path, clock, trusted_root=path.parent)
+    session_id = uuid4()
+
+    assert await edge.reserve_event_envelope_sequence(session_id) == 1
+    assert await edge.reserve_event_envelope_sequence(session_id) == 2
+    assert (
+        _edge_scalar(
+            path,
+            "SELECT count(*) FROM edge_duplex_correlations WHERE correlation_id=?",
+            (str(session_id),),
+        )
+        == 0
+    )
+
+
+@pytest.mark.asyncio
+async def test_edge_duplex_accepts_guest_disclosure_event_then_response_sequence(
+    tmp_path: Path,
+    clock: Clock,
+) -> None:
+    edge = _edge_state(tmp_path, clock)
+    request_id = uuid4()
+
+    await edge.accept_inbound(1, request_id, DISCLOSURE_PURPOSE, "request")
+    assert await edge.reserve_event_envelope_sequence(uuid4()) == 1
+    assert await edge.reserve_outbound(request_id, DISCLOSURE_PURPOSE, "response") == 2
+    await edge.complete(request_id)
 
 
 @pytest.mark.asyncio

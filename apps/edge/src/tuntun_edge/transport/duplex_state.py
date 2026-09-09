@@ -32,6 +32,7 @@ _PURPOSES: Final[frozenset[str]] = frozenset(
         "reachy.camera_grant.v1",
         "reachy.event.v1",
         "reachy.media_control.v1",
+        "reachy.guest_disclosure.v1",
     )
 )
 _KINDS: Final[frozenset[str]] = frozenset(("request", "response", "event"))
@@ -179,7 +180,27 @@ class EdgeDuplexState:
         correlation_id: UUID,
         purpose: FramePurpose = "reachy.event.v1",
     ) -> int:
-        return await self.reserve_outbound(correlation_id, purpose, "event")
+        _require_exact_uuid(correlation_id, "correlation_id")
+        _require_purpose(purpose)
+        if purpose != "reachy.event.v1":
+            raise ValueError("event envelope purpose invalid")
+
+        def reserve(db: sqlite3.Connection) -> int:
+            previous = self._last_sequence(db, "edge_to_core")
+            sequence = previous + 1
+            _require_sequence_bounds(sequence)
+            cursor = db.execute(
+                "INSERT INTO edge_duplex_sequences(direction,last_sequence) "
+                "VALUES('edge_to_core',?) "
+                "ON CONFLICT(direction) DO UPDATE SET last_sequence=excluded.last_sequence "
+                "WHERE last_sequence=?",
+                (sequence, previous),
+            )
+            if cursor.rowcount != 1:
+                raise PermissionError("sequence_allocation_conflict")
+            return sequence
+
+        return await self._write(reserve)
 
     async def accept_inbound(
         self,

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
+import math
 from collections.abc import Callable, Coroutine
 from datetime import datetime
 from typing import Any, Protocol, TypeVar
@@ -15,6 +17,10 @@ from tuntun_contracts.reachy import (
     ReachyState,
     SafetyReceipt,
     StopAllReceiptBundleV1,
+)
+from tuntun_contracts.reachy_disclosure import (
+    GuestDisclosurePresentationRequestV1,
+    GuestDisclosurePresentationStatusV1,
 )
 from tuntun_contracts.reachy_wire import MAX_CONTROL_PAYLOAD_BYTES
 
@@ -49,6 +55,13 @@ class Clock(Protocol):
     def now(self) -> datetime: ...
 
 
+class GuestDisclosurePresenter(Protocol):
+    async def present_disclosure(
+        self,
+        request: GuestDisclosurePresentationRequestV1,
+    ) -> bool: ...
+
+
 class _TaskFactoryUnavailable(RuntimeError):
     pass
 
@@ -63,14 +76,33 @@ class ReachyClient:
         clock: Clock,
         *,
         operation_timeout: float = 0.050,
+        guest_disclosure_presenter: GuestDisclosurePresenter | None = None,
+        guest_disclosure_timeout: float = 20.0,
     ) -> None:
         if type(operation_timeout) not in {int, float} or operation_timeout <= 0:
             raise ValueError("reachy operation timeout invalid")
+        present_disclosure = (
+            None
+            if guest_disclosure_presenter is None
+            else getattr(guest_disclosure_presenter, "present_disclosure", None)
+        )
+        if guest_disclosure_presenter is not None and (
+            not callable(present_disclosure) or not inspect.iscoroutinefunction(present_disclosure)
+        ):
+            raise TypeError("reachy guest disclosure presenter invalid")
+        if (
+            type(guest_disclosure_timeout) not in {int, float}
+            or not math.isfinite(guest_disclosure_timeout)
+            or not 0 < guest_disclosure_timeout <= 30
+        ):
+            raise ValueError("reachy guest disclosure timeout invalid")
         self._daemon = daemon
         self._buffers = buffers
         self._clock = clock
         self._state = ReachyState.IDLE
         self._operation_timeout = float(operation_timeout)
+        self._guest_disclosure_presenter = guest_disclosure_presenter
+        self._guest_disclosure_timeout = float(guest_disclosure_timeout)
         self._abandon_timeout = min(max(self._operation_timeout, 0.001), 1.0)
         self._background: set[asyncio.Task[Any]] = set()
         self.last_safety_failure_codes: tuple[str, ...] = ()
@@ -150,6 +182,26 @@ class ReachyClient:
             if payload != b'{"request":"health"}':
                 raise ValueError("reachy health request payload invalid")
             return canonical_bytes(await self.health())
+        if purpose == "reachy.guest_disclosure.v1":
+            request = parse_contract_json(
+                GuestDisclosurePresentationRequestV1,
+                payload,
+                max_bytes=MAX_CONTROL_PAYLOAD_BYTES,
+                require_canonical=True,
+            )
+            presenter = self._guest_disclosure_presenter
+            if presenter is None:
+                raise PermissionError("reachy_guest_disclosure_presenter_unavailable")
+            async with asyncio.timeout(self._guest_disclosure_timeout):
+                presented = await presenter.present_disclosure(request)
+            if presented is not True:
+                raise PermissionError("reachy_guest_disclosure_not_presented")
+            return canonical_bytes(
+                GuestDisclosurePresentationStatusV1(
+                    schema_version=("tuntun.reachy-guest-disclosure-presentation-status.v1"),
+                    presented=True,
+                )
+            )
         raise PermissionError("unsupported_reachy_control_purpose")
 
     async def media(self, frame: bytes) -> None:

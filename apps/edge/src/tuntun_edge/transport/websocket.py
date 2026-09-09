@@ -13,13 +13,32 @@ import secrets
 import ssl
 from collections.abc import Awaitable, Callable, Coroutine, Iterator
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any, Final, Protocol, TypeVar, cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from tuntun_contracts.base import canonical_bytes, canonical_mapping_bytes, parse_contract_json
+from tuntun_contracts.base import (
+    Sensitivity,
+    canonical_bytes,
+    canonical_mapping_bytes,
+    parse_contract_json,
+)
+from tuntun_contracts.commitments import commit_private
+from tuntun_contracts.events import (
+    EventEnvelope,
+    EventType,
+    GuestDisclosurePresentedPayload,
+)
+from tuntun_contracts.reachy_control import sign_envelope
+from tuntun_contracts.reachy_disclosure import (
+    GuestDisclosurePresentationReceiptV1,
+    GuestDisclosurePresentationRequestV1,
+    GuestDisclosurePresentationStatusV1,
+)
 from tuntun_contracts.reachy_wire import (
     MAX_CONTROL_FRAME_JSON_BYTES,
+    MAX_CONTROL_PAYLOAD_BYTES,
     ChallengeAcceptedV1,
     DeviceChallengeV1,
     DeviceProofV1,
@@ -152,6 +171,12 @@ class EdgePairingKeyResolver(Protocol):
 
 class EdgeDuplexState(Protocol):
     async def reserve_outbound(self, correlation_id: UUID, purpose: str, kind: str) -> int: ...
+
+    async def reserve_event_envelope_sequence(
+        self,
+        correlation_id: UUID,
+        purpose: str = "reachy.event.v1",
+    ) -> int: ...
 
     async def accept_inbound(
         self,
@@ -357,6 +382,12 @@ class EdgeReachyConnection:
                 continue
             response = await self._handler.control(frame.purpose, payload)
             if frame.kind == "request":
+                if frame.purpose == "reachy.guest_disclosure.v1":
+                    response = await self._record_guest_disclosure_presentation(
+                        request_correlation_id=frame.correlation_id,
+                        request_payload=payload,
+                        handler_response=response,
+                    )
                 sequence = await self._state.reserve_outbound(
                     frame.correlation_id,
                     frame.purpose,
@@ -381,6 +412,93 @@ class EdgeReachyConnection:
                 )
             await self._state.complete(frame.correlation_id)
         raise ConnectionError("reachy websocket closed")
+
+    async def _record_guest_disclosure_presentation(
+        self,
+        *,
+        request_correlation_id: UUID,
+        request_payload: bytes,
+        handler_response: bytes,
+    ) -> bytes:
+        request = parse_contract_json(
+            GuestDisclosurePresentationRequestV1,
+            request_payload,
+            max_bytes=MAX_CONTROL_PAYLOAD_BYTES,
+            require_canonical=True,
+        )
+        parse_contract_json(
+            GuestDisclosurePresentationStatusV1,
+            handler_response,
+            max_bytes=MAX_CONTROL_PAYLOAD_BYTES,
+            require_canonical=True,
+        )
+        presentation_receipt_id = uuid4()
+        if presentation_receipt_id.int == 0:
+            raise RuntimeError("reachy_guest_disclosure_receipt_id_unavailable")
+        occurred_at = _require_aware_datetime(self._clock.now())
+        sequence = await self._state.reserve_event_envelope_sequence(
+            request.session_id,
+            "reachy.event.v1",
+        )
+        event_payload = GuestDisclosurePresentedPayload(
+            kind=EventType.GUEST_DISCLOSURE_PRESENTED.value,
+            purpose=request.purpose,
+            disclosure_version=request.disclosure_version,
+        )
+        event = EventEnvelope(
+            schema_version="1.0",
+            event_id=presentation_receipt_id,
+            event_type=EventType.GUEST_DISCLOSURE_PRESENTED,
+            household_id=request.household_id,
+            device_id=request.device_id,
+            session_id=request.session_id,
+            correlation_id=request.session_id,
+            causation_id=request_correlation_id,
+            device_sequence=sequence,
+            occurred_at=occurred_at,
+            sensitivity=Sensitivity.HOUSEHOLD,
+            payload_commitment=commit_private(
+                self._outbound_keys.hmac_root,
+                self._outbound_keys.hmac_key_id,
+                EventType.GUEST_DISCLOSURE_PRESENTED.value,
+                canonical_bytes(event_payload),
+            ),
+            payload=event_payload,
+        )
+        signed_event = sign_envelope(
+            self._outbound_keys.signer,
+            self._outbound_keys.signing_key_id,
+            self._outbound_keys.hmac_root,
+            event,
+        )
+        outer = sign_control_frame(
+            self._outbound_keys.signer,
+            self._outbound_keys.hmac_root,
+            signing_key_id=self._outbound_keys.signing_key_id,
+            hmac_key_id=self._outbound_keys.hmac_key_id,
+            direction="edge_to_core",
+            kind="event",
+            connection_nonce=self._nonce,
+            sequence=sequence,
+            correlation_id=request.session_id,
+            purpose="reachy.event.v1",
+            payload=canonical_bytes(signed_event),
+        )
+        await asyncio.wait_for(
+            self._socket.send(canonical_bytes(outer).decode("utf-8")),
+            timeout=self._socket_close_timeout,
+        )
+        return canonical_bytes(
+            GuestDisclosurePresentationReceiptV1(
+                schema_version=("tuntun.reachy-guest-disclosure-presentation-receipt.v1"),
+                presentation_receipt_id=presentation_receipt_id,
+                household_id=request.household_id,
+                device_id=request.device_id,
+                session_id=request.session_id,
+                purpose=request.purpose,
+                disclosure_version=request.disclosure_version,
+            )
+        )
 
     async def _heartbeat_loop(self) -> None:
         misses = 0
@@ -1223,6 +1341,12 @@ def _require_generation(value: object) -> int:
     if type(value) is not int or value < 1:
         raise ValueError("reachy_endpoint_generation_invalid")
     return value
+
+
+def _require_aware_datetime(value: object) -> datetime:
+    if type(value) is not datetime or value.tzinfo is None or value.utcoffset() is None:
+        raise TypeError("reachy transport clock must return an aware datetime")
+    return value.astimezone(UTC)
 
 
 def _require_key_id(value: object, error: str) -> str:

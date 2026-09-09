@@ -44,6 +44,7 @@ FramePurpose = Literal[
     "reachy.camera_grant.v1",
     "reachy.event.v1",
     "reachy.media_control.v1",
+    "reachy.guest_disclosure.v1",
 ]
 
 

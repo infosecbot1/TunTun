@@ -20,6 +20,7 @@ _PURPOSES: frozenset[str] = frozenset(
         "reachy.camera_grant.v1",
         "reachy.event.v1",
         "reachy.media_control.v1",
+        "reachy.guest_disclosure.v1",
     )
 )
 _KINDS: frozenset[str] = frozenset(("request", "response", "event"))
