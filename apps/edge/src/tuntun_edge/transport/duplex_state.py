@@ -33,6 +33,7 @@ _PURPOSES: Final[frozenset[str]] = frozenset(
         "reachy.event.v1",
         "reachy.media_control.v1",
         "reachy.guest_disclosure.v1",
+        "reachy.guest_consent.v1",
     )
 )
 _KINDS: Final[frozenset[str]] = frozenset(("request", "response", "event"))

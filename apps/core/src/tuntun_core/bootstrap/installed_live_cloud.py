@@ -74,6 +74,18 @@ class _ReachyGuestDisclosurePresentationCollector(Protocol):
     ) -> object: ...
 
 
+class _ReachyGuestConsentResponseCollector(Protocol):
+    async def collect_response(
+        self,
+        *,
+        household_id: UUID,
+        device_id: UUID,
+        context_session_id: UUID,
+        challenge: object,
+        disclosure_version: str,
+    ) -> object: ...
+
+
 class _GuestCloudConsents(Protocol):
     async def accept_session_cloud(
         self,
@@ -188,25 +200,35 @@ class GuestCloudDisclosureCeremony:
         return "GuestCloudDisclosureCeremony()"
 
 
-class _BoundReachyGuestDisclosurePresenter:
+class _ReachyGuestCeremonyState:
     def __init__(
         self,
         *,
-        presentation_collector: _ReachyGuestDisclosurePresentationCollector,
         household_id: UUID,
         device_id: UUID,
         context_session_id: UUID,
         disclosure_version: str,
     ) -> None:
+        self.household_id = household_id
+        self.device_id = device_id
+        self.context_session_id = context_session_id
+        self.disclosure_version = disclosure_version
+        self.next_purpose_index = 0
+        self.pending_presentation_id: UUID | None = None
+        self.seen_presentation_ids: set[UUID] = set()
+        self.terminal = False
+        self.lock = asyncio.Lock()
+
+
+class _BoundReachyGuestDisclosurePresenter:
+    def __init__(
+        self,
+        *,
+        presentation_collector: _ReachyGuestDisclosurePresentationCollector,
+        state: _ReachyGuestCeremonyState,
+    ) -> None:
         self._presentation_collector = presentation_collector
-        self._household_id = household_id
-        self._device_id = device_id
-        self._context_session_id = context_session_id
-        self._disclosure_version = disclosure_version
-        self._next_purpose_index = 0
-        self._seen_presentation_ids: set[UUID] = set()
-        self._terminal = False
-        self._lock = asyncio.Lock()
+        self._state = state
 
     async def present_disclosure(
         self,
@@ -217,23 +239,24 @@ class _BoundReachyGuestDisclosurePresenter:
         disclosure_version: str,
     ) -> UUID:
         try:
-            async with self._lock:
+            async with self._state.lock:
                 try:
                     if (
-                        self._terminal
-                        or household_id != self._household_id
-                        or session_id != self._context_session_id
-                        or disclosure_version != self._disclosure_version
-                        or self._next_purpose_index >= len(_DISCLOSURE_PURPOSES)
-                        or purpose != _DISCLOSURE_PURPOSES[self._next_purpose_index]
+                        self._state.terminal
+                        or self._state.pending_presentation_id is not None
+                        or household_id != self._state.household_id
+                        or session_id != self._state.context_session_id
+                        or disclosure_version != self._state.disclosure_version
+                        or self._state.next_purpose_index >= len(_DISCLOSURE_PURPOSES)
+                        or purpose != _DISCLOSURE_PURPOSES[self._state.next_purpose_index]
                     ):
                         raise PermissionError(_ADMISSION_UNAVAILABLE)
                     collected = await self._presentation_collector.collect_presentation(
-                        household_id=self._household_id,
-                        device_id=self._device_id,
-                        context_session_id=self._context_session_id,
+                        household_id=self._state.household_id,
+                        device_id=self._state.device_id,
+                        context_session_id=self._state.context_session_id,
                         purpose=purpose,
-                        disclosure_version=self._disclosure_version,
+                        disclosure_version=self._state.disclosure_version,
                     )
                     if (
                         type(collected) is not tuple
@@ -241,16 +264,72 @@ class _BoundReachyGuestDisclosurePresenter:
                         or collected[0] != purpose
                         or type(collected[1]) is not UUID
                         or collected[1].int == 0
-                        or collected[1] in self._seen_presentation_ids
+                        or collected[1] in self._state.seen_presentation_ids
                     ):
                         raise PermissionError(_ADMISSION_UNAVAILABLE)
-                    self._seen_presentation_ids.add(collected[1])
-                    self._next_purpose_index += 1
-                    if self._next_purpose_index == len(_DISCLOSURE_PURPOSES):
-                        self._terminal = True
+                    self._state.seen_presentation_ids.add(collected[1])
+                    self._state.pending_presentation_id = collected[1]
                     return collected[1]
                 except BaseException:
-                    self._terminal = True
+                    self._state.terminal = True
+                    raise
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            raise PermissionError(_ADMISSION_UNAVAILABLE) from None
+
+
+class _BoundReachyGuestChallengeResponder:
+    def __init__(
+        self,
+        *,
+        response_collector: _ReachyGuestConsentResponseCollector,
+        state: _ReachyGuestCeremonyState,
+    ) -> None:
+        self._response_collector = response_collector
+        self._state = state
+
+    async def respond_to_challenge(self, challenge: object) -> str:
+        try:
+            async with self._state.lock:
+                try:
+                    pending_id = self._state.pending_presentation_id
+                    challenge_id = getattr(challenge, "id", None)
+                    if (
+                        self._state.terminal
+                        or pending_id is None
+                        or self._state.next_purpose_index >= len(_DISCLOSURE_PURPOSES)
+                        or getattr(challenge, "household_id", None) != self._state.household_id
+                        or getattr(challenge, "session_id", None) != self._state.context_session_id
+                        or getattr(challenge, "purpose", None)
+                        != _DISCLOSURE_PURPOSES[self._state.next_purpose_index]
+                        or getattr(challenge, "disclosure_version", None)
+                        != self._state.disclosure_version
+                        or getattr(challenge, "presentation_receipt_id", None) != pending_id
+                        or getattr(challenge, "state", None) != "open"
+                        or getattr(challenge, "consumed_at", object()) is not None
+                        or type(challenge_id) is not UUID
+                        or challenge_id.int == 0
+                    ):
+                        raise PermissionError(_ADMISSION_UNAVAILABLE)
+                    response = await self._response_collector.collect_response(
+                        household_id=self._state.household_id,
+                        device_id=self._state.device_id,
+                        context_session_id=self._state.context_session_id,
+                        challenge=challenge,
+                        disclosure_version=self._state.disclosure_version,
+                    )
+                    if type(response) is not str or response not in {"yes", "no"}:
+                        raise PermissionError(_ADMISSION_UNAVAILABLE)
+                    self._state.pending_presentation_id = None
+                    self._state.next_purpose_index += 1
+                    if response == "no" or self._state.next_purpose_index == len(
+                        _DISCLOSURE_PURPOSES
+                    ):
+                        self._state.terminal = True
+                    return response
+                except BaseException:
+                    self._state.terminal = True
                     raise
         except asyncio.CancelledError:
             raise
@@ -265,17 +344,20 @@ class ReachyGuestDisclosureCeremonyAdapter:
         self,
         *,
         presentation_collector: object,
-        responder: object,
+        response_collector: object,
     ) -> None:
         if not _has_async_method(
             presentation_collector, "collect_presentation"
-        ) or not _has_async_method(responder, "respond_to_challenge"):
+        ) or not _has_async_method(response_collector, "collect_response"):
             raise TypeError("installed Reachy disclosure ceremony dependency required")
         self._presentation_collector = cast(
             _ReachyGuestDisclosurePresentationCollector,
             presentation_collector,
         )
-        self._responder = cast(GuestCloudChallengeResponderPort, responder)
+        self._response_collector = cast(
+            _ReachyGuestConsentResponseCollector,
+            response_collector,
+        )
 
     async def collect(
         self,
@@ -291,15 +373,21 @@ class ReachyGuestDisclosureCeremonyAdapter:
             checked_context_session_id = _require_generated_uuid(context_session_id)
             if type(disclosure_version) is not str or disclosure_version != _DISCLOSURE_VERSION:
                 raise ValueError(_ADMISSION_UNAVAILABLE)
+            state = _ReachyGuestCeremonyState(
+                household_id=checked_household_id,
+                device_id=checked_device_id,
+                context_session_id=checked_context_session_id,
+                disclosure_version=disclosure_version,
+            )
             return GuestCloudDisclosureCeremony(
                 presenter=_BoundReachyGuestDisclosurePresenter(
                     presentation_collector=self._presentation_collector,
-                    household_id=checked_household_id,
-                    device_id=checked_device_id,
-                    context_session_id=checked_context_session_id,
-                    disclosure_version=disclosure_version,
+                    state=state,
                 ),
-                responder=self._responder,
+                responder=_BoundReachyGuestChallengeResponder(
+                    response_collector=self._response_collector,
+                    state=state,
+                ),
             )
         except asyncio.CancelledError:
             raise

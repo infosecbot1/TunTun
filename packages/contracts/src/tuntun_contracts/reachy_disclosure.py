@@ -1,13 +1,15 @@
 from __future__ import annotations
 
-from typing import Annotated, Literal
+from datetime import timedelta
+from typing import Annotated, Literal, Self
 from uuid import UUID
 
-from pydantic import Field, field_validator
+from pydantic import AwareDatetime, Field, field_validator, model_validator
 
 from .base import ContractModel
 
 GuestCloudPurpose = Literal["cloud_stt", "cloud_reasoning", "cloud_tts"]
+GuestConsentDecision = Literal["yes", "no", "silence", "ambiguous"]
 DisclosureVersion = Annotated[
     str,
     Field(
@@ -69,9 +71,70 @@ class GuestDisclosurePresentationStatusV1(ContractModel):
     presented: Literal[True]
 
 
+class GuestConsentChallengeRequestV1(ContractModel):
+    """Signed-channel request to hear one response to one live Guest challenge."""
+
+    schema_version: Literal["tuntun.reachy-guest-consent-challenge-request.v1"]
+    household_id: UUID
+    device_id: UUID
+    session_id: UUID
+    challenge_id: UUID
+    presentation_receipt_id: UUID
+    purpose: GuestCloudPurpose
+    disclosure_version: DisclosureVersion
+    issued_at: AwareDatetime
+    expires_at: AwareDatetime
+
+    @field_validator(
+        "household_id",
+        "device_id",
+        "session_id",
+        "challenge_id",
+        "presentation_receipt_id",
+    )
+    @classmethod
+    def nonzero_identifiers(cls, value: UUID) -> UUID:
+        return _nonzero_uuid(value)
+
+    @model_validator(mode="after")
+    def valid_window(self) -> Self:
+        duration = self.expires_at - self.issued_at
+        if duration <= timedelta(0) or duration > timedelta(minutes=2):
+            raise ValueError("guest consent challenge window must be positive and bounded")
+        return self
+
+
+class GuestConsentChallengeResponseV1(ContractModel):
+    """Normalized local decision bound to one signed Guest challenge request."""
+
+    schema_version: Literal["tuntun.reachy-guest-consent-challenge-response.v1"]
+    household_id: UUID
+    device_id: UUID
+    session_id: UUID
+    challenge_id: UUID
+    presentation_receipt_id: UUID
+    purpose: GuestCloudPurpose
+    disclosure_version: DisclosureVersion
+    decision: GuestConsentDecision
+
+    @field_validator(
+        "household_id",
+        "device_id",
+        "session_id",
+        "challenge_id",
+        "presentation_receipt_id",
+    )
+    @classmethod
+    def nonzero_identifiers(cls, value: UUID) -> UUID:
+        return _nonzero_uuid(value)
+
+
 __all__ = (
     "DisclosureVersion",
     "GuestCloudPurpose",
+    "GuestConsentChallengeRequestV1",
+    "GuestConsentChallengeResponseV1",
+    "GuestConsentDecision",
     "GuestDisclosurePresentationReceiptV1",
     "GuestDisclosurePresentationRequestV1",
     "GuestDisclosurePresentationStatusV1",

@@ -56,6 +56,7 @@ CONTROL_PURPOSE: FramePurpose = "reachy.health.v1"
 COMMAND_PURPOSE: FramePurpose = "reachy.command.v1"
 EVENT_PURPOSE: FramePurpose = "reachy.event.v1"
 DISCLOSURE_PURPOSE: FramePurpose = "reachy.guest_disclosure.v1"
+CONSENT_PURPOSE: FramePurpose = "reachy.guest_consent.v1"
 PAYLOAD = b'{"request":"health"}'
 TERMINAL_CORRELATION_RETENTION_LIMIT = 4_096
 PENDING_CORRELATION_LIMIT = 256
@@ -681,17 +682,19 @@ async def test_core_duplex_rolls_back_failed_correlation_transitions(
 
 
 @pytest.mark.asyncio
-async def test_core_duplex_accepts_guest_disclosure_exchange_purpose(
+@pytest.mark.parametrize("purpose", (DISCLOSURE_PURPOSE, CONSENT_PURPOSE))
+async def test_core_duplex_accepts_guest_ceremony_exchange_purpose(
     async_uow_factory: UnitOfWorkFactory,
     clock: Clock,
+    purpose: FramePurpose,
 ) -> None:
     await _seed_core_device(async_uow_factory, clock)
     core = CoreDuplexState(async_uow_factory, DEVICE_ID, clock)
     correlation_id = uuid4()
 
-    assert await core.reserve_outbound(correlation_id, DISCLOSURE_PURPOSE, "request") == 1
-    await core.accept_inbound(1, correlation_id, DISCLOSURE_PURPOSE, "response")
-    await core.accept_response(correlation_id, DISCLOSURE_PURPOSE, b"receipt")
+    assert await core.reserve_outbound(correlation_id, purpose, "request") == 1
+    await core.accept_inbound(1, correlation_id, purpose, "response")
+    await core.accept_response(correlation_id, purpose, b"receipt")
     await core.complete(correlation_id)
 
 
@@ -1013,6 +1016,19 @@ async def test_edge_duplex_accepts_guest_disclosure_event_then_response_sequence
     await edge.accept_inbound(1, request_id, DISCLOSURE_PURPOSE, "request")
     assert await edge.reserve_event_envelope_sequence(uuid4()) == 1
     assert await edge.reserve_outbound(request_id, DISCLOSURE_PURPOSE, "response") == 2
+    await edge.complete(request_id)
+
+
+@pytest.mark.asyncio
+async def test_edge_duplex_accepts_guest_consent_response_sequence(
+    tmp_path: Path,
+    clock: Clock,
+) -> None:
+    edge = _edge_state(tmp_path, clock)
+    request_id = uuid4()
+
+    await edge.accept_inbound(1, request_id, CONSENT_PURPOSE, "request")
+    assert await edge.reserve_outbound(request_id, CONSENT_PURPOSE, "response") == 1
     await edge.complete(request_id)
 
 

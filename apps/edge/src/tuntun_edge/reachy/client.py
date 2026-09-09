@@ -6,7 +6,7 @@ import inspect
 import math
 from collections.abc import Callable, Coroutine
 from datetime import datetime
-from typing import Any, Protocol, TypeVar
+from typing import Any, Protocol, TypeVar, cast
 from uuid import UUID
 
 from tuntun_contracts.base import canonical_bytes, parse_contract_json
@@ -19,6 +19,9 @@ from tuntun_contracts.reachy import (
     StopAllReceiptBundleV1,
 )
 from tuntun_contracts.reachy_disclosure import (
+    GuestConsentChallengeRequestV1,
+    GuestConsentChallengeResponseV1,
+    GuestConsentDecision,
     GuestDisclosurePresentationRequestV1,
     GuestDisclosurePresentationStatusV1,
 )
@@ -62,6 +65,13 @@ class GuestDisclosurePresenter(Protocol):
     ) -> bool: ...
 
 
+class GuestConsentListener(Protocol):
+    async def listen_for_guest_consent(
+        self,
+        request: GuestConsentChallengeRequestV1,
+    ) -> GuestConsentDecision: ...
+
+
 class _TaskFactoryUnavailable(RuntimeError):
     pass
 
@@ -78,6 +88,8 @@ class ReachyClient:
         operation_timeout: float = 0.050,
         guest_disclosure_presenter: GuestDisclosurePresenter | None = None,
         guest_disclosure_timeout: float = 20.0,
+        guest_consent_listener: GuestConsentListener | None = None,
+        guest_consent_timeout: float = 15.0,
     ) -> None:
         if type(operation_timeout) not in {int, float} or operation_timeout <= 0:
             raise ValueError("reachy operation timeout invalid")
@@ -90,12 +102,28 @@ class ReachyClient:
             not callable(present_disclosure) or not inspect.iscoroutinefunction(present_disclosure)
         ):
             raise TypeError("reachy guest disclosure presenter invalid")
+        listen_for_guest_consent = (
+            None
+            if guest_consent_listener is None
+            else getattr(guest_consent_listener, "listen_for_guest_consent", None)
+        )
+        if guest_consent_listener is not None and (
+            not callable(listen_for_guest_consent)
+            or not inspect.iscoroutinefunction(listen_for_guest_consent)
+        ):
+            raise TypeError("reachy guest consent listener invalid")
         if (
             type(guest_disclosure_timeout) not in {int, float}
             or not math.isfinite(guest_disclosure_timeout)
             or not 0 < guest_disclosure_timeout <= 30
         ):
             raise ValueError("reachy guest disclosure timeout invalid")
+        if (
+            type(guest_consent_timeout) not in {int, float}
+            or not math.isfinite(guest_consent_timeout)
+            or not 0 < guest_consent_timeout <= 30
+        ):
+            raise ValueError("reachy guest consent timeout invalid")
         self._daemon = daemon
         self._buffers = buffers
         self._clock = clock
@@ -103,6 +131,8 @@ class ReachyClient:
         self._operation_timeout = float(operation_timeout)
         self._guest_disclosure_presenter = guest_disclosure_presenter
         self._guest_disclosure_timeout = float(guest_disclosure_timeout)
+        self._guest_consent_listener = guest_consent_listener
+        self._guest_consent_timeout = float(guest_consent_timeout)
         self._abandon_timeout = min(max(self._operation_timeout, 0.001), 1.0)
         self._background: set[asyncio.Task[Any]] = set()
         self.last_safety_failure_codes: tuple[str, ...] = ()
@@ -183,7 +213,7 @@ class ReachyClient:
                 raise ValueError("reachy health request payload invalid")
             return canonical_bytes(await self.health())
         if purpose == "reachy.guest_disclosure.v1":
-            request = parse_contract_json(
+            disclosure_request = parse_contract_json(
                 GuestDisclosurePresentationRequestV1,
                 payload,
                 max_bytes=MAX_CONTROL_PAYLOAD_BYTES,
@@ -193,13 +223,60 @@ class ReachyClient:
             if presenter is None:
                 raise PermissionError("reachy_guest_disclosure_presenter_unavailable")
             async with asyncio.timeout(self._guest_disclosure_timeout):
-                presented = await presenter.present_disclosure(request)
+                presented = await presenter.present_disclosure(disclosure_request)
             if presented is not True:
                 raise PermissionError("reachy_guest_disclosure_not_presented")
             return canonical_bytes(
                 GuestDisclosurePresentationStatusV1(
                     schema_version=("tuntun.reachy-guest-disclosure-presentation-status.v1"),
                     presented=True,
+                )
+            )
+        if purpose == "reachy.guest_consent.v1":
+            consent_request = parse_contract_json(
+                GuestConsentChallengeRequestV1,
+                payload,
+                max_bytes=MAX_CONTROL_PAYLOAD_BYTES,
+                require_canonical=True,
+            )
+            now = _require_aware_datetime(self._clock.now())
+            if now < consent_request.issued_at:
+                raise PermissionError("reachy_guest_consent_challenge_not_active")
+            if now >= consent_request.expires_at:
+                raise PermissionError("reachy_guest_consent_challenge_expired")
+            listener = self._guest_consent_listener
+            if listener is None:
+                raise PermissionError("reachy_guest_consent_listener_unavailable")
+            timeout = min(
+                self._guest_consent_timeout,
+                (consent_request.expires_at - now).total_seconds(),
+            )
+            async with asyncio.timeout(timeout):
+                decision = await listener.listen_for_guest_consent(consent_request)
+            completed_at = _require_aware_datetime(self._clock.now())
+            if completed_at < consent_request.issued_at:
+                raise PermissionError("reachy_guest_consent_challenge_not_active")
+            if completed_at >= consent_request.expires_at:
+                raise PermissionError("reachy_guest_consent_challenge_expired")
+            if type(decision) is not str or decision not in {
+                "yes",
+                "no",
+                "silence",
+                "ambiguous",
+            }:
+                raise PermissionError("reachy_guest_consent_decision_invalid")
+            checked_decision = cast(GuestConsentDecision, decision)
+            return canonical_bytes(
+                GuestConsentChallengeResponseV1(
+                    schema_version="tuntun.reachy-guest-consent-challenge-response.v1",
+                    household_id=consent_request.household_id,
+                    device_id=consent_request.device_id,
+                    session_id=consent_request.session_id,
+                    challenge_id=consent_request.challenge_id,
+                    presentation_receipt_id=consent_request.presentation_receipt_id,
+                    purpose=consent_request.purpose,
+                    disclosure_version=consent_request.disclosure_version,
+                    decision=checked_decision,
                 )
             )
         raise PermissionError("unsupported_reachy_control_purpose")
@@ -505,6 +582,12 @@ def _close_unstarted(awaitable: object) -> None:
     if callable(close):
         with contextlib.suppress(BaseException):
             close()
+
+
+def _require_aware_datetime(value: object) -> datetime:
+    if type(value) is not datetime or value.tzinfo is None or value.utcoffset() is None:
+        raise TypeError("reachy clock must return an aware datetime")
+    return value
 
 
 async def _cancel_and_observe(task: asyncio.Task[Any], *, timeout: float) -> bool:

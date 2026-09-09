@@ -565,7 +565,7 @@ class CoreReachySession:
             await self._send_control_text_bounded(canonical_bytes(frame).decode("utf-8"))
             response_timeout = (
                 self._guest_disclosure_request_timeout
-                if purpose == "reachy.guest_disclosure.v1"
+                if purpose in {"reachy.guest_disclosure.v1", "reachy.guest_consent.v1"}
                 else self._request_timeout
             )
             return await asyncio.wait_for(future, timeout=response_timeout)

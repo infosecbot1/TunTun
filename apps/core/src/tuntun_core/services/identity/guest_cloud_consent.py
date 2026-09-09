@@ -145,6 +145,15 @@ class GuestCloudConsentBootstrapService:
                 presentation_receipt_id,
                 issue_now,
             )
+            _require_challenge_for_presentation(
+                challenge,
+                household_id=household_id,
+                session_id=session_id,
+                purpose=purpose,
+                disclosure_version=disclosure_version,
+                presentation_receipt_id=presentation_receipt_id,
+                issued_at=issue_now,
+            )
             response = await respond_to_challenge(challenge)
             accept_now = self._trusted_now()
             receipt = await self._guest_consents.accept_challenge(
@@ -176,6 +185,33 @@ def _require_receipt_for_challenge(
         or receipt.presentation_receipt_id != challenge.presentation_receipt_id
     ):
         raise ConsentDenied("guest_disclosure_presentation_mismatch")
+
+
+def _require_challenge_for_presentation(
+    challenge: object,
+    *,
+    household_id: UUID,
+    session_id: UUID,
+    purpose: GuestConsentPurpose,
+    disclosure_version: str,
+    presentation_receipt_id: UUID,
+    issued_at: datetime,
+) -> None:
+    if (
+        type(challenge) is not GuestDisclosureChallenge
+        or type(challenge.id) is not UUID
+        or challenge.id.int == 0
+        or challenge.household_id != household_id
+        or challenge.session_id != session_id
+        or challenge.purpose != purpose
+        or challenge.disclosure_version != disclosure_version
+        or challenge.presentation_receipt_id != presentation_receipt_id
+        or challenge.state != "open"
+        or challenge.consumed_at is not None
+        or challenge.issued_at != issued_at
+        or challenge.expires_at <= issued_at
+    ):
+        raise ConsentDenied("guest_disclosure_challenge_mismatch")
 
 
 def _require_presenter(

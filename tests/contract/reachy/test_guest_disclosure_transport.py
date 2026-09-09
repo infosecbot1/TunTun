@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
@@ -21,6 +21,9 @@ from tuntun_contracts.events import (
 )
 from tuntun_contracts.reachy_control import verify_envelope
 from tuntun_contracts.reachy_disclosure import (
+    GuestConsentChallengeRequestV1,
+    GuestConsentChallengeResponseV1,
+    GuestConsentDecision,
     GuestDisclosurePresentationReceiptV1,
     GuestDisclosurePresentationRequestV1,
 )
@@ -31,7 +34,10 @@ from tuntun_contracts.reachy_wire import (
     decode_control_payload,
     sign_control_frame,
 )
-from tuntun_edge.reachy.client import GuestDisclosurePresenter, ReachyClient
+from tuntun_edge.reachy.client import (
+    GuestDisclosurePresenter,
+    ReachyClient,
+)
 from tuntun_edge.transport.websocket import EdgeReachyConnection
 
 HOUSEHOLD_ID = UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
@@ -56,6 +62,21 @@ def _request() -> GuestDisclosurePresentationRequestV1:
         session_id=SESSION_ID,
         purpose="cloud_stt",
         disclosure_version="phase1-disclosure-v1",
+    )
+
+
+def _consent_request() -> GuestConsentChallengeRequestV1:
+    return GuestConsentChallengeRequestV1(
+        schema_version="tuntun.reachy-guest-consent-challenge-request.v1",
+        household_id=HOUSEHOLD_ID,
+        device_id=DEVICE_ID,
+        session_id=SESSION_ID,
+        challenge_id=RECEIPT_ID,
+        presentation_receipt_id=REQUEST_ID,
+        purpose="cloud_stt",
+        disclosure_version="phase1-disclosure-v1",
+        issued_at=NOW,
+        expires_at=NOW + timedelta(seconds=20),
     )
 
 
@@ -247,6 +268,19 @@ class _HangingPresenter:
         self.started.set()
         await asyncio.Event().wait()
         return True
+
+
+class _ConsentListener:
+    def __init__(self, decision: GuestConsentDecision) -> None:
+        self._decision = decision
+        self.requests: list[GuestConsentChallengeRequestV1] = []
+
+    async def listen_for_guest_consent(
+        self,
+        request: GuestConsentChallengeRequestV1,
+    ) -> GuestConsentDecision:
+        self.requests.append(request)
+        return self._decision
 
 
 class _Daemon:
@@ -443,6 +477,80 @@ async def test_edge_sends_signed_presentation_event_before_bound_receipt_respons
         ("accept", 1, REQUEST_ID, "reachy.guest_disclosure.v1", "request"),
         ("reserve_event", SESSION_ID, "reachy.event.v1"),
         ("reserve", REQUEST_ID, "reachy.guest_disclosure.v1", "response"),
+        ("complete", REQUEST_ID),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_edge_returns_signed_challenge_bound_guest_consent_response() -> None:
+    core_keys = _Keys(Ed25519PrivateKey.generate(), CORE_SIGNING_KEY_ID)
+    edge_keys = _Keys(Ed25519PrivateKey.generate(), EDGE_SIGNING_KEY_ID)
+    listener = _ConsentListener("yes")
+    handler = ReachyClient(
+        _Daemon(),
+        _Buffers(),
+        _Clock(),
+        guest_consent_listener=listener,
+    )
+    request = _outer_request(
+        core_keys,
+        purpose="reachy.guest_consent.v1",
+        payload=canonical_bytes(_consent_request()),
+    )
+    socket = _Socket((canonical_bytes(request).decode("utf-8"),))
+    state = _State()
+
+    with pytest.raises(ConnectionError, match="reachy websocket closed"):
+        await _connection(
+            socket=socket,
+            state=state,
+            handler=handler,
+            core_keys=core_keys,
+            edge_keys=edge_keys,
+        )._receive_loop()
+
+    assert listener.requests == [_consent_request()]
+    assert len(socket.sent) == 1
+    response_frame = parse_contract_json(
+        SignedControlFrameV1,
+        str(socket.sent[0]).encode("utf-8"),
+        max_bytes=196_608,
+        require_canonical=True,
+    )
+    authenticate_control_frame(
+        edge_keys.public_key,
+        edge_keys.hmac_root,
+        response_frame,
+        expected_signing_key_id=edge_keys.signing_key_id,
+        expected_hmac_key_id=edge_keys.hmac_key_id,
+        expected_direction="edge_to_core",
+        expected_nonce=NONCE,
+    )
+    assert (
+        response_frame.kind,
+        response_frame.purpose,
+        response_frame.sequence,
+        response_frame.correlation_id,
+    ) == ("response", "reachy.guest_consent.v1", 2, REQUEST_ID)
+    assert parse_contract_json(
+        GuestConsentChallengeResponseV1,
+        decode_control_payload(response_frame),
+        max_bytes=2_048,
+        require_canonical=True,
+    ) == GuestConsentChallengeResponseV1(
+        schema_version="tuntun.reachy-guest-consent-challenge-response.v1",
+        household_id=HOUSEHOLD_ID,
+        device_id=DEVICE_ID,
+        session_id=SESSION_ID,
+        challenge_id=RECEIPT_ID,
+        presentation_receipt_id=REQUEST_ID,
+        purpose="cloud_stt",
+        disclosure_version="phase1-disclosure-v1",
+        decision="yes",
+    )
+    assert state.events == [
+        ("accept", 1, REQUEST_ID, "reachy.guest_consent.v1", "request"),
+        ("reserve", REQUEST_ID, "reachy.guest_consent.v1", "response"),
         ("complete", REQUEST_ID),
     ]
 
