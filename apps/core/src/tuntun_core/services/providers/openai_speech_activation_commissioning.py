@@ -775,8 +775,10 @@ class OpenAISpeechActivationCommissioner:
             finally:
                 try:
                     await _close_client(client)
-                except Exception as close_error:
+                except BaseException as close_error:
                     if primary_error is None:
+                        if isinstance(close_error, asyncio.CancelledError):
+                            raise PermissionError(_ERROR) from None
                         raise
                     _add_client_cleanup_note(primary_error, close_error)
             after_policy = await self._policy_guard.require_current()

@@ -473,6 +473,66 @@ async def test_commissioning_provider_failure_with_failing_close_preserves_prima
 
 
 @pytest.mark.asyncio
+async def test_commissioning_provider_failure_with_cancelled_close_preserves_primary() -> None:
+    primary = PrimaryProviderError("stt failed private audio")
+    commissioner, _guard, client, store = _commissioner(
+        client=Client(
+            stt=primary,
+            close_error=asyncio.CancelledError("close cancelled private cleanup"),
+        )
+    )
+
+    with pytest.raises(PermissionError) as caught:
+        await commissioner.commission(_approval())
+
+    assert str(caught.value) == "openai_speech_activation_commissioning_unavailable"
+    assert caught.value.__context__ is primary
+    notes = _exception_notes(primary)
+    assert any("client cleanup failed: CancelledError" in note for note in notes)
+    assert all("private" not in note for note in notes)
+    assert "private" not in str(caught.value)
+    assert client.close_calls == 1
+    assert store.pairs == []
+
+
+@pytest.mark.asyncio
+async def test_commissioning_cancelled_probe_with_cancelled_close_preserves_original() -> None:
+    primary = asyncio.CancelledError("owner cancelled original")
+    commissioner, _guard, client, store = _commissioner(
+        client=Client(
+            stt=primary,
+            close_error=asyncio.CancelledError("close cancelled private cleanup"),
+        )
+    )
+
+    with pytest.raises(asyncio.CancelledError) as caught:
+        await commissioner.commission(_approval())
+
+    assert caught.value is primary
+    assert str(caught.value) == "owner cancelled original"
+    notes = _exception_notes(caught.value)
+    assert any("client cleanup failed: CancelledError" in note for note in notes)
+    assert all("private" not in note for note in notes)
+    assert client.close_calls == 1
+    assert store.pairs == []
+
+
+@pytest.mark.asyncio
+async def test_commissioning_close_only_cancellation_fails_closed_without_private_detail() -> None:
+    commissioner, _guard, client, store = _commissioner(
+        client=Client(close_error=asyncio.CancelledError("close cancelled private cleanup"))
+    )
+
+    with pytest.raises(PermissionError) as caught:
+        await commissioner.commission(_approval())
+
+    assert str(caught.value) == "openai_speech_activation_commissioning_unavailable"
+    assert "private" not in str(caught.value)
+    assert client.close_calls == 1
+    assert store.pairs == []
+
+
+@pytest.mark.asyncio
 async def test_commissioning_close_only_failure_fails_closed_without_evidence_commit() -> None:
     commissioner, _guard, client, store = _commissioner(
         client=Client(close_error=CleanupCloseError("close failed private cleanup"))
