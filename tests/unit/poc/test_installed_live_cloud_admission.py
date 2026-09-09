@@ -1,0 +1,476 @@
+from __future__ import annotations
+
+import asyncio
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from typing import Any
+from uuid import UUID, uuid4
+
+import pytest
+import tuntun_core.bootstrap.installed_live_cloud as installed_live_cloud
+from tuntun_core.bootstrap.installed_live_cloud import (
+    GuestCloudDisclosureCeremony,
+    InstalledGuestLiveAdmissionEvidence,
+    InstalledGuestLiveAdmissionService,
+    InstalledGuestLiveContext,
+)
+from tuntun_core.domain.profile import (
+    GuestConsentPurpose,
+    GuestDisclosureChallenge,
+    GuestSessionConsentReceipt,
+)
+from tuntun_core.services.identity.guest_cloud_consent import (
+    GuestCloudConsentBootstrapResult,
+)
+
+HOUSEHOLD_ID = UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+DEVICE_ID = UUID("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
+CONTEXT_ID = UUID("cccccccc-cccc-4ccc-8ccc-cccccccccccc")
+CEREMONY_TURN_ID = UUID("dddddddd-dddd-4ddd-8ddd-dddddddddddd")
+NOW = datetime(2026, 9, 9, 12, tzinfo=UTC)
+PURPOSES: tuple[GuestConsentPurpose, ...] = (
+    "cloud_stt",
+    "cloud_reasoning",
+    "cloud_tts",
+)
+
+
+class _Resolver:
+    def __init__(self, events: list[str]) -> None:
+        self.events = events
+
+    async def resolve(self) -> InstalledGuestLiveContext:
+        self.events.append("resolve")
+        return InstalledGuestLiveContext(
+            household_id=HOUSEHOLD_ID,
+            device_id=DEVICE_ID,
+            context_session_id=CONTEXT_ID,
+            owner_generation=7,
+        )
+
+
+class _Sessions:
+    def __init__(
+        self,
+        events: list[str],
+        *,
+        finish_result: object = True,
+        cleanup_error: BaseException | None = None,
+    ) -> None:
+        self.events = events
+        self.finish_result = finish_result
+        self.cleanup_error = cleanup_error
+
+    async def open(
+        self,
+        household_id: UUID,
+        turn_id: UUID,
+        *,
+        context_session_id: UUID,
+    ) -> object:
+        assert (household_id, turn_id, context_session_id) == (
+            HOUSEHOLD_ID,
+            CEREMONY_TURN_ID,
+            CONTEXT_ID,
+        )
+        self.events.append("open")
+        return SimpleNamespace(
+            household_id=household_id,
+            turn_id=turn_id,
+            context_session_id=context_session_id,
+            one_turn_context=False,
+        )
+
+    async def finish(self, turn_id: UUID) -> object:
+        assert turn_id == CEREMONY_TURN_ID
+        self.events.append("finish")
+        return self.finish_result
+
+    async def cancel(self, turn_id: UUID, reason: str) -> None:
+        assert turn_id == CEREMONY_TURN_ID
+        assert reason == "installed_guest_cloud_admission_failed"
+        self.events.append("cancel")
+        if self.cleanup_error is not None:
+            raise self.cleanup_error
+
+    async def close_context(self) -> bool:
+        self.events.append("close")
+        if self.cleanup_error is not None:
+            raise self.cleanup_error
+        return True
+
+
+class _SessionFactory:
+    def __init__(self, events: list[str], sessions: _Sessions) -> None:
+        self.events = events
+        self.sessions = sessions
+
+    def __call__(self, context: InstalledGuestLiveContext) -> _Sessions:
+        assert context.household_id == HOUSEHOLD_ID
+        assert context.device_id == DEVICE_ID
+        assert context.context_session_id == CONTEXT_ID
+        self.events.append("session_factory")
+        return self.sessions
+
+
+class _Responder:
+    async def respond_to_challenge(self, challenge: GuestDisclosureChallenge) -> str:
+        del challenge
+        return "haan"
+
+
+class _Collector:
+    def __init__(
+        self,
+        events: list[str],
+        presentations: tuple[tuple[GuestConsentPurpose, UUID], ...],
+        *,
+        failure: BaseException | None = None,
+    ) -> None:
+        self.events = events
+        self.presentations = presentations
+        self.failure = failure
+
+    async def collect(
+        self,
+        *,
+        household_id: UUID,
+        device_id: UUID,
+        context_session_id: UUID,
+        disclosure_version: str,
+    ) -> GuestCloudDisclosureCeremony:
+        assert (household_id, device_id, context_session_id) == (
+            HOUSEHOLD_ID,
+            DEVICE_ID,
+            CONTEXT_ID,
+        )
+        assert disclosure_version == "phase1-disclosure-v1"
+        self.events.append("collect")
+        if self.failure is not None:
+            raise self.failure
+        return GuestCloudDisclosureCeremony(
+            presentations=self.presentations,
+            responder=_Responder(),
+        )
+
+
+class _Consents:
+    def __init__(
+        self,
+        events: list[str],
+        result: GuestCloudConsentBootstrapResult,
+        *,
+        failure: BaseException | None = None,
+    ) -> None:
+        self.events = events
+        self.result = result
+        self.failure = failure
+
+    async def accept_session_cloud(self, *args: object, **kwargs: object) -> object:
+        assert args == (HOUSEHOLD_ID, CONTEXT_ID)
+        assert kwargs["disclosure_version"] == "phase1-disclosure-v1"
+        assert kwargs["now"] == NOW
+        self.events.append("consent")
+        if self.failure is not None:
+            raise self.failure
+        return self.result
+
+
+class _Clock:
+    def now(self) -> datetime:
+        return NOW
+
+
+def _presentations() -> tuple[tuple[GuestConsentPurpose, UUID], ...]:
+    return tuple((purpose, uuid4()) for purpose in PURPOSES)
+
+
+def _consent_result(
+    presentations: tuple[tuple[GuestConsentPurpose, UUID], ...],
+) -> GuestCloudConsentBootstrapResult:
+    challenges: list[GuestDisclosureChallenge] = []
+    receipts: list[GuestSessionConsentReceipt] = []
+    for purpose, presentation_id in presentations:
+        challenge_id = uuid4()
+        challenge = GuestDisclosureChallenge(
+            id=challenge_id,
+            household_id=HOUSEHOLD_ID,
+            session_id=CONTEXT_ID,
+            purpose=purpose,
+            disclosure_version="phase1-disclosure-v1",
+            state="open",
+            issued_at=NOW,
+            expires_at=NOW + timedelta(minutes=2),
+            consumed_at=None,
+            presentation_receipt_id=presentation_id,
+            commitment_key_id="receipt-v1",
+            challenge_hmac=b"c" * 32,
+        )
+        challenges.append(challenge)
+        receipts.append(
+            GuestSessionConsentReceipt(
+                id=uuid4(),
+                household_id=HOUSEHOLD_ID,
+                session_id=CONTEXT_ID,
+                challenge_id=challenge_id,
+                presentation_receipt_id=presentation_id,
+                purpose=purpose,
+                disclosure_version="phase1-disclosure-v1",
+                granted=True,
+                issued_at=NOW,
+                expires_at=NOW + timedelta(minutes=5),
+                revoked_at=None,
+                commitment_key_id="receipt-v1",
+                receipt_hmac=b"r" * 32,
+            )
+        )
+    return GuestCloudConsentBootstrapResult(tuple(challenges), tuple(receipts))
+
+
+def _service(
+    *,
+    events: list[str],
+    sessions: _Sessions,
+    collector_failure: BaseException | None = None,
+    consent_failure: BaseException | None = None,
+    consent_result: GuestCloudConsentBootstrapResult | None = None,
+) -> InstalledGuestLiveAdmissionService:
+    presentations = _presentations()
+    return InstalledGuestLiveAdmissionService(
+        context_resolver=_Resolver(events),
+        session_factory=_SessionFactory(events, sessions),
+        disclosure_collector=_Collector(
+            events,
+            presentations,
+            failure=collector_failure,
+        ),
+        guest_cloud_consents=_Consents(
+            events,
+            consent_result or _consent_result(presentations),
+            failure=consent_failure,
+        ),
+        clock=_Clock(),
+        ceremony_turn_id_factory=lambda: CEREMONY_TURN_ID,
+    )
+
+
+@pytest.mark.asyncio
+async def test_admission_finishes_provider_free_ceremony_before_returning() -> None:
+    events: list[str] = []
+    sessions = _Sessions(events)
+    admission = await _service(events=events, sessions=sessions).admit()
+
+    assert events == ["resolve", "session_factory", "open", "collect", "consent", "finish"]
+    assert admission.sessions is sessions
+    assert type(admission.evidence) is InstalledGuestLiveAdmissionEvidence
+    evidence = admission.evidence
+    assert evidence.household_id == HOUSEHOLD_ID
+    assert evidence.device_id == DEVICE_ID
+    assert evidence.context_session_id == CONTEXT_ID
+    assert evidence.owner_generation == 7
+    assert evidence.disclosure_version == "phase1-disclosure-v1"
+    assert len(evidence.consent_receipt_ids) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_at", ("collector", "consent"))
+async def test_admission_failure_cancels_ceremony_and_is_content_free(
+    failure_at: str,
+) -> None:
+    events: list[str] = []
+    sessions = _Sessions(events)
+    service = _service(
+        events=events,
+        sessions=sessions,
+        collector_failure=(OSError("private-edge-address") if failure_at == "collector" else None),
+        consent_failure=(OSError("private-database-path") if failure_at == "consent" else None),
+    )
+
+    with pytest.raises(PermissionError) as captured:
+        await service.admit()
+
+    assert str(captured.value) == "installed_guest_cloud_admission_unavailable"
+    assert "private" not in repr(captured.value)
+    assert events[-1] == "cancel"
+    assert "finish" not in events
+
+
+@pytest.mark.asyncio
+async def test_admission_preserves_cancellation_while_observing_session_cleanup() -> None:
+    events: list[str] = []
+    sessions = _Sessions(events)
+    service = _service(
+        events=events,
+        sessions=sessions,
+        collector_failure=asyncio.CancelledError(),
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await service.admit()
+
+    assert events[-1] == "cancel"
+
+
+@pytest.mark.asyncio
+async def test_admission_preserves_process_control_exceptions_after_cleanup() -> None:
+    events: list[str] = []
+    sessions = _Sessions(events)
+    service = _service(
+        events=events,
+        sessions=sessions,
+        collector_failure=SystemExit(9),
+    )
+
+    with pytest.raises(SystemExit, match="9"):
+        await service.admit()
+
+    assert events[-1] == "cancel"
+
+
+@pytest.mark.asyncio
+async def test_admission_rejects_incomplete_finish_and_attempts_terminal_cleanup() -> None:
+    events: list[str] = []
+    sessions = _Sessions(events, finish_result=False)
+
+    with pytest.raises(
+        PermissionError,
+        match="^installed_guest_cloud_admission_unavailable$",
+    ):
+        await _service(events=events, sessions=sessions).admit()
+
+    assert events[-2:] == ["finish", "cancel"]
+
+
+@pytest.mark.asyncio
+async def test_admission_cleanup_failure_never_replaces_or_leaks_primary_failure() -> None:
+    events: list[str] = []
+    sessions = _Sessions(
+        events,
+        cleanup_error=OSError("private-cleanup-path"),
+    )
+    service = _service(
+        events=events,
+        sessions=sessions,
+        collector_failure=ValueError("private-input"),
+    )
+
+    with pytest.raises(PermissionError) as captured:
+        await service.admit()
+
+    assert str(captured.value) == "installed_guest_cloud_admission_unavailable"
+    assert "private" not in repr(captured.value)
+    assert events[-1] == "cancel"
+
+
+@pytest.mark.asyncio
+async def test_admission_rejects_revoked_consent_evidence_and_cancels_context() -> None:
+    events: list[str] = []
+    sessions = _Sessions(events)
+    presentations = _presentations()
+    valid = _consent_result(presentations)
+    revoked = valid.receipts[0].model_copy(update={"revoked_at": NOW})
+    result = GuestCloudConsentBootstrapResult(
+        valid.challenges,
+        (revoked, valid.receipts[1], valid.receipts[2]),
+    )
+    service = InstalledGuestLiveAdmissionService(
+        context_resolver=_Resolver(events),
+        session_factory=_SessionFactory(events, sessions),
+        disclosure_collector=_Collector(events, presentations),
+        guest_cloud_consents=_Consents(events, result),
+        clock=_Clock(),
+        ceremony_turn_id_factory=lambda: CEREMONY_TURN_ID,
+    )
+
+    with pytest.raises(
+        PermissionError,
+        match="^installed_guest_cloud_admission_unavailable$",
+    ):
+        await service.admit()
+
+    assert events[-1] == "cancel"
+    assert "finish" not in events
+
+
+@pytest.mark.asyncio
+async def test_admission_timeout_is_content_free_and_cancels_open_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class BlockingCollector(_Collector):
+        async def collect(self, **kwargs: object) -> GuestCloudDisclosureCeremony:
+            del kwargs
+            self.events.append("collect")
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+    events: list[str] = []
+    sessions = _Sessions(events)
+    presentations = _presentations()
+    monkeypatch.setattr(installed_live_cloud, "_ADMISSION_TIMEOUT_SECONDS", 0.01)
+    service = InstalledGuestLiveAdmissionService(
+        context_resolver=_Resolver(events),
+        session_factory=_SessionFactory(events, sessions),
+        disclosure_collector=BlockingCollector(events, presentations),
+        guest_cloud_consents=_Consents(events, _consent_result(presentations)),
+        clock=_Clock(),
+        ceremony_turn_id_factory=lambda: CEREMONY_TURN_ID,
+    )
+
+    with pytest.raises(PermissionError) as captured:
+        await service.admit()
+
+    assert str(captured.value) == "installed_guest_cloud_admission_unavailable"
+    assert events[-1] == "cancel"
+
+
+@pytest.mark.parametrize(
+    "dependency",
+    (
+        "context_resolver",
+        "session_factory",
+        "disclosure_collector",
+        "guest_cloud_consents",
+        "clock",
+        "ceremony_turn_id_factory",
+    ),
+)
+def test_admission_rejects_missing_dependencies(dependency: str) -> None:
+    events: list[str] = []
+    sessions = _Sessions(events)
+    values: dict[str, Any] = {
+        "context_resolver": _Resolver(events),
+        "session_factory": _SessionFactory(events, sessions),
+        "disclosure_collector": _Collector(events, _presentations()),
+        "guest_cloud_consents": _Consents(events, _consent_result(_presentations())),
+        "clock": _Clock(),
+        "ceremony_turn_id_factory": lambda: CEREMONY_TURN_ID,
+    }
+    values[dependency] = object()
+
+    with pytest.raises(TypeError, match="^installed guest cloud admission dependency required$"):
+        InstalledGuestLiveAdmissionService(**values)
+
+
+def test_admission_rejects_async_id_and_session_factories() -> None:
+    class AsyncFactory:
+        async def __call__(self, *_args: object) -> object:
+            return object()
+
+    events: list[str] = []
+    sessions = _Sessions(events)
+    values: dict[str, Any] = {
+        "context_resolver": _Resolver(events),
+        "session_factory": _SessionFactory(events, sessions),
+        "disclosure_collector": _Collector(events, _presentations()),
+        "guest_cloud_consents": _Consents(events, _consent_result(_presentations())),
+        "clock": _Clock(),
+        "ceremony_turn_id_factory": lambda: CEREMONY_TURN_ID,
+    }
+    for dependency in ("session_factory", "ceremony_turn_id_factory"):
+        rejected = dict(values)
+        rejected[dependency] = AsyncFactory()
+        with pytest.raises(
+            TypeError,
+            match="^installed guest cloud admission dependency required$",
+        ):
+            InstalledGuestLiveAdmissionService(**rejected)

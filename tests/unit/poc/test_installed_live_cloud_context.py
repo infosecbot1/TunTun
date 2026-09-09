@@ -93,9 +93,7 @@ class _Factory(AbstractAsyncContextManager[_UnitOfWork]):
 
 def _resolver(
     *,
-    owners: tuple[tuple[object, ...], ...] = (
-        (str(HOUSEHOLD_ID), str(OWNER_ID), 7),
-    ),
+    owners: tuple[tuple[object, ...], ...] = ((str(HOUSEHOLD_ID), str(OWNER_ID), 7),),
     devices: tuple[tuple[object, ...], ...] = ((str(DEVICE_ID),),),
     context_id: object = CONTEXT_ID,
 ) -> tuple[InstalledGuestLiveContextResolver, _Factory, _Transaction]:
@@ -283,3 +281,17 @@ def test_resolver_rejects_non_callable_dependencies() -> None:
         InstalledGuestLiveContextResolver(object())
     with pytest.raises(TypeError, match="^installed live cloud context ID factory required$"):
         InstalledGuestLiveContextResolver(lambda: object(), context_id_factory=object())
+
+
+def test_resolver_rejects_async_factories_before_they_can_leak_coroutines() -> None:
+    class AsyncFactory:
+        async def __call__(self) -> object:
+            return object()
+
+    with pytest.raises(TypeError, match="^installed live cloud UOW factory required$"):
+        InstalledGuestLiveContextResolver(AsyncFactory())
+    with pytest.raises(TypeError, match="^installed live cloud context ID factory required$"):
+        InstalledGuestLiveContextResolver(
+            lambda: object(),
+            context_id_factory=AsyncFactory(),
+        )
