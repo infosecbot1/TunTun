@@ -760,6 +760,45 @@ def test_production_controlled_search_owns_openai_runtime_identity_and_client() 
     assert "openai_client" not in parameters
 
 
+def test_production_live_voice_client_uses_container_owned_runtime_identity(
+    async_uow_factory,
+    route_clock,
+    catalog,
+    budget_evidence,
+    tmp_path,
+    monkeypatch,
+) -> None:
+    from tuntun_core.bootstrap import container as container_module
+
+    production = _build_test_production_container(
+        async_uow_factory=async_uow_factory,
+        route_clock=route_clock,
+        catalog=catalog,
+        budget_evidence=budget_evidence,
+        tmp_path=tmp_path,
+    )
+    expected_client = object()
+    calls: list[tuple[object, object]] = []
+
+    def build_client(secrets: object, runtime_identities: object) -> object:
+        calls.append((secrets, runtime_identities))
+        return expected_client
+
+    monkeypatch.setattr(
+        container_module,
+        "build_openai_client_from_runtime_identity",
+        build_client,
+    )
+
+    assert production.build_openai_live_voice_client() is expected_client
+    assert calls == [
+        (
+            production._provider_secret_provider,
+            production._runtime_provider_identities,
+        )
+    ]
+
+
 def test_enabled_runtime_requires_identity_before_openai_api_secret_read(
     route_uow_factory,
     route_clock,

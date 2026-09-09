@@ -2356,6 +2356,22 @@ class ProductionContainer:
             lease.release_after_shutdown()
             raise
 
+    def build_openai_live_voice_client(self) -> object:
+        """Build one turn-owned OpenAI client from production-held authorities."""
+
+        runtime_provider_identities = self._runtime_provider_identities
+        provider_secret_provider = self._provider_secret_provider
+        if (
+            provider_secret_provider is None
+            or type(runtime_provider_identities)
+            is not _FixedPathKeychainRuntimeProviderIdentityReader
+        ):
+            raise RuntimeError("live_voice_provider_runtime_required")
+        return build_openai_client_from_runtime_identity(
+            provider_secret_provider,
+            runtime_provider_identities,
+        )
+
     def compose_controlled_search(
         self,
         *,
