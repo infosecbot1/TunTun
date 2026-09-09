@@ -4,10 +4,12 @@ from datetime import UTC, datetime
 from typing import Any, cast
 
 import pytest
+import tuntun_core.bootstrap.installed_live_cloud_production as installed_production
 from tuntun_contracts.poc.framing import MAX_DIRECTION_BYTES, PttSessionOutcome
 from tuntun_core.bootstrap.live_cloud_poc import (
     LiveCloudPocDependencies,
     LiveCloudPocInstalledEvidence,
+    installed_live_cloud_evidence_probe,
     live_cloud_talk_gate_available,
     production_live_cloud_dependencies,
     run_live_cloud_reachy_managed,
@@ -189,10 +191,51 @@ async def test_reachy_operation_uses_same_managed_lifecycle() -> None:
     assert events[-2:] == ["close_context", "stop"]
 
 
-def test_default_production_hooks_fail_closed_without_installed_evidence() -> None:
+def test_default_production_hooks_fail_closed_without_installed_evidence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unavailable() -> Any:
+        raise PermissionError("installed state unavailable")
+
+    monkeypatch.setattr(
+        installed_production,
+        "probe_installed_live_cloud_evidence",
+        unavailable,
+    )
+    monkeypatch.setattr(
+        installed_production,
+        "build_production_live_cloud_dependencies",
+        unavailable,
+    )
+
     assert live_cloud_talk_gate_available() is False
     with pytest.raises(RuntimeError, match="live-cloud-installed-composer-unavailable"):
         production_live_cloud_dependencies()
+
+
+def test_default_production_hooks_delegate_to_installed_composition(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    evidence = LiveCloudPocInstalledEvidence(
+        authority_id="installed:poc-live-cloud",
+        generation=3,
+        observed_at=datetime.now(UTC),
+    )
+    dependencies = _dependencies([])
+    monkeypatch.setattr(
+        installed_production,
+        "probe_installed_live_cloud_evidence",
+        lambda: evidence,
+    )
+    monkeypatch.setattr(
+        installed_production,
+        "build_production_live_cloud_dependencies",
+        lambda: dependencies,
+    )
+
+    assert installed_live_cloud_evidence_probe() is evidence
+    assert live_cloud_talk_gate_available() is True
+    assert production_live_cloud_dependencies() is dependencies
 
 
 def test_live_gate_requires_concrete_current_installed_evidence() -> None:

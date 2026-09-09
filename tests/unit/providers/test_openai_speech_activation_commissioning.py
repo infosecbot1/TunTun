@@ -16,6 +16,7 @@ from tuntun_core.services.providers.openai_speech_activation_commissioning impor
     OpenAISpeechActivationCommissioner,
     OpenAISpeechActivationGovernanceReceipt,
     OpenAISpeechActivationPolicySnapshot,
+    openai_speech_activation_snapshot_uuid,
 )
 from tuntun_core.services.providers.tts_activation import (
     parse_cloud_stt_activation_evidence,
@@ -149,6 +150,28 @@ def _approval(**overrides: object) -> OpenAISpeechActivationApproval:
     }
     values.update(overrides)
     return OpenAISpeechActivationApproval(**cast(Any, values))
+
+
+def test_snapshot_uuid_is_label_and_policy_bound() -> None:
+    policy = _snapshot()
+
+    review = openai_speech_activation_snapshot_uuid("review", policy)
+
+    assert type(review) is UUID
+    assert review.version == 5
+    assert review.variant == "specified in RFC 4122"
+    assert review == openai_speech_activation_snapshot_uuid("review", policy)
+    assert review != openai_speech_activation_snapshot_uuid("stt-provenance", policy)
+    assert review != openai_speech_activation_snapshot_uuid(
+        "review",
+        _snapshot(review_version=policy.review_version + 1),
+    )
+
+
+@pytest.mark.parametrize("label", ("", "other", object()))
+def test_snapshot_uuid_rejects_unknown_labels(label: object) -> None:
+    with pytest.raises(PermissionError, match="openai_speech_activation_commissioning_unavailable"):
+        openai_speech_activation_snapshot_uuid(cast(Any, label), _snapshot())
 
 
 def _capture(

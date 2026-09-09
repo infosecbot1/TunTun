@@ -1185,9 +1185,15 @@ def _usage_key(provider_usage_receipt_id: UUID) -> str:
     return f"provider.openai.speech_activation.usage.{provider_usage_receipt_id}"
 
 
-def _snapshot_uuid(label: str, policy: OpenAISpeechActivationPolicySnapshot) -> UUID:
-    if type(label) is not str or not label:
+def openai_speech_activation_snapshot_uuid(
+    label: Literal["review", "stt-provenance", "tts-provenance"],
+    policy: OpenAISpeechActivationPolicySnapshot,
+) -> UUID:
+    """Derive the commissioning identifier bound to one exact policy snapshot."""
+
+    if label not in {"review", "stt-provenance", "tts-provenance"}:
         raise PermissionError(_ERROR)
+    policy = _require_policy_snapshot(policy)
     body = canonical_mapping_bytes(
         {
             "endpoint": policy.endpoint,
@@ -1202,6 +1208,13 @@ def _snapshot_uuid(label: str, policy: OpenAISpeechActivationPolicySnapshot) -> 
     digest[6] = (digest[6] & 0x0F) | 0x50
     digest[8] = (digest[8] & 0x3F) | 0x80
     return UUID(bytes=bytes(digest))
+
+
+def _snapshot_uuid(
+    label: Literal["review", "stt-provenance", "tts-provenance"],
+    policy: OpenAISpeechActivationPolicySnapshot,
+) -> UUID:
+    return openai_speech_activation_snapshot_uuid(label, policy)
 
 
 def _utc_storage(value: datetime) -> str:
@@ -1220,6 +1233,7 @@ __all__ = [
     "OpenAISpeechActivationPolicySnapshot",
     "SqlOpenAISpeechActivationPolicyGuard",
     "SqlOpenAISpeechActivationCommissioningGateway",
+    "openai_speech_activation_snapshot_uuid",
     "require_openai_activation_stt_response",
     "require_openai_activation_tts_pcm",
 ]

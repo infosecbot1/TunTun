@@ -94,7 +94,16 @@ RunLiveCloudTurn = Callable[[ReachyLiveVoiceTurnFactory], Awaitable[PttSessionOu
 
 
 def installed_live_cloud_evidence_probe() -> LiveCloudPocInstalledEvidence:
-    raise LiveCloudPocCompositionUnavailable("live-cloud-installed-evidence-unavailable")
+    try:
+        from tuntun_core.bootstrap.installed_live_cloud_production import (
+            probe_installed_live_cloud_evidence,
+        )
+
+        return probe_installed_live_cloud_evidence()
+    except (OSError, PermissionError, RuntimeError, TypeError, ValueError):
+        raise LiveCloudPocCompositionUnavailable(
+            "live-cloud-installed-evidence-unavailable"
+        ) from None
 
 
 def live_cloud_talk_gate_available(
@@ -112,7 +121,16 @@ def live_cloud_talk_gate_available(
 
 
 def production_live_cloud_dependencies() -> LiveCloudPocDependencies:
-    raise LiveCloudPocCompositionUnavailable("live-cloud-installed-composer-unavailable")
+    try:
+        from tuntun_core.bootstrap.installed_live_cloud_production import (
+            build_production_live_cloud_dependencies,
+        )
+
+        return build_production_live_cloud_dependencies()
+    except (OSError, PermissionError, RuntimeError, TypeError, ValueError):
+        raise LiveCloudPocCompositionUnavailable(
+            "live-cloud-installed-composer-unavailable"
+        ) from None
 
 
 async def run_live_cloud_simulated_managed(
