@@ -155,9 +155,7 @@ class _InstalledAccess:
             if primary is None:
                 primary = cleanup_error
             else:
-                primary.add_note(
-                    "additional installed live cloud engine cleanup failure"
-                )
+                primary.add_note("additional installed live cloud engine cleanup failure")
         if primary is not None:
             raise primary
 
@@ -371,12 +369,8 @@ def _current_openai_speech_activation(
         issued_at = _required_matching_time(stt.issued_at, tts.issued_at)
         expires_at = _required_matching_time(stt.expires_at, tts.expires_at)
         review_id = openai_speech_activation_snapshot_uuid("review", policy)
-        expected_stt_provenance = openai_speech_activation_snapshot_uuid(
-            "stt-provenance", policy
-        )
-        expected_tts_provenance = openai_speech_activation_snapshot_uuid(
-            "tts-provenance", policy
-        )
+        expected_stt_provenance = openai_speech_activation_snapshot_uuid("stt-provenance", policy)
+        expected_tts_provenance = openai_speech_activation_snapshot_uuid("tts-provenance", policy)
         stt_receipt_id = _required_uuid(stt.receipt_id)
         tts_receipt_id = _required_uuid(tts.receipt_id)
         if (
@@ -613,9 +607,7 @@ class _InstalledProviderFreeRuntime:
                 reachy=self._ptt_safety_authority,
                 sqlcipher_uow_factory=self._access.uow_factory,
                 timer_prompt_player=prompt_player,
-                task1_identity_key_provider=_FixedTask1IdentityKeyProvider(
-                    self._access.task1_keys
-                ),
+                task1_identity_key_provider=_FixedTask1IdentityKeyProvider(self._access.task1_keys),
                 clock=self._access.clock,
                 price_catalog=self._bundle.price_catalog,
                 budget_evidence=BudgetEvidenceService(

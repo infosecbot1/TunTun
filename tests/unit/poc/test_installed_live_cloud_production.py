@@ -70,9 +70,7 @@ def _speech_pair(
     expires_at = NOW + timedelta(minutes=5)
     stt = CloudRequestBoundSttEvidence(
         review_receipt_id=review_id,
-        provenance_receipt_id=openai_speech_activation_snapshot_uuid(
-            "stt-provenance", policy
-        ),
+        provenance_receipt_id=openai_speech_activation_snapshot_uuid("stt-provenance", policy),
         measured_at=NOW,
         provider="openai",
         model="gpt-transcribe",
@@ -116,9 +114,7 @@ def _speech_pair(
     )
     tts = CloudRequestBoundTtsEvidence(
         review_receipt_id=review_id,
-        provenance_receipt_id=openai_speech_activation_snapshot_uuid(
-            "tts-provenance", policy
-        ),
+        provenance_receipt_id=openai_speech_activation_snapshot_uuid("tts-provenance", policy),
         measured_at=NOW,
         provider="openai",
         model="tts-1",
@@ -416,6 +412,4 @@ async def test_installed_access_close_preserves_cancellation_when_dispose_fails(
     with pytest.raises(asyncio.CancelledError) as captured:
         await access.close()
 
-    assert captured.value.__notes__ == [
-        "additional installed live cloud engine cleanup failure"
-    ]
+    assert captured.value.__notes__ == ["additional installed live cloud engine cleanup failure"]
