@@ -85,6 +85,27 @@ class SqlCloudActivationEvidenceStore:
         except Exception:
             raise PermissionError(_ERROR) from None
 
+    async def upsert_openai_speech_pair(self, stt_evidence: object, tts_evidence: object) -> None:
+        try:
+            async with self._uow_factory() as uow:
+                now = _trusted_now(self._clock)
+                stt = self._verified_canonical_bytes("stt", stt_evidence, now=now)
+                tts = self._verified_canonical_bytes("tts", tts_evidence, now=now)
+                updated_at = utc_storage(now)
+                changed = await uow.run_sync(
+                    lambda tx: _upsert_openai_speech_pair(
+                        tx,
+                        stt_value=stt.decode("utf-8", errors="strict"),
+                        tts_value=tts.decode("utf-8", errors="strict"),
+                        updated_at=updated_at,
+                    )
+                )
+                if changed is not True:
+                    raise PermissionError(_ERROR)
+                await uow.commit()
+        except Exception:
+            raise PermissionError(_ERROR) from None
+
     def _verified_canonical_bytes(
         self,
         kind: Literal["stt", "tts"],
@@ -169,6 +190,29 @@ def _upsert_current(
         (key, value, updated_at),
     )
     return result.rowcount == 1
+
+
+def _upsert_openai_speech_pair(
+    transaction: UnitOfWorkProtocol,
+    *,
+    stt_value: str,
+    tts_value: str,
+    updated_at: str,
+) -> bool:
+    return (
+        _upsert_current(
+            transaction,
+            key=_STT_KEY,
+            value=stt_value,
+            updated_at=updated_at,
+        )
+        and _upsert_current(
+            transaction,
+            key=_TTS_KEY,
+            value=tts_value,
+            updated_at=updated_at,
+        )
+    )
 
 
 def _trusted_now(clock: _Clock) -> datetime:

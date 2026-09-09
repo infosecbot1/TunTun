@@ -1,0 +1,304 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+from datetime import UTC, datetime, timedelta
+from typing import Any, cast
+from uuid import UUID
+
+import pytest
+from tuntun_core.services.providers.openai_speech_activation_commissioning import (
+    OpenAIProviderProbeCapture,
+    OpenAISpeechActivationApproval,
+    OpenAISpeechActivationCommissioner,
+    OpenAISpeechActivationPolicySnapshot,
+)
+from tuntun_core.services.providers.tts_activation import (
+    parse_cloud_stt_activation_evidence,
+    parse_cloud_tts_activation_evidence,
+)
+
+NOW = datetime(2026, 9, 9, 9, 0, tzinfo=UTC)
+ROOT = bytes(range(32))
+KEY_ID = "cloud-activation-hmac-v1"
+PRIVATE_AUDIO = b"private child speech pcm"
+PRIVATE_TEXT = "private child says hello"
+
+
+class FixedClock:
+    def __init__(self, now: datetime = NOW) -> None:
+        self._now = now
+
+    def now(self) -> datetime:
+        return self._now
+
+
+class Guard:
+    def __init__(self, *values: object) -> None:
+        self.values = list(values)
+        self.calls = 0
+
+    async def require_current(self) -> OpenAISpeechActivationPolicySnapshot:
+        self.calls += 1
+        value = self.values.pop(0)
+        if isinstance(value, BaseException):
+            raise value
+        return cast(OpenAISpeechActivationPolicySnapshot, value)
+
+
+class Client:
+    def __init__(
+        self,
+        *,
+        stt: OpenAIProviderProbeCapture | BaseException | None = None,
+        tts: OpenAIProviderProbeCapture | BaseException | None = None,
+    ) -> None:
+        self.stt = stt or _capture("req_stt_live_probe", PRIVATE_AUDIO, b'{"text":"ok"}')
+        self.tts = tts or _capture("req_tts_live_probe", PRIVATE_TEXT.encode(), b"\x01\x00")
+        self.stt_calls = 0
+        self.tts_calls = 0
+        self.calls: list[str] = []
+        self.close_calls = 0
+
+    async def collect_stt_activation_evidence(self) -> OpenAIProviderProbeCapture:
+        self.stt_calls += 1
+        self.calls.append("stt")
+        if isinstance(self.stt, BaseException):
+            raise self.stt
+        return self.stt
+
+    async def collect_tts_activation_evidence(self) -> OpenAIProviderProbeCapture:
+        self.tts_calls += 1
+        self.calls.append("tts")
+        if isinstance(self.tts, BaseException):
+            raise self.tts
+        return self.tts
+
+    async def aclose(self) -> None:
+        self.close_calls += 1
+
+
+class Store:
+    def __init__(self, error: BaseException | None = None) -> None:
+        self.error = error
+        self.pairs: list[tuple[bytes, bytes]] = []
+
+    async def upsert_openai_speech_pair(self, stt_evidence: bytes, tts_evidence: bytes) -> None:
+        if self.error is not None:
+            raise self.error
+        self.pairs.append((stt_evidence, tts_evidence))
+
+
+def _snapshot(**overrides: object) -> OpenAISpeechActivationPolicySnapshot:
+    values: dict[str, object] = {
+        "provider": "openai",
+        "endpoint": "https://api.openai.com/v1",
+        "region": "global",
+        "review_version": 7,
+        "project_id_commitment_sha256": "a" * 64,
+        "stt_model": "gpt-transcribe",
+        "tts_model": "tts-1",
+    }
+    values.update(overrides)
+    return OpenAISpeechActivationPolicySnapshot(**cast(Any, values))
+
+
+def _approval(**overrides: object) -> OpenAISpeechActivationApproval:
+    values: dict[str, object] = {
+        "owner_explicit_activation_commissioning": True,
+        "allow_paid_openai_stt_probe": True,
+        "allow_paid_openai_tts_probe": True,
+        "commit_current_sql_evidence": True,
+    }
+    values.update(overrides)
+    return OpenAISpeechActivationApproval(**cast(Any, values))
+
+
+def _capture(
+    provider_request_id: str,
+    request_body: bytes,
+    response_body: bytes,
+) -> OpenAIProviderProbeCapture:
+    return OpenAIProviderProbeCapture(
+        provider_request_id=provider_request_id,
+        request_body=request_body,
+        response_body=response_body,
+    )
+
+
+def _commissioner(
+    *,
+    guard: Guard | None = None,
+    client: Client | None = None,
+    store: Store | None = None,
+) -> tuple[OpenAISpeechActivationCommissioner, Guard, Client, Store]:
+    selected_guard = guard or Guard(_snapshot(), _snapshot())
+    selected_client = client or Client()
+    selected_store = store or Store()
+    commissioner = OpenAISpeechActivationCommissioner(
+        policy_guard=selected_guard,
+        client_factory=lambda: selected_client,
+        evidence_store=selected_store,
+        clock=FixedClock(),
+        commitment_root=ROOT,
+        key_id=KEY_ID,
+        receipt_id_factory=_receipt_ids(),
+    )
+    return commissioner, selected_guard, selected_client, selected_store
+
+
+def _receipt_ids():
+    value = 10
+
+    def next_id() -> UUID:
+        nonlocal value
+        value += 1
+        return UUID(int=value)
+
+    return next_id
+
+
+@pytest.mark.asyncio
+async def test_commissioning_requires_exact_owner_paid_write_approval_before_any_effect() -> None:
+    commissioner, guard, client, store = _commissioner()
+
+    with pytest.raises(PermissionError, match="openai_speech_activation_owner_approval_required"):
+        await commissioner.commission(
+            cast(
+                Any,
+                _approval(allow_paid_openai_tts_probe=False),
+            )
+        )
+
+    assert guard.calls == 0
+    assert client.stt_calls == 0
+    assert client.tts_calls == 0
+    assert store.pairs == []
+
+
+@pytest.mark.asyncio
+async def test_commissioning_requires_current_review_and_identity_before_client_factory() -> None:
+    factories = 0
+    guard = Guard(PermissionError(f"stale policy {PRIVATE_TEXT}"))
+    store = Store()
+    client = Client()
+    commissioner = OpenAISpeechActivationCommissioner(
+        policy_guard=guard,
+        client_factory=lambda: _record_factory(client),
+        evidence_store=store,
+        clock=FixedClock(),
+        commitment_root=ROOT,
+        key_id=KEY_ID,
+        receipt_id_factory=_receipt_ids(),
+    )
+
+    def _record_factory(selected: Client) -> Client:
+        nonlocal factories
+        factories += 1
+        return selected
+
+    with pytest.raises(PermissionError) as caught:
+        await commissioner.commission(_approval())
+
+    assert str(caught.value) == "openai_speech_activation_commissioning_unavailable"
+    assert PRIVATE_TEXT not in str(caught.value)
+    assert factories == 0
+    assert client.stt_calls == 0
+    assert store.pairs == []
+
+
+@pytest.mark.asyncio
+async def test_commissioning_rejects_policy_drift_after_provider_calls() -> None:
+    guard = Guard(_snapshot(), _snapshot(review_version=8))
+    commissioner, _guard, client, store = _commissioner(guard=guard)
+
+    with pytest.raises(PermissionError, match="openai_speech_activation_commissioning_unavailable"):
+        await commissioner.commission(_approval())
+
+    assert client.stt_calls == 1
+    assert client.tts_calls == 1
+    assert client.close_calls == 1
+    assert store.pairs == []
+
+
+@pytest.mark.asyncio
+async def test_commissioning_partial_stt_or_tts_failure_never_writes_evidence() -> None:
+    for client in (
+        Client(stt=RuntimeError(f"stt failed {PRIVATE_AUDIO!r}")),
+        Client(tts=RuntimeError(f"tts failed {PRIVATE_TEXT}")),
+    ):
+        commissioner, _guard, selected_client, store = _commissioner(client=client)
+
+        with pytest.raises(
+            PermissionError,
+            match="openai_speech_activation_commissioning_unavailable",
+        ) as caught:
+            await commissioner.commission(_approval())
+
+        assert PRIVATE_TEXT not in str(caught.value)
+        assert PRIVATE_AUDIO.decode("ascii") not in str(caught.value)
+        assert selected_client.close_calls == 1
+        assert store.pairs == []
+
+
+@pytest.mark.asyncio
+async def test_commissioning_cancellation_is_not_collapsed_to_closed_error() -> None:
+    commissioner, _guard, client, store = _commissioner(
+        client=Client(stt=asyncio.CancelledError("owner cancelled"))
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await commissioner.commission(_approval())
+
+    assert client.close_calls == 1
+    assert store.pairs == []
+
+
+@pytest.mark.asyncio
+async def test_commissioning_signs_current_stt_and_tts_evidence_without_payload_leak() -> None:
+    commissioner, guard, client, store = _commissioner()
+
+    result = await commissioner.commission(_approval())
+
+    assert guard.calls == 2
+    assert client.stt_calls == 1
+    assert client.tts_calls == 1
+    assert client.calls == ["tts", "stt"]
+    assert client.close_calls == 1
+    assert len(store.pairs) == 1
+    stt = parse_cloud_stt_activation_evidence(store.pairs[0][0])
+    tts = parse_cloud_tts_activation_evidence(store.pairs[0][1])
+    assert stt.provider_request_id == "req_stt_live_probe"
+    assert tts.provider_request_id == "req_tts_live_probe"
+    assert stt.schema_version == "tuntun.cloud-stt-activation-evidence.v1"
+    assert tts.schema_version == "tuntun.cloud-tts-activation-evidence.v1"
+    assert stt.issued_at == NOW
+    assert tts.issued_at == NOW
+    assert stt.expires_at == NOW + timedelta(hours=24)
+    assert tts.expires_at == NOW + timedelta(hours=24)
+    assert stt.request_capture_sha256_b64 == _sha(PRIVATE_AUDIO)
+    assert tts.request_capture_sha256_b64 == _sha(PRIVATE_TEXT.encode())
+    public = result.to_public_dict()
+    assert public["status"] == "commissioned"
+    assert public["stt_provider_request_id"] == "req_stt_live_probe"
+    assert public["tts_provider_request_id"] == "req_tts_live_probe"
+    assert PRIVATE_TEXT not in repr(result)
+    assert PRIVATE_TEXT not in str(public)
+    assert PRIVATE_AUDIO.decode("ascii") not in str(public)
+
+
+def test_provider_probe_capture_repr_redacts_request_and_response_bodies() -> None:
+    capture = _capture("req_redaction", PRIVATE_TEXT.encode(), PRIVATE_AUDIO)
+
+    rendered = repr(capture)
+
+    assert "req_redaction" in rendered
+    assert PRIVATE_TEXT not in rendered
+    assert PRIVATE_AUDIO.decode("ascii") not in rendered
+    assert "request_body" not in rendered
+    assert "response_body" not in rendered
+
+
+def _sha(value: bytes) -> str:
+    return base64.b64encode(hashlib.sha256(value).digest()).decode("ascii")

@@ -784,3 +784,69 @@ async def test_sql_cloud_activation_store_interoperates_with_production_probes(
         now=NOW,
         max_age_seconds=86_400,
     ).receipt_id == stt.receipt_id
+
+
+@pytest.mark.asyncio
+async def test_sql_cloud_activation_store_upserts_openai_speech_pair_atomically(
+    migrated_sqlcipher_engine: EngineFixture,
+) -> None:
+    store = _store(migrated_sqlcipher_engine.engine)
+    stt = _stt_raw()
+    tts = _tts_raw()
+
+    await store.upsert_openai_speech_pair(stt, tts)
+
+    assert _row(migrated_sqlcipher_engine.engine, STT_KEY) == (
+        stt.decode("utf-8"),
+        1,
+        utc_storage(NOW),
+    )
+    assert _row(migrated_sqlcipher_engine.engine, TTS_KEY) == (
+        tts.decode("utf-8"),
+        1,
+        utc_storage(NOW),
+    )
+
+
+@pytest.mark.asyncio
+async def test_sql_cloud_activation_store_pair_failure_rolls_back_both_keys(
+    migrated_sqlcipher_engine: EngineFixture,
+) -> None:
+    store = _store(migrated_sqlcipher_engine.engine)
+    original_stt = _stt_raw()
+    original_tts = _tts_raw()
+    replacement_stt = _stt_raw(
+        _cloud_stt_evidence(
+            provider_request_id="req_stt_activation_probe_second",
+            response_capture_sha256_b64=_sha(9),
+        )
+    )
+    replacement_tts = _tts_raw(
+        _cloud_tts_evidence(
+            provider_request_id="req_tts_activation_probe_second",
+            pcm_capture_sha256_b64=_sha(8),
+        )
+    )
+    await store.upsert_openai_speech_pair(original_stt, original_tts)
+    with migrated_sqlcipher_engine.engine.begin() as connection:
+        connection.exec_driver_sql(
+            "CREATE TRIGGER fail_cloud_activation_tts_update "
+            "BEFORE UPDATE ON runtime_settings WHEN NEW.key = "
+            "'provider.openai.cloud_tts.activation.current' "
+            "BEGIN SELECT RAISE(ABORT, 'private tts sql failure'); END"
+        )
+
+    await _assert_fails_closed(
+        lambda: store.upsert_openai_speech_pair(replacement_stt, replacement_tts)
+    )
+
+    assert _row(migrated_sqlcipher_engine.engine, STT_KEY) == (
+        original_stt.decode("utf-8"),
+        1,
+        utc_storage(NOW),
+    )
+    assert _row(migrated_sqlcipher_engine.engine, TTS_KEY) == (
+        original_tts.decode("utf-8"),
+        1,
+        utc_storage(NOW),
+    )
