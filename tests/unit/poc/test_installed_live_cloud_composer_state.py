@@ -259,7 +259,7 @@ async def test_cancelled_admission_is_preserved_and_terminalizes_composer() -> N
 
 
 @pytest.mark.asyncio
-async def test_concurrent_admission_attempts_fail_closed_without_issuing_evidence() -> None:
+async def test_concurrent_admission_replay_is_rejected_without_orphaning_evidence() -> None:
     events: list[str] = []
     runtime = _Runtime()
     entered = asyncio.Event()
@@ -283,7 +283,10 @@ async def test_concurrent_admission_attempts_fail_closed_without_issuing_evidenc
         admission: LiveCloudAdmission,
         authority: ReachyLivePttSafetyAuthority,
     ) -> _Factory:
-        raise AssertionError((candidate, admission, authority))
+        assert candidate is runtime
+        assert type(admission) is LiveCloudAdmission
+        assert type(authority) is ReachyLivePttSafetyAuthority
+        return _Factory()
 
     composer = InstalledLiveCloudComposer(
         resources=_Resources(events),
@@ -304,9 +307,66 @@ async def test_concurrent_admission_attempts_fail_closed_without_issuing_evidenc
     with pytest.raises(PermissionError, match="installed_live_cloud_composer_unavailable"):
         await dependencies.admit_before_provider(runtime)
     release.set()
-    with pytest.raises(PermissionError, match="installed_live_cloud_composer_unavailable"):
-        await first
+    admission = await first
     assert issued == 1
+    composition = await dependencies.compose_after_admission(runtime, admission)
+    assert type(composition) is ManagedLiveCloudComposition
+
+
+def test_awaitable_resource_check_cannot_bypass_currentness() -> None:
+    events: list[str] = []
+
+    class SneakyResourceCheck:
+        def __call__(self, now: datetime) -> Any:
+            async def bypass() -> None:
+                events.append(f"resource:{now.isoformat()}")
+
+            return bypass()
+
+    class SneakyResources:
+        require_current = SneakyResourceCheck()
+
+    composer, _runtime, _admission = _composer(
+        events,
+        resources=SneakyResources(),  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(PermissionError, match="installed_live_cloud_composer_unavailable"):
+        composer.dependencies().build_provider_free_container()
+
+    assert events == []
+
+
+def test_async_callable_resource_check_is_rejected_at_composition() -> None:
+    events: list[str] = []
+
+    class AsyncResourceCheck:
+        async def __call__(self, now: datetime) -> None:
+            events.append(f"resource:{now.isoformat()}")
+
+    class AsyncResources:
+        require_current = AsyncResourceCheck()
+
+    async def admit(_runtime: object) -> LiveCloudAdmission:
+        return LiveCloudAdmission(evidence=object(), sessions=_Sessions())
+
+    async def compose(
+        _runtime: object,
+        _admission: LiveCloudAdmission,
+        _authority: ReachyLivePttSafetyAuthority,
+    ) -> _Factory:
+        return _Factory()
+
+    with pytest.raises(TypeError, match="installed live cloud composer dependency required"):
+        InstalledLiveCloudComposer(
+            resources=AsyncResources(),
+            clock=_Clock(),
+            build_provider_free=lambda _authority: _Runtime(),
+            admit_before_provider=admit,
+            compose_after_admission=compose,
+        )
+
+    assert events == []
 
 
 @pytest.mark.asyncio

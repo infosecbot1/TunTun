@@ -23,10 +23,11 @@ from tuntun_core.bootstrap.managed_live_cloud import (
 )
 
 _UNAVAILABLE = "installed_live_cloud_composer_unavailable"
+_ACTIVE_PHASES = frozenset(("building", "admitting", "composing"))
 
 
 class _CurrentResources(Protocol):
-    def require_current(self, now: datetime) -> None: ...
+    def require_current(self, now: datetime) -> object: ...
 
 
 class _Clock(Protocol):
@@ -188,12 +189,13 @@ class InstalledLiveCloudComposer:
         now = self._clock.now()
         if type(now) is not datetime or now.tzinfo is None or now.utcoffset() is None:
             raise PermissionError(_UNAVAILABLE)
-        self._resources.require_current(now)
+        result = self._resources.require_current(now)
+        _require_sync_none(result)
 
     def _begin(self, expected: str, active: str) -> None:
         with self._lock:
             if self._phase != expected:
-                self._phase = "terminal"
+                self._terminalize_mismatch_unless_in_flight()
                 raise PermissionError(_UNAVAILABLE)
             self._phase = active
 
@@ -206,7 +208,7 @@ class InstalledLiveCloudComposer:
     ) -> None:
         with self._lock:
             if self._phase != expected or runtime is not self._runtime:
-                self._phase = "terminal"
+                self._terminalize_mismatch_unless_in_flight()
                 raise PermissionError(_UNAVAILABLE)
             self._phase = active
 
@@ -224,9 +226,16 @@ class InstalledLiveCloudComposer:
                 or runtime is not self._runtime
                 or admission is not self._admission
             ):
-                self._phase = "terminal"
+                self._terminalize_mismatch_unless_in_flight()
                 raise PermissionError(_UNAVAILABLE)
             self._phase = active
+
+    def _terminalize_mismatch_unless_in_flight(self) -> None:
+        # An overlapping caller has not acquired transition authority.  Reject it
+        # without invalidating the legitimate in-flight delegate, which may already
+        # own a runtime or durable admission that only its managed caller can clean.
+        if self._phase not in _ACTIVE_PHASES:
+            self._phase = "terminal"
 
     def _terminalize(self) -> None:
         with self._lock:
@@ -256,7 +265,7 @@ def _require_runtime(candidate: object) -> None:
 
 def _has_sync_method(candidate: object, name: str) -> bool:
     method = getattr(candidate, name, None)
-    return callable(method) and not inspect.iscoroutinefunction(method)
+    return callable(method) and not _is_async_callable(method)
 
 
 def _is_async_callable(candidate: object) -> bool:
@@ -272,6 +281,16 @@ def _raise_transition_failure(error: BaseException) -> None:
     if not isinstance(error, Exception):
         raise error
     raise PermissionError(_UNAVAILABLE) from None
+
+
+def _require_sync_none(candidate: object) -> None:
+    if candidate is None:
+        return
+    if inspect.iscoroutine(candidate):
+        candidate.close()
+    elif isinstance(candidate, asyncio.Future):
+        candidate.cancel()
+    raise PermissionError(_UNAVAILABLE)
 
 
 __all__ = ["InstalledLiveCloudComposer"]

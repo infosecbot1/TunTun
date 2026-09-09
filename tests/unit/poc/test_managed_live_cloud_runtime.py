@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
@@ -13,7 +14,11 @@ from tuntun_contracts.poc.framing import (
     PttSessionOutcome,
 )
 from tuntun_core.adapters.reachy.production_ptt import (
+    ReachyLivePttSafetyAuthority,
     ReachyLivePttSafetyBindingFactory,
+)
+from tuntun_core.bootstrap.installed_live_cloud_composer import (
+    InstalledLiveCloudComposer,
 )
 from tuntun_core.bootstrap.managed_live_cloud import (
     LiveCloudAdmission,
@@ -685,6 +690,116 @@ async def test_managed_runtime_rejects_missing_readiness_inventory_before_admiss
         )
 
     assert events == ["build_provider_free", "start", "stop"]
+
+
+@pytest.mark.asyncio
+async def test_managed_runtime_rejects_awaitable_readiness_without_bypassing_gate() -> None:
+    events: list[str] = []
+
+    class SneakyReadiness:
+        def require_ready(self) -> Any:
+            async def bypass() -> None:
+                events.append("ready_bypass")
+
+            return bypass()
+
+    production = _Production(events)
+    production.readiness_dependencies = (SneakyReadiness(),)  # type: ignore[assignment]
+    sessions = _Sessions(events)
+    build, admit, compose = _callbacks(events, production, sessions)
+
+    with pytest.raises(RuntimeError, match="readiness dependency invalid"):
+        await run_managed_live_cloud(
+            build_provider_free_container=build,
+            admit_before_provider=admit,
+            compose_after_admission=compose,
+            operation=lambda _factory: _value("unused"),
+        )
+
+    assert events == ["build_provider_free", "start", "stop"]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_admission_replay_does_not_orphan_managed_context() -> None:
+    events: list[str] = []
+    production = _Production(events)
+    sessions = _Sessions(events)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    class Resources:
+        def require_current(self, now: datetime) -> None:
+            assert now == datetime(2026, 9, 9, 12, tzinfo=UTC)
+
+    class Clock:
+        def now(self) -> datetime:
+            return datetime(2026, 9, 9, 12, tzinfo=UTC)
+
+    def build(authority: ReachyLivePttSafetyAuthority) -> _Production:
+        assert type(authority) is ReachyLivePttSafetyAuthority
+        events.append("build_provider_free")
+        return production
+
+    async def admit(candidate: object) -> LiveCloudAdmission:
+        assert candidate is production
+        events.append("admit_enter")
+        entered.set()
+        await release.wait()
+        events.append("admit_return")
+        return LiveCloudAdmission(evidence=object(), sessions=sessions)
+
+    async def compose(
+        candidate: object,
+        admission: LiveCloudAdmission,
+        authority: ReachyLivePttSafetyAuthority,
+    ) -> _Factory:
+        assert candidate is production
+        assert admission.sessions is sessions
+        assert type(authority) is ReachyLivePttSafetyAuthority
+        events.append("compose_provider")
+        return _Factory(events)
+
+    composer = InstalledLiveCloudComposer(
+        resources=Resources(),
+        clock=Clock(),
+        build_provider_free=build,
+        admit_before_provider=admit,
+        compose_after_admission=compose,
+    )
+    dependencies = composer.dependencies()
+
+    async def operation(_factory: Any) -> str:
+        events.append("operation")
+        return "complete"
+
+    managed = asyncio.create_task(
+        run_managed_live_cloud(
+            build_provider_free_container=dependencies.build_provider_free_container,
+            admit_before_provider=dependencies.admit_before_provider,
+            compose_after_admission=dependencies.compose_after_admission,
+            operation=operation,
+        )
+    )
+    await entered.wait()
+
+    with pytest.raises(PermissionError, match="installed_live_cloud_composer_unavailable"):
+        await dependencies.admit_before_provider(production)
+
+    release.set()
+    assert await managed == "complete"
+    assert events == [
+        "build_provider_free",
+        "start",
+        "ready",
+        "admit_enter",
+        "admit_return",
+        "ready",
+        "compose_provider",
+        "ready",
+        "operation",
+        "close_context",
+        "stop",
+    ]
 
 
 async def _value(value: str) -> str:

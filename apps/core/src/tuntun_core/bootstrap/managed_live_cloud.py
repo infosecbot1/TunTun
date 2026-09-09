@@ -273,9 +273,20 @@ def _require_readiness(production: _ProductionRuntime) -> None:
         raise RuntimeError("managed live cloud readiness inventory unavailable")
     for dependency in dependencies:
         require_ready = getattr(dependency, "require_ready", None)
-        if not callable(require_ready) or inspect.iscoroutinefunction(require_ready):
+        if not callable(require_ready) or _is_async_callable(require_ready):
             raise RuntimeError("managed live cloud readiness dependency invalid")
-        require_ready()
+        result = require_ready()
+        if result is not None:
+            if inspect.iscoroutine(result):
+                result.close()
+            elif isinstance(result, asyncio.Future):
+                result.cancel()
+            raise RuntimeError("managed live cloud readiness dependency invalid")
+
+
+def _is_async_callable(candidate: object) -> bool:
+    call_method = inspect.getattr_static(type(candidate), "__call__", None)
+    return inspect.iscoroutinefunction(candidate) or inspect.iscoroutinefunction(call_method)
 
 
 def _attach_cleanup_failure(
