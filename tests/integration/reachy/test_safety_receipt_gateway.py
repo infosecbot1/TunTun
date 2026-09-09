@@ -907,10 +907,7 @@ def test_production_managed_edge_builder_uses_loopback_rest_motion_after_runtime
     assert probe_calls == [(5, False)]
     assert len(constructed_transports) == 1
     assert type(composition.reachy_client._daemon) is ReachyDaemonRestMotion
-    assert (
-        composition.reachy_client._daemon._policy.expected_app_holder
-        == "com.tuntun.edge"
-    )
+    assert composition.reachy_client._daemon._policy.expected_app_holder == "com.tuntun.edge"
     assert composition.reachy_client._operation_timeout == pytest.approx(0.2)
 
 
@@ -1073,6 +1070,53 @@ async def test_managed_edge_runtime_controller_error_safe_blocks_socket() -> Non
         "startup_safety"
     )
     assert readiness.restart_required is True
+
+
+@pytest.mark.asyncio
+async def test_managed_edge_runtime_preserves_nested_controller_cancellation() -> None:
+    from tuntun_edge.runtime import ManagedEdgeRuntime
+
+    events: list[str] = []
+    cancellation = asyncio.CancelledError("owner cancellation")
+    grouped = BaseExceptionGroup(
+        "private grouped detail",
+        [cancellation, RuntimeError("private controller detail")],
+    )
+
+    class GroupFailingControllerGuard:
+        process_restart_required = False
+        error_safe_latched = False
+
+        async def poll(self) -> bool:
+            events.append("controller_guard")
+            raise grouped
+
+    readiness = RecordingReadiness(events)
+    safety = RecordingSafety(events)
+    stop = asyncio.Event()
+    wss_client = RecordingWssClient(events, on_run=stop.set)
+    runtime = ManagedEdgeRuntime(
+        active_release_gate=RecordingGate(events, "active_release"),
+        firewall_baseline=RecordingGate(events, "emergency_firewall"),
+        boot_gate=RecordingGate(events, "verified_firewall_receipt"),
+        commissioning_gate=RecordingGate(events, "commissioning"),
+        secure_time_gate=RecordingGate(events, "secure_time"),
+        controller_guard=GroupFailingControllerGuard(),
+        startup_safety=safety,
+        reachy_wss_client=wss_client,
+        readiness=readiness,
+    )
+
+    with pytest.raises(asyncio.CancelledError) as captured:
+        await runtime.run(stop)
+
+    assert captured.value is cancellation
+    assert captured.value.__notes__ == ["additional managed edge runtime failure"]
+    assert "private grouped detail" not in repr(captured.value.__notes__)
+    assert "private controller detail" not in repr(captured.value.__notes__)
+    assert safety.calls == 1
+    assert "socket" not in events
+    assert readiness.codes == ("managed_edge_runtime_exited",)
 
 
 @pytest.mark.asyncio

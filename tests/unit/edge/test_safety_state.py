@@ -187,7 +187,7 @@ async def test_stop_inference_cancellation_is_preserved() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure_stage", ("inference", "playback"))
+@pytest.mark.parametrize("failure_stage", ("property", "inference", "playback"))
 async def test_stop_preserves_nested_cancellation_without_private_group_details(
     failure_stage: str,
 ) -> None:
@@ -202,13 +202,24 @@ async def test_stop_preserves_nested_cancellation_without_private_group_details(
             raise grouped
         return 950_000
 
-    class GroupFailingPlayback(_Playback):
+    class GroupFailingPlayback:
+        def __init__(self) -> None:
+            self._playing = True
+            self.calls: list[str] = []
+
+        @property
+        def is_playing(self) -> bool:
+            if failure_stage == "property":
+                raise grouped
+            return self._playing
+
         async def stop(self) -> None:
             if failure_stage == "playback":
                 raise grouped
-            await super().stop()
+            self.calls.append("stop")
+            self._playing = False
 
-    playback = GroupFailingPlayback(playing=True)
+    playback = GroupFailingPlayback()
     supervisor = StopSupervisor(
         aec_available=True,
         physical_stop_available=True,

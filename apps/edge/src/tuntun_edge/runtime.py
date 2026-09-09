@@ -193,8 +193,26 @@ class ManagedEdgeRuntime:
                 restart_required=True,
             )
         self._readiness.latch_disconnect_degraded(("managed_edge_runtime_exited",))
-        if isinstance(primary, asyncio.CancelledError) or cleanup_cancellations:
-            raise asyncio.CancelledError from cleanup_error
+        if primary is not None:
+            control_flow, has_failure = partition_control_flow(primary)
+            if control_flow:
+                control_primary = control_flow[0]
+                for _additional in control_flow[1:]:
+                    control_primary.add_note("additional managed edge runtime control-flow failure")
+                if has_failure:
+                    control_primary.add_note("additional managed edge runtime failure")
+                if cleanup_cancellations:
+                    control_primary.add_note("additional managed edge cleanup cancellation")
+                if cleanup_error is not None:
+                    control_primary.add_note("additional managed edge cleanup failure")
+                raise control_primary from None
+        if cleanup_cancellations:
+            cleanup_cancellation = asyncio.CancelledError()
+            if primary is not None:
+                cleanup_cancellation.add_note("additional managed edge runtime failure")
+            if cleanup_error is not None:
+                cleanup_cancellation.add_note("additional managed edge cleanup failure")
+            raise cleanup_cancellation from None
         if primary is not None:
             raise primary
         if cleanup_error is not None:
