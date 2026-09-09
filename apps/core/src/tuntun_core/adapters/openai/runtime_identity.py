@@ -629,10 +629,10 @@ def _renew_or_replay_openai_runtime_identity(
     _require_registration_matches_receipt(registration, receipt)
 
     try:
-        if not registration_is_candidate:
-            _replace_registration_if_current(provider, current_registration_raw, registration_raw)
         if not receipt_is_candidate:
             _replace_owner_only_identity_receipt_if_current(path, current_receipt_raw, receipt_raw)
+        if not registration_is_candidate:
+            _replace_registration_if_current(provider, current_registration_raw, registration_raw)
         _replace_anchor_if_current(provider, current_anchor_raw, candidate_anchor_raw)
         _require_keychain_bytes_equal(_read_registration_raw(provider), registration_raw)
         _require_keychain_bytes_equal(_read_identity_receipt_raw(path), receipt_raw)

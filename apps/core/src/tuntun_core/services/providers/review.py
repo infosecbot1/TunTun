@@ -3,7 +3,6 @@ from __future__ import annotations
 import hashlib
 import hmac
 import re
-from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Literal, Protocol
@@ -438,12 +437,29 @@ def _persist_provider_review(
         ):
             raise PermissionError("provider_review_commissioning_failed")
         transaction.exec_driver_sql(f"RELEASE SAVEPOINT {_PROVIDER_REVIEW_SAVEPOINT}")
-    except Exception:
-        with suppress(Exception):
-            transaction.exec_driver_sql(f"ROLLBACK TO SAVEPOINT {_PROVIDER_REVIEW_SAVEPOINT}")
-        with suppress(Exception):
-            transaction.exec_driver_sql(f"RELEASE SAVEPOINT {_PROVIDER_REVIEW_SAVEPOINT}")
-        raise PermissionError("provider_review_commissioning_failed") from None
+    except BaseException as exc:
+        cleanup_failed = _cleanup_provider_review_savepoint(transaction)
+        if isinstance(exc, Exception):
+            failure = PermissionError("provider_review_commissioning_failed")
+            if cleanup_failed:
+                failure.add_note("provider_review_commissioning_savepoint_cleanup_failed")
+            raise failure from None
+        if cleanup_failed:
+            exc.add_note("provider_review_commissioning_savepoint_cleanup_failed")
+        raise
+
+
+def _cleanup_provider_review_savepoint(transaction: UnitOfWorkProtocol) -> bool:
+    cleanup_failed = False
+    for statement in (
+        f"ROLLBACK TO SAVEPOINT {_PROVIDER_REVIEW_SAVEPOINT}",
+        f"RELEASE SAVEPOINT {_PROVIDER_REVIEW_SAVEPOINT}",
+    ):
+        try:
+            transaction.exec_driver_sql(statement)
+        except BaseException:
+            cleanup_failed = True
+    return cleanup_failed
 
 
 class ProviderReviewStore:

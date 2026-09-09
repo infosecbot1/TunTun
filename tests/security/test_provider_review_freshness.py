@@ -191,6 +191,47 @@ class TamperingReadbackTransaction:
         return result
 
 
+class CancelAfterProviderReviewInsertTransaction:
+    def __init__(self, inner: UnitOfWork) -> None:
+        self.inner = inner
+        self.cancelled = False
+
+    def exec_driver_sql(
+        self,
+        statement: str,
+        parameters: tuple[object, ...] | dict[str, object] = (),
+    ) -> CursorResult[object]:
+        result = self.inner.exec_driver_sql(statement, parameters)
+        if (
+            not self.cancelled
+            and statement.startswith("INSERT INTO runtime_settings")
+            and isinstance(parameters, tuple)
+            and parameters
+            and parameters[0] == "provider.review.openai"
+        ):
+            self.cancelled = True
+            raise asyncio.CancelledError
+        return result
+
+
+class CleanupFailingCancelAfterProviderReviewInsertTransaction(
+    CancelAfterProviderReviewInsertTransaction
+):
+    def __init__(self, inner: UnitOfWork) -> None:
+        super().__init__(inner)
+        self.cleanup_failed = False
+
+    def exec_driver_sql(
+        self,
+        statement: str,
+        parameters: tuple[object, ...] | dict[str, object] = (),
+    ) -> CursorResult[object]:
+        if self.cancelled and statement.startswith("RELEASE SAVEPOINT"):
+            self.cleanup_failed = True
+            raise RuntimeError("raw-project-id=private-cleanup-failure")
+        return super().exec_driver_sql(statement, parameters)
+
+
 def _recommit_hard_limit(value: dict[str, object]) -> None:
     committed = {
         key: value[key]
@@ -468,6 +509,73 @@ def test_failed_provider_review_readback_cannot_be_committed_by_caller(
 
     assert transaction.tampered
     assert rows == 0
+
+
+def test_provider_review_commissioning_cancellation_after_insert_rolls_back_savepoint(
+    route_database: RouteDatabase,
+) -> None:
+    runtime_identities = RuntimeIdentities(_commissioned_identity())
+
+    with UnitOfWork(route_database.engine) as uow:
+        transaction = CancelAfterProviderReviewInsertTransaction(uow)
+        with pytest.raises(asyncio.CancelledError):
+            commission_openai_provider_review_for_owner_attended_ceremony(
+                cast(UnitOfWorkProtocol, transaction),
+                runtime_identities,
+                source_capture=b"source",
+                hard_limit_response=_raw_project_spend_limit(),
+                observed_project_id=_COMMISSIONED_PROJECT_ID,
+                expected_provider_version=1,
+                expires_at=NOW + timedelta(days=30),
+                allow_attended_commissioning=True,
+                now=NOW,
+            )
+        uow.commit()
+
+    with UnitOfWork(route_database.engine) as uow:
+        rows = uow.exec_driver_sql(
+            "SELECT COUNT(*) FROM runtime_settings WHERE key=?",
+            ("provider.review.openai",),
+        ).scalar_one()
+        uow.rollback()
+
+    assert transaction.cancelled
+    assert rows == 0
+
+
+def test_provider_review_commissioning_cleanup_failure_preserves_cancellation(
+    route_database: RouteDatabase,
+) -> None:
+    runtime_identities = RuntimeIdentities(_commissioned_identity())
+
+    with UnitOfWork(route_database.engine) as uow:
+        transaction = CleanupFailingCancelAfterProviderReviewInsertTransaction(uow)
+        with pytest.raises(asyncio.CancelledError) as captured:
+            commission_openai_provider_review_for_owner_attended_ceremony(
+                cast(UnitOfWorkProtocol, transaction),
+                runtime_identities,
+                source_capture=b"source",
+                hard_limit_response=_raw_project_spend_limit(),
+                observed_project_id=_COMMISSIONED_PROJECT_ID,
+                expected_provider_version=1,
+                expires_at=NOW + timedelta(days=30),
+                allow_attended_commissioning=True,
+                now=NOW,
+            )
+        uow.commit()
+
+    with UnitOfWork(route_database.engine) as uow:
+        rows = uow.exec_driver_sql(
+            "SELECT COUNT(*) FROM runtime_settings WHERE key=?",
+            ("provider.review.openai",),
+        ).scalar_one()
+        uow.rollback()
+
+    notes = getattr(captured.value, "__notes__", ())
+    assert transaction.cleanup_failed
+    assert rows == 0
+    assert notes == ["provider_review_commissioning_savepoint_cleanup_failed"]
+    assert "private-cleanup-failure" not in repr(notes)
 
 
 def test_provider_review_commissioning_fails_closed_on_expected_version_mismatch(
