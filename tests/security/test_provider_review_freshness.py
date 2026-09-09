@@ -6,17 +6,21 @@ import json
 from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from typing import cast
 
 import pytest
+from sqlalchemy.engine import CursorResult
 from tuntun_contracts.base import canonical_mapping_bytes
 from tuntun_core.adapters.sqlcipher.unit_of_work import UnitOfWork
 from tuntun_core.services.providers.review import (
+    OpenAIProviderHardLimitV1,
     ProviderReviewStore,
     RuntimeProviderIdentity,
     commission_openai_provider_hard_limit,
     commission_openai_provider_review_for_owner_attended_ceremony,
 )
 from tuntun_core.services.storage_time import utc_storage
+from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
 
 from tests.fixtures.provider_routes import RouteDatabase
 
@@ -42,7 +46,7 @@ def _commission(
     raw: bytes,
     *,
     observed_project_id: str = _COMMISSIONED_PROJECT_ID,
-):
+) -> OpenAIProviderHardLimitV1:
     identity = RuntimeProviderIdentity(
         project_id_commitment_sha256=hashlib.sha256(
             _COMMISSIONED_PROJECT_ID.encode("ascii")
@@ -145,6 +149,46 @@ class FailingRuntimeIdentities:
         self.calls += 1
         del provider
         raise RuntimeError("raw-project-id=proj_sensitive_provider_review")
+
+
+class FlakyPostWriteRuntimeIdentities:
+    def __init__(self, identity: RuntimeProviderIdentity) -> None:
+        self.identity = identity
+        self.calls = 0
+
+    def require_current(self, provider: str) -> RuntimeProviderIdentity:
+        self.calls += 1
+        if provider != "openai":
+            raise PermissionError("provider_review_not_current")
+        if self.calls > 1:
+            raise RuntimeError("runtime identity drift after write")
+        return self.identity
+
+
+class TamperingReadbackTransaction:
+    def __init__(self, inner: UnitOfWork) -> None:
+        self.inner = inner
+        self.tampered = False
+
+    def exec_driver_sql(
+        self,
+        statement: str,
+        parameters: tuple[object, ...] | dict[str, object] = (),
+    ) -> CursorResult[object]:
+        result = self.inner.exec_driver_sql(statement, parameters)
+        if (
+            not self.tampered
+            and statement.startswith("INSERT INTO runtime_settings")
+            and isinstance(parameters, tuple)
+            and parameters
+            and parameters[0] == "provider.review.openai"
+        ):
+            self.tampered = True
+            self.inner.exec_driver_sql(
+                "UPDATE runtime_settings SET value_json=? WHERE key=?",
+                ("{}", "provider.review.openai"),
+            )
+        return result
 
 
 def _recommit_hard_limit(value: dict[str, object]) -> None:
@@ -364,6 +408,68 @@ def test_provider_review_commissioning_requires_current_runtime_identity_before_
     assert rows == 0
 
 
+def test_provider_review_commissioning_does_not_reread_flaky_identity_after_write(
+    route_database: RouteDatabase,
+) -> None:
+    runtime_identities = FlakyPostWriteRuntimeIdentities(_commissioned_identity())
+
+    with UnitOfWork(route_database.engine) as uow:
+        commission_openai_provider_review_for_owner_attended_ceremony(
+            uow,
+            runtime_identities,
+            source_capture=b"source",
+            hard_limit_response=_raw_project_spend_limit(),
+            observed_project_id=_COMMISSIONED_PROJECT_ID,
+            expected_provider_version=1,
+            expires_at=NOW + timedelta(days=30),
+            allow_attended_commissioning=True,
+            now=NOW,
+        )
+        row_count = uow.exec_driver_sql(
+            "SELECT COUNT(*) FROM runtime_settings WHERE key=?",
+            ("provider.review.openai",),
+        ).scalar_one()
+        uow.commit()
+
+    assert runtime_identities.calls == 1
+    assert row_count == 1
+
+
+def test_failed_provider_review_readback_cannot_be_committed_by_caller(
+    route_database: RouteDatabase,
+) -> None:
+    runtime_identities = RuntimeIdentities(_commissioned_identity())
+
+    with UnitOfWork(route_database.engine) as uow:
+        transaction = TamperingReadbackTransaction(uow)
+        with pytest.raises(
+            PermissionError,
+            match="provider_review_commissioning_failed",
+        ):
+            commission_openai_provider_review_for_owner_attended_ceremony(
+                cast(UnitOfWorkProtocol, transaction),
+                runtime_identities,
+                source_capture=b"source",
+                hard_limit_response=_raw_project_spend_limit(),
+                observed_project_id=_COMMISSIONED_PROJECT_ID,
+                expected_provider_version=1,
+                expires_at=NOW + timedelta(days=30),
+                allow_attended_commissioning=True,
+                now=NOW,
+            )
+        uow.commit()
+
+    with UnitOfWork(route_database.engine) as uow:
+        rows = uow.exec_driver_sql(
+            "SELECT COUNT(*) FROM runtime_settings WHERE key=?",
+            ("provider.review.openai",),
+        ).scalar_one()
+        uow.rollback()
+
+    assert transaction.tampered
+    assert rows == 0
+
+
 def test_provider_review_commissioning_fails_closed_on_expected_version_mismatch(
     route_database: RouteDatabase,
 ) -> None:
@@ -544,20 +650,20 @@ def test_malformed_runtime_identity_fails_closed(route_database: RouteDatabase) 
         canonical_mapping_bytes(_valid_review()).decode("utf-8"),
     )
     malformed = (
-        RuntimeProviderIdentity(  # type: ignore[arg-type]
-            project_id_commitment_sha256=1,
+        RuntimeProviderIdentity(
+            project_id_commitment_sha256=cast("str", 1),
             credential_kind="project_service_account",
             admin_key_present=False,
         ),
-        RuntimeProviderIdentity(  # type: ignore[arg-type]
+        RuntimeProviderIdentity(
             project_id_commitment_sha256="a" * 64,
-            credential_kind=1,
+            credential_kind=cast("str", 1),
             admin_key_present=False,
         ),
-        RuntimeProviderIdentity(  # type: ignore[arg-type]
+        RuntimeProviderIdentity(
             project_id_commitment_sha256="a" * 64,
             credential_kind="project_service_account",
-            admin_key_present=0,
+            admin_key_present=cast("bool", 0),
         ),
     )
 

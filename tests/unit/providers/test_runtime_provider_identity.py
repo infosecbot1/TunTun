@@ -5,6 +5,7 @@ import inspect
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any, cast
 from uuid import UUID
 
 import pytest
@@ -104,7 +105,7 @@ def _registration(**overrides: object) -> dict[str, object]:
 
 
 def _receipt(
-    registration: dict[str, object] | None = None, **overrides: object
+    registration: dict[str, object] | None = None, /, **overrides: object
 ) -> dict[str, object]:
     registration = _registration() if registration is None else registration
     service, account = SECRET_IDS["openai"]
@@ -295,6 +296,60 @@ class MismatchedAnchorReadbackSecretProvider(CountingSecretProvider):
         return super().get(service, account)
 
 
+class FailingRegistrationReplaceSecretProvider(CountingSecretProvider):
+    def __init__(self) -> None:
+        super().__init__()
+        self.fail_next_registration_replace = False
+
+    def replace_if_current(
+        self,
+        service: str,
+        account: str,
+        expected: bytes,
+        value: bytes,
+    ) -> bool:
+        replaced = super().replace_if_current(service, account, expected, value)
+        if (
+            replaced
+            and self.fail_next_registration_replace
+            and service == OPENAI_RUNTIME_IDENTITY_REGISTRATION_SERVICE
+            and account == OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT
+        ):
+            self.fail_next_registration_replace = False
+            raise RuntimeError("secret write verification failed")
+        return replaced
+
+
+class CrashAfterDurableIdentityStep(BaseException):
+    pass
+
+
+class CrashAfterKeychainReplaceSecretProvider(CountingSecretProvider):
+    def __init__(self, service: str, account: str) -> None:
+        super().__init__()
+        self.crash_service = service
+        self.crash_account = account
+        self.crashed = False
+
+    def replace_if_current(
+        self,
+        service: str,
+        account: str,
+        expected: bytes,
+        value: bytes,
+    ) -> bool:
+        replaced = super().replace_if_current(service, account, expected, value)
+        if (
+            replaced
+            and not self.crashed
+            and service == self.crash_service
+            and account == self.crash_account
+        ):
+            self.crashed = True
+            raise CrashAfterDurableIdentityStep
+        return replaced
+
+
 def _reader(
     path: Path,
     keychain: CountingSecretProvider,
@@ -305,6 +360,38 @@ def _reader(
         path,
         keychain,
         now=lambda: now,
+    )
+
+
+def _project_commitment(project_id: str) -> str:
+    return hashlib.sha256(project_id.encode("ascii")).hexdigest()
+
+
+def _renewed_runtime_identity_artifacts(
+    receipt_id: UUID,
+    generation: int,
+    *,
+    project_id: str = RAW_PROJECT_SENTINEL,
+) -> tuple[bytes, bytes, bytes]:
+    project_commitment = _project_commitment(project_id)
+    registration = _registration(
+        receipt_id=str(receipt_id),
+        generation=generation,
+        project_id_commitment_sha256=project_commitment,
+    )
+    receipt = _receipt(
+        registration,
+        issued_at=utc_storage(NOW + timedelta(days=29)),
+        expires_at=utc_storage(NOW + timedelta(days=60)),
+    )
+    anchor = _anchor(
+        highest_accepted_generation=generation,
+        project_id_commitment_sha256=project_commitment,
+    )
+    return (
+        canonical_mapping_bytes(registration),
+        canonical_mapping_bytes(receipt),
+        canonical_mapping_bytes(anchor),
     )
 
 
@@ -378,6 +465,712 @@ def test_owner_attended_commissioning_publishes_canonical_identity_material_with
     assert keychain.gets.count((service, account)) == 1
 
 
+def test_owner_attended_commissioning_renews_same_project_by_one_generation(
+    tmp_path: Path,
+) -> None:
+    receipt_path = tmp_path / "private-state" / OPENAI_RUNTIME_IDENTITY_RECEIPT_RELATIVE_PATH
+    keychain = CountingSecretProvider()
+    service, account = SECRET_IDS["openai"]
+    keychain.set(service, account, API_SECRET)
+    project_commitment = _project_commitment(RAW_PROJECT_SENTINEL)
+
+    commission_openai_runtime_provider_identity_for_owner_attended_ceremony(
+        receipt_path,
+        keychain,
+        observed_project_id=RAW_PROJECT_SENTINEL,
+        receipt_id=UUID(int=31),
+        generation=1,
+        issued_at=NOW - timedelta(minutes=1),
+        expires_at=NOW + timedelta(days=30),
+        allow_attended_commissioning=True,
+        now=lambda: NOW,
+    )
+    renewed_now = NOW + timedelta(days=29, minutes=1)
+    renewed_identity = commission_openai_runtime_provider_identity_for_owner_attended_ceremony(
+        receipt_path,
+        keychain,
+        observed_project_id=RAW_PROJECT_SENTINEL,
+        receipt_id=UUID(int=32),
+        generation=2,
+        issued_at=NOW + timedelta(days=29),
+        expires_at=NOW + timedelta(days=60),
+        expected_current_generation=1,
+        allow_attended_commissioning=True,
+        now=lambda: renewed_now,
+    )
+
+    renewed_registration = _registration(
+        receipt_id=str(UUID(int=32)),
+        generation=2,
+        project_id_commitment_sha256=project_commitment,
+    )
+    renewed_receipt = _receipt(
+        renewed_registration,
+        issued_at=utc_storage(NOW + timedelta(days=29)),
+        expires_at=utc_storage(NOW + timedelta(days=60)),
+    )
+    renewed_anchor = _anchor(
+        highest_accepted_generation=2,
+        project_id_commitment_sha256=project_commitment,
+    )
+    assert renewed_identity == _reader(receipt_path, keychain, now=renewed_now).require_current(
+        "openai"
+    )
+    assert keychain.values[
+        (
+            OPENAI_RUNTIME_IDENTITY_REGISTRATION_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT,
+        )
+    ] == canonical_mapping_bytes(renewed_registration)
+    assert receipt_path.read_bytes() == canonical_mapping_bytes(renewed_receipt)
+    assert keychain.values[
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        )
+    ] == canonical_mapping_bytes(renewed_anchor)
+
+
+def test_runtime_identity_renewal_failure_restores_previous_current_identity(
+    tmp_path: Path,
+) -> None:
+    receipt_path = tmp_path / "private-state" / OPENAI_RUNTIME_IDENTITY_RECEIPT_RELATIVE_PATH
+    keychain = FailingRegistrationReplaceSecretProvider()
+    service, account = SECRET_IDS["openai"]
+    keychain.set(service, account, API_SECRET)
+    original_identity = commission_openai_runtime_provider_identity_for_owner_attended_ceremony(
+        receipt_path,
+        keychain,
+        observed_project_id=RAW_PROJECT_SENTINEL,
+        receipt_id=UUID(int=31),
+        generation=1,
+        issued_at=NOW - timedelta(minutes=1),
+        expires_at=NOW + timedelta(days=30),
+        allow_attended_commissioning=True,
+        now=lambda: NOW,
+    )
+    original_registration = keychain.values[
+        (
+            OPENAI_RUNTIME_IDENTITY_REGISTRATION_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT,
+        )
+    ]
+    original_anchor = keychain.values[
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        )
+    ]
+    original_receipt = receipt_path.read_bytes()
+    keychain.fail_next_registration_replace = True
+
+    with pytest.raises(PermissionError, match="runtime_provider_identity_unavailable"):
+        commission_openai_runtime_provider_identity_for_owner_attended_ceremony(
+            receipt_path,
+            keychain,
+            observed_project_id=RAW_PROJECT_SENTINEL,
+            receipt_id=UUID(int=32),
+            generation=2,
+            issued_at=NOW + timedelta(days=29),
+            expires_at=NOW + timedelta(days=60),
+            expected_current_generation=1,
+            allow_attended_commissioning=True,
+            now=lambda: NOW + timedelta(days=29, minutes=1),
+        )
+
+    assert keychain.values[
+        (
+            OPENAI_RUNTIME_IDENTITY_REGISTRATION_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT,
+        )
+    ] == original_registration
+    assert keychain.values[
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        )
+    ] == original_anchor
+    assert receipt_path.read_bytes() == original_receipt
+    assert _reader(receipt_path, keychain).require_current("openai") == original_identity
+
+
+def test_runtime_identity_renewal_rejects_stale_rollback_generation(
+    tmp_path: Path,
+) -> None:
+    receipt_path = tmp_path / "private-state" / OPENAI_RUNTIME_IDENTITY_RECEIPT_RELATIVE_PATH
+    keychain = CountingSecretProvider()
+    service, account = SECRET_IDS["openai"]
+    keychain.set(service, account, API_SECRET)
+    commission_openai_runtime_provider_identity_for_owner_attended_ceremony(
+        receipt_path,
+        keychain,
+        observed_project_id=RAW_PROJECT_SENTINEL,
+        receipt_id=UUID(int=31),
+        generation=1,
+        issued_at=NOW - timedelta(minutes=1),
+        expires_at=NOW + timedelta(days=30),
+        allow_attended_commissioning=True,
+        now=lambda: NOW,
+    )
+    current_identity = commission_openai_runtime_provider_identity_for_owner_attended_ceremony(
+        receipt_path,
+        keychain,
+        observed_project_id=RAW_PROJECT_SENTINEL,
+        receipt_id=UUID(int=32),
+        generation=2,
+        issued_at=NOW + timedelta(days=29),
+        expires_at=NOW + timedelta(days=60),
+        expected_current_generation=1,
+        allow_attended_commissioning=True,
+        now=lambda: NOW + timedelta(days=29, minutes=1),
+    )
+    original_registration = keychain.values[
+        (
+            OPENAI_RUNTIME_IDENTITY_REGISTRATION_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT,
+        )
+    ]
+    original_anchor = keychain.values[
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        )
+    ]
+    original_receipt = receipt_path.read_bytes()
+
+    with pytest.raises(PermissionError, match="runtime_provider_identity_unavailable"):
+        commission_openai_runtime_provider_identity_for_owner_attended_ceremony(
+            receipt_path,
+            keychain,
+            observed_project_id=RAW_PROJECT_SENTINEL,
+            receipt_id=UUID(int=33),
+            generation=1,
+            issued_at=NOW + timedelta(days=30),
+            expires_at=NOW + timedelta(days=61),
+            expected_current_generation=2,
+            allow_attended_commissioning=True,
+            now=lambda: NOW + timedelta(days=30, minutes=1),
+        )
+
+    assert keychain.values[
+        (
+            OPENAI_RUNTIME_IDENTITY_REGISTRATION_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT,
+        )
+    ] == original_registration
+    assert keychain.values[
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        )
+    ] == original_anchor
+    assert receipt_path.read_bytes() == original_receipt
+    assert _reader(
+        receipt_path,
+        keychain,
+        now=NOW + timedelta(days=30, minutes=1),
+    ).require_current("openai") == current_identity
+
+
+def test_runtime_identity_renewal_rejects_project_rebind_preserving_current_identity(
+    tmp_path: Path,
+) -> None:
+    receipt_path = tmp_path / "private-state" / OPENAI_RUNTIME_IDENTITY_RECEIPT_RELATIVE_PATH
+    keychain = CountingSecretProvider()
+    service, account = SECRET_IDS["openai"]
+    keychain.set(service, account, API_SECRET)
+    current_identity = commission_openai_runtime_provider_identity_for_owner_attended_ceremony(
+        receipt_path,
+        keychain,
+        observed_project_id=RAW_PROJECT_SENTINEL,
+        receipt_id=UUID(int=31),
+        generation=1,
+        issued_at=NOW - timedelta(minutes=1),
+        expires_at=NOW + timedelta(days=30),
+        allow_attended_commissioning=True,
+        now=lambda: NOW,
+    )
+    original_registration = keychain.values[
+        (
+            OPENAI_RUNTIME_IDENTITY_REGISTRATION_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT,
+        )
+    ]
+    original_anchor = keychain.values[
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        )
+    ]
+    original_receipt = receipt_path.read_bytes()
+
+    with pytest.raises(PermissionError, match="runtime_provider_identity_unavailable"):
+        commission_openai_runtime_provider_identity_for_owner_attended_ceremony(
+            receipt_path,
+            keychain,
+            observed_project_id="proj_other_runtime_project",
+            receipt_id=UUID(int=32),
+            generation=2,
+            issued_at=NOW + timedelta(days=29),
+            expires_at=NOW + timedelta(days=60),
+            expected_current_generation=1,
+            allow_attended_commissioning=True,
+            now=lambda: NOW + timedelta(days=29, minutes=1),
+        )
+
+    assert keychain.values[
+        (
+            OPENAI_RUNTIME_IDENTITY_REGISTRATION_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT,
+        )
+    ] == original_registration
+    assert keychain.values[
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        )
+    ] == original_anchor
+    assert receipt_path.read_bytes() == original_receipt
+    assert _reader(receipt_path, keychain).require_current("openai") == current_identity
+
+
+def test_runtime_identity_renewal_retry_resumes_after_registration_crash(
+    tmp_path: Path,
+) -> None:
+    receipt_path = tmp_path / "private-state" / OPENAI_RUNTIME_IDENTITY_RECEIPT_RELATIVE_PATH
+    keychain = CrashAfterKeychainReplaceSecretProvider(
+        OPENAI_RUNTIME_IDENTITY_REGISTRATION_SERVICE,
+        OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT,
+    )
+    service, account = SECRET_IDS["openai"]
+    keychain.set(service, account, API_SECRET)
+    commission_openai_runtime_provider_identity_for_owner_attended_ceremony(
+        receipt_path,
+        keychain,
+        observed_project_id=RAW_PROJECT_SENTINEL,
+        receipt_id=UUID(int=31),
+        generation=1,
+        issued_at=NOW - timedelta(minutes=1),
+        expires_at=NOW + timedelta(days=30),
+        allow_attended_commissioning=True,
+        now=lambda: NOW,
+    )
+    original_receipt = receipt_path.read_bytes()
+    original_anchor = keychain.values[
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        )
+    ]
+    renewed_registration, renewed_receipt, renewed_anchor = _renewed_runtime_identity_artifacts(
+        UUID(int=32),
+        2,
+    )
+
+    with pytest.raises(CrashAfterDurableIdentityStep):
+        commission_openai_runtime_provider_identity_for_owner_attended_ceremony(
+            receipt_path,
+            keychain,
+            observed_project_id=RAW_PROJECT_SENTINEL,
+            receipt_id=UUID(int=32),
+            generation=2,
+            issued_at=NOW + timedelta(days=29),
+            expires_at=NOW + timedelta(days=60),
+            expected_current_generation=1,
+            allow_attended_commissioning=True,
+            now=lambda: NOW + timedelta(days=29, minutes=1),
+        )
+
+    assert keychain.values[
+        (
+            OPENAI_RUNTIME_IDENTITY_REGISTRATION_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT,
+        )
+    ] == renewed_registration
+    assert receipt_path.read_bytes() == original_receipt
+    assert keychain.values[
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        )
+    ] == original_anchor
+    with pytest.raises(PermissionError, match="runtime_provider_identity_unavailable"):
+        _reader(receipt_path, keychain).require_current("openai")
+
+    renewed_identity = commission_openai_runtime_provider_identity_for_owner_attended_ceremony(
+        receipt_path,
+        keychain,
+        observed_project_id=RAW_PROJECT_SENTINEL,
+        receipt_id=UUID(int=32),
+        generation=2,
+        issued_at=NOW + timedelta(days=29),
+        expires_at=NOW + timedelta(days=60),
+        expected_current_generation=1,
+        allow_attended_commissioning=True,
+        now=lambda: NOW + timedelta(days=29, minutes=1),
+    )
+
+    assert keychain.values[
+        (
+            OPENAI_RUNTIME_IDENTITY_REGISTRATION_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT,
+        )
+    ] == renewed_registration
+    assert receipt_path.read_bytes() == renewed_receipt
+    assert keychain.values[
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        )
+    ] == renewed_anchor
+    assert _reader(
+        receipt_path,
+        keychain,
+        now=NOW + timedelta(days=29, minutes=1),
+    ).require_current("openai") == renewed_identity
+
+
+def test_runtime_identity_renewal_retry_resumes_after_receipt_crash(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    receipt_path = tmp_path / "private-state" / OPENAI_RUNTIME_IDENTITY_RECEIPT_RELATIVE_PATH
+    keychain = CountingSecretProvider()
+    service, account = SECRET_IDS["openai"]
+    keychain.set(service, account, API_SECRET)
+    commission_openai_runtime_provider_identity_for_owner_attended_ceremony(
+        receipt_path,
+        keychain,
+        observed_project_id=RAW_PROJECT_SENTINEL,
+        receipt_id=UUID(int=31),
+        generation=1,
+        issued_at=NOW - timedelta(minutes=1),
+        expires_at=NOW + timedelta(days=30),
+        allow_attended_commissioning=True,
+        now=lambda: NOW,
+    )
+    original_anchor = keychain.values[
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        )
+    ]
+    renewed_registration, renewed_receipt, renewed_anchor = _renewed_runtime_identity_artifacts(
+        UUID(int=32),
+        2,
+    )
+    runtime_os = cast(Any, runtime_identity_module).os
+    real_replace = runtime_os.replace
+    crashed = False
+
+    def crash_after_receipt_replace(src: str, dst: str, *args: Any, **kwargs: Any) -> None:
+        nonlocal crashed
+        real_replace(src, dst, *args, **kwargs)
+        if not crashed and dst == receipt_path.name:
+            crashed = True
+            raise CrashAfterDurableIdentityStep
+
+    monkeypatch.setattr(runtime_os, "replace", crash_after_receipt_replace)
+
+    with pytest.raises(CrashAfterDurableIdentityStep):
+        commission_openai_runtime_provider_identity_for_owner_attended_ceremony(
+            receipt_path,
+            keychain,
+            observed_project_id=RAW_PROJECT_SENTINEL,
+            receipt_id=UUID(int=32),
+            generation=2,
+            issued_at=NOW + timedelta(days=29),
+            expires_at=NOW + timedelta(days=60),
+            expected_current_generation=1,
+            allow_attended_commissioning=True,
+            now=lambda: NOW + timedelta(days=29, minutes=1),
+        )
+
+    assert keychain.values[
+        (
+            OPENAI_RUNTIME_IDENTITY_REGISTRATION_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT,
+        )
+    ] == renewed_registration
+    assert receipt_path.read_bytes() == renewed_receipt
+    assert keychain.values[
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        )
+    ] == original_anchor
+    with pytest.raises(PermissionError, match="runtime_provider_identity_unavailable"):
+        _reader(receipt_path, keychain).require_current("openai")
+
+    monkeypatch.setattr(runtime_os, "replace", real_replace)
+    commission_openai_runtime_provider_identity_for_owner_attended_ceremony(
+        receipt_path,
+        keychain,
+        observed_project_id=RAW_PROJECT_SENTINEL,
+        receipt_id=UUID(int=32),
+        generation=2,
+        issued_at=NOW + timedelta(days=29),
+        expires_at=NOW + timedelta(days=60),
+        expected_current_generation=1,
+        allow_attended_commissioning=True,
+        now=lambda: NOW + timedelta(days=29, minutes=1),
+    )
+
+    assert receipt_path.read_bytes() == renewed_receipt
+    assert keychain.values[
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        )
+    ] == renewed_anchor
+
+
+def test_runtime_identity_renewal_retry_replays_after_anchor_crash(
+    tmp_path: Path,
+) -> None:
+    receipt_path = tmp_path / "private-state" / OPENAI_RUNTIME_IDENTITY_RECEIPT_RELATIVE_PATH
+    keychain = CrashAfterKeychainReplaceSecretProvider(
+        OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+        OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+    )
+    service, account = SECRET_IDS["openai"]
+    keychain.set(service, account, API_SECRET)
+    commission_openai_runtime_provider_identity_for_owner_attended_ceremony(
+        receipt_path,
+        keychain,
+        observed_project_id=RAW_PROJECT_SENTINEL,
+        receipt_id=UUID(int=31),
+        generation=1,
+        issued_at=NOW - timedelta(minutes=1),
+        expires_at=NOW + timedelta(days=30),
+        allow_attended_commissioning=True,
+        now=lambda: NOW,
+    )
+    renewed_registration, renewed_receipt, renewed_anchor = _renewed_runtime_identity_artifacts(
+        UUID(int=32),
+        2,
+    )
+
+    with pytest.raises(CrashAfterDurableIdentityStep):
+        commission_openai_runtime_provider_identity_for_owner_attended_ceremony(
+            receipt_path,
+            keychain,
+            observed_project_id=RAW_PROJECT_SENTINEL,
+            receipt_id=UUID(int=32),
+            generation=2,
+            issued_at=NOW + timedelta(days=29),
+            expires_at=NOW + timedelta(days=60),
+            expected_current_generation=1,
+            allow_attended_commissioning=True,
+            now=lambda: NOW + timedelta(days=29, minutes=1),
+        )
+
+    assert keychain.values[
+        (
+            OPENAI_RUNTIME_IDENTITY_REGISTRATION_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT,
+        )
+    ] == renewed_registration
+    assert receipt_path.read_bytes() == renewed_receipt
+    assert keychain.values[
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        )
+    ] == renewed_anchor
+
+    renewed_identity = commission_openai_runtime_provider_identity_for_owner_attended_ceremony(
+        receipt_path,
+        keychain,
+        observed_project_id=RAW_PROJECT_SENTINEL,
+        receipt_id=UUID(int=32),
+        generation=2,
+        issued_at=NOW + timedelta(days=29),
+        expires_at=NOW + timedelta(days=60),
+        expected_current_generation=1,
+        allow_attended_commissioning=True,
+        now=lambda: NOW + timedelta(days=29, minutes=1),
+    )
+
+    assert _reader(
+        receipt_path,
+        keychain,
+        now=NOW + timedelta(days=29, minutes=1),
+    ).require_current("openai") == renewed_identity
+
+
+def test_runtime_identity_renewal_rejects_conflicting_same_generation_candidate(
+    tmp_path: Path,
+) -> None:
+    receipt_path = tmp_path / "private-state" / OPENAI_RUNTIME_IDENTITY_RECEIPT_RELATIVE_PATH
+    keychain = CrashAfterKeychainReplaceSecretProvider(
+        OPENAI_RUNTIME_IDENTITY_REGISTRATION_SERVICE,
+        OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT,
+    )
+    service, account = SECRET_IDS["openai"]
+    keychain.set(service, account, API_SECRET)
+    commission_openai_runtime_provider_identity_for_owner_attended_ceremony(
+        receipt_path,
+        keychain,
+        observed_project_id=RAW_PROJECT_SENTINEL,
+        receipt_id=UUID(int=31),
+        generation=1,
+        issued_at=NOW - timedelta(minutes=1),
+        expires_at=NOW + timedelta(days=30),
+        allow_attended_commissioning=True,
+        now=lambda: NOW,
+    )
+    original_receipt = receipt_path.read_bytes()
+    original_anchor = keychain.values[
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        )
+    ]
+    expected_registration, renewed_receipt, renewed_anchor = (
+        _renewed_runtime_identity_artifacts(UUID(int=32), 2)
+    )
+
+    with pytest.raises(CrashAfterDurableIdentityStep):
+        commission_openai_runtime_provider_identity_for_owner_attended_ceremony(
+            receipt_path,
+            keychain,
+            observed_project_id=RAW_PROJECT_SENTINEL,
+            receipt_id=UUID(int=32),
+            generation=2,
+            issued_at=NOW + timedelta(days=29),
+            expires_at=NOW + timedelta(days=60),
+            expected_current_generation=1,
+            allow_attended_commissioning=True,
+            now=lambda: NOW + timedelta(days=29, minutes=1),
+        )
+
+    with pytest.raises(PermissionError, match="runtime_provider_identity_unavailable"):
+        commission_openai_runtime_provider_identity_for_owner_attended_ceremony(
+            receipt_path,
+            keychain,
+            observed_project_id=RAW_PROJECT_SENTINEL,
+            receipt_id=UUID(int=33),
+            generation=2,
+            issued_at=NOW + timedelta(days=29),
+            expires_at=NOW + timedelta(days=60),
+            expected_current_generation=1,
+            allow_attended_commissioning=True,
+            now=lambda: NOW + timedelta(days=29, minutes=1),
+        )
+
+    assert keychain.values[
+        (
+            OPENAI_RUNTIME_IDENTITY_REGISTRATION_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT,
+        )
+    ] == expected_registration
+    assert receipt_path.read_bytes() == original_receipt
+    assert keychain.values[
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        )
+    ] == original_anchor
+
+    commission_openai_runtime_provider_identity_for_owner_attended_ceremony(
+        receipt_path,
+        keychain,
+        observed_project_id=RAW_PROJECT_SENTINEL,
+        receipt_id=UUID(int=32),
+        generation=2,
+        issued_at=NOW + timedelta(days=29),
+        expires_at=NOW + timedelta(days=60),
+        expected_current_generation=1,
+        allow_attended_commissioning=True,
+        now=lambda: NOW + timedelta(days=29, minutes=1),
+    )
+
+    assert receipt_path.read_bytes() == renewed_receipt
+    assert keychain.values[
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        )
+    ] == renewed_anchor
+
+
+def test_runtime_identity_renewal_rejects_zero_byte_receipt_write_and_restores(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    receipt_path = tmp_path / "private-state" / OPENAI_RUNTIME_IDENTITY_RECEIPT_RELATIVE_PATH
+    keychain = CountingSecretProvider()
+    service, account = SECRET_IDS["openai"]
+    keychain.set(service, account, API_SECRET)
+    current_identity = commission_openai_runtime_provider_identity_for_owner_attended_ceremony(
+        receipt_path,
+        keychain,
+        observed_project_id=RAW_PROJECT_SENTINEL,
+        receipt_id=UUID(int=31),
+        generation=1,
+        issued_at=NOW - timedelta(minutes=1),
+        expires_at=NOW + timedelta(days=30),
+        allow_attended_commissioning=True,
+        now=lambda: NOW,
+    )
+    original_registration = keychain.values[
+        (
+            OPENAI_RUNTIME_IDENTITY_REGISTRATION_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT,
+        )
+    ]
+    original_anchor = keychain.values[
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        )
+    ]
+    original_receipt = receipt_path.read_bytes()
+    runtime_os = cast(Any, runtime_identity_module).os
+    real_write = runtime_os.write
+    returned_zero = False
+
+    def zero_once(fd: int, data: Any) -> int:
+        nonlocal returned_zero
+        if not returned_zero:
+            returned_zero = True
+            return 0
+        return int(real_write(fd, data))
+
+    monkeypatch.setattr(runtime_os, "write", zero_once)
+
+    with pytest.raises(PermissionError, match="runtime_provider_identity_unavailable"):
+        commission_openai_runtime_provider_identity_for_owner_attended_ceremony(
+            receipt_path,
+            keychain,
+            observed_project_id=RAW_PROJECT_SENTINEL,
+            receipt_id=UUID(int=32),
+            generation=2,
+            issued_at=NOW + timedelta(days=29),
+            expires_at=NOW + timedelta(days=60),
+            expected_current_generation=1,
+            allow_attended_commissioning=True,
+            now=lambda: NOW + timedelta(days=29, minutes=1),
+        )
+
+    assert returned_zero
+    assert keychain.values[
+        (
+            OPENAI_RUNTIME_IDENTITY_REGISTRATION_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT,
+        )
+    ] == original_registration
+    assert keychain.values[
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        )
+    ] == original_anchor
+    assert receipt_path.read_bytes() == original_receipt
+    assert _reader(receipt_path, keychain).require_current("openai") == current_identity
+
+
 def test_runtime_identity_commissioning_requires_attended_flag_before_secret_or_write(
     tmp_path: Path,
 ) -> None:
@@ -400,7 +1193,7 @@ def test_runtime_identity_commissioning_requires_attended_flag_before_secret_or_
             generation=1,
             issued_at=NOW - timedelta(minutes=1),
             expires_at=NOW + timedelta(days=30),
-            allow_attended_commissioning=False,  # type: ignore[arg-type]
+            allow_attended_commissioning=cast(Any, False),
             now=lambda: NOW,
         )
 
@@ -973,10 +1766,10 @@ def test_attended_commissioning_requires_explicit_attestation(tmp_path: Path) ->
     keychain = _keychain()
 
     with pytest.raises(TypeError, match="commissioning_attestation_required"):
-        promote_openai_runtime_provider_identity_anchor_for_commissioning(  # type: ignore[arg-type]
+        promote_openai_runtime_provider_identity_anchor_for_commissioning(
             receipt_path,
             keychain,
-            allow_attended_commissioning=False,
+            allow_attended_commissioning=cast(Any, False),
             now=lambda: NOW,
         )
 
@@ -1248,7 +2041,7 @@ def test_production_helper_uses_application_paths_fixed_receipt_and_keychain(
 ) -> None:
     app_paths = ApplicationPaths.create(tmp_path / "Tuntun")
     monkeypatch.setattr(
-        runtime_identity_module.ApplicationPaths,
+        cast(Any, runtime_identity_module).ApplicationPaths,
         "create",
         classmethod(lambda cls: app_paths),
     )

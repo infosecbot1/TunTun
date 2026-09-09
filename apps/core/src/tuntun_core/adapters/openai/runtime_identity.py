@@ -5,6 +5,7 @@ import hmac
 import os
 import re
 import secrets
+import stat
 from collections.abc import Callable
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
@@ -26,6 +27,7 @@ from tuntun_core.adapters.keychain.provider import (
 )
 from tuntun_core.config.paths import ApplicationPaths
 from tuntun_core.config.secure_paths import (
+    _require_no_unsafe_acl,
     absolute_lexical_path,
     ensure_private_directory,
     open_trusted_directory,
@@ -77,12 +79,24 @@ class _AnchorReplaceSecretProvider(Protocol):
     ) -> bool: ...
 
 
+class _KeychainReadSecretProvider(Protocol):
+    def get(self, service: str, account: str) -> bytes: ...
+
+
 class _IdentityCommissioningSecretProvider(Protocol):
     def get(self, service: str, account: str) -> bytes: ...
 
     def exists(self, service: str, account: str) -> bool: ...
 
     def create_if_absent(self, service: str, account: str, value: bytes) -> bool: ...
+
+    def replace_if_current(
+        self,
+        service: str,
+        account: str,
+        expected: bytes,
+        value: bytes,
+    ) -> bool: ...
 
 
 class _OpenAIMonotonicAnchorV1(ContractModel):
@@ -265,6 +279,7 @@ def commission_openai_runtime_provider_identity_for_owner_attended_ceremony(
     generation: int,
     issued_at: datetime,
     expires_at: datetime,
+    expected_current_generation: int | None = None,
     allow_attended_commissioning: Literal[True],
     now: Callable[[], datetime] | None = None,
 ) -> RuntimeProviderIdentity:
@@ -321,11 +336,29 @@ def commission_openai_runtime_provider_identity_for_owner_attended_ceremony(
         )
         receipt_raw = canonical_bytes(receipt)
         candidate = _anchor_for_receipt(receipt)
-        _require_registration_absent_or_equal(mutation_provider, registration_raw)
-        _require_identity_receipt_absent_or_equal(Path(receipt_path), receipt_raw)
-        _require_anchor_absent_or_equal(mutation_provider, candidate)
-        _publish_registration_if_absent(mutation_provider, registration_raw)
-        _write_owner_only_identity_receipt(Path(receipt_path), receipt_raw)
+        if mutation_provider.exists(
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        ):
+            _renew_or_replay_openai_runtime_identity(
+                Path(receipt_path),
+                mutation_provider,
+                registration,
+                registration_raw,
+                receipt,
+                receipt_raw,
+                candidate,
+                expected_current_generation,
+                normalized_now,
+            )
+        else:
+            if expected_current_generation is not None:
+                raise PermissionError("runtime_provider_identity_unavailable")
+            _require_registration_absent_or_equal(mutation_provider, registration_raw)
+            _require_identity_receipt_absent_or_equal(Path(receipt_path), receipt_raw)
+            _require_anchor_absent_or_equal(mutation_provider, candidate)
+            _publish_registration_if_absent(mutation_provider, registration_raw)
+            _write_owner_only_identity_receipt(Path(receipt_path), receipt_raw)
         if mutation_provider.exists(
             OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
             OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
@@ -389,7 +422,7 @@ def _require_project_api_secret(raw: bytes) -> None:
 def _require_identity_commissioning_provider(
     provider: SecretProvider,
 ) -> _IdentityCommissioningSecretProvider:
-    for method_name in ("get", "exists", "create_if_absent"):
+    for method_name in ("get", "exists", "create_if_absent", "replace_if_current"):
         if not callable(getattr(provider, method_name, None)):
             raise TypeError("runtime identity keychain provider required")
     return cast(_IdentityCommissioningSecretProvider, provider)
@@ -466,7 +499,7 @@ def _require_identity_receipt_absent_or_equal(path: Path, raw: bytes) -> None:
     except FileNotFoundError:
         return
     except PermissionError:
-        raise
+        raise PermissionError("runtime_provider_identity_unavailable") from None
     except OSError:
         raise PermissionError("runtime_provider_identity_unavailable") from None
     _require_keychain_bytes_equal(existing, raw)
@@ -480,7 +513,7 @@ def _require_anchor_absent_or_equal(
         OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
         OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
     ):
-        _require_anchors_equal(_read_anchor(cast(SecretProvider, provider)), expected)
+        _require_anchors_equal(_read_anchor(provider), expected)
 
 
 def _require_keychain_bytes_equal(actual: bytes, expected: bytes) -> None:
@@ -518,7 +551,10 @@ def _write_owner_only_identity_receipt(path: Path, raw: bytes) -> None:
                 written = 0
                 view = memoryview(raw)
                 while written < len(raw):
-                    written += os.write(fd, view[written:])
+                    chunk_size = os.write(fd, view[written:])
+                    if chunk_size == 0:
+                        raise OSError("short identity receipt write")
+                    written += chunk_size
                 os.fsync(fd)
             except BaseException:
                 try:
@@ -532,21 +568,341 @@ def _write_owner_only_identity_receipt(path: Path, raw: bytes) -> None:
             os.replace(temp_name, target.name, src_dir_fd=parent.fd, dst_dir_fd=parent.fd)
             os.fsync(parent.fd)
             parent.revalidate()
-        _require_keychain_bytes_equal(
-            read_owner_only_nofollow_bounded(target, _MAX_RECEIPT_BYTES),
-            raw,
-        )
+            _require_keychain_bytes_equal(
+                _read_owner_only_nofollow_bounded_at(
+                    parent.fd,
+                    target.name,
+                    _MAX_RECEIPT_BYTES,
+                ),
+                raw,
+            )
     except PermissionError:
-        raise
+        raise PermissionError("runtime_provider_identity_unavailable") from None
     except OSError:
         raise PermissionError("runtime_provider_identity_unavailable") from None
 
 
+def _renew_or_replay_openai_runtime_identity(
+    path: Path,
+    provider: _IdentityCommissioningSecretProvider,
+    registration: _OpenAIKeychainRegistrationV1,
+    registration_raw: bytes,
+    receipt: _OpenAIRuntimeProviderIdentityReceiptV1,
+    receipt_raw: bytes,
+    candidate: _OpenAIMonotonicAnchorV1,
+    expected_current_generation: int | None,
+    now: datetime,
+) -> None:
+    current_anchor_raw = _read_anchor_raw(provider)
+    current_anchor = _parse_anchor_raw(current_anchor_raw)
+    candidate_anchor_raw = canonical_bytes(candidate)
+    _require_anchor_allows_commissioning_transition(current_anchor, candidate)
+    if current_anchor.highest_accepted_generation == candidate.highest_accepted_generation:
+        _require_idempotent_expected_generation(
+            expected_current_generation,
+            current_anchor.highest_accepted_generation,
+        )
+        _require_keychain_bytes_equal(_read_registration_raw(provider), registration_raw)
+        _require_keychain_bytes_equal(_read_identity_receipt_raw(path), receipt_raw)
+        return
+    _require_expected_current_generation(
+        expected_current_generation,
+        current_anchor.highest_accepted_generation,
+    )
+    if candidate.highest_accepted_generation != current_anchor.highest_accepted_generation + 1:
+        raise PermissionError("runtime_provider_identity_unavailable")
+
+    current_registration_raw = _read_registration_raw(provider)
+    registration_is_candidate = hmac.compare_digest(current_registration_raw, registration_raw)
+    current_registration: _OpenAIKeychainRegistrationV1 | None = None
+    if not registration_is_candidate:
+        current_registration = _parse_registration_raw(current_registration_raw)
+        _require_registration_matches_anchor(current_registration, current_anchor)
+    current_receipt_raw = _read_identity_receipt_raw(path)
+    receipt_is_candidate = hmac.compare_digest(current_receipt_raw, receipt_raw)
+    current_receipt: _OpenAIRuntimeProviderIdentityReceiptV1 | None = None
+    if not receipt_is_candidate:
+        current_receipt = _parse_receipt_raw(current_receipt_raw, now)
+        _require_anchor_matches_receipt(current_anchor, current_receipt)
+    if current_registration is not None and current_receipt is not None:
+        _require_registration_matches_receipt(current_registration, current_receipt)
+    _require_registration_matches_receipt(registration, receipt)
+
+    try:
+        if not registration_is_candidate:
+            _replace_registration_if_current(provider, current_registration_raw, registration_raw)
+        if not receipt_is_candidate:
+            _replace_owner_only_identity_receipt_if_current(path, current_receipt_raw, receipt_raw)
+        _replace_anchor_if_current(provider, current_anchor_raw, candidate_anchor_raw)
+        _require_keychain_bytes_equal(_read_registration_raw(provider), registration_raw)
+        _require_keychain_bytes_equal(_read_identity_receipt_raw(path), receipt_raw)
+        _require_anchors_equal(_read_anchor(provider), candidate)
+    except Exception:
+        _restore_openai_runtime_identity_after_failed_renewal(
+            path,
+            provider,
+            current_registration_raw,
+            current_receipt_raw,
+            current_anchor_raw,
+            registration_raw,
+            receipt_raw,
+            candidate_anchor_raw,
+        )
+        raise PermissionError("runtime_provider_identity_unavailable") from None
+
+
+def _require_expected_current_generation(
+    expected_current_generation: int | None,
+    current_generation: int,
+) -> None:
+    if (
+        type(expected_current_generation) is not int
+        or type(current_generation) is not int
+        or expected_current_generation != current_generation
+    ):
+        raise PermissionError("runtime_provider_identity_unavailable")
+
+
+def _require_idempotent_expected_generation(
+    expected_current_generation: int | None,
+    current_generation: int,
+) -> None:
+    if expected_current_generation is None:
+        return
+    if (
+        type(expected_current_generation) is not int
+        or type(current_generation) is not int
+        or expected_current_generation not in {current_generation, current_generation - 1}
+    ):
+        raise PermissionError("runtime_provider_identity_unavailable")
+
+
+def _restore_openai_runtime_identity_after_failed_renewal(
+    path: Path,
+    provider: _IdentityCommissioningSecretProvider,
+    current_registration_raw: bytes,
+    current_receipt_raw: bytes,
+    current_anchor_raw: bytes,
+    registration_raw: bytes,
+    receipt_raw: bytes,
+    candidate_anchor_raw: bytes,
+) -> None:
+    with suppress(Exception):
+        _replace_anchor_if_current(provider, candidate_anchor_raw, current_anchor_raw)
+    with suppress(Exception):
+        _replace_owner_only_identity_receipt_if_current(path, receipt_raw, current_receipt_raw)
+    with suppress(Exception):
+        _replace_registration_if_current(provider, registration_raw, current_registration_raw)
+
+
+def _replace_registration_if_current(
+    provider: _IdentityCommissioningSecretProvider,
+    expected: bytes,
+    raw: bytes,
+) -> None:
+    _replace_keychain_bytes_if_current(
+        provider,
+        OPENAI_RUNTIME_IDENTITY_REGISTRATION_SERVICE,
+        OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT,
+        expected,
+        raw,
+        _MAX_REGISTRATION_BYTES,
+    )
+
+
+def _replace_anchor_if_current(
+    provider: _IdentityCommissioningSecretProvider,
+    expected: bytes,
+    raw: bytes,
+) -> None:
+    _replace_keychain_bytes_if_current(
+        provider,
+        OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+        OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        expected,
+        raw,
+        _MAX_ANCHOR_BYTES,
+    )
+
+
+def _replace_keychain_bytes_if_current(
+    provider: _IdentityCommissioningSecretProvider,
+    service: str,
+    account: str,
+    expected: bytes,
+    raw: bytes,
+    max_bytes: int,
+) -> None:
+    if (
+        type(expected) is not bytes
+        or type(raw) is not bytes
+        or not 1 <= len(expected) <= max_bytes
+        or not 1 <= len(raw) <= max_bytes
+    ):
+        raise PermissionError("runtime_provider_identity_unavailable")
+    if provider.replace_if_current(service, account, expected, raw):
+        _require_keychain_bytes_equal(provider.get(service, account), raw)
+        return
+    _require_keychain_bytes_equal(provider.get(service, account), raw)
+
+
+def _replace_owner_only_identity_receipt_if_current(
+    path: Path,
+    expected: bytes,
+    raw: bytes,
+) -> None:
+    if (
+        type(expected) is not bytes
+        or type(raw) is not bytes
+        or not 1 <= len(expected) <= _MAX_RECEIPT_BYTES
+        or not 1 <= len(raw) <= _MAX_RECEIPT_BYTES
+    ):
+        raise PermissionError("runtime_provider_identity_unavailable")
+    target = absolute_lexical_path(path)
+    try:
+        ensure_private_directory(target.parent)
+        try:
+            existing = read_owner_only_nofollow_bounded(target, _MAX_RECEIPT_BYTES)
+        except FileNotFoundError:
+            raise PermissionError("runtime_provider_identity_unavailable") from None
+        if hmac.compare_digest(existing, raw):
+            return
+        if not hmac.compare_digest(existing, expected):
+            raise PermissionError("runtime_provider_identity_unavailable")
+        temp_name = f".{target.name}.{secrets.token_hex(8)}.tmp"
+        with open_trusted_directory(target.parent) as parent:
+            parent.revalidate()
+            current = _read_owner_only_nofollow_bounded_at(
+                parent.fd,
+                target.name,
+                _MAX_RECEIPT_BYTES,
+            )
+            if hmac.compare_digest(current, raw):
+                return
+            if not hmac.compare_digest(current, expected):
+                raise PermissionError("runtime_provider_identity_unavailable")
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            fd = os.open(temp_name, flags, 0o600, dir_fd=parent.fd)
+            try:
+                written = 0
+                view = memoryview(raw)
+                while written < len(raw):
+                    chunk_size = os.write(fd, view[written:])
+                    if chunk_size == 0:
+                        raise OSError("short identity receipt write")
+                    written += chunk_size
+                os.fsync(fd)
+            except BaseException:
+                try:
+                    os.close(fd)
+                finally:
+                    with suppress(OSError):
+                        os.unlink(temp_name, dir_fd=parent.fd)
+                raise
+            else:
+                os.close(fd)
+            os.replace(temp_name, target.name, src_dir_fd=parent.fd, dst_dir_fd=parent.fd)
+            os.fsync(parent.fd)
+            parent.revalidate()
+            _require_keychain_bytes_equal(
+                _read_owner_only_nofollow_bounded_at(
+                    parent.fd,
+                    target.name,
+                    _MAX_RECEIPT_BYTES,
+                ),
+                raw,
+            )
+    except PermissionError:
+        raise PermissionError("runtime_provider_identity_unavailable") from None
+    except OSError:
+        raise PermissionError("runtime_provider_identity_unavailable") from None
+
+
+def _read_owner_only_nofollow_bounded_at(parent_fd: int, name: str, max_bytes: int) -> bytes:
+    try:
+        fd = os.open(
+            name,
+            os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW,
+            dir_fd=parent_fd,
+        )
+        try:
+            before = os.fstat(fd)
+            named = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            if (
+                not stat.S_ISREG(before.st_mode)
+                or not stat.S_ISREG(named.st_mode)
+                or (before.st_dev, before.st_ino) != (named.st_dev, named.st_ino)
+                or before.st_nlink != 1
+                or before.st_uid != os.geteuid()
+                or stat.S_IMODE(before.st_mode) != 0o600
+                or before.st_size > max_bytes
+            ):
+                raise PermissionError("runtime_provider_identity_unavailable")
+            _require_no_unsafe_acl(fd, "runtime_provider_identity_unavailable")
+            raw = _read_fd_exact(fd, before.st_size, max_bytes)
+            after = os.fstat(fd)
+            named_after = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            if (
+                _stable_file_identity(before) != _stable_file_identity(after)
+                or _stable_file_identity(after) != _stable_file_identity(named_after)
+            ):
+                raise PermissionError("runtime_provider_identity_unavailable")
+            return raw
+        finally:
+            os.close(fd)
+    except PermissionError:
+        raise PermissionError("runtime_provider_identity_unavailable") from None
+    except OSError:
+        raise PermissionError("runtime_provider_identity_unavailable") from None
+
+
+def _read_fd_exact(fd: int, expected_size: int, max_bytes: int) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while total < expected_size:
+        chunk = os.read(fd, min(65_536, expected_size - total))
+        if not chunk:
+            raise PermissionError("runtime_provider_identity_unavailable")
+        chunks.append(chunk)
+        total += len(chunk)
+        if total > max_bytes:
+            raise PermissionError("runtime_provider_identity_unavailable")
+    if os.read(fd, 1):
+        raise PermissionError("runtime_provider_identity_unavailable")
+    return b"".join(chunks)
+
+
+def _stable_file_identity(row: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (row.st_dev, row.st_ino, row.st_size, row.st_mtime_ns, row.st_ctime_ns)
+
+
+def _read_identity_receipt_raw(path: Path) -> bytes:
+    try:
+        raw = read_owner_only_nofollow_bounded(
+            absolute_lexical_path(path),
+            _MAX_RECEIPT_BYTES,
+        )
+    except Exception:
+        raise PermissionError("runtime_provider_identity_unavailable") from None
+    if type(raw) is not bytes or not 1 <= len(raw) <= _MAX_RECEIPT_BYTES:
+        raise PermissionError("runtime_provider_identity_unavailable")
+    return raw
+
+
 def _read_receipt(path: Path, now: datetime) -> _OpenAIRuntimeProviderIdentityReceiptV1:
+    return _parse_receipt_raw(_read_identity_receipt_raw(path), now)
+
+
+def _parse_receipt_raw(
+    raw: bytes,
+    now: datetime,
+) -> _OpenAIRuntimeProviderIdentityReceiptV1:
     try:
         receipt = parse_contract_json(
             _OpenAIRuntimeProviderIdentityReceiptV1,
-            read_owner_only_nofollow_bounded(path, _MAX_RECEIPT_BYTES),
+            raw,
             max_bytes=_MAX_RECEIPT_BYTES,
             require_canonical=True,
         )
@@ -568,14 +924,28 @@ def _read_receipt(path: Path, now: datetime) -> _OpenAIRuntimeProviderIdentityRe
         raise PermissionError("runtime_provider_identity_unavailable") from None
 
 
-def _read_anchor(provider: SecretProvider) -> _OpenAIMonotonicAnchorV1:
+def _read_anchor_raw(provider: _KeychainReadSecretProvider) -> bytes:
+    try:
+        raw = provider.get(
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        )
+    except Exception:
+        raise PermissionError("runtime_provider_identity_unavailable") from None
+    if type(raw) is not bytes or not 1 <= len(raw) <= _MAX_ANCHOR_BYTES:
+        raise PermissionError("runtime_provider_identity_unavailable")
+    return raw
+
+
+def _read_anchor(provider: _KeychainReadSecretProvider) -> _OpenAIMonotonicAnchorV1:
+    return _parse_anchor_raw(_read_anchor_raw(provider))
+
+
+def _parse_anchor_raw(raw: bytes) -> _OpenAIMonotonicAnchorV1:
     try:
         anchor = parse_contract_json(
             _OpenAIMonotonicAnchorV1,
-            provider.get(
-                OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
-                OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
-            ),
+            raw,
             max_bytes=_MAX_ANCHOR_BYTES,
             require_canonical=True,
         )
@@ -592,14 +962,30 @@ def _read_anchor(provider: SecretProvider) -> _OpenAIMonotonicAnchorV1:
         raise PermissionError("runtime_provider_identity_unavailable") from None
 
 
-def _read_registration(provider: SecretProvider) -> _OpenAIKeychainRegistrationV1:
+def _read_registration_raw(provider: _KeychainReadSecretProvider) -> bytes:
+    try:
+        raw = provider.get(
+            OPENAI_RUNTIME_IDENTITY_REGISTRATION_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT,
+        )
+    except Exception:
+        raise PermissionError("runtime_provider_identity_unavailable") from None
+    if type(raw) is not bytes or not 1 <= len(raw) <= _MAX_REGISTRATION_BYTES:
+        raise PermissionError("runtime_provider_identity_unavailable")
+    return raw
+
+
+def _read_registration(
+    provider: _KeychainReadSecretProvider,
+) -> _OpenAIKeychainRegistrationV1:
+    return _parse_registration_raw(_read_registration_raw(provider))
+
+
+def _parse_registration_raw(raw: bytes) -> _OpenAIKeychainRegistrationV1:
     try:
         registration = parse_contract_json(
             _OpenAIKeychainRegistrationV1,
-            provider.get(
-                OPENAI_RUNTIME_IDENTITY_REGISTRATION_SERVICE,
-                OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT,
-            ),
+            raw,
             max_bytes=_MAX_REGISTRATION_BYTES,
             require_canonical=True,
         )
@@ -629,6 +1015,22 @@ def _require_anchor_matches_receipt(
         or not hmac.compare_digest(
             anchor.project_id_commitment_sha256,
             receipt.project_id_commitment_sha256,
+        )
+    ):
+        raise PermissionError("runtime_provider_identity_unavailable")
+
+
+def _require_registration_matches_anchor(
+    registration: _OpenAIKeychainRegistrationV1,
+    anchor: _OpenAIMonotonicAnchorV1,
+) -> None:
+    if (
+        registration.generation != anchor.highest_accepted_generation
+        or registration.credential_keychain_service != anchor.credential_keychain_service
+        or registration.credential_keychain_account != anchor.credential_keychain_account
+        or not hmac.compare_digest(
+            registration.project_id_commitment_sha256,
+            anchor.project_id_commitment_sha256,
         )
     ):
         raise PermissionError("runtime_provider_identity_unavailable")

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import re
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Literal, Protocol
@@ -36,6 +37,7 @@ _OPENAI_PROJECT_ID = re.compile(r"^proj_[A-Za-z0-9_-]{1,123}$")
 _CENTS_TO_MICROS_USD = 10_000
 _MAX_PROVIDER_LIMIT_MICROS_USD = 100_000_000
 _MAX_REVIEW_SOURCE_CAPTURE_BYTES = 1_048_576
+_PROVIDER_REVIEW_SAVEPOINT = "provider_review_commissioning"
 
 
 @dataclass(frozen=True, slots=True)
@@ -216,6 +218,68 @@ def _parse_review(raw: object) -> ProviderReviewV1:
         raise PermissionError("provider_review_not_current") from None
 
 
+def _require_current_review_for_identity(
+    review: ProviderReviewV1,
+    reviewed_at: datetime,
+    provider: str,
+    model: str,
+    purpose: str,
+    now: datetime,
+    identity: RuntimeProviderIdentity,
+) -> None:
+    if (
+        type(provider) is not str
+        or provider != "openai"
+        or type(model) is not str
+        or type(purpose) is not str
+    ):
+        raise PermissionError("provider_review_not_current")
+    normalized_now = _trusted_now(now)
+    expires_at = review.expires_at.astimezone(UTC)
+    if (
+        reviewed_at > normalized_now
+        or expires_at > reviewed_at + _REVIEW_MAX_AGE
+        or normalized_now >= expires_at
+        or model not in review.models
+        or purpose not in review.purposes
+        or (purpose, model) not in _OPENAI_ROUTES
+    ):
+        raise PermissionError("provider_review_not_current")
+    if (
+        type(identity) is not RuntimeProviderIdentity
+        or type(identity.project_id_commitment_sha256) is not str
+        or len(identity.project_id_commitment_sha256) != 64
+        or any(
+            character not in "0123456789abcdef"
+            for character in identity.project_id_commitment_sha256
+        )
+        or type(identity.credential_kind) is not str
+        or type(identity.admin_key_present) is not bool
+        or identity.credential_keychain_service != "tuntun.provider.openai"
+        or identity.credential_keychain_account != "api-v1"
+    ):
+        raise PermissionError("provider_review_not_current")
+    hard_limit = review.provider_hard_limit
+    calculated_commitment = hashlib.sha256(
+        canonical_mapping_bytes(hard_limit.committed_settings())
+    ).hexdigest()
+    if (
+        not hmac.compare_digest(
+            hard_limit.settings_commitment_sha256,
+            calculated_commitment,
+        )
+        or not hmac.compare_digest(
+            hard_limit.project_id_commitment_sha256,
+            identity.project_id_commitment_sha256,
+        )
+        or hard_limit.runtime_credential_kind != identity.credential_kind
+        or hard_limit.runtime_admin_key_present is not identity.admin_key_present
+        or identity.credential_kind != "project_service_account"
+        or identity.admin_key_present is not False
+    ):
+        raise PermissionError("provider_review_not_current")
+
+
 def commission_openai_provider_review_for_owner_attended_ceremony(
     transaction: UnitOfWorkProtocol,
     runtime_identities: RuntimeProviderIdentityReader,
@@ -279,10 +343,17 @@ def commission_openai_provider_review_for_owner_attended_ceremony(
             },
             strict=True,
         )
-        _persist_provider_review(transaction, review, reviewed_at, expected_provider_version)
-        store = ProviderReviewStore(transaction, runtime_identities)
         for purpose, model in _OPENAI_ROUTES:
-            store.require_current("openai", model, purpose, reviewed_at)
+            _require_current_review_for_identity(
+                review,
+                reviewed_at,
+                "openai",
+                model,
+                purpose,
+                reviewed_at,
+                runtime_identity,
+            )
+        _persist_provider_review(transaction, review, reviewed_at, expected_provider_version)
         return review
     except PermissionError:
         raise PermissionError("provider_review_commissioning_failed") from None
@@ -328,41 +399,51 @@ def _persist_provider_review(
 ) -> None:
     raw = canonical_bytes(review).decode("utf-8")
     reviewed_at_storage = utc_storage(reviewed_at)
-    if review.review_version == 1:
-        result = transaction.exec_driver_sql(
-            "INSERT INTO runtime_settings(key,value_json,version,updated_at) VALUES(?,?,?,?)",
-            (
-                _OPENAI_REVIEW_KEY,
-                raw,
-                1,
-                reviewed_at_storage,
-            ),
-        )
-    else:
-        result = transaction.exec_driver_sql(
-            "UPDATE runtime_settings SET value_json=?,version=?,updated_at=? "
-            "WHERE key=? AND version=?",
-            (
-                raw,
-                review.review_version,
-                reviewed_at_storage,
-                _OPENAI_REVIEW_KEY,
-                expected_provider_version,
-            ),
-        )
-    if result.rowcount != 1:
-        raise PermissionError("provider_review_commissioning_failed")
-    readback = transaction.exec_driver_sql(
-        "SELECT value_json,version,updated_at FROM runtime_settings WHERE key=?",
-        (_OPENAI_REVIEW_KEY,),
-    ).fetchone()
-    if (
-        readback is None
-        or readback[0] != raw
-        or readback[1] != review.review_version
-        or readback[2] != reviewed_at_storage
-    ):
-        raise PermissionError("provider_review_commissioning_failed")
+    transaction.exec_driver_sql(f"SAVEPOINT {_PROVIDER_REVIEW_SAVEPOINT}")
+    try:
+        if review.review_version == 1:
+            result = transaction.exec_driver_sql(
+                "INSERT INTO runtime_settings(key,value_json,version,updated_at) "
+                "VALUES(?,?,?,?)",
+                (
+                    _OPENAI_REVIEW_KEY,
+                    raw,
+                    1,
+                    reviewed_at_storage,
+                ),
+            )
+        else:
+            result = transaction.exec_driver_sql(
+                "UPDATE runtime_settings SET value_json=?,version=?,updated_at=? "
+                "WHERE key=? AND version=?",
+                (
+                    raw,
+                    review.review_version,
+                    reviewed_at_storage,
+                    _OPENAI_REVIEW_KEY,
+                    expected_provider_version,
+                ),
+            )
+        if result.rowcount != 1:
+            raise PermissionError("provider_review_commissioning_failed")
+        readback = transaction.exec_driver_sql(
+            "SELECT value_json,version,updated_at FROM runtime_settings WHERE key=?",
+            (_OPENAI_REVIEW_KEY,),
+        ).fetchone()
+        if (
+            readback is None
+            or readback[0] != raw
+            or readback[1] != review.review_version
+            or readback[2] != reviewed_at_storage
+        ):
+            raise PermissionError("provider_review_commissioning_failed")
+        transaction.exec_driver_sql(f"RELEASE SAVEPOINT {_PROVIDER_REVIEW_SAVEPOINT}")
+    except Exception:
+        with suppress(Exception):
+            transaction.exec_driver_sql(f"ROLLBACK TO SAVEPOINT {_PROVIDER_REVIEW_SAVEPOINT}")
+        with suppress(Exception):
+            transaction.exec_driver_sql(f"RELEASE SAVEPOINT {_PROVIDER_REVIEW_SAVEPOINT}")
+        raise PermissionError("provider_review_commissioning_failed") from None
 
 
 class ProviderReviewStore:
@@ -399,54 +480,20 @@ class ProviderReviewStore:
             raise PermissionError("provider_review_not_current")
         review = _parse_review(row[0])
         reviewed_at = _parse_storage_timestamp(row[1])
-        expires_at = review.expires_at.astimezone(UTC)
-        if (
-            reviewed_at > normalized_now
-            or expires_at > reviewed_at + _REVIEW_MAX_AGE
-            or normalized_now >= expires_at
-            or model not in review.models
-            or purpose not in review.purposes
-            or (purpose, model) not in _OPENAI_ROUTES
-        ):
-            raise PermissionError("provider_review_not_current")
 
         try:
             identity = self._runtime_identities.require_current(provider)
         except Exception:
             raise PermissionError("provider_review_not_current") from None
-        if (
-            type(identity) is not RuntimeProviderIdentity
-            or type(identity.project_id_commitment_sha256) is not str
-            or len(identity.project_id_commitment_sha256) != 64
-            or any(
-                character not in "0123456789abcdef"
-                for character in identity.project_id_commitment_sha256
-            )
-            or type(identity.credential_kind) is not str
-            or type(identity.admin_key_present) is not bool
-            or identity.credential_keychain_service != "tuntun.provider.openai"
-            or identity.credential_keychain_account != "api-v1"
-        ):
-            raise PermissionError("provider_review_not_current")
-        hard_limit = review.provider_hard_limit
-        calculated_commitment = hashlib.sha256(
-            canonical_mapping_bytes(hard_limit.committed_settings())
-        ).hexdigest()
-        if (
-            not hmac.compare_digest(
-                hard_limit.settings_commitment_sha256,
-                calculated_commitment,
-            )
-            or not hmac.compare_digest(
-                hard_limit.project_id_commitment_sha256,
-                identity.project_id_commitment_sha256,
-            )
-            or hard_limit.runtime_credential_kind != identity.credential_kind
-            or hard_limit.runtime_admin_key_present is not identity.admin_key_present
-            or identity.credential_kind != "project_service_account"
-            or identity.admin_key_present is not False
-        ):
-            raise PermissionError("provider_review_not_current")
+        _require_current_review_for_identity(
+            review,
+            reviewed_at,
+            provider,
+            model,
+            purpose,
+            normalized_now,
+            identity,
+        )
         return review
 
 
