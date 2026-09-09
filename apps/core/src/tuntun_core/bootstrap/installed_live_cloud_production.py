@@ -334,7 +334,7 @@ def probe_installed_live_cloud_evidence() -> LiveCloudPocInstalledEvidence:
         return _run_without_active_loop(probe)
     except PermissionError:
         raise PermissionError(_EVIDENCE_UNAVAILABLE) from None
-    except (OSError, RuntimeError, TypeError, ValueError):
+    except Exception:
         raise PermissionError(_EVIDENCE_UNAVAILABLE) from None
 
 
@@ -897,7 +897,7 @@ def build_production_live_cloud_dependencies() -> LiveCloudPocDependencies:
         return _InstalledLiveCloudAssembly(access=access, bundle=bundle).dependencies()
     except PermissionError:
         raise PermissionError(_COMPOSITION_UNAVAILABLE) from None
-    except (OSError, RuntimeError, TypeError, ValueError):
+    except Exception:
         raise PermissionError(_COMPOSITION_UNAVAILABLE) from None
 
 

@@ -33,6 +33,10 @@ from tuntun_core.services.providers.tts_activation import (
 NOW = datetime(2026, 9, 9, 9, tzinfo=UTC)
 
 
+class _PrivateInstalledFailure(Exception):
+    pass
+
+
 def _policy(**overrides: object) -> OpenAISpeechActivationPolicySnapshot:
     values: dict[str, object] = {
         "provider": "openai",
@@ -384,6 +388,40 @@ async def test_probe_rejects_active_loop_before_opening_installed_access(
         installed_production.probe_installed_live_cloud_evidence()
 
     assert calls == []
+
+
+def test_probe_maps_unexpected_installed_failure_to_public_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def build_access() -> _InstalledAccess:
+        raise _PrivateInstalledFailure("private installed-state detail")
+
+    monkeypatch.setattr(installed_production, "_build_installed_access", build_access)
+
+    with pytest.raises(PermissionError) as captured:
+        installed_production.probe_installed_live_cloud_evidence()
+
+    assert str(captured.value) == "installed_live_cloud_evidence_unavailable"
+    assert captured.value.__cause__ is None
+
+
+def test_dependency_builder_maps_unexpected_resource_failure_to_public_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def load_bundle() -> object:
+        raise _PrivateInstalledFailure("private packaged-resource detail")
+
+    monkeypatch.setattr(
+        installed_production,
+        "load_packaged_live_cloud_poc_resource_bundle",
+        load_bundle,
+    )
+
+    with pytest.raises(PermissionError) as captured:
+        installed_production.build_production_live_cloud_dependencies()
+
+    assert str(captured.value) == "installed_live_cloud_composition_unavailable"
+    assert captured.value.__cause__ is None
 
 
 class _CancellingClose:
