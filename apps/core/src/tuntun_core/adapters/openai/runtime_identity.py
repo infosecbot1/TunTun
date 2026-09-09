@@ -622,7 +622,7 @@ def _renew_or_replay_openai_runtime_identity(
     receipt_is_candidate = hmac.compare_digest(current_receipt_raw, receipt_raw)
     current_receipt: _OpenAIRuntimeProviderIdentityReceiptV1 | None = None
     if not receipt_is_candidate:
-        current_receipt = _parse_receipt_raw(current_receipt_raw, now)
+        current_receipt = _parse_recoverable_receipt_raw(current_receipt_raw, now)
         _require_anchor_matches_receipt(current_anchor, current_receipt)
     if current_registration is not None and current_receipt is not None:
         _require_registration_matches_receipt(current_registration, current_receipt)
@@ -899,6 +899,23 @@ def _parse_receipt_raw(
     raw: bytes,
     now: datetime,
 ) -> _OpenAIRuntimeProviderIdentityReceiptV1:
+    receipt = _parse_receipt_structural_raw(raw)
+    if now < receipt.issued_at.astimezone(UTC) or now >= receipt.expires_at.astimezone(UTC):
+        raise PermissionError("runtime_provider_identity_unavailable")
+    return receipt
+
+
+def _parse_recoverable_receipt_raw(
+    raw: bytes,
+    now: datetime,
+) -> _OpenAIRuntimeProviderIdentityReceiptV1:
+    receipt = _parse_receipt_structural_raw(raw)
+    if now < receipt.issued_at.astimezone(UTC):
+        raise PermissionError("runtime_provider_identity_unavailable")
+    return receipt
+
+
+def _parse_receipt_structural_raw(raw: bytes) -> _OpenAIRuntimeProviderIdentityReceiptV1:
     try:
         receipt = parse_contract_json(
             _OpenAIRuntimeProviderIdentityReceiptV1,
@@ -909,8 +926,6 @@ def _parse_receipt_raw(
         if (
             receipt.schema_version != _SCHEMA_RECEIPT
             or receipt.provider != _OPENAI_PROVIDER
-            or now < receipt.issued_at.astimezone(UTC)
-            or now >= receipt.expires_at.astimezone(UTC)
             or receipt.credential_kind != "project_service_account"
             or receipt.admin_key_present is not False
             or receipt.credential_keychain_service != _OPENAI_SECRET_SERVICE
