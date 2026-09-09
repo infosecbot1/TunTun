@@ -455,6 +455,7 @@ class CoreReachySession:
         readiness: TransportReadiness,
         clock: Clock,
         request_timeout: float = 2.0,
+        guest_disclosure_request_timeout: float = 25.0,
         cleanup_timeout: float = 0.250,
         heartbeat_interval: float = 1.0,
         heartbeat_timeout: float = 0.9,
@@ -500,6 +501,11 @@ class CoreReachySession:
         self._request_timeout = _bounded_positive_float(
             request_timeout,
             "request_timeout",
+            MAX_REQUEST_TIMEOUT_SECONDS,
+        )
+        self._guest_disclosure_request_timeout = _bounded_positive_float(
+            guest_disclosure_request_timeout,
+            "guest_disclosure_request_timeout",
             MAX_REQUEST_TIMEOUT_SECONDS,
         )
         self._cleanup_timeout = _bounded_positive_float(
@@ -557,7 +563,12 @@ class CoreReachySession:
                 future=future,
             )
             await self._send_control_text_bounded(canonical_bytes(frame).decode("utf-8"))
-            return await asyncio.wait_for(future, timeout=self._request_timeout)
+            response_timeout = (
+                self._guest_disclosure_request_timeout
+                if purpose == "reachy.guest_disclosure.v1"
+                else self._request_timeout
+            )
+            return await asyncio.wait_for(future, timeout=response_timeout)
         except BaseException:
             await self._abandon_exchange_correlation(correlation_id)
             raise

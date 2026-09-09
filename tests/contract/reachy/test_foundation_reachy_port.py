@@ -530,6 +530,7 @@ def _core_session(
     readiness: RecordingReadiness | None = None,
     clock: Clock | MutableClock | None = None,
     request_timeout: float = 0.05,
+    guest_disclosure_request_timeout: float = 25.0,
     cleanup_timeout: float = 0.05,
     heartbeat_interval: float = 1.0,
     heartbeat_timeout: float = 0.9,
@@ -562,6 +563,7 @@ def _core_session(
         readiness=readiness or RecordingReadiness(),
         clock=clock or Clock(),
         request_timeout=request_timeout,
+        guest_disclosure_request_timeout=guest_disclosure_request_timeout,
         cleanup_timeout=cleanup_timeout,
         heartbeat_interval=heartbeat_interval,
         heartbeat_timeout=heartbeat_timeout,
@@ -850,6 +852,63 @@ async def test_core_session_reserves_durable_sequence_before_send_and_abandons_t
     assert sent.correlation_id == state.reserved[0][0]
     assert sent.purpose == "reachy.health.v1"
     assert sent.kind == "request"
+
+
+@pytest.mark.asyncio
+async def test_core_session_uses_longer_bounded_timeout_for_spoken_disclosure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    state = RecordingState(events)
+    edge_signer = Ed25519PrivateKey.generate()
+    socket = ResponsiveSocket(
+        events,
+        signer=edge_signer,
+        response_purpose="reachy.guest_disclosure.v1",
+        response_kind="response",
+        response_payload=b"receipt",
+    )
+    session = _core_session(
+        socket=socket,
+        state=state,
+        handler=RecordingHandler(events),
+        edge_signer=edge_signer,
+        request_timeout=0.01,
+        guest_disclosure_request_timeout=0.5,
+    )
+    original_wait_for = asyncio.wait_for
+    observed_timeouts: list[float | None] = []
+
+    async def recording_wait_for(awaitable: Any, timeout: float | None) -> Any:
+        observed_timeouts.append(timeout)
+        return await original_wait_for(awaitable, timeout=timeout)
+
+    monkeypatch.setattr(reachy_session_module.asyncio, "wait_for", recording_wait_for)
+    receiver = asyncio.create_task(session._receive_loop())
+
+    assert (
+        await session.exchange_signed(
+            purpose="reachy.guest_disclosure.v1",
+            payload=b"{}",
+        )
+        == b"receipt"
+    )
+    await socket.push(None)
+    with pytest.raises(ConnectionError, match="reachy websocket closed"):
+        await receiver
+
+    assert observed_timeouts[:2] == [0.01, 0.5]
+
+
+@pytest.mark.parametrize("timeout", (0, -1, 31, float("nan"), float("inf"), True))
+def test_core_session_rejects_invalid_guest_disclosure_timeout(timeout: object) -> None:
+    with pytest.raises((TypeError, ValueError), match="guest_disclosure_request_timeout"):
+        _core_session(
+            socket=ScriptedSocket([]),
+            state=RecordingState([]),
+            handler=RecordingHandler([]),
+            guest_disclosure_request_timeout=cast(Any, timeout),
+        )
 
 
 @pytest.mark.asyncio
