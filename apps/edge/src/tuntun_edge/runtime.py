@@ -8,6 +8,7 @@ from typing import Any, Protocol, TypeVar
 
 from tuntun_contracts.reachy import SafetyReceipt
 
+from tuntun_edge.safety.control_flow import partition_control_flow
 from tuntun_edge.safety.watchdog import CoreWatchdog
 
 _ResultT = TypeVar("_ResultT")
@@ -56,38 +57,55 @@ async def safety_tick(
 ) -> str:
     try:
         controller_ready = await guard.poll()
-    except (asyncio.CancelledError, KeyboardInterrupt, SystemExit, GeneratorExit):
-        raise
-    except BaseException:
+    except BaseException as error:
+        control_flow, has_failure = partition_control_flow(error)
+        if control_flow:
+            controller_primary = control_flow[0]
+            for _additional in control_flow[1:]:
+                controller_primary.add_note("additional controller control-flow failure")
+            if has_failure:
+                controller_primary.add_note("additional controller failure")
+            raise controller_primary from None
         return "error_safe"
     if controller_ready is not True:
         return "error_safe"
-    if not watchdog.expired(now_mono):
+    primary: BaseException | None = None
+    offline_reason = "core_watchdog_expired"
+    try:
+        watchdog_expired = watchdog.expired(now_mono)
+    except BaseException as error:
+        control_flow, has_failure = partition_control_flow(error)
+        for control_error in control_flow:
+            if primary is None:
+                primary = control_error
+            else:
+                primary.add_note("additional watchdog state control-flow failure")
+        if has_failure and primary is not None:
+            primary.add_note("additional watchdog state failure")
+        watchdog_expired = True
+        offline_reason = "core_watchdog_invalid"
+    if not watchdog_expired:
         return "ready"
 
     failures: list[Exception] = []
-    primary: BaseException | None = None
     operations = (
         safety.close_media,
         safety.stop_playback,
         safety.stop_motion,
-        lambda: safety.enter_offline_essential("core_watchdog_expired"),
+        lambda: safety.enter_offline_essential(offline_reason),
     )
     for operation in operations:
         try:
             await operation()
-        except asyncio.CancelledError as error:
-            if primary is None:
-                primary = error
-            else:
-                primary.add_note("additional watchdog safety cancellation")
-        except (KeyboardInterrupt, SystemExit, GeneratorExit) as error:
-            if primary is None:
-                primary = error
-            else:
-                primary.add_note("additional watchdog safety control-flow failure")
-        except BaseException:
-            failures.append(RuntimeError("watchdog_safety_action_failed"))
+        except BaseException as error:
+            control_flow, has_failure = partition_control_flow(error)
+            for control_error in control_flow:
+                if primary is None:
+                    primary = control_error
+                else:
+                    primary.add_note("additional watchdog safety control-flow failure")
+            if has_failure:
+                failures.append(RuntimeError("watchdog_safety_action_failed"))
     if primary is not None:
         for _failure in failures:
             primary.add_note("additional watchdog safety action failure")

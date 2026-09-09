@@ -124,6 +124,38 @@ async def test_privacy_attempts_full_barrier_after_non_control_flow_base_failure
     assert [str(error) for error in captured.value.exceptions] == ["privacy_action_failed"]
 
 
+@pytest.mark.asyncio
+async def test_privacy_preserves_nested_cancellation_after_full_barrier() -> None:
+    calls: list[str] = []
+    cancellation = asyncio.CancelledError("owner cancellation")
+    grouped = BaseExceptionGroup(
+        "private grouped detail",
+        [cancellation, RuntimeError("private action detail")],
+    )
+    supervisor = PrivacySupervisor(
+        close_media=_action(calls, "close_media", failure=grouped),
+        clear_buffers=_action(calls, "clear_buffers"),
+        stop_playback=_action(calls, "stop_playback"),
+        stop_motion=_action(calls, "stop_motion"),
+        publish_state=lambda state: _action(calls, f"state:{state}")(),
+    )
+
+    with pytest.raises(asyncio.CancelledError) as captured:
+        await supervisor.activate()
+
+    assert captured.value is cancellation
+    assert calls == [
+        "close_media",
+        "clear_buffers",
+        "stop_playback",
+        "stop_motion",
+        "state:privacy",
+    ]
+    assert captured.value.__notes__ == ["additional privacy safety action failure"]
+    assert "private grouped detail" not in repr(captured.value.__notes__)
+    assert "private action detail" not in repr(captured.value.__notes__)
+
+
 def test_privacy_rejects_noncallable_dependencies() -> None:
     action = _action([], "safe")
 

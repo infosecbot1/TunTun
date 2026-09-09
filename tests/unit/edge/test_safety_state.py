@@ -187,6 +187,45 @@ async def test_stop_inference_cancellation_is_preserved() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure_stage", ("inference", "playback"))
+async def test_stop_preserves_nested_cancellation_without_private_group_details(
+    failure_stage: str,
+) -> None:
+    cancellation = asyncio.CancelledError("owner cancellation")
+    grouped = BaseExceptionGroup(
+        "private grouped detail",
+        [cancellation, RuntimeError("private action detail")],
+    )
+
+    async def infer(_frame: bytes) -> int:
+        if failure_stage == "inference":
+            raise grouped
+        return 950_000
+
+    class GroupFailingPlayback(_Playback):
+        async def stop(self) -> None:
+            if failure_stage == "playback":
+                raise grouped
+            await super().stop()
+
+    playback = GroupFailingPlayback(playing=True)
+    supervisor = StopSupervisor(
+        aec_available=True,
+        physical_stop_available=True,
+        playback=playback,
+        infer_stop=infer,
+    )
+
+    with pytest.raises(asyncio.CancelledError) as captured:
+        await supervisor.process_frame(FRAME, vad_active=True)
+
+    assert captured.value is cancellation
+    assert captured.value.__notes__ == ["additional stop supervision failure"]
+    assert "private grouped detail" not in repr(captured.value.__notes__)
+    assert "private action detail" not in repr(captured.value.__notes__)
+
+
+@pytest.mark.asyncio
 async def test_stop_inference_runtime_failure_is_content_free() -> None:
     async def fail(_frame: bytes) -> int:
         raise RuntimeError("private model detail")
@@ -316,6 +355,31 @@ async def test_safety_tick_honors_controller_error_safe_before_watchdog_actions(
 
 
 @pytest.mark.asyncio
+async def test_safety_tick_preserves_nested_controller_cancellation() -> None:
+    cancellation = asyncio.CancelledError("owner cancellation")
+    grouped = BaseExceptionGroup(
+        "private grouped detail",
+        [cancellation, RuntimeError("private controller detail")],
+    )
+
+    class GroupFailingGuard:
+        async def poll(self) -> bool:
+            raise grouped
+
+    safety = _WatchdogSafety()
+    watchdog = CoreWatchdog(timeout_seconds=2.0)
+
+    with pytest.raises(asyncio.CancelledError) as captured:
+        await safety_tick(GroupFailingGuard(), watchdog, safety, 0.0)
+
+    assert captured.value is cancellation
+    assert captured.value.__notes__ == ["additional controller failure"]
+    assert safety.calls == []
+    assert "private grouped detail" not in repr(captured.value.__notes__)
+    assert "private controller detail" not in repr(captured.value.__notes__)
+
+
+@pytest.mark.asyncio
 async def test_expired_watchdog_completes_full_offline_safety_barrier() -> None:
     guard = _ControllerGuard()
     safety = _WatchdogSafety()
@@ -384,3 +448,45 @@ async def test_expired_watchdog_attempts_full_barrier_after_base_failure() -> No
         "offline:core_watchdog_expired",
     ]
     assert [str(error) for error in captured.value.exceptions] == ["watchdog_safety_action_failed"]
+
+
+@pytest.mark.asyncio
+async def test_expired_watchdog_preserves_nested_cancellation_after_full_barrier() -> None:
+    cancellation = asyncio.CancelledError("owner cancellation")
+    grouped = BaseExceptionGroup(
+        "private grouped detail",
+        [cancellation, RuntimeError("private action detail")],
+    )
+    guard = _ControllerGuard()
+    safety = _WatchdogSafety(failures={"close_media": grouped})
+    watchdog = CoreWatchdog(timeout_seconds=2.0)
+
+    with pytest.raises(asyncio.CancelledError) as captured:
+        await safety_tick(guard, watchdog, safety, 0.0)
+
+    assert captured.value is cancellation
+    assert safety.calls == [
+        "close_media",
+        "stop_playback",
+        "stop_motion",
+        "offline:core_watchdog_expired",
+    ]
+    assert captured.value.__notes__ == ["additional watchdog safety action failure"]
+    assert "private grouped detail" not in repr(captured.value.__notes__)
+    assert "private action detail" not in repr(captured.value.__notes__)
+
+
+@pytest.mark.asyncio
+async def test_watchdog_time_rollback_completes_invalid_state_safety_barrier() -> None:
+    guard = _ControllerGuard()
+    safety = _WatchdogSafety()
+    watchdog = CoreWatchdog(timeout_seconds=2.0)
+    watchdog.heartbeat(10.0)
+
+    assert await safety_tick(guard, watchdog, safety, 9.0) == "offline_essential"
+    assert safety.calls == [
+        "close_media",
+        "stop_playback",
+        "stop_motion",
+        "offline:core_watchdog_invalid",
+    ]

@@ -1,19 +1,13 @@
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Awaitable, Callable
-from typing import Final, Protocol
+from typing import Final, NoReturn, Protocol
 
 from tuntun_edge.audio.wakeword import WAKE_FRAME_BYTES
+from tuntun_edge.safety.control_flow import partition_control_flow
 
 _STOP_THRESHOLD_MICROS: Final = 900_000
 _SCORE_MAX: Final = 1_000_000
-_CONTROL_FLOW_ERRORS: tuple[type[BaseException], ...] = (
-    asyncio.CancelledError,
-    KeyboardInterrupt,
-    SystemExit,
-    GeneratorExit,
-)
 
 
 class Playback(Protocol):
@@ -70,20 +64,16 @@ class StopSupervisor:
             return False
         try:
             playing = self._playback.is_playing
-        except _CONTROL_FLOW_ERRORS:
-            raise
-        except BaseException:
-            raise StopSupervisionError() from None
+        except BaseException as error:
+            _raise_stop_failure(error)
         if type(playing) is not bool:
             raise TypeError("playback_state_invalid")
         if playing and not self._aec_available:
             return False
         try:
             score = await self._infer_stop(frame)
-        except _CONTROL_FLOW_ERRORS:
-            raise
-        except BaseException:
-            raise StopSupervisionError() from None
+        except BaseException as error:
+            _raise_stop_failure(error)
         if type(score) is not int:
             raise TypeError("stop_score_invalid")
         if not 0 <= score <= _SCORE_MAX:
@@ -92,11 +82,21 @@ class StopSupervisor:
             return False
         try:
             await self._playback.stop()
-        except _CONTROL_FLOW_ERRORS:
-            raise
-        except BaseException:
-            raise StopSupervisionError() from None
+        except BaseException as error:
+            _raise_stop_failure(error)
         return True
+
+
+def _raise_stop_failure(error: BaseException) -> NoReturn:
+    control_flow, has_failure = partition_control_flow(error)
+    if not control_flow:
+        raise StopSupervisionError() from None
+    primary = control_flow[0]
+    for _additional in control_flow[1:]:
+        primary.add_note("additional stop supervision control-flow failure")
+    if has_failure:
+        primary.add_note("additional stop supervision failure")
+    raise primary from None
 
 
 __all__ = ["Playback", "StopSupervisionError", "StopSupervisor"]

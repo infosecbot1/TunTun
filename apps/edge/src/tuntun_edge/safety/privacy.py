@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-import asyncio
 import inspect
 from collections.abc import Awaitable, Callable
+
+from tuntun_edge.safety.control_flow import partition_control_flow
 
 SafetyAction = Callable[[], Awaitable[None]]
 PublishState = Callable[[str], Awaitable[None]]
@@ -41,18 +42,15 @@ class PrivacySupervisor:
                 if not inspect.isawaitable(result):
                     raise TypeError("privacy_action_invalid")
                 await result
-            except asyncio.CancelledError as error:
-                if primary is None:
-                    primary = error
-                else:
-                    primary.add_note("additional privacy safety action cancellation")
-            except (KeyboardInterrupt, SystemExit, GeneratorExit) as error:
-                if primary is None:
-                    primary = error
-                else:
-                    primary.add_note("additional privacy safety control-flow failure")
-            except BaseException:
-                failures.append(RuntimeError("privacy_action_failed"))
+            except BaseException as error:
+                control_flow, has_failure = partition_control_flow(error)
+                for control_error in control_flow:
+                    if primary is None:
+                        primary = control_error
+                    else:
+                        primary.add_note("additional privacy safety control-flow failure")
+                if has_failure:
+                    failures.append(RuntimeError("privacy_action_failed"))
         if primary is not None:
             for _failure in failures:
                 primary.add_note("additional privacy safety action failure")
