@@ -5,6 +5,7 @@ import binascii
 import hmac
 import math
 import platform
+from typing import Any
 
 import keyring
 from keyring.backend import KeyringBackend
@@ -17,6 +18,7 @@ from .provider import (
 )
 
 MAX_ENCODED_SECRET_CHARS = ((MAX_SECRET_BYTES + 2) // 3) * 4
+_ERR_SEC_DUPLICATE_ITEM = -25299
 
 
 def _load_macos_keyring_type() -> type[KeyringBackend]:
@@ -25,6 +27,14 @@ def _load_macos_keyring_type() -> type[KeyringBackend]:
     except Exception:
         raise RuntimeError("macOS Keychain backend is unavailable") from None
     return Keyring
+
+
+def _load_macos_keyring_api() -> Any:
+    try:
+        from keyring.backends.macOS import api
+    except Exception:
+        raise RuntimeError("macOS Keychain backend is unavailable") from None
+    return api
 
 
 def _bind_macos_backend(
@@ -102,6 +112,66 @@ class MacOSKeychainSecretProvider(SecretProvider):
             raise RuntimeError("secret write failed") from None
         if not hmac.compare_digest(self.get(service, account), value):
             raise RuntimeError("secret write verification failed")
+
+    def create_if_absent(self, service: str, account: str, value: bytes) -> bool:
+        service, account = validate_secret_identifier(service, account)
+        value = validate_secret_value(value)
+        encoded = base64.b64encode(value).decode("ascii")
+        api = _load_macos_keyring_api()
+        try:
+            query = api.create_query(
+                kSecClass=api.k_("kSecClassGenericPassword"),
+                kSecAttrService=service,
+                kSecAttrAccount=account,
+                kSecValueData=encoded,
+            )
+            status = api.SecItemAdd(query, None)
+            if status == _ERR_SEC_DUPLICATE_ITEM:
+                return False
+            api.Error.raise_for_status(status)
+        except api.KeychainDenied as error:
+            raise RuntimeError("secret write failed") from error
+        except api.Error:
+            raise RuntimeError("secret write failed") from None
+        if not hmac.compare_digest(self.get(service, account), value):
+            raise RuntimeError("secret write verification failed")
+        return True
+
+    def replace_if_current(
+        self,
+        service: str,
+        account: str,
+        expected: bytes,
+        value: bytes,
+    ) -> bool:
+        service, account = validate_secret_identifier(service, account)
+        expected = validate_secret_value(expected)
+        value = validate_secret_value(value)
+        encoded_expected = base64.b64encode(expected).decode("ascii")
+        encoded_value = base64.b64encode(value).decode("ascii")
+        api = _load_macos_keyring_api()
+        sec_item_update = api._sec.SecItemUpdate
+        sec_item_update.restype = api.OS_status
+        sec_item_update.argtypes = (api.c_void_p, api.c_void_p)
+        try:
+            query = api.create_query(
+                kSecClass=api.k_("kSecClassGenericPassword"),
+                kSecAttrService=service,
+                kSecAttrAccount=account,
+                kSecValueData=encoded_expected,
+            )
+            attributes = api.create_query(kSecValueData=encoded_value)
+            status = sec_item_update(query, attributes)
+            if status == api.error.item_not_found:
+                return False
+            api.Error.raise_for_status(status)
+        except api.KeychainDenied as error:
+            raise RuntimeError("secret write failed") from error
+        except api.Error:
+            raise RuntimeError("secret write failed") from None
+        if not hmac.compare_digest(self.get(service, account), value):
+            raise RuntimeError("secret write verification failed")
+        return True
 
     def delete(self, service: str, account: str) -> None:
         service, account = validate_secret_identifier(service, account)

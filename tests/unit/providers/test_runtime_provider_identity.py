@@ -9,13 +9,18 @@ from uuid import UUID
 import pytest
 from tuntun_contracts.base import canonical_mapping_bytes
 from tuntun_core.adapters.keychain.provider import SECRET_IDS
+from tuntun_core.adapters.openai import runtime_identity as runtime_identity_module
 from tuntun_core.adapters.openai.client import build_openai_client_from_runtime_identity
 from tuntun_core.adapters.openai.runtime_identity import (
+    OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+    OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
     OPENAI_RUNTIME_IDENTITY_RECEIPT_RELATIVE_PATH,
     OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT,
     OPENAI_RUNTIME_IDENTITY_REGISTRATION_SERVICE,
     FixedPathKeychainRuntimeProviderIdentityReader,
+    initialize_openai_runtime_provider_identity_anchor_for_commissioning,
     production_openai_runtime_provider_identities,
+    promote_openai_runtime_provider_identity_anchor_for_commissioning,
 )
 from tuntun_core.config.paths import ApplicationPaths
 from tuntun_core.services.providers.review import RuntimeProviderIdentity
@@ -26,12 +31,19 @@ PROJECT_COMMITMENT = "a" * 64
 OTHER_PROJECT_COMMITMENT = "b" * 64
 API_SECRET = b"sk-proj-task6-synthetic-key"
 RAW_PROJECT_SENTINEL = "proj_sensitive_runtime_project"
+LEGACY_FILESYSTEM_ANCHOR_RELATIVE_PATH = Path(
+    "providers/openai/runtime-provider-identity-anchor.json"
+)
 
 
 class CountingSecretProvider:
     def __init__(self) -> None:
         self.values: dict[tuple[str, str], bytes] = {}
         self.gets: list[tuple[str, str]] = []
+        self.sets: list[tuple[str, str]] = []
+        self.creates: list[tuple[str, str]] = []
+        self.replacements: list[tuple[str, str]] = []
+        self.deletes: list[tuple[str, str]] = []
 
     def get(self, service: str, account: str) -> bytes:
         self.gets.append((service, account))
@@ -41,13 +53,35 @@ class CountingSecretProvider:
             raise RuntimeError("missing secret") from None
 
     def set(self, service: str, account: str, value: bytes) -> None:
+        self.sets.append((service, account))
         self.values[(service, account)] = value
 
     def delete(self, service: str, account: str) -> None:
+        self.deletes.append((service, account))
         self.values.pop((service, account), None)
 
     def exists(self, service: str, account: str) -> bool:
         return (service, account) in self.values
+
+    def create_if_absent(self, service: str, account: str, value: bytes) -> bool:
+        self.creates.append((service, account))
+        if (service, account) in self.values:
+            return False
+        self.values[(service, account)] = value
+        return True
+
+    def replace_if_current(
+        self,
+        service: str,
+        account: str,
+        expected: bytes,
+        value: bytes,
+    ) -> bool:
+        self.replacements.append((service, account))
+        if self.values.get((service, account)) != expected:
+            return False
+        self.values[(service, account)] = value
+        return True
 
 
 def _registration(**overrides: object) -> dict[str, object]:
@@ -90,26 +124,77 @@ def _receipt(
     return value
 
 
+def _anchor(**overrides: object) -> dict[str, object]:
+    service, account = SECRET_IDS["openai"]
+    value: dict[str, object] = {
+        "schema_version": "tuntun.openai-runtime-provider-identity-anchor.v1",
+        "provider": "openai",
+        "highest_accepted_generation": 7,
+        "project_id_commitment_sha256": PROJECT_COMMITMENT,
+        "credential_keychain_service": service,
+        "credential_keychain_account": account,
+    }
+    value.update(overrides)
+    return value
+
+
 def _sha256_json(value: dict[str, object]) -> str:
     from hashlib import sha256
 
     return sha256(canonical_mapping_bytes(value)).hexdigest()
 
 
-def _private_receipt_path(tmp_path: Path, receipt: dict[str, object] | bytes) -> Path:
+def _private_identity_path(
+    tmp_path: Path,
+    relative_path: Path,
+    value: dict[str, object] | bytes,
+) -> Path:
     root = tmp_path / "private-state"
-    root.mkdir(mode=0o700)
+    root.mkdir(mode=0o700, exist_ok=True)
     root.chmod(0o700)
-    path = root / OPENAI_RUNTIME_IDENTITY_RECEIPT_RELATIVE_PATH
-    path.parent.mkdir(parents=True, mode=0o700)
+    path = root / relative_path
+    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
     path.parent.chmod(0o700)
-    raw = canonical_mapping_bytes(receipt) if isinstance(receipt, dict) else receipt
+    raw = canonical_mapping_bytes(value) if isinstance(value, dict) else value
     path.write_bytes(raw)
     path.chmod(0o600)
     return path
 
 
-def _keychain(registration: dict[str, object] | None = None) -> CountingSecretProvider:
+def _private_receipt_path(
+    tmp_path: Path,
+    receipt: dict[str, object] | bytes,
+    *,
+    write_legacy_filesystem_anchor: bool = False,
+) -> Path:
+    path = _private_identity_path(
+        tmp_path,
+        OPENAI_RUNTIME_IDENTITY_RECEIPT_RELATIVE_PATH,
+        receipt,
+    )
+    if isinstance(receipt, dict) and write_legacy_filesystem_anchor:
+        _private_anchor_path(
+            tmp_path,
+            _anchor(
+                highest_accepted_generation=receipt["generation"],
+                project_id_commitment_sha256=receipt["project_id_commitment_sha256"],
+                credential_keychain_service=receipt["credential_keychain_service"],
+                credential_keychain_account=receipt["credential_keychain_account"],
+            ),
+        )
+    return path
+
+
+def _private_anchor_path(tmp_path: Path, anchor: dict[str, object] | bytes) -> Path:
+    return _private_identity_path(tmp_path, LEGACY_FILESYSTEM_ANCHOR_RELATIVE_PATH, anchor)
+
+
+def _keychain(
+    registration: dict[str, object] | None = None,
+    *,
+    anchor: dict[str, object] | bytes | None = None,
+    include_anchor: bool = True,
+) -> CountingSecretProvider:
     keychain = CountingSecretProvider()
     registration = _registration() if registration is None else registration
     keychain.set(
@@ -117,9 +202,95 @@ def _keychain(registration: dict[str, object] | None = None) -> CountingSecretPr
         OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT,
         canonical_mapping_bytes(registration),
     )
+    if include_anchor:
+        anchor = _anchor() if anchor is None else anchor
+        keychain.set(
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+            canonical_mapping_bytes(anchor) if isinstance(anchor, dict) else anchor,
+        )
     service, account = SECRET_IDS["openai"]
     keychain.set(service, account, API_SECRET)
     return keychain
+
+
+class FailingAnchorWriteSecretProvider(CountingSecretProvider):
+    def __init__(self) -> None:
+        super().__init__()
+        self.fail_anchor_write = False
+
+    def replace_if_current(
+        self,
+        service: str,
+        account: str,
+        expected: bytes,
+        value: bytes,
+    ) -> bool:
+        self.replacements.append((service, account))
+        if (
+            self.fail_anchor_write
+            and service == OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE
+            and account == OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT
+        ):
+            raise RuntimeError("secret write failed")
+        if self.values.get((service, account)) != expected:
+            return False
+        self.values[(service, account)] = value
+        return True
+
+
+class RacingAnchorCreateSecretProvider(CountingSecretProvider):
+    def create_if_absent(self, service: str, account: str, value: bytes) -> bool:
+        self.creates.append((service, account))
+        if (
+            service == OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE
+            and account == OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT
+        ):
+            self.values[(service, account)] = canonical_mapping_bytes(
+                _anchor(highest_accepted_generation=9)
+            )
+            return False
+        self.values[(service, account)] = value
+        return True
+
+
+class RacingAnchorPromoteSecretProvider(CountingSecretProvider):
+    def replace_if_current(
+        self,
+        service: str,
+        account: str,
+        expected: bytes,
+        value: bytes,
+    ) -> bool:
+        self.replacements.append((service, account))
+        if (
+            service == OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE
+            and account == OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT
+        ):
+            self.values[(service, account)] = canonical_mapping_bytes(
+                _anchor(highest_accepted_generation=9)
+            )
+            return False
+        if self.values.get((service, account)) != expected:
+            return False
+        self.values[(service, account)] = value
+        return True
+
+
+class MismatchedAnchorReadbackSecretProvider(CountingSecretProvider):
+    def __init__(self) -> None:
+        super().__init__()
+        self.mismatch_anchor_readback = False
+
+    def get(self, service: str, account: str) -> bytes:
+        if (
+            self.mismatch_anchor_readback
+            and service == OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE
+            and account == OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT
+        ):
+            self.gets.append((service, account))
+            return canonical_mapping_bytes(_anchor(highest_accepted_generation=1))
+        return super().get(service, account)
 
 
 def _reader(
@@ -151,6 +322,10 @@ def test_fixed_path_keychain_reader_returns_sanitized_openai_identity(tmp_path: 
     )
     assert keychain.gets == [
         (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        ),
+        (
             OPENAI_RUNTIME_IDENTITY_REGISTRATION_SERVICE,
             OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT,
         )
@@ -170,6 +345,529 @@ def test_runtime_identity_reader_has_no_raw_or_ambient_construction_inputs() -> 
         "request",
         "http",
     } & set(signature.parameters)
+
+
+@pytest.mark.asyncio
+async def test_matched_old_receipt_and_registration_rejected_by_newer_anchor_before_api_secret(
+    tmp_path: Path,
+) -> None:
+    old_registration = _registration(receipt_id=str(UUID(int=7)), generation=7)
+    receipt_path = _private_receipt_path(
+        tmp_path,
+        _receipt(old_registration),
+        write_legacy_filesystem_anchor=True,
+    )
+    keychain = _keychain(
+        old_registration,
+        anchor=_anchor(highest_accepted_generation=8),
+    )
+    client = None
+
+    try:
+        with pytest.raises(PermissionError, match="runtime_provider_identity_unavailable"):
+            client = build_openai_client_from_runtime_identity(
+                keychain,
+                _reader(receipt_path, keychain),
+            )
+    finally:
+        if client is not None:
+            await client.close()
+
+    assert keychain.gets == [
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        )
+    ]
+
+
+def test_newer_valid_identity_requires_commissioned_keychain_anchor_without_promotion(
+    tmp_path: Path,
+) -> None:
+    registration = _registration(receipt_id=str(UUID(int=8)), generation=8)
+    receipt_path = _private_receipt_path(tmp_path, _receipt(registration))
+    keychain = _keychain(registration, anchor=_anchor(highest_accepted_generation=7))
+    keychain.gets.clear()
+    keychain.sets.clear()
+    keychain.replacements.clear()
+    old_anchor = keychain.values[
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        )
+    ]
+
+    with pytest.raises(PermissionError, match="runtime_provider_identity_unavailable"):
+        _reader(receipt_path, keychain).require_current("openai")
+    assert keychain.gets == [
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        )
+    ]
+    assert keychain.sets == []
+    assert keychain.replacements == []
+    assert (
+        keychain.values[
+            (
+                OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+                OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+            )
+        ]
+        == old_anchor
+    )
+    assert not hasattr(runtime_identity_module, "OPENAI_RUNTIME_IDENTITY_ANCHOR_RELATIVE_PATH")
+
+
+def test_attended_commissioning_promotes_keychain_anchor_after_registration_validation(
+    tmp_path: Path,
+) -> None:
+    registration = _registration(receipt_id=str(UUID(int=8)), generation=8)
+    receipt_path = _private_receipt_path(tmp_path, _receipt(registration))
+    keychain = _keychain(registration, anchor=_anchor(highest_accepted_generation=7))
+    keychain.gets.clear()
+    keychain.sets.clear()
+    keychain.replacements.clear()
+
+    promote_openai_runtime_provider_identity_anchor_for_commissioning(
+        receipt_path,
+        keychain,
+        allow_attended_commissioning=True,
+        now=lambda: NOW,
+    )
+
+    assert keychain.gets == [
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        ),
+        (
+            OPENAI_RUNTIME_IDENTITY_REGISTRATION_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT,
+        ),
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        ),
+    ]
+    assert keychain.sets == []
+    assert keychain.replacements == [
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        )
+    ]
+    assert keychain.deletes == []
+    assert keychain.values[
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        )
+    ] == canonical_mapping_bytes(_anchor(highest_accepted_generation=8))
+
+
+def test_attended_initial_commissioning_creates_absent_keychain_anchor_with_readback(
+    tmp_path: Path,
+) -> None:
+    registration = _registration()
+    receipt_path = _private_receipt_path(tmp_path, _receipt(registration))
+    keychain = _keychain(registration, include_anchor=False)
+    keychain.gets.clear()
+    keychain.sets.clear()
+    keychain.creates.clear()
+
+    initialize_openai_runtime_provider_identity_anchor_for_commissioning(
+        receipt_path,
+        keychain,
+        allow_attended_commissioning=True,
+        now=lambda: NOW,
+    )
+
+    assert keychain.gets == [
+        (
+            OPENAI_RUNTIME_IDENTITY_REGISTRATION_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT,
+        ),
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        ),
+    ]
+    assert keychain.sets == []
+    assert keychain.creates == [
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        )
+    ]
+    assert keychain.deletes == []
+    assert keychain.values[
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        )
+    ] == canonical_mapping_bytes(_anchor())
+
+
+def test_attended_initial_commissioning_rejects_duplicate_anchor_before_registration_or_write(
+    tmp_path: Path,
+) -> None:
+    registration = _registration()
+    receipt_path = _private_receipt_path(tmp_path, _receipt(registration))
+    keychain = _keychain(registration)
+    keychain.gets.clear()
+    keychain.sets.clear()
+    keychain.creates.clear()
+
+    with pytest.raises(PermissionError, match="runtime_provider_identity_unavailable"):
+        initialize_openai_runtime_provider_identity_anchor_for_commissioning(
+            receipt_path,
+            keychain,
+            allow_attended_commissioning=True,
+            now=lambda: NOW,
+        )
+
+    assert keychain.gets == []
+    assert keychain.sets == []
+    assert keychain.creates == []
+    assert keychain.deletes == []
+
+
+def test_attended_initial_commissioning_preserves_racing_anchor_without_api_secret_read(
+    tmp_path: Path,
+) -> None:
+    registration = _registration()
+    receipt_path = _private_receipt_path(tmp_path, _receipt(registration))
+    keychain = RacingAnchorCreateSecretProvider()
+    keychain.set(
+        OPENAI_RUNTIME_IDENTITY_REGISTRATION_SERVICE,
+        OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT,
+        canonical_mapping_bytes(registration),
+    )
+    service, account = SECRET_IDS["openai"]
+    keychain.set(service, account, API_SECRET)
+    keychain.gets.clear()
+    keychain.sets.clear()
+    keychain.creates.clear()
+
+    with pytest.raises(PermissionError, match="runtime_provider_identity_unavailable"):
+        initialize_openai_runtime_provider_identity_anchor_for_commissioning(
+            receipt_path,
+            keychain,
+            allow_attended_commissioning=True,
+            now=lambda: NOW,
+        )
+
+    assert keychain.gets == [
+        (
+            OPENAI_RUNTIME_IDENTITY_REGISTRATION_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT,
+        ),
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        )
+    ]
+    assert keychain.sets == []
+    assert keychain.creates == [
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        )
+    ]
+    assert keychain.deletes == []
+    assert keychain.values[
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        )
+    ] == canonical_mapping_bytes(_anchor(highest_accepted_generation=9))
+
+
+def test_attended_initial_commissioning_rejects_keychain_readback_mismatch(
+    tmp_path: Path,
+) -> None:
+    registration = _registration()
+    receipt_path = _private_receipt_path(tmp_path, _receipt(registration))
+    keychain = MismatchedAnchorReadbackSecretProvider()
+    keychain.set(
+        OPENAI_RUNTIME_IDENTITY_REGISTRATION_SERVICE,
+        OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT,
+        canonical_mapping_bytes(registration),
+    )
+    service, account = SECRET_IDS["openai"]
+    keychain.set(service, account, API_SECRET)
+    keychain.gets.clear()
+    keychain.sets.clear()
+    keychain.creates.clear()
+    keychain.mismatch_anchor_readback = True
+
+    with pytest.raises(PermissionError, match="runtime_provider_identity_unavailable"):
+        initialize_openai_runtime_provider_identity_anchor_for_commissioning(
+            receipt_path,
+            keychain,
+            allow_attended_commissioning=True,
+            now=lambda: NOW,
+        )
+
+    assert keychain.gets == [
+        (
+            OPENAI_RUNTIME_IDENTITY_REGISTRATION_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT,
+        ),
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        ),
+    ]
+    assert keychain.sets == []
+    assert keychain.creates == [
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        )
+    ]
+    assert keychain.deletes == []
+
+
+def test_attended_commissioning_rejects_stale_receipt_before_registration_or_write(
+    tmp_path: Path,
+) -> None:
+    old_registration = _registration(receipt_id=str(UUID(int=7)), generation=7)
+    receipt_path = _private_receipt_path(
+        tmp_path,
+        _receipt(old_registration),
+        write_legacy_filesystem_anchor=True,
+    )
+    keychain = _keychain(old_registration, anchor=_anchor(highest_accepted_generation=8))
+    keychain.gets.clear()
+    keychain.sets.clear()
+    keychain.replacements.clear()
+
+    with pytest.raises(PermissionError, match="runtime_provider_identity_unavailable"):
+        promote_openai_runtime_provider_identity_anchor_for_commissioning(
+            receipt_path,
+            keychain,
+            allow_attended_commissioning=True,
+            now=lambda: NOW,
+        )
+
+    assert keychain.gets == [
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        )
+    ]
+    assert keychain.sets == []
+    assert keychain.replacements == []
+    assert keychain.deletes == []
+
+
+def test_attended_commissioning_rejects_project_rebind_without_rebind_ceremony(
+    tmp_path: Path,
+) -> None:
+    registration = _registration(
+        receipt_id=str(UUID(int=8)),
+        generation=8,
+        project_id_commitment_sha256=OTHER_PROJECT_COMMITMENT,
+    )
+    receipt_path = _private_receipt_path(tmp_path, _receipt(registration))
+    keychain = _keychain(
+        registration,
+        anchor=_anchor(highest_accepted_generation=7),
+    )
+    keychain.gets.clear()
+    keychain.sets.clear()
+    keychain.replacements.clear()
+
+    with pytest.raises(PermissionError, match="runtime_provider_identity_unavailable"):
+        promote_openai_runtime_provider_identity_anchor_for_commissioning(
+            receipt_path,
+            keychain,
+            allow_attended_commissioning=True,
+            now=lambda: NOW,
+        )
+
+    assert keychain.gets == [
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        )
+    ]
+    assert keychain.sets == []
+    assert keychain.replacements == []
+    assert keychain.deletes == []
+
+
+def test_attended_commissioning_preserves_racing_newer_anchor_without_api_secret_read(
+    tmp_path: Path,
+) -> None:
+    registration = _registration(receipt_id=str(UUID(int=8)), generation=8)
+    receipt_path = _private_receipt_path(tmp_path, _receipt(registration))
+    keychain = RacingAnchorPromoteSecretProvider()
+    keychain.set(
+        OPENAI_RUNTIME_IDENTITY_REGISTRATION_SERVICE,
+        OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT,
+        canonical_mapping_bytes(registration),
+    )
+    keychain.set(
+        OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+        OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        canonical_mapping_bytes(_anchor(highest_accepted_generation=7)),
+    )
+    service, account = SECRET_IDS["openai"]
+    keychain.set(service, account, API_SECRET)
+    keychain.gets.clear()
+    keychain.sets.clear()
+    keychain.replacements.clear()
+
+    with pytest.raises(PermissionError, match="runtime_provider_identity_unavailable"):
+        promote_openai_runtime_provider_identity_anchor_for_commissioning(
+            receipt_path,
+            keychain,
+            allow_attended_commissioning=True,
+            now=lambda: NOW,
+        )
+
+    assert keychain.gets == [
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        ),
+        (
+            OPENAI_RUNTIME_IDENTITY_REGISTRATION_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT,
+        ),
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        ),
+    ]
+    assert keychain.sets == []
+    assert keychain.replacements == [
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        )
+    ]
+    assert keychain.deletes == []
+    assert keychain.values[
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        )
+    ] == canonical_mapping_bytes(_anchor(highest_accepted_generation=9))
+
+
+def test_attended_commissioning_write_failure_preserves_old_anchor_without_api_secret_read(
+    tmp_path: Path,
+) -> None:
+    registration = _registration(receipt_id=str(UUID(int=8)), generation=8)
+    receipt_path = _private_receipt_path(tmp_path, _receipt(registration))
+    keychain = FailingAnchorWriteSecretProvider()
+    keychain.set(
+        OPENAI_RUNTIME_IDENTITY_REGISTRATION_SERVICE,
+        OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT,
+        canonical_mapping_bytes(registration),
+    )
+    keychain.set(
+        OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+        OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        canonical_mapping_bytes(_anchor(highest_accepted_generation=7)),
+    )
+    service, account = SECRET_IDS["openai"]
+    keychain.set(service, account, API_SECRET)
+    old_anchor = keychain.values[
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        )
+    ]
+    keychain.gets.clear()
+    keychain.sets.clear()
+    keychain.replacements.clear()
+    keychain.fail_anchor_write = True
+
+    with pytest.raises(PermissionError, match="runtime_provider_identity_unavailable"):
+        promote_openai_runtime_provider_identity_anchor_for_commissioning(
+            receipt_path,
+            keychain,
+            allow_attended_commissioning=True,
+            now=lambda: NOW,
+        )
+
+    assert keychain.gets == [
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        ),
+        (
+            OPENAI_RUNTIME_IDENTITY_REGISTRATION_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT,
+        ),
+    ]
+    assert keychain.sets == []
+    assert keychain.replacements == [
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        )
+    ]
+    assert keychain.deletes == []
+    assert keychain.values[
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        )
+    ] == old_anchor
+
+
+def test_attended_commissioning_requires_explicit_attestation(tmp_path: Path) -> None:
+    receipt_path = _private_receipt_path(tmp_path, _receipt())
+    keychain = _keychain()
+
+    with pytest.raises(TypeError, match="commissioning_attestation_required"):
+        promote_openai_runtime_provider_identity_anchor_for_commissioning(  # type: ignore[arg-type]
+            receipt_path,
+            keychain,
+            allow_attended_commissioning=False,
+            now=lambda: NOW,
+        )
+
+    assert keychain.gets == []
+
+
+def test_missing_or_malformed_keychain_anchor_fails_before_registration_or_api_secret(
+    tmp_path: Path,
+) -> None:
+    receipt_path = _private_receipt_path(tmp_path, _receipt())
+    keychain = _keychain(include_anchor=False)
+
+    with pytest.raises(PermissionError, match="runtime_provider_identity_unavailable"):
+        _reader(receipt_path, keychain).require_current("openai")
+
+    assert keychain.gets == [
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        )
+    ]
+
+    keychain.gets.clear()
+    keychain.set(
+        OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+        OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        b'{"provider":"openai"}',
+    )
+    with pytest.raises(PermissionError, match="runtime_provider_identity_unavailable"):
+        _reader(receipt_path, keychain).require_current("openai")
+
+    assert keychain.gets == [
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        )
+    ]
 
 
 @pytest.mark.parametrize(
@@ -200,15 +898,36 @@ def test_tampered_foreign_or_admin_receipt_fails_before_keychain_read(
 
 
 @pytest.mark.parametrize(
-    "mutation",
+    ("mutation", "expected_gets"),
     (
-        {"project_id_commitment_sha256": OTHER_PROJECT_COMMITMENT},
-        {"keychain_registration_sha256": "c" * 64},
+        (
+            {"project_id_commitment_sha256": OTHER_PROJECT_COMMITMENT},
+            [
+                (
+                    OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+                    OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+                )
+            ],
+        ),
+        (
+            {"keychain_registration_sha256": "c" * 64},
+            [
+                (
+                    OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+                    OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+                ),
+                (
+                    OPENAI_RUNTIME_IDENTITY_REGISTRATION_SERVICE,
+                    OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT,
+                ),
+            ],
+        ),
     ),
 )
-def test_receipt_registration_mismatch_reads_registration_but_not_api_secret(
+def test_receipt_anchor_or_registration_mismatch_never_reads_api_secret(
     tmp_path: Path,
     mutation: dict[str, object],
+    expected_gets: list[tuple[str, str]],
 ) -> None:
     path = _private_receipt_path(tmp_path, _receipt(**mutation))
     keychain = _keychain()
@@ -216,12 +935,7 @@ def test_receipt_registration_mismatch_reads_registration_but_not_api_secret(
     with pytest.raises(PermissionError, match="runtime_provider_identity_unavailable"):
         _reader(path, keychain).require_current("openai")
 
-    assert keychain.gets == [
-        (
-            OPENAI_RUNTIME_IDENTITY_REGISTRATION_SERVICE,
-            OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT,
-        )
-    ]
+    assert keychain.gets == expected_gets
 
 
 @pytest.mark.parametrize(
@@ -250,6 +964,10 @@ def test_stale_replayed_or_mismatched_keychain_registration_fails_closed(
         _reader(path, keychain).require_current("openai")
 
     assert keychain.gets == [
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        ),
         (
             OPENAI_RUNTIME_IDENTITY_REGISTRATION_SERVICE,
             OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT,
@@ -336,6 +1054,10 @@ async def test_openai_client_runtime_identity_reads_api_secret_only_after_receip
         assert client.api_key == API_SECRET.decode("ascii")
         assert keychain.gets == [
             (
+                OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+                OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+            ),
+            (
                 OPENAI_RUNTIME_IDENTITY_REGISTRATION_SERVICE,
                 OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT,
             ),
@@ -378,12 +1100,27 @@ def test_production_helper_uses_application_paths_fixed_receipt_and_keychain(
     tmp_path: Path,
 ) -> None:
     app_paths = ApplicationPaths.create(tmp_path / "Tuntun")
-    keychain = _keychain()
-    reader = production_openai_runtime_provider_identities(
-        app_paths,
-        provider=keychain,
-        now=lambda: NOW,
-    )
+    reader = production_openai_runtime_provider_identities(app_paths)
 
     assert type(reader) is FixedPathKeychainRuntimeProviderIdentityReader
     assert reader.receipt_path == app_paths.data / OPENAI_RUNTIME_IDENTITY_RECEIPT_RELATIVE_PATH
+
+
+def test_production_helper_rejects_injected_secret_provider(tmp_path: Path) -> None:
+    app_paths = ApplicationPaths.create(tmp_path / "Tuntun")
+
+    with pytest.raises(TypeError):
+        production_openai_runtime_provider_identities(  # type: ignore[call-arg]
+            app_paths,
+            provider=_keychain(),
+        )
+
+
+def test_production_helper_rejects_injected_clock(tmp_path: Path) -> None:
+    app_paths = ApplicationPaths.create(tmp_path / "Tuntun")
+
+    with pytest.raises(TypeError):
+        production_openai_runtime_provider_identities(  # type: ignore[call-arg]
+            app_paths,
+            now=lambda: NOW,
+        )

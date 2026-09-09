@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
-from typing import cast
+from typing import Literal, cast
 
 import httpx
 from tuntun_core.adapters.keychain.provider import SECRET_IDS, SecretProvider, validate_secret_value
@@ -44,7 +44,7 @@ _BLOCKED_OPENAI_ENVIRONMENT = frozenset(
 
 __all__ = (
     "build_openai_client_from_runtime_identity",
-    "build_openai_client_from_secret_provider",
+    "build_openai_client_from_test_secret_provider",
     "qualify_openai_runtime_environment",
 )
 
@@ -84,10 +84,14 @@ def _require_secret_provider(value: object) -> SecretProvider:
     return cast(SecretProvider, value)
 
 
-def build_openai_client_from_secret_provider(
+def build_openai_client_from_test_secret_provider(
     secrets: SecretProvider,
     environ: Mapping[str, str] | None = None,
+    *,
+    allow_test_secret_provider: Literal[True],
 ) -> AsyncOpenAI:
+    if allow_test_secret_provider is not True:
+        raise TypeError("openai_test_secret_provider_attestation_required")
     qualify_openai_runtime_environment(environ)
     secret_provider = _require_secret_provider(secrets)
     service, account = SECRET_IDS["openai"]

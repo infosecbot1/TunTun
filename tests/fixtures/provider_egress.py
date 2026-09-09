@@ -55,6 +55,9 @@ from tuntun_core.services.providers.route_authorization import (
 from tuntun_core.services.providers.route_verifier import authorization_from_request
 from tuntun_core.services.storage_time import utc_storage
 from tuntun_testing.fake_clock import FakeClock
+from tuntun_testing.openai_runtime_identity import (
+    installed_test_production_openai_runtime_identity,
+)
 
 from tests.fixtures.provider_routes import PrerequisitesFake, RouteDatabase
 from tests.identity_support import StaticTask1IdentityKeyProvider
@@ -1832,25 +1835,26 @@ async def production_container(
     budget_evidence,
     tmp_path,
 ):
-    from tuntun_core.bootstrap.container import ProductionContainer
+    from tuntun_core.bootstrap import container as container_module
+    from tuntun_core.config.paths import ApplicationPaths
 
-    state_root = tmp_path / "production-state"
-    state_root.mkdir(mode=0o700)
-    state_root.chmod(0o700)
+    application_paths = ApplicationPaths.create(tmp_path / "production-state")
     provider_defaults_path = _copy_provider_defaults_to_private_path(tmp_path)
     reachy = _ProductionReachySafety()
-    container = ProductionContainer.build(
-        configured_state_root=state_root,
-        reachy=reachy,
-        sqlcipher_uow_factory=async_uow_factory,
-        timer_prompt_player=_UnusedTimerPromptPlayer(),
-        task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
-        clock=route_clock,
-        price_catalog=catalog,
-        runtime_provider_identities=runtime_provider_identities,
-        budget_evidence=budget_evidence,
-        provider_defaults_path=provider_defaults_path,
-    )
+    with installed_test_production_openai_runtime_identity(
+        container_module,
+        application_paths,
+    ):
+        container = container_module.ProductionContainer.build(
+            reachy=reachy,
+            sqlcipher_uow_factory=async_uow_factory,
+            timer_prompt_player=_UnusedTimerPromptPlayer(),
+            task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
+            clock=route_clock,
+            price_catalog=catalog,
+            budget_evidence=budget_evidence,
+            provider_defaults_path=provider_defaults_path,
+        )
     try:
         context, _reservation, _guard = await _create_production_context(
             async_uow_factory,

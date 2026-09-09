@@ -2,11 +2,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import cast
 from uuid import UUID, uuid4
 
 import httpx
 import pytest
+import tuntun_core.bootstrap.container as container_module
 from fastapi.routing import APIRoute
 from tuntun_contracts.budget import BudgetReconciliationRequest
 from tuntun_contracts.identity import IdentityDecision, IdentityStatus, PersonaProjection
@@ -16,6 +18,7 @@ from tuntun_contracts.search import CitationInspection
 from tuntun_core.api.app import create_app
 from tuntun_core.api.dependencies import SimulatedGuestAppDependencies
 from tuntun_core.bootstrap.container import ControlledSearchProductionRuntime, ProductionContainer
+from tuntun_core.config.paths import ApplicationPaths
 from tuntun_core.services.personalized_turn_context import ProviderTurnContext, TranscribedTurn
 from tuntun_core.services.providers.attempts import TransientProviderError
 from tuntun_core.services.providers.search_capability_probe import SearchAdapterRegistry
@@ -40,6 +43,7 @@ from tuntun_core.workflows.conversation import (
     ProviderEgressAuthorizer,
 )
 from tuntun_testing.fake_clock import FakeClock
+from tuntun_testing.openai_runtime_identity import install_test_openai_runtime_identity
 
 
 class _Readiness:
@@ -337,25 +341,35 @@ class _PrivacyRuntime:
         self.lifecycle = _Readiness()
 
 
-class _RuntimeProviderIdentities:
-    def require_current(self, provider: str) -> object:
-        del provider
-        raise AssertionError("production composition test must not inspect provider identity")
-
-
-class _OpenAIResponses:
-    async def create(self, **kwargs: object) -> object:
-        del kwargs
-        raise AssertionError("production composition test must not call OpenAI")
-
-
-class _OpenAIClient:
+class _ProviderSecrets:
     def __init__(self) -> None:
-        self.responses = _OpenAIResponses()
+        self.reads: list[tuple[str, str]] = []
 
-    def with_options(self, **options: object) -> _OpenAIClient:
-        assert options == {"max_retries": 0}
-        return self
+    def get(self, service: str, account: str) -> bytes:
+        self.reads.append((service, account))
+        assert (service, account) == ("tuntun.provider.openai", "api-v1")
+        return b"sk-proj-task6-synthetic-key"
+
+    def set(self, service: str, account: str, value: bytes) -> None:
+        raise AssertionError((service, account, value))
+
+    def delete(self, service: str, account: str) -> None:
+        raise AssertionError((service, account))
+
+    def exists(self, service: str, account: str) -> bool:
+        raise AssertionError((service, account))
+
+
+def _controlled_search_runtime_identity_for_test(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    name: str,
+) -> object:
+    monkeypatch.setattr(container_module, "MacOSKeychainSecretProvider", _ProviderSecrets)
+    identity = install_test_openai_runtime_identity(
+        ApplicationPaths.create(tmp_path / name),
+    )
+    return identity.reader
 
 
 class _HeadTransport:
@@ -1162,9 +1176,10 @@ async def test_production_container_installs_single_guest_app_with_existing_root
 
 
 @pytest.mark.asyncio
-async def test_production_container_composes_controlled_search_runtime_and_installs_routes() -> (
-    None
-):
+async def test_production_container_composes_controlled_search_runtime_and_installs_routes(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
     reachy = _Reachy()
     clock = FakeClock(datetime(2026, 8, 27, tzinfo=UTC))
     coordinator = TurnCoordinator(
@@ -1179,6 +1194,7 @@ async def test_production_container_composes_controlled_search_runtime_and_insta
     lifecycle = _Lifecycle(reconciler, startup)
     core = _SearchCore(clock)
     task1_identity = _SearchTask1Identity(core.sqlcipher_uow_factory)
+    provider_secrets = _ProviderSecrets()
     container = ProductionContainer(
         core=core,  # type: ignore[arg-type]
         core_process_lease=process_lease,  # type: ignore[arg-type]
@@ -1191,18 +1207,23 @@ async def test_production_container_composes_controlled_search_runtime_and_insta
         identity_lifecycle=_IdentityLifecycle(task1_identity),  # type: ignore[arg-type]
         privacy_post_response=_PrivacyRuntime(),  # type: ignore[arg-type]
     )
+    container._provider_secret_provider = provider_secrets  # type: ignore[attr-defined]
+    container._runtime_provider_identities = _controlled_search_runtime_identity_for_test(  # type: ignore[attr-defined]
+        monkeypatch,
+        tmp_path,
+        "controlled-search-runtime",
+    )
 
     runtime = container.compose_controlled_search(
         identity=_Identity(uuid4()),
         profiles=_Profiles(),
-        runtime_provider_identities=_RuntimeProviderIdentities(),
-        openai_client=_OpenAIClient(),
         citation_head_transport=_HeadTransport(),
         commitment_root=b"s" * 32,
         commitment_key_id="search-wire-v1",
     )
 
     assert container.controlled_search is runtime
+    assert provider_secrets.reads == []
     assert type(runtime.workflow) is ControlledSearchWorkflow
     assert type(runtime.citation_inspection) is InMemoryCitationRegistryManager
     assert (
@@ -1238,6 +1259,7 @@ async def test_production_container_composes_controlled_search_runtime_and_insta
 @pytest.mark.asyncio
 async def test_controlled_search_first_pass_receives_production_web_search_breaker(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     captured_breakers: list[object | None] = []
     original_init = SearchProviderExecutionAuthority.__init__
@@ -1273,12 +1295,16 @@ async def test_controlled_search_first_pass_receives_production_web_search_break
         identity_lifecycle=_IdentityLifecycle(task1_identity),  # type: ignore[arg-type]
         privacy_post_response=_PrivacyRuntime(),  # type: ignore[arg-type]
     )
+    container._provider_secret_provider = _ProviderSecrets()  # type: ignore[attr-defined]
+    container._runtime_provider_identities = _controlled_search_runtime_identity_for_test(  # type: ignore[attr-defined]
+        monkeypatch,
+        tmp_path,
+        "controlled-search-breaker-runtime",
+    )
 
     runtime = container.compose_controlled_search(
         identity=_Identity(uuid4()),
         profiles=_Profiles(),
-        runtime_provider_identities=_RuntimeProviderIdentities(),
-        openai_client=_OpenAIClient(),
         citation_head_transport=_HeadTransport(),
         commitment_root=b"s" * 32,
         commitment_key_id="search-wire-v1",
@@ -1296,6 +1322,7 @@ async def test_controlled_search_first_pass_receives_production_web_search_break
 
 def test_controlled_search_composition_rolls_back_active_canceller_on_adapter_failure(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     reachy = _Reachy()
     clock = FakeClock(datetime(2026, 8, 27, tzinfo=UTC))
@@ -1323,6 +1350,12 @@ def test_controlled_search_composition_rolls_back_active_canceller_on_adapter_fa
         identity_lifecycle=_IdentityLifecycle(task1_identity),  # type: ignore[arg-type]
         privacy_post_response=_PrivacyRuntime(),  # type: ignore[arg-type]
     )
+    container._provider_secret_provider = _ProviderSecrets()  # type: ignore[attr-defined]
+    container._runtime_provider_identities = _controlled_search_runtime_identity_for_test(  # type: ignore[attr-defined]
+        monkeypatch,
+        tmp_path,
+        "controlled-search-rollback-runtime",
+    )
 
     def reject_adapter_registration(
         self: SearchAdapterRegistry,
@@ -1341,8 +1374,6 @@ def test_controlled_search_composition_rolls_back_active_canceller_on_adapter_fa
         container.compose_controlled_search(
             identity=_Identity(uuid4()),
             profiles=_Profiles(),
-            runtime_provider_identities=_RuntimeProviderIdentities(),
-            openai_client=_OpenAIClient(),
             citation_head_transport=_HeadTransport(),
             search_capability_probe=object(),  # type: ignore[arg-type]
             commitment_root=b"s" * 32,
@@ -1358,8 +1389,6 @@ def test_controlled_search_composition_rolls_back_active_canceller_on_adapter_fa
     runtime = container.compose_controlled_search(
         identity=_Identity(uuid4()),
         profiles=_Profiles(),
-        runtime_provider_identities=_RuntimeProviderIdentities(),
-        openai_client=_OpenAIClient(),
         citation_head_transport=_HeadTransport(),
         commitment_root=b"s" * 32,
         commitment_key_id="search-wire-v1",

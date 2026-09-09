@@ -23,7 +23,6 @@ from tuntun_contracts.commitments import commit_private
 from tuntun_contracts.policy import AssuranceLevel, AuthContext
 from tuntun_contracts.provider import RouteAuthorization
 from tuntun_contracts.reachy import SafetyReceipt
-from tuntun_core.adapters.keychain.provider import SECRET_IDS, InMemorySecretProvider
 from tuntun_core.adapters.sqlcipher.action_proposal_crypto import ActionProposalCrypto
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
 from tuntun_core.adapters.sqlcipher.data_lifecycle import (
@@ -42,6 +41,7 @@ from tuntun_core.bootstrap.timers import (
     TimerRuntime,
     TimerRuntimeSupervisor,
 )
+from tuntun_core.config.paths import ApplicationPaths
 from tuntun_core.domain.profile import RequestEnrollment
 from tuntun_core.offline.actions import (
     OfflineActionRouter,
@@ -102,6 +102,9 @@ from tuntun_core.services.search.route_authorization import (
 from tuntun_core.services.storage_time import utc_storage
 from tuntun_core.services.timers.service import TimerService
 from tuntun_core.workflows.conversation import ProviderEgressAuthorizer
+from tuntun_testing.openai_runtime_identity import (
+    installed_test_production_openai_runtime_identity,
+)
 
 from tests.identity_support import StaticTask1IdentityKeyProvider, task1_test_identity_keys
 
@@ -340,11 +343,8 @@ def _state_root(tmp_path: Path) -> Path:
     return path
 
 
-def _backup_secret_provider() -> InMemorySecretProvider:
-    provider = InMemorySecretProvider()
-    for index, name in enumerate(("database", "audit", "backup", "records"), start=1):
-        provider.set(*SECRET_IDS[name], bytes([index]) * 32)
-    return provider
+def _application_paths(tmp_path: Path) -> ApplicationPaths:
+    return ApplicationPaths.create(tmp_path / f"production-app-{uuid4()}")
 
 
 def _ensure_timer_schema(async_uow_factory: AsyncUnitOfWorkFactory) -> None:
@@ -402,26 +402,28 @@ def _build_production_container(
 ) -> ProductionContainer:
     _ensure_timer_schema(async_uow_factory)
     _ensure_lifecycle_action_result_schema(async_uow_factory)
-    return ProductionContainer.build(
-        configured_state_root=_state_root(tmp_path),
-        reachy=_ReachyStartupSafety() if reachy is None else reachy,
-        sqlcipher_uow_factory=async_uow_factory,
-        timer_prompt_player=(
-            _UnusedTimerPromptPlayer() if timer_prompt_player is None else timer_prompt_player
-        ),
-        task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
-        clock=clock,
-        price_catalog=_price_catalog(),
-        runtime_provider_identities=_RuntimeProviderIdentities(),
-        budget_evidence=_budget_evidence(clock),
-        provider_defaults_path=_provider_defaults_path(tmp_path),
-        privacy_post_response_enabled=privacy_post_response_enabled,
-        secret_provider=_backup_secret_provider(),
-        privacy_component_ports=privacy_component_ports,
-        privacy_transport_reconciler=privacy_transport_reconciler,
-        privacy_budget_reconciler=privacy_budget_reconciler,
-        privacy_audit_appender=privacy_audit_appender,
-    )
+    application_paths = _application_paths(tmp_path)
+    with installed_test_production_openai_runtime_identity(
+        container_module,
+        application_paths,
+    ):
+        return ProductionContainer.build(
+            reachy=_ReachyStartupSafety() if reachy is None else reachy,
+            sqlcipher_uow_factory=async_uow_factory,
+            timer_prompt_player=(
+                _UnusedTimerPromptPlayer() if timer_prompt_player is None else timer_prompt_player
+            ),
+            task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
+            clock=clock,
+            price_catalog=_price_catalog(),
+            budget_evidence=_budget_evidence(clock),
+            provider_defaults_path=_provider_defaults_path(tmp_path),
+            privacy_post_response_enabled=privacy_post_response_enabled,
+            privacy_component_ports=privacy_component_ports,
+            privacy_transport_reconciler=privacy_transport_reconciler,
+            privacy_budget_reconciler=privacy_budget_reconciler,
+            privacy_audit_appender=privacy_audit_appender,
+        )
 
 
 def _build_privacy_enabled_production_container(
@@ -985,19 +987,21 @@ async def test_production_container_build_registers_timer_provider_once_on_actio
 ) -> None:
     async_uow_factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
     _ensure_timer_schema(async_uow_factory)
-    production = ProductionContainer.build(
-        configured_state_root=_state_root(tmp_path),
-        reachy=_ReachyStartupSafety(),
-        sqlcipher_uow_factory=async_uow_factory,
-        timer_prompt_player=_UnusedTimerPromptPlayer(),
-        task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
-        clock=clock,
-        price_catalog=_price_catalog(),
-        runtime_provider_identities=_RuntimeProviderIdentities(),
-        budget_evidence=_budget_evidence(clock),
-        provider_defaults_path=_provider_defaults_path(tmp_path),
-        secret_provider=_backup_secret_provider(),
-    )
+    application_paths = _application_paths(tmp_path)
+    with installed_test_production_openai_runtime_identity(
+        container_module,
+        application_paths,
+    ):
+        production = ProductionContainer.build(
+            reachy=_ReachyStartupSafety(),
+            sqlcipher_uow_factory=async_uow_factory,
+            timer_prompt_player=_UnusedTimerPromptPlayer(),
+            task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
+            clock=clock,
+            price_catalog=_price_catalog(),
+            budget_evidence=_budget_evidence(clock),
+            provider_defaults_path=_provider_defaults_path(tmp_path),
+        )
     try:
         assert type(production.action_memory) is ActionMemoryRuntime
         registry = production.action_memory.action_provider_registry
@@ -1352,19 +1356,20 @@ async def test_production_build_fails_closed_before_timer_provider_without_promp
     async_uow_factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
     _ensure_timer_schema(async_uow_factory)
     try:
-        with pytest.raises(TypeError, match="timer_prompt_player_required"):
+        application_paths = _application_paths(tmp_path)
+        with installed_test_production_openai_runtime_identity(
+            container_module,
+            application_paths,
+        ), pytest.raises(TypeError, match="timer_prompt_player_required"):
             ProductionContainer.build(
-                configured_state_root=_state_root(tmp_path),
                 reachy=_ReachyStartupSafety(),
                 sqlcipher_uow_factory=async_uow_factory,
                 timer_prompt_player=object(),
                 task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
                 clock=clock,
                 price_catalog=_price_catalog(),
-                runtime_provider_identities=_RuntimeProviderIdentities(),
                 budget_evidence=_budget_evidence(clock),
                 provider_defaults_path=_provider_defaults_path(tmp_path),
-                secret_provider=_backup_secret_provider(),
             )
     finally:
         await async_uow_factory.aclose()
@@ -1379,19 +1384,20 @@ async def test_production_build_fails_closed_before_registration_when_timer_prom
     async_uow_factory = AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)
     _ensure_timer_schema(async_uow_factory)
     try:
-        with pytest.raises(ValueError, match="offline prompt asset unknown"):
+        application_paths = _application_paths(tmp_path)
+        with installed_test_production_openai_runtime_identity(
+            container_module,
+            application_paths,
+        ), pytest.raises(ValueError, match="offline prompt asset unknown"):
             ProductionContainer.build(
-                configured_state_root=_state_root(tmp_path),
                 reachy=_ReachyStartupSafety(),
                 sqlcipher_uow_factory=async_uow_factory,
                 timer_prompt_player=_MissingTimerPromptPlayer(),
                 task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
                 clock=clock,
                 price_catalog=_price_catalog(),
-                runtime_provider_identities=_RuntimeProviderIdentities(),
                 budget_evidence=_budget_evidence(clock),
                 provider_defaults_path=_provider_defaults_path(tmp_path),
-                secret_provider=_backup_secret_provider(),
             )
     finally:
         await async_uow_factory.aclose()

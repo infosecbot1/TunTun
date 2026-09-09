@@ -34,6 +34,10 @@ from tuntun_core.services.providers.route_authorization import (
 from tuntun_core.services.providers.route_verifier import authorization_from_request
 from tuntun_core.services.storage_time import utc_storage
 from tuntun_testing.fake_providers import RecordingBudget, RecordingRouteAuthorizer
+from tuntun_testing.openai_runtime_identity import (
+    install_test_openai_runtime_identity,
+    installed_test_production_openai_runtime_identity,
+)
 
 from tests.fixtures.provider_routes import PrerequisitesFake
 from tests.identity_support import StaticTask1IdentityKeyProvider, task1_test_identity_keys
@@ -41,6 +45,12 @@ from tests.identity_support import StaticTask1IdentityKeyProvider, task1_test_id
 pytest_plugins = ("tests.fixtures.provider_egress",)
 
 PROJECT_ROOT = Path(__file__).parents[3]
+
+
+def _application_paths(tmp_path: Path, name: str) -> object:
+    from tuntun_core.config.paths import ApplicationPaths
+
+    return ApplicationPaths.create(tmp_path / name)
 
 
 class _UnusedRouteAuthorizer:
@@ -62,6 +72,25 @@ class _TimerActionProviderRegistry:
 class _UnusedActionReceipts:
     def executed(self, proposal, *, provider_name: str):
         raise AssertionError((proposal, provider_name))
+
+
+class _CountingSecretProvider:
+    def __init__(self) -> None:
+        self.values: dict[tuple[str, str], bytes] = {}
+        self.gets: list[tuple[str, str]] = []
+
+    def get(self, service: str, account: str) -> bytes:
+        self.gets.append((service, account))
+        return self.values[(service, account)]
+
+    def set(self, service: str, account: str, value: bytes) -> None:
+        self.values[(service, account)] = value
+
+    def delete(self, service: str, account: str) -> None:
+        self.values.pop((service, account), None)
+
+    def exists(self, service: str, account: str) -> bool:
+        return (service, account) in self.values
 
 
 class _UnusedTimerPromptPlayer:
@@ -322,30 +351,29 @@ def _build_test_production_container(
     async_uow_factory,
     route_clock,
     catalog,
-    runtime_provider_identities,
     budget_evidence,
     tmp_path: Path,
 ):
-    from tuntun_core.bootstrap.container import ProductionContainer
+    from tuntun_core.bootstrap import container as container_module
 
-    state_root = tmp_path / f"production-state-{uuid4()}"
-    state_root.mkdir(mode=0o700)
-    state_root.chmod(0o700)
+    application_paths = _application_paths(tmp_path, f"production-state-{uuid4()}")
     defaults_path = tmp_path / f"provider-defaults-{uuid4()}.yaml"
     shutil.copyfile(PROJECT_ROOT / "config/providers/default.yaml", defaults_path)
     defaults_path.chmod(0o600)
-    return ProductionContainer.build(
-        configured_state_root=state_root,
-        reachy=object(),
-        sqlcipher_uow_factory=async_uow_factory,
-        timer_prompt_player=_UnusedTimerPromptPlayer(),
-        task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
-        clock=route_clock,
-        price_catalog=catalog,
-        runtime_provider_identities=runtime_provider_identities,
-        budget_evidence=budget_evidence,
-        provider_defaults_path=defaults_path,
-    )
+    with installed_test_production_openai_runtime_identity(
+        container_module,
+        application_paths,
+    ):
+        return container_module.ProductionContainer.build(
+            reachy=object(),
+            sqlcipher_uow_factory=async_uow_factory,
+            timer_prompt_player=_UnusedTimerPromptPlayer(),
+            task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
+            clock=route_clock,
+            price_catalog=catalog,
+            budget_evidence=budget_evidence,
+            provider_defaults_path=defaults_path,
+        )
 
 
 def _production_privacy_route_receipts(production) -> PrivacyRouteReceiptRepository:
@@ -686,6 +714,12 @@ def test_production_composition_requires_explicit_provider_defaults_contract() -
     assert "provider_defaults" in core_signature.parameters
     assert "hard_limit" not in core_signature.parameters
     assert "soft_limit" not in core_signature.parameters
+    assert "provider_secret_provider" not in core_signature.parameters
+    assert "allow_test_provider_secret_provider" not in core_signature.parameters
+
+    container_signature = inspect.signature(ProductionContainer)
+    assert "provider_secret_provider" not in container_signature.parameters
+    assert "runtime_provider_identities" not in container_signature.parameters
 
     build_signature = inspect.signature(ProductionContainer.build)
     provider_defaults_path = build_signature.parameters["provider_defaults_path"]
@@ -693,28 +727,178 @@ def test_production_composition_requires_explicit_provider_defaults_contract() -
     assert "hard_limit" not in build_signature.parameters
     assert "soft_limit" not in build_signature.parameters
     assert "route_authorizer" not in build_signature.parameters
+    assert "configured_state_root" not in build_signature.parameters
+    assert "application_paths" not in build_signature.parameters
+    assert "provider_secret_provider" not in build_signature.parameters
+    assert "allow_test_provider_secret_provider" not in build_signature.parameters
+    assert "runtime_provider_identities" not in build_signature.parameters
+    assert "test_runtime_provider_identities" not in build_signature.parameters
+    assert "allow_test_runtime_provider_identity_reader" not in build_signature.parameters
+    assert "build_for_tests" not in vars(ProductionContainer)
+    assert "_build_for_tests" not in vars(ProductionContainer)
+
+    rejected_production_overrides = {
+        "configured_state_root": object(),
+        "application_paths": object(),
+        "provider_secret_provider": object(),
+        "runtime_provider_identities": object(),
+        "test_runtime_provider_identities": object(),
+        "allow_test_runtime_provider_identity_reader": True,
+    }
+    for name, value in rejected_production_overrides.items():
+        with pytest.raises(TypeError, match=name):
+            ProductionContainer.build(**{name: value})  # type: ignore[arg-type]
+
+
+def test_production_controlled_search_owns_openai_runtime_identity_and_client() -> None:
+    from tuntun_core.bootstrap.container import ProductionContainer
+
+    parameters = inspect.signature(ProductionContainer.compose_controlled_search).parameters
+
+    assert "runtime_provider_identities" not in parameters
+    assert "openai_client" not in parameters
+
+
+def test_enabled_runtime_requires_identity_before_openai_api_secret_read(
+    route_uow_factory,
+    route_clock,
+    budget_evidence,
+) -> None:
+    from tuntun_core.adapters.keychain.provider import SECRET_IDS
+    from tuntun_core.bootstrap import container as container_module
+
+    secrets = _CountingSecretProvider()
+    for name, value in {"openai": b"sk-proj-a", "qwen": b"sk-qwen-fixture"}.items():
+        service, account = SECRET_IDS[name]
+        secrets.set(service, account, value)
+
+    with pytest.raises(RuntimeError, match="production_runtime_provider_identity_required"):
+        container_module._build_production_qwen_fallback_runtime(
+            sqlcipher_uow_factory=route_uow_factory,
+            clock=route_clock,
+            route_authorizer=_ClaimConsumingRouteAuthorizer(route_clock, route_uow_factory),
+            budget_guard=_RecordingBudget(route_clock),
+            budget_evidence=budget_evidence,
+            provider_gateway=object(),
+            provider_defaults=_provider_defaults_document(
+                soft_limit=5,
+                hard_limit=10,
+                expiry_seconds=45,
+                qwen_enabled=True,
+            ),
+            activation_store=_RuntimeActivationStore(_qwen_activation_binding(route_clock)),
+            provider_secret_provider=secrets,
+            commitment_root=b"r" * 32,
+            commitment_key_id="route-hmac-v1",
+            allow_test_provider_secret_provider=True,
+        )
+
+    assert secrets.gets == []
+
+
+def test_enabled_runtime_rejects_test_identity_reader_without_attestation_before_secret_read(
+    route_uow_factory,
+    route_clock,
+    runtime_provider_identities,
+    budget_evidence,
+) -> None:
+    from tuntun_core.adapters.keychain.provider import SECRET_IDS
+    from tuntun_core.bootstrap import container as container_module
+
+    secrets = _CountingSecretProvider()
+    for name, value in {"openai": b"sk-proj-a", "qwen": b"sk-qwen-fixture"}.items():
+        service, account = SECRET_IDS[name]
+        secrets.set(service, account, value)
+
+    with pytest.raises(
+        RuntimeError,
+        match="production_runtime_provider_identity_reader_exact_type",
+    ):
+        container_module._build_production_qwen_fallback_runtime(
+            sqlcipher_uow_factory=route_uow_factory,
+            clock=route_clock,
+            route_authorizer=_ClaimConsumingRouteAuthorizer(route_clock, route_uow_factory),
+            budget_guard=_RecordingBudget(route_clock),
+            budget_evidence=budget_evidence,
+            provider_gateway=object(),
+            provider_defaults=_provider_defaults_document(
+                soft_limit=5,
+                hard_limit=10,
+                expiry_seconds=45,
+                qwen_enabled=True,
+            ),
+            activation_store=_RuntimeActivationStore(_qwen_activation_binding(route_clock)),
+            provider_secret_provider=secrets,
+            runtime_provider_identities=runtime_provider_identities,
+            commitment_root=b"r" * 32,
+            commitment_key_id="route-hmac-v1",
+            allow_test_provider_secret_provider=True,
+        )
+
+    assert secrets.gets == []
+
+
+def test_enabled_runtime_defers_openai_credential_read_until_route_admission(
+    route_uow_factory,
+    route_clock,
+    catalog,
+    budget_evidence,
+    tmp_path,
+) -> None:
+    from tuntun_core.bootstrap import container as container_module
+    from tuntun_core.services.providers.qwen_activation import SqlQwenActivationStore
+
+    secrets = _CountingSecretProvider()
+    identity = install_test_openai_runtime_identity(
+        _application_paths(tmp_path, "deferred-openai-runtime"),
+        secret_provider=secrets,
+    )
+    secrets.gets.clear()
+
+    runtime = container_module._build_production_qwen_fallback_runtime(
+        sqlcipher_uow_factory=route_uow_factory,
+        clock=route_clock,
+        route_authorizer=_ClaimConsumingRouteAuthorizer(route_clock, route_uow_factory),
+        budget_guard=_RecordingBudget(route_clock),
+        budget_evidence=budget_evidence,
+        provider_gateway=object(),
+        provider_defaults=_provider_defaults_document(
+            soft_limit=5,
+            hard_limit=10,
+            expiry_seconds=45,
+            qwen_enabled=True,
+        ),
+        activation_store=SqlQwenActivationStore(
+            commitment_root=b"r" * 32,
+            key_id="route-hmac-v1",
+            catalog=catalog,
+        ),
+        provider_secret_provider=secrets,
+        runtime_provider_identities=identity.reader,
+        commitment_root=b"r" * 32,
+        commitment_key_id="route-hmac-v1",
+        allow_test_provider_secret_provider=True,
+    )
+
+    assert runtime.primary_client.gateway_boundary == "ProviderGateway"
+    assert secrets.gets == []
 
 
 def test_production_build_rejects_bypass_route_authorizer(
     async_uow_factory,
     route_clock,
     catalog,
-    runtime_provider_identities,
     budget_evidence,
     tmp_path,
 ) -> None:
     from tuntun_core.bootstrap.container import ProductionContainer
 
-    state_root = tmp_path / "production-state"
-    state_root.mkdir(mode=0o700)
-    state_root.chmod(0o700)
     defaults_path = tmp_path / "provider-defaults.yaml"
     shutil.copyfile(PROJECT_ROOT / "config/providers/default.yaml", defaults_path)
     defaults_path.chmod(0o600)
 
     with pytest.raises(TypeError, match="route_authorizer"):
         ProductionContainer.build(
-            configured_state_root=state_root,
             reachy=object(),
             sqlcipher_uow_factory=async_uow_factory,
             timer_prompt_player=_UnusedTimerPromptPlayer(),
@@ -722,7 +906,6 @@ def test_production_build_rejects_bypass_route_authorizer(
             clock=route_clock,
             route_authorizer=_UnusedRouteAuthorizer(),
             price_catalog=catalog,
-            runtime_provider_identities=runtime_provider_identities,
             budget_evidence=budget_evidence,
             provider_defaults_path=defaults_path,
         )
@@ -841,7 +1024,6 @@ async def test_default_production_composes_qwen_runtime_but_denies_before_qwen_r
     async_uow_factory,
     route_clock,
     catalog,
-    runtime_provider_identities,
     budget_evidence,
     tmp_path,
 ) -> None:
@@ -860,7 +1042,6 @@ async def test_default_production_composes_qwen_runtime_but_denies_before_qwen_r
         async_uow_factory=async_uow_factory,
         route_clock=route_clock,
         catalog=catalog,
-        runtime_provider_identities=runtime_provider_identities,
         budget_evidence=budget_evidence,
         tmp_path=tmp_path,
     )
@@ -897,7 +1078,6 @@ def test_enabled_production_composes_executable_gateway_backed_qwen_router(
     async_uow_factory,
     route_clock,
     catalog,
-    runtime_provider_identities,
     budget_evidence,
     tmp_path,
 ) -> None:
@@ -933,24 +1113,22 @@ def test_enabled_production_composes_executable_gateway_backed_qwen_router(
         "load_provider_defaults",
         lambda path: enabled_defaults,
     )
-    state_root = tmp_path / "production-state-enabled"
-    state_root.mkdir(mode=0o700)
-    state_root.chmod(0o700)
+    application_paths = _application_paths(tmp_path, "production-state-enabled")
 
-    production = container_module.ProductionContainer.build(
-        configured_state_root=state_root,
-        reachy=object(),
-        sqlcipher_uow_factory=async_uow_factory,
-        timer_prompt_player=_UnusedTimerPromptPlayer(),
-        task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
-        clock=route_clock,
-        price_catalog=catalog,
-        runtime_provider_identities=runtime_provider_identities,
-        budget_evidence=budget_evidence,
-        provider_defaults_path=defaults_path,
-        provider_secret_provider=secrets,
-        allow_test_provider_secret_provider=True,
-    )
+    with installed_test_production_openai_runtime_identity(
+        container_module,
+        application_paths,
+    ):
+        production = container_module.ProductionContainer.build(
+            reachy=object(),
+            sqlcipher_uow_factory=async_uow_factory,
+            timer_prompt_player=_UnusedTimerPromptPlayer(),
+            task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
+            clock=route_clock,
+            price_catalog=catalog,
+            budget_evidence=budget_evidence,
+            provider_defaults_path=defaults_path,
+        )
     try:
         runtime = production.core.qwen_fallback
         assert runtime.enabled is True
@@ -974,7 +1152,6 @@ def test_enabled_production_rejects_in_memory_secret_provider_without_test_attes
     async_uow_factory,
     route_clock,
     catalog,
-    runtime_provider_identities,
     budget_evidence,
     tmp_path,
 ) -> None:
@@ -992,26 +1169,17 @@ def test_enabled_production_rejects_in_memory_secret_provider_without_test_attes
     secrets.set(service, account, b"sk-proj-a")
     service, account = SECRET_IDS["qwen"]
     secrets.set(service, account, b"sk-qwen-fixture")
-    monkeypatch.setattr(
-        container_module,
-        "load_provider_defaults",
-        lambda path: enabled_defaults,
-    )
-    state_root = tmp_path / "production-state-enabled-reject"
-    state_root.mkdir(mode=0o700)
-    state_root.chmod(0o700)
+    monkeypatch.setattr(container_module, "load_provider_defaults", lambda path: enabled_defaults)
     production = None
     try:
-        with pytest.raises(RuntimeError, match="production_provider_secret_backend_keychain"):
+        with pytest.raises(TypeError, match="provider_secret_provider"):
             production = container_module.ProductionContainer.build(
-                configured_state_root=state_root,
                 reachy=object(),
                 sqlcipher_uow_factory=async_uow_factory,
                 timer_prompt_player=_UnusedTimerPromptPlayer(),
                 task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
                 clock=route_clock,
                 price_catalog=catalog,
-                runtime_provider_identities=runtime_provider_identities,
                 budget_evidence=budget_evidence,
                 provider_defaults_path=tmp_path / "provider-defaults.yaml",
                 provider_secret_provider=secrets,
@@ -1027,6 +1195,7 @@ async def test_enabled_runtime_router_executes_qwen_fallback_after_primary_never
     route_uow_factory,
     route_clock,
     budget_evidence,
+    tmp_path,
 ) -> None:
     from tuntun_core.adapters.keychain.provider import SECRET_IDS, InMemorySecretProvider
     from tuntun_core.bootstrap import container as container_module
@@ -1043,6 +1212,10 @@ async def test_enabled_runtime_router_executes_qwen_fallback_after_primary_never
     for name, value in {"openai": b"sk-proj-a", "qwen": b"sk-qwen-fixture"}.items():
         service, account = SECRET_IDS[name]
         secrets.set(service, account, value)
+    identity = install_test_openai_runtime_identity(
+        _application_paths(tmp_path, "qwen-runtime"),
+        secret_provider=secrets,
+    )
     template = _reasoning_template()
     draft = _reasoning_draft(template)
     activation_store = _RuntimeActivationStore(_qwen_activation_binding(route_clock))
@@ -1062,6 +1235,7 @@ async def test_enabled_runtime_router_executes_qwen_fallback_after_primary_never
         ),
         activation_store=activation_store,
         provider_secret_provider=secrets,
+        runtime_provider_identities=identity.reader,
         commitment_root=b"r" * 32,
         commitment_key_id="route-hmac-v1",
         allow_test_provider_secret_provider=True,
@@ -1089,6 +1263,7 @@ async def test_enabled_runtime_router_rechecks_qwen_activation_before_reservatio
     route_uow_factory,
     route_clock,
     budget_evidence,
+    tmp_path,
 ) -> None:
     from tuntun_core.adapters.keychain.provider import SECRET_IDS, InMemorySecretProvider
     from tuntun_core.bootstrap import container as container_module
@@ -1105,6 +1280,10 @@ async def test_enabled_runtime_router_rechecks_qwen_activation_before_reservatio
     for name, value in {"openai": b"sk-proj-a", "qwen": b"sk-qwen-fixture"}.items():
         service, account = SECRET_IDS[name]
         secrets.set(service, account, value)
+    identity = install_test_openai_runtime_identity(
+        _application_paths(tmp_path, "qwen-runtime-recheck"),
+        secret_provider=secrets,
+    )
     template = _reasoning_template()
     activation_store = _RuntimeActivationStore(_qwen_activation_binding(route_clock), fail_after=7)
     budget = _RecordingBudget(route_clock)
@@ -1123,6 +1302,7 @@ async def test_enabled_runtime_router_rechecks_qwen_activation_before_reservatio
         ),
         activation_store=activation_store,
         provider_secret_provider=secrets,
+        runtime_provider_identities=identity.reader,
         commitment_root=b"r" * 32,
         commitment_key_id="route-hmac-v1",
         allow_test_provider_secret_provider=True,
@@ -1145,7 +1325,6 @@ async def test_production_provider_gateway_rejects_invalid_privacy_route_receipt
     async_uow_factory,
     route_clock,
     catalog,
-    runtime_provider_identities,
     budget_evidence,
     tmp_path,
     receipt_state: str,
@@ -1154,7 +1333,6 @@ async def test_production_provider_gateway_rejects_invalid_privacy_route_receipt
         async_uow_factory=async_uow_factory,
         route_clock=route_clock,
         catalog=catalog,
-        runtime_provider_identities=runtime_provider_identities,
         budget_evidence=budget_evidence,
         tmp_path=tmp_path,
     )
@@ -1286,7 +1464,6 @@ def test_production_container_build_loads_explicit_provider_defaults_path(
     async_uow_factory,
     route_clock,
     catalog,
-    runtime_provider_identities,
     budget_evidence,
     tmp_path,
 ) -> None:
@@ -1309,22 +1486,22 @@ def test_production_container_build_loads_explicit_provider_defaults_path(
         "load_provider_defaults",
         fake_load_provider_defaults,
     )
-    state_root = tmp_path / "production-state"
-    state_root.mkdir(mode=0o700)
-    state_root.chmod(0o700)
+    application_paths = _application_paths(tmp_path, "production-state")
 
-    production = container_module.ProductionContainer.build(
-        configured_state_root=state_root,
-        reachy=object(),
-        sqlcipher_uow_factory=async_uow_factory,
-        timer_prompt_player=_UnusedTimerPromptPlayer(),
-        task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
-        clock=route_clock,
-        price_catalog=catalog,
-        runtime_provider_identities=runtime_provider_identities,
-        budget_evidence=budget_evidence,
-        provider_defaults_path=defaults_path,
-    )
+    with installed_test_production_openai_runtime_identity(
+        container_module,
+        application_paths,
+    ):
+        production = container_module.ProductionContainer.build(
+            reachy=object(),
+            sqlcipher_uow_factory=async_uow_factory,
+            timer_prompt_player=_UnusedTimerPromptPlayer(),
+            task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
+            clock=route_clock,
+            price_catalog=catalog,
+            budget_evidence=budget_evidence,
+            provider_defaults_path=defaults_path,
+        )
     try:
         assert calls == [defaults_path]
         assert production.core.budget_guard._hard_limit == 10
@@ -1339,30 +1516,31 @@ async def test_static_provider_defaults_do_not_satisfy_missing_provider_review(
     async_uow_factory,
     route_clock,
     catalog,
-    runtime_provider_identities,
     budget_evidence,
     tmp_path,
 ) -> None:
     from tuntun_core.bootstrap.container import ProductionContainer
 
-    state_root = tmp_path / "production-state"
-    state_root.mkdir(mode=0o700)
-    state_root.chmod(0o700)
+    application_paths = _application_paths(tmp_path, "production-state")
     defaults_path = tmp_path / "provider-defaults.yaml"
     shutil.copyfile(PROJECT_ROOT / "config/providers/default.yaml", defaults_path)
     defaults_path.chmod(0o600)
-    production = ProductionContainer.build(
-        configured_state_root=state_root,
-        reachy=object(),
-        sqlcipher_uow_factory=async_uow_factory,
-        timer_prompt_player=_UnusedTimerPromptPlayer(),
-        task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
-        clock=route_clock,
-        price_catalog=catalog,
-        runtime_provider_identities=runtime_provider_identities,
-        budget_evidence=budget_evidence,
-        provider_defaults_path=defaults_path,
-    )
+    from tuntun_core.bootstrap import container as container_module
+
+    with installed_test_production_openai_runtime_identity(
+        container_module,
+        application_paths,
+    ):
+        production = ProductionContainer.build(
+            reachy=object(),
+            sqlcipher_uow_factory=async_uow_factory,
+            timer_prompt_player=_UnusedTimerPromptPlayer(),
+            task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
+            clock=route_clock,
+            price_catalog=catalog,
+            budget_evidence=budget_evidence,
+            provider_defaults_path=defaults_path,
+        )
     try:
         with pytest.raises(PermissionError, match="provider_review_not_current"):
             await production.core.budget_guard.reserve(

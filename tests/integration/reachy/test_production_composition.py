@@ -23,6 +23,9 @@ from tuntun_contracts.reachy import (
 from tuntun_core.api.app import create_app
 from tuntun_core.api.dependencies import SimulatedGuestAppDependencies
 from tuntun_core.bootstrap.lifecycle import CoreProcessLease
+from tuntun_testing.openai_runtime_identity import (
+    installed_test_production_openai_runtime_identity,
+)
 
 from tests.identity_support import StaticTask1IdentityKeyProvider
 
@@ -1487,36 +1490,38 @@ def _build_production_container(
     serve_factory: _ServeFactory | None = None,
     session_ready_timeout: float = 0.05,
 ) -> Any:
+    from tuntun_core.bootstrap import container as container_module
     from tuntun_core.bootstrap.container import ProductionContainer
+    from tuntun_core.config.paths import ApplicationPaths
 
-    state_root = tmp_path / f"production-state-{uuid4()}"
-    state_root.mkdir(mode=0o700)
-    state_root.chmod(0o700)
+    application_paths = ApplicationPaths.create(tmp_path / f"production-state-{uuid4()}")
     provider_defaults_path = tmp_path / f"provider-defaults-{uuid4()}.yaml"
     shutil.copyfile(PROJECT_ROOT / "config/providers/default.yaml", provider_defaults_path)
     provider_defaults_path.chmod(0o600)
     log = [] if events is None else events
-    return ProductionContainer.build(
-        configured_state_root=state_root,
-        reachy=object(),
-        sqlcipher_uow_factory=async_uow_factory,  # type: ignore[arg-type]
-        timer_prompt_player=_UnusedTimerPromptPlayer(),
-        task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
-        clock=clock,  # type: ignore[arg-type]
-        price_catalog=catalog,  # type: ignore[arg-type]
-        runtime_provider_identities=runtime_provider_identities,  # type: ignore[arg-type]
-        budget_evidence=budget_evidence,  # type: ignore[arg-type]
-        provider_defaults_path=provider_defaults_path,
-        reachy_endpoint=_Endpoint(),
-        reachy_tls_context=object(),
-        reachy_device_registry=_DeviceRegistry(),
-        reachy_pairing_keys=_PairingKeys(),
-        reachy_duplex_state=_DuplexState(log),
-        reachy_handler=_Handler(),
-        reachy_time_issuer=_TimeIssuer(),
-        reachy_serve_factory=serve_factory or _ServeFactory(log),
-        reachy_session_ready_timeout=session_ready_timeout,
-    )
+    with installed_test_production_openai_runtime_identity(
+        container_module,
+        application_paths,
+    ):
+        return ProductionContainer.build(
+            reachy=object(),
+            sqlcipher_uow_factory=async_uow_factory,  # type: ignore[arg-type]
+            timer_prompt_player=_UnusedTimerPromptPlayer(),
+            task1_identity_key_provider=StaticTask1IdentityKeyProvider(),
+            clock=clock,  # type: ignore[arg-type]
+            price_catalog=catalog,  # type: ignore[arg-type]
+            budget_evidence=budget_evidence,  # type: ignore[arg-type]
+            provider_defaults_path=provider_defaults_path,
+            reachy_endpoint=_Endpoint(),
+            reachy_tls_context=object(),
+            reachy_device_registry=_DeviceRegistry(),
+            reachy_pairing_keys=_PairingKeys(),
+            reachy_duplex_state=_DuplexState(log),
+            reachy_handler=_Handler(),
+            reachy_time_issuer=_TimeIssuer(),
+            reachy_serve_factory=serve_factory or _ServeFactory(log),
+            reachy_session_ready_timeout=session_ready_timeout,
+        )
 
 
 def _assert_lease_released(lock_path: Path) -> None:

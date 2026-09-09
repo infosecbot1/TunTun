@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import httpx
 import pytest
-from tuntun_core.adapters.openai.client import build_openai_client_from_secret_provider
+from tuntun_core.adapters.openai.client import build_openai_client_from_test_secret_provider
 
 
 class RecordingSecretProvider:
@@ -22,7 +22,10 @@ class RecordingSecretProvider:
 
 @pytest.mark.asyncio
 async def test_openai_client_disables_sdk_retries_redirects_hooks_and_long_timeouts() -> None:
-    client = build_openai_client_from_secret_provider(RecordingSecretProvider())
+    client = build_openai_client_from_test_secret_provider(
+        RecordingSecretProvider(),
+        allow_test_secret_provider=True,
+    )
 
     try:
         assert client.max_retries == 0

@@ -27,6 +27,26 @@ class InMemorySecretProvider:
         key = validate_secret_identifier(service, account)
         self._values[key] = validate_secret_value(value)
 
+    def create_if_absent(self, service: str, account: str, value: bytes) -> bool:
+        key = validate_secret_identifier(service, account)
+        if key in self._values:
+            return False
+        self._values[key] = validate_secret_value(value)
+        return True
+
+    def replace_if_current(
+        self,
+        service: str,
+        account: str,
+        expected: bytes,
+        value: bytes,
+    ) -> bool:
+        key = validate_secret_identifier(service, account)
+        if self._values.get(key) != validate_secret_value(expected):
+            return False
+        self._values[key] = validate_secret_value(value)
+        return True
+
     def delete(self, service: str, account: str) -> None:
         key = validate_secret_identifier(service, account)
         self._values.pop(key, None)

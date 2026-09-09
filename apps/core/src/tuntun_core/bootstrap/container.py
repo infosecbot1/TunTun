@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 from uuid import UUID, uuid4
 
 from fastapi import FastAPI, Response
@@ -21,12 +21,18 @@ from tuntun_contracts.identity import IdentityDecision, IdentityStatus, PersonaP
 from tuntun_contracts.ports import ClockPort
 from tuntun_contracts.provider import ProviderResponse, SanitizedProviderRequest
 from tuntun_contracts.qwen import QWEN_MODEL
-from tuntun_contracts.search import SanitizedSearchRequest, SearchRouteAuthorization
+from tuntun_contracts.search import (
+    SanitizedSearchRequest,
+    SearchAnswer,
+    SearchFirstPassResult,
+    SearchRouteAuthorization,
+)
 from tuntun_core.adapters.keychain.macos import MacOSKeychainSecretProvider
 from tuntun_core.adapters.keychain.provider import SecretProvider
-from tuntun_core.adapters.openai.client import (
-    build_openai_client_from_runtime_identity,
-    build_openai_client_from_secret_provider,
+from tuntun_core.adapters.openai.client import build_openai_client_from_runtime_identity
+from tuntun_core.adapters.openai.runtime_identity import (
+    FixedPathKeychainRuntimeProviderIdentityReader,
+    production_openai_runtime_provider_identities,
 )
 from tuntun_core.adapters.openai.sol import OpenAISol
 from tuntun_core.adapters.qwen.client import (
@@ -114,6 +120,7 @@ from tuntun_core.bootstrap.timers import (
     build_sqlcipher_timer_runtime,
     install_timer_action_provider,
 )
+from tuntun_core.config.paths import ApplicationPaths
 from tuntun_core.domain.profile import ConsentPurpose, ConsentReceipt, ProfileClass
 from tuntun_core.offline.actions import (
     OfflineActionRouter,
@@ -285,6 +292,7 @@ from tuntun_core.services.providers.route_authorization import (
 )
 from tuntun_core.services.providers.router import ProviderRouter
 from tuntun_core.services.providers.search_capability_probe import SearchCapabilityProbeRecord
+from tuntun_core.services.providers.search_output_validator import SearchOutputValidator
 from tuntun_core.services.resilience import (
     CircuitBreaker,
     ProductionResilienceRuntime,
@@ -358,6 +366,10 @@ from tuntun_core.workflows.conversation import (
     _require_controlled_search,
 )
 from tuntun_core.workflows.langgraph_adapter import LangGraphConversationEngine
+
+if TYPE_CHECKING:
+    from tuntun_core.adapters.openai.search import SearchExecutionPort
+    from tuntun_core.services.search.two_pass import SearchReasoningInput
 
 _SIMULATED_GUEST_ROUTE_NAMES = frozenset(
     {"health.ready", "session.simulated_end", "session.simulated_turn"}
@@ -464,6 +476,179 @@ class _UnavailableGatewayBackedReasoningClient:
     async def complete(self, request: SanitizedProviderRequest) -> ProviderResponse:
         del request
         raise PermissionError(self._reason)
+
+
+class _ManagedOpenAIReasoningClient:
+    gateway_boundary: Literal["ProviderGateway"] = "ProviderGateway"
+
+    def __init__(
+        self,
+        *,
+        credentials: SecretProvider,
+        runtime_identities: FixedPathKeychainRuntimeProviderIdentityReader,
+        gateway: ProviderGateway,
+        commitment_root: bytes,
+        clock: ClockPort,
+    ) -> None:
+        if type(runtime_identities) is not FixedPathKeychainRuntimeProviderIdentityReader:
+            raise TypeError("production runtime provider identity reader exact type required")
+        if type(commitment_root) is not bytes or len(commitment_root) != 32:
+            raise ValueError("OpenAI route commitment root must be 32 bytes")
+        self._credentials = credentials
+        self._runtime_identities = runtime_identities
+        self._gateway = gateway
+        self._root = commitment_root
+        self._clock = clock
+
+    async def complete(self, request: SanitizedProviderRequest) -> ProviderResponse:
+        try:
+            client = build_openai_client_from_runtime_identity(
+                self._credentials,
+                self._runtime_identities,
+            )
+        except PermissionError:
+            raise TransientProviderError(
+                0,
+                "never_sent",
+                "provider_credentials_unavailable",
+            ) from None
+        try:
+            return await OpenAISol(
+                client,
+                self._gateway,
+                self._root,
+                self._clock,
+            ).complete(request)
+        finally:
+            await _close_openai_client(client)
+
+
+class _DeferredOpenAIResponses:
+    def __init__(
+        self,
+        *,
+        credentials: SecretProvider,
+        runtime_identities: FixedPathKeychainRuntimeProviderIdentityReader,
+        options: Mapping[str, Any],
+    ) -> None:
+        self._credentials = credentials
+        self._runtime_identities = runtime_identities
+        self._options = dict(options)
+
+    async def create(self, **kwargs: Any) -> Any:
+        client = build_openai_client_from_runtime_identity(
+            self._credentials,
+            self._runtime_identities,
+        )
+        try:
+            configured = client.with_options(**self._options)
+            return await configured.responses.create(**kwargs)
+        finally:
+            await _close_openai_client(client)
+
+
+class _DeferredOpenAIConfiguredClient:
+    def __init__(
+        self,
+        *,
+        credentials: SecretProvider,
+        runtime_identities: FixedPathKeychainRuntimeProviderIdentityReader,
+        options: Mapping[str, Any],
+    ) -> None:
+        self.responses = _DeferredOpenAIResponses(
+            credentials=credentials,
+            runtime_identities=runtime_identities,
+            options=options,
+        )
+
+
+class _DeferredOpenAIClient:
+    def __init__(
+        self,
+        *,
+        credentials: SecretProvider,
+        runtime_identities: FixedPathKeychainRuntimeProviderIdentityReader,
+    ) -> None:
+        if type(runtime_identities) is not FixedPathKeychainRuntimeProviderIdentityReader:
+            raise TypeError("production runtime provider identity reader exact type required")
+        self._credentials = credentials
+        self._runtime_identities = runtime_identities
+
+    def with_options(self, **options: Any) -> _DeferredOpenAIConfiguredClient:
+        return _DeferredOpenAIConfiguredClient(
+            credentials=self._credentials,
+            runtime_identities=self._runtime_identities,
+            options=options,
+        )
+
+
+class _ManagedOpenAISearch:
+    provider = "openai"
+    model = "gpt-5.6-sol"
+
+    def __init__(
+        self,
+        *,
+        credentials: SecretProvider,
+        runtime_identities: FixedPathKeychainRuntimeProviderIdentityReader,
+        execution: SearchExecutionPort,
+        validator: SearchOutputValidator,
+    ) -> None:
+        if type(runtime_identities) is not FixedPathKeychainRuntimeProviderIdentityReader:
+            raise TypeError("production runtime provider identity reader exact type required")
+        self._credentials = credentials
+        self._runtime_identities = runtime_identities
+        self._execution = execution
+        self._validator = validator
+
+    async def search(self, request: SanitizedSearchRequest) -> SearchFirstPassResult:
+        from tuntun_core.adapters.openai.search import OpenAISearch
+
+        return await OpenAISearch(
+            client=_DeferredOpenAIClient(
+                credentials=self._credentials,
+                runtime_identities=self._runtime_identities,
+            ),
+            execution=self._execution,
+            validator=self._validator,
+        ).search(request)
+
+
+class _ManagedOpenAISearchReasoner:
+    provider = "openai"
+    model = "gpt-5.6-sol"
+
+    def __init__(
+        self,
+        *,
+        credentials: SecretProvider,
+        runtime_identities: FixedPathKeychainRuntimeProviderIdentityReader,
+        execution: SearchReasoningAttemptExecutionAuthority,
+    ) -> None:
+        if type(runtime_identities) is not FixedPathKeychainRuntimeProviderIdentityReader:
+            raise TypeError("production runtime provider identity reader exact type required")
+        self._credentials = credentials
+        self._runtime_identities = runtime_identities
+        self._execution = execution
+
+    async def answer(self, request: SearchReasoningInput) -> SearchAnswer:
+        from tuntun_core.adapters.openai.search import OpenAISearchReasoner
+
+        return await OpenAISearchReasoner(
+            client=_DeferredOpenAIClient(
+                credentials=self._credentials,
+                runtime_identities=self._runtime_identities,
+            ),
+            execution=self._execution,
+        ).answer(request)
+
+
+async def _close_openai_client(client: object) -> None:
+    close = getattr(client, "close", None)
+    if callable(close):
+        result = close()
+        if inspect.isawaitable(result):
+            await result
 
 
 class _DetachedProviderTurnAttempts:
@@ -827,6 +1012,18 @@ def _production_provider_secret_provider(
     return provider_secret_provider
 
 
+def _production_runtime_provider_identities(
+    application_paths: ApplicationPaths,
+) -> FixedPathKeychainRuntimeProviderIdentityReader:
+    if type(application_paths) is not ApplicationPaths:
+        raise TypeError("production_application_paths_required")
+    application_paths.revalidate()
+    reader = production_openai_runtime_provider_identities(application_paths)
+    if type(reader) is not FixedPathKeychainRuntimeProviderIdentityReader:
+        raise RuntimeError("production_runtime_provider_identity_reader_exact_type_required")
+    return reader
+
+
 def _build_production_qwen_fallback_runtime(
     *,
     sqlcipher_uow_factory: AsyncUnitOfWorkFactory,
@@ -884,19 +1081,16 @@ def _build_production_qwen_fallback_runtime(
             "qwen_fallback_disabled"
         )
     else:
-        openai_client = (
-            build_openai_client_from_secret_provider(provider_secret_provider)
-            if runtime_provider_identities is None
-            else build_openai_client_from_runtime_identity(
-                provider_secret_provider,
-                runtime_provider_identities,
-            )
-        )
-        primary_client = OpenAISol(
-            openai_client,
-            provider_gateway,
-            commitment_root,
-            clock,
+        if runtime_provider_identities is None:
+            raise RuntimeError("production_runtime_provider_identity_required")
+        if type(runtime_provider_identities) is not FixedPathKeychainRuntimeProviderIdentityReader:
+            raise RuntimeError("production_runtime_provider_identity_reader_exact_type_required")
+        primary_client = _ManagedOpenAIReasoningClient(
+            credentials=provider_secret_provider,
+            runtime_identities=runtime_provider_identities,
+            gateway=provider_gateway,
+            commitment_root=commitment_root,
+            clock=clock,
         )
         fallback_client = (
             _ProductionQwenReasoningClient(
@@ -977,14 +1171,12 @@ class CoreContainer:
         budget_evidence: BudgetEvidenceService,
         provider_defaults: ProviderDefaultsDocumentV1,
         qwen_activation_store: SqlQwenActivationStore | None = None,
-        provider_secret_provider: SecretProvider | None = None,
         qwen_commitment_root: bytes | None = None,
         qwen_commitment_key_id: str | None = None,
         qwen_action_parameter_root: bytes | None = None,
         resilience: ProductionResilienceRuntime | None = None,
-        allow_test_provider_secret_provider: bool = False,
         privacy_route_receipt_repository: PrivacyRouteReceiptRepository | None = None,
-        runtime_provider_identities: RuntimeProviderIdentityReader | None = None,
+        runtime_provider_identities: FixedPathKeychainRuntimeProviderIdentityReader | None = None,
     ) -> None:
         if type(route_authorizer) is not RouteAuthorizationService:
             raise TypeError("production route authorization service required")
@@ -1068,11 +1260,10 @@ class CoreContainer:
             provider_defaults=provider_defaults,
             activation_store=activation_store,
             provider_circuit_breakers=self.resilience.provider_circuit_breakers,
-            provider_secret_provider=provider_secret_provider,
+            provider_secret_provider=None,
             runtime_provider_identities=runtime_provider_identities,
             commitment_root=commitment_root,
             commitment_key_id=commitment_key_id,
-            allow_test_provider_secret_provider=allow_test_provider_secret_provider,
         )
 
 
@@ -1280,12 +1471,14 @@ def _build_production_route_authorizer(
     sqlcipher_uow_factory: AsyncUnitOfWorkFactory,
     clock: ClockPort,
     task1_identity: Task1IdentityContainer,
-    runtime_provider_identities: RuntimeProviderIdentityReader,
+    runtime_provider_identities: FixedPathKeychainRuntimeProviderIdentityReader,
     privacy_receipts: PrivacyRouteReceiptRepository,
     qwen_activation_store: RouteQwenActivationStore | None = None,
 ) -> RouteAuthorizationService:
     if type(privacy_receipts) is not PrivacyRouteReceiptRepository:
         raise TypeError("production privacy route receipt repository required")
+    if type(runtime_provider_identities) is not FixedPathKeychainRuntimeProviderIdentityReader:
+        raise TypeError("production runtime provider identity reader exact type required")
     prerequisites = SqlRoutePrerequisites(
         clock,
         _SqlCurrentOwnerGuardianRouteSubjectAuthority(clock),
@@ -1709,6 +1902,8 @@ class ProductionContainer:
         "resilience",
         "readiness_dependencies",
         "simulated_guest_app",
+        "_provider_secret_provider",
+        "_runtime_provider_identities",
     )
 
     def __init__(
@@ -1764,6 +1959,8 @@ class ProductionContainer:
         self.action_memory = action_memory
         self.timer_runtime = timer_runtime
         self.timer_lifecycle = timer_lifecycle
+        self._provider_secret_provider: SecretProvider | None = None
+        self._runtime_provider_identities: RuntimeProviderIdentityReader | None = None
         core_resilience = getattr(core, "resilience", None)
         if (
             resilience is not None
@@ -1817,14 +2014,12 @@ class ProductionContainer:
     def build(
         cls,
         *,
-        configured_state_root: Path,
         reachy: Any,
         sqlcipher_uow_factory: AsyncUnitOfWorkFactory,
         timer_prompt_player: FixedPromptPlayerPort,
         task1_identity_key_provider: Task1IdentityKeyProviderPort,
         clock: ClockPort,
         price_catalog: PriceCatalog,
-        runtime_provider_identities: RuntimeProviderIdentityReader,
         budget_evidence: BudgetEvidenceService,
         provider_defaults_path: Path,
         task1_capability_stage: CapabilityStagePort | None = None,
@@ -1846,12 +2041,16 @@ class ProductionContainer:
         privacy_transport_reconciler: object | None = None,
         privacy_budget_reconciler: object | None = None,
         privacy_audit_appender: object | None = None,
-        provider_secret_provider: SecretProvider | None = None,
-        allow_test_provider_secret_provider: bool = False,
-        secret_provider: SecretProvider | None = None,
     ) -> ProductionContainer:
+        application_paths = ApplicationPaths.create()
+        configured_state_root = application_paths.data
+        if type(application_paths) is not ApplicationPaths:
+            raise TypeError("production_application_paths_required")
+        application_paths.revalidate()
         if not configured_state_root.is_absolute():
             raise ValueError("production_state_root_requires_absolute_path")
+        if configured_state_root != application_paths.data:
+            raise ValueError("production_state_root_application_paths_mismatch")
         provider_defaults = load_provider_defaults(provider_defaults_path)
         lease = CoreProcessLease.acquire(
             configured_state_root / "core-process.lock",
@@ -1873,7 +2072,12 @@ class ProductionContainer:
                 not owns_reachy_transport
             ):
                 raise TypeError("production reachy transport composition incomplete")
-            secrets = MacOSKeychainSecretProvider() if secret_provider is None else secret_provider
+            secrets = MacOSKeychainSecretProvider()
+            controlled_search_provider_secret_provider = _production_provider_secret_provider(
+                None,
+                enabled=True,
+                allow_test_provider_secret_provider=False,
+            )
             privacy_authority: Any | None = None
             if privacy_post_response_enabled:
                 from tuntun_core.services.privacy.authority_store import PrivacyAuthorityStore
@@ -1919,6 +2123,7 @@ class ProductionContainer:
                 timer_prompt_player,
                 tick_seconds=timer_tick_seconds,
             )
+            runtime_provider_identities = _production_runtime_provider_identities(application_paths)
             provider_reviews = SqlcipherCurrentProviderReviews(
                 runtime_provider_identities,
             )
@@ -1955,13 +2160,11 @@ class ProductionContainer:
                 budget_evidence=budget_evidence,
                 provider_defaults=provider_defaults,
                 qwen_activation_store=qwen_activation_store,
-                provider_secret_provider=provider_secret_provider,
                 runtime_provider_identities=runtime_provider_identities,
                 qwen_commitment_root=task1_keys.receipt.root_key,
                 qwen_commitment_key_id=task1_keys.receipt.key_id,
                 qwen_action_parameter_root=task1_keys.action_parameters.root_key,
                 resilience=resilience,
-                allow_test_provider_secret_provider=allow_test_provider_secret_provider,
                 privacy_route_receipt_repository=privacy_route_receipts,
             )
             turn_coordinator: TurnCoordinator | None = None
@@ -2125,7 +2328,7 @@ class ProductionContainer:
             require_backup_external_action_provider_ready(
                 action_memory.action_provider_registry,
             )
-            return cls(
+            container = cls(
                 core=core,
                 turn_coordinator=turn_coordinator,
                 session_manager=session_manager,
@@ -2148,6 +2351,9 @@ class ProductionContainer:
                 timer_lifecycle=timer_lifecycle,
                 resilience=resilience,
             )
+            container._provider_secret_provider = controlled_search_provider_secret_provider
+            container._runtime_provider_identities = runtime_provider_identities
+            return container
         except BaseException:
             lease.release_after_shutdown()
             raise
@@ -2157,8 +2363,6 @@ class ProductionContainer:
         *,
         identity: IdentityContextPort,
         profiles: ProfileProjectionPort,
-        runtime_provider_identities: RuntimeProviderIdentityReader,
-        openai_client: Any,
         citation_head_transport: Any | None = None,
         source_resolver: object | None = None,
         citation_compliance: object | None = None,
@@ -2177,8 +2381,15 @@ class ProductionContainer:
             raise RuntimeError("controlled_search_privacy_runtime_required")
         if self.turn_coordinator is None or self.session_manager is None:
             raise RuntimeError("controlled_search_turn_runtime_required")
-        if not callable(getattr(runtime_provider_identities, "require_current", None)):
-            raise TypeError("controlled search runtime provider identities required")
+        runtime_provider_identities = self._runtime_provider_identities
+        provider_secret_provider = self._provider_secret_provider
+        if (
+            runtime_provider_identities is None
+            or provider_secret_provider is None
+            or type(runtime_provider_identities)
+            is not FixedPathKeychainRuntimeProviderIdentityReader
+        ):
+            raise RuntimeError("controlled_search_provider_runtime_required")
         if type(commitment_root) is not bytes or len(commitment_root) != 32:
             raise ValueError("controlled search commitment root must be exactly 32 bytes")
         if type(commitment_key_id) is not str or not commitment_key_id.strip():
@@ -2196,15 +2407,12 @@ class ProductionContainer:
         )
         from tuntun_core.adapters.network.public_resolver import SystemPublicResolver
         from tuntun_core.adapters.openai.search import (
-            OpenAISearch,
-            OpenAISearchReasoner,
             OpenAISearchWireIntent,
             build_openai_search_reasoning_wire_request,
             build_openai_search_wire_body_for_intent,
         )
         from tuntun_core.services.providers.attempts import AttemptRunner
         from tuntun_core.services.providers.search_capability_probe import SearchAdapterRegistry
-        from tuntun_core.services.providers.search_output_validator import SearchOutputValidator
         from tuntun_core.services.search.active_tasks import (
             ActiveTaskTrackedSearchAdapter,
             SearchFirstPassTaskCanceller,
@@ -2232,7 +2440,6 @@ class ProductionContainer:
             raise TypeError("controlled search citation head transport required")
         resolver = SystemPublicResolver() if source_resolver is None else source_resolver
         source_gate = SourceGate(cast(PublicResolverPort, resolver))
-
         def build_first_pass_wire_body(intent: SearchRequestIntent) -> bytes:
             return build_openai_search_wire_body_for_intent(
                 OpenAISearchWireIntent(
@@ -2245,9 +2452,10 @@ class ProductionContainer:
 
         def build_search_reasoner(
             execution: SearchReasoningAttemptExecutionAuthority,
-        ) -> OpenAISearchReasoner:
-            return OpenAISearchReasoner(
-                client=openai_client,
+        ) -> _ManagedOpenAISearchReasoner:
+            return _ManagedOpenAISearchReasoner(
+                credentials=provider_secret_provider,
+                runtime_identities=runtime_provider_identities,
                 execution=execution,
             )
 
@@ -2279,8 +2487,9 @@ class ProductionContainer:
             commitment_root=commitment_root,
             provider_circuit_breaker=web_search_circuit_breaker,
         )
-        openai_search = OpenAISearch(
-            client=openai_client,
+        openai_search = _ManagedOpenAISearch(
+            credentials=provider_secret_provider,
+            runtime_identities=runtime_provider_identities,
             execution=search_execution,
             validator=SearchOutputValidator(
                 clock=clock,

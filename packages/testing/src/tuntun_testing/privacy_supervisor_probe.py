@@ -16,7 +16,9 @@ from tuntun_contracts.privacy import PrivacyActivation
 from tuntun_contracts.reachy import SafetyReceipt
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
 from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
+from tuntun_core.bootstrap import container as container_module
 from tuntun_core.bootstrap.container import ProductionContainer
+from tuntun_core.config.paths import ApplicationPaths
 from tuntun_core.domain.offline import OfflineMatch
 from tuntun_core.offline.actions import OfflinePreemptivePrivacyService
 from tuntun_core.services.budget.catalog import FxRecord, PriceCatalog, PriceRecord
@@ -40,6 +42,10 @@ from tuntun_core.services.privacy.supervisor import PrivacyActivationReceipt
 from tuntun_core.services.providers.review import RuntimeProviderIdentity
 from tuntun_core.services.resilience.backpressure import PriorityLane, WorkQueueFullError
 from tuntun_core.services.timers.service import PlaybackReceiptPort
+
+from tuntun_testing.openai_runtime_identity import (
+    installed_test_production_openai_runtime_identity,
+)
 
 _NOW = datetime(2026, 8, 27, 1, 2, 3, tzinfo=UTC)
 _MEASUREMENT_SLOW_ACK_DELAY_SECONDS = 0.02
@@ -463,9 +469,8 @@ class _ProductionPrivacyHarness:
         self.private_root = self.root / "private"
         self.private_root.mkdir(mode=0o700)
         self.private_root.chmod(0o700)
-        self.state_root = self.root / "state"
-        self.state_root.mkdir(mode=0o700)
-        self.state_root.chmod(0o700)
+        self.application_paths = ApplicationPaths.create(self.root / "state")
+        self.state_root = self.application_paths.data
         self.clock = _ProbeClock()
         self.database_path = self.private_root / "privacy.db"
         self.database_key = bytes(range(32))
@@ -494,26 +499,28 @@ class _ProductionPrivacyHarness:
             for name, port in self.ack_ports.items()
             if isinstance(port, _BoundedSlowAckPort)
         }
-        self.container: ProductionContainer = ProductionContainer.build(
-            configured_state_root=self.state_root,
-            reachy=self.reachy,
-            sqlcipher_uow_factory=self.factory,
-            timer_prompt_player=_UnusedTimerPromptPlayer(),
-            task1_identity_key_provider=_StaticTask1IdentityKeyProvider(),
-            clock=self.clock,
-            price_catalog=_price_catalog(),
-            runtime_provider_identities=_RuntimeProviderIdentities(),
-            budget_evidence=BudgetEvidenceService(
-                bytes(range(32)), "budget-evidence-v1", self.clock
-            ),
-            provider_defaults_path=_write_provider_defaults(self.root),
-            privacy_post_response_enabled=True,
-            privacy_process_epoch=uuid5(NAMESPACE_URL, "tuntun-b2-production-privacy"),
-            privacy_component_ports=cast(Mapping[str, object], self.ack_ports),
-            privacy_transport_reconciler=_NoopPrivacyEffectPort("transport"),
-            privacy_budget_reconciler=_NoopPrivacyEffectPort("budget"),
-            privacy_audit_appender=_NoopPrivacyEffectPort("audit"),
-        )
+        with installed_test_production_openai_runtime_identity(
+            container_module,
+            self.application_paths,
+        ):
+            self.container = ProductionContainer.build(
+                reachy=self.reachy,
+                sqlcipher_uow_factory=self.factory,
+                timer_prompt_player=_UnusedTimerPromptPlayer(),
+                task1_identity_key_provider=_StaticTask1IdentityKeyProvider(),
+                clock=self.clock,
+                price_catalog=_price_catalog(),
+                budget_evidence=BudgetEvidenceService(
+                    bytes(range(32)), "budget-evidence-v1", self.clock
+                ),
+                provider_defaults_path=_write_provider_defaults(self.root),
+                privacy_post_response_enabled=True,
+                privacy_process_epoch=uuid5(NAMESPACE_URL, "tuntun-b2-production-privacy"),
+                privacy_component_ports=cast(Mapping[str, object], self.ack_ports),
+                privacy_transport_reconciler=_NoopPrivacyEffectPort("transport"),
+                privacy_budget_reconciler=_NoopPrivacyEffectPort("budget"),
+                privacy_audit_appender=_NoopPrivacyEffectPort("audit"),
+            )
         if self.container.privacy_post_response is None:
             raise AssertionError("privacy production runtime was not bootstrapped")
         self.runtime = cast(_ProductionRuntimePort, self.container.privacy_post_response)
