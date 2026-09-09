@@ -42,10 +42,29 @@ def test_core_wheel_smoke_assertions_track_packaged_migration_head() -> None:
 
     assert (
         'assert (config_path.parent / "migrations" / "versions" / '
-        '"0010_production_webauthn.py").is_file()'
+        '"0013_restore_webauthn_challenge_compat.py").is_file()'
     ) in makefile
     assert (
         'assert db.execute("SELECT version_num FROM alembic_version").fetchall() '
-        '== [("0010_production_webauthn",)]'
+        '== [("0013_restore_webauthn_challenge_compat",)]'
     ) in makefile
     assert '"webauthn_credentials" in lifecycle_tables' in makefile
+
+
+def test_core_wheel_smoke_assertions_track_live_cloud_resource_bundle() -> None:
+    makefile = (_ROOT / "Makefile").read_text()
+
+    assert "load_packaged_live_cloud_poc_resource_bundle" in makefile
+    assert "bundle.require_current(datetime(2026, 9, 9, tzinfo=UTC))" in makefile
+    assert 'bundle.resource_sha256("provider-defaults")' in makefile
+    assert "bundle.provider_defaults_path.is_file()" in makefile
+    assert 'bundle.resource_sha256("offline-prompt-timer-due")' in makefile
+    assert (
+        'bundle.offline_prompt_manifest.ids == ("confirm", "unavailable", "timer_due")'
+    ) in makefile
+    assert "bundle.offline_prompt_manifest_path.is_file()" in makefile
+    assert '[row.model for row in bundle.price_catalog.prices] == ["gpt-5.6-sol",' in makefile
+    assert (
+        '[entry.model_id for entry in bundle.model_registry.models] == '
+        '["vosk-small-en-us-0.15", "vosk-small-hi-0.22"]'
+    ) in makefile

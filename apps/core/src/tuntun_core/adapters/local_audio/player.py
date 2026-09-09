@@ -58,12 +58,18 @@ class FixedPromptAsset:
 
 
 class FixedPromptManifest:
-    __slots__ = ("_assets",)
+    __slots__ = ("_assets", "_resource_lifetime")
 
-    def __init__(self, assets: tuple[FixedPromptAsset, ...]) -> None:
+    def __init__(
+        self,
+        assets: tuple[FixedPromptAsset, ...],
+        *,
+        resource_lifetime: object | None = None,
+    ) -> None:
         if not assets or len({item.prompt_id for item in assets}) != len(assets):
             raise ValueError("offline prompt manifest invalid")
         self._assets = assets
+        self._resource_lifetime = resource_lifetime
 
     @classmethod
     def load(cls, manifest_path: Path) -> FixedPromptManifest:
@@ -97,6 +103,11 @@ class FixedPromptManifest:
             if asset.prompt_id == prompt_id:
                 return asset
         raise ValueError("offline prompt asset unknown")
+
+    def with_resource_lifetime(self, resource_lifetime: object) -> FixedPromptManifest:
+        if resource_lifetime is None:
+            raise TypeError("offline prompt resource lifetime invalid")
+        return FixedPromptManifest(self._assets, resource_lifetime=resource_lifetime)
 
 
 @dataclass(frozen=True, slots=True)
