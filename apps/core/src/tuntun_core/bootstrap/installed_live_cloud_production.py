@@ -144,20 +144,10 @@ class _InstalledAccess:
     evidence_store: SqlCloudActivationEvidenceStore
 
     async def close(self) -> None:
-        primary: BaseException | None = None
-        try:
-            await self.uow_factory.aclose()
-        except BaseException as error:
-            primary = error
-        try:
-            self.engine.dispose()
-        except BaseException as cleanup_error:
-            if primary is None:
-                primary = cleanup_error
-            else:
-                primary.add_note("additional installed live cloud engine cleanup failure")
-        if primary is not None:
-            raise primary
+        await _close_installed_storage(
+            engine=self.engine,
+            uow_factory=self.uow_factory,
+        )
 
     def __repr__(self) -> str:
         return "_InstalledAccess()"
@@ -214,11 +204,36 @@ def _installed_application_root() -> Path:
     return Path(user_data_path("Tuntun", appauthor=False))
 
 
-def _build_installed_access(
+async def _close_installed_storage(
+    *,
+    engine: Engine | None,
+    uow_factory: AsyncUnitOfWorkFactory | None,
+) -> None:
+    primary: BaseException | None = None
+    if uow_factory is not None:
+        try:
+            await uow_factory.aclose()
+        except BaseException as error:
+            primary = error
+    if engine is not None:
+        try:
+            engine.dispose()
+        except BaseException as cleanup_error:
+            if primary is None:
+                primary = cleanup_error
+            else:
+                primary.add_note("additional installed live cloud engine cleanup failure")
+    if primary is not None:
+        raise primary
+
+
+async def _build_installed_access(
     *,
     root: Path | None = None,
     clock: _SystemClock | None = None,
 ) -> _InstalledAccess:
+    engine: Engine | None = None
+    uow_factory: AsyncUnitOfWorkFactory | None = None
     try:
         selected_clock = _SystemClock() if clock is None else clock
         if type(selected_clock) is not _SystemClock:
@@ -265,10 +280,17 @@ def _build_installed_access(
             policy_guard=policy_guard,
             evidence_store=evidence_store,
         )
-    except PermissionError:
-        raise PermissionError(_EVIDENCE_UNAVAILABLE) from None
-    except (OSError, RuntimeError, TypeError, ValueError):
-        raise PermissionError(_EVIDENCE_UNAVAILABLE) from None
+    except BaseException as error:
+        try:
+            await _close_installed_storage(
+                engine=engine,
+                uow_factory=uow_factory,
+            )
+        except BaseException:
+            error.add_note("additional installed live cloud access construction cleanup failure")
+        if isinstance(error, (PermissionError, OSError, RuntimeError, TypeError, ValueError)):
+            raise PermissionError(_EVIDENCE_UNAVAILABLE) from None
+        raise
 
 
 async def _read_current_openai_speech_activation(
@@ -305,7 +327,7 @@ async def _read_current_openai_speech_activation(
 
 def probe_installed_live_cloud_evidence() -> LiveCloudPocInstalledEvidence:
     async def probe() -> LiveCloudPocInstalledEvidence:
-        access = _build_installed_access()
+        access = await _build_installed_access()
         primary: BaseException | None = None
         result: LiveCloudPocInstalledEvidence | None = None
         try:
@@ -558,6 +580,7 @@ class _InstalledProviderFreeRuntime:
     __slots__ = (
         "_access",
         "_bundle",
+        "_clock",
         "_container",
         "_phase",
         "_ptt_safety_authority",
@@ -567,18 +590,19 @@ class _InstalledProviderFreeRuntime:
     def __init__(
         self,
         *,
-        access: _InstalledAccess,
         bundle: LiveCloudPocResourceBundle,
+        clock: _SystemClock,
         ptt_safety_authority: ReachyLivePttSafetyAuthority,
     ) -> None:
         if (
-            type(access) is not _InstalledAccess
-            or type(bundle) is not LiveCloudPocResourceBundle
+            type(bundle) is not LiveCloudPocResourceBundle
+            or type(clock) is not _SystemClock
             or type(ptt_safety_authority) is not ReachyLivePttSafetyAuthority
         ):
             raise TypeError(_COMPOSITION_UNAVAILABLE)
-        self._access = access
+        self._access: _InstalledAccess | None = None
         self._bundle = bundle
+        self._clock = clock
         self._ptt_safety_authority = ptt_safety_authority
         self._container: ProductionContainer | None = None
         self._phase = "fresh"
@@ -590,14 +614,24 @@ class _InstalledProviderFreeRuntime:
             raise RuntimeError(_COMPOSITION_UNAVAILABLE)
         return self._container
 
+    @property
+    def access(self) -> _InstalledAccess:
+        if self._phase != "started" or self._access is None:
+            raise RuntimeError(_COMPOSITION_UNAVAILABLE)
+        return self._access
+
     async def start(self) -> None:
         if self._phase != "fresh":
             raise RuntimeError(_COMPOSITION_UNAVAILABLE)
         self._phase = "starting"
         try:
-            self._bundle.require_current(self._access.clock.now())
-            current_paths = _require_existing_installation_root(self._access.paths.root)
-            if current_paths != self._access.paths:
+            access = await _build_installed_access(clock=self._clock)
+            if type(access) is not _InstalledAccess:
+                raise TypeError(_COMPOSITION_UNAVAILABLE)
+            self._access = access
+            self._bundle.require_current(access.clock.now())
+            current_paths = _require_existing_installation_root(access.paths.root)
+            if current_paths != access.paths:
                 raise PermissionError(_COMPOSITION_UNAVAILABLE)
             prompt_player = FixedPromptPlayer(
                 _UnavailableFixedPromptSink(),
@@ -605,15 +639,15 @@ class _InstalledProviderFreeRuntime:
             )
             container = ProductionContainer.build(
                 reachy=self._ptt_safety_authority,
-                sqlcipher_uow_factory=self._access.uow_factory,
+                sqlcipher_uow_factory=access.uow_factory,
                 timer_prompt_player=prompt_player,
-                task1_identity_key_provider=_FixedTask1IdentityKeyProvider(self._access.task1_keys),
-                clock=self._access.clock,
+                task1_identity_key_provider=_FixedTask1IdentityKeyProvider(access.task1_keys),
+                clock=access.clock,
                 price_catalog=self._bundle.price_catalog,
                 budget_evidence=BudgetEvidenceService(
-                    self._access.task1_keys.receipt.root_key,
-                    self._access.task1_keys.receipt.key_id,
-                    self._access.clock,
+                    access.task1_keys.receipt.root_key,
+                    access.task1_keys.receipt.key_id,
+                    access.clock,
                 ),
                 provider_defaults_path=self._bundle.provider_defaults_path,
             )
@@ -625,9 +659,10 @@ class _InstalledProviderFreeRuntime:
             raise
 
     def require_ready(self) -> None:
+        access = self.access
         container = self.container
-        self._bundle.require_current(self._access.clock.now())
-        if _require_existing_installation_root(self._access.paths.root) != self._access.paths:
+        self._bundle.require_current(access.clock.now())
+        if _require_existing_installation_root(access.paths.root) != access.paths:
             raise RuntimeError(_COMPOSITION_UNAVAILABLE)
         if not container.readiness_dependencies:
             raise RuntimeError(_COMPOSITION_UNAVAILABLE)
@@ -644,31 +679,33 @@ class _InstalledProviderFreeRuntime:
                 await container.stop()
             except BaseException as error:
                 primary = error
-        try:
-            await self._access.close()
-        except BaseException as cleanup_error:
-            if primary is None:
-                primary = cleanup_error
-            else:
-                primary.add_note("additional installed live cloud storage cleanup failure")
+        access = self._access
+        if access is not None:
+            try:
+                await access.close()
+            except BaseException as cleanup_error:
+                if primary is None:
+                    primary = cleanup_error
+                else:
+                    primary.add_note("additional installed live cloud storage cleanup failure")
         self._phase = "stopped"
         if primary is not None:
             raise primary
 
 
 class _InstalledLiveCloudAssembly:
-    __slots__ = ("_access", "_activation", "_admission", "_bundle", "_runtime")
+    __slots__ = ("_activation", "_admission", "_bundle", "_clock", "_runtime")
 
     def __init__(
         self,
         *,
-        access: _InstalledAccess,
         bundle: LiveCloudPocResourceBundle,
+        clock: _SystemClock,
     ) -> None:
-        if type(access) is not _InstalledAccess or type(bundle) is not LiveCloudPocResourceBundle:
+        if type(bundle) is not LiveCloudPocResourceBundle or type(clock) is not _SystemClock:
             raise TypeError(_COMPOSITION_UNAVAILABLE)
-        self._access = access
         self._bundle = bundle
+        self._clock = clock
         self._runtime: _InstalledProviderFreeRuntime | None = None
         self._admission: LiveCloudAdmission | None = None
         self._activation: _CurrentOpenAISpeechActivation | None = None
@@ -676,7 +713,7 @@ class _InstalledLiveCloudAssembly:
     def dependencies(self) -> LiveCloudPocDependencies:
         return InstalledLiveCloudComposer(
             resources=self._bundle,
-            clock=self._access.clock,
+            clock=self._clock,
             build_provider_free=self._build_provider_free,
             admit_before_provider=self._admit_before_provider,
             compose_after_admission=self._compose_after_admission,
@@ -689,8 +726,8 @@ class _InstalledLiveCloudAssembly:
         if self._runtime is not None:
             raise PermissionError(_COMPOSITION_UNAVAILABLE)
         runtime = _InstalledProviderFreeRuntime(
-            access=self._access,
             bundle=self._bundle,
+            clock=self._clock,
             ptt_safety_authority=ptt_safety_authority,
         )
         self._runtime = runtime
@@ -703,20 +740,21 @@ class _InstalledLiveCloudAssembly:
         try:
             if runtime is not self._runtime or type(runtime) is not _InstalledProviderFreeRuntime:
                 raise PermissionError(_COMPOSITION_UNAVAILABLE)
+            access = runtime.access
             container = runtime.container
             session_manager = container.session_manager
             identity = container.task1_identity
             action_memory = container.action_memory
             if session_manager is None or identity is None or action_memory is None:
                 raise RuntimeError(_COMPOSITION_UNAVAILABLE)
-            activation = await _read_current_openai_speech_activation(self._access)
-            context_resolver = InstalledGuestLiveContextResolver(self._access.uow_factory)
+            activation = await _read_current_openai_speech_activation(access)
+            context_resolver = InstalledGuestLiveContextResolver(access.uow_factory)
 
             def session_factory(context: InstalledGuestLiveContext) -> SqlGuestVoiceSessions:
                 return SqlGuestVoiceSessions(
                     manager=session_manager,
-                    uow_factory=self._access.uow_factory,
-                    clock=self._access.clock,
+                    uow_factory=access.uow_factory,
+                    clock=access.clock,
                     household_id=context.household_id,
                     device_id=context.device_id,
                     context_session_id=context.context_session_id,
@@ -728,8 +766,8 @@ class _InstalledLiveCloudAssembly:
                     output_fd=sys.stdout.fileno(),
                 ),
                 SqlLocalGuestDisclosurePresentationWriter(
-                    self._access.uow_factory,
-                    self._access.clock,
+                    access.uow_factory,
+                    access.clock,
                     action_memory.action_parameter_commitments,
                 ),
             )
@@ -738,7 +776,7 @@ class _InstalledLiveCloudAssembly:
                 session_factory=session_factory,
                 disclosure_collector=disclosure,
                 guest_cloud_consents=identity.identity_services.guest_cloud_consents,
-                clock=self._access.clock,
+                clock=access.clock,
             ).admit()
             if type(admission.evidence) is not InstalledGuestLiveAdmissionEvidence:
                 raise PermissionError(_COMPOSITION_UNAVAILABLE)
@@ -766,11 +804,13 @@ class _InstalledLiveCloudAssembly:
                 or self._activation is None
             ):
                 raise PermissionError(_COMPOSITION_UNAVAILABLE)
+            access = runtime.access
             activation = await _read_current_openai_speech_activation(
-                self._access,
+                access,
                 expected=self._activation,
             )
             return self._build_live_factory(
+                access,
                 runtime.container,
                 admission,
                 activation,
@@ -783,6 +823,7 @@ class _InstalledLiveCloudAssembly:
 
     def _build_live_factory(
         self,
+        access: _InstalledAccess,
         container: ProductionContainer,
         admission: LiveCloudAdmission,
         activation: _CurrentOpenAISpeechActivation,
@@ -811,16 +852,16 @@ class _InstalledLiveCloudAssembly:
             identity.identity_services.profiles,
             languages,
             ContextBuilder(self._bundle.persona_builder),
-            self._access.clock,
+            access.clock,
         )
-        source = _PolicyBoundActivationEvidenceSource(self._access, activation)
+        source = _PolicyBoundActivationEvidenceSource(access, activation)
         stt_verifier = ProductionCloudSttActivationEvidenceVerifier(
-            commitment_root=self._access.task1_keys.receipt.root_key,
-            key_id=self._access.task1_keys.receipt.key_id,
+            commitment_root=access.task1_keys.receipt.root_key,
+            key_id=access.task1_keys.receipt.key_id,
         )
         tts_verifier = ProductionCloudTtsActivationEvidenceVerifier(
-            commitment_root=self._access.task1_keys.receipt.root_key,
-            key_id=self._access.task1_keys.receipt.key_id,
+            commitment_root=access.task1_keys.receipt.root_key,
+            key_id=access.task1_keys.receipt.key_id,
         )
         activation_readiness = _ActivationReadiness()
         factory = OpenAILiveVoiceTurnFactory(
@@ -833,44 +874,44 @@ class _InstalledLiveCloudAssembly:
             authority=container.core.route_authorizer,
             budget=container.core.budget_guard,
             turn_attempts=turn_attempts,
-            wall_clock=self._access.clock,
+            wall_clock=access.clock,
             consent=identity.identity_services.consent_evidence,
             contexts=contexts,
             redactor=Redactor(
-                self._access.task1_keys.receipt.root_key,
-                self._access.task1_keys.receipt.key_id,
+                access.task1_keys.receipt.root_key,
+                access.task1_keys.receipt.key_id,
             ),
             redaction_receipts=container.core.redaction_receipt_repository,
             privacy_receipts=privacy_receipts,
             response_receipts=action_memory.provider_response_receipts,
             proposal_handler=action_memory.proposal_stager,
             templates=ProductionReasoningTemplateFactory(
-                commitment_root=self._access.task1_keys.receipt.root_key,
-                key_id=self._access.task1_keys.receipt.key_id,
+                commitment_root=access.task1_keys.receipt.root_key,
+                key_id=access.task1_keys.receipt.key_id,
             ),
             stt_activation_gate=SttActivationGate(
                 LocalCloudSttActivationEvidenceProbe(
                     source,
                     stt_verifier,
-                    self._access.clock,
+                    access.clock,
                 ),
                 stt_verifier,
-                self._access.clock,
+                access.clock,
                 activation_readiness,
             ),
             tts_activation_gate=TtsActivationGate(
                 LocalCloudTtsActivationEvidenceProbe(
                     source,
                     tts_verifier,
-                    self._access.clock,
+                    access.clock,
                 ),
                 _UnavailableOfflineTtsEvidenceProbe(),
                 tts_verifier,
-                self._access.clock,
+                access.clock,
                 activation_readiness,
             ),
-            commitment_root=self._access.task1_keys.receipt.root_key,
-            commitment_key_id=self._access.task1_keys.receipt.key_id,
+            commitment_root=access.task1_keys.receipt.root_key,
+            commitment_key_id=access.task1_keys.receipt.key_id,
             policy=LiveVoicePolicySnapshot(
                 identity_mode="guest",
                 identity_confidence_band="anonymous",
@@ -892,9 +933,9 @@ class _InstalledLiveCloudAssembly:
 def build_production_live_cloud_dependencies() -> LiveCloudPocDependencies:
     try:
         bundle = load_packaged_live_cloud_poc_resource_bundle()
-        access = _build_installed_access()
-        bundle.require_current(access.clock.now())
-        return _InstalledLiveCloudAssembly(access=access, bundle=bundle).dependencies()
+        clock = _SystemClock()
+        bundle.require_current(clock.now())
+        return _InstalledLiveCloudAssembly(bundle=bundle, clock=clock).dependencies()
     except PermissionError:
         raise PermissionError(_COMPOSITION_UNAVAILABLE) from None
     except Exception:

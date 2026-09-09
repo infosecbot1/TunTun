@@ -19,6 +19,12 @@ from tuntun_core.bootstrap.installed_live_cloud_production import (
     _require_existing_installation_root,
     _run_without_active_loop,
 )
+from tuntun_core.bootstrap.live_cloud_poc import run_live_cloud_simulated_managed
+from tuntun_core.resources.live_cloud_bundle import (
+    LiveCloudPocResourceBundle,
+    load_live_cloud_poc_resource_bundle_from_paths,
+    repository_live_cloud_resource_paths,
+)
 from tuntun_core.services.providers.openai_speech_activation_commissioning import (
     OpenAISpeechActivationPolicySnapshot,
     openai_speech_activation_snapshot_uuid,
@@ -31,6 +37,7 @@ from tuntun_core.services.providers.tts_activation import (
 )
 
 NOW = datetime(2026, 9, 9, 9, tzinfo=UTC)
+ROOT = Path(__file__).resolve().parents[3]
 
 
 class _PrivateInstalledFailure(Exception):
@@ -422,6 +429,183 @@ def test_dependency_builder_maps_unexpected_resource_failure_to_public_error(
 
     assert str(captured.value) == "installed_live_cloud_composition_unavailable"
     assert captured.value.__cause__ is None
+
+
+def _repository_bundle() -> LiveCloudPocResourceBundle:
+    return load_live_cloud_poc_resource_bundle_from_paths(
+        repository_live_cloud_resource_paths(ROOT),
+        model_root=ROOT / "var" / "models",
+    )
+
+
+def test_dependency_builder_defers_installed_access_until_managed_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle = _repository_bundle()
+    calls: list[str] = []
+
+    def build_access() -> _InstalledAccess:
+        calls.append("build")
+        raise AssertionError("installed access must remain unopened")
+
+    monkeypatch.setattr(
+        installed_production,
+        "load_packaged_live_cloud_poc_resource_bundle",
+        lambda: bundle,
+    )
+    monkeypatch.setattr(
+        LiveCloudPocResourceBundle,
+        "require_current",
+        lambda self, now: None,
+    )
+    monkeypatch.setattr(installed_production, "_build_installed_access", build_access)
+
+    dependencies = installed_production.build_production_live_cloud_dependencies()
+
+    assert dependencies is not None
+    assert calls == []
+
+
+class _TrackingUowClose:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def aclose(self) -> None:
+        self.calls += 1
+
+
+class _TrackingEngineDispose:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def dispose(self) -> None:
+        self.calls += 1
+
+
+class _StubSecrets:
+    def get(self, service: str, account: str) -> bytes:
+        return b"d" * 32
+
+
+class _StubTask1Keys:
+    def current_keys(self) -> object:
+        return object()
+
+
+@pytest.mark.asyncio
+async def test_installed_access_build_closes_partial_storage_on_late_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    uow = _TrackingUowClose()
+    engine = _TrackingEngineDispose()
+    paths = _InstalledPaths(
+        root=Path("/private/tmp/Tuntun"),
+        data=Path("/private/tmp/Tuntun/data"),
+        database=Path("/private/tmp/Tuntun/data/tuntun.db"),
+        models=Path("/private/tmp/Tuntun/models"),
+    )
+
+    def fail_after_storage(*args: object, **kwargs: object) -> object:
+        raise _PrivateInstalledFailure("private post-storage construction detail")
+
+    monkeypatch.setattr(
+        installed_production,
+        "_require_existing_installation_root",
+        lambda root: paths,
+    )
+    monkeypatch.setattr(
+        installed_production,
+        "MacOSKeychainSecretProvider",
+        _StubSecrets,
+    )
+    monkeypatch.setattr(
+        installed_production,
+        "SecretProviderTask1IdentityKeyProvider",
+        lambda secrets: _StubTask1Keys(),
+    )
+    monkeypatch.setattr(
+        installed_production,
+        "create_sqlcipher_engine",
+        lambda database, key: engine,
+    )
+    monkeypatch.setattr(
+        installed_production,
+        "AsyncUnitOfWorkFactory",
+        lambda candidate: uow,
+    )
+    monkeypatch.setattr(
+        installed_production,
+        "_FixedPathKeychainRuntimeProviderIdentityReader",
+        fail_after_storage,
+    )
+
+    with pytest.raises(
+        _PrivateInstalledFailure,
+        match="private post-storage construction detail",
+    ):
+        await installed_production._build_installed_access()
+
+    assert uow.calls == 1
+    assert engine.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_failed_managed_start_closes_lazily_opened_installed_access(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle = _repository_bundle()
+    currentness_checks = 0
+    builds = 0
+    uow = _TrackingUowClose()
+    engine = _TrackingEngineDispose()
+
+    def require_current(self: LiveCloudPocResourceBundle, now: datetime) -> None:
+        nonlocal currentness_checks
+        currentness_checks += 1
+        if currentness_checks == 3:
+            raise _PrivateInstalledFailure("private post-open startup detail")
+
+    async def build_access(
+        *,
+        root: Path | None = None,
+        clock: object | None = None,
+    ) -> _InstalledAccess:
+        nonlocal builds
+        builds += 1
+        assert root is None
+        assert clock is not None
+        return _InstalledAccess(
+            paths=cast(Any, object()),
+            engine=cast(Any, engine),
+            uow_factory=cast(Any, uow),
+            clock=cast(Any, clock),
+            task1_keys=cast(Any, object()),
+            runtime_identities=cast(Any, object()),
+            policy_guard=cast(Any, object()),
+            evidence_store=cast(Any, object()),
+        )
+
+    monkeypatch.setattr(
+        installed_production,
+        "load_packaged_live_cloud_poc_resource_bundle",
+        lambda: bundle,
+    )
+    monkeypatch.setattr(LiveCloudPocResourceBundle, "require_current", require_current)
+    monkeypatch.setattr(installed_production, "_build_installed_access", build_access)
+
+    dependencies = installed_production.build_production_live_cloud_dependencies()
+    assert builds == 0
+
+    with pytest.raises(_PrivateInstalledFailure, match="private post-open startup detail"):
+        await run_live_cloud_simulated_managed(
+            dependencies,
+            capture_pcm=b"\x00\x00",
+            turns=1,
+        )
+
+    assert builds == 1
+    assert uow.calls == 1
+    assert engine.calls == 1
 
 
 class _CancellingClose:
