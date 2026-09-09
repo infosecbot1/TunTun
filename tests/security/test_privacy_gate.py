@@ -7,6 +7,10 @@ import pytest
 from tuntun_edge.safety.privacy import PrivacySupervisor
 
 
+class _NonControlFlowBaseFailure(BaseException):
+    pass
+
+
 def _action(
     calls: list[str],
     name: str,
@@ -90,6 +94,34 @@ async def test_privacy_publish_failure_is_included_after_local_actions() -> None
         await supervisor.activate()
 
     assert calls[-1] == "state:privacy"
+
+
+@pytest.mark.asyncio
+async def test_privacy_attempts_full_barrier_after_non_control_flow_base_failure() -> None:
+    calls: list[str] = []
+    supervisor = PrivacySupervisor(
+        close_media=_action(
+            calls,
+            "close_media",
+            failure=_NonControlFlowBaseFailure("private detail"),
+        ),
+        clear_buffers=_action(calls, "clear_buffers"),
+        stop_playback=_action(calls, "stop_playback"),
+        stop_motion=_action(calls, "stop_motion"),
+        publish_state=lambda state: _action(calls, f"state:{state}")(),
+    )
+
+    with pytest.raises(ExceptionGroup, match="^privacy_actions_degraded$") as captured:
+        await supervisor.activate()
+
+    assert calls == [
+        "close_media",
+        "clear_buffers",
+        "stop_playback",
+        "stop_motion",
+        "state:privacy",
+    ]
+    assert [str(error) for error in captured.value.exceptions] == ["privacy_action_failed"]
 
 
 def test_privacy_rejects_noncallable_dependencies() -> None:

@@ -11,6 +11,10 @@ from tuntun_edge.safety.stop import StopSupervisionError, StopSupervisor
 from tuntun_edge.safety.watchdog import CoreWatchdog
 
 
+class _NonControlFlowBaseFailure(BaseException):
+    pass
+
+
 class _Playback:
     def __init__(self, *, playing: bool) -> None:
         self.is_playing = playing
@@ -362,3 +366,21 @@ async def test_expired_watchdog_preserves_cancellation_after_full_barrier() -> N
         "stop_motion",
         "offline:core_watchdog_expired",
     ]
+
+
+@pytest.mark.asyncio
+async def test_expired_watchdog_attempts_full_barrier_after_base_failure() -> None:
+    guard = _ControllerGuard()
+    safety = _WatchdogSafety(failures={"close_media": _NonControlFlowBaseFailure("private detail")})
+    watchdog = CoreWatchdog(timeout_seconds=2.0)
+
+    with pytest.raises(ExceptionGroup, match="^watchdog_safety_degraded$") as captured:
+        await safety_tick(guard, watchdog, safety, 0.0)
+
+    assert safety.calls == [
+        "close_media",
+        "stop_playback",
+        "stop_motion",
+        "offline:core_watchdog_expired",
+    ]
+    assert [str(error) for error in captured.value.exceptions] == ["watchdog_safety_action_failed"]

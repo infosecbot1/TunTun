@@ -51,7 +51,7 @@ class PrivacySupervisor:
                     primary = error
                 else:
                     primary.add_note("additional privacy safety control-flow failure")
-            except Exception:
+            except BaseException:
                 failures.append(RuntimeError("privacy_action_failed"))
         if primary is not None:
             for _failure in failures:

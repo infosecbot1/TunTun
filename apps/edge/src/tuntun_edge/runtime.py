@@ -86,7 +86,7 @@ async def safety_tick(
                 primary = error
             else:
                 primary.add_note("additional watchdog safety control-flow failure")
-        except Exception:
+        except BaseException:
             failures.append(RuntimeError("watchdog_safety_action_failed"))
     if primary is not None:
         for _failure in failures:
