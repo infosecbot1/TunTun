@@ -746,6 +746,7 @@ class OpenAISpeechActivationCommissioner:
             measured_at = _trusted_now(self._clock.now())
             expires_at = measured_at + timedelta(seconds=self._receipt_ttl_seconds)
             client = self._client_factory()
+            primary_error: BaseException | None = None
             try:
                 tts_capture = await client.collect_tts_activation_evidence(policy)
                 _require_governed_capture(
@@ -768,8 +769,16 @@ class OpenAISpeechActivationCommissioner:
                     stt_capture.response_body,
                     expected_usage_millis=stt_capture.governance_receipt.billable_units,
                 )
+            except BaseException as error:
+                primary_error = error
+                raise
             finally:
-                await _close_client(client)
+                try:
+                    await _close_client(client)
+                except Exception as close_error:
+                    if primary_error is None:
+                        raise
+                    _add_client_cleanup_note(primary_error, close_error)
             after_policy = await self._policy_guard.require_current()
             _require_policy_match(policy, after_policy)
             stt = self._bind_stt(policy, stt_capture, measured_at, expires_at)
@@ -953,6 +962,12 @@ async def _close_client(client: OpenAISpeechActivationClient) -> None:
     close = getattr(client, "aclose", None)
     if callable(close):
         await close()
+
+
+def _add_client_cleanup_note(primary_error: BaseException, close_error: BaseException) -> None:
+    primary_error.add_note(
+        f"openai speech activation client cleanup failed: {type(close_error).__name__}"
+    )
 
 
 def _require_approval(approval: OpenAISpeechActivationApproval) -> None:

@@ -59,6 +59,7 @@ class Client:
         *,
         stt: OpenAIProviderProbeCapture | BaseException | None = None,
         tts: OpenAIProviderProbeCapture | BaseException | None = None,
+        close_error: BaseException | None = None,
     ) -> None:
         self.stt = stt or _capture("req_stt_live_probe", PRIVATE_AUDIO, STT_BODY)
         self.tts = tts or _capture(
@@ -67,6 +68,7 @@ class Client:
             TTS_PCM,
             purpose="cloud_tts",
         )
+        self.close_error = close_error
         self.stt_calls = 0
         self.tts_calls = 0
         self.calls: list[str] = []
@@ -96,6 +98,8 @@ class Client:
 
     async def aclose(self) -> None:
         self.close_calls += 1
+        if self.close_error is not None:
+            raise self.close_error
 
 
 class Store:
@@ -107,6 +111,20 @@ class Store:
         if self.error is not None:
             raise self.error
         self.pairs.append((stt_evidence, tts_evidence))
+
+
+class PrimaryProviderError(RuntimeError):
+    pass
+
+
+class CleanupCloseError(RuntimeError):
+    pass
+
+
+def _exception_notes(error: BaseException | None) -> tuple[str, ...]:
+    if error is None:
+        return ()
+    return tuple(str(note) for note in getattr(error, "__notes__", ()))
 
 
 @dataclass(frozen=True, slots=True)
@@ -408,6 +426,64 @@ async def test_commissioning_cancellation_is_not_collapsed_to_closed_error() -> 
     with pytest.raises(asyncio.CancelledError):
         await commissioner.commission(_approval())
 
+    assert client.close_calls == 1
+    assert store.pairs == []
+
+
+@pytest.mark.asyncio
+async def test_commissioning_cancelled_probe_with_failing_close_preserves_cancellation() -> None:
+    commissioner, _guard, client, store = _commissioner(
+        client=Client(
+            stt=asyncio.CancelledError("owner cancelled"),
+            close_error=CleanupCloseError("close failed private cleanup"),
+        )
+    )
+
+    with pytest.raises(asyncio.CancelledError) as caught:
+        await commissioner.commission(_approval())
+
+    notes = _exception_notes(caught.value)
+    assert any("client cleanup failed: CleanupCloseError" in note for note in notes)
+    assert all("private" not in note for note in notes)
+    assert client.close_calls == 1
+    assert store.pairs == []
+
+
+@pytest.mark.asyncio
+async def test_commissioning_provider_failure_with_failing_close_preserves_primary() -> None:
+    commissioner, _guard, client, store = _commissioner(
+        client=Client(
+            stt=PrimaryProviderError("stt failed private audio"),
+            close_error=CleanupCloseError("close failed private cleanup"),
+        )
+    )
+
+    with pytest.raises(PermissionError) as caught:
+        await commissioner.commission(_approval())
+
+    assert str(caught.value) == "openai_speech_activation_commissioning_unavailable"
+    context = caught.value.__context__
+    assert isinstance(context, PrimaryProviderError)
+    notes = _exception_notes(context)
+    assert any("client cleanup failed: CleanupCloseError" in note for note in notes)
+    assert all("private" not in note for note in notes)
+    assert "private" not in str(caught.value)
+    assert client.close_calls == 1
+    assert store.pairs == []
+
+
+@pytest.mark.asyncio
+async def test_commissioning_close_only_failure_fails_closed_without_evidence_commit() -> None:
+    commissioner, _guard, client, store = _commissioner(
+        client=Client(close_error=CleanupCloseError("close failed private cleanup"))
+    )
+
+    with pytest.raises(PermissionError) as caught:
+        await commissioner.commission(_approval())
+
+    assert str(caught.value) == "openai_speech_activation_commissioning_unavailable"
+    assert isinstance(caught.value.__context__, CleanupCloseError)
+    assert "private" not in str(caught.value)
     assert client.close_calls == 1
     assert store.pairs == []
 
