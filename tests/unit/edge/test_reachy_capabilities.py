@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import importlib
 import sys
+from datetime import UTC, datetime
 from typing import cast
 
 import pytest
+import tuntun_edge.diagnostics.capability as task0_capability
 from pydantic import ValidationError
 from tuntun_contracts.base import ContractModel, canonical_bytes
+from tuntun_contracts.speech import AudioFormat
 from tuntun_edge.config import (
     EdgeConfig,
     ReachyHardwareConfig,
@@ -127,6 +130,249 @@ def _rtc_fact_dict() -> dict[str, object]:
         "max_observed_drift_seconds": 5.0,
         "rtc_qualified": True,
     }
+
+
+def _task0_version_observation(
+    value: str,
+    source: task0_capability.RuntimeVersionSource,
+) -> task0_capability.RuntimeVersionObservation:
+    return task0_capability.RuntimeVersionObservation(
+        source=source,
+        raw=f"{value}\n".encode("ascii"),
+        constructor=task0_capability._COMPOSITION_ROOT_CONSTRUCTOR,
+    )
+
+
+def _task0_runtime_artifact(
+    *,
+    distribution: str,
+    version: str,
+    source: task0_capability.RuntimeVersionSource,
+    artifact: bytes,
+) -> task0_capability.RuntimeArtifactObservation:
+    return task0_capability.RuntimeArtifactObservation(
+        distribution=distribution,
+        version=_task0_version_observation(version, source),
+        artifact=artifact,
+        constructor=task0_capability._COMPOSITION_ROOT_CONSTRUCTOR,
+    )
+
+
+def _trusted_task0_runtime_builder() -> task0_capability.RuntimeObservationBuilder:
+    observed = task0_capability.ObservedEvidence(observation="observed")
+    return task0_capability.RuntimeObservationBuilder(
+        constructor=task0_capability._COMPOSITION_ROOT_CONSTRUCTOR,
+        daemon_evidence=observed,
+        sdk_evidence=observed,
+        interpreter_evidence=observed,
+        sdk_artifact=_task0_runtime_artifact(
+            distribution="reachy-mini",
+            version="1.2.3",
+            source=task0_capability.RuntimeVersionSource.PACKAGE_METADATA,
+            artifact=b"trusted-reachy-mini-runtime",
+        ),
+        daemon_artifact=_task0_runtime_artifact(
+            distribution="reachy-daemon",
+            version="4.5.6",
+            source=task0_capability.RuntimeVersionSource.DAEMON_PROTOCOL,
+            artifact=b"trusted-loopback-daemon-status",
+        ),
+        interpreter=task0_capability.InterpreterVersionObservation(
+            version=(3, 12, 14),
+            abi="cp312",
+            constructor=task0_capability._COMPOSITION_ROOT_CONSTRUCTOR,
+        ),
+        dependencies=(
+            _task0_runtime_artifact(
+                distribution="websockets",
+                version="15.0.1",
+                source=task0_capability.RuntimeVersionSource.PACKAGE_METADATA,
+                artifact=b"trusted-websockets-runtime",
+            ),
+        ),
+        daemon_available=task0_capability.CheckStatus.PASSED,
+        sdk_daemon_match=task0_capability.CheckStatus.PASSED,
+        interpreter_supported=task0_capability.CheckStatus.PASSED,
+    )
+
+
+def _trusted_task0_media_builder() -> task0_capability.MediaObservationBuilder:
+    observed = task0_capability.ObservedEvidence(observation="observed")
+    native_format = AudioFormat(
+        sample_format="float32_le",
+        sample_rate_hz=16_000,
+        channels=2,
+        interleaved=True,
+        channel_layout="stereo",
+    )
+    return task0_capability.MediaObservationBuilder(
+        task0_capability.MediaObservation(
+            native_input_evidence=observed,
+            native_output_evidence=observed,
+            native_input_format=native_format,
+            native_output_format=native_format,
+            microphone_capture=task0_capability.CheckStatus.PASSED,
+            speaker_playback=task0_capability.CheckStatus.PASSED,
+            camera_frame_observed=task0_capability.CheckStatus.PASSED,
+            playback_stop=task0_capability.CheckStatus.PASSED,
+            aec=task0_capability.CapabilityStatus.UNAVAILABLE,
+            doa=task0_capability.CapabilityStatus.UNAVAILABLE,
+        ),
+        constructor=task0_capability._COMPOSITION_ROOT_CONSTRUCTOR,
+    )
+
+
+def _trusted_task0_safety_builder() -> task0_capability.SafetyObservationBuilder:
+    return task0_capability.SafetyObservationBuilder(
+        task0_capability.SafetyObservation(
+            movement_enumerated=task0_capability.CheckStatus.PASSED,
+            motion_stop=task0_capability.CheckStatus.PASSED,
+            app_lock=task0_capability.CheckStatus.PASSED,
+            controller_detection=task0_capability.CheckStatus.PASSED,
+            controller_collision_clear=task0_capability.CheckStatus.PASSED,
+            local_capture_input=task0_capability.CapabilityStatus.AVAILABLE,
+            local_stop_input=task0_capability.CapabilityStatus.AVAILABLE,
+        ),
+        constructor=task0_capability._COMPOSITION_ROOT_CONSTRUCTOR,
+    )
+
+
+def _trusted_task0_host_builder() -> task0_capability.HostObservationBuilder:
+    return task0_capability.HostObservationBuilder(
+        task0_capability.HostObservation(
+            resource_evidence=task0_capability.ObservedEvidence(observation="observed"),
+            network_topology=task0_capability.CheckStatus.PASSED,
+            bind_surface=task0_capability.CheckStatus.PASSED,
+            ssh_boundary=task0_capability.CheckStatus.PASSED,
+            resource_limits=task0_capability.CheckStatus.PASSED,
+            report_privacy=task0_capability.CheckStatus.PASSED,
+            rtc=task0_capability.CapabilityStatus.UNAVAILABLE,
+            logical_cpu_count=4,
+            memory_bytes=2_147_483_648,
+            temperature_millicelsius=45_000,
+        ),
+        constructor=task0_capability._COMPOSITION_ROOT_CONSTRUCTOR,
+    )
+
+
+def _trusted_task0_privacy_builder() -> task0_capability.PrivacyEvidenceBuilder:
+    evidence_class = task0_capability.PrivacyEvidenceClass
+    source = task0_capability.PrivacyAcquisitionSource
+    empty = task0_capability.PrivacyCollectionStatus.COMPLETE_EMPTY
+    coverage_type = task0_capability.PrivacyEvidenceCoverage
+    return task0_capability.PrivacyEvidenceBuilder(
+        task0_capability.PrivacyScanEvidence(
+            provenance="delivered_reachy_probe_v1",
+            coverage=(
+                coverage_type(
+                    evidence_class=evidence_class.HOSTNAME,
+                    acquisition_source=source.SOCKET_IDENTITY,
+                    status=empty,
+                ),
+                coverage_type(
+                    evidence_class=evidence_class.FQDN,
+                    acquisition_source=source.SOCKET_IDENTITY,
+                    status=empty,
+                ),
+                coverage_type(
+                    evidence_class=evidence_class.IP_ADDRESS,
+                    acquisition_source=source.NETWORK_INTERFACES,
+                    status=empty,
+                ),
+                coverage_type(
+                    evidence_class=evidence_class.MAC_ADDRESS,
+                    acquisition_source=source.NETWORK_INTERFACES,
+                    status=empty,
+                ),
+                coverage_type(
+                    evidence_class=evidence_class.PRINCIPAL,
+                    acquisition_source=source.LOGIN_ACCOUNT,
+                    status=empty,
+                ),
+                coverage_type(
+                    evidence_class=evidence_class.HOME_PATH,
+                    acquisition_source=source.LOGIN_ACCOUNT,
+                    status=empty,
+                ),
+                coverage_type(
+                    evidence_class=evidence_class.SERIAL,
+                    acquisition_source=source.DEVICE_METADATA,
+                    status=empty,
+                ),
+                coverage_type(
+                    evidence_class=evidence_class.SSID,
+                    acquisition_source=source.NETWORK_CONFIGURATION,
+                    status=empty,
+                ),
+                coverage_type(
+                    evidence_class=evidence_class.KEY_MATERIAL,
+                    acquisition_source=source.COMMISSIONING_CREDENTIALS,
+                    status=empty,
+                ),
+                coverage_type(
+                    evidence_class=evidence_class.FINGERPRINT,
+                    acquisition_source=source.COMMISSIONING_CREDENTIALS,
+                    status=empty,
+                ),
+                coverage_type(
+                    evidence_class=evidence_class.CONTENT_BUFFER,
+                    acquisition_source=source.BOUNDED_PROBE_BUFFERS,
+                    status=empty,
+                ),
+            ),
+            hostnames=(),
+            fqdns=(),
+            ip_addresses=(),
+            mac_addresses=(),
+            principals=(),
+            home_paths=(),
+            serials=(),
+            ssids=(),
+            key_material=(),
+            fingerprints=(),
+            content_buffers=(),
+        ),
+        constructor=task0_capability._COMPOSITION_ROOT_CONSTRUCTOR,
+    )
+
+
+def _install_trusted_task0_builders(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        probe_module,
+        "_collect_task0_runtime_observation",
+        _trusted_task0_runtime_builder,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        probe_module,
+        "_collect_task0_media_observation",
+        _trusted_task0_media_builder,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        probe_module,
+        "_collect_task0_safety_observation",
+        _trusted_task0_safety_builder,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        probe_module,
+        "_collect_task0_host_observation",
+        _trusted_task0_host_builder,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        probe_module,
+        "_collect_task0_privacy_evidence",
+        _trusted_task0_privacy_builder,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        probe_module,
+        "_task0_observed_at",
+        lambda: datetime(2026, 9, 9, 8, 0, tzinfo=UTC),
+        raising=False,
+    )
 
 
 def test_legacy_v1_capability_report_is_explicitly_not_the_current_schema() -> None:
@@ -535,24 +781,97 @@ def test_hardware_probe_rejects_legacy_report_until_canonical_probed_capability_
         probe_reachy_hardware_capabilities(environ={"TUNTUN_ALLOW_REACHY_HARDWARE": "1"})
 
 
-def test_hardware_probe_with_opt_in_stays_closed_before_sdk_import(
+def test_hardware_probe_mints_canonical_task0_capability_from_trusted_builders(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_trusted_task0_builders(monkeypatch)
+
+    capability = probe_reachy_hardware_capabilities(environ={"TUNTUN_ALLOW_REACHY_HARDWARE": "1"})
+
+    assert type(capability) is task0_capability.ProbedCapability
+    report = capability.report
+    decision = task0_capability.decide_capability(capability)
+    assert report.schema_version == "tuntun.reachy-a05-capability.v1"
+    assert report.observed_at == datetime(2026, 9, 9, 8, 0, tzinfo=UTC)
+    assert report.runtime.sdk_version == "1.2.3"
+    assert report.runtime.daemon_version == "4.5.6"
+    assert report.runtime.python_version == "3.12.14"
+    assert report.media.native_input_format == REACHY_SDK_DECLARED_NATIVE_AUDIO_FORMAT
+    assert report.media.native_output_format == REACHY_SDK_DECLARED_NATIVE_AUDIO_FORMAT
+    assert report.host.report_privacy is task0_capability.CheckStatus.PASSED
+    assert decision.outcome is task0_capability.CapabilityOutcome.ACCEPTED
+    assert decision.input_mode is task0_capability.PttInputMode.REACHY_LOCAL
+
+
+def test_hardware_probe_sanitizes_task0_collector_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail_with_private_detail() -> task0_capability.RuntimeObservationBuilder:
+        raise RuntimeError("private host 192.168.1.42 leaked by dependency")
+
+    _install_trusted_task0_builders(monkeypatch)
+    monkeypatch.setattr(
+        probe_module,
+        "_collect_task0_runtime_observation",
+        fail_with_private_detail,
+        raising=False,
+    )
+
+    with pytest.raises(ReachyHardwareProbeUnavailableError) as raised:
+        probe_reachy_hardware_capabilities(environ={"TUNTUN_ALLOW_REACHY_HARDWARE": "1"})
+
+    assert str(raised.value) == (
+        "Reachy hardware capability probing failed closed: task0_observation_unavailable"
+    )
+    assert "192.168.1.42" not in str(raised.value)
+    assert "dependency" not in str(raised.value)
+
+
+def test_hardware_probe_fails_closed_until_complete_privacy_evidence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    default_host_collector = probe_module._collect_task0_host_observation
+    default_privacy_collector = probe_module._collect_task0_privacy_evidence
+    _install_trusted_task0_builders(monkeypatch)
+    monkeypatch.setattr(
+        probe_module,
+        "_collect_task0_host_observation",
+        default_host_collector,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        probe_module,
+        "_collect_task0_privacy_evidence",
+        default_privacy_collector,
+        raising=False,
+    )
+
+    with pytest.raises(ReachyHardwareProbeUnavailableError) as raised:
+        probe_reachy_hardware_capabilities(environ={"TUNTUN_ALLOW_REACHY_HARDWARE": "1"})
+
+    assert str(raised.value) == (
+        "Reachy hardware capability probing failed closed: task0_observation_unavailable"
+    )
+
+
+def test_hardware_probe_with_opt_in_sanitizes_sdk_import_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     class ImportBlocker:
         def find_spec(self, fullname: str, path: object, target: object | None = None) -> object:
             if fullname.startswith("reachy"):
-                raise AssertionError(
-                    "Reachy SDK import was attempted before canonical probe exists"
-                )
+                raise AssertionError("private Reachy import failure detail")
             return None
 
     monkeypatch.setattr(sys, "meta_path", [ImportBlocker(), *sys.meta_path])
 
-    with pytest.raises(
-        ReachyHardwareProbeUnavailableError,
-        match="canonical_task0_evidence_unavailable",
-    ):
+    with pytest.raises(ReachyHardwareProbeUnavailableError) as raised:
         probe_reachy_hardware_capabilities(environ={"TUNTUN_ALLOW_REACHY_HARDWARE": "1"})
+
+    assert str(raised.value) == (
+        "Reachy hardware capability probing failed closed: task0_observation_unavailable"
+    )
+    assert "private" not in str(raised.value)
 
 
 def test_edge_config_parses_hardware_gate_without_importing_reachy_sdk(

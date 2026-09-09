@@ -3,12 +3,16 @@ from __future__ import annotations
 import hashlib
 import importlib
 import importlib.metadata
+import os
+import pwd
 import re
 import socket
+import stat
 import sys
 import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Annotated, Any, Literal, Protocol, Self
 
 from pydantic import Field, field_validator, model_validator
@@ -19,6 +23,7 @@ from tuntun_contracts.base import (
 )
 from tuntun_contracts.poc.framing import TRANSPORT_AUDIO_FORMAT as TUNTUN_TRANSPORT_AUDIO_FORMAT
 
+import tuntun_edge.diagnostics.capability as _task0
 from tuntun_edge.config import load_edge_config
 from tuntun_edge.diagnostics.capability import ProbedCapability as _CanonicalProbedCapability
 from tuntun_edge.reachy.native_media import REACHY_SDK_DECLARED_NATIVE_AUDIO_FORMAT
@@ -31,6 +36,7 @@ _REACHY_HARDWARE_FLAG = "TUNTUN_ALLOW_REACHY_HARDWARE"
 _RUNTIME_ERROR_MESSAGE = "unsafe Reachy runtime compatibility"
 _HARDWARE_PROBE_ERROR_MESSAGE = "Reachy hardware capability probing failed closed"
 _HARDWARE_REASON_CANONICAL_TASK0_UNAVAILABLE = "canonical_task0_evidence_unavailable"
+_HARDWARE_REASON_TASK0_OBSERVATION_UNAVAILABLE = "task0_observation_unavailable"
 _DAEMON_STATUS_HOST = "127.0.0.1"
 _DAEMON_STATUS_PORT = 8000
 _DAEMON_STATUS_PATH = "/api/daemon/status"
@@ -54,6 +60,10 @@ _MAX_TARGET_TAGS = 4096
 _TARGET_TAG_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 _REQUIRED_WEBSOCKETS_VERSION = "15.0.1"
 _EXPECTED_RUNTIME_PACKAGE_NAMES = ("python", "reachy-mini", "websockets")
+_MAX_RUNTIME_METADATA_FILES = 4096
+_MAX_RUNTIME_METADATA_FILE_BYTES = 67_108_864
+_MAX_RUNTIME_METADATA_TOTAL_BYTES = 268_435_456
+_RUNTIME_FILE_READ_CHUNK_BYTES = 65_536
 _PACKAGING_DISTRIBUTION = "packaging"
 _PACKAGING_MAJOR_VERSION = 26
 _PACKAGING_VERSION_PATTERN = re.compile(r"^(0|[1-9]\d*)(?:\.(0|[1-9]\d*))*(?:\.post[0-9]+)?$")
@@ -1056,10 +1066,379 @@ def probe_reachy_capabilities(
     raise ValueError("unsupported Reachy capability probe mode")
 
 
-def _collect_production_reachy_hardware_capabilities() -> _CanonicalProbedCapability:
-    raise ReachyHardwareProbeUnavailableError(
-        f"{_HARDWARE_PROBE_ERROR_MESSAGE}: {_HARDWARE_REASON_CANONICAL_TASK0_UNAVAILABLE}"
+def _task0_observed_at() -> datetime:
+    return datetime.now(UTC)
+
+
+def _task0_observed_evidence() -> _task0.ObservedEvidence:
+    return _task0.ObservedEvidence(observation="observed")
+
+
+def _task0_unobserved_evidence(
+    reason: _task0.UnobservedReason,
+) -> _task0.UnobservedEvidence:
+    return _task0.UnobservedEvidence(observation="unobserved", reason=reason)
+
+
+def _task0_runtime_version(
+    value: str,
+    source: _task0.RuntimeVersionSource,
+) -> _task0.RuntimeVersionObservation:
+    return _task0.RuntimeVersionObservation(
+        source=source,
+        raw=f"{value}\n".encode("ascii"),
+        constructor=_task0._COMPOSITION_ROOT_CONSTRUCTOR,
     )
+
+
+def _task0_runtime_artifact(
+    *,
+    distribution: str,
+    version: str,
+    source: _task0.RuntimeVersionSource,
+    artifact: bytes,
+) -> _task0.RuntimeArtifactObservation:
+    return _task0.RuntimeArtifactObservation(
+        distribution=distribution,
+        version=_task0_runtime_version(version, source),
+        artifact=artifact,
+        constructor=_task0._COMPOSITION_ROOT_CONSTRUCTOR,
+    )
+
+
+def _task0_observation_artifact(
+    *,
+    role: str,
+    values: Mapping[str, object],
+) -> bytes:
+    return canonical_mapping_bytes(
+        {
+            "schema_version": "tuntun.reachy-task0-observation-artifact.v1",
+            "role": role,
+            "values": dict(values),
+        }
+    )
+
+
+def _distribution_metadata_artifact(distribution_name: str) -> bytes:
+    try:
+        distribution = importlib.metadata.distribution(distribution_name)
+        files = distribution.files
+    except Exception:
+        raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE) from None
+    if files is None:
+        raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE)
+    file_records: list[dict[str, object]] = []
+    total_bytes = 0
+    seen_paths: set[str] = set()
+    for package_path in sorted(files, key=str):
+        relative_path = str(package_path)
+        if (
+            len(file_records) >= _MAX_RUNTIME_METADATA_FILES
+            or not relative_path
+            or relative_path.startswith("/")
+            or "\\" in relative_path
+            or "\n" in relative_path
+            or "\r" in relative_path
+            or relative_path in seen_paths
+        ):
+            raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE)
+        size, sha256 = _hash_distribution_file(package_path.locate())
+        total_bytes += size
+        if total_bytes > _MAX_RUNTIME_METADATA_TOTAL_BYTES:
+            raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE)
+        seen_paths.add(relative_path)
+        file_records.append({"path": relative_path, "sha256": sha256, "size": size})
+    if not file_records:
+        raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE)
+    return canonical_mapping_bytes(
+        {
+            "schema_version": "tuntun.python-distribution-observation.v1",
+            "distribution": distribution_name,
+            "files": tuple(file_records),
+        }
+    )
+
+
+def _hash_distribution_file(
+    path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+) -> tuple[int, str]:
+    try:
+        file_path = os.fspath(path)
+        file_status = os.stat(file_path, follow_symlinks=False)
+    except (TypeError, ValueError, OSError):
+        raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE) from None
+    if (
+        not stat.S_ISREG(file_status.st_mode)
+        or file_status.st_size < 0
+        or file_status.st_size > _MAX_RUNTIME_METADATA_FILE_BYTES
+    ):
+        raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE)
+    digest = hashlib.sha256()
+    read_bytes = 0
+    try:
+        with open(file_path, "rb") as handle:
+            while True:
+                chunk = handle.read(_RUNTIME_FILE_READ_CHUNK_BYTES)
+                if not chunk:
+                    break
+                read_bytes += len(chunk)
+                if read_bytes > _MAX_RUNTIME_METADATA_FILE_BYTES:
+                    raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE)
+                digest.update(chunk)
+    except ReachyRuntimeCompatibilityError:
+        raise
+    except OSError:
+        raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE) from None
+    if read_bytes != file_status.st_size:
+        raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE)
+    return read_bytes, digest.hexdigest()
+
+
+def _canonical_python_version_tuple(value: str) -> tuple[int, int, int]:
+    parts = value.split(".")
+    if len(parts) != 3 or any(not part.isdecimal() for part in parts):
+        raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE)
+    version = tuple(int(part) for part in parts)
+    if len(version) != 3:
+        raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE)
+    return version
+
+
+def _collect_task0_runtime_observation() -> _task0.RuntimeObservationBuilder:
+    observed_runtime = _observe_python_runtime()
+    compatibility = _probe_local_runtime_compatibility(
+        timeout_seconds=5,
+        network=False,
+        daemon_reader=_LoopbackDaemonStatusReader.from_fixed_loopback_daemon_status(),
+        metadata=_ImportlibMetadataReader(),
+        importer=_ImportlibRuntimeImporter(),
+        observed_runtime=observed_runtime,
+        sys_tags=None,
+        monotonic=time.monotonic,
+    )
+    observed = _task0_observed_evidence()
+    package_source = _task0.RuntimeVersionSource.PACKAGE_METADATA
+    daemon_source = _task0.RuntimeVersionSource.DAEMON_PROTOCOL
+    sdk_artifact = _task0_runtime_artifact(
+        distribution="reachy-mini",
+        version=compatibility.sdk,
+        source=package_source,
+        artifact=_distribution_metadata_artifact("reachy-mini"),
+    )
+    daemon_artifact = _task0_runtime_artifact(
+        distribution="reachy-daemon",
+        version=compatibility.daemon,
+        source=daemon_source,
+        artifact=_task0_observation_artifact(
+            role="reachy-daemon-status",
+            values={
+                "daemon_version": compatibility.daemon,
+                "endpoint": _DAEMON_STATUS_ENDPOINT,
+            },
+        ),
+    )
+    websockets_artifact = _task0_runtime_artifact(
+        distribution="websockets",
+        version=_REQUIRED_WEBSOCKETS_VERSION,
+        source=package_source,
+        artifact=_distribution_metadata_artifact("websockets"),
+    )
+    interpreter = _task0.InterpreterVersionObservation(
+        version=_canonical_python_version_tuple(observed_runtime.package_version),
+        abi=compatibility.python_abi,
+        constructor=_task0._COMPOSITION_ROOT_CONSTRUCTOR,
+    )
+    return _task0.RuntimeObservationBuilder(
+        constructor=_task0._COMPOSITION_ROOT_CONSTRUCTOR,
+        daemon_evidence=observed,
+        sdk_evidence=observed,
+        interpreter_evidence=observed,
+        sdk_artifact=sdk_artifact,
+        daemon_artifact=daemon_artifact,
+        interpreter=interpreter,
+        dependencies=(websockets_artifact,),
+        daemon_available=_task0.CheckStatus.PASSED,
+        sdk_daemon_match=_task0.CheckStatus.UNKNOWN,
+        interpreter_supported=_task0.CheckStatus.PASSED,
+    )
+
+
+def _collect_task0_media_observation() -> _task0.MediaObservationBuilder:
+    observed = _task0_observed_evidence()
+    return _task0.MediaObservationBuilder(
+        _task0.MediaObservation(
+            native_input_evidence=observed,
+            native_output_evidence=observed,
+            native_input_format=REACHY_SDK_DECLARED_NATIVE_AUDIO_FORMAT,
+            native_output_format=REACHY_SDK_DECLARED_NATIVE_AUDIO_FORMAT,
+            microphone_capture=_task0.CheckStatus.UNKNOWN,
+            speaker_playback=_task0.CheckStatus.UNKNOWN,
+            camera_frame_observed=_task0.CheckStatus.UNKNOWN,
+            playback_stop=_task0.CheckStatus.UNKNOWN,
+            aec=_task0.CapabilityStatus.UNKNOWN,
+            doa=_task0.CapabilityStatus.UNKNOWN,
+        ),
+        constructor=_task0._COMPOSITION_ROOT_CONSTRUCTOR,
+    )
+
+
+def _collect_task0_safety_observation() -> _task0.SafetyObservationBuilder:
+    return _task0.SafetyObservationBuilder(
+        _task0.SafetyObservation(
+            movement_enumerated=_task0.CheckStatus.UNKNOWN,
+            motion_stop=_task0.CheckStatus.UNKNOWN,
+            app_lock=_task0.CheckStatus.UNKNOWN,
+            controller_detection=_task0.CheckStatus.UNKNOWN,
+            controller_collision_clear=_task0.CheckStatus.UNKNOWN,
+            local_capture_input=_task0.CapabilityStatus.UNKNOWN,
+            local_stop_input=_task0.CapabilityStatus.UNKNOWN,
+        ),
+        constructor=_task0._COMPOSITION_ROOT_CONSTRUCTOR,
+    )
+
+
+def _collect_task0_host_observation() -> _task0.HostObservationBuilder:
+    return _task0.HostObservationBuilder(
+        _task0.HostObservation(
+            resource_evidence=_task0_unobserved_evidence(_task0.UnobservedReason.NOT_ATTEMPTED),
+            network_topology=_task0.CheckStatus.UNKNOWN,
+            bind_surface=_task0.CheckStatus.UNKNOWN,
+            ssh_boundary=_task0.CheckStatus.UNKNOWN,
+            resource_limits=_task0.CheckStatus.UNKNOWN,
+            report_privacy=_task0.CheckStatus.UNKNOWN,
+            rtc=_task0.CapabilityStatus.UNKNOWN,
+            logical_cpu_count=None,
+            memory_bytes=None,
+            temperature_millicelsius=None,
+        ),
+        constructor=_task0._COMPOSITION_ROOT_CONSTRUCTOR,
+    )
+
+
+def _collect_task0_privacy_evidence() -> _task0.PrivacyEvidenceBuilder:
+    hostnames = _unique_nonempty_text(socket.gethostname())
+    fqdns = tuple(hostname for hostname in hostnames if "." in hostname)
+    try:
+        user = pwd.getpwuid(os.geteuid())
+    except KeyError:
+        principals: tuple[str, ...] = ()
+        home_paths: tuple[str, ...] = ()
+    else:
+        principals = _unique_nonempty_text(user.pw_name)
+        home_paths = _unique_nonempty_text(user.pw_dir)
+    evidence = _task0.PrivacyScanEvidence(
+        provenance="delivered_reachy_probe_v1",
+        coverage=_task0_privacy_coverage(
+            hostnames=hostnames,
+            fqdns=fqdns,
+            ip_addresses=(),
+            mac_addresses=(),
+            principals=principals,
+            home_paths=home_paths,
+            serials=(),
+            ssids=(),
+            key_material=(),
+            fingerprints=(),
+            content_buffers=(),
+        ),
+        hostnames=hostnames,
+        fqdns=fqdns,
+        ip_addresses=(),
+        mac_addresses=(),
+        principals=principals,
+        home_paths=home_paths,
+        serials=(),
+        ssids=(),
+        key_material=(),
+        fingerprints=(),
+        content_buffers=(),
+    )
+    return _task0.PrivacyEvidenceBuilder(
+        evidence,
+        constructor=_task0._COMPOSITION_ROOT_CONSTRUCTOR,
+    )
+
+
+def _unique_nonempty_text(*values: object) -> tuple[str, ...]:
+    unique: dict[str, None] = {}
+    for value in values:
+        if type(value) is not str:
+            continue
+        normalized = value.strip()
+        if normalized:
+            unique[normalized] = None
+    return tuple(unique)
+
+
+def _task0_privacy_coverage(
+    *,
+    hostnames: tuple[str, ...],
+    fqdns: tuple[str, ...],
+    ip_addresses: tuple[str, ...],
+    mac_addresses: tuple[str, ...],
+    principals: tuple[str, ...],
+    home_paths: tuple[str, ...],
+    serials: tuple[str, ...],
+    ssids: tuple[str, ...],
+    key_material: tuple[bytes, ...],
+    fingerprints: tuple[str, ...],
+    content_buffers: tuple[bytes, ...],
+) -> tuple[_task0.PrivacyEvidenceCoverage, ...]:
+    evidence_class = _task0.PrivacyEvidenceClass
+    source = _task0.PrivacyAcquisitionSource
+    complete_with_values = _task0.PrivacyCollectionStatus.COMPLETE_WITH_VALUES
+    complete_empty = _task0.PrivacyCollectionStatus.COMPLETE_EMPTY
+    not_accessed = _task0.PrivacyCollectionStatus.NOT_ACCESSED
+
+    def local_status(values: tuple[object, ...]) -> _task0.PrivacyCollectionStatus:
+        return complete_with_values if values else complete_empty
+
+    fields = (
+        (evidence_class.HOSTNAME, source.SOCKET_IDENTITY, local_status(hostnames)),
+        (evidence_class.FQDN, source.SOCKET_IDENTITY, local_status(fqdns)),
+        (evidence_class.IP_ADDRESS, source.NETWORK_INTERFACES, not_accessed),
+        (evidence_class.MAC_ADDRESS, source.NETWORK_INTERFACES, not_accessed),
+        (evidence_class.PRINCIPAL, source.LOGIN_ACCOUNT, local_status(principals)),
+        (evidence_class.HOME_PATH, source.LOGIN_ACCOUNT, local_status(home_paths)),
+        (evidence_class.SERIAL, source.DEVICE_METADATA, not_accessed),
+        (evidence_class.SSID, source.NETWORK_CONFIGURATION, not_accessed),
+        (evidence_class.KEY_MATERIAL, source.COMMISSIONING_CREDENTIALS, not_accessed),
+        (evidence_class.FINGERPRINT, source.COMMISSIONING_CREDENTIALS, not_accessed),
+        (evidence_class.CONTENT_BUFFER, source.BOUNDED_PROBE_BUFFERS, not_accessed),
+    )
+    return tuple(
+        _task0.PrivacyEvidenceCoverage(
+            evidence_class=private_class,
+            acquisition_source=acquisition_source,
+            status=status,
+        )
+        for private_class, acquisition_source, status in fields
+    )
+
+
+def _collect_production_reachy_hardware_capabilities() -> _CanonicalProbedCapability:
+    try:
+        producer = _task0.TrustedCapabilityProducer(
+            observed_at=_task0_observed_at(),
+            runtime=_collect_task0_runtime_observation(),
+            media=_collect_task0_media_observation(),
+            safety=_collect_task0_safety_observation(),
+            host=_collect_task0_host_observation(),
+            privacy=_collect_task0_privacy_evidence(),
+            constructor=_task0._COMPOSITION_ROOT_CONSTRUCTOR,
+        )
+        service = _task0.CapabilityProbeService(
+            producer,
+            constructor=_task0._COMPOSITION_ROOT_CONSTRUCTOR,
+        )
+        return service.probe()
+    except (KeyboardInterrupt, SystemExit, GeneratorExit):
+        raise
+    except Exception:
+        raise ReachyHardwareProbeUnavailableError(
+            f"{_HARDWARE_PROBE_ERROR_MESSAGE}: {_HARDWARE_REASON_TASK0_OBSERVATION_UNAVAILABLE}"
+        ) from None
 
 
 def probe_reachy_hardware_capabilities(
