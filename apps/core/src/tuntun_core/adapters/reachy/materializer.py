@@ -19,6 +19,7 @@ from tuntun_contracts.base import (
     parse_contract_json,
 )
 from tuntun_contracts.poc.framing import PttInputMode
+from tuntun_core.config.secure_paths import OwnedDirectory
 
 from .commissioning import (
     AbsolutePosixPath,
@@ -39,9 +40,6 @@ _PRIVATE_FILE_MODE = 0o600
 _PRIVATE_DIR_MODE = 0o700
 _READ_FLAGS = os.O_RDONLY | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
 _WRITE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
-_DIR_FLAGS = (
-    os.O_RDONLY | os.O_CLOEXEC | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-)
 _INTENT_FILENAME = "preparation-intent.json"
 _AUTHORITATIVE_STATE_FILENAME = "operator-state.json"
 _SECRET_MARKERS = (
@@ -264,11 +262,12 @@ def materialize_reachy_a05_commissioning(
             identity_bytes=identity_bytes,
             known_hosts_bytes=known_hosts_bytes,
         )
-        _require_preparation_cas(repository.root, intent)
-        result = _result_from_intent(intent, status="validated" if dry_run else "prepared")
-        if not dry_run:
-            _publish_preparation_intent(repository.root, intent)
-        return result
+        return _finalize_preparation_intent(
+            descriptor,
+            repository=repository,
+            intent=intent,
+            dry_run=dry_run,
+        )
     except ReachyA05CommissioningMaterializationError:
         raise
     except (
@@ -389,67 +388,88 @@ def _result_from_intent(
     )
 
 
-def _publish_preparation_intent(root: Path, intent: ReachyA05PreparationIntentV1) -> None:
+def _finalize_preparation_intent(
+    descriptor: ReachyA05CommissioningMaterializerInputV1,
+    *,
+    repository: ReachyA05CommissioningRepository,
+    intent: ReachyA05PreparationIntentV1,
+    dry_run: bool,
+) -> ReachyA05CommissioningMaterializationResult:
     raw = canonical_bytes(intent)
     if not 1 <= len(raw) <= _MAX_INTENT_BYTES:
         raise ValueError("preparation intent is outside bounds")
-    _prepare_repository_root(root)
-    descriptor = _open_private_repository_root(root)
-    try:
-        if _child_exists(descriptor, _AUTHORITATIVE_STATE_FILENAME):
-            raise PermissionError("authoritative Reachy A0.5 state already exists")
-        if _child_matches(descriptor, _INTENT_FILENAME, raw):
-            return
-        sha256 = hashlib.sha256(raw).hexdigest()
-        temporary_name = f".{_INTENT_FILENAME}.{sha256}.tmp"
-        created_identity: _PrivateChildIdentity | None = None
+    status: Literal["prepared", "validated"] = "validated" if dry_run else "prepared"
+    if dry_run:
+        _require_no_symlinked_ancestors(repository.root)
         try:
-            created_identity = _write_or_reuse_temporary_child(descriptor, temporary_name, raw)
-            if created_identity is not None:
-                _require_child_same_file(
-                    descriptor,
-                    temporary_name,
-                    created_identity,
-                    maximum_bytes=_MAX_INTENT_BYTES,
-                )
-            if not _child_matches(descriptor, temporary_name, raw):
-                raise PermissionError("Reachy A0.5 preparation child disappeared")
-            os.replace(
-                temporary_name,
-                _INTENT_FILENAME,
-                src_dir_fd=descriptor,
-                dst_dir_fd=descriptor,
-            )
-            created_identity = None
-        except BaseException:
-            if created_identity is not None:
-                _unlink_child_if_same_file(descriptor, temporary_name, created_identity)
-            raise
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
+            repository.root.stat(follow_symlinks=False)
+        except FileNotFoundError:
+            _require_descriptor_current(descriptor, repository._current_time())
+            return _result_from_intent(intent, status=status)
+    else:
+        _prepare_repository_root(repository.root)
+    with repository._locked_root() as root:
+        _require_descriptor_current(descriptor, repository._current_time())
+        _require_preparation_cas(root, raw)
+        if dry_run:
+            return _result_from_intent(intent, status=status)
+        _publish_preparation_intent(root, raw)
+        _require_published_preparation_intent(root, raw)
+        return _result_from_intent(intent, status=status)
 
 
-def _require_preparation_cas(root: Path, intent: ReachyA05PreparationIntentV1) -> None:
-    _require_no_symlinked_ancestors(root)
-    try:
-        root_stat = root.stat(follow_symlinks=False)
-    except FileNotFoundError:
+def _publish_preparation_intent(root: OwnedDirectory, raw: bytes) -> None:
+    root.revalidate()
+    if _child_matches(root.fd, _INTENT_FILENAME, raw):
         return
-    _require_private_directory(root_stat)
-    descriptor = _open_private_repository_root(root)
+    sha256 = hashlib.sha256(raw).hexdigest()
+    temporary_name = f".{_INTENT_FILENAME}.{sha256}.tmp"
+    created_identity: _PrivateChildIdentity | None = None
     try:
-        if _child_exists(descriptor, _AUTHORITATIVE_STATE_FILENAME):
-            raise PermissionError("authoritative Reachy A0.5 state already exists")
-        raw = canonical_bytes(intent)
-        if _child_exists(descriptor, _INTENT_FILENAME) and not _child_matches(
-            descriptor,
+        created_identity = _write_or_reuse_temporary_child(root.fd, temporary_name, raw)
+        if created_identity is not None:
+            _require_child_same_file(
+                root.fd,
+                temporary_name,
+                created_identity,
+                maximum_bytes=_MAX_INTENT_BYTES,
+            )
+        if not _child_matches(root.fd, temporary_name, raw):
+            raise PermissionError("Reachy A0.5 preparation child disappeared")
+        root.revalidate()
+        _require_preparation_cas(root, raw)
+        os.replace(
+            temporary_name,
             _INTENT_FILENAME,
-            raw,
-        ):
-            raise PermissionError("preparation intent CAS mismatch")
-    finally:
-        os.close(descriptor)
+            src_dir_fd=root.fd,
+            dst_dir_fd=root.fd,
+        )
+        created_identity = None
+    except BaseException:
+        if created_identity is not None:
+            _unlink_child_if_same_file(root.fd, temporary_name, created_identity)
+        raise
+    os.fsync(root.fd)
+    root.revalidate()
+
+
+def _require_published_preparation_intent(root: OwnedDirectory, raw: bytes) -> None:
+    if not _child_matches(root.fd, _INTENT_FILENAME, raw):
+        raise PermissionError("Reachy A0.5 preparation intent publication mismatch")
+    _require_preparation_cas(root, raw)
+
+
+def _require_preparation_cas(root: OwnedDirectory, raw: bytes) -> None:
+    root.revalidate()
+    if _child_exists(root.fd, _AUTHORITATIVE_STATE_FILENAME):
+        raise PermissionError("authoritative Reachy A0.5 state already exists")
+    if _child_exists(root.fd, _INTENT_FILENAME) and not _child_matches(
+        root.fd,
+        _INTENT_FILENAME,
+        raw,
+    ):
+        raise PermissionError("preparation intent CAS mismatch")
+    root.revalidate()
 
 
 def _prepare_repository_root(root: Path) -> None:
@@ -457,21 +477,6 @@ def _prepare_repository_root(root: Path) -> None:
     root.mkdir(mode=_PRIVATE_DIR_MODE, parents=True, exist_ok=True)
     observed = root.stat(follow_symlinks=False)
     _require_private_directory(observed)
-
-
-def _open_private_repository_root(root: Path) -> int:
-    named = root.stat(follow_symlinks=False)
-    _require_private_directory(named)
-    descriptor = os.open(root, _DIR_FLAGS)
-    try:
-        opened = os.fstat(descriptor)
-        _require_private_directory(opened)
-        if (named.st_dev, named.st_ino) != (opened.st_dev, opened.st_ino):
-            raise PermissionError("Reachy A0.5 repository root changed")
-        return descriptor
-    except BaseException:
-        os.close(descriptor)
-        raise
 
 
 def _require_private_directory(value: os.stat_result) -> None:

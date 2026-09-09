@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -36,6 +38,7 @@ from tests.fixtures.reachy_a05_commissioning import (
     openssh_ed25519_identity,
     private_repository,
     publish_initial_state,
+    state_for_repository,
 )
 
 
@@ -510,6 +513,127 @@ def test_materializer_retries_exact_candidate_after_preparation_intent_replace_u
     assert not tuple(repository.root.glob(".*materializer*.tmp"))
 
 
+def test_materializer_revalidates_absent_authoritative_state_after_intent_publish(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime(2026, 9, 9, 4, 0, tzinfo=UTC)
+    repository = ReachyA05CommissioningRepository(tmp_path / "private-state", clock=lambda: now)
+    descriptor = _descriptor_bytes(tmp_path, issued_at=now - timedelta(minutes=1))
+    state_raw = canonical_bytes(state_for_repository(repository))
+    real_replace = os.replace
+    injected = False
+
+    def replace_then_inject_state(source: Any, destination: Any, **kwargs: Any) -> None:
+        nonlocal injected
+        real_replace(source, destination, **kwargs)
+        if not injected and Path(os.fspath(destination)).name == "preparation-intent.json":
+            injected = True
+            state_path = repository.root / "operator-state.json"
+            state_path.write_bytes(state_raw)
+            os.chmod(state_path, 0o600)
+
+    monkeypatch.setattr(os, "replace", replace_then_inject_state)
+
+    with pytest.raises(ReachyA05CommissioningMaterializationError):
+        materialize_reachy_a05_commissioning(descriptor, repository=repository)
+
+    assert injected is True
+
+
+def test_materializer_serializes_differing_prepare_attempts_under_repository_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime(2026, 9, 9, 4, 0, tzinfo=UTC)
+    repository = ReachyA05CommissioningRepository(tmp_path / "private-state", clock=lambda: now)
+    first_input_root = tmp_path / "first-input"
+    second_input_root = tmp_path / "second-input"
+    first_input_root.mkdir()
+    second_input_root.mkdir()
+    second_identity, second_public_blob = openssh_ed25519_identity(b"K" * 32)
+    first_descriptor = _descriptor_bytes(
+        first_input_root,
+        issued_at=now - timedelta(minutes=1),
+    )
+    second_descriptor = _descriptor_bytes(
+        second_input_root,
+        issued_at=now - timedelta(minutes=1),
+        identity_artifact=second_identity,
+        identity_public_key_blob=second_public_blob,
+    )
+    lock_reentries = _install_non_reentrant_lock_guard(repository, monkeypatch)
+    real_replace = os.replace
+    interleaved = False
+    second_result: object | None = None
+    second_error: BaseException | None = None
+
+    def interleave_second_prepare(source: Any, destination: Any, **kwargs: Any) -> None:
+        nonlocal interleaved, second_error, second_result
+        if not interleaved and Path(os.fspath(destination)).name == "preparation-intent.json":
+            interleaved = True
+            try:
+                second_result = materialize_reachy_a05_commissioning(
+                    second_descriptor,
+                    repository=repository,
+                )
+            except BaseException as error:
+                second_error = error
+        real_replace(source, destination, **kwargs)
+
+    monkeypatch.setattr(os, "replace", interleave_second_prepare)
+
+    first_result = materialize_reachy_a05_commissioning(
+        first_descriptor,
+        repository=repository,
+    )
+
+    intent = _read_preparation_intent(repository)
+    assert interleaved is True
+    assert lock_reentries() == 1
+    assert second_result is None
+    assert type(second_error) is ReachyA05CommissioningMaterializationError
+    assert (
+        first_result.preparation_intent_sha256
+        == hashlib.sha256(canonical_bytes(intent)).hexdigest()
+    )
+    assert intent.identity_public_key_sha256 == hashlib.sha256(IDENTITY_PUBLIC_KEY_BLOB).hexdigest()
+    assert not (repository.root / "operator-state.json").exists()
+
+
+def test_materializer_serializes_attended_state_publication_before_intent_publish(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime(2026, 8, 31, 9, 0, tzinfo=UTC)
+    repository = private_repository(tmp_path, clock=lambda: now)
+    descriptor = _descriptor_bytes(tmp_path, issued_at=now - timedelta(minutes=1))
+    lock_reentries = _install_non_reentrant_lock_guard(repository, monkeypatch)
+    real_replace = os.replace
+    interleaved = False
+    state_error: BaseException | None = None
+
+    def interleave_state_publish(source: Any, destination: Any, **kwargs: Any) -> None:
+        nonlocal interleaved, state_error
+        if not interleaved and Path(os.fspath(destination)).name == "preparation-intent.json":
+            interleaved = True
+            try:
+                publish_initial_state(repository)
+            except BaseException as error:
+                state_error = error
+        real_replace(source, destination, **kwargs)
+
+    monkeypatch.setattr(os, "replace", interleave_state_publish)
+
+    materialize_reachy_a05_commissioning(descriptor, repository=repository)
+
+    assert interleaved is True
+    assert lock_reentries() == 1
+    assert state_error is not None
+    assert (repository.root / "preparation-intent.json").exists()
+    assert not (repository.root / "operator-state.json").exists()
+
+
 @pytest.mark.parametrize("fsync_call_index", [1, 2])
 def test_materializer_retries_exact_candidate_after_preparation_intent_fsync_unknown(
     tmp_path: Path,
@@ -751,6 +875,31 @@ def _deploy_bundle_descriptor() -> ReachyA05BundleDescriptor:
             },
         }
     )
+
+
+def _install_non_reentrant_lock_guard(
+    repository: ReachyA05CommissioningRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Callable[[], int]:
+    real_locked_root = repository._locked_root
+    locked = False
+    reentries = 0
+
+    @contextmanager
+    def guarded_locked_root(*args: Any, **kwargs: Any) -> Iterator[Any]:
+        nonlocal locked, reentries
+        if locked:
+            reentries += 1
+            raise PermissionError("synthetic Reachy lock contention")
+        locked = True
+        try:
+            with real_locked_root(*args, **kwargs) as root:
+                yield root
+        finally:
+            locked = False
+
+    monkeypatch.setattr(repository, "_locked_root", guarded_locked_root)
+    return lambda: reentries
 
 
 def _descriptor_bytes(
