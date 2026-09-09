@@ -388,6 +388,46 @@ def test_reachy_cli_commission_a05_rejects_world_readable_descriptor(
     assert not repository_root.exists()
 
 
+@pytest.mark.parametrize("inspection_result", (True, OSError("injected ACL failure")))
+def test_reachy_cli_prepare_a05_rejects_unsafe_or_uninspectable_acl_on_input_descriptor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    inspection_result: bool | OSError,
+) -> None:
+    descriptor_path = tmp_path / "commissioning-input.json"
+    descriptor_path.write_bytes(
+        _descriptor_bytes(tmp_path, issued_at=datetime.now(UTC) - timedelta(minutes=1))
+    )
+    os.chmod(descriptor_path, 0o600)
+    repository_root = tmp_path / "private-state"
+    repository = ReachyA05CommissioningRepository(repository_root)
+    monkeypatch.setattr(
+        "tuntun_core.cli.commands.reachy.build_reachy_a05_commissioning_repository",
+        lambda repository_root=None: repository,
+    )
+    _install_targeted_acl_inspector(
+        monkeypatch,
+        target_identity=lambda: _path_identity(descriptor_path),
+        inspection_result=inspection_result,
+    )
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "reachy",
+            "prepare-a05",
+            "--input",
+            str(descriptor_path),
+            "--dry-run",
+        ],
+    )
+
+    assert result.exit_code == 70
+    assert result.stdout == ""
+    assert result.stderr == "reachy-a05-preparation-rejected\n"
+    assert not repository_root.exists()
+
+
 def test_reachy_cli_commission_a05_rejects_descriptor_beneath_symlinked_parent(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -573,6 +613,81 @@ def test_materializer_rejects_unsafe_or_uninspectable_acl_on_candidate_preparati
     assert not (repository.root / "preparation-intent.json").exists()
     assert not (repository.root / "operator-state.json").exists()
     assert not tuple(repository.root.glob(".preparation-intent.*.tmp"))
+
+
+def test_materializer_rejects_existing_intent_replaced_after_open_even_when_bytes_match(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime(2026, 9, 9, 4, 0, tzinfo=UTC)
+    repository = ReachyA05CommissioningRepository(tmp_path / "private-state", clock=lambda: now)
+    descriptor = _descriptor_bytes(tmp_path, issued_at=now - timedelta(minutes=1))
+    materialize_reachy_a05_commissioning(descriptor, repository=repository)
+    intent_path = repository.root / "preparation-intent.json"
+    original_intent = intent_path.read_bytes()
+    original_identity = _path_identity(intent_path)
+    stable_fstats = _install_stable_fstat_until_close(monkeypatch)
+    real_read = os.read
+    replaced = False
+
+    def replace_intent_name_after_fd_read(fd: int, length: int) -> bytes:
+        nonlocal replaced
+        chunk = real_read(fd, length)
+        if not replaced and _fd_identity(fd) == original_identity:
+            stable_fstats[fd] = os.fstat(fd)
+            _replace_with_private_copy(intent_path, original_intent)
+            replaced = True
+        return chunk
+
+    monkeypatch.setattr(os, "read", replace_intent_name_after_fd_read)
+
+    with pytest.raises(ReachyA05CommissioningMaterializationError):
+        materialize_reachy_a05_commissioning(descriptor, repository=repository)
+
+    assert replaced is True
+    assert _path_identity(intent_path) != original_identity
+    assert intent_path.read_bytes() == original_intent
+    assert not (repository.root / "operator-state.json").exists()
+
+
+def test_materializer_rejects_candidate_temp_replaced_after_open_even_when_bytes_match(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime(2026, 9, 9, 4, 0, tzinfo=UTC)
+    repository = ReachyA05CommissioningRepository(tmp_path / "private-state", clock=lambda: now)
+    descriptor = _descriptor_bytes(tmp_path, issued_at=now - timedelta(minutes=1))
+    stable_fstats = _install_stable_fstat_until_close(monkeypatch)
+    real_read = os.read
+    replaced = False
+    original_identity: tuple[int, int] | None = None
+
+    def replace_candidate_name_after_fd_read(fd: int, length: int) -> bytes:
+        nonlocal original_identity, replaced
+        chunk = real_read(fd, length)
+        if replaced:
+            return chunk
+        for candidate in repository.root.glob(".preparation-intent.*.tmp"):
+            candidate_identity = _path_identity(candidate)
+            if _fd_identity(fd) != candidate_identity:
+                continue
+            original_identity = candidate_identity
+            stable_fstats[fd] = os.fstat(fd)
+            _replace_with_private_copy(candidate, candidate.read_bytes())
+            replaced = True
+            break
+        return chunk
+
+    monkeypatch.setattr(os, "read", replace_candidate_name_after_fd_read)
+
+    with pytest.raises(ReachyA05CommissioningMaterializationError):
+        materialize_reachy_a05_commissioning(descriptor, repository=repository)
+
+    assert replaced is True
+    assert original_identity is not None
+    assert not (repository.root / "preparation-intent.json").exists()
+    assert not (repository.root / "operator-state.json").exists()
+    assert tuple(repository.root.glob(".preparation-intent.*.tmp"))
 
 
 def test_materializer_retries_exact_candidate_after_preparation_intent_replace_unknown(
@@ -1028,6 +1143,39 @@ def _install_targeted_acl_inspector(
 def _path_identity(path: Path) -> tuple[int, int]:
     metadata = path.stat()
     return (metadata.st_dev, metadata.st_ino)
+
+
+def _fd_identity(descriptor: int) -> tuple[int, int]:
+    metadata = os.fstat(descriptor)
+    return (metadata.st_dev, metadata.st_ino)
+
+
+def _install_stable_fstat_until_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> dict[int, os.stat_result]:
+    real_fstat = os.fstat
+    real_close = os.close
+    stable_fstats: dict[int, os.stat_result] = {}
+
+    def fstat_with_stable_targets(descriptor: int) -> os.stat_result:
+        if descriptor in stable_fstats:
+            return stable_fstats[descriptor]
+        return real_fstat(descriptor)
+
+    def close_and_forget_stable_target(descriptor: int) -> None:
+        stable_fstats.pop(descriptor, None)
+        real_close(descriptor)
+
+    monkeypatch.setattr(os, "fstat", fstat_with_stable_targets)
+    monkeypatch.setattr(os, "close", close_and_forget_stable_target)
+    return stable_fstats
+
+
+def _replace_with_private_copy(path: Path, raw: bytes) -> None:
+    replacement = path.with_name(f"{path.name}.replacement")
+    replacement.write_bytes(raw)
+    os.chmod(replacement, 0o600)
+    os.replace(replacement, path)
 
 
 def _descriptor_bytes(

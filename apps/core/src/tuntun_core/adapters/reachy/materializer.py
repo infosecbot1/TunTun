@@ -586,11 +586,26 @@ def _read_private_child(
     *,
     maximum_bytes: int,
 ) -> bytes:
+    named_before = _stat_private_child_name(
+        directory_descriptor,
+        name,
+        maximum_bytes=maximum_bytes,
+    )
     fd = os.open(name, _READ_FLAGS, dir_fd=directory_descriptor)
     try:
         before = _require_private_regular_file_descriptor(fd, maximum_bytes=maximum_bytes)
+        _require_same_private_child(named_before, before)
         raw = _read_fd(fd, maximum_bytes=maximum_bytes)
         after = _require_private_regular_file_descriptor(fd, maximum_bytes=maximum_bytes)
+        try:
+            named_after = _stat_private_child_name(
+                directory_descriptor,
+                name,
+                maximum_bytes=maximum_bytes,
+            )
+        except FileNotFoundError:
+            raise PermissionError("unstable Reachy A0.5 preparation child") from None
+        _require_same_private_child(named_after, after)
         if (
             before.st_dev,
             before.st_ino,
@@ -604,6 +619,25 @@ def _read_private_child(
         return bytes(raw)
     finally:
         os.close(fd)
+
+
+def _stat_private_child_name(
+    directory_descriptor: int,
+    name: str,
+    *,
+    maximum_bytes: int,
+) -> os.stat_result:
+    observed = os.stat(name, dir_fd=directory_descriptor, follow_symlinks=False)
+    _require_private_regular_file_metadata(observed, maximum_bytes=maximum_bytes)
+    return observed
+
+
+def _require_same_private_child(
+    named: os.stat_result,
+    opened: os.stat_result,
+) -> None:
+    if (named.st_dev, named.st_ino) != (opened.st_dev, opened.st_ino):
+        raise PermissionError("unstable Reachy A0.5 preparation child")
 
 
 def _read_private_source_file(path: Path) -> bytearray:

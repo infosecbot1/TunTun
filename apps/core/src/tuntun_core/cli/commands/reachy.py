@@ -28,6 +28,7 @@ from tuntun_core.adapters.reachy.materializer import (
     materialize_reachy_a05_commissioning,
 )
 from tuntun_core.adapters.reachy.production_a05 import ReachyA05PhysicalRuntime
+from tuntun_core.config.secure_paths import require_no_unsafe_acl
 from tuntun_core.services.reachy.operator import (
     ReachyOperatorReader,
     ReachyOperatorStateUnavailable,
@@ -294,7 +295,12 @@ def _require_bundle_archive_matches_descriptor(
     return combined
 
 
-def _read_stable_regular_file(path: Path, maximum_bytes: int) -> bytes:
+def _read_stable_regular_file(
+    path: Path,
+    maximum_bytes: int,
+    *,
+    acl_error_message: str | None = None,
+) -> bytes:
     if type(maximum_bytes) is not int or maximum_bytes < 1:
         raise ValueError("invalid file bound")
     fd: int | None = None
@@ -304,6 +310,8 @@ def _read_stable_regular_file(path: Path, maximum_bytes: int) -> bytes:
         fd = os.open(path, _READ_FLAGS)
         opened_before = os.fstat(fd)
         _require_same_regular_file(named_before, opened_before)
+        if acl_error_message is not None:
+            require_no_unsafe_acl(fd, acl_error_message)
         if not 1 <= opened_before.st_size <= maximum_bytes:
             raise ValueError("bounded file input rejected")
         buffer = bytearray()
@@ -316,6 +324,8 @@ def _read_stable_regular_file(path: Path, maximum_bytes: int) -> bytes:
             if len(buffer) > maximum_bytes:
                 raise ValueError("bounded file input rejected")
         opened_after = os.fstat(fd)
+        if acl_error_message is not None:
+            require_no_unsafe_acl(fd, acl_error_message)
         named_after = os.stat(path, follow_symlinks=False)
         _require_same_regular_file(named_after, opened_after)
         if len(buffer) != opened_before.st_size or _file_identity(opened_before) != _file_identity(
@@ -361,7 +371,11 @@ def _read_private_commissioning_input_file(path: Path) -> bytes:
     _require_no_symlinked_commissioning_input_ancestors(path)
     before = path.stat(follow_symlinks=False)
     _require_owner_private_commissioning_input(before)
-    raw = _read_stable_regular_file(path, _MAX_COMMISSIONING_INPUT_BYTES)
+    raw = _read_stable_regular_file(
+        path,
+        _MAX_COMMISSIONING_INPUT_BYTES,
+        acl_error_message="unsafe Reachy A0.5 commissioning input",
+    )
     after = path.stat(follow_symlinks=False)
     _require_owner_private_commissioning_input(after)
     return raw
