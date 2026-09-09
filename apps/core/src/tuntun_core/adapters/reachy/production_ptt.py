@@ -143,6 +143,8 @@ class ReachyLivePttSafetyAuthority:
             await self._release(turn_id=turn_id, bridge=bridge)
 
     async def stop_all(self, turn_id: UUID | None) -> SafetyReceipt:
+        if turn_id is None:
+            return await self._stop_all_when_globally_idle()
         if type(turn_id) is not UUID or turn_id.int == 0:
             raise ReachyLivePttSafetyError
         async with self._lock:
@@ -166,6 +168,22 @@ class ReachyLivePttSafetyAuthority:
         except BaseException:
             raise ReachyLivePttSafetyError from None
         return _safety_receipt_from_ptt(turn_id=turn_id, bridge=bridge)
+
+    async def _stop_all_when_globally_idle(self) -> SafetyReceipt:
+        async with self._lock:
+            if (
+                self._active_turn_id is not None
+                or self._active_bridge is not None
+                or self._close_task is not None
+                or self._close_task_failed is not False
+            ):
+                raise ReachyLivePttSafetyError
+            return SafetyReceipt(
+                turn_id=None,
+                playback_stopped=True,
+                motion_stopped=True,
+                buffers_cleared=True,
+            )
 
     def _create_close_task(
         self,
