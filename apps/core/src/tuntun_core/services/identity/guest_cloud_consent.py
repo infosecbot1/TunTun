@@ -18,7 +18,17 @@ _GUEST_CLOUD_CONSENT_PURPOSES: tuple[GuestConsentPurpose, ...] = (
     "cloud_reasoning",
     "cloud_tts",
 )
-type GuestCloudPresentationRef = tuple[GuestConsentPurpose, UUID]
+
+
+class GuestCloudDisclosurePresenterPort(Protocol):
+    def present_disclosure(
+        self,
+        *,
+        household_id: UUID,
+        session_id: UUID,
+        purpose: GuestConsentPurpose,
+        disclosure_version: str,
+    ) -> Awaitable[UUID]: ...
 
 
 class GuestCloudChallengeResponderPort(Protocol):
@@ -100,7 +110,7 @@ class GuestCloudConsentBootstrapService:
         session_id: UUID,
         *,
         disclosure_version: str,
-        presentations: tuple[GuestCloudPresentationRef, ...],
+        presenter: GuestCloudDisclosurePresenterPort,
         responder: GuestCloudChallengeResponderPort,
         now: datetime,
     ) -> GuestCloudConsentBootstrapResult:
@@ -108,11 +118,24 @@ class GuestCloudConsentBootstrapService:
         _require_uuid(session_id, "guest_cloud_consent_scope_invalid")
         _require_disclosure_version(disclosure_version)
         _require_aware_time(now, "guest_cloud_consent_time_invalid")
-        presentation_refs = _require_presentation_refs(presentations)
+        present_disclosure = _require_presenter(presenter)
         respond_to_challenge = _require_responder(responder)
         challenges: list[GuestDisclosureChallenge] = []
         receipts: list[GuestSessionConsentReceipt] = []
-        for purpose, presentation_receipt_id in presentation_refs:
+        seen_presentations: set[UUID] = set()
+        for purpose in _GUEST_CLOUD_CONSENT_PURPOSES:
+            presentation_receipt_id = _require_uuid(
+                await present_disclosure(
+                    household_id=household_id,
+                    session_id=session_id,
+                    purpose=purpose,
+                    disclosure_version=disclosure_version,
+                ),
+                "guest_disclosure_presentation_receipt_invalid",
+            )
+            if presentation_receipt_id in seen_presentations:
+                raise ConsentDenied("guest_disclosure_presentation_replay")
+            seen_presentations.add(presentation_receipt_id)
             issue_now = self._trusted_now()
             challenge = await self._guest_consents.issue_challenge(
                 household_id,
@@ -155,32 +178,13 @@ def _require_receipt_for_challenge(
         raise ConsentDenied("guest_disclosure_presentation_mismatch")
 
 
-def _require_presentation_refs(
-    presentations: object,
-) -> tuple[GuestCloudPresentationRef, ...]:
-    if type(presentations) is not tuple or len(presentations) != len(_GUEST_CLOUD_CONSENT_PURPOSES):
-        raise ConsentDenied("guest_disclosure_presentation_scope_mismatch")
-    checked: list[GuestCloudPresentationRef] = []
-    seen_receipts: set[UUID] = set()
-    for expected_purpose, item in zip(
-        _GUEST_CLOUD_CONSENT_PURPOSES,
-        presentations,
-        strict=True,
-    ):
-        if type(item) is not tuple or len(item) != 2:
-            raise ConsentDenied("guest_disclosure_presentation_scope_mismatch")
-        purpose = _require_guest_purpose(item[0])
-        if purpose != expected_purpose:
-            raise ConsentDenied("guest_disclosure_presentation_scope_mismatch")
-        presentation_receipt_id = _require_uuid(
-            item[1],
-            "guest_disclosure_presentation_receipt_invalid",
-        )
-        if presentation_receipt_id in seen_receipts:
-            raise ConsentDenied("guest_disclosure_presentation_replay")
-        seen_receipts.add(presentation_receipt_id)
-        checked.append((purpose, presentation_receipt_id))
-    return tuple(checked)
+def _require_presenter(
+    presenter: object,
+) -> Callable[..., Awaitable[UUID]]:
+    present_disclosure = getattr(presenter, "present_disclosure", None)
+    if not callable(present_disclosure):
+        raise TypeError("guest_disclosure_presenter_required")
+    return cast(Callable[..., Awaitable[UUID]], present_disclosure)
 
 
 def _require_responder(
@@ -225,8 +229,8 @@ def _require_aware_time(value: object, reason: str) -> datetime:
 
 
 __all__ = (
+    "GuestCloudDisclosurePresenterPort",
     "GuestCloudChallengeResponderPort",
     "GuestCloudConsentBootstrapResult",
-    "GuestCloudPresentationRef",
     "GuestCloudConsentBootstrapService",
 )

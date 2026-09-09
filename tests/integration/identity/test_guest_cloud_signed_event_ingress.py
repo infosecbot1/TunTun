@@ -34,10 +34,10 @@ from tests.integration.identity.test_profile_consent_migration import (
     _build_sql_identity_container,
     _ChallengeResponder,
     _guest_disclosure_event_type,
-    _guest_presentation_refs,
     _insert_active_session,
     _insert_guest_device_context,
     _make_guest_disclosure_presented_event,
+    _PresentationSource,
 )
 
 TLS_PEER_SHA256 = "2" * 64
@@ -911,16 +911,28 @@ async def test_core_session_signed_presentations_are_decided_per_live_purpose_ch
                 now=now,
             )
 
-        responder = _ChallengeResponder("haan")
+        ceremony_events: list[str] = []
+        responder = _ChallengeResponder("haan", events=ceremony_events)
         result = await container.identity_services.guest_cloud_consents.accept_session_cloud(
             household_id,
             session_id,
             disclosure_version=disclosure_version,
-            presentations=_guest_presentation_refs(cast(Any, presentation_receipt_ids)),
+            presenter=_PresentationSource(
+                presentation_receipt_ids,
+                events=ceremony_events,
+            ),
             responder=responder,
             now=now,
         )
 
+        assert ceremony_events == [
+            "present:cloud_stt",
+            "respond:cloud_stt",
+            "present:cloud_reasoning",
+            "respond:cloud_reasoning",
+            "present:cloud_tts",
+            "respond:cloud_tts",
+        ]
         assert tuple(item.purpose for item in responder.challenges) == purposes
         assert tuple(item.purpose for item in result.challenges) == purposes
         assert tuple(item.purpose for item in result.receipts) == purposes
@@ -991,7 +1003,7 @@ async def test_guest_cloud_ceremony_rechecks_clock_after_delayed_response(
                 household_id,
                 session_id,
                 disclosure_version=disclosure_version,
-                presentations=_guest_presentation_refs(cast(Any, presentation_receipt_ids)),
+                presenter=_PresentationSource(presentation_receipt_ids),
                 responder=responder,
                 now=now,
             )
@@ -1067,7 +1079,7 @@ async def test_guest_cloud_ceremony_resamples_clock_before_each_next_challenge(
             household_id,
             session_id,
             disclosure_version=disclosure_version,
-            presentations=_guest_presentation_refs(cast(Any, presentation_receipt_ids)),
+            presenter=_PresentationSource(presentation_receipt_ids),
             responder=_AdvancingChallengeResponder(clock, (31, 29, 0)),
             now=now,
         )
@@ -1411,7 +1423,7 @@ async def test_signed_mid_sequence_failure_preserves_only_earlier_committed_purp
                 household_id,
                 session_id,
                 disclosure_version=disclosure_version,
-                presentations=_guest_presentation_refs(cast(Any, presentation_receipt_ids)),
+                presenter=_PresentationSource(presentation_receipt_ids),
                 responder=_ChallengeResponder("yes"),
                 now=now,
             )

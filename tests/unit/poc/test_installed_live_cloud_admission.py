@@ -13,6 +13,7 @@ from tuntun_core.bootstrap.installed_live_cloud import (
     InstalledGuestLiveAdmissionEvidence,
     InstalledGuestLiveAdmissionService,
     InstalledGuestLiveContext,
+    ReachyGuestDisclosureCeremonyAdapter,
 )
 from tuntun_core.domain.profile import (
     GuestConsentPurpose,
@@ -119,6 +120,27 @@ class _Responder:
         return "haan"
 
 
+class _PresentationSource:
+    def __init__(
+        self,
+        presentations: tuple[tuple[GuestConsentPurpose, UUID], ...],
+    ) -> None:
+        self._presentations = presentations
+
+    async def present_disclosure(
+        self,
+        *,
+        household_id: UUID,
+        session_id: UUID,
+        purpose: GuestConsentPurpose,
+        disclosure_version: str,
+    ) -> UUID:
+        assert household_id == HOUSEHOLD_ID
+        assert session_id == CONTEXT_ID
+        assert disclosure_version == "phase1-disclosure-v1"
+        return dict(self._presentations)[purpose]
+
+
 class _Collector:
     def __init__(
         self,
@@ -149,7 +171,7 @@ class _Collector:
         if self.failure is not None:
             raise self.failure
         return GuestCloudDisclosureCeremony(
-            presentations=self.presentations,
+            presenter=_PresentationSource(self.presentations),
             responder=_Responder(),
         )
 
@@ -169,6 +191,7 @@ class _Consents:
     async def accept_session_cloud(self, *args: object, **kwargs: object) -> object:
         assert args == (HOUSEHOLD_ID, CONTEXT_ID)
         assert kwargs["disclosure_version"] == "phase1-disclosure-v1"
+        assert callable(getattr(kwargs["presenter"], "present_disclosure", None))
         assert kwargs["now"] == NOW
         self.events.append("consent")
         if self.failure is not None:
@@ -183,6 +206,324 @@ class _Clock:
 
 def _presentations() -> tuple[tuple[GuestConsentPurpose, UUID], ...]:
     return tuple((purpose, uuid4()) for purpose in PURPOSES)
+
+
+class _ReachyPresentationCollector:
+    def __init__(
+        self,
+        results: tuple[object, ...],
+        *,
+        failure: BaseException | None = None,
+    ) -> None:
+        self.results = results
+        self.failure = failure
+        self.calls: list[tuple[UUID, UUID, UUID, GuestConsentPurpose, str]] = []
+
+    async def collect_presentation(
+        self,
+        *,
+        household_id: UUID,
+        device_id: UUID,
+        context_session_id: UUID,
+        purpose: GuestConsentPurpose,
+        disclosure_version: str,
+    ) -> object:
+        index = len(self.calls)
+        self.calls.append(
+            (household_id, device_id, context_session_id, purpose, disclosure_version)
+        )
+        if self.failure is not None:
+            raise self.failure
+        return self.results[index]
+
+
+@pytest.mark.asyncio
+async def test_reachy_ceremony_adapter_binds_presentations_to_the_exact_responder() -> None:
+    presentations = _presentations()
+    collector = _ReachyPresentationCollector(tuple(presentations))
+    responder = _Responder()
+    adapter = ReachyGuestDisclosureCeremonyAdapter(
+        presentation_collector=collector,
+        responder=responder,
+    )
+
+    ceremony = await adapter.collect(
+        household_id=HOUSEHOLD_ID,
+        device_id=DEVICE_ID,
+        context_session_id=CONTEXT_ID,
+        disclosure_version="phase1-disclosure-v1",
+    )
+
+    assert type(ceremony) is GuestCloudDisclosureCeremony
+    observed: list[tuple[GuestConsentPurpose, UUID]] = []
+    for purpose in PURPOSES:
+        observed.append(
+            (
+                purpose,
+                await ceremony.presenter.present_disclosure(
+                    household_id=HOUSEHOLD_ID,
+                    session_id=CONTEXT_ID,
+                    purpose=purpose,
+                    disclosure_version="phase1-disclosure-v1",
+                ),
+            )
+        )
+    assert tuple(observed) == presentations
+    assert ceremony.responder is responder
+    assert collector.calls == [
+        (HOUSEHOLD_ID, DEVICE_ID, CONTEXT_ID, purpose, "phase1-disclosure-v1")
+        for purpose in PURPOSES
+    ]
+    with pytest.raises(
+        PermissionError,
+        match="^installed_guest_cloud_admission_unavailable$",
+    ):
+        await ceremony.presenter.present_disclosure(
+            household_id=HOUSEHOLD_ID,
+            session_id=CONTEXT_ID,
+            purpose="cloud_tts",
+            disclosure_version="phase1-disclosure-v1",
+        )
+    assert len(collector.calls) == 3
+    assert repr(adapter) == "ReachyGuestDisclosureCeremonyAdapter()"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("field", "invalid"),
+    (
+        ("household_id", UUID(int=0)),
+        ("device_id", UUID(int=0)),
+        ("context_session_id", UUID(int=0)),
+        ("disclosure_version", "phase2-disclosure-v1"),
+    ),
+)
+async def test_reachy_ceremony_adapter_rejects_untrusted_scope_before_collection(
+    field: str,
+    invalid: object,
+) -> None:
+    collector = _ReachyPresentationCollector(tuple(_presentations()))
+    adapter = ReachyGuestDisclosureCeremonyAdapter(
+        presentation_collector=collector,
+        responder=_Responder(),
+    )
+    values: dict[str, Any] = {
+        "household_id": HOUSEHOLD_ID,
+        "device_id": DEVICE_ID,
+        "context_session_id": CONTEXT_ID,
+        "disclosure_version": "phase1-disclosure-v1",
+    }
+    values[field] = invalid
+
+    with pytest.raises(
+        PermissionError,
+        match="^installed_guest_cloud_admission_unavailable$",
+    ):
+        await adapter.collect(**values)
+
+    assert collector.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("field", "invalid"),
+    (
+        ("household_id", UUID("eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee")),
+        ("session_id", UUID("eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee")),
+        ("purpose", "cloud_reasoning"),
+        ("disclosure_version", "phase2-disclosure-v1"),
+    ),
+)
+async def test_bound_reachy_presenter_rejects_scope_or_order_and_becomes_terminal(
+    field: str,
+    invalid: object,
+) -> None:
+    collector = _ReachyPresentationCollector(tuple(_presentations()))
+    ceremony = await ReachyGuestDisclosureCeremonyAdapter(
+        presentation_collector=collector,
+        responder=_Responder(),
+    ).collect(
+        household_id=HOUSEHOLD_ID,
+        device_id=DEVICE_ID,
+        context_session_id=CONTEXT_ID,
+        disclosure_version="phase1-disclosure-v1",
+    )
+    values: dict[str, Any] = {
+        "household_id": HOUSEHOLD_ID,
+        "session_id": CONTEXT_ID,
+        "purpose": "cloud_stt",
+        "disclosure_version": "phase1-disclosure-v1",
+    }
+    values[field] = invalid
+
+    with pytest.raises(
+        PermissionError,
+        match="^installed_guest_cloud_admission_unavailable$",
+    ):
+        await ceremony.presenter.present_disclosure(**values)
+    with pytest.raises(
+        PermissionError,
+        match="^installed_guest_cloud_admission_unavailable$",
+    ):
+        await ceremony.presenter.present_disclosure(
+            household_id=HOUSEHOLD_ID,
+            session_id=CONTEXT_ID,
+            purpose="cloud_stt",
+            disclosure_version="phase1-disclosure-v1",
+        )
+
+    assert collector.calls == []
+
+
+@pytest.mark.asyncio
+async def test_bound_reachy_presenter_rejects_duplicate_receipt_and_becomes_terminal() -> None:
+    duplicate_id = uuid4()
+    collector = _ReachyPresentationCollector(
+        (
+            ("cloud_stt", duplicate_id),
+            ("cloud_reasoning", duplicate_id),
+            ("cloud_tts", uuid4()),
+        )
+    )
+    ceremony = await ReachyGuestDisclosureCeremonyAdapter(
+        presentation_collector=collector,
+        responder=_Responder(),
+    ).collect(
+        household_id=HOUSEHOLD_ID,
+        device_id=DEVICE_ID,
+        context_session_id=CONTEXT_ID,
+        disclosure_version="phase1-disclosure-v1",
+    )
+
+    assert (
+        await ceremony.presenter.present_disclosure(
+            household_id=HOUSEHOLD_ID,
+            session_id=CONTEXT_ID,
+            purpose="cloud_stt",
+            disclosure_version="phase1-disclosure-v1",
+        )
+        == duplicate_id
+    )
+    with pytest.raises(
+        PermissionError,
+        match="^installed_guest_cloud_admission_unavailable$",
+    ):
+        await ceremony.presenter.present_disclosure(
+            household_id=HOUSEHOLD_ID,
+            session_id=CONTEXT_ID,
+            purpose="cloud_reasoning",
+            disclosure_version="phase1-disclosure-v1",
+        )
+    with pytest.raises(
+        PermissionError,
+        match="^installed_guest_cloud_admission_unavailable$",
+    ):
+        await ceremony.presenter.present_disclosure(
+            household_id=HOUSEHOLD_ID,
+            session_id=CONTEXT_ID,
+            purpose="cloud_reasoning",
+            disclosure_version="phase1-disclosure-v1",
+        )
+
+    assert len(collector.calls) == 2
+
+
+@pytest.mark.parametrize("dependency", ("presentation_collector", "responder"))
+def test_reachy_ceremony_adapter_rejects_invalid_dependencies(dependency: str) -> None:
+    values: dict[str, object] = {
+        "presentation_collector": _ReachyPresentationCollector(tuple(_presentations())),
+        "responder": _Responder(),
+    }
+    values[dependency] = object()
+
+    with pytest.raises(
+        TypeError,
+        match="^installed Reachy disclosure ceremony dependency required$",
+    ):
+        ReachyGuestDisclosureCeremonyAdapter(**values)
+
+
+@pytest.mark.asyncio
+async def test_reachy_ceremony_adapter_sanitizes_invalid_or_failed_collection() -> None:
+    for collector in (
+        _ReachyPresentationCollector((object(),)),
+        _ReachyPresentationCollector(
+            (object(),),
+            failure=OSError("private Reachy address"),
+        ),
+    ):
+        adapter = ReachyGuestDisclosureCeremonyAdapter(
+            presentation_collector=collector,
+            responder=_Responder(),
+        )
+
+        ceremony = await adapter.collect(
+            household_id=HOUSEHOLD_ID,
+            device_id=DEVICE_ID,
+            context_session_id=CONTEXT_ID,
+            disclosure_version="phase1-disclosure-v1",
+        )
+
+        with pytest.raises(PermissionError) as captured:
+            await ceremony.presenter.present_disclosure(
+                household_id=HOUSEHOLD_ID,
+                session_id=CONTEXT_ID,
+                purpose="cloud_stt",
+                disclosure_version="phase1-disclosure-v1",
+            )
+
+        assert str(captured.value) == "installed_guest_cloud_admission_unavailable"
+        assert captured.value.__cause__ is None
+        assert "private" not in repr(captured.value)
+        with pytest.raises(
+            PermissionError,
+            match="^installed_guest_cloud_admission_unavailable$",
+        ):
+            await ceremony.presenter.present_disclosure(
+                household_id=HOUSEHOLD_ID,
+                session_id=CONTEXT_ID,
+                purpose="cloud_stt",
+                disclosure_version="phase1-disclosure-v1",
+            )
+        assert len(collector.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_reachy_ceremony_adapter_preserves_cancellation_and_process_control() -> None:
+    for failure in (asyncio.CancelledError(), SystemExit(7)):
+        collector = _ReachyPresentationCollector(
+            (object(),),
+            failure=failure,
+        )
+        adapter = ReachyGuestDisclosureCeremonyAdapter(
+            presentation_collector=collector,
+            responder=_Responder(),
+        )
+
+        ceremony = await adapter.collect(
+            household_id=HOUSEHOLD_ID,
+            device_id=DEVICE_ID,
+            context_session_id=CONTEXT_ID,
+            disclosure_version="phase1-disclosure-v1",
+        )
+        with pytest.raises(type(failure)):
+            await ceremony.presenter.present_disclosure(
+                household_id=HOUSEHOLD_ID,
+                session_id=CONTEXT_ID,
+                purpose="cloud_stt",
+                disclosure_version="phase1-disclosure-v1",
+            )
+        with pytest.raises(
+            PermissionError,
+            match="^installed_guest_cloud_admission_unavailable$",
+        ):
+            await ceremony.presenter.present_disclosure(
+                household_id=HOUSEHOLD_ID,
+                session_id=CONTEXT_ID,
+                purpose="cloud_stt",
+                disclosure_version="phase1-disclosure-v1",
+            )
+        assert len(collector.calls) == 1
 
 
 def _consent_result(

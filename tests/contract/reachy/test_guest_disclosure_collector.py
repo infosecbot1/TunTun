@@ -138,6 +138,40 @@ async def _collect(
     )
 
 
+@pytest.mark.asyncio
+async def test_collector_can_collect_one_exact_purpose_for_interleaved_consent() -> None:
+    session = _Session()
+    collector = ReachyGuestDisclosureCollector(await _channel(session))
+
+    result = await collector.collect_presentation(
+        household_id=HOUSEHOLD_ID,
+        device_id=DEVICE_ID,
+        context_session_id=SESSION_ID,
+        purpose="cloud_reasoning",
+        disclosure_version=DISCLOSURE_VERSION,
+    )
+
+    assert result == ("cloud_reasoning", RECEIPT_IDS[1])
+    assert [request.purpose for request in session.requests] == ["cloud_reasoning"]
+
+
+@pytest.mark.asyncio
+async def test_single_presentation_rejects_unknown_purpose_before_transport() -> None:
+    session = _Session()
+    collector = ReachyGuestDisclosureCollector(await _channel(session))
+
+    with pytest.raises(PermissionError, match=f"^{UNAVAILABLE}$"):
+        await collector.collect_presentation(
+            household_id=HOUSEHOLD_ID,
+            device_id=DEVICE_ID,
+            context_session_id=SESSION_ID,
+            purpose="web_search",  # type: ignore[arg-type]
+            disclosure_version=DISCLOSURE_VERSION,
+        )
+
+    assert session.requests == []
+
+
 def test_collector_requires_the_production_current_session_channel() -> None:
     with pytest.raises(TypeError, match="current Reachy session channel required"):
         ReachyGuestDisclosureCollector(object())  # type: ignore[arg-type]

@@ -44,13 +44,41 @@ class ReachyGuestDisclosurePresentations:
 
 
 class ReachyGuestDisclosureCollector:
-    """Collect exactly three edge-proven disclosure presentation receipts."""
+    """Collect authenticated edge proof that a requested disclosure was presented."""
 
     def __init__(self, channel: CurrentReachySessionChannel) -> None:
         if type(channel) is not CurrentReachySessionChannel:
             raise TypeError("current Reachy session channel required")
         self._channel = channel
         self._ceremony_lock = asyncio.Lock()
+
+    async def collect_presentation(
+        self,
+        *,
+        household_id: UUID,
+        device_id: UUID,
+        context_session_id: UUID,
+        purpose: GuestCloudPurpose,
+        disclosure_version: str,
+    ) -> tuple[GuestCloudPurpose, UUID]:
+        try:
+            _require_uuid(household_id)
+            _require_uuid(device_id)
+            _require_uuid(context_session_id)
+            checked_purpose = _require_purpose(purpose)
+            _require_disclosure_version(disclosure_version)
+            async with self._ceremony_lock:
+                return await self._exchange_presentation(
+                    household_id=household_id,
+                    device_id=device_id,
+                    context_session_id=context_session_id,
+                    purpose=checked_purpose,
+                    disclosure_version=disclosure_version,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            raise PermissionError(_UNAVAILABLE) from None
 
     async def collect_presentations(
         self,
@@ -69,40 +97,59 @@ class ReachyGuestDisclosureCollector:
                 presentations: list[tuple[GuestCloudPurpose, UUID]] = []
                 seen_receipts: set[UUID] = set()
                 for purpose in _PURPOSES:
-                    request = GuestDisclosurePresentationRequestV1(
-                        schema_version=("tuntun.reachy-guest-disclosure-presentation-request.v1"),
+                    presentation = await self._exchange_presentation(
                         household_id=household_id,
                         device_id=device_id,
-                        session_id=context_session_id,
+                        context_session_id=context_session_id,
                         purpose=purpose,
                         disclosure_version=disclosure_version,
                     )
-                    response = await self._channel.exchange_signed(
-                        purpose="reachy.guest_disclosure.v1",
-                        payload=canonical_bytes(request),
-                    )
-                    receipt = parse_contract_json(
-                        GuestDisclosurePresentationReceiptV1,
-                        response,
-                        max_bytes=MAX_CONTROL_PAYLOAD_BYTES,
-                        require_canonical=True,
-                    )
-                    if (
-                        receipt.household_id != household_id
-                        or receipt.device_id != device_id
-                        or receipt.session_id != context_session_id
-                        or receipt.purpose != purpose
-                        or receipt.disclosure_version != disclosure_version
-                        or receipt.presentation_receipt_id in seen_receipts
-                    ):
+                    if presentation[1] in seen_receipts:
                         raise PermissionError(_UNAVAILABLE)
-                    seen_receipts.add(receipt.presentation_receipt_id)
-                    presentations.append((purpose, receipt.presentation_receipt_id))
+                    seen_receipts.add(presentation[1])
+                    presentations.append(presentation)
                 return ReachyGuestDisclosurePresentations(tuple(presentations))
         except asyncio.CancelledError:
             raise
         except Exception:
             raise PermissionError(_UNAVAILABLE) from None
+
+    async def _exchange_presentation(
+        self,
+        *,
+        household_id: UUID,
+        device_id: UUID,
+        context_session_id: UUID,
+        purpose: GuestCloudPurpose,
+        disclosure_version: str,
+    ) -> tuple[GuestCloudPurpose, UUID]:
+        request = GuestDisclosurePresentationRequestV1(
+            schema_version=("tuntun.reachy-guest-disclosure-presentation-request.v1"),
+            household_id=household_id,
+            device_id=device_id,
+            session_id=context_session_id,
+            purpose=purpose,
+            disclosure_version=disclosure_version,
+        )
+        response = await self._channel.exchange_signed(
+            purpose="reachy.guest_disclosure.v1",
+            payload=canonical_bytes(request),
+        )
+        receipt = parse_contract_json(
+            GuestDisclosurePresentationReceiptV1,
+            response,
+            max_bytes=MAX_CONTROL_PAYLOAD_BYTES,
+            require_canonical=True,
+        )
+        if (
+            receipt.household_id != household_id
+            or receipt.device_id != device_id
+            or receipt.session_id != context_session_id
+            or receipt.purpose != purpose
+            or receipt.disclosure_version != disclosure_version
+        ):
+            raise PermissionError(_UNAVAILABLE)
+        return purpose, receipt.presentation_receipt_id
 
 
 def _require_uuid(value: object) -> UUID:
@@ -121,6 +168,12 @@ def _require_disclosure_version(value: object) -> str:
             for character in value
         )
     ):
+        raise ValueError(_UNAVAILABLE)
+    return value
+
+
+def _require_purpose(value: object) -> GuestCloudPurpose:
+    if type(value) is not str or value not in _PURPOSES:
         raise ValueError(_UNAVAILABLE)
     return value
 

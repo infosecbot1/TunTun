@@ -239,14 +239,37 @@ def _build_sql_identity_container(migrated_sqlcipher_engine, clock):
     return keys, uow_factory, build_task1_identity_container(uow_factory, clock, keys)
 
 
-def _guest_presentation_refs(
-    presentation_receipt_ids: tuple[UUID, UUID, UUID],
-) -> tuple[tuple[GuestConsentPurpose, UUID], ...]:
-    return (
-        ("cloud_stt", presentation_receipt_ids[0]),
-        ("cloud_reasoning", presentation_receipt_ids[1]),
-        ("cloud_tts", presentation_receipt_ids[2]),
-    )
+class _PresentationSource:
+    def __init__(
+        self,
+        presentation_receipt_ids: tuple[UUID, UUID, UUID],
+        *,
+        events: list[str] | None = None,
+    ) -> None:
+        self._presentation_receipt_ids = presentation_receipt_ids
+        self._events = events
+        self.calls: list[tuple[UUID, UUID, GuestConsentPurpose, str]] = []
+
+    async def present_disclosure(
+        self,
+        *,
+        household_id: UUID,
+        session_id: UUID,
+        purpose: GuestConsentPurpose,
+        disclosure_version: str,
+    ) -> UUID:
+        expected_purposes: tuple[GuestConsentPurpose, ...] = (
+            "cloud_stt",
+            "cloud_reasoning",
+            "cloud_tts",
+        )
+        index = len(self.calls)
+        assert index < len(expected_purposes)
+        assert purpose == expected_purposes[index]
+        self.calls.append((household_id, session_id, purpose, disclosure_version))
+        if self._events is not None:
+            self._events.append(f"present:{purpose}")
+        return self._presentation_receipt_ids[index]
 
 
 def _make_guest_disclosure_presented_event(
@@ -310,12 +333,15 @@ def _verify_reachy_guest_disclosure(
 
 
 class _ChallengeResponder:
-    def __init__(self, response: str = "yes") -> None:
+    def __init__(self, response: str = "yes", *, events: list[str] | None = None) -> None:
         self.response = response
+        self.events = events
         self.challenges: list[GuestDisclosureChallenge] = []
 
     async def respond_to_challenge(self, challenge: GuestDisclosureChallenge) -> str:
         self.challenges.append(challenge)
+        if self.events is not None:
+            self.events.append(f"respond:{challenge.purpose}")
         return self.response
 
 
@@ -644,9 +670,7 @@ async def test_sql_guest_presentation_receipt_requires_reachy_device_sequence_an
                 presentation_receipt_id=presentation_receipt_id,
                 purpose=purpose,
                 disclosure_version=disclosure_version,
-                occurred_at=now - timedelta(minutes=2, microseconds=1)
-                if case == "stale"
-                else now,
+                occurred_at=now - timedelta(minutes=2, microseconds=1) if case == "stale" else now,
                 device_sequence=0 if case == "zero_sequence" else 3,
             )
 
@@ -733,9 +757,7 @@ async def test_signed_reachy_guest_disclosure_presentation_persists_and_issues_c
                 .one()
                 ._mapping
             )
-            subject_count = connection.exec_driver_sql(
-                "SELECT count(*) FROM subjects"
-            ).scalar_one()
+            subject_count = connection.exec_driver_sql("SELECT count(*) FROM subjects").scalar_one()
 
         assert row == {
             "event_type": _guest_disclosure_event_type(purpose, disclosure_version),
@@ -1269,7 +1291,7 @@ async def test_sql_guest_cloud_bootstrap_consumes_external_presentations_per_liv
             household_id,
             session_id,
             disclosure_version=disclosure_version,
-            presentations=_guest_presentation_refs(presentation_receipt_ids),
+            presenter=_PresentationSource(presentation_receipt_ids),
             responder=responder,
             now=now,
         )
@@ -1407,18 +1429,20 @@ async def test_sql_guest_cloud_bootstrap_decline_fails_closed_before_persistence
                     device_sequence=device_sequence,
                 )
 
+        presenter = _PresentationSource(presentation_receipt_ids)
         with pytest.raises(ConsentDenied, match="^guest_disclosure_declined$") as captured:
             await container.identity_services.guest_cloud_consents.accept_session_cloud(
                 household_id,
                 session_id,
                 disclosure_version="phase1-disclosure-v1",
-                presentations=_guest_presentation_refs(presentation_receipt_ids),
+                presenter=presenter,
                 responder=_ChallengeResponder("raw-family-name"),
                 now=now,
             )
 
         assert captured.value.__cause__ is None
         assert "raw-family-name" not in str(captured.value)
+        assert [call[2] for call in presenter.calls] == ["cloud_stt"]
         with migrated_sqlcipher_engine.engine.connect() as connection:
             event_count = connection.exec_driver_sql(
                 "SELECT count(*) FROM event_receipts"
@@ -1659,7 +1683,7 @@ async def test_sql_guest_cloud_bootstrap_mid_sequence_failure_keeps_only_prior_r
                 household_id,
                 session_id,
                 disclosure_version=disclosure_version,
-                presentations=_guest_presentation_refs(presentation_receipt_ids),
+                presenter=_PresentationSource(presentation_receipt_ids),
                 responder=_ChallengeResponder("yes"),
                 now=now,
             )

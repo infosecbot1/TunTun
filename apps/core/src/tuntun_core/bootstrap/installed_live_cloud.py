@@ -14,7 +14,9 @@ from uuid import UUID, uuid4
 from tuntun_core.bootstrap.managed_live_cloud import LiveCloudAdmission
 from tuntun_core.domain.profile import GuestConsentPurpose
 from tuntun_core.services.identity.guest_cloud_consent import (
+    GuestCloudChallengeResponderPort,
     GuestCloudConsentBootstrapResult,
+    GuestCloudDisclosurePresenterPort,
 )
 
 _UNAVAILABLE = "installed_live_cloud_context_unavailable"
@@ -60,6 +62,18 @@ class _GuestDisclosureCollector(Protocol):
     ) -> object: ...
 
 
+class _ReachyGuestDisclosurePresentationCollector(Protocol):
+    async def collect_presentation(
+        self,
+        *,
+        household_id: UUID,
+        device_id: UUID,
+        context_session_id: UUID,
+        purpose: GuestConsentPurpose,
+        disclosure_version: str,
+    ) -> object: ...
+
+
 class _GuestCloudConsents(Protocol):
     async def accept_session_cloud(
         self,
@@ -67,8 +81,8 @@ class _GuestCloudConsents(Protocol):
         session_id: UUID,
         *,
         disclosure_version: str,
-        presentations: tuple[tuple[GuestConsentPurpose, UUID], ...],
-        responder: object,
+        presenter: GuestCloudDisclosurePresenterPort,
+        responder: GuestCloudChallengeResponderPort,
         now: datetime,
     ) -> object: ...
 
@@ -159,33 +173,141 @@ class InstalledGuestLiveContextResolver:
 
 @dataclass(frozen=True, repr=False, slots=True)
 class GuestCloudDisclosureCeremony:
-    """Opaque references to disclosures proven as presented by the Reachy edge."""
+    """One bound presenter/responder pair for a purpose-ordered ceremony."""
 
-    presentations: tuple[tuple[GuestConsentPurpose, UUID], ...]
-    responder: object
+    presenter: GuestCloudDisclosurePresenterPort
+    responder: GuestCloudChallengeResponderPort
 
     def __post_init__(self) -> None:
-        if type(self.presentations) is not tuple or len(self.presentations) != len(
-            _DISCLOSURE_PURPOSES
+        if not _has_async_method(self.presenter, "present_disclosure") or not _has_async_method(
+            self.responder, "respond_to_challenge"
         ):
-            raise ValueError(_ADMISSION_UNAVAILABLE)
-        seen: set[UUID] = set()
-        for expected, item in zip(
-            _DISCLOSURE_PURPOSES,
-            self.presentations,
-            strict=True,
-        ):
-            if type(item) is not tuple or len(item) != 2 or item[0] != expected:
-                raise ValueError(_ADMISSION_UNAVAILABLE)
-            receipt_id = item[1]
-            if type(receipt_id) is not UUID or receipt_id.int == 0 or receipt_id in seen:
-                raise ValueError(_ADMISSION_UNAVAILABLE)
-            seen.add(receipt_id)
-        if not callable(getattr(self.responder, "respond_to_challenge", None)):
             raise TypeError(_ADMISSION_UNAVAILABLE)
 
     def __repr__(self) -> str:
         return "GuestCloudDisclosureCeremony()"
+
+
+class _BoundReachyGuestDisclosurePresenter:
+    def __init__(
+        self,
+        *,
+        presentation_collector: _ReachyGuestDisclosurePresentationCollector,
+        household_id: UUID,
+        device_id: UUID,
+        context_session_id: UUID,
+        disclosure_version: str,
+    ) -> None:
+        self._presentation_collector = presentation_collector
+        self._household_id = household_id
+        self._device_id = device_id
+        self._context_session_id = context_session_id
+        self._disclosure_version = disclosure_version
+        self._next_purpose_index = 0
+        self._seen_presentation_ids: set[UUID] = set()
+        self._terminal = False
+        self._lock = asyncio.Lock()
+
+    async def present_disclosure(
+        self,
+        *,
+        household_id: UUID,
+        session_id: UUID,
+        purpose: GuestConsentPurpose,
+        disclosure_version: str,
+    ) -> UUID:
+        try:
+            async with self._lock:
+                try:
+                    if (
+                        self._terminal
+                        or household_id != self._household_id
+                        or session_id != self._context_session_id
+                        or disclosure_version != self._disclosure_version
+                        or self._next_purpose_index >= len(_DISCLOSURE_PURPOSES)
+                        or purpose != _DISCLOSURE_PURPOSES[self._next_purpose_index]
+                    ):
+                        raise PermissionError(_ADMISSION_UNAVAILABLE)
+                    collected = await self._presentation_collector.collect_presentation(
+                        household_id=self._household_id,
+                        device_id=self._device_id,
+                        context_session_id=self._context_session_id,
+                        purpose=purpose,
+                        disclosure_version=self._disclosure_version,
+                    )
+                    if (
+                        type(collected) is not tuple
+                        or len(collected) != 2
+                        or collected[0] != purpose
+                        or type(collected[1]) is not UUID
+                        or collected[1].int == 0
+                        or collected[1] in self._seen_presentation_ids
+                    ):
+                        raise PermissionError(_ADMISSION_UNAVAILABLE)
+                    self._seen_presentation_ids.add(collected[1])
+                    self._next_purpose_index += 1
+                    if self._next_purpose_index == len(_DISCLOSURE_PURPOSES):
+                        self._terminal = True
+                    return collected[1]
+                except BaseException:
+                    self._terminal = True
+                    raise
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            raise PermissionError(_ADMISSION_UNAVAILABLE) from None
+
+
+class ReachyGuestDisclosureCeremonyAdapter:
+    """Join authenticated Reachy presentation proof to one challenge responder."""
+
+    def __init__(
+        self,
+        *,
+        presentation_collector: object,
+        responder: object,
+    ) -> None:
+        if not _has_async_method(
+            presentation_collector, "collect_presentation"
+        ) or not _has_async_method(responder, "respond_to_challenge"):
+            raise TypeError("installed Reachy disclosure ceremony dependency required")
+        self._presentation_collector = cast(
+            _ReachyGuestDisclosurePresentationCollector,
+            presentation_collector,
+        )
+        self._responder = cast(GuestCloudChallengeResponderPort, responder)
+
+    async def collect(
+        self,
+        *,
+        household_id: UUID,
+        device_id: UUID,
+        context_session_id: UUID,
+        disclosure_version: str,
+    ) -> GuestCloudDisclosureCeremony:
+        try:
+            checked_household_id = _require_generated_uuid(household_id)
+            checked_device_id = _require_generated_uuid(device_id)
+            checked_context_session_id = _require_generated_uuid(context_session_id)
+            if type(disclosure_version) is not str or disclosure_version != _DISCLOSURE_VERSION:
+                raise ValueError(_ADMISSION_UNAVAILABLE)
+            return GuestCloudDisclosureCeremony(
+                presenter=_BoundReachyGuestDisclosurePresenter(
+                    presentation_collector=self._presentation_collector,
+                    household_id=checked_household_id,
+                    device_id=checked_device_id,
+                    context_session_id=checked_context_session_id,
+                    disclosure_version=disclosure_version,
+                ),
+                responder=self._responder,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            raise PermissionError(_ADMISSION_UNAVAILABLE) from None
+
+    def __repr__(self) -> str:
+        return "ReachyGuestDisclosureCeremonyAdapter()"
 
 
 @dataclass(frozen=True, repr=False, slots=True)
@@ -295,14 +417,13 @@ class InstalledGuestLiveAdmissionService:
                     context.household_id,
                     context.context_session_id,
                     disclosure_version=_DISCLOSURE_VERSION,
-                    presentations=ceremony.presentations,
+                    presenter=ceremony.presenter,
                     responder=ceremony.responder,
                     now=_trusted_datetime(self._clock.now()),
                 )
                 consent_receipt_ids = _require_consent_result(
                     result,
                     context=context,
-                    ceremony=ceremony,
                     now=_trusted_datetime(self._clock.now()),
                 )
                 if await sessions.finish(ceremony_turn_id) is not True:
@@ -391,25 +512,27 @@ def _require_consent_result(
     candidate: object,
     *,
     context: InstalledGuestLiveContext,
-    ceremony: GuestCloudDisclosureCeremony,
     now: datetime,
 ) -> tuple[UUID, UUID, UUID]:
     if type(candidate) is not GuestCloudConsentBootstrapResult:
         raise TypeError(_ADMISSION_UNAVAILABLE)
     receipt_ids: list[UUID] = []
-    for purpose, presentation_id, challenge, receipt in zip(
+    seen_presentations: set[UUID] = set()
+    for purpose, challenge, receipt in zip(
         _DISCLOSURE_PURPOSES,
-        (item[1] for item in ceremony.presentations),
         candidate.challenges,
         candidate.receipts,
         strict=True,
     ):
+        presentation_id = challenge.presentation_receipt_id
         if (
             challenge.household_id != context.household_id
             or challenge.session_id != context.context_session_id
             or challenge.purpose != purpose
             or challenge.disclosure_version != _DISCLOSURE_VERSION
-            or challenge.presentation_receipt_id != presentation_id
+            or type(presentation_id) is not UUID
+            or presentation_id.int == 0
+            or presentation_id in seen_presentations
             or challenge.id.int == 0
             or challenge.issued_at > now
             or challenge.expires_at <= now
@@ -426,6 +549,7 @@ def _require_consent_result(
             or receipt.expires_at <= now
         ):
             raise PermissionError(_ADMISSION_UNAVAILABLE)
+        seen_presentations.add(presentation_id)
         receipt_ids.append(receipt.id)
     if len(set(receipt_ids)) != len(_DISCLOSURE_PURPOSES):
         raise PermissionError(_ADMISSION_UNAVAILABLE)
@@ -550,4 +674,5 @@ __all__ = [
     "InstalledGuestLiveAdmissionService",
     "InstalledGuestLiveContext",
     "InstalledGuestLiveContextResolver",
+    "ReachyGuestDisclosureCeremonyAdapter",
 ]
