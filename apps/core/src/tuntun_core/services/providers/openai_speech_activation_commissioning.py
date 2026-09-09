@@ -148,12 +148,8 @@ class OpenAISpeechActivationGovernanceReceipt:
         _require_provider_request_id(self.provider_request_id)
         if self.accounting_basis not in ("request_bound_exact", "provider_reported_exact"):
             raise ValueError("openai speech activation governance receipt invalid")
-        if (
-            (self.purpose == _TTS_PURPOSE and self.accounting_basis != "request_bound_exact")
-            or (
-                self.purpose == _STT_PURPOSE
-                and self.accounting_basis != "provider_reported_exact"
-            )
+        if (self.purpose == _TTS_PURPOSE and self.accounting_basis != "request_bound_exact") or (
+            self.purpose == _STT_PURPOSE and self.accounting_basis != "provider_reported_exact"
         ):
             raise ValueError("openai speech activation governance receipt invalid")
         _bounded_units(self.input_bytes, label="input bytes")
@@ -274,9 +270,7 @@ class OpenAISpeechActivationPolicySnapshot:
                     "hard_limit_threshold_micros_usd": self.hard_limit_threshold_micros_usd,
                     "project_id_commitment_sha256": self.project_id_commitment_sha256,
                     "provider": self.provider,
-                    "provider_review_canonical_sha256": (
-                        self.provider_review_canonical_sha256
-                    ),
+                    "provider_review_canonical_sha256": (self.provider_review_canonical_sha256),
                     "provider_review_expires_at": self.provider_review_expires_at,
                     "provider_review_source_sha256": self.provider_review_source_sha256,
                     "region": self.region,
@@ -560,8 +554,7 @@ class SqlOpenAISpeechActivationCommissioningGateway:
     ) -> None:
         def insert(transaction: UnitOfWorkProtocol) -> None:
             changed = transaction.exec_driver_sql(
-                "INSERT INTO runtime_settings(key,value_json,version,updated_at) "
-                "VALUES(?,?,1,?)",
+                "INSERT INTO runtime_settings(key,value_json,version,updated_at) VALUES(?,?,1,?)",
                 (
                     key,
                     canonical_mapping_bytes(value).decode("utf-8"),
@@ -610,8 +603,7 @@ class SqlOpenAISpeechActivationCommissioningGateway:
             if updated.rowcount != 1:
                 raise PermissionError(_ERROR)
             inserted = transaction.exec_driver_sql(
-                "INSERT INTO runtime_settings(key,value_json,version,updated_at) "
-                "VALUES(?,?,1,?)",
+                "INSERT INTO runtime_settings(key,value_json,version,updated_at) VALUES(?,?,1,?)",
                 (
                     usage_key,
                     _canonical_json_text(usage_record),
@@ -902,12 +894,7 @@ class OpenAISpeechActivationCommissioner:
 
 def require_openai_activation_tts_pcm(value: bytes) -> bytes:
     pcm = _bounded_bytes(value, label="tts pcm")
-    if (
-        len(pcm) < 24
-        or len(pcm) > _MAX_TTS_PCM_BYTES
-        or len(pcm) % 2 != 0
-        or not any(pcm)
-    ):
+    if len(pcm) < 24 or len(pcm) > _MAX_TTS_PCM_BYTES or len(pcm) % 2 != 0 or not any(pcm):
         raise ValueError("openai activation tts pcm source invalid")
     duration_millis = (len(pcm) // 2) * 1000 // _TTS_SAMPLE_RATE_HZ
     if not 1 <= duration_millis <= _MAX_TTS_PCM_MILLIS:
@@ -1047,9 +1034,8 @@ def _require_purpose_model(
     purpose: Literal["cloud_stt", "cloud_tts"],
     model: Literal["gpt-transcribe", "tts-1"],
 ) -> None:
-    if (
-        (purpose == _STT_PURPOSE and model == _STT_MODEL)
-        or (purpose == _TTS_PURPOSE and model == _TTS_MODEL)
+    if (purpose == _STT_PURPOSE and model == _STT_MODEL) or (
+        purpose == _TTS_PURPOSE and model == _TTS_MODEL
     ):
         return
     raise ValueError("openai speech activation route invalid")
