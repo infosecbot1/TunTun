@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+import builtins
 import importlib
+import os
 import sys
 from datetime import UTC, datetime
-from typing import cast
+from pathlib import Path
+from typing import Any, cast
 
 import pytest
 import tuntun_edge.diagnostics.capability as task0_capability
 from pydantic import ValidationError
 from tuntun_contracts.base import ContractModel, canonical_bytes
+from tuntun_contracts.poc.framing import PttInputMode
 from tuntun_contracts.speech import AudioFormat
 from tuntun_edge.config import (
     EdgeConfig,
@@ -33,6 +37,9 @@ from tuntun_edge.reachy.probe import (
 )
 
 probe_module = importlib.import_module("tuntun_edge.reachy.probe")
+
+_PathFileArgument = str | bytes | os.PathLike[str] | os.PathLike[bytes]
+_FileArgument = int | _PathFileArgument
 
 PRIVATE_TOKENS = (
     "kitchen-reachy",
@@ -373,6 +380,113 @@ def _install_trusted_task0_builders(monkeypatch: pytest.MonkeyPatch) -> None:
         lambda: datetime(2026, 9, 9, 8, 0, tzinfo=UTC),
         raising=False,
     )
+
+
+class _FakeDistributionPackagePath:
+    def __init__(self, rendered: str, located: Path) -> None:
+        self._rendered = rendered
+        self._located = located
+
+    def __str__(self) -> str:
+        return self._rendered
+
+    def locate(self) -> Path:
+        return self._located
+
+
+class _FakeDistribution:
+    def __init__(self, root: Path, files: tuple[_FakeDistributionPackagePath, ...]) -> None:
+        self._root = root
+        self.files = files
+
+    def locate_file(self, path: object) -> Path:
+        rendered = str(path)
+        if rendered in {"", "."}:
+            return self._root
+        return self._root / rendered
+
+
+def _recorded_builtin_opens(
+    monkeypatch: pytest.MonkeyPatch,
+    *sensitive_paths: Path,
+) -> list[Path]:
+    opened: list[Path] = []
+    sensitive = {path.resolve() for path in sensitive_paths}
+    real_open = builtins.open
+
+    def recording_open(file: _FileArgument, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(file, int):
+            return real_open(file, *args, **kwargs)
+        rendered = os.fsdecode(os.fspath(file))
+        opened_path = Path(rendered)
+        try:
+            resolved = opened_path.resolve()
+        except OSError:
+            resolved = opened_path
+        if resolved in sensitive:
+            opened.append(opened_path)
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", recording_open)
+    return opened
+
+
+def test_distribution_metadata_rejects_parent_traversal_before_private_file_open(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "approved-distribution"
+    root.mkdir()
+    private_file = tmp_path / "private-hostname.txt"
+    private_file.write_text("kitchen-reachy.local\n", encoding="utf-8")
+    fake_distribution = _FakeDistribution(
+        root,
+        (_FakeDistributionPackagePath("../private-hostname.txt", private_file),),
+    )
+    monkeypatch.setattr(
+        probe_module.importlib.metadata,
+        "distribution",
+        lambda distribution_name: fake_distribution,
+    )
+    private_opens = _recorded_builtin_opens(monkeypatch, private_file)
+
+    with pytest.raises(
+        probe_module.ReachyRuntimeCompatibilityError,
+        match="unsafe Reachy runtime compatibility",
+    ):
+        probe_module._distribution_metadata_artifact("reachy-mini")
+
+    assert private_opens == []
+
+
+def test_distribution_metadata_rejects_symlinked_package_file_before_private_file_open(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "approved-distribution"
+    root.mkdir()
+    private_file = tmp_path / "private-principal.txt"
+    private_file.write_text("private-principal\n", encoding="utf-8")
+    package_file = root / "reachy_mini.py"
+    package_file.symlink_to(private_file)
+    fake_distribution = _FakeDistribution(
+        root,
+        (_FakeDistributionPackagePath("reachy_mini.py", package_file),),
+    )
+    monkeypatch.setattr(
+        probe_module.importlib.metadata,
+        "distribution",
+        lambda distribution_name: fake_distribution,
+    )
+    private_opens = _recorded_builtin_opens(monkeypatch, private_file)
+
+    with pytest.raises(
+        probe_module.ReachyRuntimeCompatibilityError,
+        match="unsafe Reachy runtime compatibility",
+    ):
+        probe_module._distribution_metadata_artifact("reachy-mini")
+
+    assert private_opens == []
 
 
 def test_legacy_v1_capability_report_is_explicitly_not_the_current_schema() -> None:
@@ -800,7 +914,7 @@ def test_hardware_probe_mints_canonical_task0_capability_from_trusted_builders(
     assert report.media.native_output_format == REACHY_SDK_DECLARED_NATIVE_AUDIO_FORMAT
     assert report.host.report_privacy is task0_capability.CheckStatus.PASSED
     assert decision.outcome is task0_capability.CapabilityOutcome.ACCEPTED
-    assert decision.input_mode is task0_capability.PttInputMode.REACHY_LOCAL
+    assert decision.input_mode is PttInputMode.REACHY_LOCAL
 
 
 def test_hardware_probe_sanitizes_task0_collector_failures(

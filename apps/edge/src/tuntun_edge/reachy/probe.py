@@ -13,7 +13,8 @@ import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Annotated, Any, Literal, Protocol, Self
+from pathlib import Path, PurePosixPath
+from typing import Annotated, Any, Literal, Protocol, Self, cast
 
 from pydantic import Field, field_validator, model_validator
 from tuntun_contracts.base import (
@@ -64,6 +65,8 @@ _MAX_RUNTIME_METADATA_FILES = 4096
 _MAX_RUNTIME_METADATA_FILE_BYTES = 67_108_864
 _MAX_RUNTIME_METADATA_TOTAL_BYTES = 268_435_456
 _RUNTIME_FILE_READ_CHUNK_BYTES = 65_536
+_REQUIRED_NOFOLLOW_FLAG = getattr(os, "O_NOFOLLOW", None)
+_REQUIRED_DIRECTORY_FLAG = getattr(os, "O_DIRECTORY", None)
 _PACKAGING_DISTRIBUTION = "packaging"
 _PACKAGING_MAJOR_VERSION = 26
 _PACKAGING_VERSION_PATTERN = re.compile(r"^(0|[1-9]\d*)(?:\.(0|[1-9]\d*))*(?:\.post[0-9]+)?$")
@@ -1128,22 +1131,22 @@ def _distribution_metadata_artifact(distribution_name: str) -> bytes:
         raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE) from None
     if files is None:
         raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE)
+    distribution_root = _distribution_root(distribution)
     file_records: list[dict[str, object]] = []
     total_bytes = 0
     seen_paths: set[str] = set()
     for package_path in sorted(files, key=str):
-        relative_path = str(package_path)
-        if (
-            len(file_records) >= _MAX_RUNTIME_METADATA_FILES
-            or not relative_path
-            or relative_path.startswith("/")
-            or "\\" in relative_path
-            or "\n" in relative_path
-            or "\r" in relative_path
-            or relative_path in seen_paths
-        ):
+        if len(file_records) >= _MAX_RUNTIME_METADATA_FILES:
             raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE)
-        size, sha256 = _hash_distribution_file(package_path.locate())
+        relative_path = _distribution_relative_path(str(package_path))
+        if relative_path in seen_paths:
+            raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE)
+        _require_located_distribution_file_inside_root(
+            distribution=distribution,
+            distribution_root=distribution_root,
+            relative_path=relative_path,
+        )
+        size, sha256 = _hash_distribution_file(distribution_root, relative_path)
         total_bytes += size
         if total_bytes > _MAX_RUNTIME_METADATA_TOTAL_BYTES:
             raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE)
@@ -1160,37 +1163,154 @@ def _distribution_metadata_artifact(distribution_name: str) -> bytes:
     )
 
 
-def _hash_distribution_file(
-    path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
-) -> tuple[int, str]:
+def _distribution_root(distribution: importlib.metadata.Distribution) -> Path:
     try:
-        file_path = os.fspath(path)
-        file_status = os.stat(file_path, follow_symlinks=False)
+        root_path = cast(str | os.PathLike[str], distribution.locate_file(""))
+        root = Path(root_path).resolve(strict=True)
     except (TypeError, ValueError, OSError):
         raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE) from None
+    try:
+        root_status = os.stat(root, follow_symlinks=False)
+    except OSError:
+        raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE) from None
+    if not stat.S_ISDIR(root_status.st_mode):
+        raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE)
+    return root
+
+
+def _distribution_relative_path(relative_path: str) -> str:
     if (
-        not stat.S_ISREG(file_status.st_mode)
-        or file_status.st_size < 0
-        or file_status.st_size > _MAX_RUNTIME_METADATA_FILE_BYTES
+        not relative_path
+        or relative_path.startswith("/")
+        or "\\" in relative_path
+        or "\n" in relative_path
+        or "\r" in relative_path
     ):
         raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE)
+    path = PurePosixPath(relative_path)
+    if str(path) != relative_path or any(part in {"", ".", ".."} for part in path.parts):
+        raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE)
+    return relative_path
+
+
+def _require_located_distribution_file_inside_root(
+    *,
+    distribution: importlib.metadata.Distribution,
+    distribution_root: Path,
+    relative_path: str,
+) -> None:
+    try:
+        located_path = cast(str | os.PathLike[str], distribution.locate_file(relative_path))
+        located = Path(located_path).resolve(strict=True)
+        located.relative_to(distribution_root)
+    except (TypeError, ValueError, OSError):
+        raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE) from None
+
+
+def _required_no_symlink_open_flags() -> tuple[int, int]:
+    if type(_REQUIRED_NOFOLLOW_FLAG) is not int or type(_REQUIRED_DIRECTORY_FLAG) is not int:
+        raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE)
+    return _REQUIRED_NOFOLLOW_FLAG, _REQUIRED_DIRECTORY_FLAG
+
+
+def _hash_distribution_file(distribution_root: Path, relative_path: str) -> tuple[int, str]:
+    nofollow, directory = _required_no_symlink_open_flags()
+    path_parts = PurePosixPath(relative_path).parts
+    if not path_parts:
+        raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE)
+    root_fd: int | None = None
+    try:
+        root_fd = os.open(distribution_root, os.O_RDONLY | directory | nofollow)
+        root_status = os.fstat(root_fd)
+    except OSError:
+        if root_fd is not None:
+            os.close(root_fd)
+        raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE) from None
+    if not stat.S_ISDIR(root_status.st_mode):
+        os.close(root_fd)
+        raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE)
+    try:
+        file_fd = _open_distribution_file(
+            root_fd,
+            path_parts,
+            nofollow=nofollow,
+            directory=directory,
+        )
+    finally:
+        os.close(root_fd)
+    try:
+        file_status = os.fstat(file_fd)
+        if (
+            not stat.S_ISREG(file_status.st_mode)
+            or file_status.st_size < 0
+            or file_status.st_size > _MAX_RUNTIME_METADATA_FILE_BYTES
+        ):
+            raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE)
+        return _hash_open_distribution_file(file_fd, expected_size=file_status.st_size)
+    finally:
+        os.close(file_fd)
+
+
+def _open_distribution_file(
+    root_fd: int,
+    path_parts: tuple[str, ...],
+    *,
+    nofollow: int,
+    directory: int,
+) -> int:
+    current_fd = os.dup(root_fd)
+    try:
+        for directory_name in path_parts[:-1]:
+            next_fd: int | None = None
+            try:
+                next_fd = os.open(
+                    directory_name,
+                    os.O_RDONLY | directory | nofollow,
+                    dir_fd=current_fd,
+                )
+                directory_status = os.fstat(next_fd)
+            except OSError:
+                if next_fd is not None:
+                    os.close(next_fd)
+                raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE) from None
+            if not stat.S_ISDIR(directory_status.st_mode):
+                os.close(next_fd)
+                raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE)
+            os.close(current_fd)
+            current_fd = next_fd
+        file_fd: int | None = None
+        try:
+            file_fd = os.open(path_parts[-1], os.O_RDONLY | nofollow, dir_fd=current_fd)
+            file_status = os.fstat(file_fd)
+        except OSError:
+            if file_fd is not None:
+                os.close(file_fd)
+            raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE) from None
+        if not stat.S_ISREG(file_status.st_mode):
+            os.close(file_fd)
+            raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE)
+        return file_fd
+    finally:
+        os.close(current_fd)
+
+
+def _hash_open_distribution_file(file_fd: int, *, expected_size: int) -> tuple[int, str]:
     digest = hashlib.sha256()
     read_bytes = 0
     try:
-        with open(file_path, "rb") as handle:
-            while True:
-                chunk = handle.read(_RUNTIME_FILE_READ_CHUNK_BYTES)
-                if not chunk:
-                    break
-                read_bytes += len(chunk)
-                if read_bytes > _MAX_RUNTIME_METADATA_FILE_BYTES:
-                    raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE)
-                digest.update(chunk)
+        while True:
+            chunk = os.read(file_fd, _RUNTIME_FILE_READ_CHUNK_BYTES)
+            if not chunk:
+                break
+            read_bytes += len(chunk)
+            if read_bytes > _MAX_RUNTIME_METADATA_FILE_BYTES:
+                raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE)
+            digest.update(chunk)
     except ReachyRuntimeCompatibilityError:
         raise
     except OSError:
         raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE) from None
-    if read_bytes != file_status.st_size:
+    if read_bytes != expected_size:
         raise ReachyRuntimeCompatibilityError(_RUNTIME_ERROR_MESSAGE)
     return read_bytes, digest.hexdigest()
 
