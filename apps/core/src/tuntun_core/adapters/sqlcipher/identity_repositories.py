@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hmac
 import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -12,6 +13,14 @@ from tuntun_contracts.actions import ActionBinding
 from tuntun_contracts.audit import AuditDraft
 from tuntun_contracts.base import Commitment
 from tuntun_contracts.policy import AssuranceLevel, AuthContext
+from tuntun_core.adapters.sqlcipher.local_guest_disclosure import (
+    LOCAL_GUEST_DISCLOSURE_COMMITMENT_PURPOSE,
+    local_guest_disclosure_authority_commitment,
+    local_guest_disclosure_commitment_payload,
+    local_guest_disclosure_event_type,
+    local_guest_disclosure_source_device_id,
+    local_guest_disclosure_source_fingerprint,
+)
 from tuntun_core.adapters.sqlcipher.subject_revocation_effect_repository import (
     DownstreamEffectReceipt,
     SubjectRevocationEffectUnitOfWorkFacade,
@@ -89,7 +98,9 @@ def task1_identity_repository_facades(
             lambda uow: SqlGuestSessionConsentRepository(uow, audit_commitments)
         ),
         "sessions": _FacadeFactory(SqlSessionIdentityRepository),
-        "event_receipts": _FacadeFactory(SqlEventReceiptRepository),
+        "event_receipts": _FacadeFactory(
+            lambda uow: SqlEventReceiptRepository(uow, audit_commitments)
+        ),
         "subject_revocation_outbox": _FacadeFactory(SubjectRevocationOutboxUnitOfWorkFacade),
         "subject_revocation_effects": _FacadeFactory(SubjectRevocationEffectUnitOfWorkFacade),
         "provider_calls": _FacadeFactory(
@@ -1601,8 +1612,15 @@ class SqlSessionIdentityRepository:
 
 
 class SqlEventReceiptRepository:
-    def __init__(self, uow: AsyncUnitOfWorkProtocol) -> None:
+    def __init__(
+        self,
+        uow: AsyncUnitOfWorkProtocol,
+        local_commitments: AuditCommitmentPort,
+    ) -> None:
         self._uow = uow
+        if not callable(getattr(local_commitments, "commit_private", None)):
+            raise TypeError("local disclosure commitments required")
+        self._local_commitments = local_commitments
 
     async def require_exact_guest_disclosure(
         self,
@@ -1618,11 +1636,15 @@ class SqlEventReceiptRepository:
         row = await self._uow.run_sync(
             lambda tx: _row_to_dict(
                 tx.exec_driver_sql(
-                    "SELECT event_receipts.occurred_at,event_receipts.device_sequence "
+                    "SELECT event_receipts.occurred_at,event_receipts.device_sequence,"
+                    "event_receipts.event_type,event_receipts.device_id,"
+                    "event_receipts.payload_hmac_key_id,event_receipts.payload_hmac_b64,"
+                    "sessions.device_id AS session_device_id,devices.kind,"
+                    "devices.certificate_fingerprint,devices.signing_public_key,"
+                    "devices.signing_key_id "
                     "FROM event_receipts "
                     "JOIN sessions ON sessions.id=? "
                     "AND sessions.household_id=? "
-                    "AND sessions.device_id=event_receipts.device_id "
                     "AND sessions.closed_at IS NULL "
                     "JOIN devices ON devices.id=event_receipts.device_id "
                     "AND devices.household_id=? "
@@ -1631,7 +1653,6 @@ class SqlEventReceiptRepository:
                     "WHERE event_receipts.id=? "
                     "AND event_receipts.household_id=? "
                     "AND event_receipts.correlation_id=? "
-                    "AND event_receipts.event_type=? "
                     "AND event_receipts.decision='accepted'",
                     (
                         str(session_id),
@@ -1640,10 +1661,6 @@ class SqlEventReceiptRepository:
                         str(presentation_receipt_id),
                         str(household_id),
                         str(session_id),
-                        _guest_disclosure_presentation_event_type(
-                            purpose,
-                            disclosure_version,
-                        ),
                     ),
                 ).fetchone()
             )
@@ -1655,9 +1672,22 @@ class SqlEventReceiptRepository:
         except ValueError as error:
             raise ConsentDenied("guest_disclosure_presentation_mismatch") from error
         device_sequence = row["device_sequence"]
+        event_type = row["event_type"]
+        try:
+            remote_event_type = _guest_disclosure_presentation_event_type(
+                purpose,
+                disclosure_version,
+            )
+            local_event_type = local_guest_disclosure_event_type(
+                purpose,
+                disclosure_version,
+            )
+        except (TypeError, ValueError):
+            raise ConsentDenied("guest_disclosure_presentation_mismatch") from None
         if (
             type(device_sequence) is not int
             or not 1 <= device_sequence <= _MAX_DEVICE_SEQUENCE
+            or event_type not in {remote_event_type, local_event_type}
         ):
             raise ConsentDenied("guest_disclosure_presentation_mismatch")
         if (
@@ -1665,6 +1695,65 @@ class SqlEventReceiptRepository:
             or timestamp - occurred_at
             > timedelta(seconds=_GUEST_DISCLOSURE_PRESENTATION_SECONDS)
         ):
+            raise ConsentDenied("guest_disclosure_presentation_mismatch")
+        if event_type == remote_event_type:
+            if (
+                row["device_id"] != row["session_device_id"]
+                or row["kind"] != "reachy"
+            ):
+                raise ConsentDenied("guest_disclosure_presentation_mismatch")
+        elif event_type == local_event_type:
+            try:
+                source_device_id = _uuid_field(
+                    row["device_id"],
+                    "guest disclosure presentation device corrupt",
+                )
+                session_device_id = _uuid_field(
+                    row["session_device_id"],
+                    "guest disclosure session device corrupt",
+                )
+                authority = local_guest_disclosure_authority_commitment(
+                    self._local_commitments
+                )
+                expected = self._local_commitments.commit_private(
+                    LOCAL_GUEST_DISCLOSURE_COMMITMENT_PURPOSE,
+                    local_guest_disclosure_commitment_payload(
+                        presentation_receipt_id=presentation_receipt_id,
+                        household_id=household_id,
+                        session_device_id=session_device_id,
+                        source_device_id=source_device_id,
+                        context_session_id=session_id,
+                        purpose=purpose,
+                        disclosure_version=disclosure_version,
+                        device_sequence=device_sequence,
+                        occurred_at=occurred_at,
+                    ),
+                )
+                if (
+                    type(expected) is not Commitment
+                    or source_device_id
+                    != local_guest_disclosure_source_device_id(household_id)
+                    or source_device_id == session_device_id
+                    or row["kind"] != "core_terminal"
+                    or row["certificate_fingerprint"]
+                    != local_guest_disclosure_source_fingerprint(household_id)
+                    or row["signing_public_key"] != authority.value_b64.encode("ascii")
+                    or row["signing_key_id"] != authority.key_id
+                    or type(row["payload_hmac_key_id"]) is not str
+                    or type(row["payload_hmac_b64"]) is not str
+                    or not hmac.compare_digest(
+                        expected.key_id,
+                        row["payload_hmac_key_id"],
+                    )
+                    or not hmac.compare_digest(
+                        expected.value_b64,
+                        row["payload_hmac_b64"],
+                    )
+                ):
+                    raise ValueError
+            except Exception:
+                raise ConsentDenied("guest_disclosure_presentation_mismatch") from None
+        else:
             raise ConsentDenied("guest_disclosure_presentation_mismatch")
 
 
