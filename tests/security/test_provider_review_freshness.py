@@ -14,6 +14,7 @@ from tuntun_core.services.providers.review import (
     ProviderReviewStore,
     RuntimeProviderIdentity,
     commission_openai_provider_hard_limit,
+    commission_openai_provider_review_for_owner_attended_ceremony,
 )
 from tuntun_core.services.storage_time import utc_storage
 
@@ -127,11 +128,23 @@ def test_commissioning_binds_requested_project_and_runtime_credential() -> None:
 class RuntimeIdentities:
     def __init__(self, identity: RuntimeProviderIdentity) -> None:
         self.identity = identity
+        self.calls = 0
 
     def require_current(self, provider: str) -> RuntimeProviderIdentity:
+        self.calls += 1
         if provider != "openai":
             raise PermissionError("provider_review_not_current")
         return self.identity
+
+
+class FailingRuntimeIdentities:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def require_current(self, provider: str) -> RuntimeProviderIdentity:
+        self.calls += 1
+        del provider
+        raise RuntimeError("raw-project-id=proj_sensitive_provider_review")
 
 
 def _recommit_hard_limit(value: dict[str, object]) -> None:
@@ -190,6 +203,16 @@ def _identity() -> RuntimeProviderIdentity:
     )
 
 
+def _commissioned_identity() -> RuntimeProviderIdentity:
+    return RuntimeProviderIdentity(
+        project_id_commitment_sha256=hashlib.sha256(
+            _COMMISSIONED_PROJECT_ID.encode("ascii")
+        ).hexdigest(),
+        credential_kind="project_service_account",
+        admin_key_present=False,
+    )
+
+
 def _insert_review(
     database: RouteDatabase,
     raw: str,
@@ -224,6 +247,160 @@ def _require_current(
             now,
         )
         uow.rollback()
+
+
+def test_owner_attended_provider_review_commissioning_persists_canonical_current_record(
+    route_database: RouteDatabase,
+) -> None:
+    source_capture = b"owner-reviewed-openai-docs-dashboard-and-policy-capture-v1"
+    hard_limit_raw = _raw_project_spend_limit()
+    runtime_identities = RuntimeIdentities(_commissioned_identity())
+
+    with UnitOfWork(route_database.engine) as uow:
+        review = commission_openai_provider_review_for_owner_attended_ceremony(
+            uow,
+            runtime_identities,
+            source_capture=source_capture,
+            hard_limit_response=hard_limit_raw,
+            observed_project_id=_COMMISSIONED_PROJECT_ID,
+            expected_provider_version=1,
+            expires_at=NOW + timedelta(days=30),
+            allow_attended_commissioning=True,
+            now=NOW,
+        )
+        row = uow.exec_driver_sql(
+            "SELECT value_json, version FROM runtime_settings WHERE key=?",
+            ("provider.review.openai",),
+        ).mappings().one()
+        uow.commit()
+
+    assert review.review_version == 1
+    assert row["version"] == 1
+    stored = row["value_json"]
+    assert isinstance(stored, str)
+    assert stored == canonical_mapping_bytes(review.model_dump(mode="json")).decode("utf-8")
+    assert review.source_sha256 == hashlib.sha256(source_capture).hexdigest()
+    assert (
+        review.provider_hard_limit.dashboard_evidence_sha256
+        == hashlib.sha256(hard_limit_raw).hexdigest()
+    )
+    assert _COMMISSIONED_PROJECT_ID not in stored
+    assert source_capture.decode("ascii") not in stored
+    assert hard_limit_raw.decode("ascii") not in stored
+    assert runtime_identities.calls >= 1
+
+    with UnitOfWork(route_database.engine) as uow:
+        store = ProviderReviewStore(uow, RuntimeIdentities(_commissioned_identity()))
+        for purpose, model in (
+            ("cloud_stt", "gpt-transcribe"),
+            ("cloud_reasoning", "gpt-5.6-sol"),
+            ("cloud_tts", "tts-1"),
+            ("web_search", "gpt-5.6-sol"),
+        ):
+            store.require_current("openai", model, purpose, NOW)
+        uow.rollback()
+
+
+def test_provider_review_commissioning_requires_attended_flag_before_identity_or_persist(
+    route_database: RouteDatabase,
+) -> None:
+    runtime_identities = RuntimeIdentities(_commissioned_identity())
+    with UnitOfWork(route_database.engine) as uow:
+        with pytest.raises(
+            TypeError,
+            match="provider_review_commissioning_attestation_required",
+        ):
+            commission_openai_provider_review_for_owner_attended_ceremony(
+                uow,
+                runtime_identities,
+                source_capture=b"source",
+                hard_limit_response=_raw_project_spend_limit(),
+                observed_project_id=_COMMISSIONED_PROJECT_ID,
+                expected_provider_version=1,
+                expires_at=NOW + timedelta(days=30),
+                allow_attended_commissioning=False,  # type: ignore[arg-type]
+                now=NOW,
+            )
+        rows = uow.exec_driver_sql(
+            "SELECT COUNT(*) FROM runtime_settings WHERE key=?",
+            ("provider.review.openai",),
+        ).scalar_one()
+        uow.rollback()
+
+    assert runtime_identities.calls == 0
+    assert rows == 0
+
+
+def test_provider_review_commissioning_requires_current_runtime_identity_before_persist(
+    route_database: RouteDatabase,
+) -> None:
+    runtime_identities = FailingRuntimeIdentities()
+
+    with UnitOfWork(route_database.engine) as uow:
+        with pytest.raises(
+            PermissionError,
+            match="provider_review_commissioning_failed",
+        ) as captured:
+            commission_openai_provider_review_for_owner_attended_ceremony(
+                uow,
+                runtime_identities,
+                source_capture=b"source",
+                hard_limit_response=_raw_project_spend_limit(),
+                observed_project_id=_COMMISSIONED_PROJECT_ID,
+                expected_provider_version=1,
+                expires_at=NOW + timedelta(days=30),
+                allow_attended_commissioning=True,
+                now=NOW,
+            )
+        rows = uow.exec_driver_sql(
+            "SELECT COUNT(*) FROM runtime_settings WHERE key=?",
+            ("provider.review.openai",),
+        ).scalar_one()
+        uow.rollback()
+
+    assert captured.value.__cause__ is None
+    assert "sensitive_provider_review" not in str(captured.value)
+    assert runtime_identities.calls == 1
+    assert rows == 0
+
+
+def test_provider_review_commissioning_fails_closed_on_expected_version_mismatch(
+    route_database: RouteDatabase,
+) -> None:
+    _insert_review(
+        route_database,
+        canonical_mapping_bytes(_valid_review()).decode("utf-8"),
+    )
+    runtime_identities = RuntimeIdentities(_commissioned_identity())
+
+    with UnitOfWork(route_database.engine) as uow:
+        before = uow.exec_driver_sql(
+            "SELECT value_json, version FROM runtime_settings WHERE key=?",
+            ("provider.review.openai",),
+        ).one()
+        with pytest.raises(
+            PermissionError,
+            match="provider_review_commissioning_failed",
+        ) as captured:
+            commission_openai_provider_review_for_owner_attended_ceremony(
+                uow,
+                runtime_identities,
+                source_capture=b"source",
+                hard_limit_response=_raw_project_spend_limit(),
+                observed_project_id=_COMMISSIONED_PROJECT_ID,
+                expected_provider_version=2,
+                expires_at=NOW + timedelta(days=30),
+                allow_attended_commissioning=True,
+                now=NOW,
+            )
+        after = uow.exec_driver_sql(
+            "SELECT value_json, version FROM runtime_settings WHERE key=?",
+            ("provider.review.openai",),
+        ).one()
+        uow.rollback()
+
+    assert captured.value.__cause__ is None
+    assert after == before
 
 
 def test_current_canonical_openai_review_is_accepted(route_database: RouteDatabase) -> None:

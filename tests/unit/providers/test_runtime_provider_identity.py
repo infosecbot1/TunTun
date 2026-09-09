@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import inspect
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
@@ -18,6 +19,7 @@ from tuntun_core.adapters.openai.runtime_identity import (
     OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT,
     OPENAI_RUNTIME_IDENTITY_REGISTRATION_SERVICE,
     _FixedPathKeychainRuntimeProviderIdentityReader,
+    commission_openai_runtime_provider_identity_for_owner_attended_ceremony,
     initialize_openai_runtime_provider_identity_anchor_for_commissioning,
     production_openai_runtime_provider_identities,
     promote_openai_runtime_provider_identity_anchor_for_commissioning,
@@ -304,6 +306,140 @@ def _reader(
         keychain,
         now=lambda: now,
     )
+
+
+def test_owner_attended_commissioning_publishes_canonical_identity_material_without_raw_ids(
+    tmp_path: Path,
+) -> None:
+    receipt_path = tmp_path / "private-state" / OPENAI_RUNTIME_IDENTITY_RECEIPT_RELATIVE_PATH
+    keychain = CountingSecretProvider()
+    service, account = SECRET_IDS["openai"]
+    keychain.set(service, account, API_SECRET)
+    keychain.gets.clear()
+    keychain.sets.clear()
+    keychain.creates.clear()
+    project_commitment = hashlib.sha256(RAW_PROJECT_SENTINEL.encode("ascii")).hexdigest()
+
+    identity = commission_openai_runtime_provider_identity_for_owner_attended_ceremony(
+        receipt_path,
+        keychain,
+        observed_project_id=RAW_PROJECT_SENTINEL,
+        receipt_id=UUID(int=31),
+        generation=1,
+        issued_at=NOW - timedelta(minutes=1),
+        expires_at=NOW + timedelta(days=30),
+        allow_attended_commissioning=True,
+        now=lambda: NOW,
+    )
+
+    assert identity == RuntimeProviderIdentity(
+        project_id_commitment_sha256=project_commitment,
+        credential_kind="project_service_account",
+        admin_key_present=False,
+        credential_keychain_service=service,
+        credential_keychain_account=account,
+    )
+    registration = _registration(
+        receipt_id=str(UUID(int=31)),
+        generation=1,
+        project_id_commitment_sha256=project_commitment,
+    )
+    receipt = _receipt(
+        registration,
+        issued_at=utc_storage(NOW - timedelta(minutes=1)),
+        expires_at=utc_storage(NOW + timedelta(days=30)),
+    )
+    registration_raw = canonical_mapping_bytes(registration)
+    receipt_raw = canonical_mapping_bytes(receipt)
+    anchor_raw = canonical_mapping_bytes(
+        _anchor(
+            highest_accepted_generation=1,
+            project_id_commitment_sha256=project_commitment,
+        )
+    )
+    assert keychain.values[
+        (
+            OPENAI_RUNTIME_IDENTITY_REGISTRATION_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT,
+        )
+    ] == registration_raw
+    assert keychain.values[
+        (
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        )
+    ] == anchor_raw
+    assert receipt_path.read_bytes() == receipt_raw
+    assert _reader(receipt_path, keychain).require_current("openai") == identity
+    for raw in (RAW_PROJECT_SENTINEL.encode("ascii"), API_SECRET):
+        assert raw not in registration_raw
+        assert raw not in receipt_raw
+        assert raw not in anchor_raw
+    assert keychain.gets.count((service, account)) == 1
+
+
+def test_runtime_identity_commissioning_requires_attended_flag_before_secret_or_write(
+    tmp_path: Path,
+) -> None:
+    receipt_path = tmp_path / "private-state" / OPENAI_RUNTIME_IDENTITY_RECEIPT_RELATIVE_PATH
+    keychain = CountingSecretProvider()
+    service, account = SECRET_IDS["openai"]
+    keychain.set(service, account, API_SECRET)
+    keychain.gets.clear()
+    keychain.sets.clear()
+
+    with pytest.raises(
+        TypeError,
+        match="openai_runtime_identity_commissioning_attestation_required",
+    ):
+        commission_openai_runtime_provider_identity_for_owner_attended_ceremony(
+            receipt_path,
+            keychain,
+            observed_project_id=RAW_PROJECT_SENTINEL,
+            receipt_id=UUID(int=31),
+            generation=1,
+            issued_at=NOW - timedelta(minutes=1),
+            expires_at=NOW + timedelta(days=30),
+            allow_attended_commissioning=False,  # type: ignore[arg-type]
+            now=lambda: NOW,
+        )
+
+    assert keychain.gets == []
+    assert keychain.sets == []
+    assert not receipt_path.exists()
+
+
+def test_runtime_identity_commissioning_rejects_non_project_key_content_free(
+    tmp_path: Path,
+) -> None:
+    receipt_path = tmp_path / "private-state" / OPENAI_RUNTIME_IDENTITY_RECEIPT_RELATIVE_PATH
+    keychain = CountingSecretProvider()
+    service, account = SECRET_IDS["openai"]
+    keychain.set(service, account, b"sk-admin-sensitive-secret")
+    keychain.gets.clear()
+    keychain.sets.clear()
+
+    with pytest.raises(
+        PermissionError,
+        match="runtime_provider_identity_unavailable",
+    ) as captured:
+        commission_openai_runtime_provider_identity_for_owner_attended_ceremony(
+            receipt_path,
+            keychain,
+            observed_project_id=RAW_PROJECT_SENTINEL,
+            receipt_id=UUID(int=31),
+            generation=1,
+            issued_at=NOW - timedelta(minutes=1),
+            expires_at=NOW + timedelta(days=30),
+            allow_attended_commissioning=True,
+            now=lambda: NOW,
+        )
+
+    assert captured.value.__cause__ is None
+    assert "sensitive-secret" not in str(captured.value)
+    assert keychain.gets == [(service, account)]
+    assert keychain.sets == []
+    assert not receipt_path.exists()
 
 
 def test_fixed_path_keychain_reader_returns_sanitized_openai_identity(tmp_path: Path) -> None:

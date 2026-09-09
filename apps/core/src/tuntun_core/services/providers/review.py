@@ -12,9 +12,11 @@ from tuntun_contracts.base import (
     JCS_MAX_SAFE_INTEGER,
     ContractModel,
     ContractParseError,
+    canonical_bytes,
     canonical_mapping_bytes,
     parse_contract_json,
 )
+from tuntun_core.services.storage_time import utc_storage
 from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
 
 _HEX_SHA256_PATTERN = r"^[0-9a-f]{64}$"
@@ -33,6 +35,7 @@ _STORAGE_TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
 _OPENAI_PROJECT_ID = re.compile(r"^proj_[A-Za-z0-9_-]{1,123}$")
 _CENTS_TO_MICROS_USD = 10_000
 _MAX_PROVIDER_LIMIT_MICROS_USD = 100_000_000
+_MAX_REVIEW_SOURCE_CAPTURE_BYTES = 1_048_576
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,6 +214,155 @@ def _parse_review(raw: object) -> ProviderReviewV1:
         )
     except (ContractParseError, UnicodeError, ValueError):
         raise PermissionError("provider_review_not_current") from None
+
+
+def commission_openai_provider_review_for_owner_attended_ceremony(
+    transaction: UnitOfWorkProtocol,
+    runtime_identities: RuntimeProviderIdentityReader,
+    *,
+    source_capture: bytes,
+    hard_limit_response: bytes,
+    observed_project_id: str,
+    expected_provider_version: int,
+    expires_at: datetime,
+    allow_attended_commissioning: Literal[True],
+    now: datetime | None = None,
+) -> ProviderReviewV1:
+    """Persist the canonical owner-attended OpenAI review record without provider calls."""
+    if allow_attended_commissioning is not True:
+        raise TypeError("provider_review_commissioning_attestation_required")
+    if not callable(getattr(transaction, "exec_driver_sql", None)):
+        raise TypeError("provider review transaction required")
+    if not callable(getattr(runtime_identities, "require_current", None)):
+        raise TypeError("provider review runtime identity reader required")
+    try:
+        reviewed_at = _trusted_commissioning_time(datetime.now(UTC) if now is None else now)
+        expires_at_utc = _trusted_commissioning_time(expires_at)
+        if reviewed_at >= expires_at_utc or expires_at_utc > reviewed_at + _REVIEW_MAX_AGE:
+            raise PermissionError("provider_review_commissioning_failed")
+        if (
+            type(source_capture) is not bytes
+            or not 1 <= len(source_capture) <= _MAX_REVIEW_SOURCE_CAPTURE_BYTES
+        ):
+            raise PermissionError("provider_review_commissioning_failed")
+        review_version = _next_provider_review_version(transaction, expected_provider_version)
+        try:
+            runtime_identity = runtime_identities.require_current("openai")
+        except Exception:
+            raise PermissionError("provider_review_commissioning_failed") from None
+        hard_limit = commission_openai_provider_hard_limit(
+            hard_limit_response,
+            observed_project_id=observed_project_id,
+            runtime_identity=runtime_identity,
+        )
+        review = ProviderReviewV1.model_validate(
+            {
+                "schema_version": "tuntun.provider-review.v1",
+                "provider": "openai",
+                "accepted": True,
+                "expires_at": expires_at_utc,
+                "source_changed": False,
+                "dashboard_changed": False,
+                "purposes": (
+                    "cloud_stt",
+                    "cloud_reasoning",
+                    "cloud_tts",
+                    "web_search",
+                ),
+                "models": ("gpt-transcribe", "gpt-5.6-sol", "tts-1"),
+                "endpoint": "https://api.openai.com/v1",
+                "workspace_id": None,
+                "region": "global",
+                "review_version": review_version,
+                "source_sha256": hashlib.sha256(source_capture).hexdigest(),
+                "provider_hard_limit": hard_limit,
+            },
+            strict=True,
+        )
+        _persist_provider_review(transaction, review, reviewed_at, expected_provider_version)
+        store = ProviderReviewStore(transaction, runtime_identities)
+        for purpose, model in _OPENAI_ROUTES:
+            store.require_current("openai", model, purpose, reviewed_at)
+        return review
+    except PermissionError:
+        raise PermissionError("provider_review_commissioning_failed") from None
+    except Exception:
+        raise PermissionError("provider_review_commissioning_failed") from None
+
+
+def _trusted_commissioning_time(value: datetime) -> datetime:
+    if type(value) is not datetime or value.tzinfo is None or value.utcoffset() is None:
+        raise PermissionError("provider_review_commissioning_failed")
+    return value.astimezone(UTC)
+
+
+def _next_provider_review_version(
+    transaction: UnitOfWorkProtocol,
+    expected_provider_version: int,
+) -> int:
+    if type(expected_provider_version) is not int or expected_provider_version < 1:
+        raise PermissionError("provider_review_commissioning_failed")
+    row = transaction.exec_driver_sql(
+        "SELECT version FROM runtime_settings WHERE key=?",
+        (_OPENAI_REVIEW_KEY,),
+    ).fetchone()
+    if row is None:
+        if expected_provider_version != 1:
+            raise PermissionError("provider_review_commissioning_failed")
+        return 1
+    current_version = row[0]
+    if (
+        type(current_version) is not int
+        or current_version < 1
+        or current_version != expected_provider_version
+    ):
+        raise PermissionError("provider_review_commissioning_failed")
+    return current_version + 1
+
+
+def _persist_provider_review(
+    transaction: UnitOfWorkProtocol,
+    review: ProviderReviewV1,
+    reviewed_at: datetime,
+    expected_provider_version: int,
+) -> None:
+    raw = canonical_bytes(review).decode("utf-8")
+    reviewed_at_storage = utc_storage(reviewed_at)
+    if review.review_version == 1:
+        result = transaction.exec_driver_sql(
+            "INSERT INTO runtime_settings(key,value_json,version,updated_at) VALUES(?,?,?,?)",
+            (
+                _OPENAI_REVIEW_KEY,
+                raw,
+                1,
+                reviewed_at_storage,
+            ),
+        )
+    else:
+        result = transaction.exec_driver_sql(
+            "UPDATE runtime_settings SET value_json=?,version=?,updated_at=? "
+            "WHERE key=? AND version=?",
+            (
+                raw,
+                review.review_version,
+                reviewed_at_storage,
+                _OPENAI_REVIEW_KEY,
+                expected_provider_version,
+            ),
+        )
+    if result.rowcount != 1:
+        raise PermissionError("provider_review_commissioning_failed")
+    readback = transaction.exec_driver_sql(
+        "SELECT value_json,version,updated_at FROM runtime_settings WHERE key=?",
+        (_OPENAI_REVIEW_KEY,),
+    ).fetchone()
+    if (
+        readback is None
+        or readback[0] != raw
+        or readback[1] != review.review_version
+        or readback[2] != reviewed_at_storage
+    ):
+        raise PermissionError("provider_review_commissioning_failed")
 
 
 class ProviderReviewStore:

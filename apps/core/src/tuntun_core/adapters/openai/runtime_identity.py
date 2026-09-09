@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import os
 import re
+import secrets
 from collections.abc import Callable
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Literal, Protocol, cast
@@ -16,8 +19,17 @@ from tuntun_contracts.base import (
     parse_contract_json,
 )
 from tuntun_core.adapters.keychain.macos import MacOSKeychainSecretProvider
-from tuntun_core.adapters.keychain.provider import SECRET_IDS, SecretProvider
+from tuntun_core.adapters.keychain.provider import (
+    SECRET_IDS,
+    SecretProvider,
+    validate_secret_value,
+)
 from tuntun_core.config.paths import ApplicationPaths
+from tuntun_core.config.secure_paths import (
+    absolute_lexical_path,
+    ensure_private_directory,
+    open_trusted_directory,
+)
 from tuntun_core.deploy.host_approval import read_owner_only_nofollow_bounded
 from tuntun_core.services.providers.review import (
     RuntimeProviderIdentity,
@@ -63,6 +75,14 @@ class _AnchorReplaceSecretProvider(Protocol):
         expected: bytes,
         value: bytes,
     ) -> bool: ...
+
+
+class _IdentityCommissioningSecretProvider(Protocol):
+    def get(self, service: str, account: str) -> bytes: ...
+
+    def exists(self, service: str, account: str) -> bool: ...
+
+    def create_if_absent(self, service: str, account: str, value: bytes) -> bool: ...
 
 
 class _OpenAIMonotonicAnchorV1(ContractModel):
@@ -194,7 +214,7 @@ def promote_openai_runtime_provider_identity_anchor_for_commissioning(
             return
         _require_anchors_equal(_read_anchor(provider), candidate)
     except PermissionError:
-        raise
+        raise PermissionError("runtime_provider_identity_unavailable") from None
     except Exception:
         raise PermissionError("runtime_provider_identity_unavailable") from None
 
@@ -236,6 +256,99 @@ def initialize_openai_runtime_provider_identity_anchor_for_commissioning(
         raise PermissionError("runtime_provider_identity_unavailable") from None
 
 
+def commission_openai_runtime_provider_identity_for_owner_attended_ceremony(
+    receipt_path: Path,
+    provider: SecretProvider,
+    *,
+    observed_project_id: str,
+    receipt_id: UUID,
+    generation: int,
+    issued_at: datetime,
+    expires_at: datetime,
+    allow_attended_commissioning: Literal[True],
+    now: Callable[[], datetime] | None = None,
+) -> RuntimeProviderIdentity:
+    """Publish the provider-free OpenAI runtime identity receipt and keychain anchor."""
+    if allow_attended_commissioning is not True:
+        raise TypeError("openai_runtime_identity_commissioning_attestation_required")
+    mutation_provider = _require_identity_commissioning_provider(provider)
+    if now is not None and not callable(now):
+        raise TypeError("runtime identity clock required")
+    current_time = datetime.now(UTC) if now is None else now()
+    try:
+        normalized_now = _trusted_now(current_time)
+        _require_project_api_secret(
+            mutation_provider.get(_OPENAI_SECRET_SERVICE, _OPENAI_SECRET_ACCOUNT)
+        )
+        project_commitment = _commit_openai_project_id(observed_project_id)
+        issued_at_utc = _trusted_now(issued_at)
+        expires_at_utc = _trusted_now(expires_at)
+        if normalized_now < issued_at_utc or normalized_now >= expires_at_utc:
+            raise PermissionError("runtime_provider_identity_unavailable")
+        registration = _OpenAIKeychainRegistrationV1.model_validate(
+            {
+                "schema_version": _SCHEMA_REGISTRATION,
+                "provider": _OPENAI_PROVIDER,
+                "receipt_id": receipt_id,
+                "generation": generation,
+                "project_id_commitment_sha256": project_commitment,
+                "credential_kind": "project_service_account",
+                "admin_key_present": False,
+                "credential_keychain_service": _OPENAI_SECRET_SERVICE,
+                "credential_keychain_account": _OPENAI_SECRET_ACCOUNT,
+            },
+            strict=True,
+        )
+        registration_raw = canonical_bytes(registration)
+        receipt = _OpenAIRuntimeProviderIdentityReceiptV1.model_validate(
+            {
+                "schema_version": _SCHEMA_RECEIPT,
+                "provider": _OPENAI_PROVIDER,
+                "receipt_id": receipt_id,
+                "generation": generation,
+                "issued_at": issued_at_utc,
+                "expires_at": expires_at_utc,
+                "project_id_commitment_sha256": project_commitment,
+                "credential_kind": "project_service_account",
+                "admin_key_present": False,
+                "credential_keychain_service": _OPENAI_SECRET_SERVICE,
+                "credential_keychain_account": _OPENAI_SECRET_ACCOUNT,
+                "keychain_registration_sha256": hashlib.sha256(
+                    registration_raw
+                ).hexdigest(),
+            },
+            strict=True,
+        )
+        receipt_raw = canonical_bytes(receipt)
+        candidate = _anchor_for_receipt(receipt)
+        _require_registration_absent_or_equal(mutation_provider, registration_raw)
+        _require_identity_receipt_absent_or_equal(Path(receipt_path), receipt_raw)
+        _require_anchor_absent_or_equal(mutation_provider, candidate)
+        _publish_registration_if_absent(mutation_provider, registration_raw)
+        _write_owner_only_identity_receipt(Path(receipt_path), receipt_raw)
+        if mutation_provider.exists(
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+        ):
+            _require_anchors_equal(_read_anchor(provider), candidate)
+        else:
+            initialize_openai_runtime_provider_identity_anchor_for_commissioning(
+                Path(receipt_path),
+                provider,
+                allow_attended_commissioning=True,
+                now=lambda: normalized_now,
+            )
+        return _FixedPathKeychainRuntimeProviderIdentityReader(
+            receipt_path,
+            provider,
+            now=lambda: normalized_now,
+        ).require_current(_OPENAI_PROVIDER)
+    except PermissionError:
+        raise
+    except Exception:
+        raise PermissionError("runtime_provider_identity_unavailable") from None
+
+
 def production_openai_runtime_provider_identities() -> RuntimeProviderIdentityReader:
     paths = ApplicationPaths.create()
     paths.revalidate()
@@ -251,6 +364,37 @@ def _trusted_now(value: datetime) -> datetime:
     return value.astimezone(UTC)
 
 
+def _commit_openai_project_id(observed_project_id: str) -> str:
+    if (
+        type(observed_project_id) is not str
+        or re.fullmatch(r"^proj_[A-Za-z0-9_-]{1,123}$", observed_project_id) is None
+    ):
+        raise PermissionError("runtime_provider_identity_unavailable")
+    return hashlib.sha256(observed_project_id.encode("ascii")).hexdigest()
+
+
+def _require_project_api_secret(raw: bytes) -> None:
+    try:
+        value = validate_secret_value(raw).decode("ascii")
+    except Exception:
+        raise PermissionError("runtime_provider_identity_unavailable") from None
+    if (
+        not value.startswith("sk-proj-")
+        or value != value.strip()
+        or any(ord(character) < 0x21 or ord(character) > 0x7E for character in value)
+    ):
+        raise PermissionError("runtime_provider_identity_unavailable")
+
+
+def _require_identity_commissioning_provider(
+    provider: SecretProvider,
+) -> _IdentityCommissioningSecretProvider:
+    for method_name in ("get", "exists", "create_if_absent"):
+        if not callable(getattr(provider, method_name, None)):
+            raise TypeError("runtime identity keychain provider required")
+    return cast(_IdentityCommissioningSecretProvider, provider)
+
+
 def _require_anchor_create_provider(provider: SecretProvider) -> _AnchorCreateSecretProvider:
     for method_name in ("get", "exists", "create_if_absent"):
         if not callable(getattr(provider, method_name, None)):
@@ -263,6 +407,139 @@ def _require_anchor_replace_provider(provider: SecretProvider) -> _AnchorReplace
         if not callable(getattr(provider, method_name, None)):
             raise TypeError("runtime identity keychain provider required")
     return cast(_AnchorReplaceSecretProvider, provider)
+
+
+def _publish_registration_if_absent(
+    provider: _IdentityCommissioningSecretProvider,
+    raw: bytes,
+) -> None:
+    if type(raw) is not bytes or not 1 <= len(raw) <= _MAX_REGISTRATION_BYTES:
+        raise PermissionError("runtime_provider_identity_unavailable")
+    _require_registration_absent_or_equal(provider, raw)
+    if not provider.create_if_absent(
+        OPENAI_RUNTIME_IDENTITY_REGISTRATION_SERVICE,
+        OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT,
+        raw,
+    ):
+        _require_keychain_bytes_equal(
+            provider.get(
+                OPENAI_RUNTIME_IDENTITY_REGISTRATION_SERVICE,
+                OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT,
+            ),
+            raw,
+        )
+        return
+    _require_keychain_bytes_equal(
+        provider.get(
+            OPENAI_RUNTIME_IDENTITY_REGISTRATION_SERVICE,
+            OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT,
+        ),
+        raw,
+    )
+
+
+def _require_registration_absent_or_equal(
+    provider: _IdentityCommissioningSecretProvider,
+    raw: bytes,
+) -> None:
+    if provider.exists(
+        OPENAI_RUNTIME_IDENTITY_REGISTRATION_SERVICE,
+        OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT,
+    ):
+        _require_keychain_bytes_equal(
+            provider.get(
+                OPENAI_RUNTIME_IDENTITY_REGISTRATION_SERVICE,
+                OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT,
+            ),
+            raw,
+        )
+
+
+def _require_identity_receipt_absent_or_equal(path: Path, raw: bytes) -> None:
+    if type(raw) is not bytes or not 1 <= len(raw) <= _MAX_RECEIPT_BYTES:
+        raise PermissionError("runtime_provider_identity_unavailable")
+    target = absolute_lexical_path(path)
+    if not target.parent.exists():
+        return
+    try:
+        existing = read_owner_only_nofollow_bounded(target, _MAX_RECEIPT_BYTES)
+    except FileNotFoundError:
+        return
+    except PermissionError:
+        raise
+    except OSError:
+        raise PermissionError("runtime_provider_identity_unavailable") from None
+    _require_keychain_bytes_equal(existing, raw)
+
+
+def _require_anchor_absent_or_equal(
+    provider: _IdentityCommissioningSecretProvider,
+    expected: _OpenAIMonotonicAnchorV1,
+) -> None:
+    if provider.exists(
+        OPENAI_RUNTIME_IDENTITY_ANCHOR_SERVICE,
+        OPENAI_RUNTIME_IDENTITY_ANCHOR_ACCOUNT,
+    ):
+        _require_anchors_equal(_read_anchor(cast(SecretProvider, provider)), expected)
+
+
+def _require_keychain_bytes_equal(actual: bytes, expected: bytes) -> None:
+    if (
+        type(actual) is not bytes
+        or type(expected) is not bytes
+        or not hmac.compare_digest(actual, expected)
+    ):
+        raise PermissionError("runtime_provider_identity_unavailable")
+
+
+def _write_owner_only_identity_receipt(path: Path, raw: bytes) -> None:
+    if type(raw) is not bytes or not 1 <= len(raw) <= _MAX_RECEIPT_BYTES:
+        raise PermissionError("runtime_provider_identity_unavailable")
+    target = absolute_lexical_path(path)
+    try:
+        ensure_private_directory(target.parent)
+        try:
+            existing = read_owner_only_nofollow_bounded(target, _MAX_RECEIPT_BYTES)
+        except FileNotFoundError:
+            existing = None
+        if existing is not None:
+            if not hmac.compare_digest(existing, raw):
+                raise PermissionError("runtime_provider_identity_unavailable")
+            return
+
+        temp_name = f".{target.name}.{secrets.token_hex(8)}.tmp"
+        with open_trusted_directory(target.parent) as parent:
+            parent.revalidate()
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            fd = os.open(temp_name, flags, 0o600, dir_fd=parent.fd)
+            try:
+                written = 0
+                view = memoryview(raw)
+                while written < len(raw):
+                    written += os.write(fd, view[written:])
+                os.fsync(fd)
+            except BaseException:
+                try:
+                    os.close(fd)
+                finally:
+                    with suppress(OSError):
+                        os.unlink(temp_name, dir_fd=parent.fd)
+                raise
+            else:
+                os.close(fd)
+            os.replace(temp_name, target.name, src_dir_fd=parent.fd, dst_dir_fd=parent.fd)
+            os.fsync(parent.fd)
+            parent.revalidate()
+        _require_keychain_bytes_equal(
+            read_owner_only_nofollow_bounded(target, _MAX_RECEIPT_BYTES),
+            raw,
+        )
+    except PermissionError:
+        raise
+    except OSError:
+        raise PermissionError("runtime_provider_identity_unavailable") from None
 
 
 def _read_receipt(path: Path, now: datetime) -> _OpenAIRuntimeProviderIdentityReceiptV1:
@@ -433,6 +710,7 @@ __all__ = (
     "OPENAI_RUNTIME_IDENTITY_RECEIPT_RELATIVE_PATH",
     "OPENAI_RUNTIME_IDENTITY_REGISTRATION_ACCOUNT",
     "OPENAI_RUNTIME_IDENTITY_REGISTRATION_SERVICE",
+    "commission_openai_runtime_provider_identity_for_owner_attended_ceremony",
     "initialize_openai_runtime_provider_identity_anchor_for_commissioning",
     "promote_openai_runtime_provider_identity_anchor_for_commissioning",
     "production_openai_runtime_provider_identities",
