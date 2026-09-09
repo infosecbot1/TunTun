@@ -90,12 +90,35 @@ def _process_keychain_lock(lock_name: str) -> threading.Lock:
         return lock
 
 
+def _release_exclusive_keychain_lock(
+    lock_file: Any | None,
+    process_lock: threading.Lock,
+    *,
+    process_locked: bool,
+    file_locked: bool,
+) -> None:
+    try:
+        if lock_file is not None:
+            try:
+                if file_locked:
+                    with suppress(Exception):
+                        fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            finally:
+                with suppress(Exception):
+                    lock_file.close()
+    finally:
+        if process_locked:
+            with suppress(RuntimeError):
+                process_lock.release()
+
+
 @contextmanager
 def _exclusive_keychain_lock(service: str, account: str) -> Iterator[None]:
     lock_name = _keychain_lock_name(service, account)
     process_lock = _process_keychain_lock(lock_name)
     lock_file: Any | None = None
     process_locked = False
+    file_locked = False
     try:
         process_lock.acquire()
         process_locked = True
@@ -127,25 +150,32 @@ def _exclusive_keychain_lock(service: str, account: str) -> Iterator[None]:
                 os.close(fd)
             raise
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        file_locked = True
     except Exception:
-        if lock_file is not None:
-            with suppress(Exception):
-                lock_file.close()
-        if process_locked:
-            with suppress(RuntimeError):
-                process_lock.release()
+        _release_exclusive_keychain_lock(
+            lock_file,
+            process_lock,
+            process_locked=process_locked,
+            file_locked=file_locked,
+        )
         raise RuntimeError("secret write failed") from None
+    except BaseException:
+        _release_exclusive_keychain_lock(
+            lock_file,
+            process_lock,
+            process_locked=process_locked,
+            file_locked=file_locked,
+        )
+        raise
     try:
         yield
     finally:
-        if lock_file is not None:
-            with suppress(Exception):
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
-            with suppress(Exception):
-                lock_file.close()
-        if process_locked:
-            with suppress(RuntimeError):
-                process_lock.release()
+        _release_exclusive_keychain_lock(
+            lock_file,
+            process_lock,
+            process_locked=process_locked,
+            file_locked=file_locked,
+        )
 
 
 class MacOSKeychainSecretProvider(SecretProvider):

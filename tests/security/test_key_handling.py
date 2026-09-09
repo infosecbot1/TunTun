@@ -826,6 +826,42 @@ def test_macos_replace_if_current_fails_closed_when_lock_cannot_be_established(
     assert api.update_queries == []
 
 
+def test_macos_replace_if_current_releases_process_lock_on_control_flow_interrupt(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    backend = FakeMacOSBackend()
+    provider, api = _mac_provider_with_replace_api(monkeypatch, tmp_path, backend)
+    service = "tuntun.provider.openai.identity.anchor"
+    account = "highest-generation-v1"
+    provider.set(service, account, b"anchor-old")
+    lock = macos._process_keychain_lock(macos._keychain_lock_name(service, account))
+    assert lock.acquire(blocking=False)
+    lock.release()
+
+    def interrupt_after_process_lock() -> Path:
+        raise KeyboardInterrupt("synthetic process-control interrupt")
+
+    monkeypatch.setattr(
+        macos,
+        "_keychain_lock_root",
+        interrupt_after_process_lock,
+        raising=False,
+    )
+
+    with pytest.raises(KeyboardInterrupt, match="synthetic process-control interrupt"):
+        provider.replace_if_current(service, account, b"anchor-old", b"anchor-new")
+
+    reacquired = lock.acquire(blocking=False)
+    try:
+        assert reacquired
+    finally:
+        if lock.locked():
+            lock.release()
+    assert provider.get(service, account) == b"anchor-old"
+    assert api.update_queries == []
+
+
 def test_macos_provider_delete_is_idempotent_and_verified(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
