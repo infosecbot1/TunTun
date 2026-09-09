@@ -344,7 +344,9 @@ def test_retry_sleeper_failure_retains_connection_until_close_retry() -> None:
 
 
 def test_exhausted_busy_error_survives_a_secondary_close_failure() -> None:
-    failures = [_operational_error("database is locked") for _ in range(4)]
+    failures: list[OperationalError | None] = [
+        _operational_error("database is locked") for _ in range(4)
+    ]
     terminal_failure = failures[-1]
     close_error = RuntimeError("synthetic close failure")
     connection = _ScriptedConnection(failures, close_outcomes=[close_error, None])
@@ -385,8 +387,26 @@ def test_body_error_survives_rollback_and_close_failures() -> None:
     assert connection.close_count == 1
     assert not connection.closed
     uow.close()
-    assert connection.rollback_count == 2
+    assert connection.rollback_count == 1
     assert connection.close_count == 2
+    assert connection.closed
+
+
+def test_explicit_rollback_failure_poisoned_unit_of_work_cannot_commit() -> None:
+    rollback_error = RuntimeError("synthetic rollback failure")
+    connection = _ScriptedConnection([None], rollback_outcomes=[rollback_error])
+    uow, _ = _scripted_uow(connection)
+
+    with uow:
+        with pytest.raises(RuntimeError) as raised:
+            uow.rollback()
+        assert raised.value is rollback_error
+        with pytest.raises(RuntimeError, match="unit of work is not active"):
+            uow.commit()
+
+    assert connection.rollback_count == 1
+    assert connection.commit_count == 0
+    assert connection.close_count == 1
     assert connection.closed
 
 

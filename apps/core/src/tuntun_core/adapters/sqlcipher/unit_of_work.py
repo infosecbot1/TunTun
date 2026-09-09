@@ -130,8 +130,10 @@ class UnitOfWork:
 
     def rollback(self) -> None:
         connection = self._active_connection()
-        connection.rollback()
-        self._finished = True
+        try:
+            connection.rollback()
+        finally:
+            self._finished = True
 
     def _terminate(self, primary: BaseException | None) -> BaseException | None:
         if self.connection is None:
