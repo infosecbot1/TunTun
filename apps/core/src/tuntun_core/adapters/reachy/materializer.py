@@ -19,7 +19,7 @@ from tuntun_contracts.base import (
     parse_contract_json,
 )
 from tuntun_contracts.poc.framing import PttInputMode
-from tuntun_core.config.secure_paths import OwnedDirectory
+from tuntun_core.config.secure_paths import OwnedDirectory, require_no_unsafe_acl
 
 from .commissioning import (
     AbsolutePosixPath,
@@ -42,6 +42,7 @@ _READ_FLAGS = os.O_RDONLY | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
 _WRITE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
 _INTENT_FILENAME = "preparation-intent.json"
 _AUTHORITATIVE_STATE_FILENAME = "operator-state.json"
+_UNSAFE_PRIVATE_FILE_MESSAGE = "unsafe Reachy A0.5 private file"
 _SECRET_MARKERS = (
     b"-----BEGIN OPENSSH PRIVATE KEY-----",
     b"-----BEGIN RSA PRIVATE KEY-----",
@@ -521,7 +522,10 @@ def _write_or_reuse_temporary_child(
     created_identity: _PrivateChildIdentity | None = None
     try:
         fd = os.open(name, _WRITE_FLAGS, _PRIVATE_FILE_MODE, dir_fd=directory_descriptor)
-        created_identity = _private_child_identity(os.fstat(fd))
+        created = os.fstat(fd)
+        _require_private_regular_file_metadata(created, maximum_bytes=_MAX_INTENT_BYTES, empty=True)
+        created_identity = _private_child_identity(created)
+        require_no_unsafe_acl(fd, _UNSAFE_PRIVATE_FILE_MESSAGE)
         _write_all(fd, raw)
         os.fsync(fd)
         return created_identity
@@ -560,10 +564,20 @@ def _require_child_same_file(
     *,
     maximum_bytes: int,
 ) -> None:
-    observed = os.stat(name, dir_fd=directory_descriptor, follow_symlinks=False)
-    _require_private_regular_file(observed, maximum_bytes=maximum_bytes)
-    if _private_child_identity(observed) != expected:
-        raise PermissionError("Reachy A0.5 preparation child changed")
+    descriptor = os.open(name, _READ_FLAGS, dir_fd=directory_descriptor)
+    try:
+        opened = _require_private_regular_file_descriptor(
+            descriptor,
+            maximum_bytes=maximum_bytes,
+        )
+        named = os.stat(name, dir_fd=directory_descriptor, follow_symlinks=False)
+        _require_private_regular_file_metadata(named, maximum_bytes=maximum_bytes)
+        if (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino):
+            raise PermissionError("Reachy A0.5 preparation child changed")
+        if _private_child_identity(opened) != expected:
+            raise PermissionError("Reachy A0.5 preparation child changed")
+    finally:
+        os.close(descriptor)
 
 
 def _read_private_child(
@@ -574,10 +588,9 @@ def _read_private_child(
 ) -> bytes:
     fd = os.open(name, _READ_FLAGS, dir_fd=directory_descriptor)
     try:
-        before = os.fstat(fd)
-        _require_private_regular_file(before, maximum_bytes=maximum_bytes)
+        before = _require_private_regular_file_descriptor(fd, maximum_bytes=maximum_bytes)
         raw = _read_fd(fd, maximum_bytes=maximum_bytes)
-        after = os.fstat(fd)
+        after = _require_private_regular_file_descriptor(fd, maximum_bytes=maximum_bytes)
         if (
             before.st_dev,
             before.st_ino,
@@ -598,16 +611,16 @@ def _read_private_source_file(path: Path) -> bytearray:
     try:
         ancestors = _capture_ancestor_identities(path)
         before = path.stat(follow_symlinks=False)
-        _require_private_regular_file(before, maximum_bytes=_MAX_ARTIFACT_BYTES)
+        _require_private_regular_file_metadata(before, maximum_bytes=_MAX_ARTIFACT_BYTES)
         fd = os.open(path, _READ_FLAGS)
-        opened = os.fstat(fd)
-        _require_private_regular_file(opened, maximum_bytes=_MAX_ARTIFACT_BYTES)
+        opened = _require_private_regular_file_descriptor(fd, maximum_bytes=_MAX_ARTIFACT_BYTES)
         if (before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino):
             raise PermissionError("unstable Reachy A0.5 source artifact")
         raw = _read_fd(fd, maximum_bytes=_MAX_ARTIFACT_BYTES)
-        after = os.fstat(fd)
+        after = _require_private_regular_file_descriptor(fd, maximum_bytes=_MAX_ARTIFACT_BYTES)
         _require_ancestor_identities(ancestors)
         named_after = path.stat(follow_symlinks=False)
+        _require_private_regular_file_metadata(named_after, maximum_bytes=_MAX_ARTIFACT_BYTES)
         if (
             opened.st_dev,
             opened.st_ino,
@@ -654,19 +667,35 @@ def _require_no_symlinked_ancestors(path: Path) -> None:
     _capture_ancestor_identities(path)
 
 
-def _require_private_regular_file(
+def _require_private_regular_file_descriptor(
+    descriptor: int,
+    *,
+    maximum_bytes: int,
+) -> os.stat_result:
+    observed = os.fstat(descriptor)
+    _require_private_regular_file_metadata(observed, maximum_bytes=maximum_bytes)
+    require_no_unsafe_acl(descriptor, _UNSAFE_PRIVATE_FILE_MESSAGE)
+    return observed
+
+
+def _require_private_regular_file_metadata(
     value: os.stat_result,
     *,
     maximum_bytes: int,
+    empty: bool = False,
 ) -> None:
+    if empty:
+        size_is_safe = 0 <= value.st_size <= maximum_bytes
+    else:
+        size_is_safe = 1 <= value.st_size <= maximum_bytes
     if (
         not stat.S_ISREG(value.st_mode)
         or value.st_uid != os.geteuid()
         or stat.S_IMODE(value.st_mode) != _PRIVATE_FILE_MODE
         or value.st_nlink != 1
-        or not 1 <= value.st_size <= maximum_bytes
+        or not size_is_safe
     ):
-        raise PermissionError("unsafe Reachy A0.5 private file")
+        raise PermissionError(_UNSAFE_PRIVATE_FILE_MESSAGE)
 
 
 def _read_fd(fd: int, *, maximum_bytes: int) -> bytearray:

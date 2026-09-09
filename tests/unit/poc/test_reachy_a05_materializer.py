@@ -11,6 +11,7 @@ from typing import Any
 from uuid import UUID
 
 import pytest
+import tuntun_core.config.secure_paths as secure_paths_module
 from tuntun_contracts.base import canonical_bytes, canonical_mapping_bytes
 from tuntun_contracts.poc.framing import PttInputMode
 from tuntun_core.adapters.reachy.commissioning import (
@@ -479,6 +480,101 @@ def test_materializer_rejects_artifact_semantic_commitment_mismatch_without_publ
     assert not tuple(repository.root.glob(".*materializer*.tmp"))
 
 
+@pytest.mark.parametrize("target_name", ("identity", "known_hosts"))
+@pytest.mark.parametrize("inspection_result", (True, OSError("injected ACL failure")))
+def test_materializer_rejects_unsafe_or_uninspectable_acl_on_private_source_artifact(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    target_name: str,
+    inspection_result: bool | OSError,
+) -> None:
+    now = datetime(2026, 9, 9, 4, 0, tzinfo=UTC)
+    repository = ReachyA05CommissioningRepository(tmp_path / "private-state", clock=lambda: now)
+    descriptor = _descriptor_bytes(tmp_path, issued_at=now - timedelta(minutes=1))
+    target = tmp_path / "inputs" / target_name
+    _install_targeted_acl_inspector(
+        monkeypatch,
+        target_identity=lambda: _path_identity(target),
+        inspection_result=inspection_result,
+    )
+
+    with pytest.raises(ReachyA05CommissioningMaterializationError):
+        materialize_reachy_a05_commissioning(descriptor, repository=repository)
+
+    assert not (repository.root / "identity").exists()
+    assert not (repository.root / "known_hosts").exists()
+    assert not (repository.root / "preparation-intent.json").exists()
+    assert not (repository.root / "operator-state.json").exists()
+    assert not tuple(repository.root.glob(".*materializer*.tmp"))
+
+
+@pytest.mark.parametrize("inspection_result", (True, OSError("injected ACL failure")))
+def test_materializer_rejects_unsafe_or_uninspectable_acl_on_existing_preparation_intent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    inspection_result: bool | OSError,
+) -> None:
+    now = datetime(2026, 9, 9, 4, 0, tzinfo=UTC)
+    repository = ReachyA05CommissioningRepository(tmp_path / "private-state", clock=lambda: now)
+    descriptor = _descriptor_bytes(tmp_path, issued_at=now - timedelta(minutes=1))
+    materialize_reachy_a05_commissioning(descriptor, repository=repository)
+    intent_path = repository.root / "preparation-intent.json"
+    original_intent = intent_path.read_bytes()
+    _install_targeted_acl_inspector(
+        monkeypatch,
+        target_identity=lambda: _path_identity(intent_path),
+        inspection_result=inspection_result,
+    )
+
+    with pytest.raises(ReachyA05CommissioningMaterializationError):
+        materialize_reachy_a05_commissioning(descriptor, repository=repository)
+
+    assert intent_path.read_bytes() == original_intent
+    assert not (repository.root / "identity").exists()
+    assert not (repository.root / "known_hosts").exists()
+    assert not (repository.root / "operator-state.json").exists()
+
+
+@pytest.mark.parametrize("inspection_result", (True, OSError("injected ACL failure")))
+def test_materializer_rejects_unsafe_or_uninspectable_acl_on_candidate_preparation_temp(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    inspection_result: bool | OSError,
+) -> None:
+    now = datetime(2026, 9, 9, 4, 0, tzinfo=UTC)
+    repository = ReachyA05CommissioningRepository(tmp_path / "private-state", clock=lambda: now)
+    descriptor = _descriptor_bytes(tmp_path, issued_at=now - timedelta(minutes=1))
+    real_fsync = os.fsync
+    target_identity: tuple[int, int] | None = None
+
+    def capture_candidate_identity_after_fsync(fd: int) -> None:
+        nonlocal target_identity
+        real_fsync(fd)
+        if target_identity is not None:
+            return
+        candidates = tuple(repository.root.glob(".preparation-intent.*.tmp"))
+        if not candidates:
+            return
+        target_identity = _path_identity(candidates[0])
+
+    monkeypatch.setattr(os, "fsync", capture_candidate_identity_after_fsync)
+    _install_targeted_acl_inspector(
+        monkeypatch,
+        target_identity=lambda: target_identity,
+        inspection_result=inspection_result,
+    )
+
+    with pytest.raises(ReachyA05CommissioningMaterializationError):
+        materialize_reachy_a05_commissioning(descriptor, repository=repository)
+
+    assert target_identity is not None
+    assert not (repository.root / "identity").exists()
+    assert not (repository.root / "known_hosts").exists()
+    assert not (repository.root / "preparation-intent.json").exists()
+    assert not (repository.root / "operator-state.json").exists()
+    assert not tuple(repository.root.glob(".preparation-intent.*.tmp"))
+
+
 def test_materializer_retries_exact_candidate_after_preparation_intent_replace_unknown(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -900,6 +996,38 @@ def _install_non_reentrant_lock_guard(
 
     monkeypatch.setattr(repository, "_locked_root", guarded_locked_root)
     return lambda: reentries
+
+
+def _install_targeted_acl_inspector(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    target_identity: Callable[[], tuple[int, int] | None],
+    inspection_result: bool | OSError,
+) -> None:
+    real_inspector = secure_paths_module._descriptor_has_unsafe_acl
+
+    def targeted_inspector(
+        descriptor: int,
+        *,
+        reject_default_acl: bool = True,
+    ) -> bool:
+        metadata = os.fstat(descriptor)
+        if (metadata.st_dev, metadata.st_ino) == target_identity():
+            if isinstance(inspection_result, OSError):
+                raise inspection_result
+            return inspection_result
+        return real_inspector(descriptor, reject_default_acl=reject_default_acl)
+
+    monkeypatch.setattr(
+        secure_paths_module,
+        "_descriptor_has_unsafe_acl",
+        targeted_inspector,
+    )
+
+
+def _path_identity(path: Path) -> tuple[int, int]:
+    metadata = path.stat()
+    return (metadata.st_dev, metadata.st_ino)
 
 
 def _descriptor_bytes(
