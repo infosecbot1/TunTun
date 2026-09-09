@@ -23,6 +23,7 @@ from tuntun_core.services.identity.runtime import SecretProviderTask1IdentityKey
 from tuntun_core.services.providers.openai_speech_activation_commissioning import (
     OpenAISpeechActivationApproval,
     OpenAISpeechActivationCommissioner,
+    SqlOpenAISpeechActivationCommissioningGateway,
     SqlOpenAISpeechActivationPolicyGuard,
 )
 from tuntun_core.services.providers.tts_activation import (
@@ -144,21 +145,28 @@ def build_openai_speech_activation_commissioner() -> OpenAISpeechActivationCommi
         tts_verifier=tts_verifier,
         clock=clock,
     )
+    policy_guard = SqlOpenAISpeechActivationPolicyGuard(
+        uow_factory,
+        runtime_identities,
+        clock,
+    )
+    commissioning_gateway = SqlOpenAISpeechActivationCommissioningGateway(
+        uow_factory,
+        policy_guard=policy_guard,
+        clock=clock,
+    )
 
     def client_factory() -> OpenAIProductionSpeechActivationClient:
         return OpenAIProductionSpeechActivationClient(
             build_openai_client_from_runtime_identity(
                 secrets,
                 runtime_identities,
-            )
+            ),
+            gateway=commissioning_gateway,
         )
 
     return OpenAISpeechActivationCommissioner(
-        policy_guard=SqlOpenAISpeechActivationPolicyGuard(
-            uow_factory,
-            runtime_identities,
-            clock,
-        ),
+        policy_guard=policy_guard,
         client_factory=client_factory,
         evidence_store=store,
         clock=clock,

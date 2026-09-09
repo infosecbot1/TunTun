@@ -4,13 +4,19 @@ import asyncio
 import base64
 import hashlib
 import hmac
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from typing import Final, Literal, Protocol
 from uuid import UUID, uuid4
 
-from tuntun_contracts.base import canonical_mapping_bytes
+from tuntun_contracts.base import (
+    canonical_bytes,
+    canonical_mapping_bytes,
+    parse_bounded_json_value,
+    validate_canonical_base64,
+)
 from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
 from tuntun_core.services.providers.review import ProviderReviewStore, RuntimeProviderIdentityReader
 from tuntun_core.services.providers.tts_activation import (
@@ -34,6 +40,13 @@ _STT_PURPOSE: Final[Literal["cloud_stt"]] = "cloud_stt"
 _TTS_PURPOSE: Final[Literal["cloud_tts"]] = "cloud_tts"
 _RECEIPT_TTL_SECONDS = 86_400
 _MAX_CAPTURE_BYTES = 8_388_608
+_MAX_STT_RESPONSE_BYTES = 1_048_576
+_MAX_STT_USAGE_MILLIS = 90_000
+_MAX_TTS_PCM_BYTES = 8_388_608
+_MAX_TTS_PCM_MILLIS = 90_000
+_TTS_SAMPLE_RATE_HZ = 24_000
+_FIXED_PROBE_TRANSCRIPT = "tuntun activation probe"
+_COMMISSIONING_AUTHORITY_TTL_SECONDS = 300
 
 
 class Clock(Protocol):
@@ -45,9 +58,30 @@ class OpenAISpeechActivationPolicyGuard(Protocol):
 
 
 class OpenAISpeechActivationClient(Protocol):
-    async def collect_stt_activation_evidence(self) -> OpenAIProviderProbeCapture: ...
+    async def collect_stt_activation_evidence(
+        self,
+        policy: OpenAISpeechActivationPolicySnapshot,
+    ) -> OpenAIProviderProbeCapture: ...
 
-    async def collect_tts_activation_evidence(self) -> OpenAIProviderProbeCapture: ...
+    async def collect_tts_activation_evidence(
+        self,
+        policy: OpenAISpeechActivationPolicySnapshot,
+    ) -> OpenAIProviderProbeCapture: ...
+
+
+class OpenAISpeechActivationCommissioningGateway(Protocol):
+    async def run_probe(
+        self,
+        *,
+        policy: OpenAISpeechActivationPolicySnapshot,
+        purpose: Literal["cloud_stt", "cloud_tts"],
+        model: Literal["gpt-transcribe", "tts-1"],
+        request_capture: bytes,
+        input_bytes: int,
+        input_units: int,
+        usage_ceiling_units: int,
+        invoke: Callable[[], Awaitable[OpenAISpeechActivationProviderResponse]],
+    ) -> OpenAIProviderProbeCapture: ...
 
 
 class OpenAISpeechActivationEvidenceStore(Protocol):
@@ -59,22 +93,111 @@ class OpenAISpeechActivationEvidenceStore(Protocol):
 
 
 @dataclass(frozen=True, slots=True)
+class OpenAISpeechActivationProviderResponse:
+    provider_request_id: str
+    response_body: bytes
+    reported_usage_units: int | None
+
+    def __post_init__(self) -> None:
+        _require_provider_request_id(self.provider_request_id)
+        _bounded_bytes(self.response_body, label="response")
+        if self.reported_usage_units is not None:
+            _bounded_units(self.reported_usage_units, label="reported usage")
+
+
+@dataclass(frozen=True, slots=True)
+class OpenAISpeechActivationGovernanceReceipt:
+    purpose: Literal["cloud_stt", "cloud_tts"]
+    provider: Literal["openai"]
+    model: Literal["gpt-transcribe", "tts-1"]
+    route_authorization_id: UUID
+    budget_reservation_id: UUID
+    attempt_id: UUID
+    provider_call_id: UUID
+    provider_usage_receipt_id: UUID
+    policy_commitment_sha256: str
+    request_capture_sha256_b64: str
+    response_capture_sha256_b64: str
+    provider_request_id: str
+    accounting_basis: Literal["request_bound_exact", "provider_reported_exact"]
+    input_bytes: int
+    input_units: int
+    billable_units: int
+    issued_at: datetime
+    finished_at: datetime
+    expires_at: datetime
+
+    def __post_init__(self) -> None:
+        _require_purpose_model(self.purpose, self.model)
+        if self.provider != _PROVIDER:
+            raise ValueError("openai speech activation governance receipt invalid")
+        for value in (
+            self.route_authorization_id,
+            self.budget_reservation_id,
+            self.attempt_id,
+            self.provider_call_id,
+            self.provider_usage_receipt_id,
+        ):
+            _required_uuid(value)
+        if not _hex_sha256(self.policy_commitment_sha256):
+            raise ValueError("openai speech activation governance receipt invalid")
+        _require_sha256_b64(self.request_capture_sha256_b64, label="request capture")
+        _require_sha256_b64(self.response_capture_sha256_b64, label="response capture")
+        _require_provider_request_id(self.provider_request_id)
+        if self.accounting_basis not in ("request_bound_exact", "provider_reported_exact"):
+            raise ValueError("openai speech activation governance receipt invalid")
+        if (
+            (self.purpose == _TTS_PURPOSE and self.accounting_basis != "request_bound_exact")
+            or (
+                self.purpose == _STT_PURPOSE
+                and self.accounting_basis != "provider_reported_exact"
+            )
+        ):
+            raise ValueError("openai speech activation governance receipt invalid")
+        _bounded_units(self.input_bytes, label="input bytes")
+        _bounded_units(self.input_units, label="input units")
+        _bounded_units(self.billable_units, label="billable units")
+        if self.purpose == _TTS_PURPOSE and self.billable_units != self.input_units:
+            raise ValueError("openai speech activation governance receipt invalid")
+        issued_at = _trusted_now(self.issued_at)
+        finished_at = _trusted_now(self.finished_at)
+        expires_at = _trusted_now(self.expires_at)
+        if issued_at > finished_at or finished_at >= expires_at:
+            raise ValueError("openai speech activation governance receipt invalid")
+
+
+@dataclass(frozen=True, slots=True)
 class OpenAIProviderProbeCapture:
     provider_request_id: str
     request_body: bytes
     response_body: bytes
+    governance_receipt: OpenAISpeechActivationGovernanceReceipt
 
     def __post_init__(self) -> None:
         _require_provider_request_id(self.provider_request_id)
         _bounded_bytes(self.request_body, label="request")
         _bounded_bytes(self.response_body, label="response")
+        receipt = _require_governance_receipt(self.governance_receipt)
+        if (
+            not hmac.compare_digest(receipt.provider_request_id, self.provider_request_id)
+            or not hmac.compare_digest(
+                receipt.request_capture_sha256_b64,
+                _sha256_b64(self.request_body),
+            )
+            or not hmac.compare_digest(
+                receipt.response_capture_sha256_b64,
+                _sha256_b64(self.response_body),
+            )
+        ):
+            raise ValueError("openai speech activation governed capture invalid")
 
     def __repr__(self) -> str:
         return (
             "OpenAIProviderProbeCapture("
             f"provider_request_id={self.provider_request_id!r},"
             f"request_bytes={len(self.request_body)},"
-            f"response_bytes={len(self.response_body)})"
+            f"response_bytes={len(self.response_body)},"
+            f"governance_receipt_id={self.governance_receipt.provider_usage_receipt_id})"
         )
 
 
@@ -93,6 +216,17 @@ class OpenAISpeechActivationPolicySnapshot:
     region: Literal["global"]
     review_version: int
     project_id_commitment_sha256: str
+    provider_review_canonical_sha256: str
+    provider_review_source_sha256: str
+    provider_review_expires_at: datetime
+    hard_limit_settings_commitment_sha256: str
+    hard_limit_dashboard_evidence_sha256: str
+    hard_limit_threshold_micros_usd: int
+    hard_limit_currency: Literal["USD"]
+    hard_limit_interval: Literal["provider_month"]
+    hard_limit_enforcement_status: Literal["enforcing"]
+    runtime_credential_kind: Literal["project_service_account"]
+    runtime_admin_key_present: Literal[False]
     stt_model: Literal["gpt-transcribe"]
     tts_model: Literal["tts-1"]
 
@@ -106,8 +240,52 @@ class OpenAISpeechActivationPolicySnapshot:
             or type(self.review_version) is not int
             or self.review_version < 1
             or not _hex_sha256(self.project_id_commitment_sha256)
+            or not _hex_sha256(self.provider_review_canonical_sha256)
+            or not _hex_sha256(self.provider_review_source_sha256)
+            or not _hex_sha256(self.hard_limit_settings_commitment_sha256)
+            or not _hex_sha256(self.hard_limit_dashboard_evidence_sha256)
+            or type(self.hard_limit_threshold_micros_usd) is not int
+            or not 1 <= self.hard_limit_threshold_micros_usd <= 100_000_000
+            or self.hard_limit_currency != "USD"
+            or self.hard_limit_interval != "provider_month"
+            or self.hard_limit_enforcement_status != "enforcing"
+            or self.runtime_credential_kind != "project_service_account"
+            or self.runtime_admin_key_present is not False
         ):
             raise PermissionError(_ERROR)
+        _trusted_now(self.provider_review_expires_at)
+
+    def commitment_sha256(self) -> str:
+        return hashlib.sha256(
+            canonical_mapping_bytes(
+                {
+                    "endpoint": self.endpoint,
+                    "hard_limit_currency": self.hard_limit_currency,
+                    "hard_limit_dashboard_evidence_sha256": (
+                        self.hard_limit_dashboard_evidence_sha256
+                    ),
+                    "hard_limit_enforcement_status": self.hard_limit_enforcement_status,
+                    "hard_limit_interval": self.hard_limit_interval,
+                    "hard_limit_settings_commitment_sha256": (
+                        self.hard_limit_settings_commitment_sha256
+                    ),
+                    "hard_limit_threshold_micros_usd": self.hard_limit_threshold_micros_usd,
+                    "project_id_commitment_sha256": self.project_id_commitment_sha256,
+                    "provider": self.provider,
+                    "provider_review_canonical_sha256": (
+                        self.provider_review_canonical_sha256
+                    ),
+                    "provider_review_expires_at": self.provider_review_expires_at,
+                    "provider_review_source_sha256": self.provider_review_source_sha256,
+                    "region": self.region,
+                    "review_version": self.review_version,
+                    "runtime_admin_key_present": self.runtime_admin_key_present,
+                    "runtime_credential_kind": self.runtime_credential_kind,
+                    "stt_model": self.stt_model,
+                    "tts_model": self.tts_model,
+                }
+            )
+        ).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,6 +309,22 @@ class OpenAISpeechActivationCommissioningResult:
             "region": self.policy.region,
             "provider_review_version": self.policy.review_version,
             "project_id_commitment_sha256": self.policy.project_id_commitment_sha256,
+            "provider_review_canonical_sha256": self.policy.provider_review_canonical_sha256,
+            "provider_review_source_sha256": self.policy.provider_review_source_sha256,
+            "provider_review_expires_at": _utc_storage(self.policy.provider_review_expires_at),
+            "hard_limit_settings_commitment_sha256": (
+                self.policy.hard_limit_settings_commitment_sha256
+            ),
+            "hard_limit_dashboard_evidence_sha256": (
+                self.policy.hard_limit_dashboard_evidence_sha256
+            ),
+            "hard_limit_threshold_micros_usd": self.policy.hard_limit_threshold_micros_usd,
+            "hard_limit_currency": self.policy.hard_limit_currency,
+            "hard_limit_interval": self.policy.hard_limit_interval,
+            "hard_limit_enforcement_status": self.policy.hard_limit_enforcement_status,
+            "runtime_credential_kind": self.policy.runtime_credential_kind,
+            "runtime_admin_key_present": self.policy.runtime_admin_key_present,
+            "policy_commitment_sha256": self.policy.commitment_sha256(),
             "stt_model": self.policy.stt_model,
             "tts_model": self.policy.tts_model,
             "stt_receipt_id": str(self.stt_receipt_id),
@@ -166,6 +360,8 @@ class SqlOpenAISpeechActivationPolicyGuard:
             store = ProviderReviewStore(transaction, self._runtime_identities)
             stt = store.require_current(_PROVIDER, _STT_MODEL, _STT_PURPOSE, now)
             tts = store.require_current(_PROVIDER, _TTS_MODEL, _TTS_PURPOSE, now)
+            stt_review_canonical_sha256 = hashlib.sha256(canonical_bytes(stt)).hexdigest()
+            tts_review_canonical_sha256 = hashlib.sha256(canonical_bytes(tts)).hexdigest()
             if not hmac.compare_digest(
                 stt.provider_hard_limit.project_id_commitment_sha256,
                 tts.provider_hard_limit.project_id_commitment_sha256,
@@ -175,14 +371,33 @@ class SqlOpenAISpeechActivationPolicyGuard:
                 stt.review_version != tts.review_version
                 or stt.endpoint != tts.endpoint
                 or stt.region != tts.region
+                or stt.source_sha256 != tts.source_sha256
+                or stt.expires_at.astimezone(UTC) != tts.expires_at.astimezone(UTC)
+                or not hmac.compare_digest(
+                    stt_review_canonical_sha256,
+                    tts_review_canonical_sha256,
+                )
+                or stt.provider_hard_limit != tts.provider_hard_limit
             ):
                 raise PermissionError(_ERROR)
+            hard_limit = stt.provider_hard_limit
             return OpenAISpeechActivationPolicySnapshot(
                 provider=_PROVIDER,
                 endpoint=_ENDPOINT,
                 region=_REGION,
                 review_version=stt.review_version,
-                project_id_commitment_sha256=stt.provider_hard_limit.project_id_commitment_sha256,
+                project_id_commitment_sha256=hard_limit.project_id_commitment_sha256,
+                provider_review_canonical_sha256=stt_review_canonical_sha256,
+                provider_review_source_sha256=stt.source_sha256,
+                provider_review_expires_at=stt.expires_at.astimezone(UTC),
+                hard_limit_settings_commitment_sha256=hard_limit.settings_commitment_sha256,
+                hard_limit_dashboard_evidence_sha256=hard_limit.dashboard_evidence_sha256,
+                hard_limit_threshold_micros_usd=hard_limit.threshold_micros_usd,
+                hard_limit_currency=hard_limit.currency,
+                hard_limit_interval=hard_limit.interval,
+                hard_limit_enforcement_status=hard_limit.enforcement_status,
+                runtime_credential_kind=hard_limit.runtime_credential_kind,
+                runtime_admin_key_present=hard_limit.runtime_admin_key_present,
                 stt_model=_STT_MODEL,
                 tts_model=_TTS_MODEL,
             )
@@ -196,6 +411,227 @@ class SqlOpenAISpeechActivationPolicyGuard:
         except Exception:
             raise PermissionError(_ERROR) from None
         return result
+
+
+class SqlOpenAISpeechActivationCommissioningGateway:
+    """Durable owner-commissioning governance before a billable OpenAI probe."""
+
+    def __init__(
+        self,
+        uow_factory: AsyncUnitOfWorkFactory,
+        *,
+        policy_guard: OpenAISpeechActivationPolicyGuard,
+        clock: Clock,
+        receipt_id_factory: Callable[[], UUID] = uuid4,
+    ) -> None:
+        if type(uow_factory) is not AsyncUnitOfWorkFactory:
+            raise TypeError("openai speech activation uow factory required")
+        if not callable(getattr(policy_guard, "require_current", None)):
+            raise TypeError("openai speech activation policy guard required")
+        if not callable(getattr(clock, "now", None)):
+            raise TypeError("openai speech activation clock required")
+        if not callable(receipt_id_factory):
+            raise TypeError("openai speech activation receipt id factory required")
+        self._uow_factory = uow_factory
+        self._policy_guard = policy_guard
+        self._clock = clock
+        self._receipt_id_factory = receipt_id_factory
+
+    async def run_probe(
+        self,
+        *,
+        policy: OpenAISpeechActivationPolicySnapshot,
+        purpose: Literal["cloud_stt", "cloud_tts"],
+        model: Literal["gpt-transcribe", "tts-1"],
+        request_capture: bytes,
+        input_bytes: int,
+        input_units: int,
+        usage_ceiling_units: int,
+        invoke: Callable[[], Awaitable[OpenAISpeechActivationProviderResponse]],
+    ) -> OpenAIProviderProbeCapture:
+        policy = _require_policy_snapshot(policy)
+        _require_purpose_model(purpose, model)
+        request_capture = _bounded_bytes(request_capture, label="request")
+        input_bytes = _bounded_units(input_bytes, label="input bytes")
+        input_units = _bounded_units(input_units, label="input units")
+        usage_ceiling_units = _bounded_units(usage_ceiling_units, label="usage ceiling")
+        if len(request_capture) != input_bytes or usage_ceiling_units < input_units:
+            raise PermissionError(_ERROR)
+        await self._require_matching_current(policy)
+        issued_at = _trusted_now(self._clock.now())
+        expires_at = issued_at + timedelta(seconds=_COMMISSIONING_AUTHORITY_TTL_SECONDS)
+        route_authorization_id = _required_uuid(self._receipt_id_factory())
+        budget_reservation_id = _required_uuid(self._receipt_id_factory())
+        attempt_id = _required_uuid(self._receipt_id_factory())
+        provider_call_id = _required_uuid(self._receipt_id_factory())
+        authority_key = _authority_key(provider_call_id)
+        authority_record = _governance_authority_record(
+            policy=policy,
+            purpose=purpose,
+            model=model,
+            route_authorization_id=route_authorization_id,
+            budget_reservation_id=budget_reservation_id,
+            attempt_id=attempt_id,
+            provider_call_id=provider_call_id,
+            request_capture=request_capture,
+            input_bytes=input_bytes,
+            input_units=input_units,
+            usage_ceiling_units=usage_ceiling_units,
+            issued_at=issued_at,
+            expires_at=expires_at,
+            state="authorized",
+        )
+        await self._insert_runtime_setting(authority_key, authority_record, issued_at)
+        try:
+            provider_response = _require_provider_response(await invoke())
+            finished_at = _trusted_now(self._clock.now())
+            billable_units, accounting_basis = _accounted_billable_units(
+                purpose=purpose,
+                input_units=input_units,
+                usage_ceiling_units=usage_ceiling_units,
+                provider_response=provider_response,
+            )
+            receipt = OpenAISpeechActivationGovernanceReceipt(
+                purpose=purpose,
+                provider=_PROVIDER,
+                model=model,
+                route_authorization_id=route_authorization_id,
+                budget_reservation_id=budget_reservation_id,
+                attempt_id=attempt_id,
+                provider_call_id=provider_call_id,
+                provider_usage_receipt_id=_required_uuid(self._receipt_id_factory()),
+                policy_commitment_sha256=policy.commitment_sha256(),
+                request_capture_sha256_b64=_sha256_b64(request_capture),
+                response_capture_sha256_b64=_sha256_b64(provider_response.response_body),
+                provider_request_id=provider_response.provider_request_id,
+                accounting_basis=accounting_basis,
+                input_bytes=input_bytes,
+                input_units=input_units,
+                billable_units=billable_units,
+                issued_at=issued_at,
+                finished_at=finished_at,
+                expires_at=expires_at,
+            )
+            await self._persist_success(
+                authority_key=authority_key,
+                authority_record=authority_record,
+                receipt=receipt,
+                finished_at=finished_at,
+            )
+            return OpenAIProviderProbeCapture(
+                provider_request_id=provider_response.provider_request_id,
+                request_body=request_capture,
+                response_body=provider_response.response_body,
+                governance_receipt=receipt,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            await self._try_mark_failed(authority_key, authority_record)
+            raise
+
+    async def _require_matching_current(
+        self,
+        policy: OpenAISpeechActivationPolicySnapshot,
+    ) -> None:
+        fresh = await self._policy_guard.require_current()
+        _require_policy_match(policy, fresh)
+
+    async def _insert_runtime_setting(
+        self,
+        key: str,
+        value: dict[str, object],
+        now: datetime,
+    ) -> None:
+        def insert(transaction: UnitOfWorkProtocol) -> None:
+            changed = transaction.exec_driver_sql(
+                "INSERT INTO runtime_settings(key,value_json,version,updated_at) "
+                "VALUES(?,?,1,?)",
+                (
+                    key,
+                    canonical_mapping_bytes(value).decode("utf-8"),
+                    _utc_storage(now),
+                ),
+            )
+            if changed.rowcount != 1:
+                raise PermissionError(_ERROR)
+
+        async with self._uow_factory() as uow:
+            await uow.run_sync(insert)
+            await uow.commit()
+
+    async def _persist_success(
+        self,
+        *,
+        authority_key: str,
+        authority_record: dict[str, object],
+        receipt: OpenAISpeechActivationGovernanceReceipt,
+        finished_at: datetime,
+    ) -> None:
+        used_authority = dict(authority_record)
+        used_authority.update(
+            {
+                "provider_request_id": receipt.provider_request_id,
+                "provider_usage_receipt_id": str(receipt.provider_usage_receipt_id),
+                "state": "used",
+                "used_at": finished_at,
+            }
+        )
+        usage_key = _usage_key(receipt.provider_usage_receipt_id)
+        usage_record = _governance_receipt_record(receipt)
+
+        def persist(transaction: UnitOfWorkProtocol) -> None:
+            updated = transaction.exec_driver_sql(
+                "UPDATE runtime_settings SET value_json=?,version=version+1,updated_at=? "
+                "WHERE key=?",
+                (
+                    canonical_mapping_bytes(used_authority).decode("utf-8"),
+                    _utc_storage(finished_at),
+                    authority_key,
+                ),
+            )
+            inserted = transaction.exec_driver_sql(
+                "INSERT INTO runtime_settings(key,value_json,version,updated_at) "
+                "VALUES(?,?,1,?)",
+                (
+                    usage_key,
+                    canonical_mapping_bytes(usage_record).decode("utf-8"),
+                    _utc_storage(finished_at),
+                ),
+            )
+            if updated.rowcount != 1 or inserted.rowcount != 1:
+                raise PermissionError(_ERROR)
+
+        async with self._uow_factory() as uow:
+            await uow.run_sync(persist)
+            await uow.commit()
+
+    async def _try_mark_failed(
+        self,
+        authority_key: str,
+        authority_record: dict[str, object],
+    ) -> None:
+        failed_at = _trusted_now(self._clock.now())
+        failed_authority = dict(authority_record)
+        failed_authority.update({"state": "failed", "failed_at": failed_at})
+
+        def update(transaction: UnitOfWorkProtocol) -> None:
+            transaction.exec_driver_sql(
+                "UPDATE runtime_settings SET value_json=?,version=version+1,updated_at=? "
+                "WHERE key=?",
+                (
+                    canonical_mapping_bytes(failed_authority).decode("utf-8"),
+                    _utc_storage(failed_at),
+                    authority_key,
+                ),
+            )
+
+        try:
+            async with self._uow_factory() as uow:
+                await uow.run_sync(update)
+                await uow.commit()
+        except Exception:
+            return
 
 
 class OpenAISpeechActivationCommissioner:
@@ -247,13 +683,31 @@ class OpenAISpeechActivationCommissioner:
             expires_at = measured_at + timedelta(seconds=self._receipt_ttl_seconds)
             client = self._client_factory()
             try:
-                tts_capture = await client.collect_tts_activation_evidence()
-                stt_capture = await client.collect_stt_activation_evidence()
+                tts_capture = await client.collect_tts_activation_evidence(policy)
+                _require_governed_capture(
+                    tts_capture,
+                    purpose=_TTS_PURPOSE,
+                    model=_TTS_MODEL,
+                    policy=policy,
+                )
+                require_openai_activation_tts_pcm(tts_capture.response_body)
+                stt_policy = await self._policy_guard.require_current()
+                _require_policy_match(policy, stt_policy)
+                stt_capture = await client.collect_stt_activation_evidence(stt_policy)
+                _require_governed_capture(
+                    stt_capture,
+                    purpose=_STT_PURPOSE,
+                    model=_STT_MODEL,
+                    policy=stt_policy,
+                )
+                require_openai_activation_stt_response(
+                    stt_capture.response_body,
+                    expected_usage_millis=stt_capture.governance_receipt.billable_units,
+                )
             finally:
                 await _close_client(client)
             after_policy = await self._policy_guard.require_current()
-            if after_policy != policy:
-                raise PermissionError(_ERROR)
+            _require_policy_match(policy, after_policy)
             stt = self._bind_stt(policy, stt_capture, measured_at, expires_at)
             tts = self._bind_tts(policy, tts_capture, measured_at, expires_at)
             await self._evidence_store.upsert_openai_speech_pair(
@@ -282,6 +736,11 @@ class OpenAISpeechActivationCommissioner:
         measured_at: datetime,
         expires_at: datetime,
     ) -> CloudRequestBoundSttEvidence:
+        _require_governed_capture(capture, purpose=_STT_PURPOSE, model=_STT_MODEL, policy=policy)
+        require_openai_activation_stt_response(
+            capture.response_body,
+            expected_usage_millis=capture.governance_receipt.billable_units,
+        )
         return bind_cloud_stt_activation_evidence(
             CloudRequestBoundSttEvidence(
                 review_receipt_id=_snapshot_uuid("review", policy),
@@ -335,6 +794,8 @@ class OpenAISpeechActivationCommissioner:
         measured_at: datetime,
         expires_at: datetime,
     ) -> CloudRequestBoundTtsEvidence:
+        _require_governed_capture(capture, purpose=_TTS_PURPOSE, model=_TTS_MODEL, policy=policy)
+        require_openai_activation_tts_pcm(capture.response_body)
         return bind_cloud_tts_activation_evidence(
             CloudRequestBoundTtsEvidence(
                 review_receipt_id=_snapshot_uuid("review", policy),
@@ -364,6 +825,66 @@ class OpenAISpeechActivationCommissioner:
         )
 
 
+def require_openai_activation_tts_pcm(value: bytes) -> bytes:
+    pcm = _bounded_bytes(value, label="tts pcm")
+    if (
+        len(pcm) < 24
+        or len(pcm) > _MAX_TTS_PCM_BYTES
+        or len(pcm) % 2 != 0
+        or not any(pcm)
+    ):
+        raise ValueError("openai activation tts pcm source invalid")
+    duration_millis = (len(pcm) // 2) * 1000 // _TTS_SAMPLE_RATE_HZ
+    if not 1 <= duration_millis <= _MAX_TTS_PCM_MILLIS:
+        raise ValueError("openai activation tts pcm source invalid")
+    return pcm
+
+
+def require_openai_activation_stt_response(
+    value: bytes,
+    *,
+    expected_usage_millis: int | None = None,
+) -> int:
+    _bounded_bytes(value, label="stt response")
+    try:
+        payload = parse_bounded_json_value(
+            value,
+            max_bytes=_MAX_STT_RESPONSE_BYTES,
+            max_depth=4,
+            max_containers=16,
+            max_structure_tokens=64,
+        )
+    except Exception as error:
+        raise ValueError("openai activation stt response invalid") from error
+    if not isinstance(payload, dict):
+        raise ValueError("openai activation stt response invalid")
+    text = payload.get("text")
+    usage = payload.get("usage")
+    if type(text) is not str or _normalized_transcript(text) != _FIXED_PROBE_TRANSCRIPT:
+        raise ValueError("openai activation stt response invalid")
+    if not isinstance(usage, dict) or set(usage) != {"seconds", "type"}:
+        raise ValueError("openai activation stt response invalid")
+    if usage.get("type") != "duration":
+        raise ValueError("openai activation stt response invalid")
+    seconds = usage.get("seconds")
+    if type(seconds) is bool or not isinstance(seconds, (int, Decimal)):
+        raise ValueError("openai activation stt response invalid")
+    try:
+        millis_decimal = Decimal(seconds) * Decimal(1000)
+    except Exception as error:
+        raise ValueError("openai activation stt response invalid") from error
+    if millis_decimal != millis_decimal.to_integral_value():
+        raise ValueError("openai activation stt response invalid")
+    millis = int(millis_decimal)
+    if not 1 <= millis <= _MAX_STT_USAGE_MILLIS:
+        raise ValueError("openai activation stt response invalid")
+    if expected_usage_millis is not None:
+        expected = _bounded_units(expected_usage_millis, label="expected usage")
+        if abs(millis - expected) > 1000:
+            raise ValueError("openai activation stt response invalid")
+    return millis
+
+
 async def _close_client(client: OpenAISpeechActivationClient) -> None:
     close = getattr(client, "aclose", None)
     if callable(close):
@@ -385,6 +906,72 @@ def _bounded_bytes(value: object, *, label: str) -> bytes:
     if type(value) is not bytes or not 1 <= len(value) <= _MAX_CAPTURE_BYTES:
         raise ValueError(f"openai speech activation {label} capture invalid")
     return value
+
+
+def _bounded_units(value: object, *, label: str) -> int:
+    if type(value) is not int or not 1 <= value <= _MAX_CAPTURE_BYTES:
+        raise ValueError(f"openai speech activation {label} invalid")
+    return value
+
+
+def _require_policy_snapshot(
+    value: OpenAISpeechActivationPolicySnapshot,
+) -> OpenAISpeechActivationPolicySnapshot:
+    if type(value) is not OpenAISpeechActivationPolicySnapshot:
+        raise PermissionError(_ERROR)
+    return value
+
+
+def _require_policy_match(
+    expected: OpenAISpeechActivationPolicySnapshot,
+    actual: OpenAISpeechActivationPolicySnapshot,
+) -> None:
+    if _require_policy_snapshot(actual) != _require_policy_snapshot(expected):
+        raise PermissionError(_ERROR)
+
+
+def _require_provider_response(value: object) -> OpenAISpeechActivationProviderResponse:
+    if type(value) is not OpenAISpeechActivationProviderResponse:
+        raise ValueError("openai speech activation provider response invalid")
+    return value
+
+
+def _require_governance_receipt(value: object) -> OpenAISpeechActivationGovernanceReceipt:
+    if type(value) is not OpenAISpeechActivationGovernanceReceipt:
+        raise ValueError("openai speech activation governance receipt invalid")
+    return value
+
+
+def _require_governed_capture(
+    capture: object,
+    *,
+    purpose: Literal["cloud_stt", "cloud_tts"],
+    model: Literal["gpt-transcribe", "tts-1"],
+    policy: OpenAISpeechActivationPolicySnapshot,
+) -> OpenAIProviderProbeCapture:
+    if type(capture) is not OpenAIProviderProbeCapture:
+        raise PermissionError(_ERROR)
+    receipt = _require_governance_receipt(capture.governance_receipt)
+    _require_purpose_model(receipt.purpose, receipt.model)
+    if (
+        receipt.purpose != purpose
+        or receipt.model != model
+        or not hmac.compare_digest(receipt.policy_commitment_sha256, policy.commitment_sha256())
+    ):
+        raise PermissionError(_ERROR)
+    return capture
+
+
+def _require_purpose_model(
+    purpose: Literal["cloud_stt", "cloud_tts"],
+    model: Literal["gpt-transcribe", "tts-1"],
+) -> None:
+    if (
+        (purpose == _STT_PURPOSE and model == _STT_MODEL)
+        or (purpose == _TTS_PURPOSE and model == _TTS_MODEL)
+    ):
+        return
+    raise ValueError("openai speech activation route invalid")
 
 
 def _required_uuid(value: UUID | None) -> UUID:
@@ -421,6 +1008,115 @@ def _sha256_b64(value: bytes) -> str:
     return base64.b64encode(hashlib.sha256(value).digest()).decode("ascii")
 
 
+def _require_sha256_b64(value: object, *, label: str) -> str:
+    if type(value) is not str:
+        raise ValueError(f"openai speech activation {label} hash invalid")
+    try:
+        return validate_canonical_base64(value, expected_bytes=32, label=label)
+    except ValueError as error:
+        raise ValueError(f"openai speech activation {label} hash invalid") from error
+
+
+def _normalized_transcript(value: str) -> str:
+    return " ".join(
+        "".join(character.lower() if character.isalnum() else " " for character in value).split()
+    )
+
+
+def _accounted_billable_units(
+    *,
+    purpose: Literal["cloud_stt", "cloud_tts"],
+    input_units: int,
+    usage_ceiling_units: int,
+    provider_response: OpenAISpeechActivationProviderResponse,
+) -> tuple[int, Literal["request_bound_exact", "provider_reported_exact"]]:
+    if purpose == _TTS_PURPOSE:
+        if provider_response.reported_usage_units is not None or usage_ceiling_units != input_units:
+            raise PermissionError(_ERROR)
+        return input_units, "request_bound_exact"
+    reported = provider_response.reported_usage_units
+    if reported is None or reported > usage_ceiling_units:
+        raise PermissionError(_ERROR)
+    return reported, "provider_reported_exact"
+
+
+def _governance_authority_record(
+    *,
+    policy: OpenAISpeechActivationPolicySnapshot,
+    purpose: Literal["cloud_stt", "cloud_tts"],
+    model: Literal["gpt-transcribe", "tts-1"],
+    route_authorization_id: UUID,
+    budget_reservation_id: UUID,
+    attempt_id: UUID,
+    provider_call_id: UUID,
+    request_capture: bytes,
+    input_bytes: int,
+    input_units: int,
+    usage_ceiling_units: int,
+    issued_at: datetime,
+    expires_at: datetime,
+    state: Literal["authorized", "used"],
+) -> dict[str, object]:
+    return {
+        "schema_version": "tuntun.openai-speech-activation-authority.v1",
+        "attempt_id": str(attempt_id),
+        "budget_reservation_id": str(budget_reservation_id),
+        "endpoint": policy.endpoint,
+        "expires_at": expires_at,
+        "hard_limit_settings_commitment_sha256": policy.hard_limit_settings_commitment_sha256,
+        "hard_limit_threshold_micros_usd": policy.hard_limit_threshold_micros_usd,
+        "input_bytes": input_bytes,
+        "input_units": input_units,
+        "issued_at": issued_at,
+        "model": model,
+        "policy_commitment_sha256": policy.commitment_sha256(),
+        "project_id_commitment_sha256": policy.project_id_commitment_sha256,
+        "provider": policy.provider,
+        "provider_call_id": str(provider_call_id),
+        "provider_review_canonical_sha256": policy.provider_review_canonical_sha256,
+        "purpose": purpose,
+        "request_capture_sha256_b64": _sha256_b64(request_capture),
+        "route_authorization_id": str(route_authorization_id),
+        "state": state,
+        "usage_ceiling_units": usage_ceiling_units,
+    }
+
+
+def _governance_receipt_record(
+    receipt: OpenAISpeechActivationGovernanceReceipt,
+) -> dict[str, object]:
+    return {
+        "schema_version": "tuntun.openai-speech-activation-usage-receipt.v1",
+        "accounting_basis": receipt.accounting_basis,
+        "attempt_id": str(receipt.attempt_id),
+        "billable_units": receipt.billable_units,
+        "budget_reservation_id": str(receipt.budget_reservation_id),
+        "expires_at": receipt.expires_at,
+        "finished_at": receipt.finished_at,
+        "input_bytes": receipt.input_bytes,
+        "input_units": receipt.input_units,
+        "issued_at": receipt.issued_at,
+        "model": receipt.model,
+        "policy_commitment_sha256": receipt.policy_commitment_sha256,
+        "provider": receipt.provider,
+        "provider_call_id": str(receipt.provider_call_id),
+        "provider_request_id": receipt.provider_request_id,
+        "provider_usage_receipt_id": str(receipt.provider_usage_receipt_id),
+        "purpose": receipt.purpose,
+        "request_capture_sha256_b64": receipt.request_capture_sha256_b64,
+        "response_capture_sha256_b64": receipt.response_capture_sha256_b64,
+        "route_authorization_id": str(receipt.route_authorization_id),
+    }
+
+
+def _authority_key(provider_call_id: UUID) -> str:
+    return f"provider.openai.speech_activation.authority.{provider_call_id}"
+
+
+def _usage_key(provider_usage_receipt_id: UUID) -> str:
+    return f"provider.openai.speech_activation.usage.{provider_usage_receipt_id}"
+
+
 def _snapshot_uuid(label: str, policy: OpenAISpeechActivationPolicySnapshot) -> UUID:
     if type(label) is not str or not label:
         raise PermissionError(_ERROR)
@@ -428,10 +1124,8 @@ def _snapshot_uuid(label: str, policy: OpenAISpeechActivationPolicySnapshot) -> 
         {
             "endpoint": policy.endpoint,
             "label": label,
-            "project_id_commitment_sha256": policy.project_id_commitment_sha256,
+            "policy_commitment_sha256": policy.commitment_sha256(),
             "provider": policy.provider,
-            "region": policy.region,
-            "review_version": policy.review_version,
             "stt_model": policy.stt_model,
             "tts_model": policy.tts_model,
         }
@@ -448,10 +1142,16 @@ def _utc_storage(value: datetime) -> str:
 
 
 __all__ = [
+    "OpenAISpeechActivationCommissioningGateway",
+    "OpenAISpeechActivationGovernanceReceipt",
+    "OpenAISpeechActivationProviderResponse",
     "OpenAIProviderProbeCapture",
     "OpenAISpeechActivationApproval",
     "OpenAISpeechActivationCommissioner",
     "OpenAISpeechActivationCommissioningResult",
     "OpenAISpeechActivationPolicySnapshot",
     "SqlOpenAISpeechActivationPolicyGuard",
+    "SqlOpenAISpeechActivationCommissioningGateway",
+    "require_openai_activation_stt_response",
+    "require_openai_activation_tts_pcm",
 ]

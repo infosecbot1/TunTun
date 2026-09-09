@@ -9,10 +9,15 @@ from typing import Any
 from tuntun_contracts.base import canonical_mapping_bytes
 from tuntun_core.services.providers.openai_speech_activation_commissioning import (
     OpenAIProviderProbeCapture,
+    OpenAISpeechActivationCommissioningGateway,
+    OpenAISpeechActivationPolicySnapshot,
+    OpenAISpeechActivationProviderResponse,
+    require_openai_activation_stt_response,
+    require_openai_activation_tts_pcm,
 )
 from tuntun_core.services.providers.tts_wire import build_openai_tts_wire_request
 
-from .transcribe import _build_pcm16_mono_wav, _parse_transcription_json
+from .transcribe import _build_pcm16_mono_wav
 
 _STT_TIMEOUT_SECONDS = 30.0
 _TTS_TIMEOUT_SECONDS = 30.0
@@ -24,14 +29,27 @@ _TTS_PROBE_TEXT = "Tuntun activation probe."
 
 
 class OpenAIProductionSpeechActivationClient:
-    def __init__(self, client: Any) -> None:
+    def __init__(
+        self,
+        client: Any,
+        *,
+        gateway: OpenAISpeechActivationCommissioningGateway,
+    ) -> None:
+        if not callable(getattr(gateway, "run_probe", None)):
+            raise TypeError("openai activation commissioning gateway required")
         self._client = client
+        self._gateway = gateway
         self._last_tts_pcm: bytes | None = None
 
-    async def collect_stt_activation_evidence(self) -> OpenAIProviderProbeCapture:
+    async def collect_stt_activation_evidence(
+        self,
+        policy: OpenAISpeechActivationPolicySnapshot,
+    ) -> OpenAIProviderProbeCapture:
         tts_pcm = _required_tts_pcm(self._last_tts_pcm)
         pcm16 = _downsample_pcm24k_to_pcm16k(tts_pcm)
         wav_bytes = _build_pcm16_mono_wav(pcm16)
+        source_tts_pcm_duration_millis = _pcm_duration_millis(tts_pcm, sample_rate_hz=24_000)
+        audio_duration_millis = _pcm_duration_millis(pcm16, sample_rate_hz=16_000)
         request_capture = canonical_mapping_bytes(
             {
                 "file_content_type": "audio/wav",
@@ -41,47 +59,83 @@ class OpenAIProductionSpeechActivationClient:
                 "model": "gpt-transcribe",
                 "response_format": "json",
                 "source": "commissioned-openai-tts-pcm-v1",
+                "source_tts_pcm_duration_millis": source_tts_pcm_duration_millis,
                 "source_tts_pcm_sha256_b64": _sha256_b64(tts_pcm),
             }
         )
-        async with self._client.audio.transcriptions.with_streaming_response.create(
-            model="gpt-transcribe",
-            file=("turn.wav", BytesIO(wav_bytes), "audio/wav"),
-            languages=["en", "hi"],
-            response_format="json",
-            timeout=_STT_TIMEOUT_SECONDS,
-        ) as response:
-            body = await _read_bounded_response(response, _MAX_STT_RESPONSE_BYTES)
-            _parse_transcription_json(body)
-            return OpenAIProviderProbeCapture(
-                provider_request_id=_provider_request_id(response),
-                request_body=request_capture,
-                response_body=body,
-            )
 
-    async def collect_tts_activation_evidence(self) -> OpenAIProviderProbeCapture:
+        async def invoke() -> OpenAISpeechActivationProviderResponse:
+            async with self._client.audio.transcriptions.with_streaming_response.create(
+                model="gpt-transcribe",
+                file=("turn.wav", BytesIO(wav_bytes), "audio/wav"),
+                languages=["en", "hi"],
+                response_format="json",
+                timeout=_STT_TIMEOUT_SECONDS,
+            ) as response:
+                body = await _read_bounded_response(response, _MAX_STT_RESPONSE_BYTES)
+                usage_millis = require_openai_activation_stt_response(
+                    body,
+                    expected_usage_millis=audio_duration_millis,
+                )
+                return OpenAISpeechActivationProviderResponse(
+                    provider_request_id=_provider_request_id(response),
+                    response_body=body,
+                    reported_usage_units=usage_millis,
+                )
+
+        return await self._gateway.run_probe(
+            policy=policy,
+            purpose="cloud_stt",
+            model="gpt-transcribe",
+            request_capture=request_capture,
+            input_bytes=len(wav_bytes),
+            input_units=audio_duration_millis,
+            usage_ceiling_units=audio_duration_millis + 1000,
+            invoke=invoke,
+        )
+
+    async def collect_tts_activation_evidence(
+        self,
+        policy: OpenAISpeechActivationPolicySnapshot,
+    ) -> OpenAIProviderProbeCapture:
         wire_request, request_capture = build_openai_tts_wire_request(
             text=_TTS_PROBE_TEXT,
             model="tts-1",
         )
-        async with self._client.audio.speech.with_streaming_response.create(
-            model=wire_request["model"],
-            voice=wire_request["voice"],
-            input=wire_request["input"],
-            response_format=wire_request["response_format"],
-            timeout=_TTS_TIMEOUT_SECONDS,
-        ) as response:
-            body = await _read_bounded_response(
-                response,
-                _MAX_TTS_RESPONSE_BYTES,
-                chunk_size=_CHUNK_SIZE,
-            )
-            self._last_tts_pcm = body
-            return OpenAIProviderProbeCapture(
-                provider_request_id=_provider_request_id(response),
-                request_body=request_capture,
-                response_body=body,
-            )
+
+        async def invoke() -> OpenAISpeechActivationProviderResponse:
+            async with self._client.audio.speech.with_streaming_response.create(
+                model=wire_request["model"],
+                voice=wire_request["voice"],
+                input=wire_request["input"],
+                response_format=wire_request["response_format"],
+                timeout=_TTS_TIMEOUT_SECONDS,
+            ) as response:
+                body = require_openai_activation_tts_pcm(
+                    await _read_bounded_response(
+                        response,
+                        _MAX_TTS_RESPONSE_BYTES,
+                        chunk_size=_CHUNK_SIZE,
+                    )
+                )
+                return OpenAISpeechActivationProviderResponse(
+                    provider_request_id=_provider_request_id(response),
+                    response_body=body,
+                    reported_usage_units=None,
+                )
+
+        capture = await self._gateway.run_probe(
+            policy=policy,
+            purpose="cloud_tts",
+            model="tts-1",
+            request_capture=request_capture,
+            input_bytes=len(request_capture),
+            input_units=len(_TTS_PROBE_TEXT),
+            usage_ceiling_units=len(_TTS_PROBE_TEXT),
+            invoke=invoke,
+        )
+        self._last_tts_pcm = capture.response_body
+        return capture
 
     async def aclose(self) -> None:
         close = getattr(self._client, "close", None)
@@ -149,13 +203,22 @@ def _provider_request_id(response: Any) -> str:
 
 
 def _required_tts_pcm(value: bytes | None) -> bytes:
-    if (
-        type(value) is not bytes
-        or not 6 <= len(value) <= _MAX_TTS_PCM_FOR_STT_BYTES
-        or len(value) % 2 != 0
-    ):
+    if type(value) is not bytes:
         raise ValueError("openai activation tts pcm source invalid")
-    return value
+    source = require_openai_activation_tts_pcm(value)
+    if len(source) > _MAX_TTS_PCM_FOR_STT_BYTES:
+        raise ValueError("openai activation tts pcm source invalid")
+    return source
+
+
+def _pcm_duration_millis(value: bytes, *, sample_rate_hz: int) -> int:
+    if type(sample_rate_hz) is not int or sample_rate_hz <= 0:
+        raise ValueError("openai activation pcm duration invalid")
+    samples = len(value) // 2
+    duration = max(1, samples * 1000 // sample_rate_hz)
+    if duration > 90_000:
+        raise ValueError("openai activation pcm duration invalid")
+    return duration
 
 
 def _downsample_pcm24k_to_pcm16k(value: bytes) -> bytes:

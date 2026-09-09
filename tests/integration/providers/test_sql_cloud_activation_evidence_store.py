@@ -10,6 +10,7 @@ from typing import Any, Protocol, cast
 from uuid import uuid4
 
 import pytest
+import tuntun_core.services.providers.openai_speech_activation_commissioning as speech_commissioning
 from sqlalchemy import event
 from sqlalchemy.engine import Engine
 from tuntun_contracts.base import Commitment, Sensitivity, canonical_mapping_bytes
@@ -850,3 +851,77 @@ async def test_sql_cloud_activation_store_pair_failure_rolls_back_both_keys(
         1,
         utc_storage(NOW),
     )
+
+
+@pytest.mark.asyncio
+async def test_sql_openai_speech_activation_gateway_persists_typed_governance_receipt(
+    migrated_sqlcipher_engine: EngineFixture,
+) -> None:
+    gateway_type = speech_commissioning.SqlOpenAISpeechActivationCommissioningGateway
+    response_type = speech_commissioning.OpenAISpeechActivationProviderResponse
+    policy = speech_commissioning.OpenAISpeechActivationPolicySnapshot(
+        provider="openai",
+        endpoint="https://api.openai.com/v1",
+        region="global",
+        review_version=7,
+        project_id_commitment_sha256="a" * 64,
+        provider_review_canonical_sha256="b" * 64,
+        provider_review_source_sha256="c" * 64,
+        provider_review_expires_at=NOW + timedelta(days=1),
+        hard_limit_settings_commitment_sha256="d" * 64,
+        hard_limit_dashboard_evidence_sha256="e" * 64,
+        hard_limit_threshold_micros_usd=100_000_000,
+        hard_limit_currency="USD",
+        hard_limit_interval="provider_month",
+        hard_limit_enforcement_status="enforcing",
+        runtime_credential_kind="project_service_account",
+        runtime_admin_key_present=False,
+        stt_model="gpt-transcribe",
+        tts_model="tts-1",
+    )
+    gateway = gateway_type(
+        AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine),
+        policy_guard=_AlwaysCurrentPolicyGuard(policy),
+        clock=FixedClock(),
+    )
+
+    async def invoke() -> object:
+        return response_type(
+            provider_request_id="req_tts_governed",
+            response_body=b"\x01\x00" * 12,
+            reported_usage_units=None,
+        )
+
+    capture = await gateway.run_probe(
+        policy=policy,
+        purpose="cloud_tts",
+        model="tts-1",
+        request_capture=b"governed request",
+        input_bytes=len(b"governed request"),
+        input_units=23,
+        usage_ceiling_units=23,
+        invoke=invoke,
+    )
+
+    assert capture.governance_receipt.provider_usage_receipt_id.int != 0
+    assert capture.governance_receipt.budget_reservation_id.int != 0
+    async with AsyncUnitOfWorkFactory(migrated_sqlcipher_engine.engine)() as uow:
+        rows = await uow.run_sync(
+            lambda tx: [
+                row[0]
+                for row in tx.exec_driver_sql(
+                    "SELECT value_json FROM runtime_settings "
+                    "WHERE key LIKE 'provider.openai.speech_activation.%'"
+                ).fetchall()
+            ]
+        )
+        await uow.rollback()
+    assert len(rows) == 2
+
+
+class _AlwaysCurrentPolicyGuard:
+    def __init__(self, policy: object) -> None:
+        self._policy = policy
+
+    async def require_current(self) -> object:
+        return self._policy

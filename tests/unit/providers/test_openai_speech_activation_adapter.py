@@ -2,11 +2,19 @@ from __future__ import annotations
 
 import base64
 import hashlib
+from datetime import UTC, datetime
 from typing import Any
+from uuid import UUID
 
 import pytest
 from tuntun_core.adapters.openai.activation_commissioning import (
     OpenAIProductionSpeechActivationClient,
+)
+from tuntun_core.services.providers.openai_speech_activation_commissioning import (
+    OpenAIProviderProbeCapture,
+    OpenAISpeechActivationGovernanceReceipt,
+    OpenAISpeechActivationPolicySnapshot,
+    OpenAISpeechActivationProviderResponse,
 )
 
 
@@ -76,6 +84,103 @@ class _OpenAIClient:
         self.close_calls += 1
 
 
+class _DenyingGateway:
+    async def run_probe(self, **_kwargs: object) -> object:
+        raise PermissionError("governance denied before network")
+
+
+class _RecordingGateway:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, object]] = []
+
+    async def run_probe(self, **kwargs: object) -> OpenAIProviderProbeCapture:
+        self.calls.append(dict(kwargs))
+        invoke = kwargs["invoke"]
+        if not callable(invoke):
+            raise TypeError("invoke required")
+        response = await invoke()
+        if type(response) is not OpenAISpeechActivationProviderResponse:
+            raise TypeError("provider response required")
+        policy = kwargs["policy"]
+        if type(policy) is not OpenAISpeechActivationPolicySnapshot:
+            raise TypeError("policy required")
+        request_capture = kwargs["request_capture"]
+        if type(request_capture) is not bytes:
+            raise TypeError("request capture required")
+        purpose = kwargs["purpose"]
+        is_tts = purpose == "cloud_tts"
+        input_units = kwargs["input_units"]
+        if type(input_units) is not int:
+            raise TypeError("input units required")
+        billable_units = input_units if is_tts else response.reported_usage_units
+        if type(billable_units) is not int:
+            raise TypeError("billable units required")
+        receipt = OpenAISpeechActivationGovernanceReceipt(
+            purpose="cloud_tts" if is_tts else "cloud_stt",
+            provider="openai",
+            model="tts-1" if is_tts else "gpt-transcribe",
+            route_authorization_id=UUID(int=101 if is_tts else 201),
+            budget_reservation_id=UUID(int=102 if is_tts else 202),
+            attempt_id=UUID(int=103 if is_tts else 203),
+            provider_call_id=UUID(int=104 if is_tts else 204),
+            provider_usage_receipt_id=UUID(int=105 if is_tts else 205),
+            policy_commitment_sha256=policy.commitment_sha256(),
+            request_capture_sha256_b64=_sha256_b64(request_capture),
+            response_capture_sha256_b64=_sha256_b64(response.response_body),
+            provider_request_id=response.provider_request_id,
+            accounting_basis="request_bound_exact" if is_tts else "provider_reported_exact",
+            input_bytes=len(request_capture),
+            input_units=input_units,
+            billable_units=billable_units,
+            issued_at=datetime(2026, 9, 9, 9, tzinfo=UTC),
+            finished_at=datetime(2026, 9, 9, 9, tzinfo=UTC),
+            expires_at=datetime(2026, 9, 9, 9, 5, tzinfo=UTC),
+        )
+        return OpenAIProviderProbeCapture(
+            provider_request_id=response.provider_request_id,
+            request_body=request_capture,
+            response_body=response.response_body,
+            governance_receipt=receipt,
+        )
+
+
+def _snapshot() -> OpenAISpeechActivationPolicySnapshot:
+    return OpenAISpeechActivationPolicySnapshot(
+        provider="openai",
+        endpoint="https://api.openai.com/v1",
+        region="global",
+        review_version=7,
+        project_id_commitment_sha256="a" * 64,
+        provider_review_canonical_sha256="b" * 64,
+        provider_review_source_sha256="c" * 64,
+        provider_review_expires_at=datetime(2026, 9, 10, 9, tzinfo=UTC),
+        hard_limit_settings_commitment_sha256="d" * 64,
+        hard_limit_dashboard_evidence_sha256="e" * 64,
+        hard_limit_threshold_micros_usd=100_000_000,
+        hard_limit_currency="USD",
+        hard_limit_interval="provider_month",
+        hard_limit_enforcement_status="enforcing",
+        runtime_credential_kind="project_service_account",
+        runtime_admin_key_present=False,
+        stt_model="gpt-transcribe",
+        tts_model="tts-1",
+    )
+
+
+@pytest.mark.asyncio
+async def test_openai_activation_adapter_routes_tts_through_governance_before_sdk_call() -> None:
+    client = _OpenAIClient(
+        tts_body=b"\x01\x00" * 12,
+        stt_body=b'{"text":"ok","usage":{"seconds":1,"type":"duration"}}',
+    )
+    adapter = OpenAIProductionSpeechActivationClient(client, gateway=_DenyingGateway())
+
+    with pytest.raises(PermissionError, match="governance denied before network"):
+        await adapter.collect_tts_activation_evidence(_snapshot())
+
+    assert client.speech_endpoint.calls == []
+
+
 @pytest.mark.asyncio
 async def test_openai_activation_adapter_uses_tts_pcm_as_stt_wav_source() -> None:
     tts_pcm = b"".join(
@@ -88,10 +193,11 @@ async def test_openai_activation_adapter_uses_tts_pcm_as_stt_wav_source() -> Non
     )
     raw_private_pcm_marker = b"\xd4\xfe\xd5\xfe\xd6\xfe"
     client = _OpenAIClient(tts_body=tts_pcm + raw_private_pcm_marker, stt_body=stt_json)
-    adapter = OpenAIProductionSpeechActivationClient(client)
+    gateway = _RecordingGateway()
+    adapter = OpenAIProductionSpeechActivationClient(client, gateway=gateway)
 
-    tts_capture = await adapter.collect_tts_activation_evidence()
-    stt_capture = await adapter.collect_stt_activation_evidence()
+    tts_capture = await adapter.collect_tts_activation_evidence(_snapshot())
+    stt_capture = await adapter.collect_stt_activation_evidence(_snapshot())
     await adapter.aclose()
 
     assert client.close_calls == 1
@@ -99,6 +205,7 @@ async def test_openai_activation_adapter_uses_tts_pcm_as_stt_wav_source() -> Non
     assert stt_capture.provider_request_id == "req_stt_activation"
     assert len(client.speech_endpoint.calls) == 1
     assert len(client.transcriptions_endpoint.calls) == 1
+    assert [call["purpose"] for call in gateway.calls] == ["cloud_tts", "cloud_stt"]
     stt_call = client.transcriptions_endpoint.calls[0]
     assert stt_call["model"] == "gpt-transcribe"
     assert stt_call["languages"] == ["en", "hi"]
@@ -119,10 +226,10 @@ async def test_openai_activation_adapter_requires_tts_before_stt() -> None:
         tts_body=b"\x00\x00" * 12,
         stt_body=b'{"text":"ok","usage":{"seconds":1,"type":"duration"}}',
     )
-    adapter = OpenAIProductionSpeechActivationClient(client)
+    adapter = OpenAIProductionSpeechActivationClient(client, gateway=_RecordingGateway())
 
     with pytest.raises(ValueError, match="openai activation tts pcm source invalid"):
-        await adapter.collect_stt_activation_evidence()
+        await adapter.collect_stt_activation_evidence(_snapshot())
 
     assert client.transcriptions_endpoint.calls == []
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from uuid import UUID
@@ -12,6 +13,7 @@ from tuntun_core.services.providers.openai_speech_activation_commissioning impor
     OpenAIProviderProbeCapture,
     OpenAISpeechActivationApproval,
     OpenAISpeechActivationCommissioner,
+    OpenAISpeechActivationGovernanceReceipt,
     OpenAISpeechActivationPolicySnapshot,
 )
 from tuntun_core.services.providers.tts_activation import (
@@ -24,6 +26,8 @@ ROOT = bytes(range(32))
 KEY_ID = "cloud-activation-hmac-v1"
 PRIVATE_AUDIO = b"private child speech pcm"
 PRIVATE_TEXT = "private child says hello"
+STT_BODY = b'{"text":"Tuntun activation probe.","usage":{"seconds":1,"type":"duration"}}'
+TTS_PCM = bytes(range(1, 97)) * 200
 
 
 class FixedClock:
@@ -54,21 +58,34 @@ class Client:
         stt: OpenAIProviderProbeCapture | BaseException | None = None,
         tts: OpenAIProviderProbeCapture | BaseException | None = None,
     ) -> None:
-        self.stt = stt or _capture("req_stt_live_probe", PRIVATE_AUDIO, b'{"text":"ok"}')
-        self.tts = tts or _capture("req_tts_live_probe", PRIVATE_TEXT.encode(), b"\x01\x00")
+        self.stt = stt or _capture("req_stt_live_probe", PRIVATE_AUDIO, STT_BODY)
+        self.tts = tts or _capture(
+            "req_tts_live_probe",
+            PRIVATE_TEXT.encode(),
+            TTS_PCM,
+            purpose="cloud_tts",
+        )
         self.stt_calls = 0
         self.tts_calls = 0
         self.calls: list[str] = []
         self.close_calls = 0
 
-    async def collect_stt_activation_evidence(self) -> OpenAIProviderProbeCapture:
+    async def collect_stt_activation_evidence(
+        self,
+        policy: OpenAISpeechActivationPolicySnapshot,
+    ) -> OpenAIProviderProbeCapture:
+        del policy
         self.stt_calls += 1
         self.calls.append("stt")
         if isinstance(self.stt, BaseException):
             raise self.stt
         return self.stt
 
-    async def collect_tts_activation_evidence(self) -> OpenAIProviderProbeCapture:
+    async def collect_tts_activation_evidence(
+        self,
+        policy: OpenAISpeechActivationPolicySnapshot,
+    ) -> OpenAIProviderProbeCapture:
+        del policy
         self.tts_calls += 1
         self.calls.append("tts")
         if isinstance(self.tts, BaseException):
@@ -90,6 +107,13 @@ class Store:
         self.pairs.append((stt_evidence, tts_evidence))
 
 
+@dataclass(frozen=True, slots=True)
+class MissingGovernanceCapture:
+    provider_request_id: str
+    request_body: bytes
+    response_body: bytes
+
+
 def _snapshot(**overrides: object) -> OpenAISpeechActivationPolicySnapshot:
     values: dict[str, object] = {
         "provider": "openai",
@@ -97,6 +121,17 @@ def _snapshot(**overrides: object) -> OpenAISpeechActivationPolicySnapshot:
         "region": "global",
         "review_version": 7,
         "project_id_commitment_sha256": "a" * 64,
+        "provider_review_canonical_sha256": "b" * 64,
+        "provider_review_source_sha256": "c" * 64,
+        "provider_review_expires_at": NOW + timedelta(days=1),
+        "hard_limit_settings_commitment_sha256": "d" * 64,
+        "hard_limit_dashboard_evidence_sha256": "e" * 64,
+        "hard_limit_threshold_micros_usd": 100_000_000,
+        "hard_limit_currency": "USD",
+        "hard_limit_interval": "provider_month",
+        "hard_limit_enforcement_status": "enforcing",
+        "runtime_credential_kind": "project_service_account",
+        "runtime_admin_key_present": False,
         "stt_model": "gpt-transcribe",
         "tts_model": "tts-1",
     }
@@ -119,11 +154,51 @@ def _capture(
     provider_request_id: str,
     request_body: bytes,
     response_body: bytes,
+    *,
+    purpose: str = "cloud_stt",
 ) -> OpenAIProviderProbeCapture:
     return OpenAIProviderProbeCapture(
         provider_request_id=provider_request_id,
         request_body=request_body,
         response_body=response_body,
+        governance_receipt=_governance_receipt(
+            provider_request_id=provider_request_id,
+            request_body=request_body,
+            response_body=response_body,
+            purpose=purpose,
+        ),
+    )
+
+
+def _governance_receipt(
+    *,
+    provider_request_id: str,
+    request_body: bytes,
+    response_body: bytes,
+    purpose: str,
+) -> OpenAISpeechActivationGovernanceReceipt:
+    is_tts = purpose == "cloud_tts"
+    input_units = len(PRIVATE_TEXT) if is_tts else 1000
+    return OpenAISpeechActivationGovernanceReceipt(
+        purpose=cast(Any, purpose),
+        provider="openai",
+        model="tts-1" if is_tts else "gpt-transcribe",
+        route_authorization_id=UUID(int=101 if is_tts else 201),
+        budget_reservation_id=UUID(int=102 if is_tts else 202),
+        attempt_id=UUID(int=103 if is_tts else 203),
+        provider_call_id=UUID(int=104 if is_tts else 204),
+        provider_usage_receipt_id=UUID(int=105 if is_tts else 205),
+        policy_commitment_sha256=_snapshot().commitment_sha256(),
+        request_capture_sha256_b64=_sha(request_body),
+        response_capture_sha256_b64=_sha(response_body),
+        provider_request_id=provider_request_id,
+        accounting_basis="request_bound_exact" if is_tts else "provider_reported_exact",
+        input_bytes=len(request_body),
+        input_units=input_units,
+        billable_units=input_units,
+        issued_at=NOW,
+        finished_at=NOW,
+        expires_at=NOW + timedelta(minutes=5),
     )
 
 
@@ -133,7 +208,7 @@ def _commissioner(
     client: Client | None = None,
     store: Store | None = None,
 ) -> tuple[OpenAISpeechActivationCommissioner, Guard, Client, Store]:
-    selected_guard = guard or Guard(_snapshot(), _snapshot())
+    selected_guard = guard or Guard(_snapshot(), _snapshot(), _snapshot())
     selected_client = client or Client()
     selected_store = store or Store()
     commissioner = OpenAISpeechActivationCommissioner(
@@ -209,8 +284,21 @@ async def test_commissioning_requires_current_review_and_identity_before_client_
 
 
 @pytest.mark.asyncio
+async def test_commissioning_revalidates_current_policy_before_each_billable_call() -> None:
+    guard = Guard(_snapshot(), PermissionError("revoked before stt"))
+    commissioner, _guard, client, store = _commissioner(guard=guard)
+
+    with pytest.raises(PermissionError, match="openai_speech_activation_commissioning_unavailable"):
+        await commissioner.commission(_approval())
+
+    assert client.calls == ["tts"]
+    assert client.stt_calls == 0
+    assert store.pairs == []
+
+
+@pytest.mark.asyncio
 async def test_commissioning_rejects_policy_drift_after_provider_calls() -> None:
-    guard = Guard(_snapshot(), _snapshot(review_version=8))
+    guard = Guard(_snapshot(), _snapshot(), _snapshot(review_version=8))
     commissioner, _guard, client, store = _commissioner(guard=guard)
 
     with pytest.raises(PermissionError, match="openai_speech_activation_commissioning_unavailable"):
@@ -219,6 +307,51 @@ async def test_commissioning_rejects_policy_drift_after_provider_calls() -> None
     assert client.stt_calls == 1
     assert client.tts_calls == 1
     assert client.close_calls == 1
+    assert store.pairs == []
+
+
+@pytest.mark.asyncio
+async def test_commissioning_requires_governance_receipts_before_signing() -> None:
+    client = Client(
+        tts=cast(
+            Any,
+            MissingGovernanceCapture("req_tts_live_probe", PRIVATE_TEXT.encode(), TTS_PCM),
+        ),
+        stt=cast(Any, MissingGovernanceCapture("req_stt_live_probe", PRIVATE_AUDIO, STT_BODY)),
+    )
+    commissioner, _guard, _client, store = _commissioner(client=client)
+
+    with pytest.raises(PermissionError, match="openai_speech_activation_commissioning_unavailable"):
+        await commissioner.commission(_approval())
+
+    assert store.pairs == []
+
+
+@pytest.mark.asyncio
+async def test_commissioning_rejects_invalid_tts_pcm_before_signing() -> None:
+    client = Client(tts=_capture("req_tts_live_probe", PRIVATE_TEXT.encode(), b"\x00"))
+    commissioner, _guard, _client, store = _commissioner(client=client)
+
+    with pytest.raises(PermissionError, match="openai_speech_activation_commissioning_unavailable"):
+        await commissioner.commission(_approval())
+
+    assert store.pairs == []
+
+
+@pytest.mark.asyncio
+async def test_commissioning_rejects_stt_transcript_or_usage_mismatch_before_signing() -> None:
+    client = Client(
+        stt=_capture(
+            "req_stt_live_probe",
+            PRIVATE_AUDIO,
+            b'{"text":"wrong phrase","usage":{"seconds":999,"type":"duration"}}',
+        )
+    )
+    commissioner, _guard, _client, store = _commissioner(client=client)
+
+    with pytest.raises(PermissionError, match="openai_speech_activation_commissioning_unavailable"):
+        await commissioner.commission(_approval())
+
     assert store.pairs == []
 
 
@@ -261,7 +394,7 @@ async def test_commissioning_signs_current_stt_and_tts_evidence_without_payload_
 
     result = await commissioner.commission(_approval())
 
-    assert guard.calls == 2
+    assert guard.calls == 3
     assert client.stt_calls == 1
     assert client.tts_calls == 1
     assert client.calls == ["tts", "stt"]
@@ -281,6 +414,18 @@ async def test_commissioning_signs_current_stt_and_tts_evidence_without_payload_
     assert tts.request_capture_sha256_b64 == _sha(PRIVATE_TEXT.encode())
     public = result.to_public_dict()
     assert public["status"] == "commissioned"
+    assert public["provider_review_canonical_sha256"] == "b" * 64
+    assert public["provider_review_source_sha256"] == "c" * 64
+    assert public["provider_review_expires_at"] == "2026-09-10T09:00:00.000000Z"
+    assert public["hard_limit_settings_commitment_sha256"] == "d" * 64
+    assert public["hard_limit_dashboard_evidence_sha256"] == "e" * 64
+    assert public["hard_limit_threshold_micros_usd"] == 100_000_000
+    assert public["hard_limit_currency"] == "USD"
+    assert public["hard_limit_interval"] == "provider_month"
+    assert public["hard_limit_enforcement_status"] == "enforcing"
+    assert public["runtime_credential_kind"] == "project_service_account"
+    assert public["runtime_admin_key_present"] is False
+    assert public["policy_commitment_sha256"] == result.policy.commitment_sha256()
     assert public["stt_provider_request_id"] == "req_stt_live_probe"
     assert public["tts_provider_request_id"] == "req_tts_live_probe"
     assert PRIVATE_TEXT not in repr(result)
