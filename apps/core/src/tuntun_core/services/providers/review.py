@@ -451,14 +451,19 @@ def _persist_provider_review(
 
 def _cleanup_provider_review_savepoint(transaction: UnitOfWorkProtocol) -> bool:
     cleanup_failed = False
-    for statement in (
-        f"ROLLBACK TO SAVEPOINT {_PROVIDER_REVIEW_SAVEPOINT}",
-        f"RELEASE SAVEPOINT {_PROVIDER_REVIEW_SAVEPOINT}",
-    ):
+    try:
+        transaction.exec_driver_sql(f"ROLLBACK TO SAVEPOINT {_PROVIDER_REVIEW_SAVEPOINT}")
+    except BaseException:
+        cleanup_failed = True
         try:
-            transaction.exec_driver_sql(statement)
+            transaction.rollback()
         except BaseException:
             cleanup_failed = True
+        return cleanup_failed
+    try:
+        transaction.exec_driver_sql(f"RELEASE SAVEPOINT {_PROVIDER_REVIEW_SAVEPOINT}")
+    except BaseException:
+        cleanup_failed = True
     return cleanup_failed
 
 

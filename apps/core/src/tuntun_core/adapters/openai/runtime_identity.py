@@ -620,6 +620,8 @@ def _renew_or_replay_openai_runtime_identity(
         _require_registration_matches_anchor(current_registration, current_anchor)
     current_receipt_raw = _read_identity_receipt_raw(path)
     receipt_is_candidate = hmac.compare_digest(current_receipt_raw, receipt_raw)
+    if registration_is_candidate and not receipt_is_candidate:
+        raise PermissionError("runtime_provider_identity_unavailable")
     current_receipt: _OpenAIRuntimeProviderIdentityReceiptV1 | None = None
     if not receipt_is_candidate:
         current_receipt = _parse_recoverable_receipt_raw(current_receipt_raw, now)

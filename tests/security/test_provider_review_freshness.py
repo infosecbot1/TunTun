@@ -213,6 +213,12 @@ class CancelAfterProviderReviewInsertTransaction:
             raise asyncio.CancelledError
         return result
 
+    def commit(self) -> None:
+        self.inner.commit()
+
+    def rollback(self) -> None:
+        self.inner.rollback()
+
 
 class CleanupFailingCancelAfterProviderReviewInsertTransaction(
     CancelAfterProviderReviewInsertTransaction
@@ -230,6 +236,32 @@ class CleanupFailingCancelAfterProviderReviewInsertTransaction(
             self.cleanup_failed = True
             raise RuntimeError("raw-project-id=private-cleanup-failure")
         return super().exec_driver_sql(statement, parameters)
+
+
+class RollbackFailingCancelAfterProviderReviewInsertTransaction(
+    CancelAfterProviderReviewInsertTransaction
+):
+    def __init__(self, inner: UnitOfWork) -> None:
+        super().__init__(inner)
+        self.rollback_failed = False
+        self.outer_rolled_back = False
+        self.release_attempted_after_rollback_failure = False
+
+    def exec_driver_sql(
+        self,
+        statement: str,
+        parameters: tuple[object, ...] | dict[str, object] = (),
+    ) -> CursorResult[object]:
+        if self.cancelled and statement.startswith("ROLLBACK TO SAVEPOINT"):
+            self.rollback_failed = True
+            raise RuntimeError("raw-project-id=private-rollback-failure")
+        if self.rollback_failed and statement.startswith("RELEASE SAVEPOINT"):
+            self.release_attempted_after_rollback_failure = True
+        return super().exec_driver_sql(statement, parameters)
+
+    def rollback(self) -> None:
+        self.outer_rolled_back = True
+        self.inner.rollback()
 
 
 def _recommit_hard_limit(value: dict[str, object]) -> None:
@@ -576,6 +608,48 @@ def test_provider_review_commissioning_cleanup_failure_preserves_cancellation(
     assert rows == 0
     assert notes == ["provider_review_commissioning_savepoint_cleanup_failed"]
     assert "private-cleanup-failure" not in repr(notes)
+
+
+def test_provider_review_commissioning_rollback_cleanup_failure_aborts_outer_uow(
+    route_database: RouteDatabase,
+) -> None:
+    runtime_identities = RuntimeIdentities(_commissioned_identity())
+    commit_failed = False
+
+    with UnitOfWork(route_database.engine) as uow:
+        transaction = RollbackFailingCancelAfterProviderReviewInsertTransaction(uow)
+        with pytest.raises(asyncio.CancelledError) as captured:
+            commission_openai_provider_review_for_owner_attended_ceremony(
+                cast(UnitOfWorkProtocol, transaction),
+                runtime_identities,
+                source_capture=b"source",
+                hard_limit_response=_raw_project_spend_limit(),
+                observed_project_id=_COMMISSIONED_PROJECT_ID,
+                expected_provider_version=1,
+                expires_at=NOW + timedelta(days=30),
+                allow_attended_commissioning=True,
+                now=NOW,
+            )
+        try:
+            uow.commit()
+        except RuntimeError:
+            commit_failed = True
+
+    with UnitOfWork(route_database.engine) as uow:
+        rows = uow.exec_driver_sql(
+            "SELECT COUNT(*) FROM runtime_settings WHERE key=?",
+            ("provider.review.openai",),
+        ).scalar_one()
+        uow.rollback()
+
+    notes = getattr(captured.value, "__notes__", ())
+    assert transaction.rollback_failed
+    assert transaction.outer_rolled_back
+    assert not transaction.release_attempted_after_rollback_failure
+    assert commit_failed
+    assert rows == 0
+    assert notes == ["provider_review_commissioning_savepoint_cleanup_failed"]
+    assert "private-rollback-failure" not in repr(notes)
 
 
 def test_provider_review_commissioning_fails_closed_on_expected_version_mismatch(
