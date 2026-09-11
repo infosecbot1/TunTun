@@ -6,6 +6,10 @@ from pathlib import Path
 
 import pytest
 from tuntun_contracts.base import canonical_bytes
+from tuntun_core.adapters.poc.phase1_hardware_harness import (
+    require_phase1_poc_hardware_gate,
+    write_owner_only_phase1_poc_evidence,
+)
 from tuntun_core.services.poc.phase1_evidence import (
     PHASE1_POC_FAULT_KINDS,
     Phase1PocEvidenceV1,
@@ -23,8 +27,6 @@ from tuntun_core.services.poc.phase1_hardware_harness import (
     Phase1PocTurnObservation,
     build_phase1_poc_evidence,
     canonical_phase1_poc_evidence,
-    require_phase1_poc_hardware_gate,
-    write_owner_only_phase1_poc_evidence,
 )
 
 SOURCE_COMMIT = "a" * 40

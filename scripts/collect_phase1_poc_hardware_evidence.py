@@ -5,18 +5,19 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import os
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
+from tuntun_core.adapters.poc.phase1_hardware_harness import (
+    build_phase1_poc_hardware_collector,
+    require_phase1_poc_hardware_gate,
+    write_owner_only_phase1_poc_evidence,
+)
 from tuntun_core.services.poc.phase1_hardware_harness import (
     Phase1PocEvidenceBindings,
     Phase1PocHardwareCollector,
     Phase1PocHardwareHarnessError,
-    build_phase1_poc_hardware_collector,
     canonical_phase1_poc_evidence,
-    require_phase1_poc_hardware_gate,
-    write_owner_only_phase1_poc_evidence,
 )
 
 CollectorFactory = Callable[[], Phase1PocHardwareCollector]
@@ -47,7 +48,7 @@ def main(
     args = parser.parse_args(argv)
 
     try:
-        require_phase1_poc_hardware_gate(os.environ if environ is None else environ)
+        require_phase1_poc_hardware_gate(environ)
         factory = (
             build_phase1_poc_hardware_collector if collector_factory is None else collector_factory
         )
