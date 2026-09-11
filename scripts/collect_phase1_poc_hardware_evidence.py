@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import os
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -19,6 +20,12 @@ from tuntun_core.services.poc.phase1_hardware_harness import (
 )
 
 CollectorFactory = Callable[[], Phase1PocHardwareCollector]
+_CONTROL_FLOW_EXCEPTIONS = (
+    asyncio.CancelledError,
+    KeyboardInterrupt,
+    SystemExit,
+    GeneratorExit,
+)
 
 
 def main(
@@ -42,9 +49,7 @@ def main(
     try:
         require_phase1_poc_hardware_gate(os.environ if environ is None else environ)
         factory = (
-            build_phase1_poc_hardware_collector
-            if collector_factory is None
-            else collector_factory
+            build_phase1_poc_hardware_collector if collector_factory is None else collector_factory
         )
         collector = factory()
         observations = collector.collect()
@@ -65,6 +70,10 @@ def main(
     except Phase1PocHardwareHarnessError as error:
         parser.exit(70, f"{error}\n")
     except (OSError, TypeError, ValueError):
+        parser.exit(70, "phase1-poc-hardware-evidence-rejected\n")
+    except BaseException as error:
+        if isinstance(error, _CONTROL_FLOW_EXCEPTIONS):
+            raise
         parser.exit(70, "phase1-poc-hardware-evidence-rejected\n")
     print("phase1-poc-hardware-evidence=written-untrusted")
     return 0

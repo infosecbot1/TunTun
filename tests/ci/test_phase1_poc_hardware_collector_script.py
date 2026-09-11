@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import os
 from pathlib import Path
 
@@ -29,13 +30,14 @@ RUNTIME_SHA256 = "e" * 64
 WAKE_MODEL_SHA256 = "1" * 64
 STOP_MODEL_SHA256 = "2" * 64
 VAD_MODEL_SHA256 = "3" * 64
+PRIVATE_SENTINEL = "private sentinel: guest said open the family vault"
 
 
 class _Collector:
     def collect(self) -> Phase1PocHardwareObservations:
-        languages: tuple[LanguageKey, ...] = ("english",) * 10 + ("hindi",) * 10 + (
-            "hinglish",
-        ) * 10
+        languages: tuple[LanguageKey, ...] = (
+            ("english",) * 10 + ("hindi",) * 10 + ("hinglish",) * 10
+        )
         return Phase1PocHardwareObservations(
             audio_shape=Phase1PocAudioShapeObservation(
                 sample_rate_hz=16_000,
@@ -129,6 +131,20 @@ class _Collector:
             },
             owner_decision="keep",
         )
+
+
+class _PrivateRuntimeErrorCollector:
+    def collect(self) -> Phase1PocHardwareObservations:
+        raise RuntimeError(PRIVATE_SENTINEL)
+
+
+class _PrivateBaseException(BaseException):
+    pass
+
+
+class _PrivateBaseExceptionCollector:
+    def collect(self) -> Phase1PocHardwareObservations:
+        raise _PrivateBaseException(PRIVATE_SENTINEL)
 
 
 def _arguments(output: Path) -> list[str]:
@@ -230,6 +246,68 @@ def test_script_writes_owner_only_evidence_from_injected_collector(
             require_accepted=True,
         )
     assert capsys.readouterr().out == "phase1-poc-hardware-evidence=written-untrusted\n"
+
+
+@pytest.mark.parametrize(
+    "collector_factory",
+    (_PrivateRuntimeErrorCollector, _PrivateBaseExceptionCollector),
+)
+def test_script_normalizes_collector_failures_without_private_text(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    collector_factory: collector_script.CollectorFactory,
+) -> None:
+    output = tmp_path / "phase1-poc.json"
+
+    with pytest.raises(SystemExit) as raised:
+        collector_script.main(
+            _arguments(output),
+            environ=_gate_env(),
+            collector_factory=collector_factory,
+        )
+
+    captured = capsys.readouterr()
+    assert raised.value.code == 70
+    assert output.exists() is False
+    assert captured.err == "phase1-poc-hardware-evidence-rejected\n"
+    assert PRIVATE_SENTINEL not in captured.err
+    assert PRIVATE_SENTINEL not in captured.out
+
+
+@pytest.mark.parametrize(
+    "exception",
+    (
+        asyncio.CancelledError(PRIVATE_SENTINEL),
+        KeyboardInterrupt(PRIVATE_SENTINEL),
+        SystemExit(31),
+        GeneratorExit(PRIVATE_SENTINEL),
+    ),
+)
+def test_script_reraises_collector_control_flow_exceptions(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    exception: BaseException,
+) -> None:
+    output = tmp_path / "phase1-poc.json"
+
+    class Collector:
+        def collect(self) -> Phase1PocHardwareObservations:
+            raise exception
+
+    with pytest.raises(type(exception)) as raised:
+        collector_script.main(
+            _arguments(output),
+            environ=_gate_env(),
+            collector_factory=Collector,
+        )
+
+    captured = capsys.readouterr()
+    assert output.exists() is False
+    assert captured.out == ""
+    assert captured.err == ""
+    if isinstance(exception, SystemExit):
+        assert isinstance(raised.value, SystemExit)
+        assert raised.value.code == 31
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFO support required")

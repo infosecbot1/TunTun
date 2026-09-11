@@ -55,9 +55,7 @@ def _observations(
     audio_shape: Phase1PocAudioShapeObservation | None = None,
     turn_count: int = 30,
 ) -> Phase1PocHardwareObservations:
-    languages: tuple[LanguageKey, ...] = ("english",) * 10 + ("hindi",) * 10 + (
-        "hinglish",
-    ) * 10
+    languages: tuple[LanguageKey, ...] = ("english",) * 10 + ("hindi",) * 10 + ("hinglish",) * 10
     return Phase1PocHardwareObservations(
         audio_shape=audio_shape
         or Phase1PocAudioShapeObservation(
