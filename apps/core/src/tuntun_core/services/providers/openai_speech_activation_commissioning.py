@@ -8,7 +8,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import Final, Literal, Protocol
+from types import TracebackType
+from typing import Final, Literal, Protocol, Self
 from uuid import UUID, uuid4
 
 from tuntun_contracts.base import (
@@ -17,7 +18,6 @@ from tuntun_contracts.base import (
     parse_bounded_json_value,
     validate_canonical_base64,
 )
-from tuntun_core.adapters.sqlcipher.async_unit_of_work import AsyncUnitOfWorkFactory
 from tuntun_core.services.providers.review import ProviderReviewStore, RuntimeProviderIdentityReader
 from tuntun_core.services.providers.tts_activation import (
     CloudRequestBoundSttEvidence,
@@ -27,7 +27,7 @@ from tuntun_core.services.providers.tts_activation import (
     encode_cloud_stt_activation_evidence,
     encode_cloud_tts_activation_evidence,
 )
-from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
+from tuntun_core.services.transactions.protocols import AsyncUnitOfWorkProtocol, UnitOfWorkProtocol
 
 _ERROR = "openai_speech_activation_commissioning_unavailable"
 _APPROVAL_ERROR = "openai_speech_activation_owner_approval_required"
@@ -53,6 +53,21 @@ _SETTLEMENT_FAILURE_NOTE = "openai speech activation governance settlement faile
 
 class Clock(Protocol):
     def now(self) -> datetime: ...
+
+
+class AsyncUnitOfWorkContext(AsyncUnitOfWorkProtocol, Protocol):
+    async def __aenter__(self) -> Self: ...
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> bool: ...
+
+
+class AsyncUnitOfWorkFactory(Protocol):
+    def __call__(self) -> AsyncUnitOfWorkContext: ...
 
 
 class OpenAISpeechActivationPolicyGuard(Protocol):
@@ -339,7 +354,7 @@ class SqlOpenAISpeechActivationPolicyGuard:
         runtime_identities: RuntimeProviderIdentityReader,
         clock: Clock,
     ) -> None:
-        if type(uow_factory) is not AsyncUnitOfWorkFactory:
+        if not callable(uow_factory):
             raise TypeError("openai speech activation uow factory required")
         if not callable(getattr(runtime_identities, "require_current", None)):
             raise TypeError("openai speech activation runtime identities required")
@@ -420,7 +435,7 @@ class SqlOpenAISpeechActivationCommissioningGateway:
         clock: Clock,
         receipt_id_factory: Callable[[], UUID] = uuid4,
     ) -> None:
-        if type(uow_factory) is not AsyncUnitOfWorkFactory:
+        if not callable(uow_factory):
             raise TypeError("openai speech activation uow factory required")
         if not callable(getattr(policy_guard, "require_current", None)):
             raise TypeError("openai speech activation policy guard required")

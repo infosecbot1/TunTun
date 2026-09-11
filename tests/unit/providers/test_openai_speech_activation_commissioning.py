@@ -6,7 +6,8 @@ import hashlib
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any, cast
+from types import TracebackType
+from typing import Any, Self, cast
 from uuid import UUID
 
 import pytest
@@ -16,6 +17,8 @@ from tuntun_core.services.providers.openai_speech_activation_commissioning impor
     OpenAISpeechActivationCommissioner,
     OpenAISpeechActivationGovernanceReceipt,
     OpenAISpeechActivationPolicySnapshot,
+    SqlOpenAISpeechActivationCommissioningGateway,
+    SqlOpenAISpeechActivationPolicyGuard,
     openai_speech_activation_snapshot_uuid,
 )
 from tuntun_core.services.providers.tts_activation import (
@@ -113,6 +116,41 @@ class Store:
         self.pairs.append((stt_evidence, tts_evidence))
 
 
+class StructuralAsyncUnitOfWork:
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> bool:
+        return False
+
+    async def run_sync(self, operation: Callable[[Any], Any]) -> Any:
+        raise AssertionError("not reached")
+
+    def signal_after_commit(self, name: str) -> None:
+        raise AssertionError("not reached")
+
+    async def commit(self) -> None:
+        raise AssertionError("not reached")
+
+    async def rollback(self) -> None:
+        raise AssertionError("not reached")
+
+
+class StructuralAsyncUnitOfWorkFactory:
+    def __call__(self) -> StructuralAsyncUnitOfWork:
+        return StructuralAsyncUnitOfWork()
+
+
+class RuntimeIdentities:
+    def require_current(self, provider: str) -> object:
+        raise AssertionError(f"not reached: {provider}")
+
+
 class PrimaryProviderError(RuntimeError):
     pass
 
@@ -190,6 +228,24 @@ def test_snapshot_uuid_is_label_and_policy_bound() -> None:
 def test_snapshot_uuid_rejects_unknown_labels(label: object) -> None:
     with pytest.raises(PermissionError, match="openai_speech_activation_commissioning_unavailable"):
         openai_speech_activation_snapshot_uuid(cast(Any, label), _snapshot())
+
+
+def test_sql_speech_activation_boundaries_accept_transaction_factory_protocol() -> None:
+    factory = StructuralAsyncUnitOfWorkFactory()
+    policy_guard = SqlOpenAISpeechActivationPolicyGuard(
+        factory,
+        RuntimeIdentities(),
+        FixedClock(),
+    )
+
+    gateway = SqlOpenAISpeechActivationCommissioningGateway(
+        factory,
+        policy_guard=policy_guard,
+        clock=FixedClock(),
+    )
+
+    assert policy_guard is not None
+    assert gateway is not None
 
 
 def _capture(
