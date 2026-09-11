@@ -23,14 +23,23 @@ when the caller supplies current gates.
 | Mode | Transport | Default state | Gated state | Input owner | Status |
 | --- | --- | --- | --- | --- | --- |
 | `fake` | `simulated` | available | available | Core terminal toggle | `task5_fake_simulated_only` |
-| `fake` | `ssh` | closed | available only with active Reachy A0.5 deployment plus hardware opt-in | Reachy-local PTT | `reachy_a05_deployment_active` |
+| `fake` | `ssh` | closed | available only with active Reachy A0.5 deployment plus hardware opt-in | active deployment `ptt_input_mode` | `reachy_a05_deployment_active` |
 | `live-cloud` | `simulated` | closed | available only with the live-cloud gate plus live-cloud opt-in and owner confirmation | Core terminal toggle with owner-supplied WAV | `live_cloud_gate_active` |
-| `live-cloud` | `ssh` | closed | available only with both active Reachy A0.5 deployment and live-cloud gate, plus both opt-ins and owner confirmation | Reachy-local PTT | `reachy_a05_deployment_and_live_cloud_gate_active` |
+| `live-cloud` | `ssh` | closed | available only with both active Reachy A0.5 deployment and live-cloud gate, plus both opt-ins and owner confirmation | active deployment `ptt_input_mode` | `reachy_a05_deployment_and_live_cloud_gate_active` |
 
-The live-cloud gate is a current resource/admission gate, not a generic cloud switch. It
-must pass before provider dependencies are composed, and the CLI still requires
-`TUNTUN_ALLOW_LIVE_CLOUD=1` plus an interactive owner confirmation. The SSH transport
-requires `TUNTUN_ALLOW_REACHY_HARDWARE=1` before building a physical runtime.
+SSH talk follows the active deployment's `ptt_input_mode`. `accepted` capability with
+local capture and stop input uses `reachy_local`. `conditional_mac_key` with
+`local_input_unavailable` uses `core_terminal_toggle`. In the conditional path, the
+Reachy-local input is unavailable and the Core terminal toggle owns PTT even though the
+transport is SSH.
+
+The live-cloud gate is a current resource/admission gate, not a generic cloud switch. The
+live-cloud gate may read installed Keychain/database state while evaluating current
+resources. The CLI still requires `TUNTUN_ALLOW_LIVE_CLOUD=1` plus an interactive owner
+confirmation before provider use. Provider composition, budget reservation, provider
+network, and turn audio/SSH effects occur only after mode gates, opt-ins, and interactive
+owner confirmation pass. The SSH transport requires `TUNTUN_ALLOW_REACHY_HARDWARE=1`
+before building a physical runtime.
 
 ## Always-Offline Checks
 
@@ -73,8 +82,11 @@ local installed packages, compile native/support dependencies, or access credent
 ```
 
 `--runtime-package-manifest` is an offline, operator-supplied JSON file sourced from the
-same reviewed target runtime inventory used to compute `--runtime-inventory-sha256`. It
-must contain exactly this shape and package order:
+same reviewed target runtime inventory used to compute `--runtime-inventory-sha256`. The
+current canonical closed runtime package list is `python`, `reachy-mini`, and
+`websockets`. If a separate bundle change expands the closed list, update this runbook and
+its contract test in the same integration. The manifest must contain exactly this shape
+and package order:
 
 ```json
 {
@@ -174,8 +186,10 @@ confirmation is accepted:
 TUNTUN_ALLOW_REACHY_HARDWARE=1 TUNTUN_ALLOW_LIVE_CLOUD=1 .venv/bin/tuntunctl talk --mode live-cloud --transport ssh
 ```
 
-The live-cloud paths may touch Keychain, budget reservation, provider network, and either
-Core audio/WAV or SSH only after the gates pass. They do not establish wake-word behavior
+The live-cloud gate may already have read installed Keychain/database state to prove the
+current local resource/admission boundary. Provider composition, budget reservation,
+provider network, and turn audio/SSH effects occur only after mode gates, opt-ins, and
+interactive owner confirmation pass. Live-cloud talk does not establish wake-word behavior
 or full Phase 1 acceptance.
 
 ## Terminal Toggle And Runtime Boundary
