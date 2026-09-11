@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import zipfile
 from collections.abc import Mapping, Sequence
 from io import BytesIO
@@ -76,6 +77,42 @@ def _wheel_bytes(
     path = Path(filename)
     assert path.suffix == ".whl"
     return output.getvalue()
+
+
+def _metadata_only_wheel_bytes(*, distribution: str, version: str) -> bytes:
+    output = BytesIO()
+    dist_info = f"{distribution}-{version}.dist-info"
+    with zipfile.ZipFile(output, "w") as archive:
+        archive.writestr(
+            f"{dist_info}/METADATA",
+            f"Metadata-Version: 2.5\nName: {distribution}\nVersion: {version}\n".encode(),
+        )
+        archive.writestr(
+            f"{dist_info}/WHEEL",
+            (
+                b"Wheel-Version: 1.0\n"
+                b"Generator: tuntun-test\n"
+                b"Root-Is-Purelib: true\n"
+                b"Tag: py3-none-any\n"
+            ),
+        )
+        archive.writestr(f"{distribution}/__init__.py", b"")
+        archive.writestr(f"{dist_info}/RECORD", b"")
+    return output.getvalue()
+
+
+def _write_offline_install_support_wheels(wheel_dir: Path) -> None:
+    for distribution, version in (
+        ("cryptography", "49.0.0"),
+        ("packaging", "26.0"),
+        ("pydantic", "2.11.0"),
+        ("rfc8785", "0.1.4"),
+        ("typer", "0.16.0"),
+        ("websockets", "15.0.1"),
+    ):
+        (wheel_dir / f"{distribution}-{version}-py3-none-any.whl").write_bytes(
+            _metadata_only_wheel_bytes(distribution=distribution, version=version)
+        )
 
 
 def _write_project_wheels(tmp_path: Path) -> tuple[Path, Path]:
@@ -241,12 +278,31 @@ def test_real_edge_package_wheel_satisfies_declared_wake_entrypoint_chain(
     uv = shutil.which("uv")
     if uv is None:
         pytest.fail("uv is required to prove the real edge wheel contents")
-    real_wheel_dir = tmp_path / "real-wheel"
+    real_wheel_dir = tmp_path / "real-wheels"
     synthetic_wheel_dir = tmp_path / "synthetic-wheels"
+    install_venv = tmp_path / "install-venv"
     real_wheel_dir.mkdir()
     synthetic_wheel_dir.mkdir()
     build_environment = os.environ.copy()
     build_environment["UV_OFFLINE"] = "1"
+    built_contracts = subprocess.run(
+        [
+            uv,
+            "build",
+            "--offline",
+            "--wheel",
+            "--package",
+            "tuntun-contracts",
+            "--out-dir",
+            str(real_wheel_dir),
+        ],
+        cwd=REPO_ROOT,
+        env=build_environment,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert built_contracts.returncode == 0, built_contracts.stderr
     built_edge = subprocess.run(
         [
             uv,
@@ -265,13 +321,15 @@ def test_real_edge_package_wheel_satisfies_declared_wake_entrypoint_chain(
         text=True,
     )
     assert built_edge.returncode == 0, built_edge.stderr
+    contracts_wheels = list(real_wheel_dir.glob("tuntun_contracts-*.whl"))
     edge_wheels = list(real_wheel_dir.glob("tuntun_edge-*.whl"))
+    assert len(contracts_wheels) == 1
     assert len(edge_wheels) == 1
-    contracts, _edge = _write_project_wheels(synthetic_wheel_dir)
+    _write_offline_install_support_wheels(real_wheel_dir)
     numpy, onnxruntime = _write_native_runtime_wheels(synthetic_wheel_dir)
 
     build_reachy_a05_bundle(
-        wheel_paths=(contracts, edge_wheels[0], numpy, onnxruntime),
+        wheel_paths=(contracts_wheels[0], edge_wheels[0], numpy, onnxruntime),
         runtime_python_executable=RUNTIME_PYTHON_EXECUTABLE,
         source_commit=SOURCE_COMMIT,
         capability_report_sha256=CAPABILITY_SHA256,
@@ -280,6 +338,49 @@ def test_real_edge_package_wheel_satisfies_declared_wake_entrypoint_chain(
         runtime_packages=RUNTIME_PACKAGES,
         dispatcher_sha256=DISPATCHER_SHA256,
     )
+    venv = subprocess.run(
+        [sys.executable, "-m", "venv", str(install_venv)],
+        cwd=REPO_ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert venv.returncode == 0, venv.stderr
+    install = subprocess.run(
+        [
+            uv,
+            "pip",
+            "install",
+            "--offline",
+            "--python",
+            str(install_venv / "bin" / "python"),
+            "--find-links",
+            str(real_wheel_dir),
+            "tuntun-edge",
+        ],
+        cwd=REPO_ROOT,
+        env=build_environment,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert install.returncode == 0, install.stderr
+    imported = subprocess.run(
+        [
+            str(install_venv / "bin" / "python"),
+            "-c",
+            (
+                "from tuntun_edge.cli import wake; "
+                "assert callable(wake.main); "
+                "assert callable(wake.wake)"
+            ),
+        ],
+        cwd=REPO_ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert imported.returncode == 0, imported.stderr
 
 
 def test_build_bundle_is_deterministic_and_contains_governed_runtime_wheels(
