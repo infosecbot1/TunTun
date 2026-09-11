@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
-import shutil
 import subprocess
 import sys
 import zipfile
@@ -20,6 +18,7 @@ from scripts.build_reachy_a05_bundle import (
     ReachyA05BundleBuildError,
     build_reachy_a05_bundle,
 )
+from scripts.build_workspace_pure_wheel import build_workspace_pure_wheel
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SOURCE_COMMIT = "a" * 40
@@ -275,61 +274,21 @@ def test_build_bundle_carries_exact_native_wake_runtime_wheels(tmp_path: Path) -
 def test_real_edge_package_wheel_satisfies_declared_wake_entrypoint_chain(
     tmp_path: Path,
 ) -> None:
-    uv = shutil.which("uv")
-    if uv is None:
-        pytest.fail("uv is required to prove the real edge wheel contents")
     real_wheel_dir = tmp_path / "real-wheels"
     synthetic_wheel_dir = tmp_path / "synthetic-wheels"
     install_venv = tmp_path / "install-venv"
     real_wheel_dir.mkdir()
     synthetic_wheel_dir.mkdir()
-    build_environment = os.environ.copy()
-    build_environment["UV_OFFLINE"] = "1"
-    built_contracts = subprocess.run(
-        [
-            uv,
-            "build",
-            "--offline",
-            "--wheel",
-            "--package",
-            "tuntun-contracts",
-            "--out-dir",
-            str(real_wheel_dir),
-        ],
-        cwd=REPO_ROOT,
-        env=build_environment,
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    assert built_contracts.returncode == 0, built_contracts.stderr
-    built_edge = subprocess.run(
-        [
-            uv,
-            "build",
-            "--offline",
-            "--wheel",
-            "--package",
-            "tuntun-edge",
-            "--out-dir",
-            str(real_wheel_dir),
-        ],
-        cwd=REPO_ROOT,
-        env=build_environment,
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    assert built_edge.returncode == 0, built_edge.stderr
-    contracts_wheels = list(real_wheel_dir.glob("tuntun_contracts-*.whl"))
-    edge_wheels = list(real_wheel_dir.glob("tuntun_edge-*.whl"))
-    assert len(contracts_wheels) == 1
-    assert len(edge_wheels) == 1
+    contracts_wheel = build_workspace_pure_wheel(
+        REPO_ROOT / "packages" / "contracts",
+        real_wheel_dir,
+    ).path
+    edge_wheel = build_workspace_pure_wheel(REPO_ROOT / "apps" / "edge", real_wheel_dir).path
     _write_offline_install_support_wheels(real_wheel_dir)
     numpy, onnxruntime = _write_native_runtime_wheels(synthetic_wheel_dir)
 
     build_reachy_a05_bundle(
-        wheel_paths=(contracts_wheels[0], edge_wheels[0], numpy, onnxruntime),
+        wheel_paths=(contracts_wheel, edge_wheel, numpy, onnxruntime),
         runtime_python_executable=RUNTIME_PYTHON_EXECUTABLE,
         source_commit=SOURCE_COMMIT,
         capability_report_sha256=CAPABILITY_SHA256,
@@ -348,18 +307,16 @@ def test_real_edge_package_wheel_satisfies_declared_wake_entrypoint_chain(
     assert venv.returncode == 0, venv.stderr
     install = subprocess.run(
         [
-            uv,
+            str(install_venv / "bin" / "python"),
+            "-m",
             "pip",
             "install",
-            "--offline",
-            "--python",
-            str(install_venv / "bin" / "python"),
+            "--no-index",
             "--find-links",
             str(real_wheel_dir),
             "tuntun-edge",
         ],
         cwd=REPO_ROOT,
-        env=build_environment,
         check=False,
         capture_output=True,
         text=True,
@@ -370,9 +327,17 @@ def test_real_edge_package_wheel_satisfies_declared_wake_entrypoint_chain(
             str(install_venv / "bin" / "python"),
             "-c",
             (
+                "from importlib.metadata import requires, version; "
+                "from pathlib import Path; "
                 "from tuntun_edge.cli import wake; "
+                "assert version('tuntun-contracts') == '0.1.0b1'; "
+                "assert version('tuntun-edge') == '0.1.0.dev0'; "
+                "assert 'tuntun-contracts==0.1.0-beta.1' in (requires('tuntun-edge') or []); "
                 "assert callable(wake.main); "
-                "assert callable(wake.wake)"
+                "assert callable(wake.wake); "
+                "assert Path(wake.__file__).resolve().is_relative_to("
+                f"{str(install_venv / 'lib').__repr__()}"
+                ")"
             ),
         ],
         cwd=REPO_ROOT,
