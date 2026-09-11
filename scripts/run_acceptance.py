@@ -10,12 +10,15 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Protocol, cast
 
-import jsonschema  # type: ignore[import-untyped]
+import jsonschema
 from tuntun_contracts.base import canonical_mapping_bytes, parse_bounded_json_value
 
 ACCEPTANCE_SCHEMA_VERSION = "tuntun.acceptance-report.v1"
+ACCEPTANCE_CANDIDATE_BINDING_SCHEMA_VERSION = "tuntun.acceptance-candidate-binding.v1"
+ACCEPTANCE_MEASUREMENTS_SCHEMA_VERSION = "tuntun.acceptance-measurements.v1"
 SUBORDINATE_EVIDENCE_SCHEMA_VERSION = "tuntun.acceptance-subordinate-evidence.v1"
 SYNTHETIC_RUN_MODE = "synthetic"
 PRODUCTION_RUN_MODE = "production"
@@ -25,11 +28,15 @@ SYNTHETIC_SIGNER_PURPOSE = "acceptance.synthetic"
 PRODUCTION_SIGNER_PURPOSE = "acceptance.production"
 SYNTHETIC_PRODUCTION_EVIDENCE_STATE = "not_applicable_synthetic"
 PRODUCTION_EVIDENCE_STATE = "required_for_production"
+COMPOSITION_CONFIG_ENV = "TUNTUN_RELEASE_CEREMONY_CONFIG"
 MAX_ACCEPTANCE_REPORT_BYTES = 4 * 1024 * 1024
 MAX_SUBORDINATE_EVIDENCE_BYTES = 1 * 1024 * 1024
 MAX_ACCEPTANCE_REPORT_LIFETIME = timedelta(hours=24)
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 ACCEPTANCE_SCHEMA_PATH = PROJECT_ROOT / "evals/reports/acceptance-report-v1.schema.json"
+ACCEPTANCE_MEASUREMENTS_SCHEMA_PATH = (
+    PROJECT_ROOT / "evals/reports/acceptance-measurements-v1.schema.json"
+)
 CORPUS_MANIFEST_PATH = PROJECT_ROOT / "evals/cases/corpus-manifest-v1.json"
 SCORER_PROVENANCE_PATHS = (
     PROJECT_ROOT / "evals/models/evaluator-models.lock.json",
@@ -88,25 +95,24 @@ EVIDENCE_HASH_KEYS = (
     "scorer_provenance_sha256",
     "private_data_scan_sha256",
 )
-PRODUCTION_EVIDENCE_KEYS = (
+EXPECTED_EVIDENCE_HASH_KEYS = (
     "security_evidence_sha256",
+    "bilingual_persona_score_sha256",
+    "corpus_manifest_sha256",
+    "scorer_provenance_sha256",
+    "private_data_scan_sha256",
+)
+PRODUCTION_EVIDENCE_KEYS = (
     "bilingual_persona_score_sha256",
     "private_data_scan_sha256",
     "hardware_evidence_sha256",
     "live_provider_evidence_sha256",
-    "household_trial_evidence_sha256",
-    "elapsed_soak_evidence_sha256",
-    "p1r0_approval_sha256",
 )
 PRODUCTION_EVIDENCE_PURPOSES: Mapping[str, str] = {
-    "security_evidence_sha256": "security",
     "bilingual_persona_score_sha256": "bilingual_persona_score",
     "private_data_scan_sha256": "private_data_scan",
     "hardware_evidence_sha256": "hardware",
     "live_provider_evidence_sha256": "live_provider",
-    "household_trial_evidence_sha256": "household_trial",
-    "elapsed_soak_evidence_sha256": "elapsed_soak",
-    "p1r0_approval_sha256": "p1r0_approval",
 }
 LOWER_BOUND_METRICS: Mapping[str, int] = {
     "language_follow_rate_micros": 950_000,
@@ -215,7 +221,15 @@ class CandidateBinding:
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any]) -> CandidateBinding:
-        if set(value) != {"version", "commit", "security_evidence_sha256", "binding_hashes"}:
+        if value.get("schema_version") != ACCEPTANCE_CANDIDATE_BINDING_SCHEMA_VERSION:
+            raise ValueError("acceptance candidate binding schema rejected")
+        if set(value) != {
+            "schema_version",
+            "version",
+            "commit",
+            "security_evidence_sha256",
+            "binding_hashes",
+        }:
             raise ValueError("candidate binding fields are not closed")
         binding_hashes = value["binding_hashes"]
         if not isinstance(binding_hashes, Mapping):
@@ -264,6 +278,55 @@ class SuiteResult:
             "result_manifest_sha256": self.result_manifest_sha256,
             "evidence_sha256": self.evidence_sha256,
         }
+
+
+@dataclass(frozen=True, slots=True)
+class ProductionAcceptanceMeasurements:
+    """Validated, content-free measurements loaded from one approved artifact."""
+
+    measurements_sha256: str
+    candidate: CandidateBinding
+    suite_results: Mapping[str, SuiteResult]
+    metrics: Mapping[str, int]
+    started_at: datetime
+    ended_at: datetime
+
+    def __post_init__(self) -> None:
+        _require_sha256(self.measurements_sha256, name="acceptance_measurements_sha256")
+        if type(self.candidate) is not CandidateBinding:
+            raise TypeError("production acceptance measurement candidate required")
+        if not isinstance(self.suite_results, Mapping) or set(self.suite_results) != set(
+            ACCEPTANCE_SUITE_MINIMUMS
+        ):
+            raise TypeError("production acceptance measurement suites required")
+        suites: dict[str, SuiteResult] = {}
+        for suite_id in ACCEPTANCE_SUITE_MINIMUMS:
+            result = self.suite_results[suite_id]
+            if type(result) is not SuiteResult or result.suite_id != suite_id:
+                raise TypeError("production acceptance measurement suites required")
+            suites[suite_id] = result
+        expected_metrics = (
+            set(LOWER_BOUND_METRICS)
+            | set(UPPER_BOUND_METRICS)
+            | set(ZERO_METRICS)
+            | set(EXACT_METRICS)
+        )
+        if not isinstance(self.metrics, Mapping) or set(self.metrics) != expected_metrics:
+            raise TypeError("production acceptance measurement metrics required")
+        metrics: dict[str, int] = {}
+        for name in expected_metrics:
+            value = self.metrics[name]
+            if type(value) is not int or value < 0:
+                raise TypeError("production acceptance measurement metrics required")
+            metrics[name] = value
+        started_at = _require_aware_utc(self.started_at, name="started_at")
+        ended_at = _require_aware_utc(self.ended_at, name="ended_at")
+        if started_at >= ended_at or ended_at - started_at > MAX_ACCEPTANCE_REPORT_LIFETIME:
+            raise ValueError("acceptance measurement time window rejected")
+        object.__setattr__(self, "suite_results", MappingProxyType(suites))
+        object.__setattr__(self, "metrics", MappingProxyType(metrics))
+        object.__setattr__(self, "started_at", started_at)
+        object.__setattr__(self, "ended_at", ended_at)
 
 
 @dataclass(frozen=True, slots=True)
@@ -316,6 +379,47 @@ class AcceptanceEvidenceBinding:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class ProductionAcceptanceInputs:
+    candidate: CandidateBinding
+    measurements: ProductionAcceptanceMeasurements
+    signer: EvidenceSigner
+    verifier: EvidenceVerifier
+    evidence_binding: AcceptanceEvidenceBinding
+    production_evidence_paths: Mapping[str, Path]
+    production_evidence_hashes: Mapping[str, str]
+    artifact_roots: AcceptanceArtifactRoots
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.candidate) is not CandidateBinding
+            or type(self.measurements) is not ProductionAcceptanceMeasurements
+            or self.measurements.candidate != self.candidate
+            or not callable(getattr(self.signer, "sign", None))
+            or getattr(self.signer, "purpose", None) != PRODUCTION_SIGNER_PURPOSE
+            or not callable(getattr(self.verifier, "verify", None))
+            or not callable(getattr(self.verifier, "purpose_for_key", None))
+            or type(self.evidence_binding) is not AcceptanceEvidenceBinding
+            or type(self.artifact_roots) is not AcceptanceArtifactRoots
+            or not isinstance(self.production_evidence_paths, Mapping)
+            or set(self.production_evidence_paths) != set(PRODUCTION_EVIDENCE_KEYS)
+        ):
+            raise TypeError("production acceptance inputs rejected")
+        paths: dict[str, Path] = {}
+        for role in PRODUCTION_EVIDENCE_KEYS:
+            path = self.production_evidence_paths[role]
+            if not isinstance(path, Path):
+                raise TypeError("production acceptance inputs rejected")
+            paths[role] = path
+        hashes = _require_hash_mapping(
+            self.production_evidence_hashes,
+            required_keys=PRODUCTION_EVIDENCE_KEYS,
+            label="production evidence",
+        )
+        object.__setattr__(self, "production_evidence_paths", MappingProxyType(paths))
+        object.__setattr__(self, "production_evidence_hashes", MappingProxyType(hashes))
+
+
 class SyntheticAcceptanceRunner:
     def __init__(
         self,
@@ -361,6 +465,86 @@ class SyntheticAcceptanceRunner:
         return suites, metrics
 
 
+def load_production_acceptance_measurements(
+    path: Path,
+    *,
+    roots: AcceptanceArtifactRoots,
+    now: datetime,
+) -> ProductionAcceptanceMeasurements:
+    """Load one fresh, canonical, schema-validated production measurement artifact."""
+
+    if (
+        not isinstance(path, Path)
+        or type(roots) is not AcceptanceArtifactRoots
+        or type(now) is not datetime
+        or now.tzinfo is None
+    ):
+        raise TypeError("production acceptance measurement dependencies required")
+    raw = _read_acceptance_artifact_bytes(
+        path,
+        roots=roots.evidence_roots,
+        max_bytes=MAX_ACCEPTANCE_REPORT_BYTES,
+        label="acceptance measurements",
+    )
+    parsed = parse_acceptance_report_bytes(raw)
+    if canonical_mapping_bytes(parsed) != raw:
+        raise ValueError("acceptance measurements must be canonical JSON")
+    try:
+        jsonschema.Draft202012Validator(_read_schema(ACCEPTANCE_MEASUREMENTS_SCHEMA_PATH)).validate(
+            _jsonable(parsed)
+        )
+    except jsonschema.ValidationError as error:
+        raise ValueError(
+            f"acceptance measurement schema fields rejected: {error.message}"
+        ) from error
+    if parsed.get("schema_version") != ACCEPTANCE_MEASUREMENTS_SCHEMA_VERSION:
+        raise ValueError("acceptance measurement schema rejected")
+    raw_candidate = parsed.get("candidate_binding")
+    if not isinstance(raw_candidate, Mapping):
+        raise ValueError("acceptance measurement candidate rejected")
+    candidate = CandidateBinding.from_mapping(cast(Mapping[str, Any], raw_candidate))
+    started_at = _parse_utc_datetime(parsed.get("started_at"), name="started_at")
+    ended_at = _parse_utc_datetime(parsed.get("ended_at"), name="ended_at")
+    effective_now = _require_aware_utc(now, name="now")
+    if (
+        started_at >= ended_at
+        or ended_at > effective_now
+        or ended_at - started_at > MAX_ACCEPTANCE_REPORT_LIFETIME
+        or effective_now - ended_at > MAX_ACCEPTANCE_REPORT_LIFETIME
+    ):
+        raise PermissionError("acceptance measurement freshness rejected")
+    if parsed.get("severity_0_count") != 0 or parsed.get("severity_1_count") != 0:
+        raise PermissionError("acceptance measurement severity rejected")
+    failures: list[str] = []
+    suites = _report_suite_results(parsed, failures)
+    _validate_suite_results(suites, failures)
+    metrics = _report_metrics(parsed, failures)
+    _validate_metrics(metrics, failures)
+    if failures:
+        raise PermissionError(
+            "measured acceptance results rejected: " + ",".join(dict.fromkeys(failures))
+        )
+    normalized_suites = {
+        suite_id: SuiteResult(
+            suite_id=suite_id,
+            executed=cast(int, suites[suite_id]["executed"]),
+            passed=cast(int, suites[suite_id]["passed"]),
+            failed=cast(int, suites[suite_id]["failed"]),
+            result_manifest_sha256=cast(str, suites[suite_id]["result_manifest_sha256"]),
+            evidence_sha256=cast(str, suites[suite_id]["evidence_sha256"]),
+        )
+        for suite_id in ACCEPTANCE_SUITE_MINIMUMS
+    }
+    return ProductionAcceptanceMeasurements(
+        measurements_sha256=hashlib.sha256(raw).hexdigest(),
+        candidate=candidate,
+        suite_results=normalized_suites,
+        metrics={name: cast(int, value) for name, value in metrics.items()},
+        started_at=started_at,
+        ended_at=ended_at,
+    )
+
+
 def run_matrix(
     candidate: CandidateBinding,
     runner: SyntheticAcceptanceRunner,
@@ -389,6 +573,71 @@ def run_matrix(
         evidence_binding,
         signer_key_id=signer.key_id,
         signing_purpose=signer.purpose,
+        run_mode=SYNTHETIC_RUN_MODE,
+    )
+    decision = gate(
+        report,
+        candidate.version,
+        candidate.commit,
+        candidate.security_evidence_sha256,
+        expected_candidate_binding=candidate.binding_hashes,
+        expected_evidence_hashes=evidence_binding.expected_hashes(),
+        now=issued_at,
+    )
+    if not decision.allowed:
+        raise PermissionError(f"acceptance gate failed: {','.join(decision.failures)}")
+    signed = dict(report)
+    signed["signature"] = signer.sign(_signature_payload(signed))
+    return signed
+
+
+def build_production_acceptance_report(
+    *,
+    candidate: CandidateBinding,
+    measurements: ProductionAcceptanceMeasurements,
+    signer: EvidenceSigner,
+    evidence_binding: AcceptanceEvidenceBinding,
+    production_evidence_hashes: Mapping[str, str],
+    now: datetime | None = None,
+    expires_at: datetime | None = None,
+) -> dict[str, Any]:
+    if type(measurements) is not ProductionAcceptanceMeasurements:
+        raise TypeError("concrete production acceptance measurements required")
+    if measurements.candidate != candidate:
+        raise PermissionError("measured acceptance candidate binding rejected")
+    if signer.purpose != PRODUCTION_SIGNER_PURPOSE:
+        raise PermissionError("production acceptance signer purpose is required")
+    issued_at = _require_aware_utc(now or datetime.now(tz=UTC), name="issued_at")
+    expires = _require_aware_utc(
+        expires_at or issued_at + timedelta(hours=1),
+        name="expires_at",
+    )
+    if evidence_binding.security_evidence_sha256 != candidate.security_evidence_sha256:
+        raise ValueError("evidence binding security hash does not match candidate")
+    production_hashes = _require_hash_mapping(
+        production_evidence_hashes,
+        required_keys=PRODUCTION_EVIDENCE_KEYS,
+        label="production evidence",
+    )
+    if (
+        production_hashes["bilingual_persona_score_sha256"]
+        != evidence_binding.bilingual_persona_score_sha256
+        or production_hashes["private_data_scan_sha256"]
+        != evidence_binding.private_data_scan_sha256
+    ):
+        raise ValueError("production evidence binding mismatch")
+    report = _build_unsigned_report(
+        candidate,
+        measurements.suite_results,
+        measurements.metrics,
+        issued_at,
+        expires,
+        evidence_binding,
+        signer_key_id=signer.key_id,
+        signing_purpose=signer.purpose,
+        run_mode=PRODUCTION_RUN_MODE,
+        production_evidence_hashes=production_hashes,
+        measurements_sha256=measurements.measurements_sha256,
     )
     decision = gate(
         report,
@@ -418,6 +667,7 @@ def verify_acceptance_report(
     now: datetime | None = None,
     allow_synthetic_report: bool = False,
     production_evidence_paths: Mapping[str, str | Path] | None = None,
+    expected_measurements_sha256: str | None = None,
     artifact_roots: AcceptanceArtifactRoots | None = None,
 ) -> AcceptanceDecision:
     roots = artifact_roots or AcceptanceArtifactRoots()
@@ -450,6 +700,13 @@ def verify_acceptance_report(
     )
     if report_mode != PRODUCTION_RUN_MODE:
         return decision
+    frozen = payload.get("frozen_component_hashes")
+    if (
+        not _is_sha256(expected_measurements_sha256)
+        or not isinstance(frozen, Mapping)
+        or frozen.get("acceptance_measurements_sha256") != expected_measurements_sha256
+    ):
+        raise PermissionError("production acceptance measurements are not bound")
     production_failures = _verify_production_evidence(
         payload,
         verifier,
@@ -529,7 +786,12 @@ def gate(
         payload.get("frozen_component_hashes"), "frozen_component_hashes", failures
     )
     evidence = _report_hashes(payload.get("evidence_hashes"), "evidence_hashes", failures)
-    _validate_frozen_components(frozen, report_binding, failures)
+    _validate_frozen_components(
+        frozen,
+        report_binding,
+        failures,
+        run_mode=payload.get("run_mode"),
+    )
     if expected_evidence_hashes is None:
         failures.append("expected_evidence_hashes")
     else:
@@ -573,13 +835,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="run_acceptance.py", allow_abbrev=False)
     subcommands = parser.add_subparsers(dest="command", required=True)
     run_command = subcommands.add_parser("run", allow_abbrev=False)
-    run_command.add_argument("--mode", choices=("synthetic",), required=True)
+    run_command.add_argument(
+        "--mode",
+        choices=(SYNTHETIC_RUN_MODE, PRODUCTION_RUN_MODE),
+        required=True,
+    )
     run_command.add_argument("--version", required=True)
     run_command.add_argument("--commit", required=True)
-    run_command.add_argument("--security-evidence", required=True)
-    run_command.add_argument("--candidate-binding", required=True)
-    run_command.add_argument("--bilingual-score-evidence", required=True)
-    run_command.add_argument("--private-data-scan-evidence", required=True)
+    run_command.add_argument("--security-evidence")
+    run_command.add_argument("--candidate-binding")
+    run_command.add_argument("--bilingual-score-evidence")
+    run_command.add_argument("--private-data-scan-evidence")
+    run_command.add_argument("--signer-service")
     run_command.add_argument("--output", required=True)
     run_command.add_argument("--artifact-root", action="append", default=None)
     run_command.add_argument("--output-root", action="append", default=None)
@@ -596,8 +863,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     verify_command.add_argument("--allow-test-signer", action="store_true")
     args = parser.parse_args(argv)
     if args.command == "run":
+        if args.mode == PRODUCTION_RUN_MODE:
+            return _run_production_from_composition(args)
         if not args.allow_test_signer:
             raise PermissionError("production acceptance signer is not provisioned")
+        if args.signer_service is not None:
+            raise PermissionError("synthetic acceptance does not accept a signer service")
+        required_inputs = (
+            args.security_evidence,
+            args.candidate_binding,
+            args.bilingual_score_evidence,
+            args.private_data_scan_evidence,
+        )
+        if any(type(value) is not str or not value for value in required_inputs):
+            raise ValueError("synthetic acceptance evidence arguments are required")
         artifact_roots = _artifact_roots_from_args(
             artifact_root_args=args.artifact_root,
             output_root_args=args.output_root,
@@ -676,6 +955,72 @@ def main(argv: Sequence[str] | None = None) -> int:
     raise AssertionError(args.command)
 
 
+def _run_production_from_composition(args: argparse.Namespace) -> int:
+    from scripts.release_ceremony_composition import load_release_ceremony_composition
+
+    direct_inputs = (
+        args.security_evidence,
+        args.candidate_binding,
+        args.bilingual_score_evidence,
+        args.private_data_scan_evidence,
+        args.artifact_root,
+        args.output_root,
+    )
+    if args.allow_test_signer or any(value is not None for value in direct_inputs):
+        raise PermissionError("production acceptance is composition-config-only")
+    if type(args.signer_service) is not str or not args.signer_service:
+        raise ValueError("production acceptance signer service is required")
+    configured_path = os.environ.get(COMPOSITION_CONFIG_ENV)
+    if type(configured_path) is not str or not configured_path:
+        raise PermissionError("production release composition is not configured")
+    composition = load_release_ceremony_composition(Path(configured_path))
+    try:
+        issued_at = datetime.now(tz=UTC)
+        inputs = composition.production_acceptance_inputs(
+            current_candidate=(args.version, args.commit),
+            now=issued_at,
+            signer_service=args.signer_service,
+        )
+        if type(inputs) is not ProductionAcceptanceInputs:
+            raise TypeError("production acceptance composition returned invalid inputs")
+        if (inputs.candidate.version, inputs.candidate.commit) != (
+            args.version,
+            args.commit,
+        ):
+            raise PermissionError("production acceptance candidate binding mismatch")
+        report = build_production_acceptance_report(
+            candidate=inputs.candidate,
+            measurements=inputs.measurements,
+            signer=inputs.signer,
+            evidence_binding=inputs.evidence_binding,
+            production_evidence_hashes=inputs.production_evidence_hashes,
+            now=issued_at,
+        )
+        decision = verify_acceptance_report(
+            report,
+            inputs.verifier,
+            version=args.version,
+            commit=args.commit,
+            expected_security_hash=inputs.candidate.security_evidence_sha256,
+            expected_candidate_binding=inputs.candidate.binding_hashes,
+            expected_evidence_hashes=inputs.evidence_binding.expected_hashes(),
+            now=issued_at,
+            production_evidence_paths=inputs.production_evidence_paths,
+            expected_measurements_sha256=inputs.measurements.measurements_sha256,
+            artifact_roots=inputs.artifact_roots,
+        )
+        if not decision.allowed:
+            raise PermissionError(f"acceptance gate failed: {','.join(decision.failures)}")
+        write_acceptance_json(
+            args.output,
+            report,
+            roots=inputs.artifact_roots.output_roots,
+        )
+        return 0
+    finally:
+        composition.close()
+
+
 def _build_unsigned_report(
     candidate: CandidateBinding,
     suites: Mapping[str, SuiteResult],
@@ -686,6 +1031,9 @@ def _build_unsigned_report(
     *,
     signer_key_id: str,
     signing_purpose: str,
+    run_mode: str,
+    production_evidence_hashes: Mapping[str, str] | None = None,
+    measurements_sha256: str | None = None,
 ) -> dict[str, Any]:
     suite_results = {
         suite_id: suites[suite_id].to_report() for suite_id in ACCEPTANCE_SUITE_MINIMUMS
@@ -699,10 +1047,35 @@ def _build_unsigned_report(
             "bilingual_persona_score_sha256": (evidence_binding.bilingual_persona_score_sha256),
         }
     )
+    if run_mode == SYNTHETIC_RUN_MODE:
+        if production_evidence_hashes is not None or measurements_sha256 is not None:
+            raise ValueError("synthetic acceptance evidence boundary rejected")
+        evidence_tier = SYNTHETIC_EVIDENCE_TIER
+        production_evidence = {
+            "state": SYNTHETIC_PRODUCTION_EVIDENCE_STATE,
+            "hashes": {},
+        }
+    elif run_mode == PRODUCTION_RUN_MODE:
+        if production_evidence_hashes is None or measurements_sha256 is None:
+            raise ValueError("production acceptance evidence required")
+        frozen_component_hashes["acceptance_measurements_sha256"] = _require_sha256(
+            measurements_sha256,
+            name="acceptance_measurements_sha256",
+        )
+        frozen_component_hashes["acceptance_measurements_schema_sha256"] = _required_file_sha256(
+            ACCEPTANCE_MEASUREMENTS_SCHEMA_PATH
+        )
+        evidence_tier = PRODUCTION_EVIDENCE_TIER
+        production_evidence = {
+            "state": PRODUCTION_EVIDENCE_STATE,
+            "hashes": dict(production_evidence_hashes),
+        }
+    else:
+        raise ValueError("acceptance run mode rejected")
     return {
         "schema_version": ACCEPTANCE_SCHEMA_VERSION,
-        "run_mode": SYNTHETIC_RUN_MODE,
-        "evidence_tier": SYNTHETIC_EVIDENCE_TIER,
+        "run_mode": run_mode,
+        "evidence_tier": evidence_tier,
         "candidate": candidate.to_report(),
         "security_evidence_sha256": candidate.security_evidence_sha256,
         "frozen_component_hashes": frozen_component_hashes,
@@ -714,10 +1087,7 @@ def _build_unsigned_report(
             "scorer_provenance_sha256": evidence_binding.scorer_provenance_sha256,
             "private_data_scan_sha256": evidence_binding.private_data_scan_sha256,
         },
-        "production_evidence": {
-            "state": SYNTHETIC_PRODUCTION_EVIDENCE_STATE,
-            "hashes": {},
-        },
+        "production_evidence": production_evidence,
         "suite_results": suite_results,
         "metrics": dict(metrics),
         "severity_0_count": 0,
@@ -842,7 +1212,23 @@ def _validate_frozen_components(
     frozen: Mapping[str, str],
     report_binding: Mapping[str, str],
     failures: list[str],
+    *,
+    run_mode: object,
 ) -> None:
+    expected_keys = set(CANDIDATE_BINDING_KEYS) | {
+        "acceptance_runner_sha256",
+        "acceptance_schema_sha256",
+        "bilingual_persona_score_sha256",
+    }
+    if run_mode == PRODUCTION_RUN_MODE:
+        expected_keys.update(
+            {
+                "acceptance_measurements_sha256",
+                "acceptance_measurements_schema_sha256",
+            }
+        )
+    if set(frozen) != expected_keys:
+        failures.append("frozen_component_fields")
     for key, value in report_binding.items():
         if frozen.get(key) != value:
             failures.append(f"frozen_component:{key}")
@@ -860,6 +1246,18 @@ def _validate_frozen_components(
     for key, expected_hash in exact_artifacts.items():
         if frozen.get(key) != expected_hash:
             failures.append(f"frozen_component:{key}")
+    measurement_hash = frozen.get("acceptance_measurements_sha256")
+    if run_mode == PRODUCTION_RUN_MODE:
+        if not _is_sha256(measurement_hash):
+            failures.append("frozen_component:acceptance_measurements_sha256")
+        if frozen.get("acceptance_measurements_schema_sha256") != _required_file_sha256(
+            ACCEPTANCE_MEASUREMENTS_SCHEMA_PATH
+        ):
+            failures.append("frozen_component:acceptance_measurements_schema_sha256")
+    elif measurement_hash is not None:
+        failures.append("frozen_component:acceptance_measurements_sha256")
+    elif frozen.get("acceptance_measurements_schema_sha256") is not None:
+        failures.append("frozen_component:acceptance_measurements_schema_sha256")
 
 
 def _validate_evidence_hashes(
@@ -897,7 +1295,6 @@ def _validate_evidence_hashes(
     if payload.get("run_mode") == PRODUCTION_RUN_MODE:
         production_hashes = _production_evidence_hashes_from_report(payload, failures)
         for key in (
-            "security_evidence_sha256",
             "bilingual_persona_score_sha256",
             "private_data_scan_sha256",
         ):
@@ -994,13 +1391,6 @@ def _verify_production_evidence(
     declared_hashes = _production_evidence_hashes_from_report(report, failures)
     for role in PRODUCTION_EVIDENCE_KEYS:
         path = Path(production_evidence_paths[role])
-        observed_hash = acceptance_artifact_sha256(
-            path,
-            roots=artifact_roots.evidence_roots,
-            max_bytes=MAX_SUBORDINATE_EVIDENCE_BYTES,
-        )
-        if declared_hashes.get(role) != observed_hash:
-            failures.append(f"{role}:signed subordinate evidence hash")
         try:
             raw = _read_acceptance_artifact_bytes(
                 path,
@@ -1012,6 +1402,9 @@ def _verify_production_evidence(
         except ValueError as error:
             failures.append(f"{role}:signed subordinate evidence parse:{error}")
             continue
+        observed_hash = hashlib.sha256(raw).hexdigest()
+        if declared_hashes.get(role) != observed_hash:
+            failures.append(f"{role}:signed subordinate evidence hash")
         _validate_subordinate_evidence_envelope(
             role,
             envelope,
@@ -1076,9 +1469,10 @@ def _validate_subordinate_evidence_envelope(
     if not isinstance(payload, Mapping):
         failures.append(f"{role}:signed subordinate evidence payload")
         return
-    if envelope.get("payload_sha256") != hashlib.sha256(
-        canonical_mapping_bytes(cast(Mapping[str, Any], payload))
-    ).hexdigest():
+    if (
+        envelope.get("payload_sha256")
+        != hashlib.sha256(canonical_mapping_bytes(cast(Mapping[str, Any], payload))).hexdigest()
+    ):
         failures.append(f"{role}:payload hash")
     _validate_subordinate_freshness(role, envelope, now=now, failures=failures)
     _validate_subordinate_signature(role, envelope, verifier, failures)
@@ -1201,44 +1595,6 @@ def _validate_subordinate_semantics(
         ):
             failures.append(f"{role}:live-provider evidence")
         return
-    if role == "household_trial_evidence_sha256":
-        owner_seconds = _optional_non_negative_int(payload.get("owner_elapsed_seconds"))
-        adult_seconds = _optional_non_negative_int(payload.get("second_adult_elapsed_seconds"))
-        child_seconds = _optional_non_negative_int(payload.get("child_trial_elapsed_seconds"))
-        children_not_enrolled = payload.get("children_not_enrolled") is True
-        if (
-            owner_seconds is None
-            or owner_seconds < 172_800
-            or adult_seconds is None
-            or adult_seconds < 172_800
-            or (not children_not_enrolled and (child_seconds is None or child_seconds < 3_600))
-            or payload.get("stage_reviews_verified") is not True
-        ):
-            failures.append(f"{role}:household-trial evidence")
-        return
-    if role == "elapsed_soak_evidence_sha256":
-        mixed_turns = _optional_non_negative_int(payload.get("mixed_turns"))
-        noise_seconds = _optional_non_negative_int(
-            payload.get("representative_noise_elapsed_seconds")
-        )
-        thermal_seconds = _optional_non_negative_int(payload.get("thermal_memory_elapsed_seconds"))
-        if (
-            mixed_turns is None
-            or mixed_turns < 500
-            or noise_seconds is None
-            or noise_seconds < 28_800
-            or thermal_seconds is None
-            or thermal_seconds < 28_800
-            or payload.get("accelerated") is not False
-        ):
-            failures.append(f"{role}:elapsed-soak evidence")
-        return
-    if role == "p1r0_approval_sha256" and (
-        payload.get("phase_gate") != "P1R0"
-        or payload.get("decision") != "approve"
-        or not _is_sha256(payload.get("fresh_passkey_receipt_sha256"))
-    ):
-        failures.append(f"{role}:p1r0 approval evidence")
 
 
 def _report_suite_results(
@@ -1286,7 +1642,7 @@ def _strip_non_report_fields(report: Mapping[str, Any]) -> dict[str, Any]:
 def _signature_payload(report: Mapping[str, Any]) -> bytes:
     payload = dict(report)
     payload.pop("signature", None)
-    return canonical_mapping_bytes(cast(Mapping[str, Any], payload))
+    return cast(bytes, canonical_mapping_bytes(cast(Mapping[str, Any], payload)))
 
 
 def _acceptance_matrix_manifest_sha256(suite_results: Mapping[str, Mapping[str, Any]]) -> str:
@@ -1323,6 +1679,17 @@ def _load_candidate_binding(path: Path, *, roots: AcceptanceArtifactRoots) -> Ca
     if canonical_mapping_bytes(parsed) != raw:
         raise ValueError("candidate binding must be canonical JSON")
     return CandidateBinding.from_mapping(parsed)
+
+
+def load_acceptance_candidate_binding(
+    path: Path,
+    *,
+    roots: AcceptanceArtifactRoots,
+) -> CandidateBinding:
+    """Load one canonical, root-contained acceptance-only candidate binding."""
+    if not isinstance(path, Path) or type(roots) is not AcceptanceArtifactRoots:
+        raise TypeError("acceptance candidate binding dependencies required")
+    return _load_candidate_binding(path, roots=roots)
 
 
 def _require_candidate_matches_inputs(
@@ -1364,10 +1731,17 @@ def acceptance_artifact_sha256(
     roots: Sequence[Path],
     max_bytes: int = MAX_ACCEPTANCE_REPORT_BYTES,
 ) -> str:
-    safe_path = _safe_artifact_path(Path(path), roots=roots, label="artifact")
-    fd = _open_regular_file(safe_path, max_bytes=max_bytes, label="artifact")
+    fd = _open_regular_file_under_roots(
+        Path(path),
+        roots=roots,
+        max_bytes=max_bytes,
+        label="artifact",
+    )
     try:
-        return _hash_fd(fd, max_bytes=max_bytes, label="artifact")
+        before = os.fstat(fd)
+        digest = _hash_fd(fd, max_bytes=max_bytes, label="artifact")
+        _require_stable_open_file(before, os.fstat(fd), label="artifact")
+        return digest
     finally:
         os.close(fd)
 
@@ -1378,19 +1752,27 @@ def _write_canonical_json(
     *,
     roots: Sequence[Path],
 ) -> None:
-    safe_path = _safe_output_path(path, roots=roots)
-    parent = safe_path.parent
-    _require_safe_output_destination(safe_path)
-    payload = canonical_mapping_bytes(value)
-    tmp_path: Path | None = None
-    parent_stat = os.lstat(parent)
-    parent_fd = os.open(
-        parent,
-        os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_DIRECTORY", 0),
+    absolute_path, approved_root, relative = _approved_path_parts(
+        path,
+        roots=roots,
+        label="output parent",
     )
+    if not relative.name:
+        raise PermissionError("unsafe output destination")
+    parent_fd = _open_approved_parent_fd(
+        approved_root,
+        relative.parent,
+        label="output parent",
+    )
+    destination_name = relative.name
+    tmp_name: str | None = None
+    tmp_fd: int | None = None
+    replaced = False
     try:
+        initial_destination = _safe_output_destination_at(parent_fd, destination_name)
+        payload = canonical_mapping_bytes(value)
         for attempt in range(100):
-            candidate = parent / f".{safe_path.name}.{os.getpid()}.{attempt}.tmp"
+            candidate = f".{destination_name}.{os.getpid()}.{attempt}.tmp"
             try:
                 tmp_fd = os.open(
                     candidate,
@@ -1400,28 +1782,57 @@ def _write_canonical_json(
                     | getattr(os, "O_CLOEXEC", 0)
                     | getattr(os, "O_NOFOLLOW", 0),
                     0o600,
+                    dir_fd=parent_fd,
                 )
             except FileExistsError:
                 continue
-            tmp_path = candidate
+            tmp_name = candidate
             break
         else:
             raise PermissionError("unsafe output temporary path collision")
+        assert tmp_fd is not None
         try:
             _write_all(tmp_fd, payload)
+            os.fchmod(tmp_fd, 0o600)
             os.fsync(tmp_fd)
+            tmp_stat = os.fstat(tmp_fd)
+            named_tmp = os.stat(tmp_name, dir_fd=parent_fd, follow_symlinks=False)
+            if not _same_file_stat(tmp_stat, named_tmp) or not stat.S_ISREG(tmp_stat.st_mode):
+                raise PermissionError("unsafe output temporary path changed")
+            _require_current_parent_binding(
+                absolute_path,
+                approved_root,
+                relative.parent,
+                parent_fd,
+            )
+            current_destination = _safe_output_destination_at(
+                parent_fd,
+                destination_name,
+            )
+            if not _same_optional_file_stat(initial_destination, current_destination):
+                raise PermissionError("unsafe output destination changed during write")
+            os.replace(
+                tmp_name,
+                destination_name,
+                src_dir_fd=parent_fd,
+                dst_dir_fd=parent_fd,
+            )
+            replaced = True
+            installed = os.stat(
+                destination_name,
+                dir_fd=parent_fd,
+                follow_symlinks=False,
+            )
+            if not _same_file_stat(tmp_stat, installed):
+                raise PermissionError("unsafe output destination changed during replace")
+            os.fsync(parent_fd)
         finally:
             os.close(tmp_fd)
-        if not _same_file_stat(parent_stat, os.fstat(parent_fd)):
-            raise PermissionError("approved output parent changed during write")
-        _require_safe_output_destination(safe_path)
-        os.replace(tmp_path, safe_path)
-        os.chmod(safe_path, 0o600)
     finally:
-        os.close(parent_fd)
-        if tmp_path is not None:
+        if tmp_name is not None and not replaced:
             with suppress(FileNotFoundError):
-                os.unlink(tmp_path)
+                os.unlink(tmp_name, dir_fd=parent_fd)
+        os.close(parent_fd)
 
 
 def _required_file_sha256(path: Path) -> str:
@@ -1453,13 +1864,7 @@ def _expected_evidence_hashes(
 ) -> dict[str, str]:
     provided = _require_hash_mapping(
         expected_evidence_hashes,
-        required_keys=(
-            "security_evidence_sha256",
-            "bilingual_persona_score_sha256",
-            "corpus_manifest_sha256",
-            "scorer_provenance_sha256",
-            "private_data_scan_sha256",
-        ),
+        required_keys=EXPECTED_EVIDENCE_HASH_KEYS,
         label="expected evidence",
     )
     return {
@@ -1503,29 +1908,27 @@ def _read_acceptance_artifact_bytes(
     max_bytes: int,
     label: str,
 ) -> bytes:
-    safe_path = _safe_artifact_path(path, roots=roots, label=label)
-    fd = _open_regular_file(safe_path, max_bytes=max_bytes, label=label)
+    fd = _open_regular_file_under_roots(
+        path,
+        roots=roots,
+        max_bytes=max_bytes,
+        label=label,
+    )
     try:
-        return _read_fd(fd, max_bytes=max_bytes, label=label)
+        before = os.fstat(fd)
+        raw = _read_fd(fd, max_bytes=max_bytes, label=label)
+        _require_stable_open_file(before, os.fstat(fd), label=label)
+        return raw
     finally:
         os.close(fd)
 
 
-def _safe_artifact_path(path: Path, *, roots: Sequence[Path], label: str) -> Path:
-    return _safe_path_under_roots(path, roots=roots, label=f"{label} root")
-
-
-def _safe_output_path(path: Path, *, roots: Sequence[Path]) -> Path:
-    return _safe_path_under_roots(path, roots=roots, label="output parent", require_parent=True)
-
-
-def _safe_path_under_roots(
+def _approved_path_parts(
     path: Path,
     *,
     roots: Sequence[Path],
     label: str,
-    require_parent: bool = False,
-) -> Path:
+) -> tuple[Path, Path, Path]:
     if _contains_parent_reference(path):
         raise PermissionError(f"path is outside approved {label}")
     absolute_path = _absolute_path(path)
@@ -1534,12 +1937,7 @@ def _safe_path_under_roots(
             relative = absolute_path.relative_to(root)
         except ValueError:
             continue
-        _require_safe_directory(root, label=f"approved {label}")
-        parent_relative = relative.parent
-        parent = _require_safe_parent_chain(root, parent_relative, label=label)
-        if require_parent and not parent.exists():
-            raise PermissionError(f"approved {label} is absent")
-        return absolute_path
+        return absolute_path, root, relative
     raise PermissionError(f"path is outside approved {label}")
 
 
@@ -1558,38 +1956,141 @@ def _contains_parent_reference(path: Path) -> bool:
     return any(part == ".." for part in path.parts)
 
 
-def _require_safe_parent_chain(root: Path, relative_parent: Path, *, label: str) -> Path:
-    current = root
-    for part in relative_parent.parts:
-        if part in {"", "."}:
-            continue
-        current = current / part
-        _require_safe_directory(current, label=f"approved {label}")
-    return current
-
-
-def _require_safe_directory(path: Path, *, label: str) -> None:
+def _open_regular_file_under_roots(
+    path: Path,
+    *,
+    roots: Sequence[Path],
+    max_bytes: int,
+    label: str,
+) -> int:
+    _, approved_root, relative = _approved_path_parts(
+        path,
+        roots=roots,
+        label=f"{label} root",
+    )
+    if not relative.name:
+        raise PermissionError(f"unsafe {label}: not a regular file")
+    parent_fd = _open_approved_parent_fd(
+        approved_root,
+        relative.parent,
+        label=f"{label} root",
+    )
     try:
-        path_stat = os.lstat(path)
-    except FileNotFoundError as error:
-        raise PermissionError(f"{label} is absent") from error
-    if not stat.S_ISDIR(path_stat.st_mode) or stat.S_ISLNK(path_stat.st_mode):
-        raise PermissionError(f"{label} is unsafe")
-    _require_safe_owner(path_stat, label=label)
+        return _open_regular_file_at(
+            parent_fd,
+            relative.name,
+            max_bytes=max_bytes,
+            label=label,
+        )
+    finally:
+        os.close(parent_fd)
 
 
-def _open_regular_file(path: Path, *, max_bytes: int, label: str) -> int:
+def _open_approved_parent_fd(
+    approved_root: Path,
+    relative_parent: Path,
+    *,
+    label: str,
+) -> int:
+    current_fd = _open_absolute_directory_fd(approved_root, label=label)
     try:
+        for part in relative_parent.parts:
+            if part in {"", "."}:
+                continue
+            if part == "..":
+                raise PermissionError(f"path is outside approved {label}")
+            next_fd = _open_directory_at(
+                current_fd,
+                part,
+                label=f"approved {label}",
+                require_safe_owner=True,
+            )
+            os.close(current_fd)
+            current_fd = next_fd
+        return current_fd
+    except Exception:
+        os.close(current_fd)
+        raise
+
+
+def _open_absolute_directory_fd(path: Path, *, label: str) -> int:
+    if not path.is_absolute():
+        raise PermissionError(f"approved {label} is invalid")
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_DIRECTORY", 0)
+    try:
+        current_fd = os.open("/", flags)
+    except OSError as error:
+        raise PermissionError(f"approved {label} is absent or unsafe") from error
+    try:
+        for part in path.parts:
+            if part in {"", ".", os.sep}:
+                continue
+            next_fd = _open_directory_at(
+                current_fd,
+                part,
+                label=f"approved {label}",
+                require_safe_owner=False,
+            )
+            os.close(current_fd)
+            current_fd = next_fd
+        _require_safe_owner(os.fstat(current_fd), label=f"approved {label}")
+        return current_fd
+    except Exception:
+        os.close(current_fd)
+        raise
+
+
+def _open_directory_at(
+    parent_fd: int,
+    name: str,
+    *,
+    label: str,
+    require_safe_owner: bool,
+) -> int:
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    try:
+        expected = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        if stat.S_ISLNK(expected.st_mode) or not stat.S_ISDIR(expected.st_mode):
+            raise PermissionError(f"{label} is unsafe")
+        opened_fd = os.open(name, flags, dir_fd=parent_fd)
+    except OSError as error:
+        raise PermissionError(f"{label} is absent or unsafe") from error
+    try:
+        opened = os.fstat(opened_fd)
+        if not stat.S_ISDIR(opened.st_mode) or not _same_file_stat(expected, opened):
+            raise PermissionError(f"{label} changed during open")
+        if require_safe_owner:
+            _require_safe_owner(opened, label=label)
+        return opened_fd
+    except Exception:
+        os.close(opened_fd)
+        raise
+
+
+def _open_regular_file_at(
+    parent_fd: int,
+    name: str,
+    *,
+    max_bytes: int,
+    label: str,
+) -> int:
+    try:
+        expected = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
         fd = os.open(
-            path,
+            name,
             os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
+            dir_fd=parent_fd,
         )
     except OSError as error:
         raise PermissionError(f"unsafe {label}: cannot open regular file") from error
     try:
         opened = os.fstat(fd)
-        named = os.lstat(path)
-        if not _same_file_stat(opened, named):
+        if not _same_file_stat(opened, expected):
             raise PermissionError(f"unsafe {label}: path changed during open")
         if not stat.S_ISREG(opened.st_mode):
             raise PermissionError(f"unsafe {label}: not a regular file")
@@ -1602,6 +2103,26 @@ def _open_regular_file(path: Path, *, max_bytes: int, label: str) -> int:
         raise
 
 
+def _require_current_parent_binding(
+    absolute_path: Path,
+    approved_root: Path,
+    relative_parent: Path,
+    parent_fd: int,
+) -> None:
+    if absolute_path.parent != approved_root / relative_parent:
+        raise PermissionError("approved output parent binding rejected")
+    fresh_fd = _open_approved_parent_fd(
+        approved_root,
+        relative_parent,
+        label="output parent",
+    )
+    try:
+        if not _same_file_stat(os.fstat(parent_fd), os.fstat(fresh_fd)):
+            raise PermissionError("approved output parent changed during write")
+    finally:
+        os.close(fresh_fd)
+
+
 def _require_safe_owner(path_stat: os.stat_result, *, label: str) -> None:
     if path_stat.st_uid != os.getuid():
         raise PermissionError(f"{label} has unsafe owner")
@@ -1611,6 +2132,41 @@ def _require_safe_owner(path_stat: os.stat_result, *, label: str) -> None:
 
 def _same_file_stat(left: os.stat_result, right: os.stat_result) -> bool:
     return left.st_dev == right.st_dev and left.st_ino == right.st_ino
+
+
+def _same_optional_file_stat(
+    left: os.stat_result | None,
+    right: os.stat_result | None,
+) -> bool:
+    if left is None or right is None:
+        return left is right
+    return _same_file_stat(left, right)
+
+
+def _require_stable_open_file(
+    before: os.stat_result,
+    after: os.stat_result,
+    *,
+    label: str,
+) -> None:
+    before_state = (
+        before.st_dev,
+        before.st_ino,
+        before.st_mode,
+        before.st_size,
+        before.st_mtime_ns,
+        before.st_ctime_ns,
+    )
+    after_state = (
+        after.st_dev,
+        after.st_ino,
+        after.st_mode,
+        after.st_size,
+        after.st_mtime_ns,
+        after.st_ctime_ns,
+    )
+    if before_state != after_state:
+        raise PermissionError(f"{label} changed while being read")
 
 
 def _hash_fd(fd: int, *, max_bytes: int, label: str) -> str:
@@ -1648,15 +2204,19 @@ def _write_all(fd: int, payload: bytes) -> None:
         offset += written
 
 
-def _require_safe_output_destination(path: Path) -> None:
+def _safe_output_destination_at(
+    parent_fd: int,
+    name: str,
+) -> os.stat_result | None:
     try:
-        destination_stat = os.lstat(path)
+        destination_stat = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
     except FileNotFoundError:
-        return
+        return None
     if stat.S_ISLNK(destination_stat.st_mode) or not stat.S_ISREG(destination_stat.st_mode):
         raise PermissionError("unsafe output destination")
     if destination_stat.st_uid != os.getuid() or destination_stat.st_mode & 0o077:
         raise PermissionError("unsafe output destination")
+    return destination_stat
 
 
 def _read_schema(path: Path) -> dict[str, Any]:

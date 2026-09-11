@@ -417,6 +417,7 @@ def external_service_action_parameters(draft: object) -> Mapping[str, object]:
                 "candidate_commit": dumped["candidate_commit"],
                 "candidate_version": dumped["candidate_version"],
                 "evidence_commitment": dumped["evidence_commitment"],
+                "expires_at": dumped["expires_at"],
             }
         )
     if type(draft) is LatencyDeviationActionDraft:
@@ -428,6 +429,7 @@ def external_service_action_parameters(draft: object) -> Mapping[str, object]:
                 "candidate_commit": dumped["candidate_commit"],
                 "candidate_version": dumped["candidate_version"],
                 "decision": dumped["decision"],
+                "expires_at": dumped["expires_at"],
                 "reviewed_stage_sha256": dumped["reviewed_stage_sha256"],
             }
         )

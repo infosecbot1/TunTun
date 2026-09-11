@@ -26,6 +26,7 @@ class ConsentPurpose(StrEnum):
     CLOUD_TTS = "cloud_tts"
     WEB_SEARCH = "web_search"
     CHILD_DURABLE_MEMORY = "child_durable_memory_v1"
+    PRIVATE_BETA_CHILD_TRIAL = "private_beta_child_trial"
 
 
 type GuestConsentPurpose = Literal["cloud_stt", "cloud_reasoning", "cloud_tts"]

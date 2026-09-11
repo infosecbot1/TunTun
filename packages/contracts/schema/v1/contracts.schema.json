@@ -778,7 +778,8 @@
             "cloud_reasoning",
             "cloud_tts",
             "web_search",
-            "child_durable_memory_v1"
+            "child_durable_memory_v1",
+            "private_beta_child_trial"
           ],
           "title": "Purpose",
           "type": "string"
@@ -4299,7 +4300,8 @@
                 "cloud_reasoning",
                 "cloud_tts",
                 "web_search",
-                "child_durable_memory_v1"
+                "child_durable_memory_v1",
+                "private_beta_child_trial"
               ],
               "title": "Purpose",
               "type": "string"
@@ -14595,7 +14597,8 @@
                 "cloud_reasoning",
                 "cloud_tts",
                 "web_search",
-                "child_durable_memory_v1"
+                "child_durable_memory_v1",
+                "private_beta_child_trial"
               ],
               "title": "Purpose",
               "type": "string"

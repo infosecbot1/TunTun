@@ -1,0 +1,96 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tuntun.local/schemas/family-review-v1.json",
+  "title": "Tuntun Phase 1 family stage owner review",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "candidate_version",
+    "candidate_commit",
+    "reviewed_stage_sha256",
+    "decision",
+    "approved_at",
+    "expires_at",
+    "auth_receipt_id",
+    "auth_binding"
+  ],
+  "properties": {
+    "schema_version": {"const": "tuntun.family-review.v1"},
+    "candidate_version": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$"
+    },
+    "candidate_commit": {"$ref": "#/$defs/commit"},
+    "reviewed_stage_sha256": {"$ref": "#/$defs/digest"},
+    "decision": {"enum": ["proceed", "stop"]},
+    "approved_at": {"type": "string", "format": "date-time", "maxLength": 64},
+    "expires_at": {"type": "string", "format": "date-time", "maxLength": 64},
+    "auth_receipt_id": {"$ref": "#/$defs/uuid"},
+    "auth_binding": {"$ref": "#/$defs/actionBinding"}
+  },
+  "$defs": {
+    "commit": {"type": "string", "pattern": "^[0-9a-f]{40,64}$"},
+    "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "uuid": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "commitment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["algorithm", "key_id", "value_b64"],
+      "properties": {
+        "algorithm": {"const": "HMAC-SHA-256"},
+        "key_id": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9_.:-]+$"
+        },
+        "value_b64": {
+          "type": "string",
+          "minLength": 44,
+          "maxLength": 44,
+          "pattern": "^[A-Za-z0-9+/]{43}=$"
+        }
+      }
+    },
+    "actionBinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "household_id",
+        "proposal_id",
+        "turn_id",
+        "idempotency_key",
+        "action_name",
+        "resource_type",
+        "resource_id",
+        "parameter_commitment",
+        "policy_version",
+        "session_id",
+        "subject_id"
+      ],
+      "properties": {
+        "household_id": {"$ref": "#/$defs/uuid"},
+        "proposal_id": {"$ref": "#/$defs/uuid"},
+        "turn_id": {"$ref": "#/$defs/uuid"},
+        "idempotency_key": {"$ref": "#/$defs/uuid"},
+        "action_name": {"const": "release.family_stage.review"},
+        "resource_type": {"const": "family_stage"},
+        "resource_id": {"$ref": "#/$defs/uuid"},
+        "parameter_commitment": {"$ref": "#/$defs/commitment"},
+        "policy_version": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$",
+          "maxLength": 128
+        },
+        "session_id": {"$ref": "#/$defs/uuid"},
+        "subject_id": {"$ref": "#/$defs/uuid"}
+      }
+    }
+  }
+}

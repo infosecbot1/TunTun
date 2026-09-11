@@ -7,13 +7,19 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID, uuid4
 
 import rfc8785
 import sqlalchemy as sa
 from sqlalchemy.engine import Engine
-from tuntun_contracts.actions import ActionReceipt, LatencyDeviationActionDraft
+from tuntun_contracts.actions import (
+    ActionBinding,
+    ActionReceipt,
+    FamilyStageReviewActionDraft,
+    LatencyDeviationActionDraft,
+    ReleaseP1R0ActionDraft,
+)
 from tuntun_contracts.memory import ProposalContext
 from tuntun_contracts.policy import (
     AssuranceLevel,
@@ -32,7 +38,10 @@ from tuntun_core.bootstrap.container import (
     build_task1_identity_container,
     build_task1_sqlcipher_uow_factory,
 )
-from tuntun_core.services.actions.parameter_binding import ActionParameterBindingVerifier
+from tuntun_core.services.actions.parameter_binding import (
+    ActionBindingVerifier,
+    ActionParameterBindingVerifier,
+)
 from tuntun_core.services.actions.receipts import ActionReceiptValidator
 from tuntun_core.services.auth.local import LocalAuthenticationService
 from tuntun_core.services.budget.evidence import BudgetEvidenceService
@@ -53,6 +62,15 @@ from scripts.evidence import (
     verify_keychain_signer_registry_binding,
 )
 
+if TYPE_CHECKING:
+    from scripts.run_acceptance import (
+        AcceptanceArtifactRoots,
+        AcceptanceEvidenceBinding,
+        CandidateBinding,
+        EvidenceSigner,
+        ProductionAcceptanceMeasurements,
+    )
+
 COMPOSITION_CONFIG_ENV = "TUNTUN_RELEASE_CEREMONY_CONFIG"
 
 
@@ -72,12 +90,44 @@ class _MutableClock:
         self._now = value.astimezone(UTC)
 
 
+class _SystemUtcClock:
+    def now(self) -> datetime:
+        return datetime.now(UTC)
+
+
+@dataclass(frozen=True, slots=True)
+class _OwnerActionContext:
+    household_id: UUID
+    subject_id: UUID
+    session_id: UUID
+
+    def __post_init__(self) -> None:
+        if any(
+            type(value) is not UUID or value.int == 0
+            for value in (self.household_id, self.subject_id, self.session_id)
+        ):
+            raise ValueError("release owner action context rejected")
+
+
+@dataclass(frozen=True, slots=True)
+class _ProductionAcceptanceArtifacts:
+    candidate: CandidateBinding
+    measurements: ProductionAcceptanceMeasurements
+    evidence_binding: AcceptanceEvidenceBinding
+    production_paths: Mapping[str, Path]
+    production_hashes: Mapping[str, str]
+    roots: AcceptanceArtifactRoots
+    qualification_sha256: str
+    signer_service: str
+
+
 @dataclass(slots=True)
-class _LatencyRuntime:
+class _ReleaseRuntime:
     engine: Engine
     factory: AsyncUnitOfWorkFactory
     authentication: LocalAuthenticationService
     action_memory: ActionMemoryRuntime
+    consents: object
     keys: Task1IdentityKeyBundle
     clock: _MutableClock
     closed: bool = False
@@ -94,6 +144,84 @@ class _LatencyRuntime:
         finally:
             self.engine.dispose()
             self.closed = True
+
+
+class _PersistedFamilyConsentReceiptVerifier:
+    """Reopen the same current guardian receipt at stage start and verification time."""
+
+    def __init__(self, consents: object, clock: Clock) -> None:
+        if not callable(getattr(consents, "require_current", None)) or not callable(
+            getattr(clock, "now", None)
+        ):
+            raise TypeError("production family consent verifier dependencies required")
+        self._consents = consents
+        self._clock = clock
+
+    def verify(
+        self,
+        receipt_id: UUID,
+        child_subject_id: UUID,
+        guardian_subject_id: UUID,
+        purpose: str,
+        at: datetime,
+    ) -> None:
+        from tuntun_core.domain.profile import ConsentPurpose, ConsentReceipt
+
+        if (
+            type(receipt_id) is not UUID
+            or receipt_id.int == 0
+            or type(child_subject_id) is not UUID
+            or child_subject_id.int == 0
+            or type(guardian_subject_id) is not UUID
+            or guardian_subject_id.int == 0
+            or child_subject_id == guardian_subject_id
+            or purpose != ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL.value
+            or type(at) is not datetime
+            or at.tzinfo is None
+        ):
+            raise PermissionError("family consent receipt rejected")
+        stage_start = at.astimezone(UTC)
+        now = self._clock.now()
+        if type(now) is not datetime or now.tzinfo is None or now.astimezone(UTC) < stage_start:
+            raise PermissionError("family consent receipt rejected")
+        try:
+            with asyncio.Runner() as runner:
+                at_start = runner.run(
+                    self._consents.require_current(
+                        child_subject_id,
+                        ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
+                        stage_start,
+                    )
+                )
+                current = runner.run(
+                    self._consents.require_current(
+                        child_subject_id,
+                        ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
+                        now.astimezone(UTC),
+                    )
+                )
+        except (KeyError, PermissionError, RuntimeError, TypeError, ValueError):
+            raise PermissionError("family consent receipt rejected") from None
+        if (
+            type(at_start) is not ConsentReceipt
+            or type(current) is not ConsentReceipt
+            or at_start != current
+            or current.id != receipt_id
+            or current.subject_id != child_subject_id
+            or current.actor_id != guardian_subject_id
+            or current.guardian_id != guardian_subject_id
+            or type(current.guardian_generation) is not int
+            or current.guardian_generation < 1
+            or current.purpose is not ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL
+            or current.granted is not True
+            or current.policy_version != ActionRegistry.default().version
+            or current.created_at.astimezone(UTC) > stage_start
+            or (
+                current.expires_at is not None
+                and current.expires_at.astimezone(UTC) <= now.astimezone(UTC)
+            )
+        ):
+            raise PermissionError("family consent receipt rejected")
 
 
 class _StaticFileSecretProvider:
@@ -162,13 +290,20 @@ class ReleaseCeremonyComposition:
         self._registry_schema = self._path(self._str(raw, "signer_registry_schema"))
         self._registry_path = self._path(self._str(raw, "signer_registry"))
         self._registry: SignerRegistry | None = None
-        self._runtimes: list[_LatencyRuntime] = []
+        self._runtimes: list[_ReleaseRuntime] = []
+        self._verifiers: list[object] = []
 
     @property
     def raw(self) -> Mapping[str, Any]:
         return self._raw
 
     def close(self) -> None:
+        while self._verifiers:
+            verifier = self._verifiers.pop()
+            close = getattr(verifier, "close", None)
+            if callable(close):
+                close()
+
         async def _close_all() -> None:
             while self._runtimes:
                 runtime = self._runtimes.pop()
@@ -208,6 +343,29 @@ class ReleaseCeremonyComposition:
             self._registry = SignerRegistry.load(self._registry_schema, self._registry_path)
         return self._registry
 
+    def require_signer_registry_paths(self, registry_path: Path, schema_path: Path) -> None:
+        registry_matches = self._same_regular_file(registry_path, self._registry_path)
+        schema_matches = self._same_regular_file(schema_path, self._registry_schema)
+        if not registry_matches or not schema_matches:
+            raise PermissionError("release signer registry path mismatch")
+        self.signer_registry()
+
+    def require_release_schema_paths(self, supplied: Mapping[str, Path]) -> None:
+        from scripts.evidence_schema_paths import EVIDENCE_SCHEMA_ROLES
+
+        if not isinstance(supplied, Mapping) or set(supplied) != EVIDENCE_SCHEMA_ROLES:
+            raise PermissionError("release evidence schema path mismatch")
+        configured = self._mapping(self._raw, "evidence_schemas")
+        if set(configured) != EVIDENCE_SCHEMA_ROLES:
+            raise PermissionError("release evidence schema path mismatch")
+        for role in sorted(EVIDENCE_SCHEMA_ROLES):
+            raw_path = configured.get(role)
+            candidate = supplied.get(role)
+            if type(raw_path) is not str or not isinstance(candidate, Path):
+                raise PermissionError("release evidence schema path mismatch")
+            if not self._same_regular_file(candidate, self._path(raw_path)):
+                raise PermissionError("release evidence schema path mismatch")
+
     def observation_path(self, kind: str) -> Path:
         measurements = self._mapping(self._raw, "soak_measurements")
         if measurements.get("kind") != "file_observations":
@@ -226,6 +384,25 @@ class ReleaseCeremonyComposition:
             raise PermissionError("trusted installed-state adapter is not configured")
         return self._path(self._str(installed, "path"))
 
+    def family_observation_path(self, stage_kind: str) -> Path:
+        measurements = self._mapping(self._raw, "family_stage_measurements")
+        if measurements.get("kind") != "file_observations":
+            raise PermissionError("trusted family-stage measurement adapter is not configured")
+        paths = measurements.get("paths_by_kind")
+        if not isinstance(paths, Mapping):
+            raise PermissionError("trusted family-stage measurement adapter is not configured")
+        value = paths.get(stage_kind)
+        if type(value) is not str:
+            raise PermissionError("trusted family-stage measurement adapter is not configured")
+        return self._path(value)
+
+    def evidence_schema_path(self, role: str) -> Path:
+        schemas = self._mapping(self._raw, "evidence_schemas")
+        value = schemas.get(role)
+        if type(value) is not str:
+            raise PermissionError("release evidence schema is not configured")
+        return self._path(value)
+
     def latency_receipt_verifier(
         self,
         *,
@@ -233,9 +410,9 @@ class ReleaseCeremonyComposition:
     ) -> object:
         from scripts.approve_latency_deviation import PersistedLatencyDeviationReceiptVerifier
 
-        runtime = self._latency_runtime()
+        runtime = self._release_runtime("latency_approval")
         self._runtimes.append(runtime)
-        return PersistedLatencyDeviationReceiptVerifier(
+        verifier = PersistedLatencyDeviationReceiptVerifier(
             uow_factory=runtime.factory,
             proposals=cast(Any, runtime.action_memory.action_proposals),
             authentication=cast(Any, runtime.authentication),
@@ -249,6 +426,8 @@ class ReleaseCeremonyComposition:
             action_policy_version=ActionRegistry.default().version,
             current_candidate=current_candidate,
         )
+        self._verifiers.append(verifier)
+        return verifier
 
     def latency_approval_service(
         self,
@@ -260,8 +439,8 @@ class ReleaseCeremonyComposition:
             PersistedLatencyDeviationReceiptVerifier,
         )
 
-        flow_runtime = self._latency_runtime()
-        verifier_runtime = self._latency_runtime()
+        flow_runtime = self._release_runtime("latency_approval")
+        verifier_runtime = self._release_runtime("latency_approval")
         self._runtimes.extend((flow_runtime, verifier_runtime))
         approval = self._mapping(self._raw, "latency_approval")
         context = ProposalContext(
@@ -285,6 +464,7 @@ class ReleaseCeremonyComposition:
             action_policy_version=ActionRegistry.default().version,
             current_candidate=current_candidate,
         )
+        self._verifiers.append(verifier)
         flow = _ProductionLatencyActionFlow(
             runtime=flow_runtime,
             context=context,
@@ -302,17 +482,387 @@ class ReleaseCeremonyComposition:
             raise PermissionError("production latency approval flow is not configured")
         return approved_at.astimezone(UTC) + timedelta(seconds=seconds)
 
-    def _latency_runtime(self) -> _LatencyRuntime:
+    def family_review_receipt_verifier(
+        self,
+        *,
+        current_candidate: tuple[str, str],
+    ) -> object:
+        return self._release_receipt_verifier(
+            section="family_review_approval",
+            action_name="release.family_stage.review",
+            draft_type=FamilyStageReviewActionDraft,
+            commitment_purposes=frozenset({"release.family_stage.review"}),
+            current_candidate=current_candidate,
+        )
+
+    def family_consent_receipt_verifier(self) -> object:
+        runtime = self._release_runtime("family_review_approval")
+        self._runtimes.append(runtime)
+        return _PersistedFamilyConsentReceiptVerifier(runtime.consents, _SystemUtcClock())
+
+    def family_review_approval_service(
+        self,
+        *,
+        current_candidate: tuple[str, str],
+    ) -> object:
+        from scripts.approve_family_review import PersistedFamilyReviewApprovalService
+
+        flow_runtime = self._release_runtime("family_review_approval")
+        self._runtimes.append(flow_runtime)
+        flow = _ProductionReleaseActionFlow(
+            runtime=flow_runtime,
+            owner=self._owner_action_context("family_review_approval"),
+            passkey_response_path=self._approval_passkey_path("family_review_approval"),
+        )
+        return PersistedFamilyReviewApprovalService(
+            action_flow=flow,
+            receipt_verifier=self.family_review_receipt_verifier(
+                current_candidate=current_candidate
+            ),
+        )
+
+    def family_review_binding_context(self) -> object:
+        from scripts.approve_family_review import FamilyReviewBindingContext
+
+        owner = self._owner_action_context("family_review_approval")
+        return FamilyReviewBindingContext(
+            household_id=owner.household_id,
+            policy_version=ActionRegistry.default().version,
+            owner_session_id=owner.session_id,
+            owner_subject_id=owner.subject_id,
+        )
+
+    def family_review_expires_at(self, approved_at: datetime) -> datetime:
+        return self._approval_expires_at(
+            "family_review_approval",
+            approved_at,
+            maximum_seconds=604_800,
+        )
+
+    def p1r0_approval_service(
+        self,
+        *,
+        current_candidate: tuple[str, str],
+    ) -> object:
+        from scripts.approve_p1r0 import PersistedP1R0ApprovalService
+
+        flow_runtime = self._release_runtime("p1r0_approval")
+        self._runtimes.append(flow_runtime)
+        verifier = self._release_receipt_verifier(
+            section="p1r0_approval",
+            action_name="release.p1r0",
+            draft_type=ReleaseP1R0ActionDraft,
+            commitment_purposes=frozenset({"release.p1r0", "release.p1r0.evidence"}),
+            current_candidate=current_candidate,
+        )
+        flow = _ProductionReleaseActionFlow(
+            runtime=flow_runtime,
+            owner=self._owner_action_context("p1r0_approval"),
+            passkey_response_path=self._approval_passkey_path("p1r0_approval"),
+        )
+        return PersistedP1R0ApprovalService(action_flow=flow, receipt_verifier=verifier)
+
+    def p1r0_binding_context(self) -> object:
+        from scripts.verify_p1r0 import P1R0BindingContext
+
+        owner = self._owner_action_context("p1r0_approval")
+        return P1R0BindingContext(
+            household_id=owner.household_id,
+            policy_version=ActionRegistry.default().version,
+            owner_session_id=owner.session_id,
+            owner_subject_id=owner.subject_id,
+        )
+
+    def p1r0_expires_at(self, approved_at: datetime) -> datetime:
+        return self._approval_expires_at(
+            "p1r0_approval",
+            approved_at,
+            maximum_seconds=300,
+        )
+
+    def acceptance_signer(
+        self,
+        service: str,
+        purpose: str,
+        now: datetime,
+    ) -> EvidenceSigner:
+        from scripts.acceptance_evidence_signing import KeychainAcceptanceEvidenceSigner
+
+        return KeychainAcceptanceEvidenceSigner(
+            provider=self._secret_provider,
+            registry=self.signer_registry(),
+            service=service,
+            purpose=purpose,
+            now=now,
+        )
+
+    def release_verification_dependencies(
+        self,
+        *,
+        current_candidate: tuple[str, str],
+        now: datetime,
+    ) -> object:
+        from scripts.acceptance_evidence_signing import AcceptanceEvidenceVerifier
+        from scripts.release_evidence_gate import VerificationDependencies
+
+        artifacts = self._production_acceptance_artifacts(
+            current_candidate=current_candidate,
+            now=now,
+        )
+        return VerificationDependencies(
+            acceptance_verifier=AcceptanceEvidenceVerifier(self.signer_registry(), now),
+            expected_candidate_binding=artifacts.candidate.binding_hashes,
+            expected_acceptance_evidence_hashes=artifacts.evidence_binding.expected_hashes(),
+            acceptance_production_evidence_paths=artifacts.production_paths,
+            acceptance_artifact_roots=artifacts.roots,
+            expected_acceptance_measurements_sha256=(artifacts.measurements.measurements_sha256),
+            latency_receipt_verifier=self.latency_receipt_verifier(
+                current_candidate=current_candidate
+            ),
+            family_review_receipt_verifier=self.family_review_receipt_verifier(
+                current_candidate=current_candidate
+            ),
+            family_consent_receipt_verifier=self.family_consent_receipt_verifier(),
+            expected_qualification_manifest_sha256=artifacts.qualification_sha256,
+        )
+
+    def production_acceptance_inputs(
+        self,
+        *,
+        current_candidate: tuple[str, str],
+        now: datetime,
+        signer_service: str,
+    ) -> object:
+        """Compose the only production report inputs from the closed ceremony config."""
+
+        from scripts.acceptance_evidence_signing import AcceptanceEvidenceVerifier
+        from scripts.run_acceptance import (
+            PRODUCTION_SIGNER_PURPOSE,
+            ProductionAcceptanceInputs,
+        )
+
+        artifacts = self._production_acceptance_artifacts(
+            current_candidate=current_candidate,
+            now=now,
+        )
+        if type(signer_service) is not str or signer_service != artifacts.signer_service:
+            raise PermissionError("production acceptance signer service mismatch")
+        return ProductionAcceptanceInputs(
+            candidate=artifacts.candidate,
+            measurements=artifacts.measurements,
+            signer=self.acceptance_signer(
+                signer_service,
+                PRODUCTION_SIGNER_PURPOSE,
+                now,
+            ),
+            verifier=AcceptanceEvidenceVerifier(self.signer_registry(), now),
+            evidence_binding=artifacts.evidence_binding,
+            production_evidence_paths=artifacts.production_paths,
+            production_evidence_hashes=artifacts.production_hashes,
+            artifact_roots=artifacts.roots,
+        )
+
+    def _production_acceptance_artifacts(
+        self,
+        *,
+        current_candidate: tuple[str, str],
+        now: datetime,
+    ) -> _ProductionAcceptanceArtifacts:
+        from scripts.run_acceptance import (
+            PRODUCTION_EVIDENCE_KEYS,
+            AcceptanceArtifactRoots,
+            AcceptanceEvidenceBinding,
+            acceptance_artifact_sha256,
+            load_acceptance_candidate_binding,
+            load_production_acceptance_measurements,
+        )
+
+        if (
+            type(current_candidate) is not tuple
+            or len(current_candidate) != 2
+            or any(type(value) is not str for value in current_candidate)
+            or type(now) is not datetime
+            or now.tzinfo is None
+        ):
+            raise TypeError("production acceptance verification context required")
+        configured = self._mapping(self._raw, "acceptance_verification")
+        required = {
+            "kind",
+            "candidate_binding",
+            "qualification_manifest",
+            "measurements",
+            "signer_service",
+            "artifact_roots",
+            "output_roots",
+            "production_evidence",
+        }
+        if set(configured) != required or configured.get("kind") != "bound_artifacts":
+            raise PermissionError("production acceptance verification config is not closed")
+        roots = AcceptanceArtifactRoots(
+            evidence_roots=self._configured_root_paths(configured, "artifact_roots"),
+            output_roots=self._configured_root_paths(configured, "output_roots"),
+        )
+        candidate = load_acceptance_candidate_binding(
+            self._path(self._str(configured, "candidate_binding")),
+            roots=roots,
+        )
+        if (candidate.version, candidate.commit) != current_candidate:
+            raise PermissionError("production acceptance candidate binding mismatch")
+        raw_paths = configured.get("production_evidence")
+        if not isinstance(raw_paths, Mapping) or set(raw_paths) != set(PRODUCTION_EVIDENCE_KEYS):
+            raise PermissionError("production acceptance evidence paths are not closed")
+        production_paths: dict[str, Path] = {}
+        production_hashes: dict[str, str] = {}
+        for role in PRODUCTION_EVIDENCE_KEYS:
+            raw_path = raw_paths.get(role)
+            if type(raw_path) is not str or not raw_path or self._looks_like_sha256(raw_path):
+                raise PermissionError("production acceptance evidence path rejected")
+            path = self._path(raw_path)
+            production_paths[role] = path
+            production_hashes[role] = acceptance_artifact_sha256(
+                path,
+                roots=roots.evidence_roots,
+            )
+        evidence = AcceptanceEvidenceBinding.from_artifacts(
+            candidate,
+            bilingual_persona_score_sha256=production_hashes["bilingual_persona_score_sha256"],
+            private_data_scan_sha256=production_hashes["private_data_scan_sha256"],
+        )
+        measurements_config = configured.get("measurements")
+        if (
+            not isinstance(measurements_config, Mapping)
+            or set(measurements_config) != {"kind", "path"}
+            or measurements_config.get("kind") != "content_free_acceptance_measurements_v1"
+        ):
+            raise PermissionError("production acceptance measurements are not configured")
+        measurement_path = measurements_config.get("path")
+        if type(measurement_path) is not str or not measurement_path:
+            raise PermissionError("production acceptance measurements are not configured")
+        measurements = load_production_acceptance_measurements(
+            self._path(measurement_path),
+            roots=roots,
+            now=now,
+        )
+        if measurements.candidate != candidate:
+            raise PermissionError("production acceptance measurement candidate mismatch")
+        qualification_sha256 = acceptance_artifact_sha256(
+            self._path(self._str(configured, "qualification_manifest")),
+            roots=roots.evidence_roots,
+        )
+        signer_service = self._str(configured, "signer_service")
+        return _ProductionAcceptanceArtifacts(
+            candidate=candidate,
+            measurements=measurements,
+            evidence_binding=evidence,
+            production_paths=production_paths,
+            production_hashes=production_hashes,
+            roots=roots,
+            qualification_sha256=qualification_sha256,
+            signer_service=signer_service,
+        )
+
+    @staticmethod
+    def _looks_like_sha256(value: str) -> bool:
+        return len(value) == 64 and all(character in "0123456789abcdef" for character in value)
+
+    def _configured_root_paths(
+        self,
+        configured: Mapping[str, Any],
+        key: str,
+    ) -> tuple[Path, ...]:
+        value = configured.get(key)
+        if type(value) is not list or not 1 <= len(value) <= 16:
+            raise PermissionError("production acceptance artifact roots are not configured")
+        roots: list[Path] = []
+        seen: set[Path] = set()
+        for raw in value:
+            if type(raw) is not str or not raw:
+                raise PermissionError("production acceptance artifact root rejected")
+            path = self._path(raw)
+            if path in seen:
+                raise PermissionError("production acceptance artifact root rejected")
+            seen.add(path)
+            roots.append(path)
+        return tuple(roots)
+
+    def _release_receipt_verifier(
+        self,
+        *,
+        section: str,
+        action_name: str,
+        draft_type: type[FamilyStageReviewActionDraft] | type[ReleaseP1R0ActionDraft],
+        commitment_purposes: frozenset[str],
+        current_candidate: tuple[str, str],
+    ) -> object:
+        from scripts.release_action_approval import PersistedReleaseActionReceiptVerifier
+
+        runtime = self._release_runtime(section)
+        self._runtimes.append(runtime)
+        verifier = PersistedReleaseActionReceiptVerifier(
+            uow_factory=runtime.factory,
+            proposals=cast(Any, runtime.action_memory.action_proposals),
+            authentication=cast(Any, runtime.authentication),
+            parameter_verifier=ActionParameterBindingVerifier(
+                runtime.keys.action_parameters.root_key,
+                key_id=runtime.keys.action_parameters.key_id,
+            ),
+            receipt_validator=ActionReceiptValidator(),
+            parameter_commitment_root=runtime.keys.action_parameters.root_key,
+            parameter_commitment_key_id=runtime.keys.action_parameters.key_id,
+            action_policy_version=ActionRegistry.default().version,
+            commitment_purposes=commitment_purposes,
+            action_name=action_name,
+            draft_type=draft_type,
+            current_candidate=current_candidate,
+        )
+        self._verifiers.append(verifier)
+        return verifier
+
+    def _owner_action_context(self, section: str) -> _OwnerActionContext:
+        approval = self._mapping(self._raw, section)
+        try:
+            owner = _OwnerActionContext(
+                household_id=UUID(self._str(approval, "household_id")),
+                subject_id=UUID(self._str(approval, "subject_id")),
+                session_id=UUID(self._str(approval, "session_id")),
+            )
+        except ValueError:
+            raise PermissionError("production release owner context is not configured") from None
+        return owner
+
+    def _approval_passkey_path(self, section: str) -> Path:
+        approval = self._mapping(self._raw, section)
+        path = self._path(self._str(approval, "passkey_response_file"))
+        if path.is_symlink() or not path.is_file():
+            raise PermissionError("production release passkey response is not configured")
+        return path
+
+    def _approval_expires_at(
+        self,
+        section: str,
+        approved_at: datetime,
+        *,
+        maximum_seconds: int,
+    ) -> datetime:
+        if type(approved_at) is not datetime or approved_at.tzinfo is None:
+            raise ValueError("release approval timestamp must be timezone-aware")
+        approval = self._mapping(self._raw, section)
+        seconds = approval.get("expires_seconds")
+        if type(seconds) is not int or not 1 <= seconds <= maximum_seconds:
+            raise PermissionError("production release approval flow is not configured")
+        return approved_at.astimezone(UTC) + timedelta(seconds=seconds)
+
+    def _release_runtime(self, section: str) -> _ReleaseRuntime:
         from tuntun_core.adapters.sqlcipher.engine import create_sqlcipher_engine
         from tuntun_core.bootstrap.action_memory import build_sqlcipher_action_memory_runtime
 
-        approval = self._mapping(self._raw, "latency_approval")
+        approval = self._mapping(self._raw, section)
         if approval.get("kind") != "local_passkey_sqlite":
-            raise PermissionError("production latency approval flow is not configured")
+            raise PermissionError("production release approval flow is not configured")
         database = self._mapping(approval, "database")
         db_path = self._path(self._str(database, "path"))
         if db_path.is_symlink() or not db_path.is_file():
-            raise PermissionError("production latency approval database is not configured")
+            raise PermissionError("production release approval database is not configured")
         kind = database.get("kind")
         if kind == "sqlite":
             engine = sa.create_engine(f"sqlite+pysqlite:///{db_path}", future=True)
@@ -320,13 +870,13 @@ class ReleaseCeremonyComposition:
             key_service = database.get("key_service", "tuntun.database")
             key_account = database.get("key_account", "root-v1")
             if type(key_service) is not str or type(key_account) is not str:
-                raise PermissionError("production latency approval database is not configured")
+                raise PermissionError("production release approval database is not configured")
             engine = create_sqlcipher_engine(
                 db_path,
                 self._secret_provider.get(key_service, key_account),
             )
         else:
-            raise PermissionError("production latency approval database is not configured")
+            raise PermissionError("production release approval database is not configured")
         try:
             clock = _MutableClock()
             keys = SecretProviderTask1IdentityKeyProvider(self._secret_provider).current_keys()
@@ -348,13 +898,14 @@ class ReleaseCeremonyComposition:
                     clock,
                 ),
             )
-            return _LatencyRuntime(
+            return _ReleaseRuntime(
                 engine=engine,
                 factory=factory,
                 authentication=cast(
                     LocalAuthenticationService, identity.identity_services.authentication
                 ),
                 action_memory=action_memory,
+                consents=identity.identity_services.consents,
                 keys=keys,
                 clock=clock,
             )
@@ -369,6 +920,25 @@ class ReleaseCeremonyComposition:
         if not path.is_absolute():
             path = self._config_path.parent / path
         return path
+
+    @staticmethod
+    def _same_regular_file(first: Path, second: Path) -> bool:
+        if not isinstance(first, Path) or not isinstance(second, Path):
+            return False
+        try:
+            unsafe = (
+                first.is_symlink()
+                or second.is_symlink()
+                or not first.is_file()
+                or not second.is_file()
+            )
+            if unsafe:
+                return False
+            first_stat = first.stat(follow_symlinks=False)
+            second_stat = second.stat(follow_symlinks=False)
+        except OSError:
+            return False
+        return (first_stat.st_dev, first_stat.st_ino) == (second_stat.st_dev, second_stat.st_ino)
 
     @staticmethod
     def _mapping(raw: Mapping[str, Any], key: str) -> Mapping[str, Any]:
@@ -389,7 +959,7 @@ class _ProductionLatencyActionFlow:
     def __init__(
         self,
         *,
-        runtime: _LatencyRuntime,
+        runtime: _ReleaseRuntime,
         context: ProposalContext,
         passkey_response_path: Path,
     ) -> None:
@@ -519,6 +1089,210 @@ class _ProductionLatencyActionFlow:
             limit_ms=request.limit_ms,
             release_notes_sha256=request.release_notes_sha256,
         )
+
+
+class _ProductionReleaseActionFlow:
+    def __init__(
+        self,
+        *,
+        runtime: _ReleaseRuntime,
+        owner: _OwnerActionContext,
+        passkey_response_path: Path,
+    ) -> None:
+        self._runtime = runtime
+        self._owner = owner
+        self._passkey_response_path = passkey_response_path
+        self._executed = False
+
+    def execute_family_review(
+        self,
+        request: object,
+        expected_binding: ActionBinding,
+    ) -> object:
+        from scripts.approve_family_review import FamilyReviewApprovalRequest
+
+        if type(request) is not FamilyReviewApprovalRequest:
+            raise TypeError("family review approval request required")
+        with asyncio.Runner() as runner:
+            return runner.run(self._execute(request, expected_binding))
+
+    async def execute_p1r0(
+        self,
+        request: object,
+        expected_binding: ActionBinding,
+    ) -> object:
+        from scripts.approve_p1r0 import P1R0ApprovalRequest
+
+        if type(request) is not P1R0ApprovalRequest:
+            raise TypeError("P1R0 approval request required")
+        return await self._execute(request, expected_binding)
+
+    async def _execute(self, request: object, expected_binding: ActionBinding) -> object:
+        from scripts.release_action_approval import ReleaseActionExecution
+
+        if self._executed:
+            raise PermissionError("release approval flow already consumed")
+        self._require_binding_context(expected_binding)
+        self._executed = True
+        runtime = self._runtime
+        started_at = datetime.now(UTC)
+        runtime.clock.set(started_at)
+        draft = self._draft_for_request(request, expected_binding)
+        context = ProposalContext(
+            household_id=self._owner.household_id,
+            subject_id=self._owner.subject_id,
+            actor_subject_id=self._owner.subject_id,
+            session_id=self._owner.session_id,
+            turn_id=expected_binding.turn_id,
+        )
+        async with runtime.factory() as uow:
+            source_receipt_id = await runtime.action_memory.local_action_sources.issue_in_uow(
+                uow,
+                context,
+                origin="local",
+            )
+            await uow.commit()
+        runtime.action_memory.action_provenance.attach_local(
+            draft,
+            context,
+            source_receipt_id=source_receipt_id,
+            origin="local",
+        )
+        proposal = await runtime.action_memory.action_proposals.stage(draft, context)
+        ActionBindingVerifier().require_exact(proposal.validated.binding, expected_binding)
+        if proposal.status != "pending" or proposal.execution_receipt_id is not None:
+            raise PermissionError("release approval proposal is not pending")
+
+        challenge_at = datetime.now(UTC)
+        runtime.clock.set(challenge_at)
+        challenge = await runtime.authentication.start(
+            AuthenticationRequest(
+                subject_id=self._owner.subject_id,
+                binding=expected_binding,
+                requested_assurance=AssuranceLevel.PASSKEY_VERIFIED,
+            )
+        )
+        response = read_stable_bytes(self._passkey_response_path, max_bytes=4096).decode(
+            "utf-8",
+            errors="strict",
+        )
+        approved_at = datetime.now(UTC)
+        runtime.clock.set(approved_at)
+        grant = await runtime.authentication.verify(
+            AuthenticationResponse(
+                challenge_id=challenge.challenge_id,
+                response=response.rstrip("\r\n"),
+                occurred_at=approved_at,
+            )
+        )
+        receipt_id = uuid4()
+        async with runtime.factory() as uow:
+            runtime.clock.set(approved_at)
+            auth = await runtime.authentication.consume_in_uow(
+                cast(Any, uow),
+                grant.grant_id,
+                expected_binding,
+            )
+            if (
+                auth.assurance is not AssuranceLevel.PASSKEY_VERIFIED
+                or auth.assurance_source != "passkey"
+                or auth.subject_id != self._owner.subject_id
+                or auth.consumed_at != approved_at
+            ):
+                raise PermissionError("release approval authentication rejected")
+            claims = cast(Any, uow).action_execution_claims
+            receipts = cast(Any, uow).action_receipts
+            proposals = cast(Any, uow).action_proposals
+            claim, created = await claims.claim(
+                proposal_id=proposal.proposal_id,
+                grant_id=grant.grant_id,
+                provider_name="phase1_external_services",
+                now=approved_at,
+            )
+            if created is not True:
+                raise PermissionError("release approval claim rejected")
+            sent_at = max(approved_at, datetime.now(UTC))
+            claim = await claims.mark_sent(claim.claim_id, sent_at)
+            receipt_at = max(sent_at, datetime.now(UTC))
+            receipt = ActionReceipt(
+                receipt_id=receipt_id,
+                proposal_id=proposal.proposal_id,
+                household_id=expected_binding.household_id,
+                action_name=expected_binding.action_name,
+                resource_scope=proposal.validated.resource_scope,
+                resource_id=expected_binding.resource_id,
+                idempotency_key=expected_binding.idempotency_key,
+                outcome="executed",
+                reason_code=self._reason_code(expected_binding.action_name),
+                occurred_at=receipt_at,
+            )
+            stored_receipt, inserted = await receipts.add_or_get_exact(receipt)
+            if inserted is not True or stored_receipt.receipt_id != receipt_id:
+                raise PermissionError("release approval receipt rejected")
+            finished_at = max(receipt_at, datetime.now(UTC))
+            await claims.mark_succeeded(claim.claim_id, receipt_id, finished_at)
+            await proposals.mark_executed(proposal.proposal_id, receipt_id)
+            await uow.commit()
+        return ReleaseActionExecution(receipt_id=receipt_id, approved_at=approved_at)
+
+    def _draft_for_request(
+        self,
+        request: object,
+        expected_binding: ActionBinding,
+    ) -> FamilyStageReviewActionDraft | ReleaseP1R0ActionDraft:
+        from scripts.approve_family_review import FamilyReviewApprovalRequest
+        from scripts.approve_p1r0 import P1R0ApprovalRequest
+
+        common: dict[str, Any] = {
+            "proposal_id": expected_binding.proposal_id,
+            "schema_version": "1.0",
+            "resource_type": expected_binding.resource_type,
+            "resource_id": expected_binding.resource_id,
+            "parameters_commitment": expected_binding.parameter_commitment,
+            "uncertainty_micros": 0,
+            "expires_at": request.expires_at,
+            "idempotency_key": expected_binding.idempotency_key,
+            "candidate_version": request.candidate_version,
+            "candidate_commit": request.candidate_commit,
+        }
+        if type(request) is FamilyReviewApprovalRequest:
+            return FamilyStageReviewActionDraft(
+                **common,
+                action_name="release.family_stage.review",
+                reviewed_stage_sha256=request.reviewed_stage_sha256,
+                decision=request.decision,
+            )
+        if type(request) is P1R0ApprovalRequest:
+            evidence_commitment = (
+                self._runtime.action_memory.action_parameter_commitments.commit_private(
+                    "action.parameters",
+                    rfc8785.dumps(dict(request.evidence_hashes)),
+                )
+            )
+            return ReleaseP1R0ActionDraft(
+                **common,
+                action_name="release.p1r0",
+                evidence_commitment=evidence_commitment,
+            )
+        raise TypeError("release approval request required")
+
+    def _require_binding_context(self, binding: object) -> None:
+        if (
+            type(binding) is not ActionBinding
+            or binding.household_id != self._owner.household_id
+            or binding.subject_id != self._owner.subject_id
+            or binding.session_id != self._owner.session_id
+            or binding.policy_version != ActionRegistry.default().version
+        ):
+            raise PermissionError("release approval binding context rejected")
+
+    @staticmethod
+    def _reason_code(action_name: str) -> str:
+        if action_name == "release.family_stage.review":
+            return "release.family_stage.review.executed"
+        if action_name == "release.p1r0":
+            return "release.p1r0.executed"
+        raise PermissionError("release approval action rejected")
 
 
 def _load_secret_provider(config: Mapping[str, Any], base_path: Path) -> SecretProvider:

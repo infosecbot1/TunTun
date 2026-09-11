@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tuntun.local/schemas/family-trial-v1.json",
+  "title": "Tuntun Phase 1 ordered family trial",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "candidate_version",
+    "candidate_commit",
+    "children_enrolled",
+    "stages",
+    "reviews"
+  ],
+  "properties": {
+    "schema_version": {"const": "tuntun.family-trial.v1"},
+    "candidate_version": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$"
+    },
+    "candidate_commit": {"type": "string", "pattern": "^[0-9a-f]{40,64}$"},
+    "children_enrolled": {"type": "boolean"},
+    "stages": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "items": {"$ref": "#/$defs/signedEvidence"}
+    },
+    "reviews": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 2,
+      "items": {"$ref": "#/$defs/signedEvidence"}
+    },
+    "child_stage": {"$ref": "#/$defs/signedEvidence"}
+  },
+  "$defs": {
+    "signedEvidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["protected", "payload", "signature_b64"],
+      "properties": {
+        "protected": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["envelope_version", "key_id", "algorithm", "purpose", "signed_at"],
+          "properties": {
+            "envelope_version": {"const": "tuntun.signed-evidence.v1"},
+            "key_id": {
+              "type": "string",
+              "minLength": 8,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9_.:-]+$"
+            },
+            "algorithm": {"const": "Ed25519"},
+            "purpose": {"enum": ["family_stage", "family_review"]},
+            "signed_at": {"type": "string", "format": "date-time", "maxLength": 64}
+          }
+        },
+        "payload": {"type": "object", "minProperties": 1, "maxProperties": 64},
+        "signature_b64": {
+          "type": "string",
+          "minLength": 88,
+          "maxLength": 88,
+          "pattern": "^[A-Za-z0-9+/]{86}==$"
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"children_enrolled": {"const": true}}},
+      "then": {
+        "required": ["child_stage"],
+        "properties": {"reviews": {"minItems": 2, "maxItems": 2}}
+      },
+      "else": {"not": {"required": ["child_stage"]}}
+    }
+  ]
+}

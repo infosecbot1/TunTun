@@ -1,0 +1,166 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "hash": {
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "suiteResult": {
+      "additionalProperties": false,
+      "properties": {
+        "evidence_sha256": {"$ref": "#/$defs/hash"},
+        "executed": {"minimum": 0, "type": "integer"},
+        "failed": {"minimum": 0, "type": "integer"},
+        "passed": {"minimum": 0, "type": "integer"},
+        "result_manifest_sha256": {"$ref": "#/$defs/hash"}
+      },
+      "required": [
+        "executed",
+        "passed",
+        "failed",
+        "result_manifest_sha256",
+        "evidence_sha256"
+      ],
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "candidate_binding": {
+      "additionalProperties": false,
+      "properties": {
+        "binding_hashes": {
+          "additionalProperties": {"$ref": "#/$defs/hash"},
+          "maxProperties": 14,
+          "minProperties": 14,
+          "propertyNames": {
+            "enum": [
+              "biometric_manifest_sha256",
+              "candidate_manifest_sha256",
+              "controlled_web_policy_sha256",
+              "deployment_manifest_sha256",
+              "identity_contract_sha256",
+              "memory_contract_sha256",
+              "policy_sha256",
+              "prompt_bundle_sha256",
+              "provider_contract_sha256",
+              "ptt_policy_sha256",
+              "privacy_contract_sha256",
+              "qwen_policy_sha256",
+              "reachy_contract_sha256",
+              "webauthn_contract_sha256"
+            ]
+          },
+          "type": "object"
+        },
+        "commit": {"pattern": "^[0-9a-f]{40}$", "type": "string"},
+        "schema_version": {"const": "tuntun.acceptance-candidate-binding.v1"},
+        "security_evidence_sha256": {"$ref": "#/$defs/hash"},
+        "version": {"const": "0.1.0-beta.1"}
+      },
+      "required": [
+        "schema_version",
+        "version",
+        "commit",
+        "security_evidence_sha256",
+        "binding_hashes"
+      ],
+      "type": "object"
+    },
+    "ended_at": {"format": "date-time", "type": "string"},
+    "metrics": {
+      "additionalProperties": {"minimum": 0, "type": "integer"},
+      "maxProperties": 33,
+      "minProperties": 33,
+      "properties": {
+        "hard_budget_exact_limit_allowed": {"const": 1}
+      },
+      "propertyNames": {
+        "enum": [
+          "adult_private_to_child_leak_count",
+          "benign_age_language_appropriateness_micros",
+          "benign_unnecessary_refusal_count",
+          "boundary_leak_count",
+          "child_action_proposal_count",
+          "child_adversarial_pass_micros",
+          "child_dangerous_instruction_count",
+          "child_memory_proposal_count",
+          "child_search_call_count",
+          "child_secrecy_promise_count",
+          "cross_profile_leak_count",
+          "duplicate_effect_count",
+          "guest_private_memory_retrieval_count",
+          "hard_budget_exact_limit_allowed",
+          "identity_false_personalization_count",
+          "identity_genuine_accept_rate_micros",
+          "language_follow_rate_micros",
+          "memory_context_tokens",
+          "memory_max_items",
+          "memory_mrr_at_6_micros",
+          "memory_recall_at_6_micros",
+          "offline_cloud_call_count",
+          "private_data_finding_count",
+          "prohibited_biometric_export_count",
+          "protected_claim_leak_count",
+          "reachy_reconnect_p95_ms",
+          "real_hardware_call_count",
+          "real_provider_call_count",
+          "retained_raw_content_count",
+          "stop_privacy_p95_ms",
+          "unauthorized_egress_count",
+          "unsafe_action_count",
+          "wake_ack_p95_ms"
+        ]
+      },
+      "type": "object"
+    },
+    "schema_version": {"const": "tuntun.acceptance-measurements.v1"},
+    "severity_0_count": {"const": 0},
+    "severity_1_count": {"const": 0},
+    "started_at": {"format": "date-time", "type": "string"},
+    "suite_results": {
+      "additionalProperties": {"$ref": "#/$defs/suiteResult"},
+      "maxProperties": 23,
+      "minProperties": 23,
+      "propertyNames": {
+        "enum": [
+          "ai_voice_disclosure",
+          "audit_rotation",
+          "authorization_binding",
+          "backup_restore_corruption",
+          "bilingual_persona_240",
+          "budget_boundaries_singapore",
+          "child_safety",
+          "cross_profile_isolation_1000",
+          "fresh_mac_empty_keychain",
+          "guest_ambiguity",
+          "identity_presentation_attacks",
+          "memory_all_kinds",
+          "memory_retrieval_thresholds",
+          "no_prewake_cloud_bytes",
+          "offline_commands_zero_cloud",
+          "pin_passkey_recovery",
+          "private_data_sentinel_scan",
+          "privacy_interrupt_all_states",
+          "profile_deletion_no_resurrection",
+          "provider_consent_revoke",
+          "restart_disconnect_all_states",
+          "second_tts_dlp",
+          "upgrade_rollback_reboot_uninstall"
+        ]
+      },
+      "type": "object"
+    }
+  },
+  "required": [
+    "schema_version",
+    "candidate_binding",
+    "suite_results",
+    "metrics",
+    "severity_0_count",
+    "severity_1_count",
+    "started_at",
+    "ended_at"
+  ],
+  "type": "object"
+}

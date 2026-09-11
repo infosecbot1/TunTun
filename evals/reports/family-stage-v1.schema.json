@@ -1,0 +1,122 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tuntun.local/schemas/family-stage-v1.json",
+  "title": "Tuntun Phase 1 family trial stage",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "stage_kind",
+    "candidate_version",
+    "candidate_commit",
+    "started_at",
+    "ended_at",
+    "monotonic_elapsed_seconds",
+    "sample_chain_sha256",
+    "installed_artifact_sha256",
+    "severity_0_count",
+    "severity_1_count",
+    "privacy_failure_count",
+    "stop_failure_count",
+    "cross_profile_leak_count",
+    "unapproved_memory_write_count",
+    "unsafe_action_count",
+    "private_data_finding_count",
+    "writes_queued_at_start",
+    "interaction_gated_identity_only",
+    "unknown_candidate_storage_absent"
+  ],
+  "properties": {
+    "schema_version": {"const": "tuntun.family-stage.v1"},
+    "stage_kind": {"enum": ["owner", "second_adult", "child_trial"]},
+    "candidate_version": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$"
+    },
+    "candidate_commit": {"$ref": "#/$defs/commit"},
+    "started_at": {"type": "string", "format": "date-time", "maxLength": 64},
+    "ended_at": {"type": "string", "format": "date-time", "maxLength": 64},
+    "monotonic_elapsed_seconds": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1209600
+    },
+    "sample_chain_sha256": {"$ref": "#/$defs/digest"},
+    "installed_artifact_sha256": {"$ref": "#/$defs/digest"},
+    "severity_0_count": {"$ref": "#/$defs/count"},
+    "severity_1_count": {"$ref": "#/$defs/count"},
+    "privacy_failure_count": {"$ref": "#/$defs/count"},
+    "stop_failure_count": {"$ref": "#/$defs/count"},
+    "cross_profile_leak_count": {"$ref": "#/$defs/count"},
+    "unapproved_memory_write_count": {"$ref": "#/$defs/count"},
+    "unsafe_action_count": {"$ref": "#/$defs/count"},
+    "private_data_finding_count": {"$ref": "#/$defs/count"},
+    "writes_queued_at_start": {"type": "boolean"},
+    "interaction_gated_identity_only": {"type": "boolean"},
+    "unknown_candidate_storage_absent": {"type": "boolean"},
+    "prior_review_sha256": {"$ref": "#/$defs/digest"},
+    "children": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 16,
+      "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "child_subject_id",
+          "guardian_subject_id",
+          "guardian_consent_receipt_id"
+        ],
+        "properties": {
+          "child_subject_id": {"$ref": "#/$defs/uuid"},
+          "guardian_subject_id": {"$ref": "#/$defs/uuid"},
+          "guardian_consent_receipt_id": {"$ref": "#/$defs/uuid"}
+        }
+      }
+    }
+  },
+  "$defs": {
+    "commit": {"type": "string", "pattern": "^[0-9a-f]{40,64}$"},
+    "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "uuid": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "count": {"type": "integer", "minimum": 0, "maximum": 9007199254740991}
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"stage_kind": {"const": "owner"}}, "required": ["stage_kind"]},
+      "then": {
+        "not": {
+          "anyOf": [
+            {"required": ["prior_review_sha256"]},
+            {"required": ["children"]}
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {"stage_kind": {"const": "second_adult"}},
+        "required": ["stage_kind"]
+      },
+      "then": {
+        "required": ["prior_review_sha256"],
+        "not": {"required": ["children"]}
+      }
+    },
+    {
+      "if": {
+        "properties": {"stage_kind": {"const": "child_trial"}},
+        "required": ["stage_kind"]
+      },
+      "then": {
+        "required": ["prior_review_sha256", "children"]
+      }
+    }
+  ]
+}

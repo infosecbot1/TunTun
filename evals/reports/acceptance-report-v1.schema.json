@@ -32,18 +32,20 @@
             "properties": {
               "hashes": {
                 "required": [
-                  "security_evidence_sha256",
                   "bilingual_persona_score_sha256",
                   "private_data_scan_sha256",
                   "hardware_evidence_sha256",
-                  "live_provider_evidence_sha256",
-                  "household_trial_evidence_sha256",
-                  "elapsed_soak_evidence_sha256",
-                  "p1r0_approval_sha256"
+                  "live_provider_evidence_sha256"
                 ]
               },
               "state": {"const": "required_for_production"}
             }
+          },
+          "frozen_component_hashes": {
+            "required": [
+              "acceptance_measurements_sha256",
+              "acceptance_measurements_schema_sha256"
+            ]
           },
           "signing_purpose": {"const": "acceptance.production"}
         }
@@ -123,6 +125,10 @@
     "expires_at": {"format": "date-time", "type": "string"},
     "frozen_component_hashes": {
       "additionalProperties": {"pattern": "^[0-9a-f]{64}$", "type": "string"},
+      "properties": {
+        "acceptance_measurements_sha256": {"pattern": "^[0-9a-f]{64}$", "type": "string"},
+        "acceptance_measurements_schema_sha256": {"pattern": "^[0-9a-f]{64}$", "type": "string"}
+      },
       "required": [
         "candidate_manifest_sha256",
         "prompt_bundle_sha256",
@@ -226,13 +232,9 @@
           "additionalProperties": false,
           "properties": {
             "bilingual_persona_score_sha256": {"pattern": "^[0-9a-f]{64}$", "type": "string"},
-            "elapsed_soak_evidence_sha256": {"pattern": "^[0-9a-f]{64}$", "type": "string"},
             "hardware_evidence_sha256": {"pattern": "^[0-9a-f]{64}$", "type": "string"},
-            "household_trial_evidence_sha256": {"pattern": "^[0-9a-f]{64}$", "type": "string"},
             "live_provider_evidence_sha256": {"pattern": "^[0-9a-f]{64}$", "type": "string"},
-            "p1r0_approval_sha256": {"pattern": "^[0-9a-f]{64}$", "type": "string"},
-            "private_data_scan_sha256": {"pattern": "^[0-9a-f]{64}$", "type": "string"},
-            "security_evidence_sha256": {"pattern": "^[0-9a-f]{64}$", "type": "string"}
+            "private_data_scan_sha256": {"pattern": "^[0-9a-f]{64}$", "type": "string"}
           },
           "type": "object"
         },

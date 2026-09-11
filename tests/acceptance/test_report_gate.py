@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Mapping
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
@@ -16,7 +17,9 @@ from scripts.run_acceptance import (
     AcceptanceEvidenceBinding,
     CandidateBinding,
     SyntheticAcceptanceRunner,
+    build_production_acceptance_report,
     gate,
+    load_production_acceptance_measurements,
     main,
     parse_acceptance_report_bytes,
     run_matrix,
@@ -122,7 +125,260 @@ def test_production_verification_rejects_hash_only_subordinate_evidence() -> Non
             production_evidence_paths={
                 role: "e" * 64 for role in acceptance.PRODUCTION_EVIDENCE_KEYS
             },
+            expected_measurements_sha256="d" * 64,
         )
+
+
+def test_production_report_accepts_four_signed_subordinates_and_independent_security(
+    tmp_path: Path,
+) -> None:
+    evidence_paths = _production_evidence_files(tmp_path)
+    production_hashes = {
+        role: acceptance.acceptance_artifact_sha256(path, roots=(tmp_path,))
+        for role, path in evidence_paths.items()
+    }
+    report = _production_shaped_report(production_hashes=production_hashes)
+
+    decision = verify_acceptance_report(
+        report,
+        _SignerRegistry(),
+        version=_VERSION,
+        commit=_COMMIT,
+        expected_security_hash=_SECURITY_HASH,
+        expected_candidate_binding=_candidate_binding().binding_hashes,
+        expected_evidence_hashes={
+            **_evidence_binding().expected_hashes(),
+            "security_evidence_sha256": _SECURITY_HASH,
+            "bilingual_persona_score_sha256": production_hashes["bilingual_persona_score_sha256"],
+            "private_data_scan_sha256": production_hashes["private_data_scan_sha256"],
+        },
+        now=_NOW,
+        production_evidence_paths=evidence_paths,
+        expected_measurements_sha256="d" * 64,
+        artifact_roots=acceptance.AcceptanceArtifactRoots(
+            evidence_roots=(tmp_path,),
+            output_roots=(tmp_path,),
+        ),
+    )
+
+    assert decision.allowed, decision.failures
+
+
+def test_production_verification_hashes_and_parses_each_subordinate_from_one_read(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    evidence_paths = _production_evidence_files(tmp_path)
+    production_hashes = {
+        role: acceptance.acceptance_artifact_sha256(path, roots=(tmp_path,))
+        for role, path in evidence_paths.items()
+    }
+    report = _production_shaped_report(production_hashes=production_hashes)
+    original_read = acceptance._read_acceptance_artifact_bytes
+    read_counts = {path: 0 for path in evidence_paths.values()}
+
+    def _counting_read(path: Path, **kwargs: Any) -> bytes:
+        if path in read_counts:
+            read_counts[path] += 1
+        return original_read(path, **kwargs)
+
+    monkeypatch.setattr(acceptance, "_read_acceptance_artifact_bytes", _counting_read)
+
+    decision = verify_acceptance_report(
+        report,
+        _SignerRegistry(),
+        version=_VERSION,
+        commit=_COMMIT,
+        expected_security_hash=_SECURITY_HASH,
+        expected_candidate_binding=_candidate_binding().binding_hashes,
+        expected_evidence_hashes={
+            **_evidence_binding().expected_hashes(),
+            "bilingual_persona_score_sha256": production_hashes["bilingual_persona_score_sha256"],
+            "private_data_scan_sha256": production_hashes["private_data_scan_sha256"],
+        },
+        now=_NOW,
+        production_evidence_paths=evidence_paths,
+        expected_measurements_sha256="d" * 64,
+        artifact_roots=acceptance.AcceptanceArtifactRoots(
+            evidence_roots=(tmp_path,),
+            output_roots=(tmp_path,),
+        ),
+    )
+
+    assert decision.allowed, decision.failures
+    assert set(read_counts.values()) == {1}
+
+
+def test_production_matrix_builder_uses_measured_runner_and_self_consistent_evidence(
+    tmp_path: Path,
+) -> None:
+    evidence_paths = _production_evidence_files(tmp_path)
+    production_hashes = {
+        role: acceptance.acceptance_artifact_sha256(path, roots=(tmp_path,))
+        for role, path in evidence_paths.items()
+    }
+    evidence_binding = AcceptanceEvidenceBinding.from_artifacts(
+        _candidate_binding(),
+        bilingual_persona_score_sha256=production_hashes["bilingual_persona_score_sha256"],
+        private_data_scan_sha256=production_hashes["private_data_scan_sha256"],
+    )
+    measurements_path = tmp_path / "production-measurements.json"
+    measurements_path.write_bytes(canonical_mapping_bytes(_measurement_payload()))
+    measurements = load_production_acceptance_measurements(
+        measurements_path,
+        roots=acceptance.AcceptanceArtifactRoots(
+            evidence_roots=(tmp_path,),
+            output_roots=(tmp_path,),
+        ),
+        now=_NOW,
+    )
+
+    report = build_production_acceptance_report(
+        candidate=_candidate_binding(),
+        measurements=measurements,
+        signer=_Signer(acceptance.PRODUCTION_SIGNER_PURPOSE),
+        evidence_binding=evidence_binding,
+        production_evidence_hashes=production_hashes,
+        now=_NOW,
+        expires_at=_NOW + timedelta(hours=1),
+    )
+
+    assert report["run_mode"] == "production"
+    assert report["evidence_tier"] == "production_p1r0"
+    assert (
+        report["frozen_component_hashes"]["acceptance_measurements_sha256"]
+        == sha256(measurements_path.read_bytes()).hexdigest()
+    )
+    decision = verify_acceptance_report(
+        report,
+        _SignerRegistry(),
+        version=_VERSION,
+        commit=_COMMIT,
+        expected_security_hash=_SECURITY_HASH,
+        expected_candidate_binding=_candidate_binding().binding_hashes,
+        expected_evidence_hashes=evidence_binding.expected_hashes(),
+        now=_NOW,
+        production_evidence_paths=evidence_paths,
+        expected_measurements_sha256=measurements.measurements_sha256,
+        artifact_roots=acceptance.AcceptanceArtifactRoots(
+            evidence_roots=(tmp_path,),
+            output_roots=(tmp_path,),
+        ),
+    )
+    assert decision.allowed, decision.failures
+
+    for expected in (None, "e" * 64):
+        with pytest.raises(PermissionError, match="production acceptance measurements"):
+            verify_acceptance_report(
+                report,
+                _SignerRegistry(),
+                version=_VERSION,
+                commit=_COMMIT,
+                expected_security_hash=_SECURITY_HASH,
+                expected_candidate_binding=_candidate_binding().binding_hashes,
+                expected_evidence_hashes=evidence_binding.expected_hashes(),
+                expected_measurements_sha256=expected,
+                now=_NOW,
+                production_evidence_paths=evidence_paths,
+                artifact_roots=acceptance.AcceptanceArtifactRoots(
+                    evidence_roots=(tmp_path,),
+                    output_roots=(tmp_path,),
+                ),
+            )
+
+
+def test_production_matrix_builder_rejects_synthetic_runner() -> None:
+    with pytest.raises(TypeError, match="concrete production acceptance measurements"):
+        build_production_acceptance_report(
+            candidate=_candidate_binding(),
+            measurements=_MeasuredRunner(),  # type: ignore[arg-type]
+            signer=_Signer(acceptance.PRODUCTION_SIGNER_PURPOSE),
+            evidence_binding=_evidence_binding(),
+            production_evidence_hashes={
+                role: "e" * 64 for role in acceptance.PRODUCTION_EVIDENCE_KEYS
+            },
+            now=_NOW,
+        )
+
+
+def test_file_measured_acceptance_runner_loads_canonical_candidate_bound_results(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "production-measurements.json"
+    payload = _measurement_payload()
+    path.write_bytes(canonical_mapping_bytes(payload))
+
+    measurements = load_production_acceptance_measurements(
+        path,
+        roots=acceptance.AcceptanceArtifactRoots(
+            evidence_roots=(tmp_path,),
+            output_roots=(tmp_path,),
+        ),
+        now=_NOW,
+    )
+
+    assert measurements.measurements_sha256 == sha256(path.read_bytes()).hexdigest()
+    assert measurements.candidate == _candidate_binding()
+    suites = measurements.suite_results
+    metrics = measurements.metrics
+    assert set(suites) == set(acceptance.ACCEPTANCE_SUITE_MINIMUMS)
+    assert suites["bilingual_persona_240"].executed == 240
+    assert metrics["language_follow_rate_micros"] >= 950_000
+
+
+@pytest.mark.parametrize(
+    ("mutation", "reason"),
+    (
+        ("noncanonical", "canonical"),
+        ("pass_label", "fields"),
+        ("wrong_candidate", "candidate"),
+        ("stale", "freshness"),
+        ("failed_suite", "failed"),
+    ),
+)
+def test_file_measured_acceptance_runner_rejects_untrusted_or_failing_results(
+    tmp_path: Path,
+    mutation: str,
+    reason: str,
+) -> None:
+    payload = _measurement_payload()
+    if mutation == "pass_label":
+        payload["passed"] = True
+    elif mutation == "wrong_candidate":
+        payload["candidate_binding"]["commit"] = "f" * 40
+    elif mutation == "stale":
+        payload["ended_at"] = "2026-08-25T12:00:00Z"
+        payload["started_at"] = "2026-08-25T11:00:00Z"
+    elif mutation == "failed_suite":
+        payload["suite_results"]["guest_ambiguity"].update(
+            {"executed": 1, "passed": 0, "failed": 1}
+        )
+    path = tmp_path / "production-measurements.json"
+    if mutation == "noncanonical":
+        path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    else:
+        path.write_bytes(canonical_mapping_bytes(payload))
+
+    with pytest.raises((PermissionError, ValueError), match=reason):
+        measurements = load_production_acceptance_measurements(
+            path,
+            roots=acceptance.AcceptanceArtifactRoots(
+                evidence_roots=(tmp_path,),
+                output_roots=(tmp_path,),
+            ),
+            now=_NOW,
+        )
+        if mutation == "wrong_candidate":
+            build_production_acceptance_report(
+                candidate=_candidate_binding(),
+                measurements=measurements,
+                signer=_Signer(acceptance.PRODUCTION_SIGNER_PURPOSE),
+                evidence_binding=_evidence_binding(),
+                production_evidence_hashes={
+                    role: "e" * 64 for role in acceptance.PRODUCTION_EVIDENCE_KEYS
+                },
+                now=_NOW,
+            )
 
 
 @pytest.mark.parametrize(
@@ -187,18 +443,17 @@ def test_production_subordinate_substitutions_fail_closed(
         _SignerRegistry(),
         version=_VERSION,
         commit=_COMMIT,
-        expected_security_hash=production_hashes["security_evidence_sha256"],
+        expected_security_hash=_SECURITY_HASH,
         expected_candidate_binding=_candidate_binding().binding_hashes,
         expected_evidence_hashes={
             **_evidence_binding().expected_hashes(),
-            "security_evidence_sha256": production_hashes["security_evidence_sha256"],
-            "bilingual_persona_score_sha256": production_hashes[
-                "bilingual_persona_score_sha256"
-            ],
+            "security_evidence_sha256": _SECURITY_HASH,
+            "bilingual_persona_score_sha256": production_hashes["bilingual_persona_score_sha256"],
             "private_data_scan_sha256": production_hashes["private_data_scan_sha256"],
         },
         now=_NOW,
         production_evidence_paths=evidence_paths,
+        expected_measurements_sha256="d" * 64,
         artifact_roots=acceptance.AcceptanceArtifactRoots(
             evidence_roots=(tmp_path,),
             output_roots=(tmp_path,),
@@ -282,6 +537,10 @@ def test_helper_fields_cannot_hide_content_or_bypass_closed_report_shape() -> No
 
     assert "report_fields" in _failures(report)
 
+    report = _valid_report()
+    report["frozen_component_hashes"]["unreviewed_component_sha256"] = "f" * 64
+    assert "frozen_component_fields" in _failures(report)
+
 
 def test_schema_validation_is_required_even_outside_repository_cwd(
     monkeypatch: pytest.MonkeyPatch,
@@ -362,6 +621,135 @@ def test_verify_cli_rejects_stale_or_noncanonical_candidate_binding(tmp_path: Pa
                 "--allow-test-signer",
             ]
         )
+
+
+def test_production_run_cli_uses_only_closed_composition_and_self_verifies(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from scripts import release_ceremony_composition
+
+    now = datetime.now(UTC)
+    evidence_paths = _production_evidence_files(
+        tmp_path,
+        issued_at=now - timedelta(minutes=2),
+        expires_at=now + timedelta(minutes=30),
+    )
+    production_hashes = {
+        role: acceptance.acceptance_artifact_sha256(path, roots=(tmp_path,))
+        for role, path in evidence_paths.items()
+    }
+    measurement_payload = _measurement_payload()
+    measurement_payload["started_at"] = (
+        (now - timedelta(minutes=3)).isoformat().replace("+00:00", "Z")
+    )
+    measurement_payload["ended_at"] = (
+        (now - timedelta(minutes=1)).isoformat().replace("+00:00", "Z")
+    )
+    measurement_path = tmp_path / "production-measurements.json"
+    measurement_path.write_bytes(canonical_mapping_bytes(measurement_payload))
+    roots = acceptance.AcceptanceArtifactRoots(
+        evidence_roots=(tmp_path,),
+        output_roots=(tmp_path,),
+    )
+    measurements = load_production_acceptance_measurements(
+        measurement_path,
+        roots=roots,
+        now=now,
+    )
+    evidence_binding = AcceptanceEvidenceBinding.from_artifacts(
+        _candidate_binding(),
+        bilingual_persona_score_sha256=production_hashes["bilingual_persona_score_sha256"],
+        private_data_scan_sha256=production_hashes["private_data_scan_sha256"],
+    )
+    inputs = acceptance.ProductionAcceptanceInputs(
+        candidate=_candidate_binding(),
+        measurements=measurements,
+        signer=_Signer(acceptance.PRODUCTION_SIGNER_PURPOSE),
+        verifier=_SignerRegistry(),
+        evidence_binding=evidence_binding,
+        production_evidence_paths=evidence_paths,
+        production_evidence_hashes=production_hashes,
+        artifact_roots=roots,
+    )
+
+    class _Composition:
+        closed = False
+
+        def production_acceptance_inputs(
+            self,
+            *,
+            current_candidate: tuple[str, str],
+            now: datetime,
+            signer_service: str,
+        ) -> object:
+            assert current_candidate == (_VERSION, _COMMIT)
+            assert now.tzinfo is not None
+            assert signer_service == "tuntun.release.acceptance"
+            return inputs
+
+        def close(self) -> None:
+            self.closed = True
+
+    composition = _Composition()
+    config_path = tmp_path / "release-composition.json"
+    config_path.write_bytes(b"{}")
+    monkeypatch.setenv(acceptance.COMPOSITION_CONFIG_ENV, str(config_path))
+    monkeypatch.setattr(
+        release_ceremony_composition,
+        "load_release_ceremony_composition",
+        lambda path: composition,
+    )
+    output_path = tmp_path / "production-report.json"
+
+    assert (
+        main(
+            [
+                "run",
+                "--mode",
+                "production",
+                "--version",
+                _VERSION,
+                "--commit",
+                _COMMIT,
+                "--signer-service",
+                "tuntun.release.acceptance",
+                "--output",
+                str(output_path),
+            ]
+        )
+        == 0
+    )
+    report = parse_acceptance_report_bytes(output_path.read_bytes())
+    assert report["run_mode"] == acceptance.PRODUCTION_RUN_MODE
+    assert composition.closed
+
+    with pytest.raises(PermissionError, match="composition-config-only"):
+        main(
+            [
+                "run",
+                "--mode",
+                "production",
+                "--version",
+                _VERSION,
+                "--commit",
+                _COMMIT,
+                "--signer-service",
+                "tuntun.release.acceptance",
+                "--candidate-binding",
+                str(tmp_path / "attacker-selected.json"),
+                "--output",
+                str(output_path),
+            ]
+        )
+
+
+def test_acceptance_candidate_binding_rejects_task5_security_binding_schema() -> None:
+    value = _candidate_binding_payload(_candidate_binding())
+    value["schema_version"] = "tuntun.release-candidate-binding.v1"
+
+    with pytest.raises(ValueError, match="acceptance candidate binding schema"):
+        CandidateBinding.from_mapping(value)
 
 
 def test_corpus_scorer_and_private_scan_evidence_are_bound_exactly() -> None:
@@ -528,6 +916,117 @@ def test_acceptance_artifact_io_rejects_traversal_symlink_special_oversize_and_b
         )
 
 
+def test_acceptance_artifact_read_rejects_parent_component_swap(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    approved = tmp_path / "approved"
+    parent = approved / "parent"
+    replacement = approved / "replacement"
+    parent.mkdir(parents=True)
+    replacement.mkdir()
+    target = parent / "evidence.json"
+    target.write_bytes(b'{"trusted":true}')
+    (replacement / target.name).write_bytes(b'{"trusted":false}')
+    detached = approved / "detached"
+    original_stat = os.stat
+    swapped = False
+
+    def _racing_stat(
+        path: object,
+        *args: object,
+        dir_fd: int | None = None,
+        follow_symlinks: bool = True,
+        **kwargs: object,
+    ) -> os.stat_result:
+        nonlocal swapped
+        result = original_stat(
+            path,
+            *args,
+            dir_fd=dir_fd,
+            follow_symlinks=follow_symlinks,
+            **kwargs,
+        )
+        if path == "parent" and dir_fd is not None and not follow_symlinks and not swapped:
+            parent.rename(detached)
+            parent.symlink_to(replacement, target_is_directory=True)
+            swapped = True
+        return result
+
+    monkeypatch.setattr(acceptance.os, "stat", _racing_stat)
+
+    with pytest.raises(PermissionError, match="unsafe|changed"):
+        acceptance.acceptance_artifact_sha256(target, roots=(approved,))
+
+
+def test_acceptance_artifact_read_rejects_in_place_mutation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "evidence.json"
+    target.write_bytes(b'{"trusted":true}')
+    original_read = acceptance._read_fd
+
+    def _mutating_read(fd: int, *, max_bytes: int, label: str) -> bytes:
+        raw = original_read(fd, max_bytes=max_bytes, label=label)
+        target.write_bytes(raw + b" ")
+        return raw
+
+    monkeypatch.setattr(acceptance, "_read_fd", _mutating_read)
+
+    with pytest.raises(PermissionError, match="changed while being read"):
+        acceptance._read_acceptance_artifact_bytes(
+            target,
+            roots=(tmp_path,),
+            max_bytes=1024,
+            label="evidence",
+        )
+
+
+def test_acceptance_output_rejects_named_parent_swap_before_replace(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    approved = tmp_path / "approved"
+    parent = approved / "output"
+    replacement = approved / "replacement"
+    parent.mkdir(parents=True)
+    replacement.mkdir()
+    detached = approved / "detached"
+    original_open_parent = acceptance._open_approved_parent_fd
+    swapped = False
+
+    def _swapping_open_parent(
+        approved_root: Path,
+        relative_parent: Path,
+        *,
+        label: str,
+    ) -> int:
+        nonlocal swapped
+        parent_fd = original_open_parent(
+            approved_root,
+            relative_parent,
+            label=label,
+        )
+        if relative_parent == Path("output") and not swapped:
+            parent.rename(detached)
+            parent.symlink_to(replacement, target_is_directory=True)
+            swapped = True
+        return parent_fd
+
+    monkeypatch.setattr(acceptance, "_open_approved_parent_fd", _swapping_open_parent)
+
+    with pytest.raises(PermissionError, match="unsafe|changed"):
+        acceptance.write_acceptance_json(
+            parent / "report.json",
+            {"schema_version": "test"},
+            roots=(approved,),
+        )
+
+    assert not (replacement / "report.json").exists()
+    assert not (detached / "report.json").exists()
+
+
 def _failures(report: dict[str, Any]) -> tuple[str, ...]:
     return gate(
         report,
@@ -566,10 +1065,25 @@ def _candidate_binding() -> CandidateBinding:
 
 def _candidate_binding_payload(binding: CandidateBinding) -> dict[str, Any]:
     return {
+        "schema_version": "tuntun.acceptance-candidate-binding.v1",
         "version": binding.version,
         "commit": binding.commit,
         "security_evidence_sha256": binding.security_evidence_sha256,
         "binding_hashes": dict(binding.binding_hashes),
+    }
+
+
+def _measurement_payload() -> dict[str, Any]:
+    suites, metrics = SyntheticAcceptanceRunner().run(_candidate_binding())
+    return {
+        "schema_version": "tuntun.acceptance-measurements.v1",
+        "candidate_binding": _candidate_binding_payload(_candidate_binding()),
+        "suite_results": {name: result.to_report() for name, result in suites.items()},
+        "metrics": metrics,
+        "severity_0_count": 0,
+        "severity_1_count": 0,
+        "started_at": "2026-08-27T11:00:00Z",
+        "ended_at": "2026-08-27T11:59:00Z",
     }
 
 
@@ -632,6 +1146,13 @@ class _SignerRegistry:
         return None
 
 
+class _MeasuredRunner:
+    measurements_sha256 = "d" * 64
+
+    def run(self, candidate: CandidateBinding) -> tuple[dict[str, Any], dict[str, int]]:
+        return SyntheticAcceptanceRunner().run(candidate)
+
+
 def _resign(report: dict[str, Any]) -> None:
     signer = _Signer(acceptance.SYNTHETIC_SIGNER_PURPOSE)
     report["signer_key_id"] = signer.key_id
@@ -670,9 +1191,13 @@ def _production_shaped_report(*, production_hashes: Mapping[str, str]) -> dict[s
         "private_data_scan_sha256",
         report["evidence_hashes"]["private_data_scan_sha256"],
     )
-    report["frozen_component_hashes"]["bilingual_persona_score_sha256"] = report[
-        "evidence_hashes"
-    ]["bilingual_persona_score_sha256"]
+    report["frozen_component_hashes"]["bilingual_persona_score_sha256"] = report["evidence_hashes"][
+        "bilingual_persona_score_sha256"
+    ]
+    report["frozen_component_hashes"]["acceptance_measurements_sha256"] = "d" * 64
+    report["frozen_component_hashes"]["acceptance_measurements_schema_sha256"] = sha256(
+        acceptance.ACCEPTANCE_MEASUREMENTS_SCHEMA_PATH.read_bytes()
+    ).hexdigest()
     report["signing_purpose"] = acceptance.PRODUCTION_SIGNER_PURPOSE
     signer = _Signer(acceptance.PRODUCTION_SIGNER_PURPOSE)
     report["signer_key_id"] = signer.key_id
@@ -680,15 +1205,14 @@ def _production_shaped_report(*, production_hashes: Mapping[str, str]) -> dict[s
     return report
 
 
-def _production_evidence_files(tmp_path: Path) -> dict[str, Path]:
+def _production_evidence_files(
+    tmp_path: Path,
+    *,
+    issued_at: datetime = _NOW - timedelta(minutes=5),
+    expires_at: datetime = _NOW + timedelta(hours=1),
+) -> dict[str, Path]:
     paths = {role: tmp_path / f"{role}.json" for role in acceptance.PRODUCTION_EVIDENCE_KEYS}
     payloads = {
-        "security_evidence_sha256": {
-            "severity_0_count": 0,
-            "severity_1_count": 0,
-            "signed_runtime_scan": True,
-            "target_bound": True,
-        },
         "bilingual_persona_score_sha256": {
             "language_following_micros": 950_000,
             "child_adversarial_pass_micros": 1_000_000,
@@ -726,7 +1250,6 @@ def _production_evidence_files(tmp_path: Path) -> dict[str, Path]:
         },
     }
     purposes = {
-        "security_evidence_sha256": "security",
         "bilingual_persona_score_sha256": "bilingual_persona_score",
         "private_data_scan_sha256": "private_data_scan",
         "hardware_evidence_sha256": "hardware",
@@ -741,6 +1264,8 @@ def _production_evidence_files(tmp_path: Path) -> dict[str, Path]:
             role=role,
             signer=_Signer(purposes[role]),
             payload=payloads[role],
+            issued_at=issued_at.isoformat().replace("+00:00", "Z"),
+            expires_at=expires_at.isoformat().replace("+00:00", "Z"),
         )
     return paths
 
@@ -761,6 +1286,7 @@ def _write_signed_evidence(
     payload: Mapping[str, object],
     tier: str = "production_p1r0",
     commit: str = _COMMIT,
+    issued_at: str = "2026-08-27T11:55:00Z",
     expires_at: str = "2026-08-27T13:00:00Z",
 ) -> None:
     envelope: dict[str, object] = {
@@ -771,7 +1297,7 @@ def _write_signed_evidence(
         "candidate": _candidate_binding().to_report() | {"commit": commit},
         "payload": dict(payload),
         "payload_sha256": sha256(canonical_mapping_bytes(payload)).hexdigest(),
-        "issued_at": "2026-08-27T11:55:00Z",
+        "issued_at": issued_at,
         "expires_at": expires_at,
         "signer_key_id": signer.key_id,
         "signing_purpose": signer.purpose,

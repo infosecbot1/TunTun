@@ -65,6 +65,35 @@ async def test_guardian_may_consent_for_child(
     assert receipt.granted is True
 
 
+@pytest.mark.asyncio
+async def test_guardian_can_grant_current_private_beta_child_trial_consent(
+    identity_env,
+    identity_mutations,
+    consent_service,
+    guardian,
+    child,
+) -> None:
+    command = _grant_consent_command(
+        identity_env,
+        child,
+        guardian.id,
+        ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
+        guardian_generation=child.guardian_generation,
+    )
+    grant = identity_env.grant_for(guardian.id, command.action_binding)
+
+    receipt = await identity_mutations.grant_consent(command, grant.id)
+    current = await consent_service.require_current(
+        child.id,
+        ConsentPurpose.PRIVATE_BETA_CHILD_TRIAL,
+        identity_env.clock.now(),
+    )
+
+    assert current == receipt
+    assert receipt.guardian_id == guardian.id
+    assert receipt.guardian_generation == child.guardian_generation
+
+
 def test_action_parameter_commitment_key_id_substitution_is_rejected(
     identity_env,
     adult_a,

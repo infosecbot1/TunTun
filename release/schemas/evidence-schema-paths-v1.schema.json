@@ -1,0 +1,67 @@
+{
+  "$id": "https://tuntun.local/schemas/evidence-schema-paths-v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": "tuntun.evidence-schema-paths.v1"
+    },
+    "schemas": {
+      "additionalProperties": false,
+      "properties": {
+        "acceptance": {
+          "$ref": "#/$defs/repositoryPath"
+        },
+        "family_review": {
+          "$ref": "#/$defs/repositoryPath"
+        },
+        "family_stage": {
+          "$ref": "#/$defs/repositoryPath"
+        },
+        "family_trial": {
+          "$ref": "#/$defs/repositoryPath"
+        },
+        "latency_deviation": {
+          "$ref": "#/$defs/repositoryPath"
+        },
+        "p1r0_approval": {
+          "$ref": "#/$defs/repositoryPath"
+        },
+        "security": {
+          "$ref": "#/$defs/repositoryPath"
+        },
+        "soak_bundle": {
+          "$ref": "#/$defs/repositoryPath"
+        },
+        "soak_run": {
+          "$ref": "#/$defs/repositoryPath"
+        }
+      },
+      "required": [
+        "acceptance",
+        "family_review",
+        "family_stage",
+        "family_trial",
+        "latency_deviation",
+        "p1r0_approval",
+        "security",
+        "soak_bundle",
+        "soak_run"
+      ],
+      "type": "object"
+    }
+  },
+  "required": [
+    "schema_version",
+    "schemas"
+  ],
+  "type": "object",
+  "$defs": {
+    "repositoryPath": {
+      "maxLength": 256,
+      "minLength": 1,
+      "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$))[A-Za-z0-9._+/-]+$",
+      "type": "string"
+    }
+  }
+}

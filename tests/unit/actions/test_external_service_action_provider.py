@@ -842,6 +842,7 @@ def _case(action_name: str) -> _Case:
                 "candidate_commit": COMMIT,
                 "candidate_version": "p1-r0",
                 "evidence_commitment": evidence_commitment.model_dump(mode="json"),
+                "expires_at": (NOW + timedelta(minutes=5)).isoformat().replace("+00:00", "Z"),
             },
         )
     if action_name == "release.latency.accept":
@@ -883,6 +884,7 @@ def _case(action_name: str) -> _Case:
                 "candidate_commit": COMMIT,
                 "candidate_version": "p1-r0",
                 "decision": "proceed",
+                "expires_at": (NOW + timedelta(minutes=5)).isoformat().replace("+00:00", "Z"),
                 "reviewed_stage_sha256": SHA256,
             },
         )

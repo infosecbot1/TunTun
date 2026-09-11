@@ -378,6 +378,7 @@ class ConsentActionDraft(ActionDraftBase):
         "cloud_tts",
         "web_search",
         "child_durable_memory_v1",
+        "private_beta_child_trial",
     ]
     expected_latest_receipt_id: UUID | None
     guardian_generation: Annotated[int, Field(ge=1)] | None = None

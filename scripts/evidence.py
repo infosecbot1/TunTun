@@ -7,13 +7,14 @@ import re
 import secrets
 import stat
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal, Protocol, cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import jsonschema  # type: ignore[import-untyped]
 import rfc8785
@@ -36,6 +37,10 @@ type EvidencePurpose = Literal[
     "target_runtime",
     "network_scan",
     "acceptance",
+    "bilingual_persona_score",
+    "private_data_scan",
+    "hardware",
+    "live_provider",
     "controlled_web",
     "soak_run",
     "soak_bundle",
@@ -62,6 +67,10 @@ AUTOMATION_PURPOSES = frozenset(
         "target_runtime",
         "network_scan",
         "acceptance",
+        "bilingual_persona_score",
+        "private_data_scan",
+        "hardware",
+        "live_provider",
         "controlled_web",
         "soak_run",
         "soak_bundle",
@@ -92,6 +101,57 @@ class EvidenceSigningService(Protocol):
     purpose: EvidencePurpose | str
 
     def sign(self, payload: Mapping[str, Any]) -> SignedEvidence: ...
+
+
+def write_new_private_file(path: Path, data: bytes, *, max_bytes: int) -> None:
+    """Atomically create one owner-only file without replacing an existing name."""
+    if (
+        not isinstance(path, Path)
+        or type(data) is not bytes
+        or type(max_bytes) is not int
+        or max_bytes <= 0
+        or len(data) > max_bytes
+        or path.name in {"", ".", ".."}
+    ):
+        raise ValueError("private output rejected")
+    parent = path.parent
+    parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    directory_fd = os.open(parent, directory_flags)
+    temporary = f".{path.name}.{os.getpid()}.{uuid4().hex}.tmp"
+    created = False
+    try:
+        directory_stat = os.fstat(directory_fd)
+        if not stat.S_ISDIR(directory_stat.st_mode) or directory_stat.st_uid != os.geteuid():
+            raise PermissionError("private output directory rejected")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(temporary, flags, 0o600, dir_fd=directory_fd)
+        try:
+            os.fchmod(fd, 0o600)
+            view = memoryview(data)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("private output write failed")
+                view = view[written:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.link(
+            temporary,
+            path.name,
+            src_dir_fd=directory_fd,
+            dst_dir_fd=directory_fd,
+            follow_symlinks=False,
+        )
+        created = True
+        os.fsync(directory_fd)
+    finally:
+        with suppress(FileNotFoundError):
+            os.unlink(temporary, dir_fd=directory_fd)
+        os.close(directory_fd)
+    if not created:
+        raise OSError("private output was not created")
 
 
 def _json_ready(value: Any) -> Any:
@@ -287,6 +347,34 @@ def default_release_evidence_key_specs() -> tuple[ReleaseEvidenceKeySpec, ...]:
             "acceptance",
             "automation",
             "tuntun.release.acceptance",
+            "ed25519-v1",
+        ),
+        ReleaseEvidenceKeySpec(
+            "bilingual-persona-score-v1",
+            "bilingual_persona_score",
+            "automation",
+            "tuntun.release.bilingual-persona-score",
+            "ed25519-v1",
+        ),
+        ReleaseEvidenceKeySpec(
+            "private-data-scan-v1",
+            "private_data_scan",
+            "automation",
+            "tuntun.release.private-data-scan",
+            "ed25519-v1",
+        ),
+        ReleaseEvidenceKeySpec(
+            "hardware-evidence-v1",
+            "hardware",
+            "automation",
+            "tuntun.release.hardware-evidence",
+            "ed25519-v1",
+        ),
+        ReleaseEvidenceKeySpec(
+            "live-provider-evidence-v1",
+            "live_provider",
+            "automation",
+            "tuntun.release.live-provider-evidence",
             "ed25519-v1",
         ),
         ReleaseEvidenceKeySpec(
