@@ -17,7 +17,6 @@ from tuntun_edge.audio.session import (
 from tuntun_edge.audio.vad import VAD_FRAME_BYTES, VadResult
 from tuntun_edge.audio.wakeword import WAKE_FRAME_BYTES, WakeFrameDecision
 
-
 TURN_ID = UUID("12345678-1234-5678-1234-567812345678")
 WAKE_FRAME = b"w" * WAKE_FRAME_BYTES
 PRE_WAKE_FRAME = b"p" * WAKE_FRAME_BYTES
@@ -64,6 +63,21 @@ class _FailingAfterWakeVad:
             self._remaining_ok_frames -= 1
             return VadResult(is_voice=True, started=False, ended=False)
         raise RuntimeError("private child voice bytes")
+
+
+class _PrivateDetectorBaseException(BaseException):
+    pass
+
+
+class _BaseExceptionAfterWakeVad:
+    def __init__(self) -> None:
+        self._remaining_ok_frames = 4
+
+    def process(self, frame: bytes) -> VadResult:
+        if self._remaining_ok_frames > 0:
+            self._remaining_ok_frames -= 1
+            return VadResult(is_voice=True, started=False, ended=False)
+        raise _PrivateDetectorBaseException("private base child voice bytes")
 
 
 class _CancellingAfterWakeVad:
@@ -168,9 +182,7 @@ def test_stop_keyword_cancels_turn_clears_buffer_and_does_not_emit_stop_audio() 
         wake_detector=_WakeDetector((WakeFrameDecision(detected=True, score_micros=900_000),)),
         vad=_Vad(),
         stop_detector=_StopDetector(
-            (
-                WakeFrameDecision(detected=True, score_micros=950_000),
-            ),
+            (WakeFrameDecision(detected=True, score_micros=950_000),),
         ),
         turn_id_factory=lambda: TURN_ID,
     )
@@ -237,6 +249,58 @@ def test_dependency_raised_coordinator_error_still_clears_active_turn() -> None:
 
     with pytest.raises(WakeSessionCoordinatorError, match="^wake-session-detector-fault$"):
         coordinator.process_frame(b"e" * WAKE_FRAME_BYTES)
+
+    assert ring.pre_wake_size == 0
+    assert ring.post_wake_size == 0
+    assert coordinator.process_frame(PRE_WAKE_FRAME) == ()
+
+
+def test_dependency_base_exception_clears_active_turn_and_raises_content_free_fault() -> None:
+    ring = AudioRing(bytes_per_second=32_000, pre_roll_seconds=3, turn_limit_bytes=8192)
+    coordinator = WakeVadSessionCoordinator(
+        ring=ring,
+        wake_detector=_WakeDetector(
+            (
+                WakeFrameDecision(detected=True, score_micros=900_000),
+                WakeFrameDecision(detected=False, score_micros=0),
+            ),
+        ),
+        vad=_BaseExceptionAfterWakeVad(),
+        turn_id_factory=lambda: TURN_ID,
+    )
+    assert coordinator.process_frame(WAKE_FRAME)[0] == TurnStarted(
+        turn_id=TURN_ID,
+        wake_score_micros=900_000,
+    )
+
+    with pytest.raises(WakeSessionCoordinatorError, match="^wake-session-detector-fault$"):
+        coordinator.process_frame(b"g" * WAKE_FRAME_BYTES)
+
+    assert ring.pre_wake_size == 0
+    assert ring.post_wake_size == 0
+    assert coordinator.process_frame(PRE_WAKE_FRAME) == ()
+
+
+def test_malformed_frame_during_active_turn_clears_state_and_raises_content_free_fault() -> None:
+    ring = AudioRing(bytes_per_second=32_000, pre_roll_seconds=3, turn_limit_bytes=8192)
+    coordinator = WakeVadSessionCoordinator(
+        ring=ring,
+        wake_detector=_WakeDetector(
+            (
+                WakeFrameDecision(detected=True, score_micros=900_000),
+                WakeFrameDecision(detected=False, score_micros=0),
+            ),
+        ),
+        vad=_Vad(),
+        turn_id_factory=lambda: TURN_ID,
+    )
+    assert coordinator.process_frame(WAKE_FRAME)[0] == TurnStarted(
+        turn_id=TURN_ID,
+        wake_score_micros=900_000,
+    )
+
+    with pytest.raises(WakeSessionCoordinatorError, match="^wake-session-detector-fault$"):
+        coordinator.process_frame(b"too-short")
 
     assert ring.pre_wake_size == 0
     assert ring.post_wake_size == 0
@@ -331,7 +395,7 @@ def test_post_wake_frame_limit_rejects_bool_and_values_above_policy_ceiling() ->
             ring=AudioRing(bytes_per_second=32_000, pre_roll_seconds=3, turn_limit_bytes=8192),
             wake_detector=_WakeDetector((WakeFrameDecision(detected=True, score_micros=900_000),)),
             vad=_Vad(),
-            max_post_wake_frames=True,  # type: ignore[arg-type]
+            max_post_wake_frames=True,
             turn_id_factory=lambda: TURN_ID,
         )
 

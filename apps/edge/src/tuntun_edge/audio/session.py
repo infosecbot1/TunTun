@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Final, Literal, Protocol, TypeAlias
+from typing import Final, Literal, Protocol
 from uuid import UUID, uuid4
 
 from tuntun_edge.audio.buffer import AudioRing
@@ -41,8 +41,8 @@ class PostWakeAudio:
     pcm: bytes = field(repr=False)
 
 
-TurnFinishReason: TypeAlias = Literal["vad_end"]
-TurnCancelReason: TypeAlias = Literal[
+type TurnFinishReason = Literal["vad_end"]
+type TurnCancelReason = Literal[
     "stop",
     "privacy",
     "cancel",
@@ -63,7 +63,7 @@ class TurnCancelled:
     reason: TurnCancelReason
 
 
-WakeSessionEvent: TypeAlias = TurnStarted | PostWakeAudio | TurnFinished | TurnCancelled
+type WakeSessionEvent = TurnStarted | PostWakeAudio | TurnFinished | TurnCancelled
 
 
 class WakeSessionCoordinatorError(RuntimeError):
@@ -120,15 +120,22 @@ class WakeVadSessionCoordinator:
         self._active_turn_id: UUID | None = None
 
     def process_frame(self, frame: bytes) -> tuple[WakeSessionEvent, ...]:
-        if type(frame) is not bytes or len(frame) != WAKE_FRAME_BYTES:
-            raise ValueError("wake-session-frame-contract")
+        had_active_turn = self._active_turn_id is not None
         try:
+            if type(frame) is not bytes or len(frame) != WAKE_FRAME_BYTES:
+                raise ValueError("wake-session-frame-contract")
             return self._process_valid_frame(frame)
         except _CONTROL_FLOW_ERRORS:
             self._clear_active_turn()
             raise
-        except Exception:
+        except BaseException as error:
             self._clear_active_turn()
+            if (
+                not had_active_turn
+                and type(error) is ValueError
+                and str(error) == "wake-session-frame-contract"
+            ):
+                raise
             raise WakeSessionCoordinatorError() from None
 
     def _process_valid_frame(self, frame: bytes) -> tuple[WakeSessionEvent, ...]:
