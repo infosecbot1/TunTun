@@ -4,7 +4,7 @@ Tuntun is a local-authority, bilingual family-assistant framework designed aroun
 
 ## Project status
 
-The repository currently contains the reviewed six-phase architecture, UI/UX specification, security/privacy assurance package, and executable implementation plans. It does **not** yet contain the production runtime. Start with the disposable Reachy voice proof of concept, then promote only capabilities whose named evidence gates pass.
+The repository contains the Phase 1 runtime implementation together with the reviewed six-phase architecture, UI/UX specification, security/privacy assurance package, and executable implementation plans. The implementation has not completed owner-local physical qualification on the approved Mac and Reachy, and no Phase 1 beta has been published. Start with the simulator and disposable Reachy voice proof of concept; promote only capabilities whose named evidence gates pass.
 
 Phase 1 preview packaging is simulator-first. The public repository contains source, tests, synthetic evidence fixtures, and reproducible release-candidate tooling; it does not contain household secrets, private family evidence, production P1R0 approval, model weights, or a published release artifact.
 

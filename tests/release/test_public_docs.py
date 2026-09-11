@@ -28,6 +28,7 @@ def test_public_docs_state_preview_limits_without_publication_claim() -> None:
     security = _read("SECURITY.md")
     quickstart = _read("docs/operations/quickstart-simulator.md")
     overview = _read("docs/architecture/overview.md")
+    readme = _read("README.md")
 
     assert "private vulnerability reports" in security
     assert "no conversation content in security reports" in security
@@ -37,6 +38,10 @@ def test_public_docs_state_preview_limits_without_publication_claim() -> None:
     assert "no provider api key" in quickstart
     assert "no reachy hardware" in quickstart
     assert "published release" not in quickstart
+    assert "contains the phase 1 runtime implementation" in readme
+    assert "does not yet contain the production runtime" not in readme
+    assert "has not completed owner-local physical qualification" in readme
+    assert "no phase 1 beta has been published" in readme
 
 
 def test_license_and_notice_are_apache_only_and_exclude_weights() -> None:
