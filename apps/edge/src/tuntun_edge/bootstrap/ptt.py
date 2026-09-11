@@ -394,8 +394,7 @@ class _ReachyPttBundleManifest(ContractModel):
         ):
             raise ValueError("Reachy PTT runtime package binding invalid")
         packages = tuple(
-            package.model_dump(mode="python", warnings="error")
-            for package in self.runtime_packages
+            package.model_dump(mode="python", warnings="error") for package in self.runtime_packages
         )
         computed = hashlib.sha256(
             canonical_mapping_bytes({"runtime_packages": packages})

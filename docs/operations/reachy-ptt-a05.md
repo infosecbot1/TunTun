@@ -86,8 +86,30 @@ Build commands must use previously built project wheels and must not download, t
   --capability-report-sha256 <64-hex-digest> \
   --commissioning-state-sha256 <64-hex-digest> \
   --runtime-inventory-sha256 <64-hex-digest> \
+  --runtime-package-manifest var/hardware/reachy-a05-runtime-packages.json \
   --dispatcher-sha256 <64-hex-digest>
 ```
+
+`--runtime-package-manifest` is an offline, operator-supplied JSON file sourced from the
+same reviewed target runtime inventory used to compute `--runtime-inventory-sha256`; do not
+query the Reachy host, package indexes, local installed state, credentials, or hardware during
+bundle build. The file must contain exactly this shape and package order:
+
+```json
+{
+  "runtime_packages": [
+    {"name": "python", "version": "<python VersionToken from runtime.python_version>"},
+    {"name": "reachy-mini", "version": "<reachy-mini VersionToken from runtime.sdk_version>"},
+    {"name": "websockets", "version": "<websockets VersionToken from the reviewed inventory>"}
+  ]
+}
+```
+
+Each `version` must use the same ASCII `VersionToken` grammar as commissioning state
+(`^[A-Za-z0-9][A-Za-z0-9._+!-]{0,63}$`) and must not contain `xn--` in any case. The runtime
+inventory digest is the SHA-256 of
+`canonical_mapping_bytes({"runtime_packages": <that exact ordered array>})`. If the reviewed
+offline inventory is missing, fail closed rather than guessing versions or hashes.
 
 The canonical sanitized result remains owner-local and ignored:
 

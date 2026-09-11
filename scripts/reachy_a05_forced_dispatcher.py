@@ -150,6 +150,10 @@ MANIFEST_KEYS: Final = frozenset(
 )
 RUNTIME_PACKAGE_KEYS: Final = frozenset({"name", "version"})
 RUNTIME_PACKAGE_NAMES: Final = ("python", "reachy-mini", "websockets")
+RUNTIME_VERSION_INITIAL_CHARS: Final = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+)
+RUNTIME_VERSION_CHARS: Final = RUNTIME_VERSION_INITIAL_CHARS | frozenset("._+!-")
 BUNDLE_SHA_PAYLOAD_KEYS: Final = frozenset({"bundle_sha256"})
 RUN_PTT_PAYLOAD_KEYS: Final = frozenset({"turn_id", "input_mode"})
 
@@ -1418,9 +1422,9 @@ def _require_runtime_packages(value: JsonValue) -> list[JsonObject]:
 def _safe_runtime_version(value: str) -> bool:
     return (
         1 <= len(value) <= 64
-        and value[0].isalnum()
+        and value[0] in RUNTIME_VERSION_INITIAL_CHARS
         and "xn--" not in value.casefold()
-        and all(character.isalnum() or character in "._+!-" for character in value)
+        and all(character in RUNTIME_VERSION_CHARS for character in value)
     )
 
 

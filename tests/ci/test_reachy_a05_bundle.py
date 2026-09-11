@@ -151,6 +151,32 @@ def test_bundle_rejects_runtime_packages_not_bound_to_runtime_inventory(
         )
 
 
+def test_bundle_rejects_non_ascii_runtime_package_version_even_when_digest_matches(
+    tmp_path: Path,
+) -> None:
+    contracts, edge = _write_project_wheels(tmp_path)
+    runtime_packages = (
+        {"name": "python", "version": "３.12.8"},
+        {"name": "reachy-mini", "version": "1.2.3"},
+        {"name": "websockets", "version": "15.0.1"},
+    )
+    runtime_inventory_sha256 = hashlib.sha256(
+        canonical_mapping_bytes({"runtime_packages": runtime_packages})
+    ).hexdigest()
+
+    with pytest.raises(ReachyA05BundleBuildError, match="^reachy-a05-bundle-rejected$"):
+        build_reachy_a05_bundle(
+            wheel_paths=(contracts, edge),
+            runtime_python_executable=RUNTIME_PYTHON_EXECUTABLE,
+            source_commit=SOURCE_COMMIT,
+            capability_report_sha256=CAPABILITY_SHA256,
+            commissioning_state_sha256=COMMISSIONING_SHA256,
+            runtime_inventory_sha256=runtime_inventory_sha256,
+            runtime_packages=runtime_packages,
+            dispatcher_sha256=DISPATCHER_SHA256,
+        )
+
+
 @pytest.mark.parametrize(
     "runtime_packages",
     (

@@ -207,9 +207,7 @@ def _acknowledge_launch_from_prepared(
     raw_ack_fd = prepared.execution_environment[dispatcher.PTT_LAUNCH_ACK_FD_ENV]
     assert raw_ack_fd.isdecimal()
     ack_fd = int(raw_ack_fd)
-    assert os.write(ack_fd, dispatcher.PTT_LAUNCH_ACK_BYTE) == len(
-        dispatcher.PTT_LAUNCH_ACK_BYTE
-    )
+    assert os.write(ack_fd, dispatcher.PTT_LAUNCH_ACK_BYTE) == len(dispatcher.PTT_LAUNCH_ACK_BYTE)
     os.close(ack_fd)
 
 
@@ -692,6 +690,36 @@ def test_stage_rejects_bundle_manifest_without_runtime_inventory_binding(tmp_pat
 def test_stage_rejects_bundle_manifest_runtime_inventory_mismatch(tmp_path: Path) -> None:
     root = _fresh_root(tmp_path)
     payload, bundle_sha256, artifact_bytes = _bundle_payload(runtime_inventory_sha256="0" * 64)
+
+    with pytest.raises(dispatcher.DispatcherRejected):
+        _send(
+            root,
+            _request("stage", expected_generation=1, payload=payload),
+            artifact_bytes=artifact_bytes,
+        )
+
+    assert not (root / "generations" / bundle_sha256).exists()
+
+
+def test_stage_rejects_non_ascii_runtime_package_version_even_when_digest_matches(
+    tmp_path: Path,
+) -> None:
+    root = _fresh_root(tmp_path)
+    runtime_packages = (
+        {"name": "python", "version": "３.12.8"},
+        {"name": "reachy-mini", "version": "1.2.3"},
+        {"name": "websockets", "version": "15.0.1"},
+    )
+    runtime_inventory_sha256 = hashlib.sha256(
+        canonical_mapping_bytes({"runtime_packages": runtime_packages})
+    ).hexdigest()
+    payload, bundle_sha256, artifact_bytes = _bundle_payload(
+        runtime_inventory_sha256=runtime_inventory_sha256,
+        runtime_packages=runtime_packages,
+    )
+    state = json.loads((root / "remote-state.json").read_bytes())
+    state["deployment"]["runtime"]["runtime_inventory_sha256"] = runtime_inventory_sha256
+    _owner_write(root / "remote-state.json", _canonical(state))
 
     with pytest.raises(dispatcher.DispatcherRejected):
         _send(

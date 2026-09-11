@@ -20,6 +20,10 @@ SCHEMA_VERSION: Final = "tuntun.reachy-a05-bundle-manifest.v1"
 DESCRIPTOR_SCHEMA_VERSION: Final = "tuntun.reachy-a05-bundle.v1"
 PROJECT_DISTRIBUTIONS: Final = ("tuntun_contracts", "tuntun_edge")
 RUNTIME_PACKAGE_NAMES: Final = ("python", "reachy-mini", "websockets")
+RUNTIME_VERSION_INITIAL_CHARS: Final = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+)
+RUNTIME_VERSION_CHARS: Final = RUNTIME_VERSION_INITIAL_CHARS | frozenset("._+!-")
 NATIVE_SUFFIXES: Final = (".so", ".dylib", ".pyd", ".dll")
 FIXED_ZIP_DATE: Final = (1980, 1, 1, 0, 0, 0)
 ENTRYPOINT: Final = ("bin/python", "-m", "tuntun_edge.cli.ptt")
@@ -227,9 +231,9 @@ def _load_runtime_package(value: Mapping[str, object]) -> _RuntimePackage:
 def _safe_runtime_version(value: str) -> bool:
     return (
         1 <= len(value) <= 64
-        and value[0].isalnum()
+        and value[0] in RUNTIME_VERSION_INITIAL_CHARS
         and "xn--" not in value.casefold()
-        and all(character.isalnum() or character in "._+!-" for character in value)
+        and all(character in RUNTIME_VERSION_CHARS for character in value)
     )
 
 
