@@ -259,6 +259,13 @@ def test_public_installer_rejects_malicious_remote_stage_before_transfer(
     bin_dir.mkdir()
     (bin_dir / "uv").write_text(
         "#!/bin/sh\n"
+        '[ "${1:-}" = "run" ] && [ "${2:-}" = "--project" ] && '
+        '[ "${3:-}" = "$EXPECTED_PROJECT" ] || exit 81\n'
+        "shift 3\n"
+        'if [ "${4:-}" = "python" ]; then\n'
+        "  shift 4\n"
+        '  exec "$TEST_PYTHON" "$@"\n'
+        "fi\n"
         'case "$*" in\n'
         '  *"commissioned-ssh-target"*) printf "%s\\n" "reachy@test";;\n'
         '  *"compatibility --field python-executable"*) '
@@ -294,6 +301,8 @@ def test_public_installer_rejects_malicious_remote_stage_before_transfer(
             "SCP_MARKER": str(scp_marker),
             "LATER_SSH_MARKER": str(later_ssh_marker),
             "SSH_LOG": str(ssh_log),
+            "EXPECTED_PROJECT": str(Path.cwd()),
+            "TEST_PYTHON": os.sys.executable,
         },
         text=True,
         capture_output=True,
@@ -309,11 +318,12 @@ def test_public_installer_rejects_malicious_remote_stage_before_transfer(
 def test_public_installer_transfers_bound_copy_after_source_replacement(tmp_path: Path) -> None:
     archive, expected = _write_public_install_package(tmp_path)
 
+    project_root = Path.cwd()
     bin_dir = tmp_path / "bin"
     marker = tmp_path / "source-replaced-after-local-verify"
     bin_dir.mkdir()
     real_python = Path(os.environ.get("PYTHON", os.sys.executable))
-    verifier = Path.cwd() / "scripts" / "verify_reachy_archive.py"
+    verifier = project_root / "scripts" / "verify_reachy_archive.py"
     (bin_dir / "python3").write_text(
         "#!/bin/sh\n"
         f"real_python={real_python}\n"
@@ -330,6 +340,13 @@ def test_public_installer_transfers_bound_copy_after_source_replacement(tmp_path
     (bin_dir / "python3").chmod(0o755)
     (bin_dir / "uv").write_text(
         "#!/bin/sh\n"
+        '[ "${1:-}" = "run" ] && [ "${2:-}" = "--project" ] && '
+        '[ "${3:-}" = "$EXPECTED_PROJECT" ] || exit 81\n'
+        "shift 3\n"
+        'if [ "${4:-}" = "python" ]; then\n'
+        "  shift 4\n"
+        '  exec "$TEST_PYTHON" "$@"\n'
+        "fi\n"
         'case "$*" in\n'
         '  *"commissioned-ssh-target"*) printf "%s\\n" "reachy@test";;\n'
         '  *"compatibility --field python-executable"*) '
@@ -364,9 +381,14 @@ def test_public_installer_transfers_bound_copy_after_source_replacement(tmp_path
     (bin_dir / "scp").chmod(0o755)
 
     result = subprocess.run(
-        ("deploy/reachy/install_app.sh", str(archive)),
-        cwd=Path.cwd(),
-        env={**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"},
+        (str(project_root / "deploy" / "reachy" / "install_app.sh"), str(archive)),
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "EXPECTED_PROJECT": str(project_root),
+            "TEST_PYTHON": str(bin_dir / "python3"),
+        },
         text=True,
         capture_output=True,
         check=False,
@@ -445,3 +467,11 @@ def test_public_reachy_ssh_and_scp_calls_use_commissioned_pin() -> None:
         ]
         assert transport_lines
         assert all(all(option in line for option in required) for line in transport_lines)
+
+
+def test_public_reachy_uv_calls_pin_reviewed_project() -> None:
+    expected = 'uv run --project "$script_root" --frozen --offline --no-sync '
+    for path in (Path("deploy/reachy/install_app.sh"), Path("deploy/reachy/uninstall_app.sh")):
+        uv_lines = [line for line in path.read_text().splitlines() if "uv run " in line]
+        assert uv_lines
+        assert all(expected in line for line in uv_lines)

@@ -284,7 +284,8 @@ def _parse_wheel_filename(filename: str) -> tuple[str, str, str]:
 
 
 def _verify_project_wheel_body(body: bytes, *, distribution: str, version: str) -> None:
-    metadata, names = _verified_wheel_metadata_and_names(body)
+    dist_info = f"{distribution}-{version}.dist-info"
+    metadata, names = _verified_wheel_metadata_and_names(body, dist_info=dist_info)
     _verify_project_wheel_member_isolation(names, distribution=distribution, version=version)
     fields = _parse_email_metadata(metadata)
     if fields.get("root-is-purelib") != ["true"] or fields.get("tag") != ["py3-none-any"]:
@@ -384,7 +385,7 @@ def _contains_main_call(node: ast.AST) -> bool:
     )
 
 
-def _verified_wheel_metadata_and_names(body: bytes) -> tuple[str, list[str]]:
+def _verified_wheel_metadata_and_names(body: bytes, *, dist_info: str) -> tuple[str, list[str]]:
     try:
         with zipfile.ZipFile(BytesIO(body)) as archive:
             names = archive.namelist()
@@ -395,7 +396,8 @@ def _verified_wheel_metadata_and_names(body: bytes) -> tuple[str, list[str]]:
             if any(_unsafe_archive_name(name) for name in names):
                 raise ReachyA05BundleBuildError
             wheel_names = [name for name in names if name.endswith(".dist-info/WHEEL")]
-            if len(wheel_names) != 1:
+            expected_wheel_name = f"{dist_info}/WHEEL"
+            if len(wheel_names) != 1 or wheel_names[0] != expected_wheel_name:
                 raise ReachyA05BundleBuildError
             metadata = archive.read(wheel_names[0]).decode("utf-8", errors="strict")
     except ReachyA05BundleBuildError:

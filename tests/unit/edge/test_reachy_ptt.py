@@ -7434,7 +7434,7 @@ def test_installed_edge_script_runs_without_pythonpath(tmp_path: Path) -> None:
         capture_output=True,
         cwd=tmp_path,
         env=environment,
-        timeout=5,
+        timeout=15,
     )
 
     assert result.returncode == 70

@@ -7,9 +7,9 @@ helper="$script_root/deploy/reachy/recovery_bootstrap.py"
 helper_sha256=$(shasum -a 256 "$helper" | awk '{print $1}')
 case "$helper_sha256" in *[!0-9a-f]*|'') exit 70;; esac
 [ "${#helper_sha256}" -eq 64 ] || exit 70
-target=$(uv run --frozen --offline --no-sync tuntunctl reachy commissioned-ssh-target --numeric --plain)
+target=$(uv run --project "$script_root" --frozen --offline --no-sync tuntunctl reachy commissioned-ssh-target --numeric --plain)
 printf '%s\n' "$target" | grep -Eq '^[a-z_][a-z0-9_-]{0,31}@([0-9]{1,3}[.]){3}[0-9]{1,3}$' || exit 65
-target_python=$(uv run --frozen --offline --no-sync tuntunctl reachy compatibility --field python-executable)
+target_python=$(uv run --project "$script_root" --frozen --offline --no-sync tuntunctl reachy compatibility --field python-executable)
 [ "$target_python" = /venvs/apps_venv/bin/python3 ] || exit 70
 known_hosts=/private/var/lib/tuntun/reachy/known_hosts
 [ -f "$known_hosts" ] && [ ! -L "$known_hosts" ] || exit 70

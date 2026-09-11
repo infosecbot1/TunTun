@@ -325,7 +325,7 @@ def test_real_edge_package_wheel_satisfies_declared_wake_entrypoint_chain(
                 "from pathlib import Path; "
                 "from tuntun_edge.cli import wake; "
                 "assert version('tuntun-contracts') == '0.1.0b1'; "
-                "assert version('tuntun-edge') == '0.1.0.dev0'; "
+                "assert version('tuntun-edge') == '0.1.0b1'; "
                 "assert 'tuntun-contracts==0.1.0-beta.1' in (requires('tuntun-edge') or []); "
                 "assert callable(wake.main); "
                 "assert callable(wake.wake); "
@@ -558,6 +558,11 @@ def test_bundle_rejects_native_or_support_wheel_members_before_archive(
     ("dist_info", "wheel_metadata"),
     (
         pytest.param("tuntun_edge-9.9.9.dist-info", None, id="dist-info-version-mismatch"),
+        pytest.param(
+            "tuntun_edge/fake.dist-info",
+            None,
+            id="package-internal-fake-dist-info-wheel",
+        ),
         pytest.param(
             None,
             (

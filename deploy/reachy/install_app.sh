@@ -19,6 +19,8 @@ manifest_name=$(basename "$manifest")
 verified_archive=$local_stage/$archive_name
 verified_manifest=$local_stage/$manifest_name
 expected=$(python3 - "$archive" "$checksum" "$manifest" "$local_stage" <<'PY'
+from __future__ import annotations
+
 import hashlib
 import os
 import pathlib
@@ -46,7 +48,7 @@ def open_regular(path: pathlib.Path, limit: int | None = None) -> tuple[int, os.
     except OSError as error:
         raise SystemExit(65) from error
     opened = os.fstat(fd)
-    named = path.stat(follow_symlinks=False)
+    named = os.stat(path, follow_symlinks=False)
     if (
         not stat.S_ISREG(opened.st_mode)
         or (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino)
@@ -58,7 +60,7 @@ def open_regular(path: pathlib.Path, limit: int | None = None) -> tuple[int, os.
 
 def unchanged(path: pathlib.Path, fd: int, opened: os.stat_result) -> bool:
     after = os.fstat(fd)
-    renamed = path.stat(follow_symlinks=False)
+    renamed = os.stat(path, follow_symlinks=False)
     return (
         (
             after.st_dev,
@@ -180,11 +182,11 @@ write_staged(checksum.name, line.encode("utf-8"))
 print(expected)
 PY
 )
-python3 "$verifier" \
+uv run --project "$script_root" --frozen --offline --no-sync python "$verifier" \
   --archive "$verified_archive" --expected-sha256 "$expected" --manifest "$verified_manifest" || exit 65
-target=$(uv run --frozen --offline --no-sync tuntunctl reachy commissioned-ssh-target --numeric --plain)
+target=$(uv run --project "$script_root" --frozen --offline --no-sync tuntunctl reachy commissioned-ssh-target --numeric --plain)
 known_hosts=/private/var/lib/tuntun/reachy/known_hosts
-target_python=$(uv run --frozen --offline --no-sync tuntunctl reachy compatibility --field python-executable)
+target_python=$(uv run --project "$script_root" --frozen --offline --no-sync tuntunctl reachy compatibility --field python-executable)
 [ "$target_python" = /venvs/apps_venv/bin/python3 ] || exit 70
 remote_stage=$(ssh -o BatchMode=yes -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$known_hosts" -o ConnectTimeout=10 -o ConnectionAttempts=1 -- "$target" 'umask 077; mktemp -d /var/lib/reachy-mini-app-assistant/staging/com.tuntun.edge.XXXXXXXX')
 python3 - "$remote_stage" <<'PY'

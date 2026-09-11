@@ -188,8 +188,8 @@ def _record_bytes(members: Sequence[tuple[str, bytes]], *, record_path: str) -> 
     output = io.StringIO()
     writer = csv.writer(output, lineterminator="\n")
     for name, body in members:
-        digest = base64.urlsafe_b64encode(hashlib.sha256(body).digest()).rstrip(b"=").decode(
-            "ascii"
+        digest = (
+            base64.urlsafe_b64encode(hashlib.sha256(body).digest()).rstrip(b"=").decode("ascii")
         )
         writer.writerow((name, f"sha256={digest}", str(len(body))))
     writer.writerow((record_path, "", ""))
