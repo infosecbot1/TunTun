@@ -351,6 +351,7 @@ class _ReachyPttBundleManifest(ContractModel):
     schema_version: Literal["tuntun.reachy-a05-bundle-manifest.v1"]
     runtime_python_executable: CommandPosixPath
     entrypoint: tuple[str, Literal["-m"], Literal["tuntun_edge.cli.ptt"]]
+    wake_entrypoint: tuple[str, Literal["-m"], Literal["tuntun_edge.cli.wake"]]
     runtime_inventory_sha256: Sha256
     runtime_packages: Annotated[
         tuple[_ReachyPttRuntimePackage, ...],
@@ -373,9 +374,20 @@ class _ReachyPttBundleManifest(ContractModel):
         _validate_relative_artifact_path(value[0])
         return value
 
+    @field_validator("wake_entrypoint")
+    @classmethod
+    def canonical_wake_entrypoint(
+        cls,
+        value: tuple[str, Literal["-m"], Literal["tuntun_edge.cli.wake"]],
+    ) -> tuple[str, Literal["-m"], Literal["tuntun_edge.cli.wake"]]:
+        _validate_relative_artifact_path(value[0])
+        return value
+
     @model_validator(mode="after")
     def exact_executable_record(self) -> _ReachyPttBundleManifest:
         executable_path = self.entrypoint[0]
+        if self.wake_entrypoint[0] != executable_path:
+            raise ValueError("Reachy PTT wake executable artifact binding invalid")
         records = [
             artifact
             for artifact in self.artifacts

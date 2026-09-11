@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import contextlib
 import inspect
 import io
+import os
 
 import pytest
 from typer.main import get_command
@@ -95,6 +97,37 @@ def test_edge_wake_operator_command_maps_shutdown_and_runtime_failures_content_f
     interrupted = capsys.readouterr()
     assert interrupted.out == ""
     assert interrupted.err == "wake-runtime-rejected\n"
+
+
+def test_edge_wake_operator_command_acknowledges_private_dispatcher_after_runtime_build(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tuntun_edge.cli import wake as wake_cli
+
+    read_fd, write_fd = os.pipe()
+    events: list[str] = []
+    try:
+        monkeypatch.setenv(wake_cli.WAKE_LAUNCH_ACK_FD_ENV, str(write_fd))
+
+        class Runtime:
+            async def run_until_idle(self) -> None:
+                events.append("run_until_idle")
+
+        assert wake_cli.main(runtime_factory=lambda: Runtime()) == 0
+
+        assert os.read(read_fd, len(wake_cli.WAKE_LAUNCH_ACK_BYTE)) == (
+            wake_cli.WAKE_LAUNCH_ACK_BYTE
+        )
+        assert os.read(read_fd, 1) == b""
+        assert events == ["run_until_idle"]
+        with pytest.raises(OSError):
+            os.fstat(write_fd)
+        write_fd = -1
+    finally:
+        for descriptor in (read_fd, write_fd):
+            with contextlib.suppress(OSError):
+                if descriptor >= 0:
+                    os.close(descriptor)
 
 
 @pytest.mark.parametrize(

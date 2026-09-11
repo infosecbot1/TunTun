@@ -280,6 +280,7 @@ def _write_active_generation(
         "schema_version": "tuntun.reachy-a05-bundle-manifest.v1",
         "runtime_python_executable": runtime_python_executable,
         "entrypoint": ["bin/python", "-m", "tuntun_edge.cli.ptt"],
+        "wake_entrypoint": ["bin/python", "-m", "tuntun_edge.cli.wake"],
         "artifacts": [
             {
                 "path": "bin/python",
@@ -291,6 +292,12 @@ def _write_active_generation(
                 "path": "tuntun_edge/cli/ptt.py",
                 "size": 18,
                 "sha256": "a" * 64,
+                "executable": False,
+            },
+            {
+                "path": "tuntun_edge/cli/wake.py",
+                "size": 18,
+                "sha256": "c" * 64,
                 "executable": False,
             },
         ],
@@ -312,6 +319,9 @@ def _write_active_generation(
     module = generation / "tuntun_edge" / "cli" / "ptt.py"
     module.write_bytes(b"def main(): pass\n")
     os.chmod(module, 0o600)
+    wake_module = generation / "tuntun_edge" / "cli" / "wake.py"
+    wake_module.write_bytes(b"def main(): pass\n")
+    os.chmod(wake_module, 0o600)
     manifest_path = generation / "manifest.json"
     manifest_path.write_bytes(
         json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")

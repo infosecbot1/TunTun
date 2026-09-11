@@ -27,6 +27,7 @@ RUNTIME_VERSION_CHARS: Final = RUNTIME_VERSION_INITIAL_CHARS | frozenset("._+!-"
 NATIVE_SUFFIXES: Final = (".so", ".dylib", ".pyd", ".dll")
 FIXED_ZIP_DATE: Final = (1980, 1, 1, 0, 0, 0)
 ENTRYPOINT: Final = ("bin/python", "-m", "tuntun_edge.cli.ptt")
+WAKE_ENTRYPOINT: Final = ("bin/python", "-m", "tuntun_edge.cli.wake")
 RUNTIME_PYTHON_EXECUTABLE: Final = "/venvs/apps_venv/bin/python3"
 LAUNCHER_TEMPLATE: Final = """#!{runtime_python_executable}
 from __future__ import annotations
@@ -132,6 +133,7 @@ def build_reachy_a05_bundle(
         "schema_version": SCHEMA_VERSION,
         "runtime_python_executable": runtime_python,
         "entrypoint": list(ENTRYPOINT),
+        "wake_entrypoint": list(WAKE_ENTRYPOINT),
         "runtime_inventory_sha256": runtime_inventory_sha256,
         "runtime_packages": runtime_package_records,
         "artifacts": [launcher_record, *wheel_records],

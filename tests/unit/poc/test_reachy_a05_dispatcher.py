@@ -341,6 +341,7 @@ def _builder_wheel_bytes(distribution: str) -> bytes:
         if distribution == "tuntun_edge":
             archive.writestr("tuntun_edge/cli/__init__.py", b"")
             archive.writestr("tuntun_edge/cli/ptt.py", b"def main():\n    return None\n")
+            archive.writestr("tuntun_edge/cli/wake.py", b"def main():\n    return None\n")
     return output.getvalue()
 
 
@@ -355,6 +356,7 @@ def _write_builder_wheels(tmp_path: Path) -> tuple[Path, Path]:
 def _bundle_payload(
     *,
     entrypoint: tuple[str, ...] = ("bin/python", "-m", "tuntun_edge.cli.ptt"),
+    wake_entrypoint: tuple[str, ...] = ("bin/python", "-m", "tuntun_edge.cli.wake"),
     runtime_python_executable: str = EXPECTED_RUNTIME_PYTHON,
     include_runtime_inventory: bool = True,
     runtime_inventory_sha256: str = RUNTIME_INVENTORY_SHA256,
@@ -367,6 +369,7 @@ def _bundle_payload(
         _artifact("tuntun_edge/__init__.py", b""),
         _artifact("tuntun_edge/cli/__init__.py", b""),
         _artifact("tuntun_edge/cli/ptt.py", b"def main():\n    return None\n"),
+        _artifact("tuntun_edge/cli/wake.py", b"def main():\n    return None\n"),
     ]
     if extra_artifacts is not None:
         runtime_artifacts.extend(extra_artifacts)
@@ -375,6 +378,7 @@ def _bundle_payload(
         "schema_version": "tuntun.reachy-a05-bundle-manifest.v1",
         "runtime_python_executable": runtime_python_executable,
         "entrypoint": list(entrypoint),
+        "wake_entrypoint": list(wake_entrypoint),
         "artifacts": runtime_records,
     }
     if include_runtime_inventory:
@@ -1592,6 +1596,129 @@ def test_run_ptt_returns_ready_frame_then_execs_only_validated_active_generation
                 payload={"turn_id": str(TURN_ID), "input_mode": "reachy_local"},
             ),
             exec_handoff=record_handoff,
+        )
+
+
+def test_run_wake_returns_ready_frame_then_execs_parameter_free_validated_wake_entrypoint(
+    tmp_path: Path,
+) -> None:
+    root = _fresh_root(tmp_path)
+    stage_payload, bundle_sha256, artifact_bytes = _bundle_payload()
+    _send(
+        root,
+        _request("stage", expected_generation=1, payload=stage_payload),
+        artifact_bytes=artifact_bytes,
+    )
+    _send(
+        root,
+        _request("activate", expected_generation=2, payload={"bundle_sha256": bundle_sha256}),
+    )
+    handoffs: list[tuple[str, ...]] = []
+
+    ready = _send(
+        root,
+        _request("run_wake", expected_generation=3, payload={}),
+        exec_handoff=lambda argv, _executable_fd: handoffs.append(argv),
+    )
+
+    assert ready["state_generation"] == 3
+    assert ready["status"] == "active"
+    assert ready["payload"] == {"input_mode": "reachy_local", "ready": True}
+    assert handoffs == [
+        (
+            str(root / "generations" / bundle_sha256 / "bin" / "python"),
+            "-m",
+            "tuntun_edge.cli.wake",
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    "payload",
+    (
+        {"input_mode": "reachy_local"},
+        {"turn_id": str(TURN_ID)},
+        {"argv": ["--threshold", "0"]},
+    ),
+)
+def test_run_wake_rejects_any_payload_injection_before_handoff(
+    tmp_path: Path,
+    payload: dict[str, object],
+) -> None:
+    root = _fresh_root(tmp_path)
+    stage_payload, bundle_sha256, artifact_bytes = _bundle_payload()
+    _send(
+        root,
+        _request("stage", expected_generation=1, payload=stage_payload),
+        artifact_bytes=artifact_bytes,
+    )
+    _send(
+        root,
+        _request("activate", expected_generation=2, payload={"bundle_sha256": bundle_sha256}),
+    )
+
+    with pytest.raises(dispatcher.DispatcherRejected):
+        _send(
+            root,
+            _request("run_wake", expected_generation=3, payload=payload),
+            exec_handoff=lambda _argv, _executable_fd: pytest.fail("wake handoff must not run"),
+        )
+
+
+def test_run_wake_rejects_terminal_toggle_deployment_before_handoff(tmp_path: Path) -> None:
+    root = _fresh_root(tmp_path)
+    state = _read_state(root)
+    state["deployment"]["ptt_input_mode"] = "core_terminal_toggle"
+    _owner_write(root / "remote-state.json", _canonical(state))
+    stage_payload, bundle_sha256, artifact_bytes = _bundle_payload()
+    _send(
+        root,
+        _request("stage", expected_generation=1, payload=stage_payload),
+        artifact_bytes=artifact_bytes,
+    )
+    _send(
+        root,
+        _request("activate", expected_generation=2, payload={"bundle_sha256": bundle_sha256}),
+    )
+
+    with pytest.raises(dispatcher.DispatcherRejected):
+        _send(
+            root,
+            _request("run_wake", expected_generation=3, payload={}),
+            exec_handoff=lambda _argv, _executable_fd: pytest.fail("wake fallback must not run"),
+        )
+
+
+def test_ptt_and_wake_dispatch_reject_cross_bound_entrypoint_modules(tmp_path: Path) -> None:
+    root = _fresh_root(tmp_path)
+    stage_payload, _bundle_sha256, artifact_bytes = _bundle_payload(
+        entrypoint=("bin/python", "-m", "tuntun_edge.cli.wake"),
+        wake_entrypoint=("bin/python", "-m", "tuntun_edge.cli.ptt"),
+    )
+
+    with pytest.raises(dispatcher.DispatcherRejected):
+        _send(
+            root,
+            _request("stage", expected_generation=1, payload=stage_payload),
+            artifact_bytes=artifact_bytes,
+        )
+
+
+def test_ptt_and_wake_dispatch_reject_distinct_entrypoint_executables(tmp_path: Path) -> None:
+    root = _fresh_root(tmp_path)
+    second_launcher = dispatcher.LAUNCHER_TEMPLATE.format(
+        runtime_python_executable=EXPECTED_RUNTIME_PYTHON
+    ).encode()
+    stage_payload, _bundle_sha256, artifact_bytes = _bundle_payload(
+        wake_entrypoint=("bin/wake-python", "-m", "tuntun_edge.cli.wake"),
+        extra_artifacts=(_artifact("bin/wake-python", second_launcher, executable=True),),
+    )
+
+    with pytest.raises(dispatcher.DispatcherRejected):
+        _send(
+            root,
+            _request("stage", expected_generation=1, payload=stage_payload),
+            artifact_bytes=artifact_bytes,
         )
 
 

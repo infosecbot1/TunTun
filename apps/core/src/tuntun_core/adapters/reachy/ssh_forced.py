@@ -49,8 +49,8 @@ DISPATCH_PREFIX: Final = Struct(">I")
 CLOSED_SSH_ENV: Final = {"LANG": "C", "LC_ALL": "C"}
 SSH_IO_TIMEOUT_SECONDS: Final = 5.0
 SSH_STDIN_CLOSE_SECONDS: Final = 1.0
-# RUN_PTT's dispatcher response header is withheld until the child reports
-# session readiness; allow that bounded wait plus normal SSH frame I/O.
+# RUN_PTT/RUN_WAKE dispatcher response headers are withheld until the child reports
+# runtime readiness; allow that bounded wait plus normal SSH frame I/O.
 REACHY_PTT_SESSION_READY_SECONDS: Final = 5.0
 SSH_RUN_PTT_READY_HEADER_TIMEOUT_SECONDS: Final = (
     REACHY_PTT_SESSION_READY_SECONDS + SSH_IO_TIMEOUT_SECONDS
@@ -128,6 +128,7 @@ class DispatchVerb(StrEnum):
     STAGE = "stage"
     ACTIVATE = "activate"
     RUN_PTT = "run_ptt"
+    RUN_WAKE = "run_wake"
     REMOVE = "remove"
     VERIFY_ABSENT = "verify_absent"
 
@@ -137,6 +138,7 @@ MUTATING_DISPATCH_VERBS: Final = frozenset(
         DispatchVerb.STAGE,
         DispatchVerb.ACTIVATE,
         DispatchVerb.RUN_PTT,
+        DispatchVerb.RUN_WAKE,
         DispatchVerb.REMOVE,
     }
 )
@@ -623,6 +625,17 @@ def _response_matches_requested_dispatch(
                 "ready": True,
             }
         )
+    if verb is DispatchVerb.RUN_WAKE:
+        return (
+            response.state_generation == expected_generation
+            and response.status == ReachyA05StateStatus.ACTIVE.value
+            and not request_payload
+            and response.payload
+            == {
+                "input_mode": PttInputMode.REACHY_LOCAL.value,
+                "ready": True,
+            }
+        )
     if verb is DispatchVerb.VERIFY_ABSENT:
         return response.state_generation == expected_generation and _response_verifies_absent(
             response,
@@ -1006,7 +1019,7 @@ class SshForcedCommandProcess:
             await self._half_close_stdin_after_dispatch()
         response_header_timeout_seconds = (
             SSH_RUN_PTT_READY_HEADER_TIMEOUT_SECONDS
-            if verb is DispatchVerb.RUN_PTT
+            if verb in {DispatchVerb.RUN_PTT, DispatchVerb.RUN_WAKE}
             else SSH_IO_TIMEOUT_SECONDS
         )
         raw = await self.read_dispatcher_response(
@@ -1163,7 +1176,7 @@ class SshForcedCommandProcess:
         payload: Mapping[str, Any],
     ) -> SshDispatchReconciliation:
         status_operation_id = derive_status_reconciliation_operation_id(operation_id, verb)
-        if verb is DispatchVerb.RUN_PTT:
+        if verb in {DispatchVerb.RUN_PTT, DispatchVerb.RUN_WAKE}:
             fallback_result = SshDispatchReconciliationResult.NOT_RESUMABLE
         else:
             fallback_result = SshDispatchReconciliationResult.INDETERMINATE

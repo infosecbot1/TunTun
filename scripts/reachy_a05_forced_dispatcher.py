@@ -4,9 +4,9 @@
 The dispatcher is deliberately small and standard-library-only.  It consumes one
 canonical length-prefixed JSON command, validates the canonical Task-0 remote
 state record under the fixed owner-local root, and stages artifact bytes only
-from the same forced-command stdin stream in manifest order.  ``run_ptt``
-prepares the validated active generation, launches it behind an exec
-acknowledgement pipe, and only then emits the core bridge's ready response.
+from the same forced-command stdin stream in manifest order.  ``run_ptt`` and
+``run_wake`` prepare the validated active generation, launch it behind an exec
+acknowledgement pipe, and only then emit the core bridge's ready response.
 """
 
 from __future__ import annotations
@@ -146,6 +146,7 @@ MANIFEST_KEYS: Final = frozenset(
         "schema_version",
         "runtime_python_executable",
         "entrypoint",
+        "wake_entrypoint",
         "runtime_inventory_sha256",
         "runtime_packages",
         "artifacts",
@@ -159,12 +160,18 @@ RUNTIME_VERSION_INITIAL_CHARS: Final = frozenset(
 RUNTIME_VERSION_CHARS: Final = RUNTIME_VERSION_INITIAL_CHARS | frozenset("._+!-")
 BUNDLE_SHA_PAYLOAD_KEYS: Final = frozenset({"bundle_sha256"})
 RUN_PTT_PAYLOAD_KEYS: Final = frozenset({"turn_id", "input_mode"})
+RUN_WAKE_PAYLOAD_KEYS: Final = frozenset()
 
-VERBS: Final = frozenset({"status", "stage", "activate", "run_ptt", "remove", "verify_absent"})
+VERBS: Final = frozenset(
+    {"status", "stage", "activate", "run_ptt", "run_wake", "remove", "verify_absent"}
+)
 STATUSES: Final = frozenset({"commissioned", "staged", "active", "removed", "revoked"})
 PTT_INPUT_MODES: Final = frozenset({"reachy_local", "core_terminal_toggle"})
 PYTHON_ABIS: Final = frozenset({"cp311", "cp312"})
-ALLOWED_PTT_MODULES: Final = frozenset({"tuntun_edge.cli.ptt"})
+PTT_ENTRYPOINT_FIELD: Final = "entrypoint"
+WAKE_ENTRYPOINT_FIELD: Final = "wake_entrypoint"
+PTT_ENTRYPOINT_MODULE: Final = "tuntun_edge.cli.ptt"
+WAKE_ENTRYPOINT_MODULE: Final = "tuntun_edge.cli.wake"
 FORBIDDEN_ARGV_ITEMS: Final = frozenset(
     {"sh", "bash", "zsh", "fish", "curl", "wget", "pip", "pip3", "ensurepip"}
 )
@@ -693,6 +700,8 @@ def _dispatch_locked(
         return _handle_activate(locked, request, state)
     if request.verb == "run_ptt":
         return _handle_run_ptt(locked.root, request, state)
+    if request.verb == "run_wake":
+        return _handle_run_wake(locked.root, request, state)
     if request.verb == "remove":
         return _handle_remove(locked, request, state)
     if request.verb == "verify_absent":
@@ -800,20 +809,67 @@ def _handle_activate(locked: _LockedRoot, request: _Request, state: JsonObject) 
 def _handle_run_ptt(root: Path, request: _Request, state: JsonObject) -> _DispatchOutcome:
     _require_exact_keys(request.payload, RUN_PTT_PAYLOAD_KEYS)
     deployment = _deployment(state)
-    current_generation = _require_generation(deployment["state_generation"])
-    if request.expected_state_generation != current_generation:
-        _reject("cas")
-    if _require_str(deployment["status"]) != "active":
-        _reject("ptt-state")
     turn_id = _canonical_uuid(_require_str(request.payload["turn_id"]))
     input_mode = _require_str(request.payload["input_mode"])
     if input_mode not in PTT_INPUT_MODES or input_mode != _require_str(
         deployment["ptt_input_mode"]
     ):
         _reject("ptt-mode")
+    return _prepare_active_entrypoint_handoff(
+        root,
+        request,
+        state,
+        entrypoint_field=PTT_ENTRYPOINT_FIELD,
+        expected_entrypoint_module=PTT_ENTRYPOINT_MODULE,
+        argv_tail=(
+            "--turn-id",
+            turn_id,
+            "--input-mode",
+            input_mode,
+        ),
+        ready={"ready": True, "input_mode": input_mode},
+        rejection_prefix="ptt",
+    )
+
+
+def _handle_run_wake(root: Path, request: _Request, state: JsonObject) -> _DispatchOutcome:
+    _require_exact_keys(request.payload, RUN_WAKE_PAYLOAD_KEYS)
+    deployment = _deployment(state)
+    input_mode = _require_str(deployment["ptt_input_mode"])
+    if input_mode != "reachy_local":
+        _reject("wake-mode")
+    return _prepare_active_entrypoint_handoff(
+        root,
+        request,
+        state,
+        entrypoint_field=WAKE_ENTRYPOINT_FIELD,
+        expected_entrypoint_module=WAKE_ENTRYPOINT_MODULE,
+        argv_tail=(),
+        ready={"ready": True, "input_mode": input_mode},
+        rejection_prefix="wake",
+    )
+
+
+def _prepare_active_entrypoint_handoff(
+    root: Path,
+    request: _Request,
+    state: JsonObject,
+    *,
+    entrypoint_field: str,
+    expected_entrypoint_module: str,
+    argv_tail: tuple[str, ...],
+    ready: JsonObject,
+    rejection_prefix: str,
+) -> _DispatchOutcome:
+    deployment = _deployment(state)
+    current_generation = _require_generation(deployment["state_generation"])
+    if request.expected_state_generation != current_generation:
+        _reject("cas")
+    if _require_str(deployment["status"]) != "active":
+        _reject(f"{rejection_prefix}-state")
     active_generation = _optional_sha256(deployment["active_bundle_sha256"])
     if active_generation is None:
-        _reject("ptt-generation")
+        _reject(f"{rejection_prefix}-generation")
     deployment_runtime = _runtime(deployment)
     deployment_runtime_python = _require_command_posix_absolute_path(
         deployment_runtime["python_executable"]
@@ -832,9 +888,13 @@ def _handle_run_ptt(root: Path, request: _Request, state: JsonObject) -> _Dispat
             expected_runtime_inventory_sha256=expected_runtime_inventory_sha256,
         )
         if _manifest_runtime_python_executable(manifest) != deployment_runtime_python:
-            _reject("ptt-runtime")
+            _reject(f"{rejection_prefix}-runtime")
         _revalidate_owner_directory_path(generation, generation_fd, generation_identity)
-        entrypoint = _entrypoint_from_manifest(manifest)
+        entrypoint = _entrypoint_from_manifest(
+            manifest,
+            field=entrypoint_field,
+            expected_module=expected_entrypoint_module,
+        )
         executable_records = [
             record
             for record in _require_artifact_records(manifest["artifacts"])
@@ -853,10 +913,7 @@ def _handle_run_ptt(root: Path, request: _Request, state: JsonObject) -> _Dispat
         argv = (
             str(executable),
             *entrypoint[1:],
-            "--turn-id",
-            turn_id,
-            "--input-mode",
-            input_mode,
+            *argv_tail,
             "--state-generation",
             str(current_generation),
             "--active-bundle-sha256",
@@ -866,8 +923,9 @@ def _handle_run_ptt(root: Path, request: _Request, state: JsonObject) -> _Dispat
             "--executable-sha256",
             executable_sha256,
         )
+        if not argv_tail:
+            argv = (str(executable), *entrypoint[1:])
         _validate_exec_argv(argv)
-        ready: JsonObject = {"ready": True, "input_mode": input_mode}
         result = _DispatchOutcome(
             _response(request, state, ready),
             handoff=_ExecutableHandoff(
@@ -1344,7 +1402,21 @@ def _validate_bundle_directory(
         _reject("manifest-runtime")
     runtime_python_executable = _manifest_runtime_python_executable(manifest)
     records = _require_artifact_records(manifest["artifacts"])
-    entrypoint = _entrypoint_from_manifest(manifest)
+    entrypoints = (
+        _entrypoint_from_manifest(
+            manifest,
+            field=PTT_ENTRYPOINT_FIELD,
+            expected_module=PTT_ENTRYPOINT_MODULE,
+        ),
+        _entrypoint_from_manifest(
+            manifest,
+            field=WAKE_ENTRYPOINT_FIELD,
+            expected_module=WAKE_ENTRYPOINT_MODULE,
+        ),
+    )
+    entrypoint_executables = {entrypoint[0] for entrypoint in entrypoints}
+    if len(entrypoint_executables) != 1:
+        _reject("entrypoint-executable")
 
     declared_records: list[JsonObject] = []
     allowed_paths = {"manifest.json"}
@@ -1361,7 +1433,7 @@ def _validate_bundle_directory(
         sha256 = _require_sha256(record["sha256"])
         if len(raw) != size or not hmac.compare_digest(hashlib.sha256(raw).hexdigest(), sha256):
             _reject("generation-digest")
-        if relative == entrypoint[0]:
+        if relative in entrypoint_executables:
             _require_launcher_bound_to_runtime(raw, runtime_python_executable)
         declared_records.append(record)
         allowed_paths.add(relative)
@@ -1458,14 +1530,23 @@ def _require_artifact_records(value: JsonValue) -> list[JsonObject]:
     return result
 
 
-def _entrypoint_from_manifest(manifest: JsonObject) -> tuple[str, ...]:
-    entrypoint_value = _require_list(manifest["entrypoint"])
+def _entrypoint_from_manifest(
+    manifest: JsonObject,
+    *,
+    field: str,
+    expected_module: str,
+) -> tuple[str, ...]:
+    if field not in {PTT_ENTRYPOINT_FIELD, WAKE_ENTRYPOINT_FIELD}:
+        _reject("entrypoint")
+    if expected_module not in {PTT_ENTRYPOINT_MODULE, WAKE_ENTRYPOINT_MODULE}:
+        _reject("entrypoint-module")
+    entrypoint_value = _require_list(manifest[field])
     entrypoint = tuple(_require_str(item) for item in entrypoint_value)
     if len(entrypoint) != 3:
         _reject("entrypoint")
     executable, module_flag, module = entrypoint
     _relative_path_parts(executable)
-    if module_flag != "-m" or module not in ALLOWED_PTT_MODULES:
+    if module_flag != "-m" or module != expected_module:
         _reject("entrypoint-module")
     _validate_exec_argv(entrypoint)
     records = _require_artifact_records(manifest["artifacts"])
@@ -1477,6 +1558,14 @@ def _entrypoint_from_manifest(manifest: JsonObject) -> tuple[str, ...]:
     if len(executable_records) != 1:
         _reject("entrypoint-executable")
     return entrypoint
+
+
+def _entrypoint_field_for_module(module: str) -> str:
+    if module == PTT_ENTRYPOINT_MODULE:
+        return PTT_ENTRYPOINT_FIELD
+    if module == WAKE_ENTRYPOINT_MODULE:
+        return WAKE_ENTRYPOINT_FIELD
+    _reject("entrypoint-module")
 
 
 def _manifest_runtime_python_executable(manifest: JsonObject) -> str:
@@ -3091,7 +3180,11 @@ def _prepare_exec_handoff(handoff: _ExecutableHandoff) -> _PreparedExecutableHan
             handoff.generation_fd,
             handoff.generation_identity,
         )
-        entrypoint = _entrypoint_from_manifest(final_manifest)
+        entrypoint = _entrypoint_from_manifest(
+            final_manifest,
+            field=_entrypoint_field_for_module(handoff.entrypoint_module),
+            expected_module=handoff.entrypoint_module,
+        )
         if (
             entrypoint[2] != handoff.entrypoint_module
             or handoff.argv[0] != str(handoff.generation_path / entrypoint[0])
