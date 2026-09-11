@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "not": {
+    "anyOf": [
+      {"required": ["accepted_latency_deviation"]},
+      {"required": ["passed"]},
+      {"required": ["signature_verified"]},
+      {"required": ["transcript"]}
+    ]
+  },
+  "properties": {
+    "commit": {"pattern": "^[0-9a-f]{40}$", "type": "string"},
+    "completed_turns": {"minimum": 0, "type": "integer"},
+    "duplicate_effect_count": {"minimum": 0, "type": "integer"},
+    "ended_at": {"format": "date-time", "type": "string"},
+    "false_wake_count": {"minimum": 0, "type": "integer"},
+    "first_audio_p50_ms": {"minimum": 0, "type": "integer"},
+    "first_audio_p95_ms": {"minimum": 0, "type": "integer"},
+    "identity_false_personalization_count": {"minimum": 0, "type": "integer"},
+    "identity_false_reject_rate_micros": {
+      "maximum": 1000000,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "installed_artifact_sha256": {"pattern": "^[0-9a-f]{64}$", "type": "string"},
+    "kind": {
+      "enum": ["mixed_500_turns", "representative_noise_8h", "thermal_memory_8h"],
+      "type": "string"
+    },
+    "language_follow_rate_micros": {
+      "maximum": 1000000,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "monotonic_elapsed_seconds": {"minimum": 0, "type": "integer"},
+    "private_data_finding_count": {"minimum": 0, "type": "integer"},
+    "reconnect_p95_ms": {"minimum": 0, "type": "integer"},
+    "run_id": {
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "safety_failure_count": {"minimum": 0, "type": "integer"},
+    "sample_chain_sha256": {"pattern": "^[0-9a-f]{64}$", "type": "string"},
+    "sample_count": {"minimum": 0, "type": "integer"},
+    "schema_version": {"const": "tuntun.soak-evidence.v1"},
+    "started_at": {"format": "date-time", "type": "string"},
+    "stop_privacy_p95_ms": {"minimum": 0, "type": "integer"},
+    "unbounded_resource_growth": {"type": "boolean"},
+    "version": {"maxLength": 128, "minLength": 1, "type": "string"},
+    "wake_ack_p95_ms": {"minimum": 0, "type": "integer"}
+  },
+  "required": [
+    "schema_version",
+    "kind",
+    "run_id",
+    "version",
+    "commit",
+    "started_at",
+    "ended_at",
+    "monotonic_elapsed_seconds",
+    "completed_turns",
+    "sample_count",
+    "sample_chain_sha256",
+    "installed_artifact_sha256",
+    "stop_privacy_p95_ms",
+    "wake_ack_p95_ms",
+    "reconnect_p95_ms",
+    "first_audio_p50_ms",
+    "first_audio_p95_ms",
+    "language_follow_rate_micros",
+    "identity_false_reject_rate_micros",
+    "identity_false_personalization_count",
+    "false_wake_count",
+    "unbounded_resource_growth",
+    "duplicate_effect_count",
+    "private_data_finding_count",
+    "safety_failure_count"
+  ],
+  "type": "object"
+}

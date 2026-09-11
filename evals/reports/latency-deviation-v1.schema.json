@@ -1,0 +1,84 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "commitment": {
+      "additionalProperties": false,
+      "properties": {
+        "algorithm": {"const": "HMAC-SHA-256"},
+        "key_id": {
+          "maxLength": 128,
+          "minLength": 8,
+          "pattern": "^[A-Za-z0-9_.:-]+$",
+          "type": "string"
+        },
+        "value_b64": {"pattern": "^[A-Za-z0-9+/]{43}=$", "type": "string"}
+      },
+      "required": ["algorithm", "key_id", "value_b64"],
+      "type": "object"
+    },
+    "sha256": {"pattern": "^[0-9a-f]{64}$", "type": "string"},
+    "uuid": {
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "approved_at": {"format": "date-time", "type": "string"},
+    "auth_binding": {
+      "additionalProperties": false,
+      "properties": {
+        "action_name": {"const": "release.latency.accept"},
+        "household_id": {"$ref": "#/$defs/uuid"},
+        "idempotency_key": {"$ref": "#/$defs/uuid"},
+        "parameter_commitment": {"$ref": "#/$defs/commitment"},
+        "policy_version": {"maxLength": 128, "minLength": 1, "type": "string"},
+        "proposal_id": {"$ref": "#/$defs/uuid"},
+        "resource_id": {"$ref": "#/$defs/uuid"},
+        "resource_type": {"const": "soak_run"},
+        "session_id": {"$ref": "#/$defs/uuid"},
+        "subject_id": {"$ref": "#/$defs/uuid"},
+        "turn_id": {"$ref": "#/$defs/uuid"}
+      },
+      "required": [
+        "household_id",
+        "proposal_id",
+        "turn_id",
+        "idempotency_key",
+        "action_name",
+        "resource_type",
+        "resource_id",
+        "parameter_commitment",
+        "policy_version",
+        "session_id",
+        "subject_id"
+      ],
+      "type": "object"
+    },
+    "auth_receipt_id": {"$ref": "#/$defs/uuid"},
+    "candidate_commit": {"pattern": "^[0-9a-f]{40}$", "type": "string"},
+    "candidate_version": {"maxLength": 128, "minLength": 1, "type": "string"},
+    "expires_at": {"format": "date-time", "type": "string"},
+    "limit_ms": {"maximum": 120000, "minimum": 1, "type": "integer"},
+    "metric": {"const": "first_audio_p95_ms"},
+    "observed_ms": {"maximum": 120000, "minimum": 0, "type": "integer"},
+    "release_notes_sha256": {"$ref": "#/$defs/sha256"},
+    "run_id": {"$ref": "#/$defs/uuid"},
+    "schema_version": {"const": "tuntun.latency-deviation.v1"}
+  },
+  "required": [
+    "schema_version",
+    "candidate_version",
+    "candidate_commit",
+    "run_id",
+    "metric",
+    "observed_ms",
+    "limit_ms",
+    "release_notes_sha256",
+    "approved_at",
+    "expires_at",
+    "auth_receipt_id",
+    "auth_binding"
+  ],
+  "type": "object"
+}

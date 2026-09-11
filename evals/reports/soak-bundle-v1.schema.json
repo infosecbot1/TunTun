@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "protected": {
+      "additionalProperties": false,
+      "properties": {
+        "algorithm": {"const": "Ed25519"},
+        "envelope_version": {"const": "tuntun.signed-evidence.v1"},
+        "key_id": {"maxLength": 128, "minLength": 8, "type": "string"},
+        "purpose": {"enum": ["soak_run", "latency_deviation"], "type": "string"},
+        "signed_at": {"format": "date-time", "type": "string"}
+      },
+      "required": ["envelope_version", "key_id", "algorithm", "purpose", "signed_at"],
+      "type": "object"
+    },
+    "sha256": {"pattern": "^[0-9a-f]{64}$", "type": "string"},
+    "signedEvidence": {
+      "additionalProperties": false,
+      "properties": {
+        "payload": {"type": "object"},
+        "protected": {"$ref": "#/$defs/protected"},
+        "signature_b64": {"pattern": "^[A-Za-z0-9+/]{86}==$", "type": "string"}
+      },
+      "required": ["protected", "payload", "signature_b64"],
+      "type": "object"
+    },
+    "uuid": {
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "candidate_commit": {"pattern": "^[0-9a-f]{40}$", "type": "string"},
+    "candidate_version": {"maxLength": 128, "minLength": 1, "type": "string"},
+    "latency_deviation_sha256_by_run": {
+      "additionalProperties": {"$ref": "#/$defs/sha256"},
+      "propertyNames": {"$ref": "#/$defs/uuid"},
+      "type": "object"
+    },
+    "latency_deviations": {
+      "items": {"$ref": "#/$defs/signedEvidence"},
+      "maxItems": 3,
+      "type": "array"
+    },
+    "run_sha256_by_kind": {
+      "additionalProperties": false,
+      "properties": {
+        "mixed_500_turns": {"$ref": "#/$defs/sha256"},
+        "representative_noise_8h": {"$ref": "#/$defs/sha256"},
+        "thermal_memory_8h": {"$ref": "#/$defs/sha256"}
+      },
+      "required": ["mixed_500_turns", "representative_noise_8h", "thermal_memory_8h"],
+      "type": "object"
+    },
+    "runs": {
+      "items": {"$ref": "#/$defs/signedEvidence"},
+      "maxItems": 3,
+      "minItems": 3,
+      "type": "array"
+    },
+    "schema_version": {"const": "tuntun.soak-bundle.v1"}
+  },
+  "required": [
+    "schema_version",
+    "candidate_version",
+    "candidate_commit",
+    "runs",
+    "latency_deviations",
+    "run_sha256_by_kind",
+    "latency_deviation_sha256_by_run"
+  ],
+  "type": "object"
+}

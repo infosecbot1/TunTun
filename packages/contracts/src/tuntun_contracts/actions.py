@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from types import MappingProxyType
-from typing import Annotated, Literal, Self, TypeAlias
+from typing import Annotated, Any, Literal, Self, TypeAlias, cast
 from uuid import UUID, uuid5
 
 from pydantic import AwareDatetime, Field, model_validator
@@ -659,6 +660,65 @@ class LatencyDeviationActionDraft(ActionDraftBase):
         if self.resource_id != self.run_id:
             raise ValueError("latency action resource must equal soak run")
         return self
+
+
+def latency_deviation_action_parameters(
+    value: LatencyDeviationActionDraft | Mapping[str, Any],
+) -> Mapping[str, object]:
+    raw: Mapping[str, Any]
+    if type(value) is LatencyDeviationActionDraft:
+        raw = value.model_dump(mode="json")
+    else:
+        raw = cast(Mapping[str, Any], value)
+    metric = _required_str(raw, "metric")
+    if metric != "first_audio_p95_ms":
+        raise ValueError("latency deviation metric mismatch")
+    return MappingProxyType(
+        {
+            "candidate_commit": _required_str(raw, "candidate_commit"),
+            "candidate_version": _required_str(raw, "candidate_version"),
+            "expires_at": _required_datetime_string(raw, "expires_at"),
+            "limit_ms": _required_int(raw, "limit_ms"),
+            "metric": metric,
+            "observed_ms": _required_int(raw, "observed_ms"),
+            "release_notes_sha256": _required_str(raw, "release_notes_sha256"),
+            "run_id": _required_uuid_string(raw, "run_id"),
+        }
+    )
+
+
+def _required_str(raw: Mapping[str, Any], key: str) -> str:
+    value = raw[key]
+    if type(value) is not str:
+        raise ValueError(f"{key} must be a string")
+    return value
+
+
+def _required_int(raw: Mapping[str, Any], key: str) -> int:
+    value = raw[key]
+    if type(value) is not int:
+        raise ValueError(f"{key} must be an integer")
+    return value
+
+
+def _required_uuid_string(raw: Mapping[str, Any], key: str) -> str:
+    value = raw[key]
+    if type(value) is UUID:
+        return str(value)
+    if type(value) is str:
+        return value
+    raise ValueError(f"{key} must be a UUID string")
+
+
+def _required_datetime_string(raw: Mapping[str, Any], key: str) -> str:
+    value = raw[key]
+    if type(value) is datetime:
+        if value.tzinfo is None:
+            raise ValueError(f"{key} must be timezone-aware")
+        return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
+    if type(value) is str:
+        return value
+    raise ValueError(f"{key} must be a datetime string")
 
 
 class FamilyStageReviewActionDraft(ActionDraftBase):

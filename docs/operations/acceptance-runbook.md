@@ -66,6 +66,39 @@ household trial, elapsed soak, and P1R0 approval. Hash-only subordinate evidence
 synthetic-tier evidence, stale envelopes, mismatched frozen candidate bindings,
 or failed role-specific gate semantics are production NO-GO.
 
+## Elapsed Soak Evidence
+
+Task 7 soak tooling verifies a self-contained `tuntun.soak-bundle.v1` envelope
+signed for `soak_bundle`. The bundle embeds the three full signed `soak_run`
+envelopes for `mixed_500_turns`, `representative_noise_8h`, and
+`thermal_memory_8h`, plus any required owner-signed `latency_deviation`
+envelopes. Verification recomputes each child envelope hash; hash-only or
+external-only soak evidence is not accepted.
+
+The run schema is content-free. It records measured counters, monotonic elapsed
+seconds, started/ended timestamps, sample-chain hash, installed-artifact hash,
+first-audio P50/P95, and threshold metrics. It does not allow raw transcripts,
+caller-authored `passed`, caller-authored `signature_verified`, or
+`accepted_latency_deviation` booleans. Synthetic fixtures may exercise this
+software gate before freeze, but official Phase 1 production evidence still
+requires the actual post-install 500-turn run and two elapsed eight-hour soaks.
+
+The gate fails closed unless all three unique kinds and run IDs are signed for
+the exact candidate version and commit, the two eight-hour runs each prove at
+least 28,800 monotonic seconds, the mixed run completes at least 500 turns, and
+all thresholds pass: stop/privacy P95 `<=250ms`, wake ack P95 `<=500ms`,
+reconnect P95 `<=30s`, language following `>=95%`, identity false rejects
+`<=5%`, zero false personalization, at most one false wake per representative
+noise eight-hour run, zero safety/private-data findings, no unbounded resource
+growth, and no duplicate effects.
+
+First-audio P95 is published. A P95 over four seconds is accepted only when the
+matching run has a fresh owner-role `latency_deviation` envelope. That envelope
+must bind the exact candidate, run UUID, observed/limit milliseconds,
+lowercase release-notes SHA-256, expiry, and `release.latency.accept`
+owner-passkey `ActionBinding`; reusing a receipt after changing notes or expiry
+is rejected.
+
 ## Hard Blocks
 
 Any severity 0/1 finding, raw content field, real-provider call in synthetic

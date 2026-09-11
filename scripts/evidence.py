@@ -521,6 +521,17 @@ def _validated_key_spec(spec: ReleaseEvidenceKeySpec) -> ReleaseEvidenceKeySpec:
     return ReleaseEvidenceKeySpec(spec.key_id, spec.purpose, spec.key_role, service, account)
 
 
+def release_evidence_key_spec_for_service(
+    service: str,
+    purpose: EvidencePurpose | str,
+) -> ReleaseEvidenceKeySpec:
+    service, _ = _validate_release_key_binding(service, "ed25519-v1")
+    for spec in default_release_evidence_key_specs():
+        if spec.service == service and spec.purpose == purpose:
+            return _validated_key_spec(spec)
+    raise PermissionError("trusted release signing service is not configured")
+
+
 def _load_seed(provider: SecretProvider, spec: ReleaseEvidenceKeySpec) -> bytes:
     try:
         seed = validate_secret_value(provider.get(spec.service, spec.account))

@@ -861,6 +861,7 @@ def _case(action_name: str) -> _Case:
             {
                 "candidate_commit": COMMIT,
                 "candidate_version": "p1-r0",
+                "expires_at": "2026-09-05T08:05:00Z",
                 "limit_ms": 1000,
                 "metric": "first_audio_p95_ms",
                 "observed_ms": 1100,

@@ -26,6 +26,7 @@ from .actions import (
     TimerCreateActionDraft,
     TimerTargetActionDraft,
     ValidatedActionProposal,
+    latency_deviation_action_parameters,
 )
 from .audit import AuditDraft, AuditReceipt
 from .base import (
@@ -392,6 +393,7 @@ __all__ = (
     "FamilyStageReviewActionDraft",
     "IdentityActionDraft",
     "LatencyDeviationActionDraft",
+    "latency_deviation_action_parameters",
     "MemoryActionDraft",
     "PrivacyReductionActionDraft",
     "ProfileActionDraft",

@@ -27,6 +27,7 @@ from tuntun_contracts.actions import (
     ReleaseP1R0ActionDraft,
     SecurityFindingActionDraft,
     ValidatedActionProposal,
+    latency_deviation_action_parameters,
 )
 from tuntun_contracts.policy import AuthContext
 from tuntun_core.services.actions.executor import ExternalActionCompletion
@@ -419,18 +420,7 @@ def external_service_action_parameters(draft: object) -> Mapping[str, object]:
             }
         )
     if type(draft) is LatencyDeviationActionDraft:
-        dumped = draft.model_dump(mode="json")
-        return MappingProxyType(
-            {
-                "candidate_commit": dumped["candidate_commit"],
-                "candidate_version": dumped["candidate_version"],
-                "limit_ms": dumped["limit_ms"],
-                "metric": dumped["metric"],
-                "observed_ms": dumped["observed_ms"],
-                "release_notes_sha256": dumped["release_notes_sha256"],
-                "run_id": dumped["run_id"],
-            }
-        )
+        return latency_deviation_action_parameters(draft)
     if type(draft) is FamilyStageReviewActionDraft:
         dumped = draft.model_dump(mode="json")
         return MappingProxyType(
