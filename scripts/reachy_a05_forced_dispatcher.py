@@ -149,18 +149,25 @@ MANIFEST_KEYS: Final = frozenset(
         "wake_entrypoint",
         "runtime_inventory_sha256",
         "runtime_packages",
+        "native_runtime_packages",
         "artifacts",
     }
 )
 RUNTIME_PACKAGE_KEYS: Final = frozenset({"name", "version"})
 RUNTIME_PACKAGE_NAMES: Final = ("python", "reachy-mini", "websockets")
+NATIVE_RUNTIME_PACKAGE_KEYS: Final = frozenset({"name", "version", "wheel_path", "wheel_sha256"})
+NATIVE_RUNTIME_PACKAGES: Final = (("numpy", "2.4.0"), ("onnxruntime", "1.23.2"))
+WAKE_NATIVE_IMPORT_SENTINELS: Final = (
+    "numpy/__init__.py",
+    "onnxruntime/__init__.py",
+)
 RUNTIME_VERSION_INITIAL_CHARS: Final = frozenset(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
 )
 RUNTIME_VERSION_CHARS: Final = RUNTIME_VERSION_INITIAL_CHARS | frozenset("._+!-")
 BUNDLE_SHA_PAYLOAD_KEYS: Final = frozenset({"bundle_sha256"})
 RUN_PTT_PAYLOAD_KEYS: Final = frozenset({"turn_id", "input_mode"})
-RUN_WAKE_PAYLOAD_KEYS: Final = frozenset()
+RUN_WAKE_PAYLOAD_KEYS: Final[frozenset[str]] = frozenset()
 
 VERBS: Final = frozenset(
     {"status", "stage", "activate", "run_ptt", "run_wake", "remove", "verify_absent"}
@@ -910,10 +917,7 @@ def _prepare_active_entrypoint_handoff(
         )
         _revalidate_owner_directory_path(generation, generation_fd, generation_identity)
         executable = generation / entrypoint[0]
-        argv = (
-            str(executable),
-            *entrypoint[1:],
-            *argv_tail,
+        private_binding_argv = (
             "--state-generation",
             str(current_generation),
             "--active-bundle-sha256",
@@ -923,8 +927,7 @@ def _prepare_active_entrypoint_handoff(
             "--executable-sha256",
             executable_sha256,
         )
-        if not argv_tail:
-            argv = (str(executable), *entrypoint[1:])
+        argv = (str(executable), *entrypoint[1:], *argv_tail, *private_binding_argv)
         _validate_exec_argv(argv)
         result = _DispatchOutcome(
             _response(request, state, ready),
@@ -1402,6 +1405,7 @@ def _validate_bundle_directory(
         _reject("manifest-runtime")
     runtime_python_executable = _manifest_runtime_python_executable(manifest)
     records = _require_artifact_records(manifest["artifacts"])
+    _require_native_runtime_packages(manifest["native_runtime_packages"], records)
     entrypoints = (
         _entrypoint_from_manifest(
             manifest,
@@ -1491,6 +1495,52 @@ def _require_runtime_packages(value: JsonValue) -> list[JsonObject]:
         packages.append({"name": name, "version": version})
     if tuple(package["name"] for package in packages) != RUNTIME_PACKAGE_NAMES:
         _reject("manifest-runtime")
+    return packages
+
+
+def _require_native_runtime_packages(
+    value: JsonValue,
+    artifact_records: list[JsonObject],
+) -> list[JsonObject]:
+    raw_packages = _require_list(value)
+    if len(raw_packages) != len(NATIVE_RUNTIME_PACKAGES):
+        _reject("manifest-native-runtime")
+    record_by_path = {_require_str(record["path"]): record for record in artifact_records}
+    packages: list[JsonObject] = []
+    seen_names: set[str] = set()
+    for raw_package, expected in zip(raw_packages, NATIVE_RUNTIME_PACKAGES, strict=True):
+        package = _require_object(raw_package)
+        _require_exact_keys(package, NATIVE_RUNTIME_PACKAGE_KEYS)
+        name = _require_str(package["name"])
+        version = _require_str(package["version"])
+        wheel_path = _require_str(package["wheel_path"])
+        wheel_sha256 = _require_sha256(package["wheel_sha256"])
+        if (
+            (name, version) != expected
+            or name in seen_names
+            or not wheel_path.startswith("wheels/")
+            or not wheel_path.removeprefix("wheels/").startswith(f"{name}-{version}-")
+            or not wheel_path.endswith(".whl")
+            or not _safe_runtime_version(version)
+        ):
+            _reject("manifest-native-runtime")
+        _relative_path_parts(wheel_path)
+        record = record_by_path.get(wheel_path)
+        if (
+            record is None
+            or _require_bool(record["executable"]) is not False
+            or not hmac.compare_digest(_require_sha256(record["sha256"]), wheel_sha256)
+        ):
+            _reject("manifest-native-runtime")
+        seen_names.add(name)
+        packages.append(
+            {
+                "name": name,
+                "version": version,
+                "wheel_path": wheel_path,
+                "wheel_sha256": wheel_sha256,
+            }
+        )
     return packages
 
 
@@ -2809,6 +2859,10 @@ def _capture_import_snapshot_entries(
         package_init = f"{'/'.join(module_parts[:length])}/__init__.py"
         if package_init not in captured:
             _reject("import-package")
+    if entrypoint_module == WAKE_ENTRYPOINT_MODULE:
+        for native_module in WAKE_NATIVE_IMPORT_SENTINELS:
+            if native_module not in captured:
+                _reject("import-native")
     return tuple(sorted(captured.items()))
 
 

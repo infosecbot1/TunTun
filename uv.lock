@@ -828,16 +828,6 @@ wheels = [
 ]
 
 [[package]]
-name = "numpy"
-version = "2.4.0"
-source = { registry = "https://pypi.org/simple" }
-
-[[package]]
-name = "onnxruntime"
-version = "1.23.2"
-source = { registry = "https://pypi.org/simple" }
-
-[[package]]
 name = "packaging"
 version = "26.3"
 source = { registry = "https://pypi.org/simple" }
@@ -1450,8 +1440,6 @@ version = "0.1.0b1"
 source = { editable = "apps/edge" }
 dependencies = [
     { name = "cryptography" },
-    { name = "numpy", version = "2.4.0", source = { registry = "https://pypi.org/simple" } },
-    { name = "onnxruntime", version = "1.23.2", source = { registry = "https://pypi.org/simple" } },
     { name = "packaging" },
     { name = "tuntun-contracts" },
     { name = "typer" },
@@ -1461,8 +1449,6 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "cryptography", specifier = ">=49,<50" },
-    { name = "numpy", specifier = ">=2,<3" },
-    { name = "onnxruntime", specifier = "==1.23.2" },
     { name = "packaging", specifier = ">=26,<27" },
     { name = "tuntun-contracts", editable = "packages/contracts" },
     { name = "typer", specifier = ">=0.16,<1" },

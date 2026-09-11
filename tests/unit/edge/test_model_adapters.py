@@ -67,13 +67,14 @@ FIXTURE_RUNTIME_INVENTORY_SHA256 = hashlib.sha256(
 ).hexdigest()
 GOVERNED_ONNX_RUNTIME_NAME = "tuntun.governed-onnx-local-runtime.v1"
 GOVERNED_ONNX_RUNTIME_VERSION = "onnxruntime==1.23.2"
+GOVERNED_NUMPY_RUNTIME_VERSION = "numpy==2.4.0"
 GOVERNED_ONNX_RUNTIME_FACTORY = "_load_governed_onnx_local_runtime"
 GOVERNED_ONNX_RUNTIME_INVENTORY_SHA256 = hashlib.sha256(
     b"tuntun.governed-onnx-local-runtime.v1\0"
     b"tuntun_edge.audio.model_adapters\0"
     b"_load_governed_onnx_local_runtime\0"
     b"onnxruntime==1.23.2\0"
-    b"numpy>=2,<3\0"
+    b"numpy==2.4.0\0"
     b"schema=tuntun.local-onnx-score-calibration.v1",
 ).hexdigest()
 
@@ -453,6 +454,7 @@ def _install_fake_onnx_modules(monkeypatch: pytest.MonkeyPatch) -> None:
             return self
 
     class FakeNumpy:
+        __version__ = "2.4.0"
         int16 = object()
         float32 = object()
 

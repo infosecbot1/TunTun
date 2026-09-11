@@ -1445,7 +1445,7 @@ def _reconcile_status_response(
 ) -> SshDispatchReconciliation:
     fallback = (
         SshDispatchReconciliationResult.NOT_RESUMABLE
-        if verb is DispatchVerb.RUN_PTT
+        if verb in {DispatchVerb.RUN_PTT, DispatchVerb.RUN_WAKE}
         else SshDispatchReconciliationResult.INDETERMINATE
     )
     try:
@@ -1457,7 +1457,7 @@ def _reconcile_status_response(
         return SshDispatchReconciliation(status_operation_id, fallback)
     if not _status_payload_matches_target_identity(target, status_payload):
         return SshDispatchReconciliation(status_operation_id, fallback)
-    if verb is DispatchVerb.RUN_PTT:
+    if verb in {DispatchVerb.RUN_PTT, DispatchVerb.RUN_WAKE}:
         return SshDispatchReconciliation(
             status_operation_id,
             SshDispatchReconciliationResult.NOT_RESUMABLE,

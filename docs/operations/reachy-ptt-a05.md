@@ -63,14 +63,17 @@ be an absolute owner-private `0600` file:
 .venv/bin/tuntunctl reachy prepare-a05 --input <owner-private-absolute-prepare-a05.json> --dry-run
 ```
 
-Build the offline bundle from previously built project wheels and an operator-supplied
-runtime package manifest. This must not download, transfer, query the Reachy host, inspect
-local installed packages, compile native/support dependencies, or access credentials:
+Build the offline bundle from previously built project wheels, reviewed native
+wake-runtime wheels, and an operator-supplied runtime package manifest. This must not
+download, transfer, query the Reachy host, inspect local installed packages, compile
+native/support dependencies, or access credentials:
 
 ```bash
 .venv/bin/python scripts/build_reachy_a05_bundle.py \
   --wheel dist/tuntun_contracts-0.1.0.dev0-py3-none-any.whl \
   --wheel dist/tuntun_edge-0.1.0.dev0-py3-none-any.whl \
+  --wheel wheelhouse/numpy-2.4.0-<exact-target-tag>.whl \
+  --wheel wheelhouse/onnxruntime-1.23.2-<exact-target-tag>.whl \
   --out var/hardware/reachy-a05-bundle.zip \
   --runtime-python-executable /venvs/apps_venv/bin/python3 \
   --source-commit <40-hex-commit> \
@@ -105,11 +108,23 @@ runtime inventory digest is the SHA-256 of
 reviewed offline inventory is missing, fail closed rather than guessing versions or
 hashes.
 
+The native wake-runtime wheels are not ambient Python environment dependencies. They are
+bundle-governed artifacts and the manifest must bind exactly `numpy==2.4.0` and
+`onnxruntime==1.23.2` to their wheel paths and SHA-256 digests. The forced dispatcher
+rejects bundles missing these records, and wake import snapshot creation rejects an
+expanded bundle that does not carry both `numpy` and `onnxruntime` modules.
+
 Inspect the built bundle descriptor without SSH or hardware I/O:
 
 ```bash
 .venv/bin/tuntunctl reachy deploy-a05 --bundle var/hardware/reachy-a05-bundle.zip --dry-run
 ```
+
+The wake operator entrypoint is `tuntun_edge.cli.wake` inside the admitted bundle. It has
+no public operator parameters: direct `tuntun-edge wake` runs fail closed unless the
+forced dispatcher launches the module with its private active-generation, active-bundle,
+executable-path, and executable-digest binding arguments. Shutdown uses exit code `130`
+for keyboard interrupt and `70` for content-free runtime rejection.
 
 Validate removal and decommission gates without SSH, hardware I/O, or completion claims:
 

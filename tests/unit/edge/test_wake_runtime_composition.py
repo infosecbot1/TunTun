@@ -7,6 +7,8 @@ import os
 import wave
 from collections import deque
 from contextlib import suppress
+from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 from uuid import UUID
 
@@ -354,14 +356,71 @@ class _ProductionSdkAdapter:
 
 
 class _Deployment:
+    state_generation = 17
+    active_bundle_sha256 = "a" * 64
     input_mode = PttInputMode.REACHY_LOCAL
-    runtime = object()
+    runtime = SimpleNamespace(
+        python_executable="/venvs/apps_venv/bin/python3",
+        python_version="3.12.8",
+        python_abi="cp312",
+        selected_wheel_tag="py3-none-any",
+        target_tag_set_sha256="1" * 64,
+        sdk_version="1.2.3",
+        sdk_artifact_sha256="2" * 64,
+        daemon_version="4.5.6",
+        daemon_artifact_sha256="3" * 64,
+        runtime_inventory_sha256="4" * 64,
+    )
+    expires_at = datetime(2099, 1, 1, tzinfo=UTC)
+    remote_root = "/home/owner/.local/share/tuntun/reachy-a05"
+    executable_path = f"{remote_root}/generations/{active_bundle_sha256}/bin/python"
+    executable_sha256 = "b" * 64
+
+    @classmethod
+    def build(
+        cls,
+        *,
+        input_mode: PttInputMode = PttInputMode.REACHY_LOCAL,
+        state_generation: int = 17,
+        active_bundle_sha256: str = "a" * 64,
+        executable_sha256: str = "b" * 64,
+    ) -> object:
+        from tuntun_edge.bootstrap.ptt import ActiveReachyPttDeployment
+
+        remote_root = cls.remote_root
+        return ActiveReachyPttDeployment(
+            state_generation=state_generation,
+            active_bundle_sha256=active_bundle_sha256,
+            input_mode=input_mode,
+            runtime=cls.runtime,
+            expires_at=cls.expires_at,
+            remote_root=remote_root,
+            executable_path=f"{remote_root}/generations/{active_bundle_sha256}/bin/python",
+            executable_sha256=executable_sha256,
+        )
+
+
+def _wake_invocation(
+    *,
+    state_generation: int = _Deployment.state_generation,
+    active_bundle_sha256: str = _Deployment.active_bundle_sha256,
+    executable_path: str = _Deployment.executable_path,
+    executable_sha256: str = _Deployment.executable_sha256,
+) -> object:
+    from tuntun_edge.bootstrap.ptt import ReachyWakeInvocation
+
+    return ReachyWakeInvocation(
+        state_generation=state_generation,
+        active_bundle_sha256=active_bundle_sha256,
+        executable_path=executable_path,
+        executable_sha256=executable_sha256,
+    )
 
 
 class _StateReader:
     def __init__(self, deployment: object | None = None) -> None:
         self.calls = 0
-        self._deployment = _Deployment() if deployment is None else deployment
+        self._deployment = _Deployment.build() if deployment is None else deployment
 
     def read(self) -> object:
         self.calls += 1
@@ -1246,7 +1305,7 @@ def test_production_factory_builds_runtime_from_trusted_installed_state(
         lambda *, expected_runtime: sdk_calls.append(expected_runtime) or sdk,
     )
 
-    runtime = build_production_wake_runtime()
+    runtime = build_production_wake_runtime(invocation=_wake_invocation())
 
     assert isinstance(runtime, WakeRuntime)
     assert state_reader.calls == 1
@@ -1255,13 +1314,39 @@ def test_production_factory_builds_runtime_from_trusted_installed_state(
     assert media.capture_opened == []
 
 
+def test_production_factory_rejects_private_binding_generation_drift_before_sdk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sdk_calls: list[str] = []
+
+    def forbidden_sdk_factory(*, expected_runtime: object) -> object:
+        del expected_runtime
+        sdk_calls.append("sdk")
+        raise AssertionError("wake must bind dispatcher generation before SDK construction")
+
+    monkeypatch.setattr(
+        wake_bootstrap,
+        "load_verified_local_inference_capabilities",
+        _trusted_capabilities,
+    )
+    monkeypatch.setattr(wake_bootstrap, "ActiveReachyPttStateReader", lambda: _StateReader())
+    monkeypatch.setattr(
+        wake_bootstrap,
+        "build_production_reachy_local_sdk_adapter",
+        forbidden_sdk_factory,
+    )
+
+    with pytest.raises(WakeRuntimeError, match="^wake-runtime-rejected$"):
+        build_production_wake_runtime(
+            invocation=_wake_invocation(state_generation=_Deployment.state_generation + 1)
+        )
+
+    assert sdk_calls == []
+
+
 def test_production_factory_rejects_terminal_toggle_deployment_before_sdk_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    class TerminalToggleDeployment:
-        input_mode = PttInputMode.CORE_TERMINAL_TOGGLE
-        runtime = object()
-
     sdk_calls: list[str] = []
 
     def forbidden_sdk_factory(*, expected_runtime: object) -> object:
@@ -1277,7 +1362,7 @@ def test_production_factory_rejects_terminal_toggle_deployment_before_sdk_fallba
     monkeypatch.setattr(
         wake_bootstrap,
         "ActiveReachyPttStateReader",
-        lambda: _StateReader(TerminalToggleDeployment()),
+        lambda: _StateReader(_Deployment.build(input_mode=PttInputMode.CORE_TERMINAL_TOGGLE)),
     )
     monkeypatch.setattr(
         wake_bootstrap,
@@ -1286,7 +1371,7 @@ def test_production_factory_rejects_terminal_toggle_deployment_before_sdk_fallba
     )
 
     with pytest.raises(WakeRuntimeError, match="^wake-runtime-rejected$"):
-        build_production_wake_runtime()
+        build_production_wake_runtime(invocation=_wake_invocation())
 
     assert sdk_calls == []
 
@@ -1304,7 +1389,7 @@ def test_production_factory_redacts_private_installed_state_errors(
     )
 
     with pytest.raises(WakeRuntimeError, match="^wake-runtime-rejected$") as raised:
-        build_production_wake_runtime()
+        build_production_wake_runtime(invocation=_wake_invocation())
 
     rendered = f"{raised.value!s} {raised.value!r}"
     assert "private" not in rendered

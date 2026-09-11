@@ -54,6 +54,7 @@ _MAX_TOTAL_MODEL_BYTES: Final = 256 * 1024 * 1024
 _JCS_MAX_SAFE_INTEGER: Final = 9_007_199_254_740_991
 _GOVERNED_ONNX_RUNTIME_NAME: Final = "tuntun.governed-onnx-local-runtime.v1"
 _GOVERNED_ONNX_RUNTIME_VERSION: Final = "onnxruntime==1.23.2"
+_GOVERNED_NUMPY_RUNTIME_VERSION: Final = "numpy==2.4.0"
 _GOVERNED_ONNX_RUNTIME_MODULE: Final = "tuntun_edge.audio.model_adapters"
 _GOVERNED_ONNX_RUNTIME_FACTORY: Final = "_load_governed_onnx_local_runtime"
 _GOVERNED_ONNX_CALIBRATION_SCHEMA: Final = "tuntun.local-onnx-score-calibration.v1"
@@ -62,7 +63,7 @@ _GOVERNED_ONNX_RUNTIME_INVENTORY_SHA256: Final = hashlib.sha256(
     b"tuntun_edge.audio.model_adapters\0"
     b"_load_governed_onnx_local_runtime\0"
     b"onnxruntime==1.23.2\0"
-    b"numpy>=2,<3\0"
+    b"numpy==2.4.0\0"
     b"schema=tuntun.local-onnx-score-calibration.v1",
 ).hexdigest()
 _ONNX_IO_NAME: Final = re.compile(r"^[A-Za-z_][A-Za-z0-9_./:-]{0,127}$")
@@ -983,7 +984,12 @@ def _new_pinned_onnx_session(model_bytes: bytes) -> _OnnxSession:
 
 def _load_pinned_numpy_module() -> _NumpyModule:
     try:
-        return cast(_NumpyModule, importlib.import_module("numpy"))
+        numpy = importlib.import_module("numpy")
+        if getattr(numpy, "__version__", None) != _GOVERNED_NUMPY_RUNTIME_VERSION.removeprefix(
+            "numpy=="
+        ):
+            raise LocalInferenceBindingError()
+        return cast(_NumpyModule, numpy)
     except _CONTROL_FLOW_ERRORS:
         raise
     except BaseException:

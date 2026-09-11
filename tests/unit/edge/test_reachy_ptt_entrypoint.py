@@ -43,6 +43,10 @@ EXECUTABLE_SHA256 = hashlib.sha256(EXECUTABLE_RAW).hexdigest()
 REMOTE_ROOT = "/home/owner/.local/share/tuntun/reachy-a05"
 EXECUTABLE_PATH = f"{REMOTE_ROOT}/generations/{ACTIVE_BUNDLE_SHA256}/bin/python"
 FUTURE_EXPIRY = datetime(2099, 1, 1, tzinfo=UTC)
+NUMPY_WHEEL_PATH = "wheels/numpy-2.4.0-cp312-cp312-manylinux_2_28_aarch64.whl"
+NUMPY_WHEEL_SHA256 = "d" * 64
+ONNXRUNTIME_WHEEL_PATH = "wheels/onnxruntime-1.23.2-cp312-cp312-manylinux_2_28_aarch64.whl"
+ONNXRUNTIME_WHEEL_SHA256 = "e" * 64
 
 
 @dataclass(frozen=True, slots=True)
@@ -299,6 +303,32 @@ def _write_active_generation(
                 "size": 18,
                 "sha256": "c" * 64,
                 "executable": False,
+            },
+            {
+                "path": NUMPY_WHEEL_PATH,
+                "size": 123,
+                "sha256": NUMPY_WHEEL_SHA256,
+                "executable": False,
+            },
+            {
+                "path": ONNXRUNTIME_WHEEL_PATH,
+                "size": 456,
+                "sha256": ONNXRUNTIME_WHEEL_SHA256,
+                "executable": False,
+            },
+        ],
+        "native_runtime_packages": [
+            {
+                "name": "numpy",
+                "version": "2.4.0",
+                "wheel_path": NUMPY_WHEEL_PATH,
+                "wheel_sha256": NUMPY_WHEEL_SHA256,
+            },
+            {
+                "name": "onnxruntime",
+                "version": "1.23.2",
+                "wheel_path": ONNXRUNTIME_WHEEL_PATH,
+                "wheel_sha256": ONNXRUNTIME_WHEEL_SHA256,
             },
         ],
     }

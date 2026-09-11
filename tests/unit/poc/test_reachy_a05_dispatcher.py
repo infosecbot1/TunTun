@@ -345,12 +345,61 @@ def _builder_wheel_bytes(distribution: str) -> bytes:
     return output.getvalue()
 
 
-def _write_builder_wheels(tmp_path: Path) -> tuple[Path, Path]:
+def _builder_native_wheel_bytes(distribution: str, tag: str, native_member: str) -> bytes:
+    output = io.BytesIO()
+    wheel_metadata = (
+        f"Wheel-Version: 1.0\nGenerator: tuntun-test\nRoot-Is-Purelib: false\nTag: {tag}\n"
+    ).encode()
+    with zipfile.ZipFile(output, "w") as archive:
+        archive.writestr(f"{distribution}-0.1.0.dev0.dist-info/WHEEL", wheel_metadata)
+        archive.writestr(f"{distribution}/__init__.py", b"")
+        archive.writestr(native_member, b"native")
+    return output.getvalue()
+
+
+def _write_builder_wheels(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
     contracts = tmp_path / "tuntun_contracts-0.1.0.dev0-py3-none-any.whl"
     edge = tmp_path / "tuntun_edge-0.1.0.dev0-py3-none-any.whl"
+    tag = "cp312-cp312-manylinux_2_28_aarch64"
+    numpy = tmp_path / f"numpy-2.4.0-{tag}.whl"
+    onnxruntime = tmp_path / f"onnxruntime-1.23.2-{tag}.whl"
     contracts.write_bytes(_builder_wheel_bytes("tuntun_contracts"))
     edge.write_bytes(_builder_wheel_bytes("tuntun_edge"))
-    return contracts, edge
+    numpy.write_bytes(_builder_native_wheel_bytes("numpy", tag, "numpy/_core/native.so"))
+    onnxruntime.write_bytes(
+        _builder_native_wheel_bytes("onnxruntime", tag, "onnxruntime/capi/native.so")
+    )
+    return contracts, edge, numpy, onnxruntime
+
+
+def _runtime_wheel_artifacts() -> tuple[
+    list[tuple[dict[str, object], bytes]], list[dict[str, str]]
+]:
+    tag = "cp312-cp312-manylinux_2_28_aarch64"
+    numpy_path = f"wheels/numpy-2.4.0-{tag}.whl"
+    onnx_path = f"wheels/onnxruntime-1.23.2-{tag}.whl"
+    numpy_raw = _builder_native_wheel_bytes("numpy", tag, "numpy/_core/native.so")
+    onnx_raw = _builder_native_wheel_bytes("onnxruntime", tag, "onnxruntime/capi/native.so")
+    return (
+        [
+            _artifact(numpy_path, numpy_raw),
+            _artifact(onnx_path, onnx_raw),
+        ],
+        [
+            {
+                "name": "numpy",
+                "version": "2.4.0",
+                "wheel_path": numpy_path,
+                "wheel_sha256": _digest(numpy_raw),
+            },
+            {
+                "name": "onnxruntime",
+                "version": "1.23.2",
+                "wheel_path": onnx_path,
+                "wheel_sha256": _digest(onnx_raw),
+            },
+        ],
+    )
 
 
 def _bundle_payload(
@@ -359,6 +408,7 @@ def _bundle_payload(
     wake_entrypoint: tuple[str, ...] = ("bin/python", "-m", "tuntun_edge.cli.wake"),
     runtime_python_executable: str = EXPECTED_RUNTIME_PYTHON,
     include_runtime_inventory: bool = True,
+    include_native_runtime: bool = True,
     runtime_inventory_sha256: str = RUNTIME_INVENTORY_SHA256,
     runtime_packages: tuple[dict[str, str], ...] = RUNTIME_PACKAGES,
     extra_artifacts: list[tuple[dict[str, object], bytes]] | None = None,
@@ -373,6 +423,10 @@ def _bundle_payload(
     ]
     if extra_artifacts is not None:
         runtime_artifacts.extend(extra_artifacts)
+    native_runtime_packages: list[dict[str, str]] = []
+    if include_native_runtime:
+        native_artifacts, native_runtime_packages = _runtime_wheel_artifacts()
+        runtime_artifacts.extend(native_artifacts)
     runtime_records = [record for record, _raw in runtime_artifacts]
     manifest = {
         "schema_version": "tuntun.reachy-a05-bundle-manifest.v1",
@@ -384,6 +438,8 @@ def _bundle_payload(
     if include_runtime_inventory:
         manifest["runtime_inventory_sha256"] = runtime_inventory_sha256
         manifest["runtime_packages"] = [dict(package) for package in runtime_packages]
+    if include_native_runtime:
+        manifest["native_runtime_packages"] = native_runtime_packages
     manifest_raw = _canonical(manifest)
     manifest_artifact = _artifact("manifest.json", manifest_raw)
     artifacts = [manifest_artifact, *runtime_artifacts]
@@ -499,9 +555,9 @@ def test_builder_stage_payload_is_directly_dispatchable_by_real_dispatcher(
     tmp_path: Path,
 ) -> None:
     root = _fresh_root(tmp_path)
-    contracts, edge = _write_builder_wheels(tmp_path)
+    contracts, edge, numpy, onnxruntime = _write_builder_wheels(tmp_path)
     bundle = build_reachy_a05_bundle(
-        wheel_paths=(contracts, edge),
+        wheel_paths=(contracts, edge, numpy, onnxruntime),
         runtime_python_executable=EXPECTED_RUNTIME_PYTHON,
         source_commit="a" * 40,
         capability_report_sha256="6" * 64,
@@ -1629,8 +1685,95 @@ def test_run_wake_returns_ready_frame_then_execs_parameter_free_validated_wake_e
             str(root / "generations" / bundle_sha256 / "bin" / "python"),
             "-m",
             "tuntun_edge.cli.wake",
+            "--state-generation",
+            "3",
+            "--active-bundle-sha256",
+            bundle_sha256,
+            "--executable-path",
+            str(root / "generations" / bundle_sha256 / "bin" / "python"),
+            "--executable-sha256",
+            hashlib.sha256(_launcher_bytes()).hexdigest(),
         )
     ]
+
+
+def test_prepare_wake_handoff_preserves_binding_and_seals_native_runtime_imports(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = _fresh_root(tmp_path)
+    stage_payload, bundle_sha256, artifact_bytes = _bundle_payload()
+    _send(
+        root,
+        _request("stage", expected_generation=1, payload=stage_payload),
+        artifact_bytes=artifact_bytes,
+    )
+    _send(
+        root,
+        _request("activate", expected_generation=2, payload={"bundle_sha256": bundle_sha256}),
+    )
+    request = dispatcher._parse_request_body(
+        _canonical(_request("run_wake", expected_generation=3, payload={}))
+    )
+    outcome = dispatcher._dispatch_request(
+        request,
+        remote_root=root,
+        environ={},
+        artifact_stream=io.BytesIO(),
+        closed_artifact_stream=True,
+        enforce_process_identity=False,
+    )
+    assert outcome.handoff is not None
+    snapshot_path = tmp_path / "sealed-imports.zip"
+    _owner_write(snapshot_path, b"sealed-imports")
+    snapshot_fds: list[int] = []
+
+    def fake_seal(entries: tuple[tuple[str, bytes], ...]) -> int:
+        paths = {path for path, _raw in entries}
+        assert "tuntun_edge/cli/wake.py" in paths
+        assert "numpy/__init__.py" in paths
+        assert "onnxruntime/__init__.py" in paths
+        snapshot_fd = os.open(snapshot_path, os.O_RDONLY)
+        snapshot_fds.append(snapshot_fd)
+        return snapshot_fd
+
+    monkeypatch.setattr(dispatcher, "_execve_supports_fd", lambda: True)
+    monkeypatch.setattr(dispatcher, "_seal_import_snapshot", fake_seal)
+    _patch_valid_runtime_interpreter_handoff(monkeypatch, tmp_path)
+
+    prepared = dispatcher._prepare_exec_handoff(outcome.handoff)
+    try:
+        assert snapshot_fds == [prepared.import_snapshot_fd]
+        assert prepared.execution_argv == (
+            f"/proc/self/fd/{prepared.runtime_interpreter.fd}",
+            "-m",
+            "tuntun_edge.cli.wake",
+            "--state-generation",
+            "3",
+            "--active-bundle-sha256",
+            bundle_sha256,
+            "--executable-path",
+            str(root / "generations" / bundle_sha256 / "bin" / "python"),
+            "--executable-sha256",
+            _digest(_launcher_bytes()),
+        )
+    finally:
+        dispatcher._close_prepared_handoff(prepared)
+
+
+def test_run_wake_rejects_bundle_missing_native_runtime_packages_before_handoff(
+    tmp_path: Path,
+) -> None:
+    root = _fresh_root(tmp_path)
+    stage_payload, bundle_sha256, artifact_bytes = _bundle_payload(include_native_runtime=False)
+
+    with pytest.raises(dispatcher.DispatcherRejected):
+        _send(
+            root,
+            _request("stage", expected_generation=1, payload=stage_payload),
+            artifact_bytes=artifact_bytes,
+        )
+    assert not (root / "generations" / bundle_sha256).exists()
 
 
 @pytest.mark.parametrize(
@@ -1706,9 +1849,7 @@ def test_ptt_and_wake_dispatch_reject_cross_bound_entrypoint_modules(tmp_path: P
 
 def test_ptt_and_wake_dispatch_reject_distinct_entrypoint_executables(tmp_path: Path) -> None:
     root = _fresh_root(tmp_path)
-    second_launcher = dispatcher.LAUNCHER_TEMPLATE.format(
-        runtime_python_executable=EXPECTED_RUNTIME_PYTHON
-    ).encode()
+    second_launcher = _launcher_bytes()
     stage_payload, _bundle_sha256, artifact_bytes = _bundle_payload(
         wake_entrypoint=("bin/wake-python", "-m", "tuntun_edge.cli.wake"),
         extra_artifacts=(_artifact("bin/wake-python", second_launcher, executable=True),),

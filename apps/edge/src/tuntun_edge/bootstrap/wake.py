@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any, Final, Protocol, TypeVar, cast
 from uuid import UUID, uuid4
 
-from tuntun_contracts.poc.framing import TRANSPORT_AUDIO_FORMAT, PttInputMode
+from tuntun_contracts.poc.framing import TRANSPORT_AUDIO_FORMAT
 from tuntun_contracts.reachy import SafetyReceipt
 from tuntun_contracts.speech import PCM16_MONO_WAV_HEADER_BYTES
 
@@ -961,14 +961,17 @@ class _ProductionStdioWakeTurnHandoff:
                 self._write_waiter = None
 
 
-def build_production_wake_runtime(*args: object, **kwargs: object) -> WakeRuntime:
-    if args or kwargs:
+def build_production_wake_runtime(
+    *args: object,
+    invocation: object | None = None,
+    **kwargs: object,
+) -> WakeRuntime:
+    if args or kwargs or invocation is None:
         raise WakeRuntimeError
     try:
         capabilities = load_verified_local_inference_capabilities()
         deployment = ActiveReachyPttStateReader().read()
-        if getattr(deployment, "input_mode", None) is not PttInputMode.REACHY_LOCAL:
-            raise WakeRuntimeError
+        _require_bound_wake_deployment(deployment, invocation)
         expected_runtime = getattr(deployment, "runtime", None)
         if expected_runtime is None:
             raise WakeRuntimeError
@@ -1003,6 +1006,17 @@ def build_production_wake_runtime(*args: object, **kwargs: object) -> WakeRuntim
         )
     except WakeRuntimeError:
         raise
+    except _CONTROL_FLOW_ERRORS:
+        raise
+    except BaseException:
+        raise WakeRuntimeError from None
+
+
+def _require_bound_wake_deployment(deployment: object, invocation: object) -> None:
+    try:
+        from tuntun_edge.bootstrap.ptt import require_bound_wake_deployment
+
+        require_bound_wake_deployment(deployment, invocation)  # type: ignore[arg-type]
     except _CONTROL_FLOW_ERRORS:
         raise
     except BaseException:

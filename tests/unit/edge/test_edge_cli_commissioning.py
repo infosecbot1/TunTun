@@ -4,9 +4,21 @@ import contextlib
 import inspect
 import io
 import os
+from typing import Any, cast
 
 import pytest
 from typer.main import get_command
+
+_WAKE_PRIVATE_ARGV = [
+    "--state-generation",
+    "17",
+    "--active-bundle-sha256",
+    "a" * 64,
+    "--executable-path",
+    "/home/owner/.local/share/tuntun/reachy-a05/generations/" + "a" * 64 + "/bin/python",
+    "--executable-sha256",
+    "b" * 64,
+]
 
 
 def test_edge_cli_keeps_importable_typer_app_and_single_dispatcher() -> None:
@@ -52,27 +64,16 @@ def test_edge_dispatcher_preserves_parameter_free_ptt_fail_closed_behavior(
     assert captured.err == "reachy-ptt-rejected\n"
 
 
-def test_edge_dispatcher_has_parameter_free_wake_operator_command(
-    monkeypatch: pytest.MonkeyPatch,
+def test_edge_dispatcher_has_parameter_free_wake_operator_command_that_fails_closed_without_binding(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    from tuntun_edge.cli import wake as wake_cli
     from tuntun_edge.cli.main import main
 
-    events: list[str] = []
-
-    class Runtime:
-        async def run_until_idle(self) -> None:
-            events.append("run_until_idle")
-
-    monkeypatch.setattr(wake_cli, "build_production_wake_runtime", lambda: Runtime())
-
-    assert main(["wake"]) == 0
+    assert main(["wake"]) == 70
 
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert captured.err == ""
-    assert events == ["run_until_idle"]
+    assert captured.err == "wake-runtime-rejected\n"
 
 
 def test_edge_wake_operator_command_maps_shutdown_and_runtime_failures_content_free(
@@ -88,12 +89,24 @@ def test_edge_wake_operator_command_maps_shutdown_and_runtime_failures_content_f
         async def run_until_idle(self) -> None:
             raise KeyboardInterrupt
 
-    assert wake_cli.main(runtime_factory=lambda: RejectedRuntime()) == 70
+    assert (
+        wake_cli.main(
+            argv=_WAKE_PRIVATE_ARGV,
+            runtime_factory=lambda *, invocation: RejectedRuntime(),
+        )
+        == 70
+    )
     rejected = capsys.readouterr()
     assert rejected.out == ""
     assert rejected.err == "wake-runtime-rejected\n"
 
-    assert wake_cli.main(runtime_factory=lambda: InterruptedRuntime()) == 130
+    assert (
+        wake_cli.main(
+            argv=_WAKE_PRIVATE_ARGV,
+            runtime_factory=lambda *, invocation: InterruptedRuntime(),
+        )
+        == 130
+    )
     interrupted = capsys.readouterr()
     assert interrupted.out == ""
     assert interrupted.err == "wake-runtime-rejected\n"
@@ -113,7 +126,13 @@ def test_edge_wake_operator_command_acknowledges_private_dispatcher_after_runtim
             async def run_until_idle(self) -> None:
                 events.append("run_until_idle")
 
-        assert wake_cli.main(runtime_factory=lambda: Runtime()) == 0
+        assert (
+            wake_cli.main(
+                argv=_WAKE_PRIVATE_ARGV,
+                runtime_factory=lambda *, invocation: Runtime(),
+            )
+            == 0
+        )
 
         assert os.read(read_fd, len(wake_cli.WAKE_LAUNCH_ACK_BYTE)) == (
             wake_cli.WAKE_LAUNCH_ACK_BYTE
@@ -128,6 +147,32 @@ def test_edge_wake_operator_command_acknowledges_private_dispatcher_after_runtim
             with contextlib.suppress(OSError):
                 if descriptor >= 0:
                     os.close(descriptor)
+
+
+def test_edge_wake_module_passes_private_dispatcher_binding_to_runtime_factory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tuntun_edge.cli import wake as wake_cli
+
+    observed: list[object] = []
+
+    class Runtime:
+        async def run_until_idle(self) -> None:
+            return None
+
+    def runtime_factory(*, invocation: object) -> Runtime:
+        observed.append(invocation)
+        return Runtime()
+
+    monkeypatch.setattr(wake_cli, "build_production_wake_runtime", runtime_factory)
+
+    assert wake_cli.main(argv=_WAKE_PRIVATE_ARGV) == 0
+
+    assert len(observed) == 1
+    invocation = cast(Any, observed[0])
+    assert invocation.state_generation == 17
+    assert invocation.active_bundle_sha256 == "a" * 64
+    assert invocation.executable_sha256 == "b" * 64
 
 
 @pytest.mark.parametrize(

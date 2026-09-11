@@ -5,49 +5,30 @@ import tomllib
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-EDGE_DEPENDENCIES_REQUIRED_FOR_LOCAL_WAKE = {
-    "numpy": {"specifier": ">=2,<3", "version": "2.4.0"},
-    "onnxruntime": {"specifier": "==1.23.2", "version": "1.23.2"},
-}
-PYPI_REGISTRY = {"registry": "https://pypi.org/simple"}
+NATIVE_LOCAL_WAKE_DISTRIBUTIONS = {"numpy", "onnxruntime"}
 
 
 def _dependency_name(requirement: str) -> str:
     return re.split(r"[<>=!~;[]", requirement, maxsplit=1)[0].strip().casefold()
 
 
-def _dependency_specifier(requirement: str) -> str:
-    name = _dependency_name(requirement)
-    return requirement[len(name) :].strip()
-
-
-def test_edge_local_wake_runtime_dependencies_are_reflected_in_locked_metadata() -> None:
+def test_edge_default_install_does_not_lock_uninstallable_native_wake_runtime() -> None:
     pyproject = tomllib.loads((REPO_ROOT / "apps/edge/pyproject.toml").read_text())
     lock = tomllib.loads((REPO_ROOT / "uv.lock").read_text())
 
-    pyproject_dependencies = {
-        _dependency_name(requirement): _dependency_specifier(requirement)
-        for requirement in pyproject["project"]["dependencies"]
+    pyproject_dependency_names = {
+        _dependency_name(requirement) for requirement in pyproject["project"]["dependencies"]
     }
     edge_package = next(package for package in lock["package"] if package["name"] == "tuntun-edge")
-    locked_dependencies = {
-        dependency["name"]: dependency for dependency in edge_package["dependencies"]
+    locked_dependency_names = {dependency["name"] for dependency in edge_package["dependencies"]}
+    locked_requires_dist_names = {
+        dependency["name"] for dependency in edge_package["metadata"]["requires-dist"]
     }
-    locked_requires_dist = {
-        dependency["name"]: dependency.get("specifier", "")
-        for dependency in edge_package["metadata"]["requires-dist"]
-    }
-    packages = {
-        (package["name"], package["version"], tuple(package.get("source", {}).items()))
-        for package in lock["package"]
-        if package["name"] in EDGE_DEPENDENCIES_REQUIRED_FOR_LOCAL_WAKE
-    }
+    locked_native_packages = [
+        package for package in lock["package"] if package["name"] in NATIVE_LOCAL_WAKE_DISTRIBUTIONS
+    ]
 
-    for name, expectation in EDGE_DEPENDENCIES_REQUIRED_FOR_LOCAL_WAKE.items():
-        specifier = expectation["specifier"]
-        version = expectation["version"]
-        assert pyproject_dependencies[name] == specifier
-        assert locked_dependencies[name]["version"] == version
-        assert locked_dependencies[name]["source"] == PYPI_REGISTRY
-        assert locked_requires_dist[name] == specifier
-        assert (name, version, tuple(PYPI_REGISTRY.items())) in packages
+    assert pyproject_dependency_names.isdisjoint(NATIVE_LOCAL_WAKE_DISTRIBUTIONS)
+    assert locked_dependency_names.isdisjoint(NATIVE_LOCAL_WAKE_DISTRIBUTIONS)
+    assert locked_requires_dist_names.isdisjoint(NATIVE_LOCAL_WAKE_DISTRIBUTIONS)
+    assert locked_native_packages == []
