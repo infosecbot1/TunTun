@@ -6,6 +6,25 @@ Tuntun is a local-authority, bilingual family-assistant framework designed aroun
 
 The repository currently contains the reviewed six-phase architecture, UI/UX specification, security/privacy assurance package, and executable implementation plans. It does **not** yet contain the production runtime. Start with the disposable Reachy voice proof of concept, then promote only capabilities whose named evidence gates pass.
 
+Phase 1 preview packaging is simulator-first. The public repository contains source, tests, synthetic evidence fixtures, and reproducible release-candidate tooling; it does not contain household secrets, private family evidence, production P1R0 approval, model weights, or a published release artifact.
+
+## Quick start
+
+Run the simulator path before any hardware or provider work:
+
+```bash
+make bootstrap
+TUNTUN_SIMULATOR=1 make check
+```
+
+For a clean-account smoke run, use [the simulator quickstart](docs/operations/quickstart-simulator.md). That path uses a temporary HOME, no provider API key, no Keychain item, no Reachy hardware, and no network-only setup step.
+
+## Phase 1 release-candidate tooling
+
+Task 9 adds a strict `tuntun.release-candidate.v1` manifest schema and `scripts/assemble_release.py`. Assembly consumes already-qualified bytes, signed evidence hashes, a contained P1R0 approval envelope, and the Reachy archive sidecars. It writes a private same-parent staging directory, verifies every copied byte, emits sorted `SHA256SUMS`, and atomically renames the candidate into place. Assembly does not rebuild, upload, publish, sign production evidence, contact providers, access hardware, or use Keychain.
+
+Production P1R0 remains deferred until the post-Task-10 frozen-commit ceremony.
+
 ## Start here
 
 1. Read the [six-phase master roadmap](docs/superpowers/plans/2026-08-27-tuntun-six-phase-master-roadmap.md).

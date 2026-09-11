@@ -1,0 +1,184 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tuntun.local/schemas/release/release-candidate-v1.schema.json",
+  "title": "Tuntun Phase 1 release candidate",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "version",
+    "commit",
+    "evidence_hashes",
+    "p1r0_approval_sha256",
+    "artifacts"
+  ],
+  "properties": {
+    "schema_version": {"const": "tuntun.release-candidate.v1"},
+    "version": {
+      "type": "string",
+      "pattern": "^0\\.1\\.0-beta\\.[1-9][0-9]*$"
+    },
+    "commit": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "evidence_hashes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "acceptance_report_sha256",
+        "security_evidence_sha256",
+        "soak_evidence_sha256",
+        "family_trial_sha256"
+      ],
+      "properties": {
+        "acceptance_report_sha256": {"$ref": "#/$defs/sha256"},
+        "security_evidence_sha256": {"$ref": "#/$defs/sha256"},
+        "soak_evidence_sha256": {"$ref": "#/$defs/sha256"},
+        "family_trial_sha256": {"$ref": "#/$defs/sha256"}
+      }
+    },
+    "p1r0_approval_sha256": {"$ref": "#/$defs/sha256"},
+    "artifacts": {
+      "type": "array",
+      "minItems": 17,
+      "maxItems": 17,
+      "items": {"$ref": "#/$defs/artifact"},
+      "allOf": [
+        {"contains": {"properties": {"role": {"const": "acceptance_evidence"}}}, "minContains": 1, "maxContains": 1},
+        {"contains": {"properties": {"role": {"const": "admin_assets"}}}, "minContains": 1, "maxContains": 1},
+        {"contains": {"properties": {"role": {"const": "family_trial_evidence"}}}, "minContains": 1, "maxContains": 1},
+        {"contains": {"properties": {"role": {"const": "license_inventory"}}}, "minContains": 1, "maxContains": 1},
+        {"contains": {"properties": {"role": {"const": "model_manifest"}}}, "minContains": 1, "maxContains": 1},
+        {"contains": {"properties": {"role": {"const": "npm_sbom"}}}, "minContains": 1, "maxContains": 1},
+        {"contains": {"properties": {"role": {"const": "p1r0_approval"}}}, "minContains": 1, "maxContains": 1},
+        {"contains": {"properties": {"role": {"const": "provenance"}}}, "minContains": 1, "maxContains": 1},
+        {"contains": {"properties": {"role": {"const": "python_sbom"}}}, "minContains": 1, "maxContains": 1},
+        {"contains": {"properties": {"role": {"const": "python_wheels"}}}, "minContains": 1, "maxContains": 1},
+        {"contains": {"properties": {"role": {"const": "qualification_manifest"}}}, "minContains": 1, "maxContains": 1},
+        {"contains": {"properties": {"role": {"const": "reachy_package"}}}, "minContains": 1, "maxContains": 1},
+        {"contains": {"properties": {"role": {"const": "reachy_package_manifest"}}}, "minContains": 1, "maxContains": 1},
+        {"contains": {"properties": {"role": {"const": "reachy_package_sha256"}}}, "minContains": 1, "maxContains": 1},
+        {"contains": {"properties": {"role": {"const": "security_evidence"}}}, "minContains": 1, "maxContains": 1},
+        {"contains": {"properties": {"role": {"const": "soak_evidence"}}}, "minContains": 1, "maxContains": 1},
+        {"contains": {"properties": {"role": {"const": "source_archive"}}}, "minContains": 1, "maxContains": 1}
+      ]
+    }
+  },
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["role", "path", "sha256", "size"],
+      "allOf": [
+        {
+          "if": {"properties": {"role": {"const": "acceptance_evidence"}}},
+          "then": {"properties": {"path": {"pattern": "^artifacts/acceptance_evidence/[A-Za-z0-9._+\\-]+$"}}}
+        },
+        {
+          "if": {"properties": {"role": {"const": "admin_assets"}}},
+          "then": {"properties": {"path": {"pattern": "^artifacts/admin_assets/[A-Za-z0-9._+\\-]+$"}}}
+        },
+        {
+          "if": {"properties": {"role": {"const": "family_trial_evidence"}}},
+          "then": {"properties": {"path": {"pattern": "^artifacts/family_trial_evidence/[A-Za-z0-9._+\\-]+$"}}}
+        },
+        {
+          "if": {"properties": {"role": {"const": "license_inventory"}}},
+          "then": {"properties": {"path": {"pattern": "^artifacts/license_inventory/[A-Za-z0-9._+\\-]+$"}}}
+        },
+        {
+          "if": {"properties": {"role": {"const": "model_manifest"}}},
+          "then": {"properties": {"path": {"pattern": "^artifacts/model_manifest/[A-Za-z0-9._+\\-]+$"}}}
+        },
+        {
+          "if": {"properties": {"role": {"const": "npm_sbom"}}},
+          "then": {"properties": {"path": {"pattern": "^artifacts/npm_sbom/[A-Za-z0-9._+\\-]+$"}}}
+        },
+        {
+          "if": {"properties": {"role": {"const": "p1r0_approval"}}},
+          "then": {"properties": {"path": {"pattern": "^artifacts/p1r0_approval/[A-Za-z0-9._+\\-]+$"}}}
+        },
+        {
+          "if": {"properties": {"role": {"const": "provenance"}}},
+          "then": {"properties": {"path": {"pattern": "^artifacts/provenance/[A-Za-z0-9._+\\-]+$"}}}
+        },
+        {
+          "if": {"properties": {"role": {"const": "python_sbom"}}},
+          "then": {"properties": {"path": {"pattern": "^artifacts/python_sbom/[A-Za-z0-9._+\\-]+$"}}}
+        },
+        {
+          "if": {"properties": {"role": {"const": "python_wheels"}}},
+          "then": {"properties": {"path": {"pattern": "^artifacts/python_wheels/[A-Za-z0-9._+\\-]+$"}}}
+        },
+        {
+          "if": {"properties": {"role": {"const": "qualification_manifest"}}},
+          "then": {"properties": {"path": {"pattern": "^artifacts/qualification_manifest/[A-Za-z0-9._+\\-]+$"}}}
+        },
+        {
+          "if": {"properties": {"role": {"const": "reachy_package"}}},
+          "then": {"properties": {"path": {"pattern": "^artifacts/reachy/[A-Za-z0-9._+\\-]+\\.tar\\.gz$"}}}
+        },
+        {
+          "if": {"properties": {"role": {"const": "reachy_package_manifest"}}},
+          "then": {"properties": {"path": {"pattern": "^artifacts/reachy/[A-Za-z0-9._+\\-]+\\.tar\\.gz\\.manifest\\.json$"}}}
+        },
+        {
+          "if": {"properties": {"role": {"const": "reachy_package_sha256"}}},
+          "then": {"properties": {"path": {"pattern": "^artifacts/reachy/[A-Za-z0-9._+\\-]+\\.tar\\.gz\\.sha256$"}}}
+        },
+        {
+          "if": {"properties": {"role": {"const": "security_evidence"}}},
+          "then": {"properties": {"path": {"pattern": "^artifacts/security_evidence/[A-Za-z0-9._+\\-]+$"}}}
+        },
+        {
+          "if": {"properties": {"role": {"const": "soak_evidence"}}},
+          "then": {"properties": {"path": {"pattern": "^artifacts/soak_evidence/[A-Za-z0-9._+\\-]+$"}}}
+        },
+        {
+          "if": {"properties": {"role": {"const": "source_archive"}}},
+          "then": {"properties": {"path": {"pattern": "^artifacts/source_archive/[A-Za-z0-9._+\\-]+$"}}}
+        }
+      ],
+      "properties": {
+        "role": {
+          "type": "string",
+          "enum": [
+            "acceptance_evidence",
+            "admin_assets",
+            "family_trial_evidence",
+            "license_inventory",
+            "model_manifest",
+            "npm_sbom",
+            "p1r0_approval",
+            "provenance",
+            "python_sbom",
+            "python_wheels",
+            "qualification_manifest",
+            "reachy_package",
+            "reachy_package_manifest",
+            "reachy_package_sha256",
+            "security_evidence",
+            "soak_evidence",
+            "source_archive"
+          ]
+        },
+        "path": {
+          "type": "string",
+          "maxLength": 512,
+          "pattern": "^(?!/)(?!.*//)(?!.*(^|/)\\.\\.?($|/))[A-Za-z0-9._+\\-/]+$"
+        },
+        "sha256": {"$ref": "#/$defs/sha256"},
+        "size": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967296
+        }
+      }
+    }
+  }
+}
