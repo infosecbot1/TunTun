@@ -48,6 +48,22 @@ RUNTIME_PACKAGES = (
 RUNTIME_INVENTORY_SHA256 = hashlib.sha256(
     canonical_mapping_bytes({"runtime_packages": RUNTIME_PACKAGES})
 ).hexdigest()
+EDGE_PTT_MODULE = (
+    b"def main():\n"
+    b"    return 0\n\n"
+    b"def ptt():\n"
+    b"    raise SystemExit(main())\n\n"
+    b'if __name__ == "__main__":\n'
+    b"    raise SystemExit(main())\n"
+)
+EDGE_WAKE_MODULE = (
+    b"def main():\n"
+    b"    return 0\n\n"
+    b"def wake():\n"
+    b"    raise SystemExit(main())\n\n"
+    b'if __name__ == "__main__":\n'
+    b"    raise SystemExit(main())\n"
+)
 
 
 def _digest(raw: bytes | str) -> str:
@@ -340,8 +356,8 @@ def _builder_wheel_bytes(distribution: str) -> bytes:
         archive.writestr(f"{distribution}/__init__.py", b"")
         if distribution == "tuntun_edge":
             archive.writestr("tuntun_edge/cli/__init__.py", b"")
-            archive.writestr("tuntun_edge/cli/ptt.py", b"def main():\n    return None\n")
-            archive.writestr("tuntun_edge/cli/wake.py", b"def main():\n    return None\n")
+            archive.writestr("tuntun_edge/cli/ptt.py", EDGE_PTT_MODULE)
+            archive.writestr("tuntun_edge/cli/wake.py", EDGE_WAKE_MODULE)
     return output.getvalue()
 
 
@@ -409,6 +425,8 @@ def _bundle_payload(
     runtime_python_executable: str = EXPECTED_RUNTIME_PYTHON,
     include_runtime_inventory: bool = True,
     include_native_runtime: bool = True,
+    include_wake_module: bool = True,
+    wake_module_raw: bytes = EDGE_WAKE_MODULE,
     runtime_inventory_sha256: str = RUNTIME_INVENTORY_SHA256,
     runtime_packages: tuple[dict[str, str], ...] = RUNTIME_PACKAGES,
     extra_artifacts: list[tuple[dict[str, object], bytes]] | None = None,
@@ -418,9 +436,10 @@ def _bundle_payload(
         _artifact("bin/python", launcher, executable=True),
         _artifact("tuntun_edge/__init__.py", b""),
         _artifact("tuntun_edge/cli/__init__.py", b""),
-        _artifact("tuntun_edge/cli/ptt.py", b"def main():\n    return None\n"),
-        _artifact("tuntun_edge/cli/wake.py", b"def main():\n    return None\n"),
+        _artifact("tuntun_edge/cli/ptt.py", EDGE_PTT_MODULE),
     ]
+    if include_wake_module:
+        runtime_artifacts.append(_artifact("tuntun_edge/cli/wake.py", wake_module_raw))
     if extra_artifacts is not None:
         runtime_artifacts.extend(extra_artifacts)
     native_runtime_packages: list[dict[str, str]] = []
@@ -1773,6 +1792,38 @@ def test_run_wake_rejects_bundle_missing_native_runtime_packages_before_handoff(
             _request("stage", expected_generation=1, payload=stage_payload),
             artifact_bytes=artifact_bytes,
         )
+    assert not (root / "generations" / bundle_sha256).exists()
+
+
+def test_stage_rejects_bundle_missing_declared_wake_entrypoint_module_before_activation(
+    tmp_path: Path,
+) -> None:
+    root = _fresh_root(tmp_path)
+    stage_payload, bundle_sha256, artifact_bytes = _bundle_payload(include_wake_module=False)
+
+    with pytest.raises(dispatcher.DispatcherRejected):
+        _send(
+            root,
+            _request("stage", expected_generation=1, payload=stage_payload),
+            artifact_bytes=artifact_bytes,
+        )
+    assert _read_state(root)["deployment"]["state_generation"] == 1
+    assert not (root / "generations" / bundle_sha256).exists()
+
+
+def test_stage_rejects_bundle_with_wake_module_missing_callable_entrypoint_before_activation(
+    tmp_path: Path,
+) -> None:
+    root = _fresh_root(tmp_path)
+    stage_payload, bundle_sha256, artifact_bytes = _bundle_payload(wake_module_raw=b"VALUE = 1\n")
+
+    with pytest.raises(dispatcher.DispatcherRejected):
+        _send(
+            root,
+            _request("stage", expected_generation=1, payload=stage_payload),
+            artifact_bytes=artifact_bytes,
+        )
+    assert _read_state(root)["deployment"]["state_generation"] == 1
     assert not (root / "generations" / bundle_sha256).exists()
 
 

@@ -11,6 +11,7 @@ acknowledgement pipe, and only then emit the core bridge's ready response.
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import ctypes
 import errno
@@ -161,6 +162,12 @@ WAKE_NATIVE_IMPORT_SENTINELS: Final = (
     "numpy/__init__.py",
     "onnxruntime/__init__.py",
 )
+EDGE_ENTRYPOINT_CHAIN: Final = {
+    "tuntun_edge/__init__.py": (),
+    "tuntun_edge/cli/__init__.py": (),
+    "tuntun_edge/cli/ptt.py": ("main", "ptt"),
+    "tuntun_edge/cli/wake.py": ("main", "wake"),
+}
 RUNTIME_VERSION_INITIAL_CHARS: Final = frozenset(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
 )
@@ -1423,6 +1430,7 @@ def _validate_bundle_directory(
         _reject("entrypoint-executable")
 
     declared_records: list[JsonObject] = []
+    artifact_bodies: dict[str, bytes] = {}
     allowed_paths = {"manifest.json"}
     for record in records:
         relative = _require_str(record["path"])
@@ -1439,9 +1447,11 @@ def _validate_bundle_directory(
             _reject("generation-digest")
         if relative in entrypoint_executables:
             _require_launcher_bound_to_runtime(raw, runtime_python_executable)
+        artifact_bodies[relative] = raw
         declared_records.append(record)
         allowed_paths.add(relative)
 
+    _require_edge_entrypoint_chain(artifact_bodies)
     _reject_unmanifested_generation_entries(path, allowed_paths)
     manifest_artifact: JsonObject = {
         "path": "manifest.json",
@@ -1616,6 +1626,93 @@ def _entrypoint_field_for_module(module: str) -> str:
     if module == WAKE_ENTRYPOINT_MODULE:
         return WAKE_ENTRYPOINT_FIELD
     _reject("entrypoint-module")
+
+
+def _require_edge_entrypoint_chain(artifact_bodies: Mapping[str, bytes]) -> None:
+    direct = {
+        path: artifact_bodies[path] for path in EDGE_ENTRYPOINT_CHAIN if path in artifact_bodies
+    }
+    if direct:
+        if set(direct) != set(EDGE_ENTRYPOINT_CHAIN):
+            _reject("entrypoint-import")
+        _require_edge_entrypoint_sources(direct)
+        return
+    for path, raw in artifact_bodies.items():
+        if _is_edge_wheel_artifact(path):
+            wheel_entries = dict(_capture_wheel_entries(raw))
+            if all(required_path in wheel_entries for required_path in EDGE_ENTRYPOINT_CHAIN):
+                _require_edge_entrypoint_sources(wheel_entries)
+                return
+    _reject("entrypoint-import")
+
+
+def _is_edge_wheel_artifact(path: str) -> bool:
+    return path.startswith("wheels/tuntun_edge-") and path.endswith(".whl")
+
+
+def _require_edge_entrypoint_sources(members: Mapping[str, bytes]) -> None:
+    for path, required_callables in EDGE_ENTRYPOINT_CHAIN.items():
+        raw = members.get(path)
+        if raw is None:
+            _reject("entrypoint-import")
+        if required_callables:
+            _require_entrypoint_module_source(raw, required_callables=required_callables)
+
+
+def _require_entrypoint_module_source(
+    raw: bytes,
+    *,
+    required_callables: tuple[str, ...],
+) -> None:
+    try:
+        module = ast.parse(raw.decode("utf-8", errors="strict"))
+    except (SyntaxError, UnicodeDecodeError):
+        _reject("entrypoint-import")
+    declared_callables = {
+        node.name
+        for node in module.body
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+    }
+    if not set(required_callables).issubset(declared_callables):
+        _reject("entrypoint-import")
+    if not _has_main_entrypoint_guard(module):
+        _reject("entrypoint-import")
+
+
+def _has_main_entrypoint_guard(module: ast.Module) -> bool:
+    return any(
+        isinstance(node, ast.If)
+        and _is_dunder_main_guard(node.test)
+        and any(_contains_main_call(child) for child in node.body)
+        for node in module.body
+    )
+
+
+def _is_dunder_main_guard(node: ast.expr) -> bool:
+    if not isinstance(node, ast.Compare) or len(node.ops) != 1 or len(node.comparators) != 1:
+        return False
+    if not isinstance(node.ops[0], ast.Eq):
+        return False
+    left = node.left
+    right = node.comparators[0]
+    return (
+        isinstance(left, ast.Name)
+        and left.id == "__name__"
+        and isinstance(right, ast.Constant)
+        and right.value == "__main__"
+    ) or (
+        isinstance(right, ast.Name)
+        and right.id == "__name__"
+        and isinstance(left, ast.Constant)
+        and left.value == "__main__"
+    )
+
+
+def _contains_main_call(node: ast.AST) -> bool:
+    return any(
+        isinstance(child, ast.Call) and isinstance(child.func, ast.Name) and child.func.id == "main"
+        for child in ast.walk(node)
+    )
 
 
 def _manifest_runtime_python_executable(manifest: JsonObject) -> str:

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import zipfile
@@ -27,6 +28,12 @@ REQUIRED_DISTRIBUTIONS: Final = (
     *PROJECT_DISTRIBUTIONS,
     *(name for name, _version in NATIVE_RUNTIME_DISTRIBUTIONS),
 )
+EDGE_ENTRYPOINT_CHAIN: Final = {
+    "tuntun_edge/__init__.py": (),
+    "tuntun_edge/cli/__init__.py": (),
+    "tuntun_edge/cli/ptt.py": ("main", "ptt"),
+    "tuntun_edge/cli/wake.py": ("main", "wake"),
+}
 RUNTIME_PACKAGE_NAMES: Final = ("python", "reachy-mini", "websockets")
 RUNTIME_VERSION_INITIAL_CHARS: Final = frozenset(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
@@ -272,7 +279,10 @@ def _load_wheel(path: Path) -> _WheelArtifact:
     if distribution in PROJECT_DISTRIBUTIONS:
         if tag != "py3-none-any":
             raise ReachyA05BundleBuildError
-        verifier = _verify_project_wheel_body
+
+        def verifier(body: bytes) -> None:
+            _verify_project_wheel_body(body, distribution=distribution)
+
     elif distribution in expected_native_versions:
         if version != expected_native_versions[distribution] or tag == "py3-none-any":
             raise ReachyA05BundleBuildError
@@ -302,13 +312,81 @@ def _parse_wheel_filename(filename: str) -> tuple[str, str, str]:
     return parts[0], parts[1], "-".join(parts[-3:])
 
 
-def _verify_project_wheel_body(body: bytes) -> None:
+def _verify_project_wheel_body(body: bytes, *, distribution: str) -> None:
     metadata, names = _verified_wheel_metadata_and_names(body)
     if any(name.casefold().endswith(NATIVE_SUFFIXES) for name in names):
         raise ReachyA05BundleBuildError
     fields = _parse_email_metadata(metadata)
     if fields.get("root-is-purelib") != ["true"] or "py3-none-any" not in fields.get("tag", []):
         raise ReachyA05BundleBuildError
+    if distribution == "tuntun_edge":
+        _verify_edge_entrypoint_chain(body)
+
+
+def _verify_edge_entrypoint_chain(body: bytes) -> None:
+    try:
+        with zipfile.ZipFile(BytesIO(body)) as archive:
+            members = {name: archive.read(name) for name in archive.namelist()}
+    except Exception:
+        raise ReachyA05BundleBuildError from None
+    for path, required_callables in EDGE_ENTRYPOINT_CHAIN.items():
+        raw = members.get(path)
+        if raw is None:
+            raise ReachyA05BundleBuildError
+        if required_callables:
+            _verify_entrypoint_module_source(raw, required_callables=required_callables)
+
+
+def _verify_entrypoint_module_source(raw: bytes, *, required_callables: tuple[str, ...]) -> None:
+    try:
+        module = ast.parse(raw.decode("utf-8", errors="strict"))
+    except (SyntaxError, UnicodeDecodeError):
+        raise ReachyA05BundleBuildError from None
+    declared_callables = {
+        node.name
+        for node in module.body
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+    }
+    if not set(required_callables).issubset(declared_callables):
+        raise ReachyA05BundleBuildError
+    if not _has_main_entrypoint_guard(module):
+        raise ReachyA05BundleBuildError
+
+
+def _has_main_entrypoint_guard(module: ast.Module) -> bool:
+    return any(
+        isinstance(node, ast.If)
+        and _is_dunder_main_guard(node.test)
+        and any(_contains_main_call(child) for child in node.body)
+        for node in module.body
+    )
+
+
+def _is_dunder_main_guard(node: ast.expr) -> bool:
+    if not isinstance(node, ast.Compare) or len(node.ops) != 1 or len(node.comparators) != 1:
+        return False
+    if not isinstance(node.ops[0], ast.Eq):
+        return False
+    left = node.left
+    right = node.comparators[0]
+    return (
+        isinstance(left, ast.Name)
+        and left.id == "__name__"
+        and isinstance(right, ast.Constant)
+        and right.value == "__main__"
+    ) or (
+        isinstance(right, ast.Name)
+        and right.id == "__name__"
+        and isinstance(left, ast.Constant)
+        and left.value == "__main__"
+    )
+
+
+def _contains_main_call(node: ast.AST) -> bool:
+    return any(
+        isinstance(child, ast.Call) and isinstance(child.func, ast.Name) and child.func.id == "main"
+        for child in ast.walk(node)
+    )
 
 
 def _verify_native_runtime_wheel_body(body: bytes, *, expected_tag: str) -> None:
@@ -327,6 +405,8 @@ def _verified_wheel_metadata_and_names(body: bytes) -> tuple[str, list[str]]:
         with zipfile.ZipFile(BytesIO(body)) as archive:
             names = archive.namelist()
             if not names:
+                raise ReachyA05BundleBuildError
+            if len(set(names)) != len(names):
                 raise ReachyA05BundleBuildError
             if any(_unsafe_archive_name(name) for name in names):
                 raise ReachyA05BundleBuildError

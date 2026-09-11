@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import shutil
+import subprocess
 import zipfile
 from collections.abc import Mapping, Sequence
 from io import BytesIO
@@ -17,6 +20,7 @@ from scripts.build_reachy_a05_bundle import (
     build_reachy_a05_bundle,
 )
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
 SOURCE_COMMIT = "a" * 40
 CAPABILITY_SHA256 = "b" * 64
 COMMISSIONING_SHA256 = "c" * 64
@@ -31,6 +35,22 @@ RUNTIME_SHA256 = hashlib.sha256(
     canonical_mapping_bytes({"runtime_packages": RUNTIME_PACKAGES})
 ).hexdigest()
 NATIVE_WHEEL_TAG = "cp312-cp312-manylinux_2_28_aarch64"
+EDGE_PTT_MODULE = (
+    b"def main():\n"
+    b"    return 0\n\n"
+    b"def ptt():\n"
+    b"    raise SystemExit(main())\n\n"
+    b'if __name__ == "__main__":\n'
+    b"    raise SystemExit(main())\n"
+)
+EDGE_WAKE_MODULE = (
+    b"def main():\n"
+    b"    return 0\n\n"
+    b"def wake():\n"
+    b"    raise SystemExit(main())\n\n"
+    b'if __name__ == "__main__":\n'
+    b"    raise SystemExit(main())\n"
+)
 
 
 def _wheel_bytes(
@@ -62,7 +82,17 @@ def _write_project_wheels(tmp_path: Path) -> tuple[Path, Path]:
     contracts = tmp_path / "tuntun_contracts-0.1.0.dev0-py3-none-any.whl"
     edge = tmp_path / "tuntun_edge-0.1.0.dev0-py3-none-any.whl"
     contracts.write_bytes(_wheel_bytes(distribution="tuntun_contracts", filename=contracts.name))
-    edge.write_bytes(_wheel_bytes(distribution="tuntun_edge", filename=edge.name))
+    edge.write_bytes(
+        _wheel_bytes(
+            distribution="tuntun_edge",
+            filename=edge.name,
+            extra_members={
+                "tuntun_edge/cli/__init__.py": b"",
+                "tuntun_edge/cli/ptt.py": EDGE_PTT_MODULE,
+                "tuntun_edge/cli/wake.py": EDGE_WAKE_MODULE,
+            },
+        )
+    )
     return contracts, edge
 
 
@@ -102,6 +132,56 @@ def test_build_bundle_rejects_missing_native_wake_runtime_wheels(tmp_path: Path)
     with pytest.raises(ReachyA05BundleBuildError, match="^reachy-a05-bundle-rejected$"):
         build_reachy_a05_bundle(
             wheel_paths=(contracts, edge),
+            runtime_python_executable=RUNTIME_PYTHON_EXECUTABLE,
+            source_commit=SOURCE_COMMIT,
+            capability_report_sha256=CAPABILITY_SHA256,
+            commissioning_state_sha256=COMMISSIONING_SHA256,
+            runtime_inventory_sha256=RUNTIME_SHA256,
+            runtime_packages=RUNTIME_PACKAGES,
+            dispatcher_sha256=DISPATCHER_SHA256,
+        )
+
+
+def test_build_bundle_rejects_edge_wheel_without_wake_entrypoint_chain(
+    tmp_path: Path,
+) -> None:
+    contracts, edge = _write_project_wheels(tmp_path)
+    numpy, onnxruntime = _write_native_runtime_wheels(tmp_path)
+    edge.write_bytes(_wheel_bytes(distribution="tuntun_edge", filename=edge.name))
+
+    with pytest.raises(ReachyA05BundleBuildError, match="^reachy-a05-bundle-rejected$"):
+        build_reachy_a05_bundle(
+            wheel_paths=(contracts, edge, numpy, onnxruntime),
+            runtime_python_executable=RUNTIME_PYTHON_EXECUTABLE,
+            source_commit=SOURCE_COMMIT,
+            capability_report_sha256=CAPABILITY_SHA256,
+            commissioning_state_sha256=COMMISSIONING_SHA256,
+            runtime_inventory_sha256=RUNTIME_SHA256,
+            runtime_packages=RUNTIME_PACKAGES,
+            dispatcher_sha256=DISPATCHER_SHA256,
+        )
+
+
+def test_build_bundle_rejects_edge_wheel_without_callable_wake_entrypoint(
+    tmp_path: Path,
+) -> None:
+    contracts, edge = _write_project_wheels(tmp_path)
+    numpy, onnxruntime = _write_native_runtime_wheels(tmp_path)
+    edge.write_bytes(
+        _wheel_bytes(
+            distribution="tuntun_edge",
+            filename=edge.name,
+            extra_members={
+                "tuntun_edge/cli/__init__.py": b"",
+                "tuntun_edge/cli/ptt.py": EDGE_PTT_MODULE,
+                "tuntun_edge/cli/wake.py": b"VALUE = 1\n",
+            },
+        )
+    )
+
+    with pytest.raises(ReachyA05BundleBuildError, match="^reachy-a05-bundle-rejected$"):
+        build_reachy_a05_bundle(
+            wheel_paths=(contracts, edge, numpy, onnxruntime),
             runtime_python_executable=RUNTIME_PYTHON_EXECUTABLE,
             source_commit=SOURCE_COMMIT,
             capability_report_sha256=CAPABILITY_SHA256,
@@ -153,6 +233,53 @@ def test_build_bundle_carries_exact_native_wake_runtime_wheels(tmp_path: Path) -
         f"wheels/{numpy.name}",
         f"wheels/{onnxruntime.name}",
     ]
+
+
+def test_real_edge_package_wheel_satisfies_declared_wake_entrypoint_chain(
+    tmp_path: Path,
+) -> None:
+    uv = shutil.which("uv")
+    if uv is None:
+        pytest.fail("uv is required to prove the real edge wheel contents")
+    real_wheel_dir = tmp_path / "real-wheel"
+    synthetic_wheel_dir = tmp_path / "synthetic-wheels"
+    real_wheel_dir.mkdir()
+    synthetic_wheel_dir.mkdir()
+    build_environment = os.environ.copy()
+    build_environment["UV_OFFLINE"] = "1"
+    built_edge = subprocess.run(
+        [
+            uv,
+            "build",
+            "--offline",
+            "--wheel",
+            "--package",
+            "tuntun-edge",
+            "--out-dir",
+            str(real_wheel_dir),
+        ],
+        cwd=REPO_ROOT,
+        env=build_environment,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert built_edge.returncode == 0, built_edge.stderr
+    edge_wheels = list(real_wheel_dir.glob("tuntun_edge-*.whl"))
+    assert len(edge_wheels) == 1
+    contracts, _edge = _write_project_wheels(synthetic_wheel_dir)
+    numpy, onnxruntime = _write_native_runtime_wheels(synthetic_wheel_dir)
+
+    build_reachy_a05_bundle(
+        wheel_paths=(contracts, edge_wheels[0], numpy, onnxruntime),
+        runtime_python_executable=RUNTIME_PYTHON_EXECUTABLE,
+        source_commit=SOURCE_COMMIT,
+        capability_report_sha256=CAPABILITY_SHA256,
+        commissioning_state_sha256=COMMISSIONING_SHA256,
+        runtime_inventory_sha256=RUNTIME_SHA256,
+        runtime_packages=RUNTIME_PACKAGES,
+        dispatcher_sha256=DISPATCHER_SHA256,
+    )
 
 
 def test_build_bundle_is_deterministic_and_contains_governed_runtime_wheels(

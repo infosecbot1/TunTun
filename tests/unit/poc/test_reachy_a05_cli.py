@@ -28,6 +28,22 @@ RUNTIME_PACKAGES = (
 RUNTIME_INVENTORY_SHA256 = hashlib.sha256(
     canonical_mapping_bytes({"runtime_packages": RUNTIME_PACKAGES})
 ).hexdigest()
+EDGE_PTT_MODULE = (
+    b"def main():\n"
+    b"    return 0\n\n"
+    b"def ptt():\n"
+    b"    raise SystemExit(main())\n\n"
+    b'if __name__ == "__main__":\n'
+    b"    raise SystemExit(main())\n"
+)
+EDGE_WAKE_MODULE = (
+    b"def main():\n"
+    b"    return 0\n\n"
+    b"def wake():\n"
+    b"    raise SystemExit(main())\n\n"
+    b'if __name__ == "__main__":\n'
+    b"    raise SystemExit(main())\n"
+)
 
 
 def _wheel_bytes(
@@ -47,6 +63,10 @@ def _wheel_bytes(
     with zipfile.ZipFile(output, "w") as archive:
         archive.writestr(f"{distribution}-0.1.0.dev0.dist-info/WHEEL", wheel_metadata)
         archive.writestr(f"{distribution}/__init__.py", b"")
+        if distribution == "tuntun_edge":
+            archive.writestr("tuntun_edge/cli/__init__.py", b"")
+            archive.writestr("tuntun_edge/cli/ptt.py", EDGE_PTT_MODULE)
+            archive.writestr("tuntun_edge/cli/wake.py", EDGE_WAKE_MODULE)
         if native_member is not None:
             archive.writestr(native_member, b"native")
     return output.getvalue()
