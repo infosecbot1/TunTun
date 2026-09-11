@@ -48,18 +48,11 @@ EDGE_WAKE_MODULE = (
 
 def _wheel_bytes(
     distribution: str,
-    *,
-    root_is_purelib: bool = True,
-    tag: str = "py3-none-any",
-    native_member: str | None = None,
 ) -> bytes:
     output = BytesIO()
     wheel_metadata = (
-        "Wheel-Version: 1.0\n"
-        "Generator: tuntun-test\n"
-        f"Root-Is-Purelib: {str(root_is_purelib).lower()}\n"
-        f"Tag: {tag}\n"
-    ).encode()
+        b"Wheel-Version: 1.0\nGenerator: tuntun-test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+    )
     with zipfile.ZipFile(output, "w") as archive:
         archive.writestr(f"{distribution}-0.1.0.dev0.dist-info/WHEEL", wheel_metadata)
         archive.writestr(f"{distribution}/__init__.py", b"")
@@ -67,42 +60,21 @@ def _wheel_bytes(
             archive.writestr("tuntun_edge/cli/__init__.py", b"")
             archive.writestr("tuntun_edge/cli/ptt.py", EDGE_PTT_MODULE)
             archive.writestr("tuntun_edge/cli/wake.py", EDGE_WAKE_MODULE)
-        if native_member is not None:
-            archive.writestr(native_member, b"native")
     return output.getvalue()
 
 
-def _write_project_wheels(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
+def _write_project_wheels(tmp_path: Path) -> tuple[Path, Path]:
     contracts = tmp_path / "tuntun_contracts-0.1.0.dev0-py3-none-any.whl"
     edge = tmp_path / "tuntun_edge-0.1.0.dev0-py3-none-any.whl"
-    tag = "cp312-cp312-manylinux_2_28_aarch64"
-    numpy = tmp_path / f"numpy-2.4.0-{tag}.whl"
-    onnxruntime = tmp_path / f"onnxruntime-1.23.2-{tag}.whl"
     contracts.write_bytes(_wheel_bytes("tuntun_contracts"))
     edge.write_bytes(_wheel_bytes("tuntun_edge"))
-    numpy.write_bytes(
-        _wheel_bytes(
-            "numpy",
-            root_is_purelib=False,
-            tag=tag,
-            native_member="numpy/_core/native.so",
-        )
-    )
-    onnxruntime.write_bytes(
-        _wheel_bytes(
-            "onnxruntime",
-            root_is_purelib=False,
-            tag=tag,
-            native_member="onnxruntime/capi/native.so",
-        )
-    )
-    return contracts, edge, numpy, onnxruntime
+    return contracts, edge
 
 
 def _write_bundle(tmp_path: Path) -> tuple[Path, str]:
-    contracts, edge, numpy, onnxruntime = _write_project_wheels(tmp_path)
+    contracts, edge = _write_project_wheels(tmp_path)
     built = build_reachy_a05_bundle(
-        wheel_paths=(contracts, edge, numpy, onnxruntime),
+        wheel_paths=(contracts, edge),
         runtime_python_executable="/venvs/apps_venv/bin/python3",
         source_commit="a" * 40,
         capability_report_sha256="c" * 64,

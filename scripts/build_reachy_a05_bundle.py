@@ -20,14 +20,7 @@ from tuntun_core.adapters.reachy.deploy_a05 import ReachyA05BundleDescriptor
 SCHEMA_VERSION: Final = "tuntun.reachy-a05-bundle-manifest.v1"
 DESCRIPTOR_SCHEMA_VERSION: Final = "tuntun.reachy-a05-bundle.v1"
 PROJECT_DISTRIBUTIONS: Final = ("tuntun_contracts", "tuntun_edge")
-NATIVE_RUNTIME_DISTRIBUTIONS: Final = (
-    ("numpy", "2.4.0"),
-    ("onnxruntime", "1.23.2"),
-)
-REQUIRED_DISTRIBUTIONS: Final = (
-    *PROJECT_DISTRIBUTIONS,
-    *(name for name, _version in NATIVE_RUNTIME_DISTRIBUTIONS),
-)
+REQUIRED_DISTRIBUTIONS: Final = PROJECT_DISTRIBUTIONS
 EDGE_ENTRYPOINT_CHAIN: Final = {
     "tuntun_edge/__init__.py": (),
     "tuntun_edge/cli/__init__.py": (),
@@ -110,15 +103,6 @@ class _WheelArtifact:
             "executable": False,
         }
 
-    @property
-    def native_runtime_record(self) -> dict[str, object]:
-        return {
-            "name": self.distribution,
-            "version": self.version,
-            "wheel_path": self.archive_path,
-            "wheel_sha256": hashlib.sha256(self.body).hexdigest(),
-        }
-
 
 @dataclass(frozen=True, slots=True)
 class _RuntimePackage:
@@ -144,11 +128,6 @@ def build_reachy_a05_bundle(
     runtime_python = _require_runtime_python_executable(runtime_python_executable)
     wheels = _load_bundle_wheels(wheel_paths)
     wheel_records = [wheel.record for wheel in wheels]
-    native_runtime_records = [
-        wheel.native_runtime_record
-        for wheel in wheels
-        if wheel.distribution in {name for name, _version in NATIVE_RUNTIME_DISTRIBUTIONS}
-    ]
     runtime_package_records = [
         runtime_package.record
         for runtime_package in _load_runtime_packages(
@@ -167,7 +146,6 @@ def build_reachy_a05_bundle(
         "wake_entrypoint": list(WAKE_ENTRYPOINT),
         "runtime_inventory_sha256": runtime_inventory_sha256,
         "runtime_packages": runtime_package_records,
-        "native_runtime_packages": native_runtime_records,
         "artifacts": [launcher_record, *wheel_records],
     }
     try:
@@ -275,20 +253,12 @@ def _load_wheel(path: Path) -> _WheelArtifact:
     if path.suffix != ".whl" or not path.is_file():
         raise ReachyA05BundleBuildError
     distribution, version, tag = _parse_wheel_filename(path.name)
-    expected_native_versions = dict(NATIVE_RUNTIME_DISTRIBUTIONS)
     if distribution in PROJECT_DISTRIBUTIONS:
         if tag != "py3-none-any":
             raise ReachyA05BundleBuildError
 
         def verifier(body: bytes) -> None:
             _verify_project_wheel_body(body, distribution=distribution)
-
-    elif distribution in expected_native_versions:
-        if version != expected_native_versions[distribution] or tag == "py3-none-any":
-            raise ReachyA05BundleBuildError
-
-        def verifier(body: bytes) -> None:
-            _verify_native_runtime_wheel_body(body, expected_tag=tag)
 
     else:
         raise ReachyA05BundleBuildError
@@ -387,17 +357,6 @@ def _contains_main_call(node: ast.AST) -> bool:
         isinstance(child, ast.Call) and isinstance(child.func, ast.Name) and child.func.id == "main"
         for child in ast.walk(node)
     )
-
-
-def _verify_native_runtime_wheel_body(body: bytes, *, expected_tag: str) -> None:
-    metadata, names = _verified_wheel_metadata_and_names(body)
-    fields = _parse_email_metadata(metadata)
-    if (
-        fields.get("root-is-purelib") != ["false"]
-        or expected_tag not in fields.get("tag", [])
-        or not any(name.casefold().endswith(NATIVE_SUFFIXES) for name in names)
-    ):
-        raise ReachyA05BundleBuildError
 
 
 def _verified_wheel_metadata_and_names(body: bytes) -> tuple[str, list[str]]:

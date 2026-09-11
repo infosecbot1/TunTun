@@ -63,17 +63,17 @@ be an absolute owner-private `0600` file:
 .venv/bin/tuntunctl reachy prepare-a05 --input <owner-private-absolute-prepare-a05.json> --dry-run
 ```
 
-Build the offline bundle from previously built project wheels, reviewed native
-wake-runtime wheels, and an operator-supplied runtime package manifest. This must not
-download, transfer, query the Reachy host, inspect local installed packages, compile
-native/support dependencies, or access credentials:
+Build the offline bundle from the two previously built pure Tuntun project wheels and an
+operator-supplied runtime package manifest. The Reachy SDK and native/media dependency
+closure remain in the commissioned onboard `/venvs/apps_venv`; they are not copied into
+the Tuntun bundle. This command must not download, transfer, query the Reachy host,
+inspect local installed packages, compile native/support dependencies, or access
+credentials:
 
 ```bash
 .venv/bin/python scripts/build_reachy_a05_bundle.py \
   --wheel dist/tuntun_contracts-0.1.0.dev0-py3-none-any.whl \
   --wheel dist/tuntun_edge-0.1.0.dev0-py3-none-any.whl \
-  --wheel wheelhouse/numpy-2.4.0-<exact-target-tag>.whl \
-  --wheel wheelhouse/onnxruntime-1.23.2-<exact-target-tag>.whl \
   --out var/hardware/reachy-a05-bundle.zip \
   --runtime-python-executable /venvs/apps_venv/bin/python3 \
   --source-commit <40-hex-commit> \
@@ -108,11 +108,22 @@ runtime inventory digest is the SHA-256 of
 reviewed offline inventory is missing, fail closed rather than guessing versions or
 hashes.
 
-The native wake-runtime wheels are not ambient Python environment dependencies. They are
-bundle-governed artifacts and the manifest must bind exactly `numpy==2.4.0` and
-`onnxruntime==1.23.2` to their wheel paths and SHA-256 digests. The forced dispatcher
-rejects bundles missing these records, and wake import snapshot creation rejects an
-expanded bundle that does not carry both `numpy` and `onnxruntime` modules.
+The builder accepts exactly the `tuntun_contracts` and `tuntun_edge` `py3-none-any`
+wheels. In particular, it rejects extra `numpy`, `onnxruntime`, Reachy SDK, or support
+wheels so the project bundle cannot shadow the commissioned onboard dependency closure.
+
+On the production Reachy Linux target, the dispatcher expands the two governed project
+wheels into a unique owner-private import snapshot, fsyncs it, freezes files to `0400`
+and directories to `0500`, and revalidates every path, mode, size, and digest immediately
+before launch. It separately opens and validates the commissioned
+`/venvs/apps_venv/lib/pythonX.Y/site-packages` directory without following symlinks. The
+child runs with Python `-S` and a two-entry, descriptor-bound `PYTHONPATH`: the Tuntun
+snapshot first and the commissioned Reachy site-packages second. User site-packages,
+ambient `PYTHONPATH`, the current directory, and other system locations remain excluded.
+The dispatcher holds the project snapshot lease until the direct child exits and removes
+the snapshot afterward; a later launch scavenges unlocked crash remnants. This is an
+owner-account boundary, not protection from malicious code already executing as the same
+Reachy OS account, which can modify that account's commissioned environment.
 
 Inspect the built bundle descriptor without SSH or hardware I/O:
 

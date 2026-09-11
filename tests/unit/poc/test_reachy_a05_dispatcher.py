@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import hashlib
 import io
 import json
@@ -9,6 +8,7 @@ import os
 import pwd
 import signal
 import stat
+import subprocess
 import sys
 import threading
 import time
@@ -34,8 +34,10 @@ from tuntun_core.adapters.reachy.commissioning import (  # type: ignore[import-u
 
 import scripts.reachy_a05_forced_dispatcher as dispatcher
 from scripts.build_reachy_a05_bundle import LAUNCHER_BYTES, build_reachy_a05_bundle
+from scripts.build_workspace_pure_wheel import build_workspace_pure_wheel
 
 PREFIX = Struct(">I")
+REPO_ROOT = Path(__file__).resolve().parents[3]
 COMMISSIONING_ID = UUID("60000000-0000-4000-8000-000000000001")
 OPERATION_ID = UUID("61000000-0000-4000-8000-000000000001")
 TURN_ID = UUID("62000000-0000-4000-8000-000000000001")
@@ -197,10 +199,14 @@ def _owner_write(path: Path, raw: bytes, *, mode: int = 0o600) -> None:
 
 def _prepared_handoff_for_launch_test(tmp_path: Path) -> dispatcher._PreparedExecutableHandoff:
     runtime_interpreter_path = tmp_path / "runtime-python"
+    runtime_site_path = tmp_path / "runtime-site-packages"
     import_snapshot_path = tmp_path / "sealed-imports.zip"
     _owner_write(runtime_interpreter_path, b"runtime-python", mode=0o700)
+    runtime_site_path.mkdir(mode=0o755)
+    runtime_site_path.chmod(0o755)
     _owner_write(import_snapshot_path, b"sealed-imports")
     runtime_fd = os.open(runtime_interpreter_path, os.O_RDONLY)
+    runtime_site_fd = os.open(runtime_site_path, os.O_RDONLY)
     import_snapshot_fd = os.open(import_snapshot_path, os.O_RDONLY)
     runtime_identity = dispatcher._FileIdentity.from_stat(os.fstat(runtime_fd))
     runtime_raw = os.read(runtime_fd, 4096)
@@ -212,9 +218,18 @@ def _prepared_handoff_for_launch_test(tmp_path: Path) -> dispatcher._PreparedExe
             identity=runtime_identity,
             sha256=hashlib.sha256(runtime_raw).hexdigest(),
         ),
+        runtime_site_packages=dispatcher._RuntimeSitePackagesBinding(
+            path=runtime_site_path,
+            fd=runtime_site_fd,
+            identity=dispatcher._FileIdentity.from_stat(os.fstat(runtime_site_fd)),
+        ),
         import_snapshot_fd=import_snapshot_fd,
-        execution_argv=(f"/proc/self/fd/{runtime_fd}", "-m", "tuntun_edge.cli.ptt"),
-        execution_environment={"PYTHONPATH": f"/proc/self/fd/{import_snapshot_fd}"},
+        execution_argv=(EXPECTED_RUNTIME_PYTHON, "-S", "-m", "tuntun_edge.cli.ptt"),
+        execution_environment=dispatcher._closed_exec_environment(
+            import_snapshot_fd=import_snapshot_fd,
+            runtime_site_packages_fd=runtime_site_fd,
+            hardware_authority=True,
+        ),
     )
 
 
@@ -346,7 +361,12 @@ def _launcher_bytes(runtime_python_executable: str = EXPECTED_RUNTIME_PYTHON) ->
     ).encode()
 
 
-def _builder_wheel_bytes(distribution: str) -> bytes:
+def _builder_wheel_bytes(
+    distribution: str,
+    *,
+    include_wake_module: bool = True,
+    wake_module_raw: bytes = EDGE_WAKE_MODULE,
+) -> bytes:
     output = io.BytesIO()
     wheel_metadata = (
         b"Wheel-Version: 1.0\nGenerator: tuntun-test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
@@ -357,7 +377,8 @@ def _builder_wheel_bytes(distribution: str) -> bytes:
         if distribution == "tuntun_edge":
             archive.writestr("tuntun_edge/cli/__init__.py", b"")
             archive.writestr("tuntun_edge/cli/ptt.py", EDGE_PTT_MODULE)
-            archive.writestr("tuntun_edge/cli/wake.py", EDGE_WAKE_MODULE)
+            if include_wake_module:
+                archive.writestr("tuntun_edge/cli/wake.py", wake_module_raw)
     return output.getvalue()
 
 
@@ -373,49 +394,12 @@ def _builder_native_wheel_bytes(distribution: str, tag: str, native_member: str)
     return output.getvalue()
 
 
-def _write_builder_wheels(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
+def _write_builder_wheels(tmp_path: Path) -> tuple[Path, Path]:
     contracts = tmp_path / "tuntun_contracts-0.1.0.dev0-py3-none-any.whl"
     edge = tmp_path / "tuntun_edge-0.1.0.dev0-py3-none-any.whl"
-    tag = "cp312-cp312-manylinux_2_28_aarch64"
-    numpy = tmp_path / f"numpy-2.4.0-{tag}.whl"
-    onnxruntime = tmp_path / f"onnxruntime-1.23.2-{tag}.whl"
     contracts.write_bytes(_builder_wheel_bytes("tuntun_contracts"))
     edge.write_bytes(_builder_wheel_bytes("tuntun_edge"))
-    numpy.write_bytes(_builder_native_wheel_bytes("numpy", tag, "numpy/_core/native.so"))
-    onnxruntime.write_bytes(
-        _builder_native_wheel_bytes("onnxruntime", tag, "onnxruntime/capi/native.so")
-    )
-    return contracts, edge, numpy, onnxruntime
-
-
-def _runtime_wheel_artifacts() -> tuple[
-    list[tuple[dict[str, object], bytes]], list[dict[str, str]]
-]:
-    tag = "cp312-cp312-manylinux_2_28_aarch64"
-    numpy_path = f"wheels/numpy-2.4.0-{tag}.whl"
-    onnx_path = f"wheels/onnxruntime-1.23.2-{tag}.whl"
-    numpy_raw = _builder_native_wheel_bytes("numpy", tag, "numpy/_core/native.so")
-    onnx_raw = _builder_native_wheel_bytes("onnxruntime", tag, "onnxruntime/capi/native.so")
-    return (
-        [
-            _artifact(numpy_path, numpy_raw),
-            _artifact(onnx_path, onnx_raw),
-        ],
-        [
-            {
-                "name": "numpy",
-                "version": "2.4.0",
-                "wheel_path": numpy_path,
-                "wheel_sha256": _digest(numpy_raw),
-            },
-            {
-                "name": "onnxruntime",
-                "version": "1.23.2",
-                "wheel_path": onnx_path,
-                "wheel_sha256": _digest(onnx_raw),
-            },
-        ],
-    )
+    return contracts, edge
 
 
 def _bundle_payload(
@@ -424,7 +408,6 @@ def _bundle_payload(
     wake_entrypoint: tuple[str, ...] = ("bin/python", "-m", "tuntun_edge.cli.wake"),
     runtime_python_executable: str = EXPECTED_RUNTIME_PYTHON,
     include_runtime_inventory: bool = True,
-    include_native_runtime: bool = True,
     include_wake_module: bool = True,
     wake_module_raw: bytes = EDGE_WAKE_MODULE,
     runtime_inventory_sha256: str = RUNTIME_INVENTORY_SHA256,
@@ -432,20 +415,25 @@ def _bundle_payload(
     extra_artifacts: list[tuple[dict[str, object], bytes]] | None = None,
 ) -> tuple[dict[str, object], str, bytes]:
     launcher = _launcher_bytes(runtime_python_executable)
+    contracts_wheel = _builder_wheel_bytes("tuntun_contracts")
+    edge_wheel = _builder_wheel_bytes(
+        "tuntun_edge",
+        include_wake_module=include_wake_module,
+        wake_module_raw=wake_module_raw,
+    )
     runtime_artifacts = [
         _artifact("bin/python", launcher, executable=True),
-        _artifact("tuntun_edge/__init__.py", b""),
-        _artifact("tuntun_edge/cli/__init__.py", b""),
-        _artifact("tuntun_edge/cli/ptt.py", EDGE_PTT_MODULE),
+        _artifact(
+            "wheels/tuntun_contracts-0.1.0.dev0-py3-none-any.whl",
+            contracts_wheel,
+        ),
+        _artifact(
+            "wheels/tuntun_edge-0.1.0.dev0-py3-none-any.whl",
+            edge_wheel,
+        ),
     ]
-    if include_wake_module:
-        runtime_artifacts.append(_artifact("tuntun_edge/cli/wake.py", wake_module_raw))
     if extra_artifacts is not None:
         runtime_artifacts.extend(extra_artifacts)
-    native_runtime_packages: list[dict[str, str]] = []
-    if include_native_runtime:
-        native_artifacts, native_runtime_packages = _runtime_wheel_artifacts()
-        runtime_artifacts.extend(native_artifacts)
     runtime_records = [record for record, _raw in runtime_artifacts]
     manifest = {
         "schema_version": "tuntun.reachy-a05-bundle-manifest.v1",
@@ -457,8 +445,6 @@ def _bundle_payload(
     if include_runtime_inventory:
         manifest["runtime_inventory_sha256"] = runtime_inventory_sha256
         manifest["runtime_packages"] = [dict(package) for package in runtime_packages]
-    if include_native_runtime:
-        manifest["native_runtime_packages"] = native_runtime_packages
     manifest_raw = _canonical(manifest)
     manifest_artifact = _artifact("manifest.json", manifest_raw)
     artifacts = [manifest_artifact, *runtime_artifacts]
@@ -534,7 +520,10 @@ def _patch_valid_runtime_interpreter_handoff(
     tmp_path: Path,
 ) -> list[int]:
     runtime_interpreter_path = tmp_path / "runtime-python"
+    runtime_site_path = tmp_path / "runtime-site-packages"
     _owner_write(runtime_interpreter_path, b"runtime-python", mode=0o700)
+    runtime_site_path.mkdir(mode=0o755, exist_ok=True)
+    runtime_site_path.chmod(0o755)
     runtime_interpreter_fds: list[int] = []
 
     def fake_open_runtime_interpreter(path: str) -> dispatcher._RuntimeInterpreterBinding:
@@ -557,6 +546,21 @@ def _patch_valid_runtime_interpreter_handoff(
         assert binding.fd in runtime_interpreter_fds
         assert binding.path == EXPECTED_RUNTIME_PYTHON
 
+    def fake_open_runtime_site(path: Path) -> dispatcher._RuntimeSitePackagesBinding:
+        assert path == Path("/venvs/apps_venv/lib/python3.12/site-packages")
+        runtime_site_fd = os.open(runtime_site_path, os.O_RDONLY)
+        return dispatcher._RuntimeSitePackagesBinding(
+            path=runtime_site_path,
+            fd=runtime_site_fd,
+            identity=dispatcher._FileIdentity.from_stat(os.fstat(runtime_site_fd)),
+        )
+
+    def fake_revalidate_runtime_site(
+        binding: dispatcher._RuntimeSitePackagesBinding,
+    ) -> None:
+        assert binding.path == runtime_site_path
+        assert binding.identity == dispatcher._FileIdentity.from_stat(os.fstat(binding.fd))
+
     monkeypatch.setattr(
         dispatcher,
         "_open_validated_runtime_interpreter_path",
@@ -567,6 +571,16 @@ def _patch_valid_runtime_interpreter_handoff(
         "_revalidate_runtime_interpreter_path",
         fake_revalidate_runtime_interpreter,
     )
+    monkeypatch.setattr(
+        dispatcher,
+        "_open_validated_runtime_site_packages_path",
+        fake_open_runtime_site,
+    )
+    monkeypatch.setattr(
+        dispatcher,
+        "_revalidate_runtime_site_packages_path",
+        fake_revalidate_runtime_site,
+    )
     return runtime_interpreter_fds
 
 
@@ -574,9 +588,9 @@ def test_builder_stage_payload_is_directly_dispatchable_by_real_dispatcher(
     tmp_path: Path,
 ) -> None:
     root = _fresh_root(tmp_path)
-    contracts, edge, numpy, onnxruntime = _write_builder_wheels(tmp_path)
+    contracts, edge = _write_builder_wheels(tmp_path)
     bundle = build_reachy_a05_bundle(
-        wheel_paths=(contracts, edge, numpy, onnxruntime),
+        wheel_paths=(contracts, edge),
         runtime_python_executable=EXPECTED_RUNTIME_PYTHON,
         source_commit="a" * 40,
         capability_report_sha256="6" * 64,
@@ -1716,7 +1730,7 @@ def test_run_wake_returns_ready_frame_then_execs_parameter_free_validated_wake_e
     ]
 
 
-def test_prepare_wake_handoff_preserves_binding_and_seals_native_runtime_imports(
+def test_prepare_wake_handoff_seals_project_imports_and_binds_runtime_site(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1743,18 +1757,20 @@ def test_prepare_wake_handoff_preserves_binding_and_seals_native_runtime_imports
         enforce_process_identity=False,
     )
     assert outcome.handoff is not None
-    snapshot_path = tmp_path / "sealed-imports.zip"
-    _owner_write(snapshot_path, b"sealed-imports")
     snapshot_fds: list[int] = []
+    original_seal = dispatcher._seal_import_snapshot
 
-    def fake_seal(entries: tuple[tuple[str, bytes], ...]) -> int:
+    def fake_seal(
+        entries: tuple[tuple[str, bytes], ...],
+        snapshot_parent: Path,
+    ) -> dispatcher._ImportSnapshotBinding:
         paths = {path for path, _raw in entries}
         assert "tuntun_edge/cli/wake.py" in paths
-        assert "numpy/__init__.py" in paths
-        assert "onnxruntime/__init__.py" in paths
-        snapshot_fd = os.open(snapshot_path, os.O_RDONLY)
-        snapshot_fds.append(snapshot_fd)
-        return snapshot_fd
+        assert "numpy/__init__.py" not in paths
+        assert "onnxruntime/__init__.py" not in paths
+        binding = original_seal(entries, snapshot_parent)
+        snapshot_fds.append(binding.fd)
+        return binding
 
     monkeypatch.setattr(dispatcher, "_execve_supports_fd", lambda: True)
     monkeypatch.setattr(dispatcher, "_seal_import_snapshot", fake_seal)
@@ -1764,7 +1780,8 @@ def test_prepare_wake_handoff_preserves_binding_and_seals_native_runtime_imports
     try:
         assert snapshot_fds == [prepared.import_snapshot_fd]
         assert prepared.execution_argv == (
-            f"/proc/self/fd/{prepared.runtime_interpreter.fd}",
+            EXPECTED_RUNTIME_PYTHON,
+            "-S",
             "-m",
             "tuntun_edge.cli.wake",
             "--state-generation",
@@ -1776,16 +1793,23 @@ def test_prepare_wake_handoff_preserves_binding_and_seals_native_runtime_imports
             "--executable-sha256",
             _digest(_launcher_bytes()),
         )
+        assert prepared.execution_environment["PYTHONPATH"] == (
+            f"/proc/self/fd/{prepared.import_snapshot_fd}:"
+            f"/proc/self/fd/{prepared.runtime_site_packages.fd}"
+        )
     finally:
         dispatcher._close_prepared_handoff(prepared)
 
 
-def test_run_wake_rejects_bundle_missing_native_runtime_packages_before_handoff(
+def test_stage_rejects_undeclared_native_runtime_wheel(
     tmp_path: Path,
 ) -> None:
+    tag = "cp312-cp312-manylinux_2_28_aarch64"
+    native_wheel = _builder_native_wheel_bytes("numpy", tag, "numpy/_core/native.so")
     root = _fresh_root(tmp_path)
-    stage_payload, bundle_sha256, artifact_bytes = _bundle_payload(include_native_runtime=False)
-
+    stage_payload, bundle_sha256, artifact_bytes = _bundle_payload(
+        extra_artifacts=[_artifact(f"wheels/numpy-2.4.0-{tag}.whl", native_wheel)]
+    )
     with pytest.raises(dispatcher.DispatcherRejected):
         _send(
             root,
@@ -1793,6 +1817,22 @@ def test_run_wake_rejects_bundle_missing_native_runtime_packages_before_handoff(
             artifact_bytes=artifact_bytes,
         )
     assert not (root / "generations" / bundle_sha256).exists()
+
+
+def test_stage_accepts_project_only_bundle_without_native_runtime_packages(
+    tmp_path: Path,
+) -> None:
+    root = _fresh_root(tmp_path)
+    stage_payload, bundle_sha256, artifact_bytes = _bundle_payload()
+
+    response = _send(
+        root,
+        _request("stage", expected_generation=1, payload=stage_payload),
+        artifact_bytes=artifact_bytes,
+    )
+
+    assert response["status"] == "staged"
+    assert (root / "generations" / bundle_sha256).is_dir()
 
 
 def test_stage_rejects_bundle_missing_declared_wake_entrypoint_module_before_activation(
@@ -1979,12 +2019,17 @@ def test_main_run_ptt_execve_failure_does_not_emit_ready_response(
         root,
         _request("activate", expected_generation=2, payload={"bundle_sha256": bundle_sha256}),
     )
-    snapshot_path = tmp_path / "sealed-imports.zip"
-    _owner_write(snapshot_path, b"sealed-imports")
+    original_seal = dispatcher._seal_import_snapshot
+    snapshot_paths: list[Path] = []
 
-    def fake_seal(entries: tuple[tuple[str, bytes], ...]) -> int:
+    def fake_seal(
+        entries: tuple[tuple[str, bytes], ...],
+        snapshot_parent: Path,
+    ) -> dispatcher._ImportSnapshotBinding:
         assert "tuntun_edge/cli/ptt.py" in {path for path, _raw in entries}
-        return os.open(snapshot_path, os.O_RDONLY)
+        binding = original_seal(entries, snapshot_parent)
+        snapshot_paths.append(binding.path)
+        return binding
 
     def reject_execve(_path: object, _argv: object, _environ: object) -> None:
         raise OSError("simulated-execve-failure")
@@ -2017,6 +2062,8 @@ def test_main_run_ptt_execve_failure_does_not_emit_ready_response(
     assert code == 1
     assert stdout.getvalue() == b""
     assert stderr.getvalue() == "reachy-a05-dispatcher-rejected\n"
+    assert len(snapshot_paths) == 1
+    assert not snapshot_paths[0].exists()
 
 
 def test_main_run_ptt_ready_frame_precedes_child_stdout_after_launch(
@@ -2034,12 +2081,17 @@ def test_main_run_ptt_ready_frame_precedes_child_stdout_after_launch(
         root,
         _request("activate", expected_generation=2, payload={"bundle_sha256": bundle_sha256}),
     )
-    snapshot_path = tmp_path / "sealed-imports.zip"
-    _owner_write(snapshot_path, b"sealed-imports")
     child_stdout = b"child-ptt-frame-before-ready"
+    original_seal = dispatcher._seal_import_snapshot
+    snapshot_paths: list[Path] = []
 
-    def fake_seal(_entries: tuple[tuple[str, bytes], ...]) -> int:
-        return os.open(snapshot_path, os.O_RDONLY)
+    def fake_seal(
+        entries: tuple[tuple[str, bytes], ...],
+        snapshot_parent: Path,
+    ) -> dispatcher._ImportSnapshotBinding:
+        binding = original_seal(entries, snapshot_parent)
+        snapshot_paths.append(binding.path)
+        return binding
 
     def child_emits_before_parent_ready(prepared: dispatcher._PreparedExecutableHandoff) -> None:
         _acknowledge_launch_from_prepared(prepared)
@@ -2107,6 +2159,8 @@ def test_main_run_ptt_ready_frame_precedes_child_stdout_after_launch(
     ready = _decode_frame(raw_stdout[: PREFIX.size + declared_length])
     assert ready["payload"] == {"input_mode": "reachy_local", "ready": True}
     assert raw_stdout[PREFIX.size + declared_length :] == child_stdout
+    assert len(snapshot_paths) == 1
+    assert not snapshot_paths[0].exists()
 
 
 def test_main_run_ptt_pipe_stdin_preserves_queued_child_input_after_ready(
@@ -2132,14 +2186,16 @@ def test_main_run_ptt_pipe_stdin_preserves_queued_child_input_after_ready(
         )
     )
     sentinel = b"sentinel-child-stdin-after-ready"
-    snapshot_path = tmp_path / "sealed-imports.zip"
-    _owner_write(snapshot_path, b"sealed-imports")
     original_os_read = os.read
+    original_seal = dispatcher._seal_import_snapshot
     interrupted = False
     requested_stdin_read_sizes: list[int] = []
 
-    def fake_seal(_entries: tuple[tuple[str, bytes], ...]) -> int:
-        return os.open(snapshot_path, os.O_RDONLY)
+    def fake_seal(
+        entries: tuple[tuple[str, bytes], ...],
+        snapshot_parent: Path,
+    ) -> dispatcher._ImportSnapshotBinding:
+        return original_seal(entries, snapshot_parent)
 
     def child_reads_queued_stdin(prepared: dispatcher._PreparedExecutableHandoff) -> None:
         _acknowledge_launch_from_prepared(prepared)
@@ -2241,11 +2297,13 @@ def test_main_run_ptt_child_pre_exec_death_does_not_emit_ready_response(
         root,
         _request("activate", expected_generation=2, payload={"bundle_sha256": bundle_sha256}),
     )
-    snapshot_path = tmp_path / "sealed-imports.zip"
-    _owner_write(snapshot_path, b"sealed-imports")
+    original_seal = dispatcher._seal_import_snapshot
 
-    def fake_seal(_entries: tuple[tuple[str, bytes], ...]) -> int:
-        return os.open(snapshot_path, os.O_RDONLY)
+    def fake_seal(
+        entries: tuple[tuple[str, bytes], ...],
+        snapshot_parent: Path,
+    ) -> dispatcher._ImportSnapshotBinding:
+        return original_seal(entries, snapshot_parent)
 
     def child_dies_before_exec(_prepared: object) -> None:
         os.kill(os.getpid(), signal.SIGKILL)
@@ -2805,6 +2863,7 @@ def test_exec_handoff_rejects_path_replacement_after_descriptor_validation(
         argv=argv,
         entrypoint_module="tuntun_edge.cli.ptt",
         runtime_python_executable=EXPECTED_RUNTIME_PYTHON,
+        runtime_python_version="3.12.8",
         runtime_inventory_sha256=RUNTIME_INVENTORY_SHA256,
         hardware_authority=True,
         manifest_bytes=b"{}",
@@ -2862,7 +2921,9 @@ def test_exec_handoff_executes_validated_descriptor(
     observed_environment: dict[str, str] = {}
     observed_cwd: list[Path] = []
     snapshot_fds: list[int] = []
+    snapshot_paths: list[Path] = []
     runtime_interpreter_fds: list[int] = []
+    runtime_site_fds: list[int] = []
 
     class ExecObserved(RuntimeError):
         pass
@@ -2870,6 +2931,10 @@ def test_exec_handoff_executes_validated_descriptor(
     def observe_execve(path: object, exec_argv: object, environ: object) -> None:
         observed.extend((path, exec_argv))
         assert isinstance(environ, dict)
+        assert snapshot_fds
+        assert runtime_site_fds
+        assert os.get_inheritable(snapshot_fds[0]) is True
+        assert os.get_inheritable(runtime_site_fds[0]) is True
         observed_environment.update(environ)
         observed_cwd.append(Path.cwd())
         raise ExecObserved
@@ -2879,16 +2944,22 @@ def test_exec_handoff_executes_validated_descriptor(
     monkeypatch.setenv("PIP_INDEX_URL", "https://attacker.invalid/simple")
     monkeypatch.setenv("TUNTUN_ALLOW_REACHY_HARDWARE", "attacker-controlled")
     monkeypatch.setattr(dispatcher, "_execve_supports_fd", lambda: True)
-    snapshot_path = tmp_path / "sealed-imports.zip"
-    _owner_write(snapshot_path, b"sealed-imports")
     runtime_interpreter_path = tmp_path / "runtime-python"
     _owner_write(runtime_interpreter_path, b"runtime-python", mode=0o700)
+    runtime_site_path = tmp_path / "runtime-site-packages"
+    runtime_site_path.mkdir(mode=0o755)
+    runtime_site_path.chmod(0o755)
+    original_seal = dispatcher._seal_import_snapshot
 
-    def fake_seal(entries: tuple[tuple[str, bytes], ...]) -> int:
+    def fake_seal(
+        entries: tuple[tuple[str, bytes], ...],
+        snapshot_parent: Path,
+    ) -> dispatcher._ImportSnapshotBinding:
         assert "tuntun_edge/cli/ptt.py" in {path for path, _raw in entries}
-        snapshot_fd = os.open(snapshot_path, os.O_RDONLY)
-        snapshot_fds.append(snapshot_fd)
-        return snapshot_fd
+        binding = original_seal(entries, snapshot_parent)
+        snapshot_fds.append(binding.fd)
+        snapshot_paths.append(binding.path)
+        return binding
 
     def fake_open_runtime_interpreter(path: str) -> dispatcher._RuntimeInterpreterBinding:
         assert path == EXPECTED_RUNTIME_PYTHON
@@ -2910,6 +2981,22 @@ def test_exec_handoff_executes_validated_descriptor(
         assert runtime_interpreter_fds == [binding.fd]
         assert binding.path == EXPECTED_RUNTIME_PYTHON
 
+    def fake_open_runtime_site(path: Path) -> dispatcher._RuntimeSitePackagesBinding:
+        assert path == Path("/venvs/apps_venv/lib/python3.12/site-packages")
+        site_fd = os.open(runtime_site_path, os.O_RDONLY)
+        runtime_site_fds.append(site_fd)
+        return dispatcher._RuntimeSitePackagesBinding(
+            path=path,
+            fd=site_fd,
+            identity=dispatcher._FileIdentity.from_stat(os.fstat(site_fd)),
+        )
+
+    def fake_revalidate_runtime_site(
+        binding: dispatcher._RuntimeSitePackagesBinding,
+    ) -> None:
+        assert runtime_site_fds == [binding.fd]
+        assert binding.path == Path("/venvs/apps_venv/lib/python3.12/site-packages")
+
     monkeypatch.setattr(dispatcher, "_seal_import_snapshot", fake_seal)
     monkeypatch.setattr(
         dispatcher,
@@ -2920,6 +3007,16 @@ def test_exec_handoff_executes_validated_descriptor(
         dispatcher,
         "_revalidate_runtime_interpreter_path",
         fake_revalidate_runtime_interpreter,
+    )
+    monkeypatch.setattr(
+        dispatcher,
+        "_open_validated_runtime_site_packages_path",
+        fake_open_runtime_site,
+    )
+    monkeypatch.setattr(
+        dispatcher,
+        "_revalidate_runtime_site_packages_path",
+        fake_revalidate_runtime_site,
     )
     monkeypatch.setattr(os, "execve", observe_execve)
 
@@ -2932,10 +3029,12 @@ def test_exec_handoff_executes_validated_descriptor(
 
     assert len(snapshot_fds) == 1
     assert len(runtime_interpreter_fds) == 1
+    assert len(runtime_site_fds) == 1
     assert observed == [
         runtime_interpreter_fds[0],
         (
-            f"/proc/self/fd/{runtime_interpreter_fds[0]}",
+            EXPECTED_RUNTIME_PYTHON,
+            "-S",
             "-m",
             handoff.entrypoint_module,
             *argv[3:],
@@ -2944,9 +3043,14 @@ def test_exec_handoff_executes_validated_descriptor(
     assert observed_cwd == [Path("/")]
     assert observed_environment == dispatcher._closed_exec_environment(
         import_snapshot_fd=snapshot_fds[0],
+        runtime_site_packages_fd=runtime_site_fds[0],
+        import_snapshot_path=snapshot_paths[0],
         hardware_authority=True,
     )
-    assert observed_environment["PYTHONPATH"] == f"/proc/self/fd/{snapshot_fds[0]}"
+    assert observed_environment["PYTHONPATH"] == (
+        f"/proc/self/fd/{snapshot_fds[0]}:/proc/self/fd/{runtime_site_fds[0]}"
+    )
+    assert not snapshot_paths[0].exists()
     assert observed_environment["TUNTUN_ALLOW_REACHY_HARDWARE"] == "1"
     assert "PYTHONHOME" not in observed_environment
     assert "PIP_INDEX_URL" not in observed_environment
@@ -3051,6 +3155,7 @@ def test_exec_handoff_rejects_runtime_inventory_mismatch_before_import_snapshot(
         argv=(str(executable), "-m", "tuntun_edge.cli.ptt"),
         entrypoint_module="tuntun_edge.cli.ptt",
         runtime_python_executable=EXPECTED_RUNTIME_PYTHON,
+        runtime_python_version="3.12.8",
         runtime_inventory_sha256=RUNTIME_INVENTORY_SHA256,
         hardware_authority=True,
         manifest_bytes=(generation / "manifest.json").read_bytes(),
@@ -3066,7 +3171,7 @@ def test_exec_handoff_rejects_runtime_inventory_mismatch_before_import_snapshot(
     monkeypatch.setattr(
         dispatcher,
         "_seal_import_snapshot",
-        lambda _entries: pytest.fail("mismatched runtime reached import sealing"),
+        lambda _entries, _snapshot_parent: pytest.fail("mismatched runtime reached import sealing"),
     )
     monkeypatch.setattr(
         os,
@@ -3089,6 +3194,191 @@ def test_closed_exec_environment_requires_exact_accepted_hardware_authority(
         )
 
 
+def test_runtime_site_packages_path_is_derived_from_commissioned_interpreter_and_version() -> None:
+    assert dispatcher._runtime_site_packages_path(
+        EXPECTED_RUNTIME_PYTHON,
+        "3.12.8",
+    ) == Path("/venvs/apps_venv/lib/python3.12/site-packages")
+
+
+@pytest.mark.parametrize(
+    ("runtime_python", "runtime_version"),
+    (
+        ("/venvs/apps_venv/bin/python", "3.12.8"),
+        (EXPECTED_RUNTIME_PYTHON, "3.13.0"),
+        (EXPECTED_RUNTIME_PYTHON, "3.12"),
+        (EXPECTED_RUNTIME_PYTHON, "03.12.8"),
+    ),
+)
+def test_runtime_site_packages_path_rejects_uncommissioned_layout_or_version(
+    runtime_python: str,
+    runtime_version: str,
+) -> None:
+    with pytest.raises(dispatcher.DispatcherRejected):
+        dispatcher._runtime_site_packages_path(runtime_python, runtime_version)
+
+
+def test_open_validated_runtime_site_packages_path_binds_secure_directory(
+    tmp_path: Path,
+) -> None:
+    runtime_site = tmp_path / "site-packages"
+    runtime_site.mkdir(mode=0o755)
+    runtime_site.chmod(0o755)
+
+    binding = dispatcher._open_validated_runtime_site_packages_path(runtime_site)
+    try:
+        assert binding.path == runtime_site
+        assert binding.identity == dispatcher._FileIdentity.from_stat(os.fstat(binding.fd))
+        assert os.get_inheritable(binding.fd) is False
+    finally:
+        os.close(binding.fd)
+
+
+@pytest.mark.parametrize("mutation", ("symlink", "world-writable"))
+def test_open_validated_runtime_site_packages_path_rejects_unsafe_directory(
+    tmp_path: Path,
+    mutation: str,
+) -> None:
+    runtime_site = tmp_path / "site-packages"
+    if mutation == "symlink":
+        target = tmp_path / "actual-site-packages"
+        target.mkdir(mode=0o755)
+        runtime_site.symlink_to(target, target_is_directory=True)
+    else:
+        runtime_site.mkdir(mode=0o755)
+        runtime_site.chmod(0o777)
+
+    with pytest.raises(dispatcher.DispatcherRejected):
+        dispatcher._open_validated_runtime_site_packages_path(runtime_site)
+
+
+def test_revalidate_runtime_site_packages_path_rejects_named_replacement(
+    tmp_path: Path,
+) -> None:
+    runtime_site = tmp_path / "site-packages"
+    runtime_site.mkdir(mode=0o755)
+    runtime_site.chmod(0o755)
+    binding = dispatcher._open_validated_runtime_site_packages_path(runtime_site)
+    displaced = tmp_path / "displaced-site-packages"
+    runtime_site.rename(displaced)
+    runtime_site.mkdir(mode=0o755)
+    runtime_site.chmod(0o755)
+    try:
+        with pytest.raises(dispatcher.DispatcherRejected):
+            dispatcher._revalidate_runtime_site_packages_path(binding)
+    finally:
+        os.close(binding.fd)
+
+
+def test_closed_exec_environment_binds_only_snapshot_and_runtime_site_descriptors() -> None:
+    environment = dispatcher._closed_exec_environment(
+        import_snapshot_fd=11,
+        runtime_site_packages_fd=12,
+        hardware_authority=True,
+    )
+
+    assert environment["PYTHONPATH"] == "/proc/self/fd/11:/proc/self/fd/12"
+    assert environment["PYTHONNOUSERSITE"] == "1"
+    assert environment["PYTHONSAFEPATH"] == "1"
+    assert "PYTHONHOME" not in environment
+    assert "VIRTUAL_ENV" not in environment
+
+
+def test_python_s_imports_real_entrypoints_from_project_snapshot_and_runtime_site(
+    tmp_path: Path,
+) -> None:
+    wheel_dir = tmp_path / "wheels"
+    project_wheels = (
+        build_workspace_pure_wheel(REPO_ROOT / "packages" / "contracts", wheel_dir).path,
+        build_workspace_pure_wheel(REPO_ROOT / "apps" / "edge", wheel_dir).path,
+    )
+    entries = tuple(
+        sorted(
+            entry
+            for wheel in project_wheels
+            for entry in dispatcher._capture_wheel_entries(wheel.read_bytes())
+        )
+    )
+    snapshot = dispatcher._seal_import_snapshot(entries, tmp_path / "snapshots")
+    runtime_site_path = (
+        Path(sys.prefix)
+        / "lib"
+        / f"python{sys.version_info.major}.{sys.version_info.minor}"
+        / "site-packages"
+    )
+    runtime_site = dispatcher._open_validated_runtime_site_packages_path(runtime_site_path)
+    hostile = tmp_path / "hostile"
+    (hostile / "tuntun_edge").mkdir(parents=True)
+    (hostile / "tuntun_edge" / "__init__.py").write_text(
+        "raise RuntimeError('hostile tuntun_edge imported')\n",
+        encoding="utf-8",
+    )
+    (hostile / "ambient_only.py").write_text("VALUE = 'hostile'\n", encoding="utf-8")
+    try:
+        environment = dispatcher._closed_exec_environment(
+            import_snapshot_fd=snapshot.fd,
+            runtime_site_packages_fd=runtime_site.fd,
+            import_snapshot_path=snapshot.path,
+            hardware_authority=True,
+        )
+        if not sys.platform.startswith("linux"):
+            environment["PYTHONPATH"] = f"{snapshot.path}{os.pathsep}{runtime_site.path}"
+        probe = f"""
+import importlib
+import pathlib
+import sys
+
+snapshot = pathlib.Path({str(snapshot.path)!r}).resolve()
+runtime_site = pathlib.Path({str(runtime_site.path)!r}).resolve()
+hostile = pathlib.Path({str(hostile)!r}).resolve()
+if sys.flags.no_site != 1:
+    raise SystemExit("site initialization was not disabled")
+if any(pathlib.Path(item or ".").resolve() == hostile for item in sys.path):
+    raise SystemExit("hostile current directory entered sys.path")
+
+project_modules = (
+    importlib.import_module("tuntun_contracts.poc.framing"),
+    importlib.import_module("tuntun_edge.cli.ptt"),
+    importlib.import_module("tuntun_edge.bootstrap.ptt"),
+    importlib.import_module("tuntun_edge.cli.wake"),
+    importlib.import_module("tuntun_edge.bootstrap.wake"),
+)
+support_modules = (
+    importlib.import_module("pydantic"),
+    importlib.import_module("cryptography"),
+    importlib.import_module("rfc8785"),
+)
+for module in project_modules:
+    origin = pathlib.Path(module.__file__).resolve()
+    if not origin.is_relative_to(snapshot):
+        raise SystemExit(f"{{module.__name__}} escaped project snapshot: {{origin}}")
+for module in support_modules:
+    origin = pathlib.Path(module.__file__).resolve()
+    if not origin.is_relative_to(runtime_site):
+        raise SystemExit(f"{{module.__name__}} escaped runtime site: {{origin}}")
+try:
+    importlib.import_module("ambient_only")
+except ModuleNotFoundError:
+    pass
+else:
+    raise SystemExit("ambient-only module was imported")
+"""
+        completed = subprocess.run(
+            [sys.executable, "-S", "-c", probe],
+            cwd=hostile,
+            env=environment,
+            pass_fds=(snapshot.fd, runtime_site.fd),
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr
+    finally:
+        dispatcher._remove_import_snapshot(snapshot)
+        os.close(snapshot.fd)
+        os.close(runtime_site.fd)
+
+
 def test_exec_handoff_rejects_module_replaced_after_dispatch_validation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -3105,7 +3395,7 @@ def test_exec_handoff_rejects_module_replaced_after_dispatch_validation(
         _request("activate", expected_generation=2, payload={"bundle_sha256": bundle_sha256}),
     )
     generation = root / "generations" / bundle_sha256
-    module = generation / "tuntun_edge" / "cli" / "ptt.py"
+    edge_wheel = generation / "wheels" / "tuntun_edge-0.1.0.dev0-py3-none-any.whl"
     original_validate = dispatcher._validate_bundle_directory
     replaced = False
 
@@ -3122,8 +3412,8 @@ def test_exec_handoff_rejects_module_replaced_after_dispatch_validation(
             expected_runtime_inventory_sha256=expected_runtime_inventory_sha256,
         )
         if path == generation and not replaced:
-            module.unlink()
-            _owner_write(module, b"raise RuntimeError('replacement')\n")
+            edge_wheel.unlink()
+            _owner_write(edge_wheel, b"replacement")
             replaced = True
         return manifest
 
@@ -3178,7 +3468,7 @@ def test_exec_handoff_rejects_module_replaced_after_final_validation(
         _request("activate", expected_generation=2, payload={"bundle_sha256": bundle_sha256}),
     )
     generation = root / "generations" / bundle_sha256
-    module = generation / "tuntun_edge" / "cli" / "ptt.py"
+    edge_wheel = generation / "wheels" / "tuntun_edge-0.1.0.dev0-py3-none-any.whl"
     original_validate = dispatcher._validate_bundle_directory
     validation_count = 0
 
@@ -3197,8 +3487,8 @@ def test_exec_handoff_rejects_module_replaced_after_final_validation(
         if path == generation:
             validation_count += 1
             if validation_count == 2:
-                module.unlink()
-                _owner_write(module, b"raise RuntimeError('tight replacement')\n")
+                edge_wheel.unlink()
+                _owner_write(edge_wheel, b"tight replacement")
         return manifest
 
     monkeypatch.setattr(
@@ -3236,28 +3526,241 @@ def test_exec_handoff_rejects_module_replaced_after_final_validation(
         dispatcher._exec_handoff(outcome.handoff)
 
 
-@pytest.mark.skipif(
-    sys.platform != "linux" or not hasattr(os, "memfd_create"),
-    reason="Linux memfd seals are verified in the Python 3.11 contract job",
-)
-def test_import_snapshot_memfd_is_write_sealed() -> None:
-    snapshot_fd = dispatcher._seal_import_snapshot(
+def test_import_snapshot_is_owner_read_only_and_removed_after_close(tmp_path: Path) -> None:
+    binding = dispatcher._seal_import_snapshot(
         (
             ("tuntun_edge/__init__.py", b""),
             ("tuntun_edge/cli/__init__.py", b""),
             ("tuntun_edge/cli/ptt.py", b"VALUE = 1\n"),
-        )
+        ),
+        tmp_path / "snapshots",
     )
     try:
-        seals = fcntl.fcntl(snapshot_fd, dispatcher._LINUX_F_GET_SEALS)
-        required = (
-            dispatcher._LINUX_F_SEAL_SEAL
-            | dispatcher._LINUX_F_SEAL_SHRINK
-            | dispatcher._LINUX_F_SEAL_GROW
-            | dispatcher._LINUX_F_SEAL_WRITE
-        )
-        assert seals & required == required
-        with pytest.raises(OSError):
-            os.pwrite(snapshot_fd, b"replacement", 0)
+        dispatcher._revalidate_import_snapshot(binding)
+        assert stat.S_IMODE(binding.path.stat().st_mode) == 0o500
+        for path in binding.path.rglob("*"):
+            expected_mode = 0o500 if path.is_dir() else 0o400
+            assert path.stat().st_uid == os.geteuid()
+            assert stat.S_IMODE(path.stat().st_mode) == expected_mode
     finally:
-        os.close(snapshot_fd)
+        dispatcher._remove_import_snapshot(binding)
+        os.close(binding.fd)
+
+    assert not binding.path.exists()
+
+
+def test_import_snapshot_revalidation_rejects_content_or_mode_tampering(
+    tmp_path: Path,
+) -> None:
+    binding = dispatcher._seal_import_snapshot(
+        (("tuntun_edge/cli/ptt.py", b"VALUE = 1\n"),),
+        tmp_path / "snapshots",
+    )
+    module = binding.path / "tuntun_edge" / "cli" / "ptt.py"
+    try:
+        module.chmod(0o600)
+        module.write_bytes(b"VALUE = 2\n")
+        module.chmod(0o400)
+        with pytest.raises(dispatcher.DispatcherRejected):
+            dispatcher._revalidate_import_snapshot(binding)
+    finally:
+        dispatcher._remove_import_snapshot(binding)
+        os.close(binding.fd)
+
+
+def test_import_snapshot_cleanup_does_not_follow_replaced_root_symlink(
+    tmp_path: Path,
+) -> None:
+    binding = dispatcher._seal_import_snapshot(
+        (("tuntun_edge/cli/ptt.py", b"VALUE = 1\n"),),
+        tmp_path / "snapshots",
+    )
+    moved = binding.path.with_name(f"{binding.path.name}.moved")
+    victim = tmp_path / "victim"
+    victim.mkdir(mode=0o700)
+    marker = victim / "keep.txt"
+    marker.write_text("keep", encoding="utf-8")
+    binding.path.rename(moved)
+    binding.path.symlink_to(victim, target_is_directory=True)
+    try:
+        dispatcher._remove_import_snapshot(binding)
+        assert marker.read_text(encoding="utf-8") == "keep"
+        assert moved.is_dir()
+    finally:
+        binding.path.unlink()
+        moved.rename(binding.path)
+        dispatcher._remove_import_snapshot(binding)
+        os.close(binding.fd)
+
+
+def test_import_snapshot_scavenges_unlocked_crash_orphan(tmp_path: Path) -> None:
+    parent = tmp_path / "snapshots"
+    orphan = dispatcher._seal_import_snapshot(
+        (("tuntun_edge/cli/ptt.py", b"VALUE = 1\n"),),
+        parent,
+    )
+    orphan_path = orphan.path
+    os.close(orphan.fd)
+
+    replacement = dispatcher._seal_import_snapshot(
+        (("tuntun_edge/cli/ptt.py", b"VALUE = 2\n"),),
+        parent,
+    )
+    try:
+        assert not orphan_path.exists()
+        assert replacement.path.exists()
+        dispatcher._revalidate_import_snapshot(replacement)
+    finally:
+        dispatcher._remove_import_snapshot(replacement)
+        os.close(replacement.fd)
+
+
+def test_import_snapshot_scavenger_preserves_active_leases(tmp_path: Path) -> None:
+    parent = tmp_path / "snapshots"
+    first = dispatcher._seal_import_snapshot(
+        (("tuntun_edge/cli/ptt.py", b"VALUE = 1\n"),),
+        parent,
+    )
+    second = dispatcher._seal_import_snapshot(
+        (("tuntun_edge/cli/ptt.py", b"VALUE = 2\n"),),
+        parent,
+    )
+    try:
+        assert first.path.exists()
+        assert second.path.exists()
+        dispatcher._revalidate_import_snapshot(first)
+        dispatcher._revalidate_import_snapshot(second)
+    finally:
+        for binding in (first, second):
+            dispatcher._remove_import_snapshot(binding)
+            os.close(binding.fd)
+
+
+def test_isolated_snapshot_runtime_cannot_fall_back_to_ambient_site_packages(
+    tmp_path: Path,
+) -> None:
+    ambient_package = "ambient_only"
+    ambient_root = tmp_path / "ambient"
+    ambient_root.mkdir()
+    (ambient_root / f"{ambient_package}.py").write_text(
+        "VALUE = 'hostile'\n",
+        encoding="utf-8",
+    )
+    binding = dispatcher._seal_import_snapshot(
+        (("tuntun_edge/cli/ptt.py", b"VALUE = 1\n"),),
+        tmp_path / "snapshots",
+    )
+    runtime_site = tmp_path / "runtime-site-packages"
+    runtime_site.mkdir(mode=0o755)
+    runtime_site.chmod(0o755)
+    runtime_site_fd = os.open(runtime_site, os.O_RDONLY)
+    try:
+        environment = dispatcher._closed_exec_environment(
+            import_snapshot_fd=binding.fd,
+            runtime_site_packages_fd=runtime_site_fd,
+            import_snapshot_path=binding.path,
+            hardware_authority=True,
+        )
+        environment["PYTHONPATH"] = f"{binding.path}{os.pathsep}{runtime_site}"
+        completed = subprocess.run(
+            [sys.executable, "-S", "-c", f"import {ambient_package}"],
+            cwd=ambient_root,
+            env=environment,
+            pass_fds=(binding.fd, runtime_site_fd),
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert completed.returncode != 0
+        assert "ModuleNotFoundError" in completed.stderr
+    finally:
+        dispatcher._remove_import_snapshot(binding)
+        os.close(binding.fd)
+        os.close(runtime_site_fd)
+
+
+@pytest.mark.parametrize("mutation", ("content", "mode", "extra", "missing"))
+def test_exec_prepared_handoff_rejects_snapshot_tamper_before_exec(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mutation: str,
+) -> None:
+    base = _prepared_handoff_for_launch_test(tmp_path)
+    os.close(base.import_snapshot_fd)
+    binding = dispatcher._seal_import_snapshot(
+        (("tuntun_edge/cli/ptt.py", b"VALUE = 1\n"),),
+        tmp_path / "snapshots",
+    )
+    prepared = dispatcher._PreparedExecutableHandoff(
+        runtime_interpreter=base.runtime_interpreter,
+        runtime_site_packages=base.runtime_site_packages,
+        import_snapshot_fd=binding.fd,
+        execution_argv=base.execution_argv,
+        execution_environment=dispatcher._closed_exec_environment(
+            import_snapshot_fd=binding.fd,
+            runtime_site_packages_fd=base.runtime_site_packages.fd,
+            import_snapshot_path=binding.path,
+            hardware_authority=True,
+        ),
+        import_snapshot_path=binding.path,
+        import_snapshot_identity=binding.identity,
+        import_snapshot_entries=binding.entries,
+    )
+    module_parent = binding.path / "tuntun_edge" / "cli"
+    module = module_parent / "ptt.py"
+    if mutation == "content":
+        module.chmod(0o600)
+        module.write_bytes(b"VALUE = 2\n")
+        module.chmod(0o400)
+    elif mutation == "mode":
+        module.chmod(0o600)
+    elif mutation == "extra":
+        binding.path.chmod(0o700)
+        extra = binding.path / "extra.py"
+        extra.write_text("VALUE = 2\n", encoding="utf-8")
+        extra.chmod(0o400)
+        binding.path.chmod(0o500)
+    else:
+        module_parent.chmod(0o700)
+        module.unlink()
+        module_parent.chmod(0o500)
+
+    monkeypatch.setattr(os, "execve", lambda *_args: pytest.fail("tamper reached exec"))
+
+    with pytest.raises(dispatcher.DispatcherRejected):
+        dispatcher._exec_prepared_handoff(prepared)
+
+    assert not binding.path.exists()
+
+
+def test_exec_prepared_handoff_rejects_runtime_site_replacement_before_exec(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prepared = _prepared_handoff_for_launch_test(tmp_path)
+    runtime_site = prepared.runtime_site_packages.path
+    displaced = tmp_path / "displaced-runtime-site-packages"
+    runtime_site.rename(displaced)
+    runtime_site.mkdir(mode=0o755)
+    runtime_site.chmod(0o755)
+    monkeypatch.setattr(
+        dispatcher,
+        "_revalidate_runtime_interpreter_path",
+        lambda _binding: None,
+    )
+    monkeypatch.setattr(
+        os,
+        "execve",
+        lambda *_args: pytest.fail("replaced runtime site reached exec"),
+    )
+
+    with pytest.raises(dispatcher.DispatcherRejected):
+        dispatcher._exec_prepared_handoff(prepared)
+
+    for descriptor in (
+        prepared.import_snapshot_fd,
+        prepared.runtime_site_packages.fd,
+        prepared.runtime_interpreter.fd,
+    ):
+        with pytest.raises(OSError):
+            os.fstat(descriptor)

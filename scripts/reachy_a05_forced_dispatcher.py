@@ -55,6 +55,7 @@ MAX_ARTIFACT_PATH_BYTES: Final = 512
 MAX_ARTIFACT_PATH_DEPTH: Final = 16
 MAX_GENERATION_ENTRIES: Final = MAX_ARTIFACTS * (MAX_ARTIFACT_PATH_DEPTH + 1)
 MAX_IMPORT_SNAPSHOT_ENTRIES: Final = 4_096
+MAX_ACTIVE_IMPORT_SNAPSHOTS: Final = 8
 MAX_JSON_INT: Final = 2**53 - 1
 READ_CHUNK_BYTES: Final = 8192
 STREAM_EOF_SECONDS: Final = 1.0
@@ -76,7 +77,9 @@ STATE_FILENAME: Final = "remote-state.json"
 LOCK_FILENAME: Final = ".remote-state.lock"
 STAGING_DIRNAME: Final = ".staging"
 GENERATIONS_DIRNAME: Final = "generations"
+IMPORT_SNAPSHOTS_DIRNAME: Final = ".import-snapshots"
 DISPATCHER_BASENAME: Final = "reachy_a05_forced_dispatcher.py"
+RUNTIME_PYTHON_EXECUTABLE: Final = "/venvs/apps_venv/bin/python3"
 
 REQUEST_KEYS: Final = frozenset(
     {
@@ -150,18 +153,14 @@ MANIFEST_KEYS: Final = frozenset(
         "wake_entrypoint",
         "runtime_inventory_sha256",
         "runtime_packages",
-        "native_runtime_packages",
         "artifacts",
     }
 )
 RUNTIME_PACKAGE_KEYS: Final = frozenset({"name", "version"})
 RUNTIME_PACKAGE_NAMES: Final = ("python", "reachy-mini", "websockets")
-NATIVE_RUNTIME_PACKAGE_KEYS: Final = frozenset({"name", "version", "wheel_path", "wheel_sha256"})
-NATIVE_RUNTIME_PACKAGES: Final = (("numpy", "2.4.0"), ("onnxruntime", "1.23.2"))
-WAKE_NATIVE_IMPORT_SENTINELS: Final = (
-    "numpy/__init__.py",
-    "onnxruntime/__init__.py",
-)
+PROJECT_WHEEL_DISTRIBUTIONS: Final = ("tuntun_contracts", "tuntun_edge")
+PROJECT_WHEEL_TAG_SUFFIX: Final = "-py3-none-any.whl"
+PROJECT_NATIVE_SUFFIXES: Final = (".so", ".dylib", ".pyd", ".dll")
 EDGE_ENTRYPOINT_CHAIN: Final = {
     "tuntun_edge/__init__.py": (),
     "tuntun_edge/cli/__init__.py": (),
@@ -406,6 +405,7 @@ class _ExecutableHandoff:
     argv: tuple[str, ...]
     entrypoint_module: str
     runtime_python_executable: str
+    runtime_python_version: str
     runtime_inventory_sha256: str
     hardware_authority: bool
     manifest_bytes: bytes
@@ -426,11 +426,37 @@ class _RuntimeInterpreterBinding:
 
 
 @dataclass(frozen=True, slots=True)
+class _RuntimeSitePackagesBinding:
+    path: Path
+    fd: int
+    identity: _FileIdentity
+
+
+@dataclass(frozen=True, slots=True)
+class _ImportSnapshotEntry:
+    path: str
+    size: int
+    sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class _ImportSnapshotBinding:
+    path: Path
+    fd: int
+    identity: _FileIdentity
+    entries: tuple[_ImportSnapshotEntry, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class _PreparedExecutableHandoff:
     runtime_interpreter: _RuntimeInterpreterBinding
+    runtime_site_packages: _RuntimeSitePackagesBinding
     import_snapshot_fd: int
     execution_argv: tuple[str, ...]
     execution_environment: dict[str, str]
+    import_snapshot_path: Path | None = None
+    import_snapshot_identity: _FileIdentity | None = None
+    import_snapshot_entries: tuple[_ImportSnapshotEntry, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -564,8 +590,6 @@ def main(
         _close_handoff(outcome.handoff)
         handoff_closed = True
         launched_child = _fork_exec_prepared_handoff(prepared)
-        _close_prepared_handoff(prepared)
-        prepared = None
         try:
             _write_dispatcher_response(output_stream, outcome.response)
             _proxy_child_stdout_to_stream(launched_child.stdout_fd, output_stream)
@@ -580,6 +604,8 @@ def main(
             raise
         exit_code = _wait_for_handoff_child(launched_child.child_pid)
         launched_child = None
+        _close_prepared_handoff(prepared)
+        prepared = None
         return exit_code
     except BaseException:
         with contextlib.suppress(BaseException):
@@ -888,6 +914,7 @@ def _prepare_active_entrypoint_handoff(
     deployment_runtime_python = _require_command_posix_absolute_path(
         deployment_runtime["python_executable"]
     )
+    deployment_runtime_python_version = _require_str(deployment_runtime["python_version"])
     expected_runtime_inventory_sha256 = _require_sha256(
         deployment_runtime["runtime_inventory_sha256"]
     )
@@ -902,6 +929,8 @@ def _prepare_active_entrypoint_handoff(
             expected_runtime_inventory_sha256=expected_runtime_inventory_sha256,
         )
         if _manifest_runtime_python_executable(manifest) != deployment_runtime_python:
+            _reject(f"{rejection_prefix}-runtime")
+        if _manifest_runtime_python_version(manifest) != deployment_runtime_python_version:
             _reject(f"{rejection_prefix}-runtime")
         _revalidate_owner_directory_path(generation, generation_fd, generation_identity)
         entrypoint = _entrypoint_from_manifest(
@@ -942,6 +971,7 @@ def _prepare_active_entrypoint_handoff(
                 argv=argv,
                 entrypoint_module=entrypoint[2],
                 runtime_python_executable=deployment_runtime_python,
+                runtime_python_version=deployment_runtime_python_version,
                 runtime_inventory_sha256=expected_runtime_inventory_sha256,
                 hardware_authority=True,
                 manifest_bytes=_canonical_bytes(manifest),
@@ -1412,7 +1442,6 @@ def _validate_bundle_directory(
         _reject("manifest-runtime")
     runtime_python_executable = _manifest_runtime_python_executable(manifest)
     records = _require_artifact_records(manifest["artifacts"])
-    _require_native_runtime_packages(manifest["native_runtime_packages"], records)
     entrypoints = (
         _entrypoint_from_manifest(
             manifest,
@@ -1426,8 +1455,9 @@ def _validate_bundle_directory(
         ),
     )
     entrypoint_executables = {entrypoint[0] for entrypoint in entrypoints}
-    if len(entrypoint_executables) != 1:
+    if len(entrypoint_executables) != 1 or entrypoints[0][0] != "bin/python":
         _reject("entrypoint-executable")
+    _require_project_bundle_artifacts(records, executable_path=entrypoints[0][0])
 
     declared_records: list[JsonObject] = []
     artifact_bodies: dict[str, bytes] = {}
@@ -1452,6 +1482,7 @@ def _validate_bundle_directory(
         allowed_paths.add(relative)
 
     _require_edge_entrypoint_chain(artifact_bodies)
+    _require_project_wheel_isolation(artifact_bodies)
     _reject_unmanifested_generation_entries(path, allowed_paths)
     manifest_artifact: JsonObject = {
         "path": "manifest.json",
@@ -1508,52 +1539,6 @@ def _require_runtime_packages(value: JsonValue) -> list[JsonObject]:
     return packages
 
 
-def _require_native_runtime_packages(
-    value: JsonValue,
-    artifact_records: list[JsonObject],
-) -> list[JsonObject]:
-    raw_packages = _require_list(value)
-    if len(raw_packages) != len(NATIVE_RUNTIME_PACKAGES):
-        _reject("manifest-native-runtime")
-    record_by_path = {_require_str(record["path"]): record for record in artifact_records}
-    packages: list[JsonObject] = []
-    seen_names: set[str] = set()
-    for raw_package, expected in zip(raw_packages, NATIVE_RUNTIME_PACKAGES, strict=True):
-        package = _require_object(raw_package)
-        _require_exact_keys(package, NATIVE_RUNTIME_PACKAGE_KEYS)
-        name = _require_str(package["name"])
-        version = _require_str(package["version"])
-        wheel_path = _require_str(package["wheel_path"])
-        wheel_sha256 = _require_sha256(package["wheel_sha256"])
-        if (
-            (name, version) != expected
-            or name in seen_names
-            or not wheel_path.startswith("wheels/")
-            or not wheel_path.removeprefix("wheels/").startswith(f"{name}-{version}-")
-            or not wheel_path.endswith(".whl")
-            or not _safe_runtime_version(version)
-        ):
-            _reject("manifest-native-runtime")
-        _relative_path_parts(wheel_path)
-        record = record_by_path.get(wheel_path)
-        if (
-            record is None
-            or _require_bool(record["executable"]) is not False
-            or not hmac.compare_digest(_require_sha256(record["sha256"]), wheel_sha256)
-        ):
-            _reject("manifest-native-runtime")
-        seen_names.add(name)
-        packages.append(
-            {
-                "name": name,
-                "version": version,
-                "wheel_path": wheel_path,
-                "wheel_sha256": wheel_sha256,
-            }
-        )
-    return packages
-
-
 def _safe_runtime_version(value: str) -> bool:
     return (
         1 <= len(value) <= 64
@@ -1561,6 +1546,63 @@ def _safe_runtime_version(value: str) -> bool:
         and "xn--" not in value.casefold()
         and all(character in RUNTIME_VERSION_CHARS for character in value)
     )
+
+
+def _project_wheel_distribution(path: str) -> str:
+    for distribution in PROJECT_WHEEL_DISTRIBUTIONS:
+        prefix = f"wheels/{distribution}-"
+        if path.startswith(prefix) and path.endswith(PROJECT_WHEEL_TAG_SUFFIX):
+            version = path[len(prefix) : -len(PROJECT_WHEEL_TAG_SUFFIX)]
+            if _safe_runtime_version(version):
+                return distribution
+    _reject("manifest-project-wheel")
+
+
+def _require_project_bundle_artifacts(
+    records: list[JsonObject],
+    *,
+    executable_path: str,
+) -> None:
+    if len(records) != 1 + len(PROJECT_WHEEL_DISTRIBUTIONS):
+        _reject("manifest-project-wheel")
+    wheel_distributions: list[str] = []
+    executable_records = 0
+    for record in records:
+        path = _require_str(record["path"])
+        executable = _require_bool(record["executable"])
+        if path == executable_path:
+            if not executable:
+                _reject("manifest-project-wheel")
+            executable_records += 1
+            continue
+        if executable:
+            _reject("manifest-project-wheel")
+        wheel_distributions.append(_project_wheel_distribution(path))
+    if executable_records != 1 or tuple(wheel_distributions) != PROJECT_WHEEL_DISTRIBUTIONS:
+        _reject("manifest-project-wheel")
+
+
+def _require_project_wheel_isolation(artifact_bodies: Mapping[str, bytes]) -> None:
+    for path, raw in artifact_bodies.items():
+        if not path.endswith(".whl"):
+            continue
+        distribution = _project_wheel_distribution(path)
+        entries = _capture_wheel_entries(raw)
+        dist_info_prefix = f"{distribution}-"
+        wheel_metadata = 0
+        for member, _body in entries:
+            top_level = member.split("/", maxsplit=1)[0]
+            if top_level == distribution:
+                if member.casefold().endswith(PROJECT_NATIVE_SUFFIXES):
+                    _reject("manifest-project-wheel")
+                continue
+            if top_level.startswith(dist_info_prefix) and top_level.endswith(".dist-info"):
+                if member == f"{top_level}/WHEEL":
+                    wheel_metadata += 1
+                continue
+            _reject("manifest-project-wheel")
+        if wheel_metadata != 1:
+            _reject("manifest-project-wheel")
 
 
 def _require_artifact_records(value: JsonValue) -> list[JsonObject]:
@@ -1717,6 +1759,13 @@ def _contains_main_call(node: ast.AST) -> bool:
 
 def _manifest_runtime_python_executable(manifest: JsonObject) -> str:
     return _require_command_posix_absolute_path(manifest["runtime_python_executable"])
+
+
+def _manifest_runtime_python_version(manifest: JsonObject) -> str:
+    for package in _require_runtime_packages(manifest["runtime_packages"]):
+        if _require_str(package["name"]) == "python":
+            return _require_str(package["version"])
+    _reject("manifest-runtime")
 
 
 def _require_launcher_bound_to_runtime(raw: bytes, runtime_python_executable: str) -> None:
@@ -2956,61 +3005,489 @@ def _capture_import_snapshot_entries(
         package_init = f"{'/'.join(module_parts[:length])}/__init__.py"
         if package_init not in captured:
             _reject("import-package")
-    if entrypoint_module == WAKE_ENTRYPOINT_MODULE:
-        for native_module in WAKE_NATIVE_IMPORT_SENTINELS:
-            if native_module not in captured:
-                _reject("import-native")
     return tuple(sorted(captured.items()))
 
 
-def _seal_import_snapshot(entries: tuple[tuple[str, bytes], ...]) -> int:
-    if sys.platform != "linux" or not hasattr(os, "memfd_create"):
-        _reject("import-snapshot-platform")
-    allow_sealing = getattr(os, "MFD_ALLOW_SEALING", None)
-    close_on_exec = getattr(os, "MFD_CLOEXEC", None)
-    if type(allow_sealing) is not int or type(close_on_exec) is not int:
-        _reject("import-snapshot-platform")
-    snapshot_fd = -1
+def _require_import_snapshot_directory(info: os.stat_result, *, mode: int) -> None:
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.geteuid()
+        or stat.S_IMODE(info.st_mode) != mode
+    ):
+        _reject("import-snapshot-directory")
+
+
+def _open_import_snapshot_directory_at(
+    parent_fd: int,
+    name: str,
+    *,
+    mode: int,
+) -> int:
+    if not name or name in {".", ".."} or "/" in name or "\x00" in name:
+        _reject("import-snapshot-path")
+    descriptor = -1
+    succeeded = False
     try:
-        snapshot_fd = os.memfd_create(
-            "tuntun-a05-imports",
-            flags=allow_sealing | close_on_exec,
+        descriptor = os.open(
+            name,
+            os.O_RDONLY
+            | _required_os_flag(_O_CLOEXEC)
+            | _required_os_flag(_O_DIRECTORY)
+            | _required_os_flag(_O_NOFOLLOW),
+            dir_fd=parent_fd,
         )
-        with os.fdopen(os.dup(snapshot_fd), "w+b") as stream:
-            with zipfile.ZipFile(
-                stream,
-                mode="w",
-                compression=zipfile.ZIP_STORED,
-                allowZip64=False,
-            ) as snapshot:
-                for path, raw in entries:
-                    info = zipfile.ZipInfo(path, date_time=(1980, 1, 1, 0, 0, 0))
-                    info.create_system = 3
-                    info.compress_type = zipfile.ZIP_STORED
-                    info.external_attr = (stat.S_IFREG | 0o400) << 16
-                    snapshot.writestr(info, raw)
-            stream.flush()
-            os.fsync(stream.fileno())
-        snapshot_size = os.fstat(snapshot_fd).st_size
-        if not 1 <= snapshot_size <= MAX_TOTAL_ARTIFACT_BYTES + 1_048_576:
-            _reject("import-snapshot-size")
-        required_seals = (
-            _LINUX_F_SEAL_SEAL | _LINUX_F_SEAL_SHRINK | _LINUX_F_SEAL_GROW | _LINUX_F_SEAL_WRITE
-        )
-        fcntl.fcntl(snapshot_fd, _LINUX_F_ADD_SEALS, required_seals)
-        actual_seals = fcntl.fcntl(snapshot_fd, _LINUX_F_GET_SEALS)
-        if type(actual_seals) is not int or actual_seals & required_seals != required_seals:
-            _reject("import-snapshot-seal")
-        if os.lseek(snapshot_fd, 0, os.SEEK_SET) != 0:
-            _reject("import-snapshot-offset")
-        result = snapshot_fd
-        snapshot_fd = -1
+        opened = os.fstat(descriptor)
+        named = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        _require_import_snapshot_directory(opened, mode=mode)
+        if _FileIdentity.from_stat(named) != _FileIdentity.from_stat(opened):
+            _reject("import-snapshot-race")
+        succeeded = True
+        return descriptor
+    except DispatcherRejected:
+        raise
+    except OSError:
+        _reject("import-snapshot-directory")
+    finally:
+        if descriptor >= 0 and not succeeded:
+            with contextlib.suppress(OSError):
+                os.close(descriptor)
+
+
+def _create_import_snapshot_directory_at(parent_fd: int, name: str) -> int:
+    try:
+        os.mkdir(name, mode=0o700, dir_fd=parent_fd)
+    except FileExistsError:
+        _reject("import-snapshot-collision")
+    except OSError:
+        _reject("import-snapshot-directory")
+    return _open_import_snapshot_directory_at(parent_fd, name, mode=0o700)
+
+
+def _open_import_snapshot_descendant(
+    root_fd: int,
+    parts: tuple[str, ...],
+    *,
+    mode: int,
+) -> int:
+    descriptor = os.dup(root_fd)
+    try:
+        for part in parts:
+            next_descriptor = _open_import_snapshot_directory_at(
+                descriptor,
+                part,
+                mode=mode,
+            )
+            os.close(descriptor)
+            descriptor = next_descriptor
+        result = descriptor
+        descriptor = -1
         return result
     except DispatcherRejected:
         raise
-    except (OSError, ValueError, zipfile.LargeZipFile):
+    except OSError:
+        _reject("import-snapshot-directory")
+    finally:
+        with contextlib.suppress(OSError):
+            if descriptor >= 0:
+                os.close(descriptor)
+
+
+def _write_import_snapshot_entry(
+    root_fd: int,
+    path: str,
+    raw: bytes,
+    directories: set[tuple[str, ...]],
+) -> _ImportSnapshotEntry:
+    parts = _import_member_parts(path)
+    parent_fd = os.dup(root_fd)
+    file_fd = -1
+    try:
+        prefix: tuple[str, ...] = ()
+        for part in parts[:-1]:
+            prefix = (*prefix, part)
+            directories.add(prefix)
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(part, mode=0o700, dir_fd=parent_fd)
+            next_parent_fd = _open_import_snapshot_directory_at(
+                parent_fd,
+                part,
+                mode=0o700,
+            )
+            os.close(parent_fd)
+            parent_fd = next_parent_fd
+        file_fd = os.open(
+            parts[-1],
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | _required_os_flag(_O_CLOEXEC)
+            | _required_os_flag(_O_NOFOLLOW),
+            0o600,
+            dir_fd=parent_fd,
+        )
+        os.fchmod(file_fd, 0o600)
+        _write_all_fd(file_fd, raw)
+        os.fsync(file_fd)
+        os.fchmod(file_fd, 0o400)
+        info = os.fstat(file_fd)
+        _require_owner_regular(
+            info,
+            expected_mode=0o400,
+            max_bytes=MAX_ARTIFACT_BYTES,
+            allow_empty=True,
+        )
+        if info.st_size != len(raw):
+            _reject("import-snapshot-size")
+        named = os.stat(parts[-1], dir_fd=parent_fd, follow_symlinks=False)
+        if _FileIdentity.from_stat(named) != _FileIdentity.from_stat(info):
+            _reject("import-snapshot-race")
+        os.fsync(parent_fd)
+        return _ImportSnapshotEntry(
+            path=path,
+            size=len(raw),
+            sha256=hashlib.sha256(raw).hexdigest(),
+        )
+    except DispatcherRejected:
+        raise
+    except OSError:
+        _reject("import-snapshot-write")
+    finally:
+        for descriptor in (file_fd, parent_fd):
+            with contextlib.suppress(OSError):
+                if descriptor >= 0:
+                    os.close(descriptor)
+
+
+def _freeze_import_snapshot_directories(
+    root_fd: int,
+    directories: set[tuple[str, ...]],
+) -> None:
+    for parts in sorted(directories, key=lambda value: (len(value), value), reverse=True):
+        descriptor = _open_import_snapshot_descendant(root_fd, parts, mode=0o700)
+        try:
+            os.fchmod(descriptor, 0o500)
+            os.fsync(descriptor)
+            _require_import_snapshot_directory(os.fstat(descriptor), mode=0o500)
+        except DispatcherRejected:
+            raise
+        except OSError:
+            _reject("import-snapshot-freeze")
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(descriptor)
+    try:
+        os.fchmod(root_fd, 0o500)
+        os.fsync(root_fd)
+        _require_import_snapshot_directory(os.fstat(root_fd), mode=0o500)
+    except DispatcherRejected:
+        raise
+    except OSError:
+        _reject("import-snapshot-freeze")
+
+
+def _expected_import_snapshot_directories(
+    entries: tuple[_ImportSnapshotEntry, ...],
+) -> set[str]:
+    expected: set[str] = set()
+    for entry in entries:
+        parts = _import_member_parts(entry.path)
+        for length in range(1, len(parts)):
+            expected.add("/".join(parts[:length]))
+    return expected
+
+
+def _revalidate_import_snapshot(binding: _ImportSnapshotBinding) -> None:
+    expected_files = {entry.path: entry for entry in binding.entries}
+    expected_directories = _expected_import_snapshot_directories(binding.entries)
+    observed_files: set[str] = set()
+    observed_directories: set[str] = set()
+    parent_fd = -1
+
+    def walk(directory_fd: int, prefix: str) -> None:
+        try:
+            before = _FileIdentity.from_stat(os.fstat(directory_fd))
+            _require_import_snapshot_directory(os.fstat(directory_fd), mode=0o500)
+            with os.scandir(directory_fd) as children:
+                for child in children:
+                    relative = f"{prefix}/{child.name}" if prefix else child.name
+                    info = os.stat(child.name, dir_fd=directory_fd, follow_symlinks=False)
+                    if stat.S_ISDIR(info.st_mode):
+                        if relative not in expected_directories:
+                            _reject("import-snapshot-extra")
+                        child_fd = _open_import_snapshot_directory_at(
+                            directory_fd,
+                            child.name,
+                            mode=0o500,
+                        )
+                        try:
+                            observed_directories.add(relative)
+                            walk(child_fd, relative)
+                        finally:
+                            os.close(child_fd)
+                        continue
+                    expected = expected_files.get(relative)
+                    if expected is None:
+                        _reject("import-snapshot-extra")
+                    _require_owner_regular(
+                        info,
+                        expected_mode=0o400,
+                        max_bytes=MAX_ARTIFACT_BYTES,
+                        allow_empty=True,
+                    )
+                    file_fd = os.open(
+                        child.name,
+                        os.O_RDONLY
+                        | _required_os_flag(_O_CLOEXEC)
+                        | _required_os_flag(_O_NOFOLLOW),
+                        dir_fd=directory_fd,
+                    )
+                    try:
+                        opened = os.fstat(file_fd)
+                        if _FileIdentity.from_stat(opened) != _FileIdentity.from_stat(info):
+                            _reject("import-snapshot-race")
+                        raw = _read_fd_bounded(
+                            file_fd,
+                            max_bytes=MAX_ARTIFACT_BYTES,
+                            allow_empty=True,
+                        )
+                    finally:
+                        os.close(file_fd)
+                    if len(raw) != expected.size or not hmac.compare_digest(
+                        hashlib.sha256(raw).hexdigest(),
+                        expected.sha256,
+                    ):
+                        _reject("import-snapshot-digest")
+                    observed_files.add(relative)
+            if _FileIdentity.from_stat(os.fstat(directory_fd)) != before:
+                _reject("import-snapshot-race")
+        except DispatcherRejected:
+            raise
+        except OSError:
+            _reject("import-snapshot-read")
+
+    try:
+        parent_fd = _open_owner_directory_path(binding.path.parent)
+        opened = os.fstat(binding.fd)
+        named = os.stat(binding.path.name, dir_fd=parent_fd, follow_symlinks=False)
+        if (
+            _FileIdentity.from_stat(opened) != binding.identity
+            or _FileIdentity.from_stat(named) != binding.identity
+        ):
+            _reject("import-snapshot-race")
+        walk(binding.fd, "")
+        opened_after = os.fstat(binding.fd)
+        named_after = os.stat(
+            binding.path.name,
+            dir_fd=parent_fd,
+            follow_symlinks=False,
+        )
+        if (
+            _FileIdentity.from_stat(opened_after) != binding.identity
+            or _FileIdentity.from_stat(named_after) != binding.identity
+        ):
+            _reject("import-snapshot-race")
+        if observed_files != set(expected_files) or observed_directories != expected_directories:
+            _reject("import-snapshot-missing")
+    except DispatcherRejected:
+        raise
+    except OSError:
+        _reject("import-snapshot-read")
+    finally:
+        with contextlib.suppress(OSError):
+            if parent_fd >= 0:
+                os.close(parent_fd)
+
+
+def _remove_import_snapshot(binding: _ImportSnapshotBinding) -> None:
+    parent_fd = -1
+
+    def remove_children(directory_fd: int) -> None:
+        try:
+            info = os.fstat(directory_fd)
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+                return
+            os.fchmod(directory_fd, 0o700)
+            with os.scandir(directory_fd) as children:
+                for child in children:
+                    child_info = os.stat(
+                        child.name,
+                        dir_fd=directory_fd,
+                        follow_symlinks=False,
+                    )
+                    if stat.S_ISDIR(child_info.st_mode):
+                        child_fd = os.open(
+                            child.name,
+                            os.O_RDONLY
+                            | _required_os_flag(_O_CLOEXEC)
+                            | _required_os_flag(_O_DIRECTORY)
+                            | _required_os_flag(_O_NOFOLLOW),
+                            dir_fd=directory_fd,
+                        )
+                        try:
+                            opened = os.fstat(child_fd)
+                            if opened.st_uid != os.geteuid() or _FileIdentity.from_stat(
+                                opened
+                            ) != _FileIdentity.from_stat(child_info):
+                                return
+                            remove_children(child_fd)
+                        finally:
+                            os.close(child_fd)
+                        os.rmdir(child.name, dir_fd=directory_fd)
+                    elif stat.S_ISREG(child_info.st_mode) or stat.S_ISLNK(child_info.st_mode):
+                        os.unlink(child.name, dir_fd=directory_fd)
+                    else:
+                        return
+            os.fsync(directory_fd)
+        except OSError:
+            return
+
+    try:
+        parent_fd = _open_owner_directory_path(binding.path.parent)
+        opened = os.fstat(binding.fd)
+        named = os.stat(binding.path.name, dir_fd=parent_fd, follow_symlinks=False)
+        if (
+            opened.st_dev != binding.identity.device
+            or opened.st_ino != binding.identity.inode
+            or named.st_dev != binding.identity.device
+            or named.st_ino != binding.identity.inode
+        ):
+            return
+        remove_children(binding.fd)
+        os.rmdir(binding.path.name, dir_fd=parent_fd)
+        os.fsync(parent_fd)
+    except (DispatcherRejected, OSError):
+        return
+    finally:
+        with contextlib.suppress(OSError):
+            if parent_fd >= 0:
+                os.close(parent_fd)
+
+
+def _valid_import_snapshot_name(name: str) -> bool:
+    pid, separator, token = name.partition(".")
+    return (
+        separator == "."
+        and pid.isascii()
+        and pid.isdecimal()
+        and not pid.startswith("0")
+        and len(token) == 32
+        and all(character in _SHA256_HEX for character in token)
+    )
+
+
+def _scavenge_stale_import_snapshots(parent: Path, parent_fd: int) -> None:
+    active = 0
+    visited = 0
+    try:
+        with os.scandir(parent_fd) as children:
+            for child in children:
+                visited += 1
+                if visited > MAX_ACTIVE_IMPORT_SNAPSHOTS * 2:
+                    _reject("import-snapshot-count")
+                if not _valid_import_snapshot_name(child.name):
+                    _reject("import-snapshot-name")
+                info = os.stat(child.name, dir_fd=parent_fd, follow_symlinks=False)
+                mode = stat.S_IMODE(info.st_mode)
+                if mode not in {0o500, 0o700}:
+                    _reject("import-snapshot-directory")
+                snapshot_fd = _open_import_snapshot_directory_at(
+                    parent_fd,
+                    child.name,
+                    mode=mode,
+                )
+                try:
+                    try:
+                        fcntl.flock(snapshot_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        active += 1
+                        continue
+                    _remove_import_snapshot(
+                        _ImportSnapshotBinding(
+                            path=parent / child.name,
+                            fd=snapshot_fd,
+                            identity=_FileIdentity.from_stat(os.fstat(snapshot_fd)),
+                            entries=(),
+                        )
+                    )
+                finally:
+                    os.close(snapshot_fd)
+        if active >= MAX_ACTIVE_IMPORT_SNAPSHOTS:
+            _reject("import-snapshot-count")
+    except DispatcherRejected:
+        raise
+    except OSError:
+        _reject("import-snapshot-scavenge")
+
+
+def _seal_import_snapshot(
+    entries: tuple[tuple[str, bytes], ...],
+    snapshot_parent: Path,
+) -> _ImportSnapshotBinding:
+    if not 1 <= len(entries) <= MAX_IMPORT_SNAPSHOT_ENTRIES:
+        _reject("import-snapshot-count")
+    seen: set[str] = set()
+    total = 0
+    for path, raw in entries:
+        if type(raw) is not bytes or _normalized_import_member(path) != path or path in seen:
+            _reject("import-snapshot-entry")
+        seen.add(path)
+        total += len(raw)
+        if len(raw) > MAX_ARTIFACT_BYTES or total > MAX_TOTAL_ARTIFACT_BYTES:
+            _reject("import-snapshot-size")
+    parent = _absolute_lexical_path(snapshot_parent)
+    snapshot_fd = -1
+    snapshot_path: Path | None = None
+    try:
+        _ensure_owner_directory_path(parent)
+        parent_fd = _open_owner_directory_path(parent)
+        try:
+            fcntl.flock(parent_fd, fcntl.LOCK_EX)
+            _scavenge_stale_import_snapshots(parent, parent_fd)
+            for _attempt in range(8):
+                candidate = f"{os.getpid()}.{secrets.token_hex(16)}"
+                try:
+                    snapshot_fd = _create_import_snapshot_directory_at(parent_fd, candidate)
+                except DispatcherRejected as error:
+                    if error.code == "import-snapshot-collision":
+                        continue
+                    raise
+                snapshot_path = parent / candidate
+                break
+            if snapshot_path is None:
+                _reject("import-snapshot-collision")
+            fcntl.flock(snapshot_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(parent_fd)
+
+        directories: set[tuple[str, ...]] = set()
+        recorded = tuple(
+            _write_import_snapshot_entry(snapshot_fd, path, raw, directories)
+            for path, raw in entries
+        )
+        _freeze_import_snapshot_directories(snapshot_fd, directories)
+        binding = _ImportSnapshotBinding(
+            path=snapshot_path,
+            fd=snapshot_fd,
+            identity=_FileIdentity.from_stat(os.fstat(snapshot_fd)),
+            entries=recorded,
+        )
+        _revalidate_import_snapshot(binding)
+        snapshot_fd = -1
+        snapshot_path = None
+        return binding
+    except DispatcherRejected:
+        raise
+    except OSError:
         _reject("import-snapshot")
     finally:
+        if snapshot_fd >= 0 and snapshot_path is not None:
+            provisional = _ImportSnapshotBinding(
+                path=snapshot_path,
+                fd=snapshot_fd,
+                identity=_FileIdentity.from_stat(os.fstat(snapshot_fd)),
+                entries=(),
+            )
+            _remove_import_snapshot(provisional)
         with contextlib.suppress(OSError):
             if snapshot_fd >= 0:
                 os.close(snapshot_fd)
@@ -3020,16 +3497,17 @@ def _build_sealed_import_snapshot(
     generation_fd: int,
     manifest: JsonObject,
     *,
+    snapshot_parent: Path,
     entrypoint_path: str,
     entrypoint_module: str,
-) -> int:
+) -> _ImportSnapshotBinding:
     entries = _capture_import_snapshot_entries(
         generation_fd,
         manifest,
         entrypoint_path=entrypoint_path,
         entrypoint_module=entrypoint_module,
     )
-    return _seal_import_snapshot(entries)
+    return _seal_import_snapshot(entries, snapshot_parent)
 
 
 def _exists_no_follow(path: Path) -> bool:
@@ -3227,6 +3705,8 @@ def _execve_supports_fd() -> bool:
 def _closed_exec_environment(
     *,
     import_snapshot_fd: int,
+    runtime_site_packages_fd: int | None = None,
+    import_snapshot_path: Path | None = None,
     hardware_authority: bool,
 ) -> dict[str, str]:
     try:
@@ -3246,8 +3726,14 @@ def _closed_exec_environment(
         _reject("exec-identity")
     if type(import_snapshot_fd) is not int or import_snapshot_fd < 0:
         _reject("exec-imports")
+    if import_snapshot_path is not None:
+        import_snapshot_path = _absolute_lexical_path(import_snapshot_path)
     if type(hardware_authority) is not bool or hardware_authority is not True:
         _reject("exec-hardware-authority")
+    if type(runtime_site_packages_fd) is not int or runtime_site_packages_fd < 0:
+        _reject("exec-runtime-site")
+    if runtime_site_packages_fd == import_snapshot_fd:
+        _reject("exec-runtime-site")
     return {
         "HOME": account.pw_dir,
         "LANG": "C.UTF-8",
@@ -3256,12 +3742,91 @@ def _closed_exec_environment(
         "PATH": "/usr/bin:/bin",
         "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONNOUSERSITE": "1",
-        "PYTHONPATH": f"/proc/self/fd/{import_snapshot_fd}",
+        "PYTHONPATH": (
+            f"/proc/self/fd/{import_snapshot_fd}:/proc/self/fd/{runtime_site_packages_fd}"
+        ),
         "PYTHONSAFEPATH": "1",
         "PYTHONUTF8": "1",
         "TUNTUN_ALLOW_REACHY_HARDWARE": "1",
         "USER": account.pw_name,
     }
+
+
+def _runtime_site_packages_path(
+    runtime_python_executable: str,
+    runtime_python_version: str,
+) -> Path:
+    runtime_python = _require_command_posix_absolute_path(runtime_python_executable)
+    if runtime_python != RUNTIME_PYTHON_EXECUTABLE:
+        _reject("runtime-site-layout")
+    parsed = _parse_python_version(runtime_python_version)
+    if parsed is None or parsed[:2] not in {(3, 11), (3, 12)}:
+        _reject("runtime-site-version")
+    major, minor, _patch = parsed
+    return Path(f"/venvs/apps_venv/lib/python{major}.{minor}/site-packages")
+
+
+def _open_validated_runtime_site_packages_path(
+    path: Path,
+) -> _RuntimeSitePackagesBinding:
+    runtime_site = _absolute_lexical_path(path)
+    fd = -1
+    try:
+        fd = _open_directory_no_follow_ancestry(runtime_site)
+        opened = os.fstat(fd)
+        _require_runtime_site_packages_directory(opened)
+        identity = _FileIdentity.from_stat(opened)
+        named = os.stat(runtime_site, follow_symlinks=False)
+        if _FileIdentity.from_stat(named) != identity:
+            _reject("runtime-site-race")
+        result = _RuntimeSitePackagesBinding(
+            path=runtime_site,
+            fd=fd,
+            identity=identity,
+        )
+        fd = -1
+        return result
+    except DispatcherRejected:
+        raise
+    except OSError:
+        _reject("runtime-site-open")
+    finally:
+        with contextlib.suppress(OSError):
+            if fd >= 0:
+                os.close(fd)
+
+
+def _revalidate_runtime_site_packages_path(binding: _RuntimeSitePackagesBinding) -> None:
+    if type(binding.fd) is not int or binding.fd < 0:
+        _reject("runtime-site")
+    reopened_fd = -1
+    try:
+        opened = os.fstat(binding.fd)
+        _require_runtime_site_packages_directory(opened)
+        if _FileIdentity.from_stat(opened) != binding.identity:
+            _reject("runtime-site-race")
+        reopened_fd = _open_directory_no_follow_ancestry(binding.path)
+        reopened = os.fstat(reopened_fd)
+        _require_runtime_site_packages_directory(reopened)
+        if _FileIdentity.from_stat(reopened) != binding.identity:
+            _reject("runtime-site-race")
+    except DispatcherRejected:
+        raise
+    except OSError:
+        _reject("runtime-site-race")
+    finally:
+        with contextlib.suppress(OSError):
+            if reopened_fd >= 0:
+                os.close(reopened_fd)
+
+
+def _require_runtime_site_packages_directory(info: os.stat_result) -> None:
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid not in {0, os.geteuid()}
+        or stat.S_IMODE(info.st_mode) & 0o022 != 0
+    ):
+        _reject("runtime-site")
 
 
 def _close_handoff(handoff: _ExecutableHandoff) -> None:
@@ -3271,7 +3836,20 @@ def _close_handoff(handoff: _ExecutableHandoff) -> None:
 
 
 def _close_prepared_handoff(prepared: _PreparedExecutableHandoff) -> None:
-    for descriptor in (prepared.import_snapshot_fd, prepared.runtime_interpreter.fd):
+    if prepared.import_snapshot_path is not None and prepared.import_snapshot_identity is not None:
+        _remove_import_snapshot(
+            _ImportSnapshotBinding(
+                path=prepared.import_snapshot_path,
+                fd=prepared.import_snapshot_fd,
+                identity=prepared.import_snapshot_identity,
+                entries=prepared.import_snapshot_entries,
+            )
+        )
+    for descriptor in (
+        prepared.import_snapshot_fd,
+        prepared.runtime_site_packages.fd,
+        prepared.runtime_interpreter.fd,
+    ):
         with contextlib.suppress(OSError):
             os.close(descriptor)
 
@@ -3284,8 +3862,9 @@ def _prepare_exec_handoff(handoff: _ExecutableHandoff) -> _PreparedExecutableHan
     if type(handoff.hardware_authority) is not bool or handoff.hardware_authority is not True:
         _reject("exec-hardware-authority")
     previous_cwd_fd = -1
-    import_snapshot_fd = -1
+    import_snapshot: _ImportSnapshotBinding | None = None
     runtime_interpreter: _RuntimeInterpreterBinding | None = None
+    runtime_site_packages: _RuntimeSitePackagesBinding | None = None
     changed_directory = False
     try:
         runtime_interpreter = _open_validated_runtime_interpreter_path(runtime_python_executable)
@@ -3326,6 +3905,8 @@ def _prepare_exec_handoff(handoff: _ExecutableHandoff) -> _PreparedExecutableHan
             _reject("entrypoint-manifest")
         if _manifest_runtime_python_executable(final_manifest) != runtime_python_executable:
             _reject("entrypoint-runtime")
+        if _manifest_runtime_python_version(final_manifest) != handoff.runtime_python_version:
+            _reject("entrypoint-runtime")
         _revalidate_owner_directory_path(
             handoff.generation_path,
             handoff.generation_fd,
@@ -3343,18 +3924,30 @@ def _prepare_exec_handoff(handoff: _ExecutableHandoff) -> _PreparedExecutableHan
         ):
             _reject("entrypoint-binding")
         _revalidate_runtime_interpreter_path(runtime_interpreter)
-        import_snapshot_fd = _build_sealed_import_snapshot(
+        runtime_site_packages = _open_validated_runtime_site_packages_path(
+            _runtime_site_packages_path(
+                runtime_python_executable,
+                handoff.runtime_python_version,
+            )
+        )
+        _revalidate_runtime_site_packages_path(runtime_site_packages)
+        snapshot_parent = handoff.generation_path.parent.parent / IMPORT_SNAPSHOTS_DIRNAME
+        import_snapshot = _build_sealed_import_snapshot(
             handoff.generation_fd,
             final_manifest,
+            snapshot_parent=snapshot_parent,
             entrypoint_path=entrypoint[0],
             entrypoint_module=entrypoint[2],
         )
         execution_environment = _closed_exec_environment(
-            import_snapshot_fd=import_snapshot_fd,
+            import_snapshot_fd=import_snapshot.fd,
+            runtime_site_packages_fd=runtime_site_packages.fd,
+            import_snapshot_path=import_snapshot.path,
             hardware_authority=handoff.hardware_authority,
         )
         execution_argv = (
-            f"/proc/self/fd/{runtime_interpreter.fd}",
+            runtime_interpreter.path,
+            "-S",
             "-m",
             handoff.entrypoint_module,
             *handoff.argv[3:],
@@ -3362,12 +3955,17 @@ def _prepare_exec_handoff(handoff: _ExecutableHandoff) -> _PreparedExecutableHan
         _validate_exec_argv(execution_argv)
         result = _PreparedExecutableHandoff(
             runtime_interpreter=runtime_interpreter,
-            import_snapshot_fd=import_snapshot_fd,
+            runtime_site_packages=runtime_site_packages,
+            import_snapshot_fd=import_snapshot.fd,
             execution_argv=execution_argv,
             execution_environment=execution_environment,
+            import_snapshot_path=import_snapshot.path,
+            import_snapshot_identity=import_snapshot.identity,
+            import_snapshot_entries=import_snapshot.entries,
         )
         runtime_interpreter = None
-        import_snapshot_fd = -1
+        runtime_site_packages = None
+        import_snapshot = None
         return result
     except DispatcherRejected:
         raise
@@ -3380,21 +3978,50 @@ def _prepare_exec_handoff(handoff: _ExecutableHandoff) -> _PreparedExecutableHan
         with contextlib.suppress(OSError):
             if previous_cwd_fd >= 0:
                 os.close(previous_cwd_fd)
-        with contextlib.suppress(OSError):
-            if import_snapshot_fd >= 0:
-                os.close(import_snapshot_fd)
+        if import_snapshot is not None:
+            _remove_import_snapshot(import_snapshot)
+            with contextlib.suppress(OSError):
+                os.close(import_snapshot.fd)
         with contextlib.suppress(OSError):
             if runtime_interpreter is not None and runtime_interpreter.fd >= 0:
                 os.close(runtime_interpreter.fd)
+        with contextlib.suppress(OSError):
+            if runtime_site_packages is not None and runtime_site_packages.fd >= 0:
+                os.close(runtime_site_packages.fd)
 
 
 def _exec_prepared_handoff(prepared: _PreparedExecutableHandoff) -> NoReturn:
     try:
         _validate_exec_argv(prepared.execution_argv)
-        _require_command_posix_absolute_path(prepared.runtime_interpreter.path)
+        runtime_interpreter_path = _require_command_posix_absolute_path(
+            prepared.runtime_interpreter.path
+        )
+        if prepared.execution_argv[0] != runtime_interpreter_path:
+            _reject("exec-runtime")
         if type(prepared.execution_environment) is not dict:
             _reject("exec-environ")
+        if (
+            prepared.import_snapshot_path is not None
+            and prepared.import_snapshot_identity is not None
+        ):
+            _revalidate_import_snapshot(
+                _ImportSnapshotBinding(
+                    path=prepared.import_snapshot_path,
+                    fd=prepared.import_snapshot_fd,
+                    identity=prepared.import_snapshot_identity,
+                    entries=prepared.import_snapshot_entries,
+                )
+            )
+        _revalidate_runtime_interpreter_path(prepared.runtime_interpreter)
+        _revalidate_runtime_site_packages_path(prepared.runtime_site_packages)
+        expected_pythonpath = (
+            f"/proc/self/fd/{prepared.import_snapshot_fd}:"
+            f"/proc/self/fd/{prepared.runtime_site_packages.fd}"
+        )
+        if prepared.execution_environment.get("PYTHONPATH") != expected_pythonpath:
+            _reject("exec-environ")
         os.set_inheritable(prepared.import_snapshot_fd, True)
+        os.set_inheritable(prepared.runtime_site_packages.fd, True)
         os.chdir("/")
         os.execve(
             prepared.runtime_interpreter.fd,
@@ -3539,9 +4166,13 @@ def _prepared_handoff_with_launch_ack(
     execution_environment[PTT_LAUNCH_ACK_FD_ENV] = str(launch_ack_fd)
     return _PreparedExecutableHandoff(
         runtime_interpreter=prepared.runtime_interpreter,
+        runtime_site_packages=prepared.runtime_site_packages,
         import_snapshot_fd=prepared.import_snapshot_fd,
         execution_argv=prepared.execution_argv,
         execution_environment=execution_environment,
+        import_snapshot_path=prepared.import_snapshot_path,
+        import_snapshot_identity=prepared.import_snapshot_identity,
+        import_snapshot_entries=prepared.import_snapshot_entries,
     )
 
 

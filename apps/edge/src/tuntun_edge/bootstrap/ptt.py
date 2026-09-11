@@ -368,21 +368,6 @@ class _ReachyPttRuntimePackage(ContractModel):
     version: VersionToken
 
 
-class _ReachyPttNativeRuntimePackage(ContractModel):
-    name: Literal["numpy", "onnxruntime"]
-    version: VersionToken
-    wheel_path: Annotated[str, Field(min_length=1, max_length=512)]
-    wheel_sha256: Sha256
-
-    @field_validator("wheel_path")
-    @classmethod
-    def canonical_wheel_path(cls, value: str) -> str:
-        _validate_relative_artifact_path(value)
-        if not value.startswith("wheels/") or not value.endswith(".whl"):
-            raise ValueError("Reachy native runtime wheel path invalid")
-        return value
-
-
 class _ReachyPttBundleManifest(ContractModel):
     schema_version: Literal["tuntun.reachy-a05-bundle-manifest.v1"]
     runtime_python_executable: CommandPosixPath
@@ -392,10 +377,6 @@ class _ReachyPttBundleManifest(ContractModel):
     runtime_packages: Annotated[
         tuple[_ReachyPttRuntimePackage, ...],
         Field(min_length=3, max_length=3),
-    ]
-    native_runtime_packages: Annotated[
-        tuple[_ReachyPttNativeRuntimePackage, ...],
-        Field(min_length=2, max_length=2),
     ]
     artifacts: Annotated[tuple[_ReachyPttManifestArtifact, ...], Field(min_length=1)]
 
@@ -453,28 +434,6 @@ class _ReachyPttBundleManifest(ContractModel):
         ).hexdigest()
         if not hmac.compare_digest(computed, self.runtime_inventory_sha256):
             raise ValueError("Reachy PTT runtime inventory binding invalid")
-        return self
-
-    @model_validator(mode="after")
-    def native_runtime_wheels_match_artifacts(self) -> _ReachyPttBundleManifest:
-        expected = (("numpy", "2.4.0"), ("onnxruntime", "1.23.2"))
-        if (
-            tuple((package.name, package.version) for package in self.native_runtime_packages)
-            != expected
-        ):
-            raise ValueError("Reachy native runtime package binding invalid")
-        records = {artifact.path: artifact for artifact in self.artifacts}
-        for package in self.native_runtime_packages:
-            expected_prefix = f"wheels/{package.name}-{package.version}-"
-            if not package.wheel_path.startswith(expected_prefix):
-                raise ValueError("Reachy native runtime wheel artifact binding invalid")
-            artifact = records.get(package.wheel_path)
-            if (
-                artifact is None
-                or artifact.executable is not False
-                or not hmac.compare_digest(artifact.sha256, package.wheel_sha256)
-            ):
-                raise ValueError("Reachy native runtime wheel artifact binding invalid")
         return self
 
     def executable_record(self) -> _ReachyPttManifestArtifact:
