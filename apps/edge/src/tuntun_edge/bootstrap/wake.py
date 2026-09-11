@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import io
+import json
 import math
+import os
 import wave
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
-from typing import Any, Final, Protocol, TypeVar
+from typing import Any, Final, Protocol, TypeVar, cast
 from uuid import UUID, uuid4
 
 from tuntun_contracts.poc.framing import TRANSPORT_AUDIO_FORMAT
@@ -16,6 +19,12 @@ from tuntun_contracts.reachy import SafetyReceipt
 from tuntun_contracts.speech import PCM16_MONO_WAV_HEADER_BYTES
 
 from tuntun_edge.audio.buffer import MAX_TURN_BYTES, AudioRing
+from tuntun_edge.audio.model_adapters import (
+    LocalStopInferenceAdapter,
+    LocalVadInferenceAdapter,
+    LocalWakeInferenceAdapter,
+    load_verified_local_inference_capabilities,
+)
 from tuntun_edge.audio.session import (
     DEFAULT_MAX_POST_WAKE_FRAMES,
     PostWakeAudio,
@@ -26,10 +35,12 @@ from tuntun_edge.audio.session import (
     WakeDecisionPort,
     WakeVadSessionCoordinator,
 )
-from tuntun_edge.audio.vad import GovernedVadInference
+from tuntun_edge.audio.vad import GovernedVadInference, VoiceActivityDetector
 from tuntun_edge.audio.wakeword import (
     WAKE_FRAME_BYTES,
     GovernedWakeInference,
+    StopDetector,
+    WakeDetector,
 )
 from tuntun_edge.poc.ports import ReachyLocalMediaPort
 from tuntun_edge.safety.control_flow import partition_control_flow
@@ -48,6 +59,14 @@ _MAX_CLEANUP_SECONDS: Final = 0.25
 _DEFAULT_WAKE_THRESHOLD: Final = 0.8
 _DEFAULT_STOP_THRESHOLD: Final = 0.8
 _DEFAULT_VAD_THRESHOLD: Final = 500_000
+_WAKE_HANDOFF_STDOUT_FD: Final = 1
+_MAX_WAKE_HANDOFF_ENVELOPE_BYTES: Final = 12 * 1024 * 1024
+_CONTROL_FLOW_ERRORS: tuple[type[BaseException], ...] = (
+    asyncio.CancelledError,
+    KeyboardInterrupt,
+    SystemExit,
+    GeneratorExit,
+)
 _TaskT = TypeVar("_TaskT")
 
 
@@ -761,34 +780,211 @@ class WakeRuntime:
         return tuple(errors)
 
 
-def build_production_wake_runtime(
-    *,
-    media: ReachyLocalMediaPort | None = None,
-    wake_inference: GovernedWakeInference | None = None,
-    vad_inference: GovernedVadInference | None = None,
-    handoff: WakeTurnHandoffPort | None = None,
-    wake_ack: WakeAckPort | None = None,
-    safety: WakeSafetyPort | None = None,
-    stop_inference: GovernedWakeInference | None = None,
-    wake_threshold: float = _DEFAULT_WAKE_THRESHOLD,
-    stop_threshold: float = _DEFAULT_STOP_THRESHOLD,
-    vad_threshold: int = _DEFAULT_VAD_THRESHOLD,
-    **unsupported: object,
-) -> WakeRuntime:
-    del (
-        media,
-        wake_inference,
-        vad_inference,
-        handoff,
-        wake_ack,
-        safety,
-        stop_inference,
-        wake_threshold,
-        stop_threshold,
-        vad_threshold,
-        unsupported,
-    )
-    raise WakeRuntimeError
+class ActiveReachyPttStateReader:
+    """Lazy wrapper to keep wake imports free of Core/PTT state dependencies until used."""
+
+    __slots__ = ("_reader",)
+
+    def __init__(self) -> None:
+        try:
+            from tuntun_edge.bootstrap.ptt import ActiveReachyPttStateReader as Reader
+        except _CONTROL_FLOW_ERRORS:
+            raise
+        except BaseException:
+            raise WakeRuntimeError from None
+        self._reader = Reader()
+
+    def read(self) -> object:
+        try:
+            return self._reader.read()
+        except _CONTROL_FLOW_ERRORS:
+            raise
+        except BaseException:
+            raise WakeRuntimeError from None
+
+
+def build_production_reachy_local_sdk_adapter(*, expected_runtime: object) -> object:
+    """Lazy wrapper around the Reachy production SDK/media composer."""
+
+    try:
+        from tuntun_edge.adapters.reachy.local_sdk import (
+            build_production_reachy_local_sdk_adapter as factory,
+        )
+
+        return factory(expected_runtime=expected_runtime)
+    except _CONTROL_FLOW_ERRORS:
+        raise
+    except BaseException:
+        raise WakeRuntimeError from None
+
+
+class _ProductionWakeSafety:
+    __slots__ = ("_sdk",)
+
+    def __init__(self, sdk: object) -> None:
+        if not callable(getattr(sdk, "cleanup_once", None)):
+            raise WakeRuntimeError
+        self._sdk = sdk
+
+    async def stop_all(self, turn_id: UUID | None) -> SafetyReceipt:
+        try:
+            receipt = await self._sdk.cleanup_once()
+            return SafetyReceipt(
+                turn_id=turn_id,
+                playback_stopped=getattr(receipt, "playback_stopped", None) is True,
+                motion_stopped=getattr(receipt, "motion_stopped", None) is True,
+                buffers_cleared=getattr(receipt, "owned_buffers_cleared", None) is True,
+            )
+        except _CONTROL_FLOW_ERRORS:
+            raise
+        except BaseException:
+            raise WakeRuntimeError from None
+
+
+class _ProductionWakeAck:
+    __slots__ = ("_media", "_pcm")
+
+    def __init__(self, media: ReachyLocalMediaPort) -> None:
+        if not isinstance(media, ReachyLocalMediaPort):
+            raise WakeRuntimeError
+        self._media = media
+        self._pcm = _fixed_ack_tone_pcm()
+
+    async def acknowledge_wake(self, *, turn_id: UUID, wake_score_micros: int) -> None:
+        if type(turn_id) is not UUID or type(wake_score_micros) is not int:
+            raise WakeRuntimeError
+        playback_open = False
+        primary: BaseException | None = None
+        try:
+            await self._media.open_playback(input_format=TRANSPORT_AUDIO_FORMAT)
+            playback_open = True
+            await self._media.write_playback(self._pcm)
+        except BaseException as error:
+            primary = error
+        finally:
+            close_ok = True
+            if playback_open:
+                try:
+                    closed = await self._media.close_playback()
+                except _CONTROL_FLOW_ERRORS:
+                    raise
+                except BaseException:
+                    closed = False
+                close_ok = closed is True
+        if isinstance(primary, _CONTROL_FLOW_ERRORS):
+            raise primary
+        if primary is not None or not close_ok:
+            raise WakeRuntimeError from None
+
+
+class _ProductionStdioWakeTurnHandoff:
+    __slots__ = ("_stdout_fd",)
+
+    def __init__(self, *, stdout_fd: int = _WAKE_HANDOFF_STDOUT_FD) -> None:
+        if type(stdout_fd) is not int or stdout_fd < 0:
+            raise WakeRuntimeError
+        self._stdout_fd = stdout_fd
+
+    async def handle_turn(self, turn: PostWakeTurn) -> None:
+        try:
+            turn.admission.require_outbound_effect(
+                turn_id=turn.turn_id,
+                generation=turn.handoff_generation,
+            )
+            payload = _encode_wake_handoff_payload(turn)
+            await asyncio.to_thread(_write_all_fd, self._stdout_fd, payload)
+        except _CONTROL_FLOW_ERRORS:
+            raise
+        except BaseException:
+            raise WakeRuntimeError from None
+
+
+def build_production_wake_runtime(*args: object, **kwargs: object) -> WakeRuntime:
+    if args or kwargs:
+        raise WakeRuntimeError
+    try:
+        capabilities = load_verified_local_inference_capabilities()
+        deployment = ActiveReachyPttStateReader().read()
+        expected_runtime = getattr(deployment, "runtime", None)
+        if expected_runtime is None:
+            raise WakeRuntimeError
+        sdk = build_production_reachy_local_sdk_adapter(expected_runtime=expected_runtime)
+        media = getattr(sdk, "media", None)
+        if not isinstance(media, ReachyLocalMediaPort):
+            raise WakeRuntimeError
+        wake_inference = LocalWakeInferenceAdapter(capabilities.wake)
+        stop_inference = LocalStopInferenceAdapter(capabilities.stop)
+        vad_inference = LocalVadInferenceAdapter(
+            capabilities.vad,
+            expected_model_id=capabilities.vad.model_id,
+        )
+        return WakeRuntime(
+            media=media,
+            wake_detector=WakeDetector(
+                cast(GovernedWakeInference, wake_inference),
+                threshold=_DEFAULT_WAKE_THRESHOLD,
+            ),
+            vad=VoiceActivityDetector(
+                cast(GovernedVadInference, vad_inference),
+                threshold=_DEFAULT_VAD_THRESHOLD,
+            ),
+            handoff=_ProductionStdioWakeTurnHandoff(),
+            wake_ack=_ProductionWakeAck(media),
+            safety=_ProductionWakeSafety(sdk),
+            stop_detector=StopDetector(
+                cast(GovernedWakeInference, stop_inference),
+                threshold=_DEFAULT_STOP_THRESHOLD,
+            ),
+        )
+    except WakeRuntimeError:
+        raise
+    except _CONTROL_FLOW_ERRORS:
+        raise
+    except BaseException:
+        raise WakeRuntimeError from None
+
+
+def _fixed_ack_tone_pcm() -> bytes:
+    sample_rate = TRANSPORT_AUDIO_FORMAT.sample_rate_hz
+    samples = sample_rate // 10
+    amplitude = 5_000
+    frequency = 660.0
+    frame = bytearray()
+    for index in range(samples):
+        value = int(amplitude * math.sin(2.0 * math.pi * frequency * index / sample_rate))
+        frame.extend(value.to_bytes(2, "little", signed=True))
+    return bytes(frame)
+
+
+def _encode_wake_handoff_payload(turn: PostWakeTurn) -> bytes:
+    body = {
+        "handoff_generation": turn.handoff_generation,
+        "turn_id": str(turn.turn_id),
+        "wav_b64": base64.b64encode(turn.wav_bytes).decode("ascii"),
+    }
+    try:
+        payload = json.dumps(body, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    except (TypeError, ValueError):
+        raise WakeRuntimeError from None
+    if not 1 <= len(payload) <= _MAX_WAKE_HANDOFF_ENVELOPE_BYTES:
+        raise WakeRuntimeError
+    return len(payload).to_bytes(4, "big") + payload
+
+
+def _write_all_fd(fd: int, payload: bytes) -> None:
+    if type(payload) is not bytes or not payload:
+        raise WakeRuntimeError
+    offset = 0
+    while offset < len(payload):
+        try:
+            written = os.write(fd, payload[offset:])
+        except InterruptedError:
+            continue
+        except OSError:
+            raise WakeRuntimeError from None
+        if written <= 0:
+            raise WakeRuntimeError
+        offset += written
 
 
 def _require_exact_wake_frame(frame: object) -> bytes:

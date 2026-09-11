@@ -12,10 +12,20 @@ from uuid import UUID
 import pytest
 from tuntun_contracts.poc.framing import TRANSPORT_AUDIO_FORMAT
 from tuntun_contracts.reachy import SafetyReceipt
+from tuntun_edge.audio.model_adapters import (
+    LocalInferenceCapabilities,
+    _new_verified_capability,
+)
 from tuntun_edge.audio.buffer import AudioRing
 from tuntun_edge.audio.session import WakeDecisionPort
 from tuntun_edge.audio.vad import VAD_FRAME_BYTES, VadResult
-from tuntun_edge.audio.wakeword import WAKE_FRAME_BYTES, WakeFrameDecision
+from tuntun_edge.audio.wakeword import (
+    HELLO_WAKE_MODEL_ID,
+    STOP_KEYWORD_MODEL_ID,
+    WAKE_FRAME_BYTES,
+    WakeFrameDecision,
+)
+from tuntun_edge.bootstrap import wake as wake_bootstrap
 from tuntun_edge.bootstrap.wake import (
     PostWakeTurn,
     WakeHandoffAdmission,
@@ -312,6 +322,87 @@ class _Safety:
     async def stop_all(self, turn_id: UUID | None) -> SafetyReceipt:
         self.calls.append(turn_id)
         return _complete_safety_receipt(turn_id)
+
+
+class _Lease:
+    @property
+    def all_files_verified(self) -> bool:
+        return True
+
+
+class _ProductionSdkAdapter:
+    def __init__(self, media: _Media) -> None:
+        self.media = media
+        self.cleanup_turns = 0
+
+    async def cleanup_once(self) -> object:
+        self.cleanup_turns += 1
+        return type(
+            "CleanupReceipt",
+            (),
+            {
+                "playback_stopped": True,
+                "motion_stopped": True,
+                "owned_buffers_cleared": True,
+            },
+        )()
+
+
+class _Deployment:
+    runtime = object()
+
+
+class _StateReader:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def read(self) -> _Deployment:
+        self.calls += 1
+        return _Deployment()
+
+
+def _capability(
+    *,
+    model_id: str,
+    frame_bytes: int,
+    frame_label: str,
+    method: object,
+) -> object:
+    return _new_verified_capability(
+        lease=_Lease(),
+        model_id=model_id,
+        revision="a" * 64,
+        calibration_report_sha256="b" * 64,
+        frame_bytes=frame_bytes,
+        frame_label=frame_label,
+        method=method,  # type: ignore[arg-type]
+    )
+
+
+def _trusted_capabilities() -> LocalInferenceCapabilities:
+    return LocalInferenceCapabilities(
+        wake=_capability(
+            model_id=HELLO_WAKE_MODEL_ID,
+            frame_bytes=WAKE_FRAME_BYTES,
+            frame_label="wake-frame-contract",
+            method=lambda _frame: 0.0,
+        ),
+        stop=_capability(
+            model_id=STOP_KEYWORD_MODEL_ID,
+            frame_bytes=WAKE_FRAME_BYTES,
+            frame_label="stop-frame-contract",
+            method=lambda _frame: 0.0,
+        ),
+        vad=_capability(
+            model_id="vad-local-v1",
+            frame_bytes=VAD_FRAME_BYTES,
+            frame_label="vad-frame-contract",
+            method=lambda _frame: 0,
+        ),
+        state_generation=7,
+        manifest_sha256="c" * 64,
+        runtime_inventory_sha256="d" * 64,
+    )
 
 
 def _assert_pcm16_mono_wav(wav_bytes: bytes, pcm: bytes) -> None:
@@ -1078,3 +1169,52 @@ def test_production_factory_rejects_caller_self_attested_commissioned_flag() -> 
             handoff=_Handoff(),
             commissioned=True,
         )
+
+
+def test_production_factory_builds_runtime_from_trusted_installed_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    media = _Media(())
+    sdk = _ProductionSdkAdapter(media)
+    state_reader = _StateReader()
+    sdk_calls: list[object] = []
+
+    monkeypatch.setattr(
+        wake_bootstrap,
+        "load_verified_local_inference_capabilities",
+        _trusted_capabilities,
+    )
+    monkeypatch.setattr(wake_bootstrap, "ActiveReachyPttStateReader", lambda: state_reader)
+    monkeypatch.setattr(
+        wake_bootstrap,
+        "build_production_reachy_local_sdk_adapter",
+        lambda *, expected_runtime: sdk_calls.append(expected_runtime) or sdk,
+    )
+
+    runtime = build_production_wake_runtime()
+
+    assert isinstance(runtime, WakeRuntime)
+    assert state_reader.calls == 1
+    assert sdk_calls == [_Deployment.runtime]
+    assert media.capture_opened == []
+
+
+def test_production_factory_redacts_private_installed_state_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def private_failure() -> object:
+        raise RuntimeError("private manifest path /secret/model.json")
+
+    monkeypatch.setattr(
+        wake_bootstrap,
+        "load_verified_local_inference_capabilities",
+        private_failure,
+    )
+
+    with pytest.raises(WakeRuntimeError, match="^wake-runtime-rejected$") as raised:
+        build_production_wake_runtime()
+
+    rendered = f"{raised.value!s} {raised.value!r}"
+    assert "private" not in rendered
+    assert "secret" not in rendered
+    assert raised.value.__cause__ is None

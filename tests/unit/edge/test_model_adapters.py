@@ -3,9 +3,11 @@ from __future__ import annotations
 import ast
 import base64
 import hashlib
+import json
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -27,6 +29,7 @@ from tuntun_edge.audio.model_adapters import (
     _PinnedLocalInferenceReceiptVerifier,
     _runtime_receipt_signing_payload,
     load_verified_local_inference_capability,
+    load_verified_local_inference_capabilities,
 )
 from tuntun_edge.audio.vad import (
     VAD_FRAME_BYTES,
@@ -53,6 +56,14 @@ OTHER_SHA256 = "e" * 64
 VAD_MODEL_ID = "vad-local-v1"
 WAKE_FRAME = b"\x00" * WAKE_FRAME_BYTES
 VAD_FRAME = b"\x00" * VAD_FRAME_BYTES
+FIXTURE_RUNTIME_NAME = "tuntun.fixture-local-score-runtime.v1"
+FIXTURE_RUNTIME_VERSION = "1.0.0"
+FIXTURE_RUNTIME_INVENTORY_SHA256 = hashlib.sha256(
+    b"tuntun.fixture-local-score-runtime.v1\0"
+    b"tuntun_edge.audio.model_adapters\0"
+    b"_load_fixture_local_score_runtime\0"
+    b"1.0.0",
+).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,6 +78,16 @@ class _InstalledLocalModel:
 class _ReceiptAuthority:
     private_key: Ed25519PrivateKey
     verifier: _PinnedLocalInferenceReceiptVerifier
+
+
+@dataclass(frozen=True, slots=True)
+class _ProductionInstall:
+    root: Path
+    private_key: Ed25519PrivateKey
+    active_config: Path
+    manifest: Path
+    trust_key: Path
+    model_files: dict[str, Path]
 
 
 @dataclass(slots=True)
@@ -176,6 +197,222 @@ def _install_local_model(
         ),
     )
     return _InstalledLocalModel(manifest, model_root, model_file, calibration_file)
+
+
+def _canonical_json_bytes(value: object) -> bytes:
+    return json.dumps(value, separators=(",", ":"), sort_keys=True).encode("utf-8")
+
+
+def _sha256_bytes(value: bytes) -> str:
+    return hashlib.sha256(value).hexdigest()
+
+
+def _signed_envelope(
+    private_key: Ed25519PrivateKey,
+    *,
+    domain: str,
+    body: dict[str, object],
+) -> dict[str, object]:
+    payload = _canonical_json_bytes(body)
+    signature = private_key.sign(domain.encode("ascii") + b"\0" + payload)
+    return {
+        "body": body,
+        "schema_version": domain,
+        "signature_b64": base64.b64encode(signature).decode("ascii"),
+    }
+
+
+def _write_owner_file(path: Path, data: bytes, *, mode: int = 0o400) -> None:
+    path.write_bytes(data)
+    path.chmod(mode)
+
+
+def _secure_dir(path: Path, *, mode: int = 0o500) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    path.chmod(mode)
+
+
+def _fixture_model_bytes(*, score: float | None = None, voice_score: int | None = None) -> bytes:
+    body: dict[str, object] = {}
+    if score is not None:
+        body["score"] = score
+    if voice_score is not None:
+        body["voice_score"] = voice_score
+    return _canonical_json_bytes(body)
+
+
+def _production_model_entry(
+    *,
+    model_id: str,
+    revision: str,
+    purpose: str,
+    method_name: str,
+    frame_bytes: int,
+    frame_label: str,
+    model_bytes: bytes,
+    calibration_bytes: bytes,
+) -> dict[str, object]:
+    return {
+        "calibration_report_sha256": _sha256_bytes(calibration_bytes),
+        "files": [
+            {
+                "path": "model.json",
+                "sha256": _sha256_bytes(model_bytes),
+                "size": len(model_bytes),
+            },
+            {
+                "path": CALIBRATION_REPORT_PATH,
+                "sha256": _sha256_bytes(calibration_bytes),
+                "size": len(calibration_bytes),
+            },
+        ],
+        "frame_bytes": frame_bytes,
+        "frame_label": frame_label,
+        "loaded_sha256": _sha256_bytes(model_bytes + calibration_bytes),
+        "method_name": method_name,
+        "model_id": model_id,
+        "purpose": purpose,
+        "revision": revision,
+    }
+
+
+def _install_production_local_inference(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    generation: int = 7,
+    runtime_name: str = FIXTURE_RUNTIME_NAME,
+    runtime_version: str = FIXTURE_RUNTIME_VERSION,
+    runtime_inventory_sha256: str = FIXTURE_RUNTIME_INVENTORY_SHA256,
+) -> _ProductionInstall:
+    root = tmp_path / "fixed-local-inference"
+    _secure_dir(root, mode=0o700)
+    for child in ("trust", "state", "manifests", "models"):
+        _secure_dir(root / child, mode=0o700)
+
+    private_key = Ed25519PrivateKey.generate()
+    public_key = private_key.public_key().public_bytes(
+        encoding=Encoding.Raw,
+        format=PublicFormat.Raw,
+    )
+    trust_key = root / "trust" / "local-inference-ed25519.pub"
+    _write_owner_file(trust_key, public_key)
+
+    model_files: dict[str, Path] = {}
+    calibration = b'{"calibration":"fixture","threshold":0.8}'
+    entries: list[dict[str, object]] = []
+    for model_id, purpose, method_name, frame_bytes, frame_label, payload in (
+        (
+            HELLO_WAKE_MODEL_ID,
+            "wake",
+            "infer_score",
+            WAKE_FRAME_BYTES,
+            "wake-frame-contract",
+            _fixture_model_bytes(score=0.9),
+        ),
+        (
+            STOP_KEYWORD_MODEL_ID,
+            "stop",
+            "infer_score",
+            WAKE_FRAME_BYTES,
+            "stop-frame-contract",
+            _fixture_model_bytes(score=0.95),
+        ),
+        (
+            VAD_MODEL_ID,
+            "vad",
+            "infer_voice_score",
+            VAD_FRAME_BYTES,
+            "vad-frame-contract",
+            _fixture_model_bytes(voice_score=900_000),
+        ),
+    ):
+        model_dir = root / "models" / model_id
+        _secure_dir(model_dir, mode=0o700)
+        revision_dir = model_dir / REVISION
+        _secure_dir(revision_dir, mode=0o700)
+        model_path = revision_dir / "model.json"
+        calibration_path = revision_dir / CALIBRATION_REPORT_PATH
+        _write_owner_file(model_path, payload)
+        _write_owner_file(calibration_path, calibration)
+        model_files[model_id] = model_path
+        entries.append(
+            _production_model_entry(
+                model_id=model_id,
+                revision=REVISION,
+                purpose=purpose,
+                method_name=method_name,
+                frame_bytes=frame_bytes,
+                frame_label=frame_label,
+                model_bytes=payload,
+                calibration_bytes=calibration,
+            )
+        )
+
+    manifest_body: dict[str, object] = {
+        "generation": generation,
+        "models": entries,
+        "runtime": {
+            "factory": "_load_fixture_local_score_runtime",
+            "import_module": "tuntun_edge.audio.model_adapters",
+            "inventory_sha256": runtime_inventory_sha256,
+            "name": runtime_name,
+            "runtime_download": False,
+            "version": runtime_version,
+        },
+    }
+    manifest = root / "manifests" / "local-inference-manifest.json"
+    manifest_bytes = _canonical_json_bytes(
+        _signed_envelope(
+            private_key,
+            domain="tuntun.local-inference-manifest.v1",
+            body=manifest_body,
+        )
+    )
+    _write_owner_file(manifest, manifest_bytes)
+
+    active_body: dict[str, object] = {
+        "generation": generation,
+        "manifest_path": "manifests/local-inference-manifest.json",
+        "manifest_sha256": _sha256_bytes(manifest_bytes),
+        "trust_key_path": "trust/local-inference-ed25519.pub",
+        "trust_key_sha256": _sha256_bytes(public_key),
+    }
+    active_config = root / "state" / "active-local-inference.json"
+    active_bytes = _canonical_json_bytes(
+        _signed_envelope(
+            private_key,
+            domain="tuntun.local-inference-active.v1",
+            body=active_body,
+        )
+    )
+    _write_owner_file(active_config, active_bytes)
+
+    monkeypatch.setattr(model_adapters, "_FIXED_LOCAL_INFERENCE_ROOT", root)
+    return _ProductionInstall(root, private_key, active_config, manifest, trust_key, model_files)
+
+
+def _rewrite_active_generation(install: _ProductionInstall, generation: int) -> None:
+    manifest_bytes = install.manifest.read_bytes()
+    public_key = install.trust_key.read_bytes()
+    body: dict[str, object] = {
+        "generation": generation,
+        "manifest_path": "manifests/local-inference-manifest.json",
+        "manifest_sha256": _sha256_bytes(manifest_bytes),
+        "trust_key_path": "trust/local-inference-ed25519.pub",
+        "trust_key_sha256": _sha256_bytes(public_key),
+    }
+    install.active_config.chmod(0o600)
+    _write_owner_file(
+        install.active_config,
+        _canonical_json_bytes(
+            _signed_envelope(
+                install.private_key,
+                domain="tuntun.local-inference-active.v1",
+                body=body,
+            )
+        ),
+    )
 
 
 def _signed_receipt(
@@ -321,6 +558,182 @@ def test_public_production_loader_rejects_caller_generated_key_manifest_and_back
             frame_bytes=WAKE_FRAME_BYTES,
             frame_label="wake-frame-contract",
         )
+
+
+def test_public_loader_loads_signed_installed_wake_stop_and_vad_capabilities(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_production_local_inference(tmp_path, monkeypatch)
+
+    wake = LocalWakeInferenceAdapter(
+        load_verified_local_inference_capability(
+            model_id=HELLO_WAKE_MODEL_ID,
+            purpose="wake",
+        )
+    )
+    stop = LocalStopInferenceAdapter(
+        load_verified_local_inference_capability(
+            model_id=STOP_KEYWORD_MODEL_ID,
+            purpose="stop",
+        )
+    )
+    capabilities = load_verified_local_inference_capabilities()
+    vad = LocalVadInferenceAdapter(
+        capabilities.vad,
+        expected_model_id=capabilities.vad.model_id,
+    )
+
+    assert wake.infer_score(WAKE_FRAME) == 0.9
+    assert stop.infer_score(WAKE_FRAME) == 0.95
+    assert vad.infer_voice_score(VAD_FRAME) == 900_000
+    assert capabilities.state_generation == 7
+    assert capabilities.wake.model_id == HELLO_WAKE_MODEL_ID
+    assert capabilities.stop.model_id == STOP_KEYWORD_MODEL_ID
+
+
+def test_public_loader_rejects_manifest_symlink_without_following_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install = _install_production_local_inference(tmp_path, monkeypatch)
+    target = install.root / "manifests" / "attacker.json"
+    target.write_bytes(install.manifest.read_bytes())
+    target.chmod(0o400)
+    install.manifest.chmod(0o600)
+    install.manifest.unlink()
+    install.manifest.symlink_to(target)
+
+    with pytest.raises(LocalInferenceBindingError, match="^local-inference-binding-rejected$"):
+        load_verified_local_inference_capability(
+            model_id=HELLO_WAKE_MODEL_ID,
+            purpose="wake",
+        )
+
+
+def test_public_loader_rejects_noncanonical_or_duplicate_active_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install = _install_production_local_inference(tmp_path, monkeypatch)
+    install.active_config.chmod(0o600)
+    install.active_config.write_text(
+        '{"schema_version":"tuntun.local-inference-active.v1",'
+        '"schema_version":"tuntun.local-inference-active.v1"}',
+        encoding="utf-8",
+    )
+    install.active_config.chmod(0o400)
+
+    with pytest.raises(LocalInferenceBindingError, match="^local-inference-binding-rejected$"):
+        load_verified_local_inference_capability(
+            model_id=HELLO_WAKE_MODEL_ID,
+            purpose="wake",
+        )
+
+
+@pytest.mark.parametrize(
+    ("runtime_name", "runtime_version", "inventory_sha256"),
+    (
+        ("attacker-runtime", FIXTURE_RUNTIME_VERSION, FIXTURE_RUNTIME_INVENTORY_SHA256),
+        (FIXTURE_RUNTIME_NAME, "9.9.9", FIXTURE_RUNTIME_INVENTORY_SHA256),
+        (FIXTURE_RUNTIME_NAME, FIXTURE_RUNTIME_VERSION, OTHER_SHA256),
+    ),
+)
+def test_public_loader_rejects_wrong_runtime_binding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    runtime_name: str,
+    runtime_version: str,
+    inventory_sha256: str,
+) -> None:
+    _install_production_local_inference(
+        tmp_path,
+        monkeypatch,
+        runtime_name=runtime_name,
+        runtime_version=runtime_version,
+        runtime_inventory_sha256=inventory_sha256,
+    )
+
+    with pytest.raises(LocalInferenceBindingError, match="^local-inference-binding-rejected$"):
+        load_verified_local_inference_capability(
+            model_id=HELLO_WAKE_MODEL_ID,
+            purpose="wake",
+        )
+
+
+def test_public_loader_revalidates_generation_after_loading_artifacts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install = _install_production_local_inference(tmp_path, monkeypatch)
+    original_open = model_adapters.os.open
+    active_opens = 0
+
+    def racing_open(path: os.PathLike[str] | str, flags: int, *args: Any) -> int:
+        nonlocal active_opens
+        if Path(path) == install.active_config:
+            active_opens += 1
+            if active_opens == 2:
+                _rewrite_active_generation(install, generation=8)
+        return original_open(path, flags, *args)
+
+    monkeypatch.setattr(model_adapters.os, "open", racing_open)
+
+    with pytest.raises(LocalInferenceBindingError, match="^local-inference-binding-rejected$"):
+        load_verified_local_inference_capability(
+            model_id=HELLO_WAKE_MODEL_ID,
+            purpose="wake",
+        )
+
+
+def test_public_loader_lease_rejects_model_mutation_after_successful_load(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install = _install_production_local_inference(tmp_path, monkeypatch)
+    adapter = LocalWakeInferenceAdapter(
+        load_verified_local_inference_capability(
+            model_id=HELLO_WAKE_MODEL_ID,
+            purpose="wake",
+        )
+    )
+
+    install.model_files[HELLO_WAKE_MODEL_ID].chmod(0o600)
+    install.model_files[HELLO_WAKE_MODEL_ID].write_bytes(_fixture_model_bytes(score=0.1))
+    install.model_files[HELLO_WAKE_MODEL_ID].chmod(0o400)
+
+    with pytest.raises(
+        LocalInferenceRuntimeUnavailable,
+        match="^local-inference-runtime-unavailable$",
+    ):
+        adapter.infer_score(WAKE_FRAME)
+
+
+def test_public_loader_sanitizes_private_runtime_parse_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install = _install_production_local_inference(tmp_path, monkeypatch)
+    model_path = install.model_files[HELLO_WAKE_MODEL_ID]
+    model_path.chmod(0o600)
+    private_payload = b'{"score":"private child voice sentinel"}'
+    model_path.write_bytes(private_payload)
+    model_path.chmod(0o400)
+
+    with pytest.raises(
+        LocalInferenceBindingError,
+        match="^local-inference-binding-rejected$",
+    ) as raised:
+        load_verified_local_inference_capability(
+            model_id=HELLO_WAKE_MODEL_ID,
+            purpose="wake",
+        )
+
+    rendered = f"{raised.value!s} {raised.value!r}"
+    assert "private" not in rendered
+    assert "child voice" not in rendered
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
 
 
 def test_signed_edge_local_receipt_constructs_wake_adapter_and_drives_detector(

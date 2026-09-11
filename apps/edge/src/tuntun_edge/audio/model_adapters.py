@@ -13,6 +13,8 @@ import asyncio
 import base64
 import binascii
 import hashlib
+import hmac
+import importlib
 import json
 import os
 import re
@@ -35,9 +37,32 @@ from tuntun_edge.audio.wakeword import (
 
 CALIBRATION_REPORT_PATH: Final = "calibration-report.json"
 RUNTIME_RECEIPT_DOMAIN: Final = "tuntun.runtime-model-loader-receipt.v1"
+LOCAL_INFERENCE_ACTIVE_CONFIG_DOMAIN: Final = "tuntun.local-inference-active.v1"
+LOCAL_INFERENCE_MANIFEST_DOMAIN: Final = "tuntun.local-inference-manifest.v1"
+LOCAL_VAD_MODEL_ID: Final = "vad-local-v1"
 
 LocalInferenceScoreMethodName = Literal["infer_score", "infer_voice_score"]
 
+_FIXED_LOCAL_INFERENCE_ROOT: Path = Path("/opt/tuntun/edge/local-inference")
+_ACTIVE_CONFIG_RELATIVE_PATH: Final = "state/active-local-inference.json"
+_TRUST_KEY_RELATIVE_PATH: Final = "trust/local-inference-ed25519.pub"
+_MANIFEST_RELATIVE_PATH: Final = "manifests/local-inference-manifest.json"
+_MAX_ACTIVE_CONFIG_BYTES: Final = 8_192
+_MAX_MANIFEST_BYTES: Final = 65_536
+_MAX_PUBLIC_KEY_BYTES: Final = 32
+_MAX_MODEL_FILE_BYTES: Final = 32 * 1024 * 1024
+_MAX_TOTAL_MODEL_BYTES: Final = 256 * 1024 * 1024
+_JCS_MAX_SAFE_INTEGER: Final = 9_007_199_254_740_991
+_FIXTURE_RUNTIME_NAME: Final = "tuntun.fixture-local-score-runtime.v1"
+_FIXTURE_RUNTIME_VERSION: Final = "1.0.0"
+_FIXTURE_RUNTIME_MODULE: Final = "tuntun_edge.audio.model_adapters"
+_FIXTURE_RUNTIME_FACTORY: Final = "_load_fixture_local_score_runtime"
+_FIXTURE_RUNTIME_INVENTORY_SHA256: Final = hashlib.sha256(
+    b"tuntun.fixture-local-score-runtime.v1\0"
+    b"tuntun_edge.audio.model_adapters\0"
+    b"_load_fixture_local_score_runtime\0"
+    b"1.0.0",
+).hexdigest()
 _MODEL_ID: Final = re.compile(r"^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?$")
 _REVISION: Final = re.compile(r"^[0-9a-f]{40,64}$")
 _DIGEST: Final = re.compile(r"^[0-9a-f]{64}$")
@@ -148,6 +173,106 @@ class _LocalInferenceRuntimeReceipt:
             raise LocalInferenceBindingError()
 
 
+@dataclass(frozen=True, slots=True)
+class LocalInferenceCapabilities:
+    """Sealed capabilities loaded from the fixed production local-inference installation."""
+
+    wake: VerifiedLocalInferenceCapability
+    stop: VerifiedLocalInferenceCapability
+    vad: VerifiedLocalInferenceCapability
+    state_generation: int
+    manifest_sha256: str
+    runtime_inventory_sha256: str
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.wake) is not VerifiedLocalInferenceCapability
+            or type(self.stop) is not VerifiedLocalInferenceCapability
+            or type(self.vad) is not VerifiedLocalInferenceCapability
+            or type(self.state_generation) is not int
+            or not 1 <= self.state_generation <= _JCS_MAX_SAFE_INTEGER
+            or type(self.manifest_sha256) is not str
+            or _DIGEST.fullmatch(self.manifest_sha256) is None
+            or type(self.runtime_inventory_sha256) is not str
+            or _DIGEST.fullmatch(self.runtime_inventory_sha256) is None
+        ):
+            raise LocalInferenceBindingError()
+
+
+@dataclass(frozen=True, slots=True)
+class _SecureFileRead:
+    path: Path
+    device: int
+    inode: int
+    size: int
+    sha256: str
+    data: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class _SignedEnvelope:
+    raw_sha256: str
+    body: dict[str, object]
+    signature: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class _ActiveLocalInferenceConfig:
+    generation: int
+    manifest_path: str
+    manifest_sha256: str
+    trust_key_path: str
+    trust_key_sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class _LocalRuntimeSpec:
+    name: str
+    version: str
+    import_module: str
+    factory: str
+    inventory_sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class _ProductionModelBinding:
+    model_id: str
+    revision: str
+    purpose: Literal["wake", "stop", "vad"]
+    method_name: LocalInferenceScoreMethodName
+    frame_bytes: int
+    frame_label: str
+    calibration_report_sha256: str
+    loaded_sha256: str
+    files: tuple[_LocalInferenceModelFile, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _ProductionManifest:
+    generation: int
+    runtime: _LocalRuntimeSpec
+    models: tuple[_ProductionModelBinding, ...]
+    raw_sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class _LoadedArtifactBundle:
+    lease: _LocalArtifactLease
+    files: tuple[tuple[str, bytes], ...]
+    loaded_sha256: str
+
+
+_LOCAL_RUNTIME_ALLOWLIST: Final = {
+    _FIXTURE_RUNTIME_NAME: _LocalRuntimeSpec(
+        name=_FIXTURE_RUNTIME_NAME,
+        version=_FIXTURE_RUNTIME_VERSION,
+        import_module=_FIXTURE_RUNTIME_MODULE,
+        factory=_FIXTURE_RUNTIME_FACTORY,
+        inventory_sha256=_FIXTURE_RUNTIME_INVENTORY_SHA256,
+    )
+}
+
+
 class _PinnedLocalInferenceReceiptVerifier:
     __slots__ = ("_clock", "_key_generation", "_public_key")
 
@@ -226,7 +351,7 @@ class _LocalArtifactLease:
                 ):
                     return False
                 _hash_exact_fd(descriptor, size, sha256)
-            except (OSError, PermissionError, ValueError):
+            except (OSError, PermissionError, ValueError, LocalInferenceBindingError):
                 return False
             finally:
                 if descriptor >= 0:
@@ -264,17 +389,751 @@ class VerifiedLocalInferenceCapability:
 
 
 def load_verified_local_inference_capability(
-    *_args: object,
-    **_kwargs: object,
+    *args: object,
+    model_id: str | None = None,
+    purpose: Literal["wake", "stop", "vad"] | None = None,
+    **kwargs: object,
 ) -> VerifiedLocalInferenceCapability:
-    """Fail closed until Edge has an authenticated local model loader boundary.
+    """Load one sealed capability from the fixed owner-installed local inference root.
 
-    A production constructor cannot accept caller-supplied manifests, receipt keys, or backends:
-    that would let the caller self-attest arbitrary files. The real bootstrap must instead bind
-    to an Edge-local pinned bundle/trust root and either load from retained verified file
-    descriptors or consume a serializable receipt from a pinned local loader identity.
+    The production entrypoint intentionally accepts no root, manifest, trust key, receipt verifier,
+    backend, or runtime object from the caller. Those are discovered from the fixed installation
+    and verified before model bytes are handed to an allowlisted local runtime.
     """
+
+    if args or kwargs or type(model_id) is not str or purpose not in {"wake", "stop", "vad"}:
+        raise LocalInferenceBindingError()
+    capabilities = load_verified_local_inference_capabilities()
+    if purpose == "wake" and model_id == capabilities.wake.model_id:
+        return capabilities.wake
+    if purpose == "stop" and model_id == capabilities.stop.model_id:
+        return capabilities.stop
+    if purpose == "vad" and model_id == capabilities.vad.model_id:
+        return capabilities.vad
     raise LocalInferenceBindingError()
+
+
+def load_verified_local_inference_capabilities(
+    *args: object,
+    **kwargs: object,
+) -> LocalInferenceCapabilities:
+    if args or kwargs:
+        raise LocalInferenceBindingError()
+    try:
+        return _load_verified_local_inference_capabilities_from_fixed_root()
+    except LocalInferenceBindingError:
+        raise
+    except _CONTROL_FLOW_ERRORS:
+        raise
+    except BaseException:
+        raise LocalInferenceBindingError() from None
+
+
+def _load_verified_local_inference_capabilities_from_fixed_root() -> LocalInferenceCapabilities:
+    root = _require_fixed_install_root()
+    active = _read_active_config(root)
+    manifest = _read_production_manifest(root, active)
+    if manifest.generation != active.generation or manifest.raw_sha256 != active.manifest_sha256:
+        raise LocalInferenceBindingError()
+    bindings = {binding.purpose: binding for binding in manifest.models}
+    if set(bindings) != {"wake", "stop", "vad"}:
+        raise LocalInferenceBindingError()
+    wake = _load_production_capability(
+        root=root,
+        runtime=manifest.runtime,
+        binding=bindings["wake"],
+    )
+    stop = _load_production_capability(
+        root=root,
+        runtime=manifest.runtime,
+        binding=bindings["stop"],
+    )
+    vad = _load_production_capability(
+        root=root,
+        runtime=manifest.runtime,
+        binding=bindings["vad"],
+    )
+    revalidated = _read_active_config(root)
+    if (
+        revalidated.generation != active.generation
+        or revalidated.manifest_sha256 != active.manifest_sha256
+        or revalidated.trust_key_sha256 != active.trust_key_sha256
+    ):
+        raise LocalInferenceBindingError()
+    return LocalInferenceCapabilities(
+        wake=wake,
+        stop=stop,
+        vad=vad,
+        state_generation=active.generation,
+        manifest_sha256=active.manifest_sha256,
+        runtime_inventory_sha256=manifest.runtime.inventory_sha256,
+    )
+
+
+def _require_fixed_install_root() -> Path:
+    root = _absolute_lexical_path(_FIXED_LOCAL_INFERENCE_ROOT)
+    _require_secure_directory(root)
+    return root
+
+
+def _read_active_config(root: Path) -> _ActiveLocalInferenceConfig:
+    active_file = _read_secure_relative_file(
+        root,
+        _ACTIVE_CONFIG_RELATIVE_PATH,
+        max_bytes=_MAX_ACTIVE_CONFIG_BYTES,
+    )
+    envelope = _parse_signed_envelope(
+        active_file.data,
+        domain=LOCAL_INFERENCE_ACTIVE_CONFIG_DOMAIN,
+    )
+    unsigned_body = envelope.body
+    trust_key_path = _require_exact_relative_path(
+        _read_required_string(unsigned_body, "trust_key_path"),
+        expected=_TRUST_KEY_RELATIVE_PATH,
+    )
+    trust_key = _read_secure_relative_file(
+        root,
+        trust_key_path,
+        max_bytes=_MAX_PUBLIC_KEY_BYTES,
+        exact_size=_MAX_PUBLIC_KEY_BYTES,
+    )
+    trust_key_sha256 = _read_required_digest(unsigned_body, "trust_key_sha256")
+    if not hmac.compare_digest(trust_key.sha256, trust_key_sha256):
+        raise LocalInferenceBindingError()
+    _verify_signed_envelope(
+        envelope,
+        domain=LOCAL_INFERENCE_ACTIVE_CONFIG_DOMAIN,
+        public_key_bytes=trust_key.data,
+    )
+    return _active_config_from_body(envelope.body)
+
+
+def _active_config_from_body(body: dict[str, object]) -> _ActiveLocalInferenceConfig:
+    _require_exact_keys(
+        body,
+        ("generation", "manifest_path", "manifest_sha256", "trust_key_path", "trust_key_sha256"),
+    )
+    manifest_path = _require_exact_relative_path(
+        _read_required_string(body, "manifest_path"),
+        expected=_MANIFEST_RELATIVE_PATH,
+    )
+    trust_key_path = _require_exact_relative_path(
+        _read_required_string(body, "trust_key_path"),
+        expected=_TRUST_KEY_RELATIVE_PATH,
+    )
+    return _ActiveLocalInferenceConfig(
+        generation=_read_required_generation(body, "generation"),
+        manifest_path=manifest_path,
+        manifest_sha256=_read_required_digest(body, "manifest_sha256"),
+        trust_key_path=trust_key_path,
+        trust_key_sha256=_read_required_digest(body, "trust_key_sha256"),
+    )
+
+
+def _read_production_manifest(
+    root: Path,
+    active: _ActiveLocalInferenceConfig,
+) -> _ProductionManifest:
+    trust_key = _read_secure_relative_file(
+        root,
+        active.trust_key_path,
+        max_bytes=_MAX_PUBLIC_KEY_BYTES,
+        exact_size=_MAX_PUBLIC_KEY_BYTES,
+        expected_sha256=active.trust_key_sha256,
+    )
+    manifest_file = _read_secure_relative_file(
+        root,
+        active.manifest_path,
+        max_bytes=_MAX_MANIFEST_BYTES,
+        expected_sha256=active.manifest_sha256,
+    )
+    envelope = _parse_signed_envelope(
+        manifest_file.data,
+        domain=LOCAL_INFERENCE_MANIFEST_DOMAIN,
+    )
+    _verify_signed_envelope(
+        envelope,
+        domain=LOCAL_INFERENCE_MANIFEST_DOMAIN,
+        public_key_bytes=trust_key.data,
+    )
+    body = envelope.body
+    _require_exact_keys(body, ("generation", "models", "runtime"))
+    generation = _read_required_generation(body, "generation")
+    runtime = _runtime_spec_from_body(_read_required_mapping(body, "runtime"))
+    models = _models_from_body(_read_required_sequence(body, "models"))
+    return _ProductionManifest(
+        generation=generation,
+        runtime=runtime,
+        models=models,
+        raw_sha256=manifest_file.sha256,
+    )
+
+
+def _runtime_spec_from_body(body: dict[str, object]) -> _LocalRuntimeSpec:
+    _require_exact_keys(
+        body,
+        ("factory", "import_module", "inventory_sha256", "name", "runtime_download", "version"),
+    )
+    name = _read_required_string(body, "name")
+    version = _read_required_string(body, "version")
+    import_module = _read_required_string(body, "import_module")
+    factory = _read_required_string(body, "factory")
+    inventory_sha256 = _read_required_digest(body, "inventory_sha256")
+    if body.get("runtime_download") is not False:
+        raise LocalInferenceBindingError()
+    allowed = _LOCAL_RUNTIME_ALLOWLIST.get(name)
+    if (
+        allowed is None
+        or version != allowed.version
+        or import_module != allowed.import_module
+        or factory != allowed.factory
+        or not hmac.compare_digest(inventory_sha256, allowed.inventory_sha256)
+    ):
+        raise LocalInferenceBindingError()
+    return allowed
+
+
+def _models_from_body(values: tuple[object, ...]) -> tuple[_ProductionModelBinding, ...]:
+    if len(values) != 3:
+        raise LocalInferenceBindingError()
+    models = tuple(_model_binding_from_body(value) for value in values)
+    identities = tuple((model.purpose, model.model_id) for model in models)
+    if len(set(identities)) != len(identities):
+        raise LocalInferenceBindingError()
+    expected = {
+        ("wake", HELLO_WAKE_MODEL_ID),
+        ("stop", STOP_KEYWORD_MODEL_ID),
+        ("vad", LOCAL_VAD_MODEL_ID),
+    }
+    if set(identities) != expected:
+        raise LocalInferenceBindingError()
+    return models
+
+
+def _model_binding_from_body(value: object) -> _ProductionModelBinding:
+    body = _require_mapping(value)
+    _require_exact_keys(
+        body,
+        (
+            "calibration_report_sha256",
+            "files",
+            "frame_bytes",
+            "frame_label",
+            "loaded_sha256",
+            "method_name",
+            "model_id",
+            "purpose",
+            "revision",
+        ),
+    )
+    purpose = _read_required_string(body, "purpose")
+    method_name = _read_required_string(body, "method_name")
+    frame_label = _read_required_string(body, "frame_label")
+    frame_bytes = _read_required_int(body, "frame_bytes")
+    if purpose == "wake":
+        expected = (HELLO_WAKE_MODEL_ID, "infer_score", WAKE_FRAME_BYTES, "wake-frame-contract")
+    elif purpose == "stop":
+        expected = (STOP_KEYWORD_MODEL_ID, "infer_score", WAKE_FRAME_BYTES, "stop-frame-contract")
+    elif purpose == "vad":
+        expected = (LOCAL_VAD_MODEL_ID, "infer_voice_score", VAD_FRAME_BYTES, "vad-frame-contract")
+    else:
+        raise LocalInferenceBindingError()
+    model_id = _read_required_string(body, "model_id")
+    if (model_id, method_name, frame_bytes, frame_label) != expected:
+        raise LocalInferenceBindingError()
+    files = tuple(_model_file_from_body(item) for item in _read_required_sequence(body, "files"))
+    manifest = _LocalInferenceModelManifest(
+        model_id=model_id,
+        revision=_read_required_string(body, "revision"),
+        runtime_download=False,
+        calibration_report_sha256=_read_required_digest(body, "calibration_report_sha256"),
+        files=files,
+    )
+    return _ProductionModelBinding(
+        model_id=manifest.model_id,
+        revision=manifest.revision,
+        purpose=cast(Literal["wake", "stop", "vad"], purpose),
+        method_name=cast(LocalInferenceScoreMethodName, method_name),
+        frame_bytes=frame_bytes,
+        frame_label=frame_label,
+        calibration_report_sha256=manifest.calibration_report_sha256,
+        loaded_sha256=_read_required_digest(body, "loaded_sha256"),
+        files=manifest.files,
+    )
+
+
+def _model_file_from_body(value: object) -> _LocalInferenceModelFile:
+    body = _require_mapping(value)
+    _require_exact_keys(body, ("path", "sha256", "size"))
+    return _LocalInferenceModelFile(
+        path=_read_required_string(body, "path"),
+        size=_read_required_int(body, "size"),
+        sha256=_read_required_digest(body, "sha256"),
+    )
+
+
+def _load_production_capability(
+    *,
+    root: Path,
+    runtime: _LocalRuntimeSpec,
+    binding: _ProductionModelBinding,
+) -> VerifiedLocalInferenceCapability:
+    artifacts = _read_model_artifacts(root=root, binding=binding)
+    backend = _load_allowlisted_runtime_backend(
+        runtime=runtime,
+        binding=binding,
+        artifacts=artifacts,
+    )
+    method = _capture_backend_method_from_manifest_backend(
+        backend,
+        binding=binding,
+    )
+    return _new_verified_capability(
+        lease=artifacts.lease,
+        model_id=binding.model_id,
+        revision=binding.revision,
+        calibration_report_sha256=binding.calibration_report_sha256,
+        frame_bytes=binding.frame_bytes,
+        frame_label=binding.frame_label,
+        method=method,
+    )
+
+
+def _read_model_artifacts(
+    *,
+    root: Path,
+    binding: _ProductionModelBinding,
+) -> _LoadedArtifactBundle:
+    lease_files: list[tuple[Path, int, int, int, str]] = []
+    loaded_files: list[tuple[str, bytes]] = []
+    total = 0
+    for item in binding.files:
+        if item.size > _MAX_MODEL_FILE_BYTES:
+            raise LocalInferenceBindingError()
+        relative_path = f"models/{binding.model_id}/{binding.revision}/{item.path}"
+        read = _read_secure_relative_file(
+            root,
+            relative_path,
+            max_bytes=_MAX_MODEL_FILE_BYTES,
+            exact_size=item.size,
+            expected_sha256=item.sha256,
+        )
+        total += read.size
+        if total > _MAX_TOTAL_MODEL_BYTES:
+            raise LocalInferenceBindingError()
+        lease_files.append((read.path, read.device, read.inode, read.size, read.sha256))
+        loaded_files.append((item.path, read.data))
+    loaded_sha256 = hashlib.sha256(b"".join(data for _path, data in loaded_files)).hexdigest()
+    if not hmac.compare_digest(loaded_sha256, binding.loaded_sha256):
+        raise LocalInferenceBindingError()
+    return _LoadedArtifactBundle(
+        lease=_LocalArtifactLease(tuple(lease_files)),
+        files=tuple(loaded_files),
+        loaded_sha256=loaded_sha256,
+    )
+
+
+def _load_allowlisted_runtime_backend(
+    *,
+    runtime: _LocalRuntimeSpec,
+    binding: _ProductionModelBinding,
+    artifacts: _LoadedArtifactBundle,
+) -> object:
+    allowed = _LOCAL_RUNTIME_ALLOWLIST.get(runtime.name)
+    if allowed != runtime:
+        raise LocalInferenceBindingError()
+    try:
+        module = importlib.import_module(runtime.import_module)
+        factory = getattr(module, runtime.factory)
+    except _CONTROL_FLOW_ERRORS:
+        raise
+    except BaseException:
+        raise LocalInferenceBindingError() from None
+    if not callable(factory):
+        raise LocalInferenceBindingError()
+    try:
+        return factory(
+            model_id=binding.model_id,
+            revision=binding.revision,
+            calibration_report_sha256=binding.calibration_report_sha256,
+            loaded_sha256=artifacts.loaded_sha256,
+            method_name=binding.method_name,
+            files=artifacts.files,
+        )
+    except _CONTROL_FLOW_ERRORS:
+        raise
+    except BaseException:
+        raise LocalInferenceBindingError() from None
+
+
+def _capture_backend_method_from_manifest_backend(
+    backend: object,
+    *,
+    binding: _ProductionModelBinding,
+) -> Callable[[bytes], object]:
+    model_id = _require_model_id(_read_attr(backend, "model_id"))
+    revision = _require_revision(_read_attr(backend, "revision"))
+    calibration_report_sha256 = _require_digest(
+        _read_attr(backend, "calibration_report_sha256"),
+    )
+    loaded_sha256 = _require_digest(_read_attr(backend, "loaded_sha256"))
+    method = _read_attr(backend, binding.method_name)
+    if (
+        model_id != binding.model_id
+        or revision != binding.revision
+        or calibration_report_sha256 != binding.calibration_report_sha256
+        or loaded_sha256 != binding.loaded_sha256
+        or not callable(method)
+    ):
+        raise LocalInferenceBindingError()
+    _reject_external_surfaces(backend)
+    return cast(Callable[[bytes], object], method)
+
+
+def _load_fixture_local_score_runtime(
+    *,
+    model_id: str,
+    revision: str,
+    calibration_report_sha256: str,
+    loaded_sha256: str,
+    method_name: LocalInferenceScoreMethodName,
+    files: tuple[tuple[str, bytes], ...],
+) -> object:
+    return _FixtureLocalScoreRuntime(
+        model_id=model_id,
+        revision=revision,
+        calibration_report_sha256=calibration_report_sha256,
+        loaded_sha256=loaded_sha256,
+        method_name=method_name,
+        files=files,
+    )
+
+
+class _FixtureLocalScoreRuntime:
+    __slots__ = (
+        "_method_name",
+        "_score",
+        "_voice_score",
+        "calibration_report_sha256",
+        "loaded_sha256",
+        "model_id",
+        "revision",
+        "runtime_download",
+    )
+
+    def __init__(
+        self,
+        *,
+        model_id: str,
+        revision: str,
+        calibration_report_sha256: str,
+        loaded_sha256: str,
+        method_name: LocalInferenceScoreMethodName,
+        files: tuple[tuple[str, bytes], ...],
+    ) -> None:
+        model_payload = _fixture_model_payload(files)
+        self.model_id = model_id
+        self.revision = revision
+        self.calibration_report_sha256 = calibration_report_sha256
+        self.loaded_sha256 = loaded_sha256
+        self.runtime_download = False
+        self._method_name = method_name
+        self._score = model_payload.get("score")
+        self._voice_score = model_payload.get("voice_score")
+        if method_name == "infer_score":
+            _require_fixture_score(self._score)
+        elif method_name == "infer_voice_score":
+            _require_fixture_voice_score(self._voice_score)
+        else:
+            raise LocalInferenceBindingError()
+
+    def infer_score(self, frame: bytes) -> float:
+        del frame
+        if self._method_name != "infer_score":
+            raise LocalInferenceRuntimeUnavailable()
+        return cast(float, self._score)
+
+    def infer_voice_score(self, frame: bytes) -> int:
+        del frame
+        if self._method_name != "infer_voice_score":
+            raise LocalInferenceRuntimeUnavailable()
+        return cast(int, self._voice_score)
+
+
+def _fixture_model_payload(files: tuple[tuple[str, bytes], ...]) -> dict[str, object]:
+    model_files = tuple(data for path, data in files if path == "model.json")
+    if len(model_files) != 1:
+        raise LocalInferenceBindingError()
+    payload = _parse_canonical_json(model_files[0], max_bytes=4_096)
+    return _require_mapping(payload)
+
+
+def _require_fixture_score(value: object) -> float:
+    if type(value) is not float or not 0.0 <= value <= 1.0:
+        raise LocalInferenceBindingError()
+    return value
+
+
+def _require_fixture_voice_score(value: object) -> int:
+    if type(value) is not int or not 0 <= value <= 1_000_000:
+        raise LocalInferenceBindingError()
+    return value
+
+
+def _parse_signed_envelope(raw: bytes, *, domain: str) -> _SignedEnvelope:
+    value = _parse_canonical_json(raw, max_bytes=max(_MAX_ACTIVE_CONFIG_BYTES, _MAX_MANIFEST_BYTES))
+    envelope = _require_mapping(value)
+    _require_exact_keys(envelope, ("body", "schema_version", "signature_b64"))
+    if envelope["schema_version"] != domain:
+        raise LocalInferenceBindingError()
+    body = _require_mapping(envelope["body"])
+    signature_b64 = envelope["signature_b64"]
+    if type(signature_b64) is not str or not signature_b64:
+        raise LocalInferenceBindingError()
+    try:
+        signature = base64.b64decode(signature_b64, validate=True)
+    except (binascii.Error, ValueError):
+        raise LocalInferenceBindingError() from None
+    if len(signature) != 64:
+        raise LocalInferenceBindingError()
+    return _SignedEnvelope(
+        raw_sha256=hashlib.sha256(raw).hexdigest(),
+        body=body,
+        signature=signature,
+    )
+
+
+def _verify_signed_envelope(
+    envelope: _SignedEnvelope,
+    *,
+    domain: str,
+    public_key_bytes: bytes,
+) -> None:
+    if type(public_key_bytes) is not bytes or len(public_key_bytes) != 32:
+        raise LocalInferenceBindingError()
+    try:
+        public_key = Ed25519PublicKey.from_public_bytes(public_key_bytes)
+        body_payload = _canonical_json_bytes(envelope.body)
+        public_key.verify(envelope.signature, domain.encode("ascii") + b"\0" + body_payload)
+    except (InvalidSignature, TypeError, ValueError):
+        raise LocalInferenceBindingError() from None
+
+
+def _parse_canonical_json(raw: bytes, *, max_bytes: int) -> object:
+    if type(raw) is not bytes or not 1 <= len(raw) <= max_bytes:
+        raise LocalInferenceBindingError()
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise LocalInferenceBindingError() from None
+
+    def reject_duplicates(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result: dict[str, object] = {}
+        for key, value in pairs:
+            if type(key) is not str or key in result:
+                raise LocalInferenceBindingError()
+            result[key] = value
+        return result
+
+    try:
+        value = json.loads(text, object_pairs_hook=reject_duplicates)
+    except LocalInferenceBindingError:
+        raise
+    except (json.JSONDecodeError, RecursionError, UnicodeDecodeError):
+        raise LocalInferenceBindingError() from None
+    if _canonical_json_bytes(value) != raw:
+        raise LocalInferenceBindingError()
+    return value
+
+
+def _canonical_json_bytes(value: object) -> bytes:
+    try:
+        return json.dumps(value, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    except (TypeError, ValueError, RecursionError):
+        raise LocalInferenceBindingError() from None
+
+
+def _require_secure_directory(path: Path) -> None:
+    try:
+        metadata = os.lstat(path)
+    except OSError:
+        raise LocalInferenceBindingError() from None
+    if (
+        not stat.S_ISDIR(metadata.st_mode)
+        or metadata.st_uid != os.geteuid()
+        or stat.S_IMODE(metadata.st_mode) & 0o077
+    ):
+        raise LocalInferenceBindingError()
+
+
+def _read_secure_relative_file(
+    root: Path,
+    relative: str,
+    *,
+    max_bytes: int,
+    exact_size: int | None = None,
+    expected_sha256: str | None = None,
+) -> _SecureFileRead:
+    relative_path = _require_relative_path(relative)
+    path = root / relative_path
+    _require_secure_ancestry(root, path.parent)
+    descriptor = -1
+    try:
+        descriptor = os.open(path, os.O_RDONLY | _CLOEXEC | _NOFOLLOW)
+        before = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or before.st_uid != os.geteuid()
+            or stat.S_IMODE(before.st_mode) != 0o400
+            or before.st_size < 1
+            or before.st_size > max_bytes
+            or (exact_size is not None and before.st_size != exact_size)
+        ):
+            raise LocalInferenceBindingError()
+        data = _read_exact_fd(descriptor, before.st_size)
+        after = os.fstat(descriptor)
+        if (
+            before.st_dev,
+            before.st_ino,
+            before.st_size,
+            before.st_mtime_ns,
+            before.st_ctime_ns,
+        ) != (
+            after.st_dev,
+            after.st_ino,
+            after.st_size,
+            after.st_mtime_ns,
+            after.st_ctime_ns,
+        ):
+            raise LocalInferenceBindingError()
+        digest = hashlib.sha256(data).hexdigest()
+        if expected_sha256 is not None and not hmac.compare_digest(digest, expected_sha256):
+            raise LocalInferenceBindingError()
+        return _SecureFileRead(
+            path=path,
+            device=before.st_dev,
+            inode=before.st_ino,
+            size=before.st_size,
+            sha256=digest,
+            data=data,
+        )
+    except LocalInferenceBindingError:
+        raise
+    except (OSError, PermissionError, ValueError):
+        raise LocalInferenceBindingError() from None
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+
+
+def _read_exact_fd(descriptor: int, size: int) -> bytes:
+    chunks: list[bytes] = []
+    offset = 0
+    while offset < size:
+        chunk = os.pread(descriptor, min(1_048_576, size - offset), offset)
+        if not chunk:
+            raise LocalInferenceBindingError()
+        chunks.append(chunk)
+        offset += len(chunk)
+    if offset != size:
+        raise LocalInferenceBindingError()
+    return b"".join(chunks)
+
+
+def _require_secure_ancestry(root: Path, directory: Path) -> None:
+    root = _absolute_lexical_path(root)
+    directory = _absolute_lexical_path(directory)
+    try:
+        relative = directory.relative_to(root)
+    except ValueError:
+        raise LocalInferenceBindingError() from None
+    _require_secure_directory(root)
+    current = root
+    if str(relative) == ".":
+        return
+    for part in relative.parts:
+        current = current / part
+        _require_secure_directory(current)
+
+
+def _absolute_lexical_path(path: Path) -> Path:
+    if not isinstance(path, Path) or not path.is_absolute():
+        raise LocalInferenceBindingError()
+    if any(part in {"", ".", ".."} for part in path.parts):
+        raise LocalInferenceBindingError()
+    return path
+
+
+def _require_relative_path(value: object) -> Path:
+    if type(value) is not str or not value or len(value) > 256:
+        raise LocalInferenceBindingError()
+    path = Path(value)
+    if path.is_absolute() or any(part in {"", ".", ".."} for part in path.parts):
+        raise LocalInferenceBindingError()
+    return path
+
+
+def _require_exact_relative_path(value: object, *, expected: str) -> str:
+    path = _require_relative_path(value)
+    if path.as_posix() != expected:
+        raise LocalInferenceBindingError()
+    return path.as_posix()
+
+
+def _require_mapping(value: object) -> dict[str, object]:
+    if type(value) is not dict:
+        raise LocalInferenceBindingError()
+    return cast(dict[str, object], value)
+
+
+def _read_required_mapping(body: dict[str, object], key: str) -> dict[str, object]:
+    return _require_mapping(_read_required(body, key))
+
+
+def _read_required_sequence(body: dict[str, object], key: str) -> tuple[object, ...]:
+    value = _read_required(body, key)
+    if type(value) is not list:
+        raise LocalInferenceBindingError()
+    return tuple(value)
+
+
+def _read_required_string(body: dict[str, object], key: str) -> str:
+    value = _read_required(body, key)
+    if type(value) is not str or not value or len(value) > 256:
+        raise LocalInferenceBindingError()
+    return value
+
+
+def _read_required_digest(body: dict[str, object], key: str) -> str:
+    value = _read_required_string(body, key)
+    if _DIGEST.fullmatch(value) is None:
+        raise LocalInferenceBindingError()
+    return value
+
+
+def _read_required_int(body: dict[str, object], key: str) -> int:
+    value = _read_required(body, key)
+    if type(value) is not int:
+        raise LocalInferenceBindingError()
+    return value
+
+
+def _read_required_generation(body: dict[str, object], key: str) -> int:
+    value = _read_required_int(body, key)
+    if not 1 <= value <= _JCS_MAX_SAFE_INTEGER:
+        raise LocalInferenceBindingError()
+    return value
+
+
+def _read_required(body: dict[str, object], key: str) -> object:
+    if key not in body:
+        raise LocalInferenceBindingError()
+    return body[key]
+
+
+def _require_exact_keys(body: dict[str, object], keys: tuple[str, ...]) -> None:
+    if tuple(sorted(body)) != tuple(sorted(keys)) or set(body) != set(keys):
+        raise LocalInferenceBindingError()
 
 
 def _load_test_verified_local_inference_capability(
@@ -633,9 +1492,11 @@ __all__ = [
     "LocalInferenceBindingError",
     "LocalInferenceRuntimeUnavailable",
     "LocalInferenceScoreMethodName",
+    "LocalInferenceCapabilities",
     "LocalStopInferenceAdapter",
     "LocalVadInferenceAdapter",
     "LocalWakeInferenceAdapter",
     "VerifiedLocalInferenceCapability",
+    "load_verified_local_inference_capabilities",
     "load_verified_local_inference_capability",
 ]
