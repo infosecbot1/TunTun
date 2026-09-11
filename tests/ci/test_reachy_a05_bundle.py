@@ -60,16 +60,20 @@ def _wheel_bytes(
     extra_members: dict[str, bytes] | None = None,
     root_is_purelib: bool = True,
     tag: str = "py3-none-any",
+    dist_info: str | None = None,
+    wheel_metadata: bytes | None = None,
 ) -> bytes:
     output = BytesIO()
-    wheel_metadata = (
-        "Wheel-Version: 1.0\n"
-        "Generator: tuntun-test\n"
-        f"Root-Is-Purelib: {str(root_is_purelib).lower()}\n"
-        f"Tag: {tag}\n"
-    ).encode()
+    dist_info = f"{distribution}-0.1.0.dev0.dist-info" if dist_info is None else dist_info
+    if wheel_metadata is None:
+        wheel_metadata = (
+            "Wheel-Version: 1.0\n"
+            "Generator: tuntun-test\n"
+            f"Root-Is-Purelib: {str(root_is_purelib).lower()}\n"
+            f"Tag: {tag}\n"
+        ).encode()
     with zipfile.ZipFile(output, "w") as archive:
-        archive.writestr(f"{distribution}-0.1.0.dev0.dist-info/WHEEL", wheel_metadata)
+        archive.writestr(f"{dist_info}/WHEEL", wheel_metadata)
         archive.writestr(f"{distribution}/__init__.py", b"")
         for name, body in (extra_members or {}).items():
             archive.writestr(name, body)
@@ -502,15 +506,99 @@ def _dispatch_bundle_sha256(artifacts: object) -> str:
     return hashlib.sha256(archive_canonical_manifest_bytes(descriptor)).hexdigest()
 
 
+@pytest.mark.parametrize(
+    "member",
+    (
+        pytest.param("tuntun_edge/_native.dylib", id="plain-dylib"),
+        pytest.param("tuntun_edge/.libs/libonnxruntime.so.1.23.2", id="versioned-so"),
+        pytest.param("tuntun_edge/.libs/libaccelerate.dylib.1", id="versioned-dylib"),
+        pytest.param(
+            "tuntun_edge-0.1.0.dev0.dist-info/libonnxruntime.so.1.23.2",
+            id="dist-info-versioned-so",
+        ),
+        pytest.param("tuntun_edge/vendor/site-packages/numpy/__init__.py", id="hidden-numpy"),
+        pytest.param(
+            "tuntun_edge-0.1.0.dev0.dist-info/site-packages/numpy/__init__.py",
+            id="dist-info-hidden-numpy",
+        ),
+    ),
+)
 def test_bundle_rejects_native_or_support_wheel_members_before_archive(
     tmp_path: Path,
+    member: str,
 ) -> None:
     contracts, edge = _write_project_wheels(tmp_path)
     edge.write_bytes(
         _wheel_bytes(
             distribution="tuntun_edge",
             filename=edge.name,
-            extra_members={"tuntun_edge/_native.dylib": b"compiled"},
+            extra_members={
+                "tuntun_edge/cli/__init__.py": b"",
+                "tuntun_edge/cli/ptt.py": EDGE_PTT_MODULE,
+                "tuntun_edge/cli/wake.py": EDGE_WAKE_MODULE,
+                member: b"compiled",
+            },
+        )
+    )
+
+    with pytest.raises(ReachyA05BundleBuildError, match="^reachy-a05-bundle-rejected$"):
+        build_reachy_a05_bundle(
+            wheel_paths=(contracts, edge),
+            runtime_python_executable=RUNTIME_PYTHON_EXECUTABLE,
+            source_commit=SOURCE_COMMIT,
+            capability_report_sha256=CAPABILITY_SHA256,
+            commissioning_state_sha256=COMMISSIONING_SHA256,
+            runtime_inventory_sha256=RUNTIME_SHA256,
+            runtime_packages=RUNTIME_PACKAGES,
+            dispatcher_sha256=DISPATCHER_SHA256,
+        )
+
+
+@pytest.mark.parametrize(
+    ("dist_info", "wheel_metadata"),
+    (
+        pytest.param("tuntun_edge-9.9.9.dist-info", None, id="dist-info-version-mismatch"),
+        pytest.param(
+            None,
+            (
+                b"Wheel-Version: 1.0\n"
+                b"Generator: tuntun-test\n"
+                b"Root-Is-Purelib: true\n"
+                b" false\n"
+                b"Tag: py3-none-any\n"
+            ),
+            id="folded-root-is-purelib",
+        ),
+        pytest.param(
+            None,
+            (
+                b"Wheel-Version: 1.0\n"
+                b"Generator: tuntun-test\n"
+                b"Root-Is-Purelib: true\n"
+                b"Malformed-Wheel-Line\n"
+                b"Tag: py3-none-any\n"
+            ),
+            id="malformed-wheel-field",
+        ),
+    ),
+)
+def test_bundle_rejects_mismatched_or_malformed_project_wheel_metadata(
+    tmp_path: Path,
+    dist_info: str | None,
+    wheel_metadata: bytes | None,
+) -> None:
+    contracts, edge = _write_project_wheels(tmp_path)
+    edge.write_bytes(
+        _wheel_bytes(
+            distribution="tuntun_edge",
+            filename=edge.name,
+            dist_info=dist_info,
+            wheel_metadata=wheel_metadata,
+            extra_members={
+                "tuntun_edge/cli/__init__.py": b"",
+                "tuntun_edge/cli/ptt.py": EDGE_PTT_MODULE,
+                "tuntun_edge/cli/wake.py": EDGE_WAKE_MODULE,
+            },
         )
     )
 

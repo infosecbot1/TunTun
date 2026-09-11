@@ -161,6 +161,7 @@ RUNTIME_PACKAGE_NAMES: Final = ("python", "reachy-mini", "websockets")
 PROJECT_WHEEL_DISTRIBUTIONS: Final = ("tuntun_contracts", "tuntun_edge")
 PROJECT_WHEEL_TAG_SUFFIX: Final = "-py3-none-any.whl"
 PROJECT_NATIVE_SUFFIXES: Final = (".so", ".dylib", ".pyd", ".dll")
+PROJECT_VERSIONED_NATIVE_MARKERS: Final = (".so.", ".dylib.")
 EDGE_ENTRYPOINT_CHAIN: Final = {
     "tuntun_edge/__init__.py": (),
     "tuntun_edge/cli/__init__.py": (),
@@ -1548,14 +1549,19 @@ def _safe_runtime_version(value: str) -> bool:
     )
 
 
-def _project_wheel_distribution(path: str) -> str:
+def _project_wheel_identity(path: str) -> tuple[str, str]:
     for distribution in PROJECT_WHEEL_DISTRIBUTIONS:
         prefix = f"wheels/{distribution}-"
         if path.startswith(prefix) and path.endswith(PROJECT_WHEEL_TAG_SUFFIX):
             version = path[len(prefix) : -len(PROJECT_WHEEL_TAG_SUFFIX)]
             if _safe_runtime_version(version):
-                return distribution
+                return distribution, version
     _reject("manifest-project-wheel")
+
+
+def _project_wheel_distribution(path: str) -> str:
+    distribution, _version = _project_wheel_identity(path)
+    return distribution
 
 
 def _require_project_bundle_artifacts(
@@ -1586,23 +1592,57 @@ def _require_project_wheel_isolation(artifact_bodies: Mapping[str, bytes]) -> No
     for path, raw in artifact_bodies.items():
         if not path.endswith(".whl"):
             continue
-        distribution = _project_wheel_distribution(path)
-        entries = _capture_wheel_entries(raw)
-        dist_info_prefix = f"{distribution}-"
-        wheel_metadata = 0
-        for member, _body in entries:
-            top_level = member.split("/", maxsplit=1)[0]
+        distribution, version = _project_wheel_identity(path)
+        entries = _capture_wheel_entries(raw, normalize=False)
+        dist_info = f"{distribution}-{version}.dist-info"
+        wheel_metadata: bytes | None = None
+        for member, body in entries:
+            parts = tuple(member.split("/"))
+            top_level = parts[0]
             if top_level == distribution:
-                if member.casefold().endswith(PROJECT_NATIVE_SUFFIXES):
+                if "site-packages" in parts or _is_project_native_member(member):
                     _reject("manifest-project-wheel")
                 continue
-            if top_level.startswith(dist_info_prefix) and top_level.endswith(".dist-info"):
-                if member == f"{top_level}/WHEEL":
-                    wheel_metadata += 1
+            if top_level == dist_info:
+                if "site-packages" in parts or _is_project_native_member(member):
+                    _reject("manifest-project-wheel")
+                if member == f"{dist_info}/WHEEL":
+                    if wheel_metadata is not None:
+                        _reject("manifest-project-wheel")
+                    wheel_metadata = body
                 continue
             _reject("manifest-project-wheel")
-        if wheel_metadata != 1:
+        if wheel_metadata is None:
             _reject("manifest-project-wheel")
+        fields = _parse_wheel_metadata_fields(wheel_metadata)
+        if fields.get("root-is-purelib") != ["true"] or fields.get("tag") != ["py3-none-any"]:
+            _reject("manifest-project-wheel")
+
+
+def _is_project_native_member(path: str) -> bool:
+    basename = path.rsplit("/", maxsplit=1)[-1].casefold()
+    return basename.endswith(PROJECT_NATIVE_SUFFIXES) or any(
+        marker in basename for marker in PROJECT_VERSIONED_NATIVE_MARKERS
+    )
+
+
+def _parse_wheel_metadata_fields(raw: bytes) -> dict[str, list[str]]:
+    try:
+        text = raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        _reject("manifest-project-wheel")
+    result: dict[str, list[str]] = {}
+    for raw_line in text.splitlines():
+        if not raw_line:
+            continue
+        if raw_line[0].isspace() or ":" not in raw_line:
+            _reject("manifest-project-wheel")
+        key, value = raw_line.split(":", 1)
+        key = key.strip().casefold()
+        if not key:
+            _reject("manifest-project-wheel")
+        result.setdefault(key, []).append(value.strip())
+    return result
 
 
 def _require_artifact_records(value: JsonValue) -> list[JsonObject]:
@@ -2906,7 +2946,7 @@ def _normalized_import_member(path: str) -> str:
     return "/".join(parts)
 
 
-def _capture_wheel_entries(raw: bytes) -> tuple[tuple[str, bytes], ...]:
+def _capture_wheel_entries(raw: bytes, *, normalize: bool = True) -> tuple[tuple[str, bytes], ...]:
     entries: list[tuple[str, bytes]] = []
     total = 0
     try:
@@ -2918,7 +2958,11 @@ def _capture_wheel_entries(raw: bytes) -> tuple[tuple[str, bytes], ...]:
             for info in infos:
                 if info.is_dir():
                     continue
-                path = _normalized_import_member(info.filename)
+                path = (
+                    _normalized_import_member(info.filename)
+                    if normalize
+                    else "/".join(_import_member_parts(info.filename))
+                )
                 if path in seen or info.flag_bits & 0x1:
                     _reject("wheel-entry")
                 seen.add(path)

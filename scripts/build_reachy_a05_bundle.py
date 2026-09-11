@@ -33,6 +33,7 @@ RUNTIME_VERSION_INITIAL_CHARS: Final = frozenset(
 )
 RUNTIME_VERSION_CHARS: Final = RUNTIME_VERSION_INITIAL_CHARS | frozenset("._+!-")
 NATIVE_SUFFIXES: Final = (".so", ".dylib", ".pyd", ".dll")
+VERSIONED_NATIVE_MARKERS: Final = (".so.", ".dylib.")
 FIXED_ZIP_DATE: Final = (1980, 1, 1, 0, 0, 0)
 ENTRYPOINT: Final = ("bin/python", "-m", "tuntun_edge.cli.ptt")
 WAKE_ENTRYPOINT: Final = ("bin/python", "-m", "tuntun_edge.cli.wake")
@@ -258,7 +259,7 @@ def _load_wheel(path: Path) -> _WheelArtifact:
             raise ReachyA05BundleBuildError
 
         def verifier(body: bytes) -> None:
-            _verify_project_wheel_body(body, distribution=distribution)
+            _verify_project_wheel_body(body, distribution=distribution, version=version)
 
     else:
         raise ReachyA05BundleBuildError
@@ -282,15 +283,39 @@ def _parse_wheel_filename(filename: str) -> tuple[str, str, str]:
     return parts[0], parts[1], "-".join(parts[-3:])
 
 
-def _verify_project_wheel_body(body: bytes, *, distribution: str) -> None:
+def _verify_project_wheel_body(body: bytes, *, distribution: str, version: str) -> None:
     metadata, names = _verified_wheel_metadata_and_names(body)
-    if any(name.casefold().endswith(NATIVE_SUFFIXES) for name in names):
-        raise ReachyA05BundleBuildError
+    _verify_project_wheel_member_isolation(names, distribution=distribution, version=version)
     fields = _parse_email_metadata(metadata)
-    if fields.get("root-is-purelib") != ["true"] or "py3-none-any" not in fields.get("tag", []):
+    if fields.get("root-is-purelib") != ["true"] or fields.get("tag") != ["py3-none-any"]:
         raise ReachyA05BundleBuildError
     if distribution == "tuntun_edge":
         _verify_edge_entrypoint_chain(body)
+
+
+def _verify_project_wheel_member_isolation(
+    names: list[str], *, distribution: str, version: str
+) -> None:
+    dist_info = f"{distribution}-{version}.dist-info"
+    for name in names:
+        parts = tuple(name.split("/"))
+        top_level = parts[0]
+        if top_level == distribution:
+            if "site-packages" in parts or _is_native_runtime_member(name):
+                raise ReachyA05BundleBuildError
+            continue
+        if top_level == dist_info:
+            if "site-packages" in parts or _is_native_runtime_member(name):
+                raise ReachyA05BundleBuildError
+            continue
+        raise ReachyA05BundleBuildError
+
+
+def _is_native_runtime_member(name: str) -> bool:
+    basename = name.rsplit("/", maxsplit=1)[-1].casefold()
+    return basename.endswith(NATIVE_SUFFIXES) or any(
+        marker in basename for marker in VERSIONED_NATIVE_MARKERS
+    )
 
 
 def _verify_edge_entrypoint_chain(body: bytes) -> None:
@@ -383,10 +408,15 @@ def _verified_wheel_metadata_and_names(body: bytes) -> tuple[str, list[str]]:
 def _parse_email_metadata(text: str) -> dict[str, list[str]]:
     result: dict[str, list[str]] = {}
     for raw_line in text.splitlines():
-        if not raw_line or ":" not in raw_line:
+        if not raw_line:
             continue
+        if raw_line[0].isspace() or ":" not in raw_line:
+            raise ReachyA05BundleBuildError
         key, value = raw_line.split(":", 1)
-        result.setdefault(key.strip().casefold(), []).append(value.strip())
+        key = key.strip().casefold()
+        if not key:
+            raise ReachyA05BundleBuildError
+        result.setdefault(key, []).append(value.strip())
     return result
 
 

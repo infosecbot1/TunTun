@@ -366,19 +366,56 @@ def _builder_wheel_bytes(
     *,
     include_wake_module: bool = True,
     wake_module_raw: bytes = EDGE_WAKE_MODULE,
+    root_is_purelib: bool = True,
+    tag: str = "py3-none-any",
+    dist_info: str | None = None,
+    wheel_metadata: bytes | None = None,
+    extra_members: Mapping[str, bytes] | None = None,
 ) -> bytes:
     output = io.BytesIO()
-    wheel_metadata = (
-        b"Wheel-Version: 1.0\nGenerator: tuntun-test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
-    )
+    dist_info = f"{distribution}-0.1.0.dev0.dist-info" if dist_info is None else dist_info
+    if wheel_metadata is None:
+        wheel_metadata = (
+            "Wheel-Version: 1.0\n"
+            "Generator: tuntun-test\n"
+            f"Root-Is-Purelib: {str(root_is_purelib).lower()}\n"
+            f"Tag: {tag}\n"
+        ).encode()
     with zipfile.ZipFile(output, "w") as archive:
-        archive.writestr(f"{distribution}-0.1.0.dev0.dist-info/WHEEL", wheel_metadata)
+        archive.writestr(f"{dist_info}/WHEEL", wheel_metadata)
         archive.writestr(f"{distribution}/__init__.py", b"")
         if distribution == "tuntun_edge":
             archive.writestr("tuntun_edge/cli/__init__.py", b"")
             archive.writestr("tuntun_edge/cli/ptt.py", EDGE_PTT_MODULE)
             if include_wake_module:
                 archive.writestr("tuntun_edge/cli/wake.py", wake_module_raw)
+        for name, body in (extra_members or {}).items():
+            archive.writestr(name, body)
+    return output.getvalue()
+
+
+def _builder_prefixed_project_wheel_bytes(
+    distribution: str,
+    *,
+    package_prefix: str | None,
+    dist_info_prefix: str | None,
+) -> bytes:
+    output = io.BytesIO()
+    dist_info = f"{distribution}-0.1.0.dev0.dist-info"
+    wheel_metadata = (
+        b"Wheel-Version: 1.0\nGenerator: tuntun-test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+    )
+
+    def prefixed(prefix: str | None, name: str) -> str:
+        return name if prefix is None else f"{prefix.rstrip('/')}/{name}"
+
+    with zipfile.ZipFile(output, "w") as archive:
+        archive.writestr(prefixed(dist_info_prefix, f"{dist_info}/WHEEL"), wheel_metadata)
+        archive.writestr(prefixed(package_prefix, f"{distribution}/__init__.py"), b"")
+        if distribution == "tuntun_edge":
+            archive.writestr(prefixed(package_prefix, "tuntun_edge/cli/__init__.py"), b"")
+            archive.writestr(prefixed(package_prefix, "tuntun_edge/cli/ptt.py"), EDGE_PTT_MODULE)
+            archive.writestr(prefixed(package_prefix, "tuntun_edge/cli/wake.py"), EDGE_WAKE_MODULE)
     return output.getvalue()
 
 
@@ -412,14 +449,19 @@ def _bundle_payload(
     wake_module_raw: bytes = EDGE_WAKE_MODULE,
     runtime_inventory_sha256: str = RUNTIME_INVENTORY_SHA256,
     runtime_packages: tuple[dict[str, str], ...] = RUNTIME_PACKAGES,
+    edge_wheel_raw: bytes | None = None,
     extra_artifacts: list[tuple[dict[str, object], bytes]] | None = None,
 ) -> tuple[dict[str, object], str, bytes]:
     launcher = _launcher_bytes(runtime_python_executable)
     contracts_wheel = _builder_wheel_bytes("tuntun_contracts")
-    edge_wheel = _builder_wheel_bytes(
-        "tuntun_edge",
-        include_wake_module=include_wake_module,
-        wake_module_raw=wake_module_raw,
+    edge_wheel = (
+        _builder_wheel_bytes(
+            "tuntun_edge",
+            include_wake_module=include_wake_module,
+            wake_module_raw=wake_module_raw,
+        )
+        if edge_wheel_raw is None
+        else edge_wheel_raw
     )
     runtime_artifacts = [
         _artifact("bin/python", launcher, executable=True),
@@ -1819,6 +1861,138 @@ def test_stage_rejects_undeclared_native_runtime_wheel(
     assert not (root / "generations" / bundle_sha256).exists()
 
 
+@pytest.mark.parametrize(
+    "edge_wheel",
+    (
+        pytest.param(
+            _builder_wheel_bytes(
+                "tuntun_edge",
+                extra_members={"tuntun_edge/.libs/libonnxruntime.so.1.23.2": b"native"},
+            ),
+            id="versioned-so",
+        ),
+        pytest.param(
+            _builder_wheel_bytes(
+                "tuntun_edge",
+                extra_members={"tuntun_edge/.libs/libaccelerate.dylib.1": b"native"},
+            ),
+            id="versioned-dylib",
+        ),
+        pytest.param(
+            _builder_wheel_bytes(
+                "tuntun_edge",
+                extra_members={
+                    "tuntun_edge-0.1.0.dev0.dist-info/libonnxruntime.so.1.23.2": b"native"
+                },
+            ),
+            id="dist-info-versioned-so",
+        ),
+        pytest.param(
+            _builder_wheel_bytes(
+                "tuntun_edge",
+                extra_members={"tuntun_edge/vendor/site-packages/numpy/__init__.py": b""},
+            ),
+            id="hidden-numpy",
+        ),
+        pytest.param(
+            _builder_wheel_bytes(
+                "tuntun_edge",
+                extra_members={
+                    "tuntun_edge-0.1.0.dev0.dist-info/site-packages/numpy/__init__.py": b""
+                },
+            ),
+            id="dist-info-hidden-numpy",
+        ),
+        pytest.param(
+            _builder_wheel_bytes(
+                "tuntun_edge",
+                root_is_purelib=False,
+                tag="cp312-cp312-manylinux_2_28_aarch64",
+            ),
+            id="native-wheel-metadata",
+        ),
+        pytest.param(
+            _builder_wheel_bytes("tuntun_edge", dist_info="tuntun_edge-9.9.9.dist-info"),
+            id="dist-info-version-mismatch",
+        ),
+        pytest.param(
+            _builder_wheel_bytes(
+                "tuntun_edge",
+                wheel_metadata=(
+                    b"Wheel-Version: 1.0\n"
+                    b"Generator: tuntun-test\n"
+                    b"Root-Is-Purelib: true\n"
+                    b" false\n"
+                    b"Tag: py3-none-any\n"
+                ),
+            ),
+            id="folded-root-is-purelib",
+        ),
+        pytest.param(
+            _builder_wheel_bytes(
+                "tuntun_edge",
+                wheel_metadata=(
+                    b"Wheel-Version: 1.0\n"
+                    b"Generator: tuntun-test\n"
+                    b"Root-Is-Purelib: true\n"
+                    b"Malformed-Wheel-Line\n"
+                    b"Tag: py3-none-any\n"
+                ),
+            ),
+            id="malformed-wheel-field",
+        ),
+        pytest.param(
+            _builder_prefixed_project_wheel_bytes(
+                "tuntun_edge",
+                package_prefix="site-packages",
+                dist_info_prefix="site-packages",
+            ),
+            id="raw-site-packages-package-and-dist-info",
+        ),
+        pytest.param(
+            _builder_prefixed_project_wheel_bytes(
+                "tuntun_edge",
+                package_prefix="vendor/site-packages",
+                dist_info_prefix="vendor/site-packages",
+            ),
+            id="raw-vendor-site-packages-package-and-dist-info",
+        ),
+        pytest.param(
+            _builder_prefixed_project_wheel_bytes(
+                "tuntun_edge",
+                package_prefix="site-packages",
+                dist_info_prefix=None,
+            ),
+            id="raw-site-packages-package-only",
+        ),
+        pytest.param(
+            _builder_prefixed_project_wheel_bytes(
+                "tuntun_edge",
+                package_prefix=None,
+                dist_info_prefix="site-packages",
+            ),
+            id="raw-site-packages-dist-info-only",
+        ),
+    ),
+)
+def test_stage_rejects_impure_project_wheels(
+    tmp_path: Path,
+    edge_wheel: bytes,
+) -> None:
+    root = _fresh_root(tmp_path)
+    stage_payload, bundle_sha256, artifact_bytes = _bundle_payload(
+        edge_wheel_raw=edge_wheel,
+    )
+
+    with pytest.raises(dispatcher.DispatcherRejected):
+        _send(
+            root,
+            _request("stage", expected_generation=1, payload=stage_payload),
+            artifact_bytes=artifact_bytes,
+        )
+    assert not (root / "generations" / bundle_sha256).exists()
+
+
 def test_stage_accepts_project_only_bundle_without_native_runtime_packages(
     tmp_path: Path,
 ) -> None:
@@ -2083,7 +2257,9 @@ def test_main_run_ptt_ready_frame_precedes_child_stdout_after_launch(
     )
     child_stdout = b"child-ptt-frame-before-ready"
     original_seal = dispatcher._seal_import_snapshot
+    original_fork_exec = dispatcher._fork_exec_prepared_handoff
     snapshot_paths: list[Path] = []
+    prepared_parent_fds: list[int] = []
 
     def fake_seal(
         entries: tuple[tuple[str, bytes], ...],
@@ -2092,6 +2268,18 @@ def test_main_run_ptt_ready_frame_precedes_child_stdout_after_launch(
         binding = original_seal(entries, snapshot_parent)
         snapshot_paths.append(binding.path)
         return binding
+
+    def record_prepared_fds_then_fork_exec(
+        prepared: dispatcher._PreparedExecutableHandoff,
+    ) -> dispatcher._LaunchedExecutableHandoff:
+        prepared_parent_fds.extend(
+            [
+                prepared.import_snapshot_fd,
+                prepared.runtime_site_packages.fd,
+                prepared.runtime_interpreter.fd,
+            ]
+        )
+        return original_fork_exec(prepared)
 
     def child_emits_before_parent_ready(prepared: dispatcher._PreparedExecutableHandoff) -> None:
         _acknowledge_launch_from_prepared(prepared)
@@ -2102,6 +2290,9 @@ def test_main_run_ptt_ready_frame_precedes_child_stdout_after_launch(
     monkeypatch.setattr(dispatcher, "_require_process_identity", lambda _deployment, _root: None)
     monkeypatch.setattr(dispatcher, "_execve_supports_fd", lambda: True)
     monkeypatch.setattr(dispatcher, "_seal_import_snapshot", fake_seal)
+    monkeypatch.setattr(
+        dispatcher, "_fork_exec_prepared_handoff", record_prepared_fds_then_fork_exec
+    )
     monkeypatch.setattr(dispatcher, "_exec_prepared_handoff", child_emits_before_parent_ready)
     monkeypatch.setattr(
         dispatcher,
@@ -2161,6 +2352,8 @@ def test_main_run_ptt_ready_frame_precedes_child_stdout_after_launch(
     assert raw_stdout[PREFIX.size + declared_length :] == child_stdout
     assert len(snapshot_paths) == 1
     assert not snapshot_paths[0].exists()
+    assert len(prepared_parent_fds) == 3
+    _assert_parent_descriptors_closed(prepared_parent_fds)
 
 
 def test_main_run_ptt_pipe_stdin_preserves_queued_child_input_after_ready(
@@ -3284,9 +3477,9 @@ def test_closed_exec_environment_binds_only_snapshot_and_runtime_site_descriptor
     assert "VIRTUAL_ENV" not in environment
 
 
-def test_python_s_imports_real_entrypoints_from_project_snapshot_and_runtime_site(
+def _project_snapshot_from_real_wheels(
     tmp_path: Path,
-) -> None:
+) -> dispatcher._ImportSnapshotBinding:
     wheel_dir = tmp_path / "wheels"
     project_wheels = (
         build_workspace_pure_wheel(REPO_ROOT / "packages" / "contracts", wheel_dir).path,
@@ -3299,37 +3492,26 @@ def test_python_s_imports_real_entrypoints_from_project_snapshot_and_runtime_sit
             for entry in dispatcher._capture_wheel_entries(wheel.read_bytes())
         )
     )
-    snapshot = dispatcher._seal_import_snapshot(entries, tmp_path / "snapshots")
-    runtime_site_path = (
+    return dispatcher._seal_import_snapshot(entries, tmp_path / "snapshots")
+
+
+def _current_runtime_site_packages_path() -> Path:
+    return (
         Path(sys.prefix)
         / "lib"
         / f"python{sys.version_info.major}.{sys.version_info.minor}"
         / "site-packages"
     )
-    runtime_site = dispatcher._open_validated_runtime_site_packages_path(runtime_site_path)
-    hostile = tmp_path / "hostile"
-    (hostile / "tuntun_edge").mkdir(parents=True)
-    (hostile / "tuntun_edge" / "__init__.py").write_text(
-        "raise RuntimeError('hostile tuntun_edge imported')\n",
-        encoding="utf-8",
-    )
-    (hostile / "ambient_only.py").write_text("VALUE = 'hostile'\n", encoding="utf-8")
-    try:
-        environment = dispatcher._closed_exec_environment(
-            import_snapshot_fd=snapshot.fd,
-            runtime_site_packages_fd=runtime_site.fd,
-            import_snapshot_path=snapshot.path,
-            hardware_authority=True,
-        )
-        if not sys.platform.startswith("linux"):
-            environment["PYTHONPATH"] = f"{snapshot.path}{os.pathsep}{runtime_site.path}"
-        probe = f"""
+
+
+def _python_s_import_probe(*, snapshot: Path, runtime_site: Path, hostile: Path) -> str:
+    return f"""
 import importlib
 import pathlib
 import sys
 
-snapshot = pathlib.Path({str(snapshot.path)!r}).resolve()
-runtime_site = pathlib.Path({str(runtime_site.path)!r}).resolve()
+snapshot = pathlib.Path({str(snapshot)!r}).resolve()
+runtime_site = pathlib.Path({str(runtime_site)!r}).resolve()
 hostile = pathlib.Path({str(hostile)!r}).resolve()
 if sys.flags.no_site != 1:
     raise SystemExit("site initialization was not disabled")
@@ -3363,6 +3545,91 @@ except ModuleNotFoundError:
 else:
     raise SystemExit("ambient-only module was imported")
 """
+
+
+def _hostile_import_root(tmp_path: Path) -> Path:
+    hostile = tmp_path / "hostile"
+    (hostile / "tuntun_edge").mkdir(parents=True)
+    (hostile / "tuntun_edge" / "__init__.py").write_text(
+        "raise RuntimeError('hostile tuntun_edge imported')\n",
+        encoding="utf-8",
+    )
+    (hostile / "ambient_only.py").write_text("VALUE = 'hostile'\n", encoding="utf-8")
+    return hostile
+
+
+def test_python_s_named_path_smoke_imports_real_entrypoints_without_ambient_fallback(
+    tmp_path: Path,
+) -> None:
+    snapshot = _project_snapshot_from_real_wheels(tmp_path)
+    runtime_site = dispatcher._open_validated_runtime_site_packages_path(
+        _current_runtime_site_packages_path()
+    )
+    hostile = _hostile_import_root(tmp_path)
+    try:
+        environment = dispatcher._closed_exec_environment(
+            import_snapshot_fd=snapshot.fd,
+            runtime_site_packages_fd=runtime_site.fd,
+            import_snapshot_path=snapshot.path,
+            hardware_authority=True,
+        )
+        environment["PYTHONPATH"] = f"{snapshot.path}{os.pathsep}{runtime_site.path}"
+        assert "/proc/self/fd/" not in environment["PYTHONPATH"]
+        completed = subprocess.run(
+            [
+                sys.executable,
+                "-S",
+                "-c",
+                _python_s_import_probe(
+                    snapshot=snapshot.path,
+                    runtime_site=runtime_site.path,
+                    hostile=hostile,
+                ),
+            ],
+            cwd=hostile,
+            env=environment,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr
+    finally:
+        dispatcher._remove_import_snapshot(snapshot)
+        os.close(snapshot.fd)
+        os.close(runtime_site.fd)
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"),
+    reason="production descriptor-bound PYTHONPATH proof requires Linux /proc/self/fd",
+)
+def test_linux_python_s_descriptor_bound_imports_real_entrypoints_without_ambient_fallback(
+    tmp_path: Path,
+) -> None:
+    snapshot = _project_snapshot_from_real_wheels(tmp_path)
+    runtime_site = dispatcher._open_validated_runtime_site_packages_path(
+        _current_runtime_site_packages_path()
+    )
+    hostile = _hostile_import_root(tmp_path)
+    try:
+        environment = dispatcher._closed_exec_environment(
+            import_snapshot_fd=snapshot.fd,
+            runtime_site_packages_fd=runtime_site.fd,
+            import_snapshot_path=snapshot.path,
+            hardware_authority=True,
+        )
+        expected_pythonpath = f"/proc/self/fd/{snapshot.fd}:/proc/self/fd/{runtime_site.fd}"
+        assert environment["PYTHONPATH"] == expected_pythonpath
+        probe = (
+            "import sys\n"
+            f"if sys.path[:2] != {expected_pythonpath.split(os.pathsep)!r}:\n"
+            "    raise SystemExit(f'unexpected descriptor sys.path: {sys.path[:2]!r}')\n"
+            + _python_s_import_probe(
+                snapshot=snapshot.path,
+                runtime_site=runtime_site.path,
+                hostile=hostile,
+            )
+        )
         completed = subprocess.run(
             [sys.executable, "-S", "-c", probe],
             cwd=hostile,
@@ -3373,6 +3640,269 @@ else:
             check=False,
         )
         assert completed.returncode == 0, completed.stderr
+    finally:
+        dispatcher._remove_import_snapshot(snapshot)
+        os.close(snapshot.fd)
+        os.close(runtime_site.fd)
+
+
+def _synthetic_commissioned_runtime_site(
+    tmp_path: Path,
+    *,
+    numpy_version: str = "2.4.0",
+    onnxruntime_version: str = "1.23.2",
+    reachy_mini_version: str = "1.2.3",
+) -> Path:
+    current_site = _current_runtime_site_packages_path()
+    runtime_site = tmp_path / "synthetic-runtime-site-packages"
+    runtime_site.mkdir(mode=0o755)
+    shadowed_prefixes = ("numpy", "onnxruntime", "reachy_mini", "reachy_mini-")
+    for child in current_site.iterdir():
+        if child.name.startswith(shadowed_prefixes):
+            continue
+        target = runtime_site / child.name
+        target.symlink_to(child, target_is_directory=child.is_dir())
+    (runtime_site / "reachy_mini.py").write_text(
+        (
+            f"__version__ = {reachy_mini_version!r}\n"
+            "class _Status:\n"
+            "    version = '4.5.6'\n"
+            "class _Client:\n"
+            "    def get_status(self):\n"
+            "        return _Status()\n"
+            "class _Media:\n"
+            "    def start_recording(self):\n"
+            "        return None\n"
+            "    def get_audio_sample(self):\n"
+            "        return None\n"
+            "    def stop_recording(self):\n"
+            "        return None\n"
+            "    def start_playing(self):\n"
+            "        return None\n"
+            "    def push_audio_sample(self, frame):\n"
+            "        del frame\n"
+            "    def stop_playing(self):\n"
+            "        return None\n"
+            "class ReachyMini:\n"
+            "    def __init__(self, *, connection_mode, media_backend):\n"
+            "        self.connection_mode = connection_mode\n"
+            "        self.media_backend = media_backend\n"
+            "        self.client = _Client()\n"
+            "        self.media = _Media()\n"
+            "    def get_present_antenna_joint_positions(self):\n"
+            "        return (0.0, 0.0)\n"
+        ),
+        encoding="utf-8",
+    )
+    reachy_dist_info = runtime_site / f"reachy_mini-{reachy_mini_version}.dist-info"
+    reachy_dist_info.mkdir()
+    (reachy_dist_info / "METADATA").write_text(
+        f"Metadata-Version: 2.5\nName: reachy-mini\nVersion: {reachy_mini_version}\n",
+        encoding="utf-8",
+    )
+    (runtime_site / "numpy.py").write_text(
+        f"__version__ = {numpy_version!r}\nint16 = object()\nfloat32 = object()\n",
+        encoding="utf-8",
+    )
+    (runtime_site / "onnxruntime.py").write_text(
+        f"__version__ = {onnxruntime_version!r}\n"
+        "class SessionOptions:\n"
+        "    pass\n"
+        "class InferenceSession:\n"
+        "    def __init__(self, model_bytes, *, sess_options=None, providers=None):\n"
+        "        if model_bytes != b'model-bytes':\n"
+        "            raise RuntimeError('unexpected model bytes')\n"
+        "        if providers != ['CPUExecutionProvider']:\n"
+        "            raise RuntimeError('unexpected providers')\n"
+        "    def run(self, output_names, inputs):\n"
+        "        return [[0.5]]\n",
+        encoding="utf-8",
+    )
+    return runtime_site
+
+
+def test_python_s_exercises_synthetic_commissioned_lazy_runtime_imports(
+    tmp_path: Path,
+) -> None:
+    snapshot = _project_snapshot_from_real_wheels(tmp_path)
+    runtime_site_path = _synthetic_commissioned_runtime_site(tmp_path)
+    runtime_site = dispatcher._open_validated_runtime_site_packages_path(runtime_site_path)
+    try:
+        environment = dispatcher._closed_exec_environment(
+            import_snapshot_fd=snapshot.fd,
+            runtime_site_packages_fd=runtime_site.fd,
+            import_snapshot_path=snapshot.path,
+            hardware_authority=True,
+        )
+        if not sys.platform.startswith("linux"):
+            environment["PYTHONPATH"] = f"{snapshot.path}{os.pathsep}{runtime_site.path}"
+        probe = """
+import asyncio
+import hashlib
+import importlib.metadata
+import sys
+from types import SimpleNamespace
+
+from tuntun_contracts.base import canonical_mapping_bytes
+from tuntun_contracts.poc.framing import PttInputMode
+from tuntun_edge.adapters.reachy import local_sdk
+from tuntun_edge.audio import model_adapters
+
+class Motion:
+    async def preflight(self):
+        return None
+    async def running_ids(self):
+        return ()
+    async def stop(self, movement_id):
+        del movement_id
+    async def stop_playback(self):
+        return None
+
+python_version = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+python_abi = {"cpython-311": "cp311", "cpython-312": "cp312"}[sys.implementation.cache_tag]
+sdk_version = "1.2.3"
+websockets_version = importlib.metadata.version("websockets")
+runtime_packages = (
+    {"name": "python", "version": python_version},
+    {"name": "reachy-mini", "version": sdk_version},
+    {"name": "websockets", "version": websockets_version},
+)
+expected_runtime = SimpleNamespace(
+    python_executable=sys.executable,
+    python_version=python_version,
+    python_abi=python_abi,
+    selected_wheel_tag="py3-none-any",
+    target_tag_set_sha256="1" * 64,
+    sdk_version=sdk_version,
+    sdk_artifact_sha256="2" * 64,
+    daemon_version="4.5.6",
+    daemon_artifact_sha256="3" * 64,
+    runtime_inventory_sha256=hashlib.sha256(
+        canonical_mapping_bytes({"runtime_packages": runtime_packages})
+    ).hexdigest(),
+)
+sdk_adapter = local_sdk.build_production_reachy_local_sdk_adapter(
+    expected_runtime=expected_runtime,
+    motion_factory=lambda _mini: Motion(),
+)
+asyncio.run(sdk_adapter.qualify_for_ptt(input_mode=PttInputMode.REACHY_LOCAL))
+
+numpy = model_adapters._load_pinned_numpy_module()
+if getattr(numpy, "__version__", None) != "2.4.0":
+    raise SystemExit("numpy version mismatch")
+model_adapters._new_pinned_onnx_session(b"model-bytes")
+"""
+        completed = subprocess.run(
+            [sys.executable, "-S", "-c", probe],
+            env=environment,
+            pass_fds=(snapshot.fd, runtime_site.fd),
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr
+    finally:
+        dispatcher._remove_import_snapshot(snapshot)
+        os.close(snapshot.fd)
+        os.close(runtime_site.fd)
+
+
+@pytest.mark.parametrize(
+    ("reachy_mini_version", "numpy_version", "onnxruntime_version", "expected_error"),
+    (
+        ("1.2.4", "2.4.0", "1.23.2", "ReachyLocalSdkError"),
+        ("1.2.3", "2.4.1", "1.23.2", "LocalInferenceBindingError"),
+        ("1.2.3", "2.4.0", "1.23.3", "LocalInferenceBindingError"),
+    ),
+)
+def test_python_s_rejects_wrong_synthetic_commissioned_native_runtime_versions(
+    tmp_path: Path,
+    reachy_mini_version: str,
+    numpy_version: str,
+    onnxruntime_version: str,
+    expected_error: str,
+) -> None:
+    snapshot = _project_snapshot_from_real_wheels(tmp_path)
+    runtime_site_path = _synthetic_commissioned_runtime_site(
+        tmp_path,
+        reachy_mini_version=reachy_mini_version,
+        numpy_version=numpy_version,
+        onnxruntime_version=onnxruntime_version,
+    )
+    runtime_site = dispatcher._open_validated_runtime_site_packages_path(runtime_site_path)
+    try:
+        environment = dispatcher._closed_exec_environment(
+            import_snapshot_fd=snapshot.fd,
+            runtime_site_packages_fd=runtime_site.fd,
+            import_snapshot_path=snapshot.path,
+            hardware_authority=True,
+        )
+        if not sys.platform.startswith("linux"):
+            environment["PYTHONPATH"] = f"{snapshot.path}{os.pathsep}{runtime_site.path}"
+        probe = """
+import asyncio
+import hashlib
+import importlib.metadata
+import sys
+from types import SimpleNamespace
+
+from tuntun_contracts.base import canonical_mapping_bytes
+from tuntun_contracts.poc.framing import PttInputMode
+from tuntun_edge.adapters.reachy import local_sdk
+from tuntun_edge.audio import model_adapters
+
+class Motion:
+    async def preflight(self):
+        return None
+    async def running_ids(self):
+        return ()
+    async def stop(self, movement_id):
+        del movement_id
+    async def stop_playback(self):
+        return None
+
+python_version = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+python_abi = {"cpython-311": "cp311", "cpython-312": "cp312"}[sys.implementation.cache_tag]
+sdk_version = "1.2.3"
+websockets_version = importlib.metadata.version("websockets")
+runtime_packages = (
+    {"name": "python", "version": python_version},
+    {"name": "reachy-mini", "version": sdk_version},
+    {"name": "websockets", "version": websockets_version},
+)
+expected_runtime = SimpleNamespace(
+    python_executable=sys.executable,
+    python_version=python_version,
+    python_abi=python_abi,
+    selected_wheel_tag="py3-none-any",
+    target_tag_set_sha256="1" * 64,
+    sdk_version=sdk_version,
+    sdk_artifact_sha256="2" * 64,
+    daemon_version="4.5.6",
+    daemon_artifact_sha256="3" * 64,
+    runtime_inventory_sha256=hashlib.sha256(
+        canonical_mapping_bytes({"runtime_packages": runtime_packages})
+    ).hexdigest(),
+)
+sdk_adapter = local_sdk.build_production_reachy_local_sdk_adapter(
+    expected_runtime=expected_runtime,
+    motion_factory=lambda _mini: Motion(),
+)
+asyncio.run(sdk_adapter.qualify_for_ptt(input_mode=PttInputMode.REACHY_LOCAL))
+
+model_adapters._load_pinned_numpy_module()
+model_adapters._new_pinned_onnx_session(b"model-bytes")
+"""
+        completed = subprocess.run(
+            [sys.executable, "-S", "-c", probe],
+            env=environment,
+            pass_fds=(snapshot.fd, runtime_site.fd),
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert completed.returncode != 0
+        assert expected_error in completed.stderr
     finally:
         dispatcher._remove_import_snapshot(snapshot)
         os.close(snapshot.fd)
