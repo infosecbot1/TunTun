@@ -139,8 +139,17 @@ STATUS_PAYLOAD_KEYS: Final = frozenset(
 STAGE_PAYLOAD_KEYS: Final = frozenset({"bundle_sha256", "artifacts"})
 ARTIFACT_RECORD_KEYS: Final = frozenset({"path", "size", "sha256", "executable"})
 MANIFEST_KEYS: Final = frozenset(
-    {"schema_version", "runtime_python_executable", "entrypoint", "artifacts"}
+    {
+        "schema_version",
+        "runtime_python_executable",
+        "entrypoint",
+        "runtime_inventory_sha256",
+        "runtime_packages",
+        "artifacts",
+    }
 )
+RUNTIME_PACKAGE_KEYS: Final = frozenset({"name", "version"})
+RUNTIME_PACKAGE_NAMES: Final = ("python", "reachy-mini", "websockets")
 BUNDLE_SHA_PAYLOAD_KEYS: Final = frozenset({"bundle_sha256"})
 RUN_PTT_PAYLOAD_KEYS: Final = frozenset({"turn_id", "input_mode"})
 
@@ -369,6 +378,7 @@ class _ExecutableHandoff:
     argv: tuple[str, ...]
     entrypoint_module: str
     runtime_python_executable: str
+    runtime_inventory_sha256: str
     hardware_authority: bool
     manifest_bytes: bytes
     generation_path: Path
@@ -698,11 +708,17 @@ def _handle_stage(
 ) -> _DispatchOutcome:
     plan = _parse_stage_payload(request.payload)
     deployment = _deployment(state)
+    expected_runtime_inventory_sha256 = _require_sha256(
+        _runtime(deployment)["runtime_inventory_sha256"]
+    )
     current_generation = _require_generation(deployment["state_generation"])
     staged_generation = _optional_sha256(deployment["staged_bundle_sha256"])
     active_generation = _optional_sha256(deployment["active_bundle_sha256"])
     if staged_generation == plan.bundle_sha256 or active_generation == plan.bundle_sha256:
-        _validate_bundle_directory(locked.root / GENERATIONS_DIRNAME / plan.bundle_sha256)
+        _validate_bundle_directory(
+            locked.root / GENERATIONS_DIRNAME / plan.bundle_sha256,
+            expected_runtime_inventory_sha256=expected_runtime_inventory_sha256,
+        )
         _consume_stage_artifacts(plan, artifact_stream)
         _reject_if_artifact_tail(artifact_stream, closed_artifact_stream=closed_artifact_stream)
         return _DispatchOutcome(_response(request, state, _stage_payload_from_state(state)))
@@ -715,6 +731,7 @@ def _handle_stage(
         operation_id=request.operation_id,
         artifact_stream=artifact_stream,
         closed_artifact_stream=closed_artifact_stream,
+        expected_runtime_inventory_sha256=expected_runtime_inventory_sha256,
     )
     published = _publish_state(
         locked.root_fd,
@@ -736,17 +753,26 @@ def _handle_stage(
 def _handle_activate(locked: _LockedRoot, request: _Request, state: JsonObject) -> _DispatchOutcome:
     bundle_sha256 = _parse_bundle_sha_payload(request.payload)
     deployment = _deployment(state)
+    expected_runtime_inventory_sha256 = _require_sha256(
+        _runtime(deployment)["runtime_inventory_sha256"]
+    )
     current_generation = _require_generation(deployment["state_generation"])
     active_generation = _optional_sha256(deployment["active_bundle_sha256"])
     if active_generation == bundle_sha256:
-        _validate_bundle_directory(locked.root / GENERATIONS_DIRNAME / bundle_sha256)
+        _validate_bundle_directory(
+            locked.root / GENERATIONS_DIRNAME / bundle_sha256,
+            expected_runtime_inventory_sha256=expected_runtime_inventory_sha256,
+        )
         return _DispatchOutcome(_response(request, state, _stage_payload_from_state(state)))
     if request.expected_state_generation != current_generation:
         _reject("cas")
     if _optional_sha256(deployment["staged_bundle_sha256"]) != bundle_sha256:
         _reject("activate-state")
 
-    _validate_bundle_directory(locked.root / GENERATIONS_DIRNAME / bundle_sha256)
+    _validate_bundle_directory(
+        locked.root / GENERATIONS_DIRNAME / bundle_sha256,
+        expected_runtime_inventory_sha256=expected_runtime_inventory_sha256,
+    )
     published = _publish_state(
         locked.root_fd,
         locked.root,
@@ -781,8 +807,12 @@ def _handle_run_ptt(root: Path, request: _Request, state: JsonObject) -> _Dispat
     active_generation = _optional_sha256(deployment["active_bundle_sha256"])
     if active_generation is None:
         _reject("ptt-generation")
+    deployment_runtime = _runtime(deployment)
     deployment_runtime_python = _require_command_posix_absolute_path(
-        _runtime(deployment)["python_executable"]
+        deployment_runtime["python_executable"]
+    )
+    expected_runtime_inventory_sha256 = _require_sha256(
+        deployment_runtime["runtime_inventory_sha256"]
     )
     generation = root / GENERATIONS_DIRNAME / active_generation
     generation_fd = -1
@@ -790,7 +820,10 @@ def _handle_run_ptt(root: Path, request: _Request, state: JsonObject) -> _Dispat
     try:
         generation_fd = _open_owner_directory_path(generation)
         generation_identity = _FileIdentity.from_stat(os.fstat(generation_fd))
-        manifest = _validate_bundle_directory(generation)
+        manifest = _validate_bundle_directory(
+            generation,
+            expected_runtime_inventory_sha256=expected_runtime_inventory_sha256,
+        )
         if _manifest_runtime_python_executable(manifest) != deployment_runtime_python:
             _reject("ptt-runtime")
         _revalidate_owner_directory_path(generation, generation_fd, generation_identity)
@@ -834,6 +867,7 @@ def _handle_run_ptt(root: Path, request: _Request, state: JsonObject) -> _Dispat
                 argv=argv,
                 entrypoint_module=entrypoint[2],
                 runtime_python_executable=deployment_runtime_python,
+                runtime_inventory_sha256=expected_runtime_inventory_sha256,
                 hardware_authority=True,
                 manifest_bytes=_canonical_bytes(manifest),
                 generation_path=generation,
@@ -1075,6 +1109,7 @@ def _materialize_generation(
     operation_id: str,
     artifact_stream: BinaryIO,
     closed_artifact_stream: bool,
+    expected_runtime_inventory_sha256: str,
 ) -> None:
     root = locked.root
     generations = root / GENERATIONS_DIRNAME
@@ -1084,7 +1119,10 @@ def _materialize_generation(
     temp = staging_parent / f"{operation_id}.{plan.bundle_sha256}"
     final = generations / plan.bundle_sha256
     if _exists_no_follow(final):
-        _validate_bundle_directory(final)
+        _validate_bundle_directory(
+            final,
+            expected_runtime_inventory_sha256=expected_runtime_inventory_sha256,
+        )
         _consume_stage_artifacts(plan, artifact_stream)
         _reject_if_artifact_tail(artifact_stream, closed_artifact_stream=closed_artifact_stream)
         _cleanup_empty_directory(staging_parent)
@@ -1096,10 +1134,17 @@ def _materialize_generation(
         for artifact in plan.artifacts:
             _write_artifact_from_stream(temp, artifact, artifact_stream)
         _reject_if_artifact_tail(artifact_stream, closed_artifact_stream=closed_artifact_stream)
-        _validate_bundle_directory(temp, expected_bundle=plan.bundle_sha256)
+        _validate_bundle_directory(
+            temp,
+            expected_bundle=plan.bundle_sha256,
+            expected_runtime_inventory_sha256=expected_runtime_inventory_sha256,
+        )
         _fsync_directory(temp)
         _promote_generation(locked.root_fd, temp.name, final.name)
-        _validate_bundle_directory(final)
+        _validate_bundle_directory(
+            final,
+            expected_runtime_inventory_sha256=expected_runtime_inventory_sha256,
+        )
     except BaseException:
         with contextlib.suppress(DispatcherRejected, OSError):
             if _exists_no_follow(temp):
@@ -1267,7 +1312,12 @@ def _reject_if_artifact_tail(
     _require_stream_eof(artifact_stream)
 
 
-def _validate_bundle_directory(path: Path, *, expected_bundle: str | None = None) -> JsonObject:
+def _validate_bundle_directory(
+    path: Path,
+    *,
+    expected_bundle: str | None = None,
+    expected_runtime_inventory_sha256: str | None = None,
+) -> JsonObject:
     _require_owner_directory_path(path)
     manifest_raw = _read_generation_member(
         path,
@@ -1279,6 +1329,12 @@ def _validate_bundle_directory(path: Path, *, expected_bundle: str | None = None
     _require_exact_keys(manifest, MANIFEST_KEYS)
     if _require_str(manifest["schema_version"]) != BUNDLE_MANIFEST_SCHEMA_VERSION:
         _reject("manifest-schema")
+    runtime_inventory_sha256 = _manifest_runtime_inventory_sha256(manifest)
+    if expected_runtime_inventory_sha256 is not None and not hmac.compare_digest(
+        runtime_inventory_sha256,
+        _require_sha256(expected_runtime_inventory_sha256),
+    ):
+        _reject("manifest-runtime")
     runtime_python_executable = _manifest_runtime_python_executable(manifest)
     records = _require_artifact_records(manifest["artifacts"])
     entrypoint = _entrypoint_from_manifest(manifest)
@@ -1322,6 +1378,50 @@ def _validate_bundle_directory(path: Path, *, expected_bundle: str | None = None
     if not hmac.compare_digest(actual_bundle, bundle_sha256):
         _reject("bundle-digest")
     return manifest
+
+
+def _manifest_runtime_inventory_sha256(manifest: JsonObject) -> str:
+    runtime_inventory_sha256 = _require_sha256(manifest["runtime_inventory_sha256"])
+    runtime_packages = _require_runtime_packages(manifest["runtime_packages"])
+    computed = hashlib.sha256(
+        _canonical_bytes({"runtime_packages": cast(JsonValue, runtime_packages)})
+    ).hexdigest()
+    if not hmac.compare_digest(computed, runtime_inventory_sha256):
+        _reject("manifest-runtime")
+    return runtime_inventory_sha256
+
+
+def _require_runtime_packages(value: JsonValue) -> list[JsonObject]:
+    raw_packages = _require_list(value)
+    if len(raw_packages) != len(RUNTIME_PACKAGE_NAMES):
+        _reject("manifest-runtime")
+    packages: list[JsonObject] = []
+    seen_names: set[str] = set()
+    for raw_package in raw_packages:
+        package = _require_object(raw_package)
+        _require_exact_keys(package, RUNTIME_PACKAGE_KEYS)
+        name = _require_str(package["name"])
+        version = _require_str(package["version"])
+        if (
+            name not in RUNTIME_PACKAGE_NAMES
+            or name in seen_names
+            or not _safe_runtime_version(version)
+        ):
+            _reject("manifest-runtime")
+        seen_names.add(name)
+        packages.append({"name": name, "version": version})
+    if tuple(package["name"] for package in packages) != RUNTIME_PACKAGE_NAMES:
+        _reject("manifest-runtime")
+    return packages
+
+
+def _safe_runtime_version(value: str) -> bool:
+    return (
+        1 <= len(value) <= 64
+        and value[0].isalnum()
+        and "xn--" not in value.casefold()
+        and all(character.isalnum() or character in "._+!-" for character in value)
+    )
 
 
 def _require_artifact_records(value: JsonValue) -> list[JsonObject]:
@@ -2971,7 +3071,10 @@ def _prepare_exec_handoff(handoff: _ExecutableHandoff) -> _PreparedExecutableHan
         changed_directory = True
         if _FileIdentity.from_stat(os.fstat(handoff.generation_fd)) != handoff.generation_identity:
             _reject("entrypoint-race")
-        final_manifest = _validate_bundle_directory(handoff.generation_path)
+        final_manifest = _validate_bundle_directory(
+            handoff.generation_path,
+            expected_runtime_inventory_sha256=handoff.runtime_inventory_sha256,
+        )
         if not hmac.compare_digest(_canonical_bytes(final_manifest), handoff.manifest_bytes):
             _reject("entrypoint-manifest")
         if _manifest_runtime_python_executable(final_manifest) != runtime_python_executable:

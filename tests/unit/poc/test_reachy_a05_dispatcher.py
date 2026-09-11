@@ -22,7 +22,7 @@ from typing import Any
 from uuid import UUID
 
 import pytest
-from tuntun_contracts.base import canonical_bytes
+from tuntun_contracts.base import canonical_bytes, canonical_mapping_bytes
 from tuntun_contracts.poc.framing import PttInputMode
 from tuntun_core.adapters.reachy.commissioning import (  # type: ignore[import-untyped]
     ReachyA05DeploymentBinding,
@@ -39,6 +39,14 @@ COMMISSIONING_ID = UUID("60000000-0000-4000-8000-000000000001")
 OPERATION_ID = UUID("61000000-0000-4000-8000-000000000001")
 TURN_ID = UUID("62000000-0000-4000-8000-000000000001")
 EXPECTED_RUNTIME_PYTHON = "/venvs/apps_venv/bin/python3"
+RUNTIME_PACKAGES = (
+    {"name": "python", "version": "3.12.8"},
+    {"name": "reachy-mini", "version": "1.2.3"},
+    {"name": "websockets", "version": "15.0.1"},
+)
+RUNTIME_INVENTORY_SHA256 = hashlib.sha256(
+    canonical_mapping_bytes({"runtime_packages": RUNTIME_PACKAGES})
+).hexdigest()
 
 
 def _digest(raw: bytes | str) -> str:
@@ -106,7 +114,7 @@ def _runtime() -> ReachyA05RuntimeBinding:
             "sdk_artifact_sha256": "2" * 64,
             "daemon_version": "4.5.6",
             "daemon_artifact_sha256": "3" * 64,
-            "runtime_inventory_sha256": "4" * 64,
+            "runtime_inventory_sha256": RUNTIME_INVENTORY_SHA256,
         }
     )
 
@@ -298,6 +306,9 @@ def _bundle_payload(
     *,
     entrypoint: tuple[str, ...] = ("bin/python", "-m", "tuntun_edge.cli.ptt"),
     runtime_python_executable: str = EXPECTED_RUNTIME_PYTHON,
+    include_runtime_inventory: bool = True,
+    runtime_inventory_sha256: str = RUNTIME_INVENTORY_SHA256,
+    runtime_packages: tuple[dict[str, str], ...] = RUNTIME_PACKAGES,
     extra_artifacts: list[tuple[dict[str, object], bytes]] | None = None,
 ) -> tuple[dict[str, object], str, bytes]:
     launcher = _launcher_bytes(runtime_python_executable)
@@ -316,6 +327,9 @@ def _bundle_payload(
         "entrypoint": list(entrypoint),
         "artifacts": runtime_records,
     }
+    if include_runtime_inventory:
+        manifest["runtime_inventory_sha256"] = runtime_inventory_sha256
+        manifest["runtime_packages"] = [dict(package) for package in runtime_packages]
     manifest_raw = _canonical(manifest)
     manifest_artifact = _artifact("manifest.json", manifest_raw)
     artifacts = [manifest_artifact, *runtime_artifacts]
@@ -331,6 +345,34 @@ def _bundle_payload(
         bundle_sha256,
         b"".join(raw for _record, raw in artifacts),
     )
+
+
+def _materialize_bundle_payload(
+    root: Path,
+    stage_payload: Mapping[str, object],
+    artifact_bytes: bytes,
+) -> None:
+    bundle_sha256 = stage_payload["bundle_sha256"]
+    artifacts = stage_payload["artifacts"]
+    assert isinstance(bundle_sha256, str)
+    assert isinstance(artifacts, list)
+    generation = root / "generations" / bundle_sha256
+    generation.mkdir(parents=True, mode=0o700)
+    artifact_offset = 0
+    for record in artifacts:
+        assert isinstance(record, dict)
+        path = record["path"]
+        size = record["size"]
+        executable = record["executable"]
+        assert isinstance(path, str)
+        assert isinstance(size, int)
+        assert isinstance(executable, bool)
+        raw = artifact_bytes[artifact_offset : artifact_offset + size]
+        artifact_offset += size
+        target = generation / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        _owner_write(target, raw, mode=0o700 if executable else 0o600)
+    assert artifact_offset == len(artifact_bytes)
 
 
 def _send(
@@ -410,7 +452,8 @@ def test_builder_stage_payload_is_directly_dispatchable_by_real_dispatcher(
         source_commit="a" * 40,
         capability_report_sha256="6" * 64,
         commissioning_state_sha256="7" * 64,
-        runtime_inventory_sha256="4" * 64,
+        runtime_inventory_sha256=RUNTIME_INVENTORY_SHA256,
+        runtime_packages=RUNTIME_PACKAGES,
         dispatcher_sha256=dispatcher.current_dispatcher_sha256(),
     )
 
@@ -504,7 +547,7 @@ def test_status_ignores_stale_generation_but_authenticates_and_returns_commitmen
             "capability_report_sha256": "6" * 64,
             "dispatcher_protocol_version": "tuntun.reachy-a05-dispatcher.v1",
             "dispatcher_sha256": dispatcher.current_dispatcher_sha256(),
-            "runtime_inventory_sha256": "4" * 64,
+            "runtime_inventory_sha256": RUNTIME_INVENTORY_SHA256,
             "staged_bundle_sha256": None,
         },
     }
@@ -630,6 +673,96 @@ def test_stage_activate_and_remove_are_content_addressed_atomic_and_cas_idempote
     )
     assert reremoved["state_generation"] == 4
     assert _read_state(root)["deployment"]["state_generation"] == 4
+
+
+def test_stage_rejects_bundle_manifest_without_runtime_inventory_binding(tmp_path: Path) -> None:
+    root = _fresh_root(tmp_path)
+    payload, bundle_sha256, artifact_bytes = _bundle_payload(include_runtime_inventory=False)
+
+    with pytest.raises(dispatcher.DispatcherRejected):
+        _send(
+            root,
+            _request("stage", expected_generation=1, payload=payload),
+            artifact_bytes=artifact_bytes,
+        )
+
+    assert not (root / "generations" / bundle_sha256).exists()
+
+
+def test_stage_rejects_bundle_manifest_runtime_inventory_mismatch(tmp_path: Path) -> None:
+    root = _fresh_root(tmp_path)
+    payload, bundle_sha256, artifact_bytes = _bundle_payload(runtime_inventory_sha256="0" * 64)
+
+    with pytest.raises(dispatcher.DispatcherRejected):
+        _send(
+            root,
+            _request("stage", expected_generation=1, payload=payload),
+            artifact_bytes=artifact_bytes,
+        )
+
+    assert not (root / "generations" / bundle_sha256).exists()
+
+
+def test_activate_rejects_staged_bundle_bound_to_different_runtime_inventory(
+    tmp_path: Path,
+) -> None:
+    root = _fresh_root(tmp_path)
+    stage_payload, bundle_sha256, artifact_bytes = _bundle_payload()
+    _materialize_bundle_payload(root, stage_payload, artifact_bytes)
+    state = json.loads(
+        canonical_bytes(
+            _remote_state(
+                root,
+                state_generation=2,
+                status=ReachyA05StateStatus.STAGED,
+                staged_bundle_sha256=bundle_sha256,
+            )
+        )
+    )
+    state["deployment"]["runtime"]["runtime_inventory_sha256"] = "0" * 64
+    _owner_write(root / "remote-state.json", _canonical(state))
+
+    with pytest.raises(dispatcher.DispatcherRejected):
+        _send(
+            root,
+            _request("activate", expected_generation=2, payload={"bundle_sha256": bundle_sha256}),
+        )
+
+    assert _read_state(root)["deployment"]["status"] == "staged"
+
+
+def test_run_ptt_rejects_active_bundle_bound_to_different_runtime_inventory(
+    tmp_path: Path,
+) -> None:
+    root = _fresh_root(tmp_path)
+    stage_payload, bundle_sha256, artifact_bytes = _bundle_payload()
+    _materialize_bundle_payload(root, stage_payload, artifact_bytes)
+    state = json.loads(
+        canonical_bytes(
+            _remote_state(
+                root,
+                state_generation=3,
+                status=ReachyA05StateStatus.ACTIVE,
+                active_bundle_sha256=bundle_sha256,
+            )
+        )
+    )
+    state["deployment"]["runtime"]["runtime_inventory_sha256"] = "0" * 64
+    _owner_write(root / "remote-state.json", _canonical(state))
+    handoffs: list[tuple[str, ...]] = []
+
+    with pytest.raises(dispatcher.DispatcherRejected):
+        _send(
+            root,
+            _request(
+                "run_ptt",
+                expected_generation=3,
+                payload={"turn_id": str(TURN_ID), "input_mode": "reachy_local"},
+            ),
+            exec_handoff=lambda argv, _fd: handoffs.append(argv),
+        )
+
+    assert handoffs == []
 
 
 def test_stage_rejects_hostile_paths_symlink_staging_package_index_and_huge_sizes(
@@ -2174,8 +2307,17 @@ def test_run_ptt_rejects_executable_replaced_after_bundle_validation(
     executable = generation / "bin" / "python"
     original_validate = dispatcher._validate_bundle_directory
 
-    def replace_after_validation(path: Path, *, expected_bundle: str | None = None) -> object:
-        manifest = original_validate(path, expected_bundle=expected_bundle)
+    def replace_after_validation(
+        path: Path,
+        *,
+        expected_bundle: str | None = None,
+        expected_runtime_inventory_sha256: str | None = None,
+    ) -> object:
+        manifest = original_validate(
+            path,
+            expected_bundle=expected_bundle,
+            expected_runtime_inventory_sha256=expected_runtime_inventory_sha256,
+        )
         if path == generation:
             executable.unlink()
             _owner_write(executable, b"#!/bin/sh\nexec false\n", mode=0o700)
@@ -2210,6 +2352,7 @@ def test_exec_handoff_rejects_path_replacement_after_descriptor_validation(
         argv=argv,
         entrypoint_module="tuntun_edge.cli.ptt",
         runtime_python_executable=EXPECTED_RUNTIME_PYTHON,
+        runtime_inventory_sha256=RUNTIME_INVENTORY_SHA256,
         hardware_authority=True,
         manifest_bytes=b"{}",
         generation_path=tmp_path,
@@ -2428,6 +2571,60 @@ def test_exec_handoff_rejects_runtime_interpreter_replaced_after_dispatch_valida
         dispatcher._exec_handoff(outcome.handoff)
 
 
+def test_exec_handoff_rejects_runtime_inventory_mismatch_before_import_snapshot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = _fresh_root(tmp_path)
+    mismatched_runtime_packages = (
+        {"name": "python", "version": "3.12.8"},
+        {"name": "reachy-mini", "version": "1.2.3"},
+        {"name": "websockets", "version": "15.0.2"},
+    )
+    mismatched_runtime_sha256 = hashlib.sha256(
+        canonical_mapping_bytes({"runtime_packages": mismatched_runtime_packages})
+    ).hexdigest()
+    stage_payload, bundle_sha256, artifact_bytes = _bundle_payload(
+        runtime_inventory_sha256=mismatched_runtime_sha256,
+        runtime_packages=mismatched_runtime_packages,
+    )
+    _materialize_bundle_payload(root, stage_payload, artifact_bytes)
+    generation = root / "generations" / bundle_sha256
+    executable = generation / "bin" / "python"
+    generation_fd = os.open(generation, os.O_RDONLY)
+    executable_fd = os.open(executable, os.O_RDONLY)
+    executable_raw = executable.read_bytes()
+    handoff = dispatcher._ExecutableHandoff(
+        argv=(str(executable), "-m", "tuntun_edge.cli.ptt"),
+        entrypoint_module="tuntun_edge.cli.ptt",
+        runtime_python_executable=EXPECTED_RUNTIME_PYTHON,
+        runtime_inventory_sha256=RUNTIME_INVENTORY_SHA256,
+        hardware_authority=True,
+        manifest_bytes=(generation / "manifest.json").read_bytes(),
+        generation_path=generation,
+        generation_fd=generation_fd,
+        generation_identity=dispatcher._FileIdentity.from_stat(os.fstat(generation_fd)),
+        executable_fd=executable_fd,
+        executable_identity=dispatcher._FileIdentity.from_stat(os.fstat(executable_fd)),
+        executable_sha256=_digest(executable_raw),
+    )
+    monkeypatch.setattr(dispatcher, "_execve_supports_fd", lambda: True)
+    _patch_valid_runtime_interpreter_handoff(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        dispatcher,
+        "_seal_import_snapshot",
+        lambda _entries: pytest.fail("mismatched runtime reached import sealing"),
+    )
+    monkeypatch.setattr(
+        os,
+        "execve",
+        lambda *_args: pytest.fail("mismatched runtime reached exec"),
+    )
+
+    with pytest.raises(dispatcher.DispatcherRejected):
+        dispatcher._exec_handoff(handoff)
+
+
 @pytest.mark.parametrize("hardware_authority", (False, None, 1, "1"))
 def test_closed_exec_environment_requires_exact_accepted_hardware_authority(
     hardware_authority: object,
@@ -2463,9 +2660,14 @@ def test_exec_handoff_rejects_module_replaced_after_dispatch_validation(
         path: Path,
         *,
         expected_bundle: str | None = None,
+        expected_runtime_inventory_sha256: str | None = None,
     ) -> dispatcher.JsonObject:
         nonlocal replaced
-        manifest = original_validate(path, expected_bundle=expected_bundle)
+        manifest = original_validate(
+            path,
+            expected_bundle=expected_bundle,
+            expected_runtime_inventory_sha256=expected_runtime_inventory_sha256,
+        )
         if path == generation and not replaced:
             module.unlink()
             _owner_write(module, b"raise RuntimeError('replacement')\n")
@@ -2531,9 +2733,14 @@ def test_exec_handoff_rejects_module_replaced_after_final_validation(
         path: Path,
         *,
         expected_bundle: str | None = None,
+        expected_runtime_inventory_sha256: str | None = None,
     ) -> dispatcher.JsonObject:
         nonlocal validation_count
-        manifest = original_validate(path, expected_bundle=expected_bundle)
+        manifest = original_validate(
+            path,
+            expected_bundle=expected_bundle,
+            expected_runtime_inventory_sha256=expected_runtime_inventory_sha256,
+        )
         if path == generation:
             validation_count += 1
             if validation_count == 2:

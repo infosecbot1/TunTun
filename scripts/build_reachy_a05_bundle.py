@@ -7,7 +7,7 @@ import argparse
 import hashlib
 import json
 import zipfile
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
@@ -19,6 +19,7 @@ from tuntun_core.adapters.reachy.deploy_a05 import ReachyA05BundleDescriptor
 SCHEMA_VERSION: Final = "tuntun.reachy-a05-bundle-manifest.v1"
 DESCRIPTOR_SCHEMA_VERSION: Final = "tuntun.reachy-a05-bundle.v1"
 PROJECT_DISTRIBUTIONS: Final = ("tuntun_contracts", "tuntun_edge")
+RUNTIME_PACKAGE_NAMES: Final = ("python", "reachy-mini", "websockets")
 NATIVE_SUFFIXES: Final = (".so", ".dylib", ".pyd", ".dll")
 FIXED_ZIP_DATE: Final = (1980, 1, 1, 0, 0, 0)
 ENTRYPOINT: Final = ("bin/python", "-m", "tuntun_edge.cli.ptt")
@@ -88,6 +89,16 @@ class _WheelArtifact:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class _RuntimePackage:
+    name: str
+    version: str
+
+    @property
+    def record(self) -> dict[str, object]:
+        return {"name": self.name, "version": self.version}
+
+
 def build_reachy_a05_bundle(
     *,
     wheel_paths: Sequence[Path],
@@ -96,11 +107,19 @@ def build_reachy_a05_bundle(
     capability_report_sha256: str,
     commissioning_state_sha256: str,
     runtime_inventory_sha256: str,
+    runtime_packages: Sequence[Mapping[str, object]],
     dispatcher_sha256: str,
 ) -> ReachyA05BundleArchive:
     runtime_python = _require_runtime_python_executable(runtime_python_executable)
     wheels = _load_project_wheels(wheel_paths)
     wheel_records = [wheel.record for wheel in wheels]
+    runtime_package_records = [
+        runtime_package.record
+        for runtime_package in _load_runtime_packages(
+            runtime_packages,
+            runtime_inventory_sha256=runtime_inventory_sha256,
+        )
+    ]
     launcher_bytes = LAUNCHER_TEMPLATE.format(runtime_python_executable=runtime_python).encode(
         "utf-8"
     )
@@ -109,6 +128,8 @@ def build_reachy_a05_bundle(
         "schema_version": SCHEMA_VERSION,
         "runtime_python_executable": runtime_python,
         "entrypoint": list(ENTRYPOINT),
+        "runtime_inventory_sha256": runtime_inventory_sha256,
+        "runtime_packages": runtime_package_records,
         "artifacts": [launcher_record, *wheel_records],
     }
     try:
@@ -168,6 +189,48 @@ def _load_project_wheels(wheel_paths: Sequence[Path]) -> tuple[_WheelArtifact, .
     if set(by_distribution) != set(PROJECT_DISTRIBUTIONS):
         raise ReachyA05BundleBuildError
     return tuple(by_distribution[distribution] for distribution in PROJECT_DISTRIBUTIONS)
+
+
+def _load_runtime_packages(
+    runtime_packages: Sequence[Mapping[str, object]],
+    *,
+    runtime_inventory_sha256: str,
+) -> tuple[_RuntimePackage, ...]:
+    if type(runtime_packages) not in {list, tuple}:
+        raise ReachyA05BundleBuildError
+    packages = tuple(_load_runtime_package(value) for value in runtime_packages)
+    if tuple(package.name for package in packages) != RUNTIME_PACKAGE_NAMES:
+        raise ReachyA05BundleBuildError
+    try:
+        inventory_bytes = canonical_mapping_bytes(
+            {"runtime_packages": tuple(package.record for package in packages)}
+        )
+    except Exception:
+        raise ReachyA05BundleBuildError from None
+    if hashlib.sha256(inventory_bytes).hexdigest() != runtime_inventory_sha256:
+        raise ReachyA05BundleBuildError
+    return packages
+
+
+def _load_runtime_package(value: Mapping[str, object]) -> _RuntimePackage:
+    if type(value) is not dict or set(value) != {"name", "version"}:
+        raise ReachyA05BundleBuildError
+    name = value["name"]
+    version = value["version"]
+    if type(name) is not str or type(version) is not str:
+        raise ReachyA05BundleBuildError
+    if name not in RUNTIME_PACKAGE_NAMES or not _safe_runtime_version(version):
+        raise ReachyA05BundleBuildError
+    return _RuntimePackage(name=name, version=version)
+
+
+def _safe_runtime_version(value: str) -> bool:
+    return (
+        1 <= len(value) <= 64
+        and value[0].isalnum()
+        and "xn--" not in value.casefold()
+        and all(character.isalnum() or character in "._+!-" for character in value)
+    )
 
 
 def _load_wheel(path: Path) -> _WheelArtifact:
@@ -277,6 +340,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--capability-report-sha256", required=True)
     parser.add_argument("--commissioning-state-sha256", required=True)
     parser.add_argument("--runtime-inventory-sha256", required=True)
+    parser.add_argument("--runtime-package-manifest", required=True)
     parser.add_argument("--dispatcher-sha256", required=True)
     args = parser.parse_args(argv)
     try:
@@ -287,6 +351,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             capability_report_sha256=args.capability_report_sha256,
             commissioning_state_sha256=args.commissioning_state_sha256,
             runtime_inventory_sha256=args.runtime_inventory_sha256,
+            runtime_packages=_runtime_packages_from_manifest(
+                Path(args.runtime_package_manifest),
+            ),
             dispatcher_sha256=args.dispatcher_sha256,
         )
     except ReachyA05BundleBuildError:
@@ -303,6 +370,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         + b"\n"
     )
     return 0
+
+
+def _runtime_packages_from_manifest(path: Path) -> tuple[dict[str, object], ...]:
+    try:
+        raw = path.read_bytes()
+        if not 1 <= len(raw) <= 16 * 1024:
+            raise ReachyA05BundleBuildError
+        decoded = json.loads(raw)
+        if type(decoded) is not dict or set(decoded) != {"runtime_packages"}:
+            raise ReachyA05BundleBuildError
+        runtime_packages = decoded["runtime_packages"]
+        if type(runtime_packages) is not list:
+            raise ReachyA05BundleBuildError
+        packages: list[dict[str, object]] = []
+        for item in runtime_packages:
+            if type(item) is not dict:
+                raise ReachyA05BundleBuildError
+            packages.append(dict(item))
+        return tuple(packages)
+    except ReachyA05BundleBuildError:
+        raise
+    except Exception:
+        raise ReachyA05BundleBuildError from None
 
 
 if __name__ == "__main__":

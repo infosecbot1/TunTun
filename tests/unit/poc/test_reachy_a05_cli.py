@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 import tuntun_core.cli.commands.reachy as reachy_commands
-from tuntun_contracts.base import JCS_MAX_SAFE_INTEGER
+from tuntun_contracts.base import JCS_MAX_SAFE_INTEGER, canonical_mapping_bytes
 from tuntun_core.adapters.reachy.commissioning import ReachyA05StateStatus
 from tuntun_core.adapters.reachy.deploy_a05 import (
     ReachyA05BundleDescriptor,
@@ -19,6 +19,15 @@ from tuntun_core.cli.main import app
 from typer.testing import CliRunner
 
 from scripts.build_reachy_a05_bundle import build_reachy_a05_bundle
+
+RUNTIME_PACKAGES = (
+    {"name": "python", "version": "3.12.8"},
+    {"name": "reachy-mini", "version": "1.2.3"},
+    {"name": "websockets", "version": "15.0.1"},
+)
+RUNTIME_INVENTORY_SHA256 = hashlib.sha256(
+    canonical_mapping_bytes({"runtime_packages": RUNTIME_PACKAGES})
+).hexdigest()
 
 
 def _wheel_bytes(distribution: str) -> bytes:
@@ -48,7 +57,8 @@ def _write_bundle(tmp_path: Path) -> tuple[Path, str]:
         source_commit="a" * 40,
         capability_report_sha256="c" * 64,
         commissioning_state_sha256="d" * 64,
-        runtime_inventory_sha256="e" * 64,
+        runtime_inventory_sha256=RUNTIME_INVENTORY_SHA256,
+        runtime_packages=RUNTIME_PACKAGES,
         dispatcher_sha256="f" * 64,
     )
     bundle = tmp_path / "reachy-a05-bundle.zip"

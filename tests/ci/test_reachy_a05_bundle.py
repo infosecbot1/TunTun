@@ -3,10 +3,13 @@ from __future__ import annotations
 import hashlib
 import json
 import zipfile
+from collections.abc import Mapping, Sequence
 from io import BytesIO
 from pathlib import Path
+from typing import cast
 
 import pytest
+from tuntun_contracts.base import canonical_mapping_bytes
 
 from scripts.build_reachy_a05_bundle import (
     LAUNCHER_BYTES,
@@ -17,9 +20,16 @@ from scripts.build_reachy_a05_bundle import (
 SOURCE_COMMIT = "a" * 40
 CAPABILITY_SHA256 = "b" * 64
 COMMISSIONING_SHA256 = "c" * 64
-RUNTIME_SHA256 = "d" * 64
 DISPATCHER_SHA256 = "e" * 64
 RUNTIME_PYTHON_EXECUTABLE = "/venvs/apps_venv/bin/python3"
+RUNTIME_PACKAGES = (
+    {"name": "python", "version": "3.12.8"},
+    {"name": "reachy-mini", "version": "1.2.3"},
+    {"name": "websockets", "version": "15.0.1"},
+)
+RUNTIME_SHA256 = hashlib.sha256(
+    canonical_mapping_bytes({"runtime_packages": RUNTIME_PACKAGES})
+).hexdigest()
 
 
 def _wheel_bytes(
@@ -67,6 +77,7 @@ def test_build_bundle_is_deterministic_and_contains_only_two_project_wheels(
         capability_report_sha256=CAPABILITY_SHA256,
         commissioning_state_sha256=COMMISSIONING_SHA256,
         runtime_inventory_sha256=RUNTIME_SHA256,
+        runtime_packages=RUNTIME_PACKAGES,
         dispatcher_sha256=DISPATCHER_SHA256,
     )
     second = build_reachy_a05_bundle(
@@ -76,6 +87,7 @@ def test_build_bundle_is_deterministic_and_contains_only_two_project_wheels(
         capability_report_sha256=CAPABILITY_SHA256,
         commissioning_state_sha256=COMMISSIONING_SHA256,
         runtime_inventory_sha256=RUNTIME_SHA256,
+        runtime_packages=RUNTIME_PACKAGES,
         dispatcher_sha256=DISPATCHER_SHA256,
     )
 
@@ -95,27 +107,83 @@ def test_build_bundle_is_deterministic_and_contains_only_two_project_wheels(
             "wheels/tuntun_contracts-0.1.0.dev0-py3-none-any.whl",
             "wheels/tuntun_edge-0.1.0.dev0-py3-none-any.whl",
         ]
-        manifest = json.loads(archive.read("manifest.json"))
+        manifest = cast(dict[str, object], json.loads(archive.read("manifest.json")))
         launcher = archive.read("bin/python")
 
-    assert manifest["artifacts"] == first.stage_payload["artifacts"][1:]
+    stage_artifacts = cast(list[dict[str, object]], first.stage_payload["artifacts"])
+    assert manifest["artifacts"] == stage_artifacts[1:]
     assert manifest == {
         "artifacts": manifest["artifacts"],
         "entrypoint": ["bin/python", "-m", "tuntun_edge.cli.ptt"],
         "runtime_python_executable": RUNTIME_PYTHON_EXECUTABLE,
+        "runtime_inventory_sha256": RUNTIME_SHA256,
+        "runtime_packages": [dict(package) for package in RUNTIME_PACKAGES],
         "schema_version": "tuntun.reachy-a05-bundle-manifest.v1",
     }
     assert launcher == LAUNCHER_BYTES
     assert launcher.startswith(f"#!{RUNTIME_PYTHON_EXECUTABLE}\n".encode())
     assert b"/usr/bin/env" not in launcher
     assert b"env python" not in launcher
-    assert [artifact["path"] for artifact in first.stage_payload["artifacts"]] == [
+    assert [artifact["path"] for artifact in stage_artifacts] == [
         "manifest.json",
         "bin/python",
         "wheels/tuntun_contracts-0.1.0.dev0-py3-none-any.whl",
         "wheels/tuntun_edge-0.1.0.dev0-py3-none-any.whl",
     ]
     assert first.artifact_bytes.startswith(archive_canonical_manifest_bytes(manifest))
+
+
+def test_bundle_rejects_runtime_packages_not_bound_to_runtime_inventory(
+    tmp_path: Path,
+) -> None:
+    contracts, edge = _write_project_wheels(tmp_path)
+
+    with pytest.raises(ReachyA05BundleBuildError, match="^reachy-a05-bundle-rejected$"):
+        build_reachy_a05_bundle(
+            wheel_paths=(contracts, edge),
+            runtime_python_executable=RUNTIME_PYTHON_EXECUTABLE,
+            source_commit=SOURCE_COMMIT,
+            capability_report_sha256=CAPABILITY_SHA256,
+            commissioning_state_sha256=COMMISSIONING_SHA256,
+            runtime_inventory_sha256="0" * 64,
+            runtime_packages=RUNTIME_PACKAGES,
+            dispatcher_sha256=DISPATCHER_SHA256,
+        )
+
+
+@pytest.mark.parametrize(
+    "runtime_packages",
+    (
+        (),
+        (
+            {"name": "reachy-mini", "version": "1.2.3"},
+            {"name": "python", "version": "3.12.8"},
+            {"name": "websockets", "version": "15.0.1"},
+        ),
+        (
+            {"name": "python", "version": "3.12.8"},
+            {"name": "reachy-mini", "version": "1.2.3"},
+            {"name": "websockets", "version": "15.0.1", "hash": "x"},
+        ),
+    ),
+)
+def test_bundle_rejects_non_canonical_runtime_package_manifest(
+    tmp_path: Path,
+    runtime_packages: Sequence[Mapping[str, object]],
+) -> None:
+    contracts, edge = _write_project_wheels(tmp_path)
+
+    with pytest.raises(ReachyA05BundleBuildError, match="^reachy-a05-bundle-rejected$"):
+        build_reachy_a05_bundle(
+            wheel_paths=(contracts, edge),
+            runtime_python_executable=RUNTIME_PYTHON_EXECUTABLE,
+            source_commit=SOURCE_COMMIT,
+            capability_report_sha256=CAPABILITY_SHA256,
+            commissioning_state_sha256=COMMISSIONING_SHA256,
+            runtime_inventory_sha256=RUNTIME_SHA256,
+            runtime_packages=runtime_packages,
+            dispatcher_sha256=DISPATCHER_SHA256,
+        )
 
 
 def archive_canonical_manifest_bytes(manifest: dict[str, object]) -> bytes:
@@ -154,6 +222,7 @@ def test_bundle_rejects_native_or_support_wheel_members_before_archive(
             capability_report_sha256=CAPABILITY_SHA256,
             commissioning_state_sha256=COMMISSIONING_SHA256,
             runtime_inventory_sha256=RUNTIME_SHA256,
+            runtime_packages=RUNTIME_PACKAGES,
             dispatcher_sha256=DISPATCHER_SHA256,
         )
 
@@ -173,5 +242,6 @@ def test_bundle_requires_exact_contracts_and_edge_py3_none_any_wheels(
             capability_report_sha256=CAPABILITY_SHA256,
             commissioning_state_sha256=COMMISSIONING_SHA256,
             runtime_inventory_sha256=RUNTIME_SHA256,
+            runtime_packages=RUNTIME_PACKAGES,
             dispatcher_sha256=DISPATCHER_SHA256,
         )

@@ -13,7 +13,7 @@ from typing import Any
 from uuid import UUID
 
 import pytest
-from tuntun_contracts.base import canonical_bytes
+from tuntun_contracts.base import canonical_bytes, canonical_mapping_bytes
 from tuntun_contracts.poc.framing import PttInputMode, PttSessionOutcome
 from tuntun_edge.cli import ptt as ptt_module
 from tuntun_edge.poc.ports import ReachyLocalMediaPort
@@ -28,6 +28,14 @@ TURN_ID = UUID("63000000-0000-4000-8000-000000000001")
 NOW = datetime(2026, 8, 31, 8, 1, tzinfo=UTC)
 ACTIVE_BUNDLE_SHA256 = "b" * 64
 EXPECTED_RUNTIME_PYTHON = "/venvs/apps_venv/bin/python3"
+RUNTIME_PACKAGES = (
+    {"name": "python", "version": "3.12.8"},
+    {"name": "reachy-mini", "version": "1.2.3"},
+    {"name": "websockets", "version": "15.0.1"},
+)
+RUNTIME_INVENTORY_SHA256 = hashlib.sha256(
+    canonical_mapping_bytes({"runtime_packages": RUNTIME_PACKAGES})
+).hexdigest()
 EXECUTABLE_RAW = f"#!{EXPECTED_RUNTIME_PYTHON}\n".encode()
 REPO_ROOT = Path(__file__).resolve().parents[3]
 EXECUTABLE_SHA256 = hashlib.sha256(EXECUTABLE_RAW).hexdigest()
@@ -245,6 +253,7 @@ def _write_remote_state(
             "remote_home": remote_home.as_posix(),
             "remote_root": root.as_posix(),
             "dispatcher_path": (f"{root.as_posix()}/bootstrap/reachy_a05_forced_dispatcher.py"),
+            "runtime": valid_runtime(runtime_inventory_sha256=RUNTIME_INVENTORY_SHA256),
             "active_bundle_sha256": active_bundle_sha256,
             **({} if expires_at is None else {"expires_at": expires_at}),
         }
@@ -261,6 +270,9 @@ def _write_active_generation(
     bundle_sha256: str = ACTIVE_BUNDLE_SHA256,
     executable_raw: bytes = EXECUTABLE_RAW,
     runtime_python_executable: str = EXPECTED_RUNTIME_PYTHON,
+    include_runtime_inventory: bool = True,
+    runtime_inventory_sha256: str = RUNTIME_INVENTORY_SHA256,
+    runtime_packages: tuple[dict[str, str], ...] = RUNTIME_PACKAGES,
 ) -> str:
     executable_sha256 = hashlib.sha256(executable_raw).hexdigest()
     manifest = {
@@ -282,6 +294,9 @@ def _write_active_generation(
             },
         ],
     }
+    if include_runtime_inventory:
+        manifest["runtime_inventory_sha256"] = runtime_inventory_sha256
+        manifest["runtime_packages"] = [dict(package) for package in runtime_packages]
     generation = root / "generations" / bundle_sha256
     (generation / "bin").mkdir(parents=True)
     (generation / "tuntun_edge" / "cli").mkdir(parents=True)
@@ -393,9 +408,21 @@ def test_state_reader_accepts_only_active_owner_canonical_remote_state(tmp_path:
     assert deployment.state_generation == 3
     assert deployment.active_bundle_sha256 == ACTIVE_BUNDLE_SHA256
     assert deployment.input_mode is PttInputMode.CORE_TERMINAL_TOGGLE
-    assert deployment.runtime == valid_runtime()
+    assert deployment.runtime == valid_runtime(runtime_inventory_sha256=RUNTIME_INVENTORY_SHA256)
     assert deployment.executable_path == executable_path
     assert deployment.executable_sha256 == EXECUTABLE_SHA256
+
+
+def test_state_reader_rejects_generation_runtime_inventory_mismatch(tmp_path: Path) -> None:
+    from tuntun_core.adapters.reachy.commissioning import ReachyA05StateStatus
+    from tuntun_edge.bootstrap.ptt import ActiveReachyPttStateReader, ReachyProductionPttError
+
+    root = tmp_path / "home" / ".local" / "share" / "tuntun" / "reachy-a05"
+    _write_remote_state(root, status=ReachyA05StateStatus.ACTIVE)
+    _write_active_generation(root, runtime_inventory_sha256="0" * 64)
+
+    with pytest.raises(ReachyProductionPttError, match="^reachy-ptt-rejected$"):
+        ActiveReachyPttStateReader(root=root, now=lambda: NOW).read()
 
 
 @pytest.mark.parametrize(

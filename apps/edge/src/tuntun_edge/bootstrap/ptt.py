@@ -23,6 +23,7 @@ from tuntun_contracts.base import (
     JCS_MAX_SAFE_INTEGER,
     ContractModel,
     ContractParseError,
+    canonical_mapping_bytes,
     parse_contract_json,
 )
 from tuntun_contracts.poc.framing import MAX_FEED_BYTES, PttInputMode, PttSessionOutcome
@@ -341,10 +342,20 @@ class _ReachyPttManifestArtifact(ContractModel):
         return value
 
 
+class _ReachyPttRuntimePackage(ContractModel):
+    name: Literal["python", "reachy-mini", "websockets"]
+    version: VersionToken
+
+
 class _ReachyPttBundleManifest(ContractModel):
     schema_version: Literal["tuntun.reachy-a05-bundle-manifest.v1"]
     runtime_python_executable: CommandPosixPath
     entrypoint: tuple[str, Literal["-m"], Literal["tuntun_edge.cli.ptt"]]
+    runtime_inventory_sha256: Sha256
+    runtime_packages: Annotated[
+        tuple[_ReachyPttRuntimePackage, ...],
+        Field(min_length=3, max_length=3),
+    ]
     artifacts: Annotated[tuple[_ReachyPttManifestArtifact, ...], Field(min_length=1)]
 
     @field_validator("runtime_python_executable")
@@ -372,6 +383,25 @@ class _ReachyPttBundleManifest(ContractModel):
         ]
         if len(records) != 1:
             raise ValueError("Reachy PTT executable artifact binding invalid")
+        return self
+
+    @model_validator(mode="after")
+    def runtime_inventory_matches_packages(self) -> _ReachyPttBundleManifest:
+        if tuple(package.name for package in self.runtime_packages) != (
+            "python",
+            "reachy-mini",
+            "websockets",
+        ):
+            raise ValueError("Reachy PTT runtime package binding invalid")
+        packages = tuple(
+            package.model_dump(mode="python", warnings="error")
+            for package in self.runtime_packages
+        )
+        computed = hashlib.sha256(
+            canonical_mapping_bytes({"runtime_packages": packages})
+        ).hexdigest()
+        if not hmac.compare_digest(computed, self.runtime_inventory_sha256):
+            raise ValueError("Reachy PTT runtime inventory binding invalid")
         return self
 
     def executable_record(self) -> _ReachyPttManifestArtifact:
@@ -411,6 +441,7 @@ class ActiveReachyPttStateReader:
                 self._root,
                 deployment.active_bundle_sha256,
                 deployment.runtime.python_executable,
+                deployment.runtime.runtime_inventory_sha256,
             )
             return ActiveReachyPttDeployment(
                 state_generation=deployment.state_generation,
@@ -1049,10 +1080,12 @@ def _read_active_executable_binding(
     root: Path,
     active_bundle_sha256: str,
     runtime_python_executable: str,
+    runtime_inventory_sha256: str,
 ) -> tuple[str, str]:
     bundle_name = _require_sha256(active_bundle_sha256)
     _require_canonical_absolute_posix_path(runtime_python_executable)
     expected_runtime_python = runtime_python_executable
+    expected_runtime_inventory_sha256 = _require_sha256(runtime_inventory_sha256)
     root_fd: int | None = None
     generations_fd: int | None = None
     generation_fd: int | None = None
@@ -1091,6 +1124,11 @@ def _read_active_executable_binding(
             require_canonical=True,
         )
         if manifest.runtime_python_executable != expected_runtime_python:
+            raise ReachyProductionPttError
+        if not hmac.compare_digest(
+            manifest.runtime_inventory_sha256,
+            expected_runtime_inventory_sha256,
+        ):
             raise ReachyProductionPttError
         executable_record = manifest.executable_record()
         executable_raw = _read_owner_generation_member(
