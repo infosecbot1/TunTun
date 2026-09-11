@@ -263,6 +263,7 @@ class _CeremonyProcessFactory:
         self.kwargs = kwargs
         return self.process
 
+
 def _revoked_expectation(
     tombstone: ReachyA05RevokedTombstoneV1,
 ) -> ReachyA05RevokedStateExpectation:
