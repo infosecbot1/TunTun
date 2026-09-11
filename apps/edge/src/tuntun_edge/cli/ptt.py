@@ -39,9 +39,6 @@ def _acknowledge_private_dispatcher_launch() -> None:
         raise SystemExit(70)
 
 
-_acknowledge_private_dispatcher_launch()
-
-
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -62,7 +59,12 @@ def main(
         entrypoint = (
             ProductionReachyPttEntrypoint() if entrypoint_factory is None else entrypoint_factory()
         )
-        outcome = asyncio.run(entrypoint.run(invocation))
+        outcome = asyncio.run(
+            entrypoint.run(
+                invocation,
+                ready_callback=_acknowledge_private_dispatcher_launch,
+            )
+        )
     except KeyboardInterrupt:
         _emit_generic_error(error_stream)
         return 130

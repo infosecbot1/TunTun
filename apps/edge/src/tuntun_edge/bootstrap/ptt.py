@@ -620,7 +620,12 @@ class ProductionReachyPttEntrypoint:
             AsyncioCleanupTaskSpawner if task_spawner_factory is None else task_spawner_factory
         )
 
-    async def run(self, invocation: ReachyPttInvocation) -> PttSessionOutcome:
+    async def run(
+        self,
+        invocation: ReachyPttInvocation,
+        *,
+        ready_callback: Callable[[], None] | None = None,
+    ) -> PttSessionOutcome:
         sdk: _SdkAdapterPort | None = None
         transport: EdgeTransportPort | None = None
         session_started = False
@@ -667,6 +672,7 @@ class ProductionReachyPttEntrypoint:
                     task_spawner=self._task_spawner_factory(),
                 )
             )
+            _invoke_ready_callback(ready_callback)
             session_started = True
             outcome = await _run_session_until_expiry(session, deployment.expires_at)
             if type(outcome) is not PttSessionOutcome:
@@ -878,6 +884,14 @@ def _require_session(session: object) -> _PttSessionPort:
     if not _has_async_methods(session, ("run",)):
         raise ReachyProductionPttError
     return cast(_PttSessionPort, session)
+
+
+def _invoke_ready_callback(callback: Callable[[], None] | None) -> None:
+    if callback is None:
+        return
+    if not callable(callback):
+        raise ReachyProductionPttError
+    callback()
 
 
 async def _cleanup_adapter_once(sdk: _SdkAdapterPort) -> _CleanupOutcome:

@@ -22,6 +22,7 @@ from typing import Any
 from uuid import UUID
 
 import pytest
+import tuntun_core.adapters.reachy.ssh_forced as ssh_forced_module
 from tuntun_contracts.base import canonical_bytes, canonical_mapping_bytes
 from tuntun_contracts.poc.framing import PttInputMode
 from tuntun_core.adapters.reachy.commissioning import (  # type: ignore[import-untyped]
@@ -209,6 +210,57 @@ def _acknowledge_launch_from_prepared(
     ack_fd = int(raw_ack_fd)
     assert os.write(ack_fd, dispatcher.PTT_LAUNCH_ACK_BYTE) == len(dispatcher.PTT_LAUNCH_ACK_BYTE)
     os.close(ack_fd)
+
+
+def test_child_launch_ack_budget_matches_session_ready_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    read_fd, write_fd = os.pipe()
+    observed_select_timeouts: list[float | None] = []
+
+    def monotonic_boundary() -> float:
+        return 100.0
+
+    def ack_at_boundary(
+        readers: list[int],
+        writers: list[int],
+        errors: list[int],
+        timeout: float | None,
+    ) -> tuple[list[int], list[int], list[int]]:
+        assert readers == [read_fd]
+        assert writers == []
+        assert errors == []
+        observed_select_timeouts.append(timeout)
+        assert os.write(write_fd, dispatcher.PTT_LAUNCH_ACK_BYTE) == len(
+            dispatcher.PTT_LAUNCH_ACK_BYTE
+        )
+        os.close(write_fd)
+        return readers, [], []
+
+    monkeypatch.setattr(dispatcher.time, "monotonic", monotonic_boundary)
+    monkeypatch.setattr(dispatcher.select, "select", ack_at_boundary)
+
+    try:
+        assert dispatcher.REACHY_PTT_SESSION_READY_SECONDS == 5.0
+        assert dispatcher.CHILD_LAUNCH_ACK_SECONDS == dispatcher.REACHY_PTT_SESSION_READY_SECONDS
+        assert dispatcher._read_child_launch_pipe(read_fd) == dispatcher.PTT_LAUNCH_ACK_BYTE
+        assert observed_select_timeouts == [dispatcher.REACHY_PTT_SESSION_READY_SECONDS]
+    finally:
+        for descriptor in (read_fd, write_fd):
+            with contextlib.suppress(OSError):
+                os.close(descriptor)
+
+
+def test_session_ready_budget_stays_aligned_between_dispatcher_and_core() -> None:
+    assert dispatcher.REACHY_PTT_SESSION_READY_SECONDS == 5.0
+    assert ssh_forced_module.REACHY_PTT_SESSION_READY_SECONDS == (
+        dispatcher.REACHY_PTT_SESSION_READY_SECONDS
+    )
+    assert dispatcher.CHILD_LAUNCH_ACK_SECONDS == dispatcher.REACHY_PTT_SESSION_READY_SECONDS
+    assert ssh_forced_module.SSH_RUN_PTT_READY_HEADER_TIMEOUT_SECONDS == (
+        ssh_forced_module.REACHY_PTT_SESSION_READY_SECONDS
+        + ssh_forced_module.SSH_IO_TIMEOUT_SECONDS
+    )
 
 
 def _fresh_root(tmp_path: Path) -> Path:
@@ -2041,6 +2093,58 @@ def test_main_run_ptt_wait_failure_terminates_and_reaps_launched_child(
                 os.waitpid(child_pid, 0)
 
 
+def test_fork_exec_prepared_handoff_allows_delayed_ack_before_scaled_readiness_boundary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prepared = _prepared_handoff_for_launch_test(tmp_path)
+    child_pid = -1
+    launched: dispatcher._LaunchedExecutableHandoff | None = None
+    original_fork = os.fork
+    scaled_readiness_timeout = 0.2
+    delayed_ack_seconds = 0.05
+
+    def recording_fork() -> int:
+        nonlocal child_pid
+        pid = original_fork()
+        if pid > 0:
+            child_pid = pid
+        return pid
+
+    def child_delays_until_near_readiness_boundary(
+        delayed_prepared: dispatcher._PreparedExecutableHandoff,
+    ) -> None:
+        time.sleep(delayed_ack_seconds)
+        _acknowledge_launch_from_prepared(delayed_prepared)
+        time.sleep(30)
+        os._exit(0)
+
+    assert 0 < delayed_ack_seconds < scaled_readiness_timeout
+    assert scaled_readiness_timeout < dispatcher.REACHY_PTT_SESSION_READY_SECONDS
+    monkeypatch.setattr(dispatcher, "CHILD_LAUNCH_ACK_SECONDS", scaled_readiness_timeout)
+    monkeypatch.setattr(os, "fork", recording_fork)
+    monkeypatch.setattr(
+        dispatcher,
+        "_exec_prepared_handoff",
+        child_delays_until_near_readiness_boundary,
+    )
+
+    try:
+        launched = dispatcher._fork_exec_prepared_handoff(prepared)
+        assert launched.child_pid == child_pid
+        os.kill(child_pid, 0)
+    finally:
+        if launched is not None:
+            dispatcher._close_launched_stdout(launched)
+            dispatcher._terminate_handoff_child(launched.child_pid)
+        elif child_pid > 0:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(child_pid, signal.SIGKILL)
+            with contextlib.suppress(ChildProcessError):
+                os.waitpid(child_pid, 0)
+        dispatcher._close_prepared_handoff(prepared)
+
+
 def test_fork_exec_prepared_handoff_launch_timeout_closes_fds_and_reaps_child(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2067,7 +2171,9 @@ def test_fork_exec_prepared_handoff_launch_timeout_closes_fds_and_reaps_child(
         time.sleep(30)
         os._exit(0)
 
-    monkeypatch.setattr(dispatcher, "CHILD_LAUNCH_ACK_SECONDS", 0.01)
+    stalled_readiness_timeout = 0.01
+    assert stalled_readiness_timeout < dispatcher.REACHY_PTT_SESSION_READY_SECONDS
+    monkeypatch.setattr(dispatcher, "CHILD_LAUNCH_ACK_SECONDS", stalled_readiness_timeout)
     monkeypatch.setattr(dispatcher, "_pipe_cloexec", recording_pipe_cloexec)
     monkeypatch.setattr(os, "fork", recording_fork)
     monkeypatch.setattr(dispatcher, "_exec_prepared_handoff", child_holds_launch_pipe_open)

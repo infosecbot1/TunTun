@@ -57,7 +57,10 @@ MAX_IMPORT_SNAPSHOT_ENTRIES: Final = 4_096
 MAX_JSON_INT: Final = 2**53 - 1
 READ_CHUNK_BYTES: Final = 8192
 STREAM_EOF_SECONDS: Final = 1.0
-CHILD_LAUNCH_ACK_SECONDS: Final = 1.0
+# Child launch ACK is emitted only after the private PTT entrypoint reaches
+# session-ready state; keep this aligned with the Task-1 "Session ready is 5 seconds" contract.
+REACHY_PTT_SESSION_READY_SECONDS: Final = 5.0
+CHILD_LAUNCH_ACK_SECONDS: Final = REACHY_PTT_SESSION_READY_SECONDS
 CHILD_TERM_SECONDS: Final = 1.0
 PTT_LAUNCH_ACK_FD_ENV: Final = "TUNTUN_REACHY_PTT_LAUNCH_ACK_FD"
 PTT_LAUNCH_ACK_BYTE: Final = b"\x00"

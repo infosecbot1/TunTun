@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import hashlib
 import hmac
+import math
 import os
 import re
 import signal
@@ -48,6 +49,12 @@ DISPATCH_PREFIX: Final = Struct(">I")
 CLOSED_SSH_ENV: Final = {"LANG": "C", "LC_ALL": "C"}
 SSH_IO_TIMEOUT_SECONDS: Final = 5.0
 SSH_STDIN_CLOSE_SECONDS: Final = 1.0
+# RUN_PTT's dispatcher response header is withheld until the child reports
+# session readiness; allow that bounded wait plus normal SSH frame I/O.
+REACHY_PTT_SESSION_READY_SECONDS: Final = 5.0
+SSH_RUN_PTT_READY_HEADER_TIMEOUT_SECONDS: Final = (
+    REACHY_PTT_SESSION_READY_SECONDS + SSH_IO_TIMEOUT_SECONDS
+)
 SSH_TERM_SECONDS: Final = 1.0
 SSH_KILL_SECONDS: Final = 1.0
 STDERR_CLASSIFIER_BYTES: Final = 4096
@@ -997,7 +1004,14 @@ class SshForcedCommandProcess:
         await self.write(wire_request)
         if verb is not DispatchVerb.RUN_PTT:
             await self._half_close_stdin_after_dispatch()
-        raw = await self.read_dispatcher_response()
+        response_header_timeout_seconds = (
+            SSH_RUN_PTT_READY_HEADER_TIMEOUT_SECONDS
+            if verb is DispatchVerb.RUN_PTT
+            else SSH_IO_TIMEOUT_SECONDS
+        )
+        raw = await self.read_dispatcher_response(
+            header_timeout_seconds=response_header_timeout_seconds,
+        )
         return decode_dispatcher_response(
             raw,
             operation_id=operation_id,
@@ -1053,15 +1067,20 @@ class SshForcedCommandProcess:
         except (TimeoutError, OSError, RuntimeError):
             raise SshBridgeError(SshBridgeErrorCode.IO_TIMEOUT) from None
 
-    async def read_dispatcher_response(self) -> bytes:
+    async def read_dispatcher_response(
+        self,
+        *,
+        header_timeout_seconds: float = SSH_IO_TIMEOUT_SECONDS,
+    ) -> bytes:
         self._require_open()
+        _require_positive_timeout(header_timeout_seconds)
         stdout = self._process.stdout
         if stdout is None:
             raise SshBridgeError(SshBridgeErrorCode.PROCESS_FAILED)
         try:
             header = await asyncio.wait_for(
                 stdout.readexactly(DISPATCH_PREFIX.size),
-                timeout=SSH_IO_TIMEOUT_SECONDS,
+                timeout=header_timeout_seconds,
             )
             if type(header) is not bytes:
                 raise SshBridgeError(SshBridgeErrorCode.DISPATCH_PROTOCOL)
@@ -1375,6 +1394,11 @@ class SshForcedCommandProcess:
             self._stderr_summary = SshStderrSummary("truncated", STDERR_CLASSIFIER_BYTES)
         except Exception:
             self._stderr_summary = SshStderrSummary("present", 1)
+
+
+def _require_positive_timeout(value: float) -> None:
+    if type(value) not in {int, float} or not math.isfinite(value) or value <= 0:
+        raise SshBridgeError(SshBridgeErrorCode.IO_TIMEOUT)
 
 
 def _exit_spawn_lease_context(

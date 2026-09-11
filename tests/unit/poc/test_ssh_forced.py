@@ -688,6 +688,49 @@ def test_decode_dispatcher_response_rejects_unbounded_mutating_generation_jump()
 
 
 @pytest.mark.asyncio
+async def test_run_ptt_response_uses_readiness_timeout_without_widening_write_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repository = private_repository(tmp_path)
+    state = publish_state_with_status(repository, ReachyA05StateStatus.ACTIVE)
+    generation = state.deployment.state_generation
+    fake_process = _FakeProcess(_BytesStdout(_ready_response(state_generation=generation)))
+    observed_timeouts: list[float | None] = []
+    original_wait_for = asyncio.wait_for
+
+    async def recording_wait_for(awaitable: object, timeout: float | None = None) -> object:
+        observed_timeouts.append(timeout)
+        return await original_wait_for(awaitable, timeout=timeout)
+
+    async def factory(*_argv: str, **_kwargs: object) -> _FakeProcess:
+        return fake_process
+
+    monkeypatch.setattr(ssh_forced_module.asyncio, "wait_for", recording_wait_for)
+    process = await SshForcedCommandProcess.spawn(
+        repository,
+        expectation=valid_expectation(state),
+        process_factory=factory,
+    )
+
+    response = await process.dispatch(
+        DispatchVerb.RUN_PTT,
+        operation_id=OPERATION_ID,
+        expected_generation=generation,
+        payload={"turn_id": str(TURN_ID), "input_mode": PttInputMode.REACHY_LOCAL.value},
+    )
+
+    assert response.payload == {"input_mode": "reachy_local", "ready": True}
+    assert observed_timeouts == [
+        ssh_forced_module.SSH_IO_TIMEOUT_SECONDS,
+        ssh_forced_module.SSH_RUN_PTT_READY_HEADER_TIMEOUT_SECONDS,
+        ssh_forced_module.SSH_IO_TIMEOUT_SECONDS,
+    ]
+    fake_process.returncode = 0
+    await process.close()
+
+
+@pytest.mark.asyncio
 async def test_non_run_ptt_dispatch_half_closes_stdin_before_response_and_rejects_tail(
     tmp_path: Path,
 ) -> None:

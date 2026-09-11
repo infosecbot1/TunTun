@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import builtins
 import contextlib
 import hashlib
 import io
@@ -978,6 +979,194 @@ def test_private_dispatcher_invocation_rejects_missing_context_with_generic_stde
 
     assert code == 70
     assert stderr.getvalue() == "reachy-ptt-rejected\n"
+
+
+def test_private_dispatcher_launch_ack_waits_until_entrypoint_is_ready_to_run_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(read_fd, False)
+    try:
+        monkeypatch.setenv(ptt_module.PTT_LAUNCH_ACK_FD_ENV, str(write_fd))
+        events: list[object] = []
+
+        from tuntun_edge.adapters.reachy.local_sdk import ReachyLocalSdkAdapter
+        from tuntun_edge.bootstrap.ptt import ProductionReachyPttEntrypoint
+
+        deployment = _active_deployment(input_mode=PttInputMode.CORE_TERMINAL_TOGGLE)
+
+        class SessionDouble:
+            async def run(self) -> PttSessionOutcome:
+                try:
+                    ack = os.read(read_fd, len(ptt_module.PTT_LAUNCH_ACK_BYTE))
+                except BlockingIOError:
+                    ack = b""
+                events.append(("session_ack", ack))
+                return PttSessionOutcome.COMPLETED
+
+        def entrypoint_factory() -> ProductionReachyPttEntrypoint:
+            try:
+                ack = os.read(read_fd, len(ptt_module.PTT_LAUNCH_ACK_BYTE))
+            except BlockingIOError:
+                ack = b""
+            events.append(("factory_ack", ack))
+            return ProductionReachyPttEntrypoint(
+                environ={"TUNTUN_ALLOW_REACHY_HARDWARE": "1"},
+                state_reader=lambda: deployment,
+                sdk_factory=lambda _deployment: ReachyLocalSdkAdapter(
+                    _SdkBackendDouble(events),
+                    expected_runtime=deployment.runtime,
+                    media=_MediaDouble(),
+                ),
+                transport_factory=lambda: _TransportDouble(events),
+                session_factory=lambda **_kwargs: SessionDouble(),
+            )
+
+        code = ptt_module.main(
+            argv=_bound_private_args(),
+            stderr=io.StringIO(),
+            entrypoint_factory=entrypoint_factory,
+        )
+
+        assert code == 0
+        assert events == [
+            ("factory_ack", b""),
+            "observe_controller",
+            ("session_ack", ptt_module.PTT_LAUNCH_ACK_BYTE),
+            "reject_new_capture",
+            "disable_audio_reactive",
+            "stop_recording",
+            "stop_playback",
+            "enumerate_movements",
+            "reinventory_movements",
+            "clear_owned_buffers",
+        ]
+        with pytest.raises(OSError):
+            os.fstat(write_fd)
+        write_fd = -1
+    finally:
+        for descriptor in (read_fd, write_fd):
+            with contextlib.suppress(OSError):
+                if descriptor >= 0:
+                    os.close(descriptor)
+
+
+def test_private_dispatcher_launch_ack_is_not_emitted_when_entrypoint_construction_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    read_fd, write_fd = os.pipe()
+    stderr = io.StringIO()
+    try:
+        monkeypatch.setenv(ptt_module.PTT_LAUNCH_ACK_FD_ENV, str(write_fd))
+
+        code = ptt_module.main(
+            argv=_bound_private_args(),
+            stderr=stderr,
+            entrypoint_factory=lambda: (_ for _ in ()).throw(RuntimeError("constructor failed")),
+        )
+
+        with contextlib.suppress(OSError):
+            os.close(write_fd)
+        write_fd = -1
+
+        assert code == 70
+        assert stderr.getvalue() == "reachy-ptt-rejected\n"
+        assert os.read(read_fd, 1) == b""
+    finally:
+        for descriptor in (read_fd, write_fd):
+            with contextlib.suppress(OSError):
+                if descriptor >= 0:
+                    os.close(descriptor)
+
+
+def test_private_dispatcher_launch_ack_is_not_emitted_when_lazy_runtime_binding_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    read_fd, write_fd = os.pipe()
+    stderr = io.StringIO()
+    try:
+        from tuntun_edge.adapters.reachy.local_sdk import ReachyLocalSdkError
+        from tuntun_edge.bootstrap import ptt as bootstrap_ptt
+        from tuntun_edge.bootstrap.ptt import ProductionReachyPttEntrypoint
+
+        deployment = _active_deployment(input_mode=PttInputMode.CORE_TERMINAL_TOGGLE)
+
+        def fail_runtime_binding(*, expected_runtime: object) -> object:
+            del expected_runtime
+            raise ReachyLocalSdkError
+
+        monkeypatch.setenv(ptt_module.PTT_LAUNCH_ACK_FD_ENV, str(write_fd))
+        monkeypatch.setattr(
+            bootstrap_ptt,
+            "build_production_reachy_local_sdk_adapter",
+            fail_runtime_binding,
+        )
+
+        code = ptt_module.main(
+            argv=_bound_private_args(),
+            stderr=stderr,
+            entrypoint_factory=lambda: ProductionReachyPttEntrypoint(
+                environ={"TUNTUN_ALLOW_REACHY_HARDWARE": "1"},
+                state_reader=lambda: deployment,
+                transport_factory=_SyncTransportDouble,
+                session_factory=lambda **_kwargs: pytest.fail("session must not be built"),
+            ),
+        )
+
+        with contextlib.suppress(OSError):
+            os.close(write_fd)
+        write_fd = -1
+
+        assert code == 70
+        assert stderr.getvalue() == "reachy-ptt-rejected\n"
+        assert os.read(read_fd, 1) == b""
+    finally:
+        for descriptor in (read_fd, write_fd):
+            with contextlib.suppress(OSError):
+                if descriptor >= 0:
+                    os.close(descriptor)
+
+
+def test_private_dispatcher_launch_ack_is_not_emitted_when_private_imports_fail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    read_fd, write_fd = os.pipe()
+    real_import = builtins.__import__
+    stderr = io.StringIO()
+
+    def import_with_failed_private_bootstrap(
+        name: str,
+        globals: object = None,
+        locals: object = None,
+        fromlist: tuple[str, ...] = (),
+        level: int = 0,
+    ) -> object:
+        if name == "tuntun_edge.bootstrap.ptt":
+            raise RuntimeError("private bootstrap unavailable")
+        return real_import(name, globals, locals, fromlist, level)
+
+    try:
+        monkeypatch.setenv(ptt_module.PTT_LAUNCH_ACK_FD_ENV, str(write_fd))
+        monkeypatch.setattr(builtins, "__import__", import_with_failed_private_bootstrap)
+
+        code = ptt_module.main(
+            argv=_bound_private_args(),
+            stderr=stderr,
+            entrypoint_factory=lambda: pytest.fail("entrypoint must not be built"),
+        )
+
+        with contextlib.suppress(OSError):
+            os.close(write_fd)
+        write_fd = -1
+
+        assert code == 70
+        assert stderr.getvalue() == "reachy-ptt-rejected\n"
+        assert os.read(read_fd, 1) == b""
+    finally:
+        for descriptor in (read_fd, write_fd):
+            with contextlib.suppress(OSError):
+                if descriptor >= 0:
+                    os.close(descriptor)
 
 
 def test_private_dispatcher_launch_ack_fd_writes_once_and_closes(
