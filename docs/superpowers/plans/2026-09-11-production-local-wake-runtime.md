@@ -65,3 +65,69 @@
 - [x] **Step 1: Run focused tests and static checks.** Ran focused model tests, focused wake tests, `py_compile`, and `git diff --check`.
 - [x] **Step 2: Self-review.** Checked no rejected commit content, no public dependency injection, no network/provider/hardware/Keychain access, signed bounded manifest/config, no-follow/owner/mode checks, generation revalidation, runtime allowlist, and content-free errors.
 - [x] **Step 3: Commit.** Completed in the reviewable branch commit for this implementation slice.
+
+---
+
+### Review Repair Task 4: Wake-qualified deployment and SDK gate
+
+**Files:**
+- Modify: `apps/edge/src/tuntun_edge/bootstrap/wake.py`
+- Modify: `apps/edge/src/tuntun_edge/adapters/reachy/local_sdk.py`
+- Modify: `tests/unit/edge/test_wake_runtime_composition.py`
+- Modify: `tests/unit/edge/test_reachy_local_sdk.py`
+
+**Interfaces:**
+- Consumes: active A0.5 deployment state and production Reachy SDK adapter qualification.
+- Produces: production wake construction that accepts only `PttInputMode.REACHY_LOCAL`, calls an explicit wake/unsupervised SDK qualification, and rejects terminal-toggle fallback before media capture.
+
+- [x] **Step 1: Write RED tests.** Added wake builder tests for explicit wake qualification and terminal-toggle rejection before SDK fallback.
+- [x] **Step 2: Run focused RED tests.** Confirmed wake qualification was not called and terminal-toggle still reached SDK construction.
+- [x] **Step 3: Implement minimal wake qualification path.** Required `PttInputMode.REACHY_LOCAL`, added `qualify_for_wake_unsupervised()`, and called it during production wake construction.
+- [x] **Step 4: Run focused GREEN tests.** Focused wake qualification tests pass.
+
+### Review Repair Task 5: Replace production fixture runtime with governed ONNX runtime
+
+**Files:**
+- Modify: `apps/edge/src/tuntun_edge/audio/model_adapters.py`
+- Modify: `apps/edge/pyproject.toml`
+- Modify: `tests/unit/edge/test_model_adapters.py`
+
+**Interfaces:**
+- Consumes: signed manifest runtime binding, verified in-memory model bytes, and canonical calibration JSON.
+- Produces: a production allowlist containing only the governed ONNX local runtime; fixture constant-score runtime remains test-only and cannot be selected by a signed production manifest.
+
+- [x] **Step 1: Write RED tests.** Added signed-install tests for governed ONNX loading and fixture constant-score runtime rejection.
+- [x] **Step 2: Run focused RED tests.** Confirmed governed ONNX was rejected and the fixture runtime was still accepted.
+- [x] **Step 3: Implement minimal governed ONNX runtime.** Replaced the production allowlist with the pinned governed ONNX runtime and removed the fixture production runtime path.
+- [x] **Step 4: Run focused GREEN tests.** Full model adapter suite passes.
+
+### Review Repair Task 6: Nonblocking wake handoff
+
+**Files:**
+- Modify: `apps/edge/src/tuntun_edge/bootstrap/wake.py`
+- Modify: `tests/unit/edge/test_wake_runtime_composition.py`
+
+**Interfaces:**
+- Consumes: encoded post-wake handoff bytes and stdout fd readiness.
+- Produces: deadline-bound nonblocking stdout handoff with cancellation-safe waiter cleanup and no worker-thread `os.write`.
+
+- [x] **Step 1: Write RED tests.** Added a stalled-pipe handoff test that forbids `asyncio.to_thread`.
+- [x] **Step 2: Run focused RED tests.** Confirmed the handoff lacked a deadline/nonblocking constructor and retained the worker-thread path.
+- [x] **Step 3: Implement minimal nonblocking fd writer.** Added `os.set_blocking(False)`, `add_writer` readiness, bounded timeout, and cancellation-safe waiter cleanup.
+- [x] **Step 4: Run focused GREEN tests.** Full wake composition suite passes.
+
+### Review Repair Task 7: Operator CLI command
+
+**Files:**
+- Create: `apps/edge/src/tuntun_edge/cli/wake.py`
+- Modify: `apps/edge/src/tuntun_edge/cli/main.py`
+- Modify: `tests/unit/edge/test_edge_cli_commissioning.py`
+
+**Interfaces:**
+- Consumes: `build_production_wake_runtime()`.
+- Produces: explicit `tuntun-edge wake` operator command with no public parameters, content-free failure output, `0` for clean runtime exit, `70` for rejected/runtime failures, and `130` for keyboard interrupt shutdown.
+
+- [x] **Step 1: Write RED tests.** Added parameter-free `wake` command surface and exit semantics tests.
+- [x] **Step 2: Run focused RED tests.** Confirmed the `wake` command/module did not exist.
+- [x] **Step 3: Implement minimal CLI command.** Added `tuntun_edge.cli.wake` and wired `tuntun-edge wake`.
+- [x] **Step 4: Run focused GREEN tests.** The new CLI slice passes.

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Optional
 
 import typer
 
@@ -49,6 +49,14 @@ def verify_install(
     command(app_root=app_root, compatibility=compatibility, artifact_sha256=artifact_sha256)
 
 
+@app.command("wake")
+def wake() -> None:
+    """Run the production local wake/stop/VAD operator process."""
+    from tuntun_edge.cli.wake import wake as run_wake
+
+    run_wake()
+
+
 @reachy_app.command("commission")
 def commission() -> None:
     from tuntun_edge.cli.reachy_commission import commission as run_commission
@@ -79,7 +87,7 @@ def local_ceremony_probe(
 @app.command("simulate-ptt")
 def simulate_ptt(
     turn_id: Annotated[
-        str | None,
+        Optional[str],  # noqa: UP045 -- Typer 0.9 cannot parse PEP 604 optional annotations.
         typer.Option("--turn-id", help="Turn UUID shared with the Core fake supervisor."),
     ] = None,
     input_mode: Annotated[

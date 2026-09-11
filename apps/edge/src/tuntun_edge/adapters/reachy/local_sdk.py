@@ -404,6 +404,11 @@ class ReachyLocalSdkAdapter:
         except BaseException:
             raise ReachyLocalSdkError from None
 
+    async def qualify_for_wake_unsupervised(self) -> None:
+        """Require the local-input and independent-stop gates needed by wake operation."""
+
+        await self.qualify_for_ptt(input_mode=PttInputMode.REACHY_LOCAL)
+
     async def cleanup_once(self) -> ReachyLocalCleanupReceipt:
         if self._cleanup_receipt is not None:
             return self._cleanup_receipt

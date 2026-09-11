@@ -1,10 +1,8 @@
 """Fail-closed Edge-local inference adapter contracts for detector protocols.
 
-This module does not implement openWakeWord, Silero, or any model runtime. Phase 1 exposes
-adapter contracts and a content-free fail-closed public loader only; production construction
-still requires an Edge-local pinned bundle/trust root and loader boundary that are not present
-in this repository. The underscored receipt/manifest helpers below exist only to exercise the
-adapter behavior in tests and are not a production trust boundary.
+The production loader only accepts a signed installed-state binding for the governed local ONNX
+runtime. Test helper seams remain private and caller supplied runtime/backend objects are rejected
+by the public loader.
 """
 
 from __future__ import annotations
@@ -16,6 +14,7 @@ import hashlib
 import hmac
 import importlib
 import json
+import math
 import os
 import re
 import stat
@@ -23,7 +22,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final, Literal, cast
+from typing import Final, Literal, Protocol, cast
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -53,16 +52,20 @@ _MAX_PUBLIC_KEY_BYTES: Final = 32
 _MAX_MODEL_FILE_BYTES: Final = 32 * 1024 * 1024
 _MAX_TOTAL_MODEL_BYTES: Final = 256 * 1024 * 1024
 _JCS_MAX_SAFE_INTEGER: Final = 9_007_199_254_740_991
-_FIXTURE_RUNTIME_NAME: Final = "tuntun.fixture-local-score-runtime.v1"
-_FIXTURE_RUNTIME_VERSION: Final = "1.0.0"
-_FIXTURE_RUNTIME_MODULE: Final = "tuntun_edge.audio.model_adapters"
-_FIXTURE_RUNTIME_FACTORY: Final = "_load_fixture_local_score_runtime"
-_FIXTURE_RUNTIME_INVENTORY_SHA256: Final = hashlib.sha256(
-    b"tuntun.fixture-local-score-runtime.v1\0"
+_GOVERNED_ONNX_RUNTIME_NAME: Final = "tuntun.governed-onnx-local-runtime.v1"
+_GOVERNED_ONNX_RUNTIME_VERSION: Final = "onnxruntime==1.23.2"
+_GOVERNED_ONNX_RUNTIME_MODULE: Final = "tuntun_edge.audio.model_adapters"
+_GOVERNED_ONNX_RUNTIME_FACTORY: Final = "_load_governed_onnx_local_runtime"
+_GOVERNED_ONNX_CALIBRATION_SCHEMA: Final = "tuntun.local-onnx-score-calibration.v1"
+_GOVERNED_ONNX_RUNTIME_INVENTORY_SHA256: Final = hashlib.sha256(
+    b"tuntun.governed-onnx-local-runtime.v1\0"
     b"tuntun_edge.audio.model_adapters\0"
-    b"_load_fixture_local_score_runtime\0"
-    b"1.0.0",
+    b"_load_governed_onnx_local_runtime\0"
+    b"onnxruntime==1.23.2\0"
+    b"numpy>=2,<3\0"
+    b"schema=tuntun.local-onnx-score-calibration.v1",
 ).hexdigest()
+_ONNX_IO_NAME: Final = re.compile(r"^[A-Za-z_][A-Za-z0-9_./:-]{0,127}$")
 _MODEL_ID: Final = re.compile(r"^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?$")
 _REVISION: Final = re.compile(r"^[0-9a-f]{40,64}$")
 _DIGEST: Final = re.compile(r"^[0-9a-f]{64}$")
@@ -77,6 +80,25 @@ _NOFOLLOW: Final = getattr(os, "O_NOFOLLOW", 0)
 _CLOEXEC: Final = getattr(os, "O_CLOEXEC", 0)
 _MISSING: Final = object()
 _CAPABILITY_TOKEN: Final = object()
+
+
+class _NumpyArrayLike(Protocol):
+    def astype(self, dtype: object) -> _NumpyArrayLike: ...
+
+    def reshape(self, rows: int, columns: int) -> _NumpyArrayLike: ...
+
+    def __truediv__(self, scale: float) -> _NumpyArrayLike: ...
+
+
+class _NumpyModule(Protocol):
+    int16: object
+    float32: object
+
+    def frombuffer(self, buffer: bytes, *, dtype: object) -> _NumpyArrayLike: ...
+
+
+class _OnnxSession(Protocol):
+    def run(self, output_names: list[str], inputs: dict[str, object]) -> object: ...
 
 
 class LocalInferenceBindingError(RuntimeError):
@@ -262,13 +284,21 @@ class _LoadedArtifactBundle:
     loaded_sha256: str
 
 
+@dataclass(frozen=True, slots=True)
+class _GovernedOnnxCalibration:
+    input_name: str
+    output_name: str
+    method_name: LocalInferenceScoreMethodName
+    frame_bytes: int
+
+
 _LOCAL_RUNTIME_ALLOWLIST: Final = {
-    _FIXTURE_RUNTIME_NAME: _LocalRuntimeSpec(
-        name=_FIXTURE_RUNTIME_NAME,
-        version=_FIXTURE_RUNTIME_VERSION,
-        import_module=_FIXTURE_RUNTIME_MODULE,
-        factory=_FIXTURE_RUNTIME_FACTORY,
-        inventory_sha256=_FIXTURE_RUNTIME_INVENTORY_SHA256,
+    _GOVERNED_ONNX_RUNTIME_NAME: _LocalRuntimeSpec(
+        name=_GOVERNED_ONNX_RUNTIME_NAME,
+        version=_GOVERNED_ONNX_RUNTIME_VERSION,
+        import_module=_GOVERNED_ONNX_RUNTIME_MODULE,
+        factory=_GOVERNED_ONNX_RUNTIME_FACTORY,
+        inventory_sha256=_GOVERNED_ONNX_RUNTIME_INVENTORY_SHA256,
     )
 }
 
@@ -790,7 +820,7 @@ def _capture_backend_method_from_manifest_backend(
     return cast(Callable[[bytes], object], method)
 
 
-def _load_fixture_local_score_runtime(
+def _load_governed_onnx_local_runtime(
     *,
     model_id: str,
     revision: str,
@@ -799,7 +829,7 @@ def _load_fixture_local_score_runtime(
     method_name: LocalInferenceScoreMethodName,
     files: tuple[tuple[str, bytes], ...],
 ) -> object:
-    return _FixtureLocalScoreRuntime(
+    return _GovernedOnnxLocalRuntime(
         model_id=model_id,
         revision=revision,
         calibration_report_sha256=calibration_report_sha256,
@@ -809,11 +839,13 @@ def _load_fixture_local_score_runtime(
     )
 
 
-class _FixtureLocalScoreRuntime:
+class _GovernedOnnxLocalRuntime:
     __slots__ = (
+        "_input_name",
         "_method_name",
-        "_score",
-        "_voice_score",
+        "_numpy",
+        "_output_name",
+        "_session",
         "calibration_report_sha256",
         "loaded_sha256",
         "model_id",
@@ -831,53 +863,157 @@ class _FixtureLocalScoreRuntime:
         method_name: LocalInferenceScoreMethodName,
         files: tuple[tuple[str, bytes], ...],
     ) -> None:
-        model_payload = _fixture_model_payload(files)
+        onnx_model = _single_named_artifact(files, suffix=".onnx")
+        calibration = _governed_onnx_calibration(
+            files=files,
+            method_name=method_name,
+        )
         self.model_id = model_id
         self.revision = revision
         self.calibration_report_sha256 = calibration_report_sha256
         self.loaded_sha256 = loaded_sha256
         self.runtime_download = False
-        self._method_name = method_name
-        self._score = model_payload.get("score")
-        self._voice_score = model_payload.get("voice_score")
-        if method_name == "infer_score":
-            _require_fixture_score(self._score)
-        elif method_name == "infer_voice_score":
-            _require_fixture_voice_score(self._voice_score)
-        else:
-            raise LocalInferenceBindingError()
+        self._method_name = calibration.method_name
+        self._input_name = calibration.input_name
+        self._output_name = calibration.output_name
+        self._numpy = _load_pinned_numpy_module()
+        self._session = _new_pinned_onnx_session(onnx_model)
 
     def infer_score(self, frame: bytes) -> float:
-        del frame
         if self._method_name != "infer_score":
             raise LocalInferenceRuntimeUnavailable()
-        return cast(float, self._score)
+        return _require_probability(self._run_probability(frame))
 
     def infer_voice_score(self, frame: bytes) -> int:
-        del frame
         if self._method_name != "infer_voice_score":
             raise LocalInferenceRuntimeUnavailable()
-        return cast(int, self._voice_score)
+        return int(round(_require_probability(self._run_probability(frame)) * 1_000_000))
+
+    def _run_probability(self, frame: bytes) -> object:
+        if type(frame) is not bytes:
+            raise LocalInferenceRuntimeUnavailable()
+        try:
+            input_array = (
+                self._numpy.frombuffer(frame, dtype=self._numpy.int16)
+                .astype(self._numpy.float32)
+                .reshape(1, len(frame) // 2)
+                / 32768.0
+            )
+            return self._session.run([self._output_name], {self._input_name: input_array})
+        except _CONTROL_FLOW_ERRORS:
+            raise
+        except BaseException:
+            raise LocalInferenceRuntimeUnavailable() from None
 
 
-def _fixture_model_payload(files: tuple[tuple[str, bytes], ...]) -> dict[str, object]:
-    model_files = tuple(data for path, data in files if path == "model.json")
-    if len(model_files) != 1:
+def _governed_onnx_calibration(
+    *,
+    files: tuple[tuple[str, bytes], ...],
+    method_name: LocalInferenceScoreMethodName,
+) -> _GovernedOnnxCalibration:
+    calibration_files = tuple(data for path, data in files if path == CALIBRATION_REPORT_PATH)
+    if len(calibration_files) != 1:
         raise LocalInferenceBindingError()
-    payload = _parse_canonical_json(model_files[0], max_bytes=4_096)
-    return _require_mapping(payload)
+    value = _parse_canonical_json(calibration_files[0], max_bytes=4_096)
+    body = _require_mapping(value)
+    _require_exact_keys(
+        body,
+        (
+            "frame_bytes",
+            "input_name",
+            "method_name",
+            "output_kind",
+            "output_name",
+            "schema_version",
+        ),
+    )
+    if (
+        body["schema_version"] != _GOVERNED_ONNX_CALIBRATION_SCHEMA
+        or body["output_kind"] != "probability_float32"
+        or _read_required_string(body, "method_name") != method_name
+    ):
+        raise LocalInferenceBindingError()
+    frame_bytes = _read_required_int(body, "frame_bytes")
+    if method_name == "infer_score" and frame_bytes != WAKE_FRAME_BYTES:
+        raise LocalInferenceBindingError()
+    if method_name == "infer_voice_score" and frame_bytes != VAD_FRAME_BYTES:
+        raise LocalInferenceBindingError()
+    input_name = _require_onnx_io_name(_read_required_string(body, "input_name"))
+    output_name = _require_onnx_io_name(_read_required_string(body, "output_name"))
+    return _GovernedOnnxCalibration(
+        input_name=input_name,
+        output_name=output_name,
+        method_name=method_name,
+        frame_bytes=frame_bytes,
+    )
 
 
-def _require_fixture_score(value: object) -> float:
-    if type(value) is not float or not 0.0 <= value <= 1.0:
+def _single_named_artifact(files: tuple[tuple[str, bytes], ...], *, suffix: str) -> bytes:
+    values = tuple(data for path, data in files if path.endswith(suffix))
+    if len(values) != 1:
+        raise LocalInferenceBindingError()
+    return values[0]
+
+
+def _new_pinned_onnx_session(model_bytes: bytes) -> _OnnxSession:
+    try:
+        onnxruntime = importlib.import_module("onnxruntime")
+        if getattr(onnxruntime, "__version__", None) != "1.23.2":
+            raise LocalInferenceBindingError()
+        options_factory = onnxruntime.SessionOptions
+        session_factory = onnxruntime.InferenceSession
+        options = options_factory()
+        if hasattr(options, "enable_mem_pattern"):
+            options.enable_mem_pattern = False
+        if hasattr(options, "enable_cpu_mem_arena"):
+            options.enable_cpu_mem_arena = False
+        session = session_factory(
+            model_bytes,
+            sess_options=options,
+            providers=["CPUExecutionProvider"],
+        )
+        return cast(_OnnxSession, session)
+    except LocalInferenceBindingError:
+        raise
+    except _CONTROL_FLOW_ERRORS:
+        raise
+    except BaseException:
+        raise LocalInferenceBindingError() from None
+
+
+def _load_pinned_numpy_module() -> _NumpyModule:
+    try:
+        return cast(_NumpyModule, importlib.import_module("numpy"))
+    except _CONTROL_FLOW_ERRORS:
+        raise
+    except BaseException:
+        raise LocalInferenceBindingError() from None
+
+
+def _require_onnx_io_name(value: str) -> str:
+    if type(value) is not str or _ONNX_IO_NAME.fullmatch(value) is None:
         raise LocalInferenceBindingError()
     return value
 
 
-def _require_fixture_voice_score(value: object) -> int:
-    if type(value) is not int or not 0 <= value <= 1_000_000:
-        raise LocalInferenceBindingError()
-    return value
+def _require_probability(value: object) -> float:
+    while type(value) in {list, tuple}:
+        items = cast(list[object] | tuple[object, ...], value)
+        if len(items) != 1:
+            raise LocalInferenceRuntimeUnavailable()
+        value = items[0]
+    item = getattr(value, "item", None)
+    if callable(item):
+        try:
+            value = item()
+        except BaseException:
+            raise LocalInferenceRuntimeUnavailable() from None
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise LocalInferenceRuntimeUnavailable()
+    score = float(value)
+    if not math.isfinite(score) or not 0.0 <= score <= 1.0:
+        raise LocalInferenceRuntimeUnavailable()
+    return score
 
 
 def _parse_signed_envelope(raw: bytes, *, domain: str) -> _SignedEnvelope:

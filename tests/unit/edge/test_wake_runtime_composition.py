@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import io
 import math
+import os
 import wave
 from collections import deque
 from contextlib import suppress
@@ -10,13 +11,13 @@ from typing import Any
 from uuid import UUID
 
 import pytest
-from tuntun_contracts.poc.framing import TRANSPORT_AUDIO_FORMAT
+from tuntun_contracts.poc.framing import TRANSPORT_AUDIO_FORMAT, PttInputMode
 from tuntun_contracts.reachy import SafetyReceipt
+from tuntun_edge.audio.buffer import AudioRing
 from tuntun_edge.audio.model_adapters import (
     LocalInferenceCapabilities,
     _new_verified_capability,
 )
-from tuntun_edge.audio.buffer import AudioRing
 from tuntun_edge.audio.session import WakeDecisionPort
 from tuntun_edge.audio.vad import VAD_FRAME_BYTES, VadResult
 from tuntun_edge.audio.wakeword import (
@@ -334,6 +335,10 @@ class _ProductionSdkAdapter:
     def __init__(self, media: _Media) -> None:
         self.media = media
         self.cleanup_turns = 0
+        self.qualified_for_wake = 0
+
+    async def qualify_for_wake_unsupervised(self) -> None:
+        self.qualified_for_wake += 1
 
     async def cleanup_once(self) -> object:
         self.cleanup_turns += 1
@@ -349,16 +354,18 @@ class _ProductionSdkAdapter:
 
 
 class _Deployment:
+    input_mode = PttInputMode.REACHY_LOCAL
     runtime = object()
 
 
 class _StateReader:
-    def __init__(self) -> None:
+    def __init__(self, deployment: object | None = None) -> None:
         self.calls = 0
+        self._deployment = _Deployment() if deployment is None else deployment
 
-    def read(self) -> _Deployment:
+    def read(self) -> object:
         self.calls += 1
-        return _Deployment()
+        return self._deployment
 
 
 def _capability(
@@ -441,6 +448,25 @@ def _runtime(
         stop_detector=stop_detector,
         turn_id_factory=lambda: TURN_ID,
     )
+
+
+def _post_wake_turn() -> PostWakeTurn:
+    admission = WakeHandoffAdmission(turn_id=TURN_ID, generation=1)
+    return PostWakeTurn(
+        turn_id=TURN_ID,
+        wav_bytes=_pcm16_mono_wav(SPEECH_FRAME),
+        handoff_generation=admission.generation,
+        admission=admission,
+    )
+
+
+def _fill_nonblocking_fd(write_fd: int) -> None:
+    os.set_blocking(write_fd, False)
+    while True:
+        try:
+            os.write(write_fd, b"x" * 65_536)
+        except BlockingIOError:
+            return
 
 
 @pytest.mark.asyncio
@@ -1125,6 +1151,35 @@ def test_post_wake_turn_rejects_trailing_wav_payload_bytes() -> None:
         )
 
 
+@pytest.mark.asyncio
+async def test_production_stdio_handoff_uses_nonblocking_deadline_without_worker_thread(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    read_fd, write_fd = os.pipe()
+    worker_threads: list[str] = []
+
+    async def forbidden_to_thread(*args: object, **kwargs: object) -> object:
+        del args, kwargs
+        worker_threads.append("to_thread")
+        raise RuntimeError("worker-thread write path retained audio")
+
+    try:
+        _fill_nonblocking_fd(write_fd)
+        monkeypatch.setattr(wake_bootstrap.asyncio, "to_thread", forbidden_to_thread)
+        handoff = wake_bootstrap._ProductionStdioWakeTurnHandoff(
+            stdout_fd=write_fd,
+            send_timeout_seconds=0.01,
+        )
+
+        with pytest.raises(WakeRuntimeError, match="^wake-runtime-rejected$"):
+            await handoff.handle_turn(_post_wake_turn())
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+
+    assert worker_threads == []
+
+
 def test_wake_runtime_rejects_nonfinite_or_unbounded_handoff_timeout() -> None:
     media = _Media(())
     for timeout in (math.inf, math.nan, 0.0, 1_000_000.0):
@@ -1196,7 +1251,44 @@ def test_production_factory_builds_runtime_from_trusted_installed_state(
     assert isinstance(runtime, WakeRuntime)
     assert state_reader.calls == 1
     assert sdk_calls == [_Deployment.runtime]
+    assert sdk.qualified_for_wake == 1
     assert media.capture_opened == []
+
+
+def test_production_factory_rejects_terminal_toggle_deployment_before_sdk_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class TerminalToggleDeployment:
+        input_mode = PttInputMode.CORE_TERMINAL_TOGGLE
+        runtime = object()
+
+    sdk_calls: list[str] = []
+
+    def forbidden_sdk_factory(*, expected_runtime: object) -> object:
+        del expected_runtime
+        sdk_calls.append("sdk")
+        raise AssertionError("wake must not fall back to terminal-toggle SDK construction")
+
+    monkeypatch.setattr(
+        wake_bootstrap,
+        "load_verified_local_inference_capabilities",
+        _trusted_capabilities,
+    )
+    monkeypatch.setattr(
+        wake_bootstrap,
+        "ActiveReachyPttStateReader",
+        lambda: _StateReader(TerminalToggleDeployment()),
+    )
+    monkeypatch.setattr(
+        wake_bootstrap,
+        "build_production_reachy_local_sdk_adapter",
+        forbidden_sdk_factory,
+    )
+
+    with pytest.raises(WakeRuntimeError, match="^wake-runtime-rejected$"):
+        build_production_wake_runtime()
+
+    assert sdk_calls == []
 
 
 def test_production_factory_redacts_private_installed_state_errors(

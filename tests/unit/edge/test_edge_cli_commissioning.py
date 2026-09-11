@@ -17,8 +17,16 @@ def test_edge_cli_keeps_importable_typer_app_and_single_dispatcher() -> None:
     assert inspect.signature(main).parameters["argv"].default is None
     assert inspect.signature(main).return_annotation == "int"
     assert command.params == []
-    assert list(command.commands) == ["ptt", "managed", "simulate-ptt", "reachy"]  # type: ignore[attr-defined]
+    assert list(command.commands) == [  # type: ignore[attr-defined]
+        "ptt",
+        "managed",
+        "verify-install",
+        "wake",
+        "simulate-ptt",
+        "reachy",
+    ]
     assert command.commands["ptt"].params == []  # type: ignore[attr-defined]
+    assert command.commands["wake"].params == []  # type: ignore[attr-defined]
     assert [param.name for param in command.commands["simulate-ptt"].params] == [  # type: ignore[attr-defined]
         "turn_id",
         "input_mode",
@@ -40,6 +48,53 @@ def test_edge_dispatcher_preserves_parameter_free_ptt_fail_closed_behavior(
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err == "reachy-ptt-rejected\n"
+
+
+def test_edge_dispatcher_has_parameter_free_wake_operator_command(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from tuntun_edge.cli import wake as wake_cli
+    from tuntun_edge.cli.main import main
+
+    events: list[str] = []
+
+    class Runtime:
+        async def run_until_idle(self) -> None:
+            events.append("run_until_idle")
+
+    monkeypatch.setattr(wake_cli, "build_production_wake_runtime", lambda: Runtime())
+
+    assert main(["wake"]) == 0
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == ""
+    assert events == ["run_until_idle"]
+
+
+def test_edge_wake_operator_command_maps_shutdown_and_runtime_failures_content_free(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from tuntun_edge.cli import wake as wake_cli
+
+    class RejectedRuntime:
+        async def run_until_idle(self) -> None:
+            raise RuntimeError("private wake rejection details")
+
+    class InterruptedRuntime:
+        async def run_until_idle(self) -> None:
+            raise KeyboardInterrupt
+
+    assert wake_cli.main(runtime_factory=lambda: RejectedRuntime()) == 70
+    rejected = capsys.readouterr()
+    assert rejected.out == ""
+    assert rejected.err == "wake-runtime-rejected\n"
+
+    assert wake_cli.main(runtime_factory=lambda: InterruptedRuntime()) == 130
+    interrupted = capsys.readouterr()
+    assert interrupted.out == ""
+    assert interrupted.err == "wake-runtime-rejected\n"
 
 
 @pytest.mark.parametrize(

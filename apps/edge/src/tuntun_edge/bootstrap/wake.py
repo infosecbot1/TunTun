@@ -10,11 +10,12 @@ import math
 import os
 import wave
 from collections.abc import Callable, Coroutine
+from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any, Final, Protocol, TypeVar, cast
 from uuid import UUID, uuid4
 
-from tuntun_contracts.poc.framing import TRANSPORT_AUDIO_FORMAT
+from tuntun_contracts.poc.framing import TRANSPORT_AUDIO_FORMAT, PttInputMode
 from tuntun_contracts.reachy import SafetyReceipt
 from tuntun_contracts.speech import PCM16_MONO_WAV_HEADER_BYTES
 
@@ -53,6 +54,8 @@ _MAX_CAPTURE_CHUNK_BYTES: Final = 65_536
 _DEFAULT_WAKE_ACK_SECONDS: Final = 0.5
 _MAX_WAKE_ACK_SECONDS: Final = 0.5
 _WAKE_ACK_SCHEDULER_HEADROOM_SECONDS: Final = 0.025
+_DEFAULT_STDIO_HANDOFF_SEND_SECONDS: Final = 0.5
+_MAX_STDIO_HANDOFF_SEND_SECONDS: Final = 0.5
 _HANDOFF_CANCEL_OBSERVE_SECONDS: Final = 0.05
 _DEFAULT_CLEANUP_SECONDS: Final = 0.25
 _MAX_CLEANUP_SECONDS: Final = 0.25
@@ -811,7 +814,7 @@ def build_production_reachy_local_sdk_adapter(*, expected_runtime: object) -> ob
             build_production_reachy_local_sdk_adapter as factory,
         )
 
-        return factory(expected_runtime=expected_runtime)
+        return cast(object, factory(expected_runtime=cast(Any, expected_runtime)))
     except _CONTROL_FLOW_ERRORS:
         raise
     except BaseException:
@@ -819,16 +822,17 @@ def build_production_reachy_local_sdk_adapter(*, expected_runtime: object) -> ob
 
 
 class _ProductionWakeSafety:
-    __slots__ = ("_sdk",)
+    __slots__ = ("_cleanup_once",)
 
     def __init__(self, sdk: object) -> None:
-        if not callable(getattr(sdk, "cleanup_once", None)):
+        cleanup_once = getattr(sdk, "cleanup_once", None)
+        if not callable(cleanup_once):
             raise WakeRuntimeError
-        self._sdk = sdk
+        self._cleanup_once = cast(Callable[[], Coroutine[Any, Any, object]], cleanup_once)
 
     async def stop_all(self, turn_id: UUID | None) -> SafetyReceipt:
         try:
-            receipt = await self._sdk.cleanup_once()
+            receipt = await self._cleanup_once()
             return SafetyReceipt(
                 turn_id=turn_id,
                 playback_stopped=getattr(receipt, "playback_stopped", None) is True,
@@ -878,12 +882,24 @@ class _ProductionWakeAck:
 
 
 class _ProductionStdioWakeTurnHandoff:
-    __slots__ = ("_stdout_fd",)
+    __slots__ = ("_send_timeout_seconds", "_stdout_fd", "_write_waiter")
 
-    def __init__(self, *, stdout_fd: int = _WAKE_HANDOFF_STDOUT_FD) -> None:
+    def __init__(
+        self,
+        *,
+        stdout_fd: int = _WAKE_HANDOFF_STDOUT_FD,
+        send_timeout_seconds: float = _DEFAULT_STDIO_HANDOFF_SEND_SECONDS,
+    ) -> None:
         if type(stdout_fd) is not int or stdout_fd < 0:
             raise WakeRuntimeError
+        if (
+            type(send_timeout_seconds) is not float and type(send_timeout_seconds) is not int
+        ) or not 0.0 < float(send_timeout_seconds) <= _MAX_STDIO_HANDOFF_SEND_SECONDS:
+            raise WakeRuntimeError
+        _make_nonblocking(stdout_fd)
         self._stdout_fd = stdout_fd
+        self._send_timeout_seconds = float(send_timeout_seconds)
+        self._write_waiter: asyncio.Future[None] | None = None
 
     async def handle_turn(self, turn: PostWakeTurn) -> None:
         try:
@@ -892,11 +908,57 @@ class _ProductionStdioWakeTurnHandoff:
                 generation=turn.handoff_generation,
             )
             payload = _encode_wake_handoff_payload(turn)
-            await asyncio.to_thread(_write_all_fd, self._stdout_fd, payload)
+            await self._send_payload(payload)
         except _CONTROL_FLOW_ERRORS:
             raise
         except BaseException:
             raise WakeRuntimeError from None
+
+    async def _send_payload(self, payload: bytes) -> None:
+        if type(payload) is not bytes or not payload:
+            raise WakeRuntimeError
+        deadline = _deadline_after(self._send_timeout_seconds)
+        offset = 0
+        while offset < len(payload):
+            if _remaining_seconds(deadline) <= 0.0:
+                raise WakeRuntimeError
+            try:
+                written = os.write(self._stdout_fd, payload[offset:])
+            except BlockingIOError:
+                await self._wait_for_write(deadline)
+                continue
+            except InterruptedError:
+                continue
+            except OSError:
+                raise WakeRuntimeError from None
+            if written <= 0:
+                raise WakeRuntimeError
+            offset += written
+
+    async def _wait_for_write(self, deadline: float) -> None:
+        loop = asyncio.get_running_loop()
+        if self._write_waiter is not None:
+            raise WakeRuntimeError
+        waiter = loop.create_future()
+        self._write_waiter = waiter
+
+        def wake() -> None:
+            _wake_waiter(waiter)
+
+        try:
+            loop.add_writer(self._stdout_fd, wake)
+        except (NotImplementedError, OSError, RuntimeError):
+            self._write_waiter = None
+            raise WakeRuntimeError from None
+        try:
+            await asyncio.wait_for(waiter, timeout=_remaining_seconds(deadline))
+        except TimeoutError:
+            raise WakeRuntimeError from None
+        finally:
+            with suppress(OSError, RuntimeError):
+                loop.remove_writer(self._stdout_fd)
+            if self._write_waiter is waiter:
+                self._write_waiter = None
 
 
 def build_production_wake_runtime(*args: object, **kwargs: object) -> WakeRuntime:
@@ -905,10 +967,13 @@ def build_production_wake_runtime(*args: object, **kwargs: object) -> WakeRuntim
     try:
         capabilities = load_verified_local_inference_capabilities()
         deployment = ActiveReachyPttStateReader().read()
+        if getattr(deployment, "input_mode", None) is not PttInputMode.REACHY_LOCAL:
+            raise WakeRuntimeError
         expected_runtime = getattr(deployment, "runtime", None)
         if expected_runtime is None:
             raise WakeRuntimeError
         sdk = build_production_reachy_local_sdk_adapter(expected_runtime=expected_runtime)
+        _qualify_sdk_for_wake_unsupervised(sdk)
         media = getattr(sdk, "media", None)
         if not isinstance(media, ReachyLocalMediaPort):
             raise WakeRuntimeError
@@ -944,6 +1009,37 @@ def build_production_wake_runtime(*args: object, **kwargs: object) -> WakeRuntim
         raise WakeRuntimeError from None
 
 
+async def _qualify_sdk_for_wake_unsupervised_async(sdk: object) -> None:
+    qualifier = getattr(sdk, "qualify_for_wake_unsupervised", None)
+    if not callable(qualifier):
+        raise WakeRuntimeError
+    try:
+        await cast(Callable[[], Coroutine[Any, Any, None]], qualifier)()
+    except WakeRuntimeError:
+        raise
+    except _CONTROL_FLOW_ERRORS:
+        raise
+    except BaseException:
+        raise WakeRuntimeError from None
+
+
+def _qualify_sdk_for_wake_unsupervised(sdk: object) -> None:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    if loop is not None and loop.is_running():
+        raise WakeRuntimeError
+    try:
+        asyncio.run(_qualify_sdk_for_wake_unsupervised_async(sdk))
+    except WakeRuntimeError:
+        raise
+    except _CONTROL_FLOW_ERRORS:
+        raise
+    except BaseException:
+        raise WakeRuntimeError from None
+
+
 def _fixed_ack_tone_pcm() -> bytes:
     sample_rate = TRANSPORT_AUDIO_FORMAT.sample_rate_hz
     samples = sample_rate // 10
@@ -971,20 +1067,16 @@ def _encode_wake_handoff_payload(turn: PostWakeTurn) -> bytes:
     return len(payload).to_bytes(4, "big") + payload
 
 
-def _write_all_fd(fd: int, payload: bytes) -> None:
-    if type(payload) is not bytes or not payload:
-        raise WakeRuntimeError
-    offset = 0
-    while offset < len(payload):
-        try:
-            written = os.write(fd, payload[offset:])
-        except InterruptedError:
-            continue
-        except OSError:
-            raise WakeRuntimeError from None
-        if written <= 0:
-            raise WakeRuntimeError
-        offset += written
+def _make_nonblocking(fd: int) -> None:
+    try:
+        os.set_blocking(fd, False)
+    except (OSError, ValueError):
+        raise WakeRuntimeError from None
+
+
+def _wake_waiter(waiter: asyncio.Future[None] | None) -> None:
+    if waiter is not None and not waiter.done():
+        waiter.set_result(None)
 
 
 def _require_exact_wake_frame(frame: object) -> bytes:

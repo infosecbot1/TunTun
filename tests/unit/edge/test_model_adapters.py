@@ -5,6 +5,7 @@ import base64
 import hashlib
 import json
 import os
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
@@ -28,8 +29,8 @@ from tuntun_edge.audio.model_adapters import (
     _LocalInferenceRuntimeReceipt,
     _PinnedLocalInferenceReceiptVerifier,
     _runtime_receipt_signing_payload,
-    load_verified_local_inference_capability,
     load_verified_local_inference_capabilities,
+    load_verified_local_inference_capability,
 )
 from tuntun_edge.audio.vad import (
     VAD_FRAME_BYTES,
@@ -63,6 +64,17 @@ FIXTURE_RUNTIME_INVENTORY_SHA256 = hashlib.sha256(
     b"tuntun_edge.audio.model_adapters\0"
     b"_load_fixture_local_score_runtime\0"
     b"1.0.0",
+).hexdigest()
+GOVERNED_ONNX_RUNTIME_NAME = "tuntun.governed-onnx-local-runtime.v1"
+GOVERNED_ONNX_RUNTIME_VERSION = "onnxruntime==1.23.2"
+GOVERNED_ONNX_RUNTIME_FACTORY = "_load_governed_onnx_local_runtime"
+GOVERNED_ONNX_RUNTIME_INVENTORY_SHA256 = hashlib.sha256(
+    b"tuntun.governed-onnx-local-runtime.v1\0"
+    b"tuntun_edge.audio.model_adapters\0"
+    b"_load_governed_onnx_local_runtime\0"
+    b"onnxruntime==1.23.2\0"
+    b"numpy>=2,<3\0"
+    b"schema=tuntun.local-onnx-score-calibration.v1",
 ).hexdigest()
 
 
@@ -241,6 +253,19 @@ def _fixture_model_bytes(*, score: float | None = None, voice_score: int | None 
     return _canonical_json_bytes(body)
 
 
+def _onnx_calibration_bytes(*, method_name: str, frame_bytes: int) -> bytes:
+    return _canonical_json_bytes(
+        {
+            "frame_bytes": frame_bytes,
+            "input_name": "pcm",
+            "method_name": method_name,
+            "output_kind": "probability_float32",
+            "output_name": "probability",
+            "schema_version": "tuntun.local-onnx-score-calibration.v1",
+        }
+    )
+
+
 def _production_model_entry(
     *,
     model_id: str,
@@ -251,12 +276,13 @@ def _production_model_entry(
     frame_label: str,
     model_bytes: bytes,
     calibration_bytes: bytes,
+    model_file_name: str,
 ) -> dict[str, object]:
     return {
         "calibration_report_sha256": _sha256_bytes(calibration_bytes),
         "files": [
             {
-                "path": "model.json",
+                "path": model_file_name,
                 "sha256": _sha256_bytes(model_bytes),
                 "size": len(model_bytes),
             },
@@ -281,10 +307,15 @@ def _install_production_local_inference(
     monkeypatch: pytest.MonkeyPatch,
     *,
     generation: int = 7,
-    runtime_name: str = FIXTURE_RUNTIME_NAME,
-    runtime_version: str = FIXTURE_RUNTIME_VERSION,
-    runtime_inventory_sha256: str = FIXTURE_RUNTIME_INVENTORY_SHA256,
+    runtime_name: str = GOVERNED_ONNX_RUNTIME_NAME,
+    runtime_version: str = GOVERNED_ONNX_RUNTIME_VERSION,
+    runtime_inventory_sha256: str = GOVERNED_ONNX_RUNTIME_INVENTORY_SHA256,
+    runtime_factory: str = GOVERNED_ONNX_RUNTIME_FACTORY,
+    runtime_import_module: str = "tuntun_edge.audio.model_adapters",
+    model_file_name: str = "model.onnx",
+    use_fixture_constant_score_payloads: bool = False,
 ) -> _ProductionInstall:
+    _install_fake_onnx_modules(monkeypatch)
     root = tmp_path / "fixed-local-inference"
     _secure_dir(root, mode=0o700)
     for child in ("trust", "state", "manifests", "models"):
@@ -299,15 +330,23 @@ def _install_production_local_inference(
     _write_owner_file(trust_key, public_key)
 
     model_files: dict[str, Path] = {}
-    calibration = b'{"calibration":"fixture","threshold":0.8}'
     entries: list[dict[str, object]] = []
-    for model_id, purpose, method_name, frame_bytes, frame_label, payload in (
+    for (
+        model_id,
+        purpose,
+        method_name,
+        frame_bytes,
+        frame_label,
+        onnx_payload,
+        fixture_payload,
+    ) in (
         (
             HELLO_WAKE_MODEL_ID,
             "wake",
             "infer_score",
             WAKE_FRAME_BYTES,
             "wake-frame-contract",
+            b"governed-onnx-wake-model",
             _fixture_model_bytes(score=0.9),
         ),
         (
@@ -316,6 +355,7 @@ def _install_production_local_inference(
             "infer_score",
             WAKE_FRAME_BYTES,
             "stop-frame-contract",
+            b"governed-onnx-stop-model",
             _fixture_model_bytes(score=0.95),
         ),
         (
@@ -324,14 +364,17 @@ def _install_production_local_inference(
             "infer_voice_score",
             VAD_FRAME_BYTES,
             "vad-frame-contract",
+            b"governed-onnx-vad-model",
             _fixture_model_bytes(voice_score=900_000),
         ),
     ):
+        payload = fixture_payload if use_fixture_constant_score_payloads else onnx_payload
+        calibration = _onnx_calibration_bytes(method_name=method_name, frame_bytes=frame_bytes)
         model_dir = root / "models" / model_id
         _secure_dir(model_dir, mode=0o700)
         revision_dir = model_dir / REVISION
         _secure_dir(revision_dir, mode=0o700)
-        model_path = revision_dir / "model.json"
+        model_path = revision_dir / model_file_name
         calibration_path = revision_dir / CALIBRATION_REPORT_PATH
         _write_owner_file(model_path, payload)
         _write_owner_file(calibration_path, calibration)
@@ -346,6 +389,7 @@ def _install_production_local_inference(
                 frame_label=frame_label,
                 model_bytes=payload,
                 calibration_bytes=calibration,
+                model_file_name=model_file_name,
             )
         )
 
@@ -353,8 +397,8 @@ def _install_production_local_inference(
         "generation": generation,
         "models": entries,
         "runtime": {
-            "factory": "_load_fixture_local_score_runtime",
-            "import_module": "tuntun_edge.audio.model_adapters",
+            "factory": runtime_factory,
+            "import_module": runtime_import_module,
             "inventory_sha256": runtime_inventory_sha256,
             "name": runtime_name,
             "runtime_download": False,
@@ -390,6 +434,70 @@ def _install_production_local_inference(
 
     monkeypatch.setattr(model_adapters, "_FIXED_LOCAL_INFERENCE_ROOT", root)
     return _ProductionInstall(root, private_key, active_config, manifest, trust_key, model_files)
+
+
+def _install_fake_onnx_modules(monkeypatch: pytest.MonkeyPatch) -> None:
+    class FakeArray:
+        def __init__(self, frame: bytes) -> None:
+            self.frame = frame
+            self.shape: tuple[int, int] | None = None
+
+        def astype(self, _dtype: object) -> FakeArray:
+            return self
+
+        def __truediv__(self, _scale: float) -> FakeArray:
+            return self
+
+        def reshape(self, rows: int, columns: int) -> FakeArray:
+            self.shape = (rows, columns)
+            return self
+
+    class FakeNumpy:
+        int16 = object()
+        float32 = object()
+
+        @staticmethod
+        def frombuffer(frame: bytes, *, dtype: object) -> FakeArray:
+            assert dtype is FakeNumpy.int16
+            return FakeArray(frame)
+
+    class FakeSessionOptions:
+        def __init__(self) -> None:
+            self.enable_mem_pattern = True
+            self.enable_cpu_mem_arena = True
+
+    class FakeInferenceSession:
+        def __init__(
+            self,
+            model_bytes: bytes,
+            *,
+            sess_options: object,
+            providers: list[str],
+        ) -> None:
+            assert type(model_bytes) is bytes
+            assert type(sess_options) is FakeSessionOptions
+            assert providers == ["CPUExecutionProvider"]
+            self.model_bytes = model_bytes
+
+        def run(self, output_names: list[str], inputs: dict[str, object]) -> list[list[float]]:
+            assert output_names == ["probability"]
+            [array] = list(inputs.values())
+            assert isinstance(array, FakeArray)
+            if b"wake" in self.model_bytes:
+                return [[0.9]]
+            if b"stop" in self.model_bytes:
+                return [[0.95]]
+            if b"vad" in self.model_bytes:
+                return [[0.9]]
+            raise AssertionError("unexpected model bytes")
+
+    class FakeOnnxRuntime:
+        __version__ = "1.23.2"
+        SessionOptions = FakeSessionOptions
+        InferenceSession = FakeInferenceSession
+
+    monkeypatch.setitem(sys.modules, "numpy", FakeNumpy())
+    monkeypatch.setitem(sys.modules, "onnxruntime", FakeOnnxRuntime())
 
 
 def _rewrite_active_generation(install: _ProductionInstall, generation: int) -> None:
@@ -592,6 +700,28 @@ def test_public_loader_loads_signed_installed_wake_stop_and_vad_capabilities(
     assert capabilities.stop.model_id == STOP_KEYWORD_MODEL_ID
 
 
+def test_public_loader_rejects_fixture_constant_score_runtime_in_production(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_production_local_inference(
+        tmp_path,
+        monkeypatch,
+        runtime_name=FIXTURE_RUNTIME_NAME,
+        runtime_version=FIXTURE_RUNTIME_VERSION,
+        runtime_inventory_sha256=FIXTURE_RUNTIME_INVENTORY_SHA256,
+        runtime_factory="_load_fixture_local_score_runtime",
+        model_file_name="model.json",
+        use_fixture_constant_score_payloads=True,
+    )
+
+    with pytest.raises(LocalInferenceBindingError, match="^local-inference-binding-rejected$"):
+        load_verified_local_inference_capability(
+            model_id=HELLO_WAKE_MODEL_ID,
+            purpose="wake",
+        )
+
+
 def test_public_loader_rejects_manifest_symlink_without_following_it(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -634,9 +764,9 @@ def test_public_loader_rejects_noncanonical_or_duplicate_active_config(
 @pytest.mark.parametrize(
     ("runtime_name", "runtime_version", "inventory_sha256"),
     (
-        ("attacker-runtime", FIXTURE_RUNTIME_VERSION, FIXTURE_RUNTIME_INVENTORY_SHA256),
-        (FIXTURE_RUNTIME_NAME, "9.9.9", FIXTURE_RUNTIME_INVENTORY_SHA256),
-        (FIXTURE_RUNTIME_NAME, FIXTURE_RUNTIME_VERSION, OTHER_SHA256),
+        ("attacker-runtime", GOVERNED_ONNX_RUNTIME_VERSION, GOVERNED_ONNX_RUNTIME_INVENTORY_SHA256),
+        (GOVERNED_ONNX_RUNTIME_NAME, "9.9.9", GOVERNED_ONNX_RUNTIME_INVENTORY_SHA256),
+        (GOVERNED_ONNX_RUNTIME_NAME, GOVERNED_ONNX_RUNTIME_VERSION, OTHER_SHA256),
     ),
 )
 def test_public_loader_rejects_wrong_runtime_binding(

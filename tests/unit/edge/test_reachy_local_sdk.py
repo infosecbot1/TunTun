@@ -536,7 +536,7 @@ async def test_production_backend_qualifies_and_cleans_real_local_sdk_surfaces()
         input_poll_interval_seconds=0.0,
     )
 
-    await binding.sdk_adapter.qualify_for_ptt(input_mode=PttInputMode.REACHY_LOCAL)
+    await binding.sdk_adapter.qualify_for_wake_unsupervised()
     receipt = await binding.sdk_adapter.cleanup_once()
 
     assert receipt.complete is True
