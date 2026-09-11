@@ -142,6 +142,37 @@ def test_task7_live_cloud_ssh_requires_live_gate_and_active_deployment() -> None
     assert effects == ["keychain", "budget", "network", "ssh"]
 
 
+def test_reachy_a05_runbook_documents_gated_paths_without_completion_claims() -> None:
+    runbook = Path("docs/operations/reachy-ptt-a05.md").read_text(encoding="utf-8")
+
+    required_fragments = (
+        "Compiled/composed does not mean enabled.",
+        "`task5_fake_simulated_only`",
+        "`reachy_a05_deployment_active`",
+        "`live_cloud_gate_active`",
+        "`reachy_a05_deployment_and_live_cloud_gate_active`",
+        ".venv/bin/tuntunctl reachy prepare-a05 "
+        "--input <owner-private-absolute-prepare-a05.json> --dry-run",
+        ".venv/bin/tuntunctl reachy deploy-a05 "
+        "--bundle var/hardware/reachy-a05-bundle.zip --dry-run",
+        ".venv/bin/tuntunctl reachy remove-a05 --bundle-sha256 <64-hex-bundle-sha256> --dry-run",
+        ".venv/bin/tuntunctl reachy decommission-a05 --dry-run",
+        "TUNTUN_ALLOW_REACHY_HARDWARE=1 .venv/bin/tuntunctl reachy deploy-a05 "
+        "--bundle var/hardware/reachy-a05-bundle.zip",
+        "TUNTUN_ALLOW_REACHY_HARDWARE=1 .venv/bin/tuntunctl talk --mode fake --transport ssh",
+        "TUNTUN_ALLOW_REACHY_HARDWARE=1 TUNTUN_ALLOW_LIVE_CLOUD=1 "
+        ".venv/bin/tuntunctl talk --mode live-cloud --transport ssh",
+        "No command in this runbook proves physical completion by itself.",
+        "Wake-word and formal Phase 1 acceptance evidence are unavailable from this runbook.",
+        "decommission-a05 remains intentionally unavailable beyond dry-run",
+    )
+
+    for fragment in required_fragments:
+        assert fragment in runbook
+    assert "unavailable until Task 7 hardware commissioning" not in runbook
+    assert "unavailable until Tasks 6 and 7" not in runbook
+
+
 def test_task5_core_fake_path_does_not_import_edge_testing_storage_or_hardware_sdks() -> None:
     forbidden_roots = {
         "tuntun_edge",
