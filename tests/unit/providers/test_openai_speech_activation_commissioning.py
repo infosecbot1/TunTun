@@ -21,6 +21,7 @@ from tuntun_core.services.providers.openai_speech_activation_commissioning impor
     SqlOpenAISpeechActivationPolicyGuard,
     openai_speech_activation_snapshot_uuid,
 )
+from tuntun_core.services.providers.review import RuntimeProviderIdentity
 from tuntun_core.services.providers.tts_activation import (
     parse_cloud_stt_activation_evidence,
     parse_cloud_tts_activation_evidence,
@@ -147,7 +148,7 @@ class StructuralAsyncUnitOfWorkFactory:
 
 
 class RuntimeIdentities:
-    def require_current(self, provider: str) -> object:
+    def require_current(self, provider: str) -> RuntimeProviderIdentity:
         raise AssertionError(f"not reached: {provider}")
 
 
