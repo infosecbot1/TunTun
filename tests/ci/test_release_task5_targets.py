@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import ast
 import re
+import shlex
 from pathlib import Path
 
 from scripts.release_command_specs import (
@@ -18,6 +20,40 @@ def _make_target_body(name: str) -> str:
     return match.group("body")
 
 
+def _phase1_ceremony_e_python_scripts() -> list[Path]:
+    plan_path = ROOT / "docs/superpowers/plans/2026-08-27-tuntun-phase1-release-execution.md"
+    text = plan_path.read_text(encoding="utf-8")
+    start = text.index("### Ceremony E:")
+    end = text.index("Expected:", start)
+    scripts: list[Path] = []
+    for line in text[start:end].splitlines():
+        if "uv run python scripts/assemble_release.py" not in line:
+            continue
+        tokens = shlex.split(line)
+        python_index = tokens.index("python")
+        scripts.append(Path(tokens[python_index + 1]))
+    return scripts
+
+
+def _script_has_argparse_cli(path: Path) -> bool:
+    tree = ast.parse((ROOT / path).read_text(encoding="utf-8"), filename=path.as_posix())
+    has_main = any(isinstance(node, ast.FunctionDef) and node.name == "main" for node in tree.body)
+    has_main_guard = any(
+        isinstance(node, ast.If)
+        and isinstance(node.test, ast.Compare)
+        and ast.unparse(node.test) == "__name__ == '__main__'"
+        for node in tree.body
+    )
+    imports_argparse = any(
+        isinstance(node, ast.Import)
+        and any(alias.name == "argparse" for alias in node.names)
+        or isinstance(node, ast.ImportFrom)
+        and node.module == "argparse"
+        for node in tree.body
+    )
+    return has_main and has_main_guard and imports_argparse
+
+
 def test_release_make_targets_run_production_ceremony_not_pytest_only() -> None:
     qualify = _make_target_body("qualify-release-artifacts")
     verify = _make_target_body("verify-release-evidence")
@@ -28,6 +64,15 @@ def test_release_make_targets_run_production_ceremony_not_pytest_only() -> None:
     assert "scripts/run_release_ceremony.py verify" in verify
     assert "dist/release-candidate" in verify
     assert "uv run pytest" not in verify
+
+
+def test_documented_ceremony_e_assembler_command_points_to_real_cli() -> None:
+    scripts = _phase1_ceremony_e_python_scripts()
+
+    assert scripts == [Path("scripts/assemble_release.py")]
+    for script in scripts:
+        assert (ROOT / script).is_file()
+        assert _script_has_argparse_cli(script), script
 
 
 def test_checked_in_security_targets_execute_every_required_release_gate() -> None:

@@ -23,6 +23,7 @@ from scripts.assemble_release import (
     assemble,
     digest,
 )
+from scripts.assemble_release import main as assemble_release_main
 from scripts.evidence import canonical
 from scripts.qualify_release_artifacts import QUALIFIED_DISTRIBUTABLE_ROLES
 
@@ -129,11 +130,13 @@ class RecordingEvidenceVerifier:
             "security": "security_evidence",
             "acceptance": "acceptance_evidence",
             "soak": "soak_evidence",
+            "soak_bundle": "soak_evidence",
             "family_trial": "family_trial_evidence",
         }
         hashes = {
             EVIDENCE_ROLE_FIELDS[role]: _file_sha256(self.seen_paths[name])
             for name, role in role_by_name.items()
+            if name in self.seen_paths
         }
         return SimpleNamespace(
             evidence_hashes=hashes,
@@ -266,6 +269,100 @@ async def test_candidate_is_complete_clean_and_bound(
     p1r0_path = assembly_fixture.p1r0_verifier.seen["p1r0_path"]
     assert p1r0_path.parent.parent.parent.parent == output.parent
     assert p1r0_path.parent.parent.parent.name.startswith(".release-candidate-")
+
+
+def test_assemble_release_cli_rejects_unknown_arguments() -> None:
+    with pytest.raises(SystemExit):
+        assemble_release_main(("--unknown-release-argument",))
+
+
+def test_assemble_release_cli_consumes_role_paths_and_writes_candidate(
+    assembly_fixture: AssemblyFixture,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import scripts.assemble_release as release
+
+    role_paths = tmp_path / "role-paths.json"
+    role_paths.write_text(
+        json.dumps(
+            {role: path.as_posix() for role, path in sorted(assembly_fixture.role_paths.items())},
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    output = tmp_path / "candidate"
+    registry = tmp_path / "evidence-signers-v1.json"
+    registry_schema = tmp_path / "evidence-signers-v1.schema.json"
+    registry.write_text("{}", encoding="utf-8")
+    registry_schema.write_text("{}", encoding="utf-8")
+
+    monkeypatch.setattr(
+        release,
+        "_load_cli_schemas",
+        lambda *_args, **_kwargs: {"p1r0_approval": {"type": "object"}},
+    )
+    monkeypatch.setattr(release, "_load_cli_registry", lambda *_args, **_kwargs: object())
+    monkeypatch.setattr(
+        release,
+        "_build_cli_verification_context",
+        lambda *_args, **_kwargs: release.CliVerificationContext(
+            dependencies=SimpleNamespace(
+                artifact_inventory=assembly_fixture.artifact_inventory,
+                qualified_artifacts=assembly_fixture.qualified_artifacts,
+            ),
+            p1r0_receipt_verifier=object(),
+            p1r0_binding_context=object(),
+            close=lambda: None,
+        ),
+    )
+    monkeypatch.setattr(release, "_default_evidence_verifier", lambda: assembly_fixture.verifier)
+    monkeypatch.setattr(release, "_default_p1r0_verifier", lambda: assembly_fixture.p1r0_verifier)
+    monkeypatch.setattr(
+        release,
+        "_default_qualification_verifier",
+        assembly_fixture.qualification_verifier,
+    )
+    monkeypatch.setattr(release, "verify_reachy_package_set", lambda *_args, **_kwargs: None)
+
+    result = assemble_release_main(
+        (
+            "--version",
+            VERSION,
+            "--commit",
+            COMMIT,
+            "--qualification-manifest",
+            str(assembly_fixture.role_paths["qualification_manifest"]),
+            "--role-paths",
+            str(role_paths),
+            "--security",
+            str(assembly_fixture.role_paths["security_evidence"]),
+            "--acceptance",
+            str(assembly_fixture.role_paths["acceptance_evidence"]),
+            "--soak-bundle",
+            str(assembly_fixture.role_paths["soak_evidence"]),
+            "--trial",
+            str(assembly_fixture.role_paths["family_trial_evidence"]),
+            "--p1r0",
+            str(assembly_fixture.role_paths["p1r0_approval"]),
+            "--evidence-schema-paths",
+            "release/evidence-schema-paths-v1.json",
+            "--evidence-schema-paths-schema",
+            "release/schemas/evidence-schema-paths-v1.schema.json",
+            "--signer-registry",
+            str(registry),
+            "--signer-registry-schema",
+            str(registry_schema),
+            "--output",
+            str(output),
+        )
+    )
+
+    assert result == 0
+    assert (output / "release-candidate.json").is_file()
+    assert (output / "SHA256SUMS").is_file()
 
 
 @pytest.mark.asyncio

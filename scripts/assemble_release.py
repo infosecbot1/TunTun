@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import argparse
+import asyncio
 import hashlib
 import inspect
 import json
@@ -7,23 +9,31 @@ import os
 import re
 import shutil
 import stat
+import sys
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol, cast
 
-import jsonschema
+import jsonschema  # type: ignore[import-untyped]
 
-from scripts.evidence import (
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from scripts.evidence import (  # noqa: E402
+    MAX_CONTROL_JSON_BYTES,
     MAX_SIGNED_EVIDENCE_BYTES,
+    SignerRegistry,
     open_signed_evidence,
+    parse_control_json,
     parse_signed_evidence,
     signed_envelope_sha256,
 )
-from scripts.qualify_release_artifacts import QUALIFIED_DISTRIBUTABLE_ROLES
+from scripts.qualify_release_artifacts import QUALIFIED_DISTRIBUTABLE_ROLES  # noqa: E402
 
 REACHY_PACKAGE_ROLES = frozenset(
     {"reachy_package", "reachy_package_sha256", "reachy_package_manifest"}
@@ -71,9 +81,7 @@ STREAM_BYTES = 1024 * 1024
 MAX_CONTROL_BYTES = 16 * 1024 * 1024
 MAX_ARTIFACT_BYTES = 4 * 1024 * 1024 * 1024
 SAFE_ARTIFACT_BASENAME = re.compile(r"^[A-Za-z0-9._+\-]+$")
-RELEASE_CANDIDATE_SCHEMA_PATH = (
-    Path(__file__).resolve().parents[1] / "release" / "schemas" / "release-candidate-v1.schema.json"
-)
+RELEASE_CANDIDATE_SCHEMA_PATH = ROOT / "release" / "schemas" / "release-candidate-v1.schema.json"
 
 
 class EvidenceVerifier(Protocol):
@@ -165,6 +173,14 @@ class ReleaseCandidate:
     evidence_hashes: dict[str, str]
     p1r0_approval_sha256: str
     artifacts: tuple[Artifact, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class CliVerificationContext:
+    dependencies: object
+    p1r0_receipt_verifier: object
+    p1r0_binding_context: object
+    close: Callable[[], None]
 
 
 class FrozenInput:
@@ -311,7 +327,7 @@ def _artifact_digest_row(path: Path) -> dict[str, int | str]:
 
 
 def _normalize_artifacts(raw: object) -> dict[str, dict[str, Any]]:
-    rows: object = raw if isinstance(raw, Mapping) else raw.artifacts
+    rows: object = raw if isinstance(raw, Mapping) else getattr(raw, "artifacts", None)
     result: dict[str, dict[str, Any]] = {}
     if isinstance(rows, Mapping):
         for role, item in rows.items():
@@ -323,8 +339,9 @@ def _normalize_artifacts(raw: object) -> dict[str, dict[str, Any]]:
                 raise RuntimeError("qualification artifact invalid")
             result[role] = {"sha256": checksum, "size": size}
         return result
-    else:
-        source = rows
+    if not isinstance(rows, Iterable) or isinstance(rows, (str, bytes)):
+        raise RuntimeError("qualification artifact invalid")
+    source: Iterable[object] = rows
     for item in source:
         if not isinstance(item, Mapping) or not isinstance(item.get("role"), str):
             raise RuntimeError("qualification artifact invalid")
@@ -409,7 +426,7 @@ def _default_qualification_verifier(
     payload = open_signed_evidence(
         envelope,
         schemas["qualification_artifact"],
-        registry,
+        cast(SignerRegistry, registry),
         "qualification",
         now,
     )
@@ -443,13 +460,13 @@ def _default_p1r0_verifier() -> P1R0Verifier:
         return verify_p1r0(
             envelope,
             schemas["p1r0_approval"],
-            registry,
+            cast(SignerRegistry, registry),
             evidence_hashes,
             version,
             commit,
             now,
-            receipt_verifier,
-            binding_context,
+            cast(Any, receipt_verifier),
+            cast(Any, binding_context),
         )
 
     return verify
@@ -502,9 +519,14 @@ def verify_reachy_package_set(
     lines = read_frozen_bytes(checksum).decode("utf-8").splitlines()
     if lines != [f"{expected}  {archive.name}"]:
         raise RuntimeError("Reachy checksum sidecar mismatch")
+    selected_verifier: ReachyVerifier
     if verifier is None:
-        from scripts.verify_reachy_archive import verify as verifier
-    verifier(
+        from scripts.verify_reachy_archive import verify as reachy_archive_verify
+
+        selected_verifier = cast(ReachyVerifier, reachy_archive_verify)
+    else:
+        selected_verifier = verifier
+    selected_verifier(
         archive=archive,
         expected_sha256=expected,
         manifest_path=manifest,
@@ -620,11 +642,11 @@ async def assemble(inputs: ReleaseInputs, output: Path) -> ReleaseCandidate:
                 ):
                     raise RuntimeError(f"signed artifact mismatch: {role}")
             for role, expected in qualified.items():
-                item = by_role.get(role)
+                qualified_item = by_role.get(role)
                 if (
-                    item is None
-                    or item.sha256 != expected["sha256"]
-                    or item.size != expected["size"]
+                    qualified_item is None
+                    or qualified_item.sha256 != expected["sha256"]
+                    or qualified_item.size != expected["size"]
                 ):
                     raise RuntimeError(f"qualified artifact mismatch: {role}")
 
@@ -701,3 +723,160 @@ async def assemble(inputs: ReleaseInputs, output: Path) -> ReleaseCandidate:
     except BaseException:
         shutil.rmtree(stage, ignore_errors=True)
         raise
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Assemble a Tuntun Phase 1 release candidate")
+    parser.add_argument("--version", required=True)
+    parser.add_argument("--commit", required=True)
+    parser.add_argument("--qualification-manifest", type=Path, required=True)
+    parser.add_argument("--role-paths", type=Path, required=True)
+    parser.add_argument("--security", type=Path, required=True)
+    parser.add_argument("--acceptance", type=Path, required=True)
+    parser.add_argument("--soak-bundle", type=Path, required=True)
+    parser.add_argument("--trial", type=Path, required=True)
+    parser.add_argument("--p1r0", type=Path, required=True)
+    parser.add_argument("--evidence-schema-paths", type=Path, required=True)
+    parser.add_argument("--evidence-schema-paths-schema", type=Path, required=True)
+    parser.add_argument("--signer-registry", type=Path, required=True)
+    parser.add_argument("--signer-registry-schema", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    return parser
+
+
+def _resolve_cli_path(path: Path) -> Path:
+    return path if path.is_absolute() else Path.cwd() / path
+
+
+def _load_cli_role_paths(path: Path) -> dict[str, Path]:
+    raw = parse_control_json(path, max_bytes=MAX_CONTROL_JSON_BYTES, require_canonical=False)
+    if isinstance(raw, Mapping) and isinstance(raw.get("role_paths"), Mapping):
+        raw = raw["role_paths"]
+    if not isinstance(raw, Mapping):
+        raise RuntimeError("role paths invalid")
+    result: dict[str, Path] = {}
+    for role, value in raw.items():
+        if type(role) is not str or type(value) is not str or not value:
+            raise RuntimeError("role paths invalid")
+        result[role] = _resolve_cli_path(Path(value))
+    return result
+
+
+def _load_cli_schemas(document_path: Path, schema_path: Path) -> dict[str, dict[str, Any]]:
+    from scripts.evidence_schema_paths import load_evidence_schema_paths
+
+    paths = load_evidence_schema_paths(document_path, schema_path)
+    result: dict[str, dict[str, Any]] = {}
+    for role, path in paths.items():
+        value = parse_control_json(path, max_bytes=512 * 1024, require_canonical=False)
+        if type(value) is not dict:
+            raise RuntimeError("release evidence schema invalid")
+        jsonschema.Draft202012Validator.check_schema(value)
+        result[role] = value
+    return result
+
+
+def _load_cli_registry(registry_path: Path, registry_schema_path: Path) -> SignerRegistry:
+    return SignerRegistry.load(registry_schema_path, registry_path)
+
+
+def _build_cli_verification_context(
+    *,
+    version: str,
+    commit: str,
+    now: datetime,
+    arguments: argparse.Namespace,
+) -> CliVerificationContext:
+    from scripts.evidence_schema_paths import load_evidence_schema_paths
+    from scripts.release_ceremony_composition import load_release_ceremony_composition
+
+    composition = load_release_ceremony_composition()
+    try:
+        schema_paths = load_evidence_schema_paths(
+            arguments.evidence_schema_paths,
+            arguments.evidence_schema_paths_schema,
+        )
+        composition.require_release_schema_paths(schema_paths)
+        composition.require_signer_registry_paths(
+            arguments.signer_registry,
+            arguments.signer_registry_schema,
+        )
+        dependencies = composition.release_verification_dependencies(
+            current_candidate=(version, commit),
+            now=now,
+        )
+        receipt_verifier = composition.p1r0_approval_service(
+            current_candidate=(version, commit),
+        )
+        binding_context = composition.p1r0_binding_context()
+    except BaseException:
+        composition.close()
+        raise
+    return CliVerificationContext(
+        dependencies=dependencies,
+        p1r0_receipt_verifier=receipt_verifier,
+        p1r0_binding_context=binding_context,
+        close=composition.close,
+    )
+
+
+async def _cmd_assemble(arguments: argparse.Namespace) -> int:
+    now = datetime.now(UTC)
+    schemas = _load_cli_schemas(
+        arguments.evidence_schema_paths,
+        arguments.evidence_schema_paths_schema,
+    )
+    registry = _load_cli_registry(arguments.signer_registry, arguments.signer_registry_schema)
+    context = _build_cli_verification_context(
+        version=arguments.version,
+        commit=arguments.commit,
+        now=now,
+        arguments=arguments,
+    )
+    try:
+        role_paths = _load_cli_role_paths(arguments.role_paths)
+        role_paths.update(
+            {
+                "qualification_manifest": _resolve_cli_path(arguments.qualification_manifest),
+                "security_evidence": _resolve_cli_path(arguments.security),
+                "acceptance_evidence": _resolve_cli_path(arguments.acceptance),
+                "soak_evidence": _resolve_cli_path(arguments.soak_bundle),
+                "family_trial_evidence": _resolve_cli_path(arguments.trial),
+                "p1r0_approval": _resolve_cli_path(arguments.p1r0),
+            }
+        )
+        inputs = ReleaseInputs(
+            version=arguments.version,
+            commit=arguments.commit,
+            evidence_paths={
+                "security": role_paths["security_evidence"],
+                "acceptance": role_paths["acceptance_evidence"],
+                "soak_bundle": role_paths["soak_evidence"],
+                "family_trial": role_paths["family_trial_evidence"],
+            },
+            schemas=schemas,
+            registry=registry,
+            now=now,
+            dependencies=context.dependencies,
+            p1r0_path=role_paths["p1r0_approval"],
+            p1r0_receipt_verifier=context.p1r0_receipt_verifier,
+            p1r0_binding_context=context.p1r0_binding_context,
+            role_paths=role_paths,
+        )
+        await assemble(inputs, arguments.output)
+    finally:
+        context.close()
+    return 0
+
+
+def main(argv: Iterable[str] | None = None) -> int:
+    arguments = _build_parser().parse_args(tuple(argv) if argv is not None else None)
+    try:
+        return asyncio.run(_cmd_assemble(arguments))
+    except Exception as error:
+        print(f"release assembly: FAIL: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

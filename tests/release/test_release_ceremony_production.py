@@ -38,6 +38,30 @@ class RecordingExecutor:
         return RecordedProcess(argv)
 
 
+class QualificationBuildExecutor(RecordingExecutor):
+    def run(self, argv: tuple[str, ...], *, cwd: Path) -> RecordedProcess:
+        self.calls.append(argv)
+        if argv[:3] == ("git", "archive", "--format=tar"):
+            output = Path(argv[4])
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_bytes(b"source archive\n")
+        elif argv[:2] == ("uv", "build"):
+            out_dir = Path(argv[-1])
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / f"{argv[3]}.whl").write_bytes(b"wheel\n")
+        elif argv[:3] == ("pnpm", "--filter", "@tuntun/admin"):
+            dist = cwd / "apps" / "admin" / "dist"
+            dist.mkdir(parents=True, exist_ok=True)
+            (dist / "index.html").write_text("<html></html>\n", encoding="utf-8")
+        elif argv[:3] in {
+            ("uv", "run", "cyclonedx-py"),
+            ("pnpm", "exec", "cyclonedx-npm"),
+            ("uv", "run", "pip-licenses"),
+        }:
+            return RecordedProcess(argv, stdout='{"ok":true}\n')
+        return RecordedProcess(argv)
+
+
 def test_promote_verified_release_candidate_copies_only_identical_snapshot_bytes(tmp_path) -> None:
     from scripts.run_release_ceremony import promote_verified_release_candidate
 
@@ -161,6 +185,62 @@ def test_release_ceremony_paths_are_root_relative_and_beneath_root(tmp_path) -> 
                 signer_registry=Path("security/evidence-signers-v1.json"),
             )
         )
+
+
+def test_qualification_reachy_artifacts_keep_assembler_tar_gz_sidecar_names(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts.run_release_ceremony import (
+        ProductionReleaseRunner,
+        ReleaseCandidate,
+        ReleaseCeremonyConfig,
+    )
+
+    root = tmp_path / "repo"
+    (root / "models").mkdir(parents=True)
+    (root / "models" / "manifest.yaml").write_text("models: []\n", encoding="utf-8")
+    reachy = tmp_path / "tuntun-edge-0.1.0-beta.1.tar.gz"
+    reachy.write_bytes(b"reachy package\n")
+    reachy_sha = tmp_path / "tuntun-edge-0.1.0-beta.1.tar.gz.sha256"
+    reachy_sha.write_text(f"{sha256(reachy.read_bytes()).hexdigest()}  {reachy.name}\n")
+    reachy_manifest = tmp_path / "tuntun-edge-0.1.0-beta.1.tar.gz.manifest.json"
+    reachy_manifest.write_text('{"schema_version":"test"}\n', encoding="utf-8")
+    monkeypatch.setenv("TUNTUN_REACHY_PACKAGE", str(reachy))
+    monkeypatch.setenv("TUNTUN_REACHY_PACKAGE_SHA256", str(reachy_sha))
+    monkeypatch.setenv("TUNTUN_REACHY_PACKAGE_MANIFEST", str(reachy_manifest))
+    runner = ProductionReleaseRunner(
+        ReleaseCeremonyConfig(
+            root=root,
+            candidate_version="0.1.0-beta.1",
+            source_date_epoch=1_777_777_777,
+            release_candidate_dir=root / "dist" / "release-candidate",
+            schema_root=Path("security/schemas"),
+            signer_registry_path=Path("security/evidence-signers-v1.json"),
+        ),
+        executor=QualificationBuildExecutor(),
+    )
+
+    snapshot = runner.build_qualification(
+        ReleaseCandidate(
+            version="0.1.0-beta.1",
+            commit="4a9af98b3851ac97f04c391454a0a2712f41cb4b",
+            source_date_epoch=1_777_777_777,
+            installed_artifact_sha256="0" * 64,
+        ),
+        "qualification-a",
+    )
+
+    by_role = {item["role"]: item for item in snapshot.artifacts}
+    assert by_role["reachy_package"]["path"] == "dist/tuntun-edge-0.1.0-beta.1.tar.gz"
+    assert (
+        by_role["reachy_package_sha256"]["path"]
+        == "dist/tuntun-edge-0.1.0-beta.1.tar.gz.sha256"
+    )
+    assert (
+        by_role["reachy_package_manifest"]["path"]
+        == "dist/tuntun-edge-0.1.0-beta.1.tar.gz.manifest.json"
+    )
 
 
 def test_production_tool_versions_match_signed_security_payload_shape() -> None:

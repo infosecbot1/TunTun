@@ -828,6 +828,31 @@ class ProductionReleaseRunner:
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, destination)
 
+    def _copy_reachy_package_inputs(self, dist: Path) -> dict[str, Path]:
+        source_name = os.environ.get("TUNTUN_REACHY_PACKAGE")
+        if not source_name:
+            raise RuntimeError("release artifact source missing: TUNTUN_REACHY_PACKAGE")
+        archive_source = Path(source_name).resolve(strict=True)
+        archive_name = archive_source.name
+        if (
+            archive_source.is_symlink()
+            or not archive_source.is_file()
+            or not archive_name.endswith(".tar.gz")
+            or re.fullmatch(r"[A-Za-z0-9._+\-]+", archive_name) is None
+        ):
+            raise RuntimeError("release artifact source invalid: TUNTUN_REACHY_PACKAGE")
+        archive = dist / archive_name
+        self._copy_required_env_file("TUNTUN_REACHY_PACKAGE", archive)
+        checksum = dist / f"{archive_name}.sha256"
+        manifest = dist / f"{archive_name}.manifest.json"
+        self._copy_required_env_file("TUNTUN_REACHY_PACKAGE_SHA256", checksum)
+        self._copy_required_env_file("TUNTUN_REACHY_PACKAGE_MANIFEST", manifest)
+        return {
+            "reachy_package": archive.relative_to(dist.parent),
+            "reachy_package_sha256": checksum.relative_to(dist.parent),
+            "reachy_package_manifest": manifest.relative_to(dist.parent),
+        }
+
     def build_qualification(self, candidate: ReleaseCandidate, label: str) -> QualificationSnapshot:
         snapshot = self._snapshot_root(label)
         _remove_specific_tree(snapshot)
@@ -867,11 +892,7 @@ class ProductionReleaseRunner:
             dist / "admin_assets.tar",
             source_date_epoch=candidate.source_date_epoch,
         )
-        self._copy_required_env_file("TUNTUN_REACHY_PACKAGE", dist / "reachy_package.tar")
-        self._copy_required_env_file("TUNTUN_REACHY_PACKAGE_SHA256", dist / "reachy_package.sha256")
-        self._copy_required_env_file(
-            "TUNTUN_REACHY_PACKAGE_MANIFEST", dist / "reachy_package_manifest.json"
-        )
+        reachy_role_paths = self._copy_reachy_package_inputs(dist)
         self._write_command_stdout(
             ("uv", "run", "cyclonedx-py", "environment"),
             dist / "python_sbom.cdx.json",
@@ -896,9 +917,7 @@ class ProductionReleaseRunner:
             "source_archive": Path("dist/source_archive.tar"),
             "python_wheels": Path("dist/python_wheels.tar"),
             "admin_assets": Path("dist/admin_assets.tar"),
-            "reachy_package": Path("dist/reachy_package.tar"),
-            "reachy_package_sha256": Path("dist/reachy_package.sha256"),
-            "reachy_package_manifest": Path("dist/reachy_package_manifest.json"),
+            **reachy_role_paths,
             "python_sbom": Path("dist/python_sbom.cdx.json"),
             "npm_sbom": Path("dist/npm_sbom.cdx.json"),
             "license_inventory": Path("dist/license_inventory.json"),
