@@ -1,0 +1,1 @@
+{"schema_version":"tuntun.authorized-tag-signers.v1","signers":[{"algorithm":"OpenPGP","approved_at":"2026-09-01T00:00:00+00:00","fingerprint":"0000000000000000000000000000000000000000","not_after":"2026-09-01T00:00:00+00:00","not_before":"2026-08-31T00:00:00+00:00","purpose":"release_tag","revoked_at":"2026-09-01T00:00:00+00:00"}]}

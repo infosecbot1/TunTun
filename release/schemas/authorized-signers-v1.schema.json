@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tuntun.local/schemas/release/authorized-signers-v1.schema.json",
+  "title": "Tuntun release tag authorized signers",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "signers"],
+  "properties": {
+    "schema_version": {"const": "tuntun.authorized-tag-signers.v1"},
+    "signers": {
+      "type": "array",
+      "minItems": 1,
+      "items": {"$ref": "#/$defs/signer"}
+    }
+  },
+  "$defs": {
+    "fingerprint": {
+      "type": "string",
+      "pattern": "^[0-9A-F]{40,64}$"
+    },
+    "signer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "fingerprint",
+        "algorithm",
+        "purpose",
+        "approved_at",
+        "not_before",
+        "not_after",
+        "revoked_at"
+      ],
+      "properties": {
+        "fingerprint": {"$ref": "#/$defs/fingerprint"},
+        "algorithm": {"const": "OpenPGP"},
+        "purpose": {"const": "release_tag"},
+        "approved_at": {"type": "string", "format": "date-time"},
+        "not_before": {"type": "string", "format": "date-time"},
+        "not_after": {"type": "string", "format": "date-time"},
+        "revoked_at": {
+          "anyOf": [
+            {"type": "null"},
+            {"type": "string", "format": "date-time"}
+          ]
+        }
+      }
+    }
+  }
+}

@@ -320,7 +320,7 @@ def test_edge_package_exposes_only_frozen_runtime_dependencies_and_script() -> N
     assert edge_project["project"]["dependencies"] == [
         "cryptography>=49,<50",
         "packaging>=26,<27",
-        "tuntun-contracts==0.1.0.dev0",
+        "tuntun-contracts==0.1.0-beta.1",
         "typer>=0.16,<1",
         "websockets==15.0.1",
     ]

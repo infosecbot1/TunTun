@@ -101,6 +101,30 @@ def test_approval_signs_only_after_reopening_persisted_owner_passkey_receipt(
         state.verifier.close()
 
 
+def test_latency_verifier_close_is_idempotent_and_fail_closed_after_close(
+    migrated_sqlcipher_engine: object,
+    valid_latency_run: evidence.SignedEvidence,
+) -> None:
+    state = asyncio.run(
+        _executed_latency_authority(
+            migrated_sqlcipher_engine.engine,
+            run=valid_latency_run.payload,
+            release_notes_sha256="c" * 64,
+            expires_at=_EXPIRES_AT,
+        )
+    )
+
+    state.verifier.close()
+    state.verifier.close()
+
+    with pytest.raises(PermissionError, match="latency deviation receipt"):
+        state.verifier.verify_owner(
+            state.receipt.receipt_id,
+            state.proposal.validated.binding,
+            _APPROVED_AT,
+        )
+
+
 def test_persisted_latency_adapter_rejects_replayed_or_missing_receipts(
     migrated_sqlcipher_engine: object,
     valid_latency_run: evidence.SignedEvidence,

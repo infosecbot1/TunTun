@@ -191,18 +191,58 @@ class PersistedLatencyDeviationReceiptVerifier:
         self._parameter_commitment_key_id = parameter_commitment_key_id
         self._action_policy_version = action_policy_version
         self._current_candidate = current_candidate
-        self._runner = asyncio.Runner()
+        self._runner: asyncio.Runner | None = None
+        self._closed = False
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        runner = self._runner
+        if runner is not None:
+            await asyncio.to_thread(self._close_runner, runner)
+            return
+        await self._close_dependencies()
 
     def close(self) -> None:
-        async def _close() -> None:
-            closer = getattr(self._uow_factory, "aclose", None)
-            if callable(closer):
-                await closer()
-
+        if self._closed:
+            return
         try:
-            self._runner.run(_close())
+            asyncio.get_running_loop()
+        except RuntimeError:
+            runner = self._runner
+            if runner is None:
+                runner = asyncio.Runner()
+            self._close_runner(runner)
+            return
+        raise RuntimeError("latency deviation verifier close requires aclose inside an event loop")
+
+    async def _close_dependencies(self) -> asyncio.Runner | None:
+        if self._closed:
+            return None
+        self._closed = True
+        closer = getattr(self._uow_factory, "aclose", None)
+        if callable(closer):
+            await closer()
+        runner = self._runner
+        self._runner = None
+        return runner
+
+    def _require_runner(self) -> asyncio.Runner:
+        runner = self._runner
+        if self._closed:
+            raise PermissionError("latency deviation receipt invalid")
+        if runner is None:
+            runner = asyncio.Runner()
+            self._runner = runner
+        return runner
+
+    def _close_runner(self, runner: asyncio.Runner) -> None:
+        try:
+            closed_runner = runner.run(self._close_dependencies())
         finally:
-            self._runner.close()
+            if self._runner is runner:
+                self._runner = None
+        (closed_runner or runner).close()
 
     def commitment(self, purpose: str, parameters: Mapping[str, Any]) -> Commitment:
         if purpose != RELEASE_LATENCY_ACTION:
@@ -223,7 +263,7 @@ class PersistedLatencyDeviationReceiptVerifier:
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            return self._runner.run(
+            return self._require_runner().run(
                 self._verify(
                     receipt_id,
                     expected_binding=expected_binding,
@@ -241,7 +281,7 @@ class PersistedLatencyDeviationReceiptVerifier:
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            return self._runner.run(
+            return self._require_runner().run(
                 self._verify(
                     receipt_id,
                     expected_binding=None,
@@ -260,7 +300,11 @@ class PersistedLatencyDeviationReceiptVerifier:
         request: LatencyDeviationApprovalRequest | None,
     ) -> AuthContext:
         try:
-            if type(receipt_id) is not UUID or type(approved_at) is not datetime:
+            if (
+                self._closed
+                or type(receipt_id) is not UUID
+                or type(approved_at) is not datetime
+            ):
                 raise PermissionError("latency_deviation_receipt_invalid")
             approved_at = _require_aware(approved_at, name="approved_at")
             async with self._uow_factory() as uow:
@@ -672,7 +716,6 @@ def _cmd_approve(args: argparse.Namespace) -> int:
     ).hexdigest()
     approved_at = datetime.now(UTC)
     composition = load_release_ceremony_composition()
-    service: PersistedLatencyDeviationApprovalService | None = None
     try:
         signer = composition.signer(
             args.signer_service,
@@ -695,8 +738,6 @@ def _cmd_approve(args: argparse.Namespace) -> int:
         _write_atomic_signed(output_path, envelope)
         return 0
     finally:
-        if service is not None:
-            service.receipt_verifier.close()
         composition.close()
 
 

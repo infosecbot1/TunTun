@@ -1,67 +1,71 @@
 {
-  "$id": "https://tuntun.local/schemas/evidence-schema-paths-v1.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tuntun.local/schemas/release/evidence-schema-paths-v1.schema.json",
+  "title": "Tuntun release evidence schema path registry",
+  "type": "object",
   "additionalProperties": false,
+  "required": ["schema_version", "schemas"],
   "properties": {
-    "schema_version": {
-      "const": "tuntun.evidence-schema-paths.v1"
-    },
+    "schema_version": {"const": "tuntun.evidence-schema-paths.v1"},
     "schemas": {
-      "additionalProperties": false,
-      "properties": {
-        "acceptance": {
-          "$ref": "#/$defs/repositoryPath"
-        },
-        "family_review": {
-          "$ref": "#/$defs/repositoryPath"
-        },
-        "family_stage": {
-          "$ref": "#/$defs/repositoryPath"
-        },
-        "family_trial": {
-          "$ref": "#/$defs/repositoryPath"
-        },
-        "latency_deviation": {
-          "$ref": "#/$defs/repositoryPath"
-        },
-        "p1r0_approval": {
-          "$ref": "#/$defs/repositoryPath"
-        },
-        "security": {
-          "$ref": "#/$defs/repositoryPath"
-        },
-        "soak_bundle": {
-          "$ref": "#/$defs/repositoryPath"
-        },
-        "soak_run": {
-          "$ref": "#/$defs/repositoryPath"
-        }
-      },
-      "required": [
+      "type": "array",
+      "minItems": 11,
+      "maxItems": 11,
+      "items": {
+        "oneOf": [
+          {"$ref": "#/$defs/resolved_schema_row"},
+          {"$ref": "#/$defs/pending_schema_row"}
+        ]
+      }
+    }
+  },
+  "$defs": {
+    "role": {
+      "type": "string",
+      "enum": [
         "acceptance",
+        "acceptance_measurements",
         "family_review",
         "family_stage",
         "family_trial",
         "latency_deviation",
         "p1r0_approval",
+        "qualification_artifact",
         "security",
         "soak_bundle",
         "soak_run"
-      ],
-      "type": "object"
-    }
-  },
-  "required": [
-    "schema_version",
-    "schemas"
-  ],
-  "type": "object",
-  "$defs": {
-    "repositoryPath": {
-      "maxLength": 256,
-      "minLength": 1,
-      "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$))[A-Za-z0-9._+/-]+$",
-      "type": "string"
+      ]
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "schema_path": {
+      "type": "string",
+      "maxLength": 512,
+      "pattern": "^(?!/)(?!.*//)(?!.*(^|/)\\.\\.?($|/))[A-Za-z0-9._+\\-/]+\\.json$"
+    },
+    "resolved_schema_row": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["role", "status", "path", "sha256"],
+      "properties": {
+        "role": {"$ref": "#/$defs/role"},
+        "status": {"const": "resolved"},
+        "path": {"$ref": "#/$defs/schema_path"},
+        "sha256": {"$ref": "#/$defs/sha256"}
+      }
+    },
+    "pending_schema_row": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["role", "status", "path", "pending_on"],
+      "properties": {
+        "role": {"$ref": "#/$defs/role"},
+        "status": {"const": "pending_task8"},
+        "path": {"$ref": "#/$defs/schema_path"},
+        "pending_on": {"const": "Task8 integration"}
+      }
     }
   }
 }

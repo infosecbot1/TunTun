@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from pathlib import Path
+import hashlib
+import re
+from collections.abc import Mapping, Sequence
+from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 
 import jsonschema  # type: ignore[import-untyped]
 
+from scripts.control_files import parse_control_json_bytes, read_frozen_control
 from scripts.evidence import parse_control_json
 
 EVIDENCE_SCHEMA_ROLES = frozenset(
     {
         "security",
         "acceptance",
+        "acceptance_measurements",
         "soak_bundle",
         "soak_run",
         "latency_deviation",
@@ -21,9 +25,12 @@ EVIDENCE_SCHEMA_ROLES = frozenset(
         "family_stage",
         "family_review",
         "p1r0_approval",
+        "qualification_artifact",
     }
 )
 _REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_RESOLVED_ROW_FIELDS = frozenset({"path", "role", "sha256", "status"})
 
 
 def load_evidence_schema_paths(
@@ -52,33 +59,66 @@ def load_evidence_schema_paths(
         jsonschema.Draft202012Validator(schema).validate(document)
     except (OSError, TypeError, ValueError, jsonschema.SchemaError, jsonschema.ValidationError):
         raise ValueError("evidence schema path registry rejected") from None
-    raw_paths = document.get("schemas")
+    raw_rows = document.get("schemas")
     if (
         set(document) != {"schema_version", "schemas"}
         or document.get("schema_version") != "tuntun.evidence-schema-paths.v1"
-        or not isinstance(raw_paths, Mapping)
-        or set(raw_paths) != EVIDENCE_SCHEMA_ROLES
+        or not isinstance(raw_rows, Sequence)
+        or isinstance(raw_rows, (str, bytes, bytearray))
+        or len(raw_rows) != len(EVIDENCE_SCHEMA_ROLES)
     ):
         raise ValueError("evidence schema path registry rejected")
     result: dict[str, Path] = {}
-    for role in sorted(EVIDENCE_SCHEMA_ROLES):
-        value = raw_paths.get(role)
+    for row in raw_rows:
         if (
-            type(value) is not str
-            or not value
-            or "\\" in value
-            or Path(value).is_absolute()
-            or any(part in {"", ".", ".."} for part in Path(value).parts)
+            not isinstance(row, Mapping)
+            or set(row) != _RESOLVED_ROW_FIELDS
+            or row.get("status") != "resolved"
         ):
             raise ValueError("evidence schema path registry rejected")
-        lexical = root.joinpath(*Path(value).parts)
+        role = row.get("role")
+        value = row.get("path")
+        expected_sha256 = row.get("sha256")
+        if (
+            type(role) is not str
+            or role not in EVIDENCE_SCHEMA_ROLES
+            or role in result
+            or type(value) is not str
+            or not value
+            or "\\" in value
+            or type(expected_sha256) is not str
+            or _SHA256.fullmatch(expected_sha256) is None
+        ):
+            raise ValueError("evidence schema path registry rejected")
+        relative = PurePosixPath(value)
+        if (
+            relative.is_absolute()
+            or not relative.parts
+            or relative.as_posix() != value
+            or any(part in {"", ".", ".."} for part in relative.parts)
+        ):
+            raise ValueError("evidence schema path registry rejected")
+        lexical = root.joinpath(*relative.parts)
         try:
+            raw_schema = read_frozen_control(lexical, max_bytes=1024 * 1024)
+            if hashlib.sha256(raw_schema).hexdigest() != expected_sha256:
+                raise ValueError
+            parsed_schema = parse_control_json_bytes(
+                raw_schema,
+                max_bytes=1024 * 1024,
+                require_canonical=False,
+            )
+            if type(parsed_schema) is not dict:
+                raise ValueError
+            jsonschema.Draft202012Validator.check_schema(parsed_schema)
             resolved = lexical.resolve(strict=True)
-        except OSError:
+        except (OSError, TypeError, ValueError, jsonschema.SchemaError):
             raise ValueError("evidence schema path registry rejected") from None
         if not resolved.is_relative_to(root) or lexical.is_symlink() or not resolved.is_file():
             raise ValueError("evidence schema path registry rejected")
         result[role] = resolved
+    if set(result) != EVIDENCE_SCHEMA_ROLES:
+        raise ValueError("evidence schema path registry rejected")
     return MappingProxyType(result)
 
 

@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tuntun.local/schemas/release/publication-authorization-v1.schema.json",
+  "title": "Tuntun manual publication authorization payload",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "decision",
+    "version",
+    "commit",
+    "tag",
+    "tag_signer_fingerprint",
+    "candidate_manifest_sha256",
+    "p1r0_approval_sha256",
+    "evidence_hashes",
+    "installed_commit",
+    "authorized_at"
+  ],
+  "properties": {
+    "schema_version": {"const": "tuntun.publication-authorization.v1"},
+    "decision": {"const": "authorized_for_manual_publication"},
+    "version": {
+      "type": "string",
+      "pattern": "^0\\.1\\.0-beta\\.[1-9][0-9]*$"
+    },
+    "commit": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "tag": {
+      "type": "string",
+      "pattern": "^v0\\.1\\.0-beta\\.[1-9][0-9]*$"
+    },
+    "tag_signer_fingerprint": {
+      "type": "string",
+      "pattern": "^[0-9A-F]{40,64}$"
+    },
+    "candidate_manifest_sha256": {"$ref": "#/$defs/sha256"},
+    "p1r0_approval_sha256": {"$ref": "#/$defs/sha256"},
+    "evidence_hashes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "acceptance_report_sha256",
+        "security_evidence_sha256",
+        "soak_evidence_sha256",
+        "family_trial_sha256"
+      ],
+      "properties": {
+        "acceptance_report_sha256": {"$ref": "#/$defs/sha256"},
+        "security_evidence_sha256": {"$ref": "#/$defs/sha256"},
+        "soak_evidence_sha256": {"$ref": "#/$defs/sha256"},
+        "family_trial_sha256": {"$ref": "#/$defs/sha256"}
+      }
+    },
+    "installed_commit": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "authorized_at": {"type": "string", "format": "date-time"}
+  },
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  }
+}

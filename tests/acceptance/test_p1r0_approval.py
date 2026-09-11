@@ -752,8 +752,42 @@ def test_evidence_schema_path_registry_rejects_parent_traversal(tmp_path: Path) 
 
     schema = Path("release/schemas/evidence-schema-paths-v1.schema.json")
     value = json.loads(Path("release/evidence-schema-paths-v1.json").read_bytes())
-    value["schemas"]["security"] = "../security-evidence-v1.schema.json"
+    security = next(row for row in value["schemas"] if row["role"] == "security")
+    security["path"] = "../security-evidence-v1.schema.json"
     registry = tmp_path / "schema-paths.json"
+    registry.write_bytes(canonical(value))
+
+    with pytest.raises(ValueError, match="schema path registry"):
+        load_evidence_schema_paths(registry, schema)
+
+
+@pytest.mark.parametrize("mutation", ("hash_drift", "pending", "duplicate_role"))
+def test_evidence_schema_path_registry_rejects_untrusted_rows(
+    tmp_path: Path,
+    mutation: str,
+) -> None:
+    from scripts.evidence_schema_paths import load_evidence_schema_paths
+
+    schema = Path("release/schemas/evidence-schema-paths-v1.schema.json")
+    value = json.loads(Path("release/evidence-schema-paths-v1.json").read_bytes())
+    security = next(row for row in value["schemas"] if row["role"] == "security")
+    if mutation == "hash_drift":
+        security["sha256"] = "0" * 64
+    elif mutation == "pending":
+        security.clear()
+        security.update(
+            {
+                "path": "security/schemas/security-evidence-v1.schema.json",
+                "pending_on": "Task8 integration",
+                "role": "security",
+                "status": "pending_task8",
+            }
+        )
+    elif mutation == "duplicate_role":
+        security["role"] = "acceptance"
+    else:  # pragma: no cover - parametrization is closed above
+        raise AssertionError(mutation)
+    registry = tmp_path / f"schema-paths-{mutation}.json"
     registry.write_bytes(canonical(value))
 
     with pytest.raises(ValueError, match="schema path registry"):

@@ -1,0 +1,115 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tuntun.local/schemas/release/publication-record-v1.schema.json",
+  "title": "Tuntun verified draft publication record payload",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "decision",
+    "authorization_sha256",
+    "candidate_manifest_sha256",
+    "version",
+    "commit",
+    "draft_release_id",
+    "draft_tag",
+    "assets",
+    "artifact_hashes",
+    "verified_at"
+  ],
+  "properties": {
+    "schema_version": {"const": "tuntun.publication-record.v1"},
+    "decision": {"const": "draft_assets_verified"},
+    "authorization_sha256": {"$ref": "#/$defs/sha256"},
+    "candidate_manifest_sha256": {"$ref": "#/$defs/sha256"},
+    "version": {
+      "type": "string",
+      "pattern": "^0\\.1\\.0-beta\\.[1-9][0-9]*$"
+    },
+    "commit": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "draft_release_id": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "draft_tag": {
+      "type": "string",
+      "pattern": "^v0\\.1\\.0-beta\\.[1-9][0-9]*$"
+    },
+    "assets": {
+      "type": "object",
+      "additionalProperties": {"$ref": "#/$defs/asset"},
+      "minProperties": 19,
+      "maxProperties": 19
+    },
+    "artifact_hashes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "acceptance_evidence",
+        "admin_assets",
+        "family_trial_evidence",
+        "license_inventory",
+        "model_manifest",
+        "npm_sbom",
+        "p1r0_approval",
+        "provenance",
+        "python_sbom",
+        "python_wheels",
+        "qualification_manifest",
+        "reachy_package",
+        "reachy_package_manifest",
+        "reachy_package_sha256",
+        "security_evidence",
+        "soak_evidence",
+        "source_archive"
+      ],
+      "properties": {
+        "acceptance_evidence": {"$ref": "#/$defs/sha256"},
+        "admin_assets": {"$ref": "#/$defs/sha256"},
+        "family_trial_evidence": {"$ref": "#/$defs/sha256"},
+        "license_inventory": {"$ref": "#/$defs/sha256"},
+        "model_manifest": {"$ref": "#/$defs/sha256"},
+        "npm_sbom": {"$ref": "#/$defs/sha256"},
+        "p1r0_approval": {"$ref": "#/$defs/sha256"},
+        "provenance": {"$ref": "#/$defs/sha256"},
+        "python_sbom": {"$ref": "#/$defs/sha256"},
+        "python_wheels": {"$ref": "#/$defs/sha256"},
+        "qualification_manifest": {"$ref": "#/$defs/sha256"},
+        "reachy_package": {"$ref": "#/$defs/sha256"},
+        "reachy_package_manifest": {"$ref": "#/$defs/sha256"},
+        "reachy_package_sha256": {"$ref": "#/$defs/sha256"},
+        "security_evidence": {"$ref": "#/$defs/sha256"},
+        "soak_evidence": {"$ref": "#/$defs/sha256"},
+        "source_archive": {"$ref": "#/$defs/sha256"}
+      }
+    },
+    "verified_at": {"type": "string", "format": "date-time"}
+  },
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "asset": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "size", "sha256"],
+      "properties": {
+        "id": {"type": "integer", "minimum": 1},
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._+\\-]+$"
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967296
+        },
+        "sha256": {"$ref": "#/$defs/sha256"}
+      }
+    }
+  }
+}
