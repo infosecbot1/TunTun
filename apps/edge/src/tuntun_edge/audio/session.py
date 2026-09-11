@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Final, Literal, Protocol
+from typing import Final, Literal, Protocol, TypeAlias
 from uuid import UUID, uuid4
 
 from tuntun_edge.audio.buffer import AudioRing
@@ -41,8 +41,8 @@ class PostWakeAudio:
     pcm: bytes = field(repr=False)
 
 
-type TurnFinishReason = Literal["vad_end"]
-type TurnCancelReason = Literal[
+TurnFinishReason: TypeAlias = Literal["vad_end"]  # noqa: UP040 -- Edge supports Python 3.11.
+TurnCancelReason: TypeAlias = Literal[  # noqa: UP040 -- Edge supports Python 3.11.
     "stop",
     "privacy",
     "cancel",
@@ -63,7 +63,9 @@ class TurnCancelled:
     reason: TurnCancelReason
 
 
-type WakeSessionEvent = TurnStarted | PostWakeAudio | TurnFinished | TurnCancelled
+WakeSessionEvent: TypeAlias = (  # noqa: UP040 -- Edge supports Python 3.11.
+    TurnStarted | PostWakeAudio | TurnFinished | TurnCancelled
+)
 
 
 class WakeSessionCoordinatorError(RuntimeError):
