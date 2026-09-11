@@ -1,4 +1,4 @@
-.PHONY: bootstrap format lint typecheck test test-security test-contract web-test web-build web-e2e scenario-typecheck scenario-check privacy-atomic-build-deps privacy-atomic-wheel-smoke core-wheel-smoke check verify-private-data security-scan model-manifest-check sbom license-check listener-scan egress-scan fuzz qualify-release-artifacts verify-release-evidence
+.PHONY: bootstrap format lint typecheck test test-security test-contract web-test web-build web-e2e scenario-typecheck scenario-check privacy-atomic-build-deps privacy-atomic-wheel-smoke core-wheel-smoke check verify-private-data security-scan model-manifest-check sbom license-check listener-scan egress-scan fuzz build-hosted-release-artifacts qualify-release-artifacts owner-local-qualify-release-artifacts verify-release-evidence
 bootstrap:
 	uv sync --all-packages
 	pnpm install --frozen-lockfile
@@ -56,7 +56,15 @@ egress-scan:
 	uv run python scripts/scan_network_surface.py --root . --forbid-core-tcp --forbid-media-proxy-tcp --forbid-camera-public
 fuzz:
 	uv run pytest tests/property -q
-qualify-release-artifacts:
+build-hosted-release-artifacts:
+	rm -rf dist/hosted-release
+	mkdir -p dist/hosted-release
+	git archive --format=tar --output dist/hosted-release/source-archive.tar HEAD
+	printf '%s\n' 'Hosted release portability artifact only. Production qualification remains owner-local.' > dist/hosted-release/README.txt
+	shasum -a 256 dist/hosted-release/README.txt dist/hosted-release/source-archive.tar > dist/hosted-release/SHA256SUMS
+qualify-release-artifacts: owner-local-qualify-release-artifacts
+owner-local-qualify-release-artifacts:
+	@test "$${TUNTUN_RELEASE_PHYSICAL_CEREMONY:-}" = "1" || { echo "owner-local release ceremony requires TUNTUN_RELEASE_PHYSICAL_CEREMONY=1 on the approved Keychain target" >&2; exit 2; }
 	uv run python scripts/run_release_ceremony.py qualify --root . --version 0.1.0-beta.1 --source-date-epoch 1777777777 --candidate-dir dist/release-candidate --schema-root security/schemas --signer-registry security/evidence-signers-v1.json --lan-scanner-identity "$${TUNTUN_RELEASE_LAN_SCANNER_IDENTITY:?set TUNTUN_RELEASE_LAN_SCANNER_IDENTITY}" --outer-scanner-identity "$${TUNTUN_RELEASE_OUTER_SCANNER_IDENTITY:?set TUNTUN_RELEASE_OUTER_SCANNER_IDENTITY}" --lan-scan-target "$${TUNTUN_RELEASE_LAN_SCAN_TARGET:?set TUNTUN_RELEASE_LAN_SCAN_TARGET}" --outer-scan-target "$${TUNTUN_RELEASE_OUTER_SCAN_TARGET:?set TUNTUN_RELEASE_OUTER_SCAN_TARGET}"
 verify-release-evidence:
 	uv run python scripts/run_release_ceremony.py verify --root . --version 0.1.0-beta.1 --source-date-epoch 1777777777 --candidate-dir dist/release-candidate --schema-root security/schemas --signer-registry security/evidence-signers-v1.json

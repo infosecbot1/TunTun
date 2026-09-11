@@ -283,6 +283,8 @@ UPLOAD_ARTIFACT_ACTION = "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886
 ATTEST_BUILD_PROVENANCE_ACTION = (
     "actions/attest-build-provenance@db473fddc028af60658334401dc6fa3ffd8669fd"
 )
+HOSTED_RELEASE_ARTIFACT_COMMAND = "/usr/bin/make build-hosted-release-artifacts"
+HOSTED_RELEASE_ARTIFACT_PATH = "dist/hosted-release"
 RELEASE_STEPS = [
     {
         "name": ARCHITECTURE_CHECK_STEP_NAME,
@@ -301,15 +303,17 @@ RELEASE_STEPS = [
     },
     {"shell": ARCHITECTURE_CHECK_SHELL, "run": MANAGED_SYNC_COMMAND},
     {"shell": ARCHITECTURE_CHECK_SHELL, "run": "pnpm install --frozen-lockfile"},
-    {"shell": ARCHITECTURE_CHECK_SHELL, "run": "/usr/bin/make qualify-release-artifacts"},
-    {"shell": ARCHITECTURE_CHECK_SHELL, "run": "/usr/bin/make verify-release-evidence"},
+    {"shell": ARCHITECTURE_CHECK_SHELL, "run": HOSTED_RELEASE_ARTIFACT_COMMAND},
     {
         "uses": UPLOAD_ARTIFACT_ACTION,
-        "with": {"name": "phase1-v0.1.0-beta.1-candidate", "path": "dist/release-candidate"},
+        "with": {
+            "name": "phase1-v0.1.0-beta.1-hosted-build",
+            "path": HOSTED_RELEASE_ARTIFACT_PATH,
+        },
     },
     {
         "uses": ATTEST_BUILD_PROVENANCE_ACTION,
-        "with": {"subject-path": "dist/release-candidate/**"},
+        "with": {"subject-path": f"{HOSTED_RELEASE_ARTIFACT_PATH}/**"},
     },
 ]
 
@@ -629,6 +633,35 @@ def _assert_release_workflow_policy(path: Path) -> None:
     assert all("publish" not in step.get("run", "").casefold() for step in RELEASE_STEPS)
     assert any(step.get("uses") == UPLOAD_ARTIFACT_ACTION for step in RELEASE_STEPS)
     assert any(step.get("uses") == ATTEST_BUILD_PROVENANCE_ACTION for step in RELEASE_STEPS)
+
+
+def test_release_workflow_uses_hosted_safe_release_artifact_target() -> None:
+    workflow = yaml.safe_load((WORKFLOW_ROOT / "release.yml").read_text(encoding="utf-8"))
+    runs = [
+        step["run"]
+        for step in workflow["jobs"]["build-attest"]["steps"]
+        if isinstance(step, Mapping) and "run" in step
+    ]
+
+    assert HOSTED_RELEASE_ARTIFACT_COMMAND in runs
+    hosted_forbidden = (
+        "qualify-release-artifacts",
+        "owner-local-qualify-release-artifacts",
+        "scripts/run_release_ceremony.py qualify",
+        "TUNTUN_RELEASE_PHYSICAL_CEREMONY",
+        "TUNTUN_RELEASE_LAN_SCANNER_IDENTITY",
+        "TUNTUN_RELEASE_OUTER_SCANNER_IDENTITY",
+        "TUNTUN_RELEASE_LAN_SCAN_TARGET",
+        "TUNTUN_RELEASE_OUTER_SCAN_TARGET",
+        "TUNTUN_ALLOW_REACHY_HARDWARE",
+        "reachy_hardware",
+        "live_cloud",
+        "keychain",
+    )
+    for command in runs:
+        lowered = command.casefold()
+        for forbidden in hosted_forbidden:
+            assert forbidden.casefold() not in lowered, (command, forbidden)
 
 
 def test_every_yml_and_yaml_workflow_has_only_fixed_runners_and_full_sha_actions() -> None:

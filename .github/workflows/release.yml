@@ -47,13 +47,11 @@ jobs:
       - shell: /bin/bash --noprofile --norc -p -euo pipefail {0}
         run: pnpm install --frozen-lockfile
       - shell: /bin/bash --noprofile --norc -p -euo pipefail {0}
-        run: /usr/bin/make qualify-release-artifacts
-      - shell: /bin/bash --noprofile --norc -p -euo pipefail {0}
-        run: /usr/bin/make verify-release-evidence
+        run: /usr/bin/make build-hosted-release-artifacts
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: phase1-v0.1.0-beta.1-candidate
-          path: dist/release-candidate
+          name: phase1-v0.1.0-beta.1-hosted-build
+          path: dist/hosted-release
       - uses: actions/attest-build-provenance@db473fddc028af60658334401dc6fa3ffd8669fd # v2.4.0
         with:
-          subject-path: dist/release-candidate/**
+          subject-path: dist/hosted-release/**

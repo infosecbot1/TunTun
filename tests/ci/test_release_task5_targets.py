@@ -55,9 +55,10 @@ def _script_has_argparse_cli(path: Path) -> bool:
 
 
 def test_release_make_targets_run_production_ceremony_not_pytest_only() -> None:
-    qualify = _make_target_body("qualify-release-artifacts")
+    qualify = _make_target_body("owner-local-qualify-release-artifacts")
     verify = _make_target_body("verify-release-evidence")
 
+    assert "TUNTUN_RELEASE_PHYSICAL_CEREMONY" in qualify
     assert "scripts/run_release_ceremony.py qualify" in qualify
     assert "dist/release-candidate" in qualify
     assert "uv run pytest" not in qualify
@@ -73,6 +74,21 @@ def test_documented_ceremony_e_assembler_command_points_to_real_cli() -> None:
     for script in scripts:
         assert (ROOT / script).is_file()
         assert _script_has_argparse_cli(script), script
+
+
+def test_hosted_release_make_target_never_runs_production_ceremony() -> None:
+    hosted = _make_target_body("build-hosted-release-artifacts")
+
+    assert "dist/hosted-release" in hosted
+    assert "scripts/run_release_ceremony.py qualify" not in hosted
+    assert "qualify-release-artifacts" not in hosted
+    assert "owner-local-qualify-release-artifacts" not in hosted
+    assert "TUNTUN_RELEASE_PHYSICAL_CEREMONY" not in hosted
+    assert "TUNTUN_RELEASE_LAN_SCANNER_IDENTITY" not in hosted
+    assert "TUNTUN_RELEASE_OUTER_SCANNER_IDENTITY" not in hosted
+    assert "TUNTUN_RELEASE_LAN_SCAN_TARGET" not in hosted
+    assert "TUNTUN_RELEASE_OUTER_SCAN_TARGET" not in hosted
+    assert "TUNTUN_ALLOW_REACHY_HARDWARE" not in hosted
 
 
 def test_checked_in_security_targets_execute_every_required_release_gate() -> None:
