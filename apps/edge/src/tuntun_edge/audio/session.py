@@ -1,0 +1,248 @@
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Final, Literal, Protocol, TypeAlias
+from uuid import UUID, uuid4
+
+from tuntun_edge.audio.buffer import AudioRing
+from tuntun_edge.audio.vad import VAD_FRAME_BYTES, VadResult
+from tuntun_edge.audio.wakeword import WAKE_FRAME_BYTES, WakeFrameDecision
+
+WAKE_FRAME_DURATION_MS: Final = 80
+DEFAULT_MAX_POST_WAKE_FRAMES: Final = 90_000 // WAKE_FRAME_DURATION_MS
+
+_CONTROL_FLOW_ERRORS: tuple[type[BaseException], ...] = (
+    asyncio.CancelledError,
+    KeyboardInterrupt,
+    SystemExit,
+    GeneratorExit,
+)
+
+
+class WakeDecisionPort(Protocol):
+    def process_with_score(self, frame: bytes) -> WakeFrameDecision: ...
+
+
+class VadPort(Protocol):
+    def process(self, frame: bytes) -> VadResult: ...
+
+
+@dataclass(frozen=True, slots=True)
+class TurnStarted:
+    turn_id: UUID
+    wake_score_micros: int
+
+
+@dataclass(frozen=True, slots=True)
+class PostWakeAudio:
+    turn_id: UUID
+    pcm: bytes = field(repr=False)
+
+
+TurnFinishReason: TypeAlias = Literal["vad_end"]
+TurnCancelReason: TypeAlias = Literal[
+    "stop",
+    "privacy",
+    "cancel",
+    "turn_byte_limit",
+    "turn_time_limit",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class TurnFinished:
+    turn_id: UUID
+    reason: TurnFinishReason
+
+
+@dataclass(frozen=True, slots=True)
+class TurnCancelled:
+    turn_id: UUID
+    reason: TurnCancelReason
+
+
+WakeSessionEvent: TypeAlias = TurnStarted | PostWakeAudio | TurnFinished | TurnCancelled
+
+
+class WakeSessionCoordinatorError(RuntimeError):
+    def __init__(self) -> None:
+        super().__init__("wake-session-detector-fault")
+
+
+class WakeVadSessionCoordinator:
+    """Pure local coordinator from wake detection to bounded post-wake audio."""
+
+    __slots__ = (
+        "_active_turn_id",
+        "_max_post_wake_frames",
+        "_post_wake_frames",
+        "_ring",
+        "_stop_detector",
+        "_turn_id_factory",
+        "_vad",
+        "_wake_detector",
+    )
+
+    def __init__(
+        self,
+        *,
+        ring: AudioRing,
+        wake_detector: WakeDecisionPort,
+        vad: VadPort,
+        stop_detector: WakeDecisionPort | None = None,
+        max_post_wake_frames: int = DEFAULT_MAX_POST_WAKE_FRAMES,
+        turn_id_factory: Callable[[], UUID] = uuid4,
+    ) -> None:
+        if not callable(getattr(wake_detector, "process_with_score", None)):
+            raise TypeError("wake-session-wake-port")
+        if not callable(getattr(vad, "process", None)):
+            raise TypeError("wake-session-vad-port")
+        if not callable(turn_id_factory):
+            raise TypeError("wake-session-turn-id-factory")
+        if stop_detector is not None and not callable(
+            getattr(stop_detector, "process_with_score", None),
+        ):
+            raise TypeError("wake-session-stop-port")
+        if (
+            type(max_post_wake_frames) is not int
+            or not 1 <= max_post_wake_frames <= DEFAULT_MAX_POST_WAKE_FRAMES
+        ):
+            raise ValueError("wake-session-frame-limit")
+        self._ring = ring
+        self._wake_detector = wake_detector
+        self._vad = vad
+        self._stop_detector = stop_detector
+        self._max_post_wake_frames = max_post_wake_frames
+        self._post_wake_frames = 0
+        self._turn_id_factory = turn_id_factory
+        self._active_turn_id: UUID | None = None
+
+    def process_frame(self, frame: bytes) -> tuple[WakeSessionEvent, ...]:
+        if type(frame) is not bytes or len(frame) != WAKE_FRAME_BYTES:
+            raise ValueError("wake-session-frame-contract")
+        try:
+            return self._process_valid_frame(frame)
+        except _CONTROL_FLOW_ERRORS:
+            self._clear_active_turn()
+            raise
+        except Exception:
+            self._clear_active_turn()
+            raise WakeSessionCoordinatorError() from None
+
+    def _process_valid_frame(self, frame: bytes) -> tuple[WakeSessionEvent, ...]:
+        active_turn_id = self._active_turn_id
+        if active_turn_id is not None:
+            vad_ended, vad_active = self._observe_vad_frame(frame)
+            if self._stop_detected(frame, vad_active=vad_active):
+                return (self._cancel_turn("stop"),)
+            if vad_ended:
+                return (self._finish_turn("vad_end"),)
+            if self._post_wake_frames >= self._max_post_wake_frames:
+                return (self._cancel_turn("turn_time_limit"),)
+            if not self._append_post_wake(frame):
+                return (self._cancel_turn("turn_byte_limit"),)
+            return (PostWakeAudio(turn_id=active_turn_id, pcm=frame),)
+
+        self._ring.append_pre_wake(frame)
+        decision = self._wake_detector.process_with_score(frame)
+        if not decision.detected:
+            return ()
+
+        turn_id = self._turn_id_factory()
+        if type(turn_id) is not UUID:
+            raise TypeError("wake-session-turn-id")
+        self._ring.begin_turn()
+        self._active_turn_id = turn_id
+        if not self._append_post_wake(frame):
+            return (
+                TurnStarted(turn_id=turn_id, wake_score_micros=decision.score_micros),
+                self._cancel_turn("turn_byte_limit"),
+            )
+        vad_ended, _vad_active = self._observe_vad_frame(frame)
+        if vad_ended:
+            return (
+                TurnStarted(turn_id=turn_id, wake_score_micros=decision.score_micros),
+                self._finish_turn("vad_end"),
+            )
+        return (
+            TurnStarted(turn_id=turn_id, wake_score_micros=decision.score_micros),
+            PostWakeAudio(turn_id=turn_id, pcm=frame),
+        )
+
+    def privacy(self) -> tuple[TurnCancelled, ...]:
+        if self._active_turn_id is None:
+            return ()
+        return (self._cancel_turn("privacy"),)
+
+    def cancel(self) -> tuple[TurnCancelled, ...]:
+        if self._active_turn_id is None:
+            return ()
+        return (self._cancel_turn("cancel"),)
+
+    def _observe_vad_frame(self, frame: bytes) -> tuple[bool, bool]:
+        if WAKE_FRAME_BYTES % VAD_FRAME_BYTES != 0:
+            raise RuntimeError("wake-session-vad-frame-contract")
+        vad_active = False
+        for offset in range(0, len(frame), VAD_FRAME_BYTES):
+            result = self._vad.process(frame[offset : offset + VAD_FRAME_BYTES])
+            vad_active = vad_active or result.is_voice or result.started
+            if result.ended:
+                return True, vad_active
+        return False, vad_active
+
+    def _stop_detected(self, frame: bytes, *, vad_active: bool) -> bool:
+        if not vad_active or self._stop_detector is None:
+            return False
+        return self._stop_detector.process_with_score(frame).detected
+
+    def _append_post_wake(self, frame: bytes) -> bool:
+        try:
+            self._ring.append_post_wake(frame)
+        except ValueError as error:
+            if str(error) != "audio-ring-turn-limit":
+                raise
+            return False
+        self._post_wake_frames += 1
+        return True
+
+    def _finish_turn(self, reason: TurnFinishReason) -> TurnFinished:
+        turn_id = self._active_turn_id
+        if turn_id is None:
+            raise RuntimeError("wake-session-no-active-turn")
+        self._ring.clear()
+        self._active_turn_id = None
+        self._post_wake_frames = 0
+        return TurnFinished(turn_id=turn_id, reason=reason)
+
+    def _cancel_turn(self, reason: TurnCancelReason) -> TurnCancelled:
+        turn_id = self._active_turn_id
+        if turn_id is None:
+            raise RuntimeError("wake-session-no-active-turn")
+        self._ring.clear()
+        self._active_turn_id = None
+        self._post_wake_frames = 0
+        return TurnCancelled(turn_id=turn_id, reason=reason)
+
+    def _clear_active_turn(self) -> None:
+        self._ring.clear()
+        self._active_turn_id = None
+        self._post_wake_frames = 0
+
+
+__all__ = [
+    "PostWakeAudio",
+    "DEFAULT_MAX_POST_WAKE_FRAMES",
+    "TurnCancelled",
+    "TurnCancelReason",
+    "TurnFinished",
+    "TurnFinishReason",
+    "TurnStarted",
+    "VadPort",
+    "WakeDecisionPort",
+    "WAKE_FRAME_DURATION_MS",
+    "WakeSessionCoordinatorError",
+    "WakeSessionEvent",
+    "WakeVadSessionCoordinator",
+]
