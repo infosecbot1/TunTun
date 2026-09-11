@@ -324,6 +324,52 @@ def test_reachy_cli_commission_a05_dry_run_has_no_filesystem_effects_or_private_
         assert forbidden not in result.stdout
 
 
+def test_reachy_cli_prepare_a05_dry_run_does_not_construct_physical_runtime(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    descriptor_path = tmp_path / "commissioning-input.json"
+    descriptor_path.write_bytes(_descriptor_bytes(tmp_path, issued_at=datetime.now(UTC)))
+    os.chmod(descriptor_path, 0o600)
+    repository_root = tmp_path / "private-state"
+    repository = ReachyA05CommissioningRepository(repository_root)
+    constructed = False
+
+    def build_runtime() -> object:
+        nonlocal constructed
+        constructed = True
+        raise AssertionError
+
+    monkeypatch.setenv("TUNTUN_ALLOW_REACHY_HARDWARE", "1")
+    monkeypatch.setattr(
+        "tuntun_core.cli.commands.reachy.build_reachy_a05_commissioning_repository",
+        lambda repository_root=None: repository,
+    )
+    monkeypatch.setattr(
+        "tuntun_core.cli.commands.reachy.build_reachy_a05_cli_runtime",
+        build_runtime,
+    )
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "reachy",
+            "prepare-a05",
+            "--input",
+            str(descriptor_path),
+            "--dry-run",
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert result.stderr == ""
+    assert "reachy-a05-preparation=validated\n" in result.stdout
+    assert "deploy_unlock=denied\n" in result.stdout
+    assert "physical_success=not_claimed\n" in result.stdout
+    assert not repository_root.exists()
+    assert constructed is False
+
+
 def test_reachy_cli_commission_a05_publishes_offline_state_with_public_commitments(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

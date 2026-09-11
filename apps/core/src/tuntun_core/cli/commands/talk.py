@@ -365,14 +365,6 @@ def talk(
     if (mode, transport) not in _MODE_MATRIX:
         _unsupported_talk_mode()
     live_gate_available = False
-    if mode == "live-cloud":
-        try:
-            live_gate_available = live_cloud_talk_gate_available()
-        except (OSError, PermissionError, RuntimeError, TypeError, ValueError):
-            live_gate_available = False
-        if live_gate_available is not True:
-            _unsupported_talk_mode()
-        _require_live_cloud_opt_in()
     if (mode, transport) == ("fake", "simulated"):
         try:
             validate_talk_mode(mode, transport)
@@ -382,6 +374,9 @@ def talk(
             asyncio.run(run_fake_simulated_turn(FakeVoiceScript())) for _index in range(turns)
         ]
     elif (mode, transport) == ("live-cloud", "simulated"):
+        live_gate_available = _live_cloud_talk_gate_available_or_false()
+        if live_gate_available is not True:
+            _unsupported_talk_mode()
         try:
             validate_talk_mode(
                 mode,
@@ -390,6 +385,7 @@ def talk(
             )
         except TalkModeError:
             _unsupported_talk_mode()
+        _require_live_cloud_opt_in()
         if wav is None:
             typer.echo(_LIVE_CLOUD_WAV_REQUIRED, err=True)
             raise typer.Exit(code=65)
@@ -415,6 +411,10 @@ def talk(
             raise typer.Exit(code=70) from None
     elif transport == "ssh":
         _require_reachy_hardware_opt_in()
+        if mode == "live-cloud":
+            live_gate_available = _live_cloud_talk_gate_available_or_false()
+            if live_gate_available is not True:
+                _unsupported_talk_mode()
         runtime = _build_reachy_talk_runtime(live=mode == "live-cloud")
         try:
             readiness = runtime.readiness()
@@ -438,6 +438,7 @@ def talk(
             if mode == "fake":
                 outcomes = [asyncio.run(runtime.run_fake_turn()) for _index in range(turns)]
             else:
+                _require_live_cloud_opt_in()
                 dependencies = _build_live_cloud_dependencies()
                 outcomes = asyncio.run(
                     run_live_cloud_reachy_managed(
@@ -485,6 +486,13 @@ def live_cloud_talk_gate_available() -> bool:
     return managed_live_cloud_talk_gate_available()
 
 
+def _live_cloud_talk_gate_available_or_false() -> bool:
+    try:
+        return live_cloud_talk_gate_available()
+    except (OSError, PermissionError, RuntimeError, TypeError, ValueError):
+        return False
+
+
 def confirm_live_cloud_disclosure() -> bool:
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         return False
@@ -523,10 +531,7 @@ def _require_reachy_hardware_opt_in() -> None:
 
 
 def _require_live_cloud_opt_in() -> None:
-    if (
-        os.environ.get(_LIVE_CLOUD_OPT_IN_ENV) != "1"
-        or confirm_live_cloud_disclosure() is not True
-    ):
+    if os.environ.get(_LIVE_CLOUD_OPT_IN_ENV) != "1" or confirm_live_cloud_disclosure() is not True:
         typer.echo(_LIVE_CLOUD_APPROVAL_REQUIRED, err=True)
         raise typer.Exit(code=70)
 

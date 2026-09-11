@@ -106,6 +106,29 @@ def test_reachy_deploy_a05_dry_run_inspects_bundle_without_physical_claim(
     assert result.stderr == ""
 
 
+def test_reachy_deploy_a05_dry_run_does_not_construct_physical_runtime(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle, bundle_sha256 = _write_bundle(tmp_path)
+    constructed = False
+
+    def build_runtime() -> object:
+        nonlocal constructed
+        constructed = True
+        raise AssertionError
+
+    monkeypatch.setenv("TUNTUN_ALLOW_REACHY_HARDWARE", "1")
+    monkeypatch.setattr(reachy_commands, "build_reachy_a05_cli_runtime", build_runtime)
+
+    result = CliRunner().invoke(app, ["reachy", "deploy-a05", "--bundle", str(bundle), "--dry-run"])
+
+    assert result.exit_code == 0
+    assert result.stdout == f"bundle_sha256={bundle_sha256}\nphysical_deploy=not_run\n"
+    assert result.stderr == ""
+    assert constructed is False
+
+
 def test_reachy_deploy_a05_dry_run_rejects_descriptor_archive_digest_mismatch(
     tmp_path: Path,
 ) -> None:
