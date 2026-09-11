@@ -98,6 +98,8 @@ class ReachyOperatorReader:
             "wheel-platform": accepted.selected_wheel_tag,
             "selected-wheel-tag": accepted.selected_wheel_tag,
             "python-executable": accepted.python_executable,
+            "target-tag-set-sha256": accepted.target_tag_set_sha256,
+            "runtime-inventory-sha256": accepted.runtime_inventory_sha256,
         }
         try:
             return values[field]

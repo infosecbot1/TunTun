@@ -3,6 +3,7 @@ from __future__ import annotations
 import builtins
 import hashlib
 import inspect
+import json
 import os
 import socket
 import subprocess
@@ -358,6 +359,8 @@ def test_tuntunctl_reachy_cli_prints_exact_values_and_target(
         "wheel-platform": "py3-none-any\n",
         "selected-wheel-tag": "py3-none-any\n",
         "python-executable": "/venvs/apps_venv/bin/python3\n",
+        "target-tag-set-sha256": _digest("target-tags") + "\n",
+        "runtime-inventory-sha256": _digest("runtime-inventory") + "\n",
     }
     for field, expected in expected_fields.items():
         result = runner.invoke(app, ["reachy", "compatibility", "--field", field])
@@ -389,7 +392,7 @@ def test_tuntunctl_reachy_cli_keeps_usage_errors_at_exit_2(
 
     for arguments in (
         ["reachy", "compatibility"],
-        ["reachy", "compatibility", "--field", "target-tag-set-sha256"],
+        ["reachy", "compatibility", "--field", "not-a-field"],
         ["reachy", "compatibility", "--field", "sdk", "extra"],
         ["reachy", "commissioned-ssh-target", "--numeric"],
         ["reachy", "commissioned-ssh-target", "--plain"],
@@ -444,3 +447,157 @@ def test_tuntunctl_reachy_cli_maps_missing_required_open_flag_to_exit_70(
     assert result.exit_code == 70
     assert result.stdout == ""
     assert result.stderr == "Reachy qualified state unavailable\n"
+
+
+def test_release_extends_the_one_core_reachy_group_repo_free(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tuntun_core.cli.commands import reachy as reachy_commands
+
+    class FakeReleaseService:
+        def network_counters_canonical_json(self) -> str:
+            return json.dumps(
+                {
+                    "boot_uuid": "00000000-0000-4000-8000-000000000001",
+                    "commissioning_generation": 1,
+                    "counter_epoch": "a" * 64,
+                    "cumulative_package_download_dns_or_connect_count": 0,
+                    "firewall_generation": 1,
+                    "sample_sequence": 1,
+                    "schema_version": "tuntun.reachy-network-counters.v1",
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+
+        def reboot_and_wait(self, wait_seconds: int) -> str:
+            assert wait_seconds == 120
+            return "reboot_verified"
+
+        def verify_reboot_canonical_json(
+            self,
+            *,
+            expected_artifact_sha256: str,
+            require_synthetic_turn: bool,
+        ) -> str:
+            assert expected_artifact_sha256 == "b" * 64
+            assert require_synthetic_turn is True
+            return json.dumps(
+                {
+                    "after_boot_uuid": "00000000-0000-4000-8000-000000000002",
+                    "before_boot_uuid": "00000000-0000-4000-8000-000000000001",
+                    "installed_artifact_sha256": "b" * 64,
+                    "managed_app": "running",
+                    "offline_essentials": True,
+                    "pairing": "restored",
+                    "public_listeners": [],
+                    "reboot_witness_sha256": "c" * 64,
+                    "schema_version": "tuntun.reachy-reboot-verification.v1",
+                    "synthetic_turn": "passed",
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+
+    monkeypatch.setattr(
+        reachy_commands.ReachyReleaseQualificationService,
+        "from_fixed_commissioning",
+        staticmethod(lambda: FakeReleaseService()),
+    )
+    runner = CliRunner()
+
+    counters = runner.invoke(app, ["reachy", "network-counters", "--json"])
+    assert counters.exit_code == 0
+    assert json.loads(counters.stdout) == {
+        "boot_uuid": "00000000-0000-4000-8000-000000000001",
+        "commissioning_generation": 1,
+        "counter_epoch": "a" * 64,
+        "cumulative_package_download_dns_or_connect_count": 0,
+        "firewall_generation": 1,
+        "sample_sequence": 1,
+        "schema_version": "tuntun.reachy-network-counters.v1",
+    }
+
+    reboot = runner.invoke(app, ["reachy", "reboot", "--wait-seconds", "120"])
+    assert reboot.exit_code == 0
+    assert reboot.stdout == "reboot_verified\n"
+
+    verified = runner.invoke(
+        app,
+        [
+            "reachy",
+            "verify-reboot",
+            "--synthetic-turn",
+            "--expected-artifact-sha256",
+            "b" * 64,
+            "--json",
+        ],
+    )
+    assert verified.exit_code == 0
+    assert json.loads(verified.stdout)["schema_version"] == "tuntun.reachy-reboot-verification.v1"
+
+
+def test_release_reachy_commands_fail_closed_on_faults(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tuntun_core.cli.commands import reachy as reachy_commands
+
+    class FailingReleaseService:
+        def network_counters_canonical_json(self) -> str:
+            raise RuntimeError("private details")
+
+        def reboot_and_wait(self, wait_seconds: int) -> str:
+            del wait_seconds
+            raise TimeoutError("private details")
+
+        def verify_reboot_canonical_json(
+            self,
+            *,
+            expected_artifact_sha256: str,
+            require_synthetic_turn: bool,
+        ) -> str:
+            del expected_artifact_sha256, require_synthetic_turn
+            raise ValueError("private details")
+
+    monkeypatch.setattr(
+        reachy_commands.ReachyReleaseQualificationService,
+        "from_fixed_commissioning",
+        staticmethod(lambda: FailingReleaseService()),
+    )
+    runner = CliRunner()
+
+    for arguments in (
+        ["reachy", "network-counters", "--json"],
+        ["reachy", "reboot", "--wait-seconds", "120"],
+        [
+            "reachy",
+            "verify-reboot",
+            "--synthetic-turn",
+            "--expected-artifact-sha256",
+            "b" * 64,
+            "--json",
+        ],
+    ):
+        result = runner.invoke(app, arguments)
+        assert result.exit_code == 70
+        assert result.stdout == ""
+        assert result.stderr == "Reachy release qualification unavailable\n"
+
+
+def test_release_reachy_verify_reboot_rejects_unclosed_arguments() -> None:
+    runner = CliRunner()
+
+    for arguments in (
+        ["reachy", "network-counters"],
+        ["reachy", "verify-reboot", "--expected-artifact-sha256", "b" * 64, "--json"],
+        [
+            "reachy",
+            "verify-reboot",
+            "--synthetic-turn",
+            "--expected-artifact-sha256",
+            "B" * 64,
+            "--json",
+        ],
+        ["reachy", "reboot", "--wait-seconds", "0"],
+        ["reachy", "reboot", "--wait-seconds", "301"],
+    ):
+        result = runner.invoke(app, arguments)
+        assert result.exit_code in {2, 70}, arguments

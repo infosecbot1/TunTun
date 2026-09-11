@@ -1436,7 +1436,7 @@ provides-extras = ["simulation"]
 
 [[package]]
 name = "tuntun-edge"
-version = "0.1.0.dev0"
+version = "0.1.0b1"
 source = { editable = "apps/edge" }
 dependencies = [
     { name = "cryptography" },

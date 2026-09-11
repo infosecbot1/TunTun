@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sys
+from pathlib import Path
 from typing import Annotated
 
 import typer
@@ -25,6 +26,27 @@ def managed() -> None:
     from tuntun_edge.cli.managed import managed as run_managed
 
     run_managed()
+
+
+@app.command("verify-install")
+def verify_install(
+    app_root: Annotated[
+        Path,
+        typer.Option("--app-root", help="Exact final managed-app release root."),
+    ],
+    compatibility: Annotated[
+        Path,
+        typer.Option("--compatibility", help="Exact compatibility.json under app root."),
+    ],
+    artifact_sha256: Annotated[
+        str,
+        typer.Option("--artifact-sha256", help="Installed Reachy package digest."),
+    ],
+) -> None:
+    """Verify the installed managed app before daemon registration."""
+    from tuntun_edge.cli.verify_install import command
+
+    command(app_root=app_root, compatibility=compatibility, artifact_sha256=artifact_sha256)
 
 
 @reachy_app.command("commission")

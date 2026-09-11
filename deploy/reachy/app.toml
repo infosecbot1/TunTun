@@ -1,0 +1,15 @@
+[app]
+id = "com.tuntun.edge"
+version = "0.1.0-beta.1"
+entrypoint = "entrypoint.sh"
+managed_by = "reachy-mini-app-assistant"
+
+[runtime]
+python_source = "compatibility.json"
+telemetry = false
+network_downloads = false
+
+[compatibility]
+sdk_pin_source = "uv.lock"
+daemon_pin_source = "var/hardware/reachy-capabilities.json"
+require_exact_match = true

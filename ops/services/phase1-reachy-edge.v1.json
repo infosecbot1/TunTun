@@ -1,0 +1,43 @@
+{
+  "artifact_roles": [
+    "reachy_package",
+    "reachy_package_sha256",
+    "reachy_package_manifest"
+  ],
+  "entrypoint_first_effect": "require_current_boot_receipt",
+  "fail_closed_deferred_slices": [
+    "production_firewall_unit_runtime",
+    "mac_public_transport_hardening",
+    "full_streaming_archive_verifier",
+    "core_reboot_qualification",
+    "real_reachy_reboot_evidence"
+  ],
+  "managed_app_id": "com.tuntun.edge",
+  "packaged_paths": [
+    "deploy/reachy/app.toml",
+    "deploy/reachy/entrypoint.sh",
+    "deploy/reachy/install_payload.sh",
+    "deploy/reachy/recover_install.sh",
+    "deploy/reachy/install_recovery_hook.sh",
+    "deploy/reachy/recovery_bootstrap.py"
+  ],
+  "preserved_state": [
+    "reachy_commissioning",
+    "tls_signing_hmac_keys",
+    "household_pairing",
+    "non_tuntun_managed_app_state",
+    "unrelated_assistant_apps_and_hooks"
+  ],
+  "removed_state": [
+    "managed_code",
+    "current_link",
+    "install_journals",
+    "recovery_helper"
+  ],
+  "service_family_id": "phase1-reachy-edge.v1",
+  "systemd_units": [
+    "tuntun-reachy-firewall-baseline.service",
+    "tuntun-reachy-firewall.service"
+  ],
+  "target_kind": "reachy_managed_app"
+}

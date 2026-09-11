@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
+import re
 import stat
 import zipfile
 from collections.abc import Callable
@@ -36,6 +37,9 @@ from tuntun_core.services.reachy.operator import (
     ReachyOperatorReader,
     ReachyOperatorStateUnavailable,
 )
+from tuntun_core.services.reachy.release_qualification import (
+    ReachyReleaseQualificationService,
+)
 
 reachy_app = typer.Typer(
     no_args_is_help=True,
@@ -50,6 +54,8 @@ _MAX_BUNDLE_ARCHIVE_BYTES = _MAX_BUNDLE_ARTIFACT_BYTES + 1024 * 1024
 _MAX_COMMISSIONING_INPUT_BYTES = 65_536
 _MAX_DECOMMISSION_PROOF_BYTES = 4096
 _READ_FLAGS = os.O_RDONLY | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
+_RELEASE_OPERATIONAL_ERROR_MESSAGE = "Reachy release qualification unavailable"
+_ARTIFACT_SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +72,8 @@ class CompatibilityField(StrEnum):
     WHEEL_PLATFORM = "wheel-platform"
     SELECTED_WHEEL_TAG = "selected-wheel-tag"
     PYTHON_EXECUTABLE = "python-executable"
+    TARGET_TAG_SET_SHA256 = "target-tag-set-sha256"
+    RUNTIME_INVENTORY_SHA256 = "runtime-inventory-sha256"
 
 
 def _emit_value(operation: Callable[[], str]) -> None:
@@ -73,6 +81,14 @@ def _emit_value(operation: Callable[[], str]) -> None:
         typer.echo(operation())
     except ReachyOperatorStateUnavailable:
         typer.echo(_OPERATIONAL_ERROR_MESSAGE, err=True)
+        raise typer.Exit(code=70) from None
+
+
+def _emit_release_value(operation: Callable[[], str]) -> None:
+    try:
+        typer.echo(operation())
+    except (OSError, PermissionError, RuntimeError, TimeoutError, TypeError, ValueError):
+        typer.echo(_RELEASE_OPERATIONAL_ERROR_MESSAGE, err=True)
         raise typer.Exit(code=70) from None
 
 
@@ -108,6 +124,53 @@ def commissioned_ssh_target(
         raise typer.BadParameter("--numeric and --plain are required")
     reader = ReachyOperatorReader.from_fixed_owner_file()
     _emit_value(reader.commissioned_numeric_ssh_target)
+
+
+@reachy_app.command("network-counters")
+def network_counters(
+    json_output: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Print current Reachy release network counters."""
+    if not json_output:
+        raise typer.BadParameter("--json is required")
+    _emit_release_value(
+        ReachyReleaseQualificationService.from_fixed_commissioning().network_counters_canonical_json
+    )
+
+
+@reachy_app.command("reboot")
+def reboot(
+    wait_seconds: Annotated[int, typer.Option("--wait-seconds", min=1, max=300)],
+) -> None:
+    """Reboot the commissioned Reachy and durably witness a changed boot."""
+    _emit_release_value(
+        lambda: ReachyReleaseQualificationService.from_fixed_commissioning().reboot_and_wait(
+            wait_seconds
+        )
+    )
+
+
+@reachy_app.command("verify-reboot")
+def verify_reboot(
+    synthetic_turn: Annotated[bool, typer.Option("--synthetic-turn")] = False,
+    expected_artifact_sha256: Annotated[str, typer.Option("--expected-artifact-sha256")] = "",
+    json_output: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Verify reboot recovery with offline essentials and a synthetic turn."""
+    if (
+        not synthetic_turn
+        or not json_output
+        or _ARTIFACT_SHA256.fullmatch(expected_artifact_sha256) is None
+    ):
+        raise typer.BadParameter("closed reboot verification arguments required")
+    _emit_release_value(
+        lambda: (
+            ReachyReleaseQualificationService.from_fixed_commissioning().verify_reboot_canonical_json(
+                expected_artifact_sha256=expected_artifact_sha256,
+                require_synthetic_turn=True,
+            )
+        )
+    )
 
 
 @reachy_app.command("prepare-a05")
