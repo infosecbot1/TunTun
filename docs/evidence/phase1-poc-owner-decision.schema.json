@@ -1,0 +1,42 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "active_generation": {
+      "maximum": 9007199254740991,
+      "minimum": 1,
+      "title": "Active Generation",
+      "type": "integer"
+    },
+    "owner_decision": {
+      "const": "keep",
+      "title": "Owner Decision",
+      "type": "string"
+    },
+    "phase1_poc_evidence_sha256": {
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Phase1 Poc Evidence Sha256",
+      "type": "string"
+    },
+    "schema_version": {
+      "const": "tuntun.phase1-poc-owner-decision.v1",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "verifier_version": {
+      "const": "phase1-poc-acceptance-v1",
+      "title": "Verifier Version",
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema_version",
+    "verifier_version",
+    "phase1_poc_evidence_sha256",
+    "active_generation",
+    "owner_decision"
+  ],
+  "title": "Phase1PocOwnerDecisionV1",
+  "type": "object"
+}

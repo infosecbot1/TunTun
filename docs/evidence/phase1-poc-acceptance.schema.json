@@ -1,0 +1,130 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "a05_bundle_sha256": {
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "A05 Bundle Sha256",
+      "type": "string"
+    },
+    "a05_evidence_sha256": {
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "A05 Evidence Sha256",
+      "type": "string"
+    },
+    "active_generation": {
+      "maximum": 9007199254740991,
+      "minimum": 1,
+      "title": "Active Generation",
+      "type": "integer"
+    },
+    "capability_report_sha256": {
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Capability Report Sha256",
+      "type": "string"
+    },
+    "commissioning_state_sha256": {
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Commissioning State Sha256",
+      "type": "string"
+    },
+    "owner_decision": {
+      "const": "keep",
+      "title": "Owner Decision",
+      "type": "string"
+    },
+    "owner_decision_receipt_sha256": {
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Owner Decision Receipt Sha256",
+      "type": "string"
+    },
+    "phase1_poc_evidence_sha256": {
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Phase1 Poc Evidence Sha256",
+      "type": "string"
+    },
+    "provider_evidence_sha256": {
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Provider Evidence Sha256",
+      "type": "string"
+    },
+    "runtime_inventory_sha256": {
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Runtime Inventory Sha256",
+      "type": "string"
+    },
+    "schema_version": {
+      "const": "tuntun.phase1-poc-acceptance.v1",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "source_commit": {
+      "maxLength": 40,
+      "minLength": 40,
+      "pattern": "^[0-9a-f]{40}$",
+      "title": "Source Commit",
+      "type": "string"
+    },
+    "stop_model_receipt_sha256": {
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Stop Model Receipt Sha256",
+      "type": "string"
+    },
+    "vad_model_receipt_sha256": {
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Vad Model Receipt Sha256",
+      "type": "string"
+    },
+    "verifier_version": {
+      "const": "phase1-poc-acceptance-v1",
+      "title": "Verifier Version",
+      "type": "string"
+    },
+    "wake_model_receipt_sha256": {
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Wake Model Receipt Sha256",
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema_version",
+    "verifier_version",
+    "phase1_poc_evidence_sha256",
+    "source_commit",
+    "a05_evidence_sha256",
+    "a05_bundle_sha256",
+    "capability_report_sha256",
+    "commissioning_state_sha256",
+    "runtime_inventory_sha256",
+    "wake_model_receipt_sha256",
+    "stop_model_receipt_sha256",
+    "vad_model_receipt_sha256",
+    "provider_evidence_sha256",
+    "active_generation",
+    "owner_decision",
+    "owner_decision_receipt_sha256"
+  ],
+  "title": "Phase1PocAcceptanceV1",
+  "type": "object"
+}

@@ -27,6 +27,9 @@ CommitSha: TypeAlias = Annotated[  # noqa: UP040 -- Python 3.11 compatibility.
 Count: TypeAlias = Annotated[  # noqa: UP040 -- Python 3.11 compatibility.
     int, Field(ge=0, le=JCS_MAX_SAFE_INTEGER)
 ]
+Generation: TypeAlias = Annotated[  # noqa: UP040 -- Python 3.11 compatibility.
+    int, Field(ge=1, le=JCS_MAX_SAFE_INTEGER)
+]
 LatencyMs: TypeAlias = Annotated[  # noqa: UP040 -- Python 3.11 compatibility.
     int, Field(ge=0, le=120_000)
 ]
@@ -113,6 +116,33 @@ class Phase1PocProvenanceVerifier(Protocol):
 
     def verify_physical_evidence(self, *, canonical_evidence: bytes) -> None:
         """Verify trusted provenance or raise without returning caller assertions."""
+
+
+class Phase1PocAcceptanceV1(ContractModel):
+    schema_version: Literal["tuntun.phase1-poc-acceptance.v1"]
+    verifier_version: Literal["phase1-poc-acceptance-v1"]
+    phase1_poc_evidence_sha256: Sha256
+    source_commit: CommitSha
+    a05_evidence_sha256: Sha256
+    a05_bundle_sha256: Sha256
+    capability_report_sha256: Sha256
+    commissioning_state_sha256: Sha256
+    runtime_inventory_sha256: Sha256
+    wake_model_receipt_sha256: Sha256
+    stop_model_receipt_sha256: Sha256
+    vad_model_receipt_sha256: Sha256
+    provider_evidence_sha256: Sha256
+    active_generation: Generation
+    owner_decision: Literal["keep"]
+    owner_decision_receipt_sha256: Sha256
+
+
+class Phase1PocOwnerDecisionV1(ContractModel):
+    schema_version: Literal["tuntun.phase1-poc-owner-decision.v1"]
+    verifier_version: Literal["phase1-poc-acceptance-v1"]
+    phase1_poc_evidence_sha256: Sha256
+    active_generation: Generation
+    owner_decision: Literal["keep"]
 
 
 class Phase1PocTurnRecordV1(ContractModel):
@@ -367,6 +397,7 @@ def verify_phase1_poc_evidence(
     expected_wake_model_receipt_sha256: str,
     expected_stop_model_receipt_sha256: str,
     expected_vad_model_receipt_sha256: str,
+    expected_active_generation: int | None = None,
     require_accepted: bool = False,
     provenance_verifier: Phase1PocProvenanceVerifier | None = None,
 ) -> Phase1PocVerificationResult:
@@ -421,6 +452,11 @@ def verify_phase1_poc_evidence(
             _is_sha256,
         ),
     )
+    if expected_active_generation is not None and (
+        type(expected_active_generation) is not int
+        or not 1 <= expected_active_generation <= JCS_MAX_SAFE_INTEGER
+    ):
+        raise Phase1PocEvidenceError
     if any(
         not validator(expected) or observed != expected
         for observed, expected, validator in expected_bindings
@@ -563,6 +599,24 @@ def render_phase1_poc_evidence_schema() -> bytes:
     )
 
 
+def render_phase1_poc_acceptance_schema() -> bytes:
+    return (
+        json.dumps(Phase1PocAcceptanceV1.model_json_schema(), indent=2, sort_keys=True).encode(
+            "utf-8"
+        )
+        + b"\n"
+    )
+
+
+def render_phase1_poc_owner_decision_schema() -> bytes:
+    return (
+        json.dumps(Phase1PocOwnerDecisionV1.model_json_schema(), indent=2, sort_keys=True).encode(
+            "utf-8"
+        )
+        + b"\n"
+    )
+
+
 def _nearest_rank_p95(values: tuple[int, ...]) -> int:
     if not values:
         raise Phase1PocEvidenceError
@@ -589,9 +643,11 @@ def _is_commit_sha(value: object) -> bool:
 
 __all__ = [
     "PHASE1_POC_FAULT_KINDS",
+    "Phase1PocAcceptanceV1",
     "Phase1PocEvidenceError",
     "Phase1PocEvidenceV1",
     "Phase1PocFaultOutcomeV1",
+    "Phase1PocOwnerDecisionV1",
     "Phase1PocProviderEvidenceV1",
     "Phase1PocProvenanceVerifier",
     "Phase1PocProviderAttemptRecordV1",
@@ -601,6 +657,8 @@ __all__ = [
     "Phase1PocSimulatedTurnRecordV1",
     "Phase1PocTurnRecordV1",
     "Phase1PocVerificationResult",
+    "render_phase1_poc_acceptance_schema",
     "render_phase1_poc_evidence_schema",
+    "render_phase1_poc_owner_decision_schema",
     "verify_phase1_poc_evidence",
 ]

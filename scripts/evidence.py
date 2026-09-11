@@ -433,6 +433,24 @@ class SignerRegistry:
     def load(cls, schema_path: Path, registry_path: Path) -> SignerRegistry:
         schema = parse_control_json(schema_path, max_bytes=262_144, require_canonical=False)
         raw = parse_control_json(registry_path, max_bytes=131_072, require_canonical=True)
+        return cls._load_parsed(schema, raw)
+
+    @classmethod
+    def load_bytes(cls, schema_raw: bytes, registry_raw: bytes) -> SignerRegistry:
+        schema = parse_control_json_bytes(
+            schema_raw,
+            max_bytes=262_144,
+            require_canonical=False,
+        )
+        raw = parse_control_json_bytes(
+            registry_raw,
+            max_bytes=131_072,
+            require_canonical=True,
+        )
+        return cls._load_parsed(schema, raw)
+
+    @classmethod
+    def _load_parsed(cls, schema: Any, raw: Any) -> SignerRegistry:
         try:
             jsonschema.Draft202012Validator.check_schema(schema)
             jsonschema.Draft202012Validator(

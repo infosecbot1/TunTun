@@ -1,15 +1,20 @@
 from __future__ import annotations
 
 import json
+from hashlib import sha256
 from pathlib import Path
+from typing import Literal
 
 import pytest
+import tuntun_core.services.poc.phase1_evidence as phase1_evidence_module
 from tuntun_contracts.base import canonical_bytes, canonical_mapping_bytes
 from tuntun_core.services.poc.phase1_evidence import (
     PHASE1_POC_FAULT_KINDS,
+    Phase1PocAcceptanceV1,
     Phase1PocEvidenceError,
     Phase1PocEvidenceV1,
     Phase1PocFaultOutcomeV1,
+    Phase1PocOwnerDecisionV1,
     Phase1PocProvenanceVerifier,
     Phase1PocProviderAttemptRecordV1,
     Phase1PocProviderEvidenceV1,
@@ -18,7 +23,10 @@ from tuntun_core.services.poc.phase1_evidence import (
     Phase1PocSafetyRecordV1,
     Phase1PocSimulatedTurnRecordV1,
     Phase1PocTurnRecordV1,
+    Phase1PocVerificationResult,
+    render_phase1_poc_acceptance_schema,
     render_phase1_poc_evidence_schema,
+    render_phase1_poc_owner_decision_schema,
     verify_phase1_poc_evidence,
 )
 
@@ -30,10 +38,14 @@ RUNTIME_SHA256 = "e" * 64
 WAKE_MODEL_SHA256 = "1" * 64
 STOP_MODEL_SHA256 = "2" * 64
 VAD_MODEL_SHA256 = "3" * 64
+A05_BUNDLE_SHA256 = "4" * 64
+OWNER_DECISION_RECEIPT_SHA256 = "5" * 64
 
 
 def _turns() -> tuple[Phase1PocTurnRecordV1, ...]:
-    languages = ("english",) * 10 + ("hindi",) * 10 + ("hinglish",) * 10
+    languages: tuple[Literal["english", "hindi", "hinglish"], ...] = (
+        ("english",) * 10 + ("hindi",) * 10 + ("hinglish",) * 10
+    )
     return tuple(
         Phase1PocTurnRecordV1(
             trial_index=index,
@@ -172,11 +184,70 @@ def _evidence(**updates: object) -> Phase1PocEvidenceV1:
     return Phase1PocEvidenceV1.model_validate(values)
 
 
-def _verify(evidence: Phase1PocEvidenceV1, *, require_accepted: bool = False):
-    return _verify_raw(canonical_bytes(evidence), require_accepted=require_accepted)
+def _acceptance_payload(
+    evidence: Phase1PocEvidenceV1 | None = None,
+    *,
+    active_generation: int = 7,
+    **updates: object,
+) -> Phase1PocAcceptanceV1:
+    document = _evidence() if evidence is None else evidence
+    values: dict[str, object] = {
+        "schema_version": "tuntun.phase1-poc-acceptance.v1",
+        "verifier_version": "phase1-poc-acceptance-v1",
+        "phase1_poc_evidence_sha256": sha256(canonical_bytes(document)).hexdigest(),
+        "source_commit": document.source_commit,
+        "a05_evidence_sha256": document.a05_evidence_sha256,
+        "a05_bundle_sha256": A05_BUNDLE_SHA256,
+        "capability_report_sha256": document.capability_report_sha256,
+        "commissioning_state_sha256": document.commissioning_state_sha256,
+        "runtime_inventory_sha256": document.runtime_inventory_sha256,
+        "wake_model_receipt_sha256": document.wake_model_receipt_sha256,
+        "stop_model_receipt_sha256": document.stop_model_receipt_sha256,
+        "vad_model_receipt_sha256": document.vad_model_receipt_sha256,
+        "provider_evidence_sha256": sha256(canonical_bytes(document.provider)).hexdigest(),
+        "active_generation": active_generation,
+        "owner_decision": document.owner_decision,
+        "owner_decision_receipt_sha256": OWNER_DECISION_RECEIPT_SHA256,
+    }
+    values.update(updates)
+    return Phase1PocAcceptanceV1.model_validate(values)
 
 
-def _verify_raw(raw: bytes, *, require_accepted: bool = False):
+def _owner_decision_payload(
+    evidence: Phase1PocEvidenceV1 | None = None,
+    *,
+    active_generation: int = 7,
+    owner_decision: str = "keep",
+    **updates: object,
+) -> Phase1PocOwnerDecisionV1:
+    document = _evidence() if evidence is None else evidence
+    values: dict[str, object] = {
+        "schema_version": "tuntun.phase1-poc-owner-decision.v1",
+        "verifier_version": "phase1-poc-acceptance-v1",
+        "phase1_poc_evidence_sha256": sha256(canonical_bytes(document)).hexdigest(),
+        "active_generation": active_generation,
+        "owner_decision": owner_decision,
+    }
+    values.update(updates)
+    return Phase1PocOwnerDecisionV1.model_validate(values)
+
+
+def _verify(
+    evidence: Phase1PocEvidenceV1,
+    *,
+    require_accepted: bool = False,
+) -> Phase1PocVerificationResult:
+    return _verify_raw(
+        canonical_bytes(evidence),
+        require_accepted=require_accepted,
+    )
+
+
+def _verify_raw(
+    raw: bytes,
+    *,
+    require_accepted: bool = False,
+) -> Phase1PocVerificationResult:
     return verify_phase1_poc_evidence(
         raw,
         expected_source_commit=SOURCE_COMMIT,
@@ -214,6 +285,51 @@ def test_matching_caller_supplied_hashes_do_not_establish_physical_provenance() 
     assert result.accepted is False
     with pytest.raises(Phase1PocEvidenceError, match="^phase1-poc-evidence-rejected$"):
         _verify(_evidence(), require_accepted=True)
+
+
+def test_unsigned_core_verifier_exposes_no_public_self_attestation_sealer() -> None:
+    assert not hasattr(phase1_evidence_module, "seal_phase1_poc_acceptance_payload")
+
+
+def test_acceptance_payload_is_content_free_hash_only_and_binds_generation() -> None:
+    payload = _acceptance_payload()
+    dumped = payload.model_dump(mode="python")
+
+    assert set(dumped) == {
+        "schema_version",
+        "verifier_version",
+        "phase1_poc_evidence_sha256",
+        "source_commit",
+        "a05_evidence_sha256",
+        "a05_bundle_sha256",
+        "capability_report_sha256",
+        "commissioning_state_sha256",
+        "runtime_inventory_sha256",
+        "wake_model_receipt_sha256",
+        "stop_model_receipt_sha256",
+        "vad_model_receipt_sha256",
+        "provider_evidence_sha256",
+        "active_generation",
+        "owner_decision",
+        "owner_decision_receipt_sha256",
+    }
+    assert payload.schema_version == "tuntun.phase1-poc-acceptance.v1"
+    assert payload.verifier_version == "phase1-poc-acceptance-v1"
+    assert payload.active_generation == 7
+    assert "turn_records" not in dumped
+    assert "transcript" not in json.dumps(dumped, sort_keys=True)
+
+
+def test_owner_keep_decision_is_a_separate_owner_purpose_payload() -> None:
+    payload = _owner_decision_payload()
+
+    assert payload.schema_version == "tuntun.phase1-poc-owner-decision.v1"
+    assert payload.verifier_version == "phase1-poc-acceptance-v1"
+    assert payload.owner_decision == "keep"
+    assert payload.active_generation == 7
+
+    with pytest.raises(ValueError):
+        _owner_decision_payload(owner_decision="rework")
 
 
 def test_arbitrary_injected_provenance_verifier_cannot_self_attest_acceptance() -> None:
@@ -475,7 +591,7 @@ def test_expected_trust_binding_cannot_be_substituted(field: str, wrong: str) ->
     }
 
     with pytest.raises(Phase1PocEvidenceError, match="^phase1-poc-evidence-rejected$"):
-        verify_phase1_poc_evidence(canonical_bytes(_evidence()), **kwargs)
+        verify_phase1_poc_evidence(canonical_bytes(_evidence()), **kwargs)  # type: ignore[arg-type]
 
 
 def test_closed_models_reject_private_content_unknown_fields_and_bool_as_int() -> None:
@@ -558,3 +674,32 @@ def test_committed_evidence_schema_is_generated_closed_and_current() -> None:
     assert schema["properties"]["simulated_turn_records"]["maxItems"] == 50
     assert schema["properties"]["safety_records"]["minItems"] == 20
     assert schema["properties"]["safety_records"]["maxItems"] == 20
+
+
+def test_committed_acceptance_schema_is_generated_closed_hash_only_and_current() -> None:
+    rendered = render_phase1_poc_acceptance_schema()
+    committed = (
+        Path(__file__).parents[2] / "docs/evidence/phase1-poc-acceptance.schema.json"
+    ).read_bytes()
+
+    assert committed == rendered
+    schema = json.loads(rendered)
+    assert schema["additionalProperties"] is False
+    assert schema["properties"]["schema_version"]["const"] == ("tuntun.phase1-poc-acceptance.v1")
+    assert "turn_records" not in schema["properties"]
+    assert "provider_evidence_sha256" in schema["properties"]
+
+
+def test_committed_owner_decision_schema_is_generated_closed_and_current() -> None:
+    rendered = render_phase1_poc_owner_decision_schema()
+    committed = (
+        Path(__file__).parents[2] / "docs/evidence/phase1-poc-owner-decision.schema.json"
+    ).read_bytes()
+
+    assert committed == rendered
+    schema = json.loads(rendered)
+    assert schema["additionalProperties"] is False
+    assert schema["properties"]["schema_version"]["const"] == (
+        "tuntun.phase1-poc-owner-decision.v1"
+    )
+    assert schema["properties"]["owner_decision"]["const"] == "keep"
