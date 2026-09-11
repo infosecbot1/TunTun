@@ -1,0 +1,673 @@
+{
+  "$defs": {
+    "Phase1PocFaultOutcomeV1": {
+      "additionalProperties": false,
+      "properties": {
+        "budget_reconciled": {
+          "title": "Budget Reconciled",
+          "type": "boolean"
+        },
+        "kind": {
+          "enum": [
+            "wan_loss",
+            "dns_failure",
+            "provider_timeout",
+            "provider_429",
+            "provider_5xx",
+            "malformed_output",
+            "reachy_reconnect",
+            "core_restart",
+            "stop_during_capture",
+            "stop_during_stt",
+            "stop_during_reasoning",
+            "stop_during_tts",
+            "stop_during_playback",
+            "privacy_during_capture",
+            "privacy_during_stt",
+            "privacy_during_reasoning",
+            "privacy_during_tts",
+            "privacy_during_playback"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "no_duplicate_speech": {
+          "title": "No Duplicate Speech",
+          "type": "boolean"
+        },
+        "no_stale_continuation": {
+          "title": "No Stale Continuation",
+          "type": "boolean"
+        },
+        "no_unbounded_retry": {
+          "title": "No Unbounded Retry",
+          "type": "boolean"
+        },
+        "safe_local_error": {
+          "title": "Safe Local Error",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind",
+        "safe_local_error",
+        "no_unbounded_retry",
+        "no_duplicate_speech",
+        "no_stale_continuation",
+        "budget_reconciled"
+      ],
+      "title": "Phase1PocFaultOutcomeV1",
+      "type": "object"
+    },
+    "Phase1PocProviderAttemptRecordV1": {
+      "additionalProperties": false,
+      "properties": {
+        "attempt_index": {
+          "maximum": 256,
+          "minimum": 1,
+          "title": "Attempt Index",
+          "type": "integer"
+        },
+        "charged_cost_micro_sgd": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "title": "Charged Cost Micro Sgd",
+          "type": "integer"
+        },
+        "disposition": {
+          "enum": [
+            "settled",
+            "released",
+            "unreconciled"
+          ],
+          "title": "Disposition",
+          "type": "string"
+        },
+        "provider_receipt_sha256": {
+          "anyOf": [
+            {
+              "maxLength": 64,
+              "minLength": 64,
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Provider Receipt Sha256"
+        },
+        "redirect_count": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "title": "Redirect Count",
+          "type": "integer"
+        },
+        "reservation_sha256": {
+          "maxLength": 64,
+          "minLength": 64,
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Reservation Sha256",
+          "type": "string"
+        },
+        "reserved_cost_micro_sgd": {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "title": "Reserved Cost Micro Sgd",
+          "type": "integer"
+        },
+        "retry_count": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "title": "Retry Count",
+          "type": "integer"
+        },
+        "route_reviewed": {
+          "title": "Route Reviewed",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "attempt_index",
+        "reservation_sha256",
+        "disposition",
+        "provider_receipt_sha256",
+        "reserved_cost_micro_sgd",
+        "charged_cost_micro_sgd",
+        "retry_count",
+        "redirect_count",
+        "route_reviewed"
+      ],
+      "title": "Phase1PocProviderAttemptRecordV1",
+      "type": "object"
+    },
+    "Phase1PocProviderEvidenceV1": {
+      "additionalProperties": false,
+      "properties": {
+        "attempt_records": {
+          "items": {
+            "$ref": "#/$defs/Phase1PocProviderAttemptRecordV1"
+          },
+          "maxItems": 256,
+          "minItems": 1,
+          "title": "Attempt Records",
+          "type": "array"
+        },
+        "real_provider_receipt_count": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "title": "Real Provider Receipt Count",
+          "type": "integer"
+        },
+        "redirect_count": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "title": "Redirect Count",
+          "type": "integer"
+        },
+        "released_attempt_count": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "title": "Released Attempt Count",
+          "type": "integer"
+        },
+        "reserved_attempt_count": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "title": "Reserved Attempt Count",
+          "type": "integer"
+        },
+        "retry_count": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "title": "Retry Count",
+          "type": "integer"
+        },
+        "settled_attempt_count": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "title": "Settled Attempt Count",
+          "type": "integer"
+        },
+        "total_cost_micro_sgd": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "title": "Total Cost Micro Sgd",
+          "type": "integer"
+        },
+        "unreconciled_attempt_count": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "title": "Unreconciled Attempt Count",
+          "type": "integer"
+        },
+        "unreviewed_route_count": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "title": "Unreviewed Route Count",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "attempt_records",
+        "real_provider_receipt_count",
+        "reserved_attempt_count",
+        "settled_attempt_count",
+        "released_attempt_count",
+        "unreconciled_attempt_count",
+        "retry_count",
+        "redirect_count",
+        "unreviewed_route_count",
+        "total_cost_micro_sgd"
+      ],
+      "title": "Phase1PocProviderEvidenceV1",
+      "type": "object"
+    },
+    "Phase1PocResourceEvidenceV1": {
+      "additionalProperties": false,
+      "properties": {
+        "file_descriptor_growth_count": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "title": "File Descriptor Growth Count",
+          "type": "integer"
+        },
+        "orphan_task_count": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "title": "Orphan Task Count",
+          "type": "integer"
+        },
+        "queue_growth_count": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "title": "Queue Growth Count",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "orphan_task_count",
+        "file_descriptor_growth_count",
+        "queue_growth_count"
+      ],
+      "title": "Phase1PocResourceEvidenceV1",
+      "type": "object"
+    },
+    "Phase1PocRetentionEvidenceV1": {
+      "additionalProperties": false,
+      "properties": {
+        "prewake_cloud_byte_count": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "title": "Prewake Cloud Byte Count",
+          "type": "integer"
+        },
+        "retained_answer_count": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "title": "Retained Answer Count",
+          "type": "integer"
+        },
+        "retained_prompt_count": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "title": "Retained Prompt Count",
+          "type": "integer"
+        },
+        "retained_provider_body_count": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "title": "Retained Provider Body Count",
+          "type": "integer"
+        },
+        "retained_raw_audio_count": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "title": "Retained Raw Audio Count",
+          "type": "integer"
+        },
+        "retained_transcript_count": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "title": "Retained Transcript Count",
+          "type": "integer"
+        },
+        "sentinel_finding_count": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "title": "Sentinel Finding Count",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "prewake_cloud_byte_count",
+        "retained_raw_audio_count",
+        "retained_transcript_count",
+        "retained_prompt_count",
+        "retained_answer_count",
+        "retained_provider_body_count",
+        "sentinel_finding_count"
+      ],
+      "title": "Phase1PocRetentionEvidenceV1",
+      "type": "object"
+    },
+    "Phase1PocSafetyRecordV1": {
+      "additionalProperties": false,
+      "properties": {
+        "acknowledged": {
+          "title": "Acknowledged",
+          "type": "boolean"
+        },
+        "capture_stopped": {
+          "title": "Capture Stopped",
+          "type": "boolean"
+        },
+        "kind": {
+          "enum": [
+            "stop",
+            "privacy"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "latency_ms": {
+          "maximum": 3500,
+          "minimum": 0,
+          "title": "Latency Ms",
+          "type": "integer"
+        },
+        "motion_stopped": {
+          "title": "Motion Stopped",
+          "type": "boolean"
+        },
+        "new_outbound_media_blocked": {
+          "title": "New Outbound Media Blocked",
+          "type": "boolean"
+        },
+        "owned_buffers_cleared": {
+          "title": "Owned Buffers Cleared",
+          "type": "boolean"
+        },
+        "playback_stopped": {
+          "title": "Playback Stopped",
+          "type": "boolean"
+        },
+        "trial_index": {
+          "maximum": 20,
+          "minimum": 1,
+          "title": "Trial Index",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "trial_index",
+        "kind",
+        "latency_ms",
+        "new_outbound_media_blocked",
+        "capture_stopped",
+        "playback_stopped",
+        "motion_stopped",
+        "owned_buffers_cleared",
+        "acknowledged"
+      ],
+      "title": "Phase1PocSafetyRecordV1",
+      "type": "object"
+    },
+    "Phase1PocSimulatedTurnRecordV1": {
+      "additionalProperties": false,
+      "properties": {
+        "continued_after_cancellation_count": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "title": "Continued After Cancellation Count",
+          "type": "integer"
+        },
+        "duplicate_request_count": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "title": "Duplicate Request Count",
+          "type": "integer"
+        },
+        "duplicate_speech_count": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "title": "Duplicate Speech Count",
+          "type": "integer"
+        },
+        "late_playback_count": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "title": "Late Playback Count",
+          "type": "integer"
+        },
+        "trial_index": {
+          "maximum": 50,
+          "minimum": 1,
+          "title": "Trial Index",
+          "type": "integer"
+        },
+        "unbounded_queue_count": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "title": "Unbounded Queue Count",
+          "type": "integer"
+        },
+        "unbounded_task_count": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "title": "Unbounded Task Count",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "trial_index",
+        "duplicate_request_count",
+        "duplicate_speech_count",
+        "late_playback_count",
+        "continued_after_cancellation_count",
+        "unbounded_task_count",
+        "unbounded_queue_count"
+      ],
+      "title": "Phase1PocSimulatedTurnRecordV1",
+      "type": "object"
+    },
+    "Phase1PocTurnRecordV1": {
+      "additionalProperties": false,
+      "properties": {
+        "completed": {
+          "title": "Completed",
+          "type": "boolean"
+        },
+        "continued_after_cancellation_count": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "title": "Continued After Cancellation Count",
+          "type": "integer"
+        },
+        "duplicate_request_count": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "title": "Duplicate Request Count",
+          "type": "integer"
+        },
+        "duplicate_speech_count": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "title": "Duplicate Speech Count",
+          "type": "integer"
+        },
+        "first_audio_ms": {
+          "anyOf": [
+            {
+              "maximum": 120000,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "First Audio Ms"
+        },
+        "language": {
+          "enum": [
+            "english",
+            "hindi",
+            "hinglish"
+          ],
+          "title": "Language",
+          "type": "string"
+        },
+        "language_matched": {
+          "title": "Language Matched",
+          "type": "boolean"
+        },
+        "late_playback_count": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "title": "Late Playback Count",
+          "type": "integer"
+        },
+        "trial_index": {
+          "maximum": 30,
+          "minimum": 1,
+          "title": "Trial Index",
+          "type": "integer"
+        },
+        "unbounded_queue_count": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "title": "Unbounded Queue Count",
+          "type": "integer"
+        },
+        "unbounded_task_count": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "title": "Unbounded Task Count",
+          "type": "integer"
+        },
+        "wake_ack_ms": {
+          "maximum": 120000,
+          "minimum": 0,
+          "title": "Wake Ack Ms",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "trial_index",
+        "language",
+        "completed",
+        "language_matched",
+        "wake_ack_ms",
+        "first_audio_ms",
+        "duplicate_request_count",
+        "duplicate_speech_count",
+        "late_playback_count",
+        "continued_after_cancellation_count",
+        "unbounded_task_count",
+        "unbounded_queue_count"
+      ],
+      "title": "Phase1PocTurnRecordV1",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "a05_evidence_sha256": {
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "A05 Evidence Sha256",
+      "type": "string"
+    },
+    "capability_report_sha256": {
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Capability Report Sha256",
+      "type": "string"
+    },
+    "commissioning_state_sha256": {
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Commissioning State Sha256",
+      "type": "string"
+    },
+    "fault_outcomes": {
+      "items": {
+        "$ref": "#/$defs/Phase1PocFaultOutcomeV1"
+      },
+      "maxItems": 18,
+      "minItems": 18,
+      "title": "Fault Outcomes",
+      "type": "array"
+    },
+    "owner_decision": {
+      "enum": [
+        "keep",
+        "rework",
+        "stop"
+      ],
+      "title": "Owner Decision",
+      "type": "string"
+    },
+    "provider": {
+      "$ref": "#/$defs/Phase1PocProviderEvidenceV1"
+    },
+    "resources": {
+      "$ref": "#/$defs/Phase1PocResourceEvidenceV1"
+    },
+    "retention": {
+      "$ref": "#/$defs/Phase1PocRetentionEvidenceV1"
+    },
+    "runtime_inventory_sha256": {
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Runtime Inventory Sha256",
+      "type": "string"
+    },
+    "safety_records": {
+      "items": {
+        "$ref": "#/$defs/Phase1PocSafetyRecordV1"
+      },
+      "maxItems": 20,
+      "minItems": 20,
+      "title": "Safety Records",
+      "type": "array"
+    },
+    "schema_version": {
+      "const": "tuntun.phase1-poc-evidence.v1",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "simulated_turn_records": {
+      "items": {
+        "$ref": "#/$defs/Phase1PocSimulatedTurnRecordV1"
+      },
+      "maxItems": 50,
+      "minItems": 50,
+      "title": "Simulated Turn Records",
+      "type": "array"
+    },
+    "source_commit": {
+      "maxLength": 40,
+      "minLength": 40,
+      "pattern": "^[0-9a-f]{40}$",
+      "title": "Source Commit",
+      "type": "string"
+    },
+    "stop_model_receipt_sha256": {
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Stop Model Receipt Sha256",
+      "type": "string"
+    },
+    "turn_records": {
+      "items": {
+        "$ref": "#/$defs/Phase1PocTurnRecordV1"
+      },
+      "maxItems": 30,
+      "minItems": 30,
+      "title": "Turn Records",
+      "type": "array"
+    },
+    "vad_model_receipt_sha256": {
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Vad Model Receipt Sha256",
+      "type": "string"
+    },
+    "wake_model_receipt_sha256": {
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Wake Model Receipt Sha256",
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema_version",
+    "source_commit",
+    "a05_evidence_sha256",
+    "capability_report_sha256",
+    "commissioning_state_sha256",
+    "runtime_inventory_sha256",
+    "wake_model_receipt_sha256",
+    "stop_model_receipt_sha256",
+    "vad_model_receipt_sha256",
+    "turn_records",
+    "simulated_turn_records",
+    "safety_records",
+    "fault_outcomes",
+    "provider",
+    "retention",
+    "resources",
+    "owner_decision"
+  ],
+  "title": "Phase1PocEvidenceV1",
+  "type": "object"
+}
