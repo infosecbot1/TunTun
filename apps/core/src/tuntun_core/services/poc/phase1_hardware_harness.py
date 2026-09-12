@@ -9,9 +9,10 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from hashlib import sha256
 from typing import Annotated, Literal, Protocol
 
-from pydantic import Field, ValidationError
+from pydantic import Field, ValidationError, model_validator
 from tuntun_contracts.base import JCS_MAX_SAFE_INTEGER, ContractModel, canonical_bytes
 from tuntun_core.services.poc.phase1_evidence import (
     PHASE1_POC_FAULT_KINDS,
@@ -184,6 +185,22 @@ class Phase1PocCollectorReportV1(ContractModel):
     owner_decision: OwnerDecision
 
 
+class Phase1PocUntrustedEvidenceEnvelopeV1(ContractModel):
+    schema_version: Literal["tuntun.phase1-poc-untrusted-evidence-envelope.v1"]
+    trust_state: Literal["owner-private-untrusted"]
+    production_emitter_status: Literal["missing-production-emitter-seam"]
+    phase1_poc_evidence_sha256: Annotated[
+        str, Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
+    ]
+    evidence: Phase1PocEvidenceV1
+
+    @model_validator(mode="after")
+    def evidence_hash_matches_payload(self) -> Phase1PocUntrustedEvidenceEnvelopeV1:
+        if self.phase1_poc_evidence_sha256 != sha256(canonical_bytes(self.evidence)).hexdigest():
+            raise ValueError("untrusted envelope evidence hash mismatch")
+        return self
+
+
 def observations_from_phase1_poc_journal_report(
     journal: Phase1PocRunJournalV1,
     report: Phase1PocCollectorReportV1,
@@ -329,6 +346,28 @@ def canonical_phase1_poc_evidence(
     observations: Phase1PocHardwareObservations,
 ) -> bytes:
     return canonical_bytes(build_phase1_poc_evidence(bindings, observations))
+
+
+def build_phase1_poc_untrusted_evidence_envelope(
+    bindings: Phase1PocEvidenceBindings,
+    observations: Phase1PocHardwareObservations,
+) -> Phase1PocUntrustedEvidenceEnvelopeV1:
+    evidence = build_phase1_poc_evidence(bindings, observations)
+    evidence_sha256 = sha256(canonical_bytes(evidence)).hexdigest()
+    return Phase1PocUntrustedEvidenceEnvelopeV1(
+        schema_version="tuntun.phase1-poc-untrusted-evidence-envelope.v1",
+        trust_state="owner-private-untrusted",
+        production_emitter_status="missing-production-emitter-seam",
+        phase1_poc_evidence_sha256=evidence_sha256,
+        evidence=evidence,
+    )
+
+
+def canonical_phase1_poc_untrusted_evidence_envelope(
+    bindings: Phase1PocEvidenceBindings,
+    observations: Phase1PocHardwareObservations,
+) -> bytes:
+    return canonical_bytes(build_phase1_poc_untrusted_evidence_envelope(bindings, observations))
 
 
 def _require_audio_shape(observation: Phase1PocAudioShapeObservation) -> None:
@@ -485,9 +524,12 @@ __all__ = [
     "Phase1PocSafetyObservation",
     "Phase1PocSimulatedTurnObservation",
     "Phase1PocTurnObservation",
+    "Phase1PocUntrustedEvidenceEnvelopeV1",
     "ProviderDisposition",
     "SafetyKind",
     "build_phase1_poc_evidence",
+    "build_phase1_poc_untrusted_evidence_envelope",
     "canonical_phase1_poc_evidence",
+    "canonical_phase1_poc_untrusted_evidence_envelope",
     "observations_from_phase1_poc_journal_report",
 ]

@@ -18,7 +18,7 @@ from tuntun_core.services.poc.phase1_hardware_harness import (
     Phase1PocEvidenceBindings,
     Phase1PocHardwareCollector,
     Phase1PocHardwareHarnessError,
-    canonical_phase1_poc_evidence,
+    canonical_phase1_poc_untrusted_evidence_envelope,
 )
 
 CollectorFactory = Callable[[], Phase1PocHardwareCollector]
@@ -60,9 +60,10 @@ def main(
             args.collector_report,
             args.expected_collector_report_sha256,
         )
-        if any(value is not None for value in owner_private_inputs) and any(
-            value is None for value in owner_private_inputs
-        ):
+        owner_private_supplied = any(value is not None for value in owner_private_inputs)
+        if collector_factory is not None and owner_private_supplied:
+            raise Phase1PocHardwareHarnessError("phase1-poc-owner-private-inputs-mixed")
+        if owner_private_supplied and any(value is None for value in owner_private_inputs):
             raise Phase1PocHardwareHarnessError("phase1-poc-owner-private-inputs-incomplete")
         if collector_factory is not None:
             factory = collector_factory
@@ -79,7 +80,7 @@ def main(
             factory = build_phase1_poc_hardware_collector
         collector = factory()
         observations = collector.collect()
-        raw = canonical_phase1_poc_evidence(
+        raw = canonical_phase1_poc_untrusted_evidence_envelope(
             Phase1PocEvidenceBindings(
                 source_commit=args.expected_source_commit,
                 a05_evidence_sha256=args.expected_a05_evidence_sha256,

@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
+from typing import cast
 
 from tuntun_contracts.base import ContractParseError, parse_contract_json
 from tuntun_core.services.poc.phase1_hardware_harness import (
@@ -41,12 +42,13 @@ def require_phase1_poc_hardware_gate(environ: Mapping[str, str] | None = None) -
         raise Phase1PocHardwareHarnessError("phase1-poc-hardware-gate-denied")
 
 
-def write_owner_only_phase1_poc_evidence(path: Path, raw: bytes) -> None:
+def write_owner_only_phase1_poc_evidence(path: object, raw: bytes) -> None:
     if type(raw) is not bytes or not 1 <= len(raw) <= _MAX_EVIDENCE_BYTES:
         raise Phase1PocHardwareHarnessError("phase1-poc-output-rejected")
+    output_path = _coerce_public_path(path, error_code="phase1-poc-output-rejected")
     fd: int | None = None
     try:
-        fd = os.open(path, _WRITE_FLAGS, _OWNER_ONLY_MODE)
+        fd = os.open(output_path, _WRITE_FLAGS, _OWNER_ONLY_MODE)
     except FileExistsError:
         raise Phase1PocHardwareHarnessError("phase1-poc-output-exists") from None
     except OSError:
@@ -70,23 +72,27 @@ def write_owner_only_phase1_poc_evidence(path: Path, raw: bytes) -> None:
 
 
 def read_owner_only_phase1_poc_artifact(
-    path: Path,
+    path: object,
     *,
     expected_sha256: str,
     max_bytes: int = _MAX_OWNER_PRIVATE_INPUT_BYTES,
 ) -> bytes:
     if not _is_sha256(expected_sha256) or type(max_bytes) is not int or max_bytes <= 0:
         raise Phase1PocHardwareHarnessError("phase1-poc-owner-private-input-rejected")
+    artifact_path = _coerce_public_path(
+        path,
+        error_code="phase1-poc-owner-private-input-rejected",
+    )
     fd: int | None = None
     try:
-        _require_owner_private_path_boundary(path)
-        before = path.stat(follow_symlinks=False)
+        _require_owner_private_path_boundary(artifact_path)
+        before = artifact_path.stat(follow_symlinks=False)
         _require_owner_private_artifact(before, max_bytes=max_bytes)
-        fd = os.open(path, _READ_FLAGS)
+        fd = os.open(artifact_path, _READ_FLAGS)
         opened = os.fstat(fd)
         _require_owner_private_artifact(opened, max_bytes=max_bytes)
-        after = path.stat(follow_symlinks=False)
-        _require_owner_private_path_boundary(path)
+        after = artifact_path.stat(follow_symlinks=False)
+        _require_owner_private_path_boundary(artifact_path)
         _require_owner_private_artifact(after, max_bytes=max_bytes)
         if _artifact_identity(before) != _artifact_identity(opened):
             raise Phase1PocHardwareHarnessError("phase1-poc-owner-private-input-rejected")
@@ -119,15 +125,21 @@ def build_phase1_poc_hardware_collector() -> Phase1PocHardwareCollector:
 
 def build_owner_private_phase1_poc_hardware_collector(
     *,
-    run_journal_path: Path,
+    run_journal_path: object,
     expected_run_journal_sha256: str,
-    collector_report_path: Path,
+    collector_report_path: object,
     expected_collector_report_sha256: str,
 ) -> Phase1PocHardwareCollector:
     return _OwnerPrivateArtifactCollector(
-        run_journal_path=run_journal_path,
+        run_journal_path=_coerce_public_path(
+            run_journal_path,
+            error_code="phase1-poc-owner-private-input-rejected",
+        ),
         expected_run_journal_sha256=expected_run_journal_sha256,
-        collector_report_path=collector_report_path,
+        collector_report_path=_coerce_public_path(
+            collector_report_path,
+            error_code="phase1-poc-owner-private-input-rejected",
+        ),
         expected_collector_report_sha256=expected_collector_report_sha256,
     )
 
@@ -200,6 +212,16 @@ def _require_owner_private_artifact(value: os.stat_result, *, max_bytes: int) ->
         or not 1 <= value.st_size <= max_bytes
     ):
         raise Phase1PocHardwareHarnessError("phase1-poc-owner-private-input-rejected")
+
+
+def _coerce_public_path(value: object, *, error_code: str) -> Path:
+    try:
+        raw_path = os.fspath(cast(str | bytes | os.PathLike[str] | os.PathLike[bytes], value))
+        if type(raw_path) is not str:
+            raise TypeError
+        return Path(raw_path)
+    except (AttributeError, OSError, TypeError, ValueError):
+        raise Phase1PocHardwareHarnessError(error_code) from None
 
 
 def _require_owner_private_path_boundary(path: Path) -> None:

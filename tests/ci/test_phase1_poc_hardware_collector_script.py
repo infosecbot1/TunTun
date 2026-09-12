@@ -6,10 +6,19 @@ import os
 from dataclasses import asdict
 from hashlib import sha256
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import pytest
-from tuntun_contracts.base import canonical_mapping_bytes
+import tuntun_core.services.poc.phase1_hardware_harness as harness_module
+from tuntun_contracts.base import (
+    ContractParseError,
+    canonical_bytes,
+    canonical_mapping_bytes,
+    parse_contract_json,
+)
+from tuntun_core.adapters.poc.phase1_hardware_harness import (
+    read_owner_only_phase1_poc_artifact,
+)
 from tuntun_core.services.poc.phase1_evidence import (
     PHASE1_POC_FAULT_KINDS,
     Phase1PocEvidenceError,
@@ -18,6 +27,7 @@ from tuntun_core.services.poc.phase1_evidence import (
 from tuntun_core.services.poc.phase1_hardware_harness import (
     LanguageKey,
     Phase1PocAudioShapeObservation,
+    Phase1PocHardwareHarnessError,
     Phase1PocHardwareObservations,
     Phase1PocProviderAttemptObservation,
     Phase1PocSafetyObservation,
@@ -152,6 +162,16 @@ class _PrivateBaseExceptionCollector:
         raise _PrivateBaseException(PRIVATE_SENTINEL)
 
 
+class _HostilePathLike:
+    def __fspath__(self) -> str:
+        raise ValueError(PRIVATE_SENTINEL)
+
+
+class _BytesPathLike:
+    def __fspath__(self) -> bytes:
+        return PRIVATE_SENTINEL.encode("utf-8")
+
+
 def _arguments(output: Path) -> list[str]:
     return [
         "--output",
@@ -271,6 +291,32 @@ def _arguments_with_artifacts(
     ]
 
 
+def _parse_untrusted_envelope(raw: bytes) -> harness_module.Phase1PocUntrustedEvidenceEnvelopeV1:
+    return parse_contract_json(
+        harness_module.Phase1PocUntrustedEvidenceEnvelopeV1,
+        raw,
+        max_bytes=262_144,
+        require_canonical=True,
+    )
+
+
+def _assert_embedded_evidence_verifies(
+    envelope: harness_module.Phase1PocUntrustedEvidenceEnvelopeV1,
+) -> None:
+    result = verify_phase1_poc_evidence(
+        canonical_bytes(envelope.evidence),
+        expected_source_commit=SOURCE_COMMIT,
+        expected_a05_evidence_sha256=A05_SHA256,
+        expected_capability_report_sha256=CAPABILITY_SHA256,
+        expected_commissioning_state_sha256=COMMISSIONING_SHA256,
+        expected_runtime_inventory_sha256=RUNTIME_SHA256,
+        expected_wake_model_receipt_sha256=WAKE_MODEL_SHA256,
+        expected_stop_model_receipt_sha256=STOP_MODEL_SHA256,
+        expected_vad_model_receipt_sha256=VAD_MODEL_SHA256,
+    )
+    assert result.accepted is False
+
+
 def test_script_rejects_before_collector_construction_without_exact_gate(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -331,6 +377,68 @@ def test_script_rejects_incomplete_owner_private_artifact_inputs(
     assert raised.value.code == 70
     assert output.exists() is False
     assert capsys.readouterr().err == "phase1-poc-owner-private-inputs-incomplete\n"
+
+
+def test_script_rejects_mixed_injected_collector_and_owner_private_artifacts(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    output = tmp_path / "phase1-poc.json"
+    journal_path, journal_sha256, report_path, report_sha256 = _write_owner_private_artifacts(
+        tmp_path
+    )
+    constructed = False
+
+    def factory() -> _Collector:
+        nonlocal constructed
+        constructed = True
+        return _Collector()
+
+    with pytest.raises(SystemExit) as raised:
+        collector_script.main(
+            _arguments_with_artifacts(
+                output,
+                journal_path,
+                journal_sha256,
+                report_path,
+                report_sha256,
+            ),
+            environ=_gate_env(),
+            collector_factory=factory,
+        )
+
+    assert raised.value.code == 70
+    assert constructed is False
+    assert output.exists() is False
+    assert capsys.readouterr().err == "phase1-poc-owner-private-inputs-mixed\n"
+
+
+def test_owner_private_artifact_reader_accepts_string_path_inputs(tmp_path: Path) -> None:
+    journal_path, journal_sha256, _report_path, _report_sha256 = _write_owner_private_artifacts(
+        tmp_path
+    )
+
+    assert (
+        read_owner_only_phase1_poc_artifact(str(journal_path), expected_sha256=journal_sha256)
+        == journal_path.read_bytes()
+    )
+
+
+@pytest.mark.parametrize("path_value", (_HostilePathLike(), _BytesPathLike(), object()))
+def test_owner_private_artifact_reader_normalizes_hostile_path_inputs(
+    path_value: object,
+) -> None:
+    with pytest.raises(
+        Phase1PocHardwareHarnessError,
+        match="^phase1-poc-owner-private-input-rejected$",
+    ) as raised:
+        read_owner_only_phase1_poc_artifact(
+            cast(Any, path_value),
+            expected_sha256="0" * 64,
+        )
+
+    assert raised.value.__cause__ is None
+    assert PRIVATE_SENTINEL not in str(raised.value)
+    assert PRIVATE_SENTINEL not in repr(raised.value)
 
 
 def test_script_rejects_relative_owner_private_artifact_paths(
@@ -758,20 +866,32 @@ def test_script_writes_untrusted_evidence_from_explicit_owner_private_artifacts(
 
     assert output.exists()
     assert output.stat().st_mode & 0o777 == 0o600
-    verify_phase1_poc_evidence(
-        output.read_bytes(),
-        expected_source_commit=SOURCE_COMMIT,
-        expected_a05_evidence_sha256=A05_SHA256,
-        expected_capability_report_sha256=CAPABILITY_SHA256,
-        expected_commissioning_state_sha256=COMMISSIONING_SHA256,
-        expected_runtime_inventory_sha256=RUNTIME_SHA256,
-        expected_wake_model_receipt_sha256=WAKE_MODEL_SHA256,
-        expected_stop_model_receipt_sha256=STOP_MODEL_SHA256,
-        expected_vad_model_receipt_sha256=VAD_MODEL_SHA256,
-    )
+    raw = output.read_bytes()
+    assert b"owner-private-untrusted" in raw
+    assert b"missing-production-emitter-seam" in raw
     with pytest.raises(Phase1PocEvidenceError, match="phase1-poc-evidence-rejected"):
         verify_phase1_poc_evidence(
-            output.read_bytes(),
+            raw,
+            expected_source_commit=SOURCE_COMMIT,
+            expected_a05_evidence_sha256=A05_SHA256,
+            expected_capability_report_sha256=CAPABILITY_SHA256,
+            expected_commissioning_state_sha256=COMMISSIONING_SHA256,
+            expected_runtime_inventory_sha256=RUNTIME_SHA256,
+            expected_wake_model_receipt_sha256=WAKE_MODEL_SHA256,
+            expected_stop_model_receipt_sha256=STOP_MODEL_SHA256,
+            expected_vad_model_receipt_sha256=VAD_MODEL_SHA256,
+        )
+    envelope = _parse_untrusted_envelope(raw)
+    assert envelope.trust_state == "owner-private-untrusted"
+    assert envelope.production_emitter_status == "missing-production-emitter-seam"
+    assert (
+        envelope.phase1_poc_evidence_sha256
+        == sha256(canonical_bytes(envelope.evidence)).hexdigest()
+    )
+    _assert_embedded_evidence_verifies(envelope)
+    with pytest.raises(Phase1PocEvidenceError, match="phase1-poc-evidence-rejected"):
+        verify_phase1_poc_evidence(
+            canonical_bytes(envelope.evidence),
             expected_source_commit=SOURCE_COMMIT,
             expected_a05_evidence_sha256=A05_SHA256,
             expected_capability_report_sha256=CAPABILITY_SHA256,
@@ -785,7 +905,52 @@ def test_script_writes_untrusted_evidence_from_explicit_owner_private_artifacts(
     assert capsys.readouterr().out == "phase1-poc-hardware-evidence=written-untrusted\n"
 
 
-def test_script_writes_owner_only_evidence_from_injected_collector(
+def test_untrusted_evidence_envelope_rejects_tampered_hash(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    output = tmp_path / "phase1-poc.json"
+
+    assert (
+        collector_script.main(
+            _arguments(output),
+            environ=_gate_env(),
+            collector_factory=_Collector,
+        )
+        == 0
+    )
+
+    envelope = _parse_untrusted_envelope(output.read_bytes())
+    tampered = envelope.model_dump(mode="python")
+    tampered["phase1_poc_evidence_sha256"] = "0" * 64
+    with pytest.raises(ContractParseError, match="contract JSON schema rejected"):
+        _parse_untrusted_envelope(canonical_mapping_bytes(tampered))
+    assert capsys.readouterr().out == "phase1-poc-hardware-evidence=written-untrusted\n"
+
+
+def test_untrusted_evidence_envelope_rejects_tampered_embedded_evidence(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    output = tmp_path / "phase1-poc.json"
+
+    assert (
+        collector_script.main(
+            _arguments(output),
+            environ=_gate_env(),
+            collector_factory=_Collector,
+        )
+        == 0
+    )
+
+    envelope = _parse_untrusted_envelope(output.read_bytes())
+    tampered = envelope.model_dump(mode="python")
+    evidence = cast(dict[str, object], tampered["evidence"])
+    evidence["source_commit"] = "f" * 40
+    with pytest.raises(ContractParseError, match="contract JSON schema rejected"):
+        _parse_untrusted_envelope(canonical_mapping_bytes(tampered))
+    assert capsys.readouterr().out == "phase1-poc-hardware-evidence=written-untrusted\n"
+
+
+def test_script_writes_owner_only_untrusted_envelope_from_injected_collector(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     output = tmp_path / "phase1-poc.json"
@@ -805,6 +970,20 @@ def test_script_writes_owner_only_evidence_from_injected_collector(
     with pytest.raises(Phase1PocEvidenceError, match="phase1-poc-evidence-rejected"):
         verify_phase1_poc_evidence(
             output.read_bytes(),
+            expected_source_commit=SOURCE_COMMIT,
+            expected_a05_evidence_sha256=A05_SHA256,
+            expected_capability_report_sha256=CAPABILITY_SHA256,
+            expected_commissioning_state_sha256=COMMISSIONING_SHA256,
+            expected_runtime_inventory_sha256=RUNTIME_SHA256,
+            expected_wake_model_receipt_sha256=WAKE_MODEL_SHA256,
+            expected_stop_model_receipt_sha256=STOP_MODEL_SHA256,
+            expected_vad_model_receipt_sha256=VAD_MODEL_SHA256,
+        )
+    envelope = _parse_untrusted_envelope(output.read_bytes())
+    _assert_embedded_evidence_verifies(envelope)
+    with pytest.raises(Phase1PocEvidenceError, match="phase1-poc-evidence-rejected"):
+        verify_phase1_poc_evidence(
+            canonical_bytes(envelope.evidence),
             expected_source_commit=SOURCE_COMMIT,
             expected_a05_evidence_sha256=A05_SHA256,
             expected_capability_report_sha256=CAPABILITY_SHA256,
