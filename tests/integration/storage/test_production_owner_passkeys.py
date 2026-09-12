@@ -2692,7 +2692,7 @@ async def test_owner_can_set_and_rotate_pin_only_with_exact_passkey_grant(
                 "SELECT consumed_at FROM authentication_grants WHERE id=?",
                 (str(grant_id),),
             ).scalar_one()
-        assert row["verifier_scheme"] == "scrypt-sha256-v1"
+        assert row["verifier_scheme"] == "argon2id-v1$m=65536,t=3,p=1"
         assert len(row["verifier_salt"]) == 16
         assert len(row["verifier_hmac"]) == 32
         assert row["verifier_hmac"] != b"family pin 8642"
@@ -2836,7 +2836,7 @@ async def test_owner_pin_rotation_rejects_other_credential_action_without_side_e
         await factory.aclose()
 
 
-async def test_owner_recovery_rotation_returns_once_and_persists_only_scrypt_verifiers(
+async def test_owner_recovery_rotation_returns_once_and_persists_only_argon2id_verifiers(
     migrated_database: Any,
 ) -> None:
     private_key = ec.generate_private_key(ec.SECP256R1())
@@ -2889,7 +2889,7 @@ async def test_owner_recovery_rotation_returns_once_and_persists_only_scrypt_ver
                 (str(grant_id),),
             ).scalar_one()
         assert len(rows) == 10
-        assert all(row["verifier_scheme"] == "scrypt-sha256-v1" for row in rows)
+        assert all(row["verifier_scheme"] == "argon2id-v1$m=65536,t=3,p=1" for row in rows)
         assert all(len(row["verifier_salt"]) == 16 for row in rows)
         assert all(len(row["verifier_hmac"]) == 32 for row in rows)
         assert all(

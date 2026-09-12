@@ -3633,6 +3633,9 @@ def _apply_identity_migration(engine: sa.Engine) -> None:
         "apps.core.migrations.versions.0003_biometric_template_enrollment_binding"
     )
     migration_0004 = importlib.import_module("apps.core.migrations.versions.0004_authentication")
+    migration_0014 = importlib.import_module(
+        "apps.core.migrations.versions.0014_argon2id_human_credentials"
+    )
 
     with engine.begin() as connection:
         FOUNDATION_0001_METADATA.create_all(bind=connection)
@@ -3643,6 +3646,8 @@ def _apply_identity_migration(engine: sa.Engine) -> None:
         migration_0003.upgrade()
         migration_0004.op = Operations(context)  # type: ignore[attr-defined]
         migration_0004.upgrade()
+        migration_0014.op = Operations(context)  # type: ignore[attr-defined]
+        migration_0014.upgrade()
 
 
 def _drop_identity_migration(engine: sa.Engine) -> None:
@@ -3653,9 +3658,14 @@ def _drop_identity_migration(engine: sa.Engine) -> None:
         "apps.core.migrations.versions.0003_biometric_template_enrollment_binding"
     )
     migration_0004 = importlib.import_module("apps.core.migrations.versions.0004_authentication")
+    migration_0014 = importlib.import_module(
+        "apps.core.migrations.versions.0014_argon2id_human_credentials"
+    )
 
     with engine.begin() as connection:
         context = MigrationContext.configure(connection)
+        migration_0014.op = Operations(context)  # type: ignore[attr-defined]
+        migration_0014.downgrade()
         migration_0004.op = Operations(context)  # type: ignore[attr-defined]
         migration_0004.downgrade()
         migration_0003.op = Operations(context)  # type: ignore[attr-defined]

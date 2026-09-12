@@ -4,13 +4,17 @@ import asyncio
 import hashlib
 import hmac
 import secrets
-from collections.abc import Mapping
+import threading
+from collections.abc import Callable, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any, Literal, Protocol, cast
+from functools import partial
+from typing import Any, Literal, Protocol, TypeVar, cast
 from uuid import UUID, uuid4
 
 import rfc8785
+from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
 from rfc8785._impl import _Value as Rfc8785Value
 from tuntun_contracts.actions import ActionBinding
 from tuntun_contracts.base import canonical_bytes, parse_contract_json
@@ -47,7 +51,28 @@ _MAX_SECRET_BYTES = 1024
 _PASSKEY_MIN_SECRET_BYTES = 32
 _PASSKEY_MIN_DISTINCT_BYTES = 12
 _HMAC_VERIFIER_SCHEME = "hmac-sha256"
-_HUMAN_KDF_SCHEME = "scrypt-sha256-v1"
+_LEGACY_HUMAN_KDF_SCHEME = "scrypt-sha256-v1"
+_ARGON2ID_SCHEME_PREFIX = "argon2id-v1$"
+_ARGON2ID_MEMORY_COST = 64 * 1024
+_ARGON2ID_MIN_MEMORY_COST = 32 * 1024
+_ARGON2ID_MAX_MEMORY_COST = _ARGON2ID_MEMORY_COST
+_ARGON2ID_ITERATIONS = 3
+_ARGON2ID_MIN_ITERATIONS = 2
+_ARGON2ID_MAX_ITERATIONS = _ARGON2ID_ITERATIONS
+_ARGON2ID_LANES = 1
+_ARGON2ID_ALLOWED_MEMORY_COSTS = frozenset({_ARGON2ID_MIN_MEMORY_COST, _ARGON2ID_MEMORY_COST})
+_ARGON2ID_ALLOWED_ITERATIONS = frozenset({_ARGON2ID_MIN_ITERATIONS, _ARGON2ID_ITERATIONS})
+_HUMAN_KDF_SCHEME = (
+    f"{_ARGON2ID_SCHEME_PREFIX}m={_ARGON2ID_MEMORY_COST},"
+    f"t={_ARGON2ID_ITERATIONS},p={_ARGON2ID_LANES}"
+)
+_ARGON2ID_MAX_SCHEME_CHARS = 64
+_ARGON2ID_MAX_CONCURRENT_VERIFICATIONS = 2
+_ARGON2ID_EXECUTOR = ThreadPoolExecutor(
+    max_workers=_ARGON2ID_MAX_CONCURRENT_VERIFICATIONS,
+    thread_name_prefix="tuntun-auth-kdf",
+)
+_ARGON2ID_CAPACITY_REASON = "local_credential_verifier_capacity"
 _HUMAN_KDF_SALT_BYTES = 16
 _HUMAN_KDF_N = 2**14
 _HUMAN_KDF_R = 8
@@ -59,6 +84,7 @@ _MAX_FAILED_ATTEMPTS = 20
 _MAX_BACKOFF_SECONDS = 60
 _LOCAL_ADMIN_ACCESS_VERSION = 1
 _RECOVERY_CODE_COUNT = 10
+_T = TypeVar("_T")
 
 
 class ClockPort(Protocol):
@@ -122,6 +148,29 @@ class _CredentialVerifier:
 
 
 @dataclass(frozen=True, slots=True)
+class _Argon2idParameters:
+    memory_cost: int
+    iterations: int
+    lanes: int
+
+
+@dataclass(frozen=True, slots=True)
+class _CredentialVerification:
+    verified: bool
+    replacement: _CredentialVerifier | None
+
+
+@dataclass(frozen=True, slots=True)
+class _VerificationSnapshot:
+    challenge: _ChallengeState
+    credential: _CredentialState | None
+
+
+_ARGON2ID_ADMISSION_LOCK = threading.Lock()
+_ARGON2ID_ACTIVE_JOBS = 0
+
+
+@dataclass(frozen=True, slots=True)
 class _PreparedLocalCredential:
     credential_id: UUID
     household_id: UUID
@@ -159,6 +208,23 @@ class ActionAuthoritySubjectRevocationHandler:
                 now=now,
             )
         )
+
+
+async def _acquire_argon2id_admission() -> None:
+    global _ARGON2ID_ACTIVE_JOBS
+    with _ARGON2ID_ADMISSION_LOCK:
+        if _ARGON2ID_ACTIVE_JOBS < _ARGON2ID_MAX_CONCURRENT_VERIFICATIONS:
+            _ARGON2ID_ACTIVE_JOBS += 1
+            return
+    raise PermissionError(_ARGON2ID_CAPACITY_REASON)
+
+
+def _release_argon2id_admission() -> None:
+    global _ARGON2ID_ACTIVE_JOBS
+    with _ARGON2ID_ADMISSION_LOCK:
+        if _ARGON2ID_ACTIVE_JOBS <= 0:
+            raise RuntimeError("argon2id admission released without acquisition")
+        _ARGON2ID_ACTIVE_JOBS -= 1
 
 
 class LocalAuthenticationService:
@@ -203,13 +269,22 @@ class LocalAuthenticationService:
     ) -> UUID:
         credential_id = uuid4()
         now = self._clock.now()
-        verifier = self._credential_verifier(
+        verifier_factory = partial(
+            self._credential_verifier,
             credential_id=credential_id,
             household_id=household_id,
             subject_id=subject_id,
             factor=factor,
             capability=capability,
             secret=secret,
+        )
+        # Bootstrap is an offline/test-only seeding surface, but human-secret
+        # KDFs still use the process-global admission gate so event loops are
+        # not blocked by PIN/recovery Argon2id preparation.
+        verifier = (
+            await self._run_bounded_human_kdf(verifier_factory)
+            if factor in {"pin", "recovery"}
+            else verifier_factory()
         )
 
         async with self._uow_factory() as uow:
@@ -298,10 +373,19 @@ class LocalAuthenticationService:
         )
 
     async def verify(self, response: AuthenticationResponse) -> AuthGrant:
-        now = self._clock.now()
+        snapshot_now = self._clock.now()
+        snapshot = await self._verification_snapshot(response, snapshot_now)
+        verification = await self._verification_outside_transaction(snapshot, response)
         async with self._uow_factory() as uow:
+            final_now = self._clock.now()
             try:
-                grant = await self._verify_in_uow(uow, response, now)
+                grant = await self._verify_snapshot_in_uow(
+                    uow,
+                    response,
+                    final_now,
+                    snapshot=snapshot,
+                    verification=verification,
+                )
             except PermissionError:
                 await uow.commit()
                 raise
@@ -317,11 +401,24 @@ class LocalAuthenticationService:
             raise TypeError("authentication response must be exact")
         if type(principal) is not AdminSessionPrincipal:
             raise TypeError("owner principal must be exact")
-        now = self._clock.now()
+        preflight_now = self._clock.now()
+        async with self._uow_factory() as preflight:
+            await preflight.admin_sessions.require_principal_in_uow(principal, preflight_now)
+            await preflight.run_sync(lambda tx: _require_exact_owner_principal(tx, principal))
+            await preflight.rollback()
+        snapshot = await self._verification_snapshot(response, preflight_now)
+        verification = await self._verification_outside_transaction(snapshot, response)
         async with self._uow_factory() as uow:
-            await uow.admin_sessions.require_principal_in_uow(principal, now)
+            final_now = self._clock.now()
+            await uow.admin_sessions.require_principal_in_uow(principal, final_now)
             try:
-                grant = await self._verify_in_uow(uow, response, now)
+                grant = await self._verify_snapshot_in_uow(
+                    uow,
+                    response,
+                    final_now,
+                    snapshot=snapshot,
+                    verification=verification,
+                )
             except PermissionError:
                 await uow.commit()
                 raise
@@ -371,16 +468,18 @@ class LocalAuthenticationService:
             await preflight.run_sync(lambda tx: _require_exact_owner_principal(tx, principal))
             await preflight.rollback()
 
-        prepared = await asyncio.to_thread(
-            self._prepare_local_credentials,
-            principal.household_id,
-            principal.subject_id,
-            factor,
-            secrets_,
+        prepared = await self._run_bounded_human_kdf(
+            partial(
+                self._prepare_local_credentials,
+                principal.household_id,
+                principal.subject_id,
+                factor,
+                secrets_,
+            )
         )
 
-        final_now = self._clock.now()
         async with self._uow_factory() as uow:
+            final_now = self._clock.now()
             await uow.admin_sessions.require_principal_in_uow(principal, final_now)
             context = await self.consume_in_uow(uow, grant_id, binding)
             _require_owner_rotation_context(context, principal, expected_action)
@@ -552,15 +651,81 @@ class LocalAuthenticationService:
             consumed_at=grant.consumed_at,
         )
 
-    async def _verify_in_uow(
+    async def _verification_snapshot(
+        self,
+        response: AuthenticationResponse,
+        now: datetime,
+    ) -> _VerificationSnapshot:
+        async with self._uow_factory() as uow:
+            challenge = await uow.run_sync(
+                lambda tx: self._require_open_challenge(tx, response.challenge_id, now)
+            )
+            expected_assurance = {
+                "confirmation": AssuranceLevel.CONFIRMED,
+                "pin": AssuranceLevel.PIN_VERIFIED,
+                "passkey": AssuranceLevel.PASSKEY_VERIFIED,
+            }[challenge.factor]
+            if challenge.requested_assurance is not expected_assurance:
+                raise PermissionError("authentication_factor_assurance_mismatch")
+            credential: _CredentialState | None = None
+            credential_id = challenge.credential_id
+            if credential_id is not None:
+                credential = await uow.run_sync(
+                    lambda tx: self._load_active_credential(tx, credential_id)
+                )
+                _raise_if_throttled(credential, now)
+            await uow.rollback()
+        return _VerificationSnapshot(challenge=challenge, credential=credential)
+
+    async def _verification_outside_transaction(
+        self,
+        snapshot: _VerificationSnapshot,
+        response: AuthenticationResponse,
+    ) -> _CredentialVerification | None:
+        if snapshot.credential is None:
+            return None
+        if snapshot.credential.factor not in {"pin", "recovery"}:
+            return self._verify_credential_response(snapshot.credential, response.response)
+        return await self._run_bounded_human_kdf(
+            partial(
+                self._verify_credential_response,
+                snapshot.credential,
+                response.response,
+            )
+        )
+
+    async def _run_bounded_human_kdf(
+        self,
+        operation: Callable[[], _T],
+    ) -> _T:
+        await _acquire_argon2id_admission()
+
+        def release_slot(completed: Future[_T]) -> None:
+            del completed
+            _release_argon2id_admission()
+
+        try:
+            concurrent_future = _ARGON2ID_EXECUTOR.submit(operation)
+        except BaseException:
+            _release_argon2id_admission()
+            raise
+        concurrent_future.add_done_callback(release_slot)
+        return await asyncio.shield(asyncio.wrap_future(concurrent_future))
+
+    async def _verify_snapshot_in_uow(
         self,
         uow: IdentityUnitOfWork,
         response: AuthenticationResponse,
         now: datetime,
+        *,
+        snapshot: _VerificationSnapshot,
+        verification: _CredentialVerification | None,
     ) -> AuthGrant:
         challenge = await uow.run_sync(
             lambda tx: self._require_open_challenge(tx, response.challenge_id, now)
         )
+        if challenge != snapshot.challenge:
+            raise PermissionError("authentication_challenge_changed")
         expected_assurance = {
             "confirmation": AssuranceLevel.CONFIRMED,
             "pin": AssuranceLevel.PIN_VERIFIED,
@@ -580,7 +745,20 @@ class LocalAuthenticationService:
                 lambda tx: self._load_active_credential(tx, credential_id)
             )
             _raise_if_throttled(credential, now)
-            if self._verify_credential_response(credential, response.response):
+            if credential != snapshot.credential:
+                raise PermissionError("local_credential_changed")
+            if verification is None:
+                raise PermissionError("authentication_response_invalid")
+            if verification.verified:
+                replacement = verification.replacement
+                if replacement is not None:
+                    await uow.run_sync(
+                        lambda tx: _replace_credential_verifier(
+                            tx,
+                            credential_id=credential.credential_id,
+                            verifier=replacement,
+                        )
+                    )
                 await uow.run_sync(
                     lambda tx: _record_credential_success(
                         tx,
@@ -960,10 +1138,11 @@ class LocalAuthenticationService:
         secret = _require_local_secret(secret, factor=factor)
         if factor in {"pin", "recovery"}:
             salt = secrets.token_bytes(_HUMAN_KDF_SALT_BYTES)
+            parameters = _parse_argon2id_scheme(_HUMAN_KDF_SCHEME)
             return _CredentialVerifier(
                 scheme=_HUMAN_KDF_SCHEME,
                 salt=salt,
-                digest=self._credential_scrypt(
+                digest=self._credential_argon2id(
                     credential_id=credential_id,
                     household_id=household_id,
                     subject_id=subject_id,
@@ -971,6 +1150,7 @@ class LocalAuthenticationService:
                     capability=capability,
                     secret=secret,
                     salt=salt,
+                    parameters=parameters,
                 ),
             )
         return _CredentialVerifier(
@@ -986,13 +1166,17 @@ class LocalAuthenticationService:
             ),
         )
 
-    def _verify_credential_response(self, credential: _CredentialState, secret: str) -> bool:
+    def _verify_credential_response(
+        self,
+        credential: _CredentialState,
+        secret: str,
+    ) -> _CredentialVerification:
         if credential.verifier_key_id != self._secret_key_id:
             raise PermissionError("local_credential_key_mismatch")
         try:
             secret = _require_local_secret(secret, factor=credential.factor)
         except ValueError:
-            return False
+            return _CredentialVerification(False, None)
         if credential.verifier_scheme == _HMAC_VERIFIER_SCHEME:
             if credential.verifier_salt != b"":
                 raise ValueError("auth credential verifier corrupt")
@@ -1004,7 +1188,7 @@ class LocalAuthenticationService:
                 capability=credential.capability,
                 secret=secret,
             )
-        elif credential.verifier_scheme == _HUMAN_KDF_SCHEME:
+        elif credential.verifier_scheme == _LEGACY_HUMAN_KDF_SCHEME:
             if len(credential.verifier_salt) != _HUMAN_KDF_SALT_BYTES:
                 raise ValueError("auth credential verifier corrupt")
             expected = self._credential_scrypt(
@@ -1016,9 +1200,37 @@ class LocalAuthenticationService:
                 secret=secret,
                 salt=credential.verifier_salt,
             )
+        elif credential.verifier_scheme.startswith(_ARGON2ID_SCHEME_PREFIX):
+            if len(credential.verifier_salt) != _HUMAN_KDF_SALT_BYTES:
+                raise ValueError("auth credential verifier corrupt")
+            expected = self._credential_argon2id(
+                credential_id=credential.credential_id,
+                household_id=credential.household_id,
+                subject_id=credential.subject_id,
+                factor=credential.factor,
+                capability=credential.capability,
+                secret=secret,
+                salt=credential.verifier_salt,
+                parameters=_parse_argon2id_scheme(credential.verifier_scheme),
+            )
         else:
             raise ValueError("auth credential verifier corrupt")
-        return hmac.compare_digest(expected, credential.verifier_hmac)
+        verified = hmac.compare_digest(expected, credential.verifier_hmac)
+        replacement = None
+        if (
+            verified
+            and credential.factor in {"pin", "recovery"}
+            and credential.verifier_scheme != _HUMAN_KDF_SCHEME
+        ):
+            replacement = self._credential_verifier(
+                credential_id=credential.credential_id,
+                household_id=credential.household_id,
+                subject_id=credential.subject_id,
+                factor=credential.factor,
+                capability=credential.capability,
+                secret=secret,
+            )
+        return _CredentialVerification(verified, replacement)
 
     def _credential_body(
         self,
@@ -1097,6 +1309,39 @@ class LocalAuthenticationService:
             maxmem=_HUMAN_KDF_MAXMEM,
             dklen=_HUMAN_KDF_DKLEN,
         )
+
+    def _credential_argon2id(
+        self,
+        *,
+        credential_id: UUID,
+        household_id: UUID,
+        subject_id: UUID,
+        factor: LocalCredentialFactor,
+        capability: LocalCredentialCapability,
+        secret: str,
+        salt: bytes,
+        parameters: _Argon2idParameters,
+    ) -> bytes:
+        body = self._credential_body(
+            credential_id=credential_id,
+            household_id=household_id,
+            subject_id=subject_id,
+            factor=factor,
+            capability=capability,
+            secret=secret,
+        )
+        peppered = hmac.new(
+            self._secret_root,
+            b"auth.credential.argon2id\0" + body,
+            "sha256",
+        ).digest()
+        return Argon2id(
+            salt=salt,
+            length=_HUMAN_KDF_DKLEN,
+            iterations=parameters.iterations,
+            lanes=parameters.lanes,
+            memory_cost=parameters.memory_cost,
+        ).derive(peppered)
 
     def _binding_hmac(self, binding: ActionBinding) -> bytes:
         return hmac.new(
@@ -1216,15 +1461,20 @@ def _credential_from_row(row: Mapping[str, Any]) -> _CredentialState:
     if len(verifier_hmac) != 32:
         raise ValueError("auth credential verifier corrupt")
     verifier_salt = _bytes_from_blob(row["verifier_salt"], "auth credential verifier corrupt")
-    verifier_scheme = str(row["verifier_scheme"])
-    if verifier_scheme == _HMAC_VERIFIER_SCHEME:
-        if verifier_salt != b"":
-            raise ValueError("auth credential verifier corrupt")
-    elif verifier_scheme == _HUMAN_KDF_SCHEME:
-        if len(verifier_salt) != _HUMAN_KDF_SALT_BYTES:
-            raise ValueError("auth credential verifier corrupt")
-    else:
-        raise ValueError("auth credential verifier corrupt")
+    verifier_scheme = _strict_text(
+        row["verifier_scheme"],
+        "auth credential verifier corrupt",
+        max_length=_ARGON2ID_MAX_SCHEME_CHARS,
+    )
+    factor = cast(
+        LocalCredentialFactor,
+        _strict_text(row["factor"], "auth credential factor corrupt", max_length=16),
+    )
+    _require_credential_scheme_shape(
+        factor=factor,
+        verifier_scheme=verifier_scheme,
+        verifier_salt=verifier_salt,
+    )
     throttle_until = (
         None if row["throttle_until"] is None else parse_utc_storage(str(row["throttle_until"]))
     )
@@ -1232,7 +1482,7 @@ def _credential_from_row(row: Mapping[str, Any]) -> _CredentialState:
         credential_id=_uuid(row["id"], "auth credential id corrupt"),
         household_id=_uuid(row["household_id"], "auth credential household corrupt"),
         subject_id=_uuid(row["subject_id"], "auth credential subject corrupt"),
-        factor=cast(LocalCredentialFactor, str(row["factor"])),
+        factor=factor,
         capability=cast(LocalCredentialCapability, str(row["capability"])),
         verifier_key_id=str(row["verifier_key_id"]),
         verifier_scheme=verifier_scheme,
@@ -1301,6 +1551,85 @@ def _bytes_from_blob(value: object, reason: str) -> bytes:
     raise ValueError(reason)
 
 
+def _strict_text(value: object, reason: str, *, max_length: int) -> str:
+    if type(value) is not str or not 1 <= len(value) <= max_length:
+        raise ValueError(reason)
+    return value
+
+
+def _require_credential_scheme_shape(
+    *,
+    factor: LocalCredentialFactor,
+    verifier_scheme: str,
+    verifier_salt: bytes,
+) -> None:
+    if factor == "passkey":
+        if verifier_scheme != _HMAC_VERIFIER_SCHEME or verifier_salt != b"":
+            raise ValueError("auth credential verifier corrupt")
+        return
+    if factor not in {"pin", "recovery"}:
+        raise ValueError("auth credential factor corrupt")
+    if verifier_scheme == _LEGACY_HUMAN_KDF_SCHEME:
+        if len(verifier_salt) != _HUMAN_KDF_SALT_BYTES:
+            raise ValueError("auth credential verifier corrupt")
+        return
+    if verifier_scheme.startswith(_ARGON2ID_SCHEME_PREFIX):
+        _parse_argon2id_scheme(verifier_scheme)
+        if len(verifier_salt) != _HUMAN_KDF_SALT_BYTES:
+            raise ValueError("auth credential verifier corrupt")
+        return
+    raise ValueError("auth credential verifier corrupt")
+
+
+def _parse_argon2id_scheme(value: str) -> _Argon2idParameters:
+    if (
+        type(value) is not str
+        or not value.startswith(_ARGON2ID_SCHEME_PREFIX)
+        or len(value) > _ARGON2ID_MAX_SCHEME_CHARS
+    ):
+        raise ValueError("auth credential verifier corrupt")
+    raw_parameters = value.removeprefix(_ARGON2ID_SCHEME_PREFIX).split(",")
+    if len(raw_parameters) != 3:
+        raise ValueError("auth credential verifier corrupt")
+    parsed: dict[str, int] = {}
+    for expected_key, raw_parameter in zip(("m", "t", "p"), raw_parameters, strict=True):
+        key, separator, raw_value = raw_parameter.partition("=")
+        if key != expected_key or separator != "=":
+            raise ValueError("auth credential verifier corrupt")
+        maximum = {
+            "m": _ARGON2ID_MAX_MEMORY_COST,
+            "t": _ARGON2ID_MAX_ITERATIONS,
+            "p": _ARGON2ID_LANES,
+        }[expected_key]
+        parsed[expected_key] = _parse_bounded_decimal(raw_value, maximum=maximum)
+    memory_cost = parsed["m"]
+    iterations = parsed["t"]
+    lanes = parsed["p"]
+    if (
+        memory_cost not in _ARGON2ID_ALLOWED_MEMORY_COSTS
+        or iterations not in _ARGON2ID_ALLOWED_ITERATIONS
+        or lanes != _ARGON2ID_LANES
+    ):
+        raise ValueError("auth credential verifier corrupt")
+    return _Argon2idParameters(
+        memory_cost=memory_cost,
+        iterations=iterations,
+        lanes=lanes,
+    )
+
+
+def _parse_bounded_decimal(value: str, *, maximum: int) -> int:
+    if (
+        type(value) is not str
+        or not value.isascii()
+        or not value.isdecimal()
+        or len(value) > len(str(maximum))
+        or (len(value) > 1 and value.startswith("0"))
+    ):
+        raise ValueError("auth credential verifier corrupt")
+    return int(value)
+
+
 def _raise_if_throttled(credential: _CredentialState, now: datetime) -> None:
     if credential.throttle_until is not None and credential.throttle_until > now:
         raise PermissionError("local_credential_throttled")
@@ -1330,6 +1659,27 @@ def _record_credential_failure(
             str(credential.credential_id),
         ),
     )
+
+
+def _replace_credential_verifier(
+    tx: UnitOfWorkProtocol,
+    *,
+    credential_id: UUID,
+    verifier: _CredentialVerifier,
+) -> None:
+    changed = tx.exec_driver_sql(
+        "UPDATE auth_credentials "
+        "SET verifier_scheme=?,verifier_salt=?,verifier_hmac=? "
+        "WHERE id=? AND active=1",
+        (
+            verifier.scheme,
+            verifier.salt,
+            verifier.digest,
+            str(credential_id),
+        ),
+    ).rowcount
+    if changed != 1:
+        raise PermissionError("local_credential_required")
 
 
 def _record_credential_success(

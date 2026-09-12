@@ -1,6 +1,9 @@
 from __future__ import annotations
 
-from datetime import datetime
+import asyncio
+import threading
+from collections.abc import Callable
+from datetime import datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
@@ -9,6 +12,7 @@ from tuntun_contracts.actions import ActionBinding
 from tuntun_contracts.base import canonical_bytes, canonical_mapping_bytes
 from tuntun_contracts.commitments import commit_private
 from tuntun_contracts.policy import (
+    AdminSessionPrincipal,
     AssuranceLevel,
     AuthenticationChallenge,
     AuthenticationRequest,
@@ -20,9 +24,16 @@ from tuntun_core.bootstrap.container import (
     build_task1_identity_container,
     build_task1_sqlcipher_uow_factory,
 )
+from tuntun_core.services.auth import local as local_auth_module
 from tuntun_core.services.auth.local import (
+    _ARGON2ID_CAPACITY_REASON,
+    _ARGON2ID_MAX_CONCURRENT_VERIFICATIONS,
     LocalAuthenticationService,
     LocalCredentialBootstrapService,
+    _CredentialState,
+    _CredentialVerification,
+    _parse_argon2id_scheme,
+    _VerificationSnapshot,
 )
 from tuntun_core.services.data_lifecycle.export import profile_delete_parameters
 from tuntun_core.services.storage_time import utc_storage
@@ -31,6 +42,9 @@ from tests.identity_support import task1_test_identity_keys
 
 _OWNER_PASSKEY_SECRET = "owner-passkey-fixture-0123456789abcdef0123456789abcdef"
 _GUARDIAN_PASSKEY_SECRET = "guardian-passkey-fixture-0123456789abcdef0123456789ab"
+_CURRENT_ARGON2ID_SCHEME = "argon2id-v1$m=65536,t=3,p=1"
+_WEAK_ARGON2ID_SCHEME = "argon2id-v1$m=32768,t=2,p=1"
+_LEGACY_SCRYPT_SCHEME = "scrypt-sha256-v1"
 
 
 def test_authentication_migration_installs_local_auth_tables(
@@ -73,7 +87,10 @@ def test_authentication_migration_installs_local_auth_tables(
         "last_failed_at",
     } <= credential_columns
     assert grant_columns["subject_authority_generation"]["nullable"] is False
-    assert "verifier_scheme IN ('hmac-sha256','scrypt-sha256-v1')" in credential_checks
+    assert any(
+        "hmac-sha256" in check and "scrypt-sha256-v1" in check and "argon2id-v1" in check
+        for check in credential_checks
+    )
     assert "failed_attempts >= 0 AND failed_attempts <= 20" in credential_checks
     assert (
         "typeof(subject_authority_generation)='integer' AND subject_authority_generation >= 1"
@@ -1466,14 +1483,1959 @@ async def test_local_auth_human_credentials_use_memory_hard_verifiers(
             row = by_factor[factor]
             salt = row["verifier_salt"]
             digest = row["verifier_hmac"]
-            assert row["verifier_scheme"] == "scrypt-sha256-v1"
+            assert row["verifier_scheme"] == _CURRENT_ARGON2ID_SCHEME
             assert isinstance(salt, bytes)
             assert len(salt) == 16
             assert isinstance(digest, bytes)
             assert len(digest) == 32
+        assert by_factor["pin"]["verifier_salt"] != by_factor["recovery"]["verifier_salt"]
         passkey = by_factor["passkey"]
         assert passkey["verifier_scheme"] == "hmac-sha256"
         assert passkey["verifier_salt"] == b""
+    finally:
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_local_auth_legacy_scrypt_pin_success_rehashes_to_current_argon2id(
+    migrated_sqlcipher_engine,
+    clock,
+) -> None:
+    keys = task1_test_identity_keys()
+    household_id = uuid4()
+    owner_id = uuid4()
+    now = clock.now()
+    _seed_subject(
+        migrated_sqlcipher_engine.engine,
+        household_id=household_id,
+        subject_id=owner_id,
+        profile_class="owner",
+        now=now,
+    )
+    uow_factory = build_task1_sqlcipher_uow_factory(
+        migrated_sqlcipher_engine.engine,
+        clock,
+        keys,
+    )
+    try:
+        auth = build_task1_identity_container(
+            uow_factory,
+            clock,
+            keys,
+        ).identity_services.authentication
+        if not isinstance(auth, LocalAuthenticationService):
+            raise TypeError("local authentication service required")
+        pin = "75395142"
+        credential_id = await _bootstrap(auth).provision_credential(
+            household_id=household_id,
+            subject_id=owner_id,
+            factor="pin",
+            capability="owner_admin",
+            secret=pin,
+        )
+        legacy_salt = b"\x19" * 16
+        _rewrite_credential_as_legacy_scrypt(
+            auth,
+            migrated_sqlcipher_engine.engine,
+            credential_id=credential_id,
+            household_id=household_id,
+            subject_id=owner_id,
+            factor="pin",
+            capability="owner_admin",
+            secret=pin,
+            salt=legacy_salt,
+        )
+        before = _credential_verifier_row(migrated_sqlcipher_engine.engine, credential_id)
+        binding = _binding(
+            keys,
+            household_id=household_id,
+            actor_id=owner_id,
+            action_name="budget.change",
+            resource_type="budget",
+            resource_id=None,
+            parameters={"hard_limit_micro_sgd": 150_000_000},
+        )
+
+        challenge = await auth.start(
+            AuthenticationRequest(
+                subject_id=owner_id,
+                binding=binding,
+                requested_assurance=AssuranceLevel.PIN_VERIFIED,
+            )
+        )
+        grant = await auth.verify(
+            AuthenticationResponse(
+                challenge_id=challenge.challenge_id,
+                response=pin,
+                occurred_at=now,
+            )
+        )
+        after = _credential_verifier_row(migrated_sqlcipher_engine.engine, credential_id)
+
+        assert grant.assurance is AssuranceLevel.PIN_VERIFIED
+        assert before["verifier_scheme"] == _LEGACY_SCRYPT_SCHEME
+        assert after["verifier_scheme"] == _CURRENT_ARGON2ID_SCHEME
+        assert after["verifier_salt"] != before["verifier_salt"]
+        assert after["verifier_hmac"] != before["verifier_hmac"]
+        assert after["failed_attempts"] == 0
+    finally:
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_local_auth_legacy_scrypt_upgrade_rolls_back_with_grant_failure(
+    migrated_sqlcipher_engine,
+    clock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    keys = task1_test_identity_keys()
+    household_id = uuid4()
+    owner_id = uuid4()
+    now = clock.now()
+    _seed_subject(
+        migrated_sqlcipher_engine.engine,
+        household_id=household_id,
+        subject_id=owner_id,
+        profile_class="owner",
+        now=now,
+    )
+    uow_factory = build_task1_sqlcipher_uow_factory(
+        migrated_sqlcipher_engine.engine,
+        clock,
+        keys,
+    )
+    try:
+        auth = build_task1_identity_container(
+            uow_factory,
+            clock,
+            keys,
+        ).identity_services.authentication
+        if not isinstance(auth, LocalAuthenticationService):
+            raise TypeError("local authentication service required")
+        pin = "75395142"
+        credential_id = await _bootstrap(auth).provision_credential(
+            household_id=household_id,
+            subject_id=owner_id,
+            factor="pin",
+            capability="owner_admin",
+            secret=pin,
+        )
+        _rewrite_credential_as_legacy_scrypt(
+            auth,
+            migrated_sqlcipher_engine.engine,
+            credential_id=credential_id,
+            household_id=household_id,
+            subject_id=owner_id,
+            factor="pin",
+            capability="owner_admin",
+            secret=pin,
+            salt=b"\x23" * 16,
+        )
+        before = _credential_verifier_row(migrated_sqlcipher_engine.engine, credential_id)
+
+        def fail_insert_grant(*args: object, **kwargs: object) -> None:
+            raise RuntimeError("injected grant insert failure")
+
+        monkeypatch.setattr(auth, "_insert_grant", fail_insert_grant)
+        binding = _binding(
+            keys,
+            household_id=household_id,
+            actor_id=owner_id,
+            action_name="budget.change",
+            resource_type="budget",
+            resource_id=None,
+            parameters={"hard_limit_micro_sgd": 150_000_000},
+        )
+        challenge = await auth.start(
+            AuthenticationRequest(
+                subject_id=owner_id,
+                binding=binding,
+                requested_assurance=AssuranceLevel.PIN_VERIFIED,
+            )
+        )
+
+        with pytest.raises(RuntimeError, match="injected grant insert failure"):
+            await auth.verify(
+                AuthenticationResponse(
+                    challenge_id=challenge.challenge_id,
+                    response=pin,
+                    occurred_at=now,
+                )
+            )
+
+        assert _credential_verifier_row(migrated_sqlcipher_engine.engine, credential_id) == before
+        with migrated_sqlcipher_engine.engine.connect() as connection:
+            grants = connection.exec_driver_sql(
+                "SELECT COUNT(*) FROM authentication_grants WHERE challenge_id=?",
+                (str(challenge.challenge_id),),
+            ).scalar_one()
+        assert grants == 0
+    finally:
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_local_auth_legacy_scrypt_wrong_secret_does_not_rehash(
+    migrated_sqlcipher_engine,
+    clock,
+) -> None:
+    keys = task1_test_identity_keys()
+    household_id = uuid4()
+    owner_id = uuid4()
+    now = clock.now()
+    _seed_subject(
+        migrated_sqlcipher_engine.engine,
+        household_id=household_id,
+        subject_id=owner_id,
+        profile_class="owner",
+        now=now,
+    )
+    uow_factory = build_task1_sqlcipher_uow_factory(
+        migrated_sqlcipher_engine.engine,
+        clock,
+        keys,
+    )
+    try:
+        auth = build_task1_identity_container(
+            uow_factory,
+            clock,
+            keys,
+        ).identity_services.authentication
+        if not isinstance(auth, LocalAuthenticationService):
+            raise TypeError("local authentication service required")
+        credential_id = await _bootstrap(auth).provision_credential(
+            household_id=household_id,
+            subject_id=owner_id,
+            factor="pin",
+            capability="owner_admin",
+            secret="75395142",
+        )
+        _rewrite_credential_as_legacy_scrypt(
+            auth,
+            migrated_sqlcipher_engine.engine,
+            credential_id=credential_id,
+            household_id=household_id,
+            subject_id=owner_id,
+            factor="pin",
+            capability="owner_admin",
+            secret="75395142",
+            salt=b"\x31" * 16,
+        )
+        before = _credential_verifier_row(migrated_sqlcipher_engine.engine, credential_id)
+        binding = _binding(
+            keys,
+            household_id=household_id,
+            actor_id=owner_id,
+            action_name="budget.change",
+            resource_type="budget",
+            resource_id=None,
+            parameters={"hard_limit_micro_sgd": 150_000_000},
+        )
+        challenge = await auth.start(
+            AuthenticationRequest(
+                subject_id=owner_id,
+                binding=binding,
+                requested_assurance=AssuranceLevel.PIN_VERIFIED,
+            )
+        )
+
+        with pytest.raises(PermissionError, match="authentication_response_invalid"):
+            await auth.verify(
+                AuthenticationResponse(
+                    challenge_id=challenge.challenge_id,
+                    response="00000000",
+                    occurred_at=now,
+                )
+            )
+        after = _credential_verifier_row(migrated_sqlcipher_engine.engine, credential_id)
+
+        assert {
+            "verifier_scheme": after["verifier_scheme"],
+            "verifier_salt": after["verifier_salt"],
+            "verifier_hmac": after["verifier_hmac"],
+        } == {
+            "verifier_scheme": before["verifier_scheme"],
+            "verifier_salt": before["verifier_salt"],
+            "verifier_hmac": before["verifier_hmac"],
+        }
+        assert after["failed_attempts"] == before["failed_attempts"] + 1
+    finally:
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_local_auth_weak_argon2id_success_rehashes_to_current_parameters(
+    migrated_sqlcipher_engine,
+    clock,
+) -> None:
+    keys = task1_test_identity_keys()
+    household_id = uuid4()
+    owner_id = uuid4()
+    now = clock.now()
+    _seed_subject(
+        migrated_sqlcipher_engine.engine,
+        household_id=household_id,
+        subject_id=owner_id,
+        profile_class="owner",
+        now=now,
+    )
+    uow_factory = build_task1_sqlcipher_uow_factory(
+        migrated_sqlcipher_engine.engine,
+        clock,
+        keys,
+    )
+    try:
+        auth = build_task1_identity_container(
+            uow_factory,
+            clock,
+            keys,
+        ).identity_services.authentication
+        if not isinstance(auth, LocalAuthenticationService):
+            raise TypeError("local authentication service required")
+        pin = "75395142"
+        credential_id = await _bootstrap(auth).provision_credential(
+            household_id=household_id,
+            subject_id=owner_id,
+            factor="pin",
+            capability="owner_admin",
+            secret=pin,
+        )
+        weak_salt = b"\x44" * 16
+        weak_digest = auth._credential_argon2id(
+            credential_id=credential_id,
+            household_id=household_id,
+            subject_id=owner_id,
+            factor="pin",
+            capability="owner_admin",
+            secret=pin,
+            salt=weak_salt,
+            parameters=_parse_argon2id_scheme(_WEAK_ARGON2ID_SCHEME),
+        )
+        _force_credential_verifier(
+            migrated_sqlcipher_engine.engine,
+            credential_id,
+            scheme=_WEAK_ARGON2ID_SCHEME,
+            salt=weak_salt,
+            digest=weak_digest,
+        )
+        before = _credential_verifier_row(migrated_sqlcipher_engine.engine, credential_id)
+        binding = _binding(
+            keys,
+            household_id=household_id,
+            actor_id=owner_id,
+            action_name="budget.change",
+            resource_type="budget",
+            resource_id=None,
+            parameters={"hard_limit_micro_sgd": 150_000_000},
+        )
+        challenge = await auth.start(
+            AuthenticationRequest(
+                subject_id=owner_id,
+                binding=binding,
+                requested_assurance=AssuranceLevel.PIN_VERIFIED,
+            )
+        )
+
+        grant = await auth.verify(
+            AuthenticationResponse(
+                challenge_id=challenge.challenge_id,
+                response=pin,
+                occurred_at=now,
+            )
+        )
+        after = _credential_verifier_row(migrated_sqlcipher_engine.engine, credential_id)
+
+        assert grant.assurance is AssuranceLevel.PIN_VERIFIED
+        assert before["verifier_scheme"] == _WEAK_ARGON2ID_SCHEME
+        assert after["verifier_scheme"] == _CURRENT_ARGON2ID_SCHEME
+        assert after["verifier_salt"] != before["verifier_salt"]
+        assert after["verifier_hmac"] != before["verifier_hmac"]
+    finally:
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_local_auth_current_argon2id_success_does_not_rewrite_verifier(
+    migrated_sqlcipher_engine,
+    clock,
+) -> None:
+    keys = task1_test_identity_keys()
+    household_id = uuid4()
+    owner_id = uuid4()
+    now = clock.now()
+    _seed_subject(
+        migrated_sqlcipher_engine.engine,
+        household_id=household_id,
+        subject_id=owner_id,
+        profile_class="owner",
+        now=now,
+    )
+    uow_factory = build_task1_sqlcipher_uow_factory(
+        migrated_sqlcipher_engine.engine,
+        clock,
+        keys,
+    )
+    try:
+        auth = build_task1_identity_container(
+            uow_factory,
+            clock,
+            keys,
+        ).identity_services.authentication
+        credential_id = await _bootstrap(auth).provision_credential(
+            household_id=household_id,
+            subject_id=owner_id,
+            factor="pin",
+            capability="owner_admin",
+            secret="75395142",
+        )
+        before = _credential_verifier_row(migrated_sqlcipher_engine.engine, credential_id)
+        binding = _binding(
+            keys,
+            household_id=household_id,
+            actor_id=owner_id,
+            action_name="budget.change",
+            resource_type="budget",
+            resource_id=None,
+            parameters={"hard_limit_micro_sgd": 150_000_000},
+        )
+
+        challenge = await auth.start(
+            AuthenticationRequest(
+                subject_id=owner_id,
+                binding=binding,
+                requested_assurance=AssuranceLevel.PIN_VERIFIED,
+            )
+        )
+        await auth.verify(
+            AuthenticationResponse(
+                challenge_id=challenge.challenge_id,
+                response="75395142",
+                occurred_at=now,
+            )
+        )
+
+        assert before["verifier_scheme"] == _CURRENT_ARGON2ID_SCHEME
+        assert _credential_verifier_row(migrated_sqlcipher_engine.engine, credential_id) == before
+    finally:
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_local_auth_pin_rejects_credential_change_after_kdf_snapshot(
+    migrated_sqlcipher_engine,
+    clock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    keys = task1_test_identity_keys()
+    household_id = uuid4()
+    owner_id = uuid4()
+    now = clock.now()
+    _seed_subject(
+        migrated_sqlcipher_engine.engine,
+        household_id=household_id,
+        subject_id=owner_id,
+        profile_class="owner",
+        now=now,
+    )
+    uow_factory = build_task1_sqlcipher_uow_factory(
+        migrated_sqlcipher_engine.engine,
+        clock,
+        keys,
+    )
+    try:
+        auth = build_task1_identity_container(
+            uow_factory,
+            clock,
+            keys,
+        ).identity_services.authentication
+        if not isinstance(auth, LocalAuthenticationService):
+            raise TypeError("local authentication service required")
+        await _bootstrap(auth).provision_credential(
+            household_id=household_id,
+            subject_id=owner_id,
+            factor="pin",
+            capability="owner_admin",
+            secret="75395142",
+        )
+        binding = _binding(
+            keys,
+            household_id=household_id,
+            actor_id=owner_id,
+            action_name="budget.change",
+            resource_type="budget",
+            resource_id=None,
+            parameters={"hard_limit_micro_sgd": 150_000_000},
+        )
+        challenge = await auth.start(
+            AuthenticationRequest(
+                subject_id=owner_id,
+                binding=binding,
+                requested_assurance=AssuranceLevel.PIN_VERIFIED,
+            )
+        )
+        original_verify = auth._verify_credential_response
+
+        def verify_then_change_credential(
+            credential: _CredentialState,
+            secret: str,
+        ) -> _CredentialVerification:
+            result = original_verify(credential, secret)
+            with migrated_sqlcipher_engine.engine.begin() as connection:
+                connection.exec_driver_sql(
+                    "UPDATE auth_credentials SET verifier_hmac=? WHERE id=?",
+                    (b"\x99" * 32, str(credential.credential_id)),
+                )
+            return result
+
+        monkeypatch.setattr(auth, "_verify_credential_response", verify_then_change_credential)
+
+        with pytest.raises(PermissionError, match="local_credential_changed"):
+            await auth.verify(
+                AuthenticationResponse(
+                    challenge_id=challenge.challenge_id,
+                    response="75395142",
+                    occurred_at=now,
+                )
+            )
+    finally:
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_local_auth_pin_rejects_challenge_change_after_kdf_snapshot(
+    migrated_sqlcipher_engine,
+    clock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    keys = task1_test_identity_keys()
+    household_id = uuid4()
+    owner_id = uuid4()
+    now = clock.now()
+    _seed_subject(
+        migrated_sqlcipher_engine.engine,
+        household_id=household_id,
+        subject_id=owner_id,
+        profile_class="owner",
+        now=now,
+    )
+    uow_factory = build_task1_sqlcipher_uow_factory(
+        migrated_sqlcipher_engine.engine,
+        clock,
+        keys,
+    )
+    try:
+        auth = build_task1_identity_container(
+            uow_factory,
+            clock,
+            keys,
+        ).identity_services.authentication
+        if not isinstance(auth, LocalAuthenticationService):
+            raise TypeError("local authentication service required")
+        await _bootstrap(auth).provision_credential(
+            household_id=household_id,
+            subject_id=owner_id,
+            factor="pin",
+            capability="owner_admin",
+            secret="75395142",
+        )
+        binding = _binding(
+            keys,
+            household_id=household_id,
+            actor_id=owner_id,
+            action_name="budget.change",
+            resource_type="budget",
+            resource_id=None,
+            parameters={"hard_limit_micro_sgd": 150_000_000},
+        )
+        challenge = await auth.start(
+            AuthenticationRequest(
+                subject_id=owner_id,
+                binding=binding,
+                requested_assurance=AssuranceLevel.PIN_VERIFIED,
+            )
+        )
+        original_verify = auth._verify_credential_response
+
+        def verify_then_change_challenge(
+            credential: _CredentialState,
+            secret: str,
+        ) -> _CredentialVerification:
+            result = original_verify(credential, secret)
+            with migrated_sqlcipher_engine.engine.begin() as connection:
+                connection.exec_driver_sql(
+                    "UPDATE authentication_challenges SET issued_at=? WHERE id=?",
+                    (
+                        utc_storage(now - timedelta(seconds=1)),
+                        str(challenge.challenge_id),
+                    ),
+                )
+            return result
+
+        monkeypatch.setattr(auth, "_verify_credential_response", verify_then_change_challenge)
+
+        with pytest.raises(PermissionError, match="authentication_challenge_changed"):
+            await auth.verify(
+                AuthenticationResponse(
+                    challenge_id=challenge.challenge_id,
+                    response="75395142",
+                    occurred_at=now,
+                )
+            )
+    finally:
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_local_auth_pin_revalidates_challenge_expiry_after_kdf(
+    migrated_sqlcipher_engine,
+    clock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    keys = task1_test_identity_keys()
+    household_id = uuid4()
+    owner_id = uuid4()
+    now = clock.now()
+    _seed_subject(
+        migrated_sqlcipher_engine.engine,
+        household_id=household_id,
+        subject_id=owner_id,
+        profile_class="owner",
+        now=now,
+    )
+    uow_factory = build_task1_sqlcipher_uow_factory(
+        migrated_sqlcipher_engine.engine,
+        clock,
+        keys,
+    )
+    try:
+        auth = build_task1_identity_container(
+            uow_factory,
+            clock,
+            keys,
+        ).identity_services.authentication
+        if not isinstance(auth, LocalAuthenticationService):
+            raise TypeError("local authentication service required")
+        await _bootstrap(auth).provision_credential(
+            household_id=household_id,
+            subject_id=owner_id,
+            factor="pin",
+            capability="owner_admin",
+            secret="75395142",
+        )
+        binding = _binding(
+            keys,
+            household_id=household_id,
+            actor_id=owner_id,
+            action_name="budget.change",
+            resource_type="budget",
+            resource_id=None,
+            parameters={"hard_limit_micro_sgd": 150_000_000},
+        )
+        challenge = await auth.start(
+            AuthenticationRequest(
+                subject_id=owner_id,
+                binding=binding,
+                requested_assurance=AssuranceLevel.PIN_VERIFIED,
+            )
+        )
+
+        def verify_then_expire_challenge(
+            credential: _CredentialState,
+            secret: str,
+        ) -> _CredentialVerification:
+            del credential, secret
+            clock.advance(seconds=121)
+            return _CredentialVerification(True, None)
+
+        monkeypatch.setattr(auth, "_verify_credential_response", verify_then_expire_challenge)
+
+        with pytest.raises(PermissionError, match="authentication_challenge_expired"):
+            await auth.verify(
+                AuthenticationResponse(
+                    challenge_id=challenge.challenge_id,
+                    response="75395142",
+                    occurred_at=now,
+                )
+            )
+
+        with migrated_sqlcipher_engine.engine.connect() as connection:
+            challenge_state = connection.exec_driver_sql(
+                "SELECT state FROM authentication_challenges WHERE id=?",
+                (str(challenge.challenge_id),),
+            ).scalar_one()
+            grants = connection.exec_driver_sql(
+                "SELECT COUNT(*) FROM authentication_grants WHERE challenge_id=?",
+                (str(challenge.challenge_id),),
+            ).scalar_one()
+        assert challenge_state == "expired"
+        assert grants == 0
+    finally:
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_local_auth_owner_pin_revalidates_admin_session_after_kdf(
+    migrated_sqlcipher_engine,
+    clock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    keys = task1_test_identity_keys()
+    household_id = uuid4()
+    owner_id = uuid4()
+    now = clock.now()
+    _seed_subject(
+        migrated_sqlcipher_engine.engine,
+        household_id=household_id,
+        subject_id=owner_id,
+        profile_class="owner",
+        now=now,
+    )
+    uow_factory = build_task1_sqlcipher_uow_factory(
+        migrated_sqlcipher_engine.engine,
+        clock,
+        keys,
+    )
+    try:
+        auth = build_task1_identity_container(
+            uow_factory,
+            clock,
+            keys,
+        ).identity_services.authentication
+        if not isinstance(auth, LocalAuthenticationService):
+            raise TypeError("local authentication service required")
+        await _bootstrap(auth).provision_credential(
+            household_id=household_id,
+            subject_id=owner_id,
+            factor="passkey",
+            capability="owner_admin",
+            secret=_OWNER_PASSKEY_SECRET,
+        )
+        await _bootstrap(auth).provision_credential(
+            household_id=household_id,
+            subject_id=owner_id,
+            factor="pin",
+            capability="owner_admin",
+            secret="75395142",
+        )
+        session_binding = _binding(
+            keys,
+            household_id=household_id,
+            actor_id=owner_id,
+            action_name="access.change",
+            resource_type="access",
+            resource_id=None,
+            parameters={"access_mode": "loopback", "expected_access_version": 1},
+        )
+        session_challenge = await auth.start(
+            AuthenticationRequest(
+                subject_id=owner_id,
+                binding=session_binding,
+                requested_assurance=AssuranceLevel.PASSKEY_VERIFIED,
+            )
+        )
+        session_grant = await auth.verify(
+            AuthenticationResponse(
+                challenge_id=session_challenge.challenge_id,
+                response=_OWNER_PASSKEY_SECRET,
+                occurred_at=now,
+            )
+        )
+        principal = await auth.open_local_admin_session(
+            session_grant.grant_id,
+            session_binding,
+            access_mode="loopback",
+        )
+        pin_binding = _binding(
+            keys,
+            household_id=household_id,
+            actor_id=owner_id,
+            action_name="credential.pin.change",
+            resource_type="credential",
+            resource_id=None,
+            parameters={"reason": "test"},
+        )
+        pin_challenge = await auth.start(
+            AuthenticationRequest(
+                subject_id=owner_id,
+                binding=pin_binding,
+                requested_assurance=AssuranceLevel.PIN_VERIFIED,
+            )
+        )
+
+        def verify_then_expire_admin_session(
+            credential: _CredentialState,
+            secret: str,
+        ) -> _CredentialVerification:
+            del credential, secret
+            clock.advance(seconds=901)
+            return _CredentialVerification(True, None)
+
+        monkeypatch.setattr(
+            auth,
+            "_verify_credential_response",
+            verify_then_expire_admin_session,
+        )
+
+        with pytest.raises(PermissionError, match="current_owner_authority_required"):
+            await auth.verify_owner_pin(
+                AuthenticationResponse(
+                    challenge_id=pin_challenge.challenge_id,
+                    response="75395142",
+                    occurred_at=now,
+                ),
+                principal,
+            )
+
+        with migrated_sqlcipher_engine.engine.connect() as connection:
+            grants = connection.exec_driver_sql(
+                "SELECT COUNT(*) FROM authentication_grants WHERE challenge_id=?",
+                (str(pin_challenge.challenge_id),),
+            ).scalar_one()
+        assert grants == 0
+    finally:
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_local_auth_pin_revalidates_challenge_expiry_after_final_uow_lock(
+    migrated_sqlcipher_engine,
+    clock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    keys = task1_test_identity_keys()
+    household_id = uuid4()
+    owner_id = uuid4()
+    now = clock.now()
+    _seed_subject(
+        migrated_sqlcipher_engine.engine,
+        household_id=household_id,
+        subject_id=owner_id,
+        profile_class="owner",
+        now=now,
+    )
+    uow_factory = build_task1_sqlcipher_uow_factory(
+        migrated_sqlcipher_engine.engine,
+        clock,
+        keys,
+    )
+    held_final_lock = False
+    task: asyncio.Task[AuthGrant] | None = None
+    try:
+        auth = build_task1_identity_container(
+            uow_factory,
+            clock,
+            keys,
+        ).identity_services.authentication
+        if not isinstance(auth, LocalAuthenticationService):
+            raise TypeError("local authentication service required")
+        await _bootstrap(auth).provision_credential(
+            household_id=household_id,
+            subject_id=owner_id,
+            factor="pin",
+            capability="owner_admin",
+            secret="75395142",
+        )
+        binding = _binding(
+            keys,
+            household_id=household_id,
+            actor_id=owner_id,
+            action_name="budget.change",
+            resource_type="budget",
+            resource_id=None,
+            parameters={"hard_limit_micro_sgd": 150_000_000},
+        )
+        challenge = await auth.start(
+            AuthenticationRequest(
+                subject_id=owner_id,
+                binding=binding,
+                requested_assurance=AssuranceLevel.PIN_VERIFIED,
+            )
+        )
+        monkeypatch.setattr(
+            auth,
+            "_verify_credential_response",
+            lambda _credential, _secret: _CredentialVerification(True, None),
+        )
+        original_outside_transaction = auth._verification_outside_transaction
+        final_lock_held = asyncio.Event()
+
+        async def verify_then_hold_final_lock(
+            snapshot: _VerificationSnapshot,
+            response: AuthenticationResponse,
+        ) -> _CredentialVerification | None:
+            nonlocal held_final_lock
+            verification = await original_outside_transaction(snapshot, response)
+            await uow_factory._transaction_lock.acquire()
+            held_final_lock = True
+            final_lock_held.set()
+            return verification
+
+        monkeypatch.setattr(
+            auth,
+            "_verification_outside_transaction",
+            verify_then_hold_final_lock,
+        )
+
+        task = asyncio.create_task(
+            auth.verify(
+                AuthenticationResponse(
+                    challenge_id=challenge.challenge_id,
+                    response="75395142",
+                    occurred_at=now,
+                )
+            )
+        )
+        await asyncio.wait_for(final_lock_held.wait(), timeout=2)
+        clock.advance(seconds=121)
+        uow_factory._transaction_lock.release()
+        held_final_lock = False
+
+        with pytest.raises(PermissionError, match="authentication_challenge_expired"):
+            await task
+
+        with migrated_sqlcipher_engine.engine.connect() as connection:
+            challenge_state = connection.exec_driver_sql(
+                "SELECT state FROM authentication_challenges WHERE id=?",
+                (str(challenge.challenge_id),),
+            ).scalar_one()
+            grants = connection.exec_driver_sql(
+                "SELECT COUNT(*) FROM authentication_grants WHERE challenge_id=?",
+                (str(challenge.challenge_id),),
+            ).scalar_one()
+        assert challenge_state == "expired"
+        assert grants == 0
+    finally:
+        if held_final_lock:
+            uow_factory._transaction_lock.release()
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_local_auth_owner_pin_revalidates_admin_session_after_final_uow_lock(
+    migrated_sqlcipher_engine,
+    clock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    keys = task1_test_identity_keys()
+    household_id = uuid4()
+    owner_id = uuid4()
+    now = clock.now()
+    _seed_subject(
+        migrated_sqlcipher_engine.engine,
+        household_id=household_id,
+        subject_id=owner_id,
+        profile_class="owner",
+        now=now,
+    )
+    uow_factory = build_task1_sqlcipher_uow_factory(
+        migrated_sqlcipher_engine.engine,
+        clock,
+        keys,
+    )
+    held_final_lock = False
+    task: asyncio.Task[AuthGrant] | None = None
+    try:
+        auth = build_task1_identity_container(
+            uow_factory,
+            clock,
+            keys,
+        ).identity_services.authentication
+        if not isinstance(auth, LocalAuthenticationService):
+            raise TypeError("local authentication service required")
+        await _bootstrap(auth).provision_credential(
+            household_id=household_id,
+            subject_id=owner_id,
+            factor="passkey",
+            capability="owner_admin",
+            secret=_OWNER_PASSKEY_SECRET,
+        )
+        await _bootstrap(auth).provision_credential(
+            household_id=household_id,
+            subject_id=owner_id,
+            factor="pin",
+            capability="owner_admin",
+            secret="75395142",
+        )
+        session_binding = _binding(
+            keys,
+            household_id=household_id,
+            actor_id=owner_id,
+            action_name="access.change",
+            resource_type="access",
+            resource_id=None,
+            parameters={"access_mode": "loopback", "expected_access_version": 1},
+        )
+        session_challenge = await auth.start(
+            AuthenticationRequest(
+                subject_id=owner_id,
+                binding=session_binding,
+                requested_assurance=AssuranceLevel.PASSKEY_VERIFIED,
+            )
+        )
+        session_grant = await auth.verify(
+            AuthenticationResponse(
+                challenge_id=session_challenge.challenge_id,
+                response=_OWNER_PASSKEY_SECRET,
+                occurred_at=now,
+            )
+        )
+        principal = await auth.open_local_admin_session(
+            session_grant.grant_id,
+            session_binding,
+            access_mode="loopback",
+        )
+        pin_binding = _binding(
+            keys,
+            household_id=household_id,
+            actor_id=owner_id,
+            action_name="credential.pin.change",
+            resource_type="credential",
+            resource_id=None,
+            parameters={"reason": "test"},
+        )
+        pin_challenge = await auth.start(
+            AuthenticationRequest(
+                subject_id=owner_id,
+                binding=pin_binding,
+                requested_assurance=AssuranceLevel.PIN_VERIFIED,
+            )
+        )
+        monkeypatch.setattr(
+            auth,
+            "_verify_credential_response",
+            lambda _credential, _secret: _CredentialVerification(True, None),
+        )
+        original_outside_transaction = auth._verification_outside_transaction
+        final_lock_held = asyncio.Event()
+
+        async def verify_then_hold_final_lock(
+            snapshot: _VerificationSnapshot,
+            response: AuthenticationResponse,
+        ) -> _CredentialVerification | None:
+            nonlocal held_final_lock
+            verification = await original_outside_transaction(snapshot, response)
+            await uow_factory._transaction_lock.acquire()
+            held_final_lock = True
+            final_lock_held.set()
+            return verification
+
+        monkeypatch.setattr(
+            auth,
+            "_verification_outside_transaction",
+            verify_then_hold_final_lock,
+        )
+
+        task = asyncio.create_task(
+            auth.verify_owner_pin(
+                AuthenticationResponse(
+                    challenge_id=pin_challenge.challenge_id,
+                    response="75395142",
+                    occurred_at=now,
+                ),
+                principal,
+            )
+        )
+        await asyncio.wait_for(final_lock_held.wait(), timeout=2)
+        clock.advance(seconds=901)
+        uow_factory._transaction_lock.release()
+        held_final_lock = False
+
+        with pytest.raises(PermissionError, match="current_owner_authority_required"):
+            await task
+
+        with migrated_sqlcipher_engine.engine.connect() as connection:
+            grants = connection.exec_driver_sql(
+                "SELECT COUNT(*) FROM authentication_grants WHERE challenge_id=?",
+                (str(pin_challenge.challenge_id),),
+            ).scalar_one()
+        assert grants == 0
+    finally:
+        if held_final_lock:
+            uow_factory._transaction_lock.release()
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_replace_owner_credentials_revalidates_admin_session_after_final_uow_lock(
+    migrated_sqlcipher_engine,
+    clock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    keys = task1_test_identity_keys()
+    household_id = uuid4()
+    owner_id = uuid4()
+    now = clock.now()
+    _seed_subject(
+        migrated_sqlcipher_engine.engine,
+        household_id=household_id,
+        subject_id=owner_id,
+        profile_class="owner",
+        now=now,
+    )
+    uow_factory = build_task1_sqlcipher_uow_factory(
+        migrated_sqlcipher_engine.engine,
+        clock,
+        keys,
+    )
+    held_final_lock = False
+    task: asyncio.Task[None] | None = None
+    try:
+        auth = build_task1_identity_container(
+            uow_factory,
+            clock,
+            keys,
+        ).identity_services.authentication
+        if not isinstance(auth, LocalAuthenticationService):
+            raise TypeError("local authentication service required")
+        await _bootstrap(auth).provision_credential(
+            household_id=household_id,
+            subject_id=owner_id,
+            factor="passkey",
+            capability="owner_admin",
+            secret=_OWNER_PASSKEY_SECRET,
+        )
+        session_binding = _binding(
+            keys,
+            household_id=household_id,
+            actor_id=owner_id,
+            action_name="access.change",
+            resource_type="access",
+            resource_id=None,
+            parameters={"access_mode": "loopback", "expected_access_version": 1},
+        )
+        session_challenge = await auth.start(
+            AuthenticationRequest(
+                subject_id=owner_id,
+                binding=session_binding,
+                requested_assurance=AssuranceLevel.PASSKEY_VERIFIED,
+            )
+        )
+        session_grant = await auth.verify(
+            AuthenticationResponse(
+                challenge_id=session_challenge.challenge_id,
+                response=_OWNER_PASSKEY_SECRET,
+                occurred_at=now,
+            )
+        )
+        principal = await auth.open_local_admin_session(
+            session_grant.grant_id,
+            session_binding,
+            access_mode="loopback",
+        )
+        shortened_expires_at = now + timedelta(seconds=5)
+        principal = AdminSessionPrincipal.model_validate(
+            principal.model_dump()
+            | {
+                "idle_expires_at": shortened_expires_at,
+                "absolute_expires_at": shortened_expires_at,
+            }
+        )
+        with migrated_sqlcipher_engine.engine.begin() as connection:
+            connection.exec_driver_sql(
+                "UPDATE admin_sessions SET idle_expires_at=?,absolute_expires_at=? WHERE id=?",
+                (
+                    utc_storage(shortened_expires_at),
+                    utc_storage(shortened_expires_at),
+                    str(principal.admin_session_id),
+                ),
+            )
+        rotation_binding = _binding(
+            keys,
+            household_id=household_id,
+            actor_id=owner_id,
+            action_name="credential.pin.change",
+            resource_type="credential",
+            resource_id=None,
+            parameters={"reason": "test"},
+        )
+        rotation_challenge = await auth.start(
+            AuthenticationRequest(
+                subject_id=owner_id,
+                binding=rotation_binding,
+                requested_assurance=AssuranceLevel.PASSKEY_VERIFIED,
+            )
+        )
+        rotation_grant = await auth.verify(
+            AuthenticationResponse(
+                challenge_id=rotation_challenge.challenge_id,
+                response=_OWNER_PASSKEY_SECRET,
+                occurred_at=now,
+            )
+        )
+        original_bounded_kdf = auth._run_bounded_human_kdf
+        final_lock_held = asyncio.Event()
+
+        async def prepare_then_hold_final_lock(
+            operation: Callable[[], object],
+        ) -> object:
+            nonlocal held_final_lock
+            prepared = await original_bounded_kdf(operation)
+            await uow_factory._transaction_lock.acquire()
+            held_final_lock = True
+            final_lock_held.set()
+            return prepared
+
+        monkeypatch.setattr(auth, "_run_bounded_human_kdf", prepare_then_hold_final_lock)
+
+        task = asyncio.create_task(
+            auth.replace_owner_credentials(
+                principal,
+                rotation_grant.grant_id,
+                rotation_binding,
+                factor="pin",
+                secrets_=("86427531",),
+            )
+        )
+        await asyncio.wait_for(final_lock_held.wait(), timeout=2)
+        clock.advance(seconds=10)
+        uow_factory._transaction_lock.release()
+        held_final_lock = False
+
+        with pytest.raises(PermissionError, match="current_owner_authority_required"):
+            await task
+
+        with migrated_sqlcipher_engine.engine.connect() as connection:
+            active_pins = connection.exec_driver_sql(
+                "SELECT COUNT(*) FROM auth_credentials WHERE subject_id=? "
+                "AND factor='pin' AND active=1",
+                (str(owner_id),),
+            ).scalar_one()
+            consumed_at = connection.exec_driver_sql(
+                "SELECT consumed_at FROM authentication_grants WHERE id=?",
+                (str(rotation_grant.grant_id),),
+            ).scalar_one()
+        assert active_pins == 0
+        assert consumed_at is None
+    finally:
+        if held_final_lock:
+            uow_factory._transaction_lock.release()
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_local_auth_human_kdf_admission_releases_slot_when_submit_fails(
+    migrated_sqlcipher_engine,
+    clock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    keys = task1_test_identity_keys()
+    uow_factory = build_task1_sqlcipher_uow_factory(
+        migrated_sqlcipher_engine.engine,
+        clock,
+        keys,
+    )
+    try:
+        auth = build_task1_identity_container(
+            uow_factory,
+            clock,
+            keys,
+        ).identity_services.authentication
+        if not isinstance(auth, LocalAuthenticationService):
+            raise TypeError("local authentication service required")
+        active_before = local_auth_module._ARGON2ID_ACTIVE_JOBS
+
+        def fail_submit(*args: object, **kwargs: object) -> object:
+            del args, kwargs
+            raise RuntimeError("injected executor submit failure")
+
+        monkeypatch.setattr(local_auth_module._ARGON2ID_EXECUTOR, "submit", fail_submit)
+
+        with pytest.raises(RuntimeError, match="injected executor submit failure"):
+            await auth._run_bounded_human_kdf(lambda: b"never")
+
+        assert active_before == local_auth_module._ARGON2ID_ACTIVE_JOBS
+    finally:
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_local_auth_human_kdf_admission_limits_concurrent_verifiers_across_instances(
+    migrated_sqlcipher_engine,
+    clock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    keys = task1_test_identity_keys()
+    household_id = uuid4()
+    owner_id = uuid4()
+    now = clock.now()
+    _seed_subject(
+        migrated_sqlcipher_engine.engine,
+        household_id=household_id,
+        subject_id=owner_id,
+        profile_class="owner",
+        now=now,
+    )
+    uow_factory = build_task1_sqlcipher_uow_factory(
+        migrated_sqlcipher_engine.engine,
+        clock,
+        keys,
+    )
+    uow_factory_peer = build_task1_sqlcipher_uow_factory(
+        migrated_sqlcipher_engine.engine,
+        clock,
+        keys,
+    )
+    try:
+        auth = build_task1_identity_container(
+            uow_factory,
+            clock,
+            keys,
+        ).identity_services.authentication
+        if not isinstance(auth, LocalAuthenticationService):
+            raise TypeError("local authentication service required")
+        auth_peer = build_task1_identity_container(
+            uow_factory_peer,
+            clock,
+            keys,
+        ).identity_services.authentication
+        if not isinstance(auth_peer, LocalAuthenticationService):
+            raise TypeError("local authentication service required")
+        auth_services = (auth, auth_peer)
+        await _bootstrap(auth).provision_credential(
+            household_id=household_id,
+            subject_id=owner_id,
+            factor="pin",
+            capability="owner_admin",
+            secret="75395142",
+        )
+        challenges = []
+        for sequence in range(_ARGON2ID_MAX_CONCURRENT_VERIFICATIONS + 1):
+            service = auth_services[sequence % len(auth_services)]
+            binding = _binding(
+                keys,
+                household_id=household_id,
+                actor_id=owner_id,
+                action_name="budget.change",
+                resource_type="budget",
+                resource_id=None,
+                parameters={"sequence": sequence},
+            )
+            challenges.append(
+                await service.start(
+                    AuthenticationRequest(
+                        subject_id=owner_id,
+                        binding=binding,
+                        requested_assurance=AssuranceLevel.PIN_VERIFIED,
+                    )
+                )
+            )
+
+        lock = threading.Lock()
+        release = threading.Event()
+        active = 0
+        max_active = 0
+
+        def blocked_verifier(
+            credential: _CredentialState,
+            secret: str,
+        ) -> _CredentialVerification:
+            del credential, secret
+            nonlocal active, max_active
+            with lock:
+                active += 1
+                max_active = max(max_active, active)
+            release.wait(timeout=5)
+            with lock:
+                active -= 1
+            return _CredentialVerification(True, None)
+
+        async def wait_for_active(target: int) -> None:
+            for _ in range(200):
+                with lock:
+                    observed = active
+                if observed >= target:
+                    return
+                await asyncio.sleep(0.01)
+            pytest.fail(f"expected {target} active verifier workers")
+
+        for service in auth_services:
+            monkeypatch.setattr(service, "_verify_credential_response", blocked_verifier)
+        running_challenges = challenges[:_ARGON2ID_MAX_CONCURRENT_VERIFICATIONS]
+        overflow_challenge = challenges[-1]
+        tasks = [
+            asyncio.create_task(
+                auth_services[index % len(auth_services)].verify(
+                    AuthenticationResponse(
+                        challenge_id=challenge.challenge_id,
+                        response="75395142",
+                        occurred_at=now,
+                    )
+                )
+            )
+            for index, challenge in enumerate(running_challenges)
+        ]
+        try:
+            await wait_for_active(_ARGON2ID_MAX_CONCURRENT_VERIFICATIONS)
+            with pytest.raises(PermissionError, match=_ARGON2ID_CAPACITY_REASON):
+                await auth_services[-1].verify(
+                    AuthenticationResponse(
+                        challenge_id=overflow_challenge.challenge_id,
+                        response="75395142",
+                        occurred_at=now,
+                    )
+                )
+            with lock:
+                observed_active = active
+                observed_max = max_active
+            assert observed_active == _ARGON2ID_MAX_CONCURRENT_VERIFICATIONS
+            assert observed_max <= _ARGON2ID_MAX_CONCURRENT_VERIFICATIONS
+        finally:
+            for task in tasks:
+                task.cancel()
+            release.set()
+            await asyncio.gather(*tasks, return_exceptions=True)
+    finally:
+        await uow_factory.aclose()
+        await uow_factory_peer.aclose()
+
+
+@pytest.mark.asyncio
+async def test_local_auth_passkey_verify_bypasses_saturated_human_kdf_admission(
+    migrated_sqlcipher_engine,
+    clock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    keys = task1_test_identity_keys()
+    household_id = uuid4()
+    owner_id = uuid4()
+    now = clock.now()
+    _seed_subject(
+        migrated_sqlcipher_engine.engine,
+        household_id=household_id,
+        subject_id=owner_id,
+        profile_class="owner",
+        now=now,
+    )
+    uow_factory = build_task1_sqlcipher_uow_factory(
+        migrated_sqlcipher_engine.engine,
+        clock,
+        keys,
+    )
+    try:
+        auth = build_task1_identity_container(
+            uow_factory,
+            clock,
+            keys,
+        ).identity_services.authentication
+        if not isinstance(auth, LocalAuthenticationService):
+            raise TypeError("local authentication service required")
+        await _bootstrap(auth).provision_credential(
+            household_id=household_id,
+            subject_id=owner_id,
+            factor="pin",
+            capability="owner_admin",
+            secret="75395142",
+        )
+        await _bootstrap(auth).provision_credential(
+            household_id=household_id,
+            subject_id=owner_id,
+            factor="passkey",
+            capability="owner_admin",
+            secret=_OWNER_PASSKEY_SECRET,
+        )
+
+        pin_challenges = []
+        for sequence in range(_ARGON2ID_MAX_CONCURRENT_VERIFICATIONS):
+            binding = _binding(
+                keys,
+                household_id=household_id,
+                actor_id=owner_id,
+                action_name="budget.change",
+                resource_type="budget",
+                resource_id=None,
+                parameters={"sequence": sequence},
+            )
+            pin_challenges.append(
+                await auth.start(
+                    AuthenticationRequest(
+                        subject_id=owner_id,
+                        binding=binding,
+                        requested_assurance=AssuranceLevel.PIN_VERIFIED,
+                    )
+                )
+            )
+        passkey_binding = _binding(
+            keys,
+            household_id=household_id,
+            actor_id=owner_id,
+            action_name="session.open",
+            resource_type="session",
+            resource_id=None,
+            parameters={"mode": "loopback"},
+        )
+        passkey_challenge = await auth.start(
+            AuthenticationRequest(
+                subject_id=owner_id,
+                binding=passkey_binding,
+                requested_assurance=AssuranceLevel.PASSKEY_VERIFIED,
+            )
+        )
+
+        lock = threading.Lock()
+        release = threading.Event()
+        active = 0
+        original_verifier = auth._verify_credential_response
+
+        def blocked_human_verifier(
+            credential: _CredentialState,
+            secret: str,
+        ) -> _CredentialVerification:
+            nonlocal active
+            if credential.factor not in {"pin", "recovery"}:
+                return original_verifier(credential, secret)
+            with lock:
+                active += 1
+            release.wait(timeout=5)
+            with lock:
+                active -= 1
+            return _CredentialVerification(True, None)
+
+        async def wait_for_active(target: int) -> None:
+            for _ in range(200):
+                with lock:
+                    observed = active
+                if observed >= target:
+                    return
+                await asyncio.sleep(0.01)
+            pytest.fail(f"expected {target} active human verifier workers")
+
+        monkeypatch.setattr(auth, "_verify_credential_response", blocked_human_verifier)
+        running_tasks = [
+            asyncio.create_task(
+                auth.verify(
+                    AuthenticationResponse(
+                        challenge_id=challenge.challenge_id,
+                        response="75395142",
+                        occurred_at=now,
+                    )
+                )
+            )
+            for challenge in pin_challenges
+        ]
+        try:
+            await wait_for_active(_ARGON2ID_MAX_CONCURRENT_VERIFICATIONS)
+
+            grant = await auth.verify(
+                AuthenticationResponse(
+                    challenge_id=passkey_challenge.challenge_id,
+                    response=_OWNER_PASSKEY_SECRET,
+                    occurred_at=now,
+                )
+            )
+
+            assert grant.assurance is AssuranceLevel.PASSKEY_VERIFIED
+            assert grant.assurance_source == "passkey"
+        finally:
+            release.set()
+            for task in running_tasks:
+                task.cancel()
+            await asyncio.gather(*running_tasks, return_exceptions=True)
+    finally:
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_local_auth_human_kdf_capacity_recovers_after_cancelled_workers_complete(
+    migrated_sqlcipher_engine,
+    clock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    keys = task1_test_identity_keys()
+    household_id = uuid4()
+    owner_id = uuid4()
+    now = clock.now()
+    _seed_subject(
+        migrated_sqlcipher_engine.engine,
+        household_id=household_id,
+        subject_id=owner_id,
+        profile_class="owner",
+        now=now,
+    )
+    uow_factory = build_task1_sqlcipher_uow_factory(
+        migrated_sqlcipher_engine.engine,
+        clock,
+        keys,
+    )
+    try:
+        auth = build_task1_identity_container(
+            uow_factory,
+            clock,
+            keys,
+        ).identity_services.authentication
+        if not isinstance(auth, LocalAuthenticationService):
+            raise TypeError("local authentication service required")
+        await _bootstrap(auth).provision_credential(
+            household_id=household_id,
+            subject_id=owner_id,
+            factor="pin",
+            capability="owner_admin",
+            secret="75395142",
+        )
+        challenges = []
+        for sequence in range(_ARGON2ID_MAX_CONCURRENT_VERIFICATIONS + 1):
+            binding = _binding(
+                keys,
+                household_id=household_id,
+                actor_id=owner_id,
+                action_name="budget.change",
+                resource_type="budget",
+                resource_id=None,
+                parameters={"sequence": sequence},
+            )
+            challenges.append(
+                await auth.start(
+                    AuthenticationRequest(
+                        subject_id=owner_id,
+                        binding=binding,
+                        requested_assurance=AssuranceLevel.PIN_VERIFIED,
+                    )
+                )
+            )
+
+        lock = threading.Lock()
+        release = threading.Event()
+        active = 0
+        max_active = 0
+
+        def blocked_verifier(
+            credential: _CredentialState,
+            secret: str,
+        ) -> _CredentialVerification:
+            del credential, secret
+            nonlocal active, max_active
+            with lock:
+                active += 1
+                max_active = max(max_active, active)
+            release.wait(timeout=5)
+            with lock:
+                active -= 1
+            return _CredentialVerification(True, None)
+
+        async def wait_for_active(target: int) -> None:
+            for _ in range(200):
+                with lock:
+                    observed = active
+                if observed >= target:
+                    return
+                await asyncio.sleep(0.01)
+            pytest.fail(f"expected {target} active verifier workers")
+
+        async def wait_for_active_to_drain() -> None:
+            for _ in range(200):
+                with lock:
+                    observed = active
+                if observed == 0 and local_auth_module._ARGON2ID_ACTIVE_JOBS == 0:
+                    return
+                await asyncio.sleep(0.01)
+            pytest.fail("expected active verifier workers to drain")
+
+        monkeypatch.setattr(auth, "_verify_credential_response", blocked_verifier)
+        running_tasks = [
+            asyncio.create_task(
+                auth.verify(
+                    AuthenticationResponse(
+                        challenge_id=challenge.challenge_id,
+                        response="75395142",
+                        occurred_at=now,
+                    )
+                )
+            )
+            for challenge in challenges[:_ARGON2ID_MAX_CONCURRENT_VERIFICATIONS]
+        ]
+        late_task: asyncio.Task[AuthGrant] | None = None
+        try:
+            await wait_for_active(_ARGON2ID_MAX_CONCURRENT_VERIFICATIONS)
+            for task in running_tasks:
+                task.cancel()
+            await asyncio.gather(*running_tasks, return_exceptions=True)
+
+            late_challenge = challenges[-1]
+            with pytest.raises(PermissionError, match=_ARGON2ID_CAPACITY_REASON):
+                await auth.verify(
+                    AuthenticationResponse(
+                        challenge_id=late_challenge.challenge_id,
+                        response="75395142",
+                        occurred_at=now,
+                    )
+                )
+            with lock:
+                observed_active = active
+                observed_max = max_active
+            assert observed_active == _ARGON2ID_MAX_CONCURRENT_VERIFICATIONS
+            assert observed_max == _ARGON2ID_MAX_CONCURRENT_VERIFICATIONS
+
+            release.set()
+            await wait_for_active_to_drain()
+            late_task = asyncio.create_task(
+                auth.verify(
+                    AuthenticationResponse(
+                        challenge_id=late_challenge.challenge_id,
+                        response="75395142",
+                        occurred_at=now,
+                    )
+                )
+            )
+            await late_task
+        finally:
+            release.set()
+            for task in running_tasks:
+                task.cancel()
+            if late_task is not None:
+                late_task.cancel()
+                await asyncio.gather(late_task, return_exceptions=True)
+            await asyncio.gather(*running_tasks, return_exceptions=True)
+    finally:
+        await uow_factory.aclose()
+
+
+def test_local_auth_human_kdf_capacity_recovers_after_cancelled_loop_closes(
+    migrated_sqlcipher_engine,
+    clock,
+) -> None:
+    keys = task1_test_identity_keys()
+    uow_factory = build_task1_sqlcipher_uow_factory(
+        migrated_sqlcipher_engine.engine,
+        clock,
+        keys,
+    )
+    release = threading.Event()
+    all_started = threading.Event()
+    all_completed = threading.Event()
+    lock = threading.Lock()
+    started = 0
+    completed = 0
+
+    def blocking_operation() -> bytes:
+        nonlocal started, completed
+        with lock:
+            started += 1
+            if started == _ARGON2ID_MAX_CONCURRENT_VERIFICATIONS:
+                all_started.set()
+        release.wait(timeout=5)
+        with lock:
+            completed += 1
+            if completed == _ARGON2ID_MAX_CONCURRENT_VERIFICATIONS:
+                all_completed.set()
+        return b"cancelled-loop-worker"
+
+    async def start_and_cancel_workers(auth: LocalAuthenticationService) -> None:
+        tasks = [
+            asyncio.create_task(auth._run_bounded_human_kdf(blocking_operation))
+            for _ in range(_ARGON2ID_MAX_CONCURRENT_VERIFICATIONS)
+        ]
+        for _ in range(200):
+            if all_started.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert all_started.is_set()
+        for task in tasks:
+            task.cancel()
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        assert all(isinstance(result, asyncio.CancelledError) for result in results)
+
+    try:
+        auth = build_task1_identity_container(
+            uow_factory,
+            clock,
+            keys,
+        ).identity_services.authentication
+        if not isinstance(auth, LocalAuthenticationService):
+            raise TypeError("local authentication service required")
+
+        loop = asyncio.new_event_loop()
+        try:
+            loop.run_until_complete(start_and_cancel_workers(auth))
+        finally:
+            loop.close()
+
+        release.set()
+        assert all_completed.wait(timeout=5)
+        assert asyncio.run(auth._run_bounded_human_kdf(lambda: b"new-loop-worker")) == (
+            b"new-loop-worker"
+        )
+    finally:
+        release.set()
+        asyncio.run(uow_factory.aclose())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("factor", "capability", "secret", "assurance", "scheme", "salt"),
+    [
+        (
+            "passkey",
+            "owner_admin",
+            _OWNER_PASSKEY_SECRET,
+            AssuranceLevel.PASSKEY_VERIFIED,
+            _CURRENT_ARGON2ID_SCHEME,
+            b"\x51" * 16,
+        ),
+        (
+            "pin",
+            "owner_admin",
+            "75395142",
+            AssuranceLevel.PIN_VERIFIED,
+            "hmac-sha256",
+            b"",
+        ),
+    ],
+)
+async def test_local_auth_rejects_factor_verifier_scheme_mismatch_rows(
+    migrated_sqlcipher_engine,
+    clock,
+    factor: str,
+    capability: str,
+    secret: str,
+    assurance: AssuranceLevel,
+    scheme: str,
+    salt: bytes,
+) -> None:
+    keys = task1_test_identity_keys()
+    household_id = uuid4()
+    owner_id = uuid4()
+    now = clock.now()
+    _seed_subject(
+        migrated_sqlcipher_engine.engine,
+        household_id=household_id,
+        subject_id=owner_id,
+        profile_class="owner",
+        now=now,
+    )
+    uow_factory = build_task1_sqlcipher_uow_factory(
+        migrated_sqlcipher_engine.engine,
+        clock,
+        keys,
+    )
+    try:
+        auth = build_task1_identity_container(
+            uow_factory,
+            clock,
+            keys,
+        ).identity_services.authentication
+        if not isinstance(auth, LocalAuthenticationService):
+            raise TypeError("local authentication service required")
+        credential_id = await _bootstrap(auth).provision_credential(
+            household_id=household_id,
+            subject_id=owner_id,
+            factor=factor,
+            capability=capability,
+            secret=secret,
+        )
+        _force_credential_verifier(
+            migrated_sqlcipher_engine.engine,
+            credential_id,
+            scheme=scheme,
+            salt=salt,
+            digest=b"\x52" * 32,
+        )
+        binding = _binding(
+            keys,
+            household_id=household_id,
+            actor_id=owner_id,
+            action_name="budget.change",
+            resource_type="budget",
+            resource_id=None,
+            parameters={"hard_limit_micro_sgd": 150_000_000},
+        )
+
+        with pytest.raises(ValueError, match="auth credential verifier corrupt"):
+            await auth.start(
+                AuthenticationRequest(
+                    subject_id=owner_id,
+                    binding=binding,
+                    requested_assurance=assurance,
+                )
+            )
+    finally:
+        await uow_factory.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scheme",
+    [
+        "argon2id-v1$m=99999,t=3,p=1",
+        "argon2id-v1$m=65536,t=3",
+        "argon2id-v1$m=65536,t=3,p=1junk",
+        "argon2id-v1$m=65536000000000000000000000,t=3,p=1",
+    ],
+)
+async def test_local_auth_malformed_argon2id_parameters_fail_before_kdf(
+    migrated_sqlcipher_engine,
+    clock,
+    monkeypatch: pytest.MonkeyPatch,
+    scheme: str,
+) -> None:
+    keys = task1_test_identity_keys()
+    household_id = uuid4()
+    owner_id = uuid4()
+    now = clock.now()
+    _seed_subject(
+        migrated_sqlcipher_engine.engine,
+        household_id=household_id,
+        subject_id=owner_id,
+        profile_class="owner",
+        now=now,
+    )
+    uow_factory = build_task1_sqlcipher_uow_factory(
+        migrated_sqlcipher_engine.engine,
+        clock,
+        keys,
+    )
+    try:
+        auth = build_task1_identity_container(
+            uow_factory,
+            clock,
+            keys,
+        ).identity_services.authentication
+        if not isinstance(auth, LocalAuthenticationService):
+            raise TypeError("local authentication service required")
+        credential_id = await _bootstrap(auth).provision_credential(
+            household_id=household_id,
+            subject_id=owner_id,
+            factor="pin",
+            capability="owner_admin",
+            secret="75395142",
+        )
+        _force_credential_verifier(
+            migrated_sqlcipher_engine.engine,
+            credential_id,
+            scheme=scheme,
+            salt=b"\x41" * 16,
+            digest=b"\x42" * 32,
+        )
+
+        def fail_kdf(*args: object, **kwargs: object) -> bytes:
+            raise AssertionError("Argon2id KDF should not run for invalid parameters")
+
+        monkeypatch.setattr(auth, "_credential_argon2id", fail_kdf, raising=False)
+        binding = _binding(
+            keys,
+            household_id=household_id,
+            actor_id=owner_id,
+            action_name="budget.change",
+            resource_type="budget",
+            resource_id=None,
+            parameters={"hard_limit_micro_sgd": 150_000_000},
+        )
+
+        with pytest.raises(ValueError, match="auth credential verifier corrupt"):
+            await auth.start(
+                AuthenticationRequest(
+                    subject_id=owner_id,
+                    binding=binding,
+                    requested_assurance=AssuranceLevel.PIN_VERIFIED,
+                )
+            )
     finally:
         await uow_factory.aclose()
 
@@ -1817,6 +3779,73 @@ def _bootstrap(auth: object) -> LocalCredentialBootstrapService:
     if not isinstance(auth, LocalAuthenticationService):
         raise TypeError("local authentication service required for bootstrap")
     return LocalCredentialBootstrapService(auth)
+
+
+def _credential_verifier_row(engine: sa.Engine, credential_id: UUID) -> dict[str, object]:
+    with engine.connect() as connection:
+        row = (
+            connection.exec_driver_sql(
+                "SELECT verifier_scheme,verifier_salt,verifier_hmac,failed_attempts "
+                "FROM auth_credentials WHERE id=?",
+                (str(credential_id),),
+            )
+            .mappings()
+            .one()
+        )
+    return {
+        "verifier_scheme": str(row["verifier_scheme"]),
+        "verifier_salt": bytes(row["verifier_salt"]),
+        "verifier_hmac": bytes(row["verifier_hmac"]),
+        "failed_attempts": int(str(row["failed_attempts"])),
+    }
+
+
+def _rewrite_credential_as_legacy_scrypt(
+    auth: LocalAuthenticationService,
+    engine: sa.Engine,
+    *,
+    credential_id: UUID,
+    household_id: UUID,
+    subject_id: UUID,
+    factor: str,
+    capability: str,
+    secret: str,
+    salt: bytes,
+) -> None:
+    digest = auth._credential_scrypt(
+        credential_id=credential_id,
+        household_id=household_id,
+        subject_id=subject_id,
+        factor=factor,
+        capability=capability,
+        secret=secret,
+        salt=salt,
+    )
+    _force_credential_verifier(
+        engine,
+        credential_id,
+        scheme=_LEGACY_SCRYPT_SCHEME,
+        salt=salt,
+        digest=digest,
+    )
+
+
+def _force_credential_verifier(
+    engine: sa.Engine,
+    credential_id: UUID,
+    *,
+    scheme: str,
+    salt: bytes,
+    digest: bytes,
+) -> None:
+    with engine.begin() as connection:
+        connection.exec_driver_sql("PRAGMA ignore_check_constraints=ON")
+        connection.exec_driver_sql(
+            "UPDATE auth_credentials SET verifier_scheme=?,verifier_salt=?,verifier_hmac=? "
+            "WHERE id=?",
+            (scheme, salt, digest, str(credential_id)),
+        )
+        connection.exec_driver_sql("PRAGMA ignore_check_constraints=OFF")
 
 
 async def _start_confirmed_timer_challenge(

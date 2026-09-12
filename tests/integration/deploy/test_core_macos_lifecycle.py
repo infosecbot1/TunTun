@@ -674,7 +674,7 @@ def test_storage_migration_graph_accepts_packaged_current_authoritative_head() -
 
     assert (
         storage_commands._verify_linear_migration_graph(root / "apps/core/migrations/versions")
-        == "0013_restore_webauthn_challenge_compat"
+        == "0014_argon2id_human_credentials"
     )
 
 

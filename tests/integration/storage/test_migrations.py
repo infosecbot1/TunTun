@@ -271,9 +271,9 @@ def test_release_migration_graph_has_single_backup_head_after_local_presence(
     config = _config(_private_path(tmp_path, "single-head.db"))
     script = ScriptDirectory.from_config(config)
 
-    assert script.get_heads() == ["0013_restore_webauthn_challenge_compat"]
-    assert script.get_revision("0013_restore_webauthn_challenge_compat").down_revision == (
-        "0012_managed_backups"
+    assert script.get_heads() == ["0014_argon2id_human_credentials"]
+    assert script.get_revision("0014_argon2id_human_credentials").down_revision == (
+        "0013_restore_webauthn_challenge_compat"
     )
 
 
@@ -329,8 +329,275 @@ def test_upgrade_from_old_0010_rebuilds_webauthn_challenge_restore_checks(
             (_owner_auth_uuid(9702),),
         ).fetchone() == ("restore",)
         assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+            ("0014_argon2id_human_credentials",)
+        ]
+    finally:
+        db.close()
+
+
+def test_0014_argon2id_migration_preserves_legacy_verifier_rows(
+    tmp_path: Path,
+) -> None:
+    path = _private_path(tmp_path, "argon2-legacy-preserve.db")
+    config = _config(path)
+    command.upgrade(config, "0013_restore_webauthn_challenge_compat")
+    db = open_sqlcipher(path, KEY)
+    try:
+        _seed_0007_admin_session(db, access_mode="loopback")
+        credential_id = _owner_auth_uuid(9901)
+        _insert_auth_credential(
+            db,
+            credential_id=credential_id,
+            subject_id=_owner_auth_uuid(9102),
+            scheme="scrypt-sha256-v1",
+            salt=b"s" * 16,
+            digest=b"d" * 32,
+        )
+    finally:
+        db.close()
+
+    command.upgrade(config, "head")
+
+    db = open_sqlcipher(path, KEY)
+    try:
+        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+            ("0014_argon2id_human_credentials",)
+        ]
+        assert db.execute(
+            "SELECT verifier_scheme,verifier_salt,verifier_hmac FROM auth_credentials WHERE id=?",
+            (credential_id,),
+        ).fetchone() == ("scrypt-sha256-v1", b"s" * 16, b"d" * 32)
+    finally:
+        db.close()
+
+    command.downgrade(config, "0013_restore_webauthn_challenge_compat")
+
+    db = open_sqlcipher(path, KEY)
+    try:
+        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
             ("0013_restore_webauthn_challenge_compat",)
         ]
+        assert db.execute(
+            "SELECT verifier_scheme,verifier_salt,verifier_hmac FROM auth_credentials WHERE id=?",
+            (credential_id,),
+        ).fetchone() == ("scrypt-sha256-v1", b"s" * 16, b"d" * 32)
+    finally:
+        db.close()
+
+
+def test_0014_argon2id_downgrade_refuses_new_verifiers_fail_closed(
+    tmp_path: Path,
+) -> None:
+    path = _private_path(tmp_path, "argon2-downgrade-refusal.db")
+    config = _config(path)
+    command.upgrade(config, "head")
+    db = open_sqlcipher(path, KEY)
+    try:
+        _seed_0007_admin_session(db, access_mode="loopback")
+        credential_id = _owner_auth_uuid(9902)
+        _insert_auth_credential(
+            db,
+            credential_id=credential_id,
+            subject_id=_owner_auth_uuid(9102),
+            scheme="argon2id-v1$m=65536,t=3,p=1",
+            salt=b"a" * 16,
+            digest=b"b" * 32,
+        )
+    finally:
+        db.close()
+
+    with pytest.raises(RuntimeError, match="argon2id verifier downgrade refused"):
+        command.downgrade(config, "0013_restore_webauthn_challenge_compat")
+
+    db = open_sqlcipher(path, KEY)
+    try:
+        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+            ("0014_argon2id_human_credentials",)
+        ]
+        assert db.execute(
+            "SELECT verifier_scheme FROM auth_credentials WHERE id=?",
+            (credential_id,),
+        ).fetchone() == ("argon2id-v1$m=65536,t=3,p=1",)
+    finally:
+        db.close()
+
+
+def test_0014_argon2id_migration_rejects_legacy_factor_scheme_mismatch_before_rewrite(
+    tmp_path: Path,
+) -> None:
+    path = _private_path(tmp_path, "argon2-invalid-legacy-row.db")
+    config = _config(path)
+    command.upgrade(config, "0013_restore_webauthn_challenge_compat")
+    db = open_sqlcipher(path, KEY)
+    try:
+        _seed_0007_admin_session(db, access_mode="loopback")
+        invalid_credential_id = _owner_auth_uuid(9920)
+        _insert_auth_credential(
+            db,
+            credential_id=invalid_credential_id,
+            subject_id=_owner_auth_uuid(9102),
+            factor="pin",
+            scheme="hmac-sha256",
+            salt=b"",
+            digest=b"d" * 32,
+        )
+    finally:
+        db.close()
+
+    with pytest.raises(RuntimeError, match="auth credential verifier scheme incompatible"):
+        command.upgrade(config, "head")
+
+    db = open_sqlcipher(path, KEY)
+    try:
+        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+            ("0013_restore_webauthn_challenge_compat",)
+        ]
+        assert db.execute(
+            "SELECT factor,verifier_scheme,verifier_salt FROM auth_credentials WHERE id=?",
+            (invalid_credential_id,),
+        ).fetchone() == ("pin", "hmac-sha256", b"")
+        valid_credential_id = _owner_auth_uuid(9921)
+        _insert_auth_credential(
+            db,
+            credential_id=valid_credential_id,
+            subject_id=_owner_auth_uuid(9102),
+            factor="pin",
+            scheme="scrypt-sha256-v1",
+            salt=b"s" * 16,
+            digest=b"v" * 32,
+        )
+        assert db.execute(
+            "SELECT verifier_scheme FROM auth_credentials WHERE id=?",
+            (valid_credential_id,),
+        ).fetchone() == ("scrypt-sha256-v1",)
+    finally:
+        db.close()
+
+
+def test_0014_argon2id_schema_rejects_malformed_scheme_suffix(
+    tmp_path: Path,
+) -> None:
+    path = _private_path(tmp_path, "argon2-malformed-scheme.db")
+    config = _config(path)
+    command.upgrade(config, "head")
+    db = open_sqlcipher(path, KEY)
+    try:
+        _seed_0007_admin_session(db, access_mode="loopback")
+        with pytest.raises(sqlcipher3.IntegrityError):
+            _insert_auth_credential(
+                db,
+                credential_id=_owner_auth_uuid(9903),
+                subject_id=_owner_auth_uuid(9102),
+                scheme="argon2id-v1$m=65536,t=3,p=1junk",
+                salt=b"a" * 16,
+                digest=b"b" * 32,
+            )
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize(
+    ("factor", "scheme", "salt"),
+    [
+        ("passkey", "argon2id-v1$m=65536,t=3,p=1", b"a" * 16),
+        ("pin", "hmac-sha256", b""),
+        ("recovery", "hmac-sha256", b""),
+    ],
+)
+def test_0014_argon2id_schema_rejects_factor_scheme_mismatch(
+    tmp_path: Path,
+    factor: str,
+    scheme: str,
+    salt: bytes,
+) -> None:
+    path = _private_path(tmp_path, f"argon2-factor-mismatch-{factor}.db")
+    config = _config(path)
+    command.upgrade(config, "head")
+    db = open_sqlcipher(path, KEY)
+    try:
+        _seed_0007_admin_session(db, access_mode="loopback")
+        with pytest.raises(sqlcipher3.IntegrityError):
+            _insert_auth_credential(
+                db,
+                credential_id=_owner_auth_uuid(9910 + len(factor)),
+                subject_id=_owner_auth_uuid(9102),
+                factor=factor,
+                scheme=scheme,
+                salt=salt,
+                digest=b"b" * 32,
+            )
+    finally:
+        db.close()
+
+
+def test_0014_argon2id_rebuild_preserves_challenges_referencing_credentials(
+    tmp_path: Path,
+) -> None:
+    path = _private_path(tmp_path, "argon2-challenge-fks.db")
+    config = _config(path)
+    command.upgrade(config, "0013_restore_webauthn_challenge_compat")
+    db = open_sqlcipher(path, KEY)
+    try:
+        _seed_0007_admin_session(db, access_mode="loopback")
+        credential_id = _owner_auth_uuid(9904)
+        subject_id = _owner_auth_uuid(9102)
+        _insert_auth_credential(
+            db,
+            credential_id=credential_id,
+            subject_id=subject_id,
+            scheme="scrypt-sha256-v1",
+            salt=b"s" * 16,
+            digest=b"d" * 32,
+        )
+        open_challenge_id = _owner_auth_uuid(9905)
+        verified_challenge_id = _owner_auth_uuid(9906)
+        grant_id = _owner_auth_uuid(9907)
+        _insert_auth_challenge(
+            db,
+            challenge_id=open_challenge_id,
+            credential_id=credential_id,
+            subject_id=subject_id,
+            state="open",
+            verified_at=None,
+        )
+        _insert_auth_challenge(
+            db,
+            challenge_id=verified_challenge_id,
+            credential_id=credential_id,
+            subject_id=subject_id,
+            state="verified",
+            verified_at="2026-09-04T12:00:00.000000Z",
+        )
+        _insert_auth_grant(
+            db,
+            grant_id=grant_id,
+            challenge_id=verified_challenge_id,
+            subject_id=subject_id,
+        )
+    finally:
+        db.close()
+
+    command.upgrade(config, "head")
+
+    db = open_sqlcipher(path, KEY)
+    try:
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert db.execute(
+            "SELECT verifier_scheme FROM auth_credentials WHERE id=?",
+            (credential_id,),
+        ).fetchone() == ("scrypt-sha256-v1",)
+        assert db.execute(
+            "SELECT id,credential_id,state FROM authentication_challenges "
+            "WHERE id IN (?,?) ORDER BY id",
+            (open_challenge_id, verified_challenge_id),
+        ).fetchall() == [
+            (open_challenge_id, credential_id, "open"),
+            (verified_challenge_id, credential_id, "verified"),
+        ]
+        assert db.execute(
+            "SELECT id,challenge_id FROM authentication_grants WHERE id=?",
+            (grant_id,),
+        ).fetchone() == (grant_id, verified_challenge_id)
     finally:
         db.close()
 
@@ -632,6 +899,107 @@ def _seed_0007_admin_session(
     )
     db.commit()
     return admin_session_id
+
+
+def _insert_auth_credential(
+    db: sqlcipher3.Connection,
+    *,
+    credential_id: str,
+    subject_id: str,
+    scheme: str,
+    salt: bytes,
+    digest: bytes,
+    factor: str = "pin",
+) -> None:
+    timestamp = "2026-09-04T12:00:00.000000Z"
+    db.execute(
+        "INSERT INTO auth_credentials "
+        "(id,household_id,subject_id,factor,capability,verifier_key_id,verifier_scheme,"
+        "verifier_salt,verifier_hmac,active,authority_generation,version,created_at,"
+        "revoked_at,failed_attempts,throttle_until,last_failed_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,0,NULL,NULL)",
+        (
+            credential_id,
+            _owner_auth_uuid(9101),
+            subject_id,
+            factor,
+            "owner_admin",
+            "migration-test-key",
+            scheme,
+            salt,
+            digest,
+            1,
+            1,
+            1,
+            timestamp,
+        ),
+    )
+    db.commit()
+
+
+def _insert_auth_challenge(
+    db: sqlcipher3.Connection,
+    *,
+    challenge_id: str,
+    credential_id: str,
+    subject_id: str,
+    state: str,
+    verified_at: str | None,
+) -> None:
+    timestamp = "2026-09-04T12:00:00.000000Z"
+    db.execute(
+        "INSERT INTO authentication_challenges "
+        "(id,household_id,subject_id,credential_id,binding_json,binding_hmac_key_id,"
+        "binding_hmac,requested_assurance,factor,state,issued_at,expires_at,verified_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            challenge_id,
+            _owner_auth_uuid(9101),
+            subject_id,
+            credential_id,
+            b"{}",
+            "owner-auth-binding",
+            b"h" * 32,
+            "pin_verified",
+            "pin",
+            state,
+            timestamp,
+            "2026-09-04T12:05:00.000000Z",
+            verified_at,
+        ),
+    )
+    db.commit()
+
+
+def _insert_auth_grant(
+    db: sqlcipher3.Connection,
+    *,
+    grant_id: str,
+    challenge_id: str,
+    subject_id: str,
+) -> None:
+    timestamp = "2026-09-04T12:00:00.000000Z"
+    db.execute(
+        "INSERT INTO authentication_grants "
+        "(id,challenge_id,household_id,subject_id,binding_json,binding_hmac_key_id,"
+        "binding_hmac,assurance,assurance_source,subject_authority_generation,"
+        "issued_at,expires_at,consumed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
+        (
+            grant_id,
+            challenge_id,
+            _owner_auth_uuid(9101),
+            subject_id,
+            b"{}",
+            "owner-auth-binding",
+            b"h" * 32,
+            "pin_verified",
+            "pin",
+            1,
+            timestamp,
+            "2026-09-04T12:05:00.000000Z",
+        ),
+    )
+    db.commit()
 
 
 def _seed_0008_action_proposal(
@@ -1339,9 +1707,9 @@ def test_lifecycle_migration_state_verifier_accepts_exact_main_head_and_absent_s
     assert storage_commands._verify_installed_migration_state(
         path,
         KEY,
-        "0013_restore_webauthn_challenge_compat",
+        "0014_argon2id_human_credentials",
     ) == {
-        "database_head": "0013_restore_webauthn_challenge_compat",
+        "database_head": "0014_argon2id_human_credentials",
         "search_feature": "absent",
     }
 
@@ -1361,7 +1729,7 @@ def test_lifecycle_migration_state_verifier_rejects_arbitrary_main_head(
         storage_commands._verify_installed_migration_state(
             path,
             KEY,
-            "0013_restore_webauthn_challenge_compat",
+            "0014_argon2id_human_credentials",
         )
 
 
@@ -1385,7 +1753,7 @@ def test_lifecycle_migration_state_verifier_rejects_arbitrary_search_namespace(
         storage_commands._verify_installed_migration_state(
             path,
             KEY,
-            "0013_restore_webauthn_challenge_compat",
+            "0014_argon2id_human_credentials",
         )
 
 
@@ -1403,7 +1771,7 @@ def test_lifecycle_migration_state_verifier_rejects_search_tables_without_namesp
         storage_commands._verify_installed_migration_state(
             path,
             KEY,
-            "0013_restore_webauthn_challenge_compat",
+            "0014_argon2id_human_credentials",
         )
 
 
@@ -1428,9 +1796,9 @@ def test_lifecycle_migration_state_verifier_accepts_exact_search_namespace(
     assert storage_commands._verify_installed_migration_state(
         path,
         KEY,
-        "0013_restore_webauthn_challenge_compat",
+        "0014_argon2id_human_credentials",
     ) == {
-        "database_head": "0013_restore_webauthn_challenge_compat",
+        "database_head": "0014_argon2id_human_credentials",
         "search_feature": "present",
     }
 
@@ -1456,7 +1824,7 @@ def test_lifecycle_migration_state_verifier_rejects_search_namespace_missing_tab
         storage_commands._verify_installed_migration_state(
             path,
             KEY,
-            "0013_restore_webauthn_challenge_compat",
+            "0014_argon2id_human_credentials",
         )
 
 
@@ -1492,7 +1860,7 @@ def test_lifecycle_migration_state_verifier_rejects_unexpected_search_feature_ta
         storage_commands._verify_installed_migration_state(
             path,
             KEY,
-            "0013_restore_webauthn_challenge_compat",
+            "0014_argon2id_human_credentials",
         )
 
 
@@ -1519,7 +1887,7 @@ def test_lifecycle_migration_state_verifier_rejects_unexpected_search_feature_vi
         storage_commands._verify_installed_migration_state(
             path,
             KEY,
-            "0013_restore_webauthn_challenge_compat",
+            "0014_argon2id_human_credentials",
         )
 
 
@@ -1599,7 +1967,7 @@ def test_downgrade_ddl_is_atomic_when_revision_fails(
     assert _non_sqlite_tables(db) == EXPECTED_HEAD_TABLES
     assert _triggers(db) == EXPECTED_TRIGGERS
     assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
-        ("0013_restore_webauthn_challenge_compat",)
+        ("0014_argon2id_human_credentials",)
     ]
     db.close()
 
@@ -1676,7 +2044,7 @@ def test_enrollment_template_binding_columns_are_migrated(
     assert "enrollment_session_id" in reupgraded_template_columns
     assert "synthetic_template_id" in reupgraded_enrollment_columns
     assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
-        ("0013_restore_webauthn_challenge_compat",)
+        ("0014_argon2id_human_credentials",)
     ]
     db.close()
 

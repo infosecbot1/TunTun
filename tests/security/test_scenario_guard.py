@@ -1389,7 +1389,8 @@ with Path(os.environ["TUNTUN_UV_LOG"]).open("a", encoding="utf-8") as handle:
     assert "0011_local_presence_recovery" in makefile
     assert "0012_managed_backups" in makefile
     assert "0013_restore_webauthn_challenge_compat" in makefile
-    assert '[("0013_restore_webauthn_challenge_compat",)]' in makefile
+    assert "0014_argon2id_human_credentials" in makefile
+    assert '[("0014_argon2id_human_credentials",)]' in makefile
     assert '"lifecycle_action_results" in lifecycle_tables' in makefile
     assert '"local_presence_receipts" in lifecycle_tables' in makefile
     assert '"managed_backups" in lifecycle_tables' in makefile
@@ -1450,6 +1451,9 @@ with Path(os.environ["TUNTUN_UV_LOG"]).open("a", encoding="utf-8") as handle:
     assert force_include["migrations/versions/0013_restore_webauthn_challenge_compat.py"] == (
         "tuntun_core/_migration_assets/migrations/versions/"
         "0013_restore_webauthn_challenge_compat.py"
+    )
+    assert force_include["migrations/versions/0014_argon2id_human_credentials.py"] == (
+        "tuntun_core/_migration_assets/migrations/versions/0014_argon2id_human_credentials.py"
     )
     assert all("policies/default.yaml" not in source for source in force_include)
 

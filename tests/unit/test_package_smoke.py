@@ -42,11 +42,11 @@ def test_core_wheel_smoke_assertions_track_packaged_migration_head() -> None:
 
     assert (
         'assert (config_path.parent / "migrations" / "versions" / '
-        '"0013_restore_webauthn_challenge_compat.py").is_file()'
+        '"0014_argon2id_human_credentials.py").is_file()'
     ) in makefile
     assert (
         'assert db.execute("SELECT version_num FROM alembic_version").fetchall() '
-        '== [("0013_restore_webauthn_challenge_compat",)]'
+        '== [("0014_argon2id_human_credentials",)]'
     ) in makefile
     assert '"webauthn_credentials" in lifecycle_tables' in makefile
 
@@ -65,6 +65,6 @@ def test_core_wheel_smoke_assertions_track_live_cloud_resource_bundle() -> None:
     assert "bundle.offline_prompt_manifest_path.is_file()" in makefile
     assert '[row.model for row in bundle.price_catalog.prices] == ["gpt-5.6-sol",' in makefile
     assert (
-        '[entry.model_id for entry in bundle.model_registry.models] == '
+        "[entry.model_id for entry in bundle.model_registry.models] == "
         '["vosk-small-en-us-0.15", "vosk-small-hi-0.22"]'
     ) in makefile
