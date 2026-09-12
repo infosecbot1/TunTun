@@ -51,6 +51,12 @@ _ACK_SECONDS = 3.5
 _TEARDOWN_SECONDS = 4.0
 
 
+def _is_scalar_fatal(error: BaseException) -> bool:
+    return not isinstance(error, Exception) and not isinstance(
+        error, (asyncio.CancelledError, BaseExceptionGroup)
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class _PlaybackDraft:
     kind: ControlKind
@@ -112,6 +118,7 @@ class ReachyWakePlaybackSession:
         self._cleanup_task: asyncio.Task[PttSafetyReceipt] | None = None
         self._watchdog_task: asyncio.Task[None] | None = None
         self._retained_cleanup_tasks: set[asyncio.Task[Any]] = set()
+        self._fatal_error: BaseException | None = None
 
     @property
     def final_outcome(self) -> PttSessionOutcome:
@@ -226,6 +233,14 @@ class ReachyWakePlaybackSession:
         self._retained_cleanup_tasks.add(task)
         task.add_done_callback(self._retained_cleanup_tasks.discard)
 
+    def _remember_scalar_fatal(self, error: BaseException) -> None:
+        if _is_scalar_fatal(error) and self._fatal_error is None:
+            self._fatal_error = error
+
+    def _raise_deferred_fatal(self) -> None:
+        if self._fatal_error is not None:
+            raise self._fatal_error
+
     async def _cancel_cleanup_task(
         self,
         task: asyncio.Task[Any],
@@ -243,23 +258,38 @@ class ReachyWakePlaybackSession:
                 return
             self._retain_cleanup_task(task)
             raise
-        except BaseException:
-            pass
+        except BaseException as error:
+            if _is_scalar_fatal(error):
+                raise
 
     async def _join_cancelled_tasks_bounded(
         self,
         tasks: list[asyncio.Task[Any]],
         *,
         timeout: float,
-    ) -> None:
+        raise_scalar_fatal: bool = True,
+    ) -> BaseException | None:
         if not tasks:
-            return
+            return None
         done, pending = await asyncio.wait(tasks, timeout=timeout)
+        fatal: BaseException | None = None
         for task in done:
-            with suppress(BaseException):
+            try:
                 task.result()
+            except BaseException as error:
+                if _is_scalar_fatal(error) and fatal is None:
+                    fatal = error
         for task in pending:
             self._retain_cleanup_task(task)
+        if fatal is not None and raise_scalar_fatal:
+            raise fatal
+        return fatal
+
+    async def _drain_retained_cleanup_tasks(self, *, timeout: float) -> BaseException | None:
+        tasks = [task for task in self._retained_cleanup_tasks if not task.done()]
+        for task in tasks:
+            task.cancel()
+        return await self._join_cancelled_tasks_bounded(tasks, timeout=timeout)
 
     async def _run_bounded_cleanup(
         self,
@@ -271,8 +301,10 @@ class ReachyWakePlaybackSession:
         timeout = _TEARDOWN_SECONDS if timeout is None else timeout
         try:
             task = asyncio.create_task(operation, name=name)
-        except BaseException:
+        except BaseException as error:
             operation.close()
+            if _is_scalar_fatal(error):
+                raise
             return False
         try:
             await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
@@ -282,7 +314,9 @@ class ReachyWakePlaybackSession:
         except asyncio.CancelledError:
             await self._cancel_cleanup_task(task, timeout=timeout)
             raise
-        except BaseException:
+        except BaseException as error:
+            if _is_scalar_fatal(error):
+                raise
             return False
         return True
 
@@ -393,12 +427,21 @@ class ReachyWakePlaybackSession:
                     )
         except asyncio.CancelledError:
             raise
-        except BaseException:
-            await self._request_cleanup(
-                PttStopSource.PROTOCOL_REJECTED,
-                PttSessionOutcome.PLAYBACK_FAILED,
-                error_reason=PttErrorReason.PLAYBACK_FAILED,
-            )
+        except BaseException as error:
+            closed = False
+            if _is_scalar_fatal(error):
+                self._remember_scalar_fatal(error)
+                await self._request_cleanup(
+                    PttStopSource.PROTOCOL_REJECTED,
+                    PttSessionOutcome.CLEANUP_INCOMPLETE,
+                    error_reason=PttErrorReason.CLEANUP_INCOMPLETE,
+                )
+            else:
+                await self._request_cleanup(
+                    PttStopSource.PROTOCOL_REJECTED,
+                    PttSessionOutcome.PLAYBACK_FAILED,
+                    error_reason=PttErrorReason.PLAYBACK_FAILED,
+                )
         finally:
             self._playback_effect_open = False
             self._playback_buffer.clear()
@@ -509,12 +552,14 @@ class ReachyWakePlaybackSession:
     ) -> asyncio.Task[bool] | None:
         try:
             candidate = operation()
-        except BaseException:
+        except BaseException as error:
+            self._remember_scalar_fatal(error)
             return None
         try:
             return self._task_spawner.start(candidate, name=name)
-        except BaseException:
+        except BaseException as error:
             candidate.close()
+            self._remember_scalar_fatal(error)
             return None
 
     async def _observe_local_cleanup(self) -> PttSafetyReceipt:
@@ -537,12 +582,19 @@ class ReachyWakePlaybackSession:
             for task in pending:
                 task.cancel()
             if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
+                fatal = await self._join_cancelled_tasks_bounded(
+                    list(pending),
+                    timeout=_TEARDOWN_SECONDS,
+                    raise_scalar_fatal=False,
+                )
+                if fatal is not None:
+                    self._remember_scalar_fatal(fatal)
             for name, task in tasks.items():
                 if task in done:
                     try:
                         positive_by_name[name] = task.result() is True
-                    except BaseException:
+                    except BaseException as error:
+                        self._remember_scalar_fatal(error)
                         positive_by_name[name] = False
         return PttSafetyReceipt(
             turn_id=self._turn_id,
@@ -671,6 +723,7 @@ class ReachyWakePlaybackSession:
             self._transport.close(),
             name="reachy-wake-transport-close",
         )
+        await self._drain_retained_cleanup_tasks(timeout=_TEARDOWN_SECONDS)
 
     async def stop(self, source: PttStopSource) -> PttSafetyReceipt:
         async with self._lifecycle_lock:
@@ -685,7 +738,9 @@ class ReachyWakePlaybackSession:
             cleanup_task = self._cleanup_task
         if cleanup_task is None:
             raise RuntimeError("wake playback cleanup is absent")
-        return await cleanup_task
+        receipt = await cleanup_task
+        self._raise_deferred_fatal()
+        return receipt
 
     async def run(self) -> PttSessionOutcome:
         async with self._lifecycle_lock:
@@ -731,6 +786,7 @@ class ReachyWakePlaybackSession:
             await self._terminal_event.wait()
             if self._cleanup_task is not None:
                 await self._cleanup_task
+            self._raise_deferred_fatal()
             return self._final_outcome
         except asyncio.CancelledError:
             await self._request_cleanup(

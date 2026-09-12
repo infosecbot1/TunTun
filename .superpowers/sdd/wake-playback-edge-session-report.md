@@ -29,6 +29,12 @@ Implemented `ReachyWakePlaybackSession` in `apps/edge/src/tuntun_edge/poc/reachy
 - GREEN 6: Added real-loop bounded cleanup tasks, retained pending cleanup tasks, bounded transport close, cancellation-preserving close handling, and explicit candidate coroutine closure on failed spawn.
 - RED 7: Cancellation-resistant `close_playback` did not complete within the focused regression timeout because the post-cancel join awaited the child task unbounded.
 - GREEN 7: Changed the post-cancel join to shield and retain pending cleanup tasks without swallowing caller cancellation.
+- RED 8: Cancellation-resistant local cleanup leg left `run()` pending because timed-out cleanup observations cancelled and then gathered pending tasks unbounded.
+- GREEN 8: Added bounded cleanup-leg cancellation observation with retained pending-task ownership and truthful incomplete receipt/outcome.
+- RED 9: Cancellation-resistant `transport.close()` could remain pending after `run()` returned because transport close happened after the only retained-task drain.
+- GREEN 9: Added a final bounded retained-task drain after transport close so retained close tasks receive final cancellation/observation before session return.
+- RED 10: Scalar `BaseException` from cleanup legs and `close_playback` was mapped to ordinary cleanup/playback failure instead of preserving fatal precedence.
+- GREEN 10: Deferred scalar fatal propagation until after safe receipt/local cleanup, while ordinary exceptions remain conservative incomplete/failed cleanup evidence.
 
 ## Behavioral coverage
 
@@ -49,11 +55,15 @@ The focused session tests prove:
 - Hanging and cancellation-resistant playback close paths are bounded and leave no wake task after retained cleanup completes.
 - Hanging transport close is bounded after a completed turn.
 - Cleanup operation spawn failure closes candidate coroutines; warning-as-error coverage verifies no unawaited coroutine warning.
+- Cancellation-resistant cleanup legs and transport close paths are bounded, retained, and drained without unobserved pending wake tasks.
+- Scalar fatal cleanup and close failures are re-raised by identity after safety receipt/local cleanup completes.
 
 ## Verification
 
 - `.venv/bin/python -m pytest tests/unit/edge/test_wake_playback_session.py -q`
-  - `28 passed, 1 warning`
+  - `32 passed, 1 warning`
+- `.venv/bin/python -m pytest tests/unit/edge/test_wake_playback_session.py::test_cancellation_resistant_cleanup_leg_timeout_is_bounded_and_retained tests/unit/edge/test_wake_playback_session.py::test_scalar_fatal_cleanup_leg_is_preserved_after_safe_receipt tests/unit/edge/test_wake_playback_session.py::test_scalar_fatal_close_playback_is_preserved_after_safe_receipt tests/unit/edge/test_wake_playback_session.py::test_cancellation_resistant_transport_close_gets_final_bounded_drain -q`
+  - `4 passed, 1 warning`
 - `.venv/bin/python -m pytest tests/unit/edge/test_wake_playback_session.py::test_hanging_close_playback_is_bounded_and_does_not_leak_tasks tests/unit/edge/test_wake_playback_session.py::test_cancellation_resistant_close_playback_is_retained_without_blocking tests/unit/edge/test_wake_playback_session.py::test_hanging_transport_close_is_bounded_after_completed_turn tests/unit/edge/test_wake_playback_session.py::test_failed_cleanup_task_spawn_closes_candidate_coroutines -q`
   - `4 passed, 1 warning`
 - `.venv/bin/python -m pytest tests/unit/poc/test_framing.py -k wake_playback -q`
@@ -67,6 +77,8 @@ The focused session tests prove:
 - `.venv/bin/python -m mypy --strict apps/edge/src/tuntun_edge/poc/reachy_wake_playback.py`
   - `Success: no issues found in 1 source file`
 - `.venv/bin/python -m py_compile apps/edge/src/tuntun_edge/poc/reachy_wake_playback.py tests/unit/edge/test_wake_playback_session.py`
+  - passed
+- `.venv/bin/python -c "import ast, pathlib; paths=('apps/edge/src/tuntun_edge/poc/reachy_wake_playback.py','tests/unit/edge/test_wake_playback_session.py'); [ast.parse(pathlib.Path(path).read_text(), filename=path, feature_version=(3, 11)) for path in paths]"`
   - passed
 - `git diff --check -- apps/edge/src/tuntun_edge/poc/reachy_wake_playback.py tests/unit/edge/test_wake_playback_session.py`
   - passed

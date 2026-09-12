@@ -32,6 +32,10 @@ from tuntun_edge.poc.reachy_wake_playback import ReachyWakePlaybackSession
 TURN_ID = UUID("12345678-1234-5678-1234-567812345678")
 
 
+class _FatalProbe(BaseException):
+    pass
+
+
 class FakeClock:
     def __init__(self) -> None:
         self.value = 10.0
@@ -239,6 +243,58 @@ class CleanupCoroutineTrackingMedia(CaptureForbiddenMedia):
 
     async def disable_audio_reactive(self) -> bool:
         return await self._tracked_cleanup("audio_reactive")
+
+
+class CancellationResistantCleanupMedia(CaptureForbiddenMedia):
+    def __init__(self, operation: str) -> None:
+        super().__init__()
+        self.operation = operation
+        self.cancel_seen = asyncio.Event()
+        self.release_cleanup = asyncio.Event()
+        self.cleanup_finished = asyncio.Event()
+
+    async def _cleanup_result(self, name: str) -> bool:
+        self.events.append(f"stop_{name}" if name in {"playback", "motion"} else name)
+        if self.operation != name:
+            return True
+        try:
+            while not self.release_cleanup.is_set():
+                try:
+                    await self.release_cleanup.wait()
+                except asyncio.CancelledError:
+                    self.cancel_seen.set()
+        finally:
+            self.cleanup_finished.set()
+        return True
+
+    async def stop_playback(self) -> bool:
+        return await self._cleanup_result("playback")
+
+    async def stop_motion(self) -> bool:
+        return await self._cleanup_result("motion")
+
+    async def disable_audio_reactive(self) -> bool:
+        return await self._cleanup_result("audio_reactive")
+
+
+class FatalCleanupMedia(CaptureForbiddenMedia):
+    def __init__(self, fatal: BaseException) -> None:
+        super().__init__()
+        self.fatal = fatal
+
+    async def stop_playback(self) -> bool:
+        self.events.append("stop_playback")
+        raise self.fatal
+
+
+class FatalClosePlaybackMedia(CaptureForbiddenMedia):
+    def __init__(self, fatal: BaseException) -> None:
+        super().__init__()
+        self.fatal = fatal
+
+    async def close_playback(self) -> bool:
+        self.events.append("close_playback")
+        raise self.fatal
 
 
 class HappyWakeTransport:
@@ -488,6 +544,27 @@ class HangingCloseTransport(HappyWakeTransport):
     async def close(self) -> None:
         self.close_started.set()
         await asyncio.Event().wait()
+
+
+class DelayedCancellationResistantCloseTransport(HappyWakeTransport):
+    def __init__(self, playback_pcm: bytes) -> None:
+        super().__init__(playback_pcm)
+        self.close_started = asyncio.Event()
+        self.cancel_seen = asyncio.Event()
+        self.close_finished = asyncio.Event()
+        self.cancel_count = 0
+
+    async def close(self) -> None:
+        self.close_started.set()
+        try:
+            while self.cancel_count < 2:
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    self.cancel_count += 1
+                    self.cancel_seen.set()
+        finally:
+            self.close_finished.set()
 
 
 class RaisingTaskSpawner:
@@ -1080,6 +1157,92 @@ async def test_cleanup_leg_failures_make_receipt_incomplete(
 
 
 @pytest.mark.asyncio
+async def test_cancellation_resistant_cleanup_leg_timeout_is_bounded_and_retained(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(wake_playback_module, "_CLEANUP_OBSERVATION_SECONDS", 0.01)
+    monkeypatch.setattr(wake_playback_module, "_TEARDOWN_SECONDS", 0.01)
+    media = CancellationResistantCleanupMedia("playback")
+    session = ReachyWakePlaybackSession(
+        turn_id=TURN_ID,
+        media=media,
+        transport=ReceiptMirroringWakeTransport(b"\x15\x00\x16\x00"),
+        playback_buffer=FakeBuffer(),
+        clock=FakeClock(),
+        task_spawner=FakeTaskSpawner(),
+    )
+    run_task = asyncio.create_task(session.run(), name="test-wake-run")
+    try:
+        done, _pending = await asyncio.wait({run_task}, timeout=0.5)
+
+        assert run_task in done
+        assert run_task.result() is PttSessionOutcome.CLEANUP_INCOMPLETE
+        assert session.final_safety_receipt is not None
+        assert not session.final_safety_receipt.is_complete()
+        assert media.cancel_seen.is_set()
+        assert not media.cleanup_finished.is_set()
+
+        media.release_cleanup.set()
+        await asyncio.wait_for(media.cleanup_finished.wait(), timeout=0.5)
+        await asyncio.sleep(0)
+        leaked = [
+            task
+            for task in asyncio.all_tasks()
+            if task is not asyncio.current_task()
+            and task.get_name().startswith("reachy-wake-")
+            and not task.done()
+        ]
+        assert leaked == []
+    finally:
+        media.release_cleanup.set()
+        if not run_task.done():
+            await asyncio.wait_for(run_task, timeout=0.5)
+
+
+@pytest.mark.asyncio
+async def test_scalar_fatal_cleanup_leg_is_preserved_after_safe_receipt() -> None:
+    fatal = _FatalProbe("private-cleanup-fatal")
+    transport = ReceiptMirroringWakeTransport(b"\x17\x00\x18\x00")
+    session = ReachyWakePlaybackSession(
+        turn_id=TURN_ID,
+        media=FatalCleanupMedia(fatal),
+        transport=transport,
+        playback_buffer=FakeBuffer(),
+        clock=FakeClock(),
+        task_spawner=FakeTaskSpawner(),
+    )
+
+    with pytest.raises(_FatalProbe) as failure:
+        await asyncio.wait_for(session.run(), timeout=0.5)
+
+    assert failure.value is fatal
+    assert session.final_safety_receipt is not None
+    assert not session.final_safety_receipt.is_complete()
+    assert ControlKind.SAFETY_RECEIPT in _edge_controls(transport)
+
+
+@pytest.mark.asyncio
+async def test_scalar_fatal_close_playback_is_preserved_after_safe_receipt() -> None:
+    fatal = _FatalProbe("private-close-playback-fatal")
+    transport = ReceiptMirroringWakeTransport(b"\x19\x00\x1a\x00")
+    session = ReachyWakePlaybackSession(
+        turn_id=TURN_ID,
+        media=FatalClosePlaybackMedia(fatal),
+        transport=transport,
+        playback_buffer=FakeBuffer(),
+        clock=FakeClock(),
+        task_spawner=FakeTaskSpawner(),
+    )
+
+    with pytest.raises(_FatalProbe) as failure:
+        await asyncio.wait_for(session.run(), timeout=0.5)
+
+    assert failure.value is fatal
+    assert session.final_safety_receipt is not None
+    assert ControlKind.SAFETY_RECEIPT in _edge_controls(transport)
+
+
+@pytest.mark.asyncio
 async def test_hanging_close_playback_is_bounded_and_does_not_leak_tasks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1187,6 +1350,43 @@ async def test_hanging_transport_close_is_bounded_after_completed_turn(
 
     assert outcome is PttSessionOutcome.COMPLETED
     assert transport.close_started.is_set()
+
+
+@pytest.mark.asyncio
+async def test_cancellation_resistant_transport_close_gets_final_bounded_drain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(wake_playback_module, "_TEARDOWN_SECONDS", 0.02)
+    transport = DelayedCancellationResistantCloseTransport(b"\x1b\x00\x1c\x00")
+    session = ReachyWakePlaybackSession(
+        turn_id=TURN_ID,
+        media=CaptureForbiddenMedia(),
+        transport=transport,
+        playback_buffer=FakeBuffer(),
+        clock=FakeClock(),
+        task_spawner=FakeTaskSpawner(),
+    )
+    try:
+        outcome = await asyncio.wait_for(session.run(), timeout=0.5)
+
+        assert outcome is PttSessionOutcome.COMPLETED
+        assert transport.close_started.is_set()
+        assert transport.cancel_seen.is_set()
+        assert transport.close_finished.is_set()
+        leaked = [
+            task
+            for task in asyncio.all_tasks()
+            if task is not asyncio.current_task()
+            and task.get_name().startswith("reachy-wake-")
+            and not task.done()
+        ]
+        assert leaked == []
+    finally:
+        if transport.close_started.is_set() and not transport.close_finished.is_set():
+            for task in asyncio.all_tasks():
+                if task.get_name() == "reachy-wake-transport-close" and not task.done():
+                    task.cancel()
+            await asyncio.wait_for(transport.close_finished.wait(), timeout=0.5)
 
 
 @pytest.mark.asyncio
