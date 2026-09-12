@@ -260,6 +260,7 @@ class SshWakePlaybackBridge:
                 )
             except BaseException:
                 operation.close()
+                self._receive_decoder.abort()
                 raise
         return self._close_task
 
@@ -272,9 +273,7 @@ class SshWakePlaybackBridge:
         local_error = primary_error
         caller_cancelled = isinstance(primary_error, asyncio.CancelledError)
         fatal_error = (
-            primary_error
-            if primary_error is not None and _is_scalar_fatal(primary_error)
-            else None
+            primary_error if primary_error is not None and _is_scalar_fatal(primary_error) else None
         )
         try:
             await self._cleanup_protocol(reason)
@@ -296,6 +295,7 @@ class SshWakePlaybackBridge:
                 local_error = error
             else:
                 local_error.add_note("additional SSH process close failure")
+        self._receive_decoder.abort()
         if fatal_error is not None:
             raise fatal_error
         if local_error is not None and primary_error is None:

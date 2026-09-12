@@ -659,3 +659,23 @@ async def test_peer_eof_returns_empty_after_fail_closed_process_cleanup() -> Non
     assert received == b""
     assert process.closed == 1
     assert bridge.final_outcome is PttSessionOutcome.CLEANUP_INCOMPLETE
+
+
+@pytest.mark.asyncio
+async def test_close_discards_partial_inbound_decoder_state() -> None:
+    partial = encode_pcm_frame(turn_id=TURN_ID, sequence=0, pcm=b"\x01\x00")[:-1]
+    process = _DuplexProcess([partial])
+    bridge = SshWakePlaybackBridge(
+        process=process,  # type: ignore[arg-type]
+        turn_id=TURN_ID,
+        expected_generation=7,
+    )
+
+    assert await bridge.receive(MAX_FEED_BYTES) == partial
+
+    with pytest.raises(SshWakePlaybackBridgeError):
+        await bridge.close()
+
+    assert process.closed == 1
+    assert bridge._receive_decoder._buffer == bytearray()  # noqa: SLF001
+    assert bridge._receive_decoder._header is None  # noqa: SLF001
