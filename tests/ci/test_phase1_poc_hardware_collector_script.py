@@ -3,12 +3,14 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import stat
 from dataclasses import asdict
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
+import tuntun_core.adapters.poc.phase1_hardware_harness as harness_adapter
 import tuntun_core.services.poc.phase1_hardware_harness as harness_module
 from tuntun_contracts.base import (
     ContractParseError,
@@ -18,6 +20,7 @@ from tuntun_contracts.base import (
 )
 from tuntun_core.adapters.poc.phase1_hardware_harness import (
     read_owner_only_phase1_poc_artifact,
+    write_owner_only_phase1_poc_evidence,
 )
 from tuntun_core.services.poc.phase1_evidence import (
     PHASE1_POC_FAULT_KINDS,
@@ -172,6 +175,24 @@ class _BytesPathLike:
         return PRIVATE_SENTINEL.encode("utf-8")
 
 
+class _RuntimeErrorPathLike:
+    def __fspath__(self) -> str:
+        raise RuntimeError(PRIVATE_SENTINEL)
+
+
+class _PrivateBaseExceptionPathLike:
+    def __fspath__(self) -> str:
+        raise _PrivateBaseException(PRIVATE_SENTINEL)
+
+
+class _ControlFlowPathLike:
+    def __init__(self, exception: BaseException) -> None:
+        self._exception = exception
+
+    def __fspath__(self) -> str:
+        raise self._exception
+
+
 def _arguments(output: Path) -> list[str]:
     return [
         "--output",
@@ -317,6 +338,15 @@ def _assert_embedded_evidence_verifies(
     assert result.accepted is False
 
 
+def _assert_no_output_temporaries(parent: Path, final_name: str) -> None:
+    assert list(parent.glob(f".{final_name}.tmp-*")) == []
+
+
+def _adapter_os_module() -> Any:
+    adapter_module = cast(Any, harness_adapter)
+    return adapter_module.os
+
+
 def test_script_rejects_before_collector_construction_without_exact_gate(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -439,6 +469,276 @@ def test_owner_private_artifact_reader_normalizes_hostile_path_inputs(
     assert raised.value.__cause__ is None
     assert PRIVATE_SENTINEL not in str(raised.value)
     assert PRIVATE_SENTINEL not in repr(raised.value)
+
+
+@pytest.mark.parametrize(
+    "path_value",
+    (_RuntimeErrorPathLike(), _PrivateBaseExceptionPathLike()),
+)
+@pytest.mark.parametrize("operation", ("read", "write"))
+def test_owner_private_paths_normalize_private_fspath_failures(
+    tmp_path: Path,
+    path_value: object,
+    operation: str,
+) -> None:
+    with pytest.raises(
+        Phase1PocHardwareHarnessError,
+        match="phase1-poc-(owner-private-input|output)-rejected",
+    ) as raised:
+        if operation == "read":
+            read_owner_only_phase1_poc_artifact(path_value, expected_sha256="0" * 64)
+        else:
+            write_owner_only_phase1_poc_evidence(path_value, b"{}")
+
+    assert raised.value.__cause__ is None
+    assert PRIVATE_SENTINEL not in str(raised.value)
+    assert PRIVATE_SENTINEL not in repr(raised.value)
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "exception",
+    (
+        asyncio.CancelledError(PRIVATE_SENTINEL),
+        KeyboardInterrupt(PRIVATE_SENTINEL),
+        SystemExit(33),
+        GeneratorExit(PRIVATE_SENTINEL),
+    ),
+)
+@pytest.mark.parametrize("operation", ("read", "write"))
+def test_owner_private_paths_propagate_control_flow_fspath_failures(
+    exception: BaseException,
+    operation: str,
+) -> None:
+    with pytest.raises(type(exception)) as raised:
+        if operation == "read":
+            read_owner_only_phase1_poc_artifact(
+                _ControlFlowPathLike(exception),
+                expected_sha256="0" * 64,
+            )
+        else:
+            write_owner_only_phase1_poc_evidence(_ControlFlowPathLike(exception), b"{}")
+
+    if isinstance(exception, SystemExit):
+        assert cast(SystemExit, raised.value).code == 33
+
+
+def test_owner_only_output_writer_rejects_relative_output_path(tmp_path: Path) -> None:
+    absolute_target = tmp_path / "relative-phase1-poc.json"
+    relative_target = Path(os.path.relpath(absolute_target, Path.cwd()))
+    try:
+        with pytest.raises(
+            Phase1PocHardwareHarnessError,
+            match="^phase1-poc-output-rejected$",
+        ):
+            write_owner_only_phase1_poc_evidence(relative_target, b"{}")
+    finally:
+        absolute_target.unlink(missing_ok=True)
+
+    _assert_no_output_temporaries(tmp_path, "relative-phase1-poc.json")
+
+
+def test_owner_only_output_writer_rejects_symlinked_parent(tmp_path: Path) -> None:
+    safe_parent = tmp_path / "safe-parent"
+    safe_parent.mkdir(mode=0o700)
+    symlink_parent = tmp_path / "safe-parent-link"
+    symlink_parent.symlink_to(safe_parent, target_is_directory=True)
+    output = symlink_parent / "phase1-poc.json"
+
+    with pytest.raises(
+        Phase1PocHardwareHarnessError,
+        match="^phase1-poc-output-rejected$",
+    ):
+        write_owner_only_phase1_poc_evidence(output, b"{}")
+
+    assert output.exists() is False
+    _assert_no_output_temporaries(safe_parent, output.name)
+
+
+def test_owner_only_output_writer_rejects_unsafe_parent_mode(tmp_path: Path) -> None:
+    unsafe_parent = tmp_path / "unsafe-parent"
+    unsafe_parent.mkdir(mode=0o700)
+    os.chmod(unsafe_parent, 0o777)
+    output = unsafe_parent / "phase1-poc.json"
+
+    with pytest.raises(
+        Phase1PocHardwareHarnessError,
+        match="^phase1-poc-output-rejected$",
+    ):
+        write_owner_only_phase1_poc_evidence(output, b"{}")
+
+    assert output.exists() is False
+    _assert_no_output_temporaries(unsafe_parent, output.name)
+
+
+def test_owner_only_output_writer_cleans_temp_after_partial_write_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output = tmp_path / "phase1-poc.json"
+    calls = 0
+
+    def partial_then_zero(_fd: int, raw: bytes) -> int:
+        nonlocal calls
+        calls += 1
+        return 1 if calls == 1 and raw else 0
+
+    monkeypatch.setattr(_adapter_os_module(), "write", partial_then_zero)
+
+    with pytest.raises(
+        Phase1PocHardwareHarnessError,
+        match="^phase1-poc-output-rejected$",
+    ):
+        write_owner_only_phase1_poc_evidence(output, b"{}")
+
+    assert output.exists() is False
+    _assert_no_output_temporaries(tmp_path, output.name)
+
+
+def test_owner_only_output_writer_cleans_temp_after_file_fsync_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output = tmp_path / "phase1-poc.json"
+
+    def fail_fsync(_fd: int) -> None:
+        raise OSError(PRIVATE_SENTINEL)
+
+    monkeypatch.setattr(_adapter_os_module(), "fsync", fail_fsync)
+
+    with pytest.raises(
+        Phase1PocHardwareHarnessError,
+        match="^phase1-poc-output-rejected$",
+    ) as raised:
+        write_owner_only_phase1_poc_evidence(output, b"{}")
+
+    assert raised.value.__cause__ is None
+    assert PRIVATE_SENTINEL not in str(raised.value)
+    assert output.exists() is False
+    _assert_no_output_temporaries(tmp_path, output.name)
+
+
+def test_owner_only_output_writer_cleans_temp_after_close_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output = tmp_path / "phase1-poc.json"
+    real_close = _adapter_os_module().close
+    failed = False
+
+    def fail_first_close(fd: int) -> None:
+        nonlocal failed
+        if not failed:
+            failed = True
+            raise OSError(PRIVATE_SENTINEL)
+        real_close(fd)
+
+    monkeypatch.setattr(_adapter_os_module(), "close", fail_first_close)
+
+    with pytest.raises(
+        Phase1PocHardwareHarnessError,
+        match="^phase1-poc-output-rejected$",
+    ) as raised:
+        write_owner_only_phase1_poc_evidence(output, b"{}")
+
+    assert raised.value.__cause__ is None
+    assert PRIVATE_SENTINEL not in str(raised.value)
+    assert output.exists() is False
+    _assert_no_output_temporaries(tmp_path, output.name)
+
+
+def test_owner_only_output_writer_cleans_temp_after_link_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output = tmp_path / "phase1-poc.json"
+
+    def fail_link(_src: object, _dst: object, **_kwargs: object) -> None:
+        raise OSError(PRIVATE_SENTINEL)
+
+    monkeypatch.setattr(_adapter_os_module(), "link", fail_link)
+
+    with pytest.raises(
+        Phase1PocHardwareHarnessError,
+        match="^phase1-poc-output-rejected$",
+    ) as raised:
+        write_owner_only_phase1_poc_evidence(output, b"{}")
+
+    assert raised.value.__cause__ is None
+    assert PRIVATE_SENTINEL not in str(raised.value)
+    assert output.exists() is False
+    _assert_no_output_temporaries(tmp_path, output.name)
+
+
+def test_owner_only_output_writer_removes_final_after_directory_fsync_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output = tmp_path / "phase1-poc.json"
+
+    def fail_directory_fsync(_path: Path) -> None:
+        raise OSError(PRIVATE_SENTINEL)
+
+    monkeypatch.setattr(harness_adapter, "_fsync_owner_private_directory", fail_directory_fsync)
+
+    with pytest.raises(
+        Phase1PocHardwareHarnessError,
+        match="^phase1-poc-output-rejected$",
+    ) as raised:
+        write_owner_only_phase1_poc_evidence(output, b"{}")
+
+    assert raised.value.__cause__ is None
+    assert PRIVATE_SENTINEL not in str(raised.value)
+    assert output.exists() is False
+    _assert_no_output_temporaries(tmp_path, output.name)
+
+
+def test_owner_only_output_writer_does_not_overwrite_destination_race(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output = tmp_path / "phase1-poc.json"
+    existing = b"existing-owner-private-output"
+
+    def race_existing_destination(_src: object, dst: object, **_kwargs: object) -> None:
+        Path(cast(str, dst)).write_bytes(existing)
+        os.chmod(cast(str, dst), 0o600)
+        raise FileExistsError
+
+    monkeypatch.setattr(_adapter_os_module(), "link", race_existing_destination)
+
+    with pytest.raises(
+        Phase1PocHardwareHarnessError,
+        match="^phase1-poc-output-exists$",
+    ):
+        write_owner_only_phase1_poc_evidence(output, b"{}")
+
+    assert output.read_bytes() == existing
+    _assert_no_output_temporaries(tmp_path, output.name)
+
+
+def test_owner_only_output_writer_publishes_canonical_envelope_atomically(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    output = tmp_path / "phase1-poc.json"
+
+    assert (
+        collector_script.main(
+            _arguments(output),
+            environ=_gate_env(),
+            collector_factory=_Collector,
+        )
+        == 0
+    )
+
+    opened = output.stat(follow_symlinks=False)
+    assert stat.S_ISREG(opened.st_mode)
+    assert stat.S_IMODE(opened.st_mode) == 0o600
+    assert opened.st_uid == os.geteuid()
+    assert opened.st_nlink == 1
+    _parse_untrusted_envelope(output.read_bytes())
+    _assert_no_output_temporaries(tmp_path, output.name)
+    assert capsys.readouterr().out == "phase1-poc-hardware-evidence=written-untrusted\n"
 
 
 def test_script_rejects_relative_owner_private_artifact_paths(
