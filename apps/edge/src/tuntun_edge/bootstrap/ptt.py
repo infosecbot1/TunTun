@@ -44,6 +44,7 @@ from tuntun_edge.poc.ports import (
     ReachyLocalMediaPort,
 )
 from tuntun_edge.poc.reachy_ptt import ReachyPttSession
+from tuntun_edge.poc.reachy_wake_playback import ReachyWakePlaybackSession
 
 Sha256 = Annotated[str, Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")]
 
@@ -253,13 +254,22 @@ class _RuntimeProjection(Protocol):
     runtime_inventory_sha256: object
 
 
-class _SdkAdapterPort(Protocol):
+class _CleanupSdkPort(Protocol):
+    async def cleanup_once(self) -> ReachyLocalCleanupReceipt: ...
+
+
+class _SdkAdapterPort(_CleanupSdkPort, Protocol):
     @property
     def media(self) -> ReachyLocalMediaPort: ...
 
     async def qualify_for_ptt(self, *, input_mode: PttInputMode) -> None: ...
 
-    async def cleanup_once(self) -> ReachyLocalCleanupReceipt: ...
+
+class _WakePlaybackSdkAdapterPort(_CleanupSdkPort, Protocol):
+    @property
+    def media(self) -> ReachyLocalMediaPort: ...
+
+    async def qualify_for_wake_unsupervised(self) -> None: ...
 
 
 class _PttSessionPort(Protocol):
@@ -820,6 +830,46 @@ class ProductionReachyPttEntrypoint:
         )
 
 
+class ProductionReachyWakePlaybackRuntime:
+    def __init__(
+        self,
+        *,
+        sdk: _WakePlaybackSdkAdapterPort,
+        session: _PttSessionPort,
+        expires_at: datetime,
+    ) -> None:
+        self._sdk = _require_wake_playback_sdk_adapter(sdk)
+        self._session = _require_session(session)
+        self._expires_at = _coerce_aware_utc(expires_at)
+        self._lifecycle_lock = asyncio.Lock()
+        self._run_claimed = False
+
+    async def run_until_idle(self) -> None:
+        async with self._lifecycle_lock:
+            if self._run_claimed:
+                raise ReachyProductionPttError
+            self._run_claimed = True
+
+        primary: BaseException | None = None
+        outcome: PttSessionOutcome | None = None
+        cleanup_ok = True
+        try:
+            outcome = await _run_session_until_expiry(self._session, self._expires_at)
+            if type(outcome) is not PttSessionOutcome:
+                raise ReachyProductionPttError
+        except BaseException as error:
+            primary = error
+
+        cleaned = await _cleanup_adapter_once(self._sdk)
+        cleanup_ok = cleaned.ok and cleanup_ok
+        if primary is None and cleaned.cancellation is not None:
+            primary = cleaned.cancellation
+        if isinstance(primary, asyncio.CancelledError):
+            raise primary
+        if primary is not None or not cleanup_ok or outcome is not PttSessionOutcome.COMPLETED:
+            raise ReachyProductionPttError from None
+
+
 def parse_private_invocation(args: Sequence[str]) -> ReachyPttInvocation:
     try:
         if type(args) is not list:
@@ -937,9 +987,47 @@ def build_production_wake_playback_runtime(
     *,
     deployment: ActiveReachyPttDeployment,
     invocation: ReachyWakePlaybackInvocation,
-) -> object:
-    del deployment, invocation
-    raise ReachyProductionPttError
+) -> ProductionReachyWakePlaybackRuntime:
+    sdk: _WakePlaybackSdkAdapterPort | None = None
+    transport: EdgeTransportPort | None = None
+    try:
+        if load_edge_config(os.environ).reachy.allow_hardware is not True:
+            raise ReachyProductionPttError
+        require_bound_wake_playback_deployment(deployment, invocation)
+        sdk = _require_wake_playback_sdk_adapter(
+            build_production_reachy_local_sdk_adapter(
+                expected_runtime=cast(Any, deployment.runtime)
+            )
+        )
+        _qualify_wake_playback_sdk_blocking(sdk)
+        media = sdk.media
+        if not isinstance(media, ReachyLocalMediaPort):
+            raise ReachyProductionPttError
+        transport = _require_transport(ProductionStdioPttTransport())
+        session = _require_session(
+            ReachyWakePlaybackSession(
+                turn_id=invocation.turn_id,
+                media=media,
+                transport=transport,
+                playback_buffer=OwnedAudioBuffer(),
+                clock=ProductionMonotonicClock(),
+                task_spawner=AsyncioCleanupTaskSpawner(),
+            )
+        )
+        return ProductionReachyWakePlaybackRuntime(
+            sdk=sdk,
+            session=session,
+            expires_at=deployment.expires_at,
+        )
+    except asyncio.CancelledError:
+        _cleanup_build_failure_resources(sdk=sdk, transport=transport)
+        raise
+    except ReachyProductionPttError:
+        _cleanup_build_failure_resources(sdk=sdk, transport=transport)
+        raise
+    except BaseException:
+        _cleanup_build_failure_resources(sdk=sdk, transport=transport)
+        raise ReachyProductionPttError from None
 
 
 def _require_active_deployment(deployment: ActiveReachyPttDeployment) -> None:
@@ -1052,6 +1140,14 @@ def _require_sdk_adapter(adapter: object) -> _SdkAdapterPort:
     return cast(_SdkAdapterPort, adapter)
 
 
+def _require_wake_playback_sdk_adapter(adapter: object) -> _WakePlaybackSdkAdapterPort:
+    if not _has_async_methods(adapter, ("qualify_for_wake_unsupervised", "cleanup_once")):
+        raise ReachyProductionPttError
+    if not hasattr(adapter, "media"):
+        raise ReachyProductionPttError
+    return cast(_WakePlaybackSdkAdapterPort, adapter)
+
+
 def _require_production_binding(binding: object) -> _ProductionPttBinding:
     if not hasattr(binding, "sdk_adapter"):
         raise ReachyProductionPttError
@@ -1085,7 +1181,76 @@ def _invoke_ready_callback(callback: Callable[[], None] | None) -> None:
     callback()
 
 
-async def _cleanup_adapter_once(sdk: _SdkAdapterPort) -> _CleanupOutcome:
+async def _qualify_wake_playback_sdk_async(sdk: _WakePlaybackSdkAdapterPort) -> None:
+    try:
+        await sdk.qualify_for_wake_unsupervised()
+    except ReachyProductionPttError:
+        raise
+    except asyncio.CancelledError:
+        raise
+    except BaseException:
+        raise ReachyProductionPttError from None
+
+
+def _qualify_wake_playback_sdk_blocking(sdk: _WakePlaybackSdkAdapterPort) -> None:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    if loop is not None and loop.is_running():
+        raise ReachyProductionPttError
+    try:
+        asyncio.run(_qualify_wake_playback_sdk_async(sdk))
+    except ReachyProductionPttError:
+        raise
+    except asyncio.CancelledError:
+        raise
+    except BaseException:
+        raise ReachyProductionPttError from None
+
+
+def _cleanup_build_failure_resources(
+    *,
+    sdk: _CleanupSdkPort | None,
+    transport: EdgeTransportPort | None,
+) -> None:
+    if transport is not None:
+        _close_transport_blocking_once(transport)
+    if sdk is not None:
+        _cleanup_adapter_blocking_once(sdk)
+
+
+def _cleanup_adapter_blocking_once(sdk: _CleanupSdkPort) -> _CleanupOutcome:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    if loop is not None and loop.is_running():
+        return _CleanupOutcome(ok=False)
+    try:
+        return asyncio.run(_cleanup_adapter_once(sdk))
+    except asyncio.CancelledError as error:
+        return _CleanupOutcome(ok=False, cancellation=error)
+    except BaseException:
+        return _CleanupOutcome(ok=False)
+
+
+def _close_transport_blocking_once(transport: EdgeTransportPort) -> _CleanupOutcome:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    if loop is not None and loop.is_running():
+        return _CleanupOutcome(ok=False)
+    try:
+        return asyncio.run(_close_transport_once(transport))
+    except asyncio.CancelledError as error:
+        return _CleanupOutcome(ok=False, cancellation=error)
+    except BaseException:
+        return _CleanupOutcome(ok=False)
+
+
+async def _cleanup_adapter_once(sdk: _CleanupSdkPort) -> _CleanupOutcome:
     try:
         task = asyncio.create_task(sdk.cleanup_once(), name="reachy-ptt-sdk-cleanup")
     except BaseException:
