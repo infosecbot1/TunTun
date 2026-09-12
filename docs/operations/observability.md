@@ -55,6 +55,9 @@ Failure semantics:
   or below the verified chain ordinal. Unfiltered pages must be contiguous; retention-class-filtered
   pages may skip nonmatching global ordinals while chain health proves global continuity. Empty pages
   are available only when the cursor is not beyond the verified chain ordinal;
+- one retention-class-filtered page scans at most 50,000 verified candidate rows in 512-row chunks.
+  Reaching the exact bound may still return a match; needing a 50,001st candidate degrades the view
+  content-free as `audit_retention_unavailable` instead of running an unbounded query;
 - audit retention first validates page structure, cursor/window bounds, retention class membership,
   and chain proof. It then applies row-level safe projection for writer labels so default unfiltered
   production history remains usable across identity/consent/enrollment/action/timer/privacy/provider

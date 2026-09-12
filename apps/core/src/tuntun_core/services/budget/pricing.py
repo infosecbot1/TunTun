@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date
 from typing import Any
 
 from tuntun_contracts.budget import (
@@ -88,6 +89,7 @@ class PriceQuote:
     price_source_sha256: str
     fx_version: str
     fx_source_sha256: str
+    fx_effective_date: str
     tier_basis: str
     selected_tier_min_input_tokens: int
     selected_tier_max_input_tokens: int
@@ -127,6 +129,18 @@ class PriceQuote:
             self.web_search_micro_usd_per_call,
         ):
             raise ValueError("price quote selected tier mismatch")
+        self.fx_effective_date_value()
+
+    def fx_effective_date_value(self) -> date:
+        if type(self.fx_effective_date) is not str:
+            raise ValueError("price quote FX effective date invalid")
+        try:
+            parsed = date.fromisoformat(self.fx_effective_date)
+        except ValueError as error:
+            raise ValueError("price quote FX effective date invalid") from error
+        if parsed.isoformat() != self.fx_effective_date:
+            raise ValueError("price quote FX effective date invalid")
+        return parsed
 
 
 class Pricing:
@@ -243,6 +257,7 @@ class Pricing:
             price_source_sha256=records[0].source_sha256,
             fx_version=fx.fx_version,
             fx_source_sha256=fx.source_sha256,
+            fx_effective_date=fx.effective_at.date().isoformat(),
             tier_basis=price.tier_basis,
             selected_tier_min_input_tokens=price.tier_min_input_tokens,
             selected_tier_max_input_tokens=price.tier_max_input_tokens,

@@ -4,7 +4,7 @@ import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date, datetime
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol, cast
 
 from tuntun_core.services.budget.month import singapore_month_key
 
@@ -30,6 +30,20 @@ class Clock(Protocol):
 
 class ProviderUsageLedger(Protocol):
     async def list_provider_buckets(self, query: UsageQuery) -> tuple[ProviderUsageBucket, ...]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class UsageLabelRegistry:
+    providers: tuple[str, ...]
+    models: tuple[str, ...]
+    price_versions: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _AllowedUsageLabels:
+    providers: frozenset[str]
+    models: frozenset[str]
+    price_versions: frozenset[str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,6 +148,7 @@ class UsageService:
         month_key = _require_month_key(bounded_query.month_key)
         try:
             buckets = await self._ledger.list_provider_buckets(bounded_query)
+            allowed_labels = await self._allowed_labels_for_query(bounded_query)
         except Exception:
             return self._degraded(
                 now,
@@ -142,7 +157,7 @@ class UsageService:
             )
         if type(buckets) is not tuple or len(buckets) > bounded_query.limit:
             return self._degraded(now, month_key, ("usage_bucket_invalid",))
-        if any(not self._bucket_is_content_safe(bucket, now) for bucket in buckets):
+        if any(not self._bucket_is_content_safe(bucket, now, allowed_labels) for bucket in buckets):
             return self._degraded(now, month_key, ("usage_bucket_invalid",))
         if _has_duplicate_bucket_labels(buckets):
             return self._degraded(now, month_key, ("usage_bucket_duplicate",))
@@ -193,18 +208,51 @@ class UsageService:
             reason_codes=reason_codes,
         )
 
-    def _bucket_is_content_safe(self, bucket: ProviderUsageBucket, now: datetime) -> bool:
+    async def _allowed_labels_for_query(self, query: UsageQuery) -> _AllowedUsageLabels:
+        trusted_labels = getattr(self._ledger, "trusted_usage_labels", None)
+        if trusted_labels is None:
+            return _AllowedUsageLabels(
+                providers=self._allowed_providers,
+                models=self._allowed_models,
+                price_versions=self._allowed_price_versions,
+            )
+        if not callable(trusted_labels):
+            raise TypeError("usage trusted labels port invalid")
+        registry = await cast(Any, trusted_labels)(query)
+        if type(registry) is not UsageLabelRegistry:
+            raise TypeError("usage trusted labels registry invalid")
+        return _AllowedUsageLabels(
+            providers=_closed_registry(
+                (*self._allowed_providers, *registry.providers),
+                "usage providers",
+            ),
+            models=_closed_registry(
+                (*self._allowed_models, *registry.models),
+                "usage models",
+            ),
+            price_versions=_closed_registry(
+                (*self._allowed_price_versions, *registry.price_versions),
+                "usage price versions",
+            ),
+        )
+
+    def _bucket_is_content_safe(
+        self,
+        bucket: ProviderUsageBucket,
+        now: datetime,
+        allowed_labels: _AllowedUsageLabels,
+    ) -> bool:
         if type(bucket) is not ProviderUsageBucket:
             return False
         if not _bucket_label_types_are_exact_strings(bucket):
             return False
-        if bucket.provider not in self._allowed_providers:
+        if bucket.provider not in allowed_labels.providers:
             return False
-        if bucket.model not in self._allowed_models:
+        if bucket.model not in allowed_labels.models:
             return False
         if bucket.category not in _ALLOWED_CATEGORIES:
             return False
-        if bucket.price_version not in self._allowed_price_versions:
+        if bucket.price_version not in allowed_labels.price_versions:
             return False
         if bucket.outcome not in _ALLOWED_OUTCOMES:
             return False
@@ -317,11 +365,18 @@ def _checked_add(left: int, right: int, *, ceiling: int) -> int:
 
 
 def _has_duplicate_bucket_labels(buckets: tuple[ProviderUsageBucket, ...]) -> bool:
-    seen: set[tuple[str, str, str, str]] = set()
+    seen: set[tuple[str, str, str, str, str, date]] = set()
     for bucket in buckets:
         if not _bucket_label_types_are_exact_strings(bucket):
             return True
-        key = (bucket.provider, bucket.model, bucket.category, bucket.outcome)
+        key = (
+            bucket.provider,
+            bucket.model,
+            bucket.category,
+            bucket.outcome,
+            bucket.price_version,
+            bucket.fx_date,
+        )
         if key in seen:
             return True
         seen.add(key)

@@ -169,6 +169,11 @@ class BudgetEvidenceService:
             ):
                 raise ValueError("pricing HMAC mismatch")
             quote = PriceQuote.from_mapping(payload.quote)
+            now = self._clock.now()
+            if type(now) is not datetime:
+                raise ValueError("budget evidence clock invalid")
+            if quote.fx_effective_date_value() > now.date():
+                raise ValueError("pricing FX effective date is in the future")
             duplicated = (
                 quote.provider,
                 quote.model,

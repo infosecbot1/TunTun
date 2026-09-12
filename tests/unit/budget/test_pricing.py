@@ -3,6 +3,7 @@ from __future__ import annotations
 import shutil
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 from pydantic import ValidationError
@@ -13,7 +14,7 @@ from tuntun_core.services.budget.pricing import Pricing
 pytest_plugins = ("tests.fixtures.provider_egress",)
 
 
-def test_exact_native_and_fx_integer_formulas(catalog, route_clock) -> None:
+def test_exact_native_and_fx_integer_formulas(catalog: PriceCatalog, route_clock: Any) -> None:
     pricing = Pricing(catalog, route_clock)
     assert (
         pricing.quote(
@@ -51,6 +52,20 @@ def test_exact_native_and_fx_integer_formulas(catalog, route_clock) -> None:
     assert search.web_search_micro_usd_per_call == 10_000
 
 
+def test_quote_carries_canonical_fx_effective_date_from_trusted_catalog(
+    catalog: PriceCatalog,
+    route_clock: Any,
+) -> None:
+    quote = Pricing(catalog, route_clock).quote(
+        "openai",
+        "gpt-5.6-sol",
+        LlmUsageUnits(category="llm", input_tokens=1, output_tokens=0),
+    )
+
+    assert catalog.fx is not None
+    assert quote.fx_effective_date == catalog.fx.effective_at.date().isoformat()
+
+
 def test_checked_in_catalog_loads_only_exact_quoted_utc_timestamps(tmp_path: Path) -> None:
     price_path = tmp_path / "openai-prices.yaml"
     fx_path = tmp_path / "fx.yaml"
@@ -72,7 +87,10 @@ def test_checked_in_catalog_loads_only_exact_quoted_utc_timestamps(tmp_path: Pat
 @pytest.mark.parametrize(
     "mutation", ("duplicate_key", "unknown_key", "bool_rate", "oversize", "symlink")
 )
-def test_price_and_fx_control_files_are_frozen_strict_and_bounded(tmp_path, mutation) -> None:
+def test_price_and_fx_control_files_are_frozen_strict_and_bounded(
+    tmp_path: Path,
+    mutation: str,
+) -> None:
     source = Path("config/providers/prices/openai-2026-08-27.yaml")
     price = tmp_path / "price.yaml"
     fx = tmp_path / "fx.yaml"
@@ -101,7 +119,8 @@ def test_price_and_fx_control_files_are_frozen_strict_and_bounded(tmp_path, muta
 
 
 def test_qwen_input_token_tiers_are_exact_snapshot_reselects_and_contract_caps(
-    catalog, route_clock
+    catalog: PriceCatalog,
+    route_clock: Any,
 ) -> None:
     pricing = Pricing(catalog, route_clock)
     low = pricing.quote(
@@ -145,7 +164,8 @@ def test_qwen_input_token_tiers_are_exact_snapshot_reselects_and_contract_caps(
 
 @pytest.mark.parametrize("mutation", ("gap", "overlap", "mixed_source"))
 def test_qwen_tier_schedule_gap_overlap_or_source_substitution_is_rejected(
-    catalog, mutation
+    catalog: PriceCatalog,
+    mutation: str,
 ) -> None:
     qwen = [row for row in catalog.prices if row.provider == "qwen"]
     other = tuple(row for row in catalog.prices if row.provider != "qwen")
@@ -160,7 +180,7 @@ def test_qwen_tier_schedule_gap_overlap_or_source_substitution_is_rejected(
         PriceCatalog(prices=(*other, qwen[0], changed), fx=catalog.fx)
 
 
-def test_missing_stale_price_or_fx_denies(catalog, route_clock) -> None:
+def test_missing_stale_price_or_fx_denies(catalog: PriceCatalog, route_clock: Any) -> None:
     usage = LlmUsageUnits(category="llm", input_tokens=1, output_tokens=1)
     for mutation in (
         catalog.without_price(),
@@ -173,7 +193,10 @@ def test_missing_stale_price_or_fx_denies(catalog, route_clock) -> None:
             Pricing(mutation, route_clock).quote("openai", "gpt-5.6-sol", usage)
 
 
-def test_provider_is_part_of_price_identity_and_digests_are_canonical(catalog, route_clock) -> None:
+def test_provider_is_part_of_price_identity_and_digests_are_canonical(
+    catalog: PriceCatalog,
+    route_clock: Any,
+) -> None:
     collision = catalog.with_cross_provider_collision(
         provider="qwen",
         model="gpt-5.6-sol",
@@ -197,6 +220,10 @@ def test_provider_is_part_of_price_identity_and_digests_are_canonical(catalog, r
 
 @pytest.mark.parametrize("digest", ("D" * 64, "g" * 64, "d" * 63, "d" * 65))
 @pytest.mark.parametrize("target", ("price", "fx"))
-def test_noncanonical_price_or_fx_digest_is_rejected(catalog, digest, target) -> None:
+def test_noncanonical_price_or_fx_digest_is_rejected(
+    catalog: PriceCatalog,
+    digest: str,
+    target: str,
+) -> None:
     with pytest.raises(ValueError, match="source digest"):
         getattr(catalog, f"with_{target}_source_digest")(digest)

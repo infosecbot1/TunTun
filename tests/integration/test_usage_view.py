@@ -138,6 +138,26 @@ class _DuplicateUsageLedger:
         return (_bucket(), _bucket())
 
 
+class _SameMonthRotatedUsageLedger:
+    async def list_provider_buckets(
+        self,
+        query: UsageQuery,
+    ) -> tuple[ProviderUsageBucket, ...]:
+        assert query.month_key == "2026-08"
+        return (
+            _bucket(
+                price_version="pricing-v1",
+                fx_date=date(2026, 8, 1),
+                actual_micros_sgd=2_000_000,
+            ),
+            _bucket(
+                price_version="pricing-v2",
+                fx_date=date(2026, 8, 15),
+                actual_micros_sgd=3_000_000,
+            ),
+        )
+
+
 class _FutureFxUsageLedger:
     async def list_provider_buckets(
         self,
@@ -674,6 +694,23 @@ async def test_usage_rejects_bounds_duplicates_sensitive_labels_and_bad_amounts(
     assert safe_looking.status == "degraded"
     assert safe_looking.reason_codes == ("usage_bucket_invalid",)
     assert "hunter2" not in _render(safe_looking)
+
+
+@pytest.mark.asyncio
+async def test_usage_keeps_distinct_same_month_price_and_fx_rotations() -> None:
+    view = await UsageService(
+        ledger=_SameMonthRotatedUsageLedger(),
+        clock=_Clock(),
+        allowed_price_versions=("pricing-v1", "pricing-v2"),
+    ).view(UsageQuery(month_key="2026-08", limit=10))
+
+    assert view.status == "available"
+    assert view.reason_codes == ()
+    assert tuple((bucket.price_version, bucket.fx_date) for bucket in view.buckets) == (
+        ("pricing-v1", date(2026, 8, 1)),
+        ("pricing-v2", date(2026, 8, 15)),
+    )
+    assert view.totals.actual_micros_sgd == 5_000_000
 
 
 @pytest.mark.asyncio

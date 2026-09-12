@@ -114,6 +114,10 @@ from tuntun_core.bootstrap.lifecycle import (
     StartupTurnRecovery,
     start_identity_runtime,
 )
+from tuntun_core.bootstrap.operational_views import (
+    OperationalViews,
+    build_production_operational_views,
+)
 from tuntun_core.bootstrap.timers import (
     FixedPromptPlayerPort,
     TimerRuntime,
@@ -1310,7 +1314,7 @@ class PrivacyPostResponseProductionRuntime:
     finish_registry: object
     job_repository: object
     component_reconciler: object
-    worker: object
+    worker: PrivacyPostResponseWorker
     supervisor: object
     lifecycle: PrivacyPostResponseLifecycle
 
@@ -1902,6 +1906,7 @@ class ProductionContainer:
         "action_memory",
         "timer_runtime",
         "timer_lifecycle",
+        "operational_views",
         "resilience",
         "readiness_dependencies",
         "simulated_guest_app",
@@ -1935,6 +1940,7 @@ class ProductionContainer:
         action_memory: ActionMemoryRuntime | None = None,
         timer_runtime: TimerRuntime | None = None,
         timer_lifecycle: TimerRuntimeSupervisor | None = None,
+        operational_views: OperationalViews | None = None,
         resilience: ProductionResilienceRuntime | None = None,
     ) -> None:
         if budget_lifecycle.reconciler is not budget_reconciler:
@@ -1966,6 +1972,7 @@ class ProductionContainer:
         self.action_memory = action_memory
         self.timer_runtime = timer_runtime
         self.timer_lifecycle = timer_lifecycle
+        self.operational_views = operational_views
         self._provider_secret_provider: SecretProvider | None = None
         self._runtime_provider_identities: RuntimeProviderIdentityReader | None = None
         core_resilience = getattr(core, "resilience", None)
@@ -2018,6 +2025,11 @@ class ProductionContainer:
             readiness_dependencies = (*readiness_dependencies, timer_lifecycle)
         self.readiness_dependencies = readiness_dependencies
         self.simulated_guest_app: InstalledSimulatedGuestApp | None = None
+
+    def require_operational_views(self) -> OperationalViews:
+        if self.operational_views is None:
+            raise RuntimeError("production_operational_views_not_configured")
+        return self.operational_views
 
     @classmethod
     def build(
@@ -2374,6 +2386,30 @@ class ProductionContainer:
             )
             container._provider_secret_provider = controlled_search_provider_secret_provider
             container._runtime_provider_identities = runtime_provider_identities
+            container.operational_views = build_production_operational_views(
+                sqlcipher_uow_factory=sqlcipher_uow_factory,
+                clock=clock,
+                budget_evidence=budget_evidence,
+                price_catalog=price_catalog,
+                soft_cap_micros_sgd=provider_defaults.budget.soft_limit_micros_sgd,
+                hard_cap_micros_sgd=provider_defaults.budget.hard_limit_micros_sgd,
+                audit_chain_keys={
+                    task1_keys.audit_chain.key_id: task1_keys.audit_chain.root_key,
+                },
+                identity_lifecycle=identity_lifecycle,
+                budget_lifecycle=lifecycle,
+                timer_lifecycle=timer_lifecycle,
+                action_provider_registry=action_memory.action_provider_registry,
+                state_root=configured_state_root,
+                reachy_readiness_dependencies=tuple(
+                    dependency
+                    for dependency in (reachy_transport_supervisor, current_reachy_session)
+                    if dependency is not None
+                ),
+                privacy_worker=None
+                if privacy_post_response is None
+                else privacy_post_response.worker,
+            )
             return container
         except BaseException:
             lease.release_after_shutdown()
@@ -2477,6 +2513,7 @@ class ProductionContainer:
             raise TypeError("controlled search citation head transport required")
         resolver = SystemPublicResolver() if source_resolver is None else source_resolver
         source_gate = SourceGate(cast(PublicResolverPort, resolver))
+
         def build_first_pass_wire_body(intent: SearchRequestIntent) -> bytes:
             return build_openai_search_wire_body_for_intent(
                 OpenAISearchWireIntent(
