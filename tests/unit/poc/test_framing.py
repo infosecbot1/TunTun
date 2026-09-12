@@ -116,6 +116,42 @@ def opened_guard(
     return guard
 
 
+def wake_guard() -> framing.WakePlaybackDuplexGuard:
+    return framing.WakePlaybackDuplexGuard(turn_id=TURN_ID)
+
+
+def wake_accept(
+    guard: framing.WakePlaybackDuplexGuard,
+    direction: StreamDirection,
+    frame: ControlFrame | PcmFrame,
+    now: float,
+) -> GuardedFrame:
+    return guard.accept(direction, frame, now=now)
+
+
+def opened_wake_guard() -> framing.WakePlaybackDuplexGuard:
+    guard = wake_guard()
+    assert (
+        wake_accept(
+            guard,
+            StreamDirection.CORE_TO_EDGE,
+            control_frame(0, PttControl.session_open(TURN_ID, PttInputMode.REACHY_LOCAL)),
+            0.0,
+        ).disposition
+        is GuardDisposition.ACCEPTED
+    )
+    assert (
+        wake_accept(
+            guard,
+            StreamDirection.EDGE_TO_CORE,
+            control_frame(0, PttControl.session_ready(TURN_ID, PttInputMode.REACHY_LOCAL)),
+            0.01,
+        ).disposition
+        is GuardDisposition.ACCEPTED
+    )
+    return guard
+
+
 def test_control_frame_round_trip_has_exact_prefix() -> None:
     control = PttControl.capture_start(TURN_ID, TRANSPORT_AUDIO_FORMAT)
 
@@ -2054,6 +2090,503 @@ def test_direction_byte_limit_is_enforced_independently_of_sample_limit(
         )
 
     assert caught.value.code is FrameErrorCode.PCM_LIMIT
+
+
+def test_wake_playback_guard_accepts_exact_playback_only_turn() -> None:
+    guard = opened_wake_guard()
+
+    wake_accept(
+        guard,
+        StreamDirection.CORE_TO_EDGE,
+        control_frame(1, PttControl.playback_start(TURN_ID, TRANSPORT_AUDIO_FORMAT)),
+        0.02,
+    )
+    wake_accept(guard, StreamDirection.CORE_TO_EDGE, pcm_frame(2), 0.03)
+    wake_accept(
+        guard,
+        StreamDirection.CORE_TO_EDGE,
+        control_frame(3, PttControl.playback_end(TURN_ID)),
+        0.04,
+    )
+    wake_accept(
+        guard,
+        StreamDirection.EDGE_TO_CORE,
+        control_frame(1, PttControl.safety_receipt(TURN_ID, complete_receipt())),
+        0.05,
+    )
+    wake_accept(
+        guard,
+        StreamDirection.CORE_TO_EDGE,
+        control_frame(4, PttControl.safety_ack(TURN_ID, accepted=True)),
+        0.06,
+    )
+
+    assert guard.finish() is PttSessionOutcome.COMPLETED
+
+
+@pytest.mark.parametrize(
+    ("direction", "control"),
+    (
+        (StreamDirection.CORE_TO_EDGE, PttControl.ptt_start(TURN_ID)),
+        (StreamDirection.CORE_TO_EDGE, PttControl.ptt_submit(TURN_ID)),
+        (StreamDirection.EDGE_TO_CORE, PttControl.capture_start(TURN_ID, TRANSPORT_AUDIO_FORMAT)),
+        (StreamDirection.EDGE_TO_CORE, PttControl.capture_end(TURN_ID)),
+    ),
+)
+def test_wake_playback_guard_rejects_every_capture_or_ptt_control(
+    direction: StreamDirection,
+    control: PttControl,
+) -> None:
+    guard = opened_wake_guard()
+
+    with pytest.raises(FrameProtocolError) as caught:
+        wake_accept(
+            guard,
+            direction,
+            control_frame(1, control),
+            0.02,
+        )
+
+    assert caught.value.code is FrameErrorCode.INVALID_ORDER
+    assert guard.state == "aborted"
+
+
+def test_wake_playback_guard_rejects_malicious_edge_pcm() -> None:
+    guard = opened_wake_guard()
+
+    with pytest.raises(FrameProtocolError) as caught:
+        wake_accept(guard, StreamDirection.EDGE_TO_CORE, pcm_frame(1), 0.02)
+
+    assert caught.value.code is FrameErrorCode.INVALID_DIRECTION
+    assert guard.state == "aborted"
+
+
+@pytest.mark.parametrize(
+    ("direction", "control", "outcome"),
+    (
+        (
+            StreamDirection.EDGE_TO_CORE,
+            PttControl.stop(TURN_ID),
+            PttSessionOutcome.CANCELLED,
+        ),
+        (
+            StreamDirection.EDGE_TO_CORE,
+            PttControl.cancel(TURN_ID),
+            PttSessionOutcome.CANCELLED,
+        ),
+        (
+            StreamDirection.CORE_TO_EDGE,
+            PttControl.abort(TURN_ID, PttErrorReason.PROVIDER_FAILED),
+            PttSessionOutcome.PROVIDER_FAILED,
+        ),
+        (
+            StreamDirection.CORE_TO_EDGE,
+            PttControl.error(TURN_ID, PttErrorReason.PLAYBACK_FAILED),
+            PttSessionOutcome.PLAYBACK_FAILED,
+        ),
+    ),
+)
+def test_wake_playback_cleanup_allows_only_bounded_late_playback_progress(
+    direction: StreamDirection,
+    control: PttControl,
+    outcome: PttSessionOutcome,
+) -> None:
+    guard = opened_wake_guard()
+    wake_accept(
+        guard,
+        StreamDirection.CORE_TO_EDGE,
+        control_frame(1, PttControl.playback_start(TURN_ID, TRANSPORT_AUDIO_FORMAT)),
+        0.02,
+    )
+    cleanup_sequence = 2 if direction is StreamDirection.CORE_TO_EDGE else 1
+    wake_accept(guard, direction, control_frame(cleanup_sequence, control), 0.03)
+
+    if direction is StreamDirection.CORE_TO_EDGE:
+        late_pcm_sequence = 3
+        late_end_sequence = 4
+        receipt_sequence = 1
+        ack_sequence = 5
+    else:
+        late_pcm_sequence = 2
+        late_end_sequence = 3
+        receipt_sequence = 2
+        ack_sequence = 4
+
+    assert guard.state == "cleanup_required"
+    assert (
+        wake_accept(
+            guard,
+            StreamDirection.CORE_TO_EDGE,
+            pcm_frame(late_pcm_sequence),
+            0.04,
+        ).disposition
+        is GuardDisposition.LATE_DISCARDED
+    )
+    assert (
+        wake_accept(
+            guard,
+            StreamDirection.CORE_TO_EDGE,
+            control_frame(late_end_sequence, PttControl.playback_end(TURN_ID)),
+            0.05,
+        ).disposition
+        is GuardDisposition.LATE_DISCARDED
+    )
+    wake_accept(
+        guard,
+        StreamDirection.EDGE_TO_CORE,
+        control_frame(receipt_sequence, PttControl.safety_receipt(TURN_ID, complete_receipt())),
+        0.06,
+    )
+    wake_accept(
+        guard,
+        StreamDirection.CORE_TO_EDGE,
+        control_frame(ack_sequence, PttControl.safety_ack(TURN_ID, accepted=True)),
+        0.07,
+    )
+
+    assert guard.finish() is outcome
+
+
+def test_wake_playback_cleanup_rejects_capture_progress_after_latching() -> None:
+    guard = opened_wake_guard()
+    wake_accept(
+        guard,
+        StreamDirection.CORE_TO_EDGE,
+        control_frame(1, PttControl.playback_start(TURN_ID, TRANSPORT_AUDIO_FORMAT)),
+        0.02,
+    )
+    wake_accept(
+        guard,
+        StreamDirection.EDGE_TO_CORE,
+        control_frame(1, PttControl.stop(TURN_ID)),
+        0.03,
+    )
+
+    with pytest.raises(FrameProtocolError) as caught:
+        wake_accept(
+            guard,
+            StreamDirection.EDGE_TO_CORE,
+            control_frame(2, PttControl.capture_start(TURN_ID, TRANSPORT_AUDIO_FORMAT)),
+            0.04,
+        )
+
+    assert caught.value.code is FrameErrorCode.INVALID_ORDER
+    assert guard.state == "aborted"
+
+
+@pytest.mark.parametrize(
+    "late_frame",
+    (
+        control_frame(2, PttControl.playback_start(TURN_ID, TRANSPORT_AUDIO_FORMAT)),
+        pcm_frame(2),
+    ),
+)
+def test_wake_playback_cleanup_latched_from_ready_rejects_late_playback_start_or_pcm(
+    late_frame: ControlFrame | PcmFrame,
+) -> None:
+    guard = opened_wake_guard()
+    wake_accept(
+        guard,
+        StreamDirection.CORE_TO_EDGE,
+        control_frame(1, PttControl.abort(TURN_ID, PttErrorReason.PROVIDER_FAILED)),
+        0.02,
+    )
+
+    with pytest.raises(FrameProtocolError) as caught:
+        wake_accept(guard, StreamDirection.CORE_TO_EDGE, late_frame, 0.03)
+
+    assert caught.value.code is FrameErrorCode.INVALID_ORDER
+    assert guard.state == "aborted"
+
+
+def test_wake_playback_cleanup_latched_from_ready_finishes_with_receipt_and_ack() -> None:
+    guard = opened_wake_guard()
+    wake_accept(
+        guard,
+        StreamDirection.CORE_TO_EDGE,
+        control_frame(1, PttControl.abort(TURN_ID, PttErrorReason.PROVIDER_FAILED)),
+        0.02,
+    )
+    wake_accept(
+        guard,
+        StreamDirection.EDGE_TO_CORE,
+        control_frame(1, PttControl.safety_receipt(TURN_ID, complete_receipt())),
+        0.03,
+    )
+    wake_accept(
+        guard,
+        StreamDirection.CORE_TO_EDGE,
+        control_frame(2, PttControl.safety_ack(TURN_ID, accepted=True)),
+        0.04,
+    )
+
+    assert guard.finish() is PttSessionOutcome.PROVIDER_FAILED
+
+
+def test_wake_playback_rejects_incomplete_receipt_positive_ack() -> None:
+    guard = opened_wake_guard()
+    wake_accept(
+        guard,
+        StreamDirection.CORE_TO_EDGE,
+        control_frame(1, PttControl.playback_start(TURN_ID, TRANSPORT_AUDIO_FORMAT)),
+        0.02,
+    )
+    wake_accept(guard, StreamDirection.CORE_TO_EDGE, pcm_frame(2), 0.03)
+    wake_accept(
+        guard,
+        StreamDirection.CORE_TO_EDGE,
+        control_frame(3, PttControl.playback_end(TURN_ID)),
+        0.04,
+    )
+    wake_accept(
+        guard,
+        StreamDirection.EDGE_TO_CORE,
+        control_frame(
+            1,
+            PttControl.safety_receipt(TURN_ID, complete_receipt(complete=False)),
+        ),
+        0.05,
+    )
+
+    with pytest.raises(FrameProtocolError) as caught:
+        wake_accept(
+            guard,
+            StreamDirection.CORE_TO_EDGE,
+            control_frame(4, PttControl.safety_ack(TURN_ID, accepted=True)),
+            0.06,
+        )
+
+    assert caught.value.code is FrameErrorCode.INVALID_ORDER
+
+
+def test_wake_playback_incomplete_receipt_negative_ack_finishes_cleanup_incomplete() -> None:
+    guard = opened_wake_guard()
+    wake_accept(
+        guard,
+        StreamDirection.CORE_TO_EDGE,
+        control_frame(1, PttControl.playback_start(TURN_ID, TRANSPORT_AUDIO_FORMAT)),
+        0.02,
+    )
+    wake_accept(guard, StreamDirection.CORE_TO_EDGE, pcm_frame(2), 0.03)
+    wake_accept(
+        guard,
+        StreamDirection.CORE_TO_EDGE,
+        control_frame(3, PttControl.playback_end(TURN_ID)),
+        0.04,
+    )
+    wake_accept(
+        guard,
+        StreamDirection.EDGE_TO_CORE,
+        control_frame(
+            1,
+            PttControl.safety_receipt(TURN_ID, complete_receipt(complete=False)),
+        ),
+        0.05,
+    )
+    wake_accept(
+        guard,
+        StreamDirection.CORE_TO_EDGE,
+        control_frame(4, PttControl.safety_ack(TURN_ID, accepted=False)),
+        0.06,
+    )
+
+    assert guard.finish() is PttSessionOutcome.CLEANUP_INCOMPLETE
+
+
+@pytest.mark.parametrize("fault", ("turn", "sequence", "clock", "format", "early_receipt"))
+def test_wake_playback_rejects_wrong_identity_order_clock_and_format(fault: str) -> None:
+    guard = opened_wake_guard()
+    direction = StreamDirection.CORE_TO_EDGE
+    frame: ControlFrame
+    now = 0.02
+    alternate = AudioFormat(
+        sample_format="float32_le",
+        sample_rate_hz=48_000,
+        channels=2,
+        interleaved=True,
+        channel_layout="stereo",
+    )
+    if fault == "turn":
+        other_turn = UUID("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+        frame = ControlFrame(
+            turn_id=other_turn,
+            sequence=1,
+            control=PttControl.playback_start(other_turn, TRANSPORT_AUDIO_FORMAT),
+        )
+    elif fault == "sequence":
+        frame = control_frame(2, PttControl.playback_start(TURN_ID, TRANSPORT_AUDIO_FORMAT))
+    elif fault == "clock":
+        frame = control_frame(1, PttControl.playback_start(TURN_ID, TRANSPORT_AUDIO_FORMAT))
+        now = 0.0
+    elif fault == "format":
+        frame = control_frame(1, PttControl.playback_start(TURN_ID, alternate))
+    else:
+        direction = StreamDirection.EDGE_TO_CORE
+        frame = control_frame(1, PttControl.safety_receipt(TURN_ID, complete_receipt()))
+
+    with pytest.raises(FrameProtocolError) as caught:
+        wake_accept(guard, direction, frame, now)
+
+    assert (
+        caught.value.code
+        is {
+            "turn": FrameErrorCode.TURN_MISMATCH,
+            "sequence": FrameErrorCode.INVALID_SEQUENCE,
+            "clock": FrameErrorCode.INVALID_CLOCK,
+            "format": FrameErrorCode.INVALID_CONTROL,
+            "early_receipt": FrameErrorCode.INVALID_ORDER,
+        }[fault]
+    )
+    assert guard.state == "aborted"
+
+
+def test_wake_playback_rejects_pcm_before_start_and_after_end() -> None:
+    early = opened_wake_guard()
+    with pytest.raises(FrameProtocolError) as before_start:
+        wake_accept(early, StreamDirection.CORE_TO_EDGE, pcm_frame(1), 0.02)
+    assert before_start.value.code is FrameErrorCode.INVALID_ORDER
+
+    guard = opened_wake_guard()
+    wake_accept(
+        guard,
+        StreamDirection.CORE_TO_EDGE,
+        control_frame(1, PttControl.playback_start(TURN_ID, TRANSPORT_AUDIO_FORMAT)),
+        0.02,
+    )
+    wake_accept(guard, StreamDirection.CORE_TO_EDGE, pcm_frame(2), 0.03)
+    wake_accept(
+        guard,
+        StreamDirection.CORE_TO_EDGE,
+        control_frame(3, PttControl.playback_end(TURN_ID)),
+        0.04,
+    )
+    with pytest.raises(FrameProtocolError) as after_end:
+        wake_accept(guard, StreamDirection.CORE_TO_EDGE, pcm_frame(4), 0.05)
+    assert after_end.value.code is FrameErrorCode.INVALID_ORDER
+
+
+def test_wake_playback_enforces_frame_rate_and_wall_limits() -> None:
+    frame_limit = opened_wake_guard()
+    wake_accept(
+        frame_limit,
+        StreamDirection.CORE_TO_EDGE,
+        control_frame(1, PttControl.playback_start(TURN_ID, TRANSPORT_AUDIO_FORMAT)),
+        0.02,
+    )
+    with pytest.raises(FrameProtocolError) as oversized:
+        wake_accept(frame_limit, StreamDirection.CORE_TO_EDGE, pcm_frame(2, size=6_402), 0.03)
+    assert oversized.value.code is FrameErrorCode.PCM_LIMIT
+
+    rate_limit = opened_wake_guard()
+    wake_accept(
+        rate_limit,
+        StreamDirection.CORE_TO_EDGE,
+        control_frame(1, PttControl.playback_start(TURN_ID, TRANSPORT_AUDIO_FORMAT)),
+        0.02,
+    )
+    for index in range(50):
+        wake_accept(
+            rate_limit,
+            StreamDirection.CORE_TO_EDGE,
+            pcm_frame(index + 2),
+            0.03 + index * 0.02,
+        )
+    with pytest.raises(FrameProtocolError) as too_many:
+        wake_accept(rate_limit, StreamDirection.CORE_TO_EDGE, pcm_frame(52), 1.029)
+    assert too_many.value.code is FrameErrorCode.RATE_LIMIT
+
+    wall_limit = opened_wake_guard()
+    wake_accept(
+        wall_limit,
+        StreamDirection.CORE_TO_EDGE,
+        control_frame(1, PttControl.playback_start(TURN_ID, TRANSPORT_AUDIO_FORMAT)),
+        0.02,
+    )
+    wake_accept(wall_limit, StreamDirection.CORE_TO_EDGE, pcm_frame(2), 0.03)
+    with pytest.raises(FrameProtocolError) as overdue:
+        wake_accept(
+            wall_limit,
+            StreamDirection.CORE_TO_EDGE,
+            control_frame(3, PttControl.playback_end(TURN_ID)),
+            90.020_001,
+        )
+    assert overdue.value.code is FrameErrorCode.DURATION_LIMIT
+
+
+def test_wake_playback_enforces_sample_and_byte_limits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sample_limit = opened_wake_guard()
+    wake_accept(
+        sample_limit,
+        StreamDirection.CORE_TO_EDGE,
+        control_frame(1, PttControl.playback_start(TURN_ID, TRANSPORT_AUDIO_FORMAT)),
+        0.02,
+    )
+    for index in range(450):
+        wake_accept(
+            sample_limit,
+            StreamDirection.CORE_TO_EDGE,
+            pcm_frame(index + 2, size=6_400),
+            0.03 + index * 0.021,
+        )
+    with pytest.raises(FrameProtocolError) as too_many_samples:
+        wake_accept(sample_limit, StreamDirection.CORE_TO_EDGE, pcm_frame(452), 9.48)
+    assert too_many_samples.value.code is FrameErrorCode.DURATION_LIMIT
+
+    monkeypatch.setattr(framing, "MAX_MEDIA_SAMPLES", 10_000_000)
+    monkeypatch.setattr(framing, "MAX_PCM_FRAMES_PER_SECOND", 10_000)
+    byte_limit = opened_wake_guard()
+    wake_accept(
+        byte_limit,
+        StreamDirection.CORE_TO_EDGE,
+        control_frame(1, PttControl.playback_start(TURN_ID, TRANSPORT_AUDIO_FORMAT)),
+        0.02,
+    )
+    sequence = 2
+    total = 0
+    now = 0.02
+    while total < 8_388_608:
+        size = min(6_400, 8_388_608 - total)
+        now += 0.001
+        wake_accept(
+            byte_limit,
+            StreamDirection.CORE_TO_EDGE,
+            pcm_frame(sequence, size=size),
+            now,
+        )
+        total += size
+        sequence += 1
+    with pytest.raises(FrameProtocolError) as too_many_bytes:
+        wake_accept(byte_limit, StreamDirection.CORE_TO_EDGE, pcm_frame(sequence), now + 0.001)
+    assert too_many_bytes.value.code is FrameErrorCode.PCM_LIMIT
+
+
+def test_wake_playback_finish_and_abort_close_the_guard() -> None:
+    premature = opened_wake_guard()
+    with pytest.raises(FrameProtocolError) as early:
+        premature.finish()
+    assert early.value.code is FrameErrorCode.INVALID_ORDER
+    with pytest.raises(FrameProtocolError) as closed_after_finish_failure:
+        wake_accept(
+            premature,
+            StreamDirection.CORE_TO_EDGE,
+            control_frame(1, PttControl.playback_start(TURN_ID, TRANSPORT_AUDIO_FORMAT)),
+            0.02,
+        )
+    assert closed_after_finish_failure.value.code is FrameErrorCode.CLOSED
+
+    aborted = opened_wake_guard()
+    aborted.abort()
+    aborted.abort()
+    with pytest.raises(FrameProtocolError) as closed_after_abort:
+        wake_accept(
+            aborted,
+            StreamDirection.CORE_TO_EDGE,
+            control_frame(1, PttControl.playback_start(TURN_ID, TRANSPORT_AUDIO_FORMAT)),
+            0.02,
+        )
+    assert closed_after_abort.value.code is FrameErrorCode.CLOSED
 
 
 @given(

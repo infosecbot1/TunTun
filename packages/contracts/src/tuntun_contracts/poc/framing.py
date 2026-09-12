@@ -1065,3 +1065,172 @@ class PttDuplexGuard:
     def abort(self) -> None:
         self._state = _DuplexState.ABORTED
         self._closed = True
+
+
+_WAKE_CORE_CONTROL_KINDS = frozenset(
+    {
+        ControlKind.SESSION_OPEN,
+        ControlKind.PLAYBACK_START,
+        ControlKind.PLAYBACK_END,
+        ControlKind.ABORT,
+        ControlKind.SAFETY_ACK,
+        ControlKind.ERROR,
+    }
+)
+_WAKE_EDGE_CONTROL_KINDS = frozenset(
+    {
+        ControlKind.SESSION_READY,
+        ControlKind.STOP,
+        ControlKind.CANCEL,
+        ControlKind.SAFETY_RECEIPT,
+        ControlKind.ERROR,
+    }
+)
+_WAKE_FORBIDDEN_CONTROL_KINDS = frozenset(
+    {
+        ControlKind.PTT_START,
+        ControlKind.PTT_SUBMIT,
+        ControlKind.CAPTURE_START,
+        ControlKind.CAPTURE_END,
+    }
+)
+
+
+class WakePlaybackDuplexGuard(PttDuplexGuard):
+    """Fail-closed supervisor for one bounded wake-triggered playback turn."""
+
+    def __init__(self, *, turn_id: UUID) -> None:
+        super().__init__(turn_id=turn_id, input_mode=PttInputMode.REACHY_LOCAL)
+
+    def _validate_frame(
+        self,
+        direction: StreamDirection,
+        frame: WireFrame,
+    ) -> None:
+        if type(direction) is not StreamDirection:
+            self._fail(FrameErrorCode.INVALID_DIRECTION)
+        if type(frame) not in (ControlFrame, PcmFrame):
+            self._fail(FrameErrorCode.INVALID_PREFIX)
+        if frame.turn_id != self._turn_id:
+            self._fail(FrameErrorCode.TURN_MISMATCH)
+        expected = self._next_sequence[direction]
+        if frame.sequence != expected or expected > UINT32_MAX:
+            self._fail(FrameErrorCode.INVALID_SEQUENCE)
+        if isinstance(frame, PcmFrame):
+            if direction is not StreamDirection.CORE_TO_EDGE:
+                self._fail(FrameErrorCode.INVALID_DIRECTION)
+            return
+
+        owner_allowed = (
+            _CORE_CONTROL_KINDS
+            if direction is StreamDirection.CORE_TO_EDGE
+            else _EDGE_CONTROL_KINDS
+        )
+        if frame.control.kind not in owner_allowed:
+            self._fail(FrameErrorCode.INVALID_DIRECTION)
+        allowed = (
+            _WAKE_CORE_CONTROL_KINDS
+            if direction is StreamDirection.CORE_TO_EDGE
+            else _WAKE_EDGE_CONTROL_KINDS
+        )
+        if frame.control.kind in _WAKE_FORBIDDEN_CONTROL_KINDS or frame.control.kind not in allowed:
+            self._fail(FrameErrorCode.INVALID_ORDER)
+
+    def _accept_late_progress(
+        self,
+        direction: StreamDirection,
+        frame: WireFrame,
+        now: float,
+    ) -> GuardDisposition:
+        if isinstance(frame, PcmFrame):
+            if direction is not StreamDirection.CORE_TO_EDGE:
+                self._fail(FrameErrorCode.INVALID_DIRECTION)
+            if self._late_state is not _DuplexState.PLAYING:
+                self._fail(FrameErrorCode.INVALID_ORDER)
+            self._admit_pcm(StreamDirection.CORE_TO_EDGE, frame, now)
+            return GuardDisposition.LATE_DISCARDED
+
+        if frame.control.kind is not ControlKind.PLAYBACK_END:
+            self._fail(FrameErrorCode.INVALID_ORDER)
+        if direction is not StreamDirection.CORE_TO_EDGE:
+            self._fail(FrameErrorCode.INVALID_DIRECTION)
+        if self._late_state is not _DuplexState.PLAYING:
+            self._fail(FrameErrorCode.INVALID_ORDER)
+        self._end_media(StreamDirection.CORE_TO_EDGE, now)
+        self._late_state = _DuplexState.PLAYBACK_CLOSED
+        return GuardDisposition.LATE_DISCARDED
+
+    def _accept_normal_control(
+        self,
+        direction: StreamDirection,
+        control: PttControl,
+        now: float,
+    ) -> GuardDisposition:
+        kind = control.kind
+        if kind in _CLEANUP_KINDS:
+            self._latch_cleanup(control)
+            return GuardDisposition.ACCEPTED
+
+        if self._state is _DuplexState.WAIT_SESSION_OPEN:
+            if (
+                kind is not ControlKind.SESSION_OPEN
+                or direction is not StreamDirection.CORE_TO_EDGE
+            ):
+                self._fail(FrameErrorCode.INVALID_ORDER)
+            if not isinstance(control.payload, SessionPayload):
+                self._fail(FrameErrorCode.INVALID_CONTROL)
+            if control.payload.input_mode is not PttInputMode.REACHY_LOCAL:
+                self._fail(FrameErrorCode.INVALID_ORDER)
+            self._state = _DuplexState.WAIT_SESSION_READY
+            return GuardDisposition.ACCEPTED
+
+        if self._state is _DuplexState.WAIT_SESSION_READY:
+            if (
+                kind is not ControlKind.SESSION_READY
+                or direction is not StreamDirection.EDGE_TO_CORE
+            ):
+                self._fail(FrameErrorCode.INVALID_ORDER)
+            if not isinstance(control.payload, SessionPayload):
+                self._fail(FrameErrorCode.INVALID_CONTROL)
+            if control.payload.input_mode is not PttInputMode.REACHY_LOCAL:
+                self._fail(FrameErrorCode.INVALID_ORDER)
+            self._state = _DuplexState.READY
+            return GuardDisposition.ACCEPTED
+
+        if self._state is _DuplexState.READY:
+            if (
+                kind is not ControlKind.PLAYBACK_START
+                or direction is not StreamDirection.CORE_TO_EDGE
+            ):
+                self._fail(FrameErrorCode.INVALID_ORDER)
+            try:
+                self._require_transport_start(control)
+            except FrameProtocolError as error:
+                self._fail(error.code)
+            self._start_media(StreamDirection.CORE_TO_EDGE, now)
+            self._state = _DuplexState.PLAYING
+            return GuardDisposition.ACCEPTED
+
+        if self._state is _DuplexState.PLAYING:
+            if (
+                kind is not ControlKind.PLAYBACK_END
+                or direction is not StreamDirection.CORE_TO_EDGE
+            ):
+                self._fail(FrameErrorCode.INVALID_ORDER)
+            self._end_media(StreamDirection.CORE_TO_EDGE, now)
+            self._state = _DuplexState.PLAYBACK_CLOSED
+            return GuardDisposition.ACCEPTED
+
+        if self._state is _DuplexState.PLAYBACK_CLOSED:
+            if (
+                kind is not ControlKind.SAFETY_RECEIPT
+                or direction is not StreamDirection.EDGE_TO_CORE
+            ):
+                self._fail(FrameErrorCode.INVALID_ORDER)
+            if not isinstance(control.payload, SafetyPayload):
+                self._fail(FrameErrorCode.INVALID_CONTROL)
+            self._receipt_complete = control.payload.receipt.is_complete()
+            self._state = _DuplexState.RECEIPT_RECEIVED
+            return GuardDisposition.ACCEPTED
+
+        self._fail(FrameErrorCode.INVALID_ORDER)
