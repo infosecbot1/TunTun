@@ -23,6 +23,10 @@ from tuntun_core.adapters.reachy.production_ptt import (
     ReachyTalkError,
     ReachyTalkReadiness,
 )
+from tuntun_core.adapters.reachy.production_wake import (
+    ReachyA05WakeRuntime,
+    ReachyWakeError,
+)
 from tuntun_core.bootstrap.live_cloud_poc import (
     LiveCloudPocDependencies,
     production_live_cloud_dependencies,
@@ -347,6 +351,10 @@ def talk(
         ),
     ] = None,
     mode: Annotated[str, typer.Option("--mode", help="PTT runtime mode.")] = "fake",
+    activation: Annotated[
+        str,
+        typer.Option("--activation", help="Turn activation boundary: ptt or wake."),
+    ] = "ptt",
     transport: Annotated[
         str,
         typer.Option("--transport", help="PTT transport boundary."),
@@ -358,6 +366,8 @@ def talk(
 ) -> None:
     """Run the Phase 1 synthetic WAV or Task 5 fake simulated talk flow."""
 
+    if activation not in {"ptt", "wake"} or (activation == "wake" and transport != "ssh"):
+        _unsupported_talk_mode()
     if wav is not None and (mode, transport) == ("fake", "simulated"):
         data = read_synthetic_wav(wav)
         typer.echo(f"loaded synthetic WAV: {len(data)} bytes")
@@ -415,7 +425,11 @@ def talk(
             live_gate_available = _live_cloud_talk_gate_available_or_false()
             if live_gate_available is not True:
                 _unsupported_talk_mode()
-        runtime = _build_reachy_talk_runtime(live=mode == "live-cloud")
+        runtime = (
+            _build_reachy_wake_runtime(live=mode == "live-cloud")
+            if activation == "wake"
+            else _build_reachy_talk_runtime(live=mode == "live-cloud")
+        )
         try:
             readiness = runtime.readiness()
         except (OSError, PermissionError, RuntimeError, TypeError, ValueError):
@@ -424,6 +438,11 @@ def talk(
         if type(readiness) is not ReachyTalkReadiness:
             typer.echo("reachy-talk-runtime-unavailable", err=True)
             raise typer.Exit(code=70)
+        if activation == "wake" and (
+            readiness.deployment_active is not True
+            or readiness.input_mode is not PttInputMode.REACHY_LOCAL
+        ):
+            _unsupported_talk_mode()
         try:
             validate_talk_mode(
                 mode,
@@ -447,7 +466,15 @@ def talk(
                         turns=turns,
                     )
                 )
-        except (ReachyTalkError, OSError, PermissionError, RuntimeError, TypeError, ValueError):
+        except (
+            ReachyTalkError,
+            ReachyWakeError,
+            OSError,
+            PermissionError,
+            RuntimeError,
+            TypeError,
+            ValueError,
+        ):
             typer.echo("reachy-talk-rejected", err=True)
             raise typer.Exit(code=70) from None
     else:
@@ -476,6 +503,10 @@ def _emit_talk_outcome(outcomes: list[PttSessionOutcome]) -> PttSessionOutcome |
 
 def build_reachy_talk_runtime() -> ReachyA05TalkRuntime:
     return ReachyA05TalkRuntime.from_login_home()
+
+
+def build_reachy_wake_runtime() -> ReachyA05WakeRuntime:
+    return ReachyA05WakeRuntime.from_login_home()
 
 
 def build_live_cloud_dependencies() -> LiveCloudPocDependencies:
@@ -512,6 +543,21 @@ def _build_live_cloud_dependencies() -> LiveCloudPocDependencies:
 def _build_reachy_talk_runtime(*, live: bool = False) -> ReachyA05TalkRuntime:
     try:
         runtime = build_reachy_talk_runtime()
+    except (OSError, PermissionError, RuntimeError, TypeError, ValueError):
+        typer.echo("reachy-talk-runtime-unavailable", err=True)
+        raise typer.Exit(code=70) from None
+    run_method = "run_live_cloud_turn" if live else "run_fake_turn"
+    if not callable(getattr(runtime, "readiness", None)) or not callable(
+        getattr(runtime, run_method, None)
+    ):
+        typer.echo("reachy-talk-runtime-unavailable", err=True)
+        raise typer.Exit(code=70)
+    return runtime
+
+
+def _build_reachy_wake_runtime(*, live: bool = False) -> ReachyA05WakeRuntime:
+    try:
+        runtime = build_reachy_wake_runtime()
     except (OSError, PermissionError, RuntimeError, TypeError, ValueError):
         typer.echo("reachy-talk-runtime-unavailable", err=True)
         raise typer.Exit(code=70) from None

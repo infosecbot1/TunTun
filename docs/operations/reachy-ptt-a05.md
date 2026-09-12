@@ -1,9 +1,9 @@
 # Reachy A0.5 Supervised PTT Runbook
 
-This runbook covers the disposable Reachy A0.5 push-to-talk loop and its offline
-preparation, deployment, removal, and evidence surfaces. It is diagnostic operator
-guidance for gated supervised paths only. It is not evidence that physical Reachy
-operation, the full POC, Phase 1, wake-word operation, formal acceptance, or
+This runbook covers the disposable Reachy A0.5 push-to-talk and wake loops and their
+offline preparation, deployment, removal, and evidence surfaces. It is diagnostic
+operator guidance for gated supervised paths only. It is not evidence that physical
+Reachy operation, the full POC, Phase 1, wake-word operation, formal acceptance, or
 decommissioning is complete.
 
 No command in this runbook proves physical completion by itself. Any output from these
@@ -217,6 +217,29 @@ current local resource/admission boundary. Provider composition, budget reservat
 provider network, and turn audio/SSH effects occur only after mode gates, opt-ins, and
 interactive owner confirmation pass. Live-cloud talk does not establish wake-word behavior
 or full Phase 1 acceptance.
+
+`--activation` defaults to `ptt`, so all existing commands above keep their push-to-talk
+behavior. Wake activation requires the active deployment to use
+`reachy_local`; it is unavailable for simulated transport and for the conditional
+`core_terminal_toggle` deployment path.
+
+Run one supervised fake wake turn only after the active local-input deployment gate is
+true and the operator is physically supervising the device:
+
+```bash
+TUNTUN_ALLOW_REACHY_HARDWARE=1 .venv/bin/tuntunctl talk --activation wake --mode fake --transport ssh
+```
+
+Run one supervised live-cloud wake turn only when the same local-input deployment and
+live-cloud gates are current, both exact opt-ins are set, and the interactive owner
+confirmation is accepted:
+
+```bash
+TUNTUN_ALLOW_REACHY_HARDWARE=1 TUNTUN_ALLOW_LIVE_CLOUD=1 .venv/bin/tuntunctl talk --activation wake --mode live-cloud --transport ssh
+```
+
+These wake commands exercise the gated production path, but their terminal output is not
+physical wake-word evidence or formal Phase 1 acceptance evidence.
 
 ## Terminal Toggle And Runtime Boundary
 

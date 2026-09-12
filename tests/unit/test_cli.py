@@ -362,6 +362,199 @@ def test_talk_fake_ssh_runs_real_active_reachy_runtime(
     assert calls == ["readiness", "run", "run"]
 
 
+def test_talk_fake_wake_ssh_uses_wake_runtime_without_ptt_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+
+    class Runtime:
+        def readiness(self) -> ReachyTalkReadiness:
+            calls.append("readiness")
+            return ReachyTalkReadiness(True, PttInputMode.REACHY_LOCAL)
+
+        async def run_fake_turn(self) -> PttSessionOutcome:
+            calls.append("wake.run")
+            return PttSessionOutcome.COMPLETED
+
+    def build_wake() -> Runtime:
+        calls.append("wake.build")
+        return Runtime()
+
+    def forbidden_ptt() -> object:
+        raise AssertionError("wake activation must not build the PTT runtime")
+
+    monkeypatch.setenv("TUNTUN_ALLOW_REACHY_HARDWARE", "1")
+    monkeypatch.setattr(talk_commands, "build_reachy_wake_runtime", build_wake, raising=False)
+    monkeypatch.setattr(talk_commands, "build_reachy_talk_runtime", forbidden_ptt)
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "talk",
+            "--activation",
+            "wake",
+            "--mode",
+            "fake",
+            "--transport",
+            "ssh",
+            "--turns",
+            "2",
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert result.stdout == "turns=2\noutcome=completed\n"
+    assert result.stderr == ""
+    assert calls == ["wake.build", "readiness", "wake.run", "wake.run"]
+
+
+def test_talk_wake_rejects_simulated_transport_before_runtime_build(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    built = False
+
+    def build_wake() -> object:
+        nonlocal built
+        built = True
+        raise AssertionError
+
+    monkeypatch.setattr(talk_commands, "build_reachy_wake_runtime", build_wake, raising=False)
+
+    result = CliRunner().invoke(
+        app,
+        ["talk", "--activation", "wake", "--mode", "fake", "--transport", "simulated"],
+    )
+
+    assert result.exit_code == 65
+    assert result.stdout == ""
+    assert result.stderr == "unsupported-talk-mode\n"
+    assert built is False
+
+
+def test_talk_wake_requires_hardware_opt_in_before_runtime_build(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    built = False
+
+    def build_wake() -> object:
+        nonlocal built
+        built = True
+        raise AssertionError
+
+    monkeypatch.setattr(talk_commands, "build_reachy_wake_runtime", build_wake)
+
+    result = CliRunner().invoke(
+        app,
+        ["talk", "--activation", "wake", "--mode", "fake", "--transport", "ssh"],
+    )
+
+    assert result.exit_code == 70
+    assert result.stdout == ""
+    assert result.stderr == "reachy-a05-physical-supervision-required\n"
+    assert built is False
+
+
+def test_talk_rejects_unknown_activation_before_any_runtime_build(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    built = False
+
+    def build_runtime() -> object:
+        nonlocal built
+        built = True
+        raise AssertionError
+
+    monkeypatch.setattr(talk_commands, "build_reachy_talk_runtime", build_runtime)
+    monkeypatch.setattr(talk_commands, "build_reachy_wake_runtime", build_runtime)
+
+    result = CliRunner().invoke(
+        app,
+        ["talk", "--activation", "ambient", "--mode", "fake", "--transport", "ssh"],
+    )
+
+    assert result.exit_code == 65
+    assert result.stdout == ""
+    assert result.stderr == "unsupported-talk-mode\n"
+    assert built is False
+
+
+def test_talk_wake_rejects_nonlocal_deployment_before_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ran = False
+
+    class Runtime:
+        def readiness(self) -> ReachyTalkReadiness:
+            return ReachyTalkReadiness(True, PttInputMode.CORE_TERMINAL_TOGGLE)
+
+        async def run_fake_turn(self) -> PttSessionOutcome:
+            nonlocal ran
+            ran = True
+            return PttSessionOutcome.COMPLETED
+
+    monkeypatch.setenv("TUNTUN_ALLOW_REACHY_HARDWARE", "1")
+    monkeypatch.setattr(talk_commands, "build_reachy_wake_runtime", Runtime, raising=False)
+
+    result = CliRunner().invoke(
+        app,
+        ["talk", "--activation", "wake", "--mode", "fake", "--transport", "ssh"],
+    )
+
+    assert result.exit_code == 65
+    assert result.stdout == ""
+    assert result.stderr == "unsupported-talk-mode\n"
+    assert ran is False
+
+
+def test_talk_live_wake_ssh_uses_existing_managed_cloud_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[object] = []
+    dependencies = object()
+
+    class Runtime:
+        def readiness(self) -> ReachyTalkReadiness:
+            calls.append("readiness")
+            return ReachyTalkReadiness(True, PttInputMode.REACHY_LOCAL)
+
+        async def run_live_cloud_turn(self, _factory: object) -> PttSessionOutcome:
+            raise AssertionError("managed boundary owns turn execution")
+
+    runtime = Runtime()
+    monkeypatch.setenv("TUNTUN_ALLOW_REACHY_HARDWARE", "1")
+    monkeypatch.setenv("TUNTUN_ALLOW_LIVE_CLOUD", "1")
+    monkeypatch.setattr(talk_commands, "live_cloud_talk_gate_available", lambda: True)
+    monkeypatch.setattr(talk_commands, "confirm_live_cloud_disclosure", lambda: True)
+    monkeypatch.setattr(
+        talk_commands,
+        "build_reachy_wake_runtime",
+        lambda: runtime,
+        raising=False,
+    )
+    monkeypatch.setattr(talk_commands, "build_live_cloud_dependencies", lambda: dependencies)
+
+    async def run(
+        candidate: object,
+        *,
+        runtime: object,
+        turns: int,
+    ) -> list[PttSessionOutcome]:
+        calls.append((candidate, runtime, turns))
+        return [PttSessionOutcome.COMPLETED]
+
+    monkeypatch.setattr(talk_commands, "run_live_cloud_reachy_managed", run)
+
+    result = CliRunner().invoke(
+        app,
+        ["talk", "--activation", "wake", "--mode", "live-cloud", "--transport", "ssh"],
+    )
+
+    assert result.exit_code == 0
+    assert result.stdout == "turns=1\noutcome=completed\n"
+    assert result.stderr == ""
+    assert calls == ["readiness", (dependencies, runtime, 1)]
+
+
 @pytest.mark.parametrize(
     "outcome",
     (
@@ -424,11 +617,7 @@ def test_talk_fake_ssh_multiple_turns_report_per_outcome_counts_and_fail_closed(
 
     assert result.exit_code == 70
     assert result.stdout == (
-        "turns=3\n"
-        "outcome=mixed\n"
-        "outcome_completed=1\n"
-        "outcome_cancelled=1\n"
-        "outcome_peer_closed=1\n"
+        "turns=3\noutcome=mixed\noutcome_completed=1\noutcome_cancelled=1\noutcome_peer_closed=1\n"
     )
     assert result.stderr == ""
 

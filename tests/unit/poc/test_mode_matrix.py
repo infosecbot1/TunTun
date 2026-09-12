@@ -163,6 +163,12 @@ def test_reachy_a05_runbook_documents_gated_paths_without_completion_claims() ->
         "TUNTUN_ALLOW_REACHY_HARDWARE=1 .venv/bin/tuntunctl talk --mode fake --transport ssh",
         "TUNTUN_ALLOW_REACHY_HARDWARE=1 TUNTUN_ALLOW_LIVE_CLOUD=1 "
         ".venv/bin/tuntunctl talk --mode live-cloud --transport ssh",
+        "TUNTUN_ALLOW_REACHY_HARDWARE=1 .venv/bin/tuntunctl talk --activation wake "
+        "--mode fake --transport ssh",
+        "TUNTUN_ALLOW_REACHY_HARDWARE=1 TUNTUN_ALLOW_LIVE_CLOUD=1 "
+        ".venv/bin/tuntunctl talk --activation wake --mode live-cloud --transport ssh",
+        "`--activation` defaults to `ptt`",
+        "Wake activation requires the active deployment to use `reachy_local`",
         "SSH talk follows the active deployment's `ptt_input_mode`.",
         "`accepted` capability with local capture and stop input uses `reachy_local`.",
         "`conditional_mac_key` with `local_input_unavailable` uses `core_terminal_toggle`.",
