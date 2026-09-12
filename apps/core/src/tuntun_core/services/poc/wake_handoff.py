@@ -24,6 +24,7 @@ _CONTROL_FLOW_ERRORS: tuple[type[BaseException], ...] = (
     GeneratorExit,
 )
 ReadExactly = Callable[[int], Awaitable[bytes]]
+ReadAtMost = Callable[[int], Awaitable[bytes]]
 
 
 class CoreWakeHandoffError(RuntimeError):
@@ -68,12 +69,14 @@ def captured_turn_from_wake_handoff_frame(
 
 async def read_captured_wake_handoff(
     read_exactly: ReadExactly,
+    read_at_most: ReadAtMost,
     *,
     expected_handoff_generation: int,
     timeout_seconds: float,
 ) -> CapturedTurn:
     if (
         not callable(read_exactly)
+        or not callable(read_at_most)
         or not _is_valid_generation(expected_handoff_generation)
         or not _is_valid_timeout(timeout_seconds)
     ):
@@ -94,6 +97,9 @@ async def read_captured_wake_handoff(
             declared_length,
             deadline=deadline,
         )
+        extra = await _read_at_most_with_deadline(read_at_most, 1, deadline=deadline)
+        if extra != b"":
+            raise CoreWakeHandoffError()
         return captured_turn_from_wake_handoff_frame(
             header + body,
             expected_handoff_generation=expected_handoff_generation,
@@ -115,6 +121,21 @@ async def _read_exactly_with_deadline(
         raise CoreWakeHandoffError()
     raw = await asyncio.wait_for(read_exactly(size), timeout=remaining)
     if type(raw) is not bytes or len(raw) != size:
+        raise CoreWakeHandoffError()
+    return raw
+
+
+async def _read_at_most_with_deadline(
+    read_at_most: ReadAtMost,
+    size: int,
+    *,
+    deadline: float,
+) -> bytes:
+    remaining = deadline - asyncio.get_running_loop().time()
+    if remaining <= 0.0:
+        raise CoreWakeHandoffError()
+    raw = await asyncio.wait_for(read_at_most(size), timeout=remaining)
+    if type(raw) is not bytes or len(raw) > size:
         raise CoreWakeHandoffError()
     return raw
 

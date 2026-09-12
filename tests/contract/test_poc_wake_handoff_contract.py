@@ -3,6 +3,8 @@ from __future__ import annotations
 import ast
 import base64
 import traceback
+import wave
+from collections.abc import Callable
 from pathlib import Path
 from uuid import UUID
 
@@ -17,6 +19,7 @@ from tuntun_contracts.poc.wake_handoff import (
     decode_wake_handoff_frame,
     encode_post_wake_pcm16_mono_wav,
     encode_wake_handoff_frame,
+    validate_post_wake_wav,
 )
 
 TURN_ID = UUID("12345678-1234-5678-1234-567812345678")
@@ -158,6 +161,36 @@ def test_wake_handoff_errors_are_content_free_for_private_payloads() -> None:
     assert private_b64 not in rendered
     assert "private-family-audio" not in repr(error.value)
     assert "private-family-audio" not in rendered
+
+
+@pytest.mark.parametrize("helper", ("encode", "decode", "validate"))
+def test_public_wav_helpers_suppress_private_wave_causes(
+    helper: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wav = encode_post_wake_pcm16_mono_wav(PCM)
+
+    def raise_private_wave_error(*args: object, **kwargs: object) -> object:
+        del args, kwargs
+        raise wave.Error("private-wave-detail")
+
+    monkeypatch.setattr("tuntun_contracts.poc.wake_handoff.wave.open", raise_private_wave_error)
+    operations: dict[str, Callable[[], object]] = {
+        "encode": lambda: encode_post_wake_pcm16_mono_wav(PCM),
+        "decode": lambda: decode_post_wake_pcm16_mono_wav(wav),
+        "validate": lambda: validate_post_wake_wav(wav),
+    }
+
+    with pytest.raises(ValueError) as error:
+        operations[helper]()
+
+    assert str(error.value) == "invalid post-wake wav"
+    assert error.value.__cause__ is None
+    rendered = "".join(
+        traceback.format_exception(error.type, error.value, error.value.__traceback__),
+    )
+    assert "private-wave-detail" not in repr(error.value)
+    assert "private-wave-detail" not in rendered
 
 
 def test_wake_handoff_contract_does_not_import_core_or_edge() -> None:

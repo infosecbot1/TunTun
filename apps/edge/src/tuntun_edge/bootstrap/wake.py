@@ -65,7 +65,6 @@ _DEFAULT_WAKE_THRESHOLD: Final = 0.8
 _DEFAULT_STOP_THRESHOLD: Final = 0.8
 _DEFAULT_VAD_THRESHOLD: Final = 500_000
 _WAKE_HANDOFF_STDOUT_FD: Final = 1
-_MAX_WAKE_HANDOFF_ENVELOPE_BYTES: Final = 12 * 1024 * 1024
 _CONTROL_FLOW_ERRORS: tuple[type[BaseException], ...] = (
     asyncio.CancelledError,
     KeyboardInterrupt,

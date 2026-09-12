@@ -85,14 +85,17 @@ def encode_post_wake_pcm16_mono_wav(pcm: bytes) -> bytes:
             wav_file.setsampwidth(2)
             wav_file.setframerate(TRANSPORT_AUDIO_FORMAT.sample_rate_hz)
             wav_file.writeframes(checked)
-    except (EOFError, OSError, TypeError, ValueError, wave.Error) as error:
-        raise ValueError("invalid post-wake wav") from error
+    except (EOFError, OSError, TypeError, ValueError, wave.Error):
+        raise ValueError("invalid post-wake wav") from None
     return destination.getvalue()
 
 
 def validate_post_wake_wav(wav_bytes: bytes) -> bytes:
-    decode_post_wake_pcm16_mono_wav(wav_bytes)
-    return wav_bytes
+    try:
+        decode_post_wake_pcm16_mono_wav(wav_bytes)
+        return wav_bytes
+    except (TypeError, ValueError):
+        raise ValueError("invalid post-wake wav") from None
 
 
 def decode_post_wake_pcm16_mono_wav(wav_bytes: bytes) -> bytes:
@@ -111,8 +114,8 @@ def decode_post_wake_pcm16_mono_wav(wav_bytes: bytes) -> bytes:
             ):
                 raise ValueError("invalid post-wake wav")
             pcm = wav_file.readframes(wav_file.getnframes())
-    except (EOFError, OSError, TypeError, ValueError, wave.Error) as error:
-        raise ValueError("invalid post-wake wav") from error
+    except (EOFError, OSError, TypeError, ValueError, wave.Error):
+        raise ValueError("invalid post-wake wav") from None
     _require_post_wake_pcm(pcm)
     if wav_bytes != encode_post_wake_pcm16_mono_wav(pcm):
         raise ValueError("invalid post-wake wav")

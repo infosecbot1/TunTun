@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import traceback
+from collections.abc import Awaitable, Callable
 from uuid import UUID
 
 import pytest
@@ -21,6 +22,8 @@ from tuntun_core.services.poc.wake_handoff import (
 
 TURN_ID = UUID("12345678-1234-5678-1234-567812345678")
 PCM = b"\x01\x00\x02\x00"
+ReadAtMost = Callable[[int], Awaitable[bytes]]
+ReadExactly = Callable[[int], Awaitable[bytes]]
 
 
 def _frame(body: bytes) -> bytes:
@@ -111,7 +114,7 @@ def test_core_receiver_redacts_private_contract_errors() -> None:
 
 
 @pytest.mark.asyncio
-async def test_core_receiver_reads_exact_length_prefixed_payload() -> None:
+async def test_core_receiver_reads_exact_length_prefixed_payload_and_requires_eof() -> None:
     frame = encode_wake_handoff_frame(
         turn_id=TURN_ID,
         handoff_generation=3,
@@ -119,19 +122,131 @@ async def test_core_receiver_reads_exact_length_prefixed_payload() -> None:
     )
     chunks = [frame[:WAKE_HANDOFF_PREFIX_BYTES], frame[WAKE_HANDOFF_PREFIX_BYTES:]]
     requests: list[int] = []
+    eof_requests: list[int] = []
 
     async def read_exactly(size: int) -> bytes:
         requests.append(size)
         return chunks.pop(0)
 
+    async def read_at_most(size: int) -> bytes:
+        eof_requests.append(size)
+        return b""
+
     captured = await read_captured_wake_handoff(
         read_exactly,
+        read_at_most,
         expected_handoff_generation=3,
         timeout_seconds=1.0,
     )
 
     assert requests == [WAKE_HANDOFF_PREFIX_BYTES, len(frame) - WAKE_HANDOFF_PREFIX_BYTES]
+    assert eof_requests == [1]
     assert captured.claim_pcm() == bytearray(PCM)
+
+
+@pytest.mark.asyncio
+async def test_core_receiver_rejects_trailing_stream_bytes() -> None:
+    frame = encode_wake_handoff_frame(
+        turn_id=TURN_ID,
+        handoff_generation=3,
+        wav_bytes=encode_post_wake_pcm16_mono_wav(PCM),
+    )
+    read_exactly = _read_exactly_from_chunks(frame[:WAKE_HANDOFF_PREFIX_BYTES], frame[4:])
+
+    async def read_at_most(size: int) -> bytes:
+        assert size == 1
+        return b"x"
+
+    with pytest.raises(CoreWakeHandoffError, match="^core-wake-handoff-rejected$"):
+        await read_captured_wake_handoff(
+            read_exactly,
+            read_at_most,
+            expected_handoff_generation=3,
+            timeout_seconds=1.0,
+        )
+
+
+@pytest.mark.asyncio
+async def test_core_receiver_times_out_during_eof_check() -> None:
+    frame = encode_wake_handoff_frame(
+        turn_id=TURN_ID,
+        handoff_generation=3,
+        wav_bytes=encode_post_wake_pcm16_mono_wav(PCM),
+    )
+    read_exactly = _read_exactly_from_chunks(frame[:WAKE_HANDOFF_PREFIX_BYTES], frame[4:])
+
+    async def blocked_read_at_most(size: int) -> bytes:
+        del size
+        await asyncio.Future()
+        return b""
+
+    with pytest.raises(CoreWakeHandoffError) as error:
+        await read_captured_wake_handoff(
+            read_exactly,
+            blocked_read_at_most,
+            expected_handoff_generation=3,
+            timeout_seconds=0.01,
+        )
+
+    assert error.value.__cause__ is None
+
+
+@pytest.mark.asyncio
+async def test_core_receiver_suppresses_private_eof_failure_causes() -> None:
+    frame = encode_wake_handoff_frame(
+        turn_id=TURN_ID,
+        handoff_generation=3,
+        wav_bytes=encode_post_wake_pcm16_mono_wav(PCM),
+    )
+    read_exactly = _read_exactly_from_chunks(frame[:WAKE_HANDOFF_PREFIX_BYTES], frame[4:])
+
+    async def failed_read_at_most(size: int) -> bytes:
+        del size
+        raise RuntimeError("private-eof-detail")
+
+    with pytest.raises(CoreWakeHandoffError) as error:
+        await read_captured_wake_handoff(
+            read_exactly,
+            failed_read_at_most,
+            expected_handoff_generation=3,
+            timeout_seconds=1.0,
+        )
+
+    assert error.value.__cause__ is None
+    rendered = "".join(
+        traceback.format_exception(error.type, error.value, error.value.__traceback__),
+    )
+    assert "private-eof-detail" not in repr(error.value)
+    assert "private-eof-detail" not in rendered
+
+
+@pytest.mark.asyncio
+async def test_core_receiver_propagates_cancellation_during_eof_check() -> None:
+    frame = encode_wake_handoff_frame(
+        turn_id=TURN_ID,
+        handoff_generation=3,
+        wav_bytes=encode_post_wake_pcm16_mono_wav(PCM),
+    )
+    read_exactly = _read_exactly_from_chunks(frame[:WAKE_HANDOFF_PREFIX_BYTES], frame[4:])
+
+    async def blocked_read_at_most(size: int) -> bytes:
+        del size
+        await asyncio.Future()
+        return b""
+
+    task = asyncio.create_task(
+        read_captured_wake_handoff(
+            read_exactly,
+            blocked_read_at_most,
+            expected_handoff_generation=3,
+            timeout_seconds=10.0,
+        ),
+    )
+    await asyncio.sleep(0)
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
 
 
 @pytest.mark.asyncio
@@ -144,6 +259,7 @@ async def test_core_receiver_propagates_cancellation_without_wrapping_private_er
     task = asyncio.create_task(
         read_captured_wake_handoff(
             blocked_read_exactly,
+            _empty_eof,
             expected_handoff_generation=3,
             timeout_seconds=10.0,
         ),
@@ -164,6 +280,7 @@ async def test_core_receiver_suppresses_private_reader_failure_causes() -> None:
     with pytest.raises(CoreWakeHandoffError) as error:
         await read_captured_wake_handoff(
             failed_read_exactly,
+            _empty_eof,
             expected_handoff_generation=3,
             timeout_seconds=1.0,
         )
@@ -173,6 +290,23 @@ async def test_core_receiver_suppresses_private_reader_failure_causes() -> None:
         traceback.format_exception(error.type, error.value, error.value.__traceback__),
     )
     assert "private-reader-detail" not in rendered
+
+
+def _read_exactly_from_chunks(*chunks: bytes) -> ReadExactly:
+    pending = list(chunks)
+
+    async def read_exactly(size: int) -> bytes:
+        assert pending
+        chunk = pending.pop(0)
+        assert len(chunk) == size
+        return chunk
+
+    return read_exactly
+
+
+async def _empty_eof(size: int) -> bytes:
+    del size
+    return b""
 
 
 def test_core_receiver_module_keeps_core_to_contract_dependency_direction() -> None:
