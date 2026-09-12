@@ -51,6 +51,14 @@ EDGE_WAKE_MODULE = (
     b'if __name__ == "__main__":\n'
     b"    raise SystemExit(main())\n"
 )
+EDGE_WAKE_PLAYBACK_MODULE = (
+    b"def main():\n"
+    b"    return 0\n\n"
+    b"def wake_playback():\n"
+    b"    raise SystemExit(main())\n\n"
+    b'if __name__ == "__main__":\n'
+    b"    raise SystemExit(main())\n"
+)
 
 
 def _wheel_bytes(
@@ -130,6 +138,7 @@ def _write_project_wheels(tmp_path: Path) -> tuple[Path, Path]:
                 "tuntun_edge/cli/__init__.py": b"",
                 "tuntun_edge/cli/ptt.py": EDGE_PTT_MODULE,
                 "tuntun_edge/cli/wake.py": EDGE_WAKE_MODULE,
+                "tuntun_edge/cli/wake_playback.py": EDGE_WAKE_PLAYBACK_MODULE,
             },
         )
     )
@@ -186,6 +195,11 @@ def test_build_bundle_accepts_exact_contracts_and_edge_project_wheels(
         ]
 
     assert "native_runtime_packages" not in manifest
+    assert manifest["wake_playback_entrypoint"] == [
+        "bin/python",
+        "-m",
+        "tuntun_edge.cli.wake_playback",
+    ]
     assert [artifact["path"] for artifact in built.stage_payload["artifacts"]] == [
         "manifest.json",
         "bin/python",
@@ -215,7 +229,11 @@ def test_build_bundle_rejects_edge_wheel_without_wake_entrypoint_chain(
 
 @pytest.mark.parametrize(
     "entrypoint_module",
-    ("tuntun_edge/cli/ptt.py", "tuntun_edge/cli/wake.py"),
+    (
+        "tuntun_edge/cli/ptt.py",
+        "tuntun_edge/cli/wake.py",
+        "tuntun_edge/cli/wake_playback.py",
+    ),
 )
 def test_build_bundle_rejects_edge_wheel_without_callable_entrypoint(
     tmp_path: Path,
@@ -225,6 +243,7 @@ def test_build_bundle_rejects_edge_wheel_without_callable_entrypoint(
     entrypoint_modules = {
         "tuntun_edge/cli/ptt.py": EDGE_PTT_MODULE,
         "tuntun_edge/cli/wake.py": EDGE_WAKE_MODULE,
+        "tuntun_edge/cli/wake_playback.py": EDGE_WAKE_PLAYBACK_MODULE,
     }
     entrypoint_modules[entrypoint_module] = b"VALUE = 1\n"
     edge.write_bytes(
@@ -328,6 +347,9 @@ def test_real_edge_package_wheel_satisfies_declared_wake_entrypoint_chain(
                 "assert version('tuntun-edge') == '0.1.0b1'; "
                 "assert 'tuntun-contracts==0.1.0-beta.1' in (requires('tuntun-edge') or []); "
                 "assert callable(wake.main); "
+                "from tuntun_edge.cli import wake_playback; "
+                "assert callable(wake_playback.main); "
+                "assert callable(wake_playback.wake_playback); "
                 "assert callable(wake.wake); "
                 "assert Path(wake.__file__).resolve().is_relative_to("
                 f"{str(install_venv / 'lib').__repr__()}"
@@ -397,6 +419,7 @@ def test_build_bundle_is_deterministic_and_contains_only_project_wheels(
         "runtime_packages": [dict(package) for package in RUNTIME_PACKAGES],
         "schema_version": "tuntun.reachy-a05-bundle-manifest.v1",
         "wake_entrypoint": ["bin/python", "-m", "tuntun_edge.cli.wake"],
+        "wake_playback_entrypoint": ["bin/python", "-m", "tuntun_edge.cli.wake_playback"],
     }
     assert launcher == LAUNCHER_BYTES
     assert launcher.startswith(f"#!{RUNTIME_PYTHON_EXECUTABLE}\n".encode())
@@ -536,6 +559,7 @@ def test_bundle_rejects_native_or_support_wheel_members_before_archive(
                 "tuntun_edge/cli/__init__.py": b"",
                 "tuntun_edge/cli/ptt.py": EDGE_PTT_MODULE,
                 "tuntun_edge/cli/wake.py": EDGE_WAKE_MODULE,
+                "tuntun_edge/cli/wake_playback.py": EDGE_WAKE_PLAYBACK_MODULE,
                 member: b"compiled",
             },
         )
@@ -603,6 +627,7 @@ def test_bundle_rejects_mismatched_or_malformed_project_wheel_metadata(
                 "tuntun_edge/cli/__init__.py": b"",
                 "tuntun_edge/cli/ptt.py": EDGE_PTT_MODULE,
                 "tuntun_edge/cli/wake.py": EDGE_WAKE_MODULE,
+                "tuntun_edge/cli/wake_playback.py": EDGE_WAKE_PLAYBACK_MODULE,
             },
         )
     )

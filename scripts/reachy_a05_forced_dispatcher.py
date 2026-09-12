@@ -4,9 +4,10 @@
 The dispatcher is deliberately small and standard-library-only.  It consumes one
 canonical length-prefixed JSON command, validates the canonical Task-0 remote
 state record under the fixed owner-local root, and stages artifact bytes only
-from the same forced-command stdin stream in manifest order.  ``run_ptt`` and
-``run_wake`` prepare the validated active generation, launch it behind an exec
-acknowledgement pipe, and only then emit the core bridge's ready response.
+from the same forced-command stdin stream in manifest order.  ``run_ptt``,
+``run_wake``, and ``run_wake_playback`` prepare the validated active generation,
+launch it behind an exec acknowledgement pipe, and only then emit the core
+bridge's ready response.
 """
 
 from __future__ import annotations
@@ -145,7 +146,7 @@ STATUS_PAYLOAD_KEYS: Final = frozenset(
 )
 STAGE_PAYLOAD_KEYS: Final = frozenset({"bundle_sha256", "artifacts"})
 ARTIFACT_RECORD_KEYS: Final = frozenset({"path", "size", "sha256", "executable"})
-MANIFEST_KEYS: Final = frozenset(
+LEGACY_MANIFEST_KEYS: Final = frozenset(
     {
         "schema_version",
         "runtime_python_executable",
@@ -156,6 +157,7 @@ MANIFEST_KEYS: Final = frozenset(
         "artifacts",
     }
 )
+MANIFEST_KEYS: Final = LEGACY_MANIFEST_KEYS | frozenset({"wake_playback_entrypoint"})
 RUNTIME_PACKAGE_KEYS: Final = frozenset({"name", "version"})
 RUNTIME_PACKAGE_NAMES: Final = ("python", "reachy-mini", "websockets")
 PROJECT_WHEEL_DISTRIBUTIONS: Final = ("tuntun_contracts", "tuntun_edge")
@@ -167,6 +169,12 @@ EDGE_ENTRYPOINT_CHAIN: Final = {
     "tuntun_edge/cli/__init__.py": (),
     "tuntun_edge/cli/ptt.py": ("main", "ptt"),
     "tuntun_edge/cli/wake.py": ("main", "wake"),
+    "tuntun_edge/cli/wake_playback.py": ("main", "wake_playback"),
+}
+LEGACY_EDGE_ENTRYPOINT_CHAIN: Final = {
+    path: required
+    for path, required in EDGE_ENTRYPOINT_CHAIN.items()
+    if path != "tuntun_edge/cli/wake_playback.py"
 }
 RUNTIME_VERSION_INITIAL_CHARS: Final = frozenset(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
@@ -175,17 +183,29 @@ RUNTIME_VERSION_CHARS: Final = RUNTIME_VERSION_INITIAL_CHARS | frozenset("._+!-"
 BUNDLE_SHA_PAYLOAD_KEYS: Final = frozenset({"bundle_sha256"})
 RUN_PTT_PAYLOAD_KEYS: Final = frozenset({"turn_id", "input_mode"})
 RUN_WAKE_PAYLOAD_KEYS: Final[frozenset[str]] = frozenset()
+RUN_WAKE_PLAYBACK_PAYLOAD_KEYS: Final = frozenset({"turn_id"})
 
 VERBS: Final = frozenset(
-    {"status", "stage", "activate", "run_ptt", "run_wake", "remove", "verify_absent"}
+    {
+        "status",
+        "stage",
+        "activate",
+        "run_ptt",
+        "run_wake",
+        "run_wake_playback",
+        "remove",
+        "verify_absent",
+    }
 )
 STATUSES: Final = frozenset({"commissioned", "staged", "active", "removed", "revoked"})
 PTT_INPUT_MODES: Final = frozenset({"reachy_local", "core_terminal_toggle"})
 PYTHON_ABIS: Final = frozenset({"cp311", "cp312"})
 PTT_ENTRYPOINT_FIELD: Final = "entrypoint"
 WAKE_ENTRYPOINT_FIELD: Final = "wake_entrypoint"
+WAKE_PLAYBACK_ENTRYPOINT_FIELD: Final = "wake_playback_entrypoint"
 PTT_ENTRYPOINT_MODULE: Final = "tuntun_edge.cli.ptt"
 WAKE_ENTRYPOINT_MODULE: Final = "tuntun_edge.cli.wake"
+WAKE_PLAYBACK_ENTRYPOINT_MODULE: Final = "tuntun_edge.cli.wake_playback"
 FORBIDDEN_ARGV_ITEMS: Final = frozenset(
     {"sh", "bash", "zsh", "fish", "curl", "wget", "pip", "pip3", "ensurepip"}
 )
@@ -674,7 +694,7 @@ def _parse_request_from_closed_bytes(raw_exchange: bytes) -> tuple[_Request, Bin
         _reject("frame-eof")
     request = _parse_request_body(raw_exchange[body_start:body_end])
     tail = raw_exchange[body_end:]
-    if request.verb != "stage" and tail:
+    if request.verb not in {"stage", "run_ptt", "run_wake_playback"} and tail:
         _reject("frame-extra")
     return request, io.BytesIO(tail)
 
@@ -685,7 +705,7 @@ def _read_request_from_stdin(stdin: BinaryIO) -> _Request:
     if not 1 <= declared_length <= MAX_REQUEST_BYTES:
         _reject("frame-size")
     request = _parse_request_body(_read_exact(stdin, declared_length))
-    if request.verb not in {"stage", "run_ptt"}:
+    if request.verb not in {"stage", "run_ptt", "run_wake_playback"}:
         _require_stream_eof(stdin)
     return request
 
@@ -743,6 +763,8 @@ def _dispatch_locked(
         return _handle_run_ptt(locked.root, request, state)
     if request.verb == "run_wake":
         return _handle_run_wake(locked.root, request, state)
+    if request.verb == "run_wake_playback":
+        return _handle_run_wake_playback(locked.root, request, state)
     if request.verb == "remove":
         return _handle_remove(locked, request, state)
     if request.verb == "verify_absent":
@@ -888,6 +910,32 @@ def _handle_run_wake(root: Path, request: _Request, state: JsonObject) -> _Dispa
         argv_tail=(),
         ready={"ready": True, "input_mode": input_mode},
         rejection_prefix="wake",
+    )
+
+
+def _handle_run_wake_playback(
+    root: Path,
+    request: _Request,
+    state: JsonObject,
+) -> _DispatchOutcome:
+    _require_exact_keys(request.payload, RUN_WAKE_PLAYBACK_PAYLOAD_KEYS)
+    deployment = _deployment(state)
+    input_mode = _require_str(deployment["ptt_input_mode"])
+    if input_mode != "reachy_local":
+        _reject("wake-playback-mode")
+    turn_id = _canonical_uuid(_require_str(request.payload["turn_id"]))
+    return _prepare_active_entrypoint_handoff(
+        root,
+        request,
+        state,
+        entrypoint_field=WAKE_PLAYBACK_ENTRYPOINT_FIELD,
+        expected_entrypoint_module=WAKE_PLAYBACK_ENTRYPOINT_MODULE,
+        argv_tail=(
+            "--turn-id",
+            turn_id,
+        ),
+        ready={"ready": True, "input_mode": input_mode, "turn_id": turn_id},
+        rejection_prefix="wake-playback",
     )
 
 
@@ -1432,7 +1480,10 @@ def _validate_bundle_directory(
         allow_empty=False,
     )
     manifest = _parse_json_object(manifest_raw, max_bytes=MAX_ARTIFACT_BYTES)
-    _require_exact_keys(manifest, MANIFEST_KEYS)
+    manifest_keys = frozenset(manifest)
+    if manifest_keys not in {LEGACY_MANIFEST_KEYS, MANIFEST_KEYS}:
+        _reject("keys")
+    has_wake_playback_entrypoint = WAKE_PLAYBACK_ENTRYPOINT_FIELD in manifest
     if _require_str(manifest["schema_version"]) != BUNDLE_MANIFEST_SCHEMA_VERSION:
         _reject("manifest-schema")
     runtime_inventory_sha256 = _manifest_runtime_inventory_sha256(manifest)
@@ -1443,7 +1494,7 @@ def _validate_bundle_directory(
         _reject("manifest-runtime")
     runtime_python_executable = _manifest_runtime_python_executable(manifest)
     records = _require_artifact_records(manifest["artifacts"])
-    entrypoints = (
+    entrypoints = [
         _entrypoint_from_manifest(
             manifest,
             field=PTT_ENTRYPOINT_FIELD,
@@ -1454,7 +1505,15 @@ def _validate_bundle_directory(
             field=WAKE_ENTRYPOINT_FIELD,
             expected_module=WAKE_ENTRYPOINT_MODULE,
         ),
-    )
+    ]
+    if has_wake_playback_entrypoint:
+        entrypoints.append(
+            _entrypoint_from_manifest(
+                manifest,
+                field=WAKE_PLAYBACK_ENTRYPOINT_FIELD,
+                expected_module=WAKE_PLAYBACK_ENTRYPOINT_MODULE,
+            )
+        )
     entrypoint_executables = {entrypoint[0] for entrypoint in entrypoints}
     if len(entrypoint_executables) != 1 or entrypoints[0][0] != "bin/python":
         _reject("entrypoint-executable")
@@ -1482,7 +1541,10 @@ def _validate_bundle_directory(
         declared_records.append(record)
         allowed_paths.add(relative)
 
-    _require_edge_entrypoint_chain(artifact_bodies)
+    _require_edge_entrypoint_chain(
+        artifact_bodies,
+        require_wake_playback=has_wake_playback_entrypoint,
+    )
     _require_project_wheel_isolation(artifact_bodies)
     _reject_unmanifested_generation_entries(path, allowed_paths)
     manifest_artifact: JsonObject = {
@@ -1678,10 +1740,20 @@ def _entrypoint_from_manifest(
     field: str,
     expected_module: str,
 ) -> tuple[str, ...]:
-    if field not in {PTT_ENTRYPOINT_FIELD, WAKE_ENTRYPOINT_FIELD}:
+    if field not in {
+        PTT_ENTRYPOINT_FIELD,
+        WAKE_ENTRYPOINT_FIELD,
+        WAKE_PLAYBACK_ENTRYPOINT_FIELD,
+    }:
         _reject("entrypoint")
-    if expected_module not in {PTT_ENTRYPOINT_MODULE, WAKE_ENTRYPOINT_MODULE}:
+    if expected_module not in {
+        PTT_ENTRYPOINT_MODULE,
+        WAKE_ENTRYPOINT_MODULE,
+        WAKE_PLAYBACK_ENTRYPOINT_MODULE,
+    }:
         _reject("entrypoint-module")
+    if field not in manifest:
+        _reject("entrypoint")
     entrypoint_value = _require_list(manifest[field])
     entrypoint = tuple(_require_str(item) for item in entrypoint_value)
     if len(entrypoint) != 3:
@@ -1707,23 +1779,30 @@ def _entrypoint_field_for_module(module: str) -> str:
         return PTT_ENTRYPOINT_FIELD
     if module == WAKE_ENTRYPOINT_MODULE:
         return WAKE_ENTRYPOINT_FIELD
+    if module == WAKE_PLAYBACK_ENTRYPOINT_MODULE:
+        return WAKE_PLAYBACK_ENTRYPOINT_FIELD
     _reject("entrypoint-module")
 
 
-def _require_edge_entrypoint_chain(artifact_bodies: Mapping[str, bytes]) -> None:
-    direct = {
-        path: artifact_bodies[path] for path in EDGE_ENTRYPOINT_CHAIN if path in artifact_bodies
-    }
+def _require_edge_entrypoint_chain(
+    artifact_bodies: Mapping[str, bytes],
+    *,
+    require_wake_playback: bool,
+) -> None:
+    required_chain = (
+        EDGE_ENTRYPOINT_CHAIN if require_wake_playback else LEGACY_EDGE_ENTRYPOINT_CHAIN
+    )
+    direct = {path: artifact_bodies[path] for path in required_chain if path in artifact_bodies}
     if direct:
-        if set(direct) != set(EDGE_ENTRYPOINT_CHAIN):
+        if set(direct) != set(required_chain):
             _reject("entrypoint-import")
-        _require_edge_entrypoint_sources(direct)
+        _require_edge_entrypoint_sources(direct, required_chain=required_chain)
         return
     for path, raw in artifact_bodies.items():
         if _is_edge_wheel_artifact(path):
             wheel_entries = dict(_capture_wheel_entries(raw))
-            if all(required_path in wheel_entries for required_path in EDGE_ENTRYPOINT_CHAIN):
-                _require_edge_entrypoint_sources(wheel_entries)
+            if all(required_path in wheel_entries for required_path in required_chain):
+                _require_edge_entrypoint_sources(wheel_entries, required_chain=required_chain)
                 return
     _reject("entrypoint-import")
 
@@ -1732,8 +1811,12 @@ def _is_edge_wheel_artifact(path: str) -> bool:
     return path.startswith("wheels/tuntun_edge-") and path.endswith(".whl")
 
 
-def _require_edge_entrypoint_sources(members: Mapping[str, bytes]) -> None:
-    for path, required_callables in EDGE_ENTRYPOINT_CHAIN.items():
+def _require_edge_entrypoint_sources(
+    members: Mapping[str, bytes],
+    *,
+    required_chain: Mapping[str, tuple[str, ...]],
+) -> None:
+    for path, required_callables in required_chain.items():
         raw = members.get(path)
         if raw is None:
             _reject("entrypoint-import")

@@ -129,6 +129,7 @@ class DispatchVerb(StrEnum):
     ACTIVATE = "activate"
     RUN_PTT = "run_ptt"
     RUN_WAKE = "run_wake"
+    RUN_WAKE_PLAYBACK = "run_wake_playback"
     REMOVE = "remove"
     VERIFY_ABSENT = "verify_absent"
 
@@ -139,6 +140,7 @@ MUTATING_DISPATCH_VERBS: Final = frozenset(
         DispatchVerb.ACTIVATE,
         DispatchVerb.RUN_PTT,
         DispatchVerb.RUN_WAKE,
+        DispatchVerb.RUN_WAKE_PLAYBACK,
         DispatchVerb.REMOVE,
     }
 )
@@ -636,6 +638,19 @@ def _response_matches_requested_dispatch(
                 "ready": True,
             }
         )
+    if verb is DispatchVerb.RUN_WAKE_PLAYBACK:
+        turn_id = _payload_canonical_uuid(request_payload, "turn_id")
+        return (
+            response.state_generation == expected_generation
+            and response.status == ReachyA05StateStatus.ACTIVE.value
+            and turn_id is not None
+            and response.payload
+            == {
+                "input_mode": PttInputMode.REACHY_LOCAL.value,
+                "ready": True,
+                "turn_id": turn_id,
+            }
+        )
     if verb is DispatchVerb.VERIFY_ABSENT:
         return response.state_generation == expected_generation and _response_verifies_absent(
             response,
@@ -1016,11 +1031,16 @@ class SshForcedCommandProcess:
         accepted_generations: frozenset[int] | None = None,
     ) -> SshDispatcherResponse:
         await self.write(wire_request)
-        if verb is not DispatchVerb.RUN_PTT:
+        if verb not in {DispatchVerb.RUN_PTT, DispatchVerb.RUN_WAKE_PLAYBACK}:
             await self._half_close_stdin_after_dispatch()
         response_header_timeout_seconds = (
             SSH_RUN_PTT_READY_HEADER_TIMEOUT_SECONDS
-            if verb in {DispatchVerb.RUN_PTT, DispatchVerb.RUN_WAKE}
+            if verb
+            in {
+                DispatchVerb.RUN_PTT,
+                DispatchVerb.RUN_WAKE,
+                DispatchVerb.RUN_WAKE_PLAYBACK,
+            }
             else SSH_IO_TIMEOUT_SECONDS
         )
         raw = await self.read_dispatcher_response(
@@ -1219,7 +1239,7 @@ class SshForcedCommandProcess:
         payload: Mapping[str, Any],
     ) -> SshDispatchReconciliation:
         status_operation_id = derive_status_reconciliation_operation_id(operation_id, verb)
-        if verb in {DispatchVerb.RUN_PTT, DispatchVerb.RUN_WAKE}:
+        if verb in {DispatchVerb.RUN_PTT, DispatchVerb.RUN_WAKE, DispatchVerb.RUN_WAKE_PLAYBACK}:
             fallback_result = SshDispatchReconciliationResult.NOT_RESUMABLE
         else:
             fallback_result = SshDispatchReconciliationResult.INDETERMINATE
@@ -1488,7 +1508,7 @@ def _reconcile_status_response(
 ) -> SshDispatchReconciliation:
     fallback = (
         SshDispatchReconciliationResult.NOT_RESUMABLE
-        if verb in {DispatchVerb.RUN_PTT, DispatchVerb.RUN_WAKE}
+        if verb in {DispatchVerb.RUN_PTT, DispatchVerb.RUN_WAKE, DispatchVerb.RUN_WAKE_PLAYBACK}
         else SshDispatchReconciliationResult.INDETERMINATE
     )
     try:
@@ -1500,7 +1520,7 @@ def _reconcile_status_response(
         return SshDispatchReconciliation(status_operation_id, fallback)
     if not _status_payload_matches_target_identity(target, status_payload):
         return SshDispatchReconciliation(status_operation_id, fallback)
-    if verb in {DispatchVerb.RUN_PTT, DispatchVerb.RUN_WAKE}:
+    if verb in {DispatchVerb.RUN_PTT, DispatchVerb.RUN_WAKE, DispatchVerb.RUN_WAKE_PLAYBACK}:
         return SshDispatchReconciliation(
             status_operation_id,
             SshDispatchReconciliationResult.NOT_RESUMABLE,
@@ -1672,6 +1692,21 @@ def _payload_sha256(
         ):
             return value
     return None
+
+
+def _payload_canonical_uuid(payload: Mapping[str, Any], key: str) -> str | None:
+    if set(payload) != {key}:
+        return None
+    value = payload.get(key)
+    if type(value) is not str:
+        return None
+    try:
+        parsed = UUID(value)
+    except ValueError:
+        return None
+    if str(parsed) != value:
+        return None
+    return value
 
 
 def _absolute_lexical_path(path: Path) -> Path:

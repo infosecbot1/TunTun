@@ -66,6 +66,14 @@ EDGE_WAKE_MODULE = (
     b'if __name__ == "__main__":\n'
     b"    raise SystemExit(main())\n"
 )
+EDGE_WAKE_PLAYBACK_MODULE = (
+    b"def main():\n"
+    b"    return 0\n\n"
+    b"def wake_playback():\n"
+    b"    raise SystemExit(main())\n\n"
+    b'if __name__ == "__main__":\n'
+    b"    raise SystemExit(main())\n"
+)
 
 
 def _digest(raw: bytes | str) -> str:
@@ -366,6 +374,8 @@ def _builder_wheel_bytes(
     *,
     include_wake_module: bool = True,
     wake_module_raw: bytes = EDGE_WAKE_MODULE,
+    include_wake_playback_module: bool = True,
+    wake_playback_module_raw: bytes = EDGE_WAKE_PLAYBACK_MODULE,
     root_is_purelib: bool = True,
     tag: str = "py3-none-any",
     dist_info: str | None = None,
@@ -389,6 +399,11 @@ def _builder_wheel_bytes(
             archive.writestr("tuntun_edge/cli/ptt.py", EDGE_PTT_MODULE)
             if include_wake_module:
                 archive.writestr("tuntun_edge/cli/wake.py", wake_module_raw)
+            if include_wake_playback_module:
+                archive.writestr(
+                    "tuntun_edge/cli/wake_playback.py",
+                    wake_playback_module_raw,
+                )
         for name, body in (extra_members or {}).items():
             archive.writestr(name, body)
     return output.getvalue()
@@ -416,6 +431,10 @@ def _builder_prefixed_project_wheel_bytes(
             archive.writestr(prefixed(package_prefix, "tuntun_edge/cli/__init__.py"), b"")
             archive.writestr(prefixed(package_prefix, "tuntun_edge/cli/ptt.py"), EDGE_PTT_MODULE)
             archive.writestr(prefixed(package_prefix, "tuntun_edge/cli/wake.py"), EDGE_WAKE_MODULE)
+            archive.writestr(
+                prefixed(package_prefix, "tuntun_edge/cli/wake_playback.py"),
+                EDGE_WAKE_PLAYBACK_MODULE,
+            )
     return output.getvalue()
 
 
@@ -443,10 +462,17 @@ def _bundle_payload(
     *,
     entrypoint: tuple[str, ...] = ("bin/python", "-m", "tuntun_edge.cli.ptt"),
     wake_entrypoint: tuple[str, ...] = ("bin/python", "-m", "tuntun_edge.cli.wake"),
+    wake_playback_entrypoint: tuple[str, ...] | None = (
+        "bin/python",
+        "-m",
+        "tuntun_edge.cli.wake_playback",
+    ),
     runtime_python_executable: str = EXPECTED_RUNTIME_PYTHON,
     include_runtime_inventory: bool = True,
     include_wake_module: bool = True,
     wake_module_raw: bytes = EDGE_WAKE_MODULE,
+    include_wake_playback_module: bool = True,
+    wake_playback_module_raw: bytes = EDGE_WAKE_PLAYBACK_MODULE,
     runtime_inventory_sha256: str = RUNTIME_INVENTORY_SHA256,
     runtime_packages: tuple[dict[str, str], ...] = RUNTIME_PACKAGES,
     edge_wheel_raw: bytes | None = None,
@@ -459,6 +485,8 @@ def _bundle_payload(
             "tuntun_edge",
             include_wake_module=include_wake_module,
             wake_module_raw=wake_module_raw,
+            include_wake_playback_module=include_wake_playback_module,
+            wake_playback_module_raw=wake_playback_module_raw,
         )
         if edge_wheel_raw is None
         else edge_wheel_raw
@@ -484,6 +512,8 @@ def _bundle_payload(
         "wake_entrypoint": list(wake_entrypoint),
         "artifacts": runtime_records,
     }
+    if wake_playback_entrypoint is not None:
+        manifest["wake_playback_entrypoint"] = list(wake_playback_entrypoint)
     if include_runtime_inventory:
         manifest["runtime_inventory_sha256"] = runtime_inventory_sha256
         manifest["runtime_packages"] = [dict(package) for package in runtime_packages]
@@ -1772,6 +1802,220 @@ def test_run_wake_returns_ready_frame_then_execs_parameter_free_validated_wake_e
     ]
 
 
+def test_run_wake_playback_returns_ready_frame_then_execs_bound_duplex_entrypoint(
+    tmp_path: Path,
+) -> None:
+    root = _fresh_root(tmp_path)
+    stage_payload, bundle_sha256, artifact_bytes = _bundle_payload()
+    _send(
+        root,
+        _request("stage", expected_generation=1, payload=stage_payload),
+        artifact_bytes=artifact_bytes,
+    )
+    _send(
+        root,
+        _request("activate", expected_generation=2, payload={"bundle_sha256": bundle_sha256}),
+    )
+    handoffs: list[tuple[str, ...]] = []
+
+    ready = _send(
+        root,
+        _request(
+            "run_wake_playback",
+            expected_generation=3,
+            payload={"turn_id": str(TURN_ID)},
+        ),
+        exec_handoff=lambda argv, _executable_fd: handoffs.append(argv),
+    )
+
+    assert ready["state_generation"] == 3
+    assert ready["status"] == "active"
+    assert ready["payload"] == {
+        "input_mode": "reachy_local",
+        "ready": True,
+        "turn_id": str(TURN_ID),
+    }
+    assert handoffs == [
+        (
+            str(root / "generations" / bundle_sha256 / "bin" / "python"),
+            "-m",
+            "tuntun_edge.cli.wake_playback",
+            "--turn-id",
+            str(TURN_ID),
+            "--state-generation",
+            "3",
+            "--active-bundle-sha256",
+            bundle_sha256,
+            "--executable-path",
+            str(root / "generations" / bundle_sha256 / "bin" / "python"),
+            "--executable-sha256",
+            hashlib.sha256(_launcher_bytes()).hexdigest(),
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    "payload",
+    (
+        {},
+        {"turn_id": str(TURN_ID), "extra": True},
+        {"turn_id": "62000000-0000-4000-8000-abcdef000001".upper()},
+        {"turn_id": str(TURN_ID), "input_mode": "reachy_local"},
+    ),
+)
+def test_run_wake_playback_rejects_invalid_payload_before_handoff(
+    tmp_path: Path,
+    payload: dict[str, object],
+) -> None:
+    root = _fresh_root(tmp_path)
+    stage_payload, bundle_sha256, artifact_bytes = _bundle_payload()
+    _send(
+        root,
+        _request("stage", expected_generation=1, payload=stage_payload),
+        artifact_bytes=artifact_bytes,
+    )
+    _send(
+        root,
+        _request("activate", expected_generation=2, payload={"bundle_sha256": bundle_sha256}),
+    )
+
+    with pytest.raises(dispatcher.DispatcherRejected):
+        _send(
+            root,
+            _request("run_wake_playback", expected_generation=3, payload=payload),
+            exec_handoff=lambda _argv, _fd: pytest.fail("handoff must not run"),
+        )
+
+
+def test_run_wake_playback_rejects_terminal_toggle_deployment_before_handoff(
+    tmp_path: Path,
+) -> None:
+    root = _fresh_root(tmp_path)
+    state = _read_state(root)
+    state["deployment"]["ptt_input_mode"] = PttInputMode.CORE_TERMINAL_TOGGLE.value
+    _owner_write(root / "remote-state.json", _canonical(state))
+    stage_payload, bundle_sha256, artifact_bytes = _bundle_payload()
+    _send(
+        root,
+        _request("stage", expected_generation=1, payload=stage_payload),
+        artifact_bytes=artifact_bytes,
+    )
+    _send(
+        root,
+        _request("activate", expected_generation=2, payload={"bundle_sha256": bundle_sha256}),
+    )
+
+    with pytest.raises(dispatcher.DispatcherRejected):
+        _send(
+            root,
+            _request(
+                "run_wake_playback",
+                expected_generation=3,
+                payload={"turn_id": str(TURN_ID)},
+            ),
+            exec_handoff=lambda _argv, _fd: pytest.fail("handoff must not run"),
+        )
+
+
+def test_run_wake_playback_rejects_inactive_deployment_before_handoff(
+    tmp_path: Path,
+) -> None:
+    root = _fresh_root(tmp_path)
+    stage_payload, _bundle_sha256, artifact_bytes = _bundle_payload()
+    _send(
+        root,
+        _request("stage", expected_generation=1, payload=stage_payload),
+        artifact_bytes=artifact_bytes,
+    )
+
+    with pytest.raises(dispatcher.DispatcherRejected):
+        _send(
+            root,
+            _request(
+                "run_wake_playback",
+                expected_generation=2,
+                payload={"turn_id": str(TURN_ID)},
+            ),
+            exec_handoff=lambda _argv, _fd: pytest.fail("handoff must not run"),
+        )
+
+
+def test_run_wake_playback_rejects_stale_generation_before_handoff(
+    tmp_path: Path,
+) -> None:
+    root = _fresh_root(tmp_path)
+    stage_payload, bundle_sha256, artifact_bytes = _bundle_payload()
+    _send(
+        root,
+        _request("stage", expected_generation=1, payload=stage_payload),
+        artifact_bytes=artifact_bytes,
+    )
+    _send(
+        root,
+        _request("activate", expected_generation=2, payload={"bundle_sha256": bundle_sha256}),
+    )
+
+    with pytest.raises(dispatcher.DispatcherRejected):
+        _send(
+            root,
+            _request(
+                "run_wake_playback",
+                expected_generation=2,
+                payload={"turn_id": str(TURN_ID)},
+            ),
+            exec_handoff=lambda _argv, _fd: pytest.fail("handoff must not run"),
+        )
+
+
+def test_legacy_manifest_existing_verbs_pass_but_wake_playback_fails_closed(
+    tmp_path: Path,
+) -> None:
+    root = _fresh_root(tmp_path)
+    stage_payload, bundle_sha256, artifact_bytes = _bundle_payload(
+        wake_playback_entrypoint=None,
+        include_wake_playback_module=False,
+    )
+    _send(
+        root,
+        _request("stage", expected_generation=1, payload=stage_payload),
+        artifact_bytes=artifact_bytes,
+    )
+    _send(
+        root,
+        _request("activate", expected_generation=2, payload={"bundle_sha256": bundle_sha256}),
+    )
+
+    ptt_handoffs: list[tuple[str, ...]] = []
+    wake_handoffs: list[tuple[str, ...]] = []
+    _send(
+        root,
+        _request(
+            "run_ptt",
+            expected_generation=3,
+            payload={"turn_id": str(TURN_ID), "input_mode": "reachy_local"},
+        ),
+        exec_handoff=lambda argv, _fd: ptt_handoffs.append(argv),
+    )
+    _send(
+        root,
+        _request("run_wake", expected_generation=3, payload={}),
+        exec_handoff=lambda argv, _fd: wake_handoffs.append(argv),
+    )
+
+    assert ptt_handoffs
+    assert wake_handoffs
+    with pytest.raises(dispatcher.DispatcherRejected):
+        _send(
+            root,
+            _request(
+                "run_wake_playback",
+                expected_generation=3,
+                payload={"turn_id": str(TURN_ID)},
+            ),
+            exec_handoff=lambda _argv, _fd: pytest.fail("handoff must not run"),
+        )
+
+
 def test_prepare_wake_handoff_seals_project_imports_and_binds_runtime_site(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2472,6 +2716,129 @@ def test_main_run_ptt_pipe_stdin_preserves_queued_child_input_after_ready(
     declared_length = PREFIX.unpack(raw_stdout[: PREFIX.size])[0]
     ready = _decode_frame(raw_stdout[: PREFIX.size + declared_length])
     assert ready["payload"] == {"input_mode": "reachy_local", "ready": True}
+    assert raw_stdout[PREFIX.size + declared_length :] == b"child-stdin:" + sentinel
+
+
+def test_main_run_wake_playback_pipe_stdin_preserves_queued_child_input_after_ready(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = _fresh_root(tmp_path)
+    stage_payload, bundle_sha256, artifact_bytes = _bundle_payload()
+    _send(
+        root,
+        _request("stage", expected_generation=1, payload=stage_payload),
+        artifact_bytes=artifact_bytes,
+    )
+    _send(
+        root,
+        _request("activate", expected_generation=2, payload={"bundle_sha256": bundle_sha256}),
+    )
+    request_frame = _frame(
+        _request(
+            "run_wake_playback",
+            expected_generation=3,
+            payload={"turn_id": str(TURN_ID)},
+        )
+    )
+    sentinel = b"wake-playback-binary-protocol"
+    original_os_read = os.read
+    original_seal = dispatcher._seal_import_snapshot
+    interrupted = False
+    requested_stdin_read_sizes: list[int] = []
+
+    def fake_seal(
+        entries: tuple[tuple[str, bytes], ...],
+        snapshot_parent: Path,
+    ) -> dispatcher._ImportSnapshotBinding:
+        return original_seal(entries, snapshot_parent)
+
+    def child_reads_queued_stdin(prepared: dispatcher._PreparedExecutableHandoff) -> None:
+        _acknowledge_launch_from_prepared(prepared)
+        observed = b""
+        while len(observed) < len(sentinel):
+            chunk = original_os_read(0, len(sentinel) - len(observed))
+            if chunk == b"":
+                break
+            observed += chunk
+        os.write(1, b"child-stdin:" + observed)
+        os._exit(0)
+
+    read_fd, write_fd = os.pipe()
+    saved_stdin_fd = os.dup(0)
+    text_stdin: io.TextIOWrapper | None = None
+    try:
+        os.write(write_fd, request_frame + sentinel)
+        os.close(write_fd)
+        write_fd = -1
+        os.dup2(read_fd, 0)
+        os.close(read_fd)
+        read_fd = -1
+        text_stdin = io.TextIOWrapper(
+            io.BufferedReader(os.fdopen(os.dup(0), "rb", buffering=0), buffer_size=8192),
+            encoding="utf-8",
+        )
+        stdin_buffer_fd = text_stdin.buffer.fileno()
+
+        def short_eintr_os_read(descriptor: int, length: int) -> bytes:
+            nonlocal interrupted
+            if descriptor == stdin_buffer_fd:
+                if not interrupted:
+                    interrupted = True
+                    raise InterruptedError
+                requested_stdin_read_sizes.append(length)
+                return original_os_read(descriptor, min(length, 3))
+            return original_os_read(descriptor, length)
+
+        monkeypatch.setattr(sys, "stdin", text_stdin)
+        monkeypatch.setattr(os, "read", short_eintr_os_read)
+        monkeypatch.setattr(dispatcher, "_resolve_remote_root", lambda _value: root)
+        monkeypatch.setattr(
+            dispatcher,
+            "_require_process_identity",
+            lambda _deployment, _root: None,
+        )
+        monkeypatch.setattr(dispatcher, "_execve_supports_fd", lambda: True)
+        monkeypatch.setattr(dispatcher, "_seal_import_snapshot", fake_seal)
+        monkeypatch.setattr(dispatcher, "_exec_prepared_handoff", child_reads_queued_stdin)
+        monkeypatch.setattr(
+            dispatcher,
+            "_require_child_exec_observable",
+            lambda _pid, _prepared: None,
+            raising=False,
+        )
+        _patch_valid_runtime_interpreter_handoff(monkeypatch, tmp_path)
+        stdout = io.BytesIO()
+        stderr = io.StringIO()
+
+        code = dispatcher.main(
+            argv=["reachy_a05_forced_dispatcher.py"],
+            stdin=None,
+            stdout=stdout,
+            stderr=stderr,
+        )
+        raw_stdout = stdout.getvalue()
+    finally:
+        if text_stdin is not None:
+            text_stdin.close()
+        os.dup2(saved_stdin_fd, 0)
+        os.close(saved_stdin_fd)
+        for descriptor in (read_fd, write_fd):
+            with contextlib.suppress(OSError):
+                if descriptor >= 0:
+                    os.close(descriptor)
+
+    assert code == 0
+    assert stderr.getvalue() == ""
+    assert interrupted is True
+    assert requested_stdin_read_sizes
+    declared_length = PREFIX.unpack(raw_stdout[: PREFIX.size])[0]
+    ready = _decode_frame(raw_stdout[: PREFIX.size + declared_length])
+    assert ready["payload"] == {
+        "input_mode": "reachy_local",
+        "ready": True,
+        "turn_id": str(TURN_ID),
+    }
     assert raw_stdout[PREFIX.size + declared_length :] == b"child-stdin:" + sentinel
 
 

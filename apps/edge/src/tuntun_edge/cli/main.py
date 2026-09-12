@@ -57,6 +57,14 @@ def wake() -> None:
     run_wake()
 
 
+@app.command("wake-playback")
+def wake_playback() -> None:
+    """Run the production local wake playback operator process."""
+    from tuntun_edge.cli.wake_playback import wake_playback as run_wake_playback
+
+    run_wake_playback()
+
+
 @reachy_app.command("commission")
 def commission() -> None:
     from tuntun_edge.cli.reachy_commission import commission as run_commission

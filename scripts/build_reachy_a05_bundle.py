@@ -26,6 +26,7 @@ EDGE_ENTRYPOINT_CHAIN: Final = {
     "tuntun_edge/cli/__init__.py": (),
     "tuntun_edge/cli/ptt.py": ("main", "ptt"),
     "tuntun_edge/cli/wake.py": ("main", "wake"),
+    "tuntun_edge/cli/wake_playback.py": ("main", "wake_playback"),
 }
 RUNTIME_PACKAGE_NAMES: Final = ("python", "reachy-mini", "websockets")
 RUNTIME_VERSION_INITIAL_CHARS: Final = frozenset(
@@ -37,6 +38,7 @@ VERSIONED_NATIVE_MARKERS: Final = (".so.", ".dylib.")
 FIXED_ZIP_DATE: Final = (1980, 1, 1, 0, 0, 0)
 ENTRYPOINT: Final = ("bin/python", "-m", "tuntun_edge.cli.ptt")
 WAKE_ENTRYPOINT: Final = ("bin/python", "-m", "tuntun_edge.cli.wake")
+WAKE_PLAYBACK_ENTRYPOINT: Final = ("bin/python", "-m", "tuntun_edge.cli.wake_playback")
 RUNTIME_PYTHON_EXECUTABLE: Final = "/venvs/apps_venv/bin/python3"
 LAUNCHER_TEMPLATE: Final = """#!{runtime_python_executable}
 from __future__ import annotations
@@ -145,6 +147,7 @@ def build_reachy_a05_bundle(
         "runtime_python_executable": runtime_python,
         "entrypoint": list(ENTRYPOINT),
         "wake_entrypoint": list(WAKE_ENTRYPOINT),
+        "wake_playback_entrypoint": list(WAKE_PLAYBACK_ENTRYPOINT),
         "runtime_inventory_sha256": runtime_inventory_sha256,
         "runtime_packages": runtime_package_records,
         "artifacts": [launcher_record, *wheel_records],

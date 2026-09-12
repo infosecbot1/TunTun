@@ -152,6 +152,29 @@ class ReachyWakeInvocation:
 
 
 @dataclass(frozen=True, slots=True)
+class ReachyWakePlaybackInvocation:
+    turn_id: UUID
+    state_generation: int
+    active_bundle_sha256: str
+    executable_path: str
+    executable_sha256: str
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.turn_id) is not UUID
+            or type(self.state_generation) is not int
+            or not 1 <= self.state_generation <= JCS_MAX_SAFE_INTEGER
+        ):
+            raise ReachyProductionPttError
+        _require_sha256(self.active_bundle_sha256)
+        _require_sha256(self.executable_sha256)
+        try:
+            _require_canonical_absolute_posix_path(self.executable_path)
+        except ValueError:
+            raise ReachyProductionPttError from None
+
+
+@dataclass(frozen=True, slots=True)
 class ActiveReachyPttDeployment:
     state_generation: int
     active_bundle_sha256: str
@@ -442,6 +465,25 @@ class _ReachyPttBundleManifest(ContractModel):
             if artifact.path == executable_path and artifact.executable is True:
                 return artifact
         raise ReachyProductionPttError
+
+
+class _ReachyPttBundleManifestWithPlayback(_ReachyPttBundleManifest):
+    wake_playback_entrypoint: tuple[str, Literal["-m"], Literal["tuntun_edge.cli.wake_playback"]]
+
+    @field_validator("wake_playback_entrypoint")
+    @classmethod
+    def canonical_wake_playback_entrypoint(
+        cls,
+        value: tuple[str, Literal["-m"], Literal["tuntun_edge.cli.wake_playback"]],
+    ) -> tuple[str, Literal["-m"], Literal["tuntun_edge.cli.wake_playback"]]:
+        _validate_relative_artifact_path(value[0])
+        return value
+
+    @model_validator(mode="after")
+    def exact_wake_playback_executable_record(self) -> _ReachyPttBundleManifestWithPlayback:
+        if self.wake_playback_entrypoint[0] != self.entrypoint[0]:
+            raise ValueError("Reachy PTT wake playback executable artifact binding invalid")
+        return self
 
 
 class ActiveReachyPttStateReader:
@@ -825,6 +867,29 @@ def parse_private_wake_invocation(args: Sequence[str]) -> ReachyWakeInvocation:
         raise ReachyProductionPttError from None
 
 
+def parse_private_wake_playback_invocation(args: Sequence[str]) -> ReachyWakePlaybackInvocation:
+    try:
+        if type(args) is not list:
+            args = list(args)
+        if len(args) != 10 or args[0::2] != [
+            "--turn-id",
+            "--state-generation",
+            "--active-bundle-sha256",
+            "--executable-path",
+            "--executable-sha256",
+        ]:
+            raise ReachyProductionPttError
+        return ReachyWakePlaybackInvocation(
+            turn_id=_parse_private_uuid(args[1]),
+            state_generation=_parse_private_generation(args[3]),
+            active_bundle_sha256=args[5],
+            executable_path=args[7],
+            executable_sha256=args[9],
+        )
+    except (ValueError, IndexError, TypeError):
+        raise ReachyProductionPttError from None
+
+
 def _require_invocation(invocation: ReachyPttInvocation) -> None:
     if type(invocation) is not ReachyPttInvocation:
         raise ReachyProductionPttError
@@ -847,6 +912,34 @@ def require_bound_wake_deployment(
     ):
         raise ReachyProductionPttError
     _seconds_until_expiry(deployment.expires_at)
+
+
+def require_bound_wake_playback_deployment(
+    deployment: ActiveReachyPttDeployment,
+    invocation: ReachyWakePlaybackInvocation,
+) -> None:
+    if type(invocation) is not ReachyWakePlaybackInvocation:
+        raise ReachyProductionPttError
+    _require_active_deployment(deployment)
+    _require_deployment_executable_member(deployment)
+    if (
+        deployment.state_generation != invocation.state_generation
+        or deployment.input_mode is not PttInputMode.REACHY_LOCAL
+        or not hmac.compare_digest(deployment.active_bundle_sha256, invocation.active_bundle_sha256)
+        or deployment.executable_path != invocation.executable_path
+        or not hmac.compare_digest(deployment.executable_sha256, invocation.executable_sha256)
+    ):
+        raise ReachyProductionPttError
+    _seconds_until_expiry(deployment.expires_at)
+
+
+def build_production_wake_playback_runtime(
+    *,
+    deployment: ActiveReachyPttDeployment,
+    invocation: ReachyWakePlaybackInvocation,
+) -> object:
+    del deployment, invocation
+    raise ReachyProductionPttError
 
 
 def _require_active_deployment(deployment: ActiveReachyPttDeployment) -> None:
@@ -914,6 +1007,31 @@ def _parse_private_generation(value: str) -> int:
     if str(generation) != value or not 1 <= generation <= JCS_MAX_SAFE_INTEGER:
         raise ReachyProductionPttError
     return generation
+
+
+def _parse_private_uuid(value: str) -> UUID:
+    if type(value) is not str:
+        raise ReachyProductionPttError
+    parsed = UUID(value)
+    if str(parsed) != value:
+        raise ReachyProductionPttError
+    return parsed
+
+
+def _parse_bundle_manifest(
+    raw: bytes,
+) -> _ReachyPttBundleManifest | _ReachyPttBundleManifestWithPlayback:
+    for model in (_ReachyPttBundleManifestWithPlayback, _ReachyPttBundleManifest):
+        try:
+            return parse_contract_json(
+                model,
+                raw,
+                max_bytes=MAX_REMOTE_STATE_BYTES,
+                require_canonical=True,
+            )
+        except ContractParseError:
+            continue
+    raise ReachyProductionPttError
 
 
 def _require_sha256(value: object) -> str:
@@ -1203,12 +1321,7 @@ def _read_active_executable_binding(
             max_bytes=MAX_REMOTE_STATE_BYTES,
             allow_empty=False,
         )
-        manifest = parse_contract_json(
-            _ReachyPttBundleManifest,
-            manifest_raw,
-            max_bytes=MAX_REMOTE_STATE_BYTES,
-            require_canonical=True,
-        )
+        manifest = _parse_bundle_manifest(manifest_raw)
         if manifest.runtime_python_executable != expected_runtime_python:
             raise ReachyProductionPttError
         if not hmac.compare_digest(
@@ -1454,7 +1567,11 @@ __all__ = [
     "ReachyPttInvocation",
     "ReachyPttRuntimeBinding",
     "ReachyWakeInvocation",
+    "ReachyWakePlaybackInvocation",
+    "build_production_wake_playback_runtime",
     "parse_private_invocation",
     "parse_private_wake_invocation",
+    "parse_private_wake_playback_invocation",
     "require_bound_wake_deployment",
+    "require_bound_wake_playback_deployment",
 ]
