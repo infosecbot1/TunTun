@@ -1,0 +1,19 @@
+id: face-yunet-sface
+status: blocked_owner_acceptance
+approved_purpose: face_personalization
+runtime: onnxruntime_not_installed
+production_ready: false
+review_date: "2026-09-12"
+reason: "Candidate metadata only. Activation requires exact owner-reviewed artifact hashes, accepted redistribution/provenance, calibration, and presentation-attack evidence."
+artifacts:
+  - role: detector
+    name: face_detection_yunet_2023mar.onnx
+    source: https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet
+    hash_status: missing_owner_review
+  - role: embedder
+    name: face_recognition_sface_2021dec.onnx
+    source: https://github.com/opencv/opencv_zoo/tree/main/models/face_recognition_sface
+    hash_status: missing_owner_review
+input_contract: "explicit active-interaction or enrollment RGB frame handles, bounded to 2000000 bytes each, never durable"
+output_contract: "bounded face observations for three-of-five personalization-only consensus; no action authorization"
+acceptance_gate: "At least 500 held-out comparisons, zero false personalizations, at least 90 percent genuine completion for accepted-quality samples, zero accepted printed/screen/injected-frame attacks, no raw media in durable evidence, and explicit owner acceptance."

@@ -24,6 +24,7 @@ from tuntun_core.services.auth.persistence import (
     LanAdminSessionRepositoryPort,
     PreparedMutationRepositoryPort,
 )
+from tuntun_core.services.identity.face_enrollment import FaceTemplateCiphertext
 from tuntun_core.services.transactions.protocols import AsyncUnitOfWorkProtocol, UnitOfWorkProtocol
 
 ResultT = TypeVar("ResultT")
@@ -209,6 +210,19 @@ class EnrollmentRepositoryPort(Protocol):
 
 
 class BiometricTemplateRepositoryPort(Protocol):
+    async def write_preallocated_face_template(
+        self,
+        *,
+        template_id: UUID,
+        enrollment_session_id: UUID,
+        household_id: UUID,
+        subject_id: UUID,
+        model_version: str,
+        encrypted_template: FaceTemplateCiphertext,
+        consent_receipt_id: UUID,
+        now: object,
+    ) -> BiometricTemplate: ...
+
     async def require_ready_for_approval(
         self,
         template_ids: tuple[UUID, ...],

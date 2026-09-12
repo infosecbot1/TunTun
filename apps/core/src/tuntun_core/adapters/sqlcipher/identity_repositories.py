@@ -43,6 +43,7 @@ from tuntun_core.domain.profile import (
     RequestEnrollment,
 )
 from tuntun_core.services.identity.consent import ConsentDenied
+from tuntun_core.services.identity.face_enrollment import FaceTemplateCiphertext
 from tuntun_core.services.providers.route_authorization import (
     _parse_persisted_route_envelope,
 )
@@ -1378,6 +1379,44 @@ class SqlBiometricTemplateRepository:
         self._uow = uow
         self._audit_commitments = audit_commitments
 
+    async def write_preallocated_face_template(
+        self,
+        *,
+        template_id: UUID,
+        enrollment_session_id: UUID,
+        household_id: UUID,
+        subject_id: UUID,
+        model_version: str,
+        encrypted_template: FaceTemplateCiphertext,
+        consent_receipt_id: UUID,
+        now: object,
+    ) -> BiometricTemplate:
+        if type(encrypted_template) is not FaceTemplateCiphertext:
+            raise TypeError("encrypted face template must be exact FaceTemplateCiphertext")
+        validated_template = FaceTemplateCiphertext(
+            ciphertext=encrypted_template.ciphertext,
+            nonce_envelope=encrypted_template.nonce_envelope,
+            wrapped_dek=encrypted_template.wrapped_dek,
+            root_key_id=encrypted_template.root_key_id,
+        )
+        if type(model_version) is not str or not 1 <= len(model_version) <= 128:
+            raise ValueError("face template model version invalid")
+        timestamp = utc_storage(cast(datetime, now))
+        row = await self._uow.run_sync(
+            lambda tx: self._insert_preallocated_face_template(
+                tx,
+                template_id=template_id,
+                enrollment_session_id=enrollment_session_id,
+                household_id=household_id,
+                subject_id=subject_id,
+                model_version=model_version,
+                encrypted_template=validated_template,
+                consent_receipt_id=consent_receipt_id,
+                timestamp=timestamp,
+            )
+        )
+        return _template_from_row(row)
+
     async def require_ready_for_approval(
         self,
         template_ids: tuple[UUID, ...],
@@ -1504,6 +1543,63 @@ class SqlBiometricTemplateRepository:
             tuple(str(template_id) for template_id in template_ids),
         ).fetchall()
         return tuple(row for row in (_row_to_dict(row) for row in rows) if row is not None)
+
+    @staticmethod
+    def _insert_preallocated_face_template(
+        tx: UnitOfWorkProtocol,
+        *,
+        template_id: UUID,
+        enrollment_session_id: UUID,
+        household_id: UUID,
+        subject_id: UUID,
+        model_version: str,
+        encrypted_template: FaceTemplateCiphertext,
+        consent_receipt_id: UUID,
+        timestamp: str,
+    ) -> dict[str, object]:
+        tx.exec_driver_sql(
+            "INSERT INTO biometric_templates "
+            "(id,subject_id,modality,model_version,ciphertext,nonce,wrapped_dek,"
+            "root_key_id,consent_receipt_id,created_at,expires_at,revoked_at,"
+            "enrollment_session_id) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                str(template_id),
+                str(subject_id),
+                "face",
+                model_version,
+                encrypted_template.ciphertext,
+                encrypted_template.nonce_envelope,
+                encrypted_template.wrapped_dek,
+                encrypted_template.root_key_id,
+                str(consent_receipt_id),
+                timestamp,
+                None,
+                None,
+                str(enrollment_session_id),
+            ),
+        )
+        row = _row_to_dict(
+            tx.exec_driver_sql(
+                "SELECT template.*,subject.household_id "
+                "FROM biometric_templates AS template "
+                "JOIN subjects AS subject ON subject.id=template.subject_id "
+                "WHERE template.id=? AND template.enrollment_session_id=? "
+                "AND template.subject_id=? AND subject.household_id=? "
+                "AND template.modality='face' AND template.consent_receipt_id=? "
+                "AND template.expires_at IS NULL AND template.revoked_at IS NULL",
+                (
+                    str(template_id),
+                    str(enrollment_session_id),
+                    str(subject_id),
+                    str(household_id),
+                    str(consent_receipt_id),
+                ),
+            ).fetchone()
+        )
+        if row is None:
+            raise RuntimeError("biometric_template_write_scope_mismatch")
+        return row
 
     @staticmethod
     def _revoke_subject_modality(
@@ -1690,17 +1786,12 @@ class SqlEventReceiptRepository:
             or event_type not in {remote_event_type, local_event_type}
         ):
             raise ConsentDenied("guest_disclosure_presentation_mismatch")
-        if (
-            occurred_at > timestamp
-            or timestamp - occurred_at
-            > timedelta(seconds=_GUEST_DISCLOSURE_PRESENTATION_SECONDS)
+        if occurred_at > timestamp or timestamp - occurred_at > timedelta(
+            seconds=_GUEST_DISCLOSURE_PRESENTATION_SECONDS
         ):
             raise ConsentDenied("guest_disclosure_presentation_mismatch")
         if event_type == remote_event_type:
-            if (
-                row["device_id"] != row["session_device_id"]
-                or row["kind"] != "reachy"
-            ):
+            if row["device_id"] != row["session_device_id"] or row["kind"] != "reachy":
                 raise ConsentDenied("guest_disclosure_presentation_mismatch")
         elif event_type == local_event_type:
             try:
@@ -1712,9 +1803,7 @@ class SqlEventReceiptRepository:
                     row["session_device_id"],
                     "guest disclosure session device corrupt",
                 )
-                authority = local_guest_disclosure_authority_commitment(
-                    self._local_commitments
-                )
+                authority = local_guest_disclosure_authority_commitment(self._local_commitments)
                 expected = self._local_commitments.commit_private(
                     LOCAL_GUEST_DISCLOSURE_COMMITMENT_PURPOSE,
                     local_guest_disclosure_commitment_payload(
@@ -1731,8 +1820,7 @@ class SqlEventReceiptRepository:
                 )
                 if (
                     type(expected) is not Commitment
-                    or source_device_id
-                    != local_guest_disclosure_source_device_id(household_id)
+                    or source_device_id != local_guest_disclosure_source_device_id(household_id)
                     or source_device_id == session_device_id
                     or row["kind"] != "core_terminal"
                     or row["certificate_fingerprint"]
