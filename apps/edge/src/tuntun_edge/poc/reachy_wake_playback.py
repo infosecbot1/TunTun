@@ -111,6 +111,7 @@ class ReachyWakePlaybackSession:
         self._playback_task: asyncio.Task[None] | None = None
         self._cleanup_task: asyncio.Task[PttSafetyReceipt] | None = None
         self._watchdog_task: asyncio.Task[None] | None = None
+        self._retained_cleanup_tasks: set[asyncio.Task[Any]] = set()
 
     @property
     def final_outcome(self) -> PttSessionOutcome:
@@ -219,6 +220,72 @@ class ReachyWakePlaybackSession:
             operation.close()
             raise
 
+    def _retain_cleanup_task(self, task: asyncio.Task[Any]) -> None:
+        if task.done():
+            return
+        self._retained_cleanup_tasks.add(task)
+        task.add_done_callback(self._retained_cleanup_tasks.discard)
+
+    async def _cancel_cleanup_task(
+        self,
+        task: asyncio.Task[Any],
+        *,
+        timeout: float,
+    ) -> None:
+        task.cancel()
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+        except TimeoutError:
+            self._retain_cleanup_task(task)
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if current is not None and current.cancelling() == 0:
+                return
+            self._retain_cleanup_task(task)
+            raise
+        except BaseException:
+            pass
+
+    async def _join_cancelled_tasks_bounded(
+        self,
+        tasks: list[asyncio.Task[Any]],
+        *,
+        timeout: float,
+    ) -> None:
+        if not tasks:
+            return
+        done, pending = await asyncio.wait(tasks, timeout=timeout)
+        for task in done:
+            with suppress(BaseException):
+                task.result()
+        for task in pending:
+            self._retain_cleanup_task(task)
+
+    async def _run_bounded_cleanup(
+        self,
+        operation: Coroutine[Any, Any, Any],
+        *,
+        name: str,
+        timeout: float | None = None,
+    ) -> bool | None:
+        timeout = _TEARDOWN_SECONDS if timeout is None else timeout
+        try:
+            task = asyncio.create_task(operation, name=name)
+        except BaseException:
+            operation.close()
+            return False
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+        except TimeoutError:
+            await self._cancel_cleanup_task(task, timeout=timeout)
+            return None
+        except asyncio.CancelledError:
+            await self._cancel_cleanup_task(task, timeout=timeout)
+            raise
+        except BaseException:
+            return False
+        return True
+
     async def _accept_guarded(
         self,
         direction: StreamDirection,
@@ -294,12 +361,38 @@ class ReachyWakePlaybackSession:
                         error_reason=PttErrorReason.PLAYBACK_FAILED,
                     )
             elif draft.kind is ControlKind.PLAYBACK_END:
-                await self._close_playback_effect()
+                closed = await self._close_playback_effect()
+                if not closed:
+                    await self._request_cleanup(
+                        PttStopSource.PROTOCOL_REJECTED,
+                        PttSessionOutcome.CLEANUP_INCOMPLETE,
+                        error_reason=PttErrorReason.CLEANUP_INCOMPLETE,
+                    )
 
-    async def _close_playback_effect(self) -> None:
+    async def _close_playback_effect(self) -> bool:
+        closed = True
         try:
             if self._playback_effect_open:
-                await self._media.close_playback()
+                close_result = await self._run_bounded_cleanup(
+                    self._media.close_playback(),
+                    name="reachy-wake-playback-close",
+                )
+                if close_result is None:
+                    closed = False
+                    await self._request_cleanup(
+                        PttStopSource.PROTOCOL_REJECTED,
+                        PttSessionOutcome.CLEANUP_INCOMPLETE,
+                        error_reason=PttErrorReason.CLEANUP_INCOMPLETE,
+                    )
+                elif close_result is False:
+                    closed = False
+                    await self._request_cleanup(
+                        PttStopSource.PROTOCOL_REJECTED,
+                        PttSessionOutcome.PLAYBACK_FAILED,
+                        error_reason=PttErrorReason.PLAYBACK_FAILED,
+                    )
+        except asyncio.CancelledError:
+            raise
         except BaseException:
             await self._request_cleanup(
                 PttStopSource.PROTOCOL_REJECTED,
@@ -310,6 +403,7 @@ class ReachyWakePlaybackSession:
             self._playback_effect_open = False
             self._playback_buffer.clear()
             self._playback_effect_closed.set()
+        return closed
 
     async def _reader_loop(self) -> None:
         while not self._terminal:
@@ -414,8 +508,13 @@ class ReachyWakePlaybackSession:
         name: str,
     ) -> asyncio.Task[bool] | None:
         try:
-            return self._task_spawner.start(operation(), name=name)
+            candidate = operation()
         except BaseException:
+            return None
+        try:
+            return self._task_spawner.start(candidate, name=name)
+        except BaseException:
+            candidate.close()
             return None
 
     async def _observe_local_cleanup(self) -> PttSafetyReceipt:
@@ -490,7 +589,8 @@ class ReachyWakePlaybackSession:
                 bypass_guard=self._guard_poisoned,
             )
 
-        await self._close_playback_effect()
+        if not await self._close_playback_effect():
+            outcome = PttSessionOutcome.CLEANUP_INCOMPLETE
         self._clear_result = self._playback_buffer.clear()
 
         cleanup_deadline = self._now() + _CLEANUP_OBSERVATION_SECONDS
@@ -562,16 +662,15 @@ class ReachyWakePlaybackSession:
             )
             if task is not None and not task.done()
         ]
+        tasks.extend(task for task in self._retained_cleanup_tasks if not task.done())
         for task in tasks:
             task.cancel()
         if tasks:
-            with suppress(TimeoutError):
-                await asyncio.wait_for(
-                    asyncio.gather(*tasks, return_exceptions=True),
-                    timeout=_TEARDOWN_SECONDS,
-                )
-        with suppress(BaseException):
-            await self._transport.close()
+            await self._join_cancelled_tasks_bounded(tasks, timeout=_TEARDOWN_SECONDS)
+        await self._run_bounded_cleanup(
+            self._transport.close(),
+            name="reachy-wake-transport-close",
+        )
 
     async def stop(self, source: PttStopSource) -> PttSafetyReceipt:
         async with self._lifecycle_lock:

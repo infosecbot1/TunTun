@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 from collections.abc import Coroutine
 from typing import Any
 from uuid import UUID
@@ -189,6 +190,55 @@ class CleanupFailureMedia(CaptureForbiddenMedia):
 
     async def disable_audio_reactive(self) -> bool:
         return await self._cleanup_result("audio_reactive")
+
+
+class HangingClosePlaybackMedia(CaptureForbiddenMedia):
+    async def close_playback(self) -> bool:
+        self.events.append("close_playback")
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable hanging close returned")
+
+
+class CancellationResistantClosePlaybackMedia(CaptureForbiddenMedia):
+    def __init__(self) -> None:
+        super().__init__()
+        self.cancel_seen = asyncio.Event()
+        self.release_close = asyncio.Event()
+        self.close_finished = asyncio.Event()
+
+    async def close_playback(self) -> bool:
+        self.events.append("close_playback")
+        try:
+            while not self.release_close.is_set():
+                try:
+                    await self.release_close.wait()
+                except asyncio.CancelledError:
+                    self.cancel_seen.set()
+        finally:
+            self.close_finished.set()
+        return True
+
+
+class CleanupCoroutineTrackingMedia(CaptureForbiddenMedia):
+    def __init__(self) -> None:
+        super().__init__()
+        self.closed_cleanup_coroutines: list[str] = []
+
+    async def _tracked_cleanup(self, name: str) -> bool:
+        try:
+            await asyncio.sleep(0)
+            return True
+        finally:
+            self.closed_cleanup_coroutines.append(name)
+
+    async def stop_playback(self) -> bool:
+        return await self._tracked_cleanup("playback")
+
+    async def stop_motion(self) -> bool:
+        return await self._tracked_cleanup("motion")
+
+    async def disable_audio_reactive(self) -> bool:
+        return await self._tracked_cleanup("audio_reactive")
 
 
 class HappyWakeTransport:
@@ -428,6 +478,31 @@ class StopDuringPlaybackTransport(ProviderDelayTransport):
         )
         self.core_sequence += 1
         self._queue_control(PttControl.playback_end(TURN_ID))
+
+
+class HangingCloseTransport(HappyWakeTransport):
+    def __init__(self, playback_pcm: bytes) -> None:
+        super().__init__(playback_pcm)
+        self.close_started = asyncio.Event()
+
+    async def close(self) -> None:
+        self.close_started.set()
+        await asyncio.Event().wait()
+
+
+class RaisingTaskSpawner:
+    def __init__(self) -> None:
+        self.candidates: list[Coroutine[Any, Any, bool]] = []
+
+    def start(
+        self,
+        operation: Coroutine[Any, Any, bool],
+        *,
+        name: str,
+    ) -> asyncio.Task[bool]:
+        del name
+        self.candidates.append(operation)
+        raise RuntimeError("injected cleanup spawn failure")
 
 
 class SilentOpenTransport(ProviderDelayTransport):
@@ -1002,3 +1077,135 @@ async def test_cleanup_leg_failures_make_receipt_incomplete(
     assert outcome is PttSessionOutcome.CLEANUP_INCOMPLETE
     assert session.final_safety_receipt is not None
     assert not session.final_safety_receipt.is_complete()
+
+
+@pytest.mark.asyncio
+async def test_hanging_close_playback_is_bounded_and_does_not_leak_tasks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(wake_playback_module, "_TEARDOWN_SECONDS", 0.01)
+    media = HangingClosePlaybackMedia()
+    transport = StopDuringPlaybackTransport()
+    session = ReachyWakePlaybackSession(
+        turn_id=TURN_ID,
+        media=media,
+        transport=transport,
+        playback_buffer=FakeBuffer(),
+        clock=FakeClock(),
+        task_spawner=FakeTaskSpawner(),
+    )
+    run_task = asyncio.create_task(session.run(), name="test-wake-run")
+    try:
+        await asyncio.wait_for(media.playback_opened.wait(), timeout=0.2)
+        stop_task = asyncio.create_task(session.stop(PttStopSource.SUPERVISOR_INPUT))
+        await asyncio.wait_for(transport.stop_sent.wait(), timeout=0.2)
+        transport.queue_late_playback_end()
+
+        receipt = await asyncio.wait_for(stop_task, timeout=0.5)
+        outcome = await asyncio.wait_for(run_task, timeout=0.5)
+
+        assert receipt.is_complete()
+        assert outcome is PttSessionOutcome.CLEANUP_INCOMPLETE
+        leaked = [
+            task
+            for task in asyncio.all_tasks()
+            if task is not asyncio.current_task()
+            and task.get_name().startswith("reachy-wake-")
+            and not task.done()
+        ]
+        assert leaked == []
+    finally:
+        if not run_task.done():
+            run_task.cancel()
+            await asyncio.gather(run_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_cancellation_resistant_close_playback_is_retained_without_blocking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(wake_playback_module, "_TEARDOWN_SECONDS", 0.01)
+    media = CancellationResistantClosePlaybackMedia()
+    transport = StopDuringPlaybackTransport()
+    session = ReachyWakePlaybackSession(
+        turn_id=TURN_ID,
+        media=media,
+        transport=transport,
+        playback_buffer=FakeBuffer(),
+        clock=FakeClock(),
+        task_spawner=FakeTaskSpawner(),
+    )
+    run_task = asyncio.create_task(session.run(), name="test-wake-run")
+    try:
+        await asyncio.wait_for(media.playback_opened.wait(), timeout=0.2)
+        stop_task = asyncio.create_task(session.stop(PttStopSource.SUPERVISOR_INPUT))
+        await asyncio.wait_for(transport.stop_sent.wait(), timeout=0.2)
+        transport.queue_late_playback_end()
+
+        receipt = await asyncio.wait_for(stop_task, timeout=0.5)
+        outcome = await asyncio.wait_for(run_task, timeout=0.5)
+
+        assert receipt.is_complete()
+        assert outcome is PttSessionOutcome.CLEANUP_INCOMPLETE
+        assert media.cancel_seen.is_set()
+        assert not media.close_finished.is_set()
+
+        media.release_close.set()
+        await asyncio.wait_for(media.close_finished.wait(), timeout=0.5)
+        await asyncio.sleep(0)
+        leaked = [
+            task
+            for task in asyncio.all_tasks()
+            if task is not asyncio.current_task()
+            and task.get_name().startswith("reachy-wake-")
+            and not task.done()
+        ]
+        assert leaked == []
+    finally:
+        media.release_close.set()
+        if not run_task.done():
+            run_task.cancel()
+            await asyncio.gather(run_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_hanging_transport_close_is_bounded_after_completed_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(wake_playback_module, "_TEARDOWN_SECONDS", 0.01)
+    transport = HangingCloseTransport(b"\x11\x00\x12\x00")
+    session = ReachyWakePlaybackSession(
+        turn_id=TURN_ID,
+        media=CaptureForbiddenMedia(),
+        transport=transport,
+        playback_buffer=FakeBuffer(),
+        clock=FakeClock(),
+        task_spawner=FakeTaskSpawner(),
+    )
+
+    outcome = await asyncio.wait_for(session.run(), timeout=0.5)
+
+    assert outcome is PttSessionOutcome.COMPLETED
+    assert transport.close_started.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.filterwarnings("error:coroutine .* was never awaited:RuntimeWarning")
+async def test_failed_cleanup_task_spawn_closes_candidate_coroutines() -> None:
+    media = CleanupCoroutineTrackingMedia()
+    spawner = RaisingTaskSpawner()
+    session = ReachyWakePlaybackSession(
+        turn_id=TURN_ID,
+        media=media,
+        transport=HappyWakeTransport(b"\x13\x00\x14\x00"),
+        playback_buffer=FakeBuffer(),
+        clock=FakeClock(),
+        task_spawner=spawner,
+    )
+
+    receipt = await asyncio.wait_for(session.stop(PttStopSource.SUPERVISOR_INPUT), timeout=0.5)
+    gc.collect()
+
+    assert not receipt.is_complete()
+    assert len(spawner.candidates) == 3
+    assert all(getattr(candidate, "cr_frame", None) is None for candidate in spawner.candidates)

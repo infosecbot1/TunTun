@@ -25,6 +25,10 @@ Implemented `ReachyWakePlaybackSession` in `apps/edge/src/tuntun_edge/poc/reachy
 - GREEN 4: Added startup rollback teardown before returning `CLEANUP_INCOMPLETE`.
 - RED 5: `stop()` before `run()` hung because no writer existed to flush STOP/receipt.
 - GREEN 5: Added local-only pre-run cleanup path with idempotent receipt return.
+- RED 6: Review regressions exposed unbounded `close_playback` / `transport.close` teardown and a cleanup coroutine leak when `task_spawner.start()` raised.
+- GREEN 6: Added real-loop bounded cleanup tasks, retained pending cleanup tasks, bounded transport close, cancellation-preserving close handling, and explicit candidate coroutine closure on failed spawn.
+- RED 7: Cancellation-resistant `close_playback` did not complete within the focused regression timeout because the post-cancel join awaited the child task unbounded.
+- GREEN 7: Changed the post-cancel join to shield and retain pending cleanup tasks without swallowing caller cancellation.
 
 ## Behavioral coverage
 
@@ -42,11 +46,16 @@ The focused session tests prove:
 - Stop before run and concurrent stop calls are idempotent and bounded.
 - Run cancellation emits CANCEL, completes cleanup, and re-raises cancellation.
 - Cleanup leg false/raise/hang produces an incomplete receipt and `CLEANUP_INCOMPLETE`.
+- Hanging and cancellation-resistant playback close paths are bounded and leave no wake task after retained cleanup completes.
+- Hanging transport close is bounded after a completed turn.
+- Cleanup operation spawn failure closes candidate coroutines; warning-as-error coverage verifies no unawaited coroutine warning.
 
 ## Verification
 
 - `.venv/bin/python -m pytest tests/unit/edge/test_wake_playback_session.py -q`
-  - `24 passed, 1 warning`
+  - `28 passed, 1 warning`
+- `.venv/bin/python -m pytest tests/unit/edge/test_wake_playback_session.py::test_hanging_close_playback_is_bounded_and_does_not_leak_tasks tests/unit/edge/test_wake_playback_session.py::test_cancellation_resistant_close_playback_is_retained_without_blocking tests/unit/edge/test_wake_playback_session.py::test_hanging_transport_close_is_bounded_after_completed_turn tests/unit/edge/test_wake_playback_session.py::test_failed_cleanup_task_spawn_closes_candidate_coroutines -q`
+  - `4 passed, 1 warning`
 - `.venv/bin/python -m pytest tests/unit/poc/test_framing.py -k wake_playback -q`
   - `26 passed, 122 deselected, 1 warning`
 - `.venv/bin/python -m pytest tests/unit/edge/test_reachy_ptt.py -k 'stop or cleanup' -q`
