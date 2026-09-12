@@ -179,6 +179,26 @@ class _FakeProcess:
         return self.returncode
 
 
+class _BlockingWaitProcess(_FakeProcess):
+    def __init__(self) -> None:
+        super().__init__()
+        self.wait_started = asyncio.Event()
+        self.wait_release = asyncio.Event()
+        self.wait_cancelled = False
+
+    async def wait(self) -> int:
+        self.wait_calls += 1
+        self.wait_started.set()
+        try:
+            await self.wait_release.wait()
+        except asyncio.CancelledError:
+            self.wait_cancelled = True
+            raise
+        if self.returncode is None:
+            self.returncode = 0
+        return self.returncode
+
+
 class _FloodingStderr:
     def __init__(self, chunk_count: int) -> None:
         self.chunk_count = chunk_count
@@ -254,6 +274,14 @@ def _stage_payload_and_artifacts() -> tuple[dict[str, object], bytes]:
         },
     ]
     return {"bundle_sha256": "6" * 64, "artifacts": records}, manifest + edge
+
+
+def test_forced_close_observer_suppresses_base_exception_results() -> None:
+    class FailedTask:
+        def result(self) -> None:
+            raise SystemExit("private close detail")
+
+    ssh_forced_module._observe_forced_close_task(cast(asyncio.Task[None], FailedTask()))
 
 
 @pytest.mark.asyncio
@@ -827,6 +855,42 @@ async def test_post_dispatch_stdout_read_drains_buffer_after_process_exit(
     assert normal_read_error.value.code is SshBridgeErrorCode.CLOSED
     assert drained == b"tail"
     await process.close()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_close_keeps_forced_cleanup_retryable_and_observed(
+    tmp_path: Path,
+) -> None:
+    repository = private_repository(tmp_path)
+    state = publish_state_with_status(repository, ReachyA05StateStatus.ACTIVE)
+    fake_process = _BlockingWaitProcess()
+
+    async def factory(*_argv: str, **_kwargs: object) -> _BlockingWaitProcess:
+        return fake_process
+
+    process = await SshForcedCommandProcess.spawn(
+        repository,
+        expectation=valid_expectation(state),
+        process_factory=factory,
+    )
+
+    close_task = asyncio.create_task(process.close())
+    await fake_process.wait_started.wait()
+    assert fake_process.returncode is None
+    close_task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await close_task
+
+    assert fake_process.returncode is None
+    assert fake_process.wait_cancelled is False
+    assert process._closed is True
+
+    fake_process.wait_release.set()
+    await process.close()
+
+    assert fake_process.returncode == 0
+    assert process._closed is True
 
 
 @pytest.mark.asyncio

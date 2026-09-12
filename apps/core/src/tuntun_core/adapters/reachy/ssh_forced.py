@@ -754,6 +754,7 @@ class SshForcedCommandProcess:
         self._closed = False
         self._stdin_closed = False
         self._close_lock = asyncio.Lock()
+        self._close_task: asyncio.Task[None] | None = None
 
     @classmethod
     async def spawn(
@@ -1134,35 +1135,47 @@ class SshForcedCommandProcess:
 
     async def close(self) -> None:
         async with self._close_lock:
-            if self._closed:
-                return
-            self._closed = True
-            close_error: BaseException | None = None
-            try:
-                await self._close_stdin_then_process()
-            except BaseException as error:
-                close_error = error
-            finally:
-                await self._finish_stderr_drain()
-                if self._spawn_lease_context is not None:
-                    try:
-                        _exit_spawn_lease_context(
-                            self._spawn_lease_context,
-                            primary_error=close_error,
-                        )
-                    except SshBridgeError as error:
-                        if close_error is None:
-                            close_error = error
-                        else:
-                            close_error.add_note("additional spawn authority cleanup failure")
-                    finally:
-                        self._spawn_lease_context = None
-                        self._spawn_lease = None
-            if close_error is not None:
-                raise close_error
+            task = self._close_task
+            if task is None:
+                if self._closed:
+                    return
+                task = asyncio.create_task(
+                    self._close_once(),
+                    name=f"ssh-forced-close:{self._process.pid}",
+                )
+                task.add_done_callback(_observe_forced_close_task)
+                self._close_task = task
+        await asyncio.shield(task)
+
+    async def _close_once(self) -> None:
+        self._closed = True
+        close_error: BaseException | None = None
+        try:
+            await self._close_stdin_then_process()
+        except BaseException as error:
+            close_error = error
+        finally:
+            await self._finish_stderr_drain()
+            if self._spawn_lease_context is not None:
+                try:
+                    _exit_spawn_lease_context(
+                        self._spawn_lease_context,
+                        primary_error=close_error,
+                    )
+                except SshBridgeError as error:
+                    if close_error is None:
+                        close_error = error
+                    else:
+                        close_error.add_note("additional spawn authority cleanup failure")
+                finally:
+                    self._spawn_lease_context = None
+                    self._spawn_lease = None
+            self._close_task = None
+        if close_error is not None:
+            raise close_error
 
     def _require_open(self) -> None:
-        if self._closed or self._process.returncode is not None:
+        if self._closed or self._close_task is not None or self._process.returncode is not None:
             raise SshBridgeError(SshBridgeErrorCode.CLOSED)
 
     async def _attempt_status_reconciliation(
@@ -2004,6 +2017,11 @@ async def _wait_process(process: _ProcessProtocol, timeout: float) -> bool:
     except (OSError, RuntimeError):
         return False
     return True
+
+
+def _observe_forced_close_task(task: asyncio.Task[None]) -> None:
+    with contextlib.suppress(BaseException):
+        task.result()
 
 
 def _validated_process_group_leader(pid: int) -> bool:

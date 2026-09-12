@@ -18,6 +18,9 @@ from .commissioning import (
     ReachyA05StateStatus,
 )
 from .ssh_forced import (
+    SSH_KILL_SECONDS,
+    SSH_STDIN_CLOSE_SECONDS,
+    SSH_TERM_SECONDS,
     DispatchVerb,
     ProcessFactory,
     SshForcedCommandProcess,
@@ -25,7 +28,9 @@ from .ssh_forced import (
 
 WAKE_CAPTURE_TIMEOUT_SECONDS: Final = 10.0
 WAKE_CAPTURE_HARD_TIMEOUT_SECONDS: Final = 30.0
-WAKE_PROCESS_CLEANUP_SECONDS: Final = 3.5
+WAKE_PROCESS_CLEANUP_SECONDS: Final = (
+    2 * SSH_STDIN_CLOSE_SECONDS + SSH_TERM_SECONDS + 2 * SSH_KILL_SECONDS + 0.5
+)
 WAKE_STDOUT_READ_CHUNK_BYTES: Final = 8192
 
 _CONTROL_FLOW_ERRORS: tuple[type[BaseException], ...] = (

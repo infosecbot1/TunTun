@@ -22,7 +22,11 @@ from tuntun_core.adapters.reachy.commissioning import (
     ReachyA05StateStatus,
 )
 from tuntun_core.adapters.reachy.ssh_forced import SshDispatcherResponse
-from tuntun_core.adapters.reachy.ssh_wake import SshWakeBridge, SshWakeBridgeError
+from tuntun_core.adapters.reachy.ssh_wake import (
+    WAKE_PROCESS_CLEANUP_SECONDS,
+    SshWakeBridge,
+    SshWakeBridgeError,
+)
 from tuntun_core.services.poc.ports import CapturedTurnError
 
 from tests.fixtures.reachy_a05_commissioning import (
@@ -542,3 +546,15 @@ def test_wake_bridge_error_repr_is_content_free() -> None:
     assert repr(error) == "SshWakeBridgeError()"
     with pytest.raises(CapturedTurnError):
         raise CapturedTurnError()
+
+
+def test_wake_bridge_cleanup_timeout_covers_forced_close_budget() -> None:
+    from tuntun_core.adapters.reachy import ssh_forced
+
+    forced_close_budget = (
+        2 * ssh_forced.SSH_STDIN_CLOSE_SECONDS
+        + ssh_forced.SSH_TERM_SECONDS
+        + 2 * ssh_forced.SSH_KILL_SECONDS
+    )
+
+    assert forced_close_budget <= WAKE_PROCESS_CLEANUP_SECONDS
