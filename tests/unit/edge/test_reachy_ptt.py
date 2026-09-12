@@ -7386,6 +7386,7 @@ def test_edge_cli_has_exact_parameter_free_ptt_surface() -> None:
         "managed",
         "verify-install",
         "wake",
+        "wake-playback",
         "simulate-ptt",
         "reachy",
     ]

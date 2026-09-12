@@ -36,6 +36,7 @@ def test_edge_cli_keeps_importable_typer_app_and_single_dispatcher() -> None:
         "managed",
         "verify-install",
         "wake",
+        "wake-playback",
         "simulate-ptt",
         "reachy",
     ]
