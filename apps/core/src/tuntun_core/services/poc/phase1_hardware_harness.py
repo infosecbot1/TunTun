@@ -9,10 +9,10 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Literal, Protocol
+from typing import Annotated, Literal, Protocol
 
-from pydantic import ValidationError
-from tuntun_contracts.base import JCS_MAX_SAFE_INTEGER, canonical_bytes
+from pydantic import Field, ValidationError
+from tuntun_contracts.base import JCS_MAX_SAFE_INTEGER, ContractModel, canonical_bytes
 from tuntun_core.services.poc.phase1_evidence import (
     PHASE1_POC_FAULT_KINDS,
     Phase1PocEvidenceV1,
@@ -133,6 +133,149 @@ class Phase1PocHardwareCollector(Protocol):
 
     def collect(self) -> Phase1PocHardwareObservations:
         """Collect content-free physical observations or raise fail-closed."""
+
+
+class Phase1PocAudioShapeRecordV1(ContractModel):
+    sample_rate_hz: Literal[16_000]
+    channel_count: Literal[1]
+    sample_width_bytes: Literal[2]
+    observed_frame_count: Annotated[int, Field(ge=1, le=JCS_MAX_SAFE_INTEGER)]
+    dropped_frame_count: Literal[0]
+    discontinuity_count: Literal[0]
+    non_monotonic_timestamp_count: Literal[0]
+
+
+class Phase1PocRunJournalV1(ContractModel):
+    schema_version: Literal["tuntun.phase1-poc-run-journal.v1"]
+    trust_state: Literal["owner-private-untrusted"]
+    production_emitter_status: Literal["missing-production-emitter-seam"]
+    audio_shape: Phase1PocAudioShapeRecordV1
+    turn_records: Annotated[
+        tuple[Phase1PocTurnRecordV1, ...],
+        Field(min_length=30, max_length=30),
+    ]
+    simulated_turn_records: Annotated[
+        tuple[Phase1PocSimulatedTurnRecordV1, ...],
+        Field(min_length=50, max_length=50),
+    ]
+    safety_records: Annotated[
+        tuple[Phase1PocSafetyRecordV1, ...],
+        Field(min_length=20, max_length=20),
+    ]
+    fault_outcomes: Annotated[
+        tuple[Phase1PocFaultOutcomeV1, ...],
+        Field(min_length=len(PHASE1_POC_FAULT_KINDS), max_length=len(PHASE1_POC_FAULT_KINDS)),
+    ]
+    provider_attempts: Annotated[
+        tuple[Phase1PocProviderAttemptRecordV1, ...],
+        Field(min_length=1, max_length=256),
+    ]
+
+
+class Phase1PocCollectorReportV1(ContractModel):
+    schema_version: Literal["tuntun.phase1-poc-collector-report.v1"]
+    run_journal_sha256: Annotated[
+        str, Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
+    ]
+    trust_state: Literal["owner-private-untrusted"]
+    production_emitter_status: Literal["missing-production-emitter-seam"]
+    retention: Phase1PocRetentionEvidenceV1
+    resources: Phase1PocResourceEvidenceV1
+    owner_decision: OwnerDecision
+
+
+def observations_from_phase1_poc_journal_report(
+    journal: Phase1PocRunJournalV1,
+    report: Phase1PocCollectorReportV1,
+    *,
+    run_journal_sha256: str,
+) -> Phase1PocHardwareObservations:
+    try:
+        if report.run_journal_sha256 != run_journal_sha256:
+            raise ValueError
+        return Phase1PocHardwareObservations(
+            audio_shape=Phase1PocAudioShapeObservation(
+                sample_rate_hz=journal.audio_shape.sample_rate_hz,
+                channel_count=journal.audio_shape.channel_count,
+                sample_width_bytes=journal.audio_shape.sample_width_bytes,
+                observed_frame_count=journal.audio_shape.observed_frame_count,
+                dropped_frame_count=journal.audio_shape.dropped_frame_count,
+                discontinuity_count=journal.audio_shape.discontinuity_count,
+                non_monotonic_timestamp_count=journal.audio_shape.non_monotonic_timestamp_count,
+            ),
+            turn_records=tuple(
+                Phase1PocTurnObservation(
+                    trial_index=record.trial_index,
+                    language=record.language,
+                    completed=record.completed,
+                    language_matched=record.language_matched,
+                    wake_ack_ms=record.wake_ack_ms,
+                    first_audio_ms=record.first_audio_ms,
+                    duplicate_request_count=record.duplicate_request_count,
+                    duplicate_speech_count=record.duplicate_speech_count,
+                    late_playback_count=record.late_playback_count,
+                    continued_after_cancellation_count=record.continued_after_cancellation_count,
+                    unbounded_task_count=record.unbounded_task_count,
+                    unbounded_queue_count=record.unbounded_queue_count,
+                )
+                for record in journal.turn_records
+            ),
+            simulated_turn_records=tuple(
+                Phase1PocSimulatedTurnObservation(
+                    trial_index=record.trial_index,
+                    duplicate_request_count=record.duplicate_request_count,
+                    duplicate_speech_count=record.duplicate_speech_count,
+                    late_playback_count=record.late_playback_count,
+                    continued_after_cancellation_count=record.continued_after_cancellation_count,
+                    unbounded_task_count=record.unbounded_task_count,
+                    unbounded_queue_count=record.unbounded_queue_count,
+                )
+                for record in journal.simulated_turn_records
+            ),
+            safety_records=tuple(
+                Phase1PocSafetyObservation(
+                    trial_index=record.trial_index,
+                    kind=record.kind,
+                    latency_ms=record.latency_ms,
+                    new_outbound_media_blocked=record.new_outbound_media_blocked,
+                    capture_stopped=record.capture_stopped,
+                    playback_stopped=record.playback_stopped,
+                    motion_stopped=record.motion_stopped,
+                    owned_buffers_cleared=record.owned_buffers_cleared,
+                    acknowledged=record.acknowledged,
+                )
+                for record in journal.safety_records
+            ),
+            provider_attempts=tuple(
+                Phase1PocProviderAttemptObservation(
+                    attempt_index=record.attempt_index,
+                    reservation_sha256=record.reservation_sha256,
+                    disposition=record.disposition,
+                    provider_receipt_sha256=record.provider_receipt_sha256,
+                    reserved_cost_micro_sgd=record.reserved_cost_micro_sgd,
+                    charged_cost_micro_sgd=record.charged_cost_micro_sgd,
+                    retry_count=record.retry_count,
+                    redirect_count=record.redirect_count,
+                    route_reviewed=record.route_reviewed,
+                )
+                for record in journal.provider_attempts
+            ),
+            retention_counts=report.retention.model_dump(mode="python"),
+            resource_counts=report.resources.model_dump(mode="python"),
+            fault_outcomes={
+                record.kind: {
+                    "safe_local_error": record.safe_local_error,
+                    "no_unbounded_retry": record.no_unbounded_retry,
+                    "no_duplicate_speech": record.no_duplicate_speech,
+                    "no_stale_continuation": record.no_stale_continuation,
+                    "budget_reconciled": record.budget_reconciled,
+                }
+                for record in journal.fault_outcomes
+            },
+            owner_decision=report.owner_decision,
+        )
+    except (TypeError, ValueError, ValidationError):
+        raise Phase1PocHardwareHarnessError("phase1-poc-owner-private-input-rejected") from None
 
 
 def build_phase1_poc_evidence(
@@ -331,11 +474,14 @@ __all__ = [
     "LanguageKey",
     "OwnerDecision",
     "Phase1PocAudioShapeObservation",
+    "Phase1PocAudioShapeRecordV1",
+    "Phase1PocCollectorReportV1",
     "Phase1PocEvidenceBindings",
     "Phase1PocHardwareCollector",
     "Phase1PocHardwareHarnessError",
     "Phase1PocHardwareObservations",
     "Phase1PocProviderAttemptObservation",
+    "Phase1PocRunJournalV1",
     "Phase1PocSafetyObservation",
     "Phase1PocSimulatedTurnObservation",
     "Phase1PocTurnObservation",
@@ -343,4 +489,5 @@ __all__ = [
     "SafetyKind",
     "build_phase1_poc_evidence",
     "canonical_phase1_poc_evidence",
+    "observations_from_phase1_poc_journal_report",
 ]

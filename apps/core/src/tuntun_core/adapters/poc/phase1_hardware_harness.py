@@ -5,11 +5,18 @@ from __future__ import annotations
 import os
 import stat
 from collections.abc import Mapping
+from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 
+from tuntun_contracts.base import ContractParseError, parse_contract_json
 from tuntun_core.services.poc.phase1_hardware_harness import (
+    Phase1PocCollectorReportV1,
     Phase1PocHardwareCollector,
     Phase1PocHardwareHarnessError,
+    Phase1PocHardwareObservations,
+    Phase1PocRunJournalV1,
+    observations_from_phase1_poc_journal_report,
 )
 
 REACHY_HARDWARE_OPT_IN_ENV = "TUNTUN_ALLOW_REACHY_HARDWARE"
@@ -17,8 +24,11 @@ PHASE1_POC_HARDWARE_OPT_IN_ENV = "TUNTUN_PHASE1_POC_HARDWARE"
 PHASE1_POC_TRUSTED_PREREQUISITES_ENV = "TUNTUN_PHASE1_POC_TRUSTED_PREREQUISITES"
 _EXPECTED_GATE_VALUE = "1"
 _MAX_EVIDENCE_BYTES = 262_144
+_MAX_OWNER_PRIVATE_INPUT_BYTES = 262_144
 _OWNER_ONLY_MODE = 0o600
+_UNSAFE_DIRECTORY_MODE_BITS = 0o022
 _WRITE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
+_READ_FLAGS = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
 
 
 def require_phase1_poc_hardware_gate(environ: Mapping[str, str] | None = None) -> None:
@@ -59,8 +69,105 @@ def write_owner_only_phase1_poc_evidence(path: Path, raw: bytes) -> None:
             os.close(fd)
 
 
+def read_owner_only_phase1_poc_artifact(
+    path: Path,
+    *,
+    expected_sha256: str,
+    max_bytes: int = _MAX_OWNER_PRIVATE_INPUT_BYTES,
+) -> bytes:
+    if not _is_sha256(expected_sha256) or type(max_bytes) is not int or max_bytes <= 0:
+        raise Phase1PocHardwareHarnessError("phase1-poc-owner-private-input-rejected")
+    fd: int | None = None
+    try:
+        _require_owner_private_path_boundary(path)
+        before = path.stat(follow_symlinks=False)
+        _require_owner_private_artifact(before, max_bytes=max_bytes)
+        fd = os.open(path, _READ_FLAGS)
+        opened = os.fstat(fd)
+        _require_owner_private_artifact(opened, max_bytes=max_bytes)
+        after = path.stat(follow_symlinks=False)
+        _require_owner_private_path_boundary(path)
+        _require_owner_private_artifact(after, max_bytes=max_bytes)
+        if _artifact_identity(before) != _artifact_identity(opened):
+            raise Phase1PocHardwareHarnessError("phase1-poc-owner-private-input-rejected")
+        if _artifact_identity(opened) != _artifact_identity(after):
+            raise Phase1PocHardwareHarnessError("phase1-poc-owner-private-input-rejected")
+        raw = _read_exact(fd, opened.st_size)
+        final = os.fstat(fd)
+        if _artifact_identity(opened) != _artifact_identity(final):
+            raise Phase1PocHardwareHarnessError("phase1-poc-owner-private-input-rejected")
+    except Phase1PocHardwareHarnessError:
+        raise
+    except OSError:
+        raise Phase1PocHardwareHarnessError("phase1-poc-owner-private-input-rejected") from None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                raise Phase1PocHardwareHarnessError(
+                    "phase1-poc-owner-private-input-rejected"
+                ) from None
+    if sha256(raw).hexdigest() != expected_sha256:
+        raise Phase1PocHardwareHarnessError("phase1-poc-owner-private-input-rejected")
+    return raw
+
+
 def build_phase1_poc_hardware_collector() -> Phase1PocHardwareCollector:
     raise Phase1PocHardwareHarnessError("phase1-poc-hardware-collector-unavailable")
+
+
+def build_owner_private_phase1_poc_hardware_collector(
+    *,
+    run_journal_path: Path,
+    expected_run_journal_sha256: str,
+    collector_report_path: Path,
+    expected_collector_report_sha256: str,
+) -> Phase1PocHardwareCollector:
+    return _OwnerPrivateArtifactCollector(
+        run_journal_path=run_journal_path,
+        expected_run_journal_sha256=expected_run_journal_sha256,
+        collector_report_path=collector_report_path,
+        expected_collector_report_sha256=expected_collector_report_sha256,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _OwnerPrivateArtifactCollector:
+    run_journal_path: Path
+    expected_run_journal_sha256: str
+    collector_report_path: Path
+    expected_collector_report_sha256: str
+
+    def collect(self) -> Phase1PocHardwareObservations:
+        try:
+            journal_raw = read_owner_only_phase1_poc_artifact(
+                self.run_journal_path,
+                expected_sha256=self.expected_run_journal_sha256,
+            )
+            report_raw = read_owner_only_phase1_poc_artifact(
+                self.collector_report_path,
+                expected_sha256=self.expected_collector_report_sha256,
+            )
+            journal = parse_contract_json(
+                Phase1PocRunJournalV1,
+                journal_raw,
+                max_bytes=_MAX_OWNER_PRIVATE_INPUT_BYTES,
+                require_canonical=True,
+            )
+            report = parse_contract_json(
+                Phase1PocCollectorReportV1,
+                report_raw,
+                max_bytes=_MAX_OWNER_PRIVATE_INPUT_BYTES,
+                require_canonical=True,
+            )
+            return observations_from_phase1_poc_journal_report(
+                journal,
+                report,
+                run_journal_sha256=sha256(journal_raw).hexdigest(),
+            )
+        except (ContractParseError, Phase1PocHardwareHarnessError, TypeError, ValueError):
+            raise Phase1PocHardwareHarnessError("phase1-poc-owner-private-input-rejected") from None
 
 
 def _write_all(fd: int, raw: bytes) -> None:
@@ -72,11 +179,83 @@ def _write_all(fd: int, raw: bytes) -> None:
         written += count
 
 
+def _read_exact(fd: int, size: int) -> bytes:
+    remaining = size
+    chunks: list[bytes] = []
+    while remaining:
+        chunk = os.read(fd, min(remaining, 8192))
+        if not chunk:
+            raise OSError("short artifact read")
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def _require_owner_private_artifact(value: os.stat_result, *, max_bytes: int) -> None:
+    if (
+        not stat.S_ISREG(value.st_mode)
+        or stat.S_IMODE(value.st_mode) != _OWNER_ONLY_MODE
+        or value.st_uid != os.geteuid()
+        or value.st_nlink != 1
+        or not 1 <= value.st_size <= max_bytes
+    ):
+        raise Phase1PocHardwareHarnessError("phase1-poc-owner-private-input-rejected")
+
+
+def _require_owner_private_path_boundary(path: Path) -> None:
+    if not path.is_absolute() or any(part == ".." for part in path.parts):
+        raise Phase1PocHardwareHarnessError("phase1-poc-owner-private-input-rejected")
+    current = Path(path.anchor)
+    ancestor_parts = path.parts[1:-1]
+    try:
+        _require_owner_private_directory(current.lstat())
+        for part in ancestor_parts:
+            current = current / part
+            _require_owner_private_directory(current.lstat())
+    except Phase1PocHardwareHarnessError:
+        raise
+    except OSError:
+        raise Phase1PocHardwareHarnessError("phase1-poc-owner-private-input-rejected") from None
+
+
+def _require_owner_private_directory(value: os.stat_result) -> None:
+    mode = stat.S_IMODE(value.st_mode)
+    if (
+        stat.S_ISLNK(value.st_mode)
+        or not stat.S_ISDIR(value.st_mode)
+        or value.st_uid not in (0, os.geteuid())
+        or mode & _UNSAFE_DIRECTORY_MODE_BITS
+    ):
+        raise Phase1PocHardwareHarnessError("phase1-poc-owner-private-input-rejected")
+
+
+def _artifact_identity(value: os.stat_result) -> tuple[int, int, int, int, int, int, int]:
+    return (
+        value.st_dev,
+        value.st_ino,
+        stat.S_IMODE(value.st_mode),
+        value.st_uid,
+        value.st_nlink,
+        value.st_size,
+        value.st_ctime_ns,
+    )
+
+
+def _is_sha256(value: object) -> bool:
+    return (
+        type(value) is str
+        and len(value) == 64
+        and all(character in "0123456789abcdef" for character in value)
+    )
+
+
 __all__ = [
     "PHASE1_POC_HARDWARE_OPT_IN_ENV",
     "PHASE1_POC_TRUSTED_PREREQUISITES_ENV",
     "REACHY_HARDWARE_OPT_IN_ENV",
+    "build_owner_private_phase1_poc_hardware_collector",
     "build_phase1_poc_hardware_collector",
+    "read_owner_only_phase1_poc_artifact",
     "require_phase1_poc_hardware_gate",
     "write_owner_only_phase1_poc_evidence",
 ]

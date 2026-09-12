@@ -9,6 +9,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 from tuntun_core.adapters.poc.phase1_hardware_harness import (
+    build_owner_private_phase1_poc_hardware_collector,
     build_phase1_poc_hardware_collector,
     require_phase1_poc_hardware_gate,
     write_owner_only_phase1_poc_evidence,
@@ -45,13 +46,37 @@ def main(
     parser.add_argument("--expected-wake-model-receipt-sha256", required=True)
     parser.add_argument("--expected-stop-model-receipt-sha256", required=True)
     parser.add_argument("--expected-vad-model-receipt-sha256", required=True)
+    parser.add_argument("--run-journal", type=Path)
+    parser.add_argument("--expected-run-journal-sha256")
+    parser.add_argument("--collector-report", type=Path)
+    parser.add_argument("--expected-collector-report-sha256")
     args = parser.parse_args(argv)
 
     try:
         require_phase1_poc_hardware_gate(environ)
-        factory = (
-            build_phase1_poc_hardware_collector if collector_factory is None else collector_factory
+        owner_private_inputs = (
+            args.run_journal,
+            args.expected_run_journal_sha256,
+            args.collector_report,
+            args.expected_collector_report_sha256,
         )
+        if any(value is not None for value in owner_private_inputs) and any(
+            value is None for value in owner_private_inputs
+        ):
+            raise Phase1PocHardwareHarnessError("phase1-poc-owner-private-inputs-incomplete")
+        if collector_factory is not None:
+            factory = collector_factory
+        elif all(value is not None for value in owner_private_inputs):
+
+            def factory() -> Phase1PocHardwareCollector:
+                return build_owner_private_phase1_poc_hardware_collector(
+                    run_journal_path=args.run_journal,
+                    expected_run_journal_sha256=args.expected_run_journal_sha256,
+                    collector_report_path=args.collector_report,
+                    expected_collector_report_sha256=args.expected_collector_report_sha256,
+                )
+        else:
+            factory = build_phase1_poc_hardware_collector
         collector = factory()
         observations = collector.collect()
         raw = canonical_phase1_poc_evidence(

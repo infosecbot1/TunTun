@@ -1,10 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+from dataclasses import asdict
+from hashlib import sha256
 from pathlib import Path
+from typing import cast
 
 import pytest
+from tuntun_contracts.base import canonical_mapping_bytes
 from tuntun_core.services.poc.phase1_evidence import (
     PHASE1_POC_FAULT_KINDS,
     Phase1PocEvidenceError,
@@ -178,6 +183,94 @@ def _gate_env() -> dict[str, str]:
     }
 
 
+def _write_owner_private(path: Path, raw: bytes, *, mode: int = 0o600) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    try:
+        os.write(fd, raw)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _journal_value() -> dict[str, object]:
+    observations = _Collector().collect()
+    return {
+        "schema_version": "tuntun.phase1-poc-run-journal.v1",
+        "trust_state": "owner-private-untrusted",
+        "production_emitter_status": "missing-production-emitter-seam",
+        "audio_shape": asdict(observations.audio_shape),
+        "turn_records": [asdict(record) for record in observations.turn_records],
+        "simulated_turn_records": [
+            asdict(record) for record in observations.simulated_turn_records
+        ],
+        "safety_records": [asdict(record) for record in observations.safety_records],
+        "fault_outcomes": [
+            {"kind": kind, **dict(outcome)} for kind, outcome in observations.fault_outcomes.items()
+        ],
+        "provider_attempts": [asdict(record) for record in observations.provider_attempts],
+    }
+
+
+def _report_value(run_journal_sha256: str) -> dict[str, object]:
+    observations = _Collector().collect()
+    return {
+        "schema_version": "tuntun.phase1-poc-collector-report.v1",
+        "run_journal_sha256": run_journal_sha256,
+        "trust_state": "owner-private-untrusted",
+        "production_emitter_status": "missing-production-emitter-seam",
+        "retention": dict(observations.retention_counts),
+        "resources": dict(observations.resource_counts),
+        "owner_decision": observations.owner_decision,
+    }
+
+
+def _journal_record(field_name: str) -> dict[str, object]:
+    records = cast(list[dict[str, object]], _journal_value()[field_name])
+    return dict(records[0])
+
+
+def _write_owner_private_artifacts(
+    tmp_path: Path,
+    *,
+    journal_raw: bytes | None = None,
+    report_raw: bytes | None = None,
+    journal_mode: int = 0o600,
+    report_mode: int = 0o600,
+) -> tuple[Path, str, Path, str]:
+    artifact_root = tmp_path.resolve(strict=True)
+    journal_path = artifact_root / "phase1-poc-run-journal.json"
+    raw_journal = canonical_mapping_bytes(_journal_value()) if journal_raw is None else journal_raw
+    journal_sha256 = sha256(raw_journal).hexdigest()
+    raw_report = (
+        canonical_mapping_bytes(_report_value(journal_sha256)) if report_raw is None else report_raw
+    )
+    report_sha256 = sha256(raw_report).hexdigest()
+    _write_owner_private(journal_path, raw_journal, mode=journal_mode)
+    report_path = artifact_root / "phase1-poc-collector-report.json"
+    _write_owner_private(report_path, raw_report, mode=report_mode)
+    return journal_path, journal_sha256, report_path, report_sha256
+
+
+def _arguments_with_artifacts(
+    output: Path,
+    journal_path: Path,
+    journal_sha256: str,
+    report_path: Path,
+    report_sha256: str,
+) -> list[str]:
+    return [
+        *_arguments(output),
+        "--run-journal",
+        str(journal_path),
+        "--expected-run-journal-sha256",
+        journal_sha256,
+        "--collector-report",
+        str(report_path),
+        "--expected-collector-report-sha256",
+        report_sha256,
+    ]
+
+
 def test_script_rejects_before_collector_construction_without_exact_gate(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -213,6 +306,483 @@ def test_script_fails_closed_when_no_trusted_collector_is_wired(
     assert raised.value.code == 70
     assert output.exists() is False
     assert capsys.readouterr().err == "phase1-poc-hardware-collector-unavailable\n"
+
+
+def test_script_rejects_incomplete_owner_private_artifact_inputs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    output = tmp_path / "phase1-poc.json"
+    journal_path, journal_sha256, _report_path, _report_sha256 = _write_owner_private_artifacts(
+        tmp_path
+    )
+
+    with pytest.raises(SystemExit) as raised:
+        collector_script.main(
+            [
+                *_arguments(output),
+                "--run-journal",
+                str(journal_path),
+                "--expected-run-journal-sha256",
+                journal_sha256,
+            ],
+            environ=_gate_env(),
+        )
+
+    assert raised.value.code == 70
+    assert output.exists() is False
+    assert capsys.readouterr().err == "phase1-poc-owner-private-inputs-incomplete\n"
+
+
+def test_script_rejects_relative_owner_private_artifact_paths(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    output = tmp_path / "phase1-poc.json"
+    journal_path, journal_sha256, report_path, report_sha256 = _write_owner_private_artifacts(
+        tmp_path
+    )
+    relative_journal_path = Path(os.path.relpath(journal_path, Path.cwd()))
+
+    with pytest.raises(SystemExit) as raised:
+        collector_script.main(
+            _arguments_with_artifacts(
+                output,
+                relative_journal_path,
+                journal_sha256,
+                report_path,
+                report_sha256,
+            ),
+            environ=_gate_env(),
+        )
+
+    assert raised.value.code == 70
+    assert output.exists() is False
+    assert capsys.readouterr().err == "phase1-poc-owner-private-input-rejected\n"
+
+
+@pytest.mark.parametrize(
+    "bad_journal",
+    (
+        b"{",
+        json.dumps(_journal_value(), indent=2, sort_keys=True).encode("utf-8") + b"\n",
+        b'{"schema_version":"tuntun.phase1-poc-run-journal.v1","schema_version":"shadow"}',
+    ),
+)
+def test_script_rejects_malformed_noncanonical_or_duplicate_key_journal(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    bad_journal: bytes,
+) -> None:
+    output = tmp_path / "phase1-poc.json"
+    journal_path, journal_sha256, report_path, report_sha256 = _write_owner_private_artifacts(
+        tmp_path,
+        journal_raw=bad_journal,
+    )
+
+    with pytest.raises(SystemExit) as raised:
+        collector_script.main(
+            _arguments_with_artifacts(
+                output,
+                journal_path,
+                journal_sha256,
+                report_path,
+                report_sha256,
+            ),
+            environ=_gate_env(),
+        )
+
+    assert raised.value.code == 70
+    assert output.exists() is False
+    assert capsys.readouterr().err == "phase1-poc-owner-private-input-rejected\n"
+
+
+@pytest.mark.parametrize(
+    "bad_report",
+    (
+        b"{",
+        json.dumps(_report_value("4" * 64), indent=2, sort_keys=True).encode("utf-8") + b"\n",
+        b'{"schema_version":"tuntun.phase1-poc-collector-report.v1","schema_version":"shadow"}',
+    ),
+)
+def test_script_rejects_malformed_noncanonical_or_duplicate_key_report(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    bad_report: bytes,
+) -> None:
+    output = tmp_path / "phase1-poc.json"
+    journal_path, journal_sha256, report_path, report_sha256 = _write_owner_private_artifacts(
+        tmp_path,
+        report_raw=bad_report,
+    )
+
+    with pytest.raises(SystemExit) as raised:
+        collector_script.main(
+            _arguments_with_artifacts(
+                output,
+                journal_path,
+                journal_sha256,
+                report_path,
+                report_sha256,
+            ),
+            environ=_gate_env(),
+        )
+
+    assert raised.value.code == 70
+    assert output.exists() is False
+    assert capsys.readouterr().err == "phase1-poc-owner-private-input-rejected\n"
+
+
+def test_script_rejects_owner_private_artifact_hash_mismatch(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    output = tmp_path / "phase1-poc.json"
+    journal_path, _journal_sha256, report_path, report_sha256 = _write_owner_private_artifacts(
+        tmp_path
+    )
+
+    with pytest.raises(SystemExit) as raised:
+        collector_script.main(
+            _arguments_with_artifacts(
+                output,
+                journal_path,
+                "0" * 64,
+                report_path,
+                report_sha256,
+            ),
+            environ=_gate_env(),
+        )
+
+    assert raised.value.code == 70
+    assert output.exists() is False
+    assert capsys.readouterr().err == "phase1-poc-owner-private-input-rejected\n"
+
+
+def test_script_rejects_collector_report_bound_to_different_journal_hash(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    output = tmp_path / "phase1-poc.json"
+    report_raw = canonical_mapping_bytes(_report_value("4" * 64))
+    journal_path, journal_sha256, report_path, report_sha256 = _write_owner_private_artifacts(
+        tmp_path,
+        report_raw=report_raw,
+    )
+
+    with pytest.raises(SystemExit) as raised:
+        collector_script.main(
+            _arguments_with_artifacts(
+                output,
+                journal_path,
+                journal_sha256,
+                report_path,
+                report_sha256,
+            ),
+            environ=_gate_env(),
+        )
+
+    assert raised.value.code == 70
+    assert output.exists() is False
+    assert capsys.readouterr().err == "phase1-poc-owner-private-input-rejected\n"
+
+
+@pytest.mark.parametrize("artifact", ("journal", "report"))
+def test_script_rejects_oversized_owner_private_artifact(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    artifact: str,
+) -> None:
+    output = tmp_path / "phase1-poc.json"
+    oversized_raw = b"{" + (b" " * 262_144)
+    journal_path, journal_sha256, report_path, report_sha256 = _write_owner_private_artifacts(
+        tmp_path,
+        journal_raw=oversized_raw if artifact == "journal" else None,
+        report_raw=oversized_raw if artifact == "report" else None,
+    )
+
+    with pytest.raises(SystemExit) as raised:
+        collector_script.main(
+            _arguments_with_artifacts(
+                output,
+                journal_path,
+                journal_sha256,
+                report_path,
+                report_sha256,
+            ),
+            environ=_gate_env(),
+        )
+
+    assert raised.value.code == 70
+    assert output.exists() is False
+    assert capsys.readouterr().err == "phase1-poc-owner-private-input-rejected\n"
+
+
+@pytest.mark.parametrize("artifact", ("journal", "report"))
+def test_script_rejects_owner_private_artifact_with_unsafe_mode(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    artifact: str,
+) -> None:
+    output = tmp_path / "phase1-poc.json"
+    journal_path, journal_sha256, report_path, report_sha256 = _write_owner_private_artifacts(
+        tmp_path,
+        journal_mode=0o644 if artifact == "journal" else 0o600,
+        report_mode=0o644 if artifact == "report" else 0o600,
+    )
+
+    with pytest.raises(SystemExit) as raised:
+        collector_script.main(
+            _arguments_with_artifacts(
+                output,
+                journal_path,
+                journal_sha256,
+                report_path,
+                report_sha256,
+            ),
+            environ=_gate_env(),
+        )
+
+    assert raised.value.code == 70
+    assert output.exists() is False
+    assert capsys.readouterr().err == "phase1-poc-owner-private-input-rejected\n"
+
+
+def test_script_rejects_owner_private_artifact_with_unsafe_owner(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output = tmp_path / "phase1-poc.json"
+    journal_path, journal_sha256, report_path, report_sha256 = _write_owner_private_artifacts(
+        tmp_path
+    )
+    real_euid = os.geteuid()
+    fake_euid = real_euid + 1 if real_euid != 65_534 else real_euid - 1
+    monkeypatch.setattr(os, "geteuid", lambda: fake_euid)
+
+    with pytest.raises(SystemExit) as raised:
+        collector_script.main(
+            _arguments_with_artifacts(
+                output,
+                journal_path,
+                journal_sha256,
+                report_path,
+                report_sha256,
+            ),
+            environ=_gate_env(),
+        )
+
+    assert raised.value.code == 70
+    assert output.exists() is False
+    assert capsys.readouterr().err == "phase1-poc-owner-private-input-rejected\n"
+
+
+def test_script_rejects_owner_private_artifact_in_unsafe_parent_directory(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    output = tmp_path / "phase1-poc.json"
+    unsafe_parent = tmp_path / "unsafe-parent"
+    unsafe_parent.mkdir(mode=0o700)
+    os.chmod(unsafe_parent, 0o777)
+    journal_path, journal_sha256, report_path, report_sha256 = _write_owner_private_artifacts(
+        unsafe_parent
+    )
+
+    with pytest.raises(SystemExit) as raised:
+        collector_script.main(
+            _arguments_with_artifacts(
+                output,
+                journal_path,
+                journal_sha256,
+                report_path,
+                report_sha256,
+            ),
+            environ=_gate_env(),
+        )
+
+    assert raised.value.code == 70
+    assert output.exists() is False
+    assert capsys.readouterr().err == "phase1-poc-owner-private-input-rejected\n"
+
+
+def test_script_rejects_owner_private_artifact_symlink(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    output = tmp_path / "phase1-poc.json"
+    journal_path, journal_sha256, report_path, report_sha256 = _write_owner_private_artifacts(
+        tmp_path
+    )
+    symlink = tmp_path / "phase1-poc-collector-report-link.json"
+    symlink.symlink_to(report_path)
+
+    with pytest.raises(SystemExit) as raised:
+        collector_script.main(
+            _arguments_with_artifacts(
+                output,
+                journal_path,
+                journal_sha256,
+                symlink,
+                report_sha256,
+            ),
+            environ=_gate_env(),
+        )
+
+    assert raised.value.code == 70
+    assert output.exists() is False
+    assert capsys.readouterr().err == "phase1-poc-owner-private-input-rejected\n"
+
+
+def test_script_rejects_owner_private_artifact_symlinked_ancestor(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    output = tmp_path / "phase1-poc.json"
+    artifact_root = tmp_path / "artifact-root"
+    artifact_root.mkdir(mode=0o700)
+    journal_path, journal_sha256, report_path, report_sha256 = _write_owner_private_artifacts(
+        artifact_root
+    )
+    symlinked_root = tmp_path / "artifact-root-link"
+    symlinked_root.symlink_to(artifact_root, target_is_directory=True)
+
+    with pytest.raises(SystemExit) as raised:
+        collector_script.main(
+            _arguments_with_artifacts(
+                output,
+                symlinked_root / journal_path.name,
+                journal_sha256,
+                report_path,
+                report_sha256,
+            ),
+            environ=_gate_env(),
+        )
+
+    assert raised.value.code == 70
+    assert output.exists() is False
+    assert capsys.readouterr().err == "phase1-poc-owner-private-input-rejected\n"
+
+
+@pytest.mark.parametrize(
+    "forbidden_update",
+    (
+        {"raw_audio": "private household speech"},
+        {"turn_records": [{**_journal_record("turn_records"), "transcript": "hello"}]},
+        {"provider_attempts": [{**_journal_record("provider_attempts"), "provider_body": {}}]},
+    ),
+)
+def test_script_rejects_forbidden_owner_private_content_fields(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    forbidden_update: dict[str, object],
+) -> None:
+    output = tmp_path / "phase1-poc.json"
+    journal = _journal_value()
+    journal.update(forbidden_update)
+    journal_raw = canonical_mapping_bytes(journal)
+    journal_path, journal_sha256, report_path, report_sha256 = _write_owner_private_artifacts(
+        tmp_path,
+        journal_raw=journal_raw,
+    )
+
+    with pytest.raises(SystemExit) as raised:
+        collector_script.main(
+            _arguments_with_artifacts(
+                output,
+                journal_path,
+                journal_sha256,
+                report_path,
+                report_sha256,
+            ),
+            environ=_gate_env(),
+        )
+
+    assert raised.value.code == 70
+    assert output.exists() is False
+    assert capsys.readouterr().err == "phase1-poc-owner-private-input-rejected\n"
+
+
+def test_script_normalizes_owner_private_artifact_failures_without_private_text(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    output = tmp_path / "phase1-poc.json"
+    private_path = tmp_path / PRIVATE_SENTINEL.replace(" ", "-")
+    private_path.mkdir(mode=0o700)
+    report = _report_value("4" * 64)
+    report["private_note"] = PRIVATE_SENTINEL
+    report_raw = canonical_mapping_bytes(report)
+    journal_path, journal_sha256, report_path, report_sha256 = _write_owner_private_artifacts(
+        private_path,
+        report_raw=report_raw,
+    )
+
+    with pytest.raises(SystemExit) as raised:
+        collector_script.main(
+            _arguments_with_artifacts(
+                output,
+                journal_path,
+                journal_sha256,
+                report_path,
+                report_sha256,
+            ),
+            environ=_gate_env(),
+        )
+
+    captured = capsys.readouterr()
+    assert raised.value.code == 70
+    assert output.exists() is False
+    assert captured.err == "phase1-poc-owner-private-input-rejected\n"
+    assert PRIVATE_SENTINEL not in captured.err
+    assert str(private_path) not in captured.err
+    assert PRIVATE_SENTINEL not in captured.out
+    assert str(private_path) not in captured.out
+
+
+def test_script_writes_untrusted_evidence_from_explicit_owner_private_artifacts(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    output = tmp_path / "phase1-poc.json"
+    journal_path, journal_sha256, report_path, report_sha256 = _write_owner_private_artifacts(
+        tmp_path
+    )
+
+    assert (
+        collector_script.main(
+            _arguments_with_artifacts(
+                output,
+                journal_path,
+                journal_sha256,
+                report_path,
+                report_sha256,
+            ),
+            environ=_gate_env(),
+        )
+        == 0
+    )
+
+    assert output.exists()
+    assert output.stat().st_mode & 0o777 == 0o600
+    verify_phase1_poc_evidence(
+        output.read_bytes(),
+        expected_source_commit=SOURCE_COMMIT,
+        expected_a05_evidence_sha256=A05_SHA256,
+        expected_capability_report_sha256=CAPABILITY_SHA256,
+        expected_commissioning_state_sha256=COMMISSIONING_SHA256,
+        expected_runtime_inventory_sha256=RUNTIME_SHA256,
+        expected_wake_model_receipt_sha256=WAKE_MODEL_SHA256,
+        expected_stop_model_receipt_sha256=STOP_MODEL_SHA256,
+        expected_vad_model_receipt_sha256=VAD_MODEL_SHA256,
+    )
+    with pytest.raises(Phase1PocEvidenceError, match="phase1-poc-evidence-rejected"):
+        verify_phase1_poc_evidence(
+            output.read_bytes(),
+            expected_source_commit=SOURCE_COMMIT,
+            expected_a05_evidence_sha256=A05_SHA256,
+            expected_capability_report_sha256=CAPABILITY_SHA256,
+            expected_commissioning_state_sha256=COMMISSIONING_SHA256,
+            expected_runtime_inventory_sha256=RUNTIME_SHA256,
+            expected_wake_model_receipt_sha256=WAKE_MODEL_SHA256,
+            expected_stop_model_receipt_sha256=STOP_MODEL_SHA256,
+            expected_vad_model_receipt_sha256=VAD_MODEL_SHA256,
+            require_accepted=True,
+        )
+    assert capsys.readouterr().out == "phase1-poc-hardware-evidence=written-untrusted\n"
 
 
 def test_script_writes_owner_only_evidence_from_injected_collector(
