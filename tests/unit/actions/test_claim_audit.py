@@ -397,6 +397,32 @@ def test_claim_audit_rejects_insufficient_assurance() -> None:
     assert commitments.calls == []
 
 
+@pytest.mark.parametrize("required", ("confirmed", "passkey_verified"))
+def test_claim_audit_rejects_recovery_assurance_for_non_recovery_requirement(
+    required: str,
+) -> None:
+    proposal = _proposal()
+    proposal = replace(
+        proposal,
+        validated=proposal.validated.model_copy(update={"required_assurance": required}),
+    )
+    auth = _auth(proposal).model_copy(
+        update={
+            "assurance": AssuranceLevel.RECOVERY_VERIFIED,
+            "assurance_source": "recovery",
+        }
+    )
+    claim = _claim(proposal, auth)
+    mapper, ids, pseudonyms, commitments = _mapper()
+
+    with pytest.raises(PermissionError, match="action_claim_audit_binding_mismatch"):
+        mapper.prepared(claim, proposal, auth)
+
+    assert ids.calls == 0
+    assert pseudonyms.calls == []
+    assert commitments.calls == []
+
+
 def test_claim_audit_rejects_hostile_nested_commitment_before_side_effects() -> None:
     proposal = _proposal()
     hostile = proposal.validated.binding.parameter_commitment.model_copy(

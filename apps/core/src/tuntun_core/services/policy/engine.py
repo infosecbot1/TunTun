@@ -13,19 +13,12 @@ from tuntun_contracts.policy import (
     RiskTier,
 )
 from tuntun_core.domain.profile import ProfileClass
+from tuntun_core.services.policy.assurance import assurance_satisfies, required_assurance_floor
 from tuntun_core.services.transactions.identity_uow import IdentityUnitOfWork
 
 from .action_registry import ActionRegistry, ActionRule
 from .risk_classifier import effective_risk
 
-_ASSURANCE_RANK = {
-    AssuranceLevel.GUEST: 0,
-    AssuranceLevel.IDENTIFIED: 1,
-    AssuranceLevel.CONFIRMED: 2,
-    AssuranceLevel.PIN_VERIFIED: 3,
-    AssuranceLevel.PASSKEY_VERIFIED: 4,
-    AssuranceLevel.RECOVERY_VERIFIED: 5,
-}
 _RISK_ASSURANCE = {
     RiskTier.PERSONALIZATION: AssuranceLevel.IDENTIFIED,
     RiskTier.LOW: AssuranceLevel.CONFIRMED,
@@ -143,7 +136,7 @@ class PolicyEngine:
                 rule.version,
             )
         if rule.mode == "read_only":
-            allowed = _ASSURANCE_RANK[request.assurance] >= _ASSURANCE_RANK[rule.assurance]
+            allowed = assurance_satisfies(request.assurance, rule.assurance)
             return self._decision(
                 PolicyEffect.ALLOW if allowed else PolicyEffect.DENY,
                 "read_only_allow" if allowed else "read_only_denied",
@@ -156,12 +149,8 @@ class PolicyEngine:
                 rule.version,
             )
         risk_floor = _RISK_ASSURANCE[effective_risk(rule.risk, request.requested_risk)]
-        required = (
-            rule.assurance
-            if _ASSURANCE_RANK[rule.assurance] >= _ASSURANCE_RANK[risk_floor]
-            else risk_floor
-        )
-        if _ASSURANCE_RANK[request.assurance] < _ASSURANCE_RANK[required]:
+        required = required_assurance_floor(rule.assurance, risk_floor)
+        if not assurance_satisfies(request.assurance, required):
             return self._decision(
                 PolicyEffect.STEP_UP,
                 "insufficient_assurance",

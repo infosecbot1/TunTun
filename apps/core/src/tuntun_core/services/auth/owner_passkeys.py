@@ -1836,6 +1836,8 @@ def _require_credential_step_up_grant(
     )
     if row is None:
         raise PermissionError("auth_grant_required")
+    if str(row["assurance"]) != "passkey_verified" or str(row["assurance_source"]) != "passkey":
+        raise PermissionError("auth_grant_binding_mismatch")
     grant = _credential_step_up_grant_from_row(cast(Mapping[str, object], row))
     _require_credential_grant_integrity(
         grant,

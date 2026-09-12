@@ -16,7 +16,12 @@ from tuntun_contracts.actions import (
 from tuntun_contracts.audit import AuditDraft
 from tuntun_contracts.base import Commitment
 from tuntun_contracts.memory import ProposalContext
-from tuntun_contracts.policy import AssuranceLevel, AuthenticationRequest, AuthenticationResponse
+from tuntun_contracts.policy import (
+    AssuranceLevel,
+    AuthContext,
+    AuthenticationRequest,
+    AuthenticationResponse,
+)
 from tuntun_core.adapters.sqlcipher.action_claim_repositories import (
     action_claim_repository_facades,
 )
@@ -479,6 +484,37 @@ async def _confirmed_consumed_grant(factory, authentication, candidate: Persiste
     return context.grant_id
 
 
+class _RecoveryConsumedAuthentication:
+    def __init__(self, *, grant_id: UUID, binding: ActionBinding) -> None:
+        self._grant_id = grant_id
+        self._binding = binding
+
+    async def require_consumed_context_in_uow(
+        self,
+        _uow,
+        grant_id: UUID,
+        binding: object,
+    ) -> AuthContext:
+        if grant_id != self._grant_id or binding != self._binding:
+            raise PermissionError("auth_grant_binding_mismatch")
+        return AuthContext(
+            grant_id=grant_id,
+            subject_id=self._binding.subject_id,
+            binding=self._binding,
+            assurance=AssuranceLevel.RECOVERY_VERIFIED,
+            assurance_source="recovery",
+            consumed_at=_NOW,
+        )
+
+
+class _DelegatingConsumedAuthentication:
+    def __init__(self, delegate: object) -> None:
+        self.delegate = delegate
+
+    async def require_consumed_context_in_uow(self, *args, **kwargs):
+        return await self.delegate.require_consumed_context_in_uow(*args, **kwargs)
+
+
 class _NonExactClaimAuthorityResult:
     async def require_claim_authority_in_uow(
         self,
@@ -779,6 +815,54 @@ async def test_action_execution_claim_rejects_invalid_grant_authority_before_ins
     else:
         grant = await _confirmed_grant(authentication, candidate)
         grant_id = grant.grant_id
+    try:
+        async with factory() as uow:
+            await uow.action_proposals.insert(candidate)
+            with pytest.raises(PermissionError, match="action_execution_claim_authority_mismatch"):
+                await uow.action_execution_claims.claim(
+                    proposal_id=candidate.proposal_id,
+                    grant_id=grant_id,
+                    provider_name="cloud_provider",
+                    now=_NOW,
+                )
+            count = await uow.run_sync(
+                lambda tx: tx.exec_driver_sql(
+                    "SELECT count(*) FROM action_execution_claims"
+                ).scalar_one()
+            )
+            assert count == 0
+            await uow.rollback()
+    finally:
+        await factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_action_execution_claim_rejects_recovery_assurance_for_pending_non_recovery_proposal(
+    migrated_sqlcipher_engine,
+) -> None:
+    engine = migrated_sqlcipher_engine.engine
+    household_id, subject_id, session_id = _seed_authority(engine)
+    candidate = _persisted(household_id, subject_id, session_id)
+    clock = _Clock()
+    keys = task1_test_identity_keys()
+    factory = build_task1_sqlcipher_uow_factory(engine, clock, keys)
+    real_authentication = build_task1_identity_container(
+        factory,
+        clock,
+        keys,
+    ).identity_services.authentication
+    authority_authentication = _DelegatingConsumedAuthentication(real_authentication)
+    factory.register_repository_facades(action_repository_facades())
+    factory.register_repository_facades(action_receipt_repository_facades(_receipt_authenticator()))
+    authority = _proposal_authority_service(factory, clock, authority_authentication)
+    factory.register_repository_facades(
+        action_claim_repository_facades(_claim_authenticator(), authority)
+    )
+    grant_id = await _confirmed_consumed_grant(factory, real_authentication, candidate)
+    authority_authentication.delegate = _RecoveryConsumedAuthentication(
+        grant_id=grant_id,
+        binding=candidate.binding_projection(),
+    )
     try:
         async with factory() as uow:
             await uow.action_proposals.insert(candidate)

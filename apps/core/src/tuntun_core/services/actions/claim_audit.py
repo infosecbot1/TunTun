@@ -10,20 +10,13 @@ from tuntun_contracts.actions import ValidatedActionProposal
 from tuntun_contracts.audit import AuditDraft
 from tuntun_contracts.base import Commitment, canonical_bytes, canonical_mapping_bytes
 from tuntun_contracts.policy import AssuranceLevel, AuthContext
+from tuntun_core.services.policy.assurance import assurance_satisfies
 
 from .claims import ActionExecutionClaim
 from .proposals import StagedActionProposal
 
 _CLAIM_AUDIT_PURPOSE = "action.execution-claim.audit.v1"
 _Transition = Literal["prepared", "sent", "ambiguous"]
-_ASSURANCE_RANK = {
-    AssuranceLevel.GUEST: 0,
-    AssuranceLevel.IDENTIFIED: 1,
-    AssuranceLevel.CONFIRMED: 2,
-    AssuranceLevel.PIN_VERIFIED: 3,
-    AssuranceLevel.PASSKEY_VERIFIED: 4,
-    AssuranceLevel.RECOVERY_VERIFIED: 5,
-}
 
 
 class _IdFactoryPort(Protocol):
@@ -199,9 +192,7 @@ class ActionClaimAuditMapper:
                 and proposal.created_at <= exact_claim.created_at < exact_proposal.draft.expires_at
                 and exact_auth.consumed_at <= exact_claim.created_at
             )
-            sufficient_assurance = (
-                _ASSURANCE_RANK[exact_auth.assurance] >= _ASSURANCE_RANK[required_assurance]
-            )
+            sufficient_assurance = assurance_satisfies(exact_auth.assurance, required_assurance)
             generation = proposal.subject_authority_generation
             generation_matches = (
                 exact_proposal.binding.subject_id is None and generation is None

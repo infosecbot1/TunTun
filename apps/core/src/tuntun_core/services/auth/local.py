@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import json
 import secrets
 import threading
 from collections.abc import Callable, Mapping
@@ -17,7 +18,7 @@ import rfc8785
 from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
 from rfc8785._impl import _Value as Rfc8785Value
 from tuntun_contracts.actions import ActionBinding
-from tuntun_contracts.base import canonical_bytes, parse_contract_json
+from tuntun_contracts.base import canonical_bytes, canonical_mapping_bytes, parse_contract_json
 from tuntun_contracts.policy import (
     AdminSessionPrincipal,
     AssuranceLevel,
@@ -136,6 +137,9 @@ class _GrantState:
     binding_hmac: bytes
     assurance: AssuranceLevel
     assurance_source: _AssuranceSource
+    recovery_owner_generation: int | None
+    recovery_profile_version: int | None
+    recovery_subject_authority_generation: int | None
     expires_at: datetime
     consumed_at: datetime | None
 
@@ -309,6 +313,8 @@ class LocalAuthenticationService:
             AssuranceLevel.PIN_VERIFIED,
             AssuranceLevel.PASSKEY_VERIFIED,
         }:
+            if request.requested_assurance is AssuranceLevel.RECOVERY_VERIFIED:
+                raise PermissionError("recovery_separate_ceremony_required")
             raise PermissionError("local_auth_assurance_not_supported")
         binding = request.binding
         if binding.subject_id != request.subject_id:
@@ -571,6 +577,8 @@ class LocalAuthenticationService:
         if grant is None:
             raise PermissionError("auth_grant_required")
         await uow.run_sync(lambda tx: _require_grant_subject_current(tx, grant))
+        if grant.assurance is AssuranceLevel.RECOVERY_VERIFIED:
+            await uow.run_sync(lambda tx: _require_recovery_grant_owner_current(tx, grant))
         if grant.consumed_at is not None:
             raise PermissionError("auth_grant_already_consumed")
         if grant.expires_at <= now:
@@ -604,6 +612,8 @@ class LocalAuthenticationService:
         if grant is None:
             raise PermissionError("auth_grant_required")
         await uow.run_sync(lambda tx: _require_grant_subject_current(tx, grant))
+        if grant.assurance is AssuranceLevel.RECOVERY_VERIFIED:
+            await uow.run_sync(lambda tx: _require_recovery_grant_owner_current(tx, grant))
         if grant.consumed_at is None:
             raise PermissionError("auth_grant_not_consumed")
         try:
@@ -633,6 +643,8 @@ class LocalAuthenticationService:
         grant = await uow.run_sync(lambda tx: self._load_grant(tx, grant_id))
         if grant is None:
             raise PermissionError("auth_grant_required")
+        if grant.assurance is AssuranceLevel.RECOVERY_VERIFIED:
+            raise PermissionError("current_subject_authority_required")
         if grant.consumed_at is None:
             raise PermissionError("auth_grant_not_consumed")
         try:
@@ -1035,7 +1047,8 @@ class LocalAuthenticationService:
                 tx.exec_driver_sql(
                     "SELECT id,challenge_id,household_id,subject_id,binding_json,"
                     "binding_hmac_key_id,"
-                    "binding_hmac,assurance,assurance_source,issued_at,expires_at,consumed_at "
+                    "binding_hmac,assurance,assurance_source,subject_authority_generation,"
+                    "issued_at,expires_at,consumed_at "
                     "FROM authentication_grants WHERE challenge_id=?",
                     (str(challenge_id),),
                 )
@@ -1044,11 +1057,14 @@ class LocalAuthenticationService:
             )
             if existing is not None and existing["consumed_at"] is None:
                 existing_grant = _grant_from_row(cast(Mapping[str, Any], existing))
-                self._require_binding_integrity(
-                    existing_grant.binding,
-                    existing_grant.binding_hmac_key_id,
-                    existing_grant.binding_hmac,
-                )
+                if existing_grant.assurance is AssuranceLevel.RECOVERY_VERIFIED:
+                    self._require_recovery_grant_integrity(existing_grant)
+                else:
+                    self._require_binding_integrity(
+                        existing_grant.binding,
+                        existing_grant.binding_hmac_key_id,
+                        existing_grant.binding_hmac,
+                    )
                 if existing_grant.expires_at > now:
                     raise PermissionError("authentication_challenge_already_verified")
         if challenge.state != "open":
@@ -1170,6 +1186,8 @@ class LocalAuthenticationService:
         self,
         credential: _CredentialState,
         secret: str,
+        *,
+        prepare_replacement: bool = True,
     ) -> _CredentialVerification:
         if credential.verifier_key_id != self._secret_key_id:
             raise PermissionError("local_credential_key_mismatch")
@@ -1219,6 +1237,7 @@ class LocalAuthenticationService:
         replacement = None
         if (
             verified
+            and prepare_replacement
             and credential.factor in {"pin", "recovery"}
             and credential.verifier_scheme != _HUMAN_KDF_SCHEME
         ):
@@ -1231,6 +1250,45 @@ class LocalAuthenticationService:
                 secret=secret,
             )
         return _CredentialVerification(verified, replacement)
+
+    def recovery_credential_from_row(self, row: Mapping[str, Any]) -> object:
+        return _credential_from_row(row)
+
+    def one_time_recovery_code_matches(self, credential: object, secret: str) -> bool:
+        if getattr(credential, "factor", None) != "recovery":
+            raise PermissionError("recovery_credential_state_invalid")
+        return self._verify_credential_response(
+            cast(_CredentialState, credential),
+            secret,
+            prepare_replacement=False,
+        ).verified
+
+    def binding_hmac_material(self, binding: ActionBinding) -> tuple[str, bytes]:
+        return self._binding_key_id, self._binding_hmac(binding)
+
+    def recovery_grant_binding_material(
+        self,
+        binding: ActionBinding,
+        *,
+        owner_generation: int,
+        profile_version: int,
+        subject_authority_generation: int,
+    ) -> tuple[str, bytes, bytes]:
+        payload = _recovery_grant_binding_payload(
+            binding,
+            owner_generation=owner_generation,
+            profile_version=profile_version,
+            subject_authority_generation=subject_authority_generation,
+        )
+        digest = hmac.new(
+            self._binding_root,
+            b"auth.recovery-grant\0" + payload,
+            "sha256",
+        ).digest()
+        return self._binding_key_id, payload, digest
+
+    async def run_bounded_human_kdf(self, operation: Callable[[], _T]) -> _T:
+        return await self._run_bounded_human_kdf(operation)
 
     def _credential_body(
         self,
@@ -1376,12 +1434,33 @@ class LocalAuthenticationService:
         if row is None:
             return None
         grant = _grant_from_row(cast(Mapping[str, Any], row))
-        self._require_binding_integrity(
-            grant.binding,
-            grant.binding_hmac_key_id,
-            grant.binding_hmac,
-        )
+        if grant.assurance is AssuranceLevel.RECOVERY_VERIFIED:
+            self._require_recovery_grant_integrity(grant)
+        else:
+            self._require_binding_integrity(
+                grant.binding,
+                grant.binding_hmac_key_id,
+                grant.binding_hmac,
+            )
         return grant
+
+    def _require_recovery_grant_integrity(self, grant: _GrantState) -> None:
+        if (
+            grant.recovery_owner_generation is None
+            or grant.recovery_profile_version is None
+            or grant.recovery_subject_authority_generation is None
+        ):
+            raise PermissionError("recovery_grant_authority_required")
+        key_id, _payload, expected = self.recovery_grant_binding_material(
+            grant.binding,
+            owner_generation=grant.recovery_owner_generation,
+            profile_version=grant.recovery_profile_version,
+            subject_authority_generation=grant.recovery_subject_authority_generation,
+        )
+        if grant.binding_hmac_key_id != key_id:
+            raise PermissionError("auth_binding_key_mismatch")
+        if not hmac.compare_digest(expected, grant.binding_hmac):
+            raise PermissionError("auth_binding_hmac_invalid")
 
 
 class LocalCredentialBootstrapService:
@@ -1448,6 +1527,72 @@ def _uuid(value: object, reason: str) -> UUID:
 def _binding_from_blob(value: object) -> ActionBinding:
     raw = _bytes_from_blob(value, "auth binding corrupt")
     return parse_contract_json(ActionBinding, raw, max_bytes=8192, require_canonical=True)
+
+
+def _recovery_grant_binding_payload(
+    binding: ActionBinding,
+    *,
+    owner_generation: int,
+    profile_version: int,
+    subject_authority_generation: int,
+) -> bytes:
+    if (
+        type(owner_generation) is not int
+        or owner_generation < 1
+        or type(profile_version) is not int
+        or profile_version < 1
+        or type(subject_authority_generation) is not int
+        or subject_authority_generation < 1
+    ):
+        raise ValueError("recovery grant authority invalid")
+    return canonical_mapping_bytes(
+        {
+            "action_binding": binding.model_dump(mode="python"),
+            "owner_generation": owner_generation,
+            "profile_version": profile_version,
+            "schema_version": "tuntun.auth.recovery.grant.v1",
+            "subject_authority_generation": subject_authority_generation,
+        }
+    )
+
+
+def _recovery_grant_binding_from_blob(value: object) -> tuple[ActionBinding, int, int, int]:
+    raw = _bytes_from_blob(value, "auth recovery grant binding corrupt")
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, TypeError) as error:
+        raise ValueError("auth recovery grant binding corrupt") from error
+    if (
+        type(payload) is not dict
+        or payload.get("schema_version") != "tuntun.auth.recovery.grant.v1"
+    ):
+        raise ValueError("auth recovery grant binding corrupt")
+    action_binding = payload.get("action_binding")
+    if type(action_binding) is not dict:
+        raise ValueError("auth recovery grant binding corrupt")
+    try:
+        binding = parse_contract_json(
+            ActionBinding,
+            rfc8785.dumps(cast(Rfc8785Value, action_binding)),
+            max_bytes=8192,
+            require_canonical=True,
+        )
+        owner_generation = _authority_generation(payload.get("owner_generation"))
+        profile_version = _authority_generation(payload.get("profile_version"))
+        subject_authority_generation = _authority_generation(
+            payload.get("subject_authority_generation")
+        )
+    except (TypeError, ValueError) as error:
+        raise ValueError("auth recovery grant binding corrupt") from error
+    expected = _recovery_grant_binding_payload(
+        binding,
+        owner_generation=owner_generation,
+        profile_version=profile_version,
+        subject_authority_generation=subject_authority_generation,
+    )
+    if not hmac.compare_digest(raw, expected):
+        raise ValueError("auth recovery grant binding corrupt")
+    return binding, owner_generation, profile_version, subject_authority_generation
 
 
 def _require_action_binding(value: object) -> ActionBinding:
@@ -1526,16 +1671,33 @@ def _grant_from_row(row: Mapping[str, Any]) -> _GrantState:
     binding_hmac = _bytes_from_blob(row["binding_hmac"], "auth grant hmac corrupt")
     if len(binding_hmac) != 32:
         raise ValueError("auth grant hmac corrupt")
+    assurance = AssuranceLevel(str(row["assurance"]))
+    assurance_source = cast(_AssuranceSource, str(row["assurance_source"]))
+    recovery_owner_generation: int | None = None
+    recovery_profile_version: int | None = None
+    recovery_subject_authority_generation: int | None = None
+    if assurance is AssuranceLevel.RECOVERY_VERIFIED and assurance_source == "recovery":
+        (
+            binding,
+            recovery_owner_generation,
+            recovery_profile_version,
+            recovery_subject_authority_generation,
+        ) = _recovery_grant_binding_from_blob(row["binding_json"])
+    else:
+        binding = _binding_from_blob(row["binding_json"])
     return _GrantState(
         grant_id=_uuid(row["id"], "auth grant id corrupt"),
         household_id=_uuid(row["household_id"], "auth grant household corrupt"),
         subject_id=_uuid(row["subject_id"], "auth grant subject corrupt"),
         subject_authority_generation=_authority_generation(row["subject_authority_generation"]),
-        binding=_binding_from_blob(row["binding_json"]),
+        binding=binding,
         binding_hmac_key_id=str(row["binding_hmac_key_id"]),
         binding_hmac=binding_hmac,
-        assurance=AssuranceLevel(str(row["assurance"])),
-        assurance_source=cast(_AssuranceSource, str(row["assurance_source"])),
+        assurance=assurance,
+        assurance_source=assurance_source,
+        recovery_owner_generation=recovery_owner_generation,
+        recovery_profile_version=recovery_profile_version,
+        recovery_subject_authority_generation=recovery_subject_authority_generation,
         expires_at=parse_utc_storage(str(row["expires_at"])),
         consumed_at=(
             None if row["consumed_at"] is None else parse_utc_storage(str(row["consumed_at"]))
@@ -1834,6 +1996,39 @@ def _require_grant_subject_current(tx: UnitOfWorkProtocol, grant: _GrantState) -
     )
     if grant.subject_authority_generation != current_generation:
         raise PermissionError("current_subject_authority_required")
+
+
+def _require_recovery_grant_owner_current(tx: UnitOfWorkProtocol, grant: _GrantState) -> None:
+    if (
+        grant.recovery_owner_generation is None
+        or grant.recovery_profile_version is None
+        or grant.recovery_subject_authority_generation is None
+        or grant.recovery_subject_authority_generation != grant.subject_authority_generation
+    ):
+        raise PermissionError("recovery_grant_authority_required")
+    row = (
+        tx.exec_driver_sql(
+            "SELECT o.owner_generation,s.version,s.authority_generation,s.active,"
+            "s.revoked_at,s.profile_class "
+            "FROM current_owner_authority o "
+            "JOIN subjects s ON s.household_id=o.household_id AND s.id=o.subject_id "
+            "WHERE o.household_id=? AND o.subject_id=?",
+            (str(grant.household_id), str(grant.subject_id)),
+        )
+        .mappings()
+        .one_or_none()
+    )
+    if (
+        row is None
+        or int(str(row["active"])) != 1
+        or row["revoked_at"] is not None
+        or str(row["profile_class"]) != "owner"
+        or _authority_generation(row["owner_generation"]) != grant.recovery_owner_generation
+        or _authority_generation(row["version"]) != grant.recovery_profile_version
+        or _authority_generation(row["authority_generation"])
+        != grant.recovery_subject_authority_generation
+    ):
+        raise PermissionError("current_owner_authority_required")
 
 
 def _is_self_profile_delete_binding(binding: ActionBinding) -> bool:

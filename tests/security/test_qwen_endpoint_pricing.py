@@ -1294,6 +1294,48 @@ async def test_sql_activation_store_rejects_unconsumed_or_stale_passkey_grant(
 
 
 @pytest.mark.asyncio
+async def test_sql_activation_store_rejects_recovery_grant_before_binding_parse(
+    route_uow_factory: AsyncUnitOfWorkFactory,
+) -> None:
+    authority = _parse_authority()
+    owner_passkey_receipt = _owner_passkey_receipt(authority)
+
+    def tag_action_grant_as_recovery(transaction: object) -> None:
+        transaction.exec_driver_sql(
+            "UPDATE authentication_grants "
+            "SET assurance='recovery_verified',assurance_source='recovery',binding_json=?",
+            (b"not-a-plain-action-binding",),
+        )
+
+    async with route_uow_factory() as uow:
+        await uow.run_sync(
+            lambda transaction: _insert_qwen_provider_configure_action_receipt(
+                transaction,
+                owner_passkey_receipt,
+            )
+        )
+        await uow.run_sync(tag_action_grant_as_recovery)
+        with pytest.raises(
+            PermissionError,
+            match="qwen_owner_passkey_action_receipt_not_current",
+        ) as exc_info:
+            await uow.run_sync(
+                lambda transaction: SqlQwenOwnerPasskeyActivationReceiptStore(
+                    transaction,
+                    commitment_root=_ROOT,
+                    action_parameter_root=_ACTION_PARAMETERS_ROOT,
+                ).require_authenticated_action_receipt(
+                    owner_passkey_receipt,
+                    authority,
+                    _NOW,
+                )
+            )
+        assert isinstance(exc_info.value.__cause__, PermissionError)
+        assert "qwen_owner_passkey_action_receipt_not_owner_scope" in str(exc_info.value.__cause__)
+        await uow.rollback()
+
+
+@pytest.mark.asyncio
 async def test_sql_activation_store_rejects_configure_action_for_other_qwen_material(
     route_uow_factory: AsyncUnitOfWorkFactory,
 ) -> None:

@@ -23,6 +23,7 @@ from tuntun_contracts.policy import (
 )
 from tuntun_core.domain.profile import ProfileClass
 from tuntun_core.services.policy.action_registry import ActionRegistry
+from tuntun_core.services.policy.assurance import assurance_satisfies
 from tuntun_core.services.policy.engine import PolicyEngine
 
 _NOW = datetime(2026, 9, 4, 12, 0, tzinfo=UTC)
@@ -190,6 +191,70 @@ async def test_requested_risk_can_only_raise_required_assurance() -> None:
 
     assert decision.effect is PolicyEffect.STEP_UP
     assert decision.required_assurance is AssuranceLevel.PASSKEY_VERIFIED
+
+
+@pytest.mark.parametrize(
+    ("actual", "required", "satisfies"),
+    (
+        (AssuranceLevel.GUEST, AssuranceLevel.GUEST, True),
+        (AssuranceLevel.IDENTIFIED, AssuranceLevel.GUEST, True),
+        (AssuranceLevel.CONFIRMED, AssuranceLevel.IDENTIFIED, True),
+        (AssuranceLevel.PIN_VERIFIED, AssuranceLevel.CONFIRMED, True),
+        (AssuranceLevel.PASSKEY_VERIFIED, AssuranceLevel.PIN_VERIFIED, True),
+        (AssuranceLevel.CONFIRMED, AssuranceLevel.PIN_VERIFIED, False),
+        (AssuranceLevel.RECOVERY_VERIFIED, AssuranceLevel.RECOVERY_VERIFIED, True),
+        (AssuranceLevel.RECOVERY_VERIFIED, AssuranceLevel.PASSKEY_VERIFIED, False),
+        (AssuranceLevel.RECOVERY_VERIFIED, AssuranceLevel.CONFIRMED, False),
+        (AssuranceLevel.PASSKEY_VERIFIED, AssuranceLevel.RECOVERY_VERIFIED, False),
+    ),
+)
+def test_assurance_satisfies_keeps_recovery_exact_only(
+    actual: AssuranceLevel,
+    required: AssuranceLevel,
+    satisfies: bool,
+) -> None:
+    assert assurance_satisfies(actual, required) is satisfies
+
+
+@pytest.mark.asyncio
+async def test_recovery_assurance_does_not_satisfy_ordinary_or_passkey_policy() -> None:
+    registry = ActionRegistry.default()
+    adult_engine = PolicyEngine(registry, _Profiles(ProfileClass.ADULT), _Clock())
+    owner_engine = PolicyEngine(registry, _Profiles(ProfileClass.OWNER), _Clock())
+
+    ordinary = await adult_engine.decide(_timer_request(assurance=AssuranceLevel.RECOVERY_VERIFIED))
+    passkey = await owner_engine.decide(
+        PolicyRequest(
+            household_id=uuid4(),
+            subject_id=uuid4(),
+            action=ProviderActionDraft(
+                proposal_id=uuid4(),
+                schema_version="1.0",
+                action_name="provider.configure",
+                resource_type="provider",
+                resource_id=None,
+                parameters_commitment=_commitment(),
+                uncertainty_micros=0,
+                expires_at=_NOW,
+                idempotency_key=uuid4(),
+                provider="openai",
+                enabled=True,
+                review_record_id=uuid4(),
+                expected_provider_version=1,
+            ),
+            requested_risk=RiskTier.HIGH,
+            assurance=AssuranceLevel.RECOVERY_VERIFIED,
+        )
+    )
+
+    assert (ordinary.effect, ordinary.required_assurance) == (
+        PolicyEffect.STEP_UP,
+        AssuranceLevel.CONFIRMED,
+    )
+    assert (passkey.effect, passkey.required_assurance) == (
+        PolicyEffect.STEP_UP,
+        AssuranceLevel.PASSKEY_VERIFIED,
+    )
 
 
 @pytest.mark.asyncio

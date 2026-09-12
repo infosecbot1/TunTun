@@ -13,6 +13,7 @@ from tuntun_contracts.actions import ActionBinding, ActionReceipt
 from tuntun_contracts.base import Commitment, canonical_mapping_bytes
 from tuntun_contracts.commitments import commit_private
 from tuntun_contracts.policy import AssuranceLevel, AuthContext
+from tuntun_core.services.policy.assurance import assurance_satisfies
 from tuntun_core.services.storage_time import parse_utc_storage
 from tuntun_core.services.transactions.identity_uow import IdentityUnitOfWork
 from tuntun_core.services.transactions.protocols import UnitOfWorkProtocol
@@ -42,14 +43,6 @@ _CLAIM_STATES = frozenset(
 )
 _PROVIDER_NAME = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$", re.ASCII)
 _ACTION_CLAIM_PURPOSE = "action.execution-claim.v1"
-_ASSURANCE_RANK = {
-    AssuranceLevel.GUEST: 0,
-    AssuranceLevel.IDENTIFIED: 1,
-    AssuranceLevel.CONFIRMED: 2,
-    AssuranceLevel.PIN_VERIFIED: 3,
-    AssuranceLevel.PASSKEY_VERIFIED: 4,
-    AssuranceLevel.RECOVERY_VERIFIED: 5,
-}
 _ResultT = TypeVar("_ResultT")
 
 
@@ -265,7 +258,7 @@ class ActionExecutionClaimAuthorityService:
             if proposal.expires_at <= now or auth.consumed_at > now:
                 raise PermissionError("action_execution_claim_authority_mismatch")
             required = AssuranceLevel(proposal.validated.required_assurance)
-            if _ASSURANCE_RANK[auth.assurance] < _ASSURANCE_RANK[required]:
+            if not assurance_satisfies(auth.assurance, required):
                 raise PermissionError("action_execution_claim_authority_mismatch")
             return ActionExecutionClaimAuthority(
                 proposal_id=proposal.proposal_id,

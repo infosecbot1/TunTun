@@ -698,6 +698,11 @@ class SqlQwenOwnerPasskeyActivationReceiptStore:
             else parse_utc_storage(_row_text(row, "grant_consumed_at", maximum=27))
         )
         proposal_commitment = _commitment_from_row(row, "proposal_parameter_commitment")
+        if (
+            _row_text(row, "grant_assurance", maximum=32) != "passkey_verified"
+            or _row_text(row, "grant_assurance_source", maximum=32) != "passkey"
+        ):
+            raise PermissionError("qwen_owner_passkey_action_receipt_not_owner_scope")
         binding = self._authenticated_grant_binding(row)
         if (
             action_receipt.receipt_id != receipt.action_receipt_id

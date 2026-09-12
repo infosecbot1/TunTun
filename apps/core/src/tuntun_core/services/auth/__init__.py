@@ -14,6 +14,7 @@ __all__ = (
     "MacOSLocalUserPresenceVerifier",
     "MacOSSecuritySession",
     "ProductionOwnerPasskeyAuthService",
+    "RecoveryService",
     "WebAuthnCeremonyVerifier",
     "WebAuthnRelyingParty",
     "build_production_owner_auth_ports",
@@ -49,6 +50,10 @@ def __getattr__(name: str) -> object:
         from tuntun_core.services.auth import owner_passkeys
 
         return getattr(owner_passkeys, name)
+    if name in {"RecoveryService"}:
+        from tuntun_core.services.auth import recovery
+
+        return getattr(recovery, name)
     if name in {"WebAuthnCeremonyVerifier", "WebAuthnRelyingParty"}:
         from tuntun_core.services.auth import webauthn
 
