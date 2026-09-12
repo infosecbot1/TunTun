@@ -66,8 +66,9 @@ _GOVERNED_ONNX_RUNTIME_INVENTORY_SHA256: Final = hashlib.sha256(
     b"_load_governed_onnx_local_runtime\0"
     b"onnxruntime==1.23.2\0"
     b"numpy==2.4.0\0"
-    b"schema=tuntun.openwakeword-onnx-pipeline.v1\0"
-    b"schema=tuntun.silero-vad-onnx-stateful.v1",
+    b"schema=tuntun.openwakeword-onnx-pipeline.v1:raw-context=480:"
+    b"melspec=1760-to-8x32:mel-window=76x32:embedding-input=1x76x32x1\0"
+    b"schema=tuntun.silero-vad-onnx-stateful.v1:resettable",
 ).hexdigest()
 _ONNX_IO_NAME: Final = re.compile(r"^[A-Za-z_][A-Za-z0-9_./:-]{0,127}$")
 _MODEL_ID: Final = re.compile(r"^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?$")
@@ -91,9 +92,15 @@ class _NumpyArrayLike(Protocol):
 
     def reshape(self, rows: int, columns: int) -> _NumpyArrayLike: ...
 
+    def __getitem__(self, key: object) -> _NumpyArrayLike: ...
+
     def __setitem__(self, key: object, value: object) -> None: ...
 
+    def __add__(self, addend: float) -> _NumpyArrayLike: ...
+
     def __truediv__(self, scale: float) -> _NumpyArrayLike: ...
+
+    def fill(self, value: object) -> None: ...
 
 
 class _NumpyModule(Protocol):
@@ -104,6 +111,8 @@ class _NumpyModule(Protocol):
     def array(self, value: object, *, dtype: object) -> object: ...
 
     def frombuffer(self, buffer: bytes, *, dtype: object) -> _NumpyArrayLike: ...
+
+    def ones(self, shape: tuple[int, ...], *, dtype: object) -> _NumpyArrayLike: ...
 
     def zeros(self, shape: tuple[int, ...], *, dtype: object) -> _NumpyArrayLike: ...
 
@@ -238,6 +247,8 @@ class _SecureFileRead:
     device: int
     inode: int
     size: int
+    modified_ns: int
+    changed_ns: int
     sha256: str
     data: bytes
 
@@ -308,8 +319,12 @@ class _OpenWakeWordMelspectrogramProfile:
     path: str
     input_name: str
     output_index: int
+    pcm_input_samples: int
+    mel_increment_frames: int
     mel_frames: int
     mel_bins: int
+    mel_transform_divide: float
+    mel_transform_add: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -317,6 +332,7 @@ class _OpenWakeWordEmbeddingProfile:
     path: str
     input_name: str
     output_index: int
+    input_shape: tuple[int, int, int, int]
     embedding_dim: int
 
 
@@ -335,6 +351,7 @@ class _OpenWakeWordPipelineProfile:
     sample_rate_hz: int
     pcm_frame_samples: int
     pcm_frame_bytes: int
+    raw_context_samples: int
     melspectrogram_model: _OpenWakeWordMelspectrogramProfile
     embedding_model: _OpenWakeWordEmbeddingProfile
     classifier_model: _OpenWakeWordClassifierProfile
@@ -432,12 +449,12 @@ class _PinnedLocalInferenceReceiptVerifier:
 class _LocalArtifactLease:
     __slots__ = ("_files",)
 
-    def __init__(self, files: tuple[tuple[Path, int, int, int, str], ...]) -> None:
+    def __init__(self, files: tuple[tuple[Path, int, int, int, int, int, str], ...]) -> None:
         self._files = files
 
     @property
     def all_files_verified(self) -> bool:
-        for path, device, inode, size, sha256 in self._files:
+        for path, device, inode, size, modified_ns, changed_ns, sha256 in self._files:
             descriptor = -1
             try:
                 descriptor = os.open(path, os.O_RDONLY | _CLOEXEC | _NOFOLLOW)
@@ -448,10 +465,36 @@ class _LocalArtifactLease:
                     or stat.S_IMODE(metadata.st_mode) != 0o400
                     or (metadata.st_dev, metadata.st_ino) != (device, inode)
                     or metadata.st_size != size
+                    or metadata.st_mtime_ns != modified_ns
+                    or metadata.st_ctime_ns != changed_ns
                 ):
                     return False
                 _hash_exact_fd(descriptor, size, sha256)
             except (OSError, PermissionError, ValueError, LocalInferenceBindingError):
+                return False
+            finally:
+                if descriptor >= 0:
+                    os.close(descriptor)
+        return True
+
+    @property
+    def metadata_unchanged(self) -> bool:
+        for path, device, inode, size, modified_ns, changed_ns, _sha256 in self._files:
+            descriptor = -1
+            try:
+                descriptor = os.open(path, os.O_RDONLY | _CLOEXEC | _NOFOLLOW)
+                metadata = os.fstat(descriptor)
+                if (
+                    not stat.S_ISREG(metadata.st_mode)
+                    or metadata.st_uid != os.geteuid()
+                    or stat.S_IMODE(metadata.st_mode) != 0o400
+                    or (metadata.st_dev, metadata.st_ino) != (device, inode)
+                    or metadata.st_size != size
+                    or metadata.st_mtime_ns != modified_ns
+                    or metadata.st_ctime_ns != changed_ns
+                ):
+                    return False
+            except (OSError, PermissionError, ValueError):
                 return False
             finally:
                 if descriptor >= 0:
@@ -467,6 +510,7 @@ class VerifiedLocalInferenceCapability:
     frame_label: str
     method: Callable[[bytes], object]
     model_id: str
+    reset: Callable[[], object]
     revision: str
 
     __slots__ = (
@@ -477,6 +521,7 @@ class VerifiedLocalInferenceCapability:
         "frame_label",
         "method",
         "model_id",
+        "reset",
         "revision",
     )
 
@@ -784,7 +829,7 @@ def _load_production_capability(
         binding=binding,
         artifacts=artifacts,
     )
-    method = _capture_backend_method_from_manifest_backend(
+    method, reset = _capture_backend_methods_from_manifest_backend(
         backend,
         binding=binding,
     )
@@ -796,6 +841,7 @@ def _load_production_capability(
         frame_bytes=binding.frame_bytes,
         frame_label=binding.frame_label,
         method=method,
+        reset=reset,
     )
 
 
@@ -804,7 +850,7 @@ def _read_model_artifacts(
     root: Path,
     binding: _ProductionModelBinding,
 ) -> _LoadedArtifactBundle:
-    lease_files: list[tuple[Path, int, int, int, str]] = []
+    lease_files: list[tuple[Path, int, int, int, int, int, str]] = []
     loaded_files: list[tuple[str, bytes]] = []
     total = 0
     for item in binding.files:
@@ -821,7 +867,17 @@ def _read_model_artifacts(
         total += read.size
         if total > _MAX_TOTAL_MODEL_BYTES:
             raise LocalInferenceBindingError()
-        lease_files.append((read.path, read.device, read.inode, read.size, read.sha256))
+        lease_files.append(
+            (
+                read.path,
+                read.device,
+                read.inode,
+                read.size,
+                read.modified_ns,
+                read.changed_ns,
+                read.sha256,
+            )
+        )
         loaded_files.append((item.path, read.data))
     loaded_sha256 = hashlib.sha256(b"".join(data for _path, data in loaded_files)).hexdigest()
     if not hmac.compare_digest(loaded_sha256, binding.loaded_sha256):
@@ -866,11 +922,11 @@ def _load_allowlisted_runtime_backend(
         raise LocalInferenceBindingError() from None
 
 
-def _capture_backend_method_from_manifest_backend(
+def _capture_backend_methods_from_manifest_backend(
     backend: object,
     *,
     binding: _ProductionModelBinding,
-) -> Callable[[bytes], object]:
+) -> tuple[Callable[[bytes], object], Callable[[], object]]:
     model_id = _require_model_id(_read_attr(backend, "model_id"))
     revision = _require_revision(_read_attr(backend, "revision"))
     calibration_report_sha256 = _require_digest(
@@ -878,16 +934,18 @@ def _capture_backend_method_from_manifest_backend(
     )
     loaded_sha256 = _require_digest(_read_attr(backend, "loaded_sha256"))
     method = _read_attr(backend, binding.method_name)
+    reset = _read_attr(backend, "reset")
     if (
         model_id != binding.model_id
         or revision != binding.revision
         or calibration_report_sha256 != binding.calibration_report_sha256
         or loaded_sha256 != binding.loaded_sha256
         or not callable(method)
+        or not callable(reset)
     ):
         raise LocalInferenceBindingError()
     _reject_external_surfaces(backend)
-    return cast(Callable[[bytes], object], method)
+    return cast(Callable[[bytes], object], method), cast(Callable[[], object], reset)
 
 
 def _load_governed_onnx_local_runtime(
@@ -952,6 +1010,12 @@ class _GovernedOnnxLocalRuntime:
             raise LocalInferenceRuntimeUnavailable()
         return cast(int, method(frame))
 
+    def reset(self) -> None:
+        method = getattr(self._runtime, "reset", None)
+        if not callable(method):
+            raise LocalInferenceRuntimeUnavailable()
+        method()
+
 
 def _load_governed_onnx_profile_runtime(
     *,
@@ -978,10 +1042,13 @@ class _OpenWakeWordOnnxPipelineRuntime:
         "_classifier_session",
         "_embedding_session",
         "_feature_history",
+        "_mel_history",
         "_melspectrogram_session",
         "_numpy",
         "_prediction_frames",
         "_profile",
+        "_raw_context",
+        "_raw_context_bytes",
     )
 
     def __init__(
@@ -1000,14 +1067,25 @@ class _OpenWakeWordOnnxPipelineRuntime:
         self._classifier_session = _new_pinned_onnx_session(
             artifacts[profile.classifier_model.path],
         )
+        self._raw_context_bytes = profile.raw_context_samples * 2
+        self._raw_context = bytearray(self._raw_context_bytes)
+        self._mel_history: list[_NumpyArrayLike] = []
         self._feature_history: list[object] = []
         self._prediction_frames = 0
 
     def infer_score(self, frame: bytes) -> float:
         if type(frame) is not bytes or len(frame) != self._profile.pcm_frame_bytes:
             raise LocalInferenceRuntimeUnavailable()
+        transient_arrays: list[object] = []
+        candidate_state_arrays: list[object] = []
         try:
-            pcm = _pcm16_bytes_to_float_array(self._numpy, frame, self._profile.pcm_frame_samples)
+            raw_input = bytes(self._raw_context) + frame
+            pcm = _pcm16_bytes_to_signed_float_array(
+                self._numpy,
+                raw_input,
+                self._profile.melspectrogram_model.pcm_input_samples,
+            )
+            transient_arrays.append(pcm)
             mel_output = _select_onnx_output(
                 self._melspectrogram_session.run(
                     None,
@@ -1015,24 +1093,41 @@ class _OpenWakeWordOnnxPipelineRuntime:
                 ),
                 index=self._profile.melspectrogram_model.output_index,
             )
+            transient_arrays.append(mel_output)
             _require_shape(
                 mel_output,
                 (
                     1,
-                    self._profile.melspectrogram_model.mel_frames,
+                    self._profile.melspectrogram_model.mel_increment_frames,
                     self._profile.melspectrogram_model.mel_bins,
                 ),
             )
+            mel_scaled = (
+                cast(_NumpyArrayLike, mel_output)
+                / self._profile.melspectrogram_model.mel_transform_divide
+            )
+            transient_arrays.append(mel_scaled)
+            mel_increment = mel_scaled + self._profile.melspectrogram_model.mel_transform_add
+            candidate_state_arrays.append(mel_increment)
+            candidate_mel_history, evicted_mel_history = self._candidate_mel_history(
+                mel_increment,
+            )
+            mel_window = self._mel_window(candidate_mel_history)
+            transient_arrays.append(mel_window)
             embedding_output = _select_onnx_output(
                 self._embedding_session.run(
                     None,
-                    {self._profile.embedding_model.input_name: mel_output},
+                    {self._profile.embedding_model.input_name: mel_window},
                 ),
                 index=self._profile.embedding_model.output_index,
             )
+            candidate_state_arrays.append(embedding_output)
             _require_shape(embedding_output, (1, self._profile.embedding_model.embedding_dim))
-            self._append_feature(embedding_output)
-            history = self._classifier_feature_history()
+            candidate_feature_history, evicted_feature_history = self._candidate_feature_history(
+                embedding_output,
+            )
+            history = self._classifier_feature_history(candidate_feature_history)
+            transient_arrays.append(history)
             classifier_output = _select_onnx_output(
                 self._classifier_session.run(
                     None,
@@ -1040,35 +1135,105 @@ class _OpenWakeWordOnnxPipelineRuntime:
                 ),
                 index=self._profile.classifier_model.output_index,
             )
+            transient_arrays.append(classifier_output)
             probability = _require_probability_at_index(
                 classifier_output,
                 index=self._profile.classifier_model.positive_output_index,
             )
+            _wipe_runtime_values(transient_arrays)
+            _wipe_runtime_values(evicted_mel_history)
+            _wipe_runtime_values(evicted_feature_history)
+            self._raw_context[:] = frame[-self._raw_context_bytes :]
+            self._mel_history = candidate_mel_history
+            self._feature_history = candidate_feature_history
             self._prediction_frames += 1
             if self._prediction_frames <= self._profile.initial_zero_prediction_frames:
                 return 0.0
             return probability
         except LocalInferenceRuntimeUnavailable:
+            _wipe_runtime_values(transient_arrays)
+            _wipe_runtime_values(candidate_state_arrays)
+            self.reset()
             raise
         except _CONTROL_FLOW_ERRORS:
+            _wipe_runtime_values(transient_arrays)
+            _wipe_runtime_values(candidate_state_arrays)
+            self.reset()
             raise
         except BaseException:
+            _wipe_runtime_values(transient_arrays)
+            _wipe_runtime_values(candidate_state_arrays)
+            self.reset()
             raise LocalInferenceRuntimeUnavailable() from None
 
-    def _append_feature(self, embedding: object) -> None:
-        self._feature_history.append(embedding)
-        if len(self._feature_history) > self._profile.classifier_model.feature_frames:
-            del self._feature_history[
-                : len(self._feature_history) - self._profile.classifier_model.feature_frames
-            ]
+    def reset(self) -> None:
+        _wipe_bytearray(self._raw_context)
+        self._raw_context[:] = b"\x00" * self._raw_context_bytes
+        _wipe_runtime_values(self._mel_history)
+        self._mel_history.clear()
+        _wipe_runtime_values(self._feature_history)
+        self._feature_history.clear()
+        self._prediction_frames = 0
 
-    def _classifier_feature_history(self) -> _NumpyArrayLike:
+    def _candidate_mel_history(
+        self,
+        mel_increment: _NumpyArrayLike,
+    ) -> tuple[list[_NumpyArrayLike], list[_NumpyArrayLike]]:
+        max_chunks = (
+            self._profile.melspectrogram_model.mel_frames
+            + self._profile.melspectrogram_model.mel_increment_frames
+            - 1
+        ) // self._profile.melspectrogram_model.mel_increment_frames
+        history = [*self._mel_history, mel_increment]
+        evicted: list[_NumpyArrayLike] = []
+        if len(history) > max_chunks:
+            evicted = history[: len(history) - max_chunks]
+            history = history[len(history) - max_chunks :]
+        return history, evicted
+
+    def _candidate_feature_history(self, embedding: object) -> tuple[list[object], list[object]]:
+        history = [*self._feature_history, embedding]
+        evicted: list[object] = []
+        if len(history) > self._profile.classifier_model.feature_frames:
+            evicted = history[: len(history) - self._profile.classifier_model.feature_frames]
+            history = history[len(history) - self._profile.classifier_model.feature_frames :]
+        return history, evicted
+
+    def _mel_window(self, mel_history: list[_NumpyArrayLike]) -> _NumpyArrayLike:
+        profile = self._profile.melspectrogram_model
+        history = self._numpy.ones(
+            self._profile.embedding_model.input_shape,
+            dtype=self._numpy.float32,
+        )
+        total_frames = len(mel_history) * profile.mel_increment_frames
+        cursor = max(profile.mel_frames - total_frames, 0)
+        skip_frames = max(total_frames - profile.mel_frames, 0)
+        for mel_increment in mel_history:
+            chunk = mel_increment
+            chunk_frames = profile.mel_increment_frames
+            if skip_frames:
+                if skip_frames >= profile.mel_increment_frames:
+                    skip_frames -= profile.mel_increment_frames
+                    continue
+                chunk = _select_mel_increment_frames(mel_increment, skip_frames)
+                chunk_frames -= skip_frames
+                skip_frames = 0
+            else:
+                chunk = _select_mel_increment_frames(mel_increment, 0)
+            _require_shape(chunk, (chunk_frames, profile.mel_bins))
+            history[0, cursor : cursor + chunk_frames, :, 0] = chunk
+            cursor += chunk_frames
+        _require_shape(history, self._profile.embedding_model.input_shape)
+        return history
+
+    def _classifier_feature_history(self, feature_history: list[object]) -> _NumpyArrayLike:
         feature_frames = self._profile.classifier_model.feature_frames
         embedding_dim = self._profile.embedding_model.embedding_dim
         history = self._numpy.zeros((1, feature_frames, embedding_dim), dtype=self._numpy.float32)
-        start = feature_frames - len(self._feature_history)
-        for offset, embedding in enumerate(self._feature_history):
-            history[0, start + offset, :] = embedding
+        start = feature_frames - len(feature_history)
+        for offset, embedding in enumerate(feature_history):
+            features = _select_embedding_features(embedding, embedding_dim=embedding_dim)
+            history[0, start + offset, :] = features
         return history
 
 
@@ -1086,18 +1251,21 @@ class _SileroVadOnnxStatefulRuntime:
         self._numpy = numpy
         self._session = _new_pinned_onnx_session(artifacts[profile.model.path])
         self._context_bytes = profile.context_samples * 2
-        self._context = b"\x00" * self._context_bytes
+        self._context = bytearray(self._context_bytes)
         self._state = self._numpy.zeros(profile.state_shape, dtype=self._numpy.float32)
 
     def infer_voice_score(self, frame: bytes) -> int:
         if type(frame) is not bytes or len(frame) != self._profile.pcm_window_bytes:
             raise LocalInferenceRuntimeUnavailable()
+        candidate_arrays: list[object] = []
+        transient_arrays: list[object] = []
         try:
             audio = _pcm16_bytes_to_float_array(
                 self._numpy,
-                self._context + frame,
+                bytes(self._context) + frame,
                 self._profile.context_samples + self._profile.pcm_window_samples,
             )
+            transient_arrays.append(audio)
             outputs = self._session.run(
                 [self._profile.model.output_name, self._profile.model.state_output_name],
                 {
@@ -1110,17 +1278,36 @@ class _SileroVadOnnxStatefulRuntime:
                 },
             )
             probability, next_state = _require_silero_outputs(outputs)
+            transient_arrays.append(probability)
+            candidate_arrays.append(next_state)
             _require_shape(next_state, self._profile.state_shape)
             score = int(round(_require_probability(probability) * 1_000_000))
+            _wipe_runtime_values(transient_arrays)
+            _wipe_array_like(self._state)
             self._state = cast(_NumpyArrayLike, next_state)
-            self._context = frame[-self._context_bytes :]
+            self._context[:] = frame[-self._context_bytes :]
             return score
         except LocalInferenceRuntimeUnavailable:
+            _wipe_runtime_values(transient_arrays)
+            _wipe_runtime_values(candidate_arrays)
+            self.reset()
             raise
         except _CONTROL_FLOW_ERRORS:
+            _wipe_runtime_values(transient_arrays)
+            _wipe_runtime_values(candidate_arrays)
+            self.reset()
             raise
         except BaseException:
+            _wipe_runtime_values(transient_arrays)
+            _wipe_runtime_values(candidate_arrays)
+            self.reset()
             raise LocalInferenceRuntimeUnavailable() from None
+
+    def reset(self) -> None:
+        _wipe_array_like(self._state)
+        _wipe_bytearray(self._context)
+        self._state = self._numpy.zeros(self._profile.state_shape, dtype=self._numpy.float32)
+        self._context[:] = b"\x00" * self._context_bytes
 
 
 def _governed_onnx_calibration(
@@ -1170,10 +1357,12 @@ def _openwakeword_pipeline_profile(
             "output_kind",
             "pcm_frame_bytes",
             "pcm_frame_samples",
+            "raw_context_samples",
             "sample_rate_hz",
             "schema_version",
         ),
     )
+    raw_context_samples = _read_required_int(body, "raw_context_samples")
     if (
         model_id not in {HELLO_WAKE_MODEL_ID, STOP_KEYWORD_MODEL_ID}
         or method_name != "infer_score"
@@ -1183,6 +1372,7 @@ def _openwakeword_pipeline_profile(
         or _read_required_int(body, "sample_rate_hz") != 16_000
         or _read_required_int(body, "pcm_frame_samples") != WAKE_FRAME_BYTES // 2
         or _read_required_int(body, "pcm_frame_bytes") != WAKE_FRAME_BYTES
+        or raw_context_samples != 480
     ):
         raise LocalInferenceBindingError()
     expected_paths = {
@@ -1212,6 +1402,7 @@ def _openwakeword_pipeline_profile(
         sample_rate_hz=16_000,
         pcm_frame_samples=WAKE_FRAME_BYTES // 2,
         pcm_frame_bytes=WAKE_FRAME_BYTES,
+        raw_context_samples=raw_context_samples,
         melspectrogram_model=melspectrogram,
         embedding_model=embedding,
         classifier_model=classifier,
@@ -1222,31 +1413,64 @@ def _openwakeword_pipeline_profile(
 def _openwakeword_melspectrogram_profile(
     body: dict[str, object],
 ) -> _OpenWakeWordMelspectrogramProfile:
-    _require_exact_keys(body, ("input_name", "mel_bins", "mel_frames", "output_index", "path"))
+    _require_exact_keys(
+        body,
+        (
+            "input_name",
+            "mel_bins",
+            "mel_frames",
+            "mel_increment_frames",
+            "mel_transform_add",
+            "mel_transform_divide",
+            "output_index",
+            "path",
+            "pcm_input_samples",
+        ),
+    )
+    pcm_input_samples = _read_required_int(body, "pcm_input_samples")
+    mel_increment_frames = _read_required_int(body, "mel_increment_frames")
     mel_frames = _read_required_int(body, "mel_frames")
     mel_bins = _read_required_int(body, "mel_bins")
-    if mel_frames != 76 or mel_bins != 32:
+    mel_transform_divide = _read_required_float(body, "mel_transform_divide")
+    mel_transform_add = _read_required_float(body, "mel_transform_add")
+    if (
+        pcm_input_samples != 1_760
+        or mel_increment_frames != 8
+        or mel_frames != 76
+        or mel_bins != 32
+        or mel_transform_divide != 10.0
+        or mel_transform_add != 2.0
+    ):
         raise LocalInferenceBindingError()
     return _OpenWakeWordMelspectrogramProfile(
         path=_require_exact_artifact_path(_read_required_string(body, "path")),
         input_name=_require_onnx_io_name(_read_required_string(body, "input_name")),
         output_index=_read_output_index(body, "output_index"),
+        pcm_input_samples=pcm_input_samples,
+        mel_increment_frames=mel_increment_frames,
         mel_frames=mel_frames,
         mel_bins=mel_bins,
+        mel_transform_divide=mel_transform_divide,
+        mel_transform_add=mel_transform_add,
     )
 
 
 def _openwakeword_embedding_profile(
     body: dict[str, object],
 ) -> _OpenWakeWordEmbeddingProfile:
-    _require_exact_keys(body, ("embedding_dim", "input_name", "output_index", "path"))
+    _require_exact_keys(
+        body,
+        ("embedding_dim", "input_name", "input_shape", "output_index", "path"),
+    )
     embedding_dim = _read_required_int(body, "embedding_dim")
-    if embedding_dim != 96:
+    input_shape = _read_shape4(body, "input_shape")
+    if embedding_dim != 96 or input_shape != (1, 76, 32, 1):
         raise LocalInferenceBindingError()
     return _OpenWakeWordEmbeddingProfile(
         path=_require_exact_artifact_path(_read_required_string(body, "path")),
         input_name=_require_onnx_io_name(_read_required_string(body, "input_name")),
         output_index=_read_output_index(body, "output_index"),
+        input_shape=input_shape,
         embedding_dim=embedding_dim,
     )
 
@@ -1362,6 +1586,16 @@ def _new_pinned_onnx_session(model_bytes: bytes) -> _OnnxSession:
             options.enable_mem_pattern = False
         if hasattr(options, "enable_cpu_mem_arena"):
             options.enable_cpu_mem_arena = False
+        if hasattr(options, "intra_op_num_threads"):
+            options.intra_op_num_threads = 1
+        if hasattr(options, "inter_op_num_threads"):
+            options.inter_op_num_threads = 1
+        if hasattr(options, "execution_mode"):
+            execution_mode = getattr(onnxruntime, "ExecutionMode", None)
+            sequential = getattr(execution_mode, "ORT_SEQUENTIAL", None)
+            if sequential is None:
+                raise LocalInferenceBindingError()
+            options.execution_mode = sequential
         session = session_factory(
             model_bytes,
             sess_options=options,
@@ -1416,6 +1650,23 @@ def _read_state_shape(body: dict[str, object], key: str) -> tuple[int, int, int]
     return cast(tuple[int, int, int], values)
 
 
+def _read_shape4(body: dict[str, object], key: str) -> tuple[int, int, int, int]:
+    values = _read_required_sequence(body, key)
+    if len(values) != 4 or any(type(value) is not int for value in values):
+        raise LocalInferenceBindingError()
+    return cast(tuple[int, int, int, int], values)
+
+
+def _read_required_float(body: dict[str, object], key: str) -> float:
+    value = _read_required(body, key)
+    if type(value) not in {float, int}:
+        raise LocalInferenceBindingError()
+    checked = float(cast(float | int, value))
+    if not math.isfinite(checked):
+        raise LocalInferenceBindingError()
+    return checked
+
+
 def _pcm16_bytes_to_float_array(
     numpy: _NumpyModule,
     frame: bytes,
@@ -1427,6 +1678,77 @@ def _pcm16_bytes_to_float_array(
         numpy.frombuffer(frame, dtype=numpy.int16).astype(numpy.float32).reshape(1, samples)
         / 32768.0
     )
+
+
+def _pcm16_bytes_to_signed_float_array(
+    numpy: _NumpyModule,
+    frame: bytes,
+    samples: int,
+) -> _NumpyArrayLike:
+    if type(frame) is not bytes or type(samples) is not int or len(frame) != samples * 2:
+        raise LocalInferenceRuntimeUnavailable()
+    return numpy.frombuffer(frame, dtype=numpy.int16).astype(numpy.float32).reshape(1, samples)
+
+
+def _select_mel_increment_frames(
+    value: _NumpyArrayLike,
+    skip_frames: int,
+) -> _NumpyArrayLike:
+    if type(skip_frames) is not int or skip_frames < 0:
+        raise LocalInferenceRuntimeUnavailable()
+    try:
+        if skip_frames:
+            return value[0, skip_frames:, :]
+        return value[0, :, :]
+    except _CONTROL_FLOW_ERRORS:
+        raise
+    except BaseException:
+        raise LocalInferenceRuntimeUnavailable() from None
+
+
+def _select_embedding_features(value: object, *, embedding_dim: int) -> _NumpyArrayLike:
+    if type(embedding_dim) is not int or embedding_dim < 1:
+        raise LocalInferenceRuntimeUnavailable()
+    try:
+        features = cast(_NumpyArrayLike, value)[0, :]
+    except _CONTROL_FLOW_ERRORS:
+        raise
+    except BaseException:
+        raise LocalInferenceRuntimeUnavailable() from None
+    _require_shape(features, (embedding_dim,))
+    return features
+
+
+def _wipe_runtime_values(values: object) -> None:
+    if not isinstance(values, (list, tuple)):
+        return
+    for value in values:
+        _wipe_runtime_value(value)
+
+
+def _wipe_runtime_value(value: object) -> None:
+    if type(value) in {list, tuple}:
+        _wipe_runtime_values(value)
+        return
+    _wipe_array_like(value)
+
+
+def _wipe_array_like(value: object) -> None:
+    try:
+        fill = getattr(value, "fill", None)
+        if callable(fill):
+            fill(0)
+    except _CONTROL_FLOW_ERRORS:
+        raise
+    except BaseException:
+        return
+
+
+def _wipe_bytearray(value: bytearray) -> None:
+    if type(value) is not bytearray:
+        return
+    for index in range(len(value)):
+        value[index] = 0
 
 
 def _select_onnx_output(value: object, *, index: int) -> object:
@@ -1620,6 +1942,8 @@ def _read_secure_relative_file(
             device=before.st_dev,
             inode=before.st_ino,
             size=before.st_size,
+            modified_ns=before.st_mtime_ns,
+            changed_ns=before.st_ctime_ns,
             sha256=digest,
             data=data,
         )
@@ -1777,7 +2101,7 @@ def _load_test_verified_local_inference_capability(
         revision=manifest.revision,
         files=expected_files,
     )
-    method = _capture_backend_method(
+    method, reset = _capture_backend_methods(
         backend,
         manifest=manifest,
         receipt=runtime_receipt,
@@ -1791,6 +2115,7 @@ def _load_test_verified_local_inference_capability(
         frame_bytes=frame_bytes,
         frame_label=frame_label,
         method=method,
+        reset=reset,
     )
 
 
@@ -1824,7 +2149,7 @@ def _verify_edge_local_manifest_files(
     *,
     model_root: Path,
 ) -> _LocalArtifactLease:
-    files: list[tuple[Path, int, int, int, str]] = []
+    files: list[tuple[Path, int, int, int, int, int, str]] = []
     revision_root = model_root / manifest.model_id / manifest.revision
     for item in manifest.files:
         path = revision_root / item.path
@@ -1845,17 +2170,27 @@ def _verify_edge_local_manifest_files(
         finally:
             if descriptor >= 0:
                 os.close(descriptor)
-        files.append((path, metadata.st_dev, metadata.st_ino, item.size, item.sha256))
+        files.append(
+            (
+                path,
+                metadata.st_dev,
+                metadata.st_ino,
+                item.size,
+                metadata.st_mtime_ns,
+                metadata.st_ctime_ns,
+                item.sha256,
+            )
+        )
     return _LocalArtifactLease(tuple(files))
 
 
-def _capture_backend_method(
+def _capture_backend_methods(
     backend: object,
     *,
     manifest: _LocalInferenceModelManifest,
     receipt: _LocalInferenceRuntimeReceipt,
     method_name: LocalInferenceScoreMethodName,
-) -> Callable[[bytes], object]:
+) -> tuple[Callable[[bytes], object], Callable[[], object]]:
     model_id = _require_model_id(_read_attr(backend, "model_id"))
     revision = _require_revision(_read_attr(backend, "revision"))
     calibration_report_sha256 = _require_digest(
@@ -1863,16 +2198,18 @@ def _capture_backend_method(
     )
     loaded_sha256 = _require_digest(_read_attr(backend, "loaded_sha256"))
     method = _read_attr(backend, method_name)
+    reset = _read_attr(backend, "reset")
     if (
         model_id != manifest.model_id
         or revision != manifest.revision
         or calibration_report_sha256 != manifest.calibration_report_sha256
         or loaded_sha256 != receipt.loaded_sha256
         or not callable(method)
+        or not callable(reset)
     ):
         raise LocalInferenceBindingError()
     _reject_external_surfaces(backend)
-    return cast(Callable[[bytes], object], method)
+    return cast(Callable[[bytes], object], method), cast(Callable[[], object], reset)
 
 
 def _new_verified_capability(
@@ -1884,6 +2221,7 @@ def _new_verified_capability(
     frame_bytes: int,
     frame_label: str,
     method: Callable[[bytes], object],
+    reset: Callable[[], object],
 ) -> VerifiedLocalInferenceCapability:
     capability = object.__new__(VerifiedLocalInferenceCapability)
     object.__setattr__(capability, "_lease", lease)
@@ -1894,6 +2232,7 @@ def _new_verified_capability(
     object.__setattr__(capability, "frame_bytes", frame_bytes)
     object.__setattr__(capability, "frame_label", frame_label)
     object.__setattr__(capability, "method", method)
+    object.__setattr__(capability, "reset", reset)
     return capability
 
 
@@ -2010,6 +2349,10 @@ class _BaseLocalInferenceAdapter:
         return self._capability.activated
 
     @property
+    def _metadata_unchanged(self) -> bool:
+        return self._capability._lease.metadata_unchanged
+
+    @property
     def runtime_download(self) -> bool:
         return False
 
@@ -2022,7 +2365,7 @@ class _BaseLocalInferenceAdapter:
             raise TypeError(self._capability.frame_label)
         if len(frame) != self._capability.frame_bytes:
             raise ValueError(self._capability.frame_label)
-        if self.activated is not True:
+        if self._metadata_unchanged is not True:
             raise LocalInferenceRuntimeUnavailable()
         failed = False
         result: object = None
@@ -2035,6 +2378,19 @@ class _BaseLocalInferenceAdapter:
         if failed:
             raise LocalInferenceRuntimeUnavailable()
         return result
+
+    def reset(self) -> None:
+        if self._metadata_unchanged is not True:
+            raise LocalInferenceRuntimeUnavailable()
+        failed = False
+        try:
+            self._capability.reset()
+        except _CONTROL_FLOW_ERRORS:
+            raise
+        except BaseException:
+            failed = True
+        if failed:
+            raise LocalInferenceRuntimeUnavailable()
 
 
 class LocalWakeInferenceAdapter(_BaseLocalInferenceAdapter):

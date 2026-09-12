@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import base64
 import hashlib
 import json
@@ -76,8 +77,9 @@ GOVERNED_ONNX_RUNTIME_INVENTORY_SHA256 = hashlib.sha256(
     b"_load_governed_onnx_local_runtime\0"
     b"onnxruntime==1.23.2\0"
     b"numpy==2.4.0\0"
-    b"schema=tuntun.openwakeword-onnx-pipeline.v1\0"
-    b"schema=tuntun.silero-vad-onnx-stateful.v1",
+    b"schema=tuntun.openwakeword-onnx-pipeline.v1:raw-context=480:"
+    b"melspec=1760-to-8x32:mel-window=76x32:embedding-input=1x76x32x1\0"
+    b"schema=tuntun.silero-vad-onnx-stateful.v1:resettable",
 ).hexdigest()
 OPENWAKEWORD_WAKE_MELSPECTROGRAM_BYTES = b"governed-onnx-wake-melspectrogram-model"
 OPENWAKEWORD_WAKE_EMBEDDING_BYTES = b"governed-onnx-wake-embedding-model"
@@ -124,6 +126,13 @@ class _FakeOnnxCall:
 class _FakeOnnxRecorder:
     calls: list[_FakeOnnxCall] = field(default_factory=list)
     vad_output_states: list[object] = field(default_factory=list)
+    vad_audio_inputs: list[object] = field(default_factory=list)
+    vad_probability_outputs: list[object] = field(default_factory=list)
+    mel_outputs: list[object] = field(default_factory=list)
+    embedding_outputs: list[object] = field(default_factory=list)
+    classifier_outputs: list[object] = field(default_factory=list)
+    classifier_failures_remaining: int = 0
+    vad_control_flow_error: BaseException | None = None
 
 
 @dataclass(slots=True)
@@ -134,10 +143,14 @@ class _WakeBackend:
     calibration_report_sha256: str = CALIBRATION_SHA256
     loaded_sha256: str = LOADED_SHA256
     frames: list[bytes] = field(default_factory=list)
+    resets: int = 0
 
     def infer_score(self, frame: bytes) -> float:
         self.frames.append(frame)
         return cast(float, self.scores.pop(0))
+
+    def reset(self) -> None:
+        self.resets += 1
 
 
 @dataclass(slots=True)
@@ -148,10 +161,14 @@ class _VadBackend:
     calibration_report_sha256: str = CALIBRATION_SHA256
     loaded_sha256: str = LOADED_SHA256
     frames: list[bytes] = field(default_factory=list)
+    resets: int = 0
 
     def infer_voice_score(self, frame: bytes) -> int:
         self.frames.append(frame)
         return cast(int, self.scores.pop(0))
+
+    def reset(self) -> None:
+        self.resets += 1
 
 
 @dataclass(slots=True)
@@ -164,6 +181,9 @@ class _PrivateWakeBackend:
     def infer_score(self, frame: bytes) -> float:
         del frame
         raise RuntimeError("private child voice sentinel")
+
+    def reset(self) -> None:
+        return None
 
 
 @dataclass(slots=True)
@@ -178,10 +198,17 @@ class _ControlFlowWakeBackend:
         del frame
         raise self.error
 
+    def reset(self) -> None:
+        return None
+
 
 class _AlwaysVerifiedLease:
     @property
     def all_files_verified(self) -> bool:
+        return True
+
+    @property
+    def metadata_unchanged(self) -> bool:
         return True
 
 
@@ -302,6 +329,7 @@ def _openwakeword_calibration_bytes() -> bytes:
             },
             "embedding_model": {
                 "embedding_dim": 96,
+                "input_shape": [1, 76, 32, 1],
                 "input_name": "input_1",
                 "output_index": 0,
                 "path": "embedding_model.onnx",
@@ -309,15 +337,20 @@ def _openwakeword_calibration_bytes() -> bytes:
             "initial_zero_prediction_frames": 5,
             "melspectrogram_model": {
                 "input_name": "input",
+                "mel_increment_frames": 8,
                 "mel_bins": 32,
                 "mel_frames": 76,
+                "mel_transform_add": 2.0,
+                "mel_transform_divide": 10.0,
                 "output_index": 0,
+                "pcm_input_samples": 1760,
                 "path": "melspectrogram.onnx",
             },
             "method_name": "infer_score",
             "output_kind": "probability_float32",
             "pcm_frame_bytes": WAKE_FRAME_BYTES,
             "pcm_frame_samples": WAKE_FRAME_BYTES // 2,
+            "raw_context_samples": 480,
             "sample_rate_hz": 16_000,
             "schema_version": "tuntun.openwakeword-onnx-pipeline.v1",
         }
@@ -411,11 +444,13 @@ def _install_production_local_inference(
     legacy_single_raw_pcm_contract: bool = False,
     vad_calibration_mutation: str | None = None,
     vad_runtime_state_shape: tuple[int, int, int] = (2, 1, 128),
+    classifier_failures_remaining: int = 0,
 ) -> _ProductionInstall:
     recorder = _install_fake_onnx_modules(
         monkeypatch,
         vad_runtime_state_shape=vad_runtime_state_shape,
     )
+    recorder.classifier_failures_remaining = classifier_failures_remaining
     root = tmp_path / "fixed-local-inference"
     _secure_dir(root, mode=0o700)
     for child in ("trust", "state", "manifests", "models"):
@@ -644,23 +679,103 @@ def _install_fake_onnx_modules(
             self.shape = shape
             self.value = value
             self.assigned_indices: list[int] = []
+            self.assigned_values: list[FakeArray] = []
+            self.views: list[FakeArray] = []
+            self.divisors: list[float] = []
+            self.addends: list[float] = []
+            self.wiped = False
 
         def astype(self, _dtype: object) -> FakeArray:
+            self.label = "signed-float"
             return self
 
-        def __truediv__(self, _scale: float) -> FakeArray:
-            return self
+        def __add__(self, addend: float) -> FakeArray:
+            clone = self._clone()
+            clone.addends.append(addend)
+            return clone
+
+        def __truediv__(self, scale: float) -> FakeArray:
+            clone = self._clone()
+            clone.divisors.append(scale)
+            return clone
+
+        def item(self) -> object:
+            return self.value
+
+        def _clone(self) -> FakeArray:
+            clone = FakeArray(
+                frame=self.frame,
+                label=self.label,
+                shape=self.shape,
+                value=self.value,
+            )
+            clone.assigned_indices = [*self.assigned_indices]
+            clone.assigned_values = [*self.assigned_values]
+            clone.views = [*self.views]
+            clone.divisors = [*self.divisors]
+            clone.addends = [*self.addends]
+            return clone
+
+        def fill(self, value: object) -> None:
+            assert value == 0
+            self.wiped = True
+            for view in self.views:
+                view.wiped = True
+
+        def __getitem__(self, key: object) -> FakeArray:
+            assert isinstance(key, tuple)
+            sliced_shape: tuple[int, ...]
+            if self.shape == (1, 8, 32):
+                assert len(key) == 3
+                assert key[0] == 0
+                assert isinstance(key[1], slice)
+                start = 0 if key[1].start is None else key[1].start
+                assert key[1].stop is None
+                assert key[2] == slice(None, None, None)
+                sliced_shape = (8 - start, 32)
+            elif self.shape == (1, 96):
+                assert len(key) == 2
+                assert key[0] == 0
+                assert key[1] == slice(None, None, None)
+                sliced_shape = (96,)
+            else:
+                raise AssertionError(f"unexpected getitem shape {self.shape!r}")
+            sliced = FakeArray(
+                frame=self.frame, label=self.label, shape=sliced_shape, value=self.value
+            )
+            sliced.divisors = [*self.divisors]
+            sliced.addends = [*self.addends]
+            self.views.append(sliced)
+            return sliced
 
         def __setitem__(self, key: object, value: object) -> None:
-            assert self.shape == (1, 16, 96)
             assert isinstance(value, FakeArray)
-            assert value.shape == (1, 96)
             assert isinstance(key, tuple)
-            assert len(key) == 3
-            assert key[0] == 0
-            assert isinstance(key[1], int)
-            assert key[2] == slice(None, None, None)
-            self.assigned_indices.append(key[1])
+            if self.shape == (1, 76, 32, 1):
+                assert value.shape is not None
+                assert 1 <= value.shape[0] <= 8
+                assert value.shape[1] == 32
+                assert value.divisors == [10.0]
+                assert value.addends == [2.0]
+                assert len(key) == 4
+                assert key[0] == 0
+                assert isinstance(key[1], slice)
+                assert key[2] == slice(None, None, None)
+                assert key[3] == 0
+                assert key[1].start is not None
+                self.assigned_indices.append(key[1].start)
+                self.assigned_values.append(value)
+                return
+            if self.shape == (1, 16, 96):
+                assert value.shape == (96,)
+                assert len(key) == 3
+                assert key[0] == 0
+                assert isinstance(key[1], int)
+                assert key[2] == slice(None, None, None)
+                self.assigned_indices.append(key[1])
+                self.assigned_values.append(value)
+                return
+            raise AssertionError(f"unexpected assignment shape {self.shape!r}")
 
         def reshape(self, rows: int, columns: int) -> FakeArray:
             self.shape = (rows, columns)
@@ -683,6 +798,11 @@ def _install_fake_onnx_modules(
             return FakeArray(label="zeros", shape=shape)
 
         @staticmethod
+        def ones(shape: tuple[int, ...], *, dtype: object) -> FakeArray:
+            assert dtype is FakeNumpy.float32
+            return FakeArray(label="ones", shape=shape)
+
+        @staticmethod
         def array(value: object, *, dtype: object) -> FakeArray:
             assert dtype is FakeNumpy.int64
             return FakeArray(label="scalar", shape=(), value=value)
@@ -691,6 +811,9 @@ def _install_fake_onnx_modules(
         def __init__(self) -> None:
             self.enable_mem_pattern = True
             self.enable_cpu_mem_arena = True
+            self.intra_op_num_threads = 0
+            self.inter_op_num_threads = 0
+            self.execution_mode = None
 
     class FakeInferenceSession:
         def __init__(
@@ -702,6 +825,9 @@ def _install_fake_onnx_modules(
         ) -> None:
             assert type(model_bytes) is bytes
             assert type(sess_options) is FakeSessionOptions
+            assert sess_options.intra_op_num_threads == 1
+            assert sess_options.inter_op_num_threads == 1
+            assert sess_options.execution_mode == "ORT_SEQUENTIAL"
             assert providers == ["CPUExecutionProvider"]
             self.model_bytes = model_bytes
 
@@ -711,26 +837,42 @@ def _install_fake_onnx_modules(
                 assert set(inputs) == {"input"}
                 array = inputs["input"]
                 assert isinstance(array, FakeArray)
-                assert array.shape == (1, WAKE_FRAME_BYTES // 2)
-                return [FakeArray(label="mel", shape=(1, 76, 32))]
+                assert array.shape == (1, 1760)
+                assert array.label == "signed-float"
+                assert 32768.0 not in array.divisors
+                mel = FakeArray(label="mel", shape=(1, 8, 32))
+                recorder.mel_outputs.append(mel)
+                return [mel]
             if b"embedding" in self.model_bytes:
                 assert set(inputs) == {"input_1"}
-                mel = inputs["input_1"]
-                assert isinstance(mel, FakeArray)
-                assert mel.label == "mel"
-                return [FakeArray(label="embedding", shape=(1, 96))]
+                mel_window = inputs["input_1"]
+                assert isinstance(mel_window, FakeArray)
+                assert mel_window.shape == (1, 76, 32, 1)
+                assert mel_window.label == "ones"
+                embedding = FakeArray(label="embedding", shape=(1, 96))
+                recorder.embedding_outputs.append(embedding)
+                return [embedding]
             if self.model_bytes == OPENWAKEWORD_WAKE_CLASSIFIER_BYTES:
                 assert set(inputs) == {"input"}
                 history = inputs["input"]
                 assert isinstance(history, FakeArray)
                 assert history.shape == (1, 16, 96)
-                return [[0.9]]
+                if recorder.classifier_failures_remaining:
+                    recorder.classifier_failures_remaining -= 1
+                    classifier_output = FakeArray(label="classifier-output", shape=(), value=2.0)
+                    recorder.classifier_outputs.append(classifier_output)
+                    return [classifier_output]
+                classifier_output = FakeArray(label="classifier-output", shape=(), value=0.9)
+                recorder.classifier_outputs.append(classifier_output)
+                return [classifier_output]
             if self.model_bytes == OPENWAKEWORD_STOP_CLASSIFIER_BYTES:
                 assert set(inputs) == {"input"}
                 history = inputs["input"]
                 assert isinstance(history, FakeArray)
                 assert history.shape == (1, 16, 96)
-                return [[0.95]]
+                classifier_output = FakeArray(label="classifier-output", shape=(), value=0.95)
+                recorder.classifier_outputs.append(classifier_output)
+                return [classifier_output]
             if self.model_bytes == SILERO_VAD_MODEL_BYTES:
                 assert set(inputs) == {"input", "state", "sr"}
                 audio = inputs["input"]
@@ -738,18 +880,26 @@ def _install_fake_onnx_modules(
                 sample_rate = inputs["sr"]
                 assert isinstance(audio, FakeArray)
                 assert audio.shape == (1, 576)
+                recorder.vad_audio_inputs.append(audio)
+                if recorder.vad_control_flow_error is not None:
+                    raise recorder.vad_control_flow_error
                 assert isinstance(state, FakeArray)
                 assert isinstance(sample_rate, FakeArray)
                 assert sample_rate.value == 16_000
                 next_state = FakeArray(label="next-state", shape=vad_runtime_state_shape)
+                probability = FakeArray(label="vad-probability", shape=(), value=0.9)
                 recorder.vad_output_states.append(next_state)
-                return [[0.9], next_state]
+                recorder.vad_probability_outputs.append(probability)
+                return [probability, next_state]
             raise AssertionError("unexpected model bytes")
 
     class FakeOnnxRuntime:
         __version__ = "1.23.2"
         SessionOptions = FakeSessionOptions
         InferenceSession = FakeInferenceSession
+
+        class ExecutionMode:
+            ORT_SEQUENTIAL = "ORT_SEQUENTIAL"
 
     monkeypatch.setitem(sys.modules, "numpy", FakeNumpy())
     monkeypatch.setitem(sys.modules, "onnxruntime", FakeOnnxRuntime())
@@ -899,6 +1049,7 @@ def test_public_adapters_reject_object_new_forged_capability() -> None:
     object.__setattr__(capability, "frame_bytes", WAKE_FRAME_BYTES)
     object.__setattr__(capability, "frame_label", "wake-frame-contract")
     object.__setattr__(capability, "method", infer_score)
+    object.__setattr__(capability, "reset", lambda: None)
 
     with pytest.raises(LocalInferenceBindingError, match="^local-inference-binding-rejected$"):
         LocalWakeInferenceAdapter(capability)
@@ -969,6 +1120,31 @@ def test_public_loader_accepts_openwakeword_pipeline_and_silero_stateful_profile
         OPENWAKEWORD_WAKE_EMBEDDING_BYTES,
         OPENWAKEWORD_WAKE_CLASSIFIER_BYTES,
     ]
+    wake_melspec_inputs = [
+        call.inputs["input"]
+        for call in calls
+        if call.model_bytes == OPENWAKEWORD_WAKE_MELSPECTROGRAM_BYTES
+    ]
+    assert [getattr(pcm, "shape", None) for pcm in wake_melspec_inputs] == [(1, 1760)] * 6
+    assert all(32768.0 not in getattr(pcm, "divisors", []) for pcm in wake_melspec_inputs)
+    assert [getattr(pcm, "label", None) for pcm in wake_melspec_inputs] == ["signed-float"] * 6
+    wake_embedding_inputs = [
+        call.inputs["input_1"]
+        for call in calls
+        if call.model_bytes == OPENWAKEWORD_WAKE_EMBEDDING_BYTES
+    ]
+    assert [getattr(window, "shape", None) for window in wake_embedding_inputs] == [
+        (1, 76, 32, 1)
+    ] * 6
+    assert [getattr(window, "label", None) for window in wake_embedding_inputs] == ["ones"] * 6
+    assert [getattr(window, "assigned_indices", None) for window in wake_embedding_inputs] == [
+        [68],
+        [60, 68],
+        [52, 60, 68],
+        [44, 52, 60, 68],
+        [36, 44, 52, 60, 68],
+        [28, 36, 44, 52, 60, 68],
+    ]
     wake_classifier_inputs = [
         call.inputs["input"]
         for call in calls
@@ -990,6 +1166,17 @@ def test_public_loader_accepts_openwakeword_pipeline_and_silero_stateful_profile
         [11, 12, 13, 14, 15],
         [10, 11, 12, 13, 14, 15],
     ]
+    assert [
+        [getattr(value, "shape", None) for value in getattr(history, "assigned_values", [])]
+        for history in wake_classifier_inputs
+    ] == [
+        [(96,)],
+        [(96,), (96,)],
+        [(96,), (96,), (96,)],
+        [(96,), (96,), (96,), (96,)],
+        [(96,), (96,), (96,), (96,), (96,)],
+        [(96,), (96,), (96,), (96,), (96,), (96,)],
+    ]
     assert [call.model_bytes for call in calls[18:21]] == [
         OPENWAKEWORD_STOP_MELSPECTROGRAM_BYTES,
         OPENWAKEWORD_STOP_EMBEDDING_BYTES,
@@ -1000,6 +1187,226 @@ def test_public_loader_accepts_openwakeword_pipeline_and_silero_stateful_profile
     assert set(vad_calls[0].inputs) == {"input", "state", "sr"}
     assert set(vad_calls[1].inputs) == {"input", "state", "sr"}
     assert vad_calls[1].inputs["state"] is install.recorder.vad_output_states[0]
+
+
+def test_openwakeword_melspec_input_preserves_signed_pcm_amplitudes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install = _install_production_local_inference(tmp_path, monkeypatch)
+    wake = LocalWakeInferenceAdapter(
+        load_verified_local_inference_capability(
+            model_id=HELLO_WAKE_MODEL_ID,
+            purpose="wake",
+        )
+    )
+    negative_frame = (-1_234).to_bytes(2, "little", signed=True) + b"\x00" * (WAKE_FRAME_BYTES - 2)
+
+    assert wake.infer_score(negative_frame) == 0.0
+
+    melspec_input = next(
+        call.inputs["input"]
+        for call in install.recorder.calls
+        if call.model_bytes == OPENWAKEWORD_WAKE_MELSPECTROGRAM_BYTES
+    )
+    assert getattr(melspec_input, "label", None) == "signed-float"
+    assert getattr(melspec_input, "frame", b"")[:960] == b"\x00" * 960
+    assert (
+        int.from_bytes(getattr(melspec_input, "frame", b"")[960:962], "little", signed=True)
+        == -1_234
+    )
+
+
+def test_openwakeword_success_wipes_evicted_rolling_mel_and_feature_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install = _install_production_local_inference(tmp_path, monkeypatch)
+    wake = LocalWakeInferenceAdapter(
+        load_verified_local_inference_capability(
+            model_id=HELLO_WAKE_MODEL_ID,
+            purpose="wake",
+        )
+    )
+
+    for _ in range(11):
+        wake.infer_score(WAKE_FRAME)
+
+    first_mel_increment = cast(
+        Any,
+        next(
+            call.inputs["input_1"]
+            for call in install.recorder.calls
+            if call.model_bytes == OPENWAKEWORD_WAKE_EMBEDDING_BYTES
+        ),
+    ).assigned_values[0]
+    assert first_mel_increment.wiped is True
+
+    for _ in range(6):
+        wake.infer_score(WAKE_FRAME)
+
+    assert cast(Any, install.recorder.embedding_outputs[0]).wiped is True
+
+
+def test_local_adapters_reset_wipes_openwakeword_and_silero_runtime_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install = _install_production_local_inference(tmp_path, monkeypatch)
+    capabilities = load_verified_local_inference_capabilities()
+    wake = LocalWakeInferenceAdapter(capabilities.wake)
+    vad = LocalVadInferenceAdapter(capabilities.vad, expected_model_id=capabilities.vad.model_id)
+
+    assert wake.infer_score(WAKE_FRAME) == 0.0
+    wake_embedding = next(
+        call.inputs["input_1"]
+        for call in install.recorder.calls
+        if call.model_bytes == OPENWAKEWORD_WAKE_EMBEDDING_BYTES
+    )
+    wake_feature = next(
+        call.inputs["input"]
+        for call in install.recorder.calls
+        if call.model_bytes == OPENWAKEWORD_WAKE_CLASSIFIER_BYTES
+    )
+    wake.reset()
+
+    assert getattr(wake_embedding, "wiped", None) is True
+    assert getattr(wake_feature, "wiped", None) is True
+
+    assert vad.infer_voice_score(VAD_FRAME) == 900_000
+    first_state = install.recorder.vad_output_states[0]
+    assert cast(Any, install.recorder.vad_audio_inputs[0]).wiped is True
+    assert cast(Any, install.recorder.vad_probability_outputs[0]).wiped is True
+    vad.reset()
+    assert getattr(first_state, "wiped", None) is True
+    assert vad.infer_voice_score(VAD_FRAME) == 900_000
+    vad_calls = [
+        call for call in install.recorder.calls if call.model_bytes == SILERO_VAD_MODEL_BYTES
+    ]
+    assert vad_calls[-1].inputs["state"] is not first_state
+
+
+def test_openwakeword_failure_resets_transactional_state_and_retry_starts_clean(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install = _install_production_local_inference(
+        tmp_path,
+        monkeypatch,
+        classifier_failures_remaining=1,
+    )
+    wake = LocalWakeInferenceAdapter(
+        load_verified_local_inference_capability(
+            model_id=HELLO_WAKE_MODEL_ID,
+            purpose="wake",
+        )
+    )
+
+    with pytest.raises(
+        LocalInferenceRuntimeUnavailable,
+        match="^local-inference-runtime-unavailable$",
+    ) as raised:
+        wake.infer_score(WAKE_FRAME)
+
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+    failed_embedding_input = next(
+        call.inputs["input_1"]
+        for call in install.recorder.calls
+        if call.model_bytes == OPENWAKEWORD_WAKE_EMBEDDING_BYTES
+    )
+    failed_classifier_input = next(
+        call.inputs["input"]
+        for call in install.recorder.calls
+        if call.model_bytes == OPENWAKEWORD_WAKE_CLASSIFIER_BYTES
+    )
+    assert getattr(failed_embedding_input, "wiped", None) is True
+    assert cast(Any, install.recorder.mel_outputs[0]).wiped is True
+    assert cast(Any, failed_embedding_input).assigned_values[0].wiped is True
+    assert cast(Any, install.recorder.embedding_outputs[0]).wiped is True
+    assert getattr(failed_classifier_input, "wiped", None) is True
+    assert cast(Any, install.recorder.classifier_outputs[0]).wiped is True
+
+    assert wake.infer_score(WAKE_FRAME) == 0.0
+    classifier_inputs = [
+        call.inputs["input"]
+        for call in install.recorder.calls
+        if call.model_bytes == OPENWAKEWORD_WAKE_CLASSIFIER_BYTES
+    ]
+    assert getattr(classifier_inputs[-1], "assigned_indices", None) == [15]
+
+
+def test_silero_control_flow_resets_state_context_and_wipes_transient_input(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install = _install_production_local_inference(tmp_path, monkeypatch)
+    vad = LocalVadInferenceAdapter(
+        load_verified_local_inference_capability(
+            model_id=VAD_MODEL_ID,
+            purpose="vad",
+        ),
+        expected_model_id=VAD_MODEL_ID,
+    )
+    first_frame = b"\x7f" * VAD_FRAME_BYTES
+
+    assert vad.infer_voice_score(first_frame) == 900_000
+    first_state = install.recorder.vad_output_states[0]
+    install.recorder.vad_control_flow_error = asyncio.CancelledError()
+
+    with pytest.raises(asyncio.CancelledError):
+        vad.infer_voice_score(b"\x02" * VAD_FRAME_BYTES)
+
+    assert getattr(first_state, "wiped", None) is True
+    assert cast(Any, install.recorder.vad_audio_inputs[-1]).wiped is True
+
+    install.recorder.vad_control_flow_error = None
+    assert vad.infer_voice_score(VAD_FRAME) == 900_000
+    retry_audio = cast(Any, install.recorder.vad_audio_inputs[-1])
+    assert retry_audio.frame[:128] == b"\x00" * 128
+    vad_calls = [
+        call for call in install.recorder.calls if call.model_bytes == SILERO_VAD_MODEL_BYTES
+    ]
+    assert vad_calls[-1].inputs["state"] is not first_state
+
+
+def test_openwakeword_failure_after_committed_state_resets_old_and_candidate_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install = _install_production_local_inference(tmp_path, monkeypatch)
+    wake = LocalWakeInferenceAdapter(
+        load_verified_local_inference_capability(
+            model_id=HELLO_WAKE_MODEL_ID,
+            purpose="wake",
+        )
+    )
+
+    assert wake.infer_score(WAKE_FRAME) == 0.0
+    first_mel_increment = cast(
+        Any,
+        next(
+            call.inputs["input_1"]
+            for call in install.recorder.calls
+            if call.model_bytes == OPENWAKEWORD_WAKE_EMBEDDING_BYTES
+        ),
+    ).assigned_values[0]
+    first_embedding = install.recorder.embedding_outputs[0]
+    install.recorder.classifier_failures_remaining = 1
+
+    with pytest.raises(LocalInferenceRuntimeUnavailable):
+        wake.infer_score(WAKE_FRAME)
+
+    failed_embedding_input = [
+        call.inputs["input_1"]
+        for call in install.recorder.calls
+        if call.model_bytes == OPENWAKEWORD_WAKE_EMBEDDING_BYTES
+    ][-1]
+    failed_mel_increment = cast(Any, failed_embedding_input).assigned_values[-1]
+    assert failed_mel_increment is not first_mel_increment
+    assert first_mel_increment.wiped is True
+    assert cast(Any, first_embedding).wiped is True
+    assert failed_mel_increment.wiped is True
 
 
 def test_openwakeword_profile_rejects_single_raw_pcm_model_contract(
@@ -1285,6 +1692,31 @@ def test_signed_edge_local_receipt_constructs_wake_adapter_and_drives_detector(
     assert wake_adapter.activated is True
     assert wake_adapter.runtime_download is False
     assert wake_adapter.calibration_report_sha256 == CALIBRATION_SHA256
+
+
+def test_local_adapter_per_frame_checks_metadata_without_rehashing_artifacts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    capability, _backend, _installed = _wake_capability(
+        tmp_path,
+        _WakeBackend([0.9, 0.8]),
+    )
+    wake_adapter = LocalWakeInferenceAdapter(capability)
+    adapter_module = cast(Any, model_adapters)
+    rehashes = 0
+
+    def forbidden_rehash(*args: object, **kwargs: object) -> None:
+        del args, kwargs
+        nonlocal rehashes
+        rehashes += 1
+        raise AssertionError("per-frame inference rehashed signed model artifacts")
+
+    monkeypatch.setattr(adapter_module, "_hash_exact_fd", forbidden_rehash)
+
+    assert wake_adapter.infer_score(WAKE_FRAME) == 0.9
+    assert wake_adapter.infer_score(WAKE_FRAME) == 0.8
+    assert rehashes == 0
 
 
 def test_phase1_stop_and_vad_adapters_bind_exact_model_and_frame_contracts(

@@ -37,6 +37,8 @@ class GovernedWakeInference(Protocol):
 
     def infer_score(self, frame: bytes) -> float: ...
 
+    def reset(self) -> None: ...
+
 
 class WakeDetectionError(RuntimeError):
     """Content-free wake detector runtime rejection."""
@@ -64,6 +66,7 @@ class _GovernedHandleSnapshot:
     model_id: object
     activated: object
     runtime_download: object
+    reset: object
     download: object
     download_model: object
     cloud_endpoint: object
@@ -103,6 +106,7 @@ def _capture_governed_handle_snapshot(
             model_id=getattr(handle, "model_id", None),
             activated=getattr(handle, "activated", None),
             runtime_download=getattr(handle, "runtime_download", None),
+            reset=getattr(handle, "reset", None),
             download=getattr(handle, "download", None),
             download_model=getattr(handle, "download_model", None),
             cloud_endpoint=getattr(handle, "cloud_endpoint", None),
@@ -129,6 +133,8 @@ def _validate_governed_handle(
         error_factory=error_factory,
     )
     if not callable(snapshot.method):
+        raise TypeError("governed-local-inference-handle")
+    if not callable(snapshot.reset):
         raise TypeError("governed-local-inference-handle")
     if (
         snapshot.activated is not True
@@ -169,6 +175,19 @@ def _infer_content_free_score(
     if inference_failed:
         raise error_factory()
     return _require_native_score(raw_score, label=score_label)
+
+
+def _reset_content_free(
+    inference: GovernedWakeInference,
+    *,
+    error_factory: Callable[[], RuntimeError],
+) -> None:
+    try:
+        inference.reset()
+    except _CONTROL_FLOW_ERRORS:
+        raise
+    except BaseException:
+        raise error_factory() from None
 
 
 class WakeDetector:
@@ -214,6 +233,10 @@ class WakeDetector:
             score_micros=native_score_to_micros(score, label="wake-score-contract"),
         )
 
+    def reset(self) -> None:
+        self._consecutive = 0
+        _reset_content_free(self._inference, error_factory=WakeDetectionError)
+
 
 class StopDetector:
     """One-frame governed stop-keyword detector for exact 80 ms s16le mono windows."""
@@ -251,6 +274,9 @@ class StopDetector:
             detected=score >= self._threshold,
             score_micros=native_score_to_micros(score, label="stop-score-contract"),
         )
+
+    def reset(self) -> None:
+        _reset_content_free(self._inference, error_factory=StopDetectionError)
 
 
 __all__ = [

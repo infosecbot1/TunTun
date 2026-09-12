@@ -27,6 +27,8 @@ class GovernedVadInference(Protocol):
 
     def infer_voice_score(self, frame: bytes) -> int: ...
 
+    def reset(self) -> None: ...
+
 
 @dataclass(frozen=True, slots=True)
 class VadResult:
@@ -48,6 +50,7 @@ class _GovernedHandleSnapshot:
     model_id: object
     activated: object
     runtime_download: object
+    reset: object
     download: object
     download_model: object
     cloud_endpoint: object
@@ -87,6 +90,7 @@ def _capture_governed_handle_snapshot(
             model_id=getattr(handle, "model_id", None),
             activated=getattr(handle, "activated", None),
             runtime_download=getattr(handle, "runtime_download", None),
+            reset=getattr(handle, "reset", None),
             download=getattr(handle, "download", None),
             download_model=getattr(handle, "download_model", None),
             cloud_endpoint=getattr(handle, "cloud_endpoint", None),
@@ -112,6 +116,8 @@ def _validate_governed_handle(
         error_factory=error_factory,
     )
     if not callable(snapshot.method):
+        raise TypeError("governed-local-inference-handle")
+    if not callable(snapshot.reset):
         raise TypeError("governed-local-inference-handle")
     if (
         snapshot.activated is not True
@@ -228,6 +234,17 @@ class VoiceActivityDetector:
             return VadResult(is_voice=True, started=False, ended=False)
 
         return VadResult(is_voice=False, started=False, ended=False)
+
+    def reset(self) -> None:
+        self._speech_run = 0
+        self._silence_run = 0
+        self._active = False
+        try:
+            self._inference.reset()
+        except _CONTROL_FLOW_ERRORS:
+            raise
+        except BaseException:
+            raise VadDetectionError() from None
 
 
 __all__ = [

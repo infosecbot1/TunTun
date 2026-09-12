@@ -24,9 +24,13 @@ _CONTROL_FLOW_ERRORS: tuple[type[BaseException], ...] = (
 class WakeDecisionPort(Protocol):
     def process_with_score(self, frame: bytes) -> WakeFrameDecision: ...
 
+    def reset(self) -> None: ...
+
 
 class VadPort(Protocol):
     def process(self, frame: bytes) -> VadResult: ...
+
+    def reset(self) -> None: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,6 +83,7 @@ class WakeVadSessionCoordinator:
     __slots__ = (
         "_active_turn_id",
         "_max_post_wake_frames",
+        "_poisoned",
         "_post_wake_frames",
         "_ring",
         "_stop_detector",
@@ -100,13 +105,19 @@ class WakeVadSessionCoordinator:
     ) -> None:
         if not callable(getattr(wake_detector, "process_with_score", None)):
             raise TypeError("wake-session-wake-port")
+        if not callable(getattr(wake_detector, "reset", None)):
+            raise TypeError("wake-session-wake-port")
         if not callable(getattr(vad, "process", None)):
+            raise TypeError("wake-session-vad-port")
+        if not callable(getattr(vad, "reset", None)):
             raise TypeError("wake-session-vad-port")
         if not callable(turn_id_factory):
             raise TypeError("wake-session-turn-id-factory")
         if stop_detector is not None and not callable(
             getattr(stop_detector, "process_with_score", None),
         ):
+            raise TypeError("wake-session-stop-port")
+        if stop_detector is not None and not callable(getattr(stop_detector, "reset", None)):
             raise TypeError("wake-session-stop-port")
         if (
             type(max_post_wake_frames) is not int
@@ -119,11 +130,14 @@ class WakeVadSessionCoordinator:
         self._stop_detector = stop_detector
         self._max_post_wake_frames = max_post_wake_frames
         self._post_wake_frames = 0
+        self._poisoned = False
         self._turn_id_factory = turn_id_factory
         self._active_turn_id: UUID | None = None
         self._vad_remainder = bytearray()
 
     def process_frame(self, frame: bytes) -> tuple[WakeSessionEvent, ...]:
+        if self._poisoned:
+            raise WakeSessionCoordinatorError()
         had_active_turn = self._active_turn_id is not None
         try:
             if type(frame) is not bytes or len(frame) != WAKE_FRAME_BYTES:
@@ -183,12 +197,18 @@ class WakeVadSessionCoordinator:
         )
 
     def privacy(self) -> tuple[TurnCancelled, ...]:
+        if self._poisoned:
+            raise WakeSessionCoordinatorError()
         if self._active_turn_id is None:
+            self._reset_detectors_or_poison(fail_closed=True)
             return ()
         return (self._cancel_turn("privacy"),)
 
     def cancel(self) -> tuple[TurnCancelled, ...]:
+        if self._poisoned:
+            raise WakeSessionCoordinatorError()
         if self._active_turn_id is None:
+            self._reset_detectors_or_poison(fail_closed=True)
             return ()
         return (self._cancel_turn("cancel"),)
 
@@ -223,25 +243,33 @@ class WakeVadSessionCoordinator:
         turn_id = self._active_turn_id
         if turn_id is None:
             raise RuntimeError("wake-session-no-active-turn")
-        self._ring.clear()
-        self._wipe_vad_remainder()
-        self._active_turn_id = None
-        self._post_wake_frames = 0
+        try:
+            self._ring.clear()
+            self._wipe_vad_remainder()
+            self._reset_detectors_or_poison(fail_closed=True)
+        finally:
+            self._active_turn_id = None
+            self._post_wake_frames = 0
         return TurnFinished(turn_id=turn_id, reason=reason)
 
     def _cancel_turn(self, reason: TurnCancelReason) -> TurnCancelled:
         turn_id = self._active_turn_id
         if turn_id is None:
             raise RuntimeError("wake-session-no-active-turn")
-        self._ring.clear()
-        self._wipe_vad_remainder()
-        self._active_turn_id = None
-        self._post_wake_frames = 0
+        try:
+            self._ring.clear()
+            self._wipe_vad_remainder()
+            self._reset_detectors_or_poison(fail_closed=True)
+        finally:
+            self._active_turn_id = None
+            self._post_wake_frames = 0
         return TurnCancelled(turn_id=turn_id, reason=reason)
 
     def _clear_active_turn(self) -> None:
         self._ring.clear()
         self._wipe_vad_remainder()
+        if self._reset_detectors(fail_closed=False):
+            self._poisoned = True
         self._active_turn_id = None
         self._post_wake_frames = 0
 
@@ -254,6 +282,39 @@ class WakeVadSessionCoordinator:
         for index in range(len(self._vad_remainder)):
             self._vad_remainder[index] = 0
         self._vad_remainder.clear()
+
+    def _reset_detectors_or_poison(self, *, fail_closed: bool) -> None:
+        try:
+            self._reset_detectors(fail_closed=fail_closed)
+        except _CONTROL_FLOW_ERRORS:
+            self._poisoned = True
+            raise
+        except BaseException:
+            self._poisoned = True
+            raise
+
+    def _reset_detectors(self, *, fail_closed: bool) -> bool:
+        detectors: tuple[object, ...]
+        if self._stop_detector is None:
+            detectors = (self._wake_detector, self._vad)
+        else:
+            detectors = (self._wake_detector, self._stop_detector, self._vad)
+        failed = False
+        control_flow_error: BaseException | None = None
+        for detector in detectors:
+            try:
+                detector.reset()
+            except _CONTROL_FLOW_ERRORS as error:
+                if control_flow_error is None:
+                    control_flow_error = error
+                failed = True
+            except BaseException:
+                failed = True
+        if control_flow_error is not None and fail_closed:
+            raise control_flow_error
+        if failed and fail_closed:
+            raise WakeSessionCoordinatorError() from None
+        return failed
 
 
 __all__ = [

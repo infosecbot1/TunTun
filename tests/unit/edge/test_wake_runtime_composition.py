@@ -6,10 +6,11 @@ import math
 import os
 import wave
 from collections import deque
+from collections.abc import Callable
 from contextlib import suppress
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
 import pytest
@@ -18,6 +19,7 @@ from tuntun_contracts.reachy import SafetyReceipt
 from tuntun_edge.audio.buffer import AudioRing
 from tuntun_edge.audio.model_adapters import (
     LocalInferenceCapabilities,
+    VerifiedLocalInferenceCapability,
     _new_verified_capability,
 )
 from tuntun_edge.audio.session import WakeDecisionPort
@@ -49,19 +51,27 @@ MAX_CAPTURE_CHUNK_BYTES = 65_536
 class _WakeDetector:
     def __init__(self, decisions: tuple[WakeFrameDecision, ...]) -> None:
         self._decisions = deque(decisions)
+        self.resets = 0
 
     def process_with_score(self, frame: bytes) -> WakeFrameDecision:
         assert len(frame) == WAKE_FRAME_BYTES
         return self._decisions.popleft()
 
+    def reset(self) -> None:
+        self.resets += 1
+
 
 class _Vad:
     def __init__(self, results: tuple[VadResult, ...]) -> None:
         self._results = deque(results)
+        self.resets = 0
 
     def process(self, frame: bytes) -> VadResult:
         assert len(frame) == VAD_FRAME_BYTES
         return self._results.popleft()
+
+    def reset(self) -> None:
+        self.resets += 1
 
 
 class _Media:
@@ -287,6 +297,9 @@ class _WakeInference:
         del frame
         return 0.0
 
+    def reset(self) -> None:
+        return None
+
 
 class _VadInference:
     model_id = "local-vad-v1"
@@ -297,6 +310,9 @@ class _VadInference:
     def infer_voice_score(self, frame: bytes) -> int:
         del frame
         return 0
+
+    def reset(self) -> None:
+        return None
 
 
 def _complete_safety_receipt(turn_id: UUID | None) -> SafetyReceipt:
@@ -330,6 +346,10 @@ class _Safety:
 class _Lease:
     @property
     def all_files_verified(self) -> bool:
+        return True
+
+    @property
+    def metadata_unchanged(self) -> bool:
         return True
 
 
@@ -432,16 +452,18 @@ def _capability(
     model_id: str,
     frame_bytes: int,
     frame_label: str,
-    method: object,
-) -> object:
+    method: Callable[[bytes], object],
+    reset: Callable[[], object],
+) -> VerifiedLocalInferenceCapability:
     return _new_verified_capability(
-        lease=_Lease(),
+        lease=cast(Any, _Lease()),
         model_id=model_id,
         revision="a" * 64,
         calibration_report_sha256="b" * 64,
         frame_bytes=frame_bytes,
         frame_label=frame_label,
-        method=method,  # type: ignore[arg-type]
+        method=method,
+        reset=reset,
     )
 
 
@@ -452,18 +474,21 @@ def _trusted_capabilities() -> LocalInferenceCapabilities:
             frame_bytes=WAKE_FRAME_BYTES,
             frame_label="wake-frame-contract",
             method=lambda _frame: 0.0,
+            reset=lambda: None,
         ),
         stop=_capability(
             model_id=STOP_KEYWORD_MODEL_ID,
             frame_bytes=WAKE_FRAME_BYTES,
             frame_label="stop-frame-contract",
             method=lambda _frame: 0.0,
+            reset=lambda: None,
         ),
         vad=_capability(
             model_id="vad-local-v1",
             frame_bytes=VAD_FRAME_BYTES,
             frame_label="vad-frame-contract",
             method=lambda _frame: 0,
+            reset=lambda: None,
         ),
         state_generation=7,
         manifest_sha256="c" * 64,
@@ -477,6 +502,16 @@ def _assert_pcm16_mono_wav(wav_bytes: bytes, pcm: bytes) -> None:
         assert wav_file.getsampwidth() == 2
         assert wav_file.getframerate() == 16_000
         assert wav_file.readframes(wav_file.getnframes()) == pcm
+
+
+def _vad_windows_after_wake_frames(frame_count: int) -> int:
+    remainder = 0
+    windows = 0
+    for _index in range(frame_count):
+        remainder += WAKE_FRAME_BYTES
+        windows += remainder // VAD_FRAME_BYTES
+        remainder %= VAD_FRAME_BYTES
+    return windows
 
 
 def _runtime(
@@ -497,7 +532,10 @@ def _runtime(
         ),
         vad=_Vad(
             (
-                *(VadResult(is_voice=True, started=True, ended=False) for _ in range(8)),
+                *(
+                    VadResult(is_voice=True, started=True, ended=False)
+                    for _ in range(_vad_windows_after_wake_frames(2))
+                ),
                 VadResult(is_voice=False, started=False, ended=True),
             )
         ),
@@ -1224,7 +1262,7 @@ async def test_production_stdio_handoff_uses_nonblocking_deadline_without_worker
 
     try:
         _fill_nonblocking_fd(write_fd)
-        monkeypatch.setattr(wake_bootstrap.asyncio, "to_thread", forbidden_to_thread)
+        monkeypatch.setattr(cast(Any, wake_bootstrap).asyncio, "to_thread", forbidden_to_thread)
         handoff = wake_bootstrap._ProductionStdioWakeTurnHandoff(
             stdout_fd=write_fd,
             send_timeout_seconds=0.01,
@@ -1299,10 +1337,15 @@ def test_production_factory_builds_runtime_from_trusted_installed_state(
         _trusted_capabilities,
     )
     monkeypatch.setattr(wake_bootstrap, "ActiveReachyPttStateReader", lambda: state_reader)
+
+    def sdk_factory(*, expected_runtime: object) -> object:
+        sdk_calls.append(expected_runtime)
+        return sdk
+
     monkeypatch.setattr(
         wake_bootstrap,
         "build_production_reachy_local_sdk_adapter",
-        lambda *, expected_runtime: sdk_calls.append(expected_runtime) or sdk,
+        sdk_factory,
     )
 
     runtime = build_production_wake_runtime(invocation=_wake_invocation())

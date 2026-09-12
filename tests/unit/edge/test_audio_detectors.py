@@ -22,6 +22,7 @@ _GOVERNANCE_ATTRIBUTES = (
     "model_id",
     "activated",
     "runtime_download",
+    "reset",
     "download",
     "download_model",
     "cloud_endpoint",
@@ -35,10 +36,14 @@ class _WakeHandle:
     activated: bool = True
     runtime_download: bool = False
     frames: list[bytes] = field(default_factory=list)
+    resets: int = 0
 
     def infer_score(self, frame: bytes) -> float:
         self.frames.append(frame)
         return cast(float, self.scores.pop(0))
+
+    def reset(self) -> None:
+        self.resets += 1
 
 
 @dataclass
@@ -48,10 +53,14 @@ class _VadHandle:
     activated: bool = True
     runtime_download: bool = False
     frames: list[bytes] = field(default_factory=list)
+    resets: int = 0
 
     def infer_voice_score(self, frame: bytes) -> int:
         self.frames.append(frame)
         return self.scores.pop(0)
+
+    def reset(self) -> None:
+        self.resets += 1
 
 
 @dataclass
@@ -63,6 +72,9 @@ class _PrivateWakeFailureHandle:
     def infer_score(self, frame: bytes) -> float:
         raise RuntimeError("private wake sentinel child voice bytes")
 
+    def reset(self) -> None:
+        return None
+
 
 @dataclass
 class _PrivateWakeBaseFailureHandle:
@@ -72,6 +84,9 @@ class _PrivateWakeBaseFailureHandle:
 
     def infer_score(self, frame: bytes) -> float:
         raise BaseException("private wake fatal sentinel")
+
+    def reset(self) -> None:
+        return None
 
 
 @dataclass
@@ -84,6 +99,9 @@ class _WakeControlFlowHandle:
     def infer_score(self, frame: bytes) -> float:
         raise self.error
 
+    def reset(self) -> None:
+        return None
+
 
 @dataclass
 class _PrivateVadFailureHandle:
@@ -93,6 +111,9 @@ class _PrivateVadFailureHandle:
 
     def infer_voice_score(self, frame: bytes) -> int:
         raise RuntimeError("private vad sentinel child voice bytes")
+
+    def reset(self) -> None:
+        return None
 
 
 @dataclass
@@ -104,6 +125,9 @@ class _PrivateVadBaseFailureHandle:
     def infer_voice_score(self, frame: bytes) -> int:
         raise BaseException("private vad fatal sentinel")
 
+    def reset(self) -> None:
+        return None
+
 
 @dataclass
 class _VadControlFlowHandle:
@@ -114,6 +138,9 @@ class _VadControlFlowHandle:
 
     def infer_voice_score(self, frame: bytes) -> int:
         raise self.error
+
+    def reset(self) -> None:
+        return None
 
 
 class _HostileGovernanceHandle:
@@ -152,6 +179,10 @@ class _HostileGovernanceHandle:
     @property
     def cloud_endpoint(self) -> object:
         return self._read("cloud_endpoint", None)
+
+    @property
+    def reset(self) -> object:
+        return self._read("reset", lambda: None)
 
     def infer_score(self, frame: bytes) -> float:
         del frame
@@ -293,6 +324,19 @@ def test_wake_detector_requires_exact_frame_and_two_consecutive_native_scores() 
     assert detector.process(frame) is True
     assert detector.process(frame) is True
     assert handle.frames == [frame, frame, frame, frame, frame]
+
+
+def test_wake_detector_reset_clears_consecutive_count_and_backend_state() -> None:
+    frame = b"\x00" * WAKE_FRAME_BYTES
+    handle = _WakeHandle([0.9, 0.9, 0.9], model_id="hello-tuntun-v1")
+    detector = WakeDetector(handle, threshold=0.8)
+
+    assert detector.process(frame) is False
+    detector.reset()
+
+    assert handle.resets == 1
+    assert detector.process(frame) is False
+    assert detector.process(frame) is True
 
 
 def test_wake_detector_rejects_non_bytes_and_wrong_lengths() -> None:
@@ -465,6 +509,27 @@ def test_vad_frame_contract_and_hangover_debounce_are_frozen() -> None:
     assert detector.process(frame) == VadResult(is_voice=True, started=False, ended=False)
     assert detector.process(frame) == VadResult(is_voice=False, started=False, ended=True)
     assert detector.process(frame) == VadResult(is_voice=False, started=False, ended=False)
+
+
+def test_vad_reset_clears_debounce_hangover_and_backend_state() -> None:
+    frame = b"\x00" * VAD_FRAME_BYTES
+    handle = _VadHandle([900_000, 900_000, 0, 900_000, 900_000])
+    detector = VoiceActivityDetector(
+        handle,
+        threshold=800_000,
+        start_frames=2,
+        hangover_frames=2,
+        end_frames=1,
+    )
+
+    assert detector.process(frame) == VadResult(is_voice=False, started=False, ended=False)
+    assert detector.process(frame) == VadResult(is_voice=True, started=True, ended=False)
+    assert detector.process(frame) == VadResult(is_voice=True, started=False, ended=False)
+    detector.reset()
+
+    assert handle.resets == 1
+    assert detector.process(frame) == VadResult(is_voice=False, started=False, ended=False)
+    assert detector.process(frame) == VadResult(is_voice=True, started=True, ended=False)
 
 
 def test_vad_frame_contract_uses_silero_window() -> None:
