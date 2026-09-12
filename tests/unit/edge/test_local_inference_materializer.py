@@ -8,7 +8,9 @@ import os
 import stat
 import struct
 import zipfile
+from collections import Counter
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -19,12 +21,19 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from tuntun_edge.audio.vad import VAD_FRAME_BYTES
 from tuntun_edge.audio.wakeword import HELLO_WAKE_MODEL_ID, STOP_KEYWORD_MODEL_ID, WAKE_FRAME_BYTES
 from tuntun_edge.local_inference import bundle as bundle_module
+from tuntun_edge.local_inference import materializer as materializer_module
 from tuntun_edge.local_inference.bundle import (
     LocalInferenceBundleError,
     LocalInferenceRootReader,
     VerifiedLocalInferenceBundle,
     validate_signed_local_inference_root,
     verify_local_inference_bundle,
+)
+from tuntun_edge.local_inference.materializer import (
+    DescriptorRootReader,
+    LocalInferenceMaterializerError,
+    stage_verified_local_inference_root,
+    validate_materialized_local_inference_root,
 )
 
 REVISION = "a" * 64
@@ -86,6 +95,14 @@ def _accepts_local_inference_root_reader(
 
 def _bundle_module_any() -> Any:
     return cast(Any, bundle_module)
+
+
+def _materializer_module_any() -> Any:
+    return cast(Any, materializer_module)
+
+
+def _materializer_attr(name: str) -> Any:
+    return getattr(materializer_module, name)
 
 
 def _canonical_json_bytes(value: object) -> bytes:
@@ -1273,3 +1290,1257 @@ def test_verify_bundle_rejects_alphabetical_loaded_sha256_when_manifest_order_di
     )
 
     _assert_bundle_rejected(bundle_path, expected.trust_key_sha256)
+
+
+def _verified_bundle_for_stage(tmp_path: Path) -> VerifiedLocalInferenceBundle:
+    bundle_path, expected = build_signed_local_inference_bundle(tmp_path, generation=7)
+    return verify_local_inference_bundle(
+        bundle_path,
+        expected_trust_key_sha256=expected.trust_key_sha256,
+    )
+
+
+def _assert_materializer_rejected(operation: Callable[[], object]) -> None:
+    with pytest.raises(LocalInferenceMaterializerError) as exc_info:
+        operation()
+    assert str(exc_info.value) == "local-inference-materializer-rejected"
+
+
+def test_stage_writer_creates_exact_loader_layout_with_private_modes(tmp_path: Path) -> None:
+    bundle_path, expected = build_signed_local_inference_bundle(tmp_path, generation=7)
+    bundle = verify_local_inference_bundle(
+        bundle_path,
+        expected_trust_key_sha256=expected.trust_key_sha256,
+    )
+    stage_root = tmp_path / "stage"
+
+    paths = stage_verified_local_inference_root(bundle, stage_root=stage_root)
+    validate_materialized_local_inference_root(stage_root, expected=bundle)
+
+    assert paths.root == stage_root
+    assert paths.active_config == stage_root / ACTIVE_CONFIG_RELATIVE_PATH
+    assert paths.trust_key == stage_root / TRUST_KEY_RELATIVE_PATH
+    assert paths.manifest == stage_root / MANIFEST_RELATIVE_PATH
+    assert stat.S_IMODE(stage_root.stat(follow_symlinks=False).st_mode) == 0o700
+    for relative in expected.relative_paths:
+        path = stage_root / relative
+        assert stat.S_IMODE(path.stat(follow_symlinks=False).st_mode) == 0o400
+        assert path.stat(follow_symlinks=False).st_uid == os.geteuid()
+
+
+def test_stage_writer_rejects_existing_stage_root(tmp_path: Path) -> None:
+    bundle = _verified_bundle_for_stage(tmp_path)
+    stage_root = tmp_path / "stage"
+    stage_root.mkdir(mode=0o700)
+
+    _assert_materializer_rejected(
+        lambda: stage_verified_local_inference_root(bundle, stage_root=stage_root)
+    )
+
+
+def test_stage_writer_rejects_symlinked_stage_parent(tmp_path: Path) -> None:
+    real_parent = tmp_path / "real"
+    real_parent.mkdir(mode=0o700)
+    symlink_parent = tmp_path / "link"
+    symlink_parent.symlink_to(real_parent, target_is_directory=True)
+    bundle = _verified_bundle_for_stage(tmp_path)
+
+    _assert_materializer_rejected(
+        lambda: stage_verified_local_inference_root(bundle, stage_root=symlink_parent / "stage")
+    )
+
+
+def test_stage_writer_rejects_group_or_world_writable_stage_parent(tmp_path: Path) -> None:
+    unsafe_parent = tmp_path / "unsafe"
+    unsafe_parent.mkdir(mode=0o700)
+    bundle = _verified_bundle_for_stage(tmp_path)
+    unsafe_parent.chmod(0o777)
+    try:
+        _assert_materializer_rejected(
+            lambda: stage_verified_local_inference_root(
+                bundle,
+                stage_root=unsafe_parent / "stage",
+            )
+        )
+    finally:
+        unsafe_parent.chmod(0o700)
+
+
+def test_stage_writer_accepts_root_owned_safe_ancestors_but_creates_euid_owned_loader_tree(
+    tmp_path: Path,
+) -> None:
+    bundle = _verified_bundle_for_stage(tmp_path)
+    stage_root = tmp_path / "stage"
+
+    stage_verified_local_inference_root(bundle, stage_root=stage_root)
+
+    assert (stage_root / ACTIVE_CONFIG_RELATIVE_PATH).stat(follow_symlinks=False).st_uid == (
+        os.geteuid()
+    )
+    assert stage_root.stat(follow_symlinks=False).st_uid == os.geteuid()
+    assert stat.S_IMODE(stage_root.stat(follow_symlinks=False).st_mode) == 0o700
+
+
+def test_stage_writer_rejects_public_bundle_without_private_source_binding(tmp_path: Path) -> None:
+    bundle_path, expected = build_signed_local_inference_bundle(tmp_path, generation=7)
+    verified = verify_local_inference_bundle(
+        bundle_path,
+        expected_trust_key_sha256=expected.trust_key_sha256,
+    )
+    public_bundle = VerifiedLocalInferenceBundle(
+        generation=verified.generation,
+        manifest_sha256=verified.manifest_sha256,
+        trust_key_sha256=verified.trust_key_sha256,
+        files=verified.files,
+        materialization_claims=verified.materialization_claims,
+    )
+
+    _assert_materializer_rejected(
+        lambda: stage_verified_local_inference_root(public_bundle, stage_root=tmp_path / "stage")
+    )
+
+
+def test_stage_writer_revalidates_reopened_bundle_before_writing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle = _verified_bundle_for_stage(tmp_path)
+    real_validate = _materializer_attr("validate_signed_local_inference_root")
+
+    def mismatched_validate(reader: LocalInferenceRootReader) -> VerifiedLocalInferenceBundle:
+        verified = real_validate(reader)
+        return VerifiedLocalInferenceBundle(
+            generation=verified.generation + 1,
+            manifest_sha256=verified.manifest_sha256,
+            trust_key_sha256=verified.trust_key_sha256,
+            files=verified.files,
+            materialization_claims=verified.materialization_claims,
+        )
+
+    monkeypatch.setattr(
+        materializer_module,
+        "validate_signed_local_inference_root",
+        mismatched_validate,
+    )
+
+    _assert_materializer_rejected(
+        lambda: stage_verified_local_inference_root(bundle, stage_root=tmp_path / "stage")
+    )
+    assert not (tmp_path / "stage").exists()
+
+
+def test_stage_writer_rejects_replaced_source_before_writing(tmp_path: Path) -> None:
+    bundle_path, expected = build_signed_local_inference_bundle(tmp_path, generation=7)
+    verified = verify_local_inference_bundle(
+        bundle_path,
+        expected_trust_key_sha256=expected.trust_key_sha256,
+    )
+    replacement_dir = tmp_path / "replacement"
+    replacement_dir.mkdir(mode=0o700)
+    replacement_path, _replacement = build_signed_local_inference_bundle(
+        replacement_dir,
+        generation=8,
+    )
+    replacement_path.replace(bundle_path)
+
+    _assert_materializer_rejected(
+        lambda: stage_verified_local_inference_root(verified, stage_root=tmp_path / "stage")
+    )
+    assert not (tmp_path / "stage").exists()
+
+
+def test_stage_writer_write_failure_leaves_no_final_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle = _verified_bundle_for_stage(tmp_path)
+
+    def fail_write(_fd: int, _data: bytes) -> int:
+        raise OSError("write failed with private detail")
+
+    monkeypatch.setattr(_materializer_module_any().os, "write", fail_write)
+
+    _assert_materializer_rejected(
+        lambda: stage_verified_local_inference_root(bundle, stage_root=tmp_path / "stage")
+    )
+    assert not (tmp_path / "stage" / ACTIVE_CONFIG_RELATIVE_PATH).exists()
+
+
+def test_stage_writer_fsync_failure_leaves_temp_residue_in_private_stage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle = _verified_bundle_for_stage(tmp_path)
+    real_fsync = os.fsync
+
+    def fail_file_fsync(fd: int) -> None:
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("fsync failed with private detail")
+        real_fsync(fd)
+
+    monkeypatch.setattr(_materializer_module_any().os, "fsync", fail_file_fsync)
+
+    _assert_materializer_rejected(
+        lambda: stage_verified_local_inference_root(bundle, stage_root=tmp_path / "stage")
+    )
+    assert list(tmp_path.glob("**/.local-inference-file-*"))
+
+
+def test_temp_cleanup_does_not_delete_replacement_swapped_at_unlink_syscall_entry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle = _verified_bundle_for_stage(tmp_path)
+    temp_prefix = cast(str, _materializer_attr("TEMP_FILE_PREFIX"))
+    replacement = b"replacement-temp-at-unlink-entry"
+    moved_temp = tmp_path / "syscall-race-temp-original"
+    swapped = False
+    real_fsync = os.fsync
+    real_open = os.open
+    real_close = os.close
+    real_write = os.write
+    real_fchmod = os.fchmod
+    real_rename = os.rename
+    real_unlink = os.unlink
+
+    def fail_file_fsync(fd: int) -> None:
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("fsync failed with private detail")
+        real_fsync(fd)
+
+    def swap_then_unlink(
+        path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        *,
+        dir_fd: int | None = None,
+    ) -> None:
+        nonlocal swapped
+        if (
+            not swapped
+            and isinstance(path, str)
+            and path.startswith(temp_prefix)
+            and dir_fd is not None
+        ):
+            swapped = True
+            real_rename(path, moved_temp, src_dir_fd=dir_fd)
+            replacement_fd = real_open(
+                path,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | bundle_module.CLOEXEC,
+                0o400,
+                dir_fd=dir_fd,
+            )
+            try:
+                assert real_write(replacement_fd, replacement) == len(replacement)
+                real_fchmod(replacement_fd, 0o400)
+            finally:
+                real_close(replacement_fd)
+            real_unlink(path, dir_fd=dir_fd)
+            return
+        real_unlink(path, dir_fd=dir_fd)
+
+    monkeypatch.setattr(_materializer_module_any().os, "fsync", fail_file_fsync)
+    monkeypatch.setattr(_materializer_module_any().os, "unlink", swap_then_unlink)
+
+    _assert_materializer_rejected(
+        lambda: stage_verified_local_inference_root(bundle, stage_root=tmp_path / "stage")
+    )
+    temp_residue = list(tmp_path.glob("**/.local-inference-file-*"))
+    if swapped:
+        assert temp_residue
+        assert temp_residue[0].read_bytes() == replacement
+        assert moved_temp.is_file()
+    else:
+        assert temp_residue
+
+
+def test_stage_writer_close_failure_preserves_primary_content_free_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle = _verified_bundle_for_stage(tmp_path)
+
+    def fail_write(_fd: int, _data: bytes) -> int:
+        raise OSError("primary private detail")
+
+    def fail_close(_fd: int) -> None:
+        raise OSError("close private detail")
+
+    monkeypatch.setattr(_materializer_module_any().os, "write", fail_write)
+    monkeypatch.setattr(_materializer_module_any().os, "close", fail_close)
+
+    _assert_materializer_rejected(
+        lambda: stage_verified_local_inference_root(bundle, stage_root=tmp_path / "stage")
+    )
+
+
+def test_stage_writer_preserves_cancelled_error_and_cleans_stage_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle = _verified_bundle_for_stage(tmp_path)
+
+    monkeypatch.setattr(
+        _materializer_module_any().bundle_module,
+        "_open_verified_bundle_source_reader",
+        lambda _bundle: (_ for _ in ()).throw(asyncio.CancelledError),
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        stage_verified_local_inference_root(bundle, stage_root=tmp_path / "stage")
+    assert not (tmp_path / "stage").exists()
+
+
+def test_descriptor_root_reader_reopens_loader_files_with_no_follow(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle = _verified_bundle_for_stage(tmp_path)
+    stage_root = tmp_path / "stage"
+    stage_verified_local_inference_root(bundle, stage_root=stage_root)
+    real_open = os.open
+    descriptor_chains: dict[int, tuple[str, ...]] = {}
+    opened_file_paths_without_follow: list[str] = []
+    stage_chain = stage_root.parts[1:]
+
+    def recording_open(
+        path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        flags: int,
+        mode: int = 0o777,
+        *,
+        dir_fd: int | None = None,
+    ) -> int:
+        fd = real_open(path, flags, mode, dir_fd=dir_fd)
+        if isinstance(path, str):
+            if dir_fd is None and path == "/":
+                descriptor_chains[fd] = ()
+            elif dir_fd in descriptor_chains:
+                opened_chain = (*descriptor_chains[dir_fd], path)
+                if flags & bundle_module.DIRECTORY:
+                    descriptor_chains[fd] = opened_chain
+                elif flags & bundle_module.NOFOLLOW and opened_chain[: len(stage_chain)] == (
+                    stage_chain
+                ):
+                    opened_file_paths_without_follow.append(
+                        "/".join(opened_chain[len(stage_chain) :])
+                    )
+        return fd
+
+    monkeypatch.setattr(_materializer_module_any().os, "open", recording_open)
+
+    validate_materialized_local_inference_root(stage_root, expected=bundle)
+
+    assert Counter(opened_file_paths_without_follow) == Counter(
+        file.relative_path for file in bundle.files
+    )
+
+
+def test_materialized_root_validation_rejects_symlink_swapped_file(tmp_path: Path) -> None:
+    bundle = _verified_bundle_for_stage(tmp_path)
+    stage_root = tmp_path / "stage"
+    stage_verified_local_inference_root(bundle, stage_root=stage_root)
+    active_path = stage_root / ACTIVE_CONFIG_RELATIVE_PATH
+    active_path.unlink()
+    active_path.symlink_to(stage_root / MANIFEST_RELATIVE_PATH)
+
+    _assert_materializer_rejected(
+        lambda: validate_materialized_local_inference_root(stage_root, expected=bundle)
+    )
+
+
+def test_materialized_root_validation_rejects_hardlinked_file(tmp_path: Path) -> None:
+    bundle = _verified_bundle_for_stage(tmp_path)
+    stage_root = tmp_path / "stage"
+    stage_verified_local_inference_root(bundle, stage_root=stage_root)
+    os.link(stage_root / ACTIVE_CONFIG_RELATIVE_PATH, tmp_path / "active-hardlink")
+
+    _assert_materializer_rejected(
+        lambda: validate_materialized_local_inference_root(stage_root, expected=bundle)
+    )
+
+
+def test_stage_writer_rejects_stage_parent_change_before_file_publication(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle = _verified_bundle_for_stage(tmp_path)
+
+    def drift_before_publish(_parent_fd: int, _name: str) -> None:
+        (tmp_path / "stage").chmod(0o777)
+
+    monkeypatch.setattr(
+        materializer_module,
+        "_before_file_publish_for_test",
+        drift_before_publish,
+    )
+
+    _assert_materializer_rejected(
+        lambda: stage_verified_local_inference_root(bundle, stage_root=tmp_path / "stage")
+    )
+
+
+def test_stage_writer_rejects_loader_directory_drift_between_file_publications(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle = _verified_bundle_for_stage(tmp_path)
+    stage_root = tmp_path / "stage"
+    drifted = False
+
+    def drift_after_publish(root: Path, relative_path: str) -> None:
+        nonlocal drifted
+        if not drifted and relative_path.startswith("models/"):
+            drifted = True
+            (root / "models").chmod(0o777)
+
+    monkeypatch.setattr(
+        materializer_module,
+        "_after_file_publish_for_test",
+        drift_after_publish,
+        raising=False,
+    )
+
+    _assert_materializer_rejected(
+        lambda: stage_verified_local_inference_root(bundle, stage_root=stage_root)
+    )
+
+
+def test_descriptor_root_reader_rejects_directory_identity_change_during_inventory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle = _verified_bundle_for_stage(tmp_path)
+    stage_root = tmp_path / "stage"
+    stage_verified_local_inference_root(bundle, stage_root=stage_root)
+    real_stat = os.stat
+    state_stats = 0
+
+    def drifting_stat(
+        path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        *,
+        dir_fd: int | None = None,
+        follow_symlinks: bool = True,
+    ) -> os.stat_result:
+        nonlocal state_stats
+        metadata = real_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+        if (
+            path == "state"
+            and dir_fd is not None
+            and follow_symlinks is False
+            and stat.S_ISDIR(metadata.st_mode)
+        ):
+            state_stats += 1
+            if state_stats >= 2:
+                values = list(metadata)
+                values[0] = metadata.st_mode | stat.S_IWGRP
+                return os.stat_result(values)
+        return metadata
+
+    monkeypatch.setattr(_materializer_module_any().os, "stat", drifting_stat)
+
+    _assert_materializer_rejected(lambda: DescriptorRootReader(stage_root).list_relative_paths())
+
+
+def test_stage_writer_does_not_remove_substituted_stage_root_during_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle = _verified_bundle_for_stage(tmp_path)
+    stage_root = tmp_path / "stage"
+    renamed_stage = tmp_path / "stage-original"
+    substituted = False
+
+    def substitute_stage_root(_parent_fd: int, _name: str) -> None:
+        nonlocal substituted
+        if substituted:
+            return
+        substituted = True
+        stage_root.rename(renamed_stage)
+        stage_root.mkdir(mode=0o700)
+        (stage_root / "marker").write_bytes(b"do-not-remove")
+
+    monkeypatch.setattr(
+        materializer_module,
+        "_before_file_publish_for_test",
+        substitute_stage_root,
+    )
+
+    _assert_materializer_rejected(
+        lambda: stage_verified_local_inference_root(bundle, stage_root=stage_root)
+    )
+    assert (stage_root / "marker").read_bytes() == b"do-not-remove"
+
+
+def test_stage_cleanup_leaves_stage_root_when_rmdir_cannot_be_atomic(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle = _verified_bundle_for_stage(tmp_path)
+    stage_root = tmp_path / "stage"
+    rmdir_calls: list[object] = []
+
+    def fail_after_first_publish(_root: Path, _relative_path: str) -> None:
+        raise OSError("primary private detail")
+
+    def fail_if_rmdir_is_attempted(
+        path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        *,
+        dir_fd: int | None = None,
+    ) -> None:
+        rmdir_calls.append(path)
+        raise AssertionError("rmdir target cannot be proven atomically")
+
+    monkeypatch.setattr(
+        materializer_module,
+        "_after_file_publish_for_test",
+        fail_after_first_publish,
+        raising=False,
+    )
+    monkeypatch.setattr(_materializer_module_any().os, "rmdir", fail_if_rmdir_is_attempted)
+
+    _assert_materializer_rejected(
+        lambda: stage_verified_local_inference_root(bundle, stage_root=stage_root)
+    )
+    assert stage_root.is_dir()
+    assert rmdir_calls == []
+
+
+def test_stage_cleanup_does_not_delete_replaced_published_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle = _verified_bundle_for_stage(tmp_path)
+    stage_root = tmp_path / "stage"
+    moved_file = tmp_path / "published-original"
+    replacement = b"replacement-published-file"
+    target_relative = ""
+
+    def replace_first_published_file(root: Path, relative_path: str) -> None:
+        nonlocal target_relative
+        if target_relative:
+            return
+        target_relative = relative_path
+        published = root / relative_path
+        published.rename(moved_file)
+        published.write_bytes(replacement)
+        published.chmod(0o400)
+        raise OSError("primary private detail")
+
+    monkeypatch.setattr(
+        materializer_module,
+        "_after_file_publish_for_test",
+        replace_first_published_file,
+        raising=False,
+    )
+
+    _assert_materializer_rejected(
+        lambda: stage_verified_local_inference_root(bundle, stage_root=stage_root)
+    )
+    assert target_relative
+    assert (stage_root / target_relative).read_bytes() == replacement
+    assert moved_file.is_file()
+
+
+def test_stage_cleanup_does_not_delete_replaced_nested_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle = _verified_bundle_for_stage(tmp_path)
+    stage_root = tmp_path / "stage"
+    moved_directory = tmp_path / "published-directory-original"
+    target_directory_relative = ""
+
+    def replace_first_published_parent_directory(root: Path, relative_path: str) -> None:
+        nonlocal target_directory_relative
+        if target_directory_relative:
+            return
+        target_directory_relative = str(Path(relative_path).parent)
+        published_parent = root / target_directory_relative
+        published_parent.rename(moved_directory)
+        published_parent.mkdir(mode=0o700)
+        raise OSError("primary private detail")
+
+    monkeypatch.setattr(
+        materializer_module,
+        "_after_file_publish_for_test",
+        replace_first_published_parent_directory,
+        raising=False,
+    )
+
+    _assert_materializer_rejected(
+        lambda: stage_verified_local_inference_root(bundle, stage_root=stage_root)
+    )
+    assert target_directory_relative
+    assert (stage_root / target_directory_relative).is_dir()
+    assert moved_directory.is_dir()
+
+
+def test_stage_cleanup_leaves_normal_operation_owned_partial_tree_as_safe_residue(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle = _verified_bundle_for_stage(tmp_path)
+    stage_root = tmp_path / "stage"
+
+    def fail_after_first_publish(_root: Path, _relative_path: str) -> None:
+        raise OSError("primary private detail")
+
+    monkeypatch.setattr(
+        materializer_module,
+        "_after_file_publish_for_test",
+        fail_after_first_publish,
+        raising=False,
+    )
+
+    _assert_materializer_rejected(
+        lambda: stage_verified_local_inference_root(bundle, stage_root=stage_root)
+    )
+    assert stage_root.exists()
+
+
+def test_stage_cleanup_does_not_reach_pre_unlink_hook_when_deletion_is_not_atomic(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle = _verified_bundle_for_stage(tmp_path)
+    stage_root = tmp_path / "stage"
+    moved_file = tmp_path / "cleanup-race-published-original"
+    replacement = b"replacement-before-cleanup-unlink"
+    target_relative = ""
+    swapped = False
+
+    def fail_after_first_publish(_root: Path, relative_path: str) -> None:
+        nonlocal target_relative
+        if not target_relative:
+            target_relative = relative_path
+        raise OSError("primary private detail")
+
+    def replace_before_cleanup_unlink(root: Path, relative_path: str) -> None:
+        nonlocal swapped
+        if swapped or relative_path != target_relative:
+            return
+        swapped = True
+        published = root / relative_path
+        published.rename(moved_file)
+        published.write_bytes(replacement)
+        published.chmod(0o400)
+
+    monkeypatch.setattr(
+        materializer_module,
+        "_after_file_publish_for_test",
+        fail_after_first_publish,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        materializer_module,
+        "_before_cleanup_file_unlink_for_test",
+        replace_before_cleanup_unlink,
+        raising=False,
+    )
+
+    _assert_materializer_rejected(
+        lambda: stage_verified_local_inference_root(bundle, stage_root=stage_root)
+    )
+    assert target_relative
+    assert not swapped
+    assert (stage_root / target_relative).is_file()
+    assert not moved_file.exists()
+
+
+def test_stage_cleanup_does_not_reach_pre_rmdir_hook_when_deletion_is_not_atomic(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle = _verified_bundle_for_stage(tmp_path)
+    stage_root = tmp_path / "stage"
+    moved_directory = tmp_path / "cleanup-race-directory-original"
+    target_directory_relative = ""
+    swapped = False
+
+    def fail_after_first_publish(_root: Path, relative_path: str) -> None:
+        nonlocal target_directory_relative
+        if not target_directory_relative:
+            target_directory_relative = str(Path(relative_path).parent)
+        raise OSError("primary private detail")
+
+    def replace_before_cleanup_rmdir(root: Path, relative_path: str) -> None:
+        nonlocal swapped
+        if swapped or relative_path != target_directory_relative:
+            return
+        swapped = True
+        directory = root / relative_path
+        directory.rename(moved_directory)
+        directory.mkdir(mode=0o700)
+
+    monkeypatch.setattr(
+        materializer_module,
+        "_after_file_publish_for_test",
+        fail_after_first_publish,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        materializer_module,
+        "_before_cleanup_directory_rmdir_for_test",
+        replace_before_cleanup_rmdir,
+        raising=False,
+    )
+
+    _assert_materializer_rejected(
+        lambda: stage_verified_local_inference_root(bundle, stage_root=stage_root)
+    )
+    assert target_directory_relative
+    assert not swapped
+    assert (stage_root / target_directory_relative).is_dir()
+    assert not moved_directory.exists()
+
+
+def test_stage_cleanup_does_not_delete_replacement_swapped_at_unlink_syscall_entry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle = _verified_bundle_for_stage(tmp_path)
+    stage_root = tmp_path / "stage"
+    moved_file = tmp_path / "syscall-race-published-original"
+    replacement = b"replacement-at-unlink-entry"
+    target_relative = ""
+    swapped = False
+    real_open = os.open
+    real_close = os.close
+    real_write = os.write
+    real_fchmod = os.fchmod
+    real_rename = os.rename
+    real_unlink = os.unlink
+
+    def fail_after_first_publish(_root: Path, relative_path: str) -> None:
+        nonlocal target_relative
+        if not target_relative:
+            target_relative = relative_path
+        raise OSError("primary private detail")
+
+    def swap_then_unlink(
+        path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        *,
+        dir_fd: int | None = None,
+    ) -> None:
+        nonlocal swapped
+        if (
+            not swapped
+            and target_relative
+            and dir_fd is not None
+            and path == Path(target_relative).name
+        ):
+            swapped = True
+            real_rename(path, moved_file, src_dir_fd=dir_fd)
+            replacement_fd = real_open(
+                path,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | bundle_module.CLOEXEC,
+                0o400,
+                dir_fd=dir_fd,
+            )
+            try:
+                assert real_write(replacement_fd, replacement) == len(replacement)
+                real_fchmod(replacement_fd, 0o400)
+            finally:
+                real_close(replacement_fd)
+            real_unlink(path, dir_fd=dir_fd)
+            return
+        real_unlink(path, dir_fd=dir_fd)
+
+    monkeypatch.setattr(
+        materializer_module,
+        "_after_file_publish_for_test",
+        fail_after_first_publish,
+        raising=False,
+    )
+    monkeypatch.setattr(_materializer_module_any().os, "unlink", swap_then_unlink)
+
+    _assert_materializer_rejected(
+        lambda: stage_verified_local_inference_root(bundle, stage_root=stage_root)
+    )
+    assert target_relative
+    if swapped:
+        assert (stage_root / target_relative).read_bytes() == replacement
+        assert moved_file.is_file()
+    else:
+        assert (stage_root / target_relative).is_file()
+
+
+def test_stage_cleanup_does_not_delete_replacement_swapped_at_rmdir_syscall_entry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle = _verified_bundle_for_stage(tmp_path)
+    stage_root = tmp_path / "stage"
+    moved_directory = tmp_path / "syscall-race-directory-original"
+    target_directory_relative = ""
+    swapped = False
+    real_rename = os.rename
+    real_mkdir = os.mkdir
+    real_rmdir = os.rmdir
+
+    def fail_after_first_publish(_root: Path, relative_path: str) -> None:
+        nonlocal target_directory_relative
+        if not target_directory_relative:
+            target_directory_relative = str(Path(relative_path).parent)
+        raise OSError("primary private detail")
+
+    def swap_then_rmdir(
+        path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        *,
+        dir_fd: int | None = None,
+    ) -> None:
+        nonlocal swapped
+        if (
+            not swapped
+            and target_directory_relative
+            and dir_fd is not None
+            and path == Path(target_directory_relative).name
+        ):
+            swapped = True
+            real_rename(path, moved_directory, src_dir_fd=dir_fd)
+            real_mkdir(path, 0o700, dir_fd=dir_fd)
+            real_rmdir(path, dir_fd=dir_fd)
+            return
+        real_rmdir(path, dir_fd=dir_fd)
+
+    monkeypatch.setattr(
+        materializer_module,
+        "_after_file_publish_for_test",
+        fail_after_first_publish,
+        raising=False,
+    )
+    monkeypatch.setattr(_materializer_module_any().os, "rmdir", swap_then_rmdir)
+
+    _assert_materializer_rejected(
+        lambda: stage_verified_local_inference_root(bundle, stage_root=stage_root)
+    )
+    assert target_directory_relative
+    assert (stage_root / target_directory_relative).is_dir()
+    if swapped:
+        assert moved_directory.is_dir()
+
+
+def test_stage_writer_rejects_standalone_close_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle = _verified_bundle_for_stage(tmp_path)
+
+    def fail_close(_fd: int) -> None:
+        raise OSError("standalone close private detail")
+
+    monkeypatch.setattr(_materializer_module_any().os, "close", fail_close)
+
+    _assert_materializer_rejected(
+        lambda: stage_verified_local_inference_root(bundle, stage_root=tmp_path / "stage")
+    )
+
+
+def test_write_stage_file_does_not_unlink_swapped_temp_name(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle = _verified_bundle_for_stage(tmp_path)
+    model_file = next(file for file in bundle.files if file.relative_path.startswith("models/"))
+    open_reader = _bundle_module_any()._open_verified_bundle_source_reader
+    reader = open_reader(bundle)
+    try:
+        data = cast(
+            bytes,
+            reader.read_required_file(
+                model_file.relative_path,
+                max_bytes=bundle_module.MAX_MODEL_FILE_BYTES,
+                exact_size=model_file.size,
+            ),
+        )
+    finally:
+        reader.close()
+    opened = _materializer_attr("_create_stage_root")(tmp_path / "stage")
+    write_stage_file = _materializer_attr("_write_stage_file")
+    close_stage = _materializer_attr("_close_opened_stage")
+    temp_prefix = cast(str, _materializer_attr("TEMP_FILE_PREFIX"))
+    temp_name = ""
+    moved_name = ""
+    replacement = b"replacement-temp-content"
+
+    def swap_temp_name(parent_fd: int, _leaf: str) -> None:
+        nonlocal moved_name, temp_name
+        temp_candidates = [name for name in os.listdir(parent_fd) if name.startswith(temp_prefix)]
+        assert len(temp_candidates) == 1
+        temp_name = temp_candidates[0]
+        moved_name = f"{temp_name}.moved"
+        os.rename(temp_name, moved_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        replacement_fd = os.open(
+            temp_name,
+            os.O_RDWR | os.O_CREAT | os.O_EXCL | bundle_module.CLOEXEC | bundle_module.NOFOLLOW,
+            0o400,
+            dir_fd=parent_fd,
+        )
+        try:
+            assert os.write(replacement_fd, replacement) == len(replacement)
+            os.fchmod(replacement_fd, 0o400)
+        finally:
+            os.close(replacement_fd)
+        raise OSError("primary private detail")
+
+    monkeypatch.setattr(
+        materializer_module,
+        "_before_file_publish_for_test",
+        swap_temp_name,
+    )
+
+    try:
+        with pytest.raises(OSError, match="primary private detail"):
+            write_stage_file(opened, model_file, data)
+        temp_parent = tmp_path / "stage" / Path(model_file.relative_path).parent
+        assert (temp_parent / temp_name).read_bytes() == replacement
+        assert (temp_parent / moved_name).read_bytes() == data
+    finally:
+        close_stage(opened)
+
+
+@pytest.mark.parametrize(
+    "error_type",
+    [asyncio.CancelledError, KeyboardInterrupt, SystemExit, GeneratorExit],
+)
+def test_close_opened_stage_propagates_cleanup_control_flow_after_all_close_attempts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error_type: type[BaseException],
+) -> None:
+    create_stage = _materializer_attr("_create_stage_root")
+    close_stage = _materializer_attr("_close_opened_stage")
+    opened = create_stage(tmp_path / "stage")
+    expected_close_attempts = len(opened.parent_directories) + 1
+    real_close = os.close
+    close_attempts: list[int] = []
+
+    def close_with_first_control_flow(fd: int) -> None:
+        close_attempts.append(fd)
+        real_close(fd)
+        if len(close_attempts) == 1:
+            raise error_type()
+
+    monkeypatch.setattr(_materializer_module_any().os, "close", close_with_first_control_flow)
+
+    with pytest.raises(error_type):
+        close_stage(opened)
+    assert len(close_attempts) == expected_close_attempts
+
+
+@pytest.mark.parametrize(
+    "error_type",
+    [asyncio.CancelledError, KeyboardInterrupt, SystemExit, GeneratorExit],
+)
+def test_stage_writer_propagates_stage_close_control_flow_after_source_close(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error_type: type[BaseException],
+) -> None:
+    bundle = _verified_bundle_for_stage(tmp_path)
+    real_open_reader = _bundle_module_any()._open_verified_bundle_source_reader
+    real_close_stage = _materializer_attr("_close_opened_stage")
+    close_attempts: list[str] = []
+
+    class RecordingReader:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def revalidate_source_binding(self) -> None:
+            self._inner.revalidate_source_binding()
+
+        def read_required_file(
+            self,
+            relative_path: str,
+            *,
+            max_bytes: int,
+            exact_size: int | None = None,
+        ) -> bytes:
+            return cast(
+                bytes,
+                self._inner.read_required_file(
+                    relative_path,
+                    max_bytes=max_bytes,
+                    exact_size=exact_size,
+                ),
+            )
+
+        def list_relative_paths(self) -> frozenset[str]:
+            return cast(frozenset[str], self._inner.list_relative_paths())
+
+        def close(self) -> None:
+            close_attempts.append("source")
+            self._inner.close()
+
+    def open_recording_reader(candidate: VerifiedLocalInferenceBundle) -> RecordingReader:
+        return RecordingReader(real_open_reader(candidate))
+
+    def close_stage_with_control_flow(opened: object) -> None:
+        close_attempts.append("stage")
+        real_close_stage(opened)
+        raise error_type()
+
+    monkeypatch.setattr(
+        _materializer_module_any().bundle_module,
+        "_open_verified_bundle_source_reader",
+        open_recording_reader,
+    )
+    monkeypatch.setattr(
+        materializer_module,
+        "_close_opened_stage",
+        close_stage_with_control_flow,
+    )
+
+    with pytest.raises(error_type):
+        stage_verified_local_inference_root(bundle, stage_root=tmp_path / "stage")
+    assert close_attempts == ["stage", "source"]
+
+
+def test_open_existing_loader_root_attempts_all_closes_when_cleanup_close_is_control_flow(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stage_root = tmp_path / "stage"
+    stage_root.mkdir(mode=0o700)
+    open_existing_root = _materializer_attr("_open_existing_loader_root")
+    real_open = os.open
+    real_close = os.close
+    real_snapshot_loader_directory = _materializer_attr("_snapshot_loader_directory")
+    opened_fds: list[int] = []
+    close_attempts: list[int] = []
+
+    def recording_open(
+        path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        flags: int,
+        mode: int = 0o777,
+        *,
+        dir_fd: int | None = None,
+    ) -> int:
+        fd = real_open(path, flags, mode, dir_fd=dir_fd)
+        opened_fds.append(fd)
+        return fd
+
+    def close_with_first_cancelled(fd: int) -> None:
+        close_attempts.append(fd)
+        real_close(fd)
+        if len(close_attempts) == 1:
+            raise asyncio.CancelledError()
+
+    def fail_root_snapshot(
+        fd: int,
+        *,
+        parent_fd: int | None = None,
+        component: str | None = None,
+    ) -> object:
+        if component == stage_root.name:
+            raise LocalInferenceMaterializerError()
+        return real_snapshot_loader_directory(fd, parent_fd=parent_fd, component=component)
+
+    monkeypatch.setattr(_materializer_module_any().os, "open", recording_open)
+    monkeypatch.setattr(_materializer_module_any().os, "close", close_with_first_cancelled)
+    monkeypatch.setattr(
+        materializer_module,
+        "_snapshot_loader_directory",
+        fail_root_snapshot,
+    )
+
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            open_existing_root(stage_root)
+        assert close_attempts == list(reversed(opened_fds))
+    finally:
+        for fd in opened_fds:
+            if fd not in close_attempts:
+                with suppress(OSError):
+                    real_close(fd)
+
+
+def test_stage_writer_closes_source_reader_when_stage_close_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle = _verified_bundle_for_stage(tmp_path)
+    real_open_reader = _bundle_module_any()._open_verified_bundle_source_reader
+    close_attempts: list[str] = []
+
+    class RecordingReader:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def revalidate_source_binding(self) -> None:
+            self._inner.revalidate_source_binding()
+
+        def read_required_file(
+            self,
+            relative_path: str,
+            *,
+            max_bytes: int,
+            exact_size: int | None = None,
+        ) -> bytes:
+            return cast(
+                bytes,
+                self._inner.read_required_file(
+                    relative_path,
+                    max_bytes=max_bytes,
+                    exact_size=exact_size,
+                ),
+            )
+
+        def list_relative_paths(self) -> frozenset[str]:
+            return cast(frozenset[str], self._inner.list_relative_paths())
+
+        def close(self) -> None:
+            close_attempts.append("source")
+            self._inner.close()
+
+    def open_recording_reader(candidate: VerifiedLocalInferenceBundle) -> RecordingReader:
+        return RecordingReader(real_open_reader(candidate))
+
+    def fail_stage_close(_opened: object) -> None:
+        close_attempts.append("stage")
+        raise LocalInferenceMaterializerError()
+
+    monkeypatch.setattr(
+        _materializer_module_any().bundle_module,
+        "_open_verified_bundle_source_reader",
+        open_recording_reader,
+    )
+    monkeypatch.setattr(materializer_module, "_close_opened_stage", fail_stage_close)
+
+    _assert_materializer_rejected(
+        lambda: stage_verified_local_inference_root(bundle, stage_root=tmp_path / "stage")
+    )
+    assert close_attempts == ["stage", "source"]
+
+
+def test_close_opened_stage_attempts_every_descriptor_when_close_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    create_stage = _materializer_attr("_create_stage_root")
+    close_stage = _materializer_attr("_close_opened_stage")
+    opened = create_stage(tmp_path / "stage")
+    expected_close_attempts = len(opened.parent_directories) + 1
+    close_attempts: list[int] = []
+
+    def fail_close(fd: int) -> None:
+        close_attempts.append(fd)
+        raise OSError("close private detail")
+
+    monkeypatch.setattr(_materializer_module_any().os, "close", fail_close)
+
+    _assert_materializer_rejected(lambda: close_stage(opened))
+    assert len(close_attempts) == expected_close_attempts
+
+
+def test_write_stage_file_attempts_temp_and_directory_closes_when_temp_close_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle = _verified_bundle_for_stage(tmp_path)
+    model_file = next(file for file in bundle.files if file.relative_path.startswith("models/"))
+    open_reader = _bundle_module_any()._open_verified_bundle_source_reader
+    reader = open_reader(bundle)
+    try:
+        data = reader.read_required_file(
+            model_file.relative_path,
+            max_bytes=bundle_module.MAX_MODEL_FILE_BYTES,
+            exact_size=model_file.size,
+        )
+    finally:
+        reader.close()
+    opened = _materializer_attr("_create_stage_root")(tmp_path / "stage")
+    write_stage_file = _materializer_attr("_write_stage_file")
+    close_attempts: list[int] = []
+
+    def fail_close(fd: int) -> None:
+        close_attempts.append(fd)
+        raise OSError("close private detail")
+
+    monkeypatch.setattr(_materializer_module_any().os, "close", fail_close)
+
+    _assert_materializer_rejected(lambda: write_stage_file(opened, model_file, data))
+    assert len(close_attempts) >= 4
+
+
+def test_stage_writer_leaves_stage_root_when_create_fails_after_mkdir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle = _verified_bundle_for_stage(tmp_path)
+    stage_root = tmp_path / "stage"
+    real_snapshot = _materializer_attr("_snapshot_loader_directory")
+    real_rename = os.rename
+    real_mkdir = os.mkdir
+    real_rmdir = os.rmdir
+    moved_stage = tmp_path / "stage-original-at-rmdir-entry"
+    rmdir_calls: list[object] = []
+
+    def fail_stage_snapshot(
+        fd: int,
+        *,
+        parent_fd: int | None = None,
+        component: str | None = None,
+    ) -> object:
+        if component == "stage":
+            raise LocalInferenceMaterializerError()
+        return real_snapshot(fd, parent_fd=parent_fd, component=component)
+
+    def swap_then_rmdir(
+        path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        *,
+        dir_fd: int | None = None,
+    ) -> None:
+        rmdir_calls.append(path)
+        if path == "stage" and dir_fd is not None:
+            real_rename(path, moved_stage, src_dir_fd=dir_fd)
+            real_mkdir(path, 0o700, dir_fd=dir_fd)
+            real_rmdir(path, dir_fd=dir_fd)
+            return
+        real_rmdir(path, dir_fd=dir_fd)
+
+    monkeypatch.setattr(
+        materializer_module,
+        "_snapshot_loader_directory",
+        fail_stage_snapshot,
+    )
+    monkeypatch.setattr(_materializer_module_any().os, "rmdir", swap_then_rmdir)
+
+    _assert_materializer_rejected(
+        lambda: stage_verified_local_inference_root(bundle, stage_root=stage_root)
+    )
+    assert stage_root.exists()
+    assert rmdir_calls == []
+    assert not moved_stage.exists()
+
+
+def test_stage_writer_leaves_ambiguous_stage_name_when_open_fails_after_mkdir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle = _verified_bundle_for_stage(tmp_path)
+    stage_root = tmp_path / "stage"
+    renamed_stage = tmp_path / "stage-original"
+    real_open = os.open
+    raced = False
+
+    def race_stage_open(
+        path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        flags: int,
+        mode: int = 0o777,
+        *,
+        dir_fd: int | None = None,
+    ) -> int:
+        nonlocal raced
+        if path == "stage" and dir_fd is not None and flags & bundle_module.DIRECTORY and not raced:
+            raced = True
+            stage_root.rename(renamed_stage)
+            stage_root.mkdir(mode=0o700)
+            raise OSError("stage open private detail")
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(_materializer_module_any().os, "open", race_stage_open)
+
+    _assert_materializer_rejected(
+        lambda: stage_verified_local_inference_root(bundle, stage_root=stage_root)
+    )
+    assert stage_root.exists()
+    assert renamed_stage.exists()
