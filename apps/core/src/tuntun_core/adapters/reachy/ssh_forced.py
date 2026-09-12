@@ -1082,8 +1082,7 @@ class SshForcedCommandProcess:
             raise SshBridgeError(SshBridgeErrorCode.IO_TIMEOUT) from None
 
     async def read_post_dispatch_stdout_at_most(self, max_bytes: int) -> bytes:
-        if self._closed:
-            raise SshBridgeError(SshBridgeErrorCode.CLOSED)
+        self._require_not_closed_or_closing()
         if not self._stdin_closed:
             raise SshBridgeError(SshBridgeErrorCode.DISPATCH_PROTOCOL)
         if type(max_bytes) is not int or not 1 <= max_bytes <= _READ_CHUNK_BYTES:
@@ -1155,7 +1154,13 @@ class SshForcedCommandProcess:
         except BaseException as error:
             close_error = error
         finally:
-            await self._finish_stderr_drain()
+            try:
+                await self._finish_stderr_drain()
+            except BaseException as error:
+                if close_error is None:
+                    close_error = error
+                else:
+                    close_error.add_note("additional SSH stderr drain failure")
             if self._spawn_lease_context is not None:
                 try:
                     _exit_spawn_lease_context(
@@ -1175,7 +1180,12 @@ class SshForcedCommandProcess:
             raise close_error
 
     def _require_open(self) -> None:
-        if self._closed or self._close_task is not None or self._process.returncode is not None:
+        self._require_not_closed_or_closing()
+        if self._process.returncode is not None:
+            raise SshBridgeError(SshBridgeErrorCode.CLOSED)
+
+    def _require_not_closed_or_closing(self) -> None:
+        if self._closed or self._close_task is not None:
             raise SshBridgeError(SshBridgeErrorCode.CLOSED)
 
     async def _attempt_status_reconciliation(

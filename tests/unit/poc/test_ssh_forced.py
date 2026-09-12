@@ -858,6 +858,56 @@ async def test_post_dispatch_stdout_read_drains_buffer_after_process_exit(
 
 
 @pytest.mark.asyncio
+async def test_post_dispatch_stdout_read_rejects_published_close_task_window(
+    tmp_path: Path,
+) -> None:
+    repository = private_repository(tmp_path)
+    state = publish_state_with_status(repository, ReachyA05StateStatus.ACTIVE)
+    generation = state.deployment.state_generation
+    fake_process = _FakeProcess(
+        _BytesStdout(
+            _status_response(
+                operation_id=OPERATION_ID,
+                status=ReachyA05StateStatus.ACTIVE,
+                generation=generation,
+                active_bundle_sha256=state.deployment.active_bundle_sha256,
+            )
+            + b"tail",
+        ),
+    )
+
+    async def factory(*_argv: str, **_kwargs: object) -> _FakeProcess:
+        return fake_process
+
+    process = await SshForcedCommandProcess.spawn(
+        repository,
+        expectation=valid_expectation(state),
+        process_factory=factory,
+    )
+    await process.dispatch(
+        DispatchVerb.STATUS,
+        operation_id=OPERATION_ID,
+        expected_generation=generation,
+        payload={},
+    )
+    pending_close_task = asyncio.create_task(asyncio.sleep(60.0))
+    process._close_task = pending_close_task
+
+    try:
+        with pytest.raises(SshBridgeError) as error:
+            await process.read_post_dispatch_stdout_at_most(4)
+    finally:
+        pending_close_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending_close_task
+        process._close_task = None
+        fake_process.returncode = 0
+        await process.close()
+
+    assert error.value.code is SshBridgeErrorCode.CLOSED
+
+
+@pytest.mark.asyncio
 async def test_cancelled_close_keeps_forced_cleanup_retryable_and_observed(
     tmp_path: Path,
 ) -> None:
@@ -891,6 +941,42 @@ async def test_cancelled_close_keeps_forced_cleanup_retryable_and_observed(
 
     assert fake_process.returncode == 0
     assert process._closed is True
+
+
+@pytest.mark.asyncio
+async def test_close_releases_lease_state_when_stderr_drain_raises_base_exception(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class PrivateCloseBaseError(BaseException):
+        pass
+
+    repository = private_repository(tmp_path)
+    state = publish_state_with_status(repository, ReachyA05StateStatus.ACTIVE)
+    fake_process = _FakeProcess()
+
+    async def factory(*_argv: str, **_kwargs: object) -> _FakeProcess:
+        return fake_process
+
+    process = await SshForcedCommandProcess.spawn(
+        repository,
+        expectation=valid_expectation(state),
+        process_factory=factory,
+    )
+    fake_process.returncode = 0
+
+    async def failed_stderr_drain() -> None:
+        raise PrivateCloseBaseError("private stderr drain detail")
+
+    monkeypatch.setattr(process, "_finish_stderr_drain", failed_stderr_drain)
+
+    with pytest.raises(PrivateCloseBaseError):
+        await process.close()
+
+    assert process._closed is True
+    assert process._close_task is None
+    assert process._spawn_lease_context is None
+    assert process._spawn_lease is None
 
 
 @pytest.mark.asyncio
