@@ -306,6 +306,57 @@ def test_wake_playback_main_validates_bound_deployment_before_runtime_constructi
     assert events == []
 
 
+@pytest.mark.parametrize("opt_in", (None, "0", "true", " 1"))
+def test_wake_playback_main_requires_exact_hardware_opt_in_before_state_or_binding_probe(
+    monkeypatch: pytest.MonkeyPatch,
+    opt_in: str | None,
+) -> None:
+    from tuntun_edge.bootstrap import ptt as ptt_bootstrap
+    from tuntun_edge.cli import wake_playback
+
+    events: list[str] = []
+
+    if opt_in is None:
+        monkeypatch.delenv("TUNTUN_ALLOW_REACHY_HARDWARE", raising=False)
+    else:
+        monkeypatch.setenv("TUNTUN_ALLOW_REACHY_HARDWARE", opt_in)
+
+    class ForbiddenStateReader:
+        def __init__(self) -> None:
+            events.append("state-reader-init")
+
+        def read(self) -> object:
+            events.append("state-reader-read")
+            return _active_deployment()
+
+    def forbidden_binding_probe(*_args: object, **_kwargs: object) -> None:
+        events.append("deployment-executable-binding")
+        raise AssertionError("wake playback must not probe deployment binding without opt-in")
+
+    def forbidden_runtime_factory(**_kwargs: object) -> object:
+        events.append("runtime-factory")
+        raise AssertionError("wake playback runtime must not be built without opt-in")
+
+    monkeypatch.setattr(ptt_bootstrap, "ActiveReachyPttStateReader", ForbiddenStateReader)
+    monkeypatch.setattr(
+        ptt_bootstrap,
+        "require_bound_wake_playback_deployment",
+        forbidden_binding_probe,
+    )
+    monkeypatch.setattr(
+        ptt_bootstrap,
+        "build_production_wake_playback_runtime",
+        forbidden_runtime_factory,
+    )
+
+    stderr = io.StringIO()
+    code = wake_playback.main(argv=_private_args(), stderr=stderr)
+
+    assert code == 70
+    assert stderr.getvalue() == "wake-playback-runtime-rejected\n"
+    assert events == []
+
+
 @pytest.mark.parametrize(
     "deployment_overrides",
     (

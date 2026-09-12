@@ -41,12 +41,16 @@ def main(
     try:
         from tuntun_edge.bootstrap.ptt import (
             ActiveReachyPttStateReader,
+            ReachyProductionPttError,
             build_production_wake_playback_runtime,
             parse_private_wake_playback_invocation,
             require_bound_wake_playback_deployment,
         )
+        from tuntun_edge.config import load_edge_config
 
         invocation = parse_private_wake_playback_invocation(args)
+        if state_reader is None and load_edge_config(os.environ).reachy.allow_hardware is not True:
+            raise ReachyProductionPttError
         deployment = ActiveReachyPttStateReader().read() if state_reader is None else state_reader()
         require_bound_wake_playback_deployment(deployment, invocation)
         runtime = _require_runtime(
