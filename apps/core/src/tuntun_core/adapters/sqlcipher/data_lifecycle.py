@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
 import hashlib
+import hmac
 import json
 import os
 import secrets
@@ -55,6 +57,7 @@ from tuntun_core.services.data_lifecycle.deletion import (
     post_deletion_backup_id,
 )
 from tuntun_core.services.data_lifecycle.export import (
+    ACTION_RESULT_MAX_PAYLOAD_BYTES,
     ActionResult,
     MemoryExportAuthorization,
     _receipt_matches_result,
@@ -82,6 +85,8 @@ _PROFILE_DELETION_TIMER_CANCEL_NAMESPACE = uuid5(
     "https://tuntun.local/profile-deletion/timer-cancel/v1",
 )
 _DELETION_JOB_TTL = timedelta(days=30)
+_ACTION_RESULT_BINARY_ENVELOPE_KEY = "__tuntun_action_result_binary_v1"
+_MAX_ACTION_RESULT_PAYLOAD_BYTES = ACTION_RESULT_MAX_PAYLOAD_BYTES
 _DeletionJobSnapshot = tuple[str, str, DeletionJobState]
 _SQLCIPHER_SIDECAR_SUFFIXES = ("-wal", "-shm")
 
@@ -230,6 +235,58 @@ def _json_dumps(value: object) -> str:
         sort_keys=True,
         separators=(",", ":"),
     )
+
+
+def _stored_action_result_document(result: ActionResult) -> Mapping[str, object]:
+    if result.payload is None:
+        return result.document
+    if not 1 <= len(result.payload) <= _MAX_ACTION_RESULT_PAYLOAD_BYTES:
+        raise ValueError("action result payload size is invalid")
+    return {
+        _ACTION_RESULT_BINARY_ENVELOPE_KEY: {
+            "document": _json_ready(result.document),
+            "payload_b64": base64.b64encode(result.payload).decode("ascii"),
+            "payload_bytes": len(result.payload),
+            "payload_sha256": hashlib.sha256(result.payload).hexdigest(),
+        }
+    }
+
+
+def _decode_action_result_document(value: object) -> tuple[Mapping[str, object], bytes | None]:
+    stored = _json_object(value, "action result document row corrupt")
+    envelope = stored.get(_ACTION_RESULT_BINARY_ENVELOPE_KEY)
+    if envelope is None:
+        return stored, None
+    if set(stored) != {_ACTION_RESULT_BINARY_ENVELOPE_KEY} or not isinstance(envelope, Mapping):
+        raise ValueError("action result document row corrupt")
+    envelope = cast(Mapping[str, object], envelope)
+    if set(envelope) != {"document", "payload_b64", "payload_bytes", "payload_sha256"}:
+        raise ValueError("action result document row corrupt")
+    document = envelope.get("document")
+    if not isinstance(document, Mapping):
+        raise ValueError("action result document row corrupt")
+    payload_size = _int_field(envelope.get("payload_bytes"), "action result document row corrupt")
+    if not 1 <= payload_size <= _MAX_ACTION_RESULT_PAYLOAD_BYTES:
+        raise ValueError("action result document row corrupt")
+    payload_text = _text_field(
+        envelope.get("payload_b64"),
+        "action result document row corrupt",
+        maximum=((_MAX_ACTION_RESULT_PAYLOAD_BYTES + 2) // 3) * 4,
+    )
+    try:
+        payload = base64.b64decode(payload_text.encode("ascii"), validate=True)
+    except (binascii.Error, UnicodeEncodeError, ValueError) as exc:
+        raise ValueError("action result document row corrupt") from exc
+    if len(payload) != payload_size:
+        raise ValueError("action result document row corrupt")
+    payload_sha256 = _text_field(
+        envelope.get("payload_sha256"),
+        "action result document row corrupt",
+        maximum=64,
+    )
+    if not hmac.compare_digest(hashlib.sha256(payload).hexdigest(), payload_sha256):
+        raise ValueError("action result document row corrupt")
+    return dict(cast(Mapping[str, object], document)), payload
 
 
 def _backup_manifest_json(manifest: BackupManifest) -> str:
@@ -426,7 +483,7 @@ def _receipt_from_action_result_row(row: Mapping[str, object]) -> ActionReceipt:
 
 
 def _action_result_from_row(row: Mapping[str, object]) -> ActionResult:
-    document = _json_object(row["document_json"], "action result document row corrupt")
+    document, payload = _decode_action_result_document(row["document_json"])
     result = ActionResult(
         proposal_id=_uuid_field(row["proposal_id"], "action result row corrupt"),
         idempotency_key=_uuid_field(row["idempotency_key"], "action result row corrupt"),
@@ -438,6 +495,7 @@ def _action_result_from_row(row: Mapping[str, object]) -> ActionResult:
         media_type=_text_field(row["media_type"], "action result row corrupt", maximum=128),
         cache_control="no-store",
         document=document,
+        payload=payload,
         expires_at=parse_utc_storage(
             _text_field(row["expires_at"], "action result row corrupt", maximum=27)
         ),
@@ -1075,7 +1133,7 @@ class SqlOneTimeActionResultStore:
                 result.cache_control,
                 result.filename,
                 result.content_disposition,
-                _json_dumps(result.document),
+                _json_dumps(_stored_action_result_document(result)),
                 _json_dumps(receipt.model_dump(mode="json")),
                 token,
                 _token_sha256(token),
@@ -1323,7 +1381,7 @@ class SqlOneTimeActionResultStore:
             or _text_field(row["expires_at"], "action result row corrupt", maximum=27)
             != utc_storage(result.expires_at)
             or _json_dumps(_json_object(row["document_json"], "action result row corrupt"))
-            != _json_dumps(result.document)
+            != _json_dumps(_stored_action_result_document(result))
         ):
             raise PermissionError("action_result_binding_mismatch")
 

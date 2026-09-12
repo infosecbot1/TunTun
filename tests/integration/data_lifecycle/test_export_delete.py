@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import inspect
 import json
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -14,6 +15,8 @@ from uuid import UUID, uuid4
 import pytest
 from alembic import command
 from alembic.config import Config
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import x25519
 from sqlalchemy import Engine
 from tuntun_contracts.actions import (
     ActionBinding,
@@ -88,7 +91,15 @@ from tuntun_core.services.data_lifecycle.backup import (
     PostDeletionBackupArchiveCreator,
     SecretProviderBackupKeyProvider,
 )
-from tuntun_core.services.data_lifecycle.backup_format import BackupIdentity, BackupReader
+from tuntun_core.services.data_lifecycle.backup_format import (
+    BackupFormatError,
+    BackupIdentity,
+    BackupKeyBundle,
+    BackupManifest,
+    BackupReader,
+    BackupRecipient,
+    BackupWriter,
+)
 from tuntun_core.services.data_lifecycle.deletion import (
     BackupReconciliationResult,
     ManagedBackupCatalog,
@@ -101,13 +112,18 @@ from tuntun_core.services.data_lifecycle.deletion import (
     post_deletion_backup_id,
 )
 from tuntun_core.services.data_lifecycle.export import (
+    ACTION_RESULT_MAX_PAYLOAD_BYTES,
     ActionResult,
     LifecycleActionCommandMapper,
     LifecycleExternalActionProvider,
     MemoryExportAuthorization,
     MemoryExportService,
     OneTimeActionResultStore,
+    ProfileExportArchiveWriterPort,
+    ProfileExportArtifact,
     ProfileExportService,
+    ProfileExportTtbkVerifier,
+    ProfileExportTtbkWriter,
     memory_export_parameters,
     profile_delete_parameters,
     profile_export_parameters,
@@ -351,12 +367,73 @@ class _ProfileBundleSource:
     ) -> Mapping[str, object]:
         assert auth.subject_id is not None
         self.calls.append((profile_id, expected_version))
-        return {
-            "profile_id": str(profile_id),
-            "profile_version": expected_version,
-            "provider_credentials": None,
-            "tls_private_keys": None,
-        }
+        return _profile_export_source_document(
+            profile_id,
+            expected_version,
+            household_id=auth.binding.household_id,
+        )
+
+
+def _profile_export_source_document(
+    profile_id: UUID,
+    expected_version: int,
+    *,
+    household_id: UUID | None = None,
+) -> Mapping[str, object]:
+    return {
+        "active_consent_receipt_count": 1,
+        "authority_generation": 7,
+        "created_at": utc_storage(NOW),
+        "guardian_generation": 0,
+        "guardian_id": None,
+        "household_id": (
+            "00000000-0000-0000-0000-00000000cafe" if household_id is None else str(household_id)
+        ),
+        "next_reenrollment_reminder_at": None,
+        "profile_class": "owner",
+        "profile_id": str(profile_id),
+        "profile_version": expected_version,
+        "updated_at": utc_storage(NOW),
+    }
+
+
+class _UnsafeProfileBundleSource(_ProfileBundleSource):
+    async def export_profile(
+        self,
+        profile_id: UUID,
+        expected_version: int,
+        auth: AuthContext,
+    ) -> Mapping[str, object]:
+        safe = dict(await super().export_profile(profile_id, expected_version, auth))
+        safe["raw_transcript"] = "PLAINTEXT-TRANSCRIPT-SENTINEL"
+        safe["provider_credentials"] = None
+        return safe
+
+
+class _MismatchedProfileBundleSource(_ProfileBundleSource):
+    def __init__(
+        self,
+        mismatch: Literal["profile_id", "household_id", "profile_version"],
+    ) -> None:
+        super().__init__()
+        self._mismatch = mismatch
+
+    async def export_profile(
+        self,
+        profile_id: UUID,
+        expected_version: int,
+        auth: AuthContext,
+    ) -> Mapping[str, object]:
+        document = dict(await super().export_profile(profile_id, expected_version, auth))
+        if self._mismatch == "profile_id":
+            document["profile_id"] = str(uuid4())
+        elif self._mismatch == "household_id":
+            document["household_id"] = str(uuid4())
+        elif self._mismatch == "profile_version":
+            document["profile_version"] = expected_version + 1
+        else:  # pragma: no cover - closed Literal set
+            raise AssertionError(self._mismatch)
+        return document
 
 
 class _DeletionService:
@@ -1224,8 +1301,8 @@ def _seed_deletion_inventory(
                 "recovery",
                 "adult_self_consent",
                 "verifier-v1",
-                "hmac-sha256",
-                b"",
+                "scrypt-sha256-v1",
+                b"s" * 16,
                 b"v" * 32,
                 now_text,
             ),
@@ -1851,6 +1928,8 @@ def _provider(
     deletion_service: _DeletionService | ProfileDeletionService | None = None,
     receipts: _ReceiptFactory | None = None,
     profile_source: _ProfileBundleSource | None = None,
+    profile_export_writer: ProfileExportArchiveWriterPort | None = None,
+    profile_export_verifier: object | None = None,
 ) -> LifecycleExternalActionProvider:
     parameter_verifier = ActionParameterBindingVerifier(PARAMETER_ROOT, key_id=PARAMETER_KEY_ID)
     record = memory_repository or _MemoryRepository(_memory_record())
@@ -1864,6 +1943,8 @@ def _provider(
     )
     profile_exports = ProfileExportService(
         profiles=profile_source or _ProfileBundleSource(),
+        archive_writer=profile_export_writer or _SyntheticProfileExportWriter(),
+        archive_verifier=profile_export_verifier or _profile_export_verifier(),
         binding_verifier=ActionBindingVerifier(),
         parameter_verifier=parameter_verifier,
         clock=_Clock(),
@@ -1874,6 +1955,202 @@ def _provider(
         profile_deletions=deletion_service or _DeletionService(),
         command_mapper=LifecycleActionCommandMapper(parameter_verifier),
         receipts=receipts or _ReceiptFactory(),
+    )
+
+
+class _ProfileExportKeys:
+    async def required_profile_export_data_key_bundle(
+        self,
+    ) -> BackupKeyBundle:
+        return BackupKeyBundle(
+            local_slot_key=BACKUP_LOCAL_SLOT_KEY,
+            archive_key=b"E" * 32,
+        )
+
+
+class _NoRecoveryRecipients:
+    async def active_recipients(self) -> tuple[BackupRecipient, ...]:
+        return ()
+
+
+class _UnsupportedRecoveryRecipients:
+    async def active_recipients(self) -> tuple[BackupRecipient, ...]:
+        private = b"R" * 32
+        public = bytes(
+            x25519.X25519PrivateKey.from_private_bytes(private)
+            .public_key()
+            .public_bytes(
+                encoding=serialization.Encoding.Raw,
+                format=serialization.PublicFormat.Raw,
+            )
+        )
+        return (BackupRecipient.x25519("owner-recovery", "recovery-v1", public),)
+
+
+class _ProfileExportVerifierIdentityProvider:
+    def __init__(self, key: bytes = BACKUP_LOCAL_SLOT_KEY) -> None:
+        self._key = key
+        self.calls = 0
+
+    async def local_profile_export_identity(self) -> BackupIdentity:
+        self.calls += 1
+        return BackupIdentity.local_slot("local-slot", "local-slot-v1", self._key)
+
+
+def _profile_export_verifier(
+    key: bytes = BACKUP_LOCAL_SLOT_KEY,
+) -> ProfileExportTtbkVerifier:
+    return ProfileExportTtbkVerifier(_ProfileExportVerifierIdentityProvider(key))
+
+
+class _SyntheticProfileExportWriter:
+    def __init__(self) -> None:
+        self.calls: list[Mapping[str, object]] = []
+
+    async def write_profile_export(
+        self,
+        *,
+        proposal_id: UUID,
+        profile_id: UUID,
+        profile_version: int,
+        document: Mapping[str, object],
+    ) -> ProfileExportArtifact:
+        self.calls.append(document)
+        return _valid_profile_export_artifact(document)
+
+
+class _MemoryOnlyBackupWriter:
+    calls: list[bytes] = []
+
+    def __init__(self, destination: Path) -> None:
+        self._destination = destination
+
+    def write_payload_bytes(
+        self,
+        plaintext: bytes,
+        recipients: Sequence[BackupRecipient],
+        key_bundle: BackupKeyBundle,
+        *,
+        max_plaintext_bytes: int,
+    ) -> tuple[BackupManifest, bytes]:
+        assert recipients
+        assert type(key_bundle) is BackupKeyBundle
+        assert len(plaintext) <= max_plaintext_bytes
+        assert self._destination.name == "profile-export-payload-only.ttbk"
+        self.calls.append(plaintext)
+        return BackupWriter(Path("memory-only-unused.ttbk")).write_payload_bytes(
+            plaintext,
+            (BackupRecipient.local_slot("local-slot", "local-slot-v1"),),
+            BackupKeyBundle(local_slot_key=BACKUP_LOCAL_SLOT_KEY, archive_key=b"E" * 32),
+            max_plaintext_bytes=1_048_576,
+        )
+
+
+class _MaliciousProfileExportWriter:
+    def __init__(self, artifact_factory: Callable[[Mapping[str, object]], object]) -> None:
+        self._artifact_factory = artifact_factory
+        self.calls = 0
+
+    async def write_profile_export(
+        self,
+        *,
+        proposal_id: UUID,
+        profile_id: UUID,
+        profile_version: int,
+        document: Mapping[str, object],
+    ) -> object:
+        del proposal_id, profile_id, profile_version
+        self.calls += 1
+        return self._artifact_factory(document)
+
+
+class _CountingProfileExportVerifier:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def verify_profile_export(
+        self,
+        *,
+        payload: bytes,
+        expected_plaintext: bytes,
+        manifest: BackupManifest,
+    ) -> BackupManifest:
+        del payload, expected_plaintext, manifest
+        self.calls += 1
+        raise AssertionError("profile export verifier must not be reached")
+
+
+def _valid_profile_export_artifact(document: Mapping[str, object]) -> ProfileExportArtifact:
+    payload = json.dumps(
+        document,
+        allow_nan=False,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    manifest, archive = BackupWriter(Path("profile-export-test-unused.ttbk")).write_payload_bytes(
+        payload,
+        (BackupRecipient.local_slot("local-slot", "local-slot-v1"),),
+        BackupKeyBundle(local_slot_key=BACKUP_LOCAL_SLOT_KEY, archive_key=b"E" * 32),
+        max_plaintext_bytes=1_048_576,
+    )
+    return ProfileExportArtifact(payload=archive, manifest=manifest)
+
+
+def _profile_export_first_chunk_ciphertext_bounds(payload: bytes) -> tuple[int, int]:
+    assert payload[:5] == b"TTBK1"
+    header_length = int.from_bytes(payload[5:9], "big")
+    offset = 9 + header_length
+    chunk_length = int.from_bytes(payload[offset : offset + 4], "big")
+    start = offset + 4
+    return start, start + chunk_length
+
+
+def _flip_profile_export_first_chunk_ciphertext(payload: bytes) -> bytes:
+    start, _end = _profile_export_first_chunk_ciphertext_bounds(payload)
+    mutated = bytearray(payload)
+    mutated[start] ^= 0x01
+    return bytes(mutated)
+
+
+def _flip_profile_export_first_chunk_tag(payload: bytes) -> bytes:
+    _start, end = _profile_export_first_chunk_ciphertext_bounds(payload)
+    mutated = bytearray(payload)
+    mutated[end - 1] ^= 0x01
+    return bytes(mutated)
+
+
+def _tamper_profile_export_header_authentication(payload: bytes) -> bytes:
+    assert payload[:5] == b"TTBK1"
+    header_length = int.from_bytes(payload[5:9], "big")
+    header_end = 9 + header_length
+    parsed = json.loads(payload[9:header_end])
+    assert type(parsed) is dict
+    authentication = parsed["header_authentication"]
+    assert type(authentication) is dict
+    tag_b64 = authentication["tag_b64"]
+    assert type(tag_b64) is str
+    tag = bytearray(base64.b64decode(tag_b64))
+    tag[-1] ^= 0x01
+    authentication["tag_b64"] = base64.b64encode(tag).decode("ascii")
+    changed_header = canonical_mapping_bytes(parsed)
+    return b"TTBK1" + len(changed_header).to_bytes(4, "big") + changed_header + payload[header_end:]
+
+
+def _profile_export_artifact_with_mutated_payload(
+    document: Mapping[str, object],
+    mutate: Callable[[bytes], bytes],
+) -> ProfileExportArtifact:
+    artifact = _valid_profile_export_artifact(document)
+    return replace(artifact, payload=mutate(artifact.payload))
+
+
+def _profile_export_writer(root: Path) -> ProfileExportTtbkWriter:
+    return ProfileExportTtbkWriter(
+        root=root,
+        keys=_ProfileExportKeys(),
+        recipients=_NoRecoveryRecipients(),
+        writer_factory=BackupWriter,
     )
 
 
@@ -2365,6 +2642,8 @@ async def test_profile_export_coordinator_replay_recovers_sql_result_after_resta
             memory_queries=runtime.memory_queries,
             subject_revocations=identity.subject_revocation_cascade,
             backups=_CompletingManagedBackupCatalog(),
+            profile_export_verifier=_profile_export_verifier(),
+            profile_export_writer=_profile_export_writer(lifecycle_database.path.parent),
         )
         install_lifecycle_external_action_provider(
             runtime.action_provider_registry,
@@ -2496,6 +2775,8 @@ async def test_memory_export_is_one_exact_projected_record_and_no_store() -> Non
         memory_exports=memory_exports,
         profile_exports=ProfileExportService(
             profiles=_ProfileBundleSource(),
+            archive_writer=_SyntheticProfileExportWriter(),
+            archive_verifier=_profile_export_verifier(),
             binding_verifier=ActionBindingVerifier(),
             parameter_verifier=parameter_verifier,
             clock=_Clock(),
@@ -2730,7 +3011,224 @@ async def test_lifecycle_export_completion_replay_candidate_is_not_published_by_
 
 
 @pytest.mark.asyncio
-async def test_profile_export_publishes_one_no_store_result_without_secret_keys() -> None:
+async def test_profile_export_rejects_unapproved_fields_before_archive_write() -> None:
+    profile_id = uuid4()
+    proposal = _profile_proposal(
+        action_name="profile.export",
+        profile_id=profile_id,
+        household_id=uuid4(),
+        actor_id=uuid4(),
+    )
+    writer = _SyntheticProfileExportWriter()
+
+    with pytest.raises(PermissionError, match="profile_export_document_unapproved_field"):
+        await _provider(
+            profile_source=_UnsafeProfileBundleSource(),
+            profile_export_writer=writer,
+        ).execute(proposal, _auth(proposal.binding))
+
+    assert writer.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mismatch", ("profile_id", "household_id", "profile_version"))
+async def test_profile_export_rejects_source_binding_mismatch_before_archive_write(
+    mismatch: Literal["profile_id", "household_id", "profile_version"],
+) -> None:
+    profile_id = uuid4()
+    proposal = _profile_proposal(
+        action_name="profile.export",
+        profile_id=profile_id,
+        household_id=uuid4(),
+        actor_id=uuid4(),
+    )
+    writer = _SyntheticProfileExportWriter()
+    verifier = _CountingProfileExportVerifier()
+
+    with pytest.raises(PermissionError, match="profile_export_source_binding_mismatch"):
+        await _provider(
+            profile_source=_MismatchedProfileBundleSource(mismatch),
+            profile_export_writer=writer,
+            profile_export_verifier=verifier,
+        ).execute(proposal, _auth(proposal.binding))
+
+    assert writer.calls == []
+    assert verifier.calls == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "artifact_factory",
+    (
+        lambda document: ProfileExportArtifact(
+            payload=b"TTBK1",
+            manifest=_valid_profile_export_artifact(document).manifest,
+        ),
+        lambda document: ProfileExportArtifact(
+            payload=_valid_profile_export_artifact(document).payload,
+            manifest=replace(
+                _valid_profile_export_artifact(document).manifest,
+                archive_id="f" * 32,
+            ),
+        ),
+        lambda document: ProfileExportArtifact(
+            payload=_valid_profile_export_artifact(document).payload[:-1],
+            manifest=_valid_profile_export_artifact(document).manifest,
+        ),
+        lambda document: ProfileExportArtifact(
+            payload=_valid_profile_export_artifact(document).payload + b"x",
+            manifest=_valid_profile_export_artifact(document).manifest,
+        ),
+        lambda document: ProfileExportArtifact(
+            payload=b"TTBK1" + (b"x" * ACTION_RESULT_MAX_PAYLOAD_BYTES),
+            manifest=_valid_profile_export_artifact(document).manifest,
+        ),
+    ),
+)
+async def test_profile_export_rejects_structurally_malicious_ttbk_before_result(
+    artifact_factory: Callable[[Mapping[str, object]], object],
+) -> None:
+    profile_id = uuid4()
+    proposal = _profile_proposal(
+        action_name="profile.export",
+        profile_id=profile_id,
+        household_id=uuid4(),
+        actor_id=uuid4(),
+    )
+    writer = _MaliciousProfileExportWriter(artifact_factory)
+
+    with pytest.raises(ValueError):
+        await _provider(profile_export_writer=writer).execute(proposal, _auth(proposal.binding))
+
+    assert writer.calls == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mutate", "expected"),
+    (
+        (_flip_profile_export_first_chunk_ciphertext, "chunk_authentication"),
+        (_flip_profile_export_first_chunk_tag, "chunk_authentication"),
+        (_tamper_profile_export_header_authentication, "header_authentication"),
+    ),
+)
+async def test_profile_export_rejects_authenticated_tamper_before_result(
+    mutate: Callable[[bytes], bytes],
+    expected: str,
+) -> None:
+    profile_id = uuid4()
+    proposal = _profile_proposal(
+        action_name="profile.export",
+        profile_id=profile_id,
+        household_id=uuid4(),
+        actor_id=uuid4(),
+    )
+    writer = _MaliciousProfileExportWriter(
+        lambda document: _profile_export_artifact_with_mutated_payload(document, mutate)
+    )
+
+    with pytest.raises(BackupFormatError, match=expected):
+        await _provider(profile_export_writer=writer).execute(proposal, _auth(proposal.binding))
+
+    assert writer.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_profile_export_rejects_wrong_local_slot_key_before_result() -> None:
+    profile_id = uuid4()
+    proposal = _profile_proposal(
+        action_name="profile.export",
+        profile_id=profile_id,
+        household_id=uuid4(),
+        actor_id=uuid4(),
+    )
+    writer = _MaliciousProfileExportWriter(
+        lambda document: _valid_profile_export_artifact(document)
+    )
+
+    with pytest.raises(BackupFormatError, match="header_authentication"):
+        await _provider(
+            profile_export_writer=writer,
+            profile_export_verifier=_profile_export_verifier(b"W" * 32),
+        ).execute(proposal, _auth(proposal.binding))
+
+    assert writer.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_profile_export_rejects_plaintext_digest_mismatch_before_result() -> None:
+    profile_id = uuid4()
+    proposal = _profile_proposal(
+        action_name="profile.export",
+        profile_id=profile_id,
+        household_id=uuid4(),
+        actor_id=uuid4(),
+    )
+    other_document = _profile_export_source_document(uuid4(), 3)
+    writer = _MaliciousProfileExportWriter(
+        lambda document: _valid_profile_export_artifact(other_document)
+    )
+
+    with pytest.raises(PermissionError, match="profile_export_manifest_mismatch"):
+        await _provider(profile_export_writer=writer).execute(proposal, _auth(proposal.binding))
+
+    assert writer.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_profile_export_ttbk_writer_uses_memory_payload_and_removes_stage(
+    tmp_path: Path,
+) -> None:
+    _MemoryOnlyBackupWriter.calls.clear()
+    profile_id = uuid4()
+    document = _profile_export_source_document(profile_id, 3)
+    writer = ProfileExportTtbkWriter(
+        root=tmp_path,
+        keys=_ProfileExportKeys(),
+        recipients=_NoRecoveryRecipients(),
+        writer_factory=_MemoryOnlyBackupWriter,
+    )
+
+    artifact = await writer.write_profile_export(
+        proposal_id=uuid4(),
+        profile_id=profile_id,
+        profile_version=3,
+        document=document,
+    )
+
+    assert artifact.payload.startswith(b"TTBK1")
+    assert len(_MemoryOnlyBackupWriter.calls) == 1
+    plaintext = _MemoryOnlyBackupWriter.calls[0]
+    assert json.loads(plaintext.decode("utf-8")) == document
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_profile_export_ttbk_writer_rejects_recovery_recipients_until_data_only_slots(
+    tmp_path: Path,
+) -> None:
+    profile_id = uuid4()
+    writer = ProfileExportTtbkWriter(
+        root=tmp_path,
+        keys=_ProfileExportKeys(),
+        recipients=_UnsupportedRecoveryRecipients(),
+    )
+
+    with pytest.raises(PermissionError, match="profile_export_external_recipients_unsupported"):
+        await writer.write_profile_export(
+            proposal_id=uuid4(),
+            profile_id=profile_id,
+            profile_version=3,
+            document=_profile_export_source_document(profile_id, 3),
+        )
+
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_profile_export_publishes_one_no_store_ttbk_without_secret_plaintext(
+    tmp_path: Path,
+) -> None:
     profile_id = uuid4()
     household_id = uuid4()
     actor_id = uuid4()
@@ -2742,7 +3240,7 @@ async def test_profile_export_publishes_one_no_store_result_without_secret_keys(
         actor_id=actor_id,
     )
 
-    completion = await _provider().execute(
+    completion = await _provider(profile_export_writer=_profile_export_writer(tmp_path)).execute(
         proposal,
         _auth(proposal.binding),
     )
@@ -2759,11 +3257,64 @@ async def test_profile_export_publishes_one_no_store_result_without_secret_keys(
     result = await action_results.consume_authenticated_once(receipt, _auth(proposal.binding))
 
     assert result.cache_control == "no-store"
-    assert result.media_type == "application/json"
+    assert result.media_type == "application/octet-stream"
     assert result.profile_id == profile_id
+    assert result.filename == "profile-export.ttbk"
+    assert result.payload is not None
+    assert result.payload[:5] == b"TTBK1"
+    assert result.document["format"] == "TTBK1"
     assert result.document["profile_id"] == str(profile_id)
-    assert result.document["provider_credentials"] is None
-    assert result.document["tls_private_keys"] is None
+    assert result.document["profile_export_schema"] == "tuntun.profile-export.metadata.v1"
+    assert result.document["profile_export_scope"] == "profile-metadata-only"
+    header_length = int.from_bytes(result.payload[5:9], "big")
+    header = json.loads(result.payload[9 : 9 + header_length])
+    assert [slot["kind"] for slot in header["slots"]] == ["local-slot"]
+    assert all("encrypted_recovery_bundle_b64" not in slot for slot in header["slots"])
+    for sentinel in (
+        str(profile_id).encode("utf-8"),
+        b"00000000-0000-0000-0000-00000000cafe",
+        b"profile_class",
+        b"owner",
+        b"sqlcipher.database",
+        b"audit.hmac",
+        b"records.root",
+        b"identity.profile",
+        b"PLAINTEXT-TRANSCRIPT-SENTINEL",
+        b"RAW-MEDIA-SENTINEL",
+        b"provider_credentials",
+        b"tls_private_keys",
+        b"embedding_vector",
+        b"biometric_vector",
+    ):
+        assert sentinel not in result.payload
+    assert list(tmp_path.iterdir()) == []
+
+    archive_path = tmp_path / "published-profile-export.ttbk"
+    archive_path.write_bytes(result.payload)
+    archive_path.chmod(0o600)
+    quarantine = tmp_path / "profile-export-quarantine"
+    quarantine.mkdir(mode=0o700)
+    quarantine.chmod(0o700)
+    verified = BackupReader(quarantine).verify(
+        archive_path,
+        BackupIdentity.local_slot("local-slot", "local-slot-v1", BACKUP_LOCAL_SLOT_KEY),
+    )
+    assert verified.recovery_key_bundle is None
+
+    decrypted = json.loads(verified.path.read_text("utf-8"))
+    assert decrypted == {
+        "active_consent_receipt_count": 1,
+        "authority_generation": 7,
+        "created_at": utc_storage(NOW),
+        "guardian_generation": 0,
+        "guardian_id": None,
+        "household_id": str(household_id),
+        "next_reenrollment_reminder_at": None,
+        "profile_class": "owner",
+        "profile_id": str(profile_id),
+        "profile_version": 3,
+        "updated_at": utc_storage(NOW),
+    }
 
 
 @pytest.mark.asyncio
@@ -3013,6 +3564,8 @@ async def test_self_profile_delete_finalizes_and_cancels_announcing_timer(
             memory_queries=runtime.memory_queries,
             subject_revocations=identity.subject_revocation_cascade,
             backups=_CompletingManagedBackupCatalog(),
+            profile_export_verifier=_profile_export_verifier(),
+            profile_export_writer=_profile_export_writer(lifecycle_database.path.parent),
         )
         install_lifecycle_external_action_provider(
             runtime.action_provider_registry,
@@ -3135,6 +3688,8 @@ async def test_self_profile_delete_replay_finalizes_after_post_provider_crash(
             memory_queries=runtime.memory_queries,
             subject_revocations=identity.subject_revocation_cascade,
             backups=_CompletingManagedBackupCatalog(),
+            profile_export_verifier=_profile_export_verifier(),
+            profile_export_writer=_profile_export_writer(lifecycle_database.path.parent),
         )
         install_lifecycle_external_action_provider(
             runtime.action_provider_registry,
@@ -3251,6 +3806,8 @@ async def test_self_profile_delete_replay_finalizes_after_post_provider_crash(
             memory_queries=restarted_runtime.memory_queries,
             subject_revocations=restarted_identity.subject_revocation_cascade,
             backups=_CompletingManagedBackupCatalog(),
+            profile_export_verifier=_profile_export_verifier(),
+            profile_export_writer=_profile_export_writer(lifecycle_database.path.parent),
         )
         install_lifecycle_external_action_provider(
             restarted_runtime.action_provider_registry,
@@ -3338,6 +3895,8 @@ async def test_expired_self_profile_delete_replay_without_completed_outcome_fail
             memory_queries=runtime.memory_queries,
             subject_revocations=identity.subject_revocation_cascade,
             backups=_CompletingManagedBackupCatalog(),
+            profile_export_verifier=_profile_export_verifier(),
+            profile_export_writer=_profile_export_writer(lifecycle_database.path.parent),
         )
         install_lifecycle_external_action_provider(
             runtime.action_provider_registry,
@@ -3449,6 +4008,8 @@ async def test_expired_self_profile_delete_replay_without_completed_outcome_fail
             memory_queries=restarted_runtime.memory_queries,
             subject_revocations=restarted_identity.subject_revocation_cascade,
             backups=_CompletingManagedBackupCatalog(),
+            profile_export_verifier=_profile_export_verifier(),
+            profile_export_writer=_profile_export_writer(lifecycle_database.path.parent),
         )
         install_lifecycle_external_action_provider(
             restarted_runtime.action_provider_registry,

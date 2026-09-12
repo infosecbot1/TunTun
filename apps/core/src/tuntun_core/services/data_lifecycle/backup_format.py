@@ -45,6 +45,7 @@ MAX_PLAINTEXT_BYTES = 512 << 20
 MAX_CHUNKS = (MAX_PLAINTEXT_BYTES + CHUNK_BYTES - 1) // CHUNK_BYTES
 MAX_RECIPIENTS = 8
 MAX_ARCHIVE_BYTES = 9 + MAX_HEADER_BYTES + MAX_PLAINTEXT_BYTES + MAX_CHUNKS * (4 + 16)
+MAX_IN_MEMORY_ARCHIVE_PLAINTEXT_BYTES = 1_048_576
 
 _AES_KEY_BYTES = 32
 _AES_GCM_NONCE_BYTES = 12
@@ -65,6 +66,13 @@ _READ_FLAGS = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
 _CREATE_FLAGS = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW
 _DARWIN_RENAME_EXCL = 0x4
 _LINUX_RENAME_NOREPLACE = 1
+
+
+def _max_archive_bytes_for_plaintext(plaintext_bytes: int) -> int:
+    if type(plaintext_bytes) is not int or not 1 <= plaintext_bytes <= MAX_PLAINTEXT_BYTES:
+        raise BackupFormatError("total_plaintext_bytes")
+    chunk_count = (plaintext_bytes + CHUNK_BYTES - 1) // CHUNK_BYTES
+    return 9 + MAX_HEADER_BYTES + plaintext_bytes + chunk_count * (4 + _AES_GCM_TAG_BYTES)
 
 
 class BackupFormatError(ValueError):
@@ -91,6 +99,15 @@ class VerifiedBackup:
     path: Path
     device: int
     inode: int
+    plaintext_bytes: int
+    plaintext_sha256: str
+    recovery_key_bundle: RecoveryKeyBundle | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedBackupPayload:
+    manifest: BackupManifest
+    plaintext: bytes
     plaintext_bytes: int
     plaintext_sha256: str
     recovery_key_bundle: RecoveryKeyBundle | None = None
@@ -1568,6 +1585,130 @@ def _parse_header(raw: bytes) -> _Header:
     )
 
 
+def _parse_prefix(raw: bytes) -> BackupPrefix:
+    if type(raw) is not bytes or len(raw) != 9:
+        raise BackupFormatError("prefix_length")
+    if raw[:4] != b"TTBK":
+        raise BackupFormatError("magic")
+    if raw[4:5] != b"1":
+        raise BackupFormatError("version")
+    header_length = int.from_bytes(raw[5:9], "big")
+    if not 1 <= header_length <= MAX_HEADER_BYTES:
+        raise BackupFormatError("header_length")
+    return BackupPrefix(header_length)
+
+
+def validate_ttbk_archive_bytes(
+    raw: bytes,
+    *,
+    max_archive_bytes: int,
+) -> BackupManifest:
+    if type(raw) is not bytes:
+        raise TypeError("backup archive must be exact bytes")
+    if type(max_archive_bytes) is not int or not 1 <= max_archive_bytes <= MAX_ARCHIVE_BYTES:
+        raise ValueError("backup archive byte cap is invalid")
+    if len(raw) > max_archive_bytes:
+        raise BackupFormatError("archive_size")
+    prefix = _parse_prefix(raw[:9])
+    header_start = 9
+    header_end = header_start + prefix.header_length
+    if header_end > len(raw):
+        raise BackupFormatError("truncated")
+    header = _parse_header(raw[header_start:header_end])
+    offset = header_end
+    for plan in header.chunk_plans:
+        if offset + 4 > len(raw):
+            raise BackupFormatError("truncated")
+        declared_length = int.from_bytes(raw[offset : offset + 4], "big")
+        offset += 4
+        if declared_length != plan.ciphertext_length:
+            raise BackupFormatError("chunk_length")
+        if not _AES_GCM_TAG_BYTES < declared_length <= CHUNK_BYTES + _AES_GCM_TAG_BYTES:
+            raise BackupFormatError("chunk_length")
+        if offset + declared_length > len(raw):
+            raise BackupFormatError("truncated")
+        offset += declared_length
+    if offset != len(raw):
+        raise BackupFormatError("trailing_data")
+    return header.public_manifest
+
+
+def verify_ttbk_archive_bytes(
+    raw: bytes,
+    identity: BackupIdentity,
+    *,
+    max_archive_bytes: int,
+) -> VerifiedBackupPayload:
+    if type(raw) is not bytes:
+        raise TypeError("backup archive must be exact bytes")
+    if type(identity) is not BackupIdentity:
+        raise TypeError("backup identity must be exact")
+    if type(max_archive_bytes) is not int or not 1 <= max_archive_bytes <= MAX_ARCHIVE_BYTES:
+        raise ValueError("backup archive byte cap is invalid")
+    if len(raw) > max_archive_bytes:
+        raise BackupFormatError("archive_size")
+    prefix = _parse_prefix(raw[:9])
+    header_start = 9
+    header_end = header_start + prefix.header_length
+    if header_end > len(raw):
+        raise BackupFormatError("truncated")
+    header = _parse_header(raw[header_start:header_end])
+    if header.public_manifest.total_plaintext_bytes > MAX_IN_MEMORY_ARCHIVE_PLAINTEXT_BYTES:
+        raise BackupFormatError("total_plaintext_bytes")
+    unwrapped = _slot_from_identity(header, identity)
+    digest = hashlib.sha256()
+    plaintext_total = 0
+    plaintext_chunks: list[bytes] = []
+    aes = AESGCM(unwrapped.archive_key)
+    header_sha256 = hashlib.sha256(header.raw).hexdigest()
+    offset = header_end
+    for plan in header.chunk_plans:
+        if offset + 4 > len(raw):
+            raise BackupFormatError("truncated")
+        declared_length = int.from_bytes(raw[offset : offset + 4], "big")
+        offset += 4
+        if declared_length != plan.ciphertext_length:
+            raise BackupFormatError("chunk_length")
+        if not _AES_GCM_TAG_BYTES < declared_length <= CHUNK_BYTES + _AES_GCM_TAG_BYTES:
+            raise BackupFormatError("chunk_length")
+        if offset + declared_length > len(raw):
+            raise BackupFormatError("truncated")
+        ciphertext = raw[offset : offset + declared_length]
+        offset += declared_length
+        try:
+            plaintext = aes.decrypt(
+                _chunk_nonce(header.chunk_nonce_prefix, plan.index),
+                ciphertext,
+                _chunk_aad(header_sha256, plan.index),
+            )
+        except InvalidTag as error:
+            raise BackupFormatError("chunk_authentication") from error
+        if len(plaintext) != plan.plaintext_length:
+            raise BackupFormatError("chunk_length")
+        plaintext_total += len(plaintext)
+        if plaintext_total > header.public_manifest.total_plaintext_bytes:
+            raise BackupFormatError("total_plaintext_bytes")
+        if plaintext_total > MAX_IN_MEMORY_ARCHIVE_PLAINTEXT_BYTES:
+            raise BackupFormatError("total_plaintext_bytes")
+        digest.update(plaintext)
+        plaintext_chunks.append(plaintext)
+    if offset != len(raw):
+        raise BackupFormatError("trailing_data")
+    if plaintext_total != header.public_manifest.total_plaintext_bytes:
+        raise BackupFormatError("total_plaintext_bytes")
+    plaintext_sha256 = digest.hexdigest()
+    if not hmac.compare_digest(plaintext_sha256, header.public_manifest.plaintext_sha256):
+        raise BackupFormatError("manifest_digest")
+    plaintext = b"".join(plaintext_chunks)
+    return VerifiedBackupPayload(
+        manifest=header.public_manifest,
+        plaintext=plaintext,
+        plaintext_bytes=plaintext_total,
+        plaintext_sha256=plaintext_sha256,
+        recovery_key_bundle=unwrapped.recovery_key_bundle,
+    )
+
+
 def _validate_slot(raw_slot: JSONValue) -> Mapping[str, JSONValue]:
     slot = _as_mapping(raw_slot, label="header")
     kind = slot.get("kind")
@@ -1843,10 +1984,81 @@ class BackupWriter:
                 archive_parent.close()
             source_file.close()
 
+    def write_payload_bytes(
+        self,
+        plaintext: bytes,
+        recipients: Sequence[BackupRecipient],
+        key_bundle: BackupKeyBundle,
+        *,
+        max_plaintext_bytes: int,
+    ) -> tuple[BackupManifest, bytes]:
+        if type(plaintext) is not bytes:
+            raise TypeError("backup payload must be exact bytes")
+        if type(key_bundle) is not BackupKeyBundle:
+            raise TypeError("backup key bundle must be exact")
+        if (
+            type(max_plaintext_bytes) is not int
+            or not 1 <= max_plaintext_bytes <= MAX_IN_MEMORY_ARCHIVE_PLAINTEXT_BYTES
+        ):
+            raise ValueError("backup payload memory cap is invalid")
+        selected_recipients = self._validated_recipients(recipients)
+        if not 1 <= len(plaintext) <= max_plaintext_bytes:
+            raise BackupFormatError("total_plaintext_bytes")
+        chunk_lengths, plaintext_sha256 = self._scan_payload(plaintext)
+        archive_key = self._archive_key(key_bundle)
+        header = self._build_header(
+            chunk_lengths,
+            plaintext_sha256=plaintext_sha256,
+            recipients=selected_recipients,
+            key_bundle=key_bundle,
+            archive_key=archive_key,
+        )
+        if len(header.raw) > MAX_HEADER_BYTES:
+            raise BackupFormatError("header_length")
+        payload, encrypted_plaintext_sha256 = self._archive_payload_bytes(
+            plaintext,
+            header,
+            archive_key,
+        )
+        if not hmac.compare_digest(encrypted_plaintext_sha256, plaintext_sha256):
+            raise BackupFormatError("manifest_digest")
+        if len(payload) > _max_archive_bytes_for_plaintext(max_plaintext_bytes):
+            raise BackupFormatError("archive_length")
+        return header.public_manifest, payload
+
     def _random_bytes(self, size: int) -> bytes:
         value = self._entropy(size)
         _validate_bytes(value, length=size, label="backup entropy")
         return value
+
+    def _validated_recipients(
+        self,
+        recipients: Sequence[BackupRecipient],
+    ) -> tuple[BackupRecipient, ...]:
+        selected_recipients = tuple(recipients)
+        if not 1 <= len(selected_recipients) <= MAX_RECIPIENTS:
+            raise BackupFormatError("recipient")
+        if any(type(item) is not BackupRecipient for item in selected_recipients):
+            raise TypeError("backup recipients must be exact")
+        recipient_ids = {
+            (item.kind, item.recipient_id, item.key_id) for item in selected_recipients
+        }
+        if len(recipient_ids) != len(selected_recipients):
+            raise BackupFormatError("recipient")
+        return selected_recipients
+
+    def _archive_key(self, key_bundle: BackupKeyBundle) -> bytes:
+        archive_key = (
+            key_bundle.archive_key
+            or (
+                None
+                if key_bundle.recovery_bundle is None
+                else key_bundle.recovery_bundle.archive_data_key.root_key
+            )
+            or self._random_bytes(_AES_KEY_BYTES)
+        )
+        _validate_bytes(archive_key, length=_AES_KEY_BYTES, label="archive key")
+        return archive_key
 
     def _scan_source(self, source_file: _OpenedPath) -> tuple[tuple[int, ...], str]:
         digest = hashlib.sha256()
@@ -1865,6 +2077,22 @@ class BackupWriter:
         if not 1 <= len(lengths) <= MAX_CHUNKS:
             raise BackupFormatError("chunk_count")
         source_file.revalidate()
+        return tuple(lengths), digest.hexdigest()
+
+    def _scan_payload(self, plaintext: bytes) -> tuple[tuple[int, ...], str]:
+        digest = hashlib.sha256()
+        lengths: list[int] = []
+        offset = 0
+        while offset < len(plaintext):
+            if len(lengths) >= MAX_CHUNKS:
+                raise BackupFormatError("chunk_count")
+            size = min(self._chunk_bytes, len(plaintext) - offset)
+            chunk = plaintext[offset : offset + size]
+            digest.update(chunk)
+            lengths.append(len(chunk))
+            offset += len(chunk)
+        if not 1 <= len(lengths) <= MAX_CHUNKS:
+            raise BackupFormatError("chunk_count")
         return tuple(lengths), digest.hexdigest()
 
     def _build_header(
@@ -2043,6 +2271,33 @@ class BackupWriter:
             offset += len(plaintext)
         return plaintext_digest.hexdigest()
 
+    def _archive_payload_bytes(
+        self,
+        plaintext: bytes,
+        header: _Header,
+        archive_key: bytes,
+    ) -> tuple[bytes, str]:
+        chunks = [MAGIC + len(header.raw).to_bytes(4, "big") + header.raw]
+        aes = AESGCM(archive_key)
+        header_sha256 = hashlib.sha256(header.raw).hexdigest()
+        plaintext_digest = hashlib.sha256()
+        offset = 0
+        for plan in header.chunk_plans:
+            chunk = plaintext[offset : offset + plan.plaintext_length]
+            if len(chunk) != plan.plaintext_length:
+                raise BackupFormatError("archive_or_quarantine_identity")
+            plaintext_digest.update(chunk)
+            ciphertext = aes.encrypt(
+                _chunk_nonce(header.chunk_nonce_prefix, plan.index),
+                chunk,
+                _chunk_aad(header_sha256, plan.index),
+            )
+            if len(ciphertext) != plan.ciphertext_length:
+                raise BackupFormatError("chunk_length")
+            chunks.append(len(ciphertext).to_bytes(4, "big") + ciphertext)
+            offset += len(chunk)
+        return b"".join(chunks), plaintext_digest.hexdigest()
+
 
 class BackupReader:
     def __init__(
@@ -2057,16 +2312,7 @@ class BackupReader:
         self._before_publish = before_publish
 
     def parse_prefix(self, raw: bytes) -> BackupPrefix:
-        if type(raw) is not bytes or len(raw) != 9:
-            raise BackupFormatError("prefix_length")
-        if raw[:4] != b"TTBK":
-            raise BackupFormatError("magic")
-        if raw[4:5] != b"1":
-            raise BackupFormatError("version")
-        header_length = int.from_bytes(raw[5:9], "big")
-        if not 1 <= header_length <= MAX_HEADER_BYTES:
-            raise BackupFormatError("header_length")
-        return BackupPrefix(header_length)
+        return _parse_prefix(raw)
 
     def verify(self, path: Path, identity: BackupIdentity) -> VerifiedBackup:
         if type(identity) is not BackupIdentity:

@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
+import json
 import secrets
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import Enum
+from pathlib import Path
 from types import MappingProxyType
 from typing import Annotated, Literal, Protocol, Self, cast
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
@@ -28,6 +32,15 @@ from tuntun_core.services.actions.parameter_binding import (
 )
 from tuntun_core.services.actions.providers.timer import ActionReceiptFactoryPort
 
+from .backup_format import (
+    BackupIdentity,
+    BackupKeyBundle,
+    BackupManifest,
+    BackupRecipient,
+    BackupWriter,
+    validate_ttbk_archive_bytes,
+    verify_ttbk_archive_bytes,
+)
 from .deletion import (
     ProfileDeletionCommand,
     ProfileDeletionOutcome,
@@ -42,6 +55,29 @@ _PROFILE_TRANSFER_EXCLUDED_SECRETS = (
     "passkey_private_keys",
     "recovery_private_key",
 )
+_PROFILE_EXPORT_DOCUMENT_KEYS = frozenset(
+    {
+        "active_consent_receipt_count",
+        "authority_generation",
+        "created_at",
+        "guardian_generation",
+        "guardian_id",
+        "household_id",
+        "next_reenrollment_reminder_at",
+        "profile_class",
+        "profile_id",
+        "profile_version",
+        "updated_at",
+    }
+)
+_PROFILE_EXPORT_MAX_DOCUMENT_BYTES = 1_048_576
+ACTION_RESULT_MAX_PAYLOAD_BYTES = 2 << 20
+_ACTION_RESULT_MAX_PAYLOAD_BYTES = ACTION_RESULT_MAX_PAYLOAD_BYTES
+_PROFILE_EXPORT_SCHEMA = "tuntun.profile-export.metadata.v1"
+_PROFILE_EXPORT_SCOPE = "profile-metadata-only"
+_PROFILE_EXPORT_LOCAL_SLOT_RECIPIENT_ID = "local-slot"
+_PROFILE_EXPORT_LOCAL_SLOT_KEY_ID = "local-slot-v1"
+_PROFILE_EXPORT_PAYLOAD_ONLY_DESTINATION = Path("profile-export-payload-only.ttbk")
 _PROFILE_DELETION_ACTION_RECEIPT_NAMESPACE = uuid5(
     NAMESPACE_URL,
     "https://tuntun.local/action-receipt/profile-deletion/v1",
@@ -119,6 +155,7 @@ class ActionResult:
     cache_control: Literal["no-store"]
     document: Mapping[str, object]
     expires_at: datetime
+    payload: bytes | None = None
     grant_id: UUID | None = None
     receipt_id: UUID | None = None
     receipt: ActionReceipt | None = None
@@ -153,6 +190,16 @@ class ActionResult:
             raise ValueError("action result cache control must be no-store")
         if not self.media_type:
             raise ValueError("action result media type is required")
+        if self.payload is not None:
+            if (
+                type(self.payload) is not bytes
+                or not 1 <= len(self.payload) <= _ACTION_RESULT_MAX_PAYLOAD_BYTES
+            ):
+                raise ValueError("action result payload size is invalid")
+            if self.media_type != "application/octet-stream":
+                raise ValueError("action result payload requires octet-stream media type")
+        elif self.media_type == "application/octet-stream":
+            raise ValueError("octet-stream action result requires a payload")
         if (
             type(self.expires_at) is not datetime
             or self.expires_at.tzinfo is None
@@ -473,6 +520,158 @@ class ProfileExportSourcePort(Protocol):
     ) -> Mapping[str, object]: ...
 
 
+@dataclass(frozen=True, slots=True)
+class ProfileExportArtifact:
+    payload: bytes
+    manifest: BackupManifest
+
+    def __post_init__(self) -> None:
+        if type(self.payload) is not bytes:
+            raise ValueError("profile export artifact must be TTBK1 bytes")
+        if type(self.manifest) is not BackupManifest:
+            raise TypeError("profile export artifact manifest must be exact")
+        parsed_manifest = validate_ttbk_archive_bytes(
+            self.payload,
+            max_archive_bytes=_ACTION_RESULT_MAX_PAYLOAD_BYTES,
+        )
+        if parsed_manifest != self.manifest:
+            raise ValueError("profile export artifact manifest mismatch")
+
+
+class ProfileExportArchiveWriterPort(Protocol):
+    async def write_profile_export(
+        self,
+        *,
+        proposal_id: UUID,
+        profile_id: UUID,
+        profile_version: int,
+        document: Mapping[str, object],
+    ) -> ProfileExportArtifact: ...
+
+
+class ProfileExportVerifierIdentityProviderPort(Protocol):
+    async def local_profile_export_identity(self) -> BackupIdentity: ...
+
+
+class ProfileExportArchiveVerifierPort(Protocol):
+    async def verify_profile_export(
+        self,
+        *,
+        payload: bytes,
+        expected_plaintext: bytes,
+        manifest: BackupManifest,
+    ) -> BackupManifest: ...
+
+
+class ProfileExportTtbkVerifier:
+    def __init__(
+        self,
+        identity_provider: ProfileExportVerifierIdentityProviderPort,
+    ) -> None:
+        if not callable(getattr(identity_provider, "local_profile_export_identity", None)):
+            raise TypeError("profile export identity provider is invalid")
+        self._identity_provider = identity_provider
+
+    async def verify_profile_export(
+        self,
+        *,
+        payload: bytes,
+        expected_plaintext: bytes,
+        manifest: BackupManifest,
+    ) -> BackupManifest:
+        if type(payload) is not bytes or type(expected_plaintext) is not bytes:
+            raise TypeError("profile export verifier requires exact bytes")
+        if type(manifest) is not BackupManifest:
+            raise TypeError("profile export verifier requires exact manifest")
+        _require_profile_export_manifest_matches_plaintext(expected_plaintext, manifest)
+        identity = await self._identity_provider.local_profile_export_identity()
+        verified = verify_ttbk_archive_bytes(
+            payload,
+            identity,
+            max_archive_bytes=_ACTION_RESULT_MAX_PAYLOAD_BYTES,
+        )
+        if verified.manifest != manifest:
+            raise PermissionError("profile_export_manifest_mismatch")
+        _require_profile_export_manifest_matches_plaintext(expected_plaintext, verified.manifest)
+        if not hmac.compare_digest(verified.plaintext, expected_plaintext):
+            raise PermissionError("profile_export_manifest_mismatch")
+        return verified.manifest
+
+
+class ProfileExportBackupKeyProviderPort(Protocol):
+    async def required_profile_export_data_key_bundle(
+        self,
+    ) -> BackupKeyBundle: ...
+
+
+class ProfileExportRecipientRepositoryPort(Protocol):
+    async def active_recipients(self) -> Sequence[BackupRecipient]: ...
+
+
+class ProfileExportTtbkWriter:
+    def __init__(
+        self,
+        *,
+        root: Path | None = None,
+        keys: ProfileExportBackupKeyProviderPort,
+        recipients: ProfileExportRecipientRepositoryPort,
+        writer_factory: Callable[[Path], BackupWriter] = BackupWriter,
+    ) -> None:
+        if root is not None and not isinstance(root, Path):
+            raise TypeError("profile export root must be a Path")
+        if not callable(writer_factory):
+            raise TypeError("profile export writer factory must be callable")
+        if not callable(getattr(keys, "required_profile_export_data_key_bundle", None)):
+            raise TypeError("profile export key provider is invalid")
+        if not callable(getattr(recipients, "active_recipients", None)):
+            raise TypeError("profile export recipient repository is invalid")
+        self._keys = keys
+        self._recipients = recipients
+        self._writer_factory = writer_factory
+
+    async def write_profile_export(
+        self,
+        *,
+        proposal_id: UUID,
+        profile_id: UUID,
+        profile_version: int,
+        document: Mapping[str, object],
+    ) -> ProfileExportArtifact:
+        if type(proposal_id) is not UUID or type(profile_id) is not UUID:
+            raise TypeError("profile export artifact identity requires exact UUIDs")
+        if type(profile_version) is not int or profile_version < 1:
+            raise ValueError("profile export artifact version must be positive")
+        plaintext = _profile_export_json_bytes(document)
+        if not 1 <= len(plaintext) <= _PROFILE_EXPORT_MAX_DOCUMENT_BYTES:
+            raise ValueError("profile export document size is invalid")
+        key_bundle = await self._keys.required_profile_export_data_key_bundle()
+        recipients = await self._profile_export_recipients()
+        manifest, payload = self._writer_factory(
+            _PROFILE_EXPORT_PAYLOAD_ONLY_DESTINATION
+        ).write_payload_bytes(
+            plaintext,
+            recipients,
+            key_bundle,
+            max_plaintext_bytes=_PROFILE_EXPORT_MAX_DOCUMENT_BYTES,
+        )
+        if not 1 <= len(payload) <= _ACTION_RESULT_MAX_PAYLOAD_BYTES:
+            raise ValueError("profile export artifact size is invalid")
+        return ProfileExportArtifact(payload=payload, manifest=manifest)
+
+    async def _profile_export_recipients(self) -> tuple[BackupRecipient, ...]:
+        external = tuple(await self._recipients.active_recipients())
+        if any(type(item) is not BackupRecipient for item in external):
+            raise TypeError("profile export recipients must be exact")
+        if external:
+            raise PermissionError("profile_export_external_recipients_unsupported")
+        return (
+            BackupRecipient.local_slot(
+                _PROFILE_EXPORT_LOCAL_SLOT_RECIPIENT_ID,
+                _PROFILE_EXPORT_LOCAL_SLOT_KEY_ID,
+            ),
+        )
+
+
 class ProfileDeletionServicePort(Protocol):
     async def delete_or_resume(
         self,
@@ -762,11 +961,15 @@ class ProfileExportService:
         self,
         *,
         profiles: ProfileExportSourcePort,
+        archive_writer: ProfileExportArchiveWriterPort,
+        archive_verifier: ProfileExportArchiveVerifierPort,
         binding_verifier: ActionBindingVerifier,
         parameter_verifier: ActionParameterBindingVerifier | None,
         clock: ClockPort,
     ) -> None:
         self._profiles = profiles
+        self._archive_writer = archive_writer
+        self._archive_verifier = archive_verifier
         self._binding_verifier = binding_verifier
         self._parameter_verifier = parameter_verifier
         self._clock = clock
@@ -787,33 +990,55 @@ class ProfileExportService:
                 raise PermissionError("profile_export_receipt_mismatch")
             receipt_id = receipt.receipt_id
         actor_id = _authorized_result_subject(auth)
-        document = dict(
+        document = _profile_export_document(
             await self._profiles.export_profile(
                 command.profile_id,
                 command.expected_version,
                 auth,
             )
         )
-        for key in (
-            "provider_credentials",
-            "tls_private_keys",
-            "passkey_private_keys",
-            "recovery_private_key",
-        ):
-            document[key] = None
+        _require_profile_export_source_binding(command, document)
+        artifact = await self._archive_writer.write_profile_export(
+            proposal_id=command.proposal_id,
+            profile_id=command.profile_id,
+            profile_version=command.expected_version,
+            document=document,
+        )
+        if type(artifact) is not ProfileExportArtifact:
+            raise TypeError("profile export artifact must be exact")
+        plaintext = _profile_export_json_bytes(document)
+        manifest = await self._archive_verifier.verify_profile_export(
+            payload=artifact.payload,
+            expected_plaintext=plaintext,
+            manifest=artifact.manifest,
+        )
         return ActionResult(
             proposal_id=command.proposal_id,
             idempotency_key=command.idempotency_key,
             subject_id=actor_id,
-            media_type="application/json",
+            media_type="application/octet-stream",
             cache_control="no-store",
-            document=_immutable_json_object(document),
+            document=_immutable_json_object(
+                {
+                    "archive_id": manifest.archive_id,
+                    "chunk_count": manifest.chunk_count,
+                    "format": "TTBK1",
+                    "manifest_sha256": manifest.manifest_sha256,
+                    "plaintext_sha256": manifest.plaintext_sha256,
+                    "profile_id": str(command.profile_id),
+                    "profile_export_schema": _PROFILE_EXPORT_SCHEMA,
+                    "profile_export_scope": _PROFILE_EXPORT_SCOPE,
+                    "profile_version": command.expected_version,
+                    "total_plaintext_bytes": manifest.total_plaintext_bytes,
+                }
+            ),
+            payload=artifact.payload,
             expires_at=_result_expires_at(self._clock, receipt),
             grant_id=auth.grant_id,
             receipt_id=receipt_id,
             receipt=receipt,
             profile_id=command.profile_id,
-            filename="profile-export.json",
+            filename="profile-export.ttbk",
         )
 
     def _require_authorized(
@@ -1017,6 +1242,148 @@ def _result_expires_at(clock: ClockPort, receipt: ActionReceipt | None) -> datet
     return clock.now() + timedelta(minutes=10)
 
 
+def _profile_export_document(value: Mapping[str, object]) -> Mapping[str, object]:
+    if not isinstance(value, Mapping):
+        raise TypeError("profile export document must be a JSON object")
+    keys: set[str] = set()
+    for key in value:
+        if type(key) is not str:
+            raise TypeError("profile export document keys must be text")
+        keys.add(key)
+    if keys != _PROFILE_EXPORT_DOCUMENT_KEYS:
+        raise PermissionError("profile_export_document_unapproved_field")
+    return {
+        "active_consent_receipt_count": _profile_export_non_negative_int(
+            value["active_consent_receipt_count"],
+            "active_consent_receipt_count",
+        ),
+        "authority_generation": _profile_export_non_negative_int(
+            value["authority_generation"],
+            "authority_generation",
+        ),
+        "created_at": _profile_export_optional_text(
+            value["created_at"],
+            "created_at",
+            required=True,
+        ),
+        "guardian_generation": _profile_export_non_negative_int(
+            value["guardian_generation"],
+            "guardian_generation",
+        ),
+        "guardian_id": _profile_export_optional_uuid_text(value["guardian_id"], "guardian_id"),
+        "household_id": _profile_export_uuid_text(value["household_id"], "household_id"),
+        "next_reenrollment_reminder_at": _profile_export_optional_text(
+            value["next_reenrollment_reminder_at"],
+            "next_reenrollment_reminder_at",
+            required=False,
+        ),
+        "profile_class": _profile_export_optional_text(
+            value["profile_class"],
+            "profile_class",
+            required=True,
+            maximum=64,
+        ),
+        "profile_id": _profile_export_uuid_text(value["profile_id"], "profile_id"),
+        "profile_version": _profile_export_positive_int(
+            value["profile_version"],
+            "profile_version",
+        ),
+        "updated_at": _profile_export_optional_text(
+            value["updated_at"],
+            "updated_at",
+            required=True,
+        ),
+    }
+
+
+def _profile_export_json_bytes(value: Mapping[str, object]) -> bytes:
+    return json.dumps(
+        _profile_export_document(value),
+        allow_nan=False,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+
+def _require_profile_export_source_binding(
+    command: ProfileExportCommand,
+    document: Mapping[str, object],
+) -> None:
+    if type(command) is not ProfileExportCommand:
+        raise TypeError("profile export source binding requires exact command")
+    if (
+        document["profile_id"] != str(command.profile_id)
+        or document["profile_version"] != command.expected_version
+        or document["household_id"] != str(command.household_id)
+    ):
+        raise PermissionError("profile_export_source_binding_mismatch")
+
+
+def _require_profile_export_artifact_matches_document(
+    document: Mapping[str, object],
+    artifact: ProfileExportArtifact,
+) -> None:
+    _require_profile_export_manifest_matches_plaintext(
+        _profile_export_json_bytes(document),
+        artifact.manifest,
+    )
+
+
+def _require_profile_export_manifest_matches_plaintext(
+    plaintext: bytes,
+    manifest: BackupManifest,
+) -> None:
+    if manifest.total_plaintext_bytes != len(plaintext) or not hmac.compare_digest(
+        manifest.plaintext_sha256,
+        hashlib.sha256(plaintext).hexdigest(),
+    ):
+        raise PermissionError("profile_export_manifest_mismatch")
+
+
+def _profile_export_positive_int(value: object, field: str) -> int:
+    if type(value) is not int or value < 1 or value > JCS_MAX_SAFE_INTEGER:
+        raise PermissionError(f"profile_export_document_invalid_{field}")
+    return value
+
+
+def _profile_export_non_negative_int(value: object, field: str) -> int:
+    if type(value) is not int or value < 0 or value > JCS_MAX_SAFE_INTEGER:
+        raise PermissionError(f"profile_export_document_invalid_{field}")
+    return value
+
+
+def _profile_export_uuid_text(value: object, field: str) -> str:
+    if type(value) is not str:
+        raise PermissionError(f"profile_export_document_invalid_{field}")
+    try:
+        return str(UUID(value))
+    except (TypeError, ValueError) as exc:
+        raise PermissionError(f"profile_export_document_invalid_{field}") from exc
+
+
+def _profile_export_optional_uuid_text(value: object, field: str) -> str | None:
+    if value is None:
+        return None
+    return _profile_export_uuid_text(value, field)
+
+
+def _profile_export_optional_text(
+    value: object,
+    field: str,
+    *,
+    required: bool,
+    maximum: int = 128,
+) -> str | None:
+    if value is None:
+        if required:
+            raise PermissionError(f"profile_export_document_invalid_{field}")
+        return None
+    if type(value) is not str or not 1 <= len(value) <= maximum:
+        raise PermissionError(f"profile_export_document_invalid_{field}")
+    return value
+
+
 def _immutable_json_object(value: Mapping[str, object]) -> Mapping[str, object]:
     snapshot = _immutable_json_value(value)
     if not isinstance(snapshot, Mapping):
@@ -1105,15 +1472,24 @@ def _safe_result_extension(filename: str) -> str:
 
 __all__ = [
     "ActionResult",
+    "ACTION_RESULT_MAX_PAYLOAD_BYTES",
     "LifecycleActionCommandMapper",
     "LifecycleExternalActionProvider",
     "MemoryExportAuthorization",
     "MemoryExportCommand",
     "MemoryExportService",
     "OneTimeActionResultStore",
+    "ProfileExportArtifact",
+    "ProfileExportArchiveVerifierPort",
+    "ProfileExportArchiveWriterPort",
+    "ProfileExportBackupKeyProviderPort",
     "ProfileExportCommand",
+    "ProfileExportRecipientRepositoryPort",
     "ProfileExportService",
+    "ProfileExportTtbkVerifier",
+    "ProfileExportVerifierIdentityProviderPort",
     "ProfileTransferManifest",
+    "ProfileExportTtbkWriter",
     "memory_export_parameters",
     "profile_delete_parameters",
     "profile_export_parameters",

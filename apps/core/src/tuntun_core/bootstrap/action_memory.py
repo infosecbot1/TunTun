@@ -86,6 +86,8 @@ from tuntun_core.services.data_lifecycle.backup import (
     BackupSwitcherPort,
     PostDeletionBackupArchiveCreator,
     SecretProviderBackupKeyProvider,
+    SecretProviderProfileExportIdentityProvider,
+    SecretProviderProfileExportKeyProvider,
 )
 from tuntun_core.services.data_lifecycle.deletion import (
     ManagedBackupCatalogPort,
@@ -95,7 +97,11 @@ from tuntun_core.services.data_lifecycle.export import (
     LifecycleActionCommandMapper,
     LifecycleExternalActionProvider,
     MemoryExportService,
+    ProfileExportArchiveVerifierPort,
+    ProfileExportArchiveWriterPort,
     ProfileExportService,
+    ProfileExportTtbkVerifier,
+    ProfileExportTtbkWriter,
 )
 from tuntun_core.services.identity.runtime import (
     PrivateCommitmentService,
@@ -429,6 +435,11 @@ def build_backup_external_action_provider(
     )
 
 
+class _NoProfileExportRecoveryRecipients:
+    async def active_recipients(self) -> tuple[Any, ...]:
+        return ()
+
+
 def build_sqlcipher_lifecycle_external_action_provider(
     async_uow_factory: AsyncUnitOfWorkFactory,
     clock: ClockPort,
@@ -441,6 +452,8 @@ def build_sqlcipher_lifecycle_external_action_provider(
     destination_root: Path | None = None,
     secret_provider: SecretProvider | None = None,
     backups: ManagedBackupCatalogPort | None = None,
+    profile_export_verifier: ProfileExportArchiveVerifierPort | None = None,
+    profile_export_writer: ProfileExportArchiveWriterPort | None = None,
     privacy_authority: Any | None = None,
 ) -> LifecycleExternalActionProvider:
     if type(async_uow_factory) is not AsyncUnitOfWorkFactory:
@@ -467,8 +480,23 @@ def build_sqlcipher_lifecycle_external_action_provider(
         parameter_verifier=parameter_verifier,
         clock=clock,
     )
+    if profile_export_writer is None:
+        if secret_provider is None:
+            raise TypeError("lifecycle provider profile export composition incomplete")
+        profile_export_writer = ProfileExportTtbkWriter(
+            keys=SecretProviderProfileExportKeyProvider(secret_provider),
+            recipients=_NoProfileExportRecoveryRecipients(),
+        )
+    if profile_export_verifier is None:
+        if secret_provider is None:
+            raise TypeError("lifecycle provider profile export verifier composition incomplete")
+        profile_export_verifier = ProfileExportTtbkVerifier(
+            SecretProviderProfileExportIdentityProvider(secret_provider)
+        )
     profile_exports = ProfileExportService(
         profiles=SqlProfileExportSource(async_uow_factory),
+        archive_writer=profile_export_writer,
+        archive_verifier=profile_export_verifier,
         binding_verifier=binding_verifier,
         parameter_verifier=parameter_verifier,
         clock=clock,

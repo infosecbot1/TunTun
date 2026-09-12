@@ -8,10 +8,13 @@ from uuid import UUID
 import httpx
 import pytest
 from fastapi import FastAPI
-from tuntun_contracts.policy import AdminSessionPrincipal
+from tuntun_contracts.actions import ActionBinding, ActionReceipt
+from tuntun_contracts.base import Commitment
+from tuntun_contracts.policy import AdminSessionPrincipal, AssuranceLevel, AuthContext
 from tuntun_core.api.downloads import (
     MAX_DOWNLOAD_BYTES,
     MAX_DOWNLOAD_SECONDS,
+    ActionResultDownloadConsumer,
     DownloadArtifact,
     OwnerDownloadPorts,
     bounded_download_chunks,
@@ -26,6 +29,7 @@ from tuntun_core.api.owner_auth import (
     OwnerProofNonceMiddleware,
     OwnerRequestContext,
 )
+from tuntun_core.services.data_lifecycle.export import ActionResult
 
 _NOW = datetime(2026, 9, 5, 12, 0, tzinfo=UTC)
 _TOKEN = "tkn_" + ("a" * 39)
@@ -135,6 +139,88 @@ async def _revalidate_ok() -> None:
     return None
 
 
+class _ActionResultDownloadStore:
+    def __init__(self, result: ActionResult) -> None:
+        self.result = result
+        self.live_checks = 0
+
+    async def consume_authenticated_once(
+        self,
+        token: str,
+        auth: AuthContext,
+        *,
+        receipt: ActionReceipt | None = None,
+    ) -> ActionResult:
+        assert token == _DOWNLOAD_TOKEN
+        assert auth.subject_id == self.result.subject_id
+        assert receipt == self.result.receipt
+        return self.result
+
+    async def require_target_live_for_result(self, result: ActionResult) -> None:
+        assert result is self.result
+        self.live_checks += 1
+
+
+def _octet_stream_result(payload: bytes) -> tuple[ActionResult, ActionReceipt, AuthContext]:
+    principal = _principal()
+    proposal_id = UUID("00000000-0000-4000-8000-000000000301")
+    idempotency_key = UUID("00000000-0000-4000-8000-000000000302")
+    receipt_id = UUID("00000000-0000-4000-8000-000000000303")
+    binding = ActionBinding(
+        household_id=principal.household_id,
+        proposal_id=proposal_id,
+        turn_id=UUID("00000000-0000-4000-8000-000000000304"),
+        idempotency_key=idempotency_key,
+        action_name="profile.export",
+        resource_type="profile",
+        resource_id=principal.subject_id,
+        parameter_commitment=Commitment(
+            algorithm="HMAC-SHA-256",
+            key_id="test-key",
+            value_b64="A" * 43 + "=",
+        ),
+        policy_version="phase1-test-v1",
+        session_id=UUID("00000000-0000-4000-8000-000000000305"),
+        subject_id=principal.subject_id,
+    )
+    receipt = ActionReceipt(
+        receipt_id=receipt_id,
+        proposal_id=proposal_id,
+        household_id=principal.household_id,
+        action_name="profile.export",
+        resource_scope=f"profile:{principal.subject_id}",
+        resource_id=principal.subject_id,
+        idempotency_key=idempotency_key,
+        outcome="executed",
+        reason_code="lifecycle_executed",
+        occurred_at=_NOW,
+    )
+    result = ActionResult(
+        proposal_id=proposal_id,
+        idempotency_key=idempotency_key,
+        subject_id=principal.subject_id,
+        grant_id=UUID("00000000-0000-4000-8000-000000000306"),
+        receipt_id=receipt_id,
+        receipt=receipt,
+        media_type="application/octet-stream",
+        cache_control="no-store",
+        document={"format": "TTBK1"},
+        payload=payload,
+        expires_at=_NOW + timedelta(minutes=10),
+        profile_id=principal.subject_id,
+        filename="profile-export.ttbk",
+    )
+    auth = AuthContext(
+        grant_id=result.grant_id,
+        subject_id=principal.subject_id,
+        binding=binding,
+        assurance=AssuranceLevel.PASSKEY_VERIFIED,
+        assurance_source="passkey",
+        consumed_at=_NOW,
+    )
+    return result, receipt, auth
+
+
 @pytest.mark.asyncio
 async def test_bounded_download_stream_enforces_exact_size_and_revalidates_each_chunk() -> None:
     source = _ChunkStream(b"hello", b" ", b"world")
@@ -162,6 +248,25 @@ async def test_bounded_download_stream_enforces_exact_size_and_revalidates_each_
     assert payload == b"hello world"
     assert validations == 4
     assert source.closed.is_set()
+
+
+@pytest.mark.asyncio
+async def test_action_result_download_consumer_streams_octet_stream_payload_bytes() -> None:
+    payload = b"TTBK1\x00\x00\x00\x02{}encrypted-profile-export"
+    result, receipt, auth = _octet_stream_result(payload)
+    store = _ActionResultDownloadStore(result)
+    consumer = ActionResultDownloadConsumer(store=store, auth=auth, receipt=receipt)
+
+    artifact = await consumer.consume_once(
+        _DOWNLOAD_TOKEN,
+        OwnerRequestContext(principal=_principal()),
+        60,
+    )
+
+    assert artifact.safe_ascii_name == "profile-export.ttbk"
+    assert artifact.media_type == "application/octet-stream"
+    assert artifact.content_length == len(payload)
+    assert await _collect(artifact.chunks) == payload
 
 
 @pytest.mark.asyncio

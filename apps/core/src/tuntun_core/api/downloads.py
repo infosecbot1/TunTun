@@ -257,6 +257,8 @@ def _monotonic_now(monotonic: Monotonic) -> float:
 def _action_result_download_payload(result: ActionResult) -> bytes:
     if type(result) is not ActionResult:
         raise PermissionError("action_result_download_invalid")
+    if result.payload is not None:
+        return result.payload
     try:
         return json.dumps(
             result.document,

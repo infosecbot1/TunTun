@@ -31,6 +31,9 @@ from .provider_registry import ActionProviderRegistration
 from .receipts import ActionReceiptValidator
 
 _EXTERNAL_RESULT_MEDIA_TYPE = "application/json"
+_PROFILE_EXPORT_RESULT_MEDIA_TYPE = "application/octet-stream"
+_PROFILE_EXPORT_RESULT_FILENAME = "profile-export.ttbk"
+_PROFILE_EXPORT_RESULT_MAGIC = b"TTBK1"
 _EXTERNAL_RESULT_TTL = timedelta(minutes=10)
 _MAX_EXTERNAL_RESULT_DOCUMENT_BYTES = 16_384
 _MAX_EXTERNAL_RESULT_FILENAME_CHARS = 128
@@ -1136,9 +1139,9 @@ class ActionMutationCoordinator:
         ):
             raise PermissionError("action_result_binding_mismatch")
         ActionMutationCoordinator._require_external_result_metadata(proposal, result)
+        ActionMutationCoordinator._require_external_result_payload(proposal, result)
         if (
-            result.media_type != _EXTERNAL_RESULT_MEDIA_TYPE
-            or result.cache_control != "no-store"
+            result.cache_control != "no-store"
             or result.expires_at != receipt.occurred_at + _EXTERNAL_RESULT_TTL
             or type(result.filename) is not str
             or not 1 <= len(result.filename) <= _MAX_EXTERNAL_RESULT_FILENAME_CHARS
@@ -1191,6 +1194,23 @@ class ActionMutationCoordinator:
             or result.memory_version is not None
             or result.profile_id is not None
         ):
+            raise PermissionError("action_result_binding_mismatch")
+
+    @staticmethod
+    def _require_external_result_payload(
+        proposal: ValidatedActionProposal,
+        result: ActionResult,
+    ) -> None:
+        if proposal.draft.action_name == "profile.export":
+            if (
+                result.media_type != _PROFILE_EXPORT_RESULT_MEDIA_TYPE
+                or result.filename != _PROFILE_EXPORT_RESULT_FILENAME
+                or type(result.payload) is not bytes
+                or not result.payload.startswith(_PROFILE_EXPORT_RESULT_MAGIC)
+            ):
+                raise PermissionError("action_result_binding_mismatch")
+            return
+        if result.media_type != _EXTERNAL_RESULT_MEDIA_TYPE or result.payload is not None:
             raise PermissionError("action_result_binding_mismatch")
 
     @staticmethod

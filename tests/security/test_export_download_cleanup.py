@@ -37,7 +37,11 @@ from tuntun_core.api.owner_auth import (
     OwnerProofNonceMiddleware,
     OwnerRequestContext,
 )
-from tuntun_core.services.data_lifecycle.export import ActionResult, memory_export_parameters
+from tuntun_core.services.data_lifecycle.export import (
+    ACTION_RESULT_MAX_PAYLOAD_BYTES,
+    ActionResult,
+    memory_export_parameters,
+)
 from tuntun_core.services.data_lifecycle.recovery import DataLifecycleStartupReconciler
 from tuntun_core.services.storage_time import utc_storage
 
@@ -341,6 +345,10 @@ def _download_payload(document: object) -> bytes:
         sort_keys=True,
         separators=(",", ":"),
     ).encode("utf-8")
+
+
+async def _collect_payload(source: AsyncIterator[bytes]) -> bytes:
+    return b"".join([chunk async for chunk in source])
 
 
 def _result_with_receipt(
@@ -1646,6 +1654,101 @@ async def test_sql_one_time_export_download_is_idempotent_single_use_and_no_stor
         assert sessions.calls >= 4
         assert all(stream.closed.is_set() for stream in consumer.streams)
         _terminal_result_is_scrubbed(lifecycle_database, result.proposal_id)
+    finally:
+        await factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_sql_one_time_export_download_preserves_ttbk_payload_and_scrubs_terminal_row(
+    lifecycle_database: _LifecycleDatabase,
+) -> None:
+    clock = _MutableClock(NOW)
+    household_id = uuid4()
+    subject_id = uuid4()
+    payload = b"TTBK1\x00\x00\x00\x02{}encrypted-profile-export"
+    result, receipt, auth = _result_with_receipt(
+        household_id=household_id,
+        subject_id=subject_id,
+        filename="profile-export.ttbk",
+        document={"format": "TTBK1"},
+    )
+    result = replace(result, media_type="application/octet-stream", payload=payload)
+    factory, store, published = await _publish_sql_result(lifecycle_database, clock, result)
+    try:
+        assert published.token is not None
+        consumer = ActionResultDownloadConsumer(store=store, auth=auth, receipt=receipt)
+
+        artifact = await consumer.consume_once(
+            published.token,
+            OwnerRequestContext(principal=_principal(subject_id, household_id)),
+            60,
+        )
+
+        assert artifact.safe_ascii_name == "profile-export.ttbk"
+        assert artifact.media_type == "application/octet-stream"
+        assert artifact.content_length == len(payload)
+        assert await _collect_payload(artifact.chunks) == payload
+        _terminal_result_is_scrubbed(lifecycle_database, result.proposal_id)
+    finally:
+        await factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_sql_one_time_export_binary_payload_uses_exact_shared_bound(
+    lifecycle_database: _LifecycleDatabase,
+) -> None:
+    clock = _MutableClock(NOW)
+    household_id = uuid4()
+    subject_id = uuid4()
+    payload = b"TTBK1" + (b"x" * (ACTION_RESULT_MAX_PAYLOAD_BYTES - len(b"TTBK1")))
+    result, _receipt, _auth = _result_with_receipt(
+        household_id=household_id,
+        subject_id=subject_id,
+        filename="profile-export.ttbk",
+        document={"format": "TTBK1"},
+    )
+    result = replace(result, media_type="application/octet-stream", payload=payload)
+    factory, _store, published = await _publish_sql_result(lifecycle_database, clock, result)
+    try:
+        assert published.payload == payload
+        with pytest.raises(ValueError, match="action result payload size is invalid"):
+            replace(result, payload=payload + b"x")
+    finally:
+        await factory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_sql_one_time_export_binary_envelope_rejects_extra_fields(
+    lifecycle_database: _LifecycleDatabase,
+) -> None:
+    clock = _MutableClock(NOW)
+    household_id = uuid4()
+    subject_id = uuid4()
+    payload = b"TTBK1\x00\x00\x00\x02{}encrypted-profile-export"
+    result, receipt, auth = _result_with_receipt(
+        household_id=household_id,
+        subject_id=subject_id,
+        filename="profile-export.ttbk",
+        document={"format": "TTBK1"},
+    )
+    result = replace(result, media_type="application/octet-stream", payload=payload)
+    factory, store, published = await _publish_sql_result(lifecycle_database, clock, result)
+    try:
+        assert published.token is not None
+        with lifecycle_database.engine.begin() as connection:
+            stored = connection.exec_driver_sql(
+                "SELECT document_json FROM lifecycle_action_results WHERE proposal_id=?",
+                (str(result.proposal_id),),
+            ).scalar_one()
+            envelope = json.loads(stored)
+            envelope["__tuntun_action_result_binary_v1"]["unexpected"] = True
+            connection.exec_driver_sql(
+                "UPDATE lifecycle_action_results SET document_json=? WHERE proposal_id=?",
+                (json.dumps(envelope), str(result.proposal_id)),
+            )
+
+        with pytest.raises(ValueError, match="action result document row corrupt"):
+            await store.consume_authenticated_once(published.token, auth, receipt=receipt)
     finally:
         await factory.aclose()
 

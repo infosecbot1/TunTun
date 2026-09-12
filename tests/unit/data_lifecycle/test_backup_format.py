@@ -33,6 +33,8 @@ from tuntun_core.services.data_lifecycle.backup_format import (
     RecoveryKeyBundle,
     VerifiedBackup,
     stage_verified_backup_snapshot,
+    validate_ttbk_archive_bytes,
+    verify_ttbk_archive_bytes,
 )
 
 LOCAL_SLOT_KEY = b"L" * 32
@@ -149,6 +151,43 @@ def split_archive(raw: bytes) -> tuple[bytes, list[bytes]]:
 
 def join_archive(header: bytes, chunks: Sequence[bytes]) -> bytes:
     return b"TTBK1" + len(header).to_bytes(4, "big") + b"".join((header, *chunks))
+
+
+def first_chunk_ciphertext_bounds(raw: bytes) -> tuple[int, int]:
+    assert raw[:5] == b"TTBK1"
+    header_length = int.from_bytes(raw[5:9], "big")
+    offset = 9 + header_length
+    chunk_length = int.from_bytes(raw[offset : offset + 4], "big")
+    start = offset + 4
+    return start, start + chunk_length
+
+
+def flip_first_chunk_ciphertext_byte(raw: bytes) -> bytes:
+    start, _end = first_chunk_ciphertext_bounds(raw)
+    mutated = bytearray(raw)
+    mutated[start] ^= 0x01
+    return bytes(mutated)
+
+
+def flip_first_chunk_tag_byte(raw: bytes) -> bytes:
+    _start, end = first_chunk_ciphertext_bounds(raw)
+    mutated = bytearray(raw)
+    mutated[end - 1] ^= 0x01
+    return bytes(mutated)
+
+
+def tamper_header_authentication_tag(raw: bytes) -> bytes:
+    header, chunks = split_archive(raw)
+    parsed = json.loads(header)
+    assert type(parsed) is dict
+    authentication = parsed["header_authentication"]
+    assert type(authentication) is dict
+    tag_b64 = authentication["tag_b64"]
+    assert type(tag_b64) is str
+    tag = bytearray(base64.b64decode(tag_b64))
+    tag[-1] ^= 0x01
+    authentication["tag_b64"] = base64.b64encode(tag).decode("ascii")
+    return join_archive(canonical_mapping_bytes(parsed), chunks)
 
 
 def slot_aad(manifest: Mapping[str, Any], slot_public: Mapping[str, Any]) -> bytes:
@@ -395,6 +434,188 @@ def test_writer_round_trip_authenticates_manifest_and_publishes_verified_inode(
     assert (verified.device, verified.inode) == (published.st_dev, published.st_ino)
     assert stat.S_IMODE(published.st_mode) == 0o600
     assert not list(archive.quarantine_dir.glob(".tuntun-restore-*.tmp"))
+
+
+def test_writer_encrypts_memory_payload_without_plaintext_source_path(tmp_path: Path) -> None:
+    archive_path = tmp_path / "profile-export.ttbk"
+    quarantine = tmp_path / "quarantine"
+    quarantine.mkdir(mode=0o700)
+    os.chmod(quarantine, 0o700)
+
+    manifest, archive_bytes = BackupWriter(
+        tmp_path / "unused-destination.ttbk",
+        entropy=ScriptedEntropy(b"I" * 16, b"N" * 8, b"S" * 12, b"H" * 12),
+    ).write_payload_bytes(
+        SMALL_PLAINTEXT,
+        (BackupRecipient.local_slot("owner-local", "slot-v1"),),
+        BackupKeyBundle(local_slot_key=LOCAL_SLOT_KEY, archive_key=ARCHIVE_KEY),
+        max_plaintext_bytes=1024,
+    )
+    archive_path.write_bytes(archive_bytes)
+    os.chmod(archive_path, 0o600)
+
+    assert archive_bytes.startswith(b"TTBK1")
+    assert SMALL_PLAINTEXT not in archive_bytes
+    assert not (tmp_path / "unused-destination.ttbk").exists()
+    assert manifest.plaintext_sha256 == hashlib.sha256(SMALL_PLAINTEXT).hexdigest()
+    verified = BackupReader(quarantine).verify(
+        archive_path,
+        BackupIdentity.local_slot("owner-local", "slot-v1", LOCAL_SLOT_KEY),
+    )
+    assert verified.path.read_bytes() == SMALL_PLAINTEXT
+
+
+def test_validate_ttbk_archive_bytes_returns_exact_public_manifest(tmp_path: Path) -> None:
+    manifest, archive_bytes = BackupWriter(
+        tmp_path / "unused-destination.ttbk",
+        entropy=ScriptedEntropy(b"I" * 16, b"N" * 8, b"S" * 12, b"H" * 12),
+    ).write_payload_bytes(
+        SMALL_PLAINTEXT,
+        (BackupRecipient.local_slot("owner-local", "slot-v1"),),
+        BackupKeyBundle(local_slot_key=LOCAL_SLOT_KEY, archive_key=ARCHIVE_KEY),
+        max_plaintext_bytes=1024,
+    )
+
+    assert (
+        validate_ttbk_archive_bytes(archive_bytes, max_archive_bytes=len(archive_bytes)) == manifest
+    )
+
+
+@pytest.mark.parametrize(
+    ("mutate", "expected"),
+    (
+        (lambda raw: raw[:5], "prefix_length|header_length"),
+        (lambda raw: raw[:-1], "truncated"),
+        (lambda raw: raw + b"x", "trailing_data"),
+    ),
+)
+def test_validate_ttbk_archive_bytes_rejects_malformed_framing(
+    tmp_path: Path,
+    mutate: Callable[[bytes], bytes],
+    expected: str,
+) -> None:
+    _manifest, archive_bytes = BackupWriter(
+        tmp_path / "unused-destination.ttbk",
+        entropy=ScriptedEntropy(b"I" * 16, b"N" * 8, b"S" * 12, b"H" * 12),
+    ).write_payload_bytes(
+        SMALL_PLAINTEXT,
+        (BackupRecipient.local_slot("owner-local", "slot-v1"),),
+        BackupKeyBundle(local_slot_key=LOCAL_SLOT_KEY, archive_key=ARCHIVE_KEY),
+        max_plaintext_bytes=1024,
+    )
+
+    with pytest.raises(BackupFormatError, match=expected):
+        validate_ttbk_archive_bytes(mutate(archive_bytes), max_archive_bytes=len(archive_bytes) + 1)
+
+
+def test_validate_ttbk_archive_bytes_rejects_payload_above_bound(tmp_path: Path) -> None:
+    _manifest, archive_bytes = BackupWriter(
+        tmp_path / "unused-destination.ttbk",
+        entropy=ScriptedEntropy(b"I" * 16, b"N" * 8, b"S" * 12, b"H" * 12),
+    ).write_payload_bytes(
+        SMALL_PLAINTEXT,
+        (BackupRecipient.local_slot("owner-local", "slot-v1"),),
+        BackupKeyBundle(local_slot_key=LOCAL_SLOT_KEY, archive_key=ARCHIVE_KEY),
+        max_plaintext_bytes=1024,
+    )
+
+    with pytest.raises(BackupFormatError, match="archive_size"):
+        validate_ttbk_archive_bytes(archive_bytes, max_archive_bytes=len(archive_bytes) - 1)
+
+
+def test_verify_ttbk_archive_bytes_authenticates_and_returns_plaintext(
+    tmp_path: Path,
+) -> None:
+    manifest, archive_bytes = BackupWriter(
+        tmp_path / "unused-destination.ttbk",
+        entropy=ScriptedEntropy(b"I" * 16, b"N" * 8, b"S" * 12, b"H" * 12),
+    ).write_payload_bytes(
+        SMALL_PLAINTEXT,
+        (BackupRecipient.local_slot("owner-local", "slot-v1"),),
+        BackupKeyBundle(local_slot_key=LOCAL_SLOT_KEY, archive_key=ARCHIVE_KEY),
+        max_plaintext_bytes=1024,
+    )
+
+    verified = verify_ttbk_archive_bytes(
+        archive_bytes,
+        BackupIdentity.local_slot("owner-local", "slot-v1", LOCAL_SLOT_KEY),
+        max_archive_bytes=len(archive_bytes),
+    )
+
+    assert verified.manifest == manifest
+    assert verified.plaintext == SMALL_PLAINTEXT
+    assert verified.recovery_key_bundle is None
+    assert not (tmp_path / "unused-destination.ttbk").exists()
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    (flip_first_chunk_ciphertext_byte, flip_first_chunk_tag_byte),
+)
+def test_verify_ttbk_archive_bytes_rejects_ciphertext_or_tag_tamper(
+    tmp_path: Path,
+    mutate: Callable[[bytes], bytes],
+) -> None:
+    manifest, archive_bytes = BackupWriter(
+        tmp_path / "unused-destination.ttbk",
+        entropy=ScriptedEntropy(b"I" * 16, b"N" * 8, b"S" * 12, b"H" * 12),
+    ).write_payload_bytes(
+        SMALL_PLAINTEXT,
+        (BackupRecipient.local_slot("owner-local", "slot-v1"),),
+        BackupKeyBundle(local_slot_key=LOCAL_SLOT_KEY, archive_key=ARCHIVE_KEY),
+        max_plaintext_bytes=1024,
+    )
+    tampered = mutate(archive_bytes)
+
+    assert validate_ttbk_archive_bytes(tampered, max_archive_bytes=len(tampered)) == manifest
+    with pytest.raises(BackupFormatError, match="chunk_authentication"):
+        verify_ttbk_archive_bytes(
+            tampered,
+            BackupIdentity.local_slot("owner-local", "slot-v1", LOCAL_SLOT_KEY),
+            max_archive_bytes=len(tampered),
+        )
+
+
+def test_verify_ttbk_archive_bytes_rejects_wrong_local_slot_key(tmp_path: Path) -> None:
+    _manifest, archive_bytes = BackupWriter(
+        tmp_path / "unused-destination.ttbk",
+        entropy=ScriptedEntropy(b"I" * 16, b"N" * 8, b"S" * 12, b"H" * 12),
+    ).write_payload_bytes(
+        SMALL_PLAINTEXT,
+        (BackupRecipient.local_slot("owner-local", "slot-v1"),),
+        BackupKeyBundle(local_slot_key=LOCAL_SLOT_KEY, archive_key=ARCHIVE_KEY),
+        max_plaintext_bytes=1024,
+    )
+
+    with pytest.raises(BackupFormatError, match="header_authentication"):
+        verify_ttbk_archive_bytes(
+            archive_bytes,
+            BackupIdentity.local_slot("owner-local", "slot-v1", b"W" * 32),
+            max_archive_bytes=len(archive_bytes),
+        )
+
+
+def test_verify_ttbk_archive_bytes_rejects_header_authentication_tamper(
+    tmp_path: Path,
+) -> None:
+    manifest, archive_bytes = BackupWriter(
+        tmp_path / "unused-destination.ttbk",
+        entropy=ScriptedEntropy(b"I" * 16, b"N" * 8, b"S" * 12, b"H" * 12),
+    ).write_payload_bytes(
+        SMALL_PLAINTEXT,
+        (BackupRecipient.local_slot("owner-local", "slot-v1"),),
+        BackupKeyBundle(local_slot_key=LOCAL_SLOT_KEY, archive_key=ARCHIVE_KEY),
+        max_plaintext_bytes=1024,
+    )
+    tampered = tamper_header_authentication_tag(archive_bytes)
+
+    assert validate_ttbk_archive_bytes(tampered, max_archive_bytes=len(tampered)) == manifest
+    with pytest.raises(BackupFormatError, match="header_authentication"):
+        verify_ttbk_archive_bytes(
+            tampered,
+            BackupIdentity.local_slot("owner-local", "slot-v1", LOCAL_SLOT_KEY),
+            max_archive_bytes=len(tampered),
+        )
 
 
 def test_x25519_recipient_round_trip_and_wrong_private_key_fails_closed(tmp_path: Path) -> None:

@@ -23,6 +23,7 @@ from tuntun_core.services.data_lifecycle.backup import (
     BackupService,
     OneTimePrivateRecoveryKeyView,
     SecretProviderBackupKeyProvider,
+    SecretProviderProfileExportKeyProvider,
     age_public_key_to_recipient,
     backup_create_parameters,
     backup_recovery_key_create_parameters,
@@ -398,6 +399,37 @@ async def test_secret_provider_backup_keys_include_recovery_bundle_and_exclude_p
     }
     assert recovery.archive_data_key.root_key == ARCHIVE_DATA_KEY
     assert not any(secret_id in provider.reads for secret_id in prohibited)
+
+
+@pytest.mark.asyncio
+async def test_profile_export_key_provider_uses_data_only_archive_key_without_system_roots() -> (
+    None
+):
+    provider = _SpySecretProvider()
+    provider.set(*SECRET_IDS["database"], SQLCIPHER_DB_KEY)
+    provider.set(*SECRET_IDS["audit"], AUDIT_HMAC_KEY)
+    provider.set(*SECRET_IDS["backup"], LOCAL_SLOT_KEY)
+    provider.set(*SECRET_IDS["records"], RECORD_ROOT_KEY)
+    prohibited = {
+        SECRET_IDS["openai"]: b"provider-api-secret",
+        SECRET_IDS["qwen"]: b"provider-qwen-secret",
+        SECRET_IDS["edge_ca"]: b"tls-private-key",
+        ("tuntun.credentials.passkey", "private-v1"): b"passkey-private-key",
+        ("tuntun.credentials.recovery-code", "private-v1"): b"recovery-code-private-key",
+    }
+    for secret_id, value in prohibited.items():
+        provider.set(*secret_id, value)
+    key_provider = SecretProviderProfileExportKeyProvider(
+        provider,
+        archive_key_source=lambda: ARCHIVE_DATA_KEY,
+    )
+
+    bundle = await key_provider.required_profile_export_data_key_bundle()
+
+    assert bundle.local_slot_key == LOCAL_SLOT_KEY
+    assert bundle.archive_key == ARCHIVE_DATA_KEY
+    assert bundle.recovery_bundle is None
+    assert provider.reads == [SECRET_IDS["backup"]]
 
 
 def test_recovery_key_creation_is_a_registered_high_risk_action() -> None:

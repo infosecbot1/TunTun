@@ -573,6 +573,47 @@ class SecretProviderBackupKeyProvider:
         return _require_exact_key(self._secrets.get(service, account), f"{name} secret")
 
 
+class SecretProviderProfileExportKeyProvider:
+    def __init__(
+        self,
+        secret_provider: SecretProvider,
+        *,
+        archive_key_source: Callable[[], bytes] | None = None,
+    ) -> None:
+        if archive_key_source is not None and not callable(archive_key_source):
+            raise TypeError("profile export archive data key source must be callable")
+        self._secrets = secret_provider
+        self._archive_key_source = (
+            _generate_archive_data_key if archive_key_source is None else archive_key_source
+        )
+
+    async def required_profile_export_data_key_bundle(self) -> BackupKeyBundle:
+        archive_key = self._archive_key_source()
+        _require_exact_key(archive_key, "profile export archive data key")
+        service, account = SECRET_IDS["backup"]
+        return BackupKeyBundle(
+            local_slot_key=_require_exact_key(
+                self._secrets.get(service, account),
+                "backup secret",
+            ),
+            archive_key=archive_key,
+            recovery_bundle=None,
+        )
+
+
+class SecretProviderProfileExportIdentityProvider:
+    def __init__(self, secret_provider: SecretProvider) -> None:
+        self._secrets = secret_provider
+
+    async def local_profile_export_identity(self) -> BackupIdentity:
+        service, account = SECRET_IDS["backup"]
+        return BackupIdentity.local_slot(
+            _LOCAL_SLOT_RECIPIENT_ID,
+            _LOCAL_SLOT_KEY_ID,
+            _require_exact_key(self._secrets.get(service, account), "backup secret"),
+        )
+
+
 class BackupService:
     def __init__(
         self,
@@ -1510,6 +1551,8 @@ __all__ = [
     "OneTimePrivateRecoveryKeyView",
     "PostDeletionBackupArchiveCreator",
     "SecretProviderBackupKeyProvider",
+    "SecretProviderProfileExportIdentityProvider",
+    "SecretProviderProfileExportKeyProvider",
     "age_public_key_to_recipient",
     "age_secret_key_from_private_bytes",
     "backup_create_parameters",
