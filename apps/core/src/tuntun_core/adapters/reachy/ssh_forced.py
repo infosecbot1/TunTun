@@ -1080,6 +1080,26 @@ class SshForcedCommandProcess:
         except (TimeoutError, OSError, RuntimeError):
             raise SshBridgeError(SshBridgeErrorCode.IO_TIMEOUT) from None
 
+    async def read_post_dispatch_stdout_at_most(self, max_bytes: int) -> bytes:
+        if self._closed:
+            raise SshBridgeError(SshBridgeErrorCode.CLOSED)
+        if not self._stdin_closed:
+            raise SshBridgeError(SshBridgeErrorCode.DISPATCH_PROTOCOL)
+        if type(max_bytes) is not int or not 1 <= max_bytes <= _READ_CHUNK_BYTES:
+            raise SshBridgeError(SshBridgeErrorCode.DISPATCH_PROTOCOL)
+        stdout = self._process.stdout
+        if stdout is None:
+            raise SshBridgeError(SshBridgeErrorCode.PROCESS_FAILED)
+        try:
+            raw = await asyncio.wait_for(stdout.read(max_bytes), timeout=SSH_IO_TIMEOUT_SECONDS)
+            if type(raw) is not bytes or len(raw) > max_bytes:
+                raise SshBridgeError(SshBridgeErrorCode.DISPATCH_PROTOCOL)
+            return raw
+        except SshBridgeError:
+            raise
+        except (TimeoutError, OSError, RuntimeError):
+            raise SshBridgeError(SshBridgeErrorCode.IO_TIMEOUT) from None
+
     async def read_dispatcher_response(
         self,
         *,

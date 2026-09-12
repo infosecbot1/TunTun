@@ -5,9 +5,10 @@ import json
 import os
 import signal
 import subprocess
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from pathlib import Path
+from typing import cast
 from uuid import UUID
 
 import pytest
@@ -141,7 +142,7 @@ def _decode_wire_request(raw: bytes) -> dict[str, object]:
     )
     body_start = ssh_forced_module.DISPATCH_PREFIX.size
     body_end = body_start + declared_length
-    return json.loads(raw[body_start:body_end])
+    return cast(dict[str, object], json.loads(raw[body_start:body_end]))
 
 
 class _RequestAwareStdout(_BytesStdout):
@@ -344,10 +345,11 @@ async def test_build_pinned_ssh_argv_requires_config_options_match_target_paths(
         process_factory=factory,
     )
     try:
-        bad_target = replace(
-            process.target,
-            **{field: f"{keyword}={process.target.identity_file.parent / 'other-file'}"},
-        )
+        bad_option = f"{keyword}={process.target.identity_file.parent / 'other-file'}"
+        if field == "identity_config_option":
+            bad_target = replace(process.target, identity_config_option=bad_option)
+        else:
+            bad_target = replace(process.target, known_hosts_config_option=bad_option)
         with pytest.raises(SshBridgeError) as error:
             build_pinned_ssh_argv(bad_target)
     finally:
@@ -700,14 +702,17 @@ async def test_run_ptt_response_uses_readiness_timeout_without_widening_write_bu
     observed_timeouts: list[float | None] = []
     original_wait_for = asyncio.wait_for
 
-    async def recording_wait_for(awaitable: object, timeout: float | None = None) -> object:
+    async def recording_wait_for(
+        awaitable: Awaitable[object],
+        timeout: float | None = None,
+    ) -> object:
         observed_timeouts.append(timeout)
         return await original_wait_for(awaitable, timeout=timeout)
 
     async def factory(*_argv: str, **_kwargs: object) -> _FakeProcess:
         return fake_process
 
-    monkeypatch.setattr(ssh_forced_module.asyncio, "wait_for", recording_wait_for)
+    monkeypatch.setattr(asyncio, "wait_for", recording_wait_for)
     process = await SshForcedCommandProcess.spawn(
         repository,
         expectation=valid_expectation(state),
@@ -743,14 +748,17 @@ async def test_run_wake_response_uses_ready_timeout_and_parameter_free_payload(
     observed_timeouts: list[float | None] = []
     original_wait_for = asyncio.wait_for
 
-    async def recording_wait_for(awaitable: object, timeout: float | None = None) -> object:
+    async def recording_wait_for(
+        awaitable: Awaitable[object],
+        timeout: float | None = None,
+    ) -> object:
         observed_timeouts.append(timeout)
         return await original_wait_for(awaitable, timeout=timeout)
 
     async def factory(*_argv: str, **_kwargs: object) -> _FakeProcess:
         return fake_process
 
-    monkeypatch.setattr(ssh_forced_module.asyncio, "wait_for", recording_wait_for)
+    monkeypatch.setattr(asyncio, "wait_for", recording_wait_for)
     process = await SshForcedCommandProcess.spawn(
         repository,
         expectation=valid_expectation(state),
@@ -774,6 +782,50 @@ async def test_run_wake_response_uses_ready_timeout_and_parameter_free_payload(
         ssh_forced_module.SSH_IO_TIMEOUT_SECONDS,
     ]
     fake_process.returncode = 0
+    await process.close()
+
+
+@pytest.mark.asyncio
+async def test_post_dispatch_stdout_read_drains_buffer_after_process_exit(
+    tmp_path: Path,
+) -> None:
+    repository = private_repository(tmp_path)
+    state = publish_state_with_status(repository, ReachyA05StateStatus.ACTIVE)
+    generation = state.deployment.state_generation
+    fake_process = _FakeProcess(
+        _BytesStdout(
+            _status_response(
+                operation_id=OPERATION_ID,
+                status=ReachyA05StateStatus.ACTIVE,
+                generation=generation,
+                active_bundle_sha256=state.deployment.active_bundle_sha256,
+            )
+            + b"tail",
+        ),
+    )
+
+    async def factory(*_argv: str, **_kwargs: object) -> _FakeProcess:
+        return fake_process
+
+    process = await SshForcedCommandProcess.spawn(
+        repository,
+        expectation=valid_expectation(state),
+        process_factory=factory,
+    )
+    await process.dispatch(
+        DispatchVerb.STATUS,
+        operation_id=OPERATION_ID,
+        expected_generation=generation,
+        payload={},
+    )
+    fake_process.returncode = 0
+
+    with pytest.raises(SshBridgeError) as normal_read_error:
+        await process.read(4)
+    drained = await process.read_post_dispatch_stdout_at_most(4)
+
+    assert normal_read_error.value.code is SshBridgeErrorCode.CLOSED
+    assert drained == b"tail"
     await process.close()
 
 
