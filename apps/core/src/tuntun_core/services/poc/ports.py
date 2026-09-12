@@ -10,6 +10,7 @@ from hmac import compare_digest
 from typing import Literal, NoReturn, Protocol, Self, SupportsIndex, runtime_checkable
 from uuid import UUID
 
+from tuntun_contracts.base import JCS_MAX_SAFE_INTEGER
 from tuntun_contracts.poc.framing import (
     MAX_DIRECTION_BYTES,
     MAX_MEDIA_SAMPLES,
@@ -150,6 +151,7 @@ class CapturedTurn:
         "_audio_bytes",
         "_audio_format",
         "_duration_ms",
+        "_handoff_generation",
         "_integrity_tag",
         "_pcm",
         "_turn_id",
@@ -162,12 +164,14 @@ class CapturedTurn:
         turn_id: UUID,
         audio_format: AudioFormat,
         pcm: bytearray,
+        handoff_generation: int | None,
         _token: object,
     ) -> None:
         if _token is not _OWNERSHIP_TOKEN:
             raise CapturedTurnError
         self._turn_id = turn_id
         self._audio_format = audio_format
+        self._handoff_generation = handoff_generation
         self._pcm: bytearray | None = pcm
         self._audio_bytes = len(pcm)
         self._integrity_tag: bytes | None = sha256(pcm).digest()
@@ -181,6 +185,7 @@ class CapturedTurn:
         turn_id: UUID,
         audio_format: AudioFormat,
         pcm: bytearray,
+        handoff_generation: int | None = None,
     ) -> Self:
         if not isinstance(turn_id, UUID):
             raise TypeError("invalid-captured-turn")
@@ -188,6 +193,11 @@ class CapturedTurn:
             raise ValueError("invalid-captured-turn")
         if type(pcm) is not bytearray:
             raise TypeError("invalid-captured-turn")
+        if handoff_generation is not None and (
+            type(handoff_generation) is not int
+            or not 0 <= handoff_generation <= JCS_MAX_SAFE_INTEGER
+        ):
+            raise ValueError("invalid-captured-turn")
         pcm_bytes = len(pcm)
         if (
             not 1 <= pcm_bytes <= MAX_DIRECTION_BYTES
@@ -199,6 +209,7 @@ class CapturedTurn:
             turn_id=turn_id,
             audio_format=audio_format,
             pcm=pcm,
+            handoff_generation=handoff_generation,
             _token=_OWNERSHIP_TOKEN,
         )
 
@@ -217,6 +228,10 @@ class CapturedTurn:
     @property
     def duration_ms(self) -> int:
         return self._duration_ms
+
+    @property
+    def handoff_generation(self) -> int | None:
+        return self._handoff_generation
 
     def claim_pcm(self) -> bytearray:
         pcm = self._pcm

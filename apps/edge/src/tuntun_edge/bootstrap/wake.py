@@ -3,12 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-import base64
-import io
-import json
 import math
 import os
-import wave
 from collections.abc import Callable, Coroutine
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -16,8 +12,14 @@ from typing import Any, Final, Protocol, TypeVar, cast
 from uuid import UUID, uuid4
 
 from tuntun_contracts.poc.framing import TRANSPORT_AUDIO_FORMAT
+from tuntun_contracts.poc.wake_handoff import (
+    MAX_WAKE_HANDOFF_GENERATION,
+    WakeHandoffContractError,
+    encode_post_wake_pcm16_mono_wav,
+    encode_wake_handoff_frame,
+    validate_post_wake_wav,
+)
 from tuntun_contracts.reachy import SafetyReceipt
-from tuntun_contracts.speech import PCM16_MONO_WAV_HEADER_BYTES
 
 from tuntun_edge.audio.buffer import MAX_TURN_BYTES, AudioRing
 from tuntun_edge.audio.model_adapters import (
@@ -89,7 +91,11 @@ class WakeHandoffAdmission:
     __slots__ = ("_generation", "_revoked", "_turn_id")
 
     def __init__(self, *, turn_id: UUID, generation: int) -> None:
-        if type(turn_id) is not UUID or type(generation) is not int or generation < 1:
+        if (
+            type(turn_id) is not UUID
+            or type(generation) is not int
+            or not 0 <= generation <= MAX_WAKE_HANDOFF_GENERATION
+        ):
             raise WakeRuntimeError
         self._turn_id = turn_id
         self._generation = generation
@@ -156,44 +162,19 @@ class WakeSafetyPort(Protocol):
 def _require_pcm16_mono_wav(payload: object) -> bytes:
     if type(payload) is not bytes:
         raise WakeRuntimeError
-    wav_bytes = payload
-    if (
-        not wav_bytes
-        or len(wav_bytes) <= PCM16_MONO_WAV_HEADER_BYTES
-        or len(wav_bytes) > MAX_TURN_BYTES + PCM16_MONO_WAV_HEADER_BYTES
-    ):
-        raise WakeRuntimeError
     try:
-        with wave.open(io.BytesIO(wav_bytes), "rb") as wav_file:
-            if (
-                wav_file.getnchannels() != 1
-                or wav_file.getsampwidth() != 2
-                or wav_file.getframerate() != TRANSPORT_AUDIO_FORMAT.sample_rate_hz
-            ):
-                raise WakeRuntimeError
-            pcm = wav_file.readframes(wav_file.getnframes())
-            if not pcm or len(pcm) > MAX_TURN_BYTES or len(pcm) % 2 != 0:
-                raise WakeRuntimeError
-            if wav_bytes != _canonical_pcm16_mono_wav(pcm):
-                raise WakeRuntimeError
+        return validate_post_wake_wav(payload)
     except WakeRuntimeError:
         raise
-    except (EOFError, OSError, TypeError, ValueError, wave.Error):
+    except (TypeError, ValueError):
         raise WakeRuntimeError from None
-    return wav_bytes
 
 
 def _canonical_pcm16_mono_wav(pcm: bytes) -> bytes:
-    destination = io.BytesIO()
     try:
-        with wave.open(destination, "wb") as wav_file:
-            wav_file.setnchannels(1)
-            wav_file.setsampwidth(2)
-            wav_file.setframerate(TRANSPORT_AUDIO_FORMAT.sample_rate_hz)
-            wav_file.writeframes(pcm)
-    except Exception:
+        return encode_post_wake_pcm16_mono_wav(pcm)
+    except (TypeError, ValueError):
         raise WakeRuntimeError from None
-    return destination.getvalue()
 
 
 def _pcm16_mono_wav(pcm: object) -> bytes:
@@ -1067,18 +1048,14 @@ def _fixed_ack_tone_pcm() -> bytes:
 
 
 def _encode_wake_handoff_payload(turn: PostWakeTurn) -> bytes:
-    body = {
-        "handoff_generation": turn.handoff_generation,
-        "turn_id": str(turn.turn_id),
-        "wav_b64": base64.b64encode(turn.wav_bytes).decode("ascii"),
-    }
     try:
-        payload = json.dumps(body, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    except (TypeError, ValueError):
+        return encode_wake_handoff_frame(
+            turn_id=turn.turn_id,
+            handoff_generation=turn.handoff_generation,
+            wav_bytes=turn.wav_bytes,
+        )
+    except WakeHandoffContractError:
         raise WakeRuntimeError from None
-    if not 1 <= len(payload) <= _MAX_WAKE_HANDOFF_ENVELOPE_BYTES:
-        raise WakeRuntimeError
-    return len(payload).to_bytes(4, "big") + payload
 
 
 def _make_nonblocking(fd: int) -> None:
