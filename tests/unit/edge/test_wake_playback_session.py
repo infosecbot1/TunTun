@@ -23,6 +23,8 @@ from tuntun_contracts.poc.framing import (
     PttSessionOutcome,
     PttStopSource,
     SafetyPayload,
+    StreamDirection,
+    WakePlaybackDuplexGuard,
     encode_control_frame,
     encode_pcm_frame,
 )
@@ -297,6 +299,26 @@ class FatalClosePlaybackMedia(CaptureForbiddenMedia):
         raise self.fatal
 
 
+class FatalPlaybackMedia(CaptureForbiddenMedia):
+    def __init__(self, stage: str, fatal: BaseException) -> None:
+        super().__init__()
+        self.stage = stage
+        self.fatal = fatal
+
+    async def open_playback(self, *, input_format: AudioFormat) -> None:
+        assert input_format == TRANSPORT_AUDIO_FORMAT
+        self.events.append("open_playback")
+        self.playback_opened.set()
+        if self.stage == "open":
+            raise self.fatal
+
+    async def write_playback(self, pcm: bytes) -> None:
+        self.events.append(f"write_playback:{len(pcm)}")
+        if self.stage == "write":
+            raise self.fatal
+        self.writes.append(pcm)
+
+
 class HappyWakeTransport:
     def __init__(self, playback_pcm: bytes) -> None:
         self.inbound: asyncio.Queue[bytes] = asyncio.Queue()
@@ -567,6 +589,47 @@ class DelayedCancellationResistantCloseTransport(HappyWakeTransport):
             self.close_finished.set()
 
 
+class FatalSafetyReceiptSendTransport(HappyWakeTransport):
+    def __init__(self, playback_pcm: bytes, fatal: BaseException) -> None:
+        super().__init__(playback_pcm)
+        self.fatal = fatal
+        self.receipt_send_attempted = asyncio.Event()
+
+    async def send(self, frame: bytes) -> None:
+        self.sent.append(frame)
+        decoded = self.edge_decoder.feed(frame)
+        assert len(decoded) == 1
+        item = decoded[0]
+        self.edge_frames.append(item)
+        if not isinstance(item, ControlFrame):
+            return
+        if item.control.kind is ControlKind.SESSION_READY:
+            playback = self._encoded_control(
+                PttControl.playback_start(TURN_ID, TRANSPORT_AUDIO_FORMAT)
+            )
+            playback += encode_pcm_frame(
+                turn_id=TURN_ID,
+                sequence=self.core_sequence,
+                pcm=self._playback_pcm,
+            )
+            self.core_sequence += 1
+            playback += self._encoded_control(PttControl.playback_end(TURN_ID))
+            self.inbound.put_nowait(playback)
+        elif item.control.kind is ControlKind.SAFETY_RECEIPT:
+            self.receipt_send_attempted.set()
+            raise self.fatal
+
+
+class FatalReceiveTransport(ReceiptAckWakeTransport):
+    def __init__(self, fatal: BaseException) -> None:
+        super().__init__(b"\x00\x00", accepted=True)
+        self.fatal = fatal
+
+    async def receive(self, max_bytes: int) -> bytes:
+        assert max_bytes == MAX_FEED_BYTES
+        raise self.fatal
+
+
 class RaisingTaskSpawner:
     def __init__(self) -> None:
         self.candidates: list[Coroutine[Any, Any, bool]] = []
@@ -617,6 +680,28 @@ async def _advance_when_waiting_for(clock: FakeClock, deadline: float) -> None:
             return
         await asyncio.sleep(0)
     raise AssertionError(f"deadline {deadline} was not observed; saw {clock.deadlines!r}")
+
+
+def _fail_edge_control_encoding_on(
+    monkeypatch: pytest.MonkeyPatch,
+    kind: ControlKind,
+    fatal: BaseException,
+) -> asyncio.Event:
+    attempted = asyncio.Event()
+    original_encode_control_frame = encode_control_frame
+
+    def fail_selected_control(
+        *,
+        sequence: int,
+        control: PttControl,
+    ) -> bytes:
+        if control.kind is kind:
+            attempted.set()
+            raise fatal
+        return original_encode_control_frame(sequence=sequence, control=control)
+
+    monkeypatch.setattr(wake_playback_module, "encode_control_frame", fail_selected_control)
+    return attempted
 
 
 @pytest.mark.asyncio
@@ -1041,6 +1126,52 @@ async def test_task_construction_failure_fails_closed_without_leaking_tasks(
 
 
 @pytest.mark.asyncio
+async def test_scalar_fatal_runtime_task_construction_is_preserved_after_teardown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fatal = _FatalProbe("private-runtime-task-fatal")
+    original_create_task = asyncio.create_task
+
+    def fail_wake_reader(
+        coro: Coroutine[Any, Any, Any],
+        *,
+        name: str | None = None,
+        context: object | None = None,
+    ) -> asyncio.Task[Any]:
+        del context
+        if name == "reachy-wake-reader":
+            coro.close()
+            raise fatal
+        return original_create_task(coro, name=name)
+
+    monkeypatch.setattr(asyncio, "create_task", fail_wake_reader)
+    transport = HappyWakeTransport(b"\x0b\x00\x0c\x00")
+    session = ReachyWakePlaybackSession(
+        turn_id=TURN_ID,
+        media=CaptureForbiddenMedia(),
+        transport=transport,
+        playback_buffer=FakeBuffer(),
+        clock=FakeClock(),
+        task_spawner=FakeTaskSpawner(),
+    )
+
+    with pytest.raises(_FatalProbe) as failure:
+        await session.run()
+
+    assert failure.value is fatal
+    assert session.final_outcome is PttSessionOutcome.CLEANUP_INCOMPLETE
+    assert transport.closed
+    leaked = [
+        task
+        for task in asyncio.all_tasks()
+        if task is not asyncio.current_task()
+        and task.get_name().startswith("reachy-wake-")
+        and not task.done()
+    ]
+    assert leaked == []
+
+
+@pytest.mark.asyncio
 async def test_stop_before_run_is_local_only_idempotent_and_bounded() -> None:
     media = CaptureForbiddenMedia()
     transport = HappyWakeTransport(b"\x0d\x00\x0e\x00")
@@ -1240,6 +1371,186 @@ async def test_scalar_fatal_close_playback_is_preserved_after_safe_receipt() -> 
     assert failure.value is fatal
     assert session.final_safety_receipt is not None
     assert ControlKind.SAFETY_RECEIPT in _edge_controls(transport)
+
+
+@pytest.mark.asyncio
+async def test_scalar_fatal_transport_send_is_preserved_after_safe_teardown() -> None:
+    fatal = _FatalProbe("private-send-fatal")
+    clock = FakeClock()
+    transport = FatalSafetyReceiptSendTransport(b"\x1d\x00\x1e\x00", fatal)
+    session = ReachyWakePlaybackSession(
+        turn_id=TURN_ID,
+        media=CaptureForbiddenMedia(),
+        transport=transport,
+        playback_buffer=FakeBuffer(),
+        clock=clock,
+        task_spawner=FakeTaskSpawner(),
+    )
+    run_task = asyncio.create_task(session.run(), name="test-wake-run")
+    try:
+        await asyncio.wait_for(transport.receipt_send_attempted.wait(), timeout=0.5)
+        await _advance_when_waiting_for(clock, 13.5)
+
+        with pytest.raises(_FatalProbe) as failure:
+            await asyncio.wait_for(run_task, timeout=0.5)
+
+        assert failure.value is fatal
+        assert session.final_safety_receipt is not None
+        assert session.final_safety_receipt.is_complete()
+        assert ControlKind.SAFETY_RECEIPT in _edge_controls(transport)
+        assert transport.closed
+    finally:
+        if not run_task.done():
+            run_task.cancel()
+            await asyncio.gather(run_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_scalar_fatal_frame_handling_is_preserved_after_safe_receipt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fatal = _FatalProbe("private-frame-handling-fatal")
+    clock = FakeClock()
+    original_accept = WakePlaybackDuplexGuard.accept
+
+    def fail_inbound_accept(
+        guard: Any,
+        direction: StreamDirection,
+        frame: ControlFrame | PcmFrame,
+        *,
+        now: float,
+    ) -> Any:
+        if direction is StreamDirection.CORE_TO_EDGE:
+            raise fatal
+        return original_accept(guard, direction, frame, now=now)
+
+    monkeypatch.setattr(
+        WakePlaybackDuplexGuard,
+        "accept",
+        fail_inbound_accept,
+    )
+    transport = ReceiptAckWakeTransport(b"\x1f\x00\x20\x00", accepted=True)
+    session = ReachyWakePlaybackSession(
+        turn_id=TURN_ID,
+        media=CaptureForbiddenMedia(),
+        transport=transport,
+        playback_buffer=FakeBuffer(),
+        clock=clock,
+        task_spawner=FakeTaskSpawner(),
+    )
+    run_task = asyncio.create_task(session.run(), name="test-wake-run")
+    try:
+        await asyncio.wait_for(transport.receipt_sent.wait(), timeout=0.5)
+        await _advance_when_waiting_for(clock, 13.5)
+
+        with pytest.raises(_FatalProbe) as failure:
+            await asyncio.wait_for(run_task, timeout=0.5)
+
+        assert failure.value is fatal
+        assert session.final_safety_receipt is not None
+        assert session.final_safety_receipt.is_complete()
+        assert _edge_controls(transport) == [ControlKind.ERROR, ControlKind.SAFETY_RECEIPT]
+        assert transport.closed
+    finally:
+        if not run_task.done():
+            run_task.cancel()
+            await asyncio.gather(run_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_scalar_fatal_receipt_enqueue_is_preserved_after_local_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fatal = _FatalProbe("private-receipt-enqueue-fatal")
+    clock = FakeClock()
+    receipt_send_attempted = _fail_edge_control_encoding_on(
+        monkeypatch,
+        ControlKind.SAFETY_RECEIPT,
+        fatal,
+    )
+    transport = HappyWakeTransport(b"\x21\x00\x22\x00")
+    session = ReachyWakePlaybackSession(
+        turn_id=TURN_ID,
+        media=CaptureForbiddenMedia(),
+        transport=transport,
+        playback_buffer=FakeBuffer(),
+        clock=clock,
+        task_spawner=FakeTaskSpawner(),
+    )
+    run_task = asyncio.create_task(session.run(), name="test-wake-run")
+    try:
+        await asyncio.wait_for(receipt_send_attempted.wait(), timeout=0.5)
+        await _advance_when_waiting_for(clock, 13.5)
+
+        with pytest.raises(_FatalProbe) as failure:
+            await asyncio.wait_for(run_task, timeout=0.5)
+
+        assert failure.value is fatal
+        assert session.final_safety_receipt is not None
+        assert session.final_safety_receipt.is_complete()
+        assert _edge_controls(transport) == [ControlKind.SESSION_READY]
+        assert transport.closed
+    finally:
+        if not run_task.done():
+            run_task.cancel()
+            await asyncio.gather(run_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ("open", "write"))
+async def test_scalar_fatal_playback_operation_is_preserved_after_safe_receipt(
+    stage: str,
+) -> None:
+    fatal = _FatalProbe(f"private-playback-{stage}-fatal")
+    transport = ReceiptMirroringWakeTransport(b"\x1f\x00\x20\x00")
+    session = ReachyWakePlaybackSession(
+        turn_id=TURN_ID,
+        media=FatalPlaybackMedia(stage, fatal),
+        transport=transport,
+        playback_buffer=FakeBuffer(),
+        clock=FakeClock(),
+        task_spawner=FakeTaskSpawner(),
+    )
+
+    with pytest.raises(_FatalProbe) as failure:
+        await asyncio.wait_for(session.run(), timeout=0.5)
+
+    assert failure.value is fatal
+    assert session.final_safety_receipt is not None
+    assert ControlKind.SAFETY_RECEIPT in _edge_controls(transport)
+    assert transport.closed
+
+
+@pytest.mark.asyncio
+async def test_scalar_fatal_transport_receive_is_preserved_after_safe_receipt() -> None:
+    fatal = _FatalProbe("private-receive-fatal")
+    clock = FakeClock()
+    transport = FatalReceiveTransport(fatal)
+    session = ReachyWakePlaybackSession(
+        turn_id=TURN_ID,
+        media=CaptureForbiddenMedia(),
+        transport=transport,
+        playback_buffer=FakeBuffer(),
+        clock=clock,
+        task_spawner=FakeTaskSpawner(),
+    )
+    run_task = asyncio.create_task(session.run(), name="test-wake-run")
+    try:
+        await asyncio.wait_for(transport.receipt_sent.wait(), timeout=0.5)
+        await _advance_when_waiting_for(clock, 13.5)
+
+        with pytest.raises(_FatalProbe) as failure:
+            await asyncio.wait_for(run_task, timeout=0.5)
+
+        assert failure.value is fatal
+        assert session.final_safety_receipt is not None
+        assert session.final_safety_receipt.is_complete()
+        assert _edge_controls(transport) == [ControlKind.ERROR, ControlKind.SAFETY_RECEIPT]
+        assert transport.closed
+    finally:
+        if not run_task.done():
+            run_task.cancel()
+            await asyncio.gather(run_task, return_exceptions=True)
 
 
 @pytest.mark.asyncio

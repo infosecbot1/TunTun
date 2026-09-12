@@ -354,7 +354,8 @@ class ReachyWakePlaybackSession:
                 await asyncio.wait_for(self._transport.send(frame), timeout=_SEND_SECONDS)
             except asyncio.CancelledError:
                 raise
-            except BaseException:
+            except BaseException as error:
+                self._remember_scalar_fatal(error)
                 await self._request_cleanup(
                     PttStopSource.PROTOCOL_REJECTED,
                     PttSessionOutcome.CLEANUP_INCOMPLETE,
@@ -372,7 +373,8 @@ class ReachyWakePlaybackSession:
                     continue
                 try:
                     await self._media.open_playback(input_format=TRANSPORT_AUDIO_FORMAT)
-                except BaseException:
+                except BaseException as error:
+                    self._remember_scalar_fatal(error)
                     await self._request_cleanup(
                         PttStopSource.PROTOCOL_REJECTED,
                         PttSessionOutcome.PLAYBACK_FAILED,
@@ -388,7 +390,8 @@ class ReachyWakePlaybackSession:
                 pcm = self._playback_buffer.take(len(draft.pcm))
                 try:
                     await self._media.write_playback(pcm)
-                except BaseException:
+                except BaseException as error:
+                    self._remember_scalar_fatal(error)
                     await self._request_cleanup(
                         PttStopSource.PROTOCOL_REJECTED,
                         PttSessionOutcome.PLAYBACK_FAILED,
@@ -454,7 +457,8 @@ class ReachyWakePlaybackSession:
                 data = await self._transport.receive(MAX_FEED_BYTES)
             except asyncio.CancelledError:
                 raise
-            except BaseException:
+            except BaseException as error:
+                self._remember_scalar_fatal(error)
                 await self._request_cleanup(
                     PttStopSource.PEER_EOF,
                     PttSessionOutcome.PEER_CLOSED,
@@ -480,7 +484,8 @@ class ReachyWakePlaybackSession:
                     error_reason=PttErrorReason.PROTOCOL_REJECTED,
                 )
                 return
-            except BaseException:
+            except BaseException as error:
+                self._remember_scalar_fatal(error)
                 await self._request_cleanup(
                     PttStopSource.WATCHDOG,
                     PttSessionOutcome.CLEANUP_INCOMPLETE,
@@ -660,7 +665,8 @@ class ReachyWakePlaybackSession:
                 timeout=_RECEIPT_SEND_SECONDS,
                 bypass_guard=self._guard_poisoned,
             )
-        except BaseException:
+        except BaseException as error:
+            self._remember_scalar_fatal(error)
             outcome = PttSessionOutcome.CLEANUP_INCOMPLETE
 
         if self._guard_poisoned:
@@ -765,11 +771,13 @@ class ReachyWakePlaybackSession:
                 self._watchdog_task = self._create_runtime_task(
                     self._watchdog_loop(turn_deadline), name="reachy-wake-watchdog"
                 )
-            except BaseException:
+            except BaseException as error:
+                self._remember_scalar_fatal(error)
                 self._final_outcome = PttSessionOutcome.CLEANUP_INCOMPLETE
                 self._terminal = True
                 self._terminal_event.set()
                 await self._teardown_runtime()
+                self._raise_deferred_fatal()
                 return self._final_outcome
 
         try:
